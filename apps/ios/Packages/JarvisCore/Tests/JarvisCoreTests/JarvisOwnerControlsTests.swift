@@ -3594,6 +3594,132 @@ final class JarvisOwnerControlsTests: XCTestCase {
         VoiceSettingsWire.settings(revision: revision, greeting: greeting, model: model, liveAvailable: liveAvailable, scope: scope)
     }
 
+    func testSharedSleepGoalIsReadAndSavedThroughTheSettingsClient() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("6.75")),
+            ("PATCH", "/api/health/sleep-target", 200, sleepJSON("7.5")),
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("null")),
+            ("PATCH", "/api/health/sleep-target", 200, sleepJSON("8")),
+            ("PATCH", "/api/health/sleep-target", 503, Data(#"{"error":"down"}"#.utf8)),
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("8")),
+            ("PATCH", "/api/health/sleep-target", 503, Data(#"{"error":"down"}"#.utf8)),
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("8.5")),
+            ("PATCH", "/api/health/sleep-target", 503, Data(#"{"error":"down"}"#.utf8)),
+            ("GET", "/api/health/sleep-target", 503, Data(#"{"error":"down"}"#.utf8)),
+        ])
+        let client = JarvisSettingsClient(client: try makeClient(transport))
+        let loaded = try await client.loadSleepTarget()
+        XCTAssertEqual(loaded.targets.sleepHours, 6.75)
+        let saved = try await client.saveSleepTarget(7.5)
+        XCTAssertEqual(saved.targets.sleepHours, 7.5)
+        let unset = try await client.loadSleepTarget()
+        XCTAssertNil(unset.targets.sleepHours, "no goal set is an answer, not a missing route")
+        var refusals: [JarvisSettingsClientError?] = []
+        for hours in [6.5, 6.5] {
+            do {
+                try await client.saveSleepTarget(hours)
+                XCTFail("a different or refused answer is not a save")
+            } catch {
+                refusals.append(error as? JarvisSettingsClientError)
+            }
+        }
+        XCTAssertEqual(refusals, [.invalidResponse, .unavailable], "neither reads as a missing route")
+        let written = try await client.saveSleepTarget(8.5)
+        XCTAssertEqual(written.targets.sleepHours, 8.5, "a 503 after the write is read back, not written again")
+        do {
+            try await client.saveSleepTarget(9)
+            XCTFail("an unreadable goal is not a save")
+        } catch {
+            XCTAssertEqual(error as? JarvisSettingsClientError, .unavailable)
+        }
+        for invalid in [-1, 24.5, Double.nan] {
+            do {
+                try await client.saveSleepTarget(invalid)
+                XCTFail("out of bounds is never sent")
+            } catch {}
+        }
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 10)
+        let body = try XCTUnwrap(requests[1].body)
+        XCTAssertEqual(try JSONDecoder().decode([String: Double].self, from: body), ["sleepHours": 7.5])
+
+        let older = JarvisSettingsClient(client: try makeClient(OwnerFakeTransport([])))
+        do {
+            _ = try await older.loadSleepTarget()
+            XCTFail("a server without the route has no shared goal")
+        } catch {
+            XCTAssertEqual(error as? JarvisSettingsClientError, .notFound)
+        }
+    }
+
+    func testSharedSleepGoalFollowsAnotherDeviceAndNeverFallsBack() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("6.75")),
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("7.5")),
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("0")),
+            ("GET", "/api/health/sleep-target", 503, Data(#"{"error":"down"}"#.utf8)),
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("null")),
+        ])
+        let client = JarvisHealthClient(client: try makeClient(transport))
+        func read(_ cache: JarvisCache) async -> JarvisSharedSleepGoal {
+            let repository = JarvisRepository<JarvisSleepTarget>(cache: cache, kind: .settings, scope: "sleepTarget") {
+                try await client.fetchSleepTarget(validator: $0)
+            }
+            return JarvisSharedSleepGoal(await repository.resolve(force: true))
+        }
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "fixture-owner")
+        var goals: [Double?] = []
+        for _ in 0..<5 {
+            let goal = await read(cache)
+            XCTAssertFalse(goal.isUnavailable)
+            goals.append(goal.hours)
+        }
+        XCTAssertEqual(goals, [6.75, 7.5, 0, 0, nil],
+                       "another device's change and zero are read; a failed read keeps the server's last; null is unset")
+
+        let empty = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await empty.bind(account: "fixture-owner")
+        let failed = await read(empty)
+        XCTAssertNil(failed.hours)
+        XCTAssertTrue(failed.isUnavailable, "never read is unavailable, not unset and not zero")
+    }
+
+    func testReopeningHealthWithinFiveMinutesReadsSharedGoalsAgain() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("6.75")),
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("7.5")),
+            ("GET", "/api/health/sleep-target", 503, Data(#"{"error":"down"}"#.utf8)),
+        ])
+        let client = JarvisHealthClient(client: try makeClient(transport))
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "fixture-owner")
+        // Any Health repository: its values stay fresh for 300 seconds.
+        let repository = JarvisRepository<JarvisSleepTarget>(cache: cache, kind: .health, scope: "goal") {
+            try await client.fetchSleepTarget(validator: $0)
+        }
+        let reopen = JarvisHealthLoadMode()
+        _ = await repository.resolve(force: reopen.forSharedGoals.force)
+
+        let history = await repository.resolve(force: reopen.force)
+        XCTAssertEqual(history.value?.targets.sleepHours, 6.75, "a history read reuses the fresh value")
+        let changed = await repository.resolve(force: reopen.forSharedGoals.force)
+        XCTAssertEqual(changed.value?.targets.sleepHours, 7.5, "a goal changed on another device shows on reopen")
+        let failed = await repository.resolve(force: reopen.forSharedGoals.force)
+        XCTAssertEqual(failed.value?.targets.sleepHours, 7.5)
+        XCTAssertNotNil(failed.error)
+        XCTAssertEqual(JarvisHealthLoadMode(cacheOnly: true).forSharedGoals, JarvisHealthLoadMode(cacheOnly: true),
+                       "the first paint stays cache-only")
+    }
+
+    private func sleepJSON(_ hours: String) -> Data {
+        let missing = hours == "null" ? #"["sleepHours"]"# : "[]"
+        return Data("""
+        {"targets":{"sleepHours":\(hours)},"missing":\(missing),"updatedAt":null,
+         "bounds":{"sleepHours":{"label":"Sleep per night","unit":"h","min":0,"max":24}}}
+        """.utf8)
+    }
+
     private func budgetJSON(cap: Double, revision: String) -> Data {
         Data("""
         {"effectiveCapDkk":\(cap),"defaultCapDkk":100,"overrideCapDkk":\(cap == 100 ? "null" : String(cap)),"overridden":\(cap != 100),

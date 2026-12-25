@@ -16,6 +16,7 @@
 // Nothing here is a provider command. A client frame is one of: `jarvis.live.offer {sdp}` (and `share`, the one video source Dan explicitly shares, only when the entry advertised it in `shares` and the SDP has an active video section;
 // and, only when the entry frame advertised `windowsContext: true` (b871710ab) and `windowsUnshare: true` (d6ba0e83d), whatever `share` says, and Dan shared a tab, the Windows `windowsOrigin` and `windowsTabGrant`: `offerContext`),
 // `jarvis.live.windows.unshare {requestId?}` (Dan stopped sharing: it names no grant, session or epoch, `unshareFrame`),
+// `jarvis.live.windows.context {revision, windowsOrigin}` (Dan moved to another surface or tab: the origin only, `windowsContextFrame`),
 // `jarvis.live.end`, a stamped control
 // (`stop`, `share`, `hangup`: the grant, session and epoch of the latest `ready`) or a typed frame. Every decoder returns a fresh object holding only
 // the fields it knows, or null; nothing is repaired. The renderer never sees a grant or an epoch: `publicEvent` is the one way a frame leaves main.
@@ -48,8 +49,12 @@ export const liveTypes = Object.freeze({
   workFinished: "jarvis.live.work.finished",
   workEffect: "jarvis.live.work.effect",
   shareRevoke: "jarvis.live.share.revoke",
+  // The server's handle for one running share (backend `9a8943c95`); a typed message's frame upload names it.
+  shareBound: "jarvis.live.share.bound",
   windowsUnshare: "jarvis.live.windows.unshare",
   windowsUnshared: "jarvis.live.windows.unshared",
+  windowsContext: "jarvis.live.windows.context",
+  windowsContextResult: "jarvis.live.windows.context.result",
 });
 export const controlTypes = Object.freeze([liveTypes.stop, liveTypes.share, liveTypes.hangup]);
 /** The terminal outcome of a typed lookup whose executor threw, answered `ok:false` or timed out (7ff62c2f3). It says the lookup did not succeed and nothing about an effect. */
@@ -90,11 +95,11 @@ export const lookupEnded = callId => ({ type: "live.work", phase: "ended", callI
  */
 export function validEntry(frame) {
   if (frame?.type !== liveTypes.entry || frame.experimental !== true || frame.scope !== liveScope) return null;
-  for (const flag of [frame.windowsContext, frame.windowsUnshare, frame.reserveVideo]) if (flag !== undefined && typeof flag !== "boolean") return null;
+  for (const flag of [frame.windowsContext, frame.windowsUnshare, frame.windowsContextUpdates, frame.reserveVideo]) if (flag !== undefined && typeof flag !== "boolean") return null;
   const shares = sharesOf(frame.shares);
   if (shares === null) return null;
   return Number.isInteger(frame.maxSdpChars) && frame.maxSdpChars > 0
-    ? { maxSdpChars: frame.maxSdpChars, windowsContext: frame.windowsContext === true, windowsUnshare: frame.windowsUnshare === true, ...(shares ? { shares } : {}), ...(frame.reserveVideo === true && shares?.length ? { reserveVideo: true } : {}), ...(frame.homeBriefingVersion === 1 ? { homeBriefingVersion: 1 } : {}) }
+    ? { maxSdpChars: frame.maxSdpChars, windowsContext: frame.windowsContext === true, windowsUnshare: frame.windowsUnshare === true, ...(frame.windowsContextUpdates === true && frame.windowsContext === true ? { windowsContextUpdates: true } : {}), ...(shares ? { shares } : {}), ...(frame.reserveVideo === true && shares?.length ? { reserveVideo: true } : {}), ...(frame.homeBriefingVersion === 1 ? { homeBriefingVersion: 1 } : {}) }
     : null;
 }
 
@@ -207,6 +212,10 @@ export function validBroker(frame) {
     case liveTypes.shareRevoke:
       return ["camera", "screen"].includes(frame.source) && typeof frame.reason === "string" && frame.reason.length <= 64
         ? { type: frame.type, binding, source: frame.source, reason: frame.reason } : null;
+    case liveTypes.shareBound:
+      // Main keeps the handle; it is never forwarded by `publicEvent`.
+      return ["camera", "screen"].includes(frame.source) && typeof frame.shareId === "string" && /^[A-Za-z0-9_-]{16,64}$/.test(frame.shareId)
+        ? { type: frame.type, binding, source: frame.source, shareId: frame.shareId } : null;
     default:
       return null;
   }
@@ -304,6 +313,16 @@ export function validUnshared(frame) {
   return { status: frame.status, ...(frame.requestId === undefined ? {} : { requestId: frame.requestId }) };
 }
 
+/** Where Dan is now, during a call: the origin only, never a grant. Only a host whose entry advertised `windowsContextUpdates: true` reads it (an older one ends the entry). Null for anything it would refuse. */
+export function windowsContextFrame(revision, origin) {
+  const named = offerContext({ windowsOrigin: origin });
+  return Number.isSafeInteger(revision) && revision > 0 && named?.windowsOrigin ? { type: liveTypes.windowsContext, revision, windowsOrigin: named.windowsOrigin } : null;
+}
+/** Whether the host took that place. `applied: false` for a verification failure leaves the call with no origin until a later update is taken. */
+export function validContextResult(frame) {
+  return frame?.type === liveTypes.windowsContextResult && Number.isSafeInteger(frame.revision) && typeof frame.applied === "boolean" ? { revision: frame.revision, applied: frame.applied } : null;
+}
+
 /** The one effect that proves a physical Stop, and the one that says it did not happen. Any other string is another valid effect and proves nothing. */
 export const deviceEffects = Object.freeze({ stopped: "device_stopped", notStopped: "device_not_stopped" });
 
@@ -356,7 +375,8 @@ const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
  * `submissionId` equal to the client's own message id (a UUID, compared without regard to case), carries a `sourceTurnId`, and has a message id of its own.
  * The same words, an entry with no binding, another kind, conversation, owner or id, or no entry never settle it. Two different messages for one id are `ambiguous`.
  * Windows asks one thing more than the reference client: the one message must also show Dan's own words (trimmed), or it is a `conflict` and the doubt stays.
- * `saved` is storage and nothing more: it does not say the press was dispatched, injected or spoken.
+ * `saved` is storage and nothing more: it does not say the press was dispatched, injected or spoken. Only the row's explicit `submissionDispatch:"undispatched"`
+ * rides along, as `dispatch`: stored, but never handed to Jarvis.
  */
 export function historyVerdict(page, { owner, conversationId, id, text }) {
   const none = { status: "not_found" };
@@ -373,7 +393,8 @@ export function historyVerdict(page, { owner, conversationId, id, text }) {
   if (stored.size === 0) return none;
   if (stored.size > 1) return { status: "ambiguous" };
   const [[messageId, message]] = stored;
-  return typeof message.text === "string" && message.text.trim() === text.trim() ? { status: "saved", messageId } : { status: "conflict", messageId };
+  if (typeof message.text !== "string" || message.text.trim() !== text.trim()) return { status: "conflict", messageId };
+  return { status: "saved", messageId, ...(message.submissionDispatch === "undispatched" ? { dispatch: "undispatched" } : {}) };
 }
 
 /**

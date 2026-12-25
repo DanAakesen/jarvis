@@ -9,6 +9,7 @@ struct JarvisHealthSnapshot {
     var today: String
     var now: Date
     var goals: JarvisHealthGoals
+    var sleepGoalUnavailable = false
     var night: JarvisSleepTimeline
     /// Server and vault lifts, newest first.
     var lifts: [[String: JSONValue]] = []
@@ -41,14 +42,15 @@ struct JarvisHealthSnapshot {
     var workoutWriteFailed = false
     var canLog = true
     var canLogMeal = true
-    /// Every body reading ever stored; nil until the All span was opened.
-    var bodyAll: [[String: JSONValue]]?
-    var bodyAllLoading = false
-    var bodyAllFailed = false
     var language: JarvisAppLanguage
     var client: JarvisHealthClient?
     var dashboardLoadID: UUID?
     var isRefreshing = false
+
+    var calories: JarvisTodayNutritionBudget.Calories? {
+        JarvisDailyEnergy.calories(progress: data.progress, progressFailed: data.progressFailed,
+                                   budget: data.todayBudget, today: today)
+    }
 }
 
 /// What the cards can ask the Health area to do. Every default does nothing, so a preview needs no wiring.
@@ -66,20 +68,22 @@ struct JarvisHealthActions {
     var discardPending: (UUID) -> Void = { _ in }
     var loadMoreLifts: () -> Void = {}
     var retryLifts: () -> Void = {}
-    var loadAllBody: () async -> Void = {}
     /// The Nutrition tab has opened the photo choice that Home asked for.
     var scanRequestHandled: () -> Void = {}
+    var requestedTabHandled: () -> Void = {}
     var photo: ((Data) -> Void)?
     /// A meal was saved outside the Log meal sheet (Scan meal): show its receipt and read today again.
     var mealSaved: (JarvisManualMeal) async -> Void = { _ in }
 }
 
-/// A saved workout the person can change. The id is the server's own, never derived from what is shown.
+/// A saved run log or muscle log the person can change. The id is the server's own, never derived from what is shown.
 struct JarvisEditableWorkout: Identifiable, Equatable {
     let id: String
     let muscleGroups: [JarvisMuscleGroup]
-    /// The minutes saved on the workout itself, not the device's duration of a merged workout.
+    /// The minutes saved on the log itself, not the device's duration of a merged run.
     let durationMinutes: Int?
+    /// A muscle log records muscles only, so it has no minutes to edit.
+    var isMuscleLog = false
 }
 
 struct JarvisHealthSession: Identifiable {
@@ -140,6 +144,9 @@ enum JarvisHealthSeries {
             if type != .cardio || kind != .run {
                 return type.title(language: language)
             }
+        }
+        if JarvisHealthLogic.isUnverifiedStrength(row: row) {
+            return JarvisHealthLocalization.string(.workoutUnverifiedStrength, language: language)
         }
         let localized = JarvisHealthLocalization.workoutName(raw, language: language)
         if localized != JarvisHealthLocalization.string(.workout, language: language) { return localized }
@@ -232,33 +239,9 @@ enum JarvisHealthSeries {
                                    weightKg: weight, reps: Int(reps), sets: Int(sets), isBest: isBest)
         }
     }
-
-    /// The newest reading of one body metric, if the series has any. With the All span it waits for the full history
-    /// and never falls back to the 30-day series.
-    static func bodyTrend(_ snapshot: JarvisHealthSnapshot, metric: JarvisHealthLogic.BodyMetric, span: JarvisHealthSpan) -> JarvisBodyTrend? {
-        let rows: [[String: JSONValue]]
-        if span == .all {
-            guard let all = snapshot.bodyAll else { return nil }
-            rows = all.filter { JarvisHealthLogic.bodyMetricName($0["metric_name"]?.stringValue ?? "", matching: metric) }
-        } else if let series = snapshot.data.bodyMetrics.first(where: { JarvisHealthLogic.bodyMetricName($0.metricName, matching: metric) }) {
-            rows = series.read.items
-        } else {
-            return nil
-        }
-        let window = snapshot.windowPeriod(span: span)
-        return JarvisBodyTrend(rows: rows, period: window)
-    }
 }
 
 extension JarvisHealthSnapshot {
-    /// The period a tab reads for a span: the same whole weeks ending today as `JarvisHealthWindow`; All reaches back
-    /// far enough for the whole stored history.
-    func windowPeriod(span: JarvisHealthSpan) -> JarvisHealthPeriod {
-        let back = (span.weeks.map { $0 * 7 } ?? 3650) - 1
-        let start = JarvisHealthDays.adding(-back, to: today) ?? today
-        return JarvisHealthPeriod(startDate: start, endDate: today) ?? JarvisHealthPeriod.make(.thirtyDays, now: now)
-    }
-
     var syncKind: JarvisFreshnessState {
         if data.hasFailure && data.latestUpdatedAt == nil { return .failed }
         if scaleRefreshFailed { return .failed }

@@ -1,133 +1,6 @@
 import JarvisCore
 import SwiftUI
 
-// MARK: - Body
-
-struct JarvisHealthBodyTab: View {
-    let snapshot: JarvisHealthSnapshot
-    let derived: JarvisHealthDerived
-    let actions: JarvisHealthActions
-    let format: JarvisHealthFormat
-    let span: JarvisHealthSpan
-    @Environment(\.jarvisDesign) private var design
-    @Environment(\.jarvisTheme) private var theme
-
-    private struct Measure: Identifiable {
-        let kind: JarvisHealthLogic.BodyMetric
-        let title: String
-        var id: String { title }
-    }
-
-    private let measures = [
-        Measure(kind: .weight, title: "Weight"),
-        Measure(kind: .fatPercent, title: "Body fat"),
-        Measure(kind: .leanMass, title: "Lean mass"),
-    ]
-
-    private func trend(_ kind: JarvisHealthLogic.BodyMetric) -> JarvisBodyTrend? {
-        derived.bodyTrend(kind, span: span)
-    }
-
-    private var isLoading: Bool {
-        if span == .all { return snapshot.bodyAll == nil && !snapshot.bodyAllFailed }
-        return snapshot.data.metricCatalog.state == .loading
-            || snapshot.data.bodyMetrics.contains { $0.read.state == .loading }
-    }
-
-    private var allUnavailable: Bool { span == .all && snapshot.bodyAll == nil && snapshot.bodyAllFailed }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: theme.spacing.large) {
-            ForEach(measures) { measure in panel(measure) }
-            since
-        }
-    }
-
-    private func panel(_ measure: Measure) -> some View {
-        let palette = design.palette
-        let series = trend(measure.kind)
-        return JarvisPanel(title: measure.title, subtitle: span.periodTitle) {
-            if let series, let latest = series.latest {
-                HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
-                    Text(format.number(latest.value, fraction: 1)).jarvisType(.numLG).foregroundStyle(palette.ink)
-                    Text(latest.unit).jarvisType(.caption).foregroundStyle(palette.inkFaint)
-                    Spacer(minLength: 0)
-                    if let first = series.readings.first, series.readings.count > 1 {
-                        let change = latest.value - first.value
-                        JarvisDelta(text: format.signed(change, fraction: 1) + " " + latest.unit, isUp: change > 0)
-                    }
-                }
-                JarvisTimeSeries(
-                    points: series.readings.map { JarvisChartPoint(id: $0.id, date: $0.date, value: $0.value) },
-                    unit: latest.unit, height: JarvisHealthLayout.bodyChartHeight
-                )
-                Text("Latest reading \(format.day(latest.day))").jarvisType(.caption).foregroundStyle(palette.inkFaint)
-            } else if isLoading {
-                JarvisSkeletonLine(height: theme.size.skeletonLineHeight)
-            } else if allUnavailable {
-                JarvisFailureNotice(
-                    title: JarvisHealthFailure.failed.title(language: snapshot.language),
-                    actionTitle: JarvisHealthCopy(language: snapshot.language).text(.retry),
-                    action: { Task { await actions.loadAllBody() } }
-                )
-            } else if let series = snapshot.data.bodyMetrics.first(where: { JarvisHealthLogic.bodyMetricName($0.metricName, matching: measure.kind) }),
-                      series.read.failure != nil, series.read.items.isEmpty {
-                JarvisHealthReadStatus(read: series.read, emptyText: "", language: snapshot.language, retry: actions.retry)
-            } else {
-                JarvisHealthNote(text: "No \(measure.title.lowercased()) reading in this period.")
-            }
-        }
-    }
-
-    private var since: some View {
-        let palette = design.palette
-        let weight = trend(.weight)
-        let lean = trend(.leanMass)
-        let fat = trend(.fatPercent)
-        return JarvisPanel(title: sinceTitle(weight)) {
-            if let facts = sinceFacts(weight: weight, lean: lean, fat: fat) {
-                JarvisHealthFacts(facts: facts)
-            } else if isLoading {
-                JarvisSkeletonLine(height: theme.size.skeletonLineHeight)
-            } else if allUnavailable {
-                Text("The full history is not available. Retry it in the panels above.").jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
-            } else {
-                Text("Two weight readings are needed to show a change.").jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
-            }
-        }
-    }
-
-    private func sinceFacts(weight: JarvisBodyTrend?, lean: JarvisBodyTrend?, fat: JarvisBodyTrend?) -> [JarvisHealthFact]? {
-        guard let weight, let first = weight.readings.first, let last = weight.latest, weight.readings.count > 1 else { return nil }
-        let change = last.value - first.value
-        var facts = [JarvisHealthFact(label: "Weight", value: format.signed(change, fraction: 1), unit: last.unit)]
-        if let days = JarvisHealthDays.daysBetween(first.day, last.day), days >= 7 {
-            facts.append(JarvisHealthFact(label: "Per week", value: format.signed(change / (Double(days) / 7), fraction: 2), unit: last.unit))
-        }
-        if let lean, let leanFirst = lean.readings.first, let leanLast = lean.latest, lean.readings.count > 1,
-           leanFirst.unit == leanLast.unit, leanLast.unit == last.unit {
-            // The split only holds when both measurements cover the same start and end dates.
-            if leanFirst.day == first.day, leanLast.day == last.day {
-                let leanChange = leanLast.value - leanFirst.value
-                facts.append(JarvisHealthFact(label: "Of which fat", value: format.signed(change - leanChange, fraction: 1), unit: last.unit))
-                facts.append(JarvisHealthFact(label: "Of which lean mass", value: format.signed(leanChange, fraction: 1), unit: last.unit))
-            } else {
-                facts.append(JarvisHealthFact(label: "Of which fat", value: "–"))
-                facts.append(JarvisHealthFact(label: "Of which lean mass", value: "–"))
-            }
-        }
-        if let fat, let fatFirst = fat.readings.first, let fatLast = fat.latest, fat.readings.count > 1 {
-            facts.append(JarvisHealthFact(label: "Body fat", value: format.signed(fatLast.value - fatFirst.value, fraction: 1), unit: fatLast.unit))
-        }
-        return facts
-    }
-
-    private func sinceTitle(_ weight: JarvisBodyTrend?) -> String {
-        if let first = weight?.readings.first { return "Since \(format.day(first.day))" }
-        return "Change"
-    }
-}
-
 // MARK: - Training
 
 /// The Training tab's choices. The page owns them so they survive a switch of tab.
@@ -166,11 +39,14 @@ struct JarvisHealthTrainingState {
         static let options: [Filter] = [.all, .gym, .run] + JarvisMuscleGroup.allCases.map(Filter.group) + [.activities]
     }
 
+    static let latestSessions = 3
+
     var filter = Filter.all
     var expanded: String?
-    var visibleSessions = 10
+    var visibleSessions = latestSessions
+    var visibleMuscleLogs = latestSessions
     var visibleRecords = 10
-    /// The lift or workout waiting for the person to confirm its deletion.
+    /// The lift, run log or muscle log waiting for the person to confirm its deletion.
     var confirmingLift: JarvisEditableLift?
     var confirmingWorkout: JarvisEditableWorkout?
     /// The unsent entry waiting for the person to confirm that it is thrown away.
@@ -190,17 +66,7 @@ struct JarvisHealthTrainingTab: View {
 
     private typealias Filter = JarvisHealthTrainingState.Filter
 
-    /// The weeks of seven days the period covers, the last ending today.
-    private var weekCount: Int { span.weeks ?? 52 }
-
     private var read: JarvisHealthRead { snapshot.data.workouts }
-    private var countedSessions: [JarvisHealthSession] { derived.countedSessions }
-    private var targets: JarvisHealthTargets.Values? { snapshot.data.trainingTargets?.targets }
-    private var weeks: [JarvisTrainingWeek] { derived.trainingWeeks(span) }
-    /// Each week's last day by its first, read from the period's own days.
-    private var weekEnds: [String: String] {
-        Dictionary(uniqueKeysWithValues: (derived.window(span)?.buckets(.week) ?? []).map { ($0.start, $0.end) })
-    }
     private var liftRows: [JarvisHealthSeries.LiftRow] { JarvisHealthSeries.liftRows(snapshot.lifts) }
     private var entries: [JarvisLiftEntry] { JarvisHealthSeries.liftEntries(liftRows) }
     private var records: [JarvisLiftRecord] { JarvisLiftStrength.records(entries) }
@@ -211,14 +77,14 @@ struct JarvisHealthTrainingTab: View {
             // Each confirmation sits on the row whose button asked for it, so it opens by that button (build 188).
             logButtons.jarvisTypeBoundary()
             pendingPanel.jarvisTypeBoundary()
-            againstTarget.jarvisTypeBoundary()
-            trainingTime.jarvisTypeBoundary()
             sessionsPanel.jarvisTypeBoundary()
+            musclesPanel.jarvisTypeBoundary()
             strength.jarvisTypeBoundary()
             recordsPanel.jarvisTypeBoundary()
         }
         .onChange(of: records.map(\.entry.id)) { _, _ in openSwipe?.wrappedValue = nil }
         .onChange(of: derived.sessions.map(\.id)) { _, _ in openSwipe?.wrappedValue = nil }
+        .onChange(of: derived.muscleLogs.compactMap(\.manualWorkoutID)) { _, _ in openSwipe?.wrappedValue = nil }
     }
 
     /// Entries kept on this iPhone: never counted as saved, sent once with their own key.
@@ -244,9 +110,9 @@ struct JarvisHealthTrainingTab: View {
 
     private func pendingTitle(_ entry: JarvisPendingTraining) -> String {
         switch entry.payload {
-        case let .workout(groups, minutes, startedAt):
+        case let .workout(groups, _, startedAt):
             let day = localDay(startedAt)
-            return "Workout · " + groups.map(\.title).joined(separator: ", ") + (minutes.map { " · \($0) min" } ?? "") + " · " + day
+            return "Muscles · " + groups.map(\.title).joined(separator: ", ") + " · " + day
         case let .lift(name, weight, reps, sets, performedAt):
             let day = localDay(performedAt)
             return "\(name) · \(format.number(weight, fraction: 1)) kg × \(reps) × \(sets) · \(day)"
@@ -294,131 +160,12 @@ struct JarvisHealthTrainingTab: View {
                 role: .primary, action: actions.logLift
             )
             JarvisLabelledButton(
-                title: "Log workout", systemImage: "figure.run", identifier: "health.logWorkout",
+                title: "Log muscles", systemImage: "figure.strengthtraining.traditional", identifier: "health.logWorkout",
                 isDisabled: !snapshot.canLog, isFullWidth: true,
                 hint: snapshot.canLog ? "" : JarvisHealthCopy(language: snapshot.language).text(.unavailable),
                 role: .standard, action: actions.logWorkout
             )
         }
-    }
-
-    private var targetText: String {
-        let gym = targets?.gymSessionsPerWeek.flatMap { $0 > 0 ? $0 : nil }
-        let run = targets?.runSessionsPerWeek.flatMap { $0 > 0 ? $0 : nil }
-        switch (gym, run) {
-        case let (gym?, run?): return "\(format.number(gym)) gym + \(format.number(run)) runs a week"
-        case let (gym?, nil): return "\(format.number(gym)) gym sessions a week"
-        case let (nil, run?): return "\(format.number(run)) runs a week"
-        default: return "No weekly target is set. Set one in Settings."
-        }
-    }
-
-    private var againstTarget: some View {
-        let palette = design.palette
-        // At most 13 rows: the year's weeks are in Training time below.
-        let recent = Array(weeks.reversed().prefix(min(weekCount, 13)))
-        let ends = weekEnds
-        return JarvisPanel(title: "Against target") {
-            Text(targetText).jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
-            if countedSessions.isEmpty {
-                JarvisHealthReadStatus(read: read, emptyText: "No workouts recorded yet.", language: snapshot.language, retry: actions.retry)
-            } else {
-                VStack(spacing: 0) {
-                    JarvisHealthTableRow {
-                        Text("7 days to").frame(minWidth: JarvisHealthLayout.rowLabelWidth, alignment: .leading)
-                        Spacer(minLength: 0)
-                        Text("Gym").frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
-                        Text("Runs").frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
-                        Text("Min").frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
-                    }
-                    .jarvisType(.caption).foregroundStyle(palette.inkFaint)
-                    JarvisDivider()
-                    ForEach(recent) { week in
-                        JarvisHealthTableRow {
-                            VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
-                                Text(week.isCurrent ? "Today" : format.day(ends[week.weekStart] ?? week.weekStart))
-                                    .jarvisType(.bodySmall).foregroundStyle(palette.ink)
-                                if week.isOnTarget {
-                                    JarvisStatusMark(kind: .positive, title: "On target")
-                                }
-                            }
-                            .frame(minWidth: JarvisHealthLayout.rowLabelWidth, alignment: .leading)
-                            Spacer(minLength: 0)
-                            Text("\(week.gym)").frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
-                            Text("\(week.runs)").frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
-                            Text(format.number(week.minutes)).frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
-                        }
-                        .jarvisType(.numSM).foregroundStyle(palette.ink)
-                        .accessibilityElement(children: .combine)
-                        JarvisDivider()
-                    }
-                }
-            }
-        }
-    }
-
-    private var trainingTime: some View {
-        let palette = design.palette
-        // Rates are per finished week: the week holding today is still running, so it never pulls them down.
-        let finished = weeks.filter { !$0.isCurrent }
-        let list = windowCountedSessions
-        let totalMinutes = weeks.reduce(0) { $0 + $1.minutes }
-        return JarvisPanel(title: "Training time", subtitle: span.periodTitle) {
-            if countedSessions.isEmpty {
-                JarvisHealthNote(text: "Training time appears once a workout is recorded.")
-            } else {
-                if weekCount == 1 {
-                    weekStrip
-                    JarvisLegend(items: [
-                        JarvisLegendItem(id: "gym", title: "Gym", value: nil, color: palette.accent),
-                        JarvisLegendItem(id: "run", title: "Run", value: nil, color: palette.accent2),
-                    ])
-                } else {
-                    JarvisTrainingBars(weeks: weeks)
-                    JarvisLegend(items: [
-                        JarvisLegendItem(id: "gym", title: "Gym minutes", value: nil, color: palette.data1),
-                        JarvisLegendItem(id: "run", title: "Run minutes", value: nil, color: palette.data2),
-                        JarvisLegendItem(id: "current", title: "Gym, last 7 days", value: nil, color: palette.accent),
-                    ])
-                }
-                JarvisHealthFacts(facts: trainingFacts(list: list, finished: finished, minutes: totalMinutes))
-            }
-        }
-    }
-
-    private func trainingFacts(list: [JarvisHealthSession], finished: [JarvisTrainingWeek], minutes: Double) -> [JarvisHealthFact] {
-        var facts = [JarvisHealthFact(label: "Sessions", value: "\(list.count)")]
-        if finished.isEmpty {
-            facts.append(JarvisHealthFact(label: "Gym", value: "\(list.filter { $0.kind == .gym }.count)"))
-            facts.append(JarvisHealthFact(label: "Runs", value: "\(list.filter { $0.kind == .run }.count)"))
-        } else {
-            let count = Double(finished.count)
-            facts.append(JarvisHealthFact(label: "Gym a week", value: format.number(Double(finished.reduce(0) { $0 + $1.gym }) / count, fraction: 1)))
-            facts.append(JarvisHealthFact(label: "Runs a week", value: format.number(Double(finished.reduce(0) { $0 + $1.runs }) / count, fraction: 1)))
-        }
-        facts.append(JarvisHealthFact(label: "Training time", value: format.minutes(minutes)))
-        if !finished.isEmpty {
-            facts.append(JarvisHealthFact(label: "Weeks on target", value: "\(finished.filter(\.isOnTarget).count)", unit: "of \(finished.count)"))
-            facts.append(JarvisHealthFact(label: "Current run", value: "\(JarvisTrainingWeeks.currentRun(in: weeks))", unit: "weeks"))
-        }
-        return facts
-    }
-
-    /// The last seven days' counted workouts, one block each on its day.
-    private var weekStrip: some View {
-        let palette = design.palette
-        let days = derived.window(span)?.days ?? []
-        let list = windowCountedSessions
-        return JarvisSessionStrip(days: days.map { day -> JarvisSessionStrip.Day in
-            let blocks = list.filter { $0.day == day }.reversed().map { session -> JarvisSessionStrip.Block in
-                switch session.kind {
-                case .gym: JarvisSessionStrip.Block(id: session.id, title: "Gym", color: palette.accent, labelColor: palette.onAccent)
-                case .run: JarvisSessionStrip.Block(id: session.id, title: "Run", color: palette.accent2, labelColor: palette.onAccent2)
-                case .other: JarvisSessionStrip.Block(id: session.id, title: "Other", color: palette.data4, labelColor: palette.ink)
-                }
-            }
-            return JarvisSessionStrip.Day(id: day, label: format.weekday(day), isToday: day == snapshot.today, blocks: Array(blocks))
-        }, summary: "\(list.count) \(list.count == 1 ? "session" : "sessions") in the last 7 days")
     }
 
     /// All recorded activities inside the period (including raw activities like walks).
@@ -440,15 +187,30 @@ struct JarvisHealthTrainingTab: View {
         }
     }
 
+    private func periodCaption(_ text: String) -> some View {
+        Text(text).jarvisType(.caption).foregroundStyle(design.palette.inkMuted)
+    }
+
+    /// Workout energy is shown here only; it is already part of the day's active energy.
+    private var workoutStats: some View {
+        let list = windowCountedSessions
+        let kcal = list.compactMap(\.kcal)
+        return JarvisHealthFacts(facts: [
+            JarvisHealthFact(label: "Gym sessions", value: "\(list.filter { $0.kind == .gym }.count)"),
+            JarvisHealthFact(label: "Runs", value: "\(list.filter { $0.kind == .run }.count)"),
+            JarvisHealthFact(label: "Workout kcal",
+                             value: kcal.isEmpty && !list.isEmpty ? "—" : format.number(kcal.reduce(0, +))),
+        ])
+    }
+
     private var sessionsPanel: some View {
         let palette = design.palette
         let list = filtered
-        let subtitle = state.filter == .activities
-            ? "\(list.count) \(list.count == 1 ? "activity" : "activities") in the \(span.periodTitle.lowercased())"
-            : "\(windowCountedSessions.count) in the \(span.periodTitle.lowercased())"
-        return JarvisPanel(title: "Sessions", subtitle: subtitle) {
+        let noun = state.filter == .activities ? "activities" : "workouts"
+        return JarvisPanel(title: "Workouts", accessory: { periodCaption(span.periodTitle) }) {
+            if !read.items.isEmpty || read.state == .empty || read.state == .available { workoutStats }
             if let from = snapshot.savedWorkoutsFrom {
-                JarvisHealthNote(text: "Not all older saved workouts are shown. Muscle groups, editing and the muscle-group filter cover workouts since \(format.day(from)) only.")
+                JarvisHealthNote(text: "Not all older saved entries are shown. Muscles, editing and the muscle filter cover days since \(format.day(from)) only.")
                     .accessibilityIdentifier("health.sessions.coverage")
             }
             ScrollView(.horizontal, showsIndicators: false) {
@@ -461,7 +223,7 @@ struct JarvisHealthTrainingTab: View {
                             identifier: option.accessibilityIdentifier(prefix: "health.sessions")
                         ) {
                             state.filter = option
-                            state.visibleSessions = 10
+                            state.visibleSessions = JarvisHealthTrainingState.latestSessions
                         }
                     }
                 }
@@ -488,9 +250,13 @@ struct JarvisHealthTrainingTab: View {
                         JarvisDivider()
                     }
                 }
-                if list.count > state.visibleSessions {
-                    JarvisLabelledButton(title: "Show more", identifier: "health.sessions.more", isFullWidth: true) {
-                        state.visibleSessions += 10
+                if list.count > JarvisHealthTrainingState.latestSessions {
+                    let showsAll = state.visibleSessions >= list.count
+                    JarvisLabelledButton(
+                        title: showsAll ? "Show latest \(JarvisHealthTrainingState.latestSessions)" : "All \(list.count) \(noun)",
+                        identifier: "health.sessions.more", isFullWidth: true
+                    ) {
+                        state.visibleSessions = showsAll ? JarvisHealthTrainingState.latestSessions : list.count
                     }
                 }
             }
@@ -542,7 +308,7 @@ struct JarvisHealthTrainingTab: View {
                 Button("Delete workout", role: .destructive) { actions.deleteWorkout(workout.id) }
                 Button("Cancel", role: .cancel) {}
             } message: { workout in
-                Text("\(workout.muscleGroups.map(\.title).joined(separator: ", ")). This cannot be undone.")
+                Text("\(session.name), \(format.day(session.day)). This cannot be undone.")
             }
             if isOpen { sessionDetail(session) }
         }
@@ -577,40 +343,137 @@ struct JarvisHealthTrainingTab: View {
         }
     }
 
-    private var bodyWeightKg: Double? {
-        guard let latest = JarvisHealthSeries.bodyTrend(snapshot, metric: .weight, span: .month)?.latest,
-              latest.unit.lowercased() == "kg" else { return nil }
-        return latest.value
+    /// Days each muscle was trained in the period, from the muscle logs, whether or not a workout was recorded that day.
+    /// Saved logs may not reach the whole period, which the panel says.
+    private var musclesPanel: some View {
+        let selected = windowSessions.first { $0.id == state.expanded && !$0.muscleGroups.isEmpty }
+        let window = derived.window(span)
+        let logs = derived.muscleLogs.filter { window?.contains(JarvisMuscleDays.day($0.performedAt)) ?? true }
+        let days: [JarvisMuscleGroup: Int] = selected.map { session in
+            Dictionary(uniqueKeysWithValues: session.muscleGroups.map { ($0, 1) })
+        } ?? JarvisMuscleDays(logs).dayCounts()
+        let counts = JarvisMuscleGroup.allCases.compactMap { group -> (group: JarvisMuscleGroup, count: Int)? in
+            days[group].map { (group: group, count: $0) }
+        }
+        .sorted { $0.count > $1.count }
+        let most = counts.first?.count ?? 1
+        return JarvisPanel(title: "Muscles trained", accessory: {
+            if selected != nil {
+                JarvisLabelledButton(title: "Show all", identifier: "health.muscles.all", isCompact: true) {
+                    state.expanded = nil
+                }
+            }
+        }) {
+            if counts.isEmpty {
+                JarvisHealthReadStatus(read: read, emptyText: "No muscles logged in this period.",
+                                       language: snapshot.language, retry: actions.retry)
+            } else {
+                periodCaption(selected.map { "\($0.name) · \(format.day($0.day))" } ?? "Days by muscle")
+                ForEach(counts, id: \.group) { item in
+                    JarvisShareBarRow(title: item.group.title, value: "\(item.count)",
+                                      share: Double(item.count) / Double(most))
+                }
+                if selected == nil {
+                    muscleLogList(logs)
+                    if let from = snapshot.savedWorkoutsFrom {
+                        JarvisHealthNote(text: "Covers muscle logs since \(format.day(from)).")
+                    }
+                }
+            }
+        }
     }
 
+    @ViewBuilder private func muscleLogList(_ logs: [JarvisGymLogEntry]) -> some View {
+        if !logs.isEmpty {
+            VStack(spacing: 0) {
+                JarvisDivider()
+                ForEach(logs.prefix(state.visibleMuscleLogs), id: \.manualWorkoutID) { log in
+                    muscleLogRow(log)
+                    JarvisDivider()
+                }
+            }
+            if logs.count > JarvisHealthTrainingState.latestSessions {
+                let showsAll = state.visibleMuscleLogs >= logs.count
+                JarvisLabelledButton(
+                    title: showsAll ? "Show latest \(JarvisHealthTrainingState.latestSessions)" : "All \(logs.count) logs",
+                    identifier: "health.muscleLogs.more", isFullWidth: true
+                ) {
+                    state.visibleMuscleLogs = showsAll ? JarvisHealthTrainingState.latestSessions : logs.count
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func muscleLogRow(_ log: JarvisGymLogEntry) -> some View {
+        if let id = log.manualWorkoutID {
+            let editable = JarvisEditableWorkout(id: id, muscleGroups: log.muscleGroups,
+                                                 durationMinutes: log.manualDurationMinutes, isMuscleLog: true)
+            let day = format.day(JarvisMuscleDays.day(log.performedAt))
+            let muscles = log.muscleGroups.map(\.title).joined(separator: ", ")
+            JarvisEditableRow(
+                identifier: "health.muscleLog." + id, editTitle: "Edit", deleteTitle: "Delete",
+                isBusy: snapshot.deletingWorkoutID == id,
+                onEdit: { actions.editWorkout(editable) },
+                onDelete: { state.confirmingWorkout = editable }
+            ) {
+                VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+                    Text(muscles).jarvisType(.body).foregroundStyle(design.palette.ink)
+                    Text(day).jarvisType(.caption).foregroundStyle(design.palette.inkMuted)
+                }
+                .accessibilityElement(children: .combine)
+            }
+            .confirmationDialog(
+                "Delete this muscle log?", isPresented: Binding(
+                    get: { state.confirmingWorkout?.id == id },
+                    set: { if !$0 { state.confirmingWorkout = nil } }
+                ), titleVisibility: .visible
+            ) {
+                Button("Delete muscle log", role: .destructive) { actions.deleteWorkout(id) }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("\(muscles), \(day). This cannot be undone.")
+            }
+        }
+    }
+
+    /// The best set at the same reps, this period against the one before it.
     private var strength: some View {
         let palette = design.palette
-        let rows = JarvisLiftStrength.strength(entries: entries, today: snapshot.today, bodyWeightKg: bodyWeightKg)
-        return JarvisPanel(title: "Strength", subtitle: "Estimated one-rep max") {
+        let start = derived.window(span)?.start ?? snapshot.today
+        let rows = JarvisStrengthChange.progression(entries, from: start, to: snapshot.today)
+        return JarvisPanel(title: "Strength", accessory: { periodCaption("Best set at matching reps · kg") }) {
             if rows.isEmpty {
-                liftStatus(emptyText: "No lifts logged yet.")
+                liftStatus(emptyText: "No lifts logged in this period.")
             } else {
                 VStack(spacing: 0) {
+                    JarvisHealthTableRow {
+                        Text("Lift")
+                        Spacer(minLength: 0)
+                        Text("Previous").frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
+                        Text("Current").frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
+                        Text("Change").frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
+                    }
+                    .jarvisType(.caption).foregroundStyle(palette.inkFaint)
+                    JarvisDivider()
                     ForEach(rows) { row in
                         JarvisHealthTableRow {
-                            VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
-                                Text(row.exercise).jarvisType(.body).foregroundStyle(palette.ink)
-                                Text("best \(format.number(row.bestWeightKg, fraction: 1)) kg × \(row.bestReps)"
-                                     + (row.multipleOfBodyWeight.map { " · \(format.number($0, fraction: 2)) × body weight" } ?? ""))
-                                    .jarvisType(.caption).foregroundStyle(palette.inkMuted)
-                            }
+                            Text("\(row.exercise) × \(row.reps)").jarvisType(.bodySmall).foregroundStyle(palette.ink)
+                                .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 0)
-                            VStack(alignment: .trailing, spacing: theme.spacing.xxSmall) {
-                                Text("\(format.number(row.estimate, fraction: 1)) kg").jarvisType(.numSM).foregroundStyle(palette.ink)
-                                if let change = row.change90Days {
-                                    Text("\(format.signed(change, fraction: 1)) in 90 d").jarvisType(.caption).foregroundStyle(palette.inkMuted)
-                                }
-                            }
+                            Text(row.previousKg.map { format.number($0, fraction: 1) } ?? "—")
+                                .frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
+                            Text(format.number(row.currentKg, fraction: 1))
+                                .frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
+                            Text(row.changeKg.map { format.signed($0, fraction: 1) } ?? "—")
+                                .foregroundStyle((row.changeKg ?? 0) > 0 ? palette.positive : palette.ink)
+                                .frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
                         }
+                        .jarvisType(.numSM).foregroundStyle(palette.ink)
                         .accessibilityElement(children: .combine)
                         JarvisDivider()
                     }
                 }
+                JarvisHealthNote(text: "A dash means no comparable set.")
                 partialHistoryNote
             }
         }

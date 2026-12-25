@@ -183,6 +183,14 @@ enum JarvisSettingsCopy {
     static let backdropPicture = "Picture"
     static let backdropColour = "Backdrop colour"
     static func backdropShownAs(_ hex: String) -> String { "Shown as \(hex) so text stays readable." }
+    static let colourDefault = "Default"
+    static let colourHex = "Hex"
+    static let colourOpen = "Opens the colour picker"
+    static let colourClose = "Closes the colour picker"
+    static let colourAdjusted = "Adjusted to stay readable. Your colour is kept as picked."
+    static func colourShows(_ mode: JarvisThemeMode, _ hex: String) -> String {
+        "\(mode == .dark ? "Dark" : "Light") shows \(hex)"
+    }
     static let backdropPictureNote = "Private to you. Cropped to fill the screen. Only the parts that would make text hard to read are covered."
     static let backdropReading = "Preparing the picture"
     static let backdropUploading = "Uploading the picture"

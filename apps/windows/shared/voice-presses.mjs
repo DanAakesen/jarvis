@@ -6,7 +6,7 @@
 import { matchVoicePress, sameSubmissionId } from "./submission-history.mjs";
 import { voiceExpectation } from "./submission-lookup.mjs";
 
-/** @typedef {{id:string,text:string,owner:string,sessionId?:string,root?:string,edits:number,box:number,chat:number,lost?:boolean,dispatch?:"undispatched"}} VoicePress */
+/** @typedef {{id:string,text:string,owner:string,sessionId?:string,root?:string,edits:number,box:number,chat:number,live?:boolean,lost?:boolean,dispatch?:"undispatched"}} VoicePress */
 
 /** @param {() => string} [mint] */
 export function voiceKeeper(mint=()=>crypto.randomUUID()){
@@ -16,12 +16,13 @@ export function voiceKeeper(mint=()=>crypto.randomUUID()){
     get all(){return list;},
     get count(){return list.length;},
     /**
-     * The id for this Send. An untouched retry (the same owner, the box not typed into since, the same words, the same conversation, a call whose connection still holds the id) keeps the
-     * press's id, so the server can answer with the original receipt. Anything else, also identical words typed again, is a new press with a new id.
+     * The id for this Send. An untouched retry (the same owner, the box not typed into since, the same words) keeps the press's id, so the server can answer with the original receipt and never
+     * acts twice. A Realtime press also needs the same conversation on a connection that still holds it. A `live` press keeps its id across calls: main repeats it exactly as it was first sent.
+     * Anything else, also identical words typed again, is a new press with a new id.
      * @param {{owner:string,text:string,edits:number,session?:string}} now
      */
     claim(now){
-      const same=list.find(p=>p.owner===now.owner&&!p.lost&&p.edits===now.edits&&p.text===now.text&&p.sessionId===now.session);
+      const same=list.find(p=>p.owner===now.owner&&p.edits===now.edits&&p.text===now.text&&(p.live||(!p.lost&&p.sessionId===now.session)));
       return same?{id:same.id,retry:true}:{id:mint(),retry:false};
     },
     /** Newest last, every distinct press kept: none is forgotten for a count, only by its own outcome or by `clear`. A press that is kept again (same id, either case) is replaced in place, not doubled. @param {VoicePress} press */
@@ -33,7 +34,7 @@ export function voiceKeeper(mint=()=>crypto.randomUUID()){
     find(id,owner){return list.find(p=>p.owner===owner&&sameSubmissionId(p.id,id));},
     /** @param {string} id */
     drop(id){list=list.filter(p=>!sameSubmissionId(p.id,id));},
-    /** The connection that carried these presses is gone (the call ended or reconnected): they stay findable in History but their ids are never sent again. @param {string} [id] */
+    /** The connection that carried these presses is gone (the call ended or reconnected): they stay findable in History and a Realtime id is never sent again. @param {string} [id] */
     lose(id){list=list.map(p=>id===undefined||sameSubmissionId(p.id,id)?{...p,lost:true}:p);},
     /**
      * Whether the box still belongs to this press when its message is found stored: it holds what the press left (`box` counts every change of the box, also by another device's draft), Dan

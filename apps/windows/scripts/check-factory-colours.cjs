@@ -46,17 +46,23 @@ const setup = async () => {
     host.className = 'jv';
     document.body.replaceChildren(host);
     createRoot(host).render(React.createElement(Page));
-    const input = label => document.querySelector(`input[aria-label="${label} colour"]`);
+    const swatch = label => document.querySelector(`button[data-colour="${label} colour"]`);
+    const field = label => document.querySelector(`input[aria-label="${label} colour hex"]`);
     const type = (element, value) => {
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(element, value);
         element.dispatchEvent(new Event('input', { bubbles: true }));
     };
-    const section = () => input('Decision')?.closest('section');
+    const section = () => swatch('Decision')?.closest('section');
     window.colours = {
         account,
-        drag(label, ...values) { for (const value of values) type(input(label), value.toLowerCase()); },
-        release(label) { input(label).dispatchEvent(new Event('change', { bubbles: true })); },
-        choose(label, value) { this.drag(label, value); this.release(label); },
+        // Opens the picker in place when it is closed, then enters each value in its hex field.
+        async drag(label, ...values) {
+            if (swatch(label).getAttribute('aria-expanded') !== 'true') swatch(label).click();
+            while (!field(label)) await new Promise(resolve => setTimeout(resolve, 10));
+            for (const value of values) type(field(label), value.toLowerCase());
+        },
+        release(label) { field(label).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); },
+        async choose(label, value) { await this.drag(label, value); this.release(label); },
         editGradient(value) { type(document.querySelector('.appearance-field input[type=range]'), String(value)); },
         reset() { this.button().click(); },
         button: () => [...section().querySelectorAll('button')].find(button => button.textContent.includes('Reset to defaults')),
@@ -65,15 +71,15 @@ const setup = async () => {
             const labels = ['Decision', 'Awaiting test', 'Working', 'Queued', 'Done'];
             const root = document.documentElement.style;
             return {
-                values: labels.map(label => input(label)?.value.toUpperCase()).join(' '),
-                disabled: labels.every(label => input(label)?.matches(':disabled')),
+                values: labels.map(label => swatch(label)?.dataset.value).join(' '),
+                disabled: labels.every(label => swatch(label)?.matches(':disabled')),
                 resetDisabled: this.button()?.matches(':disabled'),
                 busy: !!document.querySelector('.jv-setfields:disabled'),
                 alert: document.querySelector('.jv-setalert')?.textContent ?? '',
                 note: section()?.querySelector(':scope > p')?.textContent ?? '',
                 footer: document.querySelector('.jv-settings__save .jv-status')?.textContent ?? '',
                 marks: labels.map(label => {
-                    const row = input(label).closest('.jv-setrow');
+                    const row = swatch(label).closest('.jv-setrow');
                     return row.querySelector('.jv-status').textContent + ':' + getComputedStyle(row.querySelector('.jv-status svg')).color;
                 }),
                 tokens: keys.map(key => root.getPropertyValue('--' + key).toUpperCase()).join(' '),
@@ -107,7 +113,7 @@ void app.whenReady().then(async () => {
     const standard = '#EF5356 #59A6F8 #E4B21A #9099A6 #21AD73';
     await win.loadURL('http://127.0.0.1:' + (process.env.JARVIS_PREVIEW_PORT || 5178) + '/scripts/check-hooks.html');
     await run('(' + setup.toString() + ')()');
-    await run(`new Promise(resolve => { const wait = () => document.querySelector('input[aria-label="Done colour"]') ? resolve() : setTimeout(wait, 30); wait(); })`);
+    await run(`new Promise(resolve => { const wait = () => document.querySelector('button[data-colour="Done colour"]') ? resolve() : setTimeout(wait, 30); wait(); })`);
 
     await until('an old profile shows the five standard colours with nothing to reset',
         seen => seen.values === standard && seen.tokens === standard && seen.resetDisabled && !seen.disabled);

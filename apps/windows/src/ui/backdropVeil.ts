@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { backdropToneGrid, backdropVeil, type BackdropToneGrid } from "@jarvis/contracts";
-import { backdropMeasureSize, backdropVeilPixels } from "../design/backdrop.mjs";
+import { backdropMeanColor, backdropMeasureSize, backdropVeilPixels } from "../design/backdrop.mjs";
 
-/** What a picture needs from the page in front of it: its proportions, and where it is light and where it is dark.
+/** What a picture needs from the page in front of it: its proportions, its mean colour, and where it is light and where it is dark.
  *  A null grid means the picture could be shown but not measured, so a uniform cover is used instead. */
-type Measured = { aspect: number; grid: BackdropToneGrid | null };
-export type Veil = { state: "pending" | "ready" | "failed"; aspect: number; mask: string | null };
-const pending: Veil = { state: "pending", aspect: 1, mask: null };
-const failed: Veil = { state: "failed", aspect: 1, mask: null };
+type Measured = { aspect: number; grid: BackdropToneGrid | null; tint: string | null };
+export type Veil = { state: "pending" | "ready" | "failed"; aspect: number; mask: string | null; tint: string | null };
+const pending: Veil = { state: "pending", aspect: 1, mask: null, tint: null };
+const failed: Veil = { state: "failed", aspect: 1, mask: null, tint: null };
 
 // Transparent areas are flattened onto the grey the backend flattens them onto, so a picture is measured as it will be stored.
 const flat = "#808080";
@@ -40,9 +40,9 @@ async function measure(url: string): Promise<Measured> {
     }
     const { context } = draw(source, size, target);
     const pixels = context.getImageData(0, 0, target.width, target.height);
-    return { aspect: width / height, grid: backdropToneGrid(pixels.data, pixels.width, pixels.height) };
+    return { aspect: width / height, grid: backdropToneGrid(pixels.data, pixels.width, pixels.height), tint: backdropMeanColor(pixels.data) };
   } catch {
-    return { aspect: width / height, grid: null };
+    return { aspect: width / height, grid: null, tint: null };
   }
 }
 
@@ -79,13 +79,13 @@ export function useBackdropVeil(key: string | null, url: string | null, mode: "d
   return useMemo(() => {
     if (!key || !url || !current) return pending;
     if (!current.value) return failed;
-    const { aspect, grid } = current.value;
-    if (!grid) return { state: "ready", aspect, mask: null };
+    const { aspect, grid, tint } = current.value;
+    if (!grid) return { state: "ready", aspect, mask: null, tint };
     try {
       const veil = backdropVeil(grid, mode);
-      return { state: "ready", aspect, mask: maskUrl(veil.columns, veil.rows, backdropVeilPixels(veil) as Uint8ClampedArray<ArrayBuffer>) };
+      return { state: "ready", aspect, mask: maskUrl(veil.columns, veil.rows, backdropVeilPixels(veil) as Uint8ClampedArray<ArrayBuffer>), tint };
     } catch {
-      return { state: "ready", aspect, mask: null };
+      return { state: "ready", aspect, mask: null, tint };
     }
   }, [key, url, current, mode]);
 }

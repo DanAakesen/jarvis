@@ -240,11 +240,11 @@ app.whenReady().then(async()=>{
       await press("Appearance",'[aria-label="Settings categories"] button');
       await press("Individual cards","summary");
       const appearanceFields=Object.keys(profile.options.fields).filter(k=>k!=="app-icon"&&(k!=="card-glow-color"||profile.effective["card-glow"]==="custom")).length;
-      const controls=[...document.querySelectorAll(".appearance-field :is(input,select)")];
+      const controls=[...document.querySelectorAll(".appearance-field :is(input,select,button[data-colour])")];
       const presets=[...document.querySelectorAll(".appearance-presets button")];
       const accents=[["Primary colour","accent"],["Secondary colour","accent-secondary"]];
       const appearance=controls.length===appearanceFields&&controls.every(c=>c.getClientRects().length&&!c.matches(":disabled"))&&
-        accents.every(([label,key])=>controls.find(c=>c.ariaLabel===label)?.value.toUpperCase()===profile.effective[key]?.toUpperCase())&&
+        accents.every(([label,key])=>controls.find(c=>c.dataset.colour===label)?.dataset.value===profile.effective[key]?.toUpperCase())&&
         presets.length===profile.options.orbPresets.length&&presets.every((p,i)=>p.querySelector("img").naturalWidth>0&&
           (p.ariaPressed==="true")===(profile.options.orbPresets[i].id===profile.effective["app-icon"]));
       return {count:known.length,missing,empty,extras,mismatch,sampleBrief,appearance,appearanceFields,rendered:controls.length,orbs:presets.length};

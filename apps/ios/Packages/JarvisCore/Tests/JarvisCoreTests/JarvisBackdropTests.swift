@@ -63,6 +63,39 @@ final class JarvisBackdropTests: XCTestCase {
         }
     }
 
+    func testSurfacesOverAChosenColourKeepMutedAndFaintTextReadableAtEveryGlass() throws {
+        XCTAssertEqual(JarvisBackdropRules.surfaceOpacity(glass: JarvisDesignTokens.AppearanceDefault.glass),
+                       JarvisBackdropRules.surfaceOpacity, accuracy: 0.0001)
+        XCTAssertEqual(JarvisBackdropRules.surfaceOpacity(glass: 1), JarvisBackdropRules.surfaceOpacityFloor, accuracy: 0.0001)
+        XCTAssertLessThanOrEqual(JarvisBackdropRules.surfaceOpacity(glass: 0), 1)
+
+        func hex(_ colour: JarvisRGBA) -> String {
+            String(format: "#%02X%02X%02X", Int((colour.red * 255).rounded()), Int((colour.green * 255).rounded()),
+                   Int((colour.blue * 255).rounded()))
+        }
+        let chosen = ["#FFFFFF", "#000000", "#FF0000", "#00FF00", "#0000FF", "#FFD400", "#00FFFF", "#FF00FF", "#808080"]
+        for theme in JarvisThemeID.allCases {
+            for mode in [JarvisThemeMode.dark, .light] {
+                let tokens = JarvisDesignTokens.colors(theme: theme, mode: mode)
+                for hexColour in chosen {
+                    let backdrop = try XCTUnwrap(JarvisRGBA(hex: try XCTUnwrap(JarvisBackdropRules.readableColor(hexColour, mode: mode))))
+                    for surface in [tokens.surface, tokens.surfaceRaised, tokens.surfaceSunken] {
+                        // The worst case is the most transparent surface; SwiftUI blends in sRGB.
+                        let amount = JarvisBackdropRules.surfaceOpacityFloor
+                        let shown = JarvisRGBA(red: surface.red * amount + backdrop.red * (1 - amount),
+                                               green: surface.green * amount + backdrop.green * (1 - amount),
+                                               blue: surface.blue * amount + backdrop.blue * (1 - amount))
+                        for (ink, target) in [(tokens.inkMuted, 4.5), (tokens.inkFaint, 3.0)] {
+                            let solid = try XCTUnwrap(JarvisBackdropRules.contrastRatio(hex(surface), hex(ink)))
+                            let mixed = try XCTUnwrap(JarvisBackdropRules.contrastRatio(hex(shown), hex(ink)))
+                            XCTAssertGreaterThanOrEqual(mixed, min(target, solid) - 0.05, "\(theme) \(mode) \(hexColour)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func testLookIsTheDottedPageUntilTheChoiceCanBeDrawn() {
         XCTAssertEqual(JarvisBackdropChoice.dots.look(mode: .dark), .dots)
         XCTAssertEqual(JarvisBackdropChoice.color("#FFD400").look(mode: .dark), .color("#473C0D"))

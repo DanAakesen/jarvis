@@ -261,7 +261,7 @@ async function scenario(h){
   tool(started(31,"calendar_search",id));
   await until(()=>probe("type","Also add lunch with Sam."),"steer composer");await sleep(250);
   const beforeSteer=rows.length;
-  await press("Steer this reply");
+  await press("Send message");
   await until(()=>rows.length>beforeSteer,"steering accepted");
   const steerId=rows.at(-1).id;
   send("continued",{id:String(nextId++),sessionId:"900",channel:"chat",language:"en",role:"jarvis",text:"Friday is open.",model:null,interrupted:false,voiceMinutes:0,at:new Date().toISOString(),toolCalls:[],attachments:[]});

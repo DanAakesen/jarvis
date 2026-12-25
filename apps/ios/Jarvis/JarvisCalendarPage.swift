@@ -230,6 +230,7 @@ struct JarvisCalendarPage: View {
             systemImage: "tray.and.arrow.up",
             title: count == 1 ? "1 change waiting to be sent" : "\(count) changes waiting to be sent",
             message: "Kept on this phone. Open it to send it or discard it.",
+            isFloating: true,
             actionTitle: "Review"
         ) { Task { await model.openDraft(newest) } }
     }

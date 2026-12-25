@@ -129,10 +129,19 @@ import UIKit
 /// Gives every page of the app the owner's personal backdrop, read from the shared Appearance and the picture on this
 /// phone. Reading them in the body follows later changes, so a choice made on the Windows app shows after a sync.
 private struct JarvisBackdropRoot: ViewModifier {
+    @State private var window = CGSize.zero
+
     func body(content: Content) -> some View {
         let choice = JarvisNativeAppearance.shared.backdrop
         let picture = choice.revision.flatMap { JarvisBackdropPictures.shared.picture(for: $0) }
-        content.environment(\.jarvisBackdrop, JarvisBackdropState(choice: choice, picture: picture))
+        content
+            .environment(\.jarvisBackdrop, JarvisBackdropState(choice: choice, picture: picture, window: window))
+            .background {
+                Color.clear
+                    .onGeometryChange(for: CGSize.self) { $0.size } action: { window = $0 }
+                    .ignoresSafeArea()
+                    .accessibilityHidden(true)
+            }
     }
 }
 

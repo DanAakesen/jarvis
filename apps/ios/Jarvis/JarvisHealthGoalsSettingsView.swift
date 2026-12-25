@@ -1,70 +1,167 @@
 import JarvisCore
 import SwiftUI
 
-/// Sleep, calorie, carb and fat goals for the Health charts. Stored on this device; protein uses the server target.
+/// Sleep, carb and fat goals for Home and Health. The sleep goal is the shared server one and is never kept on this
+/// device; carbs and fat are stored here. Calories and protein come from the nutrition targets.
 struct JarvisHealthGoalsSettingsView: View {
+    let client: JarvisSettingsClient?
     let language: JarvisAppLanguage
+    let readOnly: Bool
+    let onFailure: (Error) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var original = JarvisHealthGoals.load()
     @State private var sleep = ""
-    @State private var kcal = ""
+    @State private var sleepBaseline = ""
+    /// The server does not offer a shared sleep goal, which is not the same as none being set.
+    @State private var sleepUnshared = false
     @State private var carbs = ""
     @State private var fat = ""
+    @State private var saving = false
+    @State private var error: String?
 
     private func copy(_ key: JarvisSettingsLocalizationKey) -> String {
         JarvisSettingsLocalization.string(key, language: language)
     }
 
-    private static func parse(_ text: String, maximum: Double) -> Double? {
+    private static func parse(_ text: String, maximum: Double, allowsZero: Bool = false) -> Double? {
         let value = Double(text.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: "."))
-        guard let value, value > 0, value <= maximum else { return nil }
+        guard let value, value > 0 || (allowsZero && value == 0), value <= maximum else { return nil }
         return value
     }
 
+    private static func parseSleep(_ text: String) -> Double? { parse(text, maximum: 24, allowsZero: true) }
+
+    /// An empty field means no goal; nil while a field holds something that is not a usable number.
     private var edited: JarvisHealthGoals? {
-        guard let sleep = Self.parse(sleep, maximum: 24),
-              let kcal = Self.parse(kcal, maximum: 20_000),
-              let carbs = Self.parse(carbs, maximum: 2_000),
-              let fat = Self.parse(fat, maximum: 2_000) else { return nil }
-        var goals = original
-        goals.sleepHours = sleep
-        goals.kcal = kcal
-        goals.carbsGrams = carbs
-        goals.fatGrams = fat
-        return goals
+        let fields: [(String, Double, Bool)] = [
+            (sleep, 24, true), (carbs, 2_000, false), (fat, 2_000, false),
+        ]
+        guard fields.allSatisfy({ text, maximum, allowsZero in
+            text.trimmingCharacters(in: .whitespaces).isEmpty
+                || Self.parse(text, maximum: maximum, allowsZero: allowsZero) != nil
+        }) else { return nil }
+        return JarvisHealthGoals(
+            sleepHours: Self.parseSleep(sleep),
+            kcal: original.kcal,
+            carbsGrams: Self.parse(carbs, maximum: 2_000),
+            fatGrams: Self.parse(fat, maximum: 2_000)
+        )
+    }
+
+    /// Only a sleep goal the owner typed is shared, never one the field was filled with.
+    private var sleepEdited: Bool { Self.parseSleep(sleep) != Self.parseSleep(sleepBaseline) }
+
+    private var unchanged: Bool {
+        guard var goals = edited else { return true }
+        goals.sleepHours = original.sleepHours
+        return !sleepEdited && goals == original
     }
 
     var body: some View {
         JarvisForm {
+            if let error {
+                Text(error).foregroundStyle(JarvisStatusRole.failure.color)
+            }
             field(.sleepGoal, text: $sleep, id: "health.goal.sleep")
-            field(.goalKcal, text: $kcal, id: "health.goal.kcal")
+                .disabled(readOnly || sleepUnshared)
+            if sleepUnshared {
+                Text(copy(.sleepNotShared))
+                    .font(JarvisFont.font(.bodySmall))
+                    .foregroundStyle(JarvisTextTone.secondary.style)
+            }
             field(.goalCarbs, text: $carbs, id: "health.goal.carbs")
             field(.goalFat, text: $fat, id: "health.goal.fat")
         }
         .jarvisPushedPage(title: copy(.healthGoalsRow)) {
             JarvisSheetConfirmButton(
                 title: copy(.save),
-                isDisabled: edited == nil || edited == original
+                isWorking: saving,
+                isDisabled: unchanged
             ) {
-                edited?.save()
-                dismiss()
+                Task { await save() }
             }
         }
-        .onAppear {
-            original = JarvisHealthGoals.load()
-            sleep = Self.text(original.sleepHours)
-            kcal = Self.text(original.kcal)
-            carbs = Self.text(original.carbsGrams)
-            fat = Self.text(original.fatGrams)
+        .task { await load() }
+    }
+
+    private func load() async {
+        original = JarvisHealthGoals.load()
+        carbs = Self.text(original.carbsGrams)
+        fat = Self.text(original.fatGrams)
+        error = nil
+        guard let client else { return }
+        let repository = await JarvisAppCache.sleepTargetRepository { _ in
+            .modified(try await client.loadSleepTarget(), validator: nil)
         }
+        for await update in repository.updates(force: true) {
+            guard !Task.isCancelled else { return }
+            switch update {
+            case .cached(let value, _), .fresh(let value):
+                sleepUnshared = false
+                show(value.targets.sleepHours)
+            case .refreshing: break
+            case .failed(let failure, _):
+                if (failure as? JarvisSettingsClientError) == .notFound {
+                    sleepUnshared = true
+                } else {
+                    error = copy(.loadFailed)
+                    onFailure(failure)
+                }
+            }
+        }
+    }
+
+    /// The shared goal fills the field, also when another device changed it, unless the owner has started typing.
+    private func show(_ shared: Double?) {
+        guard sleep == sleepBaseline else { return }
+        sleep = Self.text(JarvisSleepGoal.valid(shared))
+        sleepBaseline = sleep
+    }
+
+    private func save() async {
+        guard var goals = edited, !saving else { return }
+        let hours = goals.sleepHours
+        goals.sleepHours = nil
+        goals.save()
+        original = goals
+        guard sleepEdited, !readOnly else { dismiss(); return }
+        guard let client else { error = copy(.saveFailed); return }
+        saving = true
+        defer { saving = false }
+        error = nil
+        do {
+            if let hours {
+                let saved = try await client.saveSleepTarget(hours)
+                let repository = await JarvisAppCache.sleepTargetRepository { _ in .modified(saved, validator: nil) }
+                _ = await repository.resolve(force: true)
+                await JarvisAppCache.invalidateAll(.health)
+            } else if let shared = try await client.loadSleepTarget().targets.sleepHours {
+                // The server keeps a shared goal once set, so show it again instead of pretending it is gone.
+                sleep = Self.text(shared)
+                sleepBaseline = sleep
+                error = copy(.sleepCannotClear)
+                return
+            }
+        } catch JarvisSettingsClientError.notFound {
+            sleep = sleepBaseline
+            sleepUnshared = true
+            return
+        } catch {
+            self.error = copy(.saveFailed)
+            onFailure(error)
+            return
+        }
+        dismiss()
     }
 
     private func field(_ title: JarvisSettingsLocalizationKey, text: Binding<String>, id: String) -> some View {
         JarvisSettingsTextField(title: copy(title), text: text, identifier: id, keyboard: .decimalPad)
     }
 
-    private static func text(_ value: Double) -> String {
-        value == value.rounded() ? String(Int(value)) : String(value)
+    private static func text(_ value: Double?) -> String {
+        guard let value else { return "" }
+        if value == value.rounded() { return String(Int(value)) }
+        return String(value).replacingOccurrences(of: ".", with: Locale.current.decimalSeparator ?? ".")
     }
 }

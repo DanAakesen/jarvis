@@ -27,31 +27,43 @@ struct JarvisChartPoint: Identifiable, Hashable {
 /// a faint area under it and a dot on the latest value. Gaps stay gaps.
 struct JarvisSparkline: View {
     let values: [Double?]
+    /// The previous period, point for point, drawn dashed on the same scale.
+    var comparison: [Double?] = []
     var color: Color?
     var height: CGFloat = 24
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
         let stroke = color ?? design.palette.data1
+        let faint = design.palette.inkFaint
         let fade = design.gradient
         Canvas { context, size in
-            let known = values.compactMap { $0 }
-            guard values.count > 1, let low = known.min(), let high = known.max() else { return }
+            let known = values.compactMap { $0 } + comparison.compactMap { $0 }
+            let count = max(values.count, comparison.count)
+            guard count > 1, let low = known.min(), let high = known.max() else { return }
             let span = high > low ? high - low : 1
-            let step = size.width / CGFloat(values.count - 1)
+            let step = size.width / CGFloat(count - 1)
             func point(_ index: Int, _ value: Double) -> CGPoint {
                 CGPoint(x: CGFloat(index) * step,
                         y: 1.5 + (size.height - 3) * CGFloat(1 - (value - low) / span))
             }
-            var segments: [[CGPoint]] = [[]]
-            for (index, value) in values.enumerated() {
-                if let value {
-                    segments[segments.count - 1].append(point(index, value))
-                } else if !(segments.last?.isEmpty ?? true) {
-                    segments.append([])
+            func segments(_ series: [Double?]) -> [[CGPoint]] {
+                var result: [[CGPoint]] = [[]]
+                for (index, value) in series.enumerated() {
+                    if let value {
+                        result[result.count - 1].append(point(index, value))
+                    } else if !(result.last?.isEmpty ?? true) {
+                        result.append([])
+                    }
                 }
+                return result.filter { $0.count > 1 }
             }
-            for segment in segments where segment.count > 1 {
+            for segment in segments(comparison) {
+                var line = Path()
+                line.addLines(segment)
+                context.stroke(line, with: .color(faint), style: StrokeStyle(lineWidth: 1.25, dash: [4, 3]))
+            }
+            for segment in segments(values) {
                 var line = Path()
                 line.addLines(segment)
                 var area = line
@@ -625,6 +637,28 @@ enum JarvisChartMetrics {
     static let inProgressOpacity = 0.45
     /// The share of a goal line's height kept above it, so the goal's label never sits on the line.
     static let goalHeadroom = 1.3
+}
+
+/// A flat progress line (the Health goal tracks): the share of a target reached, with no marker or labels. The figures
+/// beside it carry the values, so it is hidden from VoiceOver.
+struct JarvisProgressLine: View {
+    /// 0 to 1; anything outside is clamped.
+    let fraction: Double
+    var color: Color?
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        let palette = design.palette
+        let share = CGFloat(min(1, max(0, fraction)))
+        Capsule().fill(palette.track)
+            .overlay(alignment: .leading) {
+                GeometryReader { proxy in
+                    Capsule().fill(color ?? palette.data1).frame(width: proxy.size.width * share)
+                }
+            }
+            .frame(height: 6)
+            .accessibilityHidden(true)
+    }
 }
 
 /// A position on a track (Health overview, body fat): a track, an optional fill from the start to the marker (only

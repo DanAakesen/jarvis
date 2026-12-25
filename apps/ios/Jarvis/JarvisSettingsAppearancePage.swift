@@ -233,8 +233,10 @@ struct JarvisSettingsAppearancePage: View {
             JarvisField(label: JarvisSettingsCopy.themeName, text: nameBinding, placeholder: JarvisSettingsCopy.themeNamePlaceholder,
                         error: isFull ? JarvisSettingsCopy.themesFull : nil, identifier: "settings.appearance.theme.name")
                 .jarvisPadding(.medium)
-            editorColour(JarvisSettingsCopy.primary, hex: current.primary) { editor?.primary = $0 }
-            editorColour(JarvisSettingsCopy.secondary, hex: current.secondary) { editor?.secondary = $0 }
+            editorColour(JarvisSettingsCopy.primary, hex: current.primary, key: "primary",
+                         drawn: themeDrawn(current, primary: true)) { editor?.primary = $0 }
+            editorColour(JarvisSettingsCopy.secondary, hex: current.secondary, key: "secondary",
+                         drawn: themeDrawn(current, primary: false)) { editor?.secondary = $0 }
             Text(JarvisSettingsCopy.themeSavesLook)
                 .jarvisType(.caption).foregroundStyle(design.palette.inkFaint)
                 .fixedSize(horizontal: false, vertical: true)
@@ -282,16 +284,30 @@ struct JarvisSettingsAppearancePage: View {
             .accessibilityIdentifier("settings.appearance.theme.cancel")
     }
 
-    private func editorColour(_ title: String, hex: String, onChange: @escaping (String) -> Void) -> some View {
-        VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-            Text(title).font(JarvisFont.font(size: 13, weight: .medium)).foregroundStyle(design.palette.ink)
-            HStack(spacing: theme.spacing.small) {
-                JarvisSettingsHueStrip(title: title, hex: hex, isDisabled: !canEdit) { onChange($0) }
-                JarvisSettingsHexField(title: title, hex: hex, isDisabled: !canEdit) { onChange($0) }
+    private func editorColour(_ title: String, hex: String, key: String,
+                              drawn: @escaping (String) -> [JarvisSettingsColourPicker.Drawn],
+                              onChange: @escaping (String) -> Void) -> some View {
+        JarvisSettingsColourPicker(
+            title: title, hex: hex, isDisabled: !canEdit, identifier: "settings.appearance.theme.\(key)", drawn: drawn
+        ) { new, _ in onChange(new) }
+        .jarvisPadding(.horizontal, .medium)
+        .jarvisPadding(.bottom, .xSmall)
+    }
+
+    /// How an edited theme's colour is drawn in each mode. A designed theme with its own two colours is drawn as
+    /// designed, so it has nothing to show.
+    private func themeDrawn(_ current: ThemeDraft, primary isPrimary: Bool) -> (String) -> [JarvisSettingsColourPicker.Drawn] {
+        { hex in
+            let primary = isPrimary ? hex : current.primary
+            let secondary = isPrimary ? current.secondary : hex
+            if let pair = current.builtIn?.storedPair,
+               primary.uppercased() == pair.primary, secondary.uppercased() == pair.secondary { return [] }
+            let selection = JarvisThemeSelection(customPrimary: primary, secondary: secondary)
+            return [JarvisThemeMode.dark, .light].map { mode in
+                let colors = selection.colors(mode)
+                return JarvisSettingsColourPicker.Drawn(mode: mode, hex: (isPrimary ? colors.accent : colors.accent2).hex)
             }
         }
-        .jarvisPadding(.horizontal, .medium)
-        .jarvisPadding(.bottom, .medium)
     }
 
     // MARK: Mode, glow and density
@@ -311,17 +327,14 @@ struct JarvisSettingsAppearancePage: View {
                 isDisabled: !canEdit, identifier: "settings.appearance.card-glow"
             ) { change(["card-glow": .string($0)]) }
             if value("card-glow")?.stringValue == "custom" {
-                JarvisSettingsRow(title: JarvisSettingsCopy.glowColour, isUnsaved: isUnsaved("card-glow-color"), trailingFills: true) {
-                    HStack(spacing: theme.spacing.small) {
-                        let hex = value("card-glow-color")?.stringValue ?? JarvisThemeSelection.standard.primaryHex
-                        JarvisSettingsHueStrip(title: JarvisSettingsCopy.glowColour, hex: hex, isDisabled: !canEdit) {
-                            change(["card-glow-color": .string($0)], delayed: true)
-                        }
-                        JarvisSettingsHexField(title: JarvisSettingsCopy.glowColour, hex: hex, isDisabled: !canEdit) {
-                            change(["card-glow-color": .string($0)])
-                        }
-                    }
-                }
+                let glow = value("card-glow-color")?.stringValue
+                JarvisSettingsColourPicker(
+                    title: JarvisSettingsCopy.glowColour, hex: glow ?? JarvisThemeSelection.standard.primaryHex,
+                    isUnset: glow == nil, isUnsaved: isUnsaved("card-glow-color"), isDisabled: !canEdit,
+                    identifier: "settings.appearance.card-glow-color"
+                ) { hex, delayed in change(["card-glow-color": .string(hex)], delayed: delayed) }
+                .padding(.horizontal, theme.spacing.large)
+                .overlay(alignment: .top) { JarvisDivider() }
             }
             JarvisSettingsChoiceRow(
                 title: JarvisSettingsCopy.density,
@@ -427,6 +440,14 @@ struct JarvisSettingsAppearancePage: View {
         return JarvisSettingsCopy.backdropShownAs(shown)
     }
 
+    private func backdropDrawn(_ hex: String) -> [JarvisSettingsColourPicker.Drawn] {
+        var drawn: [JarvisSettingsColourPicker.Drawn] = []
+        for mode in [JarvisThemeMode.dark, .light] {
+            if let shown = JarvisBackdropRules.readableColor(hex, mode: mode) { drawn.append(.init(mode: mode, hex: shown)) }
+        }
+        return drawn
+    }
+
     private var backdropPanel: some View {
         let isUploading = backdropUpload == .uploading
         let isBusy = isUploading || backdropUpload == .reading
@@ -444,21 +465,14 @@ struct JarvisSettingsAppearancePage: View {
                 identifier: "settings.appearance.backdrop"
             ) { chooseBackdrop($0) }
             if backdropChoice == "color" && backdropCandidate == nil {
-                JarvisSettingsRow(
-                    title: JarvisSettingsCopy.backdropColour, note: backdropAdjustment,
-                    isUnsaved: isUnsaved("backdrop-color"), trailingFills: true, stacksControl: true
-                ) {
-                    HStack(spacing: theme.spacing.small) {
-                        JarvisSettingsHueStrip(title: JarvisSettingsCopy.backdropColour, hex: backdropColour,
-                                               isDisabled: !canEditBackdrop) {
-                            change(["backdrop-color": .string($0)], delayed: true)
-                        }
-                        JarvisSettingsHexField(title: JarvisSettingsCopy.backdropColour, hex: backdropColour,
-                                               isDisabled: !canEditBackdrop) {
-                            change(["backdrop-color": .string($0)])
-                        }
-                    }
-                }
+                JarvisSettingsColourPicker(
+                    title: JarvisSettingsCopy.backdropColour, hex: backdropColour,
+                    isUnset: value("backdrop-color") == nil, note: backdropAdjustment,
+                    isUnsaved: isUnsaved("backdrop-color"), isDisabled: !canEditBackdrop,
+                    identifier: "settings.appearance.backdrop-color", drawn: backdropDrawn
+                ) { hex, delayed in change(["backdrop-color": .string(hex)], delayed: delayed) }
+                .padding(.horizontal, theme.spacing.large)
+                .overlay(alignment: .top) { JarvisDivider() }
             }
             if let candidate = backdropCandidate {
                 JarvisSettingsRow(
@@ -517,7 +531,7 @@ struct JarvisSettingsAppearancePage: View {
             }
             .fixedSize(horizontal: false, vertical: true)
             JarvisBackdropPictureView(picture: picture, mode: themeMode, scrim: JarvisBackdropRules.scrimOpacity(mode: themeMode))
-                .background(palette.page)
+                .background(palette.page) // design-guard: allow opaqueSurfaceFill — preview of the chosen picture itself
                 .frame(maxWidth: .infinity, minHeight: JarvisSettingsLayout.backdropSample, maxHeight: JarvisSettingsLayout.backdropSample)
                 .overlay(alignment: .topLeading) {
                     VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
@@ -872,7 +886,7 @@ struct JarvisSettingsFactoryColoursPanel: View {
     let canEdit: Bool
     let serverLacksColours: Bool
     let unsavedKeys: Set<String>
-    /// `delayed` is true while a hue is dragged.
+    /// `delayed` is true for a released slider.
     let onChange: (_ fields: [String: JarvisSettingsValue], _ delayed: Bool) -> Void
 
     var body: some View {
@@ -898,33 +912,26 @@ struct JarvisSettingsFactoryColoursPanel: View {
 
     /// The label is the same tag Factory draws, so it previews the colour; the word keeps two equal colours apart.
     private func row(_ role: JarvisFactoryColorRole) -> some View {
-        let title = JarvisSettingsCopy.factoryColour(role)
-        let hex = colours.hex(role)
-        return VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-            HStack(spacing: theme.spacing.xSmall) {
-                JarvisStatusTag(tone: .factory(role), title: title)
-                if unsavedKeys.contains(role.settingKey) { JarvisSettingsDot() }
-            }
-            HStack(spacing: theme.spacing.small) {
-                JarvisSettingsHueStrip(title: title, hex: hex, isDisabled: !canEdit) {
-                    onChange([role.settingKey: .string($0)], true)
-                }
-                JarvisSettingsHexField(title: title, hex: hex, isDisabled: !canEdit) {
-                    onChange([role.settingKey: .string($0)], false)
-                }
-            }
-        }
+        JarvisSettingsColourPicker(
+            title: JarvisSettingsCopy.factoryColour(role), hex: colours.hex(role), role: role,
+            isUnsaved: unsavedKeys.contains(role.settingKey), isDisabled: !canEdit,
+            identifier: "settings.appearance.factory.\(role.rawValue)", drawn: factoryDrawn
+        ) { hex, delayed in onChange([role.settingKey: .string(hex)], delayed) }
         .jarvisPadding(.horizontal, .medium)
-        .jarvisPadding(.vertical, .small)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("settings.appearance.factory.\(role.rawValue)")
+    }
+
+    private func factoryDrawn(_ hex: String) -> [JarvisSettingsColourPicker.Drawn] {
+        [JarvisThemeMode.dark, .light].map { .init(mode: $0, hex: JarvisFactoryColors.shownHex(hex, mode: $0)) }
     }
 }
 
-/// A hex field next to a hue strip. It follows the colour while the strip is dragged and commits a typed colour once
-/// it is a full, valid hex.
+/// The exact hex value in the colour picker. It follows the colour while a slider moves and commits a typed colour
+/// once it is a full, valid hex.
 struct JarvisSettingsHexField: View {
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .body) private var fieldWidth = JarvisSettingsLayout.hexWidth
     let title: String
     let hex: String
     var isDisabled = false
@@ -934,20 +941,23 @@ struct JarvisSettingsHexField: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        TextField("#RRGGBB", text: $text)
+        TextField(hex.isEmpty ? JarvisSettingsCopy.colourDefault : "#RRGGBB", text: $text)
             .font(JarvisFont.font(size: 13, weight: .medium, mono: true))
             .textInputAutocapitalization(.characters)
             .autocorrectionDisabled()
             .focused($focused)
-            .frame(width: JarvisSettingsLayout.hexWidth)
+            .jarvisPadding(.horizontal, .small)
+            .frame(minWidth: dynamicTypeSize.isAccessibilitySize ? nil : fieldWidth,
+                   maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : fieldWidth)
+            .frame(minHeight: theme.size.touchTarget)
+            .background(design.palette.fillField, in: RoundedRectangle(cornerRadius: theme.radius.control))
             .disabled(isDisabled)
             .accessibilityLabel(title)
             .onAppear { text = hex }
             .onChange(of: hex) { _, new in if !focused { text = new } }
             .onChange(of: text) { _, new in
-                guard focused, let rgba = JarvisRGBA(hex: new), new.drop(while: { $0 == "#" }).count == 6,
-                      rgba.hex != hex else { return }
-                onChange(rgba.hex)
+                guard focused, let next = JarvisColourChoice.normalised(new), next != hex else { return }
+                onChange(next)
             }
             .onChange(of: focused) { _, isFocused in if !isFocused { text = hex } }
     }

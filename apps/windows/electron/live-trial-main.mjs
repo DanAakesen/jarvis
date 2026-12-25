@@ -46,21 +46,24 @@ const named = value => typeof value === "string" && value.length > 0 && value.le
  * realtime                   { start(media), stop(), sendText(id, text) }: the shipped Voice path, used only for a provider switch (a Live Start never falls back to it)
  * history()                  -> the newest page of GET /conversation/history, read as the signed-in owner ({ messages } with the route's own field names); absent where no History reader exists
  * lookup(path)                -> the authenticated GET of one press by its own id (/conversation/submissions/{id}); a response for 404, 409 and 503, a throw for a lost connection; absent without it
+ * frames(body, signal)        -> the authenticated POST /screen/frames of the one frame a typed message carries; its response; absent, a shared view is never sent
  * epoch()                     -> an opaque, synchronous name of the signed-in session, compared and never read: an answer that comes back after it changed settles nothing
  * origin, transport          the Live origin and the transport's own options (connect, timers)
- * windows                    `{ shared(captured), resolve(captured), revoke(tabId, grant), holds(tabId, grant) }`, for a tab Dan explicitly shared; absent means no share can be named (the offer is then exactly `{type, sdp}`):
+ * windows                    `{ shared(captured), resolve(captured), follow(captured)?, place(captured)?, revoke(tabId, grant), holds(tabId, grant) }`; absent means no origin or share can be named (the offer is then exactly `{type, sdp}`):
  *                            `shared` -> `{ tabId, title }` of the tab THIS press shared (the composer's media intent, never the current focus) or nothing, synchronously; `resolve` -> `{ origin: {sessionId, surface,
- *                            tabId?}, grant? }` for that same capture, or throws; `revoke` releases a grant; `holds` says whether the browser panel still shares that tab under that grant (a port without it cannot share:
- *                            the call is the ordinary one). The trial calls `resolve` only for a share, and only when the entry advertised both `windowsContext` and `windowsUnshare` (a video share grants no tab). The returned `shareChanged()` is how the
- *                            panel's own stop reaches an open call (owner-service `voiceContextChanged`).
+ *                            tabId?}, grant? }` for that same capture, or throws; `follow` -> where that same Windows app is NOW (`{sessionId, surface, tabId?}`, never a grant), or nothing; `place` -> the same place without the session, synchronously, as one string (null when unknown), which a typed message is held to; `revoke` releases a grant; `holds` says whether the browser panel still shares that tab under that grant (a port without it cannot share:
+ *                            the call is the ordinary one). The trial calls `resolve` with no share when the entry advertised `windowsContext` (origin only), and for a share only when it also advertised `windowsUnshare` (a video share grants no tab). The returned `shareChanged()` is how the
+ *                            panel's own stop reaches an open call (owner-service `voiceContextChanged`); `contextChanged()` is how a move reaches it (owner-service's workspace snapshot).
  */
-export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedia, realtime, history, lookup, epoch, windows, transport: transportOptions = {}, after = afterTimer, peerWait = 30000 }) {
+export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedia, realtime, history, lookup, frames, epoch, windows, transport: transportOptions = {}, after = afterTimer, peerWait = 30000 }) {
   // The account the next start was checked for: the transport reads it once, so a call is made for exactly the account that was checked.
   let pinned;
   let media;
+  // The capture of the press this call began with, kept for the call: it names which Windows app `follow` may speak for.
+  let pressed;
   let entering = false;
   let stopRequested = false;
-  const transport = createLiveTransport({ origin, owner: async () => { const who = pinned; pinned = undefined; return who ?? null; }, emit: event => send("owner:live-event", event), after, ...transportOptions });
+  const transport = createLiveTransport({ origin, owner: async () => { const who = pinned; pinned = undefined; return who ?? null; }, emit: event => send("owner:live-event", event), frames, after, ...transportOptions });
 
   // The renderer's RTCPeerConnection is a port: each request is matched by its id, and none outlives a reset.
   const waiting = new Map();
@@ -85,7 +88,7 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
     peer,
     realtime: { start: () => realtime.start(media), stop: () => realtime.stop(), sendText: (id, text) => realtime.sendText(id, text) },
     // The context is read from the capture this start was granted (`media`), which is spent when the start returns: a call never takes another one.
-    ...(windows ? { windows: { shared: () => (media ? windows.shared(media) : undefined), resolve: async () => { const captured = media; if (!captured) throw new Error(trialRefusals.control); return windows.resolve(captured); }, revoke: (tabId, grant) => windows.revoke(tabId, grant), ...(typeof windows.holds === "function" ? { holds: (tabId, grant) => windows.holds(tabId, grant) } : {}) } } : {}),
+    ...(windows ? { windows: { shared: () => (media ? windows.shared(media) : undefined), resolve: async () => { const captured = media; if (!captured) throw new Error(trialRefusals.control); return windows.resolve(captured); }, ...(typeof windows.follow === "function" ? { follow: async () => (pressed ? windows.follow(pressed) : undefined) } : {}), ...(typeof windows.place === "function" ? { place: () => (pressed ? windows.place(pressed) : null) } : {}), revoke: (tabId, grant) => windows.revoke(tabId, grant), ...(typeof windows.holds === "function" ? { holds: (tabId, grant) => windows.holds(tabId, grant) } : {}) } } : {}),
   });
 
   /** The account a start, a message or History is for. It is checked here and is never handed to the renderer. */
@@ -127,6 +130,7 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
       // A Stop that came before the call existed still wins.
       if (stopRequested) return { status: "ended", mode: "starting" };
       media = granted;
+      pressed = granted;
       pinned = who;
       trial.arm();
       return await trial.start(briefing === undefined ? undefined : { id: briefing.id, revision: briefing.revision });
@@ -137,9 +141,9 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
     }
   });
   handle("stop", () => { if (entering) stopRequested = true; return trial.stop(); });
-  handle("text", (id, text) => {
-    if (!validClientMessageId(id) || typeof text !== "string") throw new Error(trialRefusals.control);
-    return trial.sendText(id, text);
+  handle("text", (id, text, view) => {
+    if (!validClientMessageId(id) || typeof text !== "string" || (view !== undefined && typeof view?.frame !== "string")) throw new Error(trialRefusals.control);
+    return trial.sendText(id, text, view);
   });
   handle("control", request => {
     const kind = request && typeof request === "object" ? request.kind : undefined;
@@ -164,7 +168,7 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
     const found = await lookupSubmission({ read: lookup, epoch }, verdict.id, expect);
     if ((await owner())?.ownerId !== who.ownerId) throw new Error(trialRefusals.account);
     if (found.state !== "stored" || !trial.settleStored(verdict.id, who.ownerId, held.conversationId)) return verdict;
-    return { id: verdict.id, status: "saved", messageId: found.messageId, outcome: found.outcome };
+    return { id: verdict.id, status: "saved", messageId: found.messageId, outcome: found.outcome, ...(found.dispatch ? { dispatch: found.dispatch } : {}) };
   }
   /**
    * A saved press whose answer the host could not confirm (`reply.unavailable{ambiguous}`) is asked for by its own submission id with the same exact lookup, held against
@@ -214,13 +218,15 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
     end: () => { void trial.stop().catch(() => undefined); },
     /** The browser panel's share changed: a share the open call holds and the panel no longer does is taken back (local stop first, then the host). Never throws and never waits for the host. */
     shareChanged: () => { void trial.shareChanged().catch(() => undefined); },
+    /** Dan's app says where he is may have changed: an open call is told. Never throws and never waits for the host. */
+    contextChanged: () => { void trial.contextChanged(); },
     /** Sign-out: the call ends, nothing is armed, and no doubt survives for the next account. */
     reset() {
       trial.reset();
       transport.reset();
       for (const held of waiting.values()) { held.cancel(); held.reject(new Error(trialRefusals.peer)); }
       waiting.clear();
-      pinned = media = undefined;
+      pinned = media = pressed = undefined;
     },
   };
 }

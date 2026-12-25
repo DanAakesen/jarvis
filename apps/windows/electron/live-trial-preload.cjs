@@ -37,7 +37,7 @@ contextBridge.exposeInMainWorld("jarvisLive", {
   providePeer: peer => { media = peer; },
   start: briefing => (briefing === undefined ? call("owner:live-start") : call("owner:live-start", briefing)),
   stop: () => call("owner:live-stop"),
-  sendText: (clientMessageId, text) => call("owner:live-text", clientMessageId, text),
+  sendText: (clientMessageId, text, view) => (view === undefined ? call("owner:live-text", clientMessageId, text) : call("owner:live-text", clientMessageId, text, view)),
   stopSpeech: () => call("owner:live-control", { kind: "stop", target: "speech" }),
   stopAllWork: () => call("owner:live-control", { kind: "stop", target: "all_work" }),
   stopWork: delegationId => call("owner:live-control", { kind: "stop_work", delegationId }),

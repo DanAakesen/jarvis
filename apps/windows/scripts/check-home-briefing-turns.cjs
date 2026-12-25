@@ -427,7 +427,7 @@ void app.whenReady().then(async () => {
       chat.steerReply(run1);await says("Send attachments after the active reply finishes.","5g: Steer with files was not refused");await quiet(300);
       check(steers().length===steered,"5g: a Steer with files posted: "+note());
       await hold("5g: Enter during the reply");
-      await says(busyNotice,"5g: Enter during the reply did not explain");
+      await says("Send attachments after the active reply finishes.","5g: Enter during the reply did not explain");
       check(chat.state.draft==="Carry on"&&fileNames().join()==="g.txt"&&currentFollowUp()?.id==="item-13"&&server.uploads.length===uploaded,"5g: the running reply cost the owner the draft, file or Home request: "+note());
       await reply();
       const carried=await post();
@@ -666,7 +666,7 @@ void app.whenReady().then(async () => {
       check(chat.state.draft==="Watch words"&&fileNames().join()==="q1.txt"&&currentFollowUp()?.id==="item-24","5q: following the reply took the draft, file or Home request: "+note());
       check(turns().length===turnCount+1&&steers().length===steered&&server.uploads.length===uploaded+1&&server.stored.length===storedCount+1,"5q: following the reply posted, uploaded or stored something: "+note());
       await hold("5q: Enter while the other device's reply runs");
-      await says(busyNotice,"5q: Enter did not explain");
+      await says("Send attachments after the active reply finishes.","5q: Enter did not explain");
       // The held Send is another message than the reply being followed: the retry is not offered, and pressing it anyway posts nothing and retargets nothing.
       const heldQ=chat.held;
       check(!chat.canRetry&&heldQ>0,"5q: the retry was offered while another device's reply runs, or the held press was lost: "+note());

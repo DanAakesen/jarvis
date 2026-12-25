@@ -80,12 +80,8 @@
 "chat.sendSameWordsApart" = "Chat already has a message with the same words. It may be yours or one from another device, so I can't tell whether yours arrived, and yours was not sent again. It waits apart from your draft, which is unchanged. Retry it only if you mean to repeat it.";
 "chat.sendActiveReply" = "A reply is running in this conversation. It may answer your message or one from another device, so I can't tell whether yours arrived, and yours was not sent again. Your text is back in the box. Send it only if you mean to repeat it.";
 "chat.sendActiveReplyApart" = "A reply is running in this conversation. It may answer your message or one from another device, so I can't tell whether yours arrived, and yours was not sent again. It waits apart from your draft, which is unchanged. Retry it only if you mean to repeat it.";
-"chat.foreignTurnRunning" = "Another device is answering. Your message is kept. Send it when the reply ends, or steer this reply.";
-"chat.sendHeldUntilReplyEnds" = "Jarvis is still answering. Your message is kept. Send it when the reply ends, or steer this reply.";
-"chat.steerNeedsOwnText" = "This is the message that was not sent. Edit it to steer this reply, or Retry when the reply ends.";
-"chat.steerNeedsTextOnly" = "Steering sends text only. Remove the attachments, or Send them when the reply ends.";
-"chat.steerReply" = "Steer this reply";
-"chat.steerReplyChanged" = "That reply has changed, so nothing was steered. Your message is kept.";
+"chat.steerNeedsOwnText" = "This is the message that was not sent. Edit it to add it to this reply, or Retry when the reply ends.";
+"chat.steerNeedsTextOnly" = "Only text can be added while Jarvis is answering. Send the attachments when the reply ends.";
 "chat.retryAfterReply" = "Retry after reply";
 "chat.retryWhenReplyEnds" = "Your message is kept. You can retry it when the reply ends.";
 "chat.keptRequestApart" = "Another message waits apart from your draft. Retry sends only that message.";

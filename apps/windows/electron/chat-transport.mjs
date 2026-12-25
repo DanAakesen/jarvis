@@ -114,7 +114,7 @@ export function createChatTransport(request, emit, origins){
     if(said.stopping!==undefined&&typeof said.stopping!=="boolean")return null;
     if(route==="send"&&said.code==="chat_turn_active"){
       if(said.stopping===true)throw new Error("Another reply is being stopped in this conversation, so this message was not started. Your text is still here and was not sent. Send it again when that reply has stopped.");
-      throw new Error("Another reply is still running in this conversation, so this message was not started. Your text is still here and was not sent. Wait for that reply, or choose Steer this reply on it.");
+      throw new Error("Another reply is still running in this conversation, so this message was not started. Your text is still here and was not sent. Send it again to add it to that reply.");
     }
     if(route==="steer"){
       if(said.code==="no_active_turn")throw new Error("That reply has already finished, so the follow-up was not added to it. Your text is still here and was not sent.");
@@ -292,7 +292,7 @@ export function createChatTransport(request, emit, origins){
       if(!valid(expectedTurn)||active?.messageId!==expectedTurn)
         throw new Error("That reply is no longer active. Your follow-up is still in the composer.");
       if(!active.own&&explicitTarget!==expectedTurn)
-        throw new Error("That reply was not started in this app, so it is steered only by choosing Steer this reply on it. Your text is still here.");
+        throw new Error("That reply was not started in this app, so the follow-up was not added to it. Your text is still here.");
       if(!active || typeof text!=="string" || !text.trim() || text.length>20000)throw new Error("Enter a follow-up to the active reply.");
       inOriginalConversation(submissionId);
       if(submissionId)notePost(submissionId,"steer",sessionId,expectedTurn);

@@ -158,7 +158,7 @@ extension View {
     func watchDismissOnSignOut() -> some View { modifier(WatchDismissOnSignOut()) }
 }
 
-/// The label of a row that starts a new entry: "Log lift", "Log session".
+/// The label of a row that starts a new entry: "Log lift", "Log muscles".
 struct WatchNewEntryLabel: View {
     let title: String
 

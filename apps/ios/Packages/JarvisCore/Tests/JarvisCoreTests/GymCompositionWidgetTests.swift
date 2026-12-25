@@ -33,6 +33,20 @@ final class GymCompositionWidgetTests: XCTestCase {
         XCTAssertNil(data.rollingActivity(at: try date("2026-11-06T06:00:00Z"), calendar: calendar))
     }
 
+    func testWidgetTargetsFollowSettingsAndUnsetShowsNoGoal() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        func gym(steps: Int) -> JarvisGymWidgetData {
+            JarvisWidgetBuilder.gym(now: Date(timeIntervalSince1970: 1_798_500_000), calendar: calendar,
+                                    dailySteps: [:], workouts: [], stepGoal: steps, liftTarget: 0, runTarget: 0)
+        }
+        XCTAssertEqual(gym(steps: 6_000).stepTarget, 6_000)
+        XCTAssertEqual(gym(steps: 11_500).stepTarget, 11_500)
+        XCTAssertNil(gym(steps: 0).stepTarget)
+        XCTAssertEqual(JarvisWidgetFormat.progress(3, of: 5), "3/5")
+        XCTAssertEqual(JarvisWidgetFormat.progress(3, of: 0), "3")
+    }
+
     func testRollingActivityKeepsMissingEnergyAndLegacyTotalsUnknown() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))

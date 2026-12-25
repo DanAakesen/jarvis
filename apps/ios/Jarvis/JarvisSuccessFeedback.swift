@@ -26,7 +26,7 @@ private struct JarvisSuccessFeedbackModifier: ViewModifier {
                         .foregroundStyle(JarvisTextTone.primary.style)
                         .padding(.horizontal, JarvisSuccessFeedbackMetrics.contentInset)
                         .jarvisPadding(.vertical, .medium)
-                        .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.card)
+                        .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.card, isFloating: true)
                         .padding(.horizontal, JarvisSuccessFeedbackMetrics.contentInset)
                         .jarvisPadding(.top, .xSmall)
                         .accessibilityElement(children: .combine)

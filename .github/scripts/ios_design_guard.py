@@ -33,6 +33,13 @@ RULES = {
     "nativeListForm": re.compile(r"\b(?:List|Form)\s*(?:\(|\{)"),
     "literalTextTone": re.compile(r"\.foregroundStyle\s*\(\s*\.(?:primary|secondary|tertiary)\s*\)"),
     "hapticCall": re.compile(r"\.sensoryFeedback\s*\("),
+    # A panel painted straight from a surface or page colour hides the personal backdrop. Screens use JarvisPanel,
+    # JarvisSurfaceStyle (in the page), JarvisFloatingFill (floating) or `jarvisMenuSurface()` (popovers).
+    "opaqueSurfaceFill": re.compile(
+        r"(?:\.(?:fill|background|listRowBackground|presentationBackground)\s*[({]\s*(?:[\w.!]+\s*\?\s*)?|^[ \t]*)"
+        r"(?:design\.)?palette\.(?:surface|surfaceRaised|surfaceSunken|page)\b(?!\s*\.(?:opacity|mix)\b)",
+        re.MULTILINE,
+    ),
     "animationModifier": re.compile(r"(?m)^\s*\.animation\s*\("),
     "withAnimationCall": re.compile(r"\bwithAnimation\s*\("),
     # A system text style (`.caption`, `.footnote`, `.headline` ...) as a font: off the Jarvis type scale and under its
@@ -77,9 +84,7 @@ def scan(root: Path) -> dict[str, dict[str, int]]:
                 continue
             if rule == "literalTextTone" and path.relative_to(platform_root).parts[0] not in application_targets:
                 continue
-            if rule == "nativeListForm" and not path.is_relative_to(iphone_screens):
-                continue
-            if rule == "systemTextStyle" and not path.is_relative_to(iphone_screens):
+            if rule in {"nativeListForm", "opaqueSurfaceFill", "systemTextStyle"} and not path.is_relative_to(iphone_screens):
                 continue
             if rule in {"fixedSystemFont", "numericPadding", "numericFrame", "numericCornerRadius"} and not path.is_relative_to(iphone_screens):
                 continue

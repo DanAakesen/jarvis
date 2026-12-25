@@ -314,7 +314,7 @@ struct JarvisHealthCards<Lifts: View>: View {
                     Text(sleep == .today ? "Asleep last night" : "Average sleep").jarvisType(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 Spacer()
-                Text("\(duration(goals.sleepHours)) goal").font(JarvisFont.font(.bodySmall))
+                if let goal = goals.sleepHours { Text("\(duration(goal)) goal").font(JarvisFont.font(.bodySmall)) }
             }
             if sleep == .today {
                 if measured.stagedHours == 0 { Text("Sleep stage timeline unavailable").font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style) }
@@ -382,7 +382,7 @@ struct JarvisHealthCards<Lifts: View>: View {
                      unit: "kcal", title: "Daily intake", id: "health.chart.nutrition", state: data.nutritionDays.state)
             }
             Divider()
-            macro("Protein", recorded.average(.protein), data.nutritionTargets?.targets.proteinGrams ?? goals.proteinGrams, accent)
+            macro("Protein", recorded.average(.protein), data.nutritionTargets?.targets.proteinGrams, accent)
             macro("Carbs", recorded.average(.carbs), goals.carbsGrams, secondary)
             macro("Fat", recorded.average(.fat), goals.fatGrams, .secondary)
         }.jarvisType(.bodySmall)
@@ -395,10 +395,10 @@ struct JarvisHealthCards<Lifts: View>: View {
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func macro(_ title: String, _ value: Double?, _ target: Double, _ tint: Color) -> some View {
+    private func macro(_ title: String, _ value: Double?, _ target: Double?, _ tint: Color) -> some View {
         HStack {
             Text(title).frame(width: macroLabelWidth, alignment: .leading)
-            if let value, target > 0 { ProgressView(value: min(value, target), total: target).tint(tint) }
+            if let value, let target, target > 0 { ProgressView(value: min(value, target), total: target).tint(tint) }
             Spacer(minLength: 4)
             Text("\(number(value)) / \(number(target)) g").jarvisType(.caption).monospacedDigit()
         }

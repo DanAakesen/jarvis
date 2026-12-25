@@ -116,7 +116,9 @@ export function createPcHost({ userData, appVersion, emit = () => {}, onWake = (
       if (!available() || pending.size >= 16) return refuse("failed");
       const timer = setTimeout(() => { pending.delete(frame.id); write({ type: "cancel", id: frame.id }); }, Math.min(frame.expiresAt - Date.now(), 30000));
       pending.set(frame.id, { link: current, timer });
-      write({ type: "command", id: frame.id, command: frame.command, arguments: frame.arguments });
+      write({ type: "command", id: frame.id, command: frame.command, arguments: frame.arguments,
+        ...(frame.windowIdentity === true ? { windowIdentity: true } : {}),
+        ...(frame.tabIdentity === true ? { tabIdentity: true } : {}) });
     },
     cancel(id) {
       const entry = pending.get(id);
