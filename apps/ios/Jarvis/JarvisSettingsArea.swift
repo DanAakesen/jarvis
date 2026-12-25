@@ -561,7 +561,9 @@ struct JarvisSettingsArea: View {
                 client: client, language: language, kind: .nutrition, readOnly: model.readOnly, onFailure: noteResourceFailure
             )
         case .healthGoals:
-            JarvisHealthGoalsSettingsView(language: language)
+            JarvisHealthGoalsSettingsView(
+                client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure
+            )
         case .healthCredential:
             JarvisHealthCredentialView(client: client, language: language, onFailure: noteResourceFailure)
         case .deployments:

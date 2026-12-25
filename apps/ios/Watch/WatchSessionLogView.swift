@@ -17,7 +17,6 @@ final class WatchSessionLogModel: ObservableObject {
     init() { open() }
 
     func toggle(_ group: JarvisMuscleGroup) { apply { $0.toggle(group) } }
-    func stepMinutes(up: Bool) { apply { $0.stepMinutes(up: up) } }
 
     func discard() {
         apply { $0.discard() }
@@ -98,7 +97,7 @@ final class WatchSessionLogModel: ObservableObject {
 
     private func storageFailure() {
         storageAvailable = false
-        error = "Could not keep this session safely. Restart Jarvis on your Watch before saving."
+        error = "Could not keep this log safely. Restart Jarvis on your Watch before saving."
     }
 }
 
@@ -126,7 +125,7 @@ struct WatchSessionLogView: View {
             .padding(.bottom, WatchDesignMetrics.pagePadding)
         }
         .background(WatchColor.ground)
-        .navigationTitle("Log session")
+        .navigationTitle("Log muscles")
         .navigationBarTitleDisplayMode(.inline)
         .watchKeepsOpen(.editing, when: draft.holdsWork)
         .onDisappear { session.startAnother() }
@@ -134,11 +133,8 @@ struct WatchSessionLogView: View {
 
     @ViewBuilder private var saved: some View {
         WatchStateView(icon: .checkmarkCircleFill, title: "Saved", message: nil)
-        WatchFactRow(label: draft.startedAt?.formatted(date: .abbreviated, time: .shortened) ?? "Session",
+        WatchFactRow(label: draft.startedAt?.formatted(date: .abbreviated, time: .shortened) ?? "Muscles",
                      value: summary)
-        if draft.isCardioOnly {
-            WatchNote(text: "Cardio alone is not counted as gym or run. On iPhone it is under \(draft.iPhonePlace).")
-        }
         WatchPill(title: "Done", kind: .go, action: { dismiss() })
         WatchPill(title: "Log another", isEnabled: session.storageAvailable, action: session.startAnother)
     }
@@ -152,15 +148,9 @@ struct WatchSessionLogView: View {
                                 identifier: "watch.session.group.\(group.rawValue)") { session.toggle(group) }
             }
         }
-        WatchStepper(
-            title: "Minutes", value: draft.durationMinutes?.formatted() ?? "—",
-            canDecrease: draft.durationMinutes != nil,
-            canIncrease: (draft.durationMinutes ?? 0) < JarvisTrainingLimits.minutes.upperBound, isEnabled: canEdit,
-            decrease: { session.stepMinutes(up: false) }, increase: { session.stepMinutes(up: true) }
-        )
         if draft.muscleGroups.isEmpty { WatchNote(text: "Pick at least one muscle group.") }
         if draft.phase != .editing, let started = draft.startedAt {
-            WatchFactRow(label: "Session time", value: started.formatted(date: .abbreviated, time: .shortened))
+            WatchFactRow(label: "Time", value: started.formatted(date: .abbreviated, time: .shortened))
         }
         if draft.phase == .uncertain {
             WatchNote(text: "Save not confirmed. Retry saves it once, at this time. Check \(draft.iPhonePlace) on "
@@ -191,16 +181,13 @@ struct WatchSessionLogView: View {
         }
     }
 
-    private var summary: String {
-        let groups = draft.muscleGroups.map(\.title).joined(separator: ", ")
-        return draft.durationMinutes.map { "\(groups) · \($0) min" } ?? groups
-    }
+    private var summary: String { draft.muscleGroups.map(\.title).joined(separator: ", ") }
 }
 
 struct WatchLogSessionShortcut: View {
     var body: some View {
         NavigationLink(value: WatchRoute.logSession) {
-            WatchNewEntryLabel(title: "Log session")
+            WatchNewEntryLabel(title: "Log muscles")
         }.buttonStyle(.plain).accessibilityIdentifier("watch.logSession")
     }
 }

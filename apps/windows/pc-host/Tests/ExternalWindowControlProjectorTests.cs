@@ -500,6 +500,24 @@ public sealed class ExternalWindowControlProjectorTests
         Assert.Equal("stale", stale.Code);
     }
 
+    [Fact]
+    public void LegacyUiAutomationExecutor_HandsOverTheSnapshotWindowAndRefusesAReusedHandle()
+    {
+        var view = View("vscode", "9009", Control("1", "edit", "Draft", canClick: false, canType: true))
+            with { Identity = new WindowIdentity(9009, 7, 1) };
+        var provider = new SyntheticUiAutomationProvider(view);
+        var executor = new UiAutomationExecutor(provider);
+        var snapshot = executor.Observe(CancellationToken.None);
+
+        Assert.Equal(view.Identity, executor.EnsureCurrentWindow(snapshot.SnapshotId, CancellationToken.None));
+        Assert.True(executor.Act(snapshot.SnapshotId, 0, UiAutomationAction.Type, "x", confirmed: true, CancellationToken.None));
+        Assert.Equal(view.Identity, provider.Target);
+        snapshot = executor.Observe(CancellationToken.None);
+        provider.CurrentView = view with { Identity = view.Identity with { ProcessId = 8 } };
+        Assert.Equal("stale", Assert.Throws<UiAutomationRefusedException>(() =>
+            executor.EnsureCurrentWindow(snapshot.SnapshotId, CancellationToken.None)).Code);
+    }
+
     private static UiAutomationView View(string application, string windowId, params UiAutomationControl[] controls) =>
         new(application, windowId, controls);
 
@@ -531,6 +549,7 @@ public sealed class ExternalWindowControlProjectorTests
         public Action? OnObserve { get; set; }
         public int ObserveCalls { get; private set; }
         public int ActCalls { get; private set; }
+        public WindowIdentity Target { get; private set; }
 
         public UiAutomationView? Observe(CancellationToken cancellationToken)
         {
@@ -546,9 +565,12 @@ public sealed class ExternalWindowControlProjectorTests
             UiAutomationControl control,
             UiAutomationAction action,
             string? value,
-            CancellationToken cancellationToken)
+            WindowIdentity target,
+            CancellationToken cancellationToken,
+            Action? stillTargeted = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            Target = target;
             ActCalls++;
         }
     }

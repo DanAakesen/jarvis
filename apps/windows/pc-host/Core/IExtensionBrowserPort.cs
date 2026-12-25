@@ -7,7 +7,8 @@ public interface IExtensionBrowserPort
     bool IsConnected { get; }
     event Action<string>? TabRemoved;
 
-    Task OpenUrlAsync(string url, CancellationToken cancellationToken);
+    /// <summary>The id of the tab this open created, or null from an extension that does not report it.</summary>
+    Task<string?> OpenUrlAsync(string url, CancellationToken cancellationToken);
 
     Task<BrowserTabPage> ListTabsAsync(int offset, int limit, CancellationToken cancellationToken);
 

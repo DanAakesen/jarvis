@@ -21,6 +21,8 @@ struct VoiceFooter: View {
     @Binding var expandedWindow: Bool
     let onEnd: () -> Void
     var isOnPicture = false
+    /// The camera is shown: the voice actions are compact icons.
+    var isCompact = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -34,12 +36,14 @@ struct VoiceFooter: View {
                 hasEntered: hasEntered,
                 showsPlus: $showsPlus,
                 expandedWindow: $expandedWindow,
-                onEnd: onEnd
+                onEnd: onEnd,
+                isCompact: isCompact
             )
             VoiceTypedComposer(
                 model: model, language: language, fixtureMode: fixtureMode, isFocused: isTypedFocused
             )
         }
+        .environment(\.jarvisFloatsOverPicture, isOnPicture)
     }
 }
 
@@ -226,6 +230,7 @@ struct VoiceControlRow: View {
     @Binding var showsPlus: Bool
     @Binding var expandedWindow: Bool
     let onEnd: () -> Void
+    var isCompact = false
 
     var body: some View {
         HStack(spacing: VoiceDesign.controlGap) {
@@ -234,13 +239,18 @@ struct VoiceControlRow: View {
                 language: language,
                 isDimmed: showsPlus && model.callModel != .live,
                 allowsTouch: !fixtureMode || allowsCaptionsToggle,
-                expandedWindow: $expandedWindow
+                expandedWindow: $expandedWindow,
+                isCompact: isCompact
             )
-            VoiceMuteButton(model: model, language: language, allowsTouch: !fixtureMode)
-            VoiceAddButton(model: model, language: language, allowsTouch: !fixtureMode, showsPlus: $showsPlus)
+            VoiceMuteButton(model: model, language: language, allowsTouch: !fixtureMode, isCompact: isCompact)
+            VoiceAddButton(
+                model: model, language: language, allowsTouch: !fixtureMode, showsPlus: $showsPlus,
+                isCompact: isCompact
+            )
             VoiceEndButton(
                 title: JarvisVoiceLocalization.string(.end, language: language),
                 isEnabled: model.canEnd,
+                isCompact: isCompact,
                 action: onEnd
             )
             .allowsHitTesting(!fixtureMode)
@@ -271,6 +281,7 @@ private struct VoiceCaptionsButton: View {
     let isDimmed: Bool
     let allowsTouch: Bool
     @Binding var expandedWindow: Bool
+    let isCompact: Bool
 
     var body: some View {
         VoiceRoundButton(
@@ -280,7 +291,8 @@ private struct VoiceCaptionsButton: View {
             text: "CC",
             tone: model.isCaptionsEnabled ? .on : .normal,
             isEnabled: model.controlsLookLive,
-            identifier: "voice.captions"
+            identifier: "voice.captions",
+            isCompact: isCompact
         ) {
             if !model.isCaptionsEnabled && expandedWindow {
                 expandedWindow = false
@@ -296,6 +308,7 @@ private struct VoiceMuteButton: View {
     let model: VoiceScreenModel
     let language: JarvisAppLanguage
     let allowsTouch: Bool
+    let isCompact: Bool
 
     var body: some View {
         VoiceRoundButton(
@@ -303,7 +316,8 @@ private struct VoiceMuteButton: View {
             systemImage: model.isMuted ? "mic.slash.fill" : "mic.fill",
             tone: model.isMuted ? .caution : .normal,
             isEnabled: model.controlsLookLive,
-            identifier: "voice.mic"
+            identifier: "voice.mic",
+            isCompact: isCompact
         ) { Task { await model.toggleMute() } }
         .allowsHitTesting(allowsTouch)
     }
@@ -316,6 +330,7 @@ private struct VoiceAddButton: View {
     let language: JarvisAppLanguage
     let allowsTouch: Bool
     @Binding var showsPlus: Bool
+    let isCompact: Bool
 
     private var isLive: Bool { model.callModel == .live }
 
@@ -325,7 +340,8 @@ private struct VoiceAddButton: View {
             systemImage: isLive && showsPlus ? "xmark" : "plus",
             tone: showsPlus ? .on : .normal,
             isEnabled: model.controlsLookLive,
-            identifier: "voice.add"
+            identifier: "voice.add",
+            isCompact: isCompact
         ) { showsPlus.toggle() }
         .allowsHitTesting(allowsTouch)
         .popover(
@@ -334,7 +350,7 @@ private struct VoiceAddButton: View {
         ) {
             LiveVoicePlusMenu(model: model, language: language) { showsPlus = false }
                 .presentationCompactAdaptation(.popover)
-                .presentationBackground(design.palette.surfaceRaised) // design-guard: allow sheetChrome — the menu is a raised surface, not a sheet
+                .jarvisMenuSurface()
         }
         .onChange(of: model.isSessionActive) { _, active in
             if !active, isLive { showsPlus = false }

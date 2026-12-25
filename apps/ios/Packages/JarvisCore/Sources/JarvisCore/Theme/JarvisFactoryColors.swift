@@ -42,6 +42,13 @@ public struct JarvisFactoryColors: Equatable, Sendable {
 
     public func hex(_ role: JarvisFactoryColorRole) -> String { chosen[role] ?? role.defaultHex }
 
+    /// What the app draws for a stored colour in `mode`; the stored value itself does not change.
+    public static func shownHex(_ hex: String, mode: JarvisThemeMode) -> String {
+        guard let tone = PaletteTone(hex: hex) else { return hex }
+        let rgb = mode == .light ? tone.light : tone.dark
+        return JarvisRGBA(red: rgb.r, green: rgb.g, blue: rgb.b).hex
+    }
+
     /// The nulls that put these five, and nothing else, back to their defaults.
     public static var resetFields: [String: JarvisSettingsValue] {
         Dictionary(uniqueKeysWithValues: JarvisFactoryColorRole.allCases.map { ($0.settingKey, .null) })

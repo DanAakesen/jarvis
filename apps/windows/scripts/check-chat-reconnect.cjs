@@ -70,19 +70,14 @@ const check = async()=>{
  await until(()=>chat.busy&&chat.state.messages.at(-1)?.text==="Partial");
  if(chat.status!=="Checking the notes.")throw Error("Live progress was lost or duplicated in the reply");
  if(chat.foreignTurn!=="10"||chat.runningTurn?.id!=="10"||chat.runningTurn.own)throw Error("The other device's reply was not recognised");
- // Enter/Send never turns unrelated text into a correction of a reply this app only follows.
- chat.dispatch({type:"send",text:chat.state.draft});
- await until(()=>chat.error.startsWith("A reply is still running"));
- if(/another device|waits/i.test(chat.error))throw Error("The refusal claims more than is known");
- if(steers.length||sent||chat.state.draft!=="Keep this sample")throw Error("Plain Send steered or posted a reply from another device");
+ // One Send adds the words to the reply this app only follows, naming that exact reply; typing while it is in flight is kept.
  chat.dispatch({type:"draft",text:"Keep this sample, then more"});
  await until(()=>chat.state.draft==="Keep this sample, then more");
- if(steers.length||sent)throw Error("Typing after the notice posted something");
- // Dan chooses that exact reply; typing while it is in flight is kept.
+ if(steers.length||sent)throw Error("Typing posted something");
  let release;hold=new Promise(r=>{release=r;});
- chat.steerReply(chat.runningTurn.id);
+ chat.dispatch({type:"send",text:chat.state.draft});
  await until(()=>steers.length===1);
- if(steers[0].text!=="Keep this sample, then more"||steers[0].explicit!=="10")throw Error("Explicit steer did not name the exact reply");
+ if(sent||steers[0].text!=="Keep this sample, then more"||steers[0].explicit!=="10")throw Error("Send did not add to the exact reply");
  chat.dispatch({type:"draft",text:"Typed later"});
  await until(()=>chat.state.draft==="Typed later");
  release();hold=null;

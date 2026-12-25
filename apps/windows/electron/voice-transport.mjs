@@ -230,8 +230,10 @@ let captured,wire,connected=false,micActive=false;
     const tab=shown(offered.context),context=offered.context;offered=undefined;
     // A late answer cannot show a share Dan has since moved away from or ended: its grant must still be live and held.
     if(event.applied){notify("windows-share",{tab:tab&&bound===context&&origins.liveGrant?.(context.capture)===context.grant?tab:null});return;}
-    // Not offered again by itself (it would be refused again), but by Dan's next change of focus or share.
-    if(bound===context)bound={...bound,refused:true};
+    // The server ended any grant it refused: the tab gets a new one, so no later turn names the old one. Not offered
+    // again by itself (it would be refused again), but by Dan's next change of focus or share.
+    if(context.grant)revokeShare(context.tabId,context.grant);
+    if(bound===context)bound={...bound,grant:undefined,refused:true};
     if(tab)notify("windows-share",{tab:null,refused:true});
   }
   async function open(id){
@@ -334,7 +336,9 @@ let captured,wire,connected=false,micActive=false;
       if(e.code===1008){finish("failed",optIn?briefingVoiceRefusals.unavailable:"Voice authorization failed. Check your account.");return;}
       // A call about one Home message never reconnects: its reference was used or never sent, and it is never replayed.
       if(optIn){finish("failed",briefingVoiceRefusals.interrupted);return;}
-      // No server holds the tab now; the next connection's binding decides what shows.
+      // No server holds the tab now, and it has ended this connection's grants: the next binding, Voice's or Chat's, needs
+      // a new one, and decides what shows.
+      revokeHeld();
       notify("windows-share",{tab:null});
       reconnect(id);
     });

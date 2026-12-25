@@ -135,6 +135,7 @@ struct WorkspacesView: View {
         .padding(.trailing, query.isEmpty ? WorkspacesMetrics.contentInset : 4)
         .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
         .jarvisGlassSurface()
+        .jarvisFloatingBackdrop(Capsule())
         .padding(.horizontal, WorkspacesMetrics.contentInset)
         .padding(.bottom, theme.spacing.large / 2)
     }

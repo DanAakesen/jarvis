@@ -3,12 +3,17 @@ import SwiftUI
 import WidgetKit
 
 private func stepsDescription(_ data: JarvisGymWidgetData, language: JarvisAppLanguage) -> String {
-    "\(JarvisWidgetCopy.steps.text(language: language)): \(data.dailySteps.map(String.init).joined(separator: ", ")). "
-        + JarvisWidgetFormat.ofGoal(data.stepGoal, language: language)
+    let steps = "\(JarvisWidgetCopy.steps.text(language: language)): \(data.dailySteps.map(String.init).joined(separator: ", "))"
+    guard let goal = data.stepTarget else { return steps }
+    return "\(steps). \(JarvisWidgetFormat.ofGoal(goal, language: language))"
 }
 
-private func lifts(_ data: JarvisGymWidgetData) -> String { "\(data.liftsDone)/\(data.liftsTarget)" }
-private func runs(_ data: JarvisGymWidgetData) -> String { "\(data.runsDone)/\(data.runsTarget)" }
+private func lifts(_ data: JarvisGymWidgetData) -> String {
+    JarvisWidgetFormat.progress(data.liftsDone, of: data.liftsTarget)
+}
+private func runs(_ data: JarvisGymWidgetData) -> String {
+    JarvisWidgetFormat.progress(data.runsDone, of: data.runsTarget)
+}
 
 /// Steps (small): today's count with the goal, and the week as bars.
 struct JarvisGymStepsWidgetView: View {
@@ -20,7 +25,7 @@ struct JarvisGymStepsWidgetView: View {
             VStack(alignment: .leading, spacing: 6) {
                 JarvisWidgetHeader(
                     title: JarvisWidgetCopy.steps.text(language: language),
-                    trailing: JarvisWidgetFormat.ofGoal(data.stepGoal, language: language)
+                    trailing: data.stepTarget.map { JarvisWidgetFormat.ofGoal($0, language: language) }
                 )
                 Text(JarvisWidgetFormat.count(data.stepsToday, language: language))
                     .font(JarvisWidgetType.text(30, .semibold))
@@ -55,7 +60,7 @@ struct JarvisGymWorkoutsWidgetView: View {
                     trailing: JarvisWidgetCopy.thisWeek.text(language: language)
                 )
                 Spacer(minLength: 0)
-                Text("\(data.workoutsDone)/\(data.workoutsTarget)")
+                Text(JarvisWidgetFormat.progress(data.workoutsDone, of: data.workoutsTarget))
                     .font(JarvisWidgetType.text(30, .semibold))
                     .tracking(-0.6)
                     .foregroundStyle(JarvisWidgetTone.ink)
@@ -65,7 +70,7 @@ struct JarvisGymWorkoutsWidgetView: View {
                 JarvisWidgetWeekDots(
                     trained: data.trainedDays,
                     labels: JarvisWidgetFormat.dayLetters(endingOn: data.lastDay, language: language),
-                    accessibilityText: "\(JarvisWidgetCopy.workouts.text(language: language)) \(data.workoutsDone)/\(data.workoutsTarget) \(JarvisWidgetCopy.thisWeek.text(language: language))"
+                    accessibilityText: "\(JarvisWidgetCopy.workouts.text(language: language)) \(JarvisWidgetFormat.progress(data.workoutsDone, of: data.workoutsTarget)) \(JarvisWidgetCopy.thisWeek.text(language: language))"
                 )
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -187,7 +192,7 @@ struct JarvisGymLargeWidgetView: View {
             VStack(alignment: .leading, spacing: 10) {
                 JarvisWidgetHeader(
                     title: JarvisWidgetCopy.displayNameGym.text(language: language),
-                    trailing: JarvisWidgetFormat.ofGoal(data.stepGoal, language: language)
+                    trailing: data.stepTarget.map { JarvisWidgetFormat.ofGoal($0, language: language) }
                 )
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(JarvisWidgetFormat.count(data.averageSteps, language: language))

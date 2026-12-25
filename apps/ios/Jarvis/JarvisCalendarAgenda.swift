@@ -144,7 +144,10 @@ struct JarvisCalendarAgenda: View {
             }
             .padding(.horizontal, theme.spacing.small)
             .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
-            .background(colour.mix(with: palette.surface, by: 1 - JarvisCalendarMetrics.blockMix), in: shape)
+            .background(
+                JarvisSurfaceStyle(color: colour.mix(with: palette.surface, by: 1 - JarvisCalendarMetrics.blockMix)),
+                in: shape
+            )
             .contentShape(shape)
         }
         .buttonStyle(.plain)

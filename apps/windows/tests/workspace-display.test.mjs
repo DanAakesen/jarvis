@@ -643,7 +643,7 @@ test("only a delivered, unexpired command may receive a receipt on its originati
 });
 
 import { isWorkspaceSnapshot } from "@jarvis/contracts";
-import { createWorkspaceControl, railItems, recordEdit, renameEdit, sideChatControlLabel, statusItems, workspacePage } from "../src/control/workspace-control.mjs";
+import { backItems, createWorkspaceControl, railItems, recordEdit, renameEdit, sideChatControlLabel, statusItems, workspacePage } from "../src/control/workspace-control.mjs";
 
 const counter = () => { let n = 0; return () => "id" + ++n; };
 const token = /^[A-Za-z0-9_-]{1,64}$/;
@@ -768,6 +768,26 @@ test("the desktop rail offers Search, full Chat, Tasks and Proactive after the p
   surface = "home"; control.setSurface("widget"); rail();
   assert.deepEqual(control.context().targets, []);
   assert.equal(opened.length, 3);
+});
+
+test("the title bar's Back is a choice naming the page before, done once that page has drawn and refused mid-edit", async () => {
+  const control = createWorkspaceControl({ id: counter() });
+  control.setAccount("owner@example.test"); control.setSurface("calendar");
+  control.publish("rail", railItems("calendar", () => {}));
+  const rail = control.context().targets.map(entry => entry.label);
+  control.publish("back", backItems(undefined, undefined, () => {}));
+  assert.deepEqual(control.context().targets.map(entry => entry.label), rail, "nothing to go back to on the first page");
+  assert.equal(backItems("chat", "Chat", () => {})[0].label, "Back to full Chat page in Jarvis");
+  let went = 0;
+  control.publish("back", backItems("tasks", "Tasks", () => { went++; }));
+  const now = control.context(), back = now.targets.at(-1);
+  assert.deepEqual(now.targets.map(entry => entry.label), [...rail, "Back to Tasks page in Jarvis"], "the other choices keep their places");
+  const command = { revision: now.revision, ref: back.ref, action: "select" };
+  assert.match(await control.execute(command, { valid: () => true, wait: async () => {}, dirty: () => true }), /Finish the current edit/);
+  assert.equal(went, 0);
+  const draws = [() => control.setSurface("tasks"), () => tasksPage(control)];
+  assert.equal(await control.execute(command, { valid: () => true, wait: async () => draws.shift()() }), "");
+  assert.equal(went, 1); assert.equal(draws.length, 0);
 });
 
 test("full Chat and Search rail actions confirm actual destinations, active call from Home with beside open, and knowledge alias", async () => {

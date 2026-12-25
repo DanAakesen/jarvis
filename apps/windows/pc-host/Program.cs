@@ -5,11 +5,14 @@ using Jarvis.PcHost.Core;
 
 namespace Jarvis.PcHost;
 
-// The part of the Jarvis desktop app that acts on the PC. The executors beside this file are the PC bridge's,
-// moved here unchanged; this file replaces only the bridge's own connection to the backend. The Electron main
+// The part of the Jarvis desktop app that acts on the PC. The executors beside this file started as the PC
+// bridge's; this file replaces the bridge's own connection to the backend. The Electron main
 // process starts this program and talks to it in JSON lines on stdin and stdout:
-//   in   {"type":"command","id","command","arguments"}   one of the 18 PC commands; they run one at a time
-//        {"type":"cancel","id"}                          drops a command that has not started
+//   in   {"type":"command","id","command","arguments"}   one of the 18 PC commands; they take effect in arrival
+//                                                        order, except that app opens and web pages start
+//                                                        together, and clipboard and volume do not wait for them.
+//                                                        "windowIdentity": true asks for window ids in results
+//        {"type":"cancel","id"}                          stops a queued or running command before its next effect
 //        {"type":"settings","controlPaused","chrome","wakeWord","wakeWordModelPath"}
 //        {"type":"voice_state","active"}                 the wake word listener releases the microphone
 //   out  {"id","type":"result","result"} or {"id","type":"error","error"}
@@ -49,7 +52,7 @@ sealed class HostContext : ApplicationContext
     private readonly SemaphoreSlim _writing = new(1, 1);
     private readonly System.Threading.Channels.Channel<BridgeCommand> _queue =
         System.Threading.Channels.Channel.CreateBounded<BridgeCommand>(16);
-    private readonly HashSet<string> _cancelled = [];
+    private readonly CommandCancellations _cancellations;
     private readonly NativeMessagingBrowserPort _extension = new();
     private readonly BrowserExecutor _browser;
     private readonly WindowsCommandExecutor _commands;
@@ -63,10 +66,13 @@ sealed class HostContext : ApplicationContext
     {
         _dispatcher.CreateControl();
         _ = _dispatcher.Handle;
+        _cancellations = new CommandCancellations(_stopping.Token);
         var keyboard = new KeyboardExecutor(new WindowsKeyboardProvider());
         _browser = new BrowserExecutor(() => _chrome, WindowsCommandExecutor.ReadActiveWindowTitle,
-            extensionPort: _extension, keyboardExecutor: keyboard);
+            extensionPort: _extension, keyboardExecutor: keyboard,
+            focusedWindow: WindowsCommandExecutor.IdentifyForeground);
         _commands = new WindowsCommandExecutor(keyboard, _dispatcher);
+        _ = Task.Run(_commands.WarmInstalledApps);
         _ = Task.Run(ReadAsync);
         _ = Task.Run(WorkAsync);
         _ = Task.Run(WatchAsync);
@@ -114,11 +120,15 @@ sealed class HostContext : ApplicationContext
             case "command":
                 var command = JsonSerializer.Deserialize<BridgeCommand>(line, Json);
                 if (command is null || !Guid.TryParse(command.Id, out _)) return;
-                if (!_queue.Writer.TryWrite(command)) _ = WriteAsync(Failure(command.Id, "failed"));
+                if (!_cancellations.Add(command.Id)) return;
+                if (!_queue.Writer.TryWrite(command))
+                {
+                    _cancellations.Remove(command.Id);
+                    _ = WriteAsync(Failure(command.Id, "failed"));
+                }
                 break;
             case "cancel":
-                var id = root.GetProperty("id").GetString();
-                if (id is not null) lock (_cancelled) { if (_cancelled.Count < 64) _cancelled.Add(id); }
+                if (root.GetProperty("id").GetString() is { } id) _cancellations.Cancel(id);
                 break;
             case "settings":
                 _paused = root.GetProperty("controlPaused").GetBoolean();
@@ -134,22 +144,26 @@ sealed class HostContext : ApplicationContext
         }
     }
 
-    // One command at a time, in the order they arrived, so a snapshot is never invalidated by a parallel command.
+    // In the order they arrived, so a snapshot is never invalidated by a parallel command. CommandOrder says
+    // which few may overlap.
     private async Task WorkAsync()
     {
+        var order = new CommandOrder();
         try
         {
             await foreach (var command in _queue.Reader.ReadAllAsync(_stopping.Token).ConfigureAwait(false))
-                await RunAsync(command).ConfigureAwait(false);
+                await order.NextAsync(CommandOrder.LaneFor(command, _chrome && _extension.IsConnected),
+                    turn => RunAsync(command, turn)).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
     }
 
-    private async Task RunAsync(BridgeCommand command)
+    private async Task RunAsync(BridgeCommand command, CommandTurn turn)
     {
         try
         {
-            lock (_cancelled) { if (_cancelled.Remove(command.Id)) return; }
+            var cancelled = _cancellations.Start(command.Id, TimeSpan.FromSeconds(14));
+            if (cancelled.IsCancellationRequested) return;
             object response;
             try
             {
@@ -157,30 +171,29 @@ sealed class HostContext : ApplicationContext
                     throw new CommandRefusedException("not_allowed");
                 if (_paused && CommandPolicy.IsControlAction(command.Command))
                     throw new CommandRefusedException("paused");
-                using var limit = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
-                limit.CancelAfter(TimeSpan.FromSeconds(14));
                 object value;
                 if (command.Command == "open_url")
                 {
-                    value = await _browser.OpenUrlAsync(command.Arguments.GetProperty("url").GetString()!,
-                        _commands.OpenUrlInDefaultBrowser, limit.Token).ConfigureAwait(false);
                     // Chrome cannot take the foreground from the background; bring it forward.
-                    _ = Task.Run(async () =>
-                    {
-                        await Task.Delay(300).ConfigureAwait(false);
-                        WindowsCommandExecutor.BringChromeToFront();
-                    });
+                    value = await _commands.OpenInBrowserAsync(
+                        () => _browser.OpenUrlAsync(command.Arguments.GetProperty("url").GetString()!,
+                            _commands.OpenUrlInDefaultBrowser, cancelled),
+                        cancelled, command.TabIdentity, turn with { Paused = () => _paused }).ConfigureAwait(false);
                 }
                 else if (command.Command.StartsWith("browser_", StringComparison.Ordinal))
                 {
                     if (!_chrome) throw new CommandRefusedException("browser_off");
                     // Chrome is reached through the extension only; the bridge's debugging-port route is not kept.
                     if (!_extension.IsConnected) throw new CommandRefusedException("not_found");
-                    value = await _browser.ExecuteAsync(command, limit.Token).ConfigureAwait(false);
+                    value = await _browser.ExecuteAsync(command, cancelled).ConfigureAwait(false);
                 }
                 else
                 {
-                    value = await _commands.ExecuteAsync(command, limit.Token).ConfigureAwait(false);
+                    value = await _commands.ExecuteAsync(command, cancelled, turn with { Paused = () => _paused })
+                        .ConfigureAwait(false);
+                    if (command.TabIdentity && command.Command is "open_app" or "focus_window")
+                        value = await _commands.NameShownTabAsync(value, _browser.ShownTabIdAsync, cancelled)
+                            .ConfigureAwait(false);
                 }
                 response = new BridgeResponse(command.Id, "result", value);
             }
@@ -192,6 +205,7 @@ sealed class HostContext : ApplicationContext
             await WriteAsync(response).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
+        finally { _cancellations.Remove(command.Id); }
     }
 
     private static BridgeResponse Failure(string id, string code) => new(id, "error", Error: code);

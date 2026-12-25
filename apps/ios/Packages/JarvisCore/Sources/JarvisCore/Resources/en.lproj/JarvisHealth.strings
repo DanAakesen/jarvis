@@ -79,7 +79,7 @@
 "health.overview" = "Overview";
 "health.log" = "Log";
 "health.logLift" = "Log lift";
-"health.logWorkout" = "Log workout";
+"health.logWorkout" = "Log muscles";
 "health.newWorkout" = "New workout";
 "health.workoutType" = "Type";
 "health.workoutDuration" = "Duration (min)";
@@ -90,6 +90,7 @@
 "health.workoutType.legsCore" = "Legs + core";
 "health.workoutType.cardio" = "Cardio";
 "health.workoutType.other" = "Other";
+"health.workoutType.unverifiedStrength" = "Gym · type unknown";
 "health.deepSleep" = "Deep";
 "health.remSleep" = "REM";
 "health.lightSleep" = "Light";

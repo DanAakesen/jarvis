@@ -230,6 +230,30 @@ public struct VoiceStageLayout: Equatable, Sendable {
                      orbBlur: 0, windowTop: 0, windowHeight: 0, showsCaptions: showsCaptions)
     }
 
+    /// The largest orb under the small camera preview (the approved 276 pt canvas drawn at 88 %).
+    public static let underPreviewOrbDiameter = 243.0
+
+    /// The stage while the small camera preview is up: the orb starts under the preview and shrinks as far as it must
+    /// (down to `minimumOrbDiameterWithWindow`), so the video covers neither the orb, the state line nor the captions.
+    /// `previewBottom` is measured from the top of the safe area, `availableHeight` from the top of the column to the
+    /// top of the controls.
+    public static func underPreview(
+        previewBottom: Double,
+        availableHeight: Double,
+        maximumOrbDiameter: Double,
+        stateLineHeight: Double = stateHeight,
+        compactCaptionsMinimumHeight: Double = compactCaptionsMinHeight
+    ) -> VoiceStageLayout {
+        let top = max(0, previewBottom - columnTopInset) + columnGap
+        let state = max(stateHeight, stateLineHeight)
+        let captionsFloor = max(compactCaptionsMinHeight, compactCaptionsMinimumHeight)
+        let ceiling = min(underPreviewOrbDiameter, max(0, maximumOrbDiameter))
+        let room = availableHeight - top - columnGap - state - stateToCaptionsGap - captionsFloor
+        let diameter = max(min(minimumOrbDiameterWithWindow, ceiling), min(ceiling, room))
+        return .init(orbDiameter: diameter, orbTopMargin: top, orbBottomMargin: 0, orbOpacity: 1, orbBlur: 0,
+                     windowTop: 0, windowHeight: 0)
+    }
+
     /// Captions on: the orb is 320 pt; a window covers it and the orb dims to 16 % with a 1.5 pt blur while it keeps
     /// moving. Captions off: the orb grows to 340 pt; with a window it moves up and shrinks to 216 pt, undimmed, and
     /// the window starts below it.

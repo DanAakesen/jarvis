@@ -133,6 +133,7 @@ public enum JarvisHealthLocalizationKey: String, CaseIterable, Sendable {
     case workoutLegsCore = "health.workoutType.legsCore"
     case workoutCardio = "health.workoutType.cardio"
     case workoutOther = "health.workoutType.other"
+    case workoutUnverifiedStrength = "health.workoutType.unverifiedStrength"
     case deepSleep = "health.deepSleep"
     case remSleep = "health.remSleep"
     case lightSleep = "health.lightSleep"
@@ -177,7 +178,7 @@ public enum JarvisHealthLocalization {
         case "flexibility", "19", "healthkit19", "rawvalue19": key = .workoutFlexibility
         case "mixedcardio", "73", "healthkit73", "rawvalue73": key = .workoutMixedCardio
         case "jumprope", "65", "healthkit65", "rawvalue65": key = .workoutJumpRope
-        case "gym", "gymworkout", "gymsession", "strength", "strengthtraining", "weighttraining", "weightlifting": key = .gym
+        case _ where JarvisHealthLogic.genericStrengthLabels.contains(normalized): key = .gym
         default: key = .workout
         }
         return string(key, language: language)

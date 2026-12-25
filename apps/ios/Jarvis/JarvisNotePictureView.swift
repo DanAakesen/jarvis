@@ -90,7 +90,7 @@ struct JarvisNotePictureView: View {
                     .resizable()
                     .scaledToFit()
                     .frame(maxWidth: .infinity, maxHeight: Self.maximumHeight)
-                    .background(design.palette.surfaceSunken)
+                    .background(design.palette.surfaceSunken) // design-guard: allow opaqueSurfaceFill — picture letterbox
             }
             .buttonStyle(.plain)
             .disabled(opening)
@@ -99,7 +99,7 @@ struct JarvisNotePictureView: View {
             .contextMenu { menu(image) }
         case .failed:
             ZStack(alignment: .bottomLeading) {
-                design.palette.surfaceSunken
+                design.palette.surfaceSunken // design-guard: allow opaqueSurfaceFill — picture placeholder
                 JarvisIcon(systemName: "photo")
                     .font(JarvisFont.font(size: 22))
                     .foregroundStyle(design.palette.inkFaint)

@@ -51,6 +51,8 @@ struct ContentView: View {
     @State private var usageOpensLiveCheck = false
     /// A quick action from Home waiting for its page; the page clears it.
     @State private var quickAction: JarvisQuickAction?
+    @State private var requestedHealthTab: JarvisHealthTab?
+    @State private var healthEnergyRevision = 0
     @State private var pendingNotePath: String?
     @State private var pendingSettingsPage: JarvisSettingsPageID?
     @State private var healthClient: JarvisHealthClient?
@@ -247,8 +249,11 @@ struct ContentView: View {
         }
         .task(id: scenePhase == .active ? navigation.currentDestination : nil) {
             guard scenePhase == .active, !fixtureMode, let healthClient,
-                  [.chat, .voice, .health].contains(navigation.currentDestination) else { return }
-            await healthSyncModel.syncTodaysActiveEnergy(client: healthClient)
+                  [.today, .chat, .voice, .health].contains(navigation.currentDestination) else { return }
+            if await healthSyncModel.syncTodaysActiveEnergy(client: healthClient) {
+                healthEnergyRevision += 1
+                if navigation.currentDestination == .today { await todayModel.refreshEnergy() }
+            }
         }
         .onDisappear { workspaceRuntime.resetSession() }
         .onChange(of: navigation.currentDestination, initial: true) { _, destination in
@@ -443,7 +448,7 @@ struct ContentView: View {
                     .accessibilityHidden(navigation.isSidebarOpen)
                 }
                 // A call that stopped while minimised leaves its notice in the bar's place, and a Live call that
-                // opened and ended leaves its usage check beside it.
+                // ended on a fault leaves its usage check beside it.
                 if ![.chat, .today, .voice].contains(navigation.currentDestination)
                     && (voiceModel.stoppedWhileMinimized || voiceModel.liveUsageCheckOffered) {
                     VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
@@ -608,7 +613,11 @@ struct ContentView: View {
                 onQuickAction: openQuickAction,
                 factoryClient: factoryClient,
                 delivery: sessionDependencies.delivery,
-                onOpenFactory: { navigate(to: .softwareFactory) }
+                onOpenFactory: { navigate(to: .softwareFactory) },
+                onOpenHealth: {
+                    requestedHealthTab = $0
+                    navigate(to: .health)
+                }
             )
         } else if destination == .calendar {
             JarvisCalendarPage(
@@ -652,13 +661,15 @@ struct ContentView: View {
                 now: fixtureMode ? JarvisHealthPreview.now : Date(),
                 presentNewLiftAfterLoading: healthScreenshotState == "newlift",
                 gymModel: todayModel,
+                energyRevision: healthEnergyRevision,
                 onSyncAppleHealth: refreshAppleHealth,
                 onSyncScale: healthSyncModel.syncTodaysScale,
                 onMealPhoto: { photo in
                     chatHandoff = JarvisChatHandoff(text: "", mealPhoto: photo)
                     navigate(to: .chat)
                 },
-                quickAction: $quickAction
+                quickAction: $quickAction,
+                requestedTab: $requestedHealthTab
             )
         } else if destination == .usage {
             JarvisUsageArea(
@@ -897,6 +908,7 @@ struct ContentView: View {
         }
         if previous == .proactive && destination != .proactive { proactiveSelectedTab = .log }
         if previous == .usage && destination != .usage { usageOpensLiveCheck = false }
+        if previous == .health && destination != .health { requestedHealthTab = nil }
         if destination == .voice {
             // Content Jarvis presented while a session was minimised carries over into the panel; a new session
             // drops stale content when it starts (VoiceScreenView).

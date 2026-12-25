@@ -87,7 +87,9 @@ struct WatchHealthList: View {
             HStack(spacing: WatchDesignMetrics.gap) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(WatchTraining.name(row)).watchType(.rowTitle).foregroundStyle(WatchColor.ink).lineLimit(2)
-                    if let seconds = row["duration_seconds"]?.numberValue {
+                    if WatchTraining.isMuscleRow(row) {
+                        Text("Muscles logged").watchType(.small).foregroundStyle(WatchColor.inkMuted)
+                    } else if let seconds = row["duration_seconds"]?.numberValue {
                         Text("\(Int(seconds / 60)) min").watchType(.small).foregroundStyle(WatchColor.inkMuted)
                     }
                 }
@@ -150,7 +152,8 @@ struct WatchWorkoutDetail: View {
                 Text(WatchTraining.name(row))
                     .watchType(.headline).foregroundStyle(WatchColor.ink)
                 if let start = row["start_at"]?.stringValue ?? row["workout_date"]?.stringValue {
-                    WatchFactRow(label: "Started", value: JarvisHealthLocalization.formattedDateTime(start, language: .en))
+                    WatchFactRow(label: WatchTraining.isMuscleRow(row) ? "Logged" : "Started",
+                                 value: JarvisHealthLocalization.formattedDateTime(start, language: .en))
                 }
                 if let seconds = row["duration_seconds"]?.numberValue {
                     WatchFactRow(label: "Duration", value: "\(Int(seconds / 60)) min")
@@ -168,7 +171,7 @@ struct WatchWorkoutDetail: View {
             .padding(.bottom, WatchDesignMetrics.pagePadding)
         }
         .background(WatchColor.ground)
-        .navigationTitle("Workout")
+        .navigationTitle(WatchTraining.isMuscleRow(row) ? "Muscles" : "Workout")
         .navigationBarTitleDisplayMode(.inline)
         .watchDismissOnSignOut()
     }

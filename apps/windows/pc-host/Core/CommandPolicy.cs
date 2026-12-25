@@ -17,7 +17,9 @@ public static class CommandPolicy
                 arguments.TryGetProperty("url", out var url) &&
                 url.ValueKind == JsonValueKind.String &&
                 TryNormalizeUrl(url.GetString(), out _),
-            "open_app" => HasOnly(arguments, "app") &&
+            "open_app" => (HasOnly(arguments, "app") ||
+                    HasOnly(arguments, new[] { "app", "newDocument" }) &&
+                    arguments.GetProperty("newDocument").ValueKind is JsonValueKind.True or JsonValueKind.False) &&
                 arguments.TryGetProperty("app", out var app) &&
                 app.ValueKind == JsonValueKind.String &&
                 HasBoundedString(arguments, "app", 128),
@@ -41,7 +43,8 @@ public static class CommandPolicy
             "focus_window" => HasOnly(arguments, "title") &&
                 arguments.TryGetProperty("title", out var title) &&
                 title.ValueKind == JsonValueKind.String &&
-                IsWindowTitle(title.GetString()),
+                IsWindowTitle(title.GetString()) ||
+                IsWindowReference(arguments),
             "browser_tabs" => !arguments.EnumerateObject().Any() ||
                 (HasOnly(arguments, "offset") &&
                  arguments.TryGetProperty("offset", out var offset) &&
@@ -50,9 +53,9 @@ public static class CommandPolicy
                 arguments.TryGetProperty("tabId", out var tabId) &&
                 IsTabId(tabId),
             "browser_act" => IsBrowserAction(arguments),
-            "uia_snapshot" => !arguments.EnumerateObject().Any(),
+            "uia_snapshot" => !arguments.EnumerateObject().Any() || IsWindowReference(arguments),
             "uia_act" => IsUiAutomationAction(arguments),
-            "window_capture" => !arguments.EnumerateObject().Any(),
+            "window_capture" => !arguments.EnumerateObject().Any() || IsWindowReference(arguments),
             "click_point" => IsPointAction(arguments, "click"),
             "scroll_point" => IsPointAction(arguments, "scroll"),
             "clipboard_read" => !arguments.EnumerateObject().Any(),
@@ -72,6 +75,12 @@ public static class CommandPolicy
         value is not null &&
         !value.Contains('\0') &&
         Encoding.UTF8.GetByteCount(value) <= MaxClipboardTextBytes;
+
+    private static bool IsWindowReference(JsonElement arguments) =>
+        HasOnly(arguments, "windowId") &&
+        arguments.TryGetProperty("windowId", out var windowId) &&
+        windowId.ValueKind == JsonValueKind.String &&
+        Guid.TryParseExact(windowId.GetString(), "D", out _);
 
     private static bool IsPointAction(JsonElement arguments, string action)
     {
@@ -215,11 +224,12 @@ public static class CommandPolicy
             "click" => HasOnly(arguments, common.Append("confirmed").ToArray()) &&
                 arguments.TryGetProperty("confirmed", out var confirmed) &&
                 (confirmed.ValueKind is JsonValueKind.True or JsonValueKind.False),
+            // Line breaks pass here; the executor takes them only into a new document's own editor.
             "type" => HasOnly(arguments, common.Append("text").Append("confirmed").ToArray()) &&
                 arguments.TryGetProperty("confirmed", out var confirmed) &&
                 (confirmed.ValueKind is JsonValueKind.True or JsonValueKind.False) &&
-                HasBoundedString(arguments, "text", 4_096) &&
-                UiAutomationPolicy.IsSafeText(arguments.GetProperty("text").GetString()!),
+                HasBoundedString(arguments, "text", 4_096, lineBreaks: true) &&
+                UiAutomationPolicy.IsSafeText(arguments.GetProperty("text").GetString()!, lineBreaks: true),
             "scroll_up" or "scroll_down" => HasOnly(arguments, common),
             _ => false,
         };
@@ -329,13 +339,14 @@ public static class CommandPolicy
         value.TryGetProperty(property, out var item) &&
         item.ValueKind is JsonValueKind.True or JsonValueKind.False;
 
-    private static bool HasBoundedString(JsonElement value, string property, int maximum, bool allowEmpty = false) =>
+    private static bool HasBoundedString(
+        JsonElement value, string property, int maximum, bool allowEmpty = false, bool lineBreaks = false) =>
         value.TryGetProperty(property, out var item) &&
         item.ValueKind == JsonValueKind.String &&
         item.GetString() is { } text &&
         text.Length <= maximum &&
         (allowEmpty || !string.IsNullOrWhiteSpace(text)) &&
-        !text.Any(char.IsControl);
+        !text.Any(character => char.IsControl(character) && !(lineBreaks && character is '\r' or '\n'));
 
     public static bool TryNormalizeUrl(string? value, out string normalized)
     {

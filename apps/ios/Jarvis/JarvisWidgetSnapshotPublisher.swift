@@ -156,17 +156,26 @@ final class JarvisWidgetSnapshotPublisher {
             let since = calendar.date(byAdding: .weekOfYear, value: -(JarvisWidgetSnapshot.days - 1), to: weekStart) ?? weekStart
             let steps = try await JarvisHealthKitStepsSource().steps(now: now, days: JarvisWidgetSnapshot.days)
             let workouts = try await Self.workouts(since: since)
-            let targets = try? await healthClient?.trainingTargets().targets
+            let targets = await trainingTargets()?.targets
             return .success(JarvisWidgetBuilder.gym(
                 now: now, calendar: calendar,
                 dailySteps: steps.daily, workouts: workouts,
-                stepGoal: Int(targets?.dailySteps ?? 8_000),
+                stepGoal: Int(targets?.dailySteps ?? 0),
                 liftTarget: Int(targets?.gymSessionsPerWeek ?? 0),
                 runTarget: Int(targets?.runSessionsPerWeek ?? 0)
             ))
         } catch {
             return .failure(error)
         }
+    }
+
+    /// The training targets from Settings, shared with Health; the last read is kept while offline. Zero means unset.
+    private func trainingTargets() async -> JarvisHealthTargets? {
+        guard let healthClient else { return nil }
+        let repository: JarvisRepository<JarvisHealthTargets> = await JarvisAppCache.repository(
+            .health, scope: "training-targets"
+        ) { try await healthClient.fetchTrainingTargets(validator: $0) }
+        return await repository.resolve().value
     }
 
     /// Use the same metric catalogue and scale history as Health, including imported weight aliases.
@@ -284,7 +293,7 @@ final class JarvisWidgetSnapshotPublisher {
                     let kind: JarvisWidgetWorkout.Kind
                     switch workout.workoutActivityType {
                     case .running: kind = .run
-                    case .traditionalStrengthTraining, .functionalStrengthTraining: kind = .lift
+                    case .traditionalStrengthTraining: kind = .lift
                     default: kind = .other
                     }
                     let kilometers = HKQuantityType.quantityType(forIdentifier: .distanceWalkingRunning)

@@ -2,7 +2,9 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type ComponentType
 import { ArrowLeft, ArrowRight, ChatCircleDots, SidebarSimple, CheckCircle, Globe, MagnifyingGlass, NotePencil, Palette, Plus } from "@phosphor-icons/react";
 import { IconButton } from "../design/Buttons";
 import { formatDate, type Library } from "../library/useLibrary";
-import { destinations, type Destination } from "./DesktopNavigation";
+import { useControl, useControlPart } from "../control/useWorkspaceControl";
+import { backItems } from "../control/workspace-control.mjs";
+import { destinations, navigationLabel, type Destination } from "./DesktopNavigation";
 
 type Row = { id: string; group: "Go to" | "Tasks" | "Notes" | "Actions"; label: string; Icon: ComponentType<{ size?: number }>; hint?: string; key?: string; run: () => void };
 
@@ -29,6 +31,8 @@ export function DesktopCommands({page,go,library,browse,wide,setWide,sideChat,to
     setTrail({...trail,position});
     go(trail.pages[position]);
   }
+  const previous=trail.pages[trail.position-1];
+  useControlPart(useControl(),"back",backItems(previous,previous&&navigationLabel(previous),()=>step(-1)),null);
   const draft=(kind:"notes"|"tasks")=>{
     const {draft:item,anchor}=library[kind];
     return !!item&&(!anchor||JSON.stringify(item)!==JSON.stringify(anchor));

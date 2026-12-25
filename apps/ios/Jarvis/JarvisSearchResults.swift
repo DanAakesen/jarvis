@@ -186,8 +186,8 @@ struct JarvisSearchResultsOverlay: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .bottom)
                     .background {
-                        RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous)
-                            .fill(design.palette.surfaceRaised)
+                        JarvisFloatingFill(shape: RoundedRectangle(cornerRadius: theme.radius.surface,
+                                                                  style: .continuous))
                             .overlay {
                                 RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous)
                                     .strokeBorder(design.palette.line, lineWidth: 1)

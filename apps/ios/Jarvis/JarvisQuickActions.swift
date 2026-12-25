@@ -16,7 +16,7 @@ enum JarvisQuickAction: String, CaseIterable, Identifiable {
         case .newEvent: "New event"
         case .logMeal: "Log meal"
         case .scanMeal: "Scan meal"
-        case .logWorkout: "Log workout"
+        case .logWorkout: "Log muscles"
         }
     }
 
@@ -27,7 +27,7 @@ enum JarvisQuickAction: String, CaseIterable, Identifiable {
         case .newEvent: "calendar.badge.plus"
         case .logMeal: "fork.knife"
         case .scanMeal: "camera"
-        case .logWorkout: "figure.run"
+        case .logWorkout: "figure.strengthtraining.traditional"
         }
     }
 }
@@ -54,7 +54,7 @@ struct JarvisQuickActionsButton: View {
             title: "Quick actions",
             systemImage: isOpen ? "xmark" : "plus",
             identifier: "today.quickActions",
-            hint: "Dictate, new task, note or event, or log a meal or a workout.",
+            hint: "Dictate, new task, note or event, or log a meal or muscles.",
             isDisabled: isDisabled,
             isBusy: isBusy
         ) {
@@ -84,7 +84,7 @@ struct JarvisQuickActionsButton: View {
             ScrollView { menu }
         }
         .presentationCompactAdaptation(.popover)
-        .presentationBackground(design.palette.surfaceRaised) // design-guard: allow sheetChrome — the menu is a raised surface, not a sheet
+        .jarvisMenuSurface()
     }
 
     private var menu: some View {

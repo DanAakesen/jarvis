@@ -15,17 +15,17 @@ final class WatchSessionLogDraftTests: XCTestCase {
     func testUnconfirmedSaveStaysLockedAndRetriesTheSameSessionAfterRestart() async throws {
         let file = temporaryFile()
         let store = try WatchSessionLogStore(fileURL: file)
-        try store.update { $0.toggle(.triceps); $0.toggle(.chest); $0.stepMinutes(up: true) }
+        try store.update { $0.toggle(.triceps); $0.toggle(.chest) }
         let first = try XCTUnwrap(store.update { $0.beginSubmission(now: self.firstSave, reachable: true) })
         XCTAssertEqual(first.muscleGroups, [.chest, .triceps])
-        XCTAssertEqual(first.durationMinutes, 45)
+        XCTAssertNil(first.durationMinutes)
         XCTAssertNil(try store.update { $0.beginSubmission(now: self.firstSave, reachable: true) })
 
         // The app is closed before the reply arrives.
         let restored = try WatchSessionLogStore(fileURL: file)
         XCTAssertEqual(restored.draft.phase, .uncertain)
         XCTAssertTrue(restored.draft.holdsWork)
-        try restored.update { $0.toggle(.back); $0.stepMinutes(up: true) }
+        try restored.update { $0.toggle(.back) }
         let retry = try restored.update {
             $0.beginSubmission(now: self.firstSave.addingTimeInterval(3_600), reachable: true)
         }
@@ -41,9 +41,20 @@ final class WatchSessionLogDraftTests: XCTestCase {
         XCTAssertNotEqual(restored.draft.idempotencyKey, first.submissionID)
     }
 
+    func testMinutesFromAnEarlierVersionAreKeptOnlyForAPendingRetry() async throws {
+        func restore(_ phase: String) throws -> WatchSessionLogDraft {
+            try WatchSessionLogDraft.restore(from: JSONSerialization.data(withJSONObject: [
+                "idempotencyKey": UUID().uuidString, "muscleGroups": ["Back"], "durationMinutes": 45,
+                "startedAt": firstSave.timeIntervalSinceReferenceDate, "phase": phase,
+            ] as [String: Any]))
+        }
+        var pending = try restore("submitting")
+        XCTAssertEqual(pending.beginSubmission(now: firstSave, reachable: true)?.durationMinutes, 45)
+        XCTAssertNil(try restore("editing").durationMinutes)
+    }
+
     func testOnlyACompleteReachableSessionIsSentAndARefusedOneCanBeEdited() async {
         var draft = WatchSessionLogDraft()
-        draft.stepMinutes(up: true)
         XCTAssertFalse(draft.canSubmit)
         XCTAssertNil(draft.beginSubmission(now: firstSave, reachable: true))
         draft.toggle(.quads)
@@ -57,19 +68,6 @@ final class WatchSessionLogDraftTests: XCTestCase {
         draft.discard()
         XCTAssertFalse(draft.holdsWork)
         XCTAssertTrue(draft.muscleGroups.isEmpty)
-    }
-
-    func testMinutesAreOptionalAndStayInsideTheServerLimits() async {
-        var draft = WatchSessionLogDraft()
-        draft.stepMinutes(up: false)
-        XCTAssertNil(draft.durationMinutes)
-        draft.stepMinutes(up: true)
-        for _ in 0..<8 { draft.stepMinutes(up: false) }
-        XCTAssertEqual(draft.durationMinutes, 5)
-        draft.stepMinutes(up: false)
-        XCTAssertNil(draft.durationMinutes)
-        for _ in 0..<300 { draft.stepMinutes(up: true) }
-        XCTAssertEqual(draft.durationMinutes, 1440)
     }
 
     func testOnlyAValidSessionCrossesToTheIPhone() async throws {
