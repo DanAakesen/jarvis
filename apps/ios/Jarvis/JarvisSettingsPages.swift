@@ -208,6 +208,7 @@ struct JarvisSettingsModelsPage: View {
     @State private var section: Section
     @State private var deploymentsController = JarvisDeploymentsController()
     @State private var piModel: JarvisPiSettingsModel
+    @State private var piBackgroundModel: JarvisPiSettingsModel
     @State private var activityOpen = false
     @State private var activityModel: JarvisChatModel?
 
@@ -240,6 +241,20 @@ struct JarvisSettingsModelsPage: View {
             client: client ?? model.client,
             onFailure: { error in onFailure(error) }
         ))
+        _piBackgroundModel = State(initialValue: JarvisPiSettingsModel.background(
+            client: client ?? model.client,
+            onFailure: { error in onFailure(error) }
+        ))
+    }
+
+    /// Hidden while the server has no PI model of its own; an unreadable one is only worth saying beside Chat's.
+    private var showsPiBackground: Bool {
+        if piBackgroundModel.saved != nil || piBackgroundModel.droppedStagedChange { return true }
+        guard piModel.saved != nil else { return false }
+        return switch piBackgroundModel.loadState {
+        case .failed, .denied: true
+        default: false
+        }
     }
 
     private var fields: JarvisSettingsFields { JarvisSettingsFields(model: model, language: language) }
@@ -324,7 +339,7 @@ struct JarvisSettingsModelsPage: View {
                     title: JarvisSettingsCopy.refresh,
                     systemImage: "arrow.clockwise",
                     identifier: "settings.models.refresh",
-                    isBusy: deploymentsController.isLoading || piModel.isLoading,
+                    isBusy: deploymentsController.isLoading || piModel.isLoading || piBackgroundModel.isLoading,
                     isDisabled: resolvedClient == nil
                 ) { Task { await refreshAll(bypassCaches: true) } }
                 if model.undoSteps != nil {
@@ -347,13 +362,14 @@ struct JarvisSettingsModelsPage: View {
             deploymentsController.setVisible(true)
             if startsDetailedRequest { deploymentsController.showDetailedOptions = true }
             async let piLoad: Void = piModel.load(force: false)
+            async let piBackgroundLoad: Void = piBackgroundModel.load(force: false)
             async let deploymentsLoad: Void = deploymentsController.loadInitialIfNeeded(
                 client: resolvedClient,
                 onFailure: onFailure,
                 onRefreshSettings: onRefreshSettings,
                 onEnsureSettingsFresh: onEnsureSettingsFresh
             )
-            _ = await (piLoad, deploymentsLoad)
+            _ = await (piLoad, piBackgroundLoad, deploymentsLoad)
         }
         .onDisappear {
             model.flush()
@@ -369,9 +385,11 @@ struct JarvisSettingsModelsPage: View {
                 } else if deploymentsController.hasPendingApproval {
                     Task { await refreshAll(bypassCaches: true, requireVisible: true) }
                 }
+                Task { await reloadPiSelections() }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .jarvisSettingsChanged)) { _ in
+            Task { await reloadPiSelections() }
             Task {
                 await deploymentsController.handleSettingsChanged(
                     client: resolvedClient,
@@ -421,9 +439,19 @@ struct JarvisSettingsModelsPage: View {
         JarvisSettingsPiPanel(
             model: piModel,
             language: language,
-            readOnlyOverride: model.readOnly
+            readOnlyOverride: model.readOnly,
+            role: .agent(split: piBackgroundModel.saved != nil)
         )
         .jarvisTypeBoundary()
+        if showsPiBackground {
+            JarvisSettingsPiPanel(
+                model: piBackgroundModel,
+                language: language,
+                readOnlyOverride: model.readOnly,
+                role: .background
+            )
+            .jarvisTypeBoundary()
+        }
         JarvisOwnerPiBudgetPanel(language: language, readOnly: model.readOnly)
             .jarvisTypeBoundary()
         if model.response == nil {
@@ -504,6 +532,7 @@ struct JarvisSettingsModelsPage: View {
 
     private func refreshAll(bypassCaches: Bool, requireVisible: Bool = false) async {
         async let piRefresh: Void = piModel.load(force: bypassCaches)
+        async let piBackgroundRefresh: Void = piBackgroundModel.load(force: bypassCaches)
         async let deploymentsRefresh: Void = deploymentsController.refreshAll(
             client: resolvedClient,
             bypassCaches: bypassCaches,
@@ -512,9 +541,21 @@ struct JarvisSettingsModelsPage: View {
             onRefreshSettings: onRefreshSettings,
             onEnsureSettingsFresh: onEnsureSettingsFresh
         )
-        _ = await (piRefresh, deploymentsRefresh)
+        _ = await (piRefresh, piBackgroundRefresh, deploymentsRefresh)
         await owner?.loadPiBudget()
         await owner?.loadVoice()
+    }
+
+    /// Reads both PI selections again after a change elsewhere, leaving an unsaved choice alone.
+    private func reloadPiSelections() async {
+        async let agent: Void = reloadIfUntouched(piModel)
+        async let background: Void = reloadIfUntouched(piBackgroundModel)
+        _ = await (agent, background)
+    }
+
+    private func reloadIfUntouched(_ selection: JarvisPiSettingsModel) async {
+        guard !selection.hasStagedChanges, !selection.isSaving else { return }
+        await selection.load(force: true)
     }
 
     private func refreshDeferredIfNeeded() async {

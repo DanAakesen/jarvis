@@ -300,6 +300,8 @@ struct JarvisSettingsDropdownRow: View {
     var note: String?
     let options: [Option]
     let selection: String
+    /// Shown while nothing is selected.
+    var placeholder: String?
     var isUnsaved = false
     var isDisabled = false
     var showsDivider = true
@@ -309,7 +311,7 @@ struct JarvisSettingsDropdownRow: View {
     let onSelect: (String) -> Void
 
     private var selectedTitle: String {
-        options.first { $0.id == selection }?.title ?? selection
+        options.first { $0.id == selection }?.title ?? (selection.isEmpty ? placeholder ?? selection : selection)
     }
 
     var body: some View {

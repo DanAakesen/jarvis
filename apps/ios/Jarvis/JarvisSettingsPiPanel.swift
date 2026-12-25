@@ -5,12 +5,20 @@ import SwiftUI
 /// Clearly separated from legacy Chat role settings; displays the verified server assignment separately from staged
 /// draft choices and saves only on explicit user action.
 struct JarvisSettingsPiPanel: View {
+    /// The selection this panel edits: the Foundry agent behind Chat, or PI's own model on its direct route.
+    enum Role: Equatable {
+        /// `split` is true once PI has its own model, so the agent's selection is Chat's alone.
+        case agent(split: Bool)
+        case background
+    }
+
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
     let model: JarvisPiSettingsModel
     let language: JarvisAppLanguage
     var readOnlyOverride = false
+    var role: Role = .agent(split: false)
 
     private var effectiveReadOnly: Bool {
         model.readOnly || readOnlyOverride
@@ -24,8 +32,24 @@ struct JarvisSettingsPiPanel: View {
         !effectiveReadOnly && model.canSave
     }
 
+    /// "PI", or "Chat" once PI has its own model.
+    private var name: String {
+        JarvisSettingsLocalization.string(role == .agent(split: true) ? .roleChat : .piSectionTitle, language: language)
+    }
+
+    private var noteKey: JarvisSettingsLocalizationKey {
+        switch role {
+        case .agent(let split): split ? .piChatNote : .piSectionNote
+        case .background: .piBackgroundNote
+        }
+    }
+
+    private var prefix: String {
+        role == .background ? "settings.piBackground" : "settings.pi"
+    }
+
     private func copy(_ key: JarvisSettingsLocalizationKey) -> String {
-        JarvisSettingsLocalization.string(key, language: language)
+        JarvisSettingsLocalization.string(key, language: language).replacingOccurrences(of: "%@", with: name)
     }
 
     private func effortTitle(_ effort: String) -> String {
@@ -33,18 +57,26 @@ struct JarvisSettingsPiPanel: View {
     }
 
     var body: some View {
-        JarvisSettingsGroupPanel(
-            title: copy(.piSectionTitle),
-            note: copy(.piSectionNote)
-        ) {
-            if let saved = model.saved {
-                loadedContent(saved)
-            } else {
-                unloadedContent
+        // After a rollback PI's own selection is gone; only a change dropped with it is worth saying.
+        if role == .background && model.saved == nil && model.droppedStagedChange {
+            JarvisStatusMark(kind: .caution, title: copy(.piDroppedChange))
+                .fixedSize(horizontal: false, vertical: true)
+                .jarvisPadding(.horizontal, .xSmall)
+                .accessibilityIdentifier("\(prefix).dropped")
+        } else {
+            JarvisSettingsGroupPanel(
+                title: name,
+                note: copy(noteKey)
+            ) {
+                if let saved = model.saved {
+                    loadedContent(saved)
+                } else {
+                    unloadedContent
+                }
             }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("\(prefix).panel")
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("settings.pi.panel")
     }
 
     @ViewBuilder
@@ -53,7 +85,7 @@ struct JarvisSettingsPiPanel: View {
         case .idle, .loading:
             JarvisLoadingView(title: copy(.piLoading), size: .inline)
                 .jarvisPadding(.large)
-                .accessibilityIdentifier("settings.pi.loading")
+                .accessibilityIdentifier("\(prefix).loading")
         case .unsupported:
             JarvisThemeVStack(alignment: .leading, spacing: .small) {
                 JarvisStatusMark(kind: .neutral, title: copy(.piUnavailableTitle))
@@ -66,16 +98,16 @@ struct JarvisSettingsPiPanel: View {
                 }
                 .buttonStyle(JarvisDesignButtonStyle(.standard, isSmall: true))
                 .disabled(model.isLoading)
-                .accessibilityIdentifier("settings.pi.refresh")
+                .accessibilityIdentifier("\(prefix).refresh")
             }
             .jarvisPadding(.large)
-            .accessibilityIdentifier("settings.pi.unavailable")
+            .accessibilityIdentifier("\(prefix).unavailable")
         case .denied:
             JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 JarvisStatusMark(kind: .caution, title: copy(.notOwner))
             }
             .jarvisPadding(.large)
-            .accessibilityIdentifier("settings.pi.denied")
+            .accessibilityIdentifier("\(prefix).denied")
         case .failed(let error):
             JarvisThemeVStack(alignment: .leading, spacing: .small) {
                 JarvisStatusMark(kind: .critical, title: failureMessage(error))
@@ -84,10 +116,10 @@ struct JarvisSettingsPiPanel: View {
                 }
                 .buttonStyle(JarvisDesignButtonStyle(.standard, isSmall: true))
                 .disabled(model.isLoading)
-                .accessibilityIdentifier("settings.pi.retry")
+                .accessibilityIdentifier("\(prefix).retry")
             }
             .jarvisPadding(.large)
-            .accessibilityIdentifier("settings.pi.failed")
+            .accessibilityIdentifier("\(prefix).failed")
         case .loaded:
             JarvisLoadingView(title: copy(.piLoading), size: .inline)
                 .jarvisPadding(.large)
@@ -101,12 +133,12 @@ struct JarvisSettingsPiPanel: View {
             note: copy(model.isShowingLastKnownAssignment ? .piLastKnownNote : .piVerifiedNote),
             showsDivider: false
         ) {
-            Text("\(saved.model) · \(effortTitle(saved.reasoningEffort))")
+            Text(saved.model.isEmpty ? copy(.piNotChosen) : "\(saved.model) · \(effortTitle(saved.reasoningEffort))")
                 .font(JarvisFont.font(size: 12, weight: .medium, mono: true))
                 .foregroundStyle(design.palette.ink)
                 .lineLimit(2)
                 .multilineTextAlignment(.trailing)
-                .accessibilityIdentifier("settings.pi.verified")
+                .accessibilityIdentifier("\(prefix).verified")
         }
 
         let modelOptions = model.availableModels.map {
@@ -117,16 +149,39 @@ struct JarvisSettingsPiPanel: View {
             note: modelOptions.isEmpty ? copy(.piNoModelsAvailable) : nil,
             options: modelOptions,
             selection: model.stagedModel,
+            placeholder: copy(.piChooseModel),
             isUnsaved: model.isModelStaged,
             isDisabled: isInteractionDisabled || modelOptions.isEmpty,
-            identifier: "settings.pi.model"
+            identifier: "\(prefix).model"
         ) { selected in
             model.selectModel(selected)
         }
 
         reasoningSelector
 
+        if let health = saved.health {
+            JarvisSettingsRow(
+                title: copy(.piHealthTitle),
+                note: JarvisPiSettingsLogic.healthDescription(health, hasModel: !saved.model.isEmpty, language: language)
+            ) {
+                JarvisStatusMark(
+                    kind: health.status == "degraded" ? .caution : .neutral,
+                    title: copy(healthStatusKey(health.status))
+                )
+                .accessibilityIdentifier("\(prefix).health")
+            }
+        }
+
         actionFooter
+    }
+
+    private func healthStatusKey(_ status: String) -> JarvisSettingsLocalizationKey {
+        switch status {
+        case "ok": .piHealthStatusOk
+        case "degraded": .piHealthStatusDegraded
+        case "unknown": .piHealthStatusUnknown
+        default: .piHealthStatusOff
+        }
     }
 
     @ViewBuilder
@@ -136,13 +191,13 @@ struct JarvisSettingsPiPanel: View {
         if labelled.isEmpty {
             JarvisSettingsRow(
                 title: copy(.piReasoning),
-                note: copy(.piNoReasoningAvailable),
+                note: copy(model.stagedModel.isEmpty ? .piChooseModelFirst : .piNoReasoningAvailable),
                 isUnsaved: model.isReasoningStaged
             ) {
                 Text("—")
                     .font(JarvisFont.font(size: 13, weight: .medium))
                     .foregroundStyle(design.palette.inkMuted)
-                    .accessibilityIdentifier("settings.pi.reasoning.empty")
+                    .accessibilityIdentifier("\(prefix).reasoning.empty")
             }
         } else if labelled.count <= 4 && labelled.allSatisfy({ $0.title.count <= 12 }) {
             JarvisSettingsChoiceRow(
@@ -152,7 +207,7 @@ struct JarvisSettingsPiPanel: View {
                 selection: model.stagedReasoningEffort,
                 isUnsaved: model.isReasoningStaged,
                 isDisabled: isInteractionDisabled,
-                identifier: "settings.pi.reasoning"
+                identifier: "\(prefix).reasoning"
             ) { selected in
                 model.selectReasoningEffort(selected)
             }
@@ -162,9 +217,10 @@ struct JarvisSettingsPiPanel: View {
                 note: copy(.piReasoningNote),
                 options: labelled.map { JarvisSettingsDropdownRow.Option(id: $0.value, title: $0.title) },
                 selection: model.stagedReasoningEffort,
+                placeholder: copy(.piChooseEffort),
                 isUnsaved: model.isReasoningStaged,
                 isDisabled: isInteractionDisabled,
-                identifier: "settings.pi.reasoning"
+                identifier: "\(prefix).reasoning"
             ) { selected in
                 model.selectReasoningEffort(selected)
             }
@@ -176,10 +232,10 @@ struct JarvisSettingsPiPanel: View {
         JarvisThemeVStack(alignment: .leading, spacing: .small) {
             if model.isSaving {
                 JarvisLoadingView(title: copy(.saving), size: .inline)
-                    .accessibilityIdentifier("settings.pi.saving")
+                    .accessibilityIdentifier("\(prefix).saving")
             } else if let status = footerStatus {
                 JarvisStatusMark(kind: status.kind, title: status.title)
-                    .accessibilityIdentifier("settings.pi.status")
+                    .accessibilityIdentifier("\(prefix).status")
             }
 
             JarvisThemeHStack(spacing: .small) {
@@ -188,14 +244,14 @@ struct JarvisSettingsPiPanel: View {
                 }
                 .buttonStyle(JarvisDesignButtonStyle(.primary, isSmall: true))
                 .disabled(!canExplicitlySave)
-                .accessibilityIdentifier("settings.pi.save")
+                .accessibilityIdentifier("\(prefix).save")
 
                 if model.hasStagedChanges && !model.isSaving && !model.needsRefresh && !effectiveReadOnly {
                     Button(JarvisSettingsCopy.reset) {
                         model.discardStagedChanges()
                     }
                     .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
-                    .accessibilityIdentifier("settings.pi.reset")
+                    .accessibilityIdentifier("\(prefix).reset")
                 }
 
                 if (model.needsRefresh || model.refreshError != nil) && !model.isSaving {
@@ -204,7 +260,7 @@ struct JarvisSettingsPiPanel: View {
                     }
                     .buttonStyle(JarvisDesignButtonStyle(.standard, isSmall: true))
                     .disabled(model.isLoading)
-                    .accessibilityIdentifier("settings.pi.refresh")
+                    .accessibilityIdentifier("\(prefix).refresh")
                 }
             }
         }
