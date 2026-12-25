@@ -1684,6 +1684,29 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       );
     }
 
+    it('asks Decision for the written name of what to click, keeping a quoted name whole', async () => {
+      const asked: Array<Record<string, string>> = [];
+      const planner = createJevPcActPlanner(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        (async (_input: unknown, init?: RequestInit) => {
+          const criteria = (JSON.parse(String(init?.body)) as DecisionBody).questions!.written_name!.criteria!;
+          asked.push(criteria);
+          const name = Object.keys(criteria).find((key) => criteria[key] === '"Start demo"')!;
+          return new Response(JSON.stringify({ answers: {
+            operation: choice('click', 0.99), target: choice('element_0', 0.99), written_name: choice(name, 0.99),
+          } }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }) as typeof fetch,
+      );
+      const decide = (goal: string) => planner.decide({
+        goal, step: 1, previousActions: [],
+        snapshot: { snapshotId: randomUUID(), application: 'vscode', elements: [{ index: 0, role: 'button', name: 'Run' }] },
+      }, new AbortController().signal);
+
+      expect(await decide('Klik på Start demo')).toMatchObject({ operation: 'click', label: 'Start demo' });
+      expect(await decide('Click "Start demo"')).toMatchObject({ label: 'Start demo' });
+      expect(Object.values(asked[1]!)).toEqual([expect.any(String), '"Start demo"']);
+    });
+
     it.each([
       ['jev', 'https://api.typesafe.ai/v1/systemone', 'jev-latest', 'jev-key'],
       ['microsoft', 'https://foundry.invalid/providers/microsoft/v1/systemone', 'decision-1.1', 'entra-token'],
@@ -3115,6 +3138,75 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(h.pc.clicked).toEqual([]);
     });
 
+    // Only Voice carries the window it last used into the next request.
+    it.each([
+      ['stays off the window Dan went to since, and off the one it last used', 'spotify', false,
+        { outcome: 'refused', result: { refused: expect.stringContaining('window it last used') } }],
+      ['takes neither when the window Dan went to since is closed', 'spotify', true,
+        { outcome: 'refused', result: { refused: expect.stringContaining('Jarvis itself') } }],
+      ['clicks in the window it last used when Dan came straight back', undefined, false, { outcome: 'ok' }],
+    ] as const)('behind Jarvis, a spoken follow-up click %s', async (_case, wentTo, closed, second) => {
+      const results: unknown[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_act'),
+        pcActPlanner: {
+          decide: async (input, signal) => input.previousActions.length
+            ? { operation: 'done', confidence: 0.99 }
+            : startDemo.decide(input, signal),
+        },
+      });
+      let messageId = '';
+      const live = createVoiceToolExecutor({
+        ...liveHost(h, []),
+        piTurns: createPiVoiceTurns({
+          agent: {
+            async *stream(input) {
+              results.push((await pcTurn.run(input.pcTurn!, async () => h.app.inject({
+                method: 'POST', url: '/tools/pc_act', payload: { goal: 'Click "Start demo"' },
+                headers: {
+                  authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json',
+                  'x-jarvis-pi': 'turn', 'x-jarvis-message-id': messageId,
+                },
+              }))).json());
+              yield 'Done.';
+            },
+          },
+          signal: new AbortController().signal, speak: () => {}, busy: () => {}, log: () => {},
+        }),
+      });
+      const say = async (id: string) => {
+        messageId = id;
+        h.messages.push({ id, sessionId: '101', role: 'dan', text: 'Klik på Start demo', model: null, at: new Date() });
+        await handOffToPi(live).execute({
+          request: {
+            tool: VOICE_TOOL_ASK_JARVIS, callId: `call-${id}`, turnId: `turn-${id}`, text: 'Klik på Start demo',
+            messageId: id, sessionId: '101', carPlay: false, typed: false,
+            windowsOrigin: { ownerId: h.owner, clientId: h.lease, surface: 'desktop' },
+          },
+          signal: new AbortController().signal, isCurrent: () => true, dispatched: () => {},
+        });
+      };
+      const controls = [['button', 'Start demo'], ['button', 'Run'], ['edit', 'Search']] as const;
+      h.pc.listed = { vscode: controls, spotify: controls };
+      h.pc.switchTo('vscode');
+      await say('4711');
+      if (wentTo) h.pc.switchTo(wentTo);
+      h.pc.switchTo('jarvis');
+      if (wentTo && closed) h.pc.closeBehind(wentTo);
+      const before = h.pc.commands.length;
+
+      await say('4712');
+
+      const later = h.pc.commands.slice(before);
+      expect(results).toMatchObject([{ outcome: 'ok' }, second]);
+      expect(later.filter(({ command }) => command === 'uia_act' || command === 'click_point'))
+        .toHaveLength(second.outcome === 'ok' ? 1 : 0);
+      if (wentTo) {
+        expect(later.filter(({ command }) => command === 'focus_window').map(({ arguments: args }) => args.windowId))
+          .toEqual(closed ? [] : [snapshotIdFor('window', wentTo)]);
+      }
+    });
+
     // Dan asks with Jarvis in front of the window; its button is painted beside controls accessibility lists.
     async function clickDemo(channel: 'Chat' | 'Live control_windows' | 'Live ask_jarvis', options: {
       readonly painted?: PaintedWindow; readonly front?: string; readonly calls?: number;
@@ -3275,45 +3367,136 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(sent('uia_act')).toEqual([]);
     });
 
-    // Jev is sure of a control that only contains what Dan named.
+    // Jev is sure of a control that only contains what Dan named; `label` is what it takes for the written name.
     const nearControls = [['button', 'Run'], ['button', 'Start demo settings'], ['edit', 'Search']] as const;
-    const sureOfNear: PcActPlanner = {
+    const nearPainted: PaintedWindow = {
+      application: 'vscode', labels: [['Start demo settings', 100, 300], demoButton], after: demoStarted,
+    };
+    const sureOfNear = (label?: string): PcActPlanner => ({
       decide: async ({ snapshot, previousActions }) => {
         if (previousActions.length) return { operation: 'done', confidence: 0.99 };
         const exact = snapshot.elements.findIndex(({ name }) => name === 'Start demo');
         const near = snapshot.elements.findIndex(({ name }) => name === 'Start demo settings');
-        return { operation: 'click', targetIndex: exact < 0 ? near : exact, confidence: 0.99 };
+        return { operation: 'click', targetIndex: exact < 0 ? near : exact, confidence: 0.99, ...(label ? { label } : {}) };
       },
-    };
+    });
 
-    it.each(['Click "Start demo"', 'Klik på Start demo'])(
-      'never takes a control that only contains the name for it: %s', async (goal) => {
+    it.each([['Click "Start demo"', undefined], ['Klik på Start demo', 'Start demo']])(
+      'never takes a control that only contains the name for it: %s', async (goal, label) => {
         const read = await clickDemo('Chat', {
-          goal, planner: sureOfNear, listed: { vscode: nearControls },
-          painted: { application: 'vscode', labels: [['Start demo settings', 100, 300], demoButton], after: demoStarted },
+          goal, planner: sureOfNear(label), listed: { vscode: nearControls }, painted: nearPainted,
         });
 
         expect(read.h.pc.clicked).toEqual(['Start demo']);
         expect(read.sent('uia_act')).toEqual([]);
 
         // A PC app that cannot read window text leaves nothing to confirm the name with.
-        const unread = await clickDemo('Chat', { goal, planner: sureOfNear, listed: { vscode: nearControls } });
+        const unread = await clickDemo('Chat', { goal, planner: sureOfNear(label), listed: { vscode: nearControls } });
 
         expect(unread.results).toMatchObject([{
           outcome: 'refused',
-          result: { refused: expect.stringContaining('could not confirm a control named "start demo"') },
+          result: { refused: expect.stringContaining('could not confirm a control named "Start demo"') },
         }]);
         expect([...unread.sent('uia_act'), ...unread.sent('click_point')]).toEqual([]);
       },
     );
 
+    it('reads the window when a control holds the phrase among other words, even if Jev takes it for a description', async () => {
+      const { h, sent } = await clickDemo('Chat', {
+        goal: 'Klik på Start demo', planner: sureOfNear(), listed: { vscode: nearControls }, painted: nearPainted,
+      });
+
+      expect(h.pc.clicked).toEqual(['Start demo']);
+      expect(sent('uia_act')).toEqual([]);
+    });
+
     it('clicks the listed control of exactly that name among near ones, without reading the window', async () => {
       const { sent } = await clickDemo('Chat', {
-        planner: sureOfNear, listed: { vscode: [...nearControls, ['button', 'Start demo']] },
+        planner: sureOfNear(), listed: { vscode: [...nearControls, ['button', 'Start demo']] },
       });
 
       expect(sent('uia_act')).toMatchObject([{ arguments: { action: 'click', elementIndex: 3 } }]);
       expect(sent('window_text')).toEqual([]);
+    });
+
+    it('takes a quoted text that only places the control as a description, not as its name', async () => {
+      const goal = 'Click the button next to "Start demo"';
+      const { results, sent } = await clickDemo('Chat', {
+        goal, words: goal, listed: { vscode: [['button', 'Start demo'], ['button', 'Run'], ['edit', 'Search']] },
+        planner: {
+          decide: async ({ previousActions }) => previousActions.length
+            ? { operation: 'done', confidence: 0.99 } : { operation: 'click', targetIndex: 1, confidence: 0.99 },
+        },
+      });
+
+      expect(results).toMatchObject([{ outcome: 'ok' }]);
+      expect(sent('uia_act')).toMatchObject([{ arguments: { action: 'click', elementIndex: 1 } }]);
+    });
+
+    it.each([['Start (work)', 'Start (personal)'], ['Blue team', 'Red team']])(
+      'keeps "%s" apart from "%s", also when Jev is sure of the other one', async (wanted, other) => {
+        const sureOfOther: PcActPlanner = {
+          decide: async ({ snapshot }) => ({
+            operation: 'click', confidence: 0.99,
+            targetIndex: Math.max(snapshot.elements.findIndex(({ name }) => name === other), 0),
+          }),
+        };
+        const goal = `Click "${wanted}"`;
+        const listed = { vscode: [['button', other], ['button', wanted], ['edit', 'Search']] } as const;
+
+        const read = await clickDemo('Chat', {
+          goal, words: goal, planner: sureOfOther, listed,
+          painted: { application: 'vscode', labels: [[other, 100, 300], [wanted, 600, 300]], after: demoStarted },
+        });
+        expect(read.h.pc.clicked).toEqual([wanted]);
+        expect(read.sent('uia_act')).toEqual([]);
+
+        const unread = await clickDemo('Chat', { goal, words: goal, planner: sureOfOther, listed });
+        expect(unread.results).toMatchObject([{ outcome: 'refused' }]);
+        expect([...unread.sent('uia_act'), ...unread.sent('click_point')]).toEqual([]);
+      },
+    );
+
+    it.each([
+      ['refuses a name the window shows twice', [demoButton, ['Start demo', 400, 500]], [], 'refused'],
+      ['clicks the one the window shows', [demoButton], ['Start demo'], 'ok'],
+    ] as const)('reads the window when two controls carry the name, and %s', async (_case, labels, clicked, outcome) => {
+      const { h, results, sent } = await clickDemo('Chat', {
+        listed: { vscode: [['button', 'Start demo'], ['button', 'Start demo'], ['edit', 'Search']] },
+        painted: { application: 'vscode', labels, after: demoStarted },
+      });
+
+      expect(results).toMatchObject([{ outcome }]);
+      expect(h.pc.clicked).toEqual(clicked);
+      expect(sent('uia_act')).toEqual([]);
+    });
+
+    it('takes a vision name that repeats its role for the written name', async () => {
+      const locateElements = vi.fn<PcActVisionModel['locateElements']>(async () => [{
+        index: 0, role: 'button', name: 'Record button', bounds: { x: 390 / 1280, y: 290 / 720, width: 80 / 1280, height: 40 / 720 },
+      }]);
+      const { h, results } = await clickDemo('Chat', {
+        front: 'mspaint', goal: 'Click "Record"', words: 'Click "Record"', planner: sureOfRun, vision: { locateElements },
+        painted: { application: 'mspaint', labels: [['Idle', 400, 300]], after: [['Recording', 400, 300]] },
+      });
+
+      expect(results).toMatchObject([{ outcome: 'ok' }]);
+      expect(h.pc.clicked).toEqual(['Idle']);
+    });
+
+    it('leaves the choice among several quoted values to Jev', async () => {
+      const goal = 'In the "Export" dialog click "Preview"';
+      const preview: PcActPlanner = {
+        decide: async ({ snapshot, previousActions }) => previousActions.length
+          ? { operation: 'done', confidence: 0.99 }
+          : { operation: 'click', confidence: 0.99, targetIndex: snapshot.elements.findIndex(({ name }) => name === 'Preview') },
+      };
+      const { sent } = await clickDemo('Chat', {
+        goal, words: goal, planner: preview,
+        listed: { vscode: [['button', 'Export'], ['button', 'Preview'], ['button', 'Cancel']] },
+      });
+
+      expect(sent('uia_act')).toMatchObject([{ arguments: { action: 'click', elementIndex: 1 } }]);
     });
 
     const synced = (when: string) => [demoButton, [`Synced ${when}`, 700, 40]] as const;

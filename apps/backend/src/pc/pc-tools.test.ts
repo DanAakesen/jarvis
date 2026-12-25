@@ -10,6 +10,7 @@ import { windowsTurn } from '../core/windows-origin.js';
 import { FakePc } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { pcToolRoutes } from './action-registry.js';
 import { createPcModule, PcDispatcher, pcTurn, pcUsedWindow, type LegacyPcHost, type PcTurn, type PcWindowUse } from './pc-tools.js';
+import { readPoint, type PcPoint, type PcPointModel } from './vision-act.js';
 
 const logger = { info: () => undefined };
 const live = () => new AbortController().signal;
@@ -842,8 +843,7 @@ describe('a pc_act run keeps to the window it started in', () => {
       if (command === 'window_capture') return { ...capture(), application: front.application };
       if (command === 'uia_snapshot') {
         const snapshot = {
-          // The tab is in parentheses, so the control is still the one "Click the note" names.
-          ...field(front.application), elements: [{ index: 0, role: 'edit', name: `Note (${front.tabs[0]})` }],
+          ...field(front.application), elements: [{ index: 0, role: 'edit', name: `Note on ${front.tabs[0]}` }],
         };
         after.snapshot?.();
         return snapshot;
@@ -1684,7 +1684,7 @@ describe('a pc_act run keeps to the window it started in', () => {
     expect(await rejection(pc.run())).toMatchObject({
       outcomeUnknown: true, message: expect.stringContaining('no longer showing'),
     });
-    expect(pc.planned).toEqual(['Note (tab-1)']);
+    expect(pc.planned).toEqual(['Note on tab-1']);
   });
 
   it('plans from the page of the tab it holds when the tab changes during the first look', async () => {
@@ -1693,7 +1693,7 @@ describe('a pc_act run keeps to the window it started in', () => {
     pc.after.snapshot = () => { pc.front.tabs = ['tab-2']; pc.after.snapshot = undefined; };
 
     await pc.run();
-    expect(pc.planned).toEqual(['Note (tab-2)']);
+    expect(pc.planned).toEqual(['Note on tab-2']);
   });
 
   it('holds a window that gets its id before anything was sent', async () => {
@@ -1854,5 +1854,194 @@ describe('what pc_act and codex_prompt can say about typing and sending', () => 
     expect(await prompt([type(), enter, done])).toMatchObject({
       status: 'unverified', submission: 'unverified', result: expect.stringContaining('cannot verify that Codex received it'),
     });
+  });
+});
+
+describe('pc_act clicking from pictures of the window', () => {
+  // The last byte says how often the window has redrawn, so each test sees which picture was asked about.
+  const picture = (view: number) => Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, view]).toString('base64');
+  const point = (x: number, y: number, target: string): PcPoint => ({ kind: 'click', x, y, target });
+  const finished: PcPoint = { kind: 'done' };
+
+  function start(points: PcPoint[], extra: Partial<Parameters<typeof createPcModule>[0]> = {}) {
+    const target = randomUUID();
+    const jarvis = randomUUID();
+    const calculator = { windowId: target, title: 'Calculator', application: 'applicationframehost' };
+    const front = { ...calculator };
+    let view = 0;
+    const pc = { onClick: () => { view += 1; }, stale: false };
+    const sent: { command: string; args: Record<string, unknown> }[] = [];
+    const taken: string[] = [];
+    const respond = (command: string, args: Record<string, unknown>): Record<string, unknown> | string => {
+      if (command === 'active_window') return { title: front.title, windowId: front.windowId };
+      if (command === 'previous_window') return { windowId: target, application: calculator.application };
+      if (command === 'focus_window') {
+        Object.assign(front, calculator);
+        return { activated: true, windowId: target };
+      }
+      if (command === 'click_point') {
+        if (pc.stale) return 'stale';
+        pc.onClick();
+        return { acted: true, action: 'click' };
+      }
+      if (args.windowId && args.windowId !== front.windowId) return 'not_found';
+      if (command === 'uia_snapshot') {
+        return { snapshotId: randomUUID(), application: front.application, elements: [] };
+      }
+      taken.push(randomUUID());
+      return { snapshotId: taken.at(-1), application: front.application, width: 100, height: 80, png: picture(view) };
+    };
+    const channel = new DesktopPcChannel();
+    const session = randomUUID();
+    const client = randomUUID();
+    channel.connect('owner', session, (frame) => {
+      if (frame.event !== 'pc-command') return true;
+      const { id, command, arguments: args } = frame.data as {
+        id: string; command: string; arguments: Record<string, unknown>;
+      };
+      sent.push({ command, args });
+      queueMicrotask(() => {
+        const result = respond(command, args);
+        channel.receipt('owner', session, id,
+          typeof result === 'string' ? { type: 'error', error: result } : { type: 'result', result });
+      });
+      return true;
+    }, client);
+    channel.updateStatus('owner', session, { controlPaused: false, wakeWord: false, capabilities: ['apps', 'windows'] });
+
+    const asked: { goal: string; view: number; clicked: readonly string[] }[] = [];
+    const model: PcPointModel = {
+      next: async ({ goal, image, clicked }) => {
+        asked.push({ goal, view: image[8]!, clicked: [...clicked] });
+        return points.shift()!;
+      },
+    };
+    const decide = vi.fn(async () => ({ operation: 'done', confidence: 1 }));
+    const { tools } = createPcModule({ desktop: channel, pcActPlanner: { decide } as never, pcPointModel: model, ...extra });
+    const act = (goal = 'Click five then equals', turn = '401') => withConfirmationTurn(turn, () =>
+      tools.find((tool) => tool.name === 'pc_act')!.execute({ goal }, request, live()) as Promise<unknown>);
+    const fromJarvis = (turn?: string, goal?: string) => {
+      Object.assign(front, { windowId: jarvis, title: 'Jarvis', application: 'jarvis' });
+      return windowsTurn.run({ ownerId: 'owner', clientId: client, surface: 'desktop' }, () => act(goal, turn));
+    };
+    const of = (command: string) => sent.filter((entry) => entry.command === command).map((entry) => entry.args);
+    return { act, fromJarvis, front, pc, asked, taken, of, decide, target, jarvis };
+  }
+
+  it('clicks each point read from the target window until the request looks done', async () => {
+    const { act, asked, taken, of, decide, target } = start([point(10, 20, 'Five'), point(30, 40, '='), finished]);
+
+    expect(await act()).toEqual({
+      status: 'completed', steps: 3, textEntered: false, submission: 'unverified',
+      result: 'Jarvis clicked "Five", then "=". From the window it judged the request done.',
+    });
+
+    expect(asked).toEqual([
+      { goal: 'Click five then equals', view: 0, clicked: [] },
+      { goal: 'Click five then equals', view: 1, clicked: ['Five'] },
+      { goal: 'Click five then equals', view: 2, clicked: ['Five', '='] },
+    ]);
+    expect(of('click_point')).toEqual([
+      { snapshotId: taken[0], x: 10, y: 20, confirmed: false },
+      { snapshotId: taken[1], x: 30, y: 40, confirmed: false },
+    ]);
+    expect(of('window_capture')).toEqual([{ windowId: target }, { windowId: target }, { windowId: target }]);
+    expect(decide).not.toHaveBeenCalled();
+  });
+
+  it('does not click the same point again on a window that did not change', async () => {
+    const { act, pc, of } = start([point(10, 20, 'Five'), point(12, 21, 'Five')]);
+    pc.onClick = () => undefined;
+
+    expect(await act()).toMatchObject({
+      status: 'unverified', result: 'Jarvis clicked "Five". The window did not change, so it did not click there again.',
+    });
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  it('leaves a request that needs typing to the planner before anything is clicked', async () => {
+    const { act, of, decide } = start([{ kind: 'other' }]);
+
+    await act('Search the window for milk');
+
+    expect(decide).toHaveBeenCalled();
+    expect(of('click_point')).toEqual([]);
+  });
+
+  it('does not retry a click the PC refused as stale', async () => {
+    const { act, pc, of } = start([point(10, 20, 'Five')]);
+    pc.stale = true;
+
+    expect((await rejection(act())).message).toContain('did not click and will not retry');
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  it('clicks no further once another window takes the front', async () => {
+    const { act, pc, front, of, target } = start([point(10, 20, 'Five'), point(30, 40, 'Equals')]);
+    pc.onClick = () => { Object.assign(front, { windowId: randomUUID(), title: 'Save as' }); };
+
+    expect(await act()).toMatchObject({
+      status: 'unverified', result: expect.stringMatching(/^Jarvis clicked "Five"\. .+ so it stopped/u),
+    });
+    expect(of('click_point')).toHaveLength(1);
+    expect(of('window_capture')).toEqual([{ windowId: target }]);
+  });
+
+  it('asks before a click that deletes, and clicks nothing when refused', async () => {
+    const refusing = start([point(5, 5, 'Delete')], {
+      runRequested: async () => { throw new ToolRefusal('Dan said no.'); },
+    });
+    expect((await rejection(refusing.act('Click Delete'))).message).toBe('Dan said no.');
+    expect(refusing.of('click_point')).toEqual([]);
+
+    const approved: string[] = [];
+    const allowing = start([point(5, 5, 'Delete'), finished], {
+      runRequested: async (summary, action) => { approved.push(summary); return action(); },
+    });
+    await allowing.act('Click Delete');
+    expect(approved).toEqual(['Click "Delete" in applicationframehost.']);
+    expect(allowing.of('click_point')).toEqual([expect.objectContaining({ confirmed: true })]);
+  });
+
+  it('does not click again when the same request is repeated in one turn', async () => {
+    const { act, of } = start([point(10, 20, 'Five'), finished, point(10, 20, 'Five')]);
+    await act('Click five');
+
+    expect((await rejection(act('Click five'))).message).toContain('did not click again');
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  it('brings back the window behind Jarvis and pictures only that window', async () => {
+    const { fromJarvis, of, target, jarvis } = start([point(10, 20, 'Five'), finished]);
+
+    expect(await fromJarvis()).toMatchObject({ status: 'completed' });
+
+    expect(of('focus_window')).toEqual([{ windowId: target, from: jarvis }]);
+    expect(of('window_capture')).toEqual([{ windowId: target }, { windowId: target }]);
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  it('clicks in the same window again for a later request typed to Jarvis', async () => {
+    const { fromJarvis, asked, taken, of, target } = start(
+      [point(10, 20, 'Five'), finished, point(30, 40, 'Equals'), finished]);
+    await fromJarvis('401', 'Click five');
+
+    expect(await fromJarvis('402', 'Click equals')).toMatchObject({ status: 'completed' });
+
+    expect(of('focus_window')).toHaveLength(2);
+    expect(asked.slice(2)).toEqual([
+      { goal: 'Click equals', view: 1, clicked: [] },
+      { goal: 'Click equals', view: 2, clicked: ['Equals'] },
+    ]);
+    expect(of('click_point').at(-1)).toEqual({ snapshotId: taken[2], x: 30, y: 40, confirmed: false });
+    expect(of('window_capture').every((args) => args.windowId === target)).toBe(true);
+  });
+
+  it('takes a point only inside the picture, and a stated doubt over a point', () => {
+    const read = (answer: string) => readPoint(answer, 100, 80);
+    expect(read('{"x":99,"y":79,"target":"Five"}')).toEqual({ kind: 'click', x: 99, y: 79, target: 'Five' });
+    expect(read('{"x":1,"y":2,"target":"Five","none":"not sure"}')).toEqual({ kind: 'none' });
+    for (const answer of ['{"x":100,"y":2}', '{"x":1.5,"y":2}', 'click five', '[]'])
+      expect(() => read(answer)).toThrow(ToolFailure);
   });
 });

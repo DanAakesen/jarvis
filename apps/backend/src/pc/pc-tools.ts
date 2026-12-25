@@ -36,6 +36,7 @@ import {
   newDocumentWrite,
   readWindowText,
   runPcAct,
+  staleControl,
   UnconfirmedInput,
   writeRequest,
   type PcActBridge,
@@ -43,8 +44,10 @@ import {
   type PcActStop,
   type PcActOptions,
   type PcActPlanner,
+  type PcActResult,
   type PcActVisionModel,
 } from './pc-act.js';
+import { runVisionAct, type PcPointModel } from './vision-act.js';
 
 export const DEFAULT_STARTUP_GRACE_MS = 2 * 60_000;
 export const pcNotOriginComputer = 'Jarvis could not confirm that the connected PC is the computer this request came from, so nothing was sent.';
@@ -363,6 +366,8 @@ export interface PcModuleOptions {
   readonly onStatusError?: (error: unknown) => void;
   readonly pcActPlanner?: PcActPlanner;
   readonly pcActVisionModel?: PcActVisionModel;
+  /** Enables the direct loop: one click from each fresh picture of the target window. */
+  readonly pcPointModel?: PcPointModel;
   readonly onPcActStep?: PcActOptions['onStep'];
   readonly onPcActStop?: (stop: PcActStop) => void;
   readonly runRequested?: <T>(
@@ -544,7 +549,7 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
     );
     if (error === 'stale') throw new ToolRefusal(
       name.startsWith('uia_') || name === 'click_point' || name === 'scroll_point'
-        ? 'That Windows control is stale. Take a new snapshot before acting.'
+        ? staleControl
         : 'That browser element is stale. Take a new snapshot before acting.',
     );
     if (error === 'covered') throw new ToolRefusal('That browser element is covered by another page element; it was not activated.');
@@ -1175,10 +1180,11 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
                   error.message === takenOver) throw error;
               return undefined;
             }
-            // The carried window keeps its document check.
+            // A follow-up held to another window stays held, so only a scroll goes to this one.
+            const sameTarget = held?.windowId === undefined || held.windowId === windowId;
             guarded = guardedPcActBridge(
-              pc, request.log, windowId === held?.windowId ? held : { windowId }, carriedWindowMoved);
-            switched = undefined;
+              pc, request.log, sameTarget ? { ...held, windowId } : { windowId }, carriedWindowMoved);
+            if (sameTarget) switched = undefined;
             askedFrom = from;
             return guarded.observe(commandSignal);
           };
@@ -1379,9 +1385,27 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               return actOnPc(retyped, request, signal, true);
             }
           }
-          let acted;
+          let acted: PcActResult | undefined;
           try {
-            acted = await runPcAct(input, request, signal, bridge, {
+            // Clicking goes straight from pictures of the window. A document Jarvis made needs typing or keys.
+            if (options.pcPointModel && !inBlankDocument && !ownDocument &&
+                pc.servesDesktop('window_capture') && pc.servesDesktop('click_point')) {
+              acted = await runVisionAct(input, request, signal, bridge, {
+                model: options.pcPointModel,
+                beforeCapture: (app) => {
+                  // Chrome's controls are read from the page, and a window Dan switched to is left to the planner.
+                  if (switched || app === 'chrome') return false;
+                  const unmadeHere = documents.find((entry) => entry.failed && isSameApp(app, entry.app));
+                  if (!unmadeHere) return true;
+                  stoppedIn = unmadeHere.app;
+                  throw new ToolRefusal(noDocument(unmadeHere.app, documents));
+                },
+                ...(turnId ? { visualClicks: clicksOf(turnId) } : {}),
+                ...(options.runRequested ? { runRequested: options.runRequested } : {}),
+                ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
+              });
+            }
+            acted ??= await runPcAct(input, request, signal, bridge, {
               planner,
               ...(options.pcActVisionModel ? { visionModel: options.pcActVisionModel } : {}),
               visionDeployment: settings.roles.vision.model,

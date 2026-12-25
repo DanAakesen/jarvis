@@ -57,7 +57,7 @@ async function readBoundedJson(response: Response): Promise<unknown> {
   }
 }
 
-/** One image (JPEG/PNG/WebP) and a system prompt in, one JSON object answer out. The caller owns the prompt and validates the answer. */
+/** One image (JPEG/PNG/WebP), a system prompt and an optional user text in, one JSON object answer out. The caller owns the prompt and validates the answer. */
 export interface ImageJsonModel {
   imageJson(input: {
     readonly image: Buffer;
@@ -65,6 +65,7 @@ export interface ImageJsonModel {
     readonly model: string;
     readonly reasoningEffort: string;
     readonly system: string;
+    readonly text?: string;
     readonly maxCompletionTokens: number;
     readonly signal: AbortSignal;
   }): Promise<{ readonly cache?: InputCache; readonly content: string | null; readonly inputTokens: number; readonly outputTokens: number }>;
@@ -247,7 +248,7 @@ export function createFoundryScreenVisionModel(
         };
       });
     },
-    async imageJson({ image, contentType = 'image/jpeg', model, reasoningEffort, system, maxCompletionTokens, signal }) {
+    async imageJson({ image, contentType = 'image/jpeg', model, reasoningEffort, system, text, maxCompletionTokens, signal }) {
       if ((contentType !== 'image/jpeg' && contentType !== 'image/png' && contentType !== 'image/webp') ||
           !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(model) || !/^[a-z]{1,16}$/u.test(reasoningEffort) ||
           !Number.isSafeInteger(maxCompletionTokens) || maxCompletionTokens < 1 || maxCompletionTokens > 8_192) {
@@ -266,10 +267,11 @@ export function createFoundryScreenVisionModel(
           model,
           messages: [
             { role: 'system', content: system },
-            { role: 'user', content: [{
-              type: 'image_url',
-              image_url: { url: `data:${contentType};base64,${image.toString('base64')}`, detail: 'auto' },
-            }] },
+            { role: 'user', content: [
+              ...(text === undefined ? [] : [{ type: 'text', text }]),
+              { type: 'image_url',
+                image_url: { url: `data:${contentType};base64,${image.toString('base64')}`, detail: 'auto' } },
+            ] },
           ],
           response_format: { type: 'json_object' },
           max_completion_tokens: maxCompletionTokens,

@@ -304,9 +304,13 @@ export class FakePc {
       case 'click_point': {
         if (this.painted) {
           const { x, y } = args as { x: number; y: number };
-          const hit = wordBoxes(this.painted.labels).find((box) =>
-            x >= box.x && x < box.x + box.width && y >= box.y && y < box.y + box.height);
-          this.clicked.push(hit ? this.painted.labels[hit.line]![0] : '');
+          // One label is one button, so the space between its words is part of it.
+          const hit = this.painted.labels.find((label) => {
+            const boxes = wordBoxes([label]);
+            const last = boxes.at(-1)!;
+            return x >= boxes[0]!.x && x < last.x + last.width && y >= last.y && y < last.y + last.height;
+          });
+          this.clicked.push(hit?.[0] ?? '');
           if (this.painted.after) this.painted = { ...this.painted, labels: this.painted.after };
         }
         return { acted: true, action: 'click' };
