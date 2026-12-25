@@ -290,6 +290,20 @@ describe('queue', () => {
     expect(await queue.claim(expired, 10, 60_000)).toEqual([]);
     expect(await queue.claim(new Date(expired.getTime() + 300_000), 10, 60_000)).toHaveLength(1);
   });
+  it('renews only a claim that still holds, so a run-out one stays lost', async () => {
+    const queue = createMemoryEventQueueStore();
+    const { id } = await queue.enqueue(event(), at);
+    const [claimed] = await queue.claim(at, 10, 60_000);
+    const held = new Map([[id, claimed!.leaseToken!]]);
+    const soon = new Date(at.getTime() + 59_000);
+    expect(await queue.renewClaims(soon, 60_000, held)).toEqual(new Map([[id, new Date(soon.getTime() + 60_000)]]));
+    // The old name is dead, and so is a claim whose time ran out.
+    expect(await queue.renewClaims(soon, 60_000, held)).toEqual(new Map());
+    const renewed = new Map([[id, new Date(soon.getTime() + 60_000)]]);
+    expect(await queue.renewClaims(new Date(soon.getTime() + 60_000), 60_000, renewed)).toEqual(new Map());
+    await queue.settle([{ id, outcome: 'quiet' }], soon, renewed);
+    expect(await queue.renewClaims(soon, 60_000, renewed)).toEqual(new Map([[id, null]]));
+  });
   it('rejects a malformed source or an empty summary', async () => {
     const queue = createMemoryEventQueueStore();
     await expect(queue.enqueue(event({ source: 'Bad Source' }), at)).rejects.toThrow('source');

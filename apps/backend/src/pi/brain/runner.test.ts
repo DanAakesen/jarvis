@@ -2339,16 +2339,16 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
   });
 
   it.each([
-    ['starts no effect once preparation has outlived the run lease', 11, 0, { status: 'failed', reason: 'claim_lost' }],
-    ['renews the run lease after slow preparation, for the wake itself', 9, 1, { status: 'done' }],
-  ])('%s', async (_name, prepareMinutes, sent, run) => {
+    ['starts no model call once preparation has outlived the run lease', 11, 0, 0, { status: 'skipped', reason: 'route_blocked' }],
+    ['renews the run lease after slow preparation, for the wake itself', 9, 1, 1, { status: 'done' }],
+  ])('%s', async (_name, prepareMinutes, wakes, sent, run) => {
     const t = setup({
       readWakeSources: async () => { t.advance(prepareMinutes * 60_000); return []; },
       decide: async () => { t.advance(3 * 60_000); return { text: JSON.stringify({ title: 'Morning', message: 'Good morning.' }) }; },
     });
     await t.ready;
     await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now() }))!, signal());
-    expect(t.gateway.wakes).toHaveLength(1);
+    expect(t.gateway.wakes).toHaveLength(wakes);
     expect(sentToDan(t)).toHaveLength(sent);
     expect(await t.proactive.runs.latest()).toMatchObject(run);
   });
@@ -3684,6 +3684,181 @@ describe('replaying recorded past events through the loop', () => {
     const done = workerEvent({ id: '1', type: 'state_changed', source: 'backend', summary: null, payload: { to: 'Done' }, payloadTruncated: false, at: '2026-11-16T00:00:00Z', taskId: 'T-1' }, new Date())!;
     expect(done).toMatchObject({ source: 'worker', kind: 'task.done' });
   });
+});
+
+describe('a look or wake whose preparation outlives its claims', () => {
+  // A claim on an event lasts six minutes and on a run ten.
+  const EVENT_LEASE_MINUTES = 6;
+  const looks = [
+    { name: 'the morning check-in', trigger: 'scheduled', slot: '2026-11-16T07:00', start: '2026-11-16T06:00:00Z', morning: true, change: true },
+    { name: 'the evening look', trigger: 'scheduled', slot: '2026-11-16T18:00', start: '2026-11-16T17:00:00Z', morning: false, change: true },
+    { name: 'a caught-up check-in', trigger: 'catchup', slot: '2026-11-16T07:00', start: '2026-11-16T07:30:00Z', morning: true, change: false },
+    { name: 'a manual check', trigger: 'manual', slot: null, start: '2026-11-16T10:00:00Z', morning: false, change: false },
+  ] as const;
+  const grid = looks.flatMap(look => [9, 10, 11].map(minutes => ({ ...look, minutes })));
+  const change = (at: Date): ProactiveEventInput => ({ ...failedReminder, occurredAt: new Date(at.getTime() - 120_000) });
+
+  /** Another process looking at the same run and events: it takes whatever has run out. */
+  async function takeOver(t: ReturnType<typeof setup>, slot: string | null) {
+    if (slot) await t.proactive.runs.claim({ trigger: 'catchup', slot, now: t.now() });
+    else await t.proactive.runs.markInterruptedOnStartup(t.now());
+    return t.queue.claim(t.now(), 10, EVENT_LEASE_MINUTES * 60_000);
+  }
+
+  it.each(grid)('keeps $name through $minutes minutes of slow preparation', async (look) => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const reviewed = vi.fn(async () => {});
+      let prepared = false;
+      let taken: QueuedEvent[] | undefined;
+      const t = setup({ start: look.start, afterScheduledWake: reviewed, readWakeSources: async () => {
+        if (prepared) return [];
+        prepared = true;
+        for (let minute = 0; minute < look.minutes; minute += 1) {
+          t.advance(60_000);
+          await vi.advanceTimersByTimeAsync(60_000);
+        }
+        taken = await takeOver(t, look.slot);
+        return [];
+      } });
+      await t.ready;
+      if (look.change) await t.enqueue(change(t.now()));
+      const claim = (await t.proactive.runs.claim({ trigger: look.trigger, slot: look.slot, now: t.now() }))!;
+      await t.brain.runScheduled(claim, signal());
+      expect(taken).toEqual([]);
+      expect(t.gateway.wakes).toHaveLength(1);
+      expect(await t.proactive.runs.latest()).toMatchObject({ id: claim.run.id, status: 'done' });
+      expect(sentToDan(t)).toHaveLength(look.morning ? 1 : 0);
+      expect(reviewed).toHaveBeenCalledTimes(1);
+      expect(await t.queue.recovery(t.now())).toMatchObject({ pending: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(grid.flatMap(look => [false, true].map(takeover => ({ ...look, takeover }))))(
+    'handles $name after a $minutes minute stall, taken over: $takeover', async (look) => {
+      const lost = look.minutes >= 10 || (look.change && look.minutes > EVENT_LEASE_MINUTES);
+      const reviewed = vi.fn(async () => {});
+      let stalled = false;
+      let taken: QueuedEvent[] = [];
+      const t = setup({ start: look.start, afterScheduledWake: reviewed, readWakeSources: async () => {
+        if (stalled) return [];
+        stalled = true;
+        t.advance(look.minutes * 60_000);
+        if (look.takeover) taken = await takeOver(t, look.slot);
+        return [];
+      } });
+      await t.ready;
+      if (look.change) await t.enqueue(change(t.now()));
+      const first = (await t.proactive.runs.claim({ trigger: look.trigger, slot: look.slot, now: t.now() }))!;
+      const result = await t.brain.runScheduled(first, signal());
+      if (lost) {
+        expect(result).toBe('route_blocked');
+        expect(t.gateway.wakes).toEqual([]);
+        expect(sentToDan(t)).toEqual([]);
+        expect(reviewed).not.toHaveBeenCalled();
+        expect(await t.proactive.runs.latest()).toMatchObject({ id: first.run.id, status: 'skipped', reason: 'route_blocked' });
+        expect(await t.queue.modelBatchesSince(new Date(0))).toBe(0);
+        expect(await t.proactive.spend.monthTotal('2026-11')).toBe(0);
+        expect(await t.proactive.runs.countManualSince(new Date(0))).toBe(0);
+        if (look.change && look.takeover) {
+          expect(taken).toHaveLength(1);
+          expect(await t.queue.recovery(t.now())).toMatchObject({ pending: 1, leased: 1 });
+        } else if (look.change) {
+          const [handedBack] = await t.queue.peekDue(t.now(), 10);
+          expect(handedBack).toMatchObject({ attempts: 0 });
+          expect(handedBack).not.toHaveProperty('leaseToken');
+        }
+        // Nothing was spent, so the same look runs again and does the work once.
+        const again = (await t.proactive.runs.claim({ trigger: look.trigger, slot: look.slot, now: t.now() }))!;
+        await t.brain.runScheduled(again, signal());
+        expect(await t.queue.modelBatchesSince(new Date(0))).toBe(1);
+      }
+      expect(t.gateway.wakes).toHaveLength(1);
+      expect(await t.proactive.runs.latest()).toMatchObject({ status: 'done' });
+      expect(sentToDan(t)).toHaveLength(look.morning ? 1 : 0);
+      expect(reviewed).toHaveBeenCalledTimes(1);
+    });
+
+  it('sends no fallback check-in once the look has lost its claim between the two sends', async () => {
+    const t = setup({ start: '2026-11-16T06:00:00Z', decide: async ({ run }) => {
+      run.actions!.push({ id: uuid(40), tool: 'calendar_add_travel_buffer', certainty: 'confirmed', confirmation: 'Added travel block.' });
+      return { text: JSON.stringify({ title: 'Morning', message: 'Good morning.' }) };
+    } });
+    await t.ready;
+    const claim = (await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now() }))!;
+    vi.spyOn(t.comms, 'send').mockImplementationOnce(async () => { t.advance(11 * 60_000); throw new Error('send failed'); });
+    await t.brain.runScheduled(claim, signal());
+    expect(sentToDan(t).filter(message => message.text.includes('Good morning.'))).toEqual([]);
+    expect(await t.proactive.runs.latest()).toMatchObject({ status: 'failed', reason: 'claim_lost' });
+  });
+
+  it('does not report a look that outlived its run lease as done, or review the inbox for it', async () => {
+    const reviewed = vi.fn(async () => {});
+    const t = setup({ start: '2026-11-16T17:00:00Z', afterScheduledWake: reviewed, decide: async () => {
+      t.advance(11 * 60_000);
+      return { text: JSON.stringify({ quiet: {} }) };
+    } });
+    await t.ready;
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now() }))!, signal());
+    expect(await t.proactive.runs.latest()).toMatchObject({ status: 'failed', reason: 'claim_lost' });
+    expect(reviewed).not.toHaveBeenCalled();
+  });
+
+  it('leaves a change open when its claim lapsed before PI judged it', async () => {
+    const t = setup({ start: '2026-11-16T17:00:00Z', decide: async ({ body }) => {
+      t.advance(7 * 60_000);
+      return { text: JSON.stringify({ quiet: Object.fromEntries([...body.matchAll(/^- ([\da-f-]{36}) \|/gmu)].map(m => [m[1], 'no_action'])) }) };
+    } });
+    await t.ready;
+    await t.enqueue(change(t.now()));
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now() }))!, signal());
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(await t.queue.peekDue(t.now(), 10)).toHaveLength(1);
+  });
+
+  it.each([9, 11])('keeps an event wake’s change claimed through %s minutes of slow preparation', async (minutes) => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      let taken: QueuedEvent[] | undefined;
+      const t = setup({ readWakeSources: async () => {
+        for (let minute = 0; minute < minutes; minute += 1) {
+          t.advance(60_000);
+          await vi.advanceTimersByTimeAsync(60_000);
+        }
+        taken = await t.queue.claim(t.now(), 10, EVENT_LEASE_MINUTES * 60_000);
+        return [];
+      } });
+      await t.enqueue(failedReminder);
+      await expect(t.tick()).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
+      expect(taken).toEqual([]);
+      expect(t.gateway.wakes).toHaveLength(1);
+      expect(await t.queue.recovery(t.now())).toMatchObject({ pending: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([[7, false], [7, true], [11, false], [11, true]] as const)(
+    'starts no event wake after a %s minute stall, taken over: %s', async (minutes, takeover) => {
+      let taken: QueuedEvent[] = [];
+      const t = setup({ readWakeSources: async () => {
+        t.advance(minutes * 60_000);
+        if (takeover) taken = await t.queue.claim(t.now(), 10, EVENT_LEASE_MINUTES * 60_000);
+        return [];
+      } });
+      await t.enqueue(failedReminder);
+      await expect(t.tick()).resolves.toMatchObject({ outcome: 'claim_lost', claimed: 1 });
+      expect(t.gateway.wakes).toEqual([]);
+      expect(await t.queue.modelBatchesSince(new Date(0))).toBe(0);
+      if (takeover) {
+        expect(taken).toHaveLength(1);
+        expect(await t.queue.recovery(t.now())).toMatchObject({ pending: 1, leased: 1 });
+      } else {
+        expect(await t.queue.peekDue(t.now(), 10)).toEqual([expect.objectContaining({ attempts: 0 })]);
+      }
+    });
 });
 
 const replayCases = JSON.parse(readFileSync(new URL('./fixtures/wake-replay.json', import.meta.url), 'utf8')) as Array<

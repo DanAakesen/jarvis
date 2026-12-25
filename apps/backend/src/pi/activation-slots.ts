@@ -241,6 +241,8 @@ export type PiBackgroundReservation =
 export interface PiBackgroundSlotService {
   status(): Promise<PiBackgroundSlotStatus>;
   reconcile(runId: string): Promise<void>;
+  /** Gives back a turn reserved for a wake that never reached a model. */
+  release(runId: string): Promise<void>;
   reserve(input: {
     readonly runId: string;
     readonly eventCount: number;
@@ -308,6 +310,7 @@ export function createPiBackgroundSlotService(options: {
   return {
     status,
     async reconcile(runId) { await options.queue.reconcileBatch(runId); },
+    async release(runId) { await options.queue.releaseBatch(runId); },
     async reserve(input) {
       const current = await status();
       const settings = await options.proactive.settings.read();

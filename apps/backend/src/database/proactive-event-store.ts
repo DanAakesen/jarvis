@@ -955,6 +955,28 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       }
     },
 
+    async renewClaims(now, leaseMs, held) {
+      const renewed = new Map<string, Date | null>();
+      const until = new Date(now.getTime() + leaseMs);
+      for (const [id, token] of held) {
+        const { recordset } = await pool.request()
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('id', sql.UniqueIdentifier, id)
+          .input('now', sql.DateTime2, now)
+          .input('until', sql.DateTime2, until)
+          .input('lease', sql.DateTime2, token)
+          .query<{ renewed: number; processed: number }>(`UPDATE dbo.proactive_events SET claimed_until = @until
+              WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL
+                AND claimed_until = @lease AND claimed_until > @now;
+            DECLARE @renewed int = @@ROWCOUNT;
+            SELECT @renewed AS renewed, IIF(processed_at IS NULL, 0, 1) AS processed
+              FROM dbo.proactive_events WHERE owner_object_id = @owner AND id = @id;`);
+        if (recordset[0]?.renewed === 1) renewed.set(id, until);
+        else if (recordset[0]?.processed === 1) renewed.set(id, null);
+      }
+      return renewed;
+    },
+
     async startBatch(batchId, now, eventCount, metadata) {
       await pool.request()
         .input('id', sql.UniqueIdentifier, batchId)
@@ -969,6 +991,28 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
 
     // The SQL spend store updates actual_dkk and releases this reservation in its write transaction.
     async reconcileBatch() { /* SQL reconciles reservations in spend.record. */ },
+
+    async releaseBatch(batchId) {
+      const transaction = new sql.Transaction(pool);
+      try {
+        await transaction.begin();
+        await new sql.Request(transaction)
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('id', sql.UniqueIdentifier, batchId)
+          .query(`DECLARE @lockResult int;
+            DECLARE @resource nvarchar(255) =
+              CONCAT(N'jarvis.pi.background:', LOWER(CONVERT(nvarchar(36), @owner)));
+            EXEC @lockResult = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive',
+              @LockOwner = 'Transaction', @LockTimeout = 10000;
+            IF @lockResult < 0 THROW 51001, 'Could not acquire PI background slot lock', 1;
+            DELETE FROM dbo.proactive_event_batches
+              WHERE owner_object_id = @owner AND id = @id AND month_key IS NOT NULL AND actual_dkk IS NULL;`);
+        await transaction.commit();
+      } catch (error) {
+        try { await transaction.rollback(); } catch { /* Preserve the release error. */ }
+        throw error;
+      }
+    },
 
     async reserveBatch(input) {
       const transaction = new sql.Transaction(pool);

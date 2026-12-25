@@ -334,6 +334,13 @@ export interface EventQueueStore extends PriorityQueueStore {
    */
   retryLater(ids: readonly string[], retryAt: Date, reason?: 'deferred', held?: string, noticeWakeId?: string,
     leases?: ReadonlyMap<string, Date | null>, now?: Date): Promise<void>;
+  /**
+   * Extends claims the caller still holds, given by event id and claim token. A renewed event maps to its new token and an
+   * already processed one to null. One whose claim ran out or moved is left out, and is never revived.
+   */
+  renewClaims(now: Date, leaseMs: number, held: ReadonlyMap<string, Date>): Promise<Map<string, Date | null>>;
+  /** Gives back the reservation of a model call that was never made, so it counts against no limit. */
+  releaseBatch(batchId: string): Promise<void>;
   /** Records a model call before it is made; every call counts toward the daily limit, whatever its outcome. */
   startBatch(
     batchId: string,
@@ -464,6 +471,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
   const usedUrgentBypassKeys = new Set<string>();
   let latestUrgentBypass: { at: Date; reason: UrgentSpacingBypassReason } | null = null;
   const reservedDkk = new Map<string, { amount: number; month: string }>();
+  const undoReservation = new Map<string, () => void>();
   let continuationReservationInFlight = false;
   let reserveTail: Promise<void> = Promise.resolve();
   const withReserveLock = async <T>(work: () => Promise<T>): Promise<T> => {
@@ -726,7 +734,25 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       batches.push(reservation);
       batchIds.set(batchId, reservation);
     },
-    async reconcileBatch(batchId) { reservedDkk.delete(batchId); },
+    async renewClaims(now, leaseMs, held) {
+      const renewed = new Map<string, Date | null>();
+      for (const [id, token] of held) {
+        const row = rows.get(id);
+        if (!row) continue;
+        if (row.processedAt !== null) { renewed.set(id, null); continue; }
+        if (row.claimedUntil?.getTime() !== token.getTime() || token <= now) continue;
+        row.claimedUntil = new Date(now.getTime() + leaseMs);
+        renewed.set(id, row.claimedUntil);
+      }
+      return renewed;
+    },
+    async reconcileBatch(batchId) { reservedDkk.delete(batchId); undoReservation.delete(batchId); },
+    async releaseBatch(batchId) {
+      await withReserveLock(async () => {
+        if (reservedDkk.has(batchId)) undoReservation.get(batchId)?.();
+        undoReservation.delete(batchId);
+      });
+    },
     async reserveBatch(input) {
       return withReserveLock(async () => {
         const existing = batchIds.get(input.batchId);
@@ -829,10 +855,22 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
         batchIds.set(input.batchId, reservation);
         reservedDkk.set(input.batchId, { amount: input.worstCaseDkk, month: monthKey(at) });
         if (input.digestWindow) digestWindows.add(input.digestWindow);
-        if (applyUrgentBypass && input.urgentSpacingBypass) {
-          usedUrgentBypassKeys.add(input.urgentSpacingBypass.key);
-          latestUrgentBypass = { at: new Date(at), reason: input.urgentSpacingBypass.reason };
+        const previousBypass = latestUrgentBypass;
+        const bypass = applyUrgentBypass ? input.urgentSpacingBypass : undefined;
+        if (bypass) {
+          usedUrgentBypassKeys.add(bypass.key);
+          latestUrgentBypass = { at: new Date(at), reason: bypass.reason };
         }
+        const recordedBypass = latestUrgentBypass;
+        undoReservation.set(input.batchId, () => {
+          batches.splice(batches.indexOf(reservation), 1);
+          batchIds.delete(input.batchId);
+          reservedDkk.delete(input.batchId);
+          if (input.digestWindow) digestWindows.delete(input.digestWindow);
+          if (!bypass) return;
+          usedUrgentBypassKeys.delete(bypass.key);
+          if (latestUrgentBypass === recordedBypass) latestUrgentBypass = previousBypass;
+        });
         return {
           allowed: true,
           ...(applyUrgentBypass && input.urgentSpacingBypass ? { urgentSpacingBypassed: input.urgentSpacingBypass.reason } : {}),

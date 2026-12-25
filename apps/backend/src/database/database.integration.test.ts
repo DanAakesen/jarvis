@@ -189,6 +189,20 @@ async function homeGenerationScenario() {
     expect(await racer.held()).toBe(0);
   }
 
+  // A reservation nothing was sent for is freed, its turn with it; a settled wake stays counted.
+  const freed = await fresh(1);
+  const freedQueue = createProactiveEventStore(pool, freed.owner);
+  const wakes = async () => (await pool.request().input('owner', sql.UniqueIdentifier, freed.owner)
+    .query<{ id: string }>('SELECT id FROM dbo.proactive_event_batches WHERE owner_object_id = @owner')).recordset.map(row => row.id);
+  expect(await freed.pi(0.6)).toMatchObject({ allowed: true, status: { used: 1 } });
+  await freedQueue.releaseBatch((await wakes())[0]!);
+  expect(await freed.held()).toBe(0);
+  expect(await freed.pi(0.6)).toMatchObject({ allowed: true, status: { used: 1 } });
+  const [settledWake] = await wakes();
+  await settleWake(freed, settledWake!);
+  await freedQueue.releaseBatch(settledWake!);
+  expect(await wakes()).toEqual([settledWake]);
+
   // A run that died holding its reservation keeps it against PI until a later claim turns it into a hold.
   const crashed = await fresh(1);
   const lost = randomUUID();
@@ -612,6 +626,33 @@ describe('real SQL Server migration contract', () => {
       expect(await serving.finish(claim!.run.id, claim!.generation, 'done', null, 0, after(12))).toBe(false);
     } finally {
       // 0145 cannot be rolled back while a run has one of its slot names.
+      await pool.request().batch('DELETE dbo.proactive_runs;');
+      for (const file of [...files].reverse()) await pool.request().batch(await migration('down/' + file));
+    }
+  });
+
+  it('finishes a run past its lease as lost, and frees a reclaimed one only for the holder that did nothing', async () => {
+    const files = ['0054_proactive_push.sql', '0055_proactive_foundation.sql', '0145_proactive_schedule.sql'];
+    const migration = (path: string) => readFile(new URL('../../../../db/migrations/' + path, import.meta.url), 'utf8');
+    for (const file of files) await pool.request().batch(await migration(file));
+    try {
+      const at = new Date('2026-11-17T06:00:00.000Z');
+      const after = (minutes: number) => new Date(at.getTime() + minutes * 60_000);
+      const runs = createProactiveStore(pool, randomUUID()).runs;
+      const slow = (await runs.claim({ trigger: 'scheduled', slot: '2026-11-17T07:00', now: at }))!;
+      expect(await runs.finish(slow.run.id, slow.generation, 'done', null, 0, after(11))).toBe(false);
+      expect(await runs.latest()).toMatchObject({ id: slow.run.id, status: 'failed', reason: 'claim_lost' });
+
+      const lost = (await runs.claim({ trigger: 'scheduled', slot: '2026-11-17T18:00', now: after(11) }))!;
+      expect(await runs.markInterruptedOnStartup(after(21))).toBe(1);
+      const release = (freeReclaimed?: boolean) =>
+        runs.finish(lost.run.id, lost.generation, 'skipped', 'route_blocked', 0, after(22), freeReclaimed);
+      expect(await release()).toBe(false);
+      expect(await release(true)).toBe(true);
+      expect(await runs.claim({ trigger: 'catchup', slot: '2026-11-17T18:00', now: after(23) }))
+        .toMatchObject({ run: { id: lost.run.id, status: 'running' } });
+      expect(await release(true)).toBe(false);
+    } finally {
       await pool.request().batch('DELETE dbo.proactive_runs;');
       for (const file of [...files].reverse()) await pool.request().batch(await migration('down/' + file));
     }

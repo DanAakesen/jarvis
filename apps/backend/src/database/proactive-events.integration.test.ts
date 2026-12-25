@@ -290,6 +290,22 @@ describe('proactive event queue on SQL Server', () => {
     expect(await row(byId.id)).toEqual({ processed_at: null, claimed_until: null });
   });
 
+  it('renews only a claim this worker still holds, and reports a closed row', async () => {
+    await pool.request().query('DELETE dbo.proactive_events');
+    const { id } = await queue.enqueue(event('renewed'), now);
+    const [claimed] = await queue.claim(now, 1, 60_000);
+    const held = new Map([[id, claimed!.leaseToken!]]);
+    const soon = new Date(now.getTime() + 59_000);
+    const until = new Date(soon.getTime() + 60_000);
+    expect(await queue.renewClaims(soon, 60_000, held)).toEqual(new Map([[id, until]]));
+    // The old name is dead, and so is a claim whose time ran out.
+    expect(await queue.renewClaims(soon, 60_000, held)).toEqual(new Map());
+    const renewed = new Map([[id, until]]);
+    expect(await queue.renewClaims(until, 60_000, renewed)).toEqual(new Map());
+    await queue.settle([{ id, outcome: 'quiet' }], soon, renewed);
+    expect(await queue.renewClaims(soon, 60_000, renewed)).toEqual(new Map([[id, null]]));
+  });
+
   it('lets no unheld write from a read before another replica’s claim release or close that claim', async () => {
     await pool.request().query('DELETE dbo.proactive_events');
     const { id } = await queue.enqueue(event('peeked-then-claimed'), now);

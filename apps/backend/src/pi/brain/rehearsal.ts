@@ -244,6 +244,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
     slots: {
       status: slotStatus,
       async reconcile() { /* No turn was reserved. */ },
+      async release() { /* No turn was reserved. */ },
       // Nothing is reserved. Another model response of the wake is still held to the monthly cap.
       async reserve(input) {
         const status = await slotStatus();

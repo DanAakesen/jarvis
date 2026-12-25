@@ -833,8 +833,8 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
               AND lease_until > @now;`);
         return (rowsAffected[0] ?? 0) === 1;
       },
-      async finish(id, generation, status, reason, findingCount, finishedAt) {
-        const { rowsAffected } = await pool.request()
+      async finish(id, generation, status, reason, findingCount, finishedAt, freeReclaimed = false) {
+        const { recordset } = await pool.request()
           .input('owner', sql.UniqueIdentifier, owner)
           .input('id', sql.UniqueIdentifier, id)
           .input('generation', sql.BigInt, generation)
@@ -842,10 +842,16 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           .input('reason', sql.NVarChar(64), reason)
           .input('findingCount', sql.Int, findingCount)
           .input('finishedAt', sql.DateTime2, finishedAt)
-          .query(`UPDATE dbo.proactive_runs SET status = @status, reason = @reason,
-            finding_count = @findingCount, finished_at = @finishedAt
-            WHERE owner_object_id = @owner AND id = @id AND status = N'running' AND claim_generation = @generation;`);
-        return (rowsAffected[0] ?? 0) === 1;
+          .input('free', sql.Bit, freeReclaimed && status === 'skipped' && reason === RELEASED_RUN_REASON)
+          .query<{ status: string }>(`UPDATE dbo.proactive_runs SET
+              status = CASE WHEN @status = N'done' AND lease_until <= @finishedAt THEN N'failed' ELSE @status END,
+              reason = CASE WHEN @status = N'done' AND lease_until <= @finishedAt THEN N'claim_lost' ELSE @reason END,
+              finding_count = @findingCount, finished_at = @finishedAt
+            OUTPUT inserted.status
+            WHERE owner_object_id = @owner AND id = @id AND ((status = N'running' AND claim_generation = @generation)
+              OR (@free = 1 AND status = N'failed' AND reason IN (N'lease_lost', N'interrupted_by_restart')
+                AND claim_generation = @generation + 1));`);
+        return recordset[0]?.status === status;
       },
       async latest() {
         const { recordset } = await databaseReadRequest(pool)

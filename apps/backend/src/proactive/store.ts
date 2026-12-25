@@ -127,7 +127,11 @@ export interface ProactiveRunsStore {
   claim(input: { trigger: RunSummary['trigger']; slot: string | null; now: Date }): Promise<{ run: RunSummary; generation: number } | null>;
   /** Extends a live lease only. An expired run counts as finished everywhere, so its holder cannot revive it. */
   heartbeat(id: string, generation: number, now: Date): Promise<boolean>;
-  finish(id: string, generation: number, status: Exclude<RunSummary['status'], 'running'>, reason: string | null, findingCount: number, finishedAt: Date): Promise<boolean>;
+  /**
+   * Ends a running claim. `done` once the lease has run out is stored as `failed`/`claim_lost` and returns false.
+   * `freeReclaimed`: the run did nothing, so its release also lands after another process closed the run-out lease.
+   */
+  finish(id: string, generation: number, status: Exclude<RunSummary['status'], 'running'>, reason: string | null, findingCount: number, finishedAt: Date, freeReclaimed?: boolean): Promise<boolean>;
   latest(): Promise<RunSummary | null>;
   running(now: Date): Promise<RunSummary | null>;
   list(limit: number): Promise<RunSummary[]>;
@@ -505,11 +509,19 @@ export function createMemoryProactiveStore(
         run.leaseUntil = now.getTime() + 10 * 60_000;
         return true;
       },
-      async finish(id, generation, status, reason, findingCount, finishedAt) {
-        const run = runs.find((entry) => entry.id === id && entry.status === 'running' && entry.generation === generation);
+      async finish(id, generation, status, reason, findingCount, finishedAt, freeReclaimed = false) {
+        const free = freeReclaimed && status === 'skipped' && reason === RELEASED_RUN_REASON;
+        const run = runs.find((entry) => entry.id === id && (
+          (entry.status === 'running' && entry.generation === generation) ||
+          (free && entry.status === 'failed' && entry.generation === generation + 1 &&
+            (entry.reason === 'lease_lost' || entry.reason === 'interrupted_by_restart'))));
         if (!run) return false;
-        Object.assign(run, { status, reason, findingCount, finishedAt: finishedAt.toISOString() });
-        return true;
+        const lapsed = status === 'done' && run.leaseUntil <= finishedAt.getTime();
+        Object.assign(run, {
+          status: lapsed ? 'failed' : status, reason: lapsed ? 'claim_lost' : reason,
+          findingCount, finishedAt: finishedAt.toISOString(),
+        });
+        return !lapsed;
       },
       async latest() {
         const run = [...runs].sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
