@@ -293,6 +293,7 @@ export interface BrainWakeInput {
   readonly reviewWatches?: boolean;
   readonly mailContext?: boolean;
   readonly startJob?: PiBrainRun['startJob'];
+  readonly holdsLease?: PiBrainRun['holdsLease'];
   readonly changes?: readonly import('../proactive/events/types.js').QueuedEvent[];
   readonly runId: string;
   readonly body: string;
@@ -2121,6 +2122,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       reviewWatches: input.reviewWatches === true,
       mailContext: input.mailContext === true,
       startJob: input.startJob,
+      holdsLease: input.holdsLease,
       watchChanges: input.changes?.filter(isWatchChange) ?? [],
       basis: new Map(input.changes?.flatMap(e => changeBasis(e).slice(0, 1).map(b => [e.id, b] as const))),
       runId: input.runId,
@@ -2229,7 +2231,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       const publication = assessment;
       const writeSignal = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
       // The deadline cancels SQL. Racing a dispatched write here could record silence before its commit.
-      const result = signal.aborted ? 'skipped' : await publication.publish(writeSignal).catch(() => 'unavailable');
+      const held = !run.holdsLease || await run.holdsLease();
+      const result = signal.aborted || !held ? 'skipped' : await publication.publish(writeSignal).catch(() => 'unavailable');
       if (result === 'published') grant.actions.count += 1;
       log('pi.home_briefing', { activationId: input.runId, outcome: result });
     }

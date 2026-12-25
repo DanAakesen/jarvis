@@ -1401,6 +1401,58 @@ describe('scheduler failures: where they happen, what was thrown, and what still
   });
 });
 
+describe('two processes on one store: a restart never takes a run another revision still holds', () => {
+  type Run = NonNullable<Parameters<typeof createProactiveScheduler>[0]['run']>;
+  const SLOT_TIME = new Date('2026-11-15T06:00:30.000Z');
+  const minutes = (count: number) => new Date(SLOT_TIME.getTime() + count * 60_000);
+
+  it('leaves a valid lease alone at startup, keeps the slot open while it is held and claims it afterwards', async () => {
+    let now = SLOT_TIME;
+    const store = createMemoryProactiveStore(OWNER, () => now);
+    const held = (await store.runs.claim({ trigger: 'manual', slot: null, now }))!;
+    const run = vi.fn<Run>(async () => undefined);
+    const scheduler = createProactiveScheduler({ store, now: () => now, run, logger: { warn: vi.fn() } });
+    await scheduler.start();
+    expect(await store.runs.latest()).toMatchObject({ id: held.run.id, status: 'running' });
+    expect(run).not.toHaveBeenCalled();
+    now = minutes(1);
+    await scheduler.tick();
+    expect(run).not.toHaveBeenCalled();
+    expect(await store.runs.finish(held.run.id, held.generation, 'done', null, 0, now)).toBe(true);
+    now = minutes(2);
+    await scheduler.tick();
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    expect(run.mock.calls[0]![0]).toMatchObject({ run: { trigger: 'scheduled', status: 'running' } });
+    await scheduler.stop();
+  });
+
+  it('takes over an abandoned lease once it expires, and the old holder can no longer finish it', async () => {
+    let now = SLOT_TIME;
+    const store = createMemoryProactiveStore(OWNER, () => now);
+    const orphan = (await store.runs.claim({ trigger: 'manual', slot: null, now }))!;
+    const run = vi.fn<Run>(async () => undefined);
+    const scheduler = createProactiveScheduler({ store, now: () => now, run, logger: { warn: vi.fn() } });
+    await scheduler.start();
+    expect(run).not.toHaveBeenCalled();
+    now = minutes(11);
+    await scheduler.tick();
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    expect(run.mock.calls[0]![0]).toMatchObject({ run: { trigger: 'catchup' } });
+    expect((await store.runs.list(5)).find(entry => entry.id === orphan.run.id))
+      .toMatchObject({ status: 'failed', reason: 'lease_lost' });
+    expect(await store.runs.finish(orphan.run.id, orphan.generation, 'done', null, 0, now)).toBe(false);
+    await scheduler.stop();
+  });
+
+  it('fails only expired leases at startup', async () => {
+    const store = createMemoryProactiveStore(OWNER);
+    const claim = (await store.runs.claim({ trigger: 'manual', slot: null, now: SLOT_TIME }))!;
+    expect(await store.runs.markInterruptedOnStartup(minutes(9))).toBe(0);
+    expect(await store.runs.markInterruptedOnStartup(minutes(10))).toBe(1);
+    expect(await store.runs.latest()).toMatchObject({ id: claim.run.id, status: 'failed', reason: 'interrupted_by_restart' });
+  });
+});
+
 describe('a manual check that fails', () => {
   async function manual(options: { run: () => Promise<void>; breakFinish?: boolean }) {
     const app = Fastify();

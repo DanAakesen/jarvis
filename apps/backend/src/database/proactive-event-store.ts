@@ -52,6 +52,8 @@ interface EventRow {
   not_before_at: Date | string | null;
   /** Only on an unprocessed row: the receipt of the wake that held a message about it and gave it back (`retryLater`). */
   outcome?: string | null;
+  /** Only on the rows a claim returns: the lease it wrote. */
+  claimed_until?: Date | string | null;
 }
 
 function date(value: Date | string): Date {
@@ -130,6 +132,7 @@ function mapRow(row: EventRow): QueuedEvent {
     identity: row.identity_key, materialHash: row.material_hash?.trim() ?? null,
     notBeforeAt: row.not_before_at ? date(row.not_before_at) : null,
     ...(row.outcome ? { heldOutreach: row.outcome } : {}),
+    ...(row.claimed_until ? { leaseToken: date(row.claimed_until) } : {}),
   };
 }
 
@@ -712,7 +715,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             UPDATE due SET claimed_until = @until, attempts = attempts + 1
             OUTPUT inserted.id, inserted.source, inserted.kind, inserted.dedupe_key, inserted.summary,
               inserted.detail_json, inserted.occurred_at, inserted.received_at, inserted.attempts,
-              inserted.identity_key, inserted.material_hash, inserted.not_before_at, inserted.outcome;`);
+              inserted.identity_key, inserted.material_hash, inserted.not_before_at, inserted.outcome, inserted.claimed_until;`);
         await transaction.commit();
         return recordset.map(mapRow).sort(compareEventsForClaim);
       } catch (error) {
@@ -721,7 +724,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       }
     },
 
-    async settle(settlements, now) {
+    async settle(settlements, now, leases) {
       for (const { id, outcome, batchId, noticeWakeId, reopenable, collapsedInto, collapsedCount } of settlements) {
         const { rowsAffected } = await pool.request()
           .input('owner', sql.UniqueIdentifier, owner)
@@ -732,10 +735,13 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('noticeWake', sql.UniqueIdentifier, noticeWakeId ?? null)
           .input('reopenable', sql.Bit, reopenable === true)
           .input('collapsedInto', sql.UniqueIdentifier, collapsedInto ?? null)
+          .input('lease', sql.DateTime2, leases?.get(id) ?? null)
+          .input('unheld', sql.Bit, leases?.get(id) === null)
           .query(`UPDATE dbo.proactive_events SET processed_at = @now, claimed_until = NULL,
               outcome = @outcome, batch_id = @batch, reopenable = @reopenable, collapsed_into = @collapsedInto,
               notice_wake_id = COALESCE(@noticeWake, notice_wake_id)
-            WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL;`);
+            WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL AND (@lease IS NULL OR claimed_until = @lease)
+              AND (@unheld = 0 OR claimed_until IS NULL OR claimed_until <= @now);`);
         if (!collapsedInto || (rowsAffected[0] ?? 0) === 0) continue;
         await pool.request()
           .input('owner', sql.UniqueIdentifier, owner)
@@ -861,7 +867,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               WHERE owner_object_id = @owner AND ${dueClause}
                 AND id IN (SELECT TRY_CONVERT(uniqueidentifier, value) FROM OPENJSON(@ids)))
             UPDATE due SET claimed_until = @until, attempts = attempts + 1
-            OUTPUT ${PRIORITY_OUTPUT_COLUMNS};`);
+            OUTPUT ${PRIORITY_OUTPUT_COLUMNS}, inserted.claimed_until;`);
         await transaction.commit();
         const position = new Map(ids.map((id, index) => [id.toLowerCase(), index]));
         return recordset.map(mapPriorityRow)
@@ -933,7 +939,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       }));
     },
 
-    async retryLater(ids, retryAt, reason, held, noticeWakeId) {
+    async retryLater(ids, retryAt, reason, held, noticeWakeId, leases) {
       for (const id of ids) {
         await pool.request()
           .input('owner', sql.UniqueIdentifier, owner)
@@ -941,9 +947,10 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('retryAt', sql.DateTime2, retryAt).input('deferred', sql.Bit, reason === 'deferred')
           .input('held', sql.NVarChar(400), held?.slice(0, 400) ?? null)
           .input('noticeWake', sql.UniqueIdentifier, noticeWakeId ?? null)
+          .input('lease', sql.DateTime2, leases?.get(id) ?? null)
           .query(`UPDATE dbo.proactive_events SET attempts = CASE WHEN @deferred=1 AND claimed_until IS NOT NULL AND attempts>0 THEN attempts-1 ELSE attempts END,
             claimed_until = NULL, retry_at = @retryAt, outcome = COALESCE(@held, outcome), notice_wake_id = COALESCE(@noticeWake, notice_wake_id)
-            WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL;`);
+            WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL AND (@lease IS NULL OR claimed_until = @lease);`);
       }
     },
 

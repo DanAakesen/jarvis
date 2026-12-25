@@ -190,7 +190,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
     },
   };
   // The run row of a rehearsed look is not written; nothing else of the runs store writes.
-  const proactive = { ...options.proactive, spend, runs: { ...options.proactive.runs, async finish() { return true; } } };
+  const proactive = { ...options.proactive, spend, runs: { ...options.proactive.runs, async finish() { return true; }, async heartbeat() { return true; } } };
 
   let screening: ScreenResult | undefined;
   const service = createPriorityService({

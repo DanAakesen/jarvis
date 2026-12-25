@@ -3,6 +3,7 @@ import { createMemoryProactiveStore } from '../store.js';
 import type { ProactiveSource } from '../types.js';
 import { createNowCardChannel, createPushChannel } from './channels.js';
 import { createMemoryEventQueueStore, type EventQueueStore } from './event-queue.js';
+import { claimsHeld, holdingClaims } from './lease-guard.js';
 import { createMemoryOutreachStore } from './outreach-store.js';
 import { createEventPath } from './wiring.js';
 import { createEventPipeline, MAX_MODEL_BATCHES_PER_DAY, MAX_PUSHES_PER_DAY } from './pipeline.js';
@@ -216,6 +217,32 @@ describe('queue', () => {
     expect(await queue.claim(at, 10, 60_000)).toHaveLength(1);
     expect(await queue.claim(at, 10, 60_000)).toHaveLength(0);
     expect(await queue.claim(new Date(at.getTime() + 61_000), 10, 60_000)).toMatchObject([{ attempts: 2 }]);
+  });
+  it('lets a worker whose claim ran out change nothing of the claim its successor took', async () => {
+    const queue = createMemoryEventQueueStore();
+    await queue.enqueue(event(), at);
+    const stale = holdingClaims(queue);
+    const successor = holdingClaims(queue);
+    const [first] = await stale.claim(at, 10, 60_000);
+    const later = new Date(at.getTime() + 61_000);
+    const [second] = await successor.claim(later, 10, 60_000);
+    expect([claimsHeld([first!], later), claimsHeld([second!], later)]).toEqual([false, true]);
+    // Neither a late settle nor a late release frees or closes the successor's claim.
+    await stale.settle([{ id: first!.id, outcome: 'quiet' }], later);
+    await stale.retryLater([first!.id], later);
+    expect(await queue.claim(later, 10, 60_000)).toEqual([]);
+    await successor.retryLater([second!.id], later);
+    expect(await queue.claim(later, 10, 60_000)).toMatchObject([{ id: first!.id }]);
+  });
+  it('lets a caller that only read a row close it only while no claim holds it', async () => {
+    const queue = createMemoryEventQueueStore();
+    const { id } = await queue.enqueue(event(), at);
+    await queue.claim(at, 10, 60_000);
+    const screen = (when: Date) => queue.settle([{ id, outcome: 'rule: screened' }], when, new Map([[id, null]]));
+    await screen(at);
+    expect(await queue.claim(new Date(at.getTime() + 61_000), 10, 60_000)).toHaveLength(1);
+    await screen(new Date(at.getTime() + 122_000));
+    expect(await queue.claim(new Date(at.getTime() + 200_000), 10, 60_000)).toEqual([]);
   });
   it('rejects a malformed source or an empty summary', async () => {
     const queue = createMemoryEventQueueStore();

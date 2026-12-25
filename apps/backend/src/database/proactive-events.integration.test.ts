@@ -16,6 +16,7 @@ import { groupKey } from '../proactive/events/priority/signals.js';
 import { createPriorityService, SCREEN_WINDOW } from '../proactive/events/priority/service.js';
 import { rankingPrefix, scoreStamp } from '../proactive/events/priority/stamp.js';
 import { createEventPipeline } from '../proactive/events/pipeline.js';
+import { holdingClaims } from '../proactive/events/lease-guard.js';
 import { createMemoryProactiveStore } from '../proactive/store.js';
 
 const configuration = loadDatabaseConfig();
@@ -247,6 +248,26 @@ describe('proactive event queue on SQL Server', () => {
     expect(await queue.claim(now, 10, 60_000)).toEqual([]);
     const later = await queue.claim(new Date(retryAt.getTime() + 1), 10, 60_000);
     expect(later.find(({ id }) => id === ids[0])).toMatchObject({ attempts: 2 });
+  });
+
+  it('refuses the settle and release of a worker whose claim another replica took over', async () => {
+    await pool.request().query('DELETE dbo.proactive_events');
+    const { id } = await queue.enqueue(event('fenced'), now);
+    const stale = holdingClaims(queue);
+    await stale.claim(now, 1, 60_000);
+    const later = new Date(now.getTime() + 61_000);
+    const successor = holdingClaims(createProactiveEventStore(pool, owner));
+    expect(await successor.claim(later, 1, 60_000)).toHaveLength(1);
+    await stale.settle([{ id, outcome: 'quiet' }], later);
+    await stale.retryLater([id], later);
+    // A caller that only read the row, as priority screening does, closes nothing a claim holds.
+    await queue.settle([{ id, outcome: 'screened' }], later, new Map([[id, null]]));
+    const row = async () => (await pool.request().input('id', sql.UniqueIdentifier, id)
+      .query<{ processed_at: Date | null; claimed_until: Date | null }>(
+        'SELECT processed_at, claimed_until FROM dbo.proactive_events WHERE id = @id;')).recordset[0];
+    expect(await row()).toEqual({ processed_at: null, claimed_until: new Date(later.getTime() + 60_000) });
+    await successor.settle([{ id, outcome: 'quiet' }], later);
+    expect((await row())?.processed_at).not.toBeNull();
   });
 
   it('claims owner-class events before background ones, each in arrival order, and peeks in the same order', async () => {

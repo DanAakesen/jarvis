@@ -55,6 +55,8 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions) {
       now,
     });
     // Only a read and a claim that were answered settle the slot. One that threw is tried again on the next tick, until the slot is 12 hours old.
+    // A refusal while another run still holds its lease (for example one a restart orphaned) is not an answer about this slot either.
+    if (!claim && await options.store.runs.running(now)) return;
     handledSlots.add(slotIdentity);
     if (!claim) return;
     const skip = settings.paused ? 'paused'
@@ -110,7 +112,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions) {
       startup ??= (async () => {
         // Marking what a restart interrupted is housekeeping (the next claim reclaims a stale lease anyway), so a failed write is
         // logged and the scheduler, and with it the brain's tick, still starts.
-        try { await options.store.runs.markInterruptedOnStartup(); } catch (error) { warn('startup', error); }
+        try { await options.store.runs.markInterruptedOnStartup(options.now()); } catch (error) { warn('startup', error); }
         await tick();
         schedule();
       })();

@@ -565,6 +565,30 @@ describe('real SQL Server migration contract', () => {
     }
   });
 
+  it('fails only an expired proactive run lease at startup and fences out the old holder', async () => {
+    const files = ['0054_proactive_push.sql', '0055_proactive_foundation.sql', '0145_proactive_schedule.sql'];
+    const migration = (path: string) => readFile(new URL('../../../../db/migrations/' + path, import.meta.url), 'utf8');
+    for (const file of files) await pool.request().batch(await migration(file));
+    try {
+      const owner = randomUUID();
+      const at = new Date('2026-11-15T07:00:00.000Z');
+      const after = (minutes: number) => new Date(at.getTime() + minutes * 60_000);
+      const serving = createProactiveStore(pool, owner).runs;
+      const starting = createProactiveStore(pool, owner).runs;
+      const claim = await serving.claim({ trigger: 'scheduled', slot: '2026-11-15#morn', now: at });
+      // A starting revision must leave the lease the serving revision still holds.
+      expect(await starting.markInterruptedOnStartup(after(1))).toBe(0);
+      expect(await serving.heartbeat(claim!.run.id, claim!.generation, after(1))).toBe(true);
+      expect(await starting.markInterruptedOnStartup(after(12))).toBe(1);
+      expect(await serving.heartbeat(claim!.run.id, claim!.generation, after(12))).toBe(false);
+      expect(await serving.finish(claim!.run.id, claim!.generation, 'done', null, 0, after(12))).toBe(false);
+    } finally {
+      // 0145 cannot be rolled back while a run has one of its slot names.
+      await pool.request().batch('DELETE dbo.proactive_runs;');
+      for (const file of [...files].reverse()) await pool.request().batch(await migration('down/' + file));
+    }
+  });
+
   it('counts an X post once per UTC day and shares estimated cost across overlapping watches', async () => {
     const migrationPath = new URL('../../../../db/migrations/0113_x_watch_reads.sql', import.meta.url);
     await pool.request().batch(await readFile(migrationPath, 'utf8'));

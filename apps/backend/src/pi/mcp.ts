@@ -10,7 +10,7 @@ import { pcTurn } from '../pc/pc-tools.js';
 import { readOnlyTools } from '../core/tool-effects.js';
 import { movesOwnerScreen, toolCancel } from '../core/windows-origin.js';
 import {
-  effectOf, isCurrentAssistantTool, isSituationActivationTool, isWakeTool,
+  declaredEffectOf, effectOf, isCurrentAssistantTool, isSituationActivationTool, isWakeTool,
   type RegisteredTool, type ToolRegistry,
 } from '../core/tool-registry.js';
 import { azureToolPrefix, githubToolPrefix, type RemoteMcpBridge } from './remote-mcp.js';
@@ -650,6 +650,15 @@ export function createPiMcpRoutes(options: {
     return new Set(current.disabledSources);
   };
 
+  /** A background wake that lost its claimed work starts no effect: another worker handles that work now. */
+  const claimLost = async (grant: PiTurnGrant, tool: string): Promise<PiToolAnswer | undefined> => {
+    const holds = grant.brain?.holdsLease;
+    if (!holds || await holds().catch(() => false)) return undefined;
+    grant.results.push({ tool, outcome: 'refused' });
+    return { outcome: 'refused', isError: true, truncated: false, text: JSON.stringify({ tool, outcome: 'refused',
+      result: { refused: 'This background wake no longer holds its work, so a later wake handles it. Nothing was done.' } }) };
+  };
+
   async function callRemote(bridge: RemoteMcpBridge, name: string, args: Record<string, unknown>, door: Door, signal: AbortSignal): Promise<Settled> {
     const grant = door.grant!;
     if (grant.smoke === true && !smokeMayCall(name, args)) {
@@ -675,6 +684,8 @@ export function createPiMcpRoutes(options: {
         : { data: value, actionReceiptId };
     };
     const run = async (): Promise<PiToolAnswer> => {
+      const lost = remoteEffect !== 'read' ? await claimLost(grant, name) : undefined;
+      if (lost) return lost;
       const ahead = grant.brain && remoteEffect !== 'read'
         ? await writeAhead(grant.brain, grant.ownerObjectId, name, remoteReceipt, args, door.asked)
         : undefined;
@@ -993,6 +1004,8 @@ export function createPiMcpRoutes(options: {
         return say({ tool: tool.name, outcome: 'refused', result: { refused: job } }, true);
       }
       const run = async (): Promise<PiToolAnswer> => {
+        const lost = declaredEffectOf(tool, input.arguments) !== 'read' ? await claimLost(grant, tool.name) : undefined;
+        if (lost) return lost;
         let actionReceiptId: string | undefined;
         // Recorded before the write, so a crash or a lost answer cannot lose a change that did happen.
         let complete: (() => Promise<string>) | undefined;

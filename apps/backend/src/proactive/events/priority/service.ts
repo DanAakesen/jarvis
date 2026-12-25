@@ -3,7 +3,7 @@ import { canRunWithinBudget, estimateCost } from '../../budget.js';
 import { monthKey } from '../../time.js';
 import type { ProactiveSpendStore } from '../../store.js';
 import type { ProactiveSchedule } from '../../types.js';
-import type { EventQueueStore } from '../event-queue.js';
+import type { EventQueueStore, EventSettlement } from '../event-queue.js';
 import type { QueuedEvent } from '../types.js';
 import { reviewExhausted } from '../rules.js';
 import { dueForRescore, matchesRanking, rankingPrefix, scoreStamp } from './stamp.js';
@@ -308,6 +308,9 @@ export function createPriorityService(options: PriorityServiceOptions) {
   return {
     async screen(input: ScreenInput): Promise<ScreenResult> {
       const { now, limit, signal } = input;
+      // Screening only reads these rows: another worker may claim one before it is closed, and then it keeps it.
+      const closeUnheld = (settlements: readonly EventSettlement[]) =>
+        queue.settle(settlements, now, new Map(settlements.map(({ id }) => [id, null])));
       const stored = await readPolicy();
       // Without a readable policy the built-in numbers order the queue and nothing is scored, closed or folded.
       const policy = stored ?? { ...defaultPriorityPolicySettings(), version: 0, updatedAt: now };
@@ -359,7 +362,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
         } else window.push(current);
       }
       if (unavailable.length) {
-        await queue.settle(unavailable, now);
+        await closeUnheld(unavailable);
         log('info', { event: 'pi.priority', reason: 'source_unavailable', count: unavailable.length });
       }
       if (window.length === 0) {
@@ -381,7 +384,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
         if (outcome) receipts.push({ id, outcome });
         return !outcome;
       });
-      if (receipts.length) await queue.settle(receipts, now);
+      if (receipts.length) await closeUnheld(receipts);
       const deferred = deferredReads + window.length - scored.events.length;
       const allowWait = Boolean(picture);
       const allowXWatchPromptWake = input.allowXWatchPromptWake === true;
@@ -410,7 +413,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
       let closed = plan.closed.length;
       let collapsed = plan.collapsed.length;
       if (settlements.length > 0) {
-        try { await queue.settle(settlements, now); } catch {
+        try { await closeUnheld(settlements); } catch {
           log('warn', { event: 'pi.priority', reason: 'closures_not_saved', count: settlements.length });
           closed = 0;
           collapsed = 0;

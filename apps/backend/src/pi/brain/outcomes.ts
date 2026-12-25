@@ -48,6 +48,7 @@ export const brainLogReasons = [
   'morning_message_missing', 'morning_delivery_failed', 'priority_unavailable',
   'action_receipt_stored', 'action_receipt_delivery_failed', 'action_receipt_abandoned',
   'held_outreach_returned', 'held_notice_sent', 'held_notice_failed', 'x_unread_notice_sent', 'x_unread_notice_failed',
+  'claim_lost',
 ] as const;
 export type BrainLogReason = (typeof brainLogReasons)[number];
 

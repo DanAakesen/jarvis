@@ -130,7 +130,8 @@ export interface ProactiveRunsStore {
   running(now: Date): Promise<RunSummary | null>;
   list(limit: number): Promise<RunSummary[]>;
   countManualSince(since: Date): Promise<number>;
-  markInterruptedOnStartup(): Promise<number>;
+  /** Fails runs whose lease has expired; a run another process is still holding stays with it. */
+  markInterruptedOnStartup(now?: Date): Promise<number>;
 }
 export interface ProactiveSourceStatusStore {
   list(): Promise<SourceStatus[]>;
@@ -507,7 +508,7 @@ export function createMemoryProactiveStore(
       async markInterruptedOnStartup(now = new Date()) {
         let changed = 0;
         for (const run of runs) {
-          if (run.status !== 'running') continue;
+          if (run.status !== 'running' || run.leaseUntil > now.getTime()) continue;
           Object.assign(run, {
             status: 'failed', reason: 'interrupted_by_restart', finishedAt: now.toISOString(),
             generation: run.generation + 1,

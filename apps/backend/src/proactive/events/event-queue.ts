@@ -321,9 +321,15 @@ export interface EventQueueStore extends PriorityQueueStore {
   nextDueAt(only?: 'owner', after?: Date): Promise<Date | null>;
   /** A scheduled wake can also claim only digest changes due by its next collection window. */
   claim(now: Date, limit: number, leaseMs: number, digestBefore?: Date): Promise<QueuedEvent[]>;
-  settle(settlements: readonly EventSettlement[], now: Date): Promise<void>;
+  /**
+   * An event listed in `leases` (its claim's `leaseToken`) is changed only while that claim still holds it, so a worker whose
+   * claim expired and was taken again cannot settle or release its successor's work. `null` is for a caller that only read
+   * the event: it is changed only while no claim holds it.
+   */
+  settle(settlements: readonly EventSettlement[], now: Date, leases?: ReadonlyMap<string, Date | null>): Promise<void>;
   /** Gives claimed events back until `retryAt`. `held`, the receipt of a wake that held a message about them, stays on the waiting row. */
-  retryLater(ids: readonly string[], retryAt: Date, reason?: 'deferred', held?: string, noticeWakeId?: string): Promise<void>;
+  retryLater(ids: readonly string[], retryAt: Date, reason?: 'deferred', held?: string, noticeWakeId?: string,
+    leases?: ReadonlyMap<string, Date>): Promise<void>;
   /** Records a model call before it is made; every call counts toward the daily limit, whatever its outcome. */
   startBatch(
     batchId: string,
@@ -483,6 +489,11 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
     (!digestBefore || row.detail.digest === true) &&
     (row.notBeforeAt == null || row.notBeforeAt <= (digestBefore ?? now)) &&
     (row.retryAt === null || row.retryAt <= now) && (row.claimedUntil === null || row.claimedUntil <= now);
+  const claimedView = (row: MemoryRow): QueuedEvent => ({ ...view(row), leaseToken: row.claimedUntil! });
+  /** True when the caller names a claim that no longer holds the row, or only read a row another claim holds. */
+  const lostLease = (row: MemoryRow, token: Date | null | undefined, now: Date) => token === null
+    ? row.claimedUntil !== null && row.claimedUntil > now
+    : token !== undefined && row.claimedUntil?.getTime() !== token.getTime();
   return {
     /** Memory only: marks a row as protected, as SQL marks rows waiting before migration 0131. The PI rehearsal copies the flag. */
     protect(id: string) {
@@ -605,7 +616,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
         row.claimedUntil = new Date(now.getTime() + leaseMs);
         row.attempts += 1;
       }
-      return claimed.map(view);
+      return claimed.map(claimedView);
     },
     async sourceReferences(now) {
       return [...rows.values()].filter(row => due(row, now) && (row.detail.feedKeys || row.detail.watchIds))
@@ -647,7 +658,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
         row.attempts += 1;
         claimed.push(row);
       }
-      return claimed.map(view);
+      return claimed.map(claimedView);
     },
     async outcomeStats(since) {
       const stats = new Map<string, { sent: number; quiet: number }>();
@@ -675,10 +686,10 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
           importance: row.signals?.importance ?? null, group: row.signals?.group ?? null, attempts: row.attempts,
         }));
     },
-    async settle(settlements, now) {
+    async settle(settlements, now, leases) {
       for (const { id, outcome, batchId, reopenable, collapsedInto, collapsedCount } of settlements) {
         const row = rows.get(id);
-        if (!row) continue;
+        if (!row || lostLease(row, leases?.get(id), now)) continue;
         if (collapsedInto) {
           if (row.processedAt !== null) continue;
           const lead = rows.get(collapsedInto);
@@ -692,10 +703,10 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
         row.reopenable = reopenable === true;
       }
     },
-    async retryLater(ids, retryAt, reason, held) {
+    async retryLater(ids, retryAt, reason, held, _noticeWakeId, leases) {
       for (const id of ids) {
         const row = rows.get(id);
-        if (!row || row.processedAt) continue;
+        if (!row || row.processedAt || lostLease(row, leases?.get(id), retryAt)) continue;
         if (reason === 'deferred' && row.claimedUntil) row.attempts = Math.max(0, row.attempts - 1);
         if (held !== undefined) row.outcome = held.slice(0, 400);
         row.claimedUntil = null;

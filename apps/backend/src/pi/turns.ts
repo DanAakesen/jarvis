@@ -24,6 +24,8 @@ export type MessageNeed = (typeof messageNeeds)[number];
 export interface PiBrainRun {
   stageBriefing?: (input: unknown) => boolean;
   readonly startJob?: ReturnType<typeof import('./brain/job.js').jobQueue> | undefined;
+  /** False once the wake no longer holds its claimed work: it then starts no effect and publishes nothing. */
+  readonly holdsLease?: (() => Promise<boolean>) | undefined;
   readonly reviewWatches?: boolean;
   readonly mailContext?: boolean;
   taskConflicts?: Map<string, { source: string; complete: () => Promise<string> }>;

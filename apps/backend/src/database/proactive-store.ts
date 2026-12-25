@@ -868,12 +868,14 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             WHERE owner_object_id = @owner AND [trigger] = N'manual' AND started_at >= @since;`);
         return recordset[0]?.count ?? 0;
       },
-      async markInterruptedOnStartup() {
+      async markInterruptedOnStartup(now = new Date()) {
+        // Only an expired lease is provably abandoned: during a rollout the previous revision can still be running a valid one.
         const { rowsAffected } = await pool.request()
           .input('owner', sql.UniqueIdentifier, owner)
+          .input('now', sql.DateTime2, now)
           .query(`UPDATE dbo.proactive_runs SET status = N'failed', reason = N'interrupted_by_restart',
-            finished_at = SYSUTCDATETIME(), claim_generation = claim_generation + 1
-            WHERE owner_object_id = @owner AND status = N'running';`);
+            finished_at = @now, claim_generation = claim_generation + 1
+            WHERE owner_object_id = @owner AND status = N'running' AND lease_until <= @now;`);
         return rowsAffected[0] ?? 0;
       },
     },

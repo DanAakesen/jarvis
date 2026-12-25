@@ -189,8 +189,8 @@ async function durableDoor(receipts: MemoryActionReceipts, externalWrite: () => 
   return {
     close: () => app.close(),
     /** One wake of the run `runId` renames the meeting through the door. */
-    async rename(runId: string, text: string): Promise<{ outcome?: string }> {
-      const grant = registry.open({ ownerObjectId: owner, sessionId: '', messageId: '', signal: signal(), brain: { runId, sent: [], wrote: [], looked: [], actions: [] } });
+    async rename(runId: string, text: string, holdsLease?: () => Promise<boolean>): Promise<{ outcome?: string }> {
+      const grant = registry.open({ ownerObjectId: owner, sessionId: '', messageId: '', signal: signal(), brain: { runId, sent: [], wrote: [], looked: [], actions: [], holdsLease } });
       grant.discovered.add('calendar_update_event');
       const response = await app.inject({
         method: 'POST', url: '/pi/mcp', remoteAddress: '10.0.0.9',
@@ -216,6 +216,36 @@ it('keeps morning prose even with an opening brace, and never delivers a private
 });
 
 describe('autonomous durable action receipts', () => {
+  it('lets a wake whose claim ran out change nothing of the later worker\'s: no write, no message, no settle', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    const externalWrite = vi.fn();
+    const door = await durableDoor(receipts, externalWrite);
+    let successor: QueuedEvent[] = [];
+    let answer: { outcome?: string } | undefined;
+    try {
+      const t = setup({ receipts, decide: async ({ run }) => {
+        // The wake stalls past its six-minute claim and a later worker takes the same event.
+        t.advance(7 * 60_000);
+        successor = await t.queue.claim(t.now(), 10, 6 * 60_000);
+        answer = await door.rename(run.runId, 'Weekly sync', run.holdsLease);
+        return { text: JSON.stringify({ quiet: { [successor[0]!.id]: 'no_action' } }) };
+      } });
+      await t.enqueue(failedReminder);
+      await t.tick();
+      expect(successor).toHaveLength(1);
+      expect(answer).toMatchObject({ outcome: 'refused' });
+      expect(externalWrite).not.toHaveBeenCalled();
+      expect(receipts.pending()).toEqual([]);
+      expect(sentToDan(t)).toHaveLength(0);
+      // The event is still the successor's alone, and still open once that claim runs out: the stale wake settled nothing.
+      expect(await t.queue.claim(t.now(), 10, 60_000)).toEqual([]);
+      t.advance(7 * 60_000);
+      expect(await t.queue.claim(t.now(), 10, 60_000)).toHaveLength(1);
+    } finally {
+      await door.close();
+    }
+  });
+
   it('recovers a successful external write after a restart: nothing runs the action again and no model turn starts', async () => {
     const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
     const externalWrite = vi.fn();
