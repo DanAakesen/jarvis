@@ -278,10 +278,12 @@ describe('Voice tool execution boundary', () => {
     let turn = 0;
     return async (
       outcome: Record<string, unknown>,
-      { session = 'session-1', client = 'pc-1', usedWindowId = '' } = {},
+      { session = 'session-1', client = 'pc-1', usedWindowId = '', unconfirmed = false } = {},
     ) => {
       vi.mocked(startWindowsVoiceFastPath).mockImplementationOnce(async () => {
         if (usedWindowId) pcUsedWindow.getStore()!.windowId = usedWindowId;
+        // As a pc_act does whose click went in but showed no result.
+        if (unconfirmed) Object.assign(pcTurn.getStore()!, { acted: true, unconfirmed: true });
         return outcome as never;
       });
       turn += 1;
@@ -292,6 +294,13 @@ describe('Voice tool execution boundary', () => {
       return (vi.mocked(startWindowsVoiceFastPath).mock.lastCall![6] as { followUp?: true }).followUp === true;
     };
   }
+
+  it('still takes the next command as a follow-up after a click that could not be confirmed', async () => {
+    const speak = speaker(fixture({ voiceScope: 'windows' }));
+
+    expect(await speak({ terminalStatus: 'unverified' }, { unconfirmed: true })).toBe(false);
+    expect(await speak({ terminalStatus: 'completed', reply: 'Opened.' })).toBe(true);
+  });
 
   it('treats a command as a follow-up only for a fresh confirmed action in the same session on the same computer', async () => {
     let now = 0;

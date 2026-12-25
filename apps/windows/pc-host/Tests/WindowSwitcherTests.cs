@@ -2499,6 +2499,16 @@ public sealed partial class WindowSwitcherTests
     }
 
     [Fact]
+    public void WindowText_LeavesOutTheTitleBar()
+    {
+        // A 31 pixel title bar of a 900 pixel window is the top 15.5 rows of its 450 pixel picture.
+        WindowTextWord[] words = [new("Demo", 0, 8, 2, 40, 10), new("Start", 1, 8, 12, 40, 10)];
+
+        Assert.Equal(["Start"], TitleBar.Without(words, 31, 900, 450).Select(word => word.Text));
+        Assert.Equal(2, TitleBar.Without(words, 0, 900, 450).Count);
+    }
+
+    [Fact]
     public void WhatJarvisDrawsOverTheWindow_IsNotReadWhileItsSeeThroughPartsAre()
     {
         using var font = new Font("Segoe UI", 34, GraphicsUnit.Pixel);

@@ -583,10 +583,9 @@ const pointerVerbs = new Set('click press tap select choose open hit switch togg
 const entryVerbs = new Set('write type insert enter fill paste skriv skrive indtast indsæt udfyld'.split(' '));
 // Never a control's name on their own.
 const smallWords = new Set('the a an in on to of at please i på den det en et til af'.split(' '));
+const controlWords = new Set('button link tab menu icon knap knappen linket fanen menuen ikonet'.split(' '));
 // Words of the request, not of the control it names.
-const requestWords = new Set([
-  ...smallWords, ...pointerVerbs, ...'button link tab menu icon knap knappen linket fanen menuen ikonet'.split(' '),
-]);
+const requestWords = new Set([...smallWords, ...pointerVerbs, ...controlWords]);
 const positionWords = new Set((
   'left right top bottom upper lower first second third last ' +
   'venstre højre øverste nederste øverst nederst første anden tredje sidste'
@@ -629,14 +628,26 @@ function screenLabels(text: PcActText) {
   });
 }
 
-/**
- * The window's labels the goal names, as visual controls to choose from; undefined when none does. It never depends
- * on how many controls Windows accessibility reported.
- */
-function textSnapshot(goal: string, text: PcActText): PcActSnapshot | undefined {
+interface NamedLabels {
+  readonly text: PcActText;
+  readonly labels: ReturnType<typeof screenLabels>;
+  /** The goal names a label as what to click, so a control of another name is not it. */
+  readonly explicit: boolean;
+  /** A label shows twice and the goal does not say which. */
+  readonly duplicate: boolean;
+}
+
+/** What the goal names: its words without the pointer verb, and those among them that name a control. */
+function namedWords(goal: string) {
   const words = goalWords(goal);
   const verb = words.findIndex((word) => pointerVerbs.has(word));
   if (verb >= 0) words.splice(verb, 1);
+  return { words, wanted: words.filter((word) => !requestWords.has(word) && !positionWords.has(word)) };
+}
+
+/** The window's labels the goal names, or undefined when none does, however many controls accessibility reported. */
+function namedLabels(goal: string, text: PcActText): NamedLabels | undefined {
+  const { words, wanted } = namedWords(goal);
   const said = ` ${words.join(' ')} `;
   const labels = screenLabels(text).filter((label) => label.words.join('').length >= 2 &&
     !label.words.every((word) => smallWords.has(word)) && !sensitiveLabel(label.name));
@@ -644,23 +655,32 @@ function textSnapshot(goal: string, text: PcActText): PcActSnapshot | undefined 
   let matches = labels.filter((label) => said.includes(phrase(label)));
   matches = matches.filter((label) => !matches.some((other) =>
     other.words.length > label.words.length && phrase(other).includes(phrase(label))));
-  if (!matches.length) {
-    const wanted = words.filter((word) => !requestWords.has(word));
-    matches = wanted.length
-      ? labels.filter((label) => label.words.length <= 4 && wanted.every((word) => label.words.includes(word)))
-      : [];
+  if (!matches.length && wanted.length) {
+    matches = labels.filter((label) => label.words.length <= 4 && wanted.every((word) => label.words.includes(word)));
   }
   if (!matches.length) return undefined;
-  if (!words.some((word) => positionWords.has(word)) && new Set(matches.map(phrase)).size < matches.length) {
-    throw new ToolRefusal(
-      `The window shows "${shownName(matches[0]!.name)}" in more than one place, so Jarvis did not click it. Say which one.`,
-    );
+  return {
+    text,
+    labels: matches.slice(0, maxVisionElements),
+    // One word, as in "Search", may only be part of what was asked; more words are a name.
+    explicit: matches.some((label) => label.words.length > 1 ||
+      (wanted.length > 0 && wanted.every((word) => label.words.includes(word)))),
+    duplicate: !words.some((word) => positionWords.has(word)) && new Set(matches.map(phrase)).size < matches.length,
+  };
+}
+
+/** The labels as visual controls to choose from, clicked at their place in the read picture. */
+function labelSnapshot(shown: NamedLabels): PcActSnapshot {
+  if (shown.duplicate) {
+    throw new ToolRefusal(`The window shows "${shownName(shown.labels[0]!.name)}" in more than one place, ` +
+      'so Jarvis did not click it. Say which one.');
   }
+  const { text } = shown;
   return {
     snapshotId: text.snapshotId,
     application: text.application,
     visual: { width: text.width, height: text.height },
-    elements: matches.slice(0, maxVisionElements).map((label, index) => {
+    elements: shown.labels.map((label, index) => {
       const x = label.x / text.width;
       const y = label.y / text.height;
       return {
@@ -678,6 +698,28 @@ function textSnapshot(goal: string, text: PcActText): PcActSnapshot | undefined 
   };
 }
 
+// A control carrying the words Dan named is taken as the one he means; a goal naming nothing accepts any control.
+function carriesName(element: PcActElement, goal: string): boolean {
+  const { wanted } = namedWords(goal);
+  return !wanted.length || ` ${goalWords(element.name).join(' ')} `.includes(` ${wanted.join(' ')} `);
+}
+
+/** Whether the window should be read before acting on this choice. */
+function doubts(decision: PcActDecision | null, snapshot: PcActSnapshot, goal: string): boolean {
+  if (!decision || decision.operation === 'done' || decision.operation === 'wait') return false;
+  if (!(decision.confidence >= jevChoiceConfidenceThreshold) || decision.operation === 'blocked') return true;
+  if (decision.operation !== 'click') return false;
+  const picked = decision.targetIndex === undefined ? undefined : snapshot.elements[decision.targetIndex];
+  return picked === undefined || !carriesName(picked, goal);
+}
+
+// Accessibility names can carry a shortcut or a control's kind, as in "Save (Ctrl+S)" or "File menu".
+function namesLabel(element: PcActElement, shown: NamedLabels): boolean {
+  const key = (words: readonly string[]) => words.filter((word) => !controlWords.has(word)).join(' ') || words.join(' ');
+  const name = key(goalWords(element.name.replace(/\([^()]*\)\s*$/u, '')));
+  return shown.labels.some((label) => key(label.words) === name);
+}
+
 async function readFrontText(
   bridge: PcActBridge, application: string, signal: AbortSignal,
 ): Promise<PcActText | undefined> {
@@ -692,28 +734,69 @@ async function readFrontText(
   }
 }
 
-/** The window's words without numbers, so a ticking clock is not a change. */
-function textSignature(text: PcActText): string {
-  return text.words.map((word) => word.text.toLowerCase())
-    .filter((word) => !/^[\d.,:/%-]+$/u.test(word)).sort().join('\n');
+/** The words, letters only, on and right around a control's place in the picture. */
+function wordsAt(text: PcActText, target: PcActElement): string[] {
+  const { x, y, width, height } = target.bounds!;
+  const margin = height * text.height;
+  return text.words.filter((word) => {
+    const middleX = word.x + word.width / 2;
+    const middleY = word.y + word.height / 2;
+    return middleX >= x * text.width - margin && middleX <= (x + width) * text.width + margin &&
+      middleY >= y * text.height - margin / 2 && middleY <= (y + height) * text.height + margin / 2;
+  }).flatMap((word) => goalWords(word.text)).filter((word) => /^\p{L}{2,}$/u.test(word));
 }
 
-/** Whether the window's words changed after a click; undefined when the window cannot be read again. */
-async function textChanged(
-  bridge: PcActBridge, application: string, before: string, signal: AbortSignal, deadline: AbortSignal,
+function editDistance(left: string, right: string): number {
+  let row = Array.from({ length: right.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= left.length; i += 1) {
+    const next = [i];
+    for (let j = 1; j <= right.length; j += 1) {
+      next.push(Math.min(next[j - 1]! + 1, row[j]! + 1, row[j - 1]! + (left[i - 1] === right[j - 1] ? 0 : 1)));
+    }
+    row = next;
+  }
+  return row[right.length]!;
+}
+
+/**
+ * Whether new words showed where a click landed; undefined when the window cannot be read again. Words elsewhere
+ * change for reasons of their own, and a second reading can misspell, split or join what was already there.
+ */
+async function changedAt(
+  bridge: PcActBridge, target: PcActElement, before: PcActText, signal: AbortSignal, deadline: AbortSignal,
 ): Promise<boolean | undefined> {
+  const seen = wordsAt(before, target);
+  const joined = seen.join('');
   try {
     for (const pause of [300, 500, 700]) {
       await wait(pause, deadline);
-      const after = await readFrontText(bridge, application, deadline);
-      if (!after) return undefined;
-      if (textSignature(after) !== before) return true;
+      const after = await readFrontText(bridge, before.application, deadline);
+      if (!after || after.width !== before.width || after.height !== before.height) return undefined;
+      if (wordsAt(after, target).some((word) => !joined.includes(word) &&
+          seen.every((old) => editDistance(old, word) > (word.length <= 3 ? 1 : 2)))) return true;
     }
     return false;
   } catch (error) {
     if (signal.aborted) throw error;
     return undefined;
   }
+}
+
+const moreWords = new Set([
+  ...pointerVerbs,
+  ...'and then afterwards close save send delete scroll og derefter bagefter så luk gem slet rul'.split(' '),
+]);
+
+/** Whether the goal asks for more than the one click on the named control. */
+function asksMore(goal: string, clicked: string): boolean {
+  const words = goalWords(goal.replace(quotedToken, ' '));
+  const verb = words.findIndex((word) => pointerVerbs.has(word));
+  if (verb >= 0) words.splice(verb, 1);
+  for (const word of goalWords(clicked)) {
+    const at = words.indexOf(word);
+    if (at >= 0) words.splice(at, 1);
+  }
+  return words.some((word) => moreWords.has(word));
 }
 
 /** Pictures the window and asks the vision model for its controls, keeping neither the picture nor its text. */
@@ -746,26 +829,6 @@ async function locateVisually(
     elements: candidates,
     visual: { width: capture.width, height: capture.height },
   };
-}
-
-/**
- * A second look at the window's pixels for a click accessibility could not place: its own words first, read on the PC,
- * then the vision model. Nothing is chosen here; a failure leaves the first decision to be refused as before.
- */
-async function lookAgain(
-  goal: string, bridge: PcActBridge, options: PcActOptions, application: string, signal: AbortSignal,
-): Promise<{ readonly snapshot: PcActSnapshot; readonly before: string | undefined } | undefined> {
-  const read = await readFrontText(bridge, application, signal);
-  const before = read && textSignature(read);
-  const found = read && textSnapshot(goal, read);
-  if (found) return { snapshot: found, before };
-  if (!options.visionModel || !bridge.capture) return undefined;
-  try {
-    return { snapshot: await locateVisually(bridge, options, application, signal), before };
-  } catch (error) {
-    if (signal.aborted) throw error;
-    return undefined;
-  }
 }
 
 function validActed(value: unknown, action: string): boolean {
@@ -1081,19 +1144,19 @@ function pcActResult(steps: number, textEntered: boolean, maySend: boolean, pres
 }
 
 function visualClickResult(
-  steps: number, textEntered: boolean, name: string, changed: boolean | undefined,
+  steps: number, textEntered: boolean, name: string, changed: boolean | undefined, more: boolean,
 ): PcActResult {
   const clicked = `Jarvis clicked "${shownName(name)}" once`;
+  const seen = changed ? `${clicked} and saw it change.`
+    : changed === false
+      ? `${clicked}, but nothing changed there, so Jarvis cannot tell that anything happened. It did not click again.`
+      : `${clicked} but could not read the window to check what happened. It did not click again.`;
   return {
-    status: changed ? 'completed' : 'unverified',
+    status: changed && !more ? 'completed' : 'unverified',
     steps,
     textEntered,
     submission: 'unverified',
-    result: changed ? `${clicked} and the window changed.`
-      : changed === false
-        ? `${clicked}, but the window's text did not change, so Jarvis cannot tell that anything happened. ` +
-          'It did not click again.'
-        : `${clicked} but could not read the window to check what happened. It did not click again.`,
+    result: more ? `${seen} That was only the first step; the rest of the request was not done.` : seen,
   };
 }
 
@@ -1114,72 +1177,111 @@ export async function runPcAct(
   let pressed = false;
   let pressedSinceTyping = false;
   let maySend = false;
-  let lookedAgain = false;
   const clicked = options.visualClicks ?? new Set<string>();
+  // Said of a click in the picture that nothing proved; the run cannot end as completed after it.
+  let unproven: string | undefined;
+  const settle = (result: PcActResult): PcActResult => unproven === undefined ? result : {
+    ...result, status: 'unverified', result: result.textEntered ? `${unproven} ${result.result}` : unproven,
+  };
   for (let step = 1; step <= maxSteps; step += 1) {
     if (deadline.aborted) break;
     let operation: PcActOperation = 'blocked';
     try {
-      const rawSnapshot = await bridge.observe(deadline);
-      if (!validSnapshot(rawSnapshot)) throw new ToolFailure('The active Windows application could not be safely observed.');
-      refuseGmailComputerAccess(rawSnapshot.application);
-      if (/^(?:msedge|edge|firefox|brave|opera|vivaldi|iexplore)$/iu.test(rawSnapshot.application)) {
-        throw new ToolRefusal('Website controls are supported only in Chrome, where the current site can be verified.');
-      }
-      if (rawSnapshot.application === 'chrome') {
-        if (bridge.windowTitle) refuseGmailComputerAccess(await bridge.windowTitle(deadline));
-        if (!bridge.browserContext) {
-          throw new ToolRefusal('The foreground Chrome site cannot be verified. Use the direct browser tools.');
+      const look = async (): Promise<PcActSnapshot> => {
+        const observed = await bridge.observe(deadline);
+        if (!validSnapshot(observed)) throw new ToolFailure('The active Windows application could not be safely observed.');
+        refuseGmailComputerAccess(observed.application);
+        if (/^(?:msedge|edge|firefox|brave|opera|vivaldi|iexplore)$/iu.test(observed.application)) {
+          throw new ToolRefusal('Website controls are supported only in Chrome, where the current site can be verified.');
         }
-        const context = await bridge.browserContext(deadline);
-        refuseGmailComputerAccess(context.url, context.title);
-        if (!context.url) throw new ToolRefusal('The foreground Chrome site cannot be verified.');
-      }
+        if (observed.application === 'chrome') {
+          if (bridge.windowTitle) refuseGmailComputerAccess(await bridge.windowTitle(deadline));
+          if (!bridge.browserContext) {
+            throw new ToolRefusal('The foreground Chrome site cannot be verified. Use the direct browser tools.');
+          }
+          const context = await bridge.browserContext(deadline);
+          refuseGmailComputerAccess(context.url, context.title);
+          if (!context.url) throw new ToolRefusal('The foreground Chrome site cannot be verified.');
+        }
+        return observed;
+      };
+      let rawSnapshot = await look();
+      const sparse = rawSnapshot.elements.length < minActionableElements &&
+        options.visionModel !== undefined && bridge.capture !== undefined;
+      const clicks = asksToClick(goal);
+      const namesClick = !options.newDocument && !pressed && !textEntered && clicks;
+      const readsText = bridge.readText !== undefined && bridge.actPoint !== undefined;
+      let textRead = false;
+      // The window's own words, read on this PC. Accessibility can miss or misname what Dan names, and only they can
+      // later show that a click in the picture did something.
+      const readWindow = async (): Promise<PcActText | undefined> => {
+        textRead = true;
+        const application = rawSnapshot.application;
+        const text = await readFrontText(bridge, application, deadline);
+        // Reading takes the window's controls again, so they are observed once more.
+        rawSnapshot = await look();
+        if (rawSnapshot.application !== application) {
+          throw new ToolRefusal('The foreground Windows application changed while Jarvis read it, so nothing was clicked.');
+        }
+        return text;
+      };
+      // Read first when no control carries what Dan named.
+      let read = readsText && ((sparse && clicks) ||
+          (namesClick && !rawSnapshot.elements.some((element) => carriesName(element, goal))))
+        ? await readWindow()
+        : undefined;
+      let shown = namesClick && read ? namedLabels(goal, read) : undefined;
       let snapshot: PcActSnapshot = rawSnapshot;
-      // Set for a click read from the pixels after accessibility did not offer it; its effect is then checked.
-      let verify: { readonly before: string | undefined } | undefined;
-      if (rawSnapshot.elements.length < minActionableElements &&
-          options.visionModel && bridge.capture && bridge.actPoint) {
-        try {
-          snapshot = await locateVisually(bridge, options, rawSnapshot.application, deadline);
-        } catch (error) {
-          if (deadline.aborted || !asksToClick(goal)) throw error;
-          const read = await readFrontText(bridge, rawSnapshot.application, deadline);
-          const found = read && textSnapshot(goal, read);
-          if (!found) throw error;
-          snapshot = found;
-          verify = { before: textSignature(read) };
+      // Set when the click is on the window's own words rather than a control.
+      let fromLabels = false;
+      if (sparse && bridge.actPoint) {
+        const located = shown?.explicit ? undefined
+          : await locateVisually(bridge, options, rawSnapshot.application, deadline).catch((error: unknown) => {
+            if (deadline.aborted || !shown) throw error;
+            return undefined;
+          });
+        fromLabels = located === undefined;
+        snapshot = located ?? labelSnapshot(shown!);
+      }
+      const decide = async (from: PcActSnapshot): Promise<PcActDecision | null> => {
+        const startedAt = performance.now();
+        const result = await options.planner.decide({
+          goal, step, previousActions, snapshot: from, ...(options.newDocument ? { newDocument: true } : {}),
+        }, deadline);
+        if (isJevFailure(result)) {
+          logJevFailure(request, reflexSourceForRequest(request), startedAt, result.failure, result.provider);
+          throw new ToolRefusal('The decision provider could not return a valid PC decision. Please try again.');
         }
+        if (deadline.aborted) throw deadline.reason;
+        return result;
+      };
+      let decision = await decide(snapshot);
+      // Read the window before acting when Jev is unsure or picks a control of another name, then choose again.
+      if (namesClick && readsText && !textRead && doubts(decision, snapshot, goal)) {
+        read = await readWindow();
+        snapshot = rawSnapshot;
+        shown = read ? namedLabels(goal, read) : undefined;
+        decision = await decide(snapshot);
       }
-      const jevStartedAt = performance.now();
-      const result = await options.planner.decide({
-        goal, step, previousActions, snapshot, ...(options.newDocument ? { newDocument: true } : {}),
-      }, deadline);
-      if (isJevFailure(result)) {
-        logJevFailure(request, reflexSourceForRequest(request), jevStartedAt, result.failure, result.provider);
-        throw new ToolRefusal('The decision provider could not return a valid PC decision. Please try again.');
-      }
-      let decision = result;
-      if (deadline.aborted) throw deadline.reason;
-      // Accessibility did not give the control the click names, so look at the window itself, once per request.
-      if (!lookedAgain && !snapshot.visual && !options.newDocument && !pressed && !textEntered &&
-          bridge.actPoint && asksToClick(goal) && decision && decision.operation !== 'done' &&
-          decision.operation !== 'wait' &&
-          (decision.operation === 'blocked' || decision.confidence < jevChoiceConfidenceThreshold ||
-            (decision.operation === 'click' && decision.targetIndex === undefined))) {
-        lookedAgain = true;
-        const found = await lookAgain(goal, bridge, options, rawSnapshot.application, deadline);
-        if (found) {
-          const second = await options.planner.decide({
-            goal, step, previousActions, snapshot: found.snapshot,
-          }, deadline);
-          if (deadline.aborted) throw deadline.reason;
-          if (second && !isJevFailure(second) && second.operation === 'click' &&
-              second.confidence >= jevChoiceConfidenceThreshold && second.targetIndex !== undefined &&
-              found.snapshot.elements[second.targetIndex]?.index === second.targetIndex) {
+      // What shows in the window under the name Dan said wins over a control of another name, however sure Jev is.
+      if (shown && !snapshot.visual && decision && decision.operation !== 'done' && decision.operation !== 'wait') {
+        const sure = decision.confidence >= jevChoiceConfidenceThreshold;
+        const picked = sure && decision.operation === 'click' && decision.targetIndex !== undefined
+          ? snapshot.elements[decision.targetIndex] : undefined;
+        const overrides = shown.explicit && picked !== undefined && !namesLabel(picked, shown);
+        if (overrides || !sure || decision.operation === 'blocked' ||
+            (decision.operation === 'click' && decision.targetIndex === undefined)) {
+          const labelled = labelSnapshot(shown);
+          const second = await decide(labelled);
+          if (second?.operation === 'click' && second.confidence >= jevChoiceConfidenceThreshold &&
+              second.targetIndex !== undefined &&
+              labelled.elements[second.targetIndex]?.index === second.targetIndex) {
             decision = second;
-            snapshot = found.snapshot;
-            verify = { before: found.before };
+            snapshot = labelled;
+            fromLabels = true;
+          } else if (overrides) {
+            throw new ToolRefusal(`The window shows "${shownName(shown.labels[0]!.name)}", but Jarvis could not ` +
+              'choose it safely, so nothing was clicked. Say which control you mean.');
           }
         }
       }
@@ -1195,7 +1297,7 @@ export async function runPcAct(
       }
       if (operation === 'done') {
         logStep(options.onStep, step, operation, 'completed');
-        return pcActResult(step, textEntered, maySend, pressedSinceTyping);
+        return settle(pcActResult(step, textEntered, maySend, pressedSinceTyping));
       }
       if (operation === 'wait') {
         await wait(250, deadline);
@@ -1334,12 +1436,19 @@ export async function runPcAct(
         pressedSinceTyping = true;
         maySend ||= textEntered;
       }
-      const changed = verify?.before !== undefined && operation === 'click'
-        ? await textChanged(bridge, snapshot.application, verify.before, signal, deadline)
-        : undefined;
+      // What shows where a click in the picture landed is the only proof it did anything; words elsewhere prove nothing.
+      const changed = snapshot.visual && operation === 'click' && read
+        ? await changedAt(bridge, target!, read, signal, deadline) : undefined;
       logStep(options.onStep, step, operation, 'completed');
-      // The click read from the picture is the whole request: another one would be a guess.
-      if (verify && operation === 'click') return visualClickResult(step, textEntered, target!.name, changed);
+      // A click on the window's words is the whole request: another one would be a guess.
+      if (fromLabels && operation === 'click') {
+        return visualClickResult(step, textEntered, target!.name, changed, asksMore(goal, target!.name));
+      }
+      if (snapshot.visual && operation === 'click' && !changed) {
+        unproven ??= `Jarvis clicked "${shownName(target!.name)}" once ` +
+          `${changed === false ? 'but saw nothing change there' : 'but could not check what happened'}, ` +
+          'so it cannot tell that it worked.';
+      }
       if (options.stopAfterSave && operation === 'keys' && isSaveKeySequence(decision.keys!)) {
         return {
           status: 'unverified',
@@ -1350,7 +1459,7 @@ export async function runPcAct(
             'It cannot verify that anything was saved: a Save As dialog may be open, and Jarvis left it for Dan.',
         };
       }
-      if (decision.final) return pcActResult(step, textEntered, maySend, pressedSinceTyping);
+      if (decision.final) return settle(pcActResult(step, textEntered, maySend, pressedSinceTyping));
       previousActions.push(operation === 'type' || operation === 'type_focused'
         ? 'entered the user-provided text'
         : operation === 'keys'

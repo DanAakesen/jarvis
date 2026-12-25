@@ -476,10 +476,11 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       windowsRun.status = fastPath?.terminalStatus ?? 'no_action';
       if (request.windowsOrigin.held?.() === false) {
         forgetControl();
-      } else if (uncertainEffect) {
+      } else if (uncertainEffect && !pcTurn.unconfirmed) {
         // Nothing to follow up on, but input still belongs only where it may already have gone.
         remember(undefined, window, confirms);
-      } else if (fastPath?.terminalStatus === 'completed') {
+      } else if (fastPath?.terminalStatus === 'completed' || pcTurn.unconfirmed) {
+        // A click that went in but showed no result is still what Dan's next words are about.
         remember(now, window, confirms);
       } else if (fastPath?.terminalStatus === 'ambiguous' && fastPath.reply) {
         remember(now, window, claims);
@@ -676,11 +677,12 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
           [earlierAnswer, fastPathAnswerNote(action)].filter(Boolean).join('\n'));
         if (!run.isCurrent()) return abandoned;
         const uncertain = action.terminalStatus === 'unverified';
+        const done = action.outcome === 'ok' && !uncertain;
         return output({
-          ok: action.outcome === 'ok',
-          outcome: action.outcome === 'ok' ? 'ok' : 'failed',
+          ok: done,
+          outcome: done ? 'ok' : 'failed',
           answer: action.reply,
-          ...(uncertain ? { uncertainEffect: true, doNotRetry: true } : {}),
+          ...(uncertain ? { status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } : {}),
         });
       }
       const fastPathNote = [earlierAnswer, opening?.note].filter(Boolean).join('\n');
@@ -737,6 +739,9 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         ...(launchProblem ? { appLaunchProblem: launchProblem } : {}),
         ...(draftCommitOutcome ? { draftCommitOutcome } : {}),
         ...(draftCommitOutcome === 'uncertain' ? { uncertainEffect: true, doNotRetry: true } : {}),
+        // Still `ok`, so PI's account of what it could not confirm reaches Dan.
+        ...(pcTurn.unconfirmed
+          ? { status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } : {}),
       }, result.visualShown === true && result.outcome === 'ok' && !launchProblem);
     } finally {
       signal.removeEventListener('abort', stopPiTurn);

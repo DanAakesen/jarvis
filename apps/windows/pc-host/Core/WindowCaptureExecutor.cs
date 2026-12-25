@@ -38,6 +38,16 @@ public sealed record WindowCaptureResult(
 // A word read off the picture, in the picture's coordinates. Words of one line share its number.
 public sealed record WindowTextWord(string Text, int Line, int X, int Y, int Width, int Height);
 
+// The window's title often repeats what a button says, so words there are no place to click.
+internal static class TitleBar
+{
+    // band is the title bar's height in screen pixels; the words lie in a picture frameHeight high.
+    public static IReadOnlyList<WindowTextWord> Without(IReadOnlyList<WindowTextWord> words, int band,
+        int windowHeight, int frameHeight) => band <= 0 ? words : words
+        .Where(word => word.Y + word.Height / 2.0 >= (double)band * frameHeight / windowHeight)
+        .ToList();
+}
+
 public sealed record WindowTextResult(
     string SnapshotId,
     string Application,

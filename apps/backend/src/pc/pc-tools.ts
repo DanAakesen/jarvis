@@ -60,6 +60,7 @@ const jarvisApplication = 'jarvis';
 const noteEditor = 'Notepad';
 const jarvisInFront = 'Jarvis itself is the window in front, so nothing was clicked or typed in it. Switch to the window Dan means with pc_open target window first; if it is unclear which, ask him. Name Jarvis there only if he means Jarvis.';
 const captureNotFound = 'The foreground Windows window is unavailable.';
+const captureBlocked = 'Screen capture or visual control is blocked while a sensitive field is focused.';
 const unconfirmedOpen = 'The page, app or window this request opened was not confirmed in front, so nothing was clicked or typed. For a website use browser_do; otherwise switch to it with pc_open target window first.';
 const overtakenRequest = 'A later request has since used the PC, so nothing was clicked or typed for this one. If you know which window Dan meant, switch to it with pc_open target window first; otherwise tell him.';
 const overtakenRun = 'A later request has since used the PC, so Jarvis stopped before another step. Check what was already done before continuing.';
@@ -133,10 +134,11 @@ const forgottenOpen = 'Jarvis no longer knows which window this request opened, 
 // `overtaken`: asked at the moment of use, true once a later request has had the PC.
 // `opening`: this turn's latest open. `after`: the opens of earlier requests still at work, latest first, which input
 // goes after unless this turn opens something itself. `onCall`: told of each PC call. `wrote`: no more text is typed
-// into that app's other windows, where typing replaces what is there.
+// into that app's other windows, where typing replaces what is there. `unconfirmed`: an action in an app may not
+// have done what was asked, so the turn's answer must not read as done.
 export type PcTurn = {
   target?: TurnTarget; used?: PcWindowUse; acted?: true; overtaken?: () => boolean; wrote?: PcWritten;
-  opening?: PcOpening; after?: readonly Promise<PcOpening | undefined>[]; onCall?: () => void;
+  opening?: PcOpening; after?: readonly Promise<PcOpening | undefined>[]; onCall?: () => void; unconfirmed?: true;
 };
 // `verified`: what the open proved it landed on, if anything. `refused`: nothing opened. `newDocumentOf`: the app it
 // asked for a new document, which never hands input to an earlier window.
@@ -534,7 +536,7 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
       name === 'uia_act'
         ? 'That Windows control is sensitive or unsupported; no action was performed.'
         : name === 'window_capture' || name === 'window_text' || name === 'click_point' || name === 'scroll_point'
-          ? 'Screen capture or visual control is blocked while a sensitive field is focused.'
+          ? captureBlocked
           : isKeyboardCommand(command)
             ? 'Nothing was typed or pressed: Chrome has to be the window in front, and the focused field must not be a sensitive one.'
             : 'Typing into a password, payment-card, one-time-code, or other sensitive field is blocked.',
@@ -1250,8 +1252,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               try {
                 result = await guarded.captureText(commandSignal);
               } catch (error) {
-                // A PC app from before this command existed refuses it.
-                if (error instanceof ToolRefusal && error.message === pcRefused) return undefined;
+                // A PC app from before this command existed refuses it, and a focused secret field blocks reading.
+                if (error instanceof ToolRefusal && (error.message === pcRefused || error.message === captureBlocked))
+                  return undefined;
                 throw error;
               }
               await guarded.checkWindow(commandSignal, 'uia_snapshot');
@@ -1410,6 +1413,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           // A run can end as finished without ever typing the text.
           if (!acted.textEntered && (writing ? !writing.text : !guarded.sent())) reportStop();
           noteActed();
+          const turn = pcTurn.getStore();
+          if (turn && acted.status === 'unverified') turn.unconfirmed = true;
           if (switched) {
             recordKept();
             return acted;

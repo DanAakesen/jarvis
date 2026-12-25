@@ -3171,7 +3171,11 @@ const dispatchStateNotes = {
 
 /** What the turn is told about a reflex action; a refusal or failure never reads as work already done. */
 function reflexActionNote(description: string, outcome: string, result: unknown, confirmation: string): string {
-  if (outcome === 'ok') return `Reflex already did ${description} (ok): ${confirmation}`;
+  if (outcome === 'ok') {
+    return record(result)?.status === 'unverified'
+      ? `Reflex sent ${description} but could not confirm it (unverified): ${confirmation}`
+      : `Reflex already did ${description} (ok): ${confirmation}`;
+  }
   const state = record(result)?.dispatchState;
   const stateNote = typeof state === 'string' ? dispatchStateNotes[state as keyof typeof dispatchStateNotes] : undefined;
   return `Reflex tried ${description} but it was not done (${outcome}${stateNote ? `; ${stateNote}` : ''}): ${confirmation}`;

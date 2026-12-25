@@ -313,8 +313,19 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         var (handle, rect, lastInput, source, sameTabs) = PictureFrontWindow(cancellationToken);
         using var picture = source;
         var (width, height) = FrameSize(picture.Width, picture.Height);
-        var words = WindowsTextRecognizer.Read(picture, width, height, cancellationToken);
+        var words = TitleBar.Without(WindowsTextRecognizer.Read(picture, width, height, cancellationToken),
+            TitleBarHeight(handle), rect.Bottom - rect.Top, height);
         return (FrontFrame(handle, rect, width, height, [], lastInput, sameTabs), words);
+    }
+
+    // The window's title bar in screen pixels from its top edge, or 0 when it has none. A menu below it is not part.
+    private static int TitleBarHeight(IntPtr handle)
+    {
+        const int styleIndex = -16, caption = 0x00C00000;
+        if ((GetWindowLong(handle, styleIndex) & caption) != caption) return 0;
+        var dpi = GetDpiForWindow(handle);
+        // SM_CYCAPTION, SM_CYSIZEFRAME and SM_CXPADDEDBORDER.
+        return GetSystemMetricsForDpi(4, dpi) + GetSystemMetricsForDpi(33, dpi) + GetSystemMetricsForDpi(92, dpi);
     }
 
     // The front window at full size, refused while a secret field has the focus. The caller disposes the picture.
@@ -1659,6 +1670,12 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
 
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
     private static extern int GetWindowLong(IntPtr handle, int index);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr handle);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetricsForDpi(int index, uint dpi);
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmGetWindowAttribute(IntPtr handle, uint attribute, out int value, int size);

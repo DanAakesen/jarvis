@@ -194,11 +194,12 @@ describe('the PC tools turn what the PC says no to into a plain refusal', () => 
 });
 
 describe('pc_act on an app UI Automation cannot read', () => {
-  it('clicks the control the vision model found', async () => {
+  it('clicks the control the vision model found and does not claim it worked', async () => {
     expect((await asked('pc_open', { target: 'app', value: 'Paint' }, 'Open Paint on my PC.')).outcome).toBe('ok');
     const done = await asked('pc_act', { goal: 'Click the Brush tool' }, 'Pick the brush tool in Paint.');
     expect(done.outcome).toBe('ok');
-    expect(done.result).toMatchObject({ status: 'completed', steps: 2 });
+    // Nothing on this PC can show that the picture click did anything.
+    expect(done.result).toMatchObject({ status: 'unverified', steps: 2 });
     expect(pcWorldOf(world.context).pc.commands.map((entry) => entry.command)).toContain('click_point');
   });
 });

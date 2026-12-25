@@ -3096,13 +3096,13 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     async function clickDemo(channel: 'Chat' | 'Live control_windows' | 'Live ask_jarvis', options: {
       readonly painted?: PaintedWindow; readonly front?: string; readonly calls?: number;
       readonly vision?: PcActVisionModel; readonly movesOnAt?: string;
+      readonly goal?: string; readonly words?: string; readonly planner?: PcActPlanner;
     }) {
-      const goal = 'Click "Start demo"';
-      const words = 'Klik på Start demo';
+      const { goal = 'Click "Start demo"', words = 'Klik på Start demo' } = options;
       const results: unknown[] = [];
       const h = pcHarness({
         onDecision: pcDecision('pc_app_act'),
-        pcActPlanner: startDemo,
+        pcActPlanner: options.planner ?? startDemo,
         ...(options.vision ? { pcActVisionModel: options.vision } : {}),
         async *piStream(_input, { callTool }) {
           for (let call = 0; call < (options.calls ?? 1); call += 1) {
@@ -3123,14 +3123,14 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           ...liveHost(h, []),
           piTurns: createPiVoiceTurns({
             agent: {
-              async *stream() {
-                results.push((await h.app.inject({
+              async *stream(input) {
+                results.push((await pcTurn.run(input.pcTurn!, async () => h.app.inject({
                   method: 'POST', url: '/tools/pc_act', payload: { goal },
                   headers: {
                     authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json',
                     'x-jarvis-pi': 'turn', 'x-jarvis-message-id': '4711',
                   },
-                })).json());
+                }))).json());
                 yield 'Done.';
               },
             },
@@ -3207,7 +3207,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(sent('click_point')).toEqual([]);
     });
 
-    it('asks the vision model only when the window\'s words name no such control', async () => {
+    it('never sends an ordinary window\'s picture to the vision model, however its words read', async () => {
       const locateElements = vi.fn<PcActVisionModel['locateElements']>(async () => [
         { index: 0, role: 'button', name: 'Start demo', bounds: { x: 0.3, y: 0.4, width: 0.1, height: 0.05 } },
       ]);
@@ -3215,19 +3215,69 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         painted: { application: 'vscode', labels: [['Help', 100, 500]] }, vision: { locateElements },
       });
 
-      expect(results).toMatchObject([{ outcome: 'ok' }]);
-      expect(locateElements).toHaveBeenCalledOnce();
-      expect(sent('click_point')).toHaveLength(1);
+      expect(results).toMatchObject([{ outcome: 'refused', result: { refused: expect.stringContaining('declined') } }]);
+      expect(locateElements).not.toHaveBeenCalled();
+      expect([...sent('window_capture'), ...sent('click_point'), ...sent('uia_act')]).toEqual([]);
     });
 
-    it('reads the window\'s words when the vision model fails in an app that lists no controls', async () => {
+    it('clicks the painted button in an app that lists no controls without the vision model', async () => {
+      const locateElements = vi.fn<PcActVisionModel['locateElements']>(async () => []);
       const { h, results } = await clickDemo('Chat', {
         front: 'mspaint',
         painted: { application: 'mspaint', labels: [demoButton], after: demoStarted },
-        vision: { locateElements: async () => { throw new Error('unavailable'); } },
+        vision: { locateElements },
       });
 
       expect(results).toMatchObject([{ outcome: 'ok', result: { status: 'completed' } }]);
+      expect(h.pc.clicked).toEqual(['Start demo']);
+      expect(locateElements).not.toHaveBeenCalled();
+    });
+
+    // Jev is sure of an accessible control that does not carry the words Dan said.
+    const sureOfRun: PcActPlanner = {
+      decide: async ({ snapshot }) => {
+        const index = snapshot.elements.findIndex(({ name }) => name === 'Start demo');
+        return { operation: 'click', targetIndex: Math.max(index, 0), confidence: 0.99 };
+      },
+    };
+
+    it('clicks the label showing in the window over a confident choice of another control', async () => {
+      const { h, results, sent } = await clickDemo('Chat', {
+        painted: { application: 'vscode', labels: [demoButton], after: demoStarted }, planner: sureOfRun,
+      });
+
+      expect(results).toMatchObject([{ outcome: 'ok', result: { status: 'completed' } }]);
+      expect(h.pc.clicked).toEqual(['Start demo']);
+      expect(sent('uia_act')).toEqual([]);
+    });
+
+    const synced = (when: string) => [demoButton, [`Synced ${when}`, 700, 40]] as const;
+
+    it.each([
+      ['control_windows', 'Live control_windows', {
+        ok: false, status: 'unverified', uncertainEffect: true, doNotRetry: true,
+        message: expect.stringContaining('nothing changed there'),
+      }],
+      // PI's own words still reach Dan, marked as unconfirmed.
+      ['ask_jarvis', 'Live ask_jarvis', { ok: true, status: 'unverified', uncertainEffect: true, doNotRetry: true }],
+    ] as const)('takes a change elsewhere in the window as no proof, telling Live %s so', async (_case, channel, said) => {
+      const { h, reply } = await clickDemo(channel, {
+        painted: { application: 'vscode', labels: synced('just now'), after: synced('a minute ago') },
+      });
+
+      expect(reply).toMatchObject({ output: said });
+      expect(h.pc.clicked).toEqual(['Start demo']);
+    });
+
+    it('says only the first step was done when the request asked for more', async () => {
+      const { h, results } = await clickDemo('Chat', {
+        painted: { application: 'vscode', labels: [demoButton], after: demoStarted },
+        goal: 'Click "Start demo" and then close the window', words: 'Klik på Start demo og luk vinduet',
+      });
+
+      expect(results).toMatchObject([{
+        outcome: 'ok', result: { status: 'unverified', result: expect.stringContaining('only the first step') },
+      }]);
       expect(h.pc.clicked).toEqual(['Start demo']);
     });
 

@@ -7935,13 +7935,15 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       pc.mode = 'healthy';
       call(3, 9_000, 'Click the File menu.');
       await until(() => choose !== undefined, 'the step choice');
-      expect(pc.commands.map(({ command }) => command)).toEqual(['open_app', 'open_app', 'active_window', 'uia_snapshot']);
+      // No accessible control carries the named word, so the window is checked, read on the PC and observed again first.
+      const beforeChoice = ['open_app', 'open_app', 'active_window', 'uia_snapshot', 'uia_snapshot', 'window_text', 'uia_snapshot'];
+      expect(pc.commands.map(({ command }) => command)).toEqual(beforeChoice);
       const stopAct = device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
       await device.waitFor(() => device.results.has(stopAct), 'the second stop result');
       expect(device.results.get(stopAct)).toMatchObject({ result: { status: 'applied', stoppedCallIds: ['call-3'] } });
       choose!({ operation: 'click', confidence: 0.99, targetIndex: 1 });
       await quiet();
-      expect(pc.commands).toHaveLength(4);
+      expect(pc.commands).toHaveLength(beforeChoice.length);
 
       expect(commands).toEqual([]);
       expect(provider.runs).toEqual([]);
