@@ -46,6 +46,7 @@ export function useAppearance() {
     nutrition: settingsDraft<Record<string,{base:number|null;text:string}>>({}),
     settings: settingsDraft<Record<string,Scalar>>({}),
     pi: settingsDraft<PiSettingsDraft>({}),
+    piBackground: settingsDraft<PiSettingsDraft>({}),
     voice: settingsDraft<VoiceSettingsDraft>({}),
   }),[account?.name]);
   useExitGuard(()=>Object.values(drafts).some(draft=>Object.keys(draft.get()).length>0)&&"Settings you changed but did not save");

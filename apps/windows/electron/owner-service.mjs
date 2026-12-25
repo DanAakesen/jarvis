@@ -74,7 +74,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
         if(!net.isOnline())throw Error("Offline");
         const result=await fetch(new URL(path, origin), {
           method, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(stream ? 30 * 60_000 : path === "/now/workspace/maps/nearest" || path === "/mail/reply-suggestion" ? 50000 : locationLookup||path === "/status" ? 35000 : 25000),...(signal?[signal]:[])]),
-          ...(locationLookup||["/status","/settings","/settings/pi","/settings/voice","/models","/models/deployment-options","/home/briefing","/home/briefing/status","/home/briefing/settings"].includes(path.split("?")[0]) ? { cache: "no-store" } : {}),
+          ...(locationLookup||["/status","/settings","/settings/pi","/settings/pi/background","/settings/voice","/models","/models/deployment-options","/home/briefing","/home/briefing/status","/home/briefing/settings"].includes(path.split("?")[0]) ? { cache: "no-store" } : {}),
           headers: { Authorization: "Bearer " + token, ...(body && !(body instanceof FormData) ? {"Content-Type":"application/json"} : {}), ...headers },
           ...(body ? { body: body instanceof FormData ? body : JSON.stringify(body) } : {})
         });
@@ -424,7 +424,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
       return operation==="loadLocal"?cache.load(owner.token,input.key):cache.save(owner.token,input.key,input.value);
     }
     const {method, path, body, headers}=workspaceRequest(operation,input);
-    const expectedConflict = ["writeDraft","factoryControl","writePreferences","createNote","saveNote","savePiSettings","saveVoiceSettings"].includes(operation);
+    const expectedConflict = ["writeDraft","factoryControl","writePreferences","createNote","saveNote","savePiSettings","savePiBackgroundSettings","saveVoiceSettings"].includes(operation);
     // A refused folder change says why (too large, a fixed folder, a count that changed); the page shows that reason as it is.
     const folderChange = operation==="renameFolder"||operation==="deleteFolder";
     // So does a refused GitHub action on a Factory task: a missing permission, a guard, a rate limit or GitHub being away.
