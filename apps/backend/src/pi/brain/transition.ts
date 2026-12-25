@@ -19,6 +19,8 @@ export interface BrainRouteSwitchOptions {
   readonly background?: Pick<PiBackgroundSettingsService, 'refresh' | 'update'> | undefined;
   /** Chat's current model, saved as PI's only when PI has none. */
   readonly seed?: { readonly model: string; readonly reasoningEffort: string } | undefined;
+  /** Whether reflection and the inbox review, where this build runs them, could run on that model on the direct route. */
+  readonly canJudge: (deployment: string) => Promise<boolean>;
   readonly queue: Pick<EventQueueStore, 'recovery'>;
   readonly runs: Pick<ProactiveStore['runs'], 'running'>;
   /** True while this process is still working a wake, sweep, reflection or inbox review. */
@@ -32,7 +34,10 @@ export interface BrainRouteSwitchOptions {
 export type BrainRouteSwitchResult =
   | { readonly outcome: 'switched' | 'resumed' | 'unchanged'; readonly pin: BrainRoutePin }
   | { readonly outcome: 'not_drained' | 'conflict' }
-  | { readonly outcome: 'refused'; readonly reason: 'route_unreadable' | 'route_unsupported' | 'model_unavailable' };
+  | {
+    readonly outcome: 'refused';
+    readonly reason: 'route_unreadable' | 'route_unsupported' | 'model_unavailable' | 'judgment_unsupported';
+  };
 
 const refused = (reason: Extract<BrainRouteSwitchResult, { outcome: 'refused' }>['reason']) =>
   ({ outcome: 'refused', reason }) as const;
@@ -66,9 +71,11 @@ export async function switchBrainRoute(
 
   let model: string | undefined;
   if (to === 'direct') {
-    const { background, seed } = options;
+    const { background, seed, canJudge } = options;
     if (!background) return refused('route_unsupported');
     if (seed && await settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY) === undefined) {
+      // Checked before it is saved, so a model that could not serve them never becomes PI's.
+      if (!await canJudge(seed.model)) return refused('judgment_unsupported');
       signal?.throwIfAborted();
       try {
         // Saved only while PI still has no model. One saved meanwhile is a conflict, never overwritten.
@@ -82,6 +89,7 @@ export async function switchBrainRoute(
     model = await settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY);
     const selection = await background.refresh();
     if (!selection || verifiedPiWakePreflightDkk(selection.underlyingModel ?? null) === null) return refused('model_unavailable');
+    if (!await canJudge(selection.model)) return refused('judgment_unsupported');
   }
 
   let paused = raw!;

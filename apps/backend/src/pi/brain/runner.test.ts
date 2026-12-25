@@ -644,6 +644,7 @@ describe('autonomous durable action receipts', () => {
           runs: createMemoryProactiveStore(owner).runs, busy: () => false, now: () => clock.t,
           wait: async () => { clock.t = new Date(clock.t.getTime() + 60_000); },
           background: { refresh: async () => ({ model: 'gpt-6.1-terra', underlyingModel: 'gpt-6.1-terra', effort: 'low' }), update: vi.fn() },
+          canJudge: async () => true,
         })).resolves.toMatchObject({ outcome: 'switched' });
       }
 

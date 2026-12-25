@@ -378,6 +378,7 @@ describe('composing the background route', () => {
     ] satisfies ModelCatalogue[]) {
       live = unconfirmed;
       await expect(composed.judgment('gpt-6-luna')).resolves.toBeUndefined();
+      await expect(composed.canJudge('gpt-6.1-terra')).resolves.toBe(false);
       await expect(held()).resolves.toBe('deferred');
     }
     expect(work).toHaveBeenCalledTimes(2);
@@ -620,7 +621,7 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       t: Path, to: BrainRoute, extra: Partial<Parameters<typeof switchBrainRoute>[0]> = {}, abort = AbortSignal.timeout(10_000),
     ) => switchBrainRoute({
       settingsStore: t.settingsStore, to, background: t.background, seed: { model: 'gpt-6.1-terra', reasoningEffort: 'low' },
-      queue: t.queue, runs: t.proactive.runs, busy: t.busy, now: t.now,
+      canJudge: t.composed.canJudge, queue: t.queue, runs: t.proactive.runs, busy: t.busy, now: t.now,
       wait: () => new Promise((resolve) => setTimeout(resolve, 1)), ...extra,
     }, abort);
     const saveModel = async (t: Path, model: string, reasoningEffort = 'low') => t.settingsStore.compareAndWriteInternal(
@@ -807,6 +808,36 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       await t.settingsStore.compareAndWriteInternal(BRAIN_ROUTE_KEY, undefined, '{broken');
       await expect(moveTo(t, 'legacy')).resolves.toEqual({ outcome: 'refused', reason: 'route_unreadable' });
       expect(await t.routeRaw()).toBe('{broken');
+    });
+
+    const narrow: ModelCatalogue = { ...catalogue, deployments: [
+      ...catalogue.deployments,
+      { ...catalogue.deployments[0]!, name: luna, model: luna, capabilities: ['responses'] },
+      { ...catalogue.deployments[0]!, name: 'pi-medium', reasoningEfforts: ['medium'] },
+    ] };
+    const unfit = [[luna, 'low'], ['pi-medium', 'medium']] as const;
+
+    it('refuses to move while reflection or the inbox review could not run on PI’s model', async () => {
+      const t = await dormantPath([], { route: null, unsetModel: true, catalogue: narrow });
+      t.composed.judgmentWork(async () => 'done', 'deferred');
+      const refusal = { outcome: 'refused', reason: 'judgment_unsupported' };
+      // Chat’s model is checked before it can become PI’s.
+      for (const [model, reasoningEffort] of unfit) {
+        await expect(moveTo(t, 'direct', { seed: { model, reasoningEffort } })).resolves.toEqual(refusal);
+      }
+      expect(await t.settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY)).toBeUndefined();
+      for (const [model, reasoningEffort] of unfit) {
+        await saveModel(t, model, reasoningEffort);
+        await expect(moveTo(t, 'direct')).resolves.toEqual(refusal);
+      }
+      expect(await t.routeRaw()).toBeUndefined();
+      await saveModel(t, 'gpt-6.1-terra');
+      await expect(moveTo(t, 'direct')).resolves.toMatchObject({ outcome: 'switched' });
+    });
+
+    it.each(unfit)('moves with %s at %s effort while PI has no other judgment to run', async (model, reasoningEffort) => {
+      const t = await dormantPath([], { route: null, unsetModel: true, catalogue: narrow });
+      await expect(moveTo(t, 'direct', { seed: { model, reasoningEffort } })).resolves.toMatchObject({ outcome: 'switched' });
     });
 
     it('blocks new claims while paused but not started work, and a re-run finishes or cancels a stopped switch', async () => {

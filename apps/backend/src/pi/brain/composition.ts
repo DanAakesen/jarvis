@@ -46,6 +46,11 @@ export interface PiBrainComposition {
   judgment(configured: string): Promise<ApprovalModelSelection | undefined>;
   /** Runs work that needs `judgment`, or gives `held` while PI has none. */
   judgmentWork<A extends unknown[], R>(run: (...args: A) => Promise<R>, held: R): (...args: A) => Promise<R>;
+  /**
+   * Whether every work wrapped by `judgmentWork` could run on this PI deployment on the direct route, so a switch never
+   * strands reflection or the inbox review. True while nothing is wrapped.
+   */
+  canJudge(deployment: string): Promise<boolean>;
   /** The worst case of one PI wake on the active route; `legacyModel` names what prices it on the legacy route. */
   wakePreflightDkk(legacyModel: () => string | null | undefined): Promise<number | null>;
 }
@@ -76,6 +81,7 @@ export function composePiBrain(sources: PiBrainCompositionSources): PiBrainCompo
       priority: undefined,
       judgment: async (configured) => chooseApprovalModel(await modelCatalogue.read(), configured),
       judgmentWork: (run) => run,
+      canJudge: async () => false,
       wakePreflightDkk: async (legacyModel) => verifiedPiWakePreflightDkk(legacyModel()),
     };
   }
@@ -97,15 +103,19 @@ export function composePiBrain(sources: PiBrainCompositionSources): PiBrainCompo
     return selected && underlyingModel && verifiedPiWakePreflightDkk(underlyingModel) !== null
       ? { ...selected, underlyingModel } : undefined;
   };
-  /** PI's deployment as a Chat Completions model. Only the live catalogue counts: the static list cannot confirm it. */
-  const completionModel = async (selected: PiBrainSelection & { readonly underlyingModel: string }) => {
+  /** A deployment at its lowest Chat Completions effort. Only the live catalogue counts: the static list cannot confirm it. */
+  const lowEffort = async (deployment: string) => {
     const catalogue = await modelCatalogue.read();
-    const chosen = catalogue.source === 'arm' ? chooseApprovalModel(catalogue, selected.model) : undefined;
+    return catalogue.source === 'arm' ? chooseApprovalModel(catalogue, deployment) : undefined;
+  };
+  const completionModel = async (selected: PiBrainSelection & { readonly underlyingModel: string }) => {
+    const chosen = await lowEffort(selected.model);
     return chosen && {
       ...chosen, pricingModel: selected.underlyingModel,
       servedBy: (served: unknown) => servedSelectedModel(selected, served),
     };
   };
+  let judges = false;
   return {
     background,
     route: {
@@ -134,10 +144,14 @@ export function composePiBrain(sources: PiBrainCompositionSources): PiBrainCompo
       if (selected === null) return chooseApprovalModel(await modelCatalogue.read(), configured);
       return selected && completionModel(selected);
     },
-    judgmentWork: (run, held) => async (...args) => {
-      const selected = await piDeployment();
-      return selected === null || (selected && await completionModel(selected)) ? run(...args) : held;
+    judgmentWork: (run, held) => {
+      judges = true;
+      return async (...args) => {
+        const selected = await piDeployment();
+        return selected === null || (selected && await completionModel(selected)) ? run(...args) : held;
+      };
     },
+    canJudge: async (deployment) => !judges || await lowEffort(deployment) !== undefined,
     async wakePreflightDkk(legacyModel) {
       const selected = await piDeployment();
       if (selected === null) return verifiedPiWakePreflightDkk(legacyModel());
