@@ -1513,8 +1513,9 @@ export function createBrain(options: BrainOptions) {
     const sweep = Boolean(claim.run.slot) && claim.run.trigger !== 'manual';
     const pin = await claimableRoute();
     if (!pin) {
-      // Nothing has happened yet, so the run is released rather than spent. A write that fails here is made again by the caller.
-      await finishWithoutWake(claim, 'skipped', RELEASED_RUN_REASON).catch(() => false);
+      // Nothing has happened yet, so the run is released rather than spent. The caller makes this write again and keeps at it,
+      // so it is not awaited: one that never answers would keep the release from ever reaching the caller.
+      void finishWithoutWake(claim, 'skipped', RELEASED_RUN_REASON).catch(() => false);
       return RELEASED_RUN_REASON;
     }
     const slot = await slots.status();

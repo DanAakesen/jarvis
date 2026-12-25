@@ -243,6 +243,9 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
   });
   // In preClose, because the database closes before this file's onClose runs and the last run states must still be written.
   app.addHook('preClose', async () => { await scheduler?.stop(); });
+  // The app drains its connections in an earlier preClose hook. Starting the last release write there puts it ahead of the
+  // later hooks' waits, any of which may sit on a request that never answers.
+  app.shutdownConnections?.add(() => { void releases.close(); });
   app.addHook('onClose', async () => {
     await eventAlertPlanner?.stop();
     await vaultPushReminderPass?.stop();

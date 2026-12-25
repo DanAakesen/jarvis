@@ -377,8 +377,10 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       ?? createReleasedRuns({ runs: options.store.runs, now: options.now, logger: app.log });
     app.addHook('onClose', async () => {
       for (const controller of pendingRuns.values()) controller.abort('interrupted_by_restart');
+      // Before the wait below: a check may itself be waiting on an older write that never answers.
+      const released = releases.close();
       await Promise.all(pendingRuns.keys());
-      await releases.close();
+      await released;
     });
     function owner(request: FastifyRequest, reply: FastifyReply): boolean {
       const caller = request.principal?.objectId;
@@ -544,6 +546,8 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         ]);
         if (recent > 0 || today >= 6) return reply.code(429).send({ error: 'rate_limited' });
         if (!options.run || options.canRun && !await options.canRun()) return reply.code(503).send({ error: 'not_available' });
+        // A check still waiting here when the shutdown began claims nothing: an interrupted run would cost allowance.
+        if (releases.closing) return reply.code(503).send({ error: 'not_available' });
         const claim = await options.store.runs.claim({ trigger: 'manual', slot: null, now });
         if (!claim) {
           const latest = await options.store.runs.running(now);

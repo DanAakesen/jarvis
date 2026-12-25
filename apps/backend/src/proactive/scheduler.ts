@@ -62,6 +62,8 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions) {
       return;
     }
     if (options.deferSlot && await options.deferSlot(slot.key, now)) return;
+    // Nothing is claimed once the shutdown has begun: a run it cut off would settle the slot.
+    if (stopped || releases.closing) return;
     const claim = await options.store.runs.claim({
       trigger: age < 5 * 60_000 ? 'scheduled' : 'catchup',
       slot: slot.key,
@@ -141,10 +143,12 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions) {
       shutdown.abort('shutdown');
       if (timer) clearTimeout(timer);
       active?.controller.abort('interrupted_by_restart');
+      // Before the waits below: a slot check or a run may itself be waiting on an older write that never answers.
+      const released = releases.close();
       await Promise.allSettled([startup, ticking]);
       active?.controller.abort('interrupted_by_restart');
       await active?.task;
-      await releases.close();
+      await released;
     },
     tick,
   };
