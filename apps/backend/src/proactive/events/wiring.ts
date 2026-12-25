@@ -80,6 +80,9 @@ export interface EventPath {
   explain: (query: EventExplainQuery) => Promise<DecisionExplanation[]>;
 }
 
+/** How often deduplicated inputs are reported, so an unchanged source polled every tick does not log every tick. */
+const DUPLICATE_REPORT_MS = 15 * 60_000;
+
 /** The queue, rules, reasoner, tiers and producers, assembled. Undefined when switched off or not configured. */
 export function createEventPath(options: EventPathOptions): EventPath | undefined {
   if (options.enabled && options.brain) {
@@ -123,6 +126,16 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
     });
   }
   options.situation?.attachEvents(queue, () => pipeline.wake());
+  // Inputs the queue already held unchanged, reported apart from the assessments PI admits.
+  let duplicates = 0;
+  let duplicatesReportedAt = 0;
+  const reportDuplicates = () => {
+    const at = options.now().getTime();
+    if (duplicates === 0 || at - duplicatesReportedAt < DUPLICATE_REPORT_MS) return;
+    options.logger?.info({ reason: 'duplicate_inputs', count: duplicates }, 'proactive.events');
+    duplicates = 0;
+    duplicatesReportedAt = at;
+  };
   // The queue's one entrance. An event is not queued while a Proactive source it rests on is switched off: the one its own
   // source follows (GitHub and Worker results follow Factory) or one it declares as evidence (a failed reminder follows
   // Todos). One already queued when the switch goes off is settled by the reader.
@@ -137,6 +150,7 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
         if (event.source === 'github' && repositoryEvents !== true) return;
       }
       const result = await queue.enqueue(event, options.now());
+      if (!result.inserted && !result.updated) duplicates += 1;
       if (result.updated || (result.inserted && event.baseline !== true)) pipeline.wake();
       return result;
     },
@@ -195,6 +209,7 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
       });
     },
     tick: async (signal) => {
+      reportDuplicates();
       if (closeRepositoryEventsDue) await closeRepositoryEvents();
       try {
         const reconciled = await options.situation?.synchronizeFollowUps(AbortSignal.any([signal, AbortSignal.timeout(5_000)]));

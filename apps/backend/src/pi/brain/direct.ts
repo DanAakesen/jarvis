@@ -24,6 +24,13 @@ const inlineSkill = 'jarvis-brain';
 const loadSkill = 'load_skill';
 const notSentCodes = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT']);
 
+/** False for a connection that failed before the request left, which cannot have been billed. */
+export function mayHaveBeenSent(error: unknown): boolean {
+  const cause = isRecord(error) || error instanceof Error ? (error as { cause?: unknown }).cause : undefined;
+  const code = isRecord(cause) || cause instanceof Error ? (cause as { code?: unknown }).code : undefined;
+  return !(typeof code === 'string' && notSentCodes.has(code));
+}
+
 export interface PiBrainSkill {
   readonly name: string;
   readonly description: string;
@@ -60,7 +67,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const tokens = (value: unknown): number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 100_000_000 ? value : 0;
 
-function responseUsage(value: unknown): PiUsage | undefined {
+export function responseUsage(value: unknown): PiUsage | undefined {
   if (!isRecord(value) || typeof value.input_tokens !== 'number') return undefined;
   const inputTokens = tokens(value.input_tokens);
   const { cache } = inputCache(value.input_tokens_details, inputTokens);
@@ -111,9 +118,9 @@ function functionTools(tools: readonly PiDoorTool[], skills: readonly string[]) 
 const parts = (item: unknown): readonly Record<string, unknown>[] =>
   isRecord(item) && item.type === 'message' && Array.isArray(item.content) ? item.content.filter(isRecord) : [];
 
-const refused = (output: readonly unknown[]) => output.some((item) => parts(item).some((part) => part.type === 'refusal'));
+export const refused = (output: readonly unknown[]) => output.some((item) => parts(item).some((part) => part.type === 'refusal'));
 
-const finalText = (output: readonly unknown[]) => output
+export const finalText = (output: readonly unknown[]) => output
   .filter((item) => !(isRecord(item) && item.phase === 'commentary'))
   .flatMap((item) => parts(item).flatMap((part) => part.type === 'output_text' && typeof part.text === 'string' ? [part.text] : []))
   .join('')
@@ -156,11 +163,9 @@ export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport
       if (timeout.aborted) {
         return { error: new PiGatewayError('pi_timeout', 'no_answer_in_time', { cause: error, detail: 'connect_timeout' }), billable: true };
       }
-      const cause = isRecord(error) || error instanceof Error ? (error as { cause?: unknown }).cause : undefined;
-      const code = isRecord(cause) || cause instanceof Error ? (cause as { code?: unknown }).code : undefined;
       return {
         error: new PiGatewayError('pi_unavailable', 'unreachable', { cause: error, detail: 'connect_failed' }),
-        billable: !(typeof code === 'string' && notSentCodes.has(code)),
+        billable: mayHaveBeenSent(error),
       };
     }
     onHeaders();

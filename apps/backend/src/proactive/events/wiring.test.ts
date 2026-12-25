@@ -1,3 +1,4 @@
+import type { FastifyBaseLogger } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { createMemoryProactiveStore } from '../store.js';
 import type { EventQueueStore } from './event-queue.js';
@@ -24,7 +25,7 @@ const failedReminder = reminderFailureEvent({
   attempts: 1, recipients: 1, accepted: 0,
 }, NOW);
 
-function build() {
+function build(logger?: FastifyBaseLogger, now: () => Date = () => NOW) {
   const store = createMemoryProactiveStore(OWNER);
   const wake = vi.fn();
   let queue: EventQueueStore | undefined;
@@ -34,12 +35,34 @@ function build() {
       queue = created;
       return { wake, start: async () => undefined, tick: async () => undefined };
     },
-    ownerObjectId: OWNER, store, sources: [], now: () => NOW,
+    ownerObjectId: OWNER, store, sources: [], now, ...(logger ? { logger } : {}),
   })!;
   return { sink: path.sink, path, store, wake, queue: queue! };
 }
 
 describe('the event queue entrance and the Proactive source switches', () => {
+  it('counts inputs the queue already held apart from new work, reporting at most every 15 minutes', async () => {
+    const info = vi.fn();
+    let now = NOW.getTime();
+    const { sink, path } = build({ info, warn: vi.fn() } as unknown as FastifyBaseLogger, () => new Date(now));
+    const tick = () => path.tick(new AbortController().signal);
+    const reports = () => info.mock.calls.filter(([fields]) => (fields as { reason?: string }).reason === 'duplicate_inputs');
+    await sink.enqueue(budget);
+    await tick();
+    expect(reports()).toHaveLength(0);
+    await sink.enqueue(budget);
+    await tick();
+    await sink.enqueue(budget);
+    await sink.enqueue(budget);
+    await tick();
+    expect(reports()).toHaveLength(1);
+    now += 15 * 60_000;
+    await tick();
+    expect(reports().map(([fields]) => fields)).toEqual([
+      { reason: 'duplicate_inputs', count: 1 }, { reason: 'duplicate_inputs', count: 2 },
+    ]);
+  });
+
   it('queues nothing from a source Dan switched off, and everything from the sources that have no switch', async () => {
     const { sink, store, wake, queue } = build();
     await store.settings.patch({ sources: { factory: false, calendar: false } });

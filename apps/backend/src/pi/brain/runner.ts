@@ -414,7 +414,7 @@ export function createBrain(options: BrainOptions) {
       };
       try {
         const { ordered, decisions, nextForcedAt, deferred } = await options.priority.screen({
-          now: current, limit: MAX_WAKE_EVENTS, budgetDkk, signal, turnsAvailable, allowXWatchPromptWake,
+          now: current, limit: MAX_WAKE_EVENTS, budgetDkk, signal, turnsAvailable, allowXWatchPromptWake, route: brainRoute,
           ...(schedule ? { schedule } : {}),
         });
         return { events: ordered, decisions, nextForcedAt, deferred };

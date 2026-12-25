@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { canRunWithinBudget, estimateCost } from '../../budget.js';
 import { monthKey } from '../../time.js';
+import type { BrainRoute } from '../../../pi/brain/route.js';
 import type { ProactiveSpendStore } from '../../store.js';
 import type { ProactiveSchedule } from '../../types.js';
 import type { EventQueueStore, EventSettlement } from '../event-queue.js';
@@ -71,6 +72,11 @@ export interface PriorityServiceOptions {
   readonly queue: ScreeningQueue;
   readonly policies: PriorityPolicyStore;
   readonly scorer: PriorityScorer;
+  /**
+   * PI's own scorer for the background route, on `model()`. Without it direct screening orders by general signals, closes
+   * nothing and leaves the judgment to the wake.
+   */
+  readonly pi?: { readonly model: () => string | undefined; readonly scorer: PriorityScorer } | undefined;
   readonly spend: Pick<ProactiveSpendStore, 'monthTotal' | 'record'>;
   readonly newRunId?: () => string;
   /** Wall clock for the per-screen deadline; tests replace it. */
@@ -95,6 +101,8 @@ export interface ScreenInput {
   readonly allowXWatchPromptWake?: boolean | undefined;
   /** Owner's proactive schedule for computing the first scheduled look deadline. */
   readonly schedule?: ProactiveSchedule | undefined;
+  /** The route being screened for. On `direct` only PI's own scorer runs and only its own below-floor score closes. */
+  readonly route?: BrainRoute | undefined;
 }
 
 export interface ScreenResult {
@@ -153,7 +161,8 @@ export function createPriorityService(options: PriorityServiceOptions) {
   const clock = options.clock ?? Date.now;
   const maxScreenMs = options.maxScreenMs ?? SCREEN_DEADLINE_MS;
   const log = options.log ?? (() => undefined);
-  let scorerBlockedUntil = 0;
+  /** Per scorer, so a failing background model never holds back the legacy one after a rollback, or the reverse. */
+  const blockedUntil = new Map<PriorityScorer, number>();
   /** Scoring spend that was paid for but could not be stored yet. No further model call is made until it is. */
   const unflushed: SpendRecord[] = [];
 
@@ -184,6 +193,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
   }
 
   async function scoreBatch(
+    active: PriorityScorer | undefined,
     batch: readonly Pending[],
     policy: PriorityPolicy,
     context: string,
@@ -200,7 +210,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
       }
       return { priorities, model: 0 };
     };
-    if (now.getTime() < scorerBlockedUntil) return fallbackAll('scorer_unavailable');
+    if (!active || now.getTime() < (blockedUntil.get(active) ?? 0)) return fallbackAll('scorer_unavailable');
     // Unrecorded spend means the cap cannot be trusted, so the model is not called until it is stored.
     if (!(await flushSpend())) {
       log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' });
@@ -209,12 +219,12 @@ export function createPriorityService(options: PriorityServiceOptions) {
     const month = monthKey(now);
     let spent: number;
     try { spent = await spend.monthTotal(month); } catch { return fallbackAll('scorer_unavailable'); }
-    if (!canRunWithinBudget(budgetDkk, spent, scorer.worstCaseDkk(batch.length, context))) return fallbackAll('budget_cap');
+    if (!canRunWithinBudget(budgetDkk, spent, active.worstCaseDkk(batch.length, context))) return fallbackAll('budget_cap');
 
     const timeout = AbortSignal.timeout(Math.max(1, Math.min(SCORER_TIMEOUT_MS, timeoutMs)));
     let answer: ScorerAnswer;
     try {
-      answer = await scorer.score(
+      answer = await active.score(
         { context, inputs: batch.map(({ input }) => input) },
         AbortSignal.any([signal, timeout]),
       );
@@ -238,7 +248,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
     });
     // A failed call, an empty answer and an answer with nothing usable in it all back off, so no retry loop can drain the cap.
     if (answer.failure || !answered.some(Boolean)) {
-      scorerBlockedUntil = now.getTime() + SCORER_BACKOFF_MS;
+      blockedUntil.set(active, now.getTime() + SCORER_BACKOFF_MS);
       log('warn', { event: 'pi.priority', reason: 'scorer_failed', failure: answer.failure ?? (answer.scores.length === 0 ? 'empty' : 'unusable') });
       return fallbackAll('scorer_unavailable');
     }
@@ -263,8 +273,9 @@ export function createPriorityService(options: PriorityServiceOptions) {
     picture: RankingContext,
     prefix: string,
     startedAt: number,
-    { now, budgetDkk, signal }: ScreenInput,
+    { now, budgetDkk, signal, route }: ScreenInput,
   ) {
+    const active = route === 'direct' ? options.pi?.scorer : scorer;
     const current = (p: EventPriority) => matchesRanking(prefix, p);
     const needsScore = window.filter(({ priority }) => !priority || !current(priority) || dueForRescore(priority, now));
     const updated = new Map<string, EventPriority>();
@@ -289,7 +300,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
         if (remaining < MIN_BATCH_WINDOW_MS) break;
         const batch = inputs.slice(start, start + SCORE_BATCH_SIZE)
           .map(({ event, input }, index) => ({ event, input: { ...input, ref: index } }));
-        const result = await scoreBatch(batch, policy, picture.text, now, budgetDkk, signal, remaining);
+        const result = await scoreBatch(active, batch, policy, picture.text, now, budgetDkk, signal, remaining);
         for (const [id, priority] of result.priorities) {
           updated.set(id, { ...priority, contextHash: scoreStamp(prefix, priority) });
         }
@@ -325,8 +336,12 @@ export function createPriorityService(options: PriorityServiceOptions) {
         } catch { signal.throwIfAborted(); }
         if (!picture) log('warn', { event: 'pi.priority', reason: 'context_unavailable' });
       }
-      // The marker excludes both legacy hex stamps and unstamped rows, even with no personal context.
-      const prefix = picture && rankingPrefix(picture);
+      // The marker excludes both legacy hex stamps and unstamped rows, even with no personal context. Scores from one route and
+      // model never stand for another, so a switch or a rollback rescores what is waiting.
+      const direct = input.route === 'direct';
+      const prefix = picture && rankingPrefix(direct
+        ? { text: picture.text, fingerprint: `${picture.fingerprint ?? picture.text}\0direct\0${options.pi?.model() ?? ''}` }
+        : picture);
       if (due.length === SCREEN_WINDOW) {
         // Only a full window can hide an edited source. Read references without summaries or evidence,
         // invalidate changed stamps, then let the existing claim order select the bounded batch.
@@ -348,6 +363,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
       // Recovery and server-only settlement need no score. Do not pass an old urgency reason to admission.
       const fixed: QueuedEvent[] = [];
       const window: QueuedEvent[] = [];
+      const delivered: { id: string; outcome: string }[] = [];
       let deferredReads = 0;
       for (const event of due) {
         const source = sources.get(event.id);
@@ -359,12 +375,16 @@ export function createPriorityService(options: PriorityServiceOptions) {
         const current = projectSource(event, source);
         if (event.kind === 'action.resume' || reviewExhausted(event, now) || picture?.sourceEnabled?.(current) === false) {
           fixed.push({ ...current, priority: undefined });
+        } else if (direct && source?.receipt) {
+          // Already delivered, so there is nothing to judge: closed without paying for a score.
+          delivered.push({ id: event.id, outcome: source.receipt });
         } else window.push(current);
       }
       if (unavailable.length) {
         await closeUnheld(unavailable);
         log('info', { event: 'pi.priority', reason: 'source_unavailable', count: unavailable.length });
       }
+      if (delivered.length) await closeUnheld(delivered);
       if (window.length === 0) {
         return {
           ordered: fixed.slice(0, limit), decisions: new Map(), wake: fixed.length, wait: 0, nextForcedAt: null,
@@ -389,7 +409,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
       const allowWait = Boolean(picture);
       const allowXWatchPromptWake = input.allowXWatchPromptWake === true;
       let plan: QueuePlan = planQueue(plannable, policy, now, {
-        allowClose: Boolean(picture), allowWait, allowXWatchPromptWake, unsaved: scored.unsaved,
+        allowClose: Boolean(picture), allowWait, allowXWatchPromptWake, unsaved: scored.unsaved, judgedOnly: direct,
         ...(input.schedule ? { schedule: input.schedule } : {}),
       });
       let held = 0;
@@ -399,7 +419,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
         if (!available) {
           held = plan.closed.length + plan.collapsed.length;
           plan = planQueue(plannable, policy, now, {
-            allowClose: false, allowWait, allowXWatchPromptWake, unsaved: scored.unsaved,
+            allowClose: false, allowWait, allowXWatchPromptWake, unsaved: scored.unsaved, judgedOnly: direct,
             ...(input.schedule ? { schedule: input.schedule } : {}),
           });
         }
