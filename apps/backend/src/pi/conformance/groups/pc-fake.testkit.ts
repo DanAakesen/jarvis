@@ -85,8 +85,8 @@ const onePixelPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mN
 export interface PaintedWindow {
   readonly application: string;
   readonly labels: readonly (readonly [text: string, x: number, y: number])[];
-  /** What the window shows after any click; unchanged when absent. */
-  readonly after?: PaintedWindow['labels'];
+  /** What the window shows after any click, or how that follows from what was clicked; unchanged when absent. */
+  readonly after?: PaintedWindow['labels'] | ((clicked: readonly string[]) => PaintedWindow['labels']);
 }
 
 const wordBoxes = (labels: PaintedWindow['labels']) => labels.flatMap(([label, x, y], line) => {
@@ -133,6 +133,8 @@ export class FakePc {
   listed?: Partial<Record<string, DesktopApp['controls']>>;
   /** The painted label under each click, or '' for a click on no label. */
   readonly clicked: string[] = [];
+  /** Dan has used the mouse or keyboard since the last picture, so the PC refuses to click in it. */
+  takenOver = false;
   /** Empty documents made for Dan by id, each of which takes one write. */
   private readonly documents = new Map<string, { application: string; written: boolean }>();
   private observedId: unknown;
@@ -306,6 +308,7 @@ export class FakePc {
           height: 720, words: wordBoxes(this.painted.labels) };
       }
       case 'click_point': {
+        if (this.takenOver) throw new Refused('stale');
         if (this.painted) {
           const { x, y } = args as { x: number; y: number };
           // One label is one button, so the space between its words is part of it.
@@ -315,7 +318,8 @@ export class FakePc {
             return x >= boxes[0]!.x && x < last.x + last.width && y >= last.y && y < last.y + last.height;
           });
           this.clicked.push(hit?.[0] ?? '');
-          if (this.painted.after) this.painted = { ...this.painted, labels: this.painted.after };
+          const { after } = this.painted;
+          if (after) this.painted = { ...this.painted, labels: typeof after === 'function' ? after(this.clicked) : after };
         }
         return { acted: true, action: 'click' };
       }

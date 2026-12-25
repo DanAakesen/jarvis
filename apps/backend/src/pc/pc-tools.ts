@@ -28,7 +28,7 @@ import {
   isSafeKeySequence,
   type KeySequence,
 } from '../core/keyboard-actions.js';
-import { PcInputLedger } from './input-ledger.js';
+import { PcInputLedger, interruptedInput } from './input-ledger.js';
 import {
   checkPcActGoal,
   describePcActStop,
@@ -1105,6 +1105,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           }
           const lacked = lackedApp(target);
           const turnId = currentConfirmationTurn();
+          // Not even a window is brought back to the front once Dan has taken over this request.
+          if (turnId && turnLedgers.get(turnId)?.interrupted) throw new ToolRefusal(`${interruptedInput} Tell Dan.`);
           const documents = turnId ? turnDocuments.get(turnId) ?? [] : [];
           if (target && ('unconfirmed' in target || (unnamed && pc.namesWindows())))
             throw new ToolRefusal(lacked ? noDocument(lacked, documents) : unconfirmedOpen);
@@ -1203,6 +1205,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             return guarded.observe(commandSignal);
           };
           let probed: Promise<unknown> | undefined;
+          // Both click paths, and every call of this request, share what it has already sent.
+          const ledger = turnId ? ledgerOf(turnId) : new PcInputLedger();
           const bridge: PcActBridge = {
             observe: async (commandSignal) => {
               if (probed !== undefined) {
@@ -1307,11 +1311,13 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
                   },
                 },
               commandSignal,
-              );
+              ).catch((error: unknown) => {
+                // The PC refuses a click in a picture once the mouse or keyboard was used, or the window changed.
+                if (error instanceof ToolRefusal && error.message === staleControl) ledger.stop();
+                throw error;
+              });
             },
           };
-          // Both click paths, and every call of this request, share what it has already sent.
-          const ledger = turnId ? ledgerOf(turnId) : new PcInputLedger();
           const ownerMessage = (await readAttachedOwnerMessage(request, signal).catch(() => undefined))?.text;
           let stoppedIn: string | undefined;
           const planner: PcActPlanner = {

@@ -74,10 +74,14 @@ export const describeInput = (input: PcInput): string => {
 const nameOf = (input: PcInput): string =>
   input.kind === 'control' ? input.name || input.role : input.kind === 'point' ? input.label || 'that spot' : '';
 
-export type PcInputBlock = 'repeat' | 'complete' | 'unverified';
+export type PcInputBlock = 'repeat' | 'complete' | 'unverified' | 'interrupted';
+
+export const interruptedInput =
+  'Jarvis stopped sending input for this request, because the window changed or the mouse or keyboard was used.';
 
 /** Why a claim was refused, in words for Dan. */
 export function blockedMessage(input: PcInput, reason: PcInputBlock): string {
+  if (reason === 'interrupted') return interruptedInput;
   if (reason === 'unverified')
     return 'Jarvis could not verify what it had already sent for this request, so it sent nothing more.';
   if (reason === 'complete')
@@ -94,6 +98,7 @@ export class PcInputLedger {
   }[] = [];
   private doubtful = false;
   private locked = false;
+  private stopped = false;
 
   /**
    * Reserves one input before it is sent. It runs without awaiting, so parallel calls cannot both claim it.
@@ -104,6 +109,7 @@ export class PcInputLedger {
     times?: number | undefined; completes?: boolean | undefined; wholeRequest?: boolean | undefined;
     step?: PcClickStep | undefined;
   } = {}): PcInputClaim | PcInputBlock {
+    if (this.stopped) return 'interrupted';
     const asked = textKey(goal);
     const refuse = (reason: PcInputBlock): PcInputBlock => {
       this.lock();
@@ -148,6 +154,15 @@ export class PcInputLedger {
    */
   lock(): void {
     if (this.records.length) this.locked = true;
+  }
+
+  /** Dan took over, or what Jarvis looked at is gone: nothing more goes out for this request, sent or not. */
+  stop(): void {
+    this.stopped = true;
+  }
+
+  get interrupted(): boolean {
+    return this.stopped;
   }
 
   /** Whether this turn already sent the app something for the same goal. */

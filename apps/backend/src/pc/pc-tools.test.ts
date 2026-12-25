@@ -1983,6 +1983,28 @@ describe('pc_act clicking from pictures of the window', () => {
     expect(of('click_point')).toHaveLength(1);
   });
 
+  it.each(['before the first click', 'between two clicks'])(
+    'sends nothing more for a request once Dan takes over %s', async (when) => {
+      const { act, pc, of, taken } = start(
+        [point(10, 20, 'Five', 1, 2), point(30, 40, '=', 2, 2), point(30, 40, '=', 2, 2), finished]);
+      const redraw = pc.onClick;
+      pc.stale = when === 'before the first click';
+      pc.onClick = () => { redraw(); pc.stale = true; };
+      await act().catch(() => undefined);
+      const sent = of('click_point').length;
+      const pictures = taken.length;
+      pc.stale = false;
+
+      expect((await rejection(act('Press equals'))).message).toContain('mouse or keyboard was used');
+      expect(of('click_point')).toHaveLength(sent);
+      expect(taken).toHaveLength(pictures);
+
+      // What Dan says next is a new request.
+      pc.onClick = redraw;
+      await act(undefined, '402').catch(() => undefined);
+      expect(of('click_point').length).toBeGreaterThan(sent);
+    });
+
   it('clicks nothing once Stop arrives while the model is reading the picture', async () => {
     const stop = new AbortController();
     const { act, of } = start([], {

@@ -19,7 +19,8 @@ import { defaultSettings, type SettingsStore } from '../core/settings.js';
 import { workspaceCommandTool } from '../core/workspace-commands.js';
 import type { DesktopPcFrame } from '../core/desktop-pc.js';
 import { createPcModule, pcTurn, type PcTurn } from '../pc/pc-tools.js';
-import type { PcActDecision } from '../pc/pc-act.js';
+import type { PcActDecision, PcActPlanner } from '../pc/pc-act.js';
+import type { PcPointModel } from '../pc/vision-act.js';
 import { FakePc } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { coreModule } from '../core/index.js';
 import {
@@ -36,7 +37,7 @@ import { registerNowRoutes } from '../core/now.js';
 import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
 import type { ReflexClassifier } from '../core/reflex.js';
 import { registerWindowsBrowserReceipt, type WindowsBrowserFrame } from '../core/windows-browser.js';
-import { isWindowsScopeUnboundForMessage, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { isWindowsScopeUnboundForMessage, toolCancel, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { createLogger } from '../logging.js';
 import { PiGatewayError } from '../pi/errors.js';
 import type { BriefingTurn } from '../home/briefing.js';
@@ -504,6 +505,8 @@ function simulatedProvider() {
     /** The PC window a follow-up's tools are held to. */
     readonly pcTurn: unknown;
     readonly aborted: boolean;
+    /** The turn's own signal, which the MCP door hands to a tool that moves Dan's screen. */
+    readonly signal: AbortSignal;
     /** The Home card the turn was handed, if any: reading it asks Home again, as the gateway does just before it uses the text. */
     readonly homeBriefing: BriefingTurn | undefined;
     /** The words of every correction this turn's follow-up requests carried. */
@@ -542,6 +545,7 @@ function simulatedProvider() {
         visualContext: input.visualContext,
         pcTurn: input.pcTurn,
         get aborted() { return signal.aborted; },
+        signal,
         homeBriefing: input.homeBriefing,
         carried: [],
         finish: text => finish(text),
@@ -8091,24 +8095,29 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
 
     type CallOptions = Parameters<typeof startTrialCall>[0];
     /** A Windows call with Dan's PC attached, whose spoken words and PI's PC tools run through the real routes. */
-    const spokenPcCall = async (planner: PcActPlanner, classifier: NonNullable<NonNullable<CallOptions>['reflexClassifier']>) => {
+    const spokenPcCall = async (planner: PcActPlanner, classifier: NonNullable<NonNullable<CallOptions>['reflexClassifier']>,
+      pcPointModel?: PcPointModel, firstMessageId?: number) => {
       let pc!: FakePc;
       const piAuth = createPiAuth(config.auth.tenantId, 'B'.repeat(43));
       const { app, service, store, provider, device, sessionId } = await startTrialCall({
-        scope: 'windows', windowsApp: { commands: [] }, piAuth,
+        scope: 'windows', windowsApp: { commands: [] }, piAuth, ...(firstMessageId ? { firstMessageId } : {}),
         beforeDial: (app, lease) => {
           pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
           pc.attach();
         },
-        pcTools: { pcActPlanner: planner },
+        pcTools: { pcActPlanner: planner, ...(pcPointModel ? { pcPointModel } : {}) },
         reflexClassifier: classifier,
       });
       store.store.getHistory = async () => ({ messages: store.messages }) as never;
-      const say = (turn: number, offset: number, words: string, name = 'ask_jarvis') => {
-        service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: offset - 900, end_ms: offset - 100 });
+      /** The provider delegates, with no new words of Dan's unless `say` sent some first. */
+      const delegate = (turn: number, offset: number, name = 'ask_jarvis') => {
         service.emit(sessionId, { type: 'session.delegation.created', offset_ms: offset, delegation: { id: `delegation-${turn}`, type: 'delegation', target: 'responses', response_id: `resp_${turn}` } });
         service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${turn}`, name, arguments: '{"request":"model paraphrase"}' } } });
         service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.completed' } });
+      };
+      const say = (turn: number, offset: number, words: string, name = 'ask_jarvis') => {
+        service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: offset - 900, end_ms: offset - 100 });
+        delegate(turn, offset, name);
       };
       const outputs = () => service.received(sessionId).filter(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output');
       // PI calls its tools on the tool route with the turn's PC target, as pi/mcp.ts does.
@@ -8117,8 +8126,196 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         headers: { authorization: `Bearer ${piAuth.dispatch.token}`, 'x-jarvis-message-id': run.messageId, 'x-jarvis-pi': 'turn' },
       })).json() as Record<string, unknown>);
       const receipt = (index: number) => JSON.parse((outputs()[index]!.item as { output: string }).output) as Record<string, unknown>;
-      return { app, pc, provider, device, say, outputs, receipt, tool };
+      return { app, pc, provider, device, say, delegate, outputs, receipt, tool };
     };
+
+    describe('one visible effect per intended step, clicked from pictures of the window', () => {
+      const keys = [['7', 10, 10], ['3', 100, 10], ['5', 200, 10], ['+', 290, 10]] as const;
+      const centres: Readonly<Record<string, readonly [number, number]>> = { '7': [15, 20], '3': [105, 20], '5': [205, 20], '+': [295, 20] };
+      type Point = Awaited<ReturnType<PcPointModel['next']>>;
+      /** Presses the keys a request names, one for each new picture. */
+      const presser = (beforeAnswer?: (answer: number) => void | Promise<void>): PcPointModel => {
+        let answers = 0;
+        return {
+          next: async ({ goal, clicked }): Promise<Point> => {
+            await beforeAnswer?.(++answers);
+            const asked: string[] = goal.match(/[\d+]/gu) ?? [];
+            const key = asked[clicked.length];
+            if (!key) return { kind: 'done' };
+            const [x, y] = centres[key]!;
+            return { kind: 'click', x, y, target: key, step: clicked.length + 1, steps: asked.length,
+              times: asked.filter(other => other === key).length, completes: clicked.length + 1 === asked.length };
+          },
+        };
+      };
+      /** Asks for 7 again whatever has been pressed. */
+      const insisting: PcPointModel = { next: async () => ({ kind: 'click', x: 15, y: 20, target: '7', step: 1, steps: 1, completes: true }) };
+      const actsInTheWindow: NonNullable<NonNullable<CallOptions>['reflexClassifier']> = {
+        classify: async (text, targets) => {
+          const found = targets.find(({ choice }) => choice === 'pc_app_act');
+          return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+            target: found ? { ...found, arguments: { ...found.arguments, goal: text } } : null };
+        },
+      };
+      /** Message ids no other case used: the fast path's process-wide receipts are keyed by them. */
+      let messageIds = 700_000;
+      /** A call with a calculator in front, whose display shows every key pressed. */
+      const calculatorCall = async (model: PcPointModel = presser()) => {
+        const call = await spokenPcCall({ decide: async () => ({ operation: 'done', confidence: 1 }) }, actsInTheWindow, model,
+          messageIds += 1_000);
+        const display = (clicked: readonly string[]) => [...keys, [`= ${clicked.join('')}`, 10, 200] as const];
+        call.pc.switchTo('mspaint');
+        call.pc.painted = { application: 'mspaint', labels: display([]), after: display };
+        const clicksSent = () => call.pc.commands.filter(({ command }) => command === 'click_point').length;
+        const piTurn = async (number: number) => {
+          await until(() => call.provider.runs.length === number, `PI turn ${number}`, 10_000);
+          return call.provider.runs[number - 1]!;
+        };
+        /** One spoken request through Live's quick control, or through PI, which clicks and answers. */
+        const ask = async (turn: number, words: string, through: string) => {
+          call.say(turn, turn * 4_000, words, through);
+          if (through === 'ask_jarvis') {
+            const run = await piTurn(call.provider.runs.length + 1);
+            await call.tool(run, 'pc_act', { goal: words });
+            run.finish('Done.');
+          }
+          await until(() => call.outputs().length === turn, `answer ${turn}`, 10_000);
+        };
+        return { ...call, clicksSent, piTurn, ask };
+      };
+      const paths = ['control_windows', 'ask_jarvis'];
+
+      it.each(paths)('types 73 for two separate requests, 7 and then 3, through %s', async (through) => {
+        const { pc, ask } = await calculatorCall();
+        await ask(1, 'Press 7.', through);
+        await ask(2, 'Press 3.', through);
+        expect(pc.clicked).toEqual(['7', '3']);
+      });
+
+      it.each(paths)('presses a key twice through %s when the request asks for it twice', async (through) => {
+        const { pc, ask } = await calculatorCall();
+        await ask(1, 'Press 5 + 5.', through);
+        expect(pc.clicked).toEqual(['5', '+', '5']);
+      });
+
+      it('clicks once when PI asks for the same press again in other words', async () => {
+        const { say, piTurn, tool, clicksSent } = await calculatorCall(insisting);
+        say(1, 1_000, 'Press 7.');
+        const run = await piTurn(1);
+        await tool(run, 'pc_act', { goal: 'Press 7' });
+        expect(await tool(run, 'pc_act', { goal: 'Click the seven key' })).toMatchObject({ outcome: 'refused' });
+        expect(clicksSent()).toBe(1);
+        run.finish('Pressed 7.');
+      });
+
+      it.each(paths)('does not click again for a repeated delegation of words already handled through %s', async (through) => {
+        const { provider, ask, delegate, outputs, receipt, clicksSent } = await calculatorCall(insisting);
+        await ask(1, 'Press 7.', through);
+        // Delegated again for the same words, then later with nothing new said.
+        delegate(2, 4_000, through);
+        await until(() => outputs().length === 2, 'the repeat', 10_000);
+        delegate(3, 6_000, through);
+        await until(() => outputs().length === 3, 'the later repeat', 10_000);
+        expect(receipt(1)).toMatchObject({ status: 'already_executed', doNotRetry: true });
+        expect(receipt(2)).toMatchObject({ status: 'uncorrelated_turn' });
+        expect(provider.runs).toHaveLength(through === 'ask_jarvis' ? 1 : 0);
+        expect(clicksSent()).toBe(1);
+      });
+
+      it.each(paths)('sends no second click through %s when the PC does not confirm the first', async (through) => {
+        const { app, say, piTurn, tool, outputs, receipt, clicksSent } = await calculatorCall();
+        const channel = app.workspaceCommands.desktopPc;
+        const deliver = channel.receipt.bind(channel);
+        vi.spyOn(channel, 'receipt').mockImplementation((owner, session, id, reply) => deliver(owner, session, id,
+          JSON.stringify(reply).includes('"action":"click"') ? { type: 'error', error: 'failed' } : reply));
+        say(1, 1_000, 'Press 7 then 3.', through);
+        if (through === 'ask_jarvis') {
+          const run = await piTurn(1);
+          await tool(run, 'pc_act', { goal: 'Press 7 then 3.' });
+          await tool(run, 'pc_act', { goal: 'Press 3.' });
+          run.finish('I could not confirm the click.');
+        }
+        await until(() => outputs().length === 1, 'the answer', 10_000);
+        expect(receipt(0)).toMatchObject({ status: 'unverified', uncertainEffect: true, doNotRetry: true });
+        expect(clicksSent()).toBe(1);
+      });
+
+      it.each(paths)('sends no further click through %s once Dan stops the work', async (through) => {
+        let release = () => {};
+        const held = new Promise<void>(resolve => { release = resolve; });
+        let pictures = 0;
+        const { pc, device, say, piTurn, tool, clicksSent } = await calculatorCall(presser(async (answer) => {
+          pictures = answer;
+          if (answer === 2) await held;
+        }));
+        say(1, 1_000, 'Press 7 then 3.', through);
+        const run = through === 'ask_jarvis' ? await piTurn(1) : undefined;
+        const act = (goal: string) => run && toolCancel.run(run.signal, () => tool(run, 'pc_act', { goal }));
+        const clicking = act('Press 7 then 3.');
+        await until(() => pictures === 2, 'the picture after the first click', 10_000);
+        device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+        await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'the stopped work');
+        release();
+        await clicking;
+        await act('Press 3.');
+        await quiet(100);
+        expect(clicksSent()).toBe(1);
+        expect(pc.clicked).toEqual(['7']);
+      });
+
+      it.each(paths)('sends nothing more through %s once Dan uses the mouse or keyboard, until he asks again', async (through) => {
+        const { pc, say, piTurn, tool, ask, outputs, receipt, clicksSent } = await calculatorCall(presser((answer) => {
+          if (answer === 2) pc.takenOver = true;
+        }));
+        say(1, 4_000, 'Press 7 then 3.', through);
+        if (through === 'ask_jarvis') {
+          const run = await piTurn(1);
+          expect(JSON.stringify(await tool(run, 'pc_act', { goal: 'Press 7 then 3.' }))).toContain('mouse or keyboard');
+          pc.takenOver = false;
+          await tool(run, 'pc_act', { goal: 'Press 3.' });
+          run.finish('You took over.');
+        }
+        await until(() => outputs().length === 1, 'the answer', 10_000);
+        if (through === 'control_windows') expect(JSON.stringify(receipt(0))).toContain('mouse or keyboard');
+        pc.takenOver = false;
+        // One click landed and one was refused by the PC.
+        expect(clicksSent()).toBe(2);
+        await ask(2, 'Press 3.', through);
+        expect(pc.clicked).toEqual(['7', '3']);
+      });
+
+      it.each(paths)('sends nothing more through %s once another window comes to the front', async (through) => {
+        const { app, pc, say, piTurn, tool, outputs, clicksSent } = await calculatorCall();
+        const channel = app.workspaceCommands.desktopPc;
+        const deliver = channel.receipt.bind(channel);
+        vi.spyOn(channel, 'receipt').mockImplementation((owner, session, id, reply) => {
+          if (JSON.stringify(reply).includes('"action":"click"')) pc.switchTo('notepad');
+          return deliver(owner, session, id, reply);
+        });
+        say(1, 1_000, 'Press 7 then 3.', through);
+        if (through === 'ask_jarvis') {
+          const run = await piTurn(1);
+          await tool(run, 'pc_act', { goal: 'Press 7 then 3.' });
+          await tool(run, 'pc_act', { goal: 'Press 3.' });
+          run.finish('Another window came up.');
+        }
+        await until(() => outputs().length === 1, 'the answer', 10_000);
+        expect(clicksSent()).toBe(1);
+      });
+
+      it.each([
+        ['moved', { x: 60, y: 20, target: '7' }],
+        ['renamed', { x: 15, y: 20, target: '7 key' }],
+        ['renamed and nudged', { x: 30, y: 24, target: '7 key' }],
+      ])('presses once when the model expects more clicks than asked and finds the key again, %s', async (_how, again) => {
+        let answers = 0;
+        const { ask, clicksSent } = await calculatorCall({ next: async () => (++answers === 1
+          ? { kind: 'click', x: 15, y: 20, target: '7', step: 1, steps: 3 }
+          : { kind: 'click', ...again, step: 2, steps: 3 }) });
+        await ask(1, 'Press 7.', 'control_windows');
+        expect(clicksSent()).toBe(1);
+      });
+    });
 
     it.each(['has closed it', 'is still closing it'])(
       'keeps words queued behind a busy PI turn out of what comes to the front once a faster command %s', async (state) => {
