@@ -776,7 +776,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     const panel='section[aria-label="Live voice"].is-live',flat=value=>(value??"").replace(/\s+/g,""),kpi=(v,i)=>v?.kpis[i]??{};
     const noMoney=v=>!/\b0[.,]00\b|\bDKK\b|\bUSD\b/.test(v.text);
     // The charge is never an amount: the figure is exactly "Not known" and the foot says where it can be seen.
-    const unknownCharge=v=>kpi(v,3).label==="Actual charge"&&kpi(v,3).value==="Not known"&&/Only the Azure bill shows it/.test(kpi(v,3).foot)&&noMoney(v);
+    const unknownCharge=v=>kpi(v,3).label==="Estimated cost"&&kpi(v,3).value==="–"&&kpi(v,4).label==="Actual charge"&&kpi(v,4).value==="Not known"&&/Only the Azure bill shows it/.test(kpi(v,4).foot)&&noMoney(v);
     const cases=[
       {name:"endedUnconfirmed",what:"two calls ended in Jarvis, the provider has confirmed neither: a reported but not final duration, the charge not known, and a call that may still be open is a possibility",
         ok:v=>v&&kpi(v,0).label==="Provider-reported time"&&flat(kpi(v,0).value)==="4min22s"&&/Not final, may still grow · 2 calls/.test(kpi(v,0).foot)&&kpi(v,1).label==="Elapsed in Jarvis"&&flat(kpi(v,1).value)==="4min51s"
@@ -794,6 +794,10 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
       {name:"providerConfirmed",what:"the provider confirmed every call: closure confirmed, no may-still-be-open note, and still no amount, since only the Azure bill shows a charge",
         ok:v=>v&&flat(kpi(v,2).value)==="2of2calls"&&/Provider confirmed every call/.test(kpi(v,2).foot)&&/Final · 2 calls/.test(kpi(v,0).foot)&&unknownCharge(v)&&v.note===""
           &&v.rows.length===2&&v.rows.every(r=>/Closed/.test(r[2]))},
+      {name:"estimated",what:"priced calls: a period and per-call estimate marked as one, beside the Azure bill's own figure, and no estimate for a call with no provider seconds",
+        ok:v=>v&&kpi(v,3).label==="Estimated cost"&&/^(1[.,]27DKK|0[.,]19USD)est\.$/.test(flat(kpi(v,3).value))&&/so far/.test(kpi(v,3).foot)&&/2 of 3 calls priced/.test(kpi(v,3).foot)
+          &&kpi(v,4).label==="Actual charge"&&/^1[.,]19DKK$/.test(flat(kpi(v,4).value))&&/Azure bill to 2026-12-25/.test(kpi(v,4).foot)
+          &&v.rows.length===3&&v.rows[0][5]==="–"&&/so far/.test(v.rows[1][5])&&/est\./.test(v.rows[2][5])&&/list price, not a charge/.test(v.foot)},
       {name:"olderBackend",what:"a report without Live figures for a dated period: an empty state that says actual usage is unknown and where older undated calls show, and no tiles",
         ok:v=>v&&v.kpis.length===0&&/The server reported no Live calls for this period\.\s*Actual usage is unknown\. Older calls with no recorded date may appear only in All time\./.test(v.text)&&noMoney(v)},
     ];

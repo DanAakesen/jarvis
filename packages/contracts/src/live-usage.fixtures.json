@@ -1,5 +1,5 @@
 {
-  "about": "GET /usage bodies as the iPhone and Windows Usage overviews decode them (pricing and roleCoverage left out). liveUsage (and, on a failed Live read only, liveUsageUnavailable) are the only additions: they are separate from entries, so an older client that never reads them decodes every report here unchanged. providerSeconds is the provider's reported duration (usage.seconds), not billed time, and no amount is ever derived from it; elapsedSeconds is Jarvis's own ready-to-end measurement, for comparison only. cost is always unverified with null amounts for now: the only evidence of an actual charge is the Azure bill (GET /usage/azure), shown separately. A total or a per-call figure is null when it is unknown, never 0, and a providerSeconds total with unreportedCalls above zero is a lower bound. mayStillBeCharging is a possibility drawn from a missing provider closure receipt, not a charge. endedUnconfirmed is the backend test's scenario (two ended calls, 216 and 46 provider seconds, no provider closure receipt, Azure bill not yet posted); providerConfirmed is the same calls after the provider's receipts; partlyReported has one confirmed call with seconds and one call with none; neverReported is a call with no provider figure and no end seen; orphanUnconfirmed is a provider session the host reported as orphaned and could not close, so its epoch is null and nothing is known about it. unavailable is a report whose Live read failed: the rest of the body is the same and correct, liveUsage is absent and liveUsageUnavailable is true (present only then, never false, never next to liveUsage, no reason given). It is not the same as olderBackend or a quiet period, where both keys are absent and a client may show no Live section; unavailable means the Live figures are unknown, so show \"Live usage unavailable\" and never no calls or 0. Seconds are provider or host seconds, timestamps are ISO 8601 UTC.",
+  "about": "GET /usage bodies as the iPhone and Windows Usage overviews decode them (pricing and roleCoverage left out). liveUsage (and, on a failed Live read only, liveUsageUnavailable) are the only additions: they are separate from entries, so an older client that never reads them decodes every report here unchanged. providerSeconds is the provider's reported duration (usage.seconds), not billed time; elapsedSeconds is Jarvis's own ready-to-end measurement, for comparison only, and is never priced. cost is always unverified with null amounts (older clients show it as an actual charge). estimate (on the report and each call) is a list-price estimate from providerSeconds, raised to the 15 s a new session bills, priced as active time with low as if it were all standby; it is null when no seconds are known or the call began before the first known price (1 December 2026), never 0. azure is the GPT-Live 1.2 line of the last stored Azure cost reading for the same period, added by the route for Azure periods (absent here on older cases): the only evidence of an actual charge, in Azure's currency, resource-group wide, never per call, total null when the reading has no such line. A total or a per-call figure is null when it is unknown, never 0, and a providerSeconds total with unreportedCalls above zero is a lower bound. mayStillBeCharging is a possibility drawn from a missing provider closure receipt, not a charge. endedUnconfirmed is the backend test's scenario (two ended calls, 216 and 46 provider seconds, no provider closure receipt, Azure bill not yet posted); providerConfirmed is the same calls after the provider's receipts; partlyReported has one confirmed call with seconds and one call with none; neverReported is a call with no provider figure and no end seen; orphanUnconfirmed is a provider session the host reported as orphaned and could not close, so its epoch is null and nothing is known about it. unavailable is a report whose Live read failed: the rest of the body is the same and correct, liveUsage is absent and liveUsageUnavailable is true (present only then, never false, never next to liveUsage, no reason given). It is not the same as olderBackend or a quiet period, where both keys are absent and a client may show no Live section; unavailable means the Live figures are unknown, so show \"Live usage unavailable\" and never no calls or 0. Seconds are provider or host seconds, timestamps are ISO 8601 UTC.",
   "cases": {
     "olderBackend": {
       "period": "30d",
@@ -68,18 +68,19 @@
         "unreportedCalls": 0,
         "elapsedSeconds": 291.4,
         "cost": { "status": "unverified", "usd": null, "dkk": null },
+        "estimate": null,
         "unconfirmedCalls": 2,
         "mayStillBeCharging": true,
         "recent": [
           {
             "jarvisSessionId": "9b2e4d70-1c3a-4f86-8e5b-0a7d6c9f2b13", "epoch": 1,
             "startedAt": "2026-07-14T09:06:40.000Z", "endedAt": "2026-07-14T09:07:41.000Z",
-            "elapsedSeconds": 61, "providerSeconds": 46, "providerSecondsFinal": false, "closure": "unconfirmed"
+            "elapsedSeconds": 61, "providerSeconds": 46, "providerSecondsFinal": false, "closure": "unconfirmed", "estimate": null
           },
           {
             "jarvisSessionId": "3f6a9c1e-7b2d-4e58-9f0a-5d1c2b8e4a71", "epoch": 1,
             "startedAt": "2026-07-14T09:00:00.000Z", "endedAt": "2026-07-14T09:03:50.400Z",
-            "elapsedSeconds": 230.4, "providerSeconds": 216, "providerSecondsFinal": false, "closure": "unconfirmed"
+            "elapsedSeconds": 230.4, "providerSeconds": 216, "providerSecondsFinal": false, "closure": "unconfirmed", "estimate": null
           }
         ]
       }
@@ -110,18 +111,19 @@
         "unreportedCalls": 0,
         "elapsedSeconds": 291.4,
         "cost": { "status": "unverified", "usd": null, "dkk": null },
+        "estimate": null,
         "unconfirmedCalls": 0,
         "mayStillBeCharging": false,
         "recent": [
           {
             "jarvisSessionId": "9b2e4d70-1c3a-4f86-8e5b-0a7d6c9f2b13", "epoch": 1,
             "startedAt": "2026-07-14T09:06:40.000Z", "endedAt": "2026-07-14T09:07:41.000Z",
-            "elapsedSeconds": 61, "providerSeconds": 46, "providerSecondsFinal": true, "closure": "confirmed"
+            "elapsedSeconds": 61, "providerSeconds": 46, "providerSecondsFinal": true, "closure": "confirmed", "estimate": null
           },
           {
             "jarvisSessionId": "3f6a9c1e-7b2d-4e58-9f0a-5d1c2b8e4a71", "epoch": 1,
             "startedAt": "2026-07-14T09:00:00.000Z", "endedAt": "2026-07-14T09:03:50.400Z",
-            "elapsedSeconds": 230.4, "providerSeconds": 216, "providerSecondsFinal": true, "closure": "confirmed"
+            "elapsedSeconds": 230.4, "providerSeconds": 216, "providerSecondsFinal": true, "closure": "confirmed", "estimate": null
           }
         ]
       }
@@ -145,18 +147,19 @@
         "unreportedCalls": 1,
         "elapsedSeconds": 291.4,
         "cost": { "status": "unverified", "usd": null, "dkk": null },
+        "estimate": null,
         "unconfirmedCalls": 1,
         "mayStillBeCharging": true,
         "recent": [
           {
             "jarvisSessionId": "9b2e4d70-1c3a-4f86-8e5b-0a7d6c9f2b13", "epoch": 1,
             "startedAt": "2026-07-14T09:06:40.000Z", "endedAt": "2026-07-14T09:07:41.000Z",
-            "elapsedSeconds": 61, "providerSeconds": null, "providerSecondsFinal": false, "closure": "unconfirmed"
+            "elapsedSeconds": 61, "providerSeconds": null, "providerSecondsFinal": false, "closure": "unconfirmed", "estimate": null
           },
           {
             "jarvisSessionId": "3f6a9c1e-7b2d-4e58-9f0a-5d1c2b8e4a71", "epoch": 1,
             "startedAt": "2026-07-14T09:00:00.000Z", "endedAt": "2026-07-14T09:03:50.400Z",
-            "elapsedSeconds": 230.4, "providerSeconds": 216, "providerSecondsFinal": true, "closure": "confirmed"
+            "elapsedSeconds": 230.4, "providerSeconds": 216, "providerSecondsFinal": true, "closure": "confirmed", "estimate": null
           }
         ]
       }
@@ -180,13 +183,14 @@
         "unreportedCalls": 1,
         "elapsedSeconds": null,
         "cost": { "status": "unverified", "usd": null, "dkk": null },
+        "estimate": null,
         "unconfirmedCalls": 1,
         "mayStillBeCharging": true,
         "recent": [
           {
             "jarvisSessionId": "c4d8e1f2-6a90-4b3c-8d7e-2f5a9b0c1e34", "epoch": 1,
             "startedAt": "2026-07-14T09:10:00.000Z", "endedAt": null,
-            "elapsedSeconds": null, "providerSeconds": null, "providerSecondsFinal": false, "closure": "unconfirmed"
+            "elapsedSeconds": null, "providerSeconds": null, "providerSecondsFinal": false, "closure": "unconfirmed", "estimate": null
           }
         ]
       }
@@ -210,13 +214,65 @@
         "unreportedCalls": 1,
         "elapsedSeconds": null,
         "cost": { "status": "unverified", "usd": null, "dkk": null },
+        "estimate": null,
         "unconfirmedCalls": 1,
         "mayStillBeCharging": true,
         "recent": [
           {
             "jarvisSessionId": "e7a1b3c5-2d4f-4a68-9b0c-1d3e5f7a9c2b", "epoch": null,
             "startedAt": "2026-07-14T09:15:00.000Z", "endedAt": null,
-            "elapsedSeconds": null, "providerSeconds": null, "providerSecondsFinal": false, "closure": "unconfirmed"
+            "elapsedSeconds": null, "providerSeconds": null, "providerSecondsFinal": false, "closure": "unconfirmed", "estimate": null
+          }
+        ]
+      }
+    },
+    "estimated": {
+      "period": "current_month",
+      "from": "2026-12-01T00:00:00.000Z",
+      "to": "2026-12-26T12:00:00.000Z",
+      "entries": [],
+      "totalEntries": "0",
+      "truncated": false,
+      "healthToolUsage": { "date": "2026-12-26", "tools": [] },
+      "toolCalls": [],
+      "healthCostTotals": [],
+      "monthlyCostTotals": [],
+      "codexToolCallsToday": null,
+      "liveUsage": {
+        "model": "gpt-live-1.2",
+        "calls": 3,
+        "providerSeconds": 225,
+        "unreportedCalls": 1,
+        "elapsedSeconds": 242.4,
+        "cost": { "status": "unverified", "usd": null, "dkk": null },
+        "estimate": {
+          "usd": 0.1925, "dkk": 1.26636125, "lowUsd": 0.077, "lowDkk": 0.5065445,
+          "pricedCalls": 2, "unpricedCalls": 1, "notFinalCalls": 1,
+          "rate": { "effectiveFrom": "2026-12-01", "activeUsdPerHour": 3, "standbyUsdPerHour": 1.2, "dkkPerUsd": 6.5785, "minimumSeconds": 15 }
+        },
+        "azure": {
+          "from": "2026-12-01", "to": "2026-12-26", "billedThrough": "2026-12-25", "currency": "DKK",
+          "fetchedAt": "2026-12-26T11:00:00.000Z", "stale": false, "total": 1.19, "standby": 0
+        },
+        "unconfirmedCalls": 2,
+        "mayStillBeCharging": true,
+        "recent": [
+          {
+            "jarvisSessionId": "a1b2c3d4-0000-4000-8000-000000000003", "epoch": 1,
+            "startedAt": "2026-12-20T09:10:00.000Z", "endedAt": null,
+            "elapsedSeconds": null, "providerSeconds": null, "providerSecondsFinal": false, "closure": "unconfirmed", "estimate": null
+          },
+          {
+            "jarvisSessionId": "a1b2c3d4-0000-4000-8000-000000000001", "epoch": 2,
+            "startedAt": "2026-12-20T09:06:40.000Z", "endedAt": "2026-12-20T09:06:52.000Z",
+            "elapsedSeconds": 12, "providerSeconds": 9, "providerSecondsFinal": false, "closure": "unconfirmed",
+            "estimate": { "usd": 0.0125, "dkk": 0.08223125, "lowUsd": 0.005, "lowDkk": 0.0328925, "billedSeconds": 15 }
+          },
+          {
+            "jarvisSessionId": "a1b2c3d4-0000-4000-8000-000000000001", "epoch": 1,
+            "startedAt": "2026-12-20T09:00:00.000Z", "endedAt": "2026-12-20T09:03:50.400Z",
+            "elapsedSeconds": 230.4, "providerSeconds": 216, "providerSecondsFinal": true, "closure": "confirmed",
+            "estimate": { "usd": 0.18, "dkk": 1.18413, "lowUsd": 0.072, "lowDkk": 0.473652, "billedSeconds": 216 }
           }
         ]
       }

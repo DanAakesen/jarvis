@@ -428,13 +428,28 @@ test("GitHub usage stores no answer for a finished month and ignores answers for
  forgetGitHubUsage();
 });
 
-// Shared with iPhone and the backend: copied from the contracts fixture (packages/contracts/src/live-usage.fixtures.json as on main at 46507a38a, last changed by 6280991b6).
+// Shared with iPhone and the backend: a copy of packages/contracts/src/live-usage.fixtures.json, compared below.
 const liveFixture=JSON.parse(readFileSync(new URL("./fixtures/live-usage.fixtures.json",import.meta.url),"utf8")).cases;
 const liveOf=name=>{const view=parseLiveUsage(liveFixture[name].liveUsage);assert.equal(view.state,"ok",name);return view;};
 test("the Live fixture copy matches the contracts one when the contracts carry it",()=>{
  const shared=new URL("../../../packages/contracts/src/live-usage.fixtures.json",import.meta.url);
  if(existsSync(shared))assert.deepEqual(JSON.parse(readFileSync(shared,"utf8")).cases,liveFixture);
- assert.deepEqual(Object.keys(liveFixture),["olderBackend","unavailable","endedUnconfirmed","providerConfirmed","partlyReported","neverReported","orphanUnconfirmed"]);
+ assert.deepEqual(Object.keys(liveFixture),["olderBackend","unavailable","endedUnconfirmed","providerConfirmed","partlyReported","neverReported","orphanUnconfirmed","estimated"]);
+});
+test("a Live estimate and the Azure reading are read as sent, absent from older servers, null when unknown and never guessed",()=>{
+ const view=liveOf("estimated");
+ assert.deepEqual([view.estimate.dkk,view.estimate.lowDkk,view.estimate.pricedCalls,view.estimate.unpricedCalls],[1.26636125,0.5065445,2,1]);
+ assert.deepEqual(view.recent.map(c=>c.estimate?.billedSeconds??null),[null,15,216]);
+ assert.deepEqual([view.azure.total,view.azure.currency,view.azure.billedThrough],[1.19,"DKK","2026-12-25"]);
+ assert.equal(liveOf("endedUnconfirmed").estimate,null);
+ const older={...liveFixture.endedUnconfirmed.liveUsage};delete older.estimate;
+ const before=parseLiveUsage(older);
+ assert.deepEqual([before.estimate,before.azure],[undefined,undefined]);
+ const raw=liveFixture.estimated.liveUsage;
+ assert.equal(parseLiveUsage({...raw,azure:null}).azure,null);
+ for(const bad of [{...raw,estimate:{...raw.estimate,dkk:null}},{...raw,estimate:{...raw.estimate,rate:null}},{...raw,estimate:5},{...raw,azure:{...raw.azure,total:"1"}},
+   {...raw,recent:[{...raw.recent[2],estimate:{usd:1}},raw.recent[1],raw.recent[0]]}])
+   assert.equal(parseLiveUsage(bad).state,"unreadable",JSON.stringify(bad).slice(0,60));
 });
 test("a failed Live read is unavailable, never absent, zero or no calls, and a flag beside figures is not believed",()=>{
  const {unavailable,olderBackend}=liveFixture;
@@ -491,7 +506,14 @@ test("the Live panel says a missing report leaves usage unknown, keeps a reporte
    const panel=shown(parseLiveUsage({...good,recent:[{...good.recent[0],startedAt:misdated[0],endedAt:misdated[1]},{...good.recent[1],startedAt:misdated[0]}]}));
    assert.equal(panel.split("Date not recorded").length-1,3,"each 1970 time is replaced on its own, a real end keeps its date");
    assert.doesNotMatch(panel,/1970/);
-   for(const kept of [/1 min 1 s/,/3 min 50 s/,/46 s not final/,/Actual charge Not known/,/possibility, not a charge/])assert.match(panel,kept);
+   for(const kept of [/1 min 1 s/,/3 min 50 s/,/46 s not final/,/Actual charge Not known/,/Estimated cost – No call has priced provider seconds/,/possibility, not a charge/])assert.match(panel,kept);
+   const priced=shown(parseLiveUsage(liveFixture.estimated.liveUsage),false),amount=value=>new Intl.NumberFormat(undefined,{minimumFractionDigits:2,maximumFractionDigits:2}).format(value);
+   assert(priced.includes("Estimated cost "+amount(1.26636125)+" DKK est. USD "+amount(0.1925)+" · DKK "+amount(0.5065445)+" if all standby · so far · 2 of 3 calls priced"),priced);
+   assert(priced.includes("Actual charge "+amount(1.19)+" DKK rg-jarvis Azure bill to 2026-12-25, about a day late"),priced);
+   assert.match(priced,/USD 3\.00 per active hour \(1\.20 standby\), 15 s minimum per session, DKK at 6\.5785 per USD/);
+   const billed=changes=>shown(parseLiveUsage({...liveFixture.estimated.liveUsage,azure:{...liveFixture.estimated.liveUsage.azure,...changes}}),false);
+   assert.match(billed({total:null}),/Actual charge Not known No Live line on the rg-jarvis Azure bill to 2026-12-25, about a day late/);
+   assert(billed({standby:0.25}).includes("of which standby "+amount(0.25)+" DKK"),"standby keeps the bill's currency");
  }finally{await vite.close();}
 });
 test("Live provider time is no figure, a lower bound or exact, and says whether it is final, never billed",()=>{

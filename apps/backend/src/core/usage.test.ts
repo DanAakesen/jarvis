@@ -5,6 +5,7 @@ import sql from 'mssql';
 import type { LiveUsage, UsageEntry } from '@jarvis/contracts';
 import { createUsageStore } from '../database/usage-store.js';
 import { getUsageTool, registerUsageRoutes } from './usage.js';
+import type { UsageBilling } from './usage-billing.js';
 import { audioTranscriptionCosts, foundryTokenCosts, recordedTokenCosts, inputCache } from './usage-pricing.js';
 
 const entry = (costUsd: number, costDkk: number): UsageEntry => ({
@@ -85,11 +86,46 @@ describe('GET /usage GPT-Live section', () => {
       await registerUsageRoutes(app);
       const withLive = (await app.inject({ url: '/usage', query: { period: '7d' } })).json();
       expect(withLive.liveUsage).toEqual(liveUsage);
-      expect(withLive.roleCoverage).toContainEqual(expect.objectContaining({ role: 'live', usageStatus: 'measured', costStatus: 'unverified' }));
+      expect(withLive.roleCoverage).toContainEqual(expect.objectContaining({ role: 'live', usageStatus: 'measured', costStatus: 'estimated' }));
       expect(withLive.roleCoverage).toContainEqual(expect.objectContaining({ role: 'voice' }));
       expect(withLive.entries).toHaveLength(1);
       expect(withLive.healthCostTotals).toEqual([]);
       expect((await app.inject({ url: '/usage', query: { period: '7d' } })).json()).not.toHaveProperty('liveUsage');
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('GET /usage GPT-Live bill lines', () => {
+  const { liveUsage } = liveCases.endedUnconfirmed;
+  const bill = {
+    from: '2026-12-01', to: '2026-12-26', currency: 'DKK', billedThrough: '2026-12-25', fetchedAt: '2026-12-26T09:00:00.000Z', stale: false,
+    total: 1.19, standby: 0,
+  };
+
+  it('adds the stored Azure lines for the owner and an Azure period only, and keeps the usage when the billing read fails', async () => {
+    const liveMeters = vi.fn(async () => bill);
+    const app = Fastify();
+    app.decorate('ownerObjectId', 'owner');
+    app.decorate('usageBilling', { liveMeters } as unknown as UsageBilling);
+    app.decorate('usageStore', { list: async () => ({ entries: [], totalEntries: '0', liveUsage }) });
+    app.decorateRequest('principal', null);
+    app.addHook('onRequest', async request => {
+      Object.assign(request, { principal: { objectId: request.headers['x-caller'] } });
+    });
+    try {
+      await registerUsageRoutes(app);
+      const read = async (period: string, caller = 'owner') =>
+        (await app.inject({ url: '/usage', query: { period }, headers: { 'x-caller': caller } })).json().liveUsage;
+      expect(await read('current_month')).toEqual({ ...liveUsage, azure: bill });
+      expect(liveMeters).toHaveBeenCalledExactlyOnceWith('current_month');
+      expect(await read('current_month', 'someone-else')).toEqual(liveUsage);
+      // Azure has no reading for a period such as "all", which is said rather than guessed.
+      expect(await read('all')).toEqual({ ...liveUsage, azure: null });
+      expect(liveMeters).toHaveBeenCalledOnce();
+      liveMeters.mockRejectedValueOnce(new Error('billing down'));
+      expect(await read('current_month')).toEqual({ ...liveUsage, azure: null });
     } finally {
       await app.close();
     }

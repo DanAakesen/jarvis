@@ -11,8 +11,28 @@ const callsText = (n: number) => n + (n === 1 ? " call" : " calls");
 const Duration = ({ seconds }: { seconds: number }) => <>{durationParts(seconds).map(([value, unit], i) => <span key={i}><span className="num-lg">{value}</span><span className="jv-unit">{unit}</span></span>)}</>;
 const NoFigure = () => <span className="jv-faint">No figure</span>;
 
+function estimateNote(live: LiveUsage, currency: "dkk" | "usd") {
+  const e = live.estimate;
+  if (e === undefined) return "This server gives no estimate";
+  if (e === null) return "No call has priced provider seconds";
+  const other = currency === "dkk" ? "usd" : "dkk", low = currency === "dkk" ? e.lowDkk : e.lowUsd;
+  return [other.toUpperCase() + " " + fixed.format(e[other]), currency.toUpperCase() + " " + fixed.format(low) + " if all standby",
+    e.notFinalCalls > 0 && "so far", e.unpricedCalls > 0 && e.pricedCalls + " of " + callsText(live.calls) + " priced"].filter(Boolean).join(" · ");
+}
+
+/** The Azure bill line for Live: an actual charge for the period, never split per call. */
+function azureNote(azure: LiveUsage["azure"]) {
+  if (azure === undefined) return "Only the Azure bill shows it, about a day late";
+  if (azure === null) return "No stored Azure bill reading for this period";
+  const bill = "rg-jarvis Azure bill" + (azure.billedThrough ? " to " + azure.billedThrough : "");
+  return (azure.total === null ? "No Live line on the " + bill : bill) + ", about a day late"
+    + (azure.total !== null && azure.standby ? ", of which standby " + fixed.format(azure.standby) + " " + azure.currency : "")
+    + (azure.stale ? " · old reading" : "");
+}
+
 function Tiles({ live, currency, showAzure }: { live: LiveUsage; currency: "dkk" | "usd"; showAzure: () => void }) {
   const provider = providerFigure(live), charge = chargeAmount(live.cost, currency), confirmed = live.calls - live.unconfirmedCalls;
+  const estimate = live.estimate, azure = live.azure, azureTotal = azure?.total ?? null;
   // The server adds up only the calls that have an elapsed time, so one listed without it makes the total a lower bound.
   const partlyTimed = live.elapsedSeconds !== null && live.recent.some(call => call.elapsedSeconds === null);
   return <div className="jv-usage-kpis">
@@ -29,16 +49,20 @@ function Tiles({ live, currency, showAzure }: { live: LiveUsage; currency: "dkk"
       <div className="jv-kpi__foot">{live.mayStillBeCharging
         ? <span className="jv-status jv-status--caution"><WarningCircle weight="fill" aria-hidden="true" />{live.unconfirmedCalls > 0 ? live.unconfirmedCalls + " without a provider receipt" : "A call may still be open"}</span>
         : <span className="jv-status jv-status--positive"><CheckCircle weight="fill" aria-hidden="true" />Provider confirmed every call</span>}</div></div>
+    <div className="jv-kpi"><div className="jv-kpi__label">Estimated cost</div>
+      <div className="jv-kpi__value">{estimate ? <><span className="num-lg">{fixed.format(estimate[currency])}</span><span className="jv-unit">{currency.toUpperCase()} est.</span></> : <span className="num-lg">–</span>}</div>
+      <div className="jv-kpi__foot"><span>{estimateNote(live, currency)}</span></div></div>
     <div className="jv-kpi"><div className="jv-kpi__label">Actual charge</div>
-      <div className="jv-kpi__value">{charge ? <><span className="num-lg">{fixed.format(charge.value)}</span><span className="jv-unit">{charge.unit}{charge.estimated ? " est." : ""}</span></> : <span className="num-lg">Not known</span>}</div>
-      <div className="jv-kpi__foot"><span>{charge ? "Reported by Jarvis" : "Only the Azure bill shows it, about a day late"}</span>
+      <div className="jv-kpi__value">{charge ? <><span className="num-lg">{fixed.format(charge.value)}</span><span className="jv-unit">{charge.unit}{charge.estimated ? " est." : ""}</span></>
+        : azureTotal !== null ? <><span className="num-lg">{fixed.format(azureTotal)}</span><span className="jv-unit">{azure?.currency}</span></> : <span className="num-lg">Not known</span>}</div>
+      <div className="jv-kpi__foot"><span>{charge ? "Reported by Jarvis" : azureNote(azure)}</span>
         <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={showAzure}>Azure bill<ArrowRight size={13} aria-hidden="true" /></button></div></div>
   </div>;
 }
 
 /** One call as a table row. A plain function, not a component, because `Columns` reads the rows' cells from the table's own markup. */
-function row(call: LiveCall, index: number) {
-  const state = callState(call), closed = state.confirmed;
+function row(call: LiveCall, index: number, currency: "dkk" | "usd") {
+  const state = callState(call), closed = state.confirmed, estimate = call.estimate;
   return <tr key={index}>
     <td className="is-main">{moment(call.startedAt)}</td>
     <td>{call.endedAt ? moment(call.endedAt) : <span className="jv-faint">Not seen</span>}</td>
@@ -46,10 +70,15 @@ function row(call: LiveCall, index: number) {
       <small className="jv-sub">{state.detail}</small></span></td>
     <td className="is-num">{call.providerSeconds === null ? <NoFigure /> : <>{durationText(call.providerSeconds)} <span className="jv-faint">{call.providerSecondsFinal ? "final" : "not final"}</span></>}</td>
     <td className="is-num is-dim">{call.elapsedSeconds === null ? <NoFigure /> : durationText(call.elapsedSeconds)}</td>
+    <td className="is-num">{estimate ? <>{fixed.format(estimate[currency])} {currency.toUpperCase()} <span className="jv-faint">{call.providerSecondsFinal ? "est." : "so far"}</span></> : <span className="jv-faint">–</span>}</td>
   </tr>;
 }
 
-/** The Live voice (GPT-Live 1.2) panel of the Jarvis estimates view: provider time, Jarvis's own elapsed time, closure and the Azure charge side by side, each only as far as the server reported it. */
+const estimateBasis = (rate: NonNullable<LiveUsage["estimate"]>["rate"]) => " Estimated cost is Azure list price, not a charge: USD " + rate.activeUsdPerHour.toFixed(2)
+  + " per active hour (" + rate.standbyUsdPerHour.toFixed(2) + " standby), " + rate.minimumSeconds + " s minimum per session, DKK at " + rate.dkkPerUsd
+  + " per USD, all time as active. Excludes video surcharge and delegated model or tool cost.";
+
+/** The Live voice (GPT-Live 1.2) panel of the Jarvis estimates view: provider time, Jarvis's own elapsed time, closure, the estimated cost and the Azure charge side by side, each only as far as the server reported it. */
 export function LiveUsagePanel({ view, period, allTime, currency, wholePeriod, showAzure }: { view: LiveUsageView; period: string; allTime: boolean; currency: "dkk" | "usd"; wholePeriod: boolean; showAzure: () => void }) {
   const head = (sub: string) => <header className="jv-panel__head"><h3>Live voice</h3><span className="jv-sub">{sub}</span></header>;
   if (view.state === "absent") return <section className="jv-panel is-live" aria-label="Live voice">{head(period + " · UTC")}
@@ -64,9 +93,9 @@ export function LiveUsagePanel({ view, period, allTime, currency, wholePeriod, s
     <Tiles live={view} currency={currency} showAzure={showAzure} />
     {view.mayStillBeCharging && <p className="jv-usage-note" role="status">A call without a provider receipt may still be open and charging. That is a possibility, not a charge, and it clears only when the provider confirms the close.</p>}
     <div className="jv-panel__body jv-panel__body--flush jv-scroll">{view.recent.length > 0 && <Columns id="usage.6"><table className="jv-table">
-      <thead><tr><th>Started</th><th>Ended in Jarvis</th><th>Closure</th><th className="is-num">Provider-reported</th><th className="is-num">Elapsed in Jarvis</th></tr></thead>
-      <tbody>{view.recent.map(row)}</tbody>
+      <thead><tr><th>Started</th><th>Ended in Jarvis</th><th>Closure</th><th className="is-num">Provider-reported</th><th className="is-num">Elapsed in Jarvis</th><th className="is-num">Estimated cost</th></tr></thead>
+      <tbody>{view.recent.map((call, i) => row(call, i, currency))}</tbody>
     </table></Columns>}</div>
-    <footer className="jv-panel__foot">{view.recent.length < view.calls ? "Newest " + view.recent.length + " of " + view.calls + " calls listed; the figures above count every call. " : ""}Call times are local; the period is in UTC. Provider-reported time is not billed time. Elapsed time is Jarvis's estimate and is never added to it. Kept apart from the model figures above, never added to them.{wholePeriod ? " Covers the whole period, not the selected interval." : ""}</footer>
+    <footer className="jv-panel__foot">{view.recent.length < view.calls ? "Newest " + view.recent.length + " of " + view.calls + " calls listed; the figures above count every call. " : ""}Call times are local; the period is in UTC. Provider-reported time is not billed time. Elapsed time is Jarvis's estimate and is never added to it. Kept apart from the model figures above, never added to them.{wholePeriod ? " Covers the whole period, not the selected interval." : ""}{view.estimate ? estimateBasis(view.estimate.rate) : ""}</footer>
   </section>;
 }

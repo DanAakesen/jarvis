@@ -12,6 +12,8 @@ import type {
 import type { JarvisTool } from './tool-registry.js';
 import { ToolFailure } from './tool-registry.js';
 import type { LiveCallObservation } from './live-usage.js';
+import { isBillingOwner } from './usage-billing.js';
+import { azureUsagePeriods } from '../operations/azure-cost.js';
 import { validImageItemId, validSessionId } from '../vision/screen.js';
 
 export type {
@@ -112,8 +114,8 @@ const roleCoverage: UsageRoleCoverage[] = [
   {
     role: 'live',
     usageStatus: 'measured',
-    costStatus: 'unverified',
-    note: 'GPT-Live 1.2 provider-reported duration (seconds, not billed time), recorded once per provider session in liveUsage and kept apart from GPT-Realtime. No amount is derived from it: no Live rate is verified, and the only evidence of an actual charge is the Azure bill, which posts about a day late. A call without a provider closure receipt may still be open and charging.',
+    costStatus: 'estimated',
+    note: 'GPT-Live 1.2 provider-reported seconds, recorded once per provider session in liveUsage and kept apart from GPT-Realtime. liveUsage.estimate prices them at the Sweden Central Global list price (USD 3.00 an hour active, USD 1.20 standby, from 1 December 2026) and is never added to other totals. The only actual charge is the Azure bill, which posts about a day late. A call without a provider closure receipt may still be open and charging.',
   },
   {
     role: 'vision',
@@ -215,6 +217,18 @@ export async function registerUsageRoutes(app: FastifyInstance) {
     const { from, to } = usageRange(period, now);
     const report = await app.usageStore.list(from, to, period === 'all' ? 'month' : 'day', now);
     const { healthToolCounts = [], ...usageReport } = report;
+    // The bill's Live lines are read from stored Azure readings only; a billing problem never hides the usage itself.
+    const billing = app.usageBilling;
+    const azurePeriod = azureUsagePeriods.find(value => value === period);
+    if (usageReport.liveUsage && billing?.liveMeters && request.principal && isBillingOwner(app, request.principal.objectId)) {
+      const azure = azurePeriod
+        ? await billing.liveMeters(azurePeriod).catch(error => {
+          request.log.warn({ error: error instanceof Error ? error.name : 'unknown' }, 'usage.live_azure_unavailable');
+          return null;
+        })
+        : null;
+      usageReport.liveUsage = { ...usageReport.liveUsage, azure };
+    }
     const result = {
       period,
       from: from?.toISOString() ?? null,

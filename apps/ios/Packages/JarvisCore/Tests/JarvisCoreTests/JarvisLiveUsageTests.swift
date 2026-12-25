@@ -36,6 +36,20 @@ final class JarvisLiveUsageTests: XCTestCase {
     {"jarvisSessionId":"e7a1b3c5-2d4f-4a68-9b0c-1d3e5f7a9c2b","epoch":null,"startedAt":"2026-07-14T09:15:00.000Z","endedAt":null,"elapsedSeconds":null,"providerSeconds":null,"providerSecondsFinal":false,"closure":"unconfirmed"}]}
     """#
 
+    /// The contract fixture's `estimated` case: a final call, a short reconnect billed at the minimum and an
+    /// unreported one, beside the period's Azure bill line.
+    private let estimated = #"""
+    {"model":"gpt-live-1.2","calls":3,"providerSeconds":225,"unreportedCalls":1,"elapsedSeconds":242.4,
+    "cost":{"status":"unverified","usd":null,"dkk":null},
+    "estimate":{"usd":0.1925,"dkk":1.26636125,"lowUsd":0.077,"lowDkk":0.5065445,"pricedCalls":2,"unpricedCalls":1,"notFinalCalls":1,"rate":{"effectiveFrom":"2026-12-01","activeUsdPerHour":3,"standbyUsdPerHour":1.2,"dkkPerUsd":6.5785,"minimumSeconds":15}},
+    "azure":{"from":"2026-12-01","to":"2026-12-26","billedThrough":"2026-12-25","currency":"DKK","fetchedAt":"2026-12-26T11:00:00.000Z","stale":false,"total":1.19,"standby":0},
+    "unconfirmedCalls":2,"mayStillBeCharging":true,
+    "recent":[
+    {"jarvisSessionId":"a1b2c3d4-0000-4000-8000-000000000003","epoch":1,"startedAt":"2026-12-20T09:10:00.000Z","endedAt":null,"elapsedSeconds":null,"providerSeconds":null,"providerSecondsFinal":false,"closure":"unconfirmed","estimate":null},
+    {"jarvisSessionId":"a1b2c3d4-0000-4000-8000-000000000001","epoch":2,"startedAt":"2026-12-20T09:06:40.000Z","endedAt":"2026-12-20T09:06:52.000Z","elapsedSeconds":12,"providerSeconds":9,"providerSecondsFinal":false,"closure":"unconfirmed","estimate":{"usd":0.0125,"dkk":0.08223125,"lowUsd":0.005,"lowDkk":0.0328925,"billedSeconds":15}},
+    {"jarvisSessionId":"a1b2c3d4-0000-4000-8000-000000000001","epoch":1,"startedAt":"2026-12-20T09:00:00.000Z","endedAt":"2026-12-20T09:03:50.400Z","elapsedSeconds":230.4,"providerSeconds":216,"providerSecondsFinal":true,"closure":"confirmed","estimate":{"usd":0.18,"dkk":1.18413,"lowUsd":0.072,"lowDkk":0.473652,"billedSeconds":216}}]}
+    """#
+
     /// The same calls after the provider's own closure receipts.
     private var providerConfirmed: String {
         endedUnconfirmed
@@ -260,8 +274,48 @@ final class JarvisLiveUsageTests: XCTestCase {
         }
     }
 
+    func testTheEstimateIsMarkedPerCallAndPeriodAndTheActualChargeIsOnlyTheAzureLine() throws {
+        let money: (Double, String?) -> String = { "\($1 ?? "") \(String(format: "%.2f", $0))" }
+        let read = try model(estimated)
+        XCTAssertEqual(read.estimateValue(money: money), "DKK 1.27 est.")
+        XCTAssertEqual(
+            read.estimateNote(money: money),
+            "USD 0.19 · DKK 0.51 if all standby · so far · 2 of 3 calls priced"
+        )
+        XCTAssertEqual(
+            read.estimateBasis,
+            "Azure list price, not a charge: USD 3.00 per active hour (1.20 standby), 15 s minimum per session, "
+                + "DKK at 6.5785 per USD, all time as active. Excludes video surcharge and delegated model or tool cost."
+        )
+        XCTAssertEqual(read.actualValue(money: money), "DKK 1.19")
+        XCTAssertEqual(read.actualNote(money: money), "rg-jarvis Azure bill to 2026-12-25 for this period")
+        XCTAssertEqual(read.rows.map { $0.estimatedNote(money: money) }, [
+            "No end seen: open or lost",
+            "DKK 0.08 · USD 0.01 so far · Ended in Jarvis, provider has not confirmed · Jarvis time 12 s",
+            "DKK 1.18 · USD 0.18 est. · Closed by the provider · Jarvis time 3 min 50 s",
+        ])
+
+        // No Live line on the bill is not a zero charge.
+        let noLine = try model(estimated.replacingOccurrences(
+            of: #""stale":false,"total":1.19,"standby":0"#, with: #""stale":true,"total":null,"standby":null"#
+        ))
+        XCTAssertEqual(noLine.actualValue(money: money), "Not known")
+        XCTAssertEqual(noLine.actualNote(money: money), "No Live line on the rg-jarvis Azure bill to 2026-12-25 · old reading")
+
+        // A server that does not estimate: nothing is priced here, and nothing reads as zero.
+        let older = try model(endedUnconfirmed)
+        XCTAssertEqual(older.estimateValue(money: money), "No figure")
+        XCTAssertEqual(older.estimateNote(money: money), JarvisLiveUsageModel.noEstimateNote)
+        XCTAssertNil(older.estimateBasis)
+        XCTAssertEqual(older.actualValue(money: money), "Not known")
+        XCTAssertEqual(older.actualNote(money: money), JarvisLiveUsageModel.unverifiedCostNote)
+
+        let broken = estimated.replacingOccurrences(of: #""usd":0.1925"#, with: #""usd":-1"#)
+        XCTAssertEqual(try report(live: broken).liveUsage, .unreadable)
+    }
+
     func testALiveOnlyReportIsNotEmptyForThePageAndSurvivesTheCache() throws {
-        for live in [endedUnconfirmed, partlyReported, neverReported, orphanUnconfirmed] {
+        for live in [endedUnconfirmed, partlyReported, neverReported, orphanUnconfirmed, estimated] {
             let read = try report(live: live)
             let summary = JarvisUsageSummary(report: read, period: .thirtyDays)
             // Live calls are not ledger entries: the ledger is still empty, and the page must not say so above them.

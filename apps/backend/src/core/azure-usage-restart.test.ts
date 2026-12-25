@@ -118,6 +118,18 @@ describe('Azure Usage across revisions', () => {
     expect([...a.calls, ...b.calls].sort()).toEqual(['bill', 'budget', 'detail', 'forecast', 'previous', 'subscription']);
   });
 
+  it('restores the GPT-Live bill lines on a replaced instance without asking Azure again', async () => {
+    const store = memory();
+    const account = scope + '/providers/Microsoft.CognitiveServices/accounts/example';
+    await server(store, { respond: step => step === 'detail' ? Response.json({ properties: {
+      columns: ['PreTaxCost', 'UsageDate', 'ResourceId', 'Meter', 'Currency'].map(name => ({ name })),
+      rows: [[20, 20261219, account, 'gpt-live-12 Gl Unit', 'DKK']],
+    } }) : undefined }).read();
+    const replaced = server(store);
+    expect(await replaced.usage.liveMeters!('current_month')).toMatchObject({ total: 20, standby: 0, currency: 'DKK', stale: false });
+    expect(replaced.calls).toEqual([]);
+  });
+
   it('stops waiting for a slow replica without racing its optional calls', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     vi.setSystemTime(start);

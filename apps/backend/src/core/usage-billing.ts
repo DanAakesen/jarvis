@@ -1,7 +1,8 @@
+import type { LiveUsageAzureBill } from '@jarvis/contracts';
 import type { FastifyInstance } from 'fastify';
 import {
   azureAccessDomain, azureCostGroupings, azureUsagePeriods, localDay, postingStatus, usagePeriodDays, type AzureTotal, type AzureBreakdown,
-  type AzureBill, type AzureBudget, type AzureCostGrouping, type AzureCostReader, type AzureUsagePeriod,
+  type AzureDetail, type AzureBill, type AzureBudget, type AzureCostGrouping, type AzureCostReader, type AzureUsagePeriod,
 } from '../operations/azure-cost.js';
 import { createAzureUsageHistory, type AzureUsageStore } from '../operations/azure-usage-history.js';
 import type { GitHubBillingReader, GitHubUsage } from '../operations/github-billing.js';
@@ -22,7 +23,16 @@ export interface AzureUsageResponse {
 export interface UsageBilling {
   azure(period: AzureUsagePeriod, groupBy: AzureCostGrouping): Promise<AzureUsageResponse>;
   github(): Promise<UsagePart<GitHubUsage>>;
+  /** The GPT-Live 1.2 bill lines in the last stored cost reading for this period; null without one. */
+  liveMeters?(period: AzureUsagePeriod): Promise<LiveUsageAzureBill | null>;
   close(): Promise<void>;
+}
+
+/** Azure billing figures go only to the configured owner. */
+export function isBillingOwner(app: FastifyInstance, objectId: string | undefined): boolean {
+  const ownerObjectId = (app as { ownerObjectId?: unknown }).ownerObjectId;
+  if (typeof ownerObjectId !== 'string' || ownerObjectId.length === 0) return true;
+  return typeof objectId === 'string' && objectId.toLowerCase() === ownerObjectId.toLowerCase();
 }
 
 const minute = 60_000;
@@ -128,7 +138,7 @@ export function createUsageBilling(options: {
         subscription: subscription.status === 'ok'
           ? { ...subscription, ...coverage(subscription) } : subscription };
       if (current.status !== 'ok') return { ...base, bill: current };
-      const detail = checked<AzureBreakdown & { daily: Map<string, number> }>(keys.detail, detailRead);
+      const detail = checked<AzureDetail>(keys.detail, detailRead);
       let breakdown: UsagePart<AzureBreakdown> = missing(at);
       if (detail.status !== 'ok') breakdown = detail;
       else if (detail.currency === current.currency && detail.billedThrough === current.billedThrough &&
@@ -162,6 +172,18 @@ export function createUsageBilling(options: {
     github() {
       return github.read(`github:${now().toISOString().slice(0, 7)}`, signal => options.github.usage(now(), signal));
     },
+    async liveMeters(period) {
+      const at = now();
+      const key = `detail:${period}:${localDay(at, options.timeZone)}`;
+      await azure.sync();
+      // Stored readings only, so opening Usage never spends Azure's cost-query quota.
+      const read = await azure.read(key, signal => options.azure.detail(period, at, signal), 'cached');
+      const detail = (await azure.sync())<AzureDetail>(key, read);
+      if (detail.status !== 'ok' || detail.liveMeters === undefined) return null;
+      const { from, to, currency, billedThrough, fetchedAt, stale, liveMeters } = detail;
+      return { from, to, currency, billedThrough, fetchedAt, stale,
+        total: liveMeters?.total ?? null, standby: liveMeters?.standby ?? null };
+    },
     async close() {
       await Promise.all([azure.close(), github.close()]);
     },
@@ -176,11 +198,6 @@ declare module 'fastify' {
 
 export function registerUsageBillingRoutes(app: FastifyInstance) {
   const notSetUp = { status: 'not_connected', reason: 'Billing is not set up on this server.', checkedAt: '' } as const;
-  const isAllowedOwner = (objectId: string | undefined): boolean => {
-    const ownerObjectId = (app as { ownerObjectId?: unknown }).ownerObjectId;
-    if (typeof ownerObjectId !== 'string' || ownerObjectId.length === 0) return true;
-    return typeof objectId === 'string' && objectId.toLowerCase() === ownerObjectId.toLowerCase();
-  };
   app.get<{ Querystring: { period?: AzureUsagePeriod; groupBy?: AzureCostGrouping } }>('/usage/azure', {
     schema: {
       querystring: {
@@ -195,7 +212,7 @@ export function registerUsageBillingRoutes(app: FastifyInstance) {
   }, async (request, reply) => {
     reply.header('Cache-Control', 'private, no-store');
     if (!request.principal) return reply.code(401).send({ error: 'Unauthorized' });
-    if (!isAllowedOwner(request.principal.objectId)) return reply.code(403).send({ error: 'Forbidden' });
+    if (!isBillingOwner(app, request.principal.objectId)) return reply.code(403).send({ error: 'Forbidden' });
     const period = request.query.period ?? 'current_month';
     const groupBy = request.query.groupBy ?? 'service';
     if (app.usageBilling) return app.usageBilling.azure(period, groupBy);
@@ -209,7 +226,7 @@ export function registerUsageBillingRoutes(app: FastifyInstance) {
   app.get('/usage/github', async (request, reply) => {
     reply.header('Cache-Control', 'private, no-store');
     if (!request.principal) return reply.code(401).send({ error: 'Unauthorized' });
-    if (!isAllowedOwner(request.principal.objectId)) return reply.code(403).send({ error: 'Forbidden' });
+    if (!isBillingOwner(app, request.principal.objectId)) return reply.code(403).send({ error: 'Forbidden' });
     return app.usageBilling ? app.usageBilling.github() : { ...notSetUp, checkedAt: new Date().toISOString() };
   });
 }
