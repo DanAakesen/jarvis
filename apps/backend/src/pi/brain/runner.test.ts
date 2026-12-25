@@ -35,7 +35,8 @@ import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
 import { holdWhileRehearsing } from './rehearsal.js';
 import { MIN_WAKE_GAP_MS, createBrain, heldEventNotice, type BrainOptions } from './runner.js';
-import { createBrainRouteGate } from './route.js';
+import { BRAIN_ROUTE_KEY, createBrainRouteGate } from './route.js';
+import { switchBrainRoute } from './transition.js';
 import { composePiBrain } from './composition.js';
 import { createProfileReflectionJob } from './reflection.js';
 import { createMemoryProfileReflectionCursorStore } from '../../database/profile-reflection-store.js';
@@ -88,10 +89,12 @@ function setup(options: {
   readSnoozedIdentities?: BrainOptions['readSnoozedIdentities'];
   activePricingModel?: () => string | null;
   route?: BrainOptions['route'];
+  /** Pass the first runner's queue to a second `setup` to play a restart over the same changes. */
+  queue?: ReturnType<typeof createMemoryEventQueueStore>;
 } = {}) {
   const clock = { t: new Date(options.start ?? '2026-11-16T10:00:00Z') };
   const now = () => clock.t;
-  const queue = createMemoryEventQueueStore();
+  const queue = options.queue ?? createMemoryEventQueueStore();
   const piStore = createMemoryPiStore(now);
   const proactive = createMemoryProactiveStore(owner);
   const vault = memoryVault({ ...(options.failVault ? { failWrites: options.failVault } : {}) });
@@ -167,7 +170,9 @@ const sentToDan = (t: { conversations: ReturnType<typeof memoryConversations> })
  * The real MCP door with one invented durable tool. `externalWrite` runs only when something calls the tool through the door,
  * so a test can tell a recovery that tells the owner from one that would do the work again.
  */
-async function durableDoor(receipts: MemoryActionReceipts, externalWrite: () => void) {
+async function durableDoor(
+  receipts: MemoryActionReceipts, externalWrite: () => void | Promise<void>, options: { repeatable?: boolean } = {},
+) {
   const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net', ENTRA_OWNER_OBJECT_ID: owner });
   const secret = 'A'.repeat(43);
   const auth = createPiAuth(config.auth.tenantId, secret);
@@ -181,7 +186,8 @@ async function durableDoor(receipts: MemoryActionReceipts, externalWrite: () => 
       intent: input => `rename ${about('meeting', input.text)}`,
       changed: (result, input) => (result.saved === true ? `I renamed ${about('meeting', input.text)}.` : undefined),
     },
-    execute: async () => { externalWrite(); return { saved: true }; },
+    ...(options.repeatable ? { wakeRepeatable: true as const } : {}),
+    execute: async () => { await externalWrite(); return { saved: true }; },
   };
   const sink = new Writable({ write(_chunk, _encoding, done) { done(); } });
   const app = buildApp(config, createLogger(config, undefined, sink), {
@@ -197,9 +203,12 @@ async function durableDoor(receipts: MemoryActionReceipts, externalWrite: () => 
   let id = 0;
   return {
     close: () => app.close(),
-    /** One wake of the run `runId` renames the meeting through the door. */
-    async rename(runId: string, text: string, holdsLease?: () => Promise<boolean>): Promise<{ outcome?: string }> {
-      const grant = registry.open({ ownerObjectId: owner, sessionId: '', messageId: '', signal: signal(), brain: { runId, sent: [], wrote: [], looked: [], actions: [], holdsLease } });
+    /** One wake of the run `runId` renames the meeting through the door, for the claimed changes `sources`. */
+    async rename(
+      runId: string, text: string, holdsLease?: () => Promise<boolean>, sources?: readonly string[],
+    ): Promise<{ outcome?: string; result?: { refused?: string } }> {
+      const grant = registry.open({ ownerObjectId: owner, sessionId: '', messageId: '', signal: signal(),
+        brain: { runId, sent: [], wrote: [], looked: [], actions: [], holdsLease, ...(sources ? { sources } : {}) } });
       grant.discovered.add('calendar_update_event');
       const response = await app.inject({
         method: 'POST', url: '/pi/mcp', remoteAddress: '10.0.0.9',
@@ -211,7 +220,7 @@ async function durableDoor(receipts: MemoryActionReceipts, externalWrite: () => 
       });
       const line = response.body.includes('data:') ? response.body.split('\n').find(row => row.startsWith('data:'))!.slice(5) : response.body;
       const body = (JSON.parse(line) as { result?: { content?: { text?: string }[] } }).result?.content?.[0]?.text;
-      return body?.startsWith('{') ? JSON.parse(body) as { outcome?: string } : {};
+      return body?.startsWith('{') ? JSON.parse(body) as { outcome?: string; result?: { refused?: string } } : {};
     },
   };
 }
@@ -594,6 +603,129 @@ describe('autonomous durable action receipts', () => {
       expect(again.pushes).toHaveLength(0);
       expect(sentToDan(afterRestart)).toHaveLength(1);
       expect(externalWrite).toHaveBeenCalledTimes(1);
+    } finally {
+      await door.close();
+    }
+  });
+
+  it.each([
+    ['confirmed', 'the route unchanged'],
+    ['unconfirmed', 'the route unchanged'],
+    ['confirmed', 'PI moved to the backend'],
+    ['unconfirmed', 'PI moved to the backend'],
+    ['confirmed', 'PI moved back to legacy'],
+    ['unconfirmed', 'PI moved back to legacy'],
+  ] as const)('does not repeat a %s change when a later worker judges the retained change, with %s', async (certainty, moved) => {
+    const clock = { t: new Date('2026-11-16T10:00:00Z') };
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    const externalWrite = vi.fn();
+    const door = await durableDoor(receipts, externalWrite);
+    const queue = createMemoryEventQueueStore();
+    let stored: string | undefined = moved === 'PI moved back to legacy' ? JSON.stringify({ route: 'direct', epoch: 1 }) : undefined;
+    const settingsStore = {
+      readInternal: async (key: string) => key === BRAIN_ROUTE_KEY ? stored : undefined,
+      compareAndWriteInternal: async (_key: string, expected: string | undefined, value: string) => {
+        if (stored !== expected) return { ok: false };
+        stored = value;
+        return { ok: true };
+      },
+    };
+    try {
+      // The first worker claims the change, writes through the real door and stops; unconfirmed: before the result is stored.
+      await queue.enqueue(failedReminder, clock.t);
+      const [claimed] = await queue.claim(clock.t, 10, 6 * 60_000);
+      if (certainty === 'unconfirmed') vi.spyOn(receipts, 'settle').mockImplementationOnce(async () => {});
+      expect(await door.rename(uuid(21), 'Weekly sync', undefined, [claimed!.id])).toMatchObject({ outcome: 'ok' });
+      expect(receipts.pending()).toEqual([expect.objectContaining({ certainty })]);
+
+      if (moved !== 'the route unchanged') {
+        await expect(switchBrainRoute({
+          settingsStore, to: moved === 'PI moved to the backend' ? 'direct' : 'legacy', queue,
+          runs: createMemoryProactiveStore(owner).runs, busy: () => false, now: () => clock.t,
+          wait: async () => { clock.t = new Date(clock.t.getTime() + 60_000); },
+          background: { refresh: async () => ({ model: 'gpt-6.1-terra', underlyingModel: 'gpt-6.1-terra', effort: 'low' }), update: vi.fn() },
+        })).resolves.toMatchObject({ outcome: 'switched' });
+      }
+
+      let answer: Awaited<ReturnType<typeof door.rename>> | undefined;
+      const t = setup({
+        receipts, queue, start: '2026-11-16T10:11:00Z', route: createBrainRouteGate(settingsStore, ['legacy', 'direct']),
+        decide: async ({ run }) => {
+          answer = await door.rename(run.runId, 'Weekly sync', run.holdsLease, run.sources);
+          return { text: JSON.stringify({ quiet: { [claimed!.id]: 'no_action' } }) };
+        },
+      });
+      Object.assign(t.gateway, { brainSelection: () => ({ model: 'gpt-6.1-terra', underlyingModel: 'gpt-6.1-terra', effort: 'low' }) });
+      await t.ready;
+      await t.brain.start();
+      await expect(t.tick()).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
+
+      expect(answer).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining(
+        certainty === 'confirmed' ? 'already did this' : 'may already have done this') } });
+      expect(externalWrite).toHaveBeenCalledTimes(1);
+      // The change itself is not suppressed: PI still judged it.
+      expect(await queue.explain({ limit: 5 })).toEqual([expect.objectContaining({ processedAt: expect.any(Date) })]);
+    } finally {
+      await door.close();
+    }
+  });
+
+  it('refuses a second worker while the first worker\'s write of the same change is still in flight', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    let finish!: () => void;
+    const write = new Promise<void>((resolve) => { finish = resolve; });
+    const externalWrite = vi.fn(() => write);
+    const door = await durableDoor(receipts, externalWrite);
+    const queue = createMemoryEventQueueStore();
+    const start = new Date('2026-11-16T10:00:00Z');
+    try {
+      await queue.enqueue(failedReminder, start);
+      const [first] = await queue.claim(start, 10, 6 * 60_000);
+      const stalled = door.rename(uuid(21), 'Weekly sync', undefined, [first!.id]);
+      await vi.waitFor(() => expect(externalWrite).toHaveBeenCalled());
+      const [second] = await queue.claim(new Date(start.getTime() + 7 * 60_000), 10, 6 * 60_000);
+      expect(second!.id).toBe(first!.id);
+      await expect(door.rename(uuid(22), 'Weekly sync', undefined, [second!.id])).resolves.toMatchObject({
+        outcome: 'refused', result: { refused: expect.stringContaining('may already have done this') },
+      });
+      expect(externalWrite).toHaveBeenCalledTimes(1);
+      finish();
+      await expect(stalled).resolves.toMatchObject({ outcome: 'ok' });
+    } finally {
+      finish();
+      await door.close();
+    }
+  });
+
+  it.each([
+    ['other arguments', 'Daily standup', uuid(90), false],
+    ['another change', 'Weekly sync', uuid(91), false],
+    ['no claimed change', 'Weekly sync', undefined, false],
+    ['a tool that is safe to repeat', 'Weekly sync', uuid(90), true],
+  ])('still writes for %s after an earlier attempt', async (_case, text, source, repeatable) => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    const externalWrite = vi.fn();
+    const door = await durableDoor(receipts, externalWrite, { repeatable });
+    try {
+      await door.rename(uuid(21), 'Weekly sync', undefined, [uuid(90)]);
+      await expect(door.rename(uuid(22), text, undefined, source ? [source] : undefined)).resolves.toMatchObject({ outcome: 'ok' });
+      expect(externalWrite).toHaveBeenCalledTimes(2);
+    } finally {
+      await door.close();
+    }
+  });
+
+  it('writes nothing when it cannot check for an earlier attempt', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    vi.spyOn(receipts, 'earlierAttempt').mockRejectedValue(new Error('database unavailable'));
+    const externalWrite = vi.fn();
+    const door = await durableDoor(receipts, externalWrite);
+    try {
+      await expect(door.rename(uuid(21), 'Weekly sync', undefined, [uuid(90)])).resolves.toMatchObject({
+        outcome: 'refused', result: { refused: expect.stringContaining('Could not check') },
+      });
+      expect(externalWrite).not.toHaveBeenCalled();
+      expect(receipts.pending()).toEqual([]);
     } finally {
       await door.close();
     }

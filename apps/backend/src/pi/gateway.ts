@@ -2162,6 +2162,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       mailContext: input.mailContext === true,
       startJob: input.startJob,
       holdsLease: input.holdsLease,
+      ...(input.changes?.length ? { sources: input.changes.map(change => change.id) } : {}),
       watchChanges: input.changes?.filter(isWatchChange) ?? [],
       basis: new Map(input.changes?.flatMap(e => changeBasis(e).slice(0, 1).map(b => [e.id, b] as const))),
       runId: input.runId,

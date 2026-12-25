@@ -39,6 +39,11 @@ export interface JarvisTool {
    * successful presentations of a visual Dan can see needs no words; any other action still does.
    */
   readonly presentationOnly?: true;
+  /**
+   * The same call may safely run again for work a wake already tried: it recognises what it wrote and only completes what is
+   * missing. Every other action tool is refused when an earlier attempt at the same work already ran it with the same arguments.
+   */
+  readonly wakeRepeatable?: true;
   /** The reflex may execute this tool directly after a high-confidence, no-confirmation decision. */
   readonly reflexSafe?: boolean;
   /** Phone sessions may execute this tool without a P7-03 Teams approval. */

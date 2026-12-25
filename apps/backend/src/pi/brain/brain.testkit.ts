@@ -85,6 +85,17 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
         (claimToken ? row.leaseOwner === lower(claimToken) : row.leaseOwner === null);
       if (allowed) rows.delete(row.id);
     },
+    async earlierAttempt(ownerInput, operationKey, sources, except) {
+      own(ownerInput);
+      const wanted = new Set(sources.map(lower));
+      const skip = new Set(except.map(lower));
+      const unsure = (row: Row) => Number(row.certainty === 'unconfirmed');
+      const found = [...rows.values()]
+        .filter(row => row.operationKey === operationKey && row.certainty !== 'failed' && !skip.has(row.id) &&
+          row.sources?.some(source => wanted.has(lower(source))))
+        .sort((a, b) => unsure(a) - unsure(b) || b.createdAt.getTime() - a.createdAt.getTime() || b.created - a.created)[0];
+      return found && { certainty: found.certainty, confirmation: found.confirmation };
+    },
     async latestDelivered(ownerInput, tools) {
       own(ownerInput);
       const wanted = new Set(tools.map(t => t.trim()).filter(Boolean));
@@ -326,6 +337,7 @@ export function scriptedGateway(
     async runBrain(input) {
       const run: PiBrainRun = {
         runId: input.runId, sent: [], actions: [], wrote: [], looked: [], startJob: input.startJob, holdsLease: input.holdsLease,
+        ...(input.changes?.length ? { sources: input.changes.map(change => change.id) } : {}),
         basis: new Map(input.changes?.flatMap(e => changeBasis(e).slice(0, 1).map(b => [e.id, b] as const))),
         evidence: input.evidence ? [...input.evidence] : [],
       };

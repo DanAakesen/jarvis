@@ -249,6 +249,33 @@ export function describePiActionReceiptContract(
       expect(refused).toMatchObject({ status: 'daily_limit', limit: 1 });
     });
 
+    it('finds an earlier attempt at the same operation on an overlapping source, preferring a confirmed one', async () => {
+      const t = await start();
+      const operation = 'a'.repeat(64);
+      const [source, other] = [randomUUID(), randomUUID()];
+      const find = (sources: string[], except: string[] = [], key = operation) =>
+        t.world.open().receipts.earlierAttempt!(t.owner, key, sources, except);
+      const attempt: PiActionReceipt = { ...t.action(randomUUID(), 'attempt'), certainty: 'unconfirmed', operationKey: operation,
+        sources: [source.toUpperCase(), randomUUID()] };
+      await t.receipts.record(attempt);
+      expect(await find([source])).toEqual({ certainty: 'unconfirmed', confirmation: attempt.confirmation });
+      expect(await find([source], [attempt.id.toUpperCase()])).toBeUndefined();
+      expect(await find([other])).toBeUndefined();
+      expect(await find([source], [], 'b'.repeat(64))).toBeUndefined();
+
+      // A delivered receipt still counts, and a confirmed one is preferred over a newer unconfirmed one.
+      const confirmed: PiActionReceipt = { ...t.action(randomUUID(), 'confirmed'), operationKey: operation, sources: [source] };
+      await t.receipts.record(confirmed);
+      await t.deliver(t.conversations, { runId: confirmed.runId, actionReceipts: { actionIds: [confirmed.id] } });
+      await t.receipts.record({ ...attempt, id: randomUUID() });
+      expect(await find([other, source])).toEqual({ certainty: 'confirmed', confirmation: confirmed.confirmation });
+
+      const failed: PiActionReceipt = { ...t.action(randomUUID(), 'failed'), certainty: 'failed', operationKey: 'c'.repeat(64),
+        sources: [source] };
+      await t.receipts.record(failed);
+      expect(await find([source], [], 'c'.repeat(64))).toBeUndefined();
+    });
+
     it('reports latest delivered receipts with createdAt and detects recent delivered successes', async () => {
       const t = await start();
       const before = new Date(Date.now() - minutes(5));

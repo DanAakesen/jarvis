@@ -527,6 +527,24 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     expect(t.toDan()).toHaveLength(1);
   });
 
+  it('does not repeat a change a failed wake already made when it judges the retained change again', async () => {
+    const t = await dormantPath([
+      scored,
+      () => answered([call('find_tools', { query: 'probe' })]),
+      () => answered([call('call_tool', { name: 'create_issue', arguments: {} })]),
+      () => new Response('busy', { status: 503 }),
+      () => answered([call('find_tools', { query: 'probe' })]),
+      () => answered([call('call_tool', { name: 'create_issue', arguments: {} })]),
+      quiet,
+    ]);
+    await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'failed', claimed: 1 });
+    t.advance(Math.max((await t.queue.nextDueAt())!.getTime() - t.now().getTime(), MIN_WAKE_GAP_MS));
+    await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
+    expect(t.ran).toHaveLength(1);
+    expect(outputs(t.sent.at(-1)!.body).at(-1)).toContain('already did this');
+    expect(t.toDan()).toEqual([expect.stringContaining('I created a probe issue.')]);
+  });
+
   it('acts on nothing once the route has moved while the model answered, and leaves the change waiting', async () => {
     let moveRoute = async () => {};
     const t = await dormantPath([

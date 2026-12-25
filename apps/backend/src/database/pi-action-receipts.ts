@@ -16,7 +16,14 @@ export interface PiActionReceipt {
   readonly tool: string;
   readonly certainty: PiActionCertainty;
   readonly confirmation: string;
+  /** SHA-256 of the tool and its exact arguments: what an autonomous wake set out to do. */
+  readonly operationKey?: string;
+  /** The claimed events that wake was judging. */
+  readonly sources?: readonly string[];
 }
+
+/** An earlier attempt at the same work: what it showed or could not show. */
+export type EarlierPiAction = Pick<PiActionReceipt, 'certainty' | 'confirmation'>;
 
 export interface ClaimedPiActionReceiptGroup {
   readonly runId: string;
@@ -55,6 +62,11 @@ export interface PiActionReceiptStore {
   touch(owner: string, runId: string): Promise<void>;
   claimReady(owner: string, now: Date, claimToken: string, leaseUntil: Date): Promise<ClaimedPiActionReceiptGroup | null>;
   release(owner: string, runId: string, claimToken: string, failure?: PiActionReceiptFailure): Promise<void>;
+  /**
+   * An earlier attempt at this operation on any of these events that changed something or may have, delivered or not. `except` are
+   * the receipts of the current attempt. A confirmed or reported attempt wins over an unconfirmed one.
+   */
+  earlierAttempt?(owner: string, operationKey: string, sources: readonly string[], except: readonly string[]): Promise<EarlierPiAction | undefined>;
   latestDelivered?(owner: string, tools: readonly string[]): Promise<ReadonlyMap<string, DeliveredPiActionReceipt>>;
   hasRecentSucceeded?(owner: string, since: Date): Promise<boolean>;
   wasTaskAdded?(jobKey: string, digest?: string): Promise<boolean>;
@@ -68,6 +80,7 @@ const certainties: readonly PiActionCertainty[] = ['confirmed', 'reported', 'unc
 const validUuid = (value: string): boolean =>
   /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(value);
 const validRunId = (value: string): boolean => validUuid(value);
+const validOperationKey = (value: string): boolean => /^[0-9a-f]{64}$/u.test(value);
 const validConfirmation = (value: string): boolean => value.trim().length > 0 && value.length <= 1500;
 /** SQL Server prints a uniqueidentifier in uppercase, the domain uses lowercase. Every UUID crosses the store boundary normalised. */
 const canonical = (value: string): string => value.toLowerCase();
@@ -81,7 +94,8 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
   return {
     async record(action) {
       if (!validUuid(action.id) || !validRunId(action.runId) || !/^[a-z][a-z0-9_]{0,127}$/u.test(action.tool) ||
-          !certainties.includes(action.certainty) || !validConfirmation(action.confirmation)) {
+          !certainties.includes(action.certainty) || !validConfirmation(action.confirmation) ||
+          (action.operationKey !== undefined && !validOperationKey(action.operationKey)) || action.sources?.every(validUuid) === false) {
         throw new TypeError('Invalid PI action receipt');
       }
       await pool.request()
@@ -93,9 +107,30 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
         .input('job', sql.Char(64), action.jobKey ?? null)
         .input('digest', sql.Char(64), action.taskDigest ?? null)
         .input('confirmation', sql.NVarChar(1500), action.confirmation)
+        .input('operation', sql.Char(64), action.operationKey ?? null)
+        .input('sources', sql.NVarChar(sql.MAX), action.sources?.length ? JSON.stringify(action.sources.map(canonical)) : null)
         .query(`IF NOT EXISTS (SELECT 1 FROM dbo.pi_action_receipts WITH (UPDLOCK, HOLDLOCK) WHERE id = @id)
-          INSERT dbo.pi_action_receipts (id, owner_object_id, run_id, tool, certainty, confirmation, job_key, task_digest)
-          VALUES (@id, @owner, @run, @tool, @certainty, @confirmation, @job, @digest);`);
+          INSERT dbo.pi_action_receipts (id, owner_object_id, run_id, tool, certainty, confirmation, job_key, task_digest,
+            operation_key, source_events)
+          VALUES (@id, @owner, @run, @tool, @certainty, @confirmation, @job, @digest, @operation, @sources);`);
+    },
+    async earlierAttempt(ownerInput, operationKey, sources, except) {
+      if (canonical(ownerInput) !== ownerId || !validOperationKey(operationKey) || !sources.every(validUuid) || !except.every(validUuid)) {
+        throw new TypeError('Invalid PI action receipt lookup');
+      }
+      if (sources.length === 0) return undefined;
+      const result = await pool.request()
+        .input('owner', sql.UniqueIdentifier, ownerId)
+        .input('operation', sql.Char(64), operationKey)
+        .input('sources', sql.NVarChar(sql.MAX), JSON.stringify(sources.map(canonical)))
+        .input('except', sql.NVarChar(sql.MAX), JSON.stringify(except.map(canonical)))
+        .query<EarlierPiAction>(`SELECT TOP (1) certainty, confirmation FROM dbo.pi_action_receipts
+          WHERE owner_object_id = @owner AND operation_key = @operation AND certainty <> 'failed'
+            AND id NOT IN (SELECT TRY_CONVERT(uniqueidentifier, value) FROM OPENJSON(@except))
+            AND EXISTS (SELECT 1 FROM OPENJSON(source_events) AS stored INNER JOIN OPENJSON(@sources) AS wanted
+              ON wanted.value = stored.value)
+          ORDER BY CASE WHEN certainty = 'unconfirmed' THEN 1 ELSE 0 END, created_at DESC, id DESC;`);
+      return result.recordset?.[0];
     },
     async settle(ownerInput, id, outcome) {
       ownReceipt(ownerInput, id);
