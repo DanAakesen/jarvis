@@ -46,7 +46,7 @@ const maxDoorBodyBytes = 2 * 1024 * 1024 + 16 * 1024;
 const notFound = 'Unknown tool, or not looked up yet. Call find_tools first, then call_tool. Nothing was done.';
 const unknownTurn = 'This turn is not active, so nothing was done. Use the exact turn reference from the current message.';
 /** Where the reference is, said by the tools themselves on every request, not only by the Foundry-owned instructions. */
-const turnWhere = 'Pass the jt- token from the latest message’s first line as turn.';
+export const turnWhere = 'Pass the jt- token from the latest message’s first line as turn.';
 
 const turn = z.string().regex(piTurnPattern, 'The turn reference is the jt- value of the [Turn jt-... | local time] line that opens the latest message.');
 const findSchema = z.object({ turn, query: z.string().min(2).max(100) }).strict();
@@ -488,6 +488,8 @@ export function createPiMcpRoutes(options: {
   readonly situation?: PiSituationService | undefined;
   readonly bridges?: readonly RemoteMcpBridge[] | undefined;
   readonly actionReceipts?: Pick<PiActionReceiptStore, 'record' | 'settle' | 'discard' | 'touch'> | undefined;
+  /** Hands a same-process caller this door, so it gets the grants, effect checks and receipts of the HTTP route. */
+  readonly onDoor?: ((door: (signal: AbortSignal) => McpServer) => void) | undefined;
 }): FastifyPluginAsync {
   const { registry, auth } = options;
   const bridges = options.bridges ?? [];
@@ -1162,6 +1164,7 @@ export function createPiMcpRoutes(options: {
   }
 
   return async (app) => {
+    options.onDoor?.((signal) => buildServer(app, signal, app.log));
     app.route({
       method: ['POST', 'GET', 'DELETE'], url: piMcpPath,
       bodyLimit: maxDoorBodyBytes,

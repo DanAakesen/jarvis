@@ -15,6 +15,8 @@ const brainFailureDetails = new Set([
   'stream_ended_without_completed', 'background_budget_reservation', 'client_call_without_id', 'too_many_client_calls',
   'client_tool_round_limit', 'brain_deadline', 'brain_wake_failed', 'unverified_model_pricing', 'server_error', 'temporarily_unavailable',
   'timeout', 'rate_limit', 'rate_limit_exceeded', 'too_many_requests', 'content_filter', 'other',
+  'direct_transport_not_configured', 'direct_model_not_configured', 'instructions_unavailable', 'malformed_response',
+  'incomplete_response', 'empty_response', 'refused', 'max_output_tokens',
 ]);
 export const isBrainFailureDetail = (value: unknown): value is string =>
   typeof value === 'string' && (brainFailureDetails.has(value) || /^http_[1-5]\d\d$/u.test(value));

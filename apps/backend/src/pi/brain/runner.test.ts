@@ -262,6 +262,50 @@ describe('the brain route fence', () => {
   });
 });
 
+describe('a wake on the direct route, judged only by PI\'s own model', () => {
+  const direct = () => createBrainRouteGate({ readInternal: async () => JSON.stringify({ route: 'direct', epoch: 1 }) }, ['legacy', 'direct']);
+  const priced = (t: ReturnType<typeof setup>, model: string | null = 'gpt-6.1-terra') => {
+    Object.assign(t.gateway, { brainPricingModel: () => model });
+    return t;
+  };
+
+  it('keeps an unanswered change queued at no attempt cost, backs off, and never closes it', async () => {
+    const logs = captureLogs();
+    const t = priced(setup({ route: direct(), logger: logs.logger, decide: async () => ({ text: '', fail: true }) }));
+    await t.enqueue(failedReminder);
+    const delays: number[] = [];
+    for (let wake = 0; wake < 6; wake += 1) {
+      await expect(t.tick()).resolves.toMatchObject({ outcome: 'failed', claimed: 1 });
+      const due = (await t.queue.nextDueAt())!.getTime();
+      delays.push((due - t.now().getTime()) / 60_000);
+      // PI's ordinary spacing between wakes still applies to a retry.
+      t.advance(Math.max(due - t.now().getTime(), MIN_WAKE_GAP_MS));
+    }
+    expect(delays).toEqual([5, 10, 20, 40, 60, 60]);
+    expect(await t.queue.claim(t.now(), 10, 60_000)).toEqual([expect.objectContaining({ attempts: 1, heldOutreach: 'assessment failed' })]);
+    expect(sentToDan(t)).toHaveLength(0);
+    expect(logs.named('pi.brain').some(line => line.data.retried === 1)).toBe(true);
+  });
+
+  it('never closes a change PI answered without judging, even after its tries ran out', async () => {
+    const t = priced(setup({ route: direct(), decide: async () => ({ text: '{"quiet": {}}' }) }));
+    await t.enqueue(failedReminder);
+    for (let wake = 0; wake < 6; wake += 1) {
+      await t.tick();
+      t.advance(Math.max((await t.queue.nextDueAt())!.getTime() - t.now().getTime(), MIN_WAKE_GAP_MS));
+    }
+    expect(await t.queue.claim(t.now(), 10, 60_000)).toEqual([expect.objectContaining({ heldOutreach: expect.any(String) })]);
+  });
+
+  it('claims nothing while PI has no priced model of its own, whatever Chat runs', async () => {
+    const t = priced(setup({ route: direct(), activePricingModel: () => 'gpt-6.1-terra' }), null);
+    await t.enqueue(failedReminder);
+    await expect(t.tick()).resolves.toMatchObject({ outcome: 'failed', claimed: 0 });
+    expect(t.gateway.wakes).toEqual([]);
+    expect(await t.queue.claim(t.now(), 10, 60_000)).toEqual([expect.objectContaining({ attempts: 1 })]);
+  });
+});
+
 describe('autonomous durable action receipts', () => {
   it('lets a wake whose claim ran out change nothing of the later worker\'s: no write, no message, no settle', async () => {
     const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));

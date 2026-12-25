@@ -35,6 +35,7 @@ export interface PiModuleOptions {
   readonly bridges?: readonly RemoteMcpBridge[] | undefined;
   readonly situation?: PiSituationService | undefined;
   readonly actionReceipts?: Pick<PiActionReceiptStore, 'record' | 'settle' | 'discard' | 'touch'> | undefined;
+  readonly onDoor?: Parameters<typeof createPiMcpRoutes>[0]['onDoor'];
   readonly picture?: Pick<WatchPicture, 'inspect'> | undefined;
   readonly watches?: { list(signal: AbortSignal): Promise<readonly WatchView[]> } | undefined;
   readonly proactive?: Pick<ProactiveStore, 'settings' | 'sources' | 'spend'> | undefined;
@@ -196,6 +197,7 @@ export function createPiRoutes(options: PiModuleOptions): FastifyPluginAsync {
       situation: options.situation,
       bridges: options.bridges,
       actionReceipts: options.actionReceipts,
+      onDoor: options.onDoor,
     }));
 
     app.post<{ Body: { part: PiSmokePart } }>('/pi/smoke', { config: { jarvisDeploySmoke: true }, schema: { body: { type: 'object', required: ['part'], additionalProperties: false, properties: { part: { enum: [...piSmokeParts] } } } } },

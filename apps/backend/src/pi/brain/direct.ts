@@ -1,0 +1,292 @@
+import { FOUNDRY_AGENT_SCOPE } from '../../core/chat-agent.js';
+import { readFoundryObject } from '../../core/managed-target-reader.js';
+import { inputCache } from '../../core/usage-pricing.js';
+import { normalizeFoundryProjectEndpoint } from '../../voice/realtime-protocol.js';
+import { PI_MCP_SERVER_LABEL } from '../definition.js';
+import { PiGatewayError } from '../errors.js';
+import {
+  addResponseUsage, httpFailure, type PiBrainRequest, type PiBrainSelection, type PiBrainTransport, type PiEvent,
+} from '../gateway.js';
+import { turnWhere } from '../mcp.js';
+import { ESTIMATED_PROMPT_TOKENS, type PiUsage } from '../pricing.js';
+import { openPiDoor, type PiDoorFactory, type PiDoorSession, type PiDoorTool } from './door.js';
+import { isBrainFailureDetail } from './outcomes.js';
+
+/**
+ * The background route's model call: direct Foundry Responses on PI's own deployment, with no agent, no conversation and no
+ * Chat model. The Jarvis tools are reached through the same door the managed agent uses, so every check there still applies.
+ */
+
+const maxResponsesPerWake = 24;
+const maxToolCallsPerWake = 48;
+const maxOutputTokens = 16_000;
+const inlineSkill = 'jarvis-brain';
+const loadSkill = 'load_skill';
+const notSentCodes = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT']);
+
+export interface PiBrainSkill {
+  readonly name: string;
+  readonly description: string;
+  readonly instructions: string;
+}
+
+export interface PiBrainInstructions {
+  readonly instructions: string;
+  /** `jarvis-brain` is sent with every wake; the model loads any other skill by name. */
+  readonly skills?: readonly PiBrainSkill[];
+}
+
+export interface DirectBrainOptions {
+  readonly projectEndpoint: string;
+  readonly getToken: (scope: string, signal: AbortSignal) => Promise<string>;
+  /** PI's own deployment and reasoning effort. Without one no wake runs; Chat's selection is never borrowed. */
+  readonly selection: () => PiBrainSelection | undefined;
+  readonly instructions: (signal: AbortSignal) => Promise<PiBrainInstructions>;
+  readonly door: () => PiDoorFactory | undefined;
+  readonly fetcher?: typeof fetch;
+  readonly requestTimeoutMs?: number;
+}
+
+interface FunctionCall {
+  readonly call_id: string;
+  readonly name: string;
+  readonly arguments: string;
+}
+
+type Posted = { readonly reply: Record<string, unknown> } | { readonly error: unknown; readonly billable: boolean };
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+const tokens = (value: unknown): number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 100_000_000 ? value : 0;
+
+function responseUsage(value: unknown): PiUsage | undefined {
+  if (!isRecord(value) || typeof value.input_tokens !== 'number') return undefined;
+  const inputTokens = tokens(value.input_tokens);
+  const { cache } = inputCache(value.input_tokens_details, inputTokens);
+  return { inputTokens, outputTokens: tokens(value.output_tokens), ...(cache ?? { cachedTokens: 0, cacheUnknown: true }) };
+}
+
+// Unknown usage is never zero: the whole request is charged at full input price.
+const estimatedUsage = (requestCharacters: number, replyCharacters = 0): PiUsage => ({
+  inputTokens: Math.max(ESTIMATED_PROMPT_TOKENS, Math.ceil(requestCharacters / 3)), cachedTokens: 0,
+  outputTokens: Math.ceil(replyCharacters / 3), estimatedInput: true,
+});
+
+function composedInstructions({ instructions, skills = [] }: PiBrainInstructions): string {
+  const inline = skills.find((skill) => skill.name === inlineSkill);
+  const others = skills.filter((skill) => skill.name !== inlineSkill);
+  return [
+    instructions,
+    inline ? `## Skill: ${inline.name}\n\n${inline.instructions}` : '',
+    others.length
+      ? `## Other skills\n\nRead one with ${loadSkill} before following it.\n\n${others.map((skill) => `- ${skill.name}: ${skill.description}`).join('\n')}`
+      : '',
+  ].filter(Boolean).join('\n\n');
+}
+
+// The backend sets the turn itself, so the model is never asked for it.
+const withoutTurn = (schema: Readonly<Record<string, unknown>>) => ({
+  ...Object.fromEntries(Object.entries(schema).filter(([key]) => key !== '$schema')),
+  properties: Object.fromEntries(Object.entries(isRecord(schema.properties) ? schema.properties : {}).filter(([key]) => key !== 'turn')),
+  ...(Array.isArray(schema.required) ? { required: schema.required.filter((name) => name !== 'turn') } : {}),
+});
+
+function functionTools(tools: readonly PiDoorTool[], skills: readonly string[]) {
+  return [
+    ...tools.map((tool) => ({
+      type: 'function', name: tool.name, description: tool.description.replace(` ${turnWhere}`, ''),
+      parameters: withoutTurn(tool.inputSchema), strict: false,
+    })),
+    ...(skills.length ? [{
+      type: 'function', name: loadSkill, description: 'Read the full instructions of one listed skill.',
+      parameters: {
+        type: 'object', properties: { name: { type: 'string', enum: skills } }, required: ['name'], additionalProperties: false,
+      },
+      strict: false,
+    }] : []),
+  ];
+}
+
+const parts = (item: unknown): readonly Record<string, unknown>[] =>
+  isRecord(item) && item.type === 'message' && Array.isArray(item.content) ? item.content.filter(isRecord) : [];
+
+const refused = (output: readonly unknown[]) => output.some((item) => parts(item).some((part) => part.type === 'refusal'));
+
+const finalText = (output: readonly unknown[]) => output
+  .filter((item) => !(isRecord(item) && item.phase === 'commentary'))
+  .flatMap((item) => parts(item).flatMap((part) => part.type === 'output_text' && typeof part.text === 'string' ? [part.text] : []))
+  .join('')
+  .trim();
+
+function unfinished(reply: Record<string, unknown>): PiGatewayError {
+  const code = isRecord(reply.error) ? reply.error.code : undefined;
+  const reason = isRecord(reply.incomplete_details) ? reply.incomplete_details.reason : undefined;
+  const detail = reply.status === 'failed'
+    ? typeof code === 'string' && isBrainFailureDetail(code) ? code : 'other'
+    : reason === 'max_output_tokens' || reason === 'content_filter' ? reason : 'incomplete_response';
+  return new PiGatewayError('pi_failed', 'cut_off', { detail });
+}
+
+export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport {
+  const url = `${normalizeFoundryProjectEndpoint(options.projectEndpoint).replace(/\/+$/u, '')}/openai/v1/responses`;
+  const fetcher = options.fetcher ?? fetch;
+  const requestTimeoutMs = options.requestTimeoutMs ?? 120_000;
+
+  /** One request. `billable` marks a failed one the service may still have processed. */
+  async function post(body: string, signal: AbortSignal, onHeaders: () => void): Promise<Posted> {
+    let token: string;
+    try { token = await options.getToken(FOUNDRY_AGENT_SCOPE, signal); }
+    catch (error) {
+      return {
+        error: signal.aborted ? error : new PiGatewayError('pi_unavailable', 'sign_in_failed', { cause: error, detail: 'token_unavailable' }),
+        billable: false,
+      };
+    }
+    const timeout = AbortSignal.timeout(requestTimeoutMs);
+    const both = AbortSignal.any([signal, timeout]);
+    let response: Response;
+    try {
+      response = await fetcher(url, {
+        method: 'POST', redirect: 'error', body, signal: both,
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json' },
+      });
+    } catch (error) {
+      if (signal.aborted) return { error, billable: true };
+      if (timeout.aborted) {
+        return { error: new PiGatewayError('pi_timeout', 'no_answer_in_time', { cause: error, detail: 'connect_timeout' }), billable: true };
+      }
+      const cause = isRecord(error) || error instanceof Error ? (error as { cause?: unknown }).cause : undefined;
+      const code = isRecord(cause) || cause instanceof Error ? (cause as { code?: unknown }).code : undefined;
+      return {
+        error: new PiGatewayError('pi_unavailable', 'unreachable', { cause: error, detail: 'connect_failed' }),
+        billable: !(typeof code === 'string' && notSentCodes.has(code)),
+      };
+    }
+    onHeaders();
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      return { error: httpFailure(response.status), billable: response.status === 408 || response.status >= 500 };
+    }
+    try {
+      return { reply: await readFoundryObject(response, both) };
+    } catch (error) {
+      if (signal.aborted) return { error, billable: true };
+      return {
+        error: timeout.aborted
+          ? new PiGatewayError('pi_timeout', 'took_too_long', { cause: error, detail: 'connect_timeout' })
+          : new PiGatewayError('pi_failed', 'cut_off', { cause: error, detail: 'malformed_response' }),
+        billable: true,
+      };
+    }
+  }
+
+  async function answer(door: PiDoorSession, skills: readonly PiBrainSkill[], turn: string, call: FunctionCall, signal: AbortSignal) {
+    let args: unknown;
+    try { args = JSON.parse(call.arguments); } catch { args = undefined; }
+    if (!isRecord(args)) return { text: 'The arguments were not a JSON object, so nothing was done.', isError: true };
+    if (call.name === loadSkill) {
+      const skill = skills.find((candidate) => candidate.name === args.name);
+      return skill ? { text: skill.instructions, isError: false } : { text: 'No such skill.', isError: true };
+    }
+    if (!door.tools.some((tool) => tool.name === call.name)) return { text: 'Unknown tool. Nothing was done.', isError: true };
+    // The turn is the wake's own: a value the model wrote is never used.
+    return door.call(call.name, { ...args, turn }, call.call_id).catch(() => {
+      signal.throwIfAborted();
+      return { text: 'The tool request failed, so check before repeating it.', isError: true };
+    });
+  }
+
+  async function* respond(request: PiBrainRequest): AsyncGenerator<PiEvent> {
+    const { signal, selection, onStage } = request;
+    const factory = options.door();
+    if (!factory) throw new PiGatewayError('pi_unavailable', 'unreachable', { detail: 'direct_transport_not_configured' });
+    const source = await options.instructions(signal).catch((error: unknown) => {
+      signal.throwIfAborted();
+      throw new PiGatewayError('pi_unavailable', 'unreachable', { cause: error, detail: 'instructions_unavailable' });
+    });
+    if (!source.instructions.trim()) {
+      throw new PiGatewayError('pi_unavailable', 'unreachable', { detail: 'instructions_unavailable' });
+    }
+    const door = await openPiDoor(factory, signal);
+    try {
+      const skills = source.skills ?? [];
+      const loadable = skills.filter((skill) => skill.name !== inlineSkill);
+      const instructions = composedInstructions(source);
+      const tools = functionTools(door.tools, loadable.map((skill) => skill.name));
+      const input: unknown[] = [{ role: 'user', content: [{ type: 'input_text', text: request.message }] }];
+      let total: PiUsage | undefined;
+      let called = 0;
+      let answered = 0;
+      for (let round = 1; ; round += 1) {
+        signal.throwIfAborted();
+        if (total && request.authorizeContinuation && !await request.authorizeContinuation({ ...total })) {
+          throw new PiGatewayError('pi_budget_exhausted', 'allowance_used', { detail: 'background_budget_reservation' });
+        }
+        const body = JSON.stringify({
+          model: selection.model, instructions, input, tools, store: false, include: ['reasoning.encrypted_content'],
+          reasoning: { effort: selection.effort }, max_output_tokens: maxOutputTokens,
+        });
+        onStage?.('response_headers', round);
+        const posted = await post(body, signal, () => onStage?.('response_body', round));
+        if (!('reply' in posted)) {
+          if (posted.billable) yield { kind: 'round_done', usage: estimatedUsage(body.length) };
+          throw posted.error;
+        }
+        const { reply } = posted;
+        const output: readonly unknown[] = Array.isArray(reply.output) ? reply.output : [];
+        const usage = responseUsage(reply.usage) ?? estimatedUsage(body.length, JSON.stringify(output).length);
+        total = addResponseUsage(total, usage);
+        if (reply.status !== 'completed') {
+          yield { kind: 'round_done', usage };
+          throw unfinished(reply);
+        }
+        const calls = output.filter((item): item is Record<string, unknown> => isRecord(item) && item.type === 'function_call');
+        if (calls.length === 0) {
+          const text = finalText(output);
+          if (refused(output) || !text) {
+            yield { kind: 'round_done', usage };
+            throw new PiGatewayError('pi_failed', 'cut_off', { detail: refused(output) ? 'refused' : 'empty_response' });
+          }
+          onStage?.('stream', round);
+          yield { kind: 'delta', text };
+          yield {
+            kind: 'done', usage: total, responseId: typeof reply.id === 'string' ? reply.id : null, rounds: round, answered,
+            ...(typeof reply.model === 'string' ? { servedModel: reply.model } : {}),
+          };
+          return;
+        }
+        const owned = calls.flatMap((item): FunctionCall[] =>
+          typeof item.call_id === 'string' && typeof item.name === 'string' && typeof item.arguments === 'string'
+            ? [{ call_id: item.call_id, name: item.name, arguments: item.arguments }]
+            : []);
+        const limit = owned.length !== calls.length ? 'client_call_without_id'
+          : round >= maxResponsesPerWake ? 'client_tool_round_limit'
+            : called + owned.length > maxToolCallsPerWake ? 'too_many_client_calls' : undefined;
+        if (limit) {
+          yield { kind: 'round_done', usage };
+          throw new PiGatewayError('pi_failed', 'cut_off', { detail: limit });
+        }
+        called += owned.length;
+        // Calls are announced before their response is counted, so a later failure is not estimated twice.
+        for (const call of owned) yield { kind: 'tool', server: PI_MCP_SERVER_LABEL, id: call.call_id };
+        yield { kind: 'round_done', usage };
+        onStage?.('client_calls', round);
+        input.push(...output);
+        for (const call of owned) {
+          signal.throwIfAborted();
+          const result = await answer(door, loadable, request.turn, call, signal);
+          input.push({ type: 'function_call_output', call_id: call.call_id, output: result.text });
+          answered += 1;
+          yield { kind: 'tool_done', server: PI_MCP_SERVER_LABEL, name: call.name, failed: result.isError, id: call.call_id };
+        }
+        onStage?.('continuation', round);
+        yield { kind: 'round_start', round: round + 1, answered };
+      }
+    } finally {
+      await door.close().catch(() => undefined);
+    }
+  }
+
+  return { selection: options.selection, respond };
+}

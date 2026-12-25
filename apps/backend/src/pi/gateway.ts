@@ -13,6 +13,7 @@ import { PiGatewayError } from './errors.js';
 import { failureWords, recoveryWords } from './tool-telling.js';
 import { detectLanguage } from '../proactive/language.js';
 import { isBrainFailureDetail, type BrainGatewayStage } from './brain/outcomes.js';
+import type { BrainRoute } from './brain/route.js';
 import { incompleteReasonWord, messagePhaseWord, responseStatusWord, streamEventWord, turnFailureDetail } from './turn-log-words.js';
 import {
   conservativeUnverifiedPiCapDkk,
@@ -60,7 +61,7 @@ export type PiEvent =
   | { readonly kind: 'round_calls'; readonly native: number }
   /** One response of the turn completed, with its own usage; `done` carries the sum, so only a failed turn needs these. */
   | { readonly kind: 'round_done'; readonly usage: PiUsage }
-  | { readonly kind: 'done'; readonly usage: PiUsage; readonly responseId: string | null; readonly rounds?: number; readonly answered?: number; readonly final?: PiFinal };
+  | { readonly kind: 'done'; readonly usage: PiUsage; readonly responseId: string | null; readonly rounds?: number; readonly answered?: number; readonly final?: PiFinal; readonly servedModel?: string };
 
 /**
  * What the last response of a turn held, as counts and fixed words, never its text: the provider's status and stop reason, how
@@ -209,6 +210,31 @@ export interface PiGatewayOptions {
     readonly underlyingModel?: string | null;
     readonly effort: string;
   };
+  /** Runs a wake on the background route, on PI's own model. Without it a direct wake fails and Chat's agent is never used. */
+  readonly directBrain?: PiBrainTransport | undefined;
+}
+
+/** `model` is the deployment a request names; `underlyingModel` is what it serves and is priced as. */
+export interface PiBrainSelection {
+  readonly model: string;
+  readonly underlyingModel?: string | null;
+  readonly effort: string;
+}
+
+export interface PiBrainRequest {
+  /** The wake's message, opening with its turn line, as the managed agent receives it. */
+  readonly message: string;
+  readonly turn: string;
+  /** Read once when the wake starts, so a setting changed during the wake cannot change its model or price. */
+  readonly selection: PiBrainSelection;
+  readonly signal: AbortSignal;
+  readonly authorizeContinuation?: ((observed: PiUsage) => Promise<boolean>) | undefined;
+  readonly onStage?: (stage: BrainGatewayStage, round: number) => void;
+}
+
+export interface PiBrainTransport {
+  selection(): PiBrainSelection | undefined;
+  respond(request: PiBrainRequest): AsyncGenerator<PiEvent>;
 }
 
 export interface PiBrainRunResult {
@@ -303,6 +329,8 @@ export interface BrainWakeInput {
   readonly evidence?: readonly PiProactiveEvidence[] | undefined;
   /** Background-only admission for another model response, based on completed response usage. */
   readonly authorizeContinuation?: (observed: PiUsage) => Promise<boolean>;
+  /** The route the wake was claimed under; `direct` never uses Chat's agent, conversation or model. */
+  readonly route?: BrainRoute | undefined;
 }
 
 export interface PiGateway extends ConversationAgent {
@@ -327,6 +355,8 @@ export interface PiGateway extends ConversationAgent {
   status(signal: AbortSignal): Promise<PiStatus>;
   activeModel?(): string;
   activePricingModel?(): string | null;
+  /** The priced model of a direct wake, or null without a usable selection. It never falls back to Chat's. */
+  brainPricingModel?(): string | null;
   setCapabilityNote?(read: () => PiCapabilityNote): void;
   /** Low-level streaming used by the deploy smoke; it never touches the owner's conversation. */
   readonly smokeKit: {
@@ -403,7 +433,7 @@ function untouched(error: unknown, phase: StreamPhase, grant: PiTurnGrant | unde
 }
 const monthStart = (now: Date) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
 // Each response.completed ends one request. The gateway's final done already contains this sum.
-function addResponseUsage(previous: PiUsage | undefined, next: PiUsage): PiUsage {
+export function addResponseUsage(previous: PiUsage | undefined, next: PiUsage): PiUsage {
   const writes = (previous?.cacheWriteTokens ?? 0) + (next.cacheWriteTokens ?? 0);
   return {
     inputTokens: (previous?.inputTokens ?? 0) + next.inputTokens,
@@ -411,6 +441,7 @@ function addResponseUsage(previous: PiUsage | undefined, next: PiUsage): PiUsage
     outputTokens: (previous?.outputTokens ?? 0) + next.outputTokens,
     ...(writes ? { cacheWriteTokens: writes } : {}),
     ...(previous?.cacheUnknown || next.cacheUnknown ? { cacheUnknown: true } : {}),
+    ...(previous?.estimatedInput || next.estimatedInput ? { estimatedInput: true } : {}),
   };
 }
 
@@ -580,7 +611,7 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /** An HTTP answer that is not a success. The status is kept as `detail` for the log; Dan reads only the plain copy. */
-function httpFailure(status: number): PiGatewayError {
+export function httpFailure(status: number): PiGatewayError {
   const detail = `http_${status}`;
   if (status === 401 || status === 403) return new PiGatewayError('pi_unavailable', 'sign_in_failed', { detail });
   if (status === 404) return new PiGatewayError('pi_unavailable', 'agent_missing', { detail });
@@ -2114,7 +2145,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
 
   async function brainWake(input: BrainWakeInput, signal: AbortSignal, rehearsal: PiRehearsalLog | undefined): Promise<PiBrainRunResult> {
     const started = performance.now();
-    const turnSelection = activeSelection();
+    const direct = input.route === 'direct';
+    const directBrain = direct ? options.directBrain : undefined;
+    const directSelection = directBrain?.selection();
+    const turnSelection: PiBrainSelection = direct
+      ? directSelection ?? { model: 'unconfigured', underlyingModel: null, effort: 'none' }
+      : activeSelection();
+    let servedModel: string | undefined;
     const timeoutMs = options.brainTimeoutMs ?? 240_000;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     let assessment: BriefingAssessment | undefined;
@@ -2151,10 +2188,15 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const snapshotRequests = () => { if (grant) requests = { ...grant.requests }; };
     deadline.addEventListener('abort', snapshotRequests, { once: true });
     try {
+      if (direct && !(directBrain && directSelection)) {
+        throw new PiGatewayError('pi_unavailable', 'unreachable', {
+          detail: directBrain ? 'direct_model_not_configured' : 'direct_transport_not_configured',
+        });
+      }
       if (!hasVerifiedPiPricing(turnSelection.underlyingModel)) {
         throw new PiGatewayError('pi_unavailable', 'unreachable', { detail: 'unverified_model_pricing' });
       }
-      conversationId = await createConversation(deadline, input.runId);
+      if (!direct) conversationId = await createConversation(deadline, input.runId);
       trace.stage = 'context';
       const context = await options.context(deadline);
       trace.stage = 'activation';
@@ -2184,20 +2226,30 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         });
         if (assessment) run.stageBriefing = assessment.stage;
       }
-      const overview = overviewFor(conversationId);
+      const note = direct ? capabilityNote?.().text : overviewFor(conversationId!)?.text;
       const message = formatTurn({
         context: [context, activation.context].filter(Boolean).join('\n\n'),
         turn: grant.turn, now: now(), timeZone: options.timeZone, text: assessment ? input.body + '\n\n' + briefingInstruction(assessment.prompt) : input.body,
-        ...(overview ? { notes: [overview.text] } : {}),
+        ...(note ? { notes: [note] } : {}),
       });
-      const turn = responseTurn(grant, started + timeoutMs, grant.activation?.id ?? input.runId, trace);
-      for await (const event of respond(conversationId, message, deadline, turn, input.authorizeContinuation)) {
+      const events = directBrain
+        ? directBrain.respond({
+            message, turn: grant.turn, selection: turnSelection, signal: deadline, authorizeContinuation: input.authorizeContinuation,
+            onStage: (stage, round) => {
+              trace.stage = stage;
+              trace.round = round;
+              if (stage === 'response_body') trace.headersReceived = true;
+            },
+          })
+        : respond(conversationId!, message, deadline,
+          responseTurn(grant, started + timeoutMs, grant.activation?.id ?? input.runId, trace), input.authorizeContinuation);
+      for await (const event of events) {
         spend.note(event);
         if (event.kind === 'tool' || event.kind === 'tool_done' || event.kind === 'delta' || event.kind === 'done') trace.sawModelActivity = true;
         if (event.kind === 'delta') {
           firstTextMs ??= Math.round(performance.now() - started);
           text += event.text;
-        } else if (event.kind === 'done') { usage = event.usage; rounds = event.rounds; }
+        } else if (event.kind === 'done') { usage = event.usage; rounds = event.rounds; servedModel = event.servedModel; }
       }
       trace.stage = 'complete';
       outcome = 'ok';
@@ -2224,6 +2276,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     }
     // As for chat: a wake that reached the model without a usage report is charged at an estimate, so the stop cannot be dodged.
     const billed = usage ?? spend.estimate();
+    const estimated = billed !== undefined && (usage === undefined || billed.estimatedInput === true);
     const verifiedCost = billed ? verifiedPiCostDkk(billed, turnSelection.underlyingModel) : 0;
     const costVerified = verifiedCost !== null;
     const costDkk = verifiedCost ?? 0;
@@ -2254,15 +2307,15 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
             : grant.actions.count > 0 ? 'action' : 'silence'
           : 'failed',
       } : {}),
-    }, billed, `pi:brain:${input.runId}`, turnSelection.underlyingModel, costVerified);
+    }, billed, `pi:brain:${input.runId}`, turnSelection.underlyingModel ?? null, costVerified);
     const fields = {
-      configuredModel: turnSelection.model, configuredEffort: turnSelection.effort,
+      configuredModel: turnSelection.model, configuredEffort: turnSelection.effort, ...(servedModel ? { servedModel } : {}),
       stage: trace.stage, round: trace.round, attempt: trace.attempt, headersReceived: trace.headersReceived,
       ...(trace.firstEventMs !== null ? { firstEventMs: trace.firstEventMs } : {}),
       sawModelActivity: trace.sawModelActivity || (requests?.count ?? 0) > 0,
       mcpRequests: requests?.count ?? 0, mcpCompleted: requests?.completed ?? 0,
       ...(failure ? { errorDetail: isBrainFailureDetail(failure.detail) ? failure.detail : 'other' } : {}),
-      outcome, firstTextMs, totalMs, ...(billed ?? {}), estimated: usage === undefined && billed !== undefined,
+      outcome, firstTextMs, totalMs, ...(billed ?? {}), estimated,
       costDkk, tools: toolResults.length, activationId: grant?.activation?.id ?? input.runId,
       activationType: grant?.activation?.type ?? input.activationType ?? 'event',
       activationSource: grant?.activation?.source ?? input.activationSource ?? 'event',
@@ -2277,12 +2330,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const report = (cancelConfirmed: boolean) => log('pi.brain_run', { ...fields, cancelConfirmed });
     if (trace.cancellation) void trace.cancellation.then(report);
     else report(false);
-    if (!rehearsal) reportRuntime('chat', outcome, 'brain');
+    // A background failure is PI's, so it never marks Chat unhealthy.
+    if (!rehearsal && !direct) reportRuntime('chat', outcome, 'brain');
     return {
       ok: outcome === 'ok', text: text.trim(), usage: billed ?? { inputTokens: 0, cachedTokens: 0, outputTokens: 0 }, costDkk,
       capAccountedDkk: verifiedCost ?? (billed ? conservativeUnverifiedPiCapDkk(billed) : 0),
       costStatus: costVerified ? 'verified' : 'unverified',
-      estimated: usage === undefined && billed !== undefined, outcome, firstTextMs, totalMs, toolResults, run, rounds,
+      estimated, outcome, firstTextMs, totalMs, toolResults, run, rounds,
       ...(failure ? { error: failure } : {}),
     };
   }
@@ -2344,6 +2398,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     stream, warm, status, runBrain, rehearseBrain, takesCorrections: true,
     activeModel: () => activeSelection().model,
     activePricingModel: () => activeSelection().underlyingModel,
+    brainPricingModel: () => options.directBrain?.selection()?.underlyingModel ?? null,
     setCapabilityNote(read) { capabilityNote = read; },
     smokeKit: {
       async withConversation(signal, run) {
