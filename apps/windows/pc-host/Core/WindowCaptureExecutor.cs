@@ -219,7 +219,7 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
     }
 
     // The window itself, a control in it, or a popup, list or menu it shows.
-    private static bool IsPartOf(IntPtr hit, IntPtr target, IPointDesktop desktop)
+    internal static bool IsPartOf(IntPtr hit, IntPtr target, IPointDesktop desktop)
     {
         var top = desktop.Root(hit);
         // Win32 menus and combo box lists are not always owned by their window.

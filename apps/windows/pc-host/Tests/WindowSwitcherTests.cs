@@ -1407,6 +1407,53 @@ public sealed partial class WindowSwitcherTests
     }
 
     [Fact]
+    public void WindowPicture_IsDrawnByTheWindowAndItsPopupsNeverByWhatElseCoversThem()
+    {
+        var desktop = new FakePointDesktop();
+        desktop.Owners[80] = 7;
+        desktop.Owners[81] = 80;
+        desktop.Owners[82] = 7;
+        desktop.Classes[90] = desktop.Classes[91] = "#32768";
+        desktop.Threads[7] = desktop.Threads[90] = desktop.Threads[51] = 1;
+        desktop.Threads[91] = 2;
+        desktop.Places[80] = (110, 210, 20, 20);
+        desktop.Places[81] = (120, 220, 20, 20);
+        desktop.Places[82] = (2000, 2000, 20, 20);
+        desktop.Places[90] = (880, 790, 40, 30);
+        // From the top: a notification, another program's menu and another window, all over the target.
+        IntPtr[] windows = [50, 91, 51, 81, 90, 80, 82, 7, 40];
+        var colors = new Dictionary<IntPtr, Color>
+            { [7] = Color.White, [80] = Color.Red, [81] = Color.Lime, [90] = Color.Blue };
+        var asked = new List<IntPtr>();
+        Bitmap? Draw(IntPtr window, Size size)
+        {
+            asked.Add(window);
+            var drawing = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppArgb);
+            using var graphics = Graphics.FromImage(drawing);
+            graphics.Clear(colors.GetValueOrDefault(window, Color.Black));
+            return drawing;
+        }
+        var bounds = new Rectangle(100, 200, 800, 600);
+
+        using var picture = WindowPicture.Take(7, bounds, windows, desktop, Draw)!;
+
+        Assert.Equal([7, 80, 90, 81], asked);
+        Assert.Equal(Color.White.ToArgb(), picture.GetPixel(400, 300).ToArgb());
+        Assert.Equal(Color.Red.ToArgb(), picture.GetPixel(15, 15).ToArgb());
+        Assert.Equal(Color.Lime.ToArgb(), picture.GetPixel(25, 25).ToArgb());
+        Assert.Equal(Color.Blue.ToArgb(), picture.GetPixel(790, 595).ToArgb());
+        // A word the notification covers can be read, but no click goes through to it.
+        desktop.Hit = () => 50;
+        Assert.Equal("stale", desktop.Refusal(CancellationToken.None));
+
+        // Nothing is read when the window cannot draw itself; a popup that cannot is blanked.
+        Assert.Null(WindowPicture.Take(7, bounds, windows, desktop, (_, _) => null));
+        using var blanked = WindowPicture.Take(7, bounds, windows, desktop,
+            (window, size) => window == 81 ? null : Draw(window, size))!;
+        Assert.Equal(Color.Gray.ToArgb(), blanked.GetPixel(25, 25).ToArgb());
+    }
+
+    [Fact]
     public void PointInput_IsRefusedWhenThePointerWasMovedAway()
     {
         var desktop = new FakePointDesktop();
@@ -1439,6 +1486,7 @@ public sealed partial class WindowSwitcherTests
         public Dictionary<IntPtr, IntPtr> Owners { get; } = [];
         public Dictionary<IntPtr, string> Classes { get; } = [];
         public Dictionary<IntPtr, uint> Threads { get; } = [];
+        public Dictionary<IntPtr, (int Left, int Top, int Width, int Height)> Places { get; } = [];
 
         public void Send(CancellationToken cancellationToken) => WindowCaptureExecutor.SendAt(
             new WindowCaptureFrame("notepad", "7", 100, 200, 800, 600, 400, 300, [], Target),
@@ -1448,7 +1496,8 @@ public sealed partial class WindowSwitcherTests
             Assert.Throws<WindowCaptureRefusedException>(() => Send(cancellationToken)).Code;
 
         public WindowIdentity? Identify(IntPtr handle) => Target;
-        public (int Left, int Top, int Width, int Height)? Bounds(IntPtr handle) => (100, 200, 800, 600);
+        public (int Left, int Top, int Width, int Height)? Bounds(IntPtr handle) =>
+            Places.TryGetValue(handle, out var place) ? place : (100, 200, 800, 600);
 
         public bool MoveCursor(int x, int y)
         {
@@ -2527,40 +2576,6 @@ public sealed partial class WindowSwitcherTests
 
         Assert.Equal(["Start"], TitleBar.Without(words, 31, 900, 450).Select(word => word.Text));
         Assert.Equal(2, TitleBar.Without(words, 0, 900, 450).Count);
-    }
-
-    [Fact]
-    public void WhatJarvisDrawsOverTheWindow_IsNotReadWhileItsSeeThroughPartsAre()
-    {
-        using var font = new Font("Segoe UI", 34, GraphicsUnit.Pixel);
-        Bitmap Drawn(params (string Text, int X, int Y)[] labels)
-        {
-            var picture = new Bitmap(800, 450, PixelFormat.Format32bppArgb);
-            using var graphics = Graphics.FromImage(picture);
-            graphics.Clear(Color.White);
-            graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            foreach (var label in labels) graphics.DrawString(label.Text, font, Brushes.Black, label.X, label.Y);
-            return picture;
-        }
-        using var own = Drawn(("Start demo", 450, 320), ("Annuller", 450, 80));
-        // The widget's window spans both, but paints only a panel with Dan's words over the upper label.
-        using var picture = Drawn(("Start demo", 450, 320));
-        using (var graphics = Graphics.FromImage(picture))
-        {
-            graphics.FillRectangle(Brushes.White, 420, 40, 340, 120);
-            graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            graphics.DrawString("Klik på Gem kladde", font, Brushes.Black, 430, 80);
-        }
-
-        OverlayMask.Blank(picture, own, [new Rectangle(380, 0, 420, 450)]);
-        var words = WindowsTextRecognizer.Read(picture, 800, 450, CancellationToken.None)
-            .Select(word => word.Text).ToList();
-
-        Assert.Contains("demo", words);
-        Assert.DoesNotContain(words, word => word is "Klik" or "Gem" or "kladde" or "Annuller");
-        // Nothing the window drew itself is known: the whole covered part is left unread.
-        OverlayMask.Blank(picture, null, [new Rectangle(380, 0, 420, 450)]);
-        Assert.Empty(WindowsTextRecognizer.Read(picture, 800, 450, CancellationToken.None));
     }
 
     [Fact]

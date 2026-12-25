@@ -328,7 +328,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         return GetSystemMetricsForDpi(4, dpi) + GetSystemMetricsForDpi(33, dpi) + GetSystemMetricsForDpi(92, dpi);
     }
 
-    // The front window at full size, refused while a secret field has the focus. The caller disposes the picture.
+    // The front window at full size as it draws itself, refused while a secret field has the focus. The caller
+    // disposes the picture.
     private (IntPtr Handle, NativeRect Rect, uint LastInput, Bitmap Picture, Func<bool>? SameTabs) PictureFrontWindow(
         CancellationToken cancellationToken)
     {
@@ -347,59 +348,46 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
 
         // Read before the picture, so input during it also counts.
         var lastInput = ((IPointDesktop)this).LastInput;
-        var picture = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        Bitmap? picture = null;
         try
         {
             var sameTabs = WindowCaptureExecutor.PictureWithTabs(
                 () => WindowsUiAutomationProvider.HoldShownTab(handle, cancellationToken),
-                () =>
-                {
-                    using (var graphics = Graphics.FromImage(picture))
-                        graphics.CopyFromScreen(rect.Left, rect.Top, 0, 0, new Size(width, height),
-                            CopyPixelOperation.SourceCopy);
-                    var covered = JarvisAbove(handle, rect);
-                    if (covered.Count == 0) return;
-                    using var own = OwnDrawing(handle, width, height);
-                    OverlayMask.Blank(picture, own, covered);
-                });
-            return (handle, rect, lastInput, picture, sameTabs);
+                () => picture = WindowPicture.Take(handle, new Rectangle(rect.Left, rect.Top, width, height),
+                        ShownWindows(), this, OwnDrawing) ??
+                    throw new WindowCaptureRefusedException("failed"));
+            return (handle, rect, lastInput, picture!, sameTabs);
         }
         catch
         {
-            picture.Dispose();
+            picture?.Dispose();
             throw;
         }
     }
 
-    // Where Jarvis's windows lie above this one, in the picture's coordinates.
-    private List<Rectangle> JarvisAbove(IntPtr target, NativeRect rect)
+    // The windows on screen, from the top of the stack down.
+    private static List<IntPtr> ShownWindows()
     {
-        var shown = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
-        var covered = new List<Rectangle>();
-        // EnumWindows goes from the top of the stack down.
-        EnumWindows((handle, parameter) =>
+        var windows = new List<IntPtr>();
+        EnumWindows((handle, _) =>
         {
-            if (handle == target) return false;
-            if (!IsWindowVisible(handle) || IsIconic(handle) || !GetWindowRect(handle, out var above) ||
-                (DwmGetWindowAttribute(handle, 14, out var cloaked, sizeof(int)) == 0 && cloaked != 0))
-                return true;
-            var overlap = Rectangle.Intersect(shown,
-                Rectangle.FromLTRB(above.Left, above.Top, above.Right, above.Bottom));
-            if (overlap.IsEmpty) return true;
-            _ = GetWindowThreadProcessId(handle, out var processId);
-            if (_processes.Get(processId).Name != "jarvis") return true;
-            overlap.Offset(-shown.Left, -shown.Top);
-            covered.Add(overlap);
+            if (IsWindowVisible(handle) && !IsIconic(handle) &&
+                !(DwmGetWindowAttribute(handle, 14, out var cloaked, sizeof(int)) == 0 && cloaked != 0))
+                windows.Add(handle);
             return true;
         }, IntPtr.Zero);
-        return covered;
+        return windows;
     }
 
-    // The window as it draws itself, whatever covers it; null when it cannot say.
-    private static Bitmap? OwnDrawing(IntPtr handle, int width, int height)
+    // The window as it draws itself, whatever covers it; null when it cannot say, or when Windows stretches it for a
+    // screen of another scale, as its drawing then does not line up with where it is clicked.
+    private static Bitmap? OwnDrawing(IntPtr handle, Size size)
     {
-        if (IsHungAppWindow(handle)) return null;
-        var picture = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        if (IsHungAppWindow(handle) ||
+            GetDpiForMonitor(MonitorFromWindow(handle, 2), 0, out var screenDpi, out _) != 0 ||
+            GetDpiForWindow(handle) != screenDpi)
+            return null;
+        var picture = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppArgb);
         bool drawn;
         using (var graphics = Graphics.FromImage(picture))
         {
@@ -1674,6 +1662,12 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
 
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr handle);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr handle, uint flags);
+
+    [DllImport("shcore.dll")]
+    private static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint x, out uint y);
 
     [DllImport("user32.dll")]
     private static extern int GetSystemMetricsForDpi(int index, uint dpi);
