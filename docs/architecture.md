@@ -397,15 +397,26 @@ These fences also apply on the current route:
 - Within 30 seconds of a claim running out, the wake starts no further effect, publishes no briefing and sends no server notice. That check reads the claim's own expiry, not the database, so claim fencing alone does not fence effects. Revisions built before these fences write without them.
 - Startup recovery fails only runs whose lease has expired, so a new revision cannot end a live run in the old one, and a scheduled slot is not marked handled while another run holds its lease. An orphaned run can show `running` until that lease expires (10 minutes).
 
-The direct route's model transport and scorer exist but are not wired into the running server:
+[`composePiBrain`](../apps/backend/src/pi/brain/composition.ts) builds the route. Production passes only `legacy`, so no direct transport, scorer or tool door is built, and no identity token is requested or model called for them. A build that also passes `direct`, with a Foundry project, identity and PI's settings, composes:
 
 - [`direct.ts`](../apps/backend/src/pi/brain/direct.ts) sends the wake to the Foundry Responses API on PI's own deployment (`store: false`), with no agent, conversation or Chat model. PI reaches the same `/pi/mcp` tools in process, so grants, effects and receipts are unchanged.
 - [`scorer.ts`](../apps/backend/src/pi/brain/scorer.ts) screens waiting events on that model instead of `gpt-6-luna`. Only the model's own score closes an event, age and bursts never do, and a failed or unusable answer leaves the event queued and reports degraded health.
 - Both use an answer only when the model it reports is PI's deployment or the model ARM maps to it (with or without a version date). A wake answer from another model, or one that refuses, runs none of its tool calls and counts as a failed assessment.
+- The route re-reads PI's deployment before each direct claim. Instructions come from PI's served agent version and skill text from the image; a served skill the image lacks sends nothing.
+- Reflection and the inbox review still ask a non-PI model, so they are held on the direct route.
 
 PI's model is `pi.background_model.v1`, separate from Chat's serving agent. `GET/PATCH /settings/pi/background` reads and saves it, with a version that includes the route epoch. On the legacy route the GET answers `{available: false}` and the PATCH 409, so iPhone and Windows show nothing new. `/settings/pi` stays Chat's; after a route change its version gains `.e<epoch>`, so a version read before a switch or rollback cannot write.
 
-Before activation this still needs that wiring, SQL race, timeout and restart proof, a drain of older revisions (they ignore the fences) and live evidence.
+Not covered by the direct route:
+
+- Other models still answer for the Home briefing and brief, Apple Watch task and dictation parsing, inbox capture triage, approval interpretation, health text and photos, mail reply suggestions, and tools with their own model (browser, vision, images).
+- Rehearsals use the legacy scorer and price, and a manual Check now is priced on the legacy model. The old one-shot pipeline (off in production) ignores the route.
+- Rule-based notices (X reset alerts, reminders, cost reports, recovered action receipts) send without PI judging them, and receipt recovery is not fenced by route.
+- A wake with no event claim (a due watch alone) is fenced by route and epoch only.
+
+Client gaps: after a direct save, a model deployment lists the raw role `pi-background` and stays in use after a rollback. No voice or text tool changes PI's model (`set_jarvis_model` sets the Chat role). The web client is unchanged.
+
+Activation is a later change and needs: `direct` added to the supported routes and a writer for `pi.brain_route.v1` (none exists); every older revision drained (they ignore the fences); two-backend, timeout and restart proof on Azure SQL (the claim SQL has run only on a local SQL Server); a live check of the Responses reply and the model name it reports; and a decision on the paths above. Backoff and scorer health are kept in memory per instance.
 
 ## Reply push and reminders
 

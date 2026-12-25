@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../../app.js';
 import { createPiAuth } from '../../auth/pi-credential.js';
@@ -13,7 +14,7 @@ import { createPriorityService } from '../../proactive/events/priority/service.j
 import { createMemoryProactiveStore } from '../../proactive/store.js';
 import { createPiActivationService } from '../activation.js';
 import { createPiArea } from '../area.js';
-import { createPiBackgroundSettings } from '../background-settings.js';
+import { PI_BACKGROUND_MODEL_KEY } from '../background-settings.js';
 import { createPiGateway, type PiBrainSelection, type PiGateway } from '../gateway.js';
 import { createPiRoutes } from '../routes.js';
 import { createMemoryPiSituationStore, createPiSituationService } from '../situation.js';
@@ -21,13 +22,13 @@ import { createMemoryPiStore } from '../store.js';
 import { createPiTurnRegistry } from '../turns.js';
 import { memoryActionReceipts, memoryConversations, memoryVault } from './brain.testkit.js';
 import { createBrainComms } from './comms.js';
+import { composePiBrain, type PiBrainComposition } from './composition.js';
 import { createDecisionLog } from './decision-log.js';
 import { createDirectBrain, servedSelectedModel } from './direct.js';
 import type { PiDoorFactory } from './door.js';
 import { brainHealth } from './health.js';
-import { createBrainRouteGate } from './route.js';
+import { BRAIN_ROUTE_KEY, type BrainRoutePin } from './route.js';
 import { MIN_WAKE_GAP_MS, createBrain } from './runner.js';
-import { createPiPriorityScorer } from './scorer.js';
 
 // The model is scripted; the gateway, activation, tool door and tool dispatch are the real ones.
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
@@ -56,7 +57,9 @@ const outputs = (body: Body) => body.input.filter((item) => item.type === 'funct
 
 async function setup(replies: Reply[] = [], options: {
   selection?: PiBrainSelection | undefined; transport?: boolean; fallback?: Reply; token?: () => Promise<string>;
-  readSelection?: () => PiBrainSelection | undefined; now?: () => Date; actionReceipts?: PiActionReceiptStore;
+  now?: () => Date; actionReceipts?: PiActionReceiptStore;
+  /** Takes the transport and its tool door from the backend composition instead. */
+  compose?: (fetcher: typeof fetch, turns: ReturnType<typeof createMemoryPiStore>) => PiBrainComposition;
 } = {}) {
   const selection = 'selection' in options ? options.selection : terra;
   const now = options.now ?? (() => new Date('2026-11-16T10:00:00Z'));
@@ -80,9 +83,10 @@ async function setup(replies: Reply[] = [], options: {
     if (!next) throw new Error('unexpected model request');
     return next(body);
   });
+  const composed = options.compose?.(modelFetch as unknown as typeof fetch, store);
   let door: PiDoorFactory | undefined;
-  const directBrain = createDirectBrain({
-    projectEndpoint: project, selection: options.readSelection ?? (() => selection), door: () => door,
+  const directBrain = composed?.directBrain ?? createDirectBrain({
+    projectEndpoint: project, selection: () => selection, door: () => door,
     getToken: options.token ?? (async () => 'token'),
     instructions: async () => ({ instructions: 'PI rules', skills: [
       { name: 'jarvis-brain', description: 'Wake rules', instructions: 'BRAIN SKILL' },
@@ -107,7 +111,7 @@ async function setup(replies: Reply[] = [], options: {
       id: 'pi', tools: [],
       registerRoutes: createPiRoutes({
         gateway, registry, auth, monthlyCapDkk: 20, situation, actionReceipts: options.actionReceipts,
-        onDoor: (factory) => { door = factory; },
+        onDoor: composed?.onDoor ?? ((factory) => { door = factory; }),
       }),
     }],
     auth: async () => ({ objectId: owner, tenantId: config.auth.tenantId, displayName: 'Owner' }),
@@ -283,57 +287,118 @@ function settingsInMemory(): SettingsStore {
   };
 }
 
+const catalogue: ModelCatalogue = {
+  source: 'arm',
+  deployments: [{
+    name: 'gpt-6.1-terra', model: 'gpt-6.1-terra', version: '1', sku: 'GlobalStandard', capacity: 10,
+    capabilities: ['chat', 'responses'], reasoningEfforts: ['low', 'medium'],
+  }],
+};
+const definition = JSON.parse(readFileSync(new URL('../../../../../agents/pi/definition.json', import.meta.url), 'utf8')) as {
+  skills: string[];
+};
+
+async function storeRoute(store: SettingsStore, pin: BrainRoutePin) {
+  await store.compareAndWriteInternal!(BRAIN_ROUTE_KEY, await store.readInternal!(BRAIN_ROUTE_KEY), JSON.stringify(pin));
+}
+
+describe('composing the background route', () => {
+  it('builds and reads nothing for the direct route in a build that only runs legacy', async () => {
+    const settingsStore = settingsInMemory();
+    await storeRoute(settingsStore, { route: 'direct', epoch: 1 });
+    const getToken = vi.fn(async () => 'token');
+    const readServingInstructions = vi.fn();
+    const fetcher = vi.fn();
+    const readCatalogue = vi.fn(async () => catalogue);
+    const composed = composePiBrain({
+      supported: ['legacy'], settingsStore, modelCatalogue: { read: readCatalogue }, projectEndpoint: project,
+      getToken, piSettings: { readServingInstructions }, fetcher: fetcher as unknown as typeof fetch,
+    });
+    expect([composed.directBrain, composed.onDoor, composed.priority]).toEqual([undefined, undefined, undefined]);
+    await expect(composed.route.claimable()).resolves.toEqual({ blocked: 'route_unsupported' });
+    const work = vi.fn(async () => 'done');
+    expect(composed.legacyModelWork(work, 'deferred')).toBe(work);
+    for (const source of [getToken, readServingInstructions, fetcher, readCatalogue]) expect(source).not.toHaveBeenCalled();
+  });
+
+  it('reads PI’s saved deployment on each direct claim and keeps other models’ judgment off that route', async () => {
+    const settingsStore = settingsInMemory();
+    const composed = composePiBrain({
+      supported: ['legacy', 'direct'], settingsStore, modelCatalogue: { read: async () => catalogue }, projectEndpoint: project,
+      getToken: async () => 'token', piSettings: { readServingInstructions: vi.fn() },
+    });
+    const work = vi.fn(async () => 'done');
+    const held = composed.legacyModelWork(work, 'deferred');
+    await composed.route.claimable();
+    expect(composed.priority!.model()).toBeUndefined();
+    await expect(held()).resolves.toBe('done');
+
+    await storeRoute(settingsStore, { route: 'direct', epoch: 1 });
+    await settingsStore.compareAndWriteInternal!(
+      PI_BACKGROUND_MODEL_KEY, undefined, JSON.stringify({ model: 'gpt-6.1-terra', reasoningEffort: 'medium' }),
+    );
+    await expect(composed.route.claimable()).resolves.toEqual({ pin: { route: 'direct', epoch: 1 } });
+    expect(composed.priority!.model()).toBe('gpt-6.1-terra');
+    await expect(held()).resolves.toBe('deferred');
+    expect(work).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('the whole dormant path, from a queued change to Dan', () => {
-  const catalogue: ModelCatalogue = {
-    source: 'arm',
-    deployments: [{
-      name: 'gpt-6.1-terra', model: 'gpt-6.1-terra', version: '1', sku: 'GlobalStandard', capacity: 10,
-      capabilities: ['chat', 'responses'], reasoningEfforts: ['low', 'medium'],
-    }],
-  };
   const signal = () => new AbortController().signal;
   const scored: Reply = () => answered([say(JSON.stringify({ scores: [{ ref: 0, score: 85, reasons: ['policy_match'] }] }))]);
 
   async function dormantPath(replies: Reply[]) {
     const clock = { t: new Date('2026-11-16T10:00:00Z') };
     const now = () => clock.t;
-    const background = createPiBackgroundSettings({
-      settingsStore: settingsInMemory(), modelCatalogue: { read: async () => catalogue }, now,
-    });
-    await background.update({ model: 'gpt-6.1-terra', reasoningEffort: 'low', expectedVersion: (await background.read()).version });
+    const settingsStore = settingsInMemory();
+    await storeRoute(settingsStore, { route: 'direct', epoch: 1 });
     const receipts = memoryActionReceipts(owner, now);
+    const recordAction = vi.spyOn(receipts, 'record');
     const conversations = memoryConversations({ receipts });
-    const t = await setup(replies, { readSelection: () => background.selection(), now, actionReceipts: receipts });
+    const serving = vi.fn(async () => ({ version: '7', instructions: 'PI rules', skills: definition.skills }));
+    let composed: PiBrainComposition | undefined;
+    const t = await setup(replies, {
+      now, actionReceipts: receipts,
+      compose: (fetcher, turns) => composed = composePiBrain({
+        supported: ['legacy', 'direct'], settingsStore, modelCatalogue: { read: async () => catalogue }, turns,
+        projectEndpoint: project, getToken: async () => 'token', piSettings: { readServingInstructions: serving }, fetcher,
+      }),
+    });
+    const background = composed!.background!;
+    await background.update({ model: 'gpt-6.1-terra', reasoningEffort: 'low', expectedVersion: (await background.read()).version });
     await t.store.writeBrainSwitch(owner, true, now(), signal());
     const queue = createMemoryEventQueueStore();
     const comms = createBrainComms({ conversations: conversations.store, ownerObjectId: owner, push: () => {}, announce: () => {}, now });
     const legacyScore = vi.fn(async () => { throw new Error('the legacy scorer must not run'); });
+    const vault = memoryVault();
+    const brainLines: Array<Record<string, unknown>> = [];
+    const logLine = (data: Record<string, unknown>, message: string) => { if (message === 'pi.brain') brainLines.push(data); };
     // A new runner over the same stores stands in for a restarted process: it reads the queue again on start.
     const start = async () => {
       const brain = createBrain({
         queue, gateway: t.gateway, proactive: t.proactive, piStore: t.store, comms, actionReceipts: receipts, owner, now,
-        timeZone: 'Europe/Copenhagen', decisionLog: createDecisionLog({ area: createPiArea({ vault: memoryVault() }) }),
-        route: createBrainRouteGate({ readInternal: async () => JSON.stringify({ route: 'direct', epoch: 1 }) }, ['legacy', 'direct']),
+        timeZone: 'Europe/Copenhagen', decisionLog: createDecisionLog({ area: createPiArea({ vault }) }),
+        logger: { info: logLine, warn: logLine }, route: composed!.route,
         priority: createPriorityService({
           queue, policies: t.proactive.priorities, spend: t.proactive.spend, scorer: { worstCaseDkk: () => 0, score: legacyScore },
-          pi: {
-            model: () => background.selection()?.model,
-            scorer: createPiPriorityScorer({
-              projectEndpoint: project, getToken: async () => 'token', selection: () => background.selection(),
-              fetcher: t.modelFetch as unknown as typeof fetch,
-            }),
-          },
+          pi: composed!.priority,
         }),
       });
       await brain.start();
       return brain;
     };
-    await queue.enqueue(
+    const enqueue = () => queue.enqueue(
       { source: 'calendar', kind: 'calendar.changed', dedupeKey: 'calendar:1', summary: 'Design review moved', occurredAt: now() }, now(),
     );
+    await enqueue();
+    await enqueue();
     const advance = (ms: number) => { clock.t = new Date(clock.t.getTime() + ms); };
     const toDan = () => conversations.messages.filter((message) => message.role === 'jarvis').map((message) => message.text);
-    return { ...t, now, queue, start, advance, legacyScore, toDan };
+    return {
+      ...t, now, queue, start, advance, legacyScore, toDan, serving, recordAction, conversations, vault, brainLines, background,
+      moveRoute: (pin: BrainRoutePin) => storeRoute(settingsStore, pin),
+    };
   }
 
   it('screens with PI’s saved model, changes through the tool door and tells Dan once in his existing Chat', async () => {
@@ -346,16 +411,58 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
     expect(t.sent.map((request) => request.body.model)).toEqual(Array(4).fill('gpt-6.1-terra'));
     expect(t.sent[0]!.body.input).toEqual(expect.arrayContaining([expect.objectContaining({ role: 'system' })]));
+    const { instructions } = t.sent[1]!.body;
+    expect(instructions).toContain('PI rules');
+    expect(instructions).toContain('## Skill: jarvis-brain');
+    for (const name of definition.skills.filter((skill) => skill !== 'jarvis-brain')) expect(instructions).toContain(`- ${name}: `);
     expect(t.ran).toHaveLength(1);
     expect(t.toDan()).toEqual([expect.stringContaining('I created a probe issue.')]);
     expect(t.chatFetch).not.toHaveBeenCalled();
     expect(t.legacyScore).not.toHaveBeenCalled();
+
+    // One run ties the judgment to its action receipt, the message, its push and the decision log.
+    const runId = String(t.usage[0]!.eventId).replace('pi:brain:', '');
+    expect(t.recordAction).toHaveBeenCalledWith(expect.objectContaining({ runId, tool: 'create_issue' }));
+    const [receipt] = [...t.conversations.proactiveReceipts.values()];
+    expect(receipt).toMatchObject({ runId, actionReceipt: true });
+    expect(t.conversations.addMessageInputs).toEqual([expect.objectContaining({
+      text: receipt!.text, replyNotification: expect.objectContaining({ ownerObjectId: owner }),
+    })]);
+    expect([...t.vault.files.keys()]).toContainEqual(expect.stringContaining(runId));
 
     t.advance(MIN_WAKE_GAP_MS);
     await (await t.start()).tick(signal());
     expect(t.sent).toHaveLength(4);
     expect(t.ran).toHaveLength(1);
     expect(t.toDan()).toHaveLength(1);
+  });
+
+  it('acts on nothing once the route has moved while the model answered, and leaves the change waiting', async () => {
+    let moveRoute = async () => {};
+    const t = await dormantPath([
+      scored,
+      () => answered([call('find_tools', { query: 'probe' })]),
+      async () => {
+        await moveRoute();
+        return answered([call('call_tool', { name: 'create_issue', arguments: {} })]);
+      },
+      () => answered([say('Raised it.')]),
+    ]);
+    moveRoute = () => t.moveRoute({ route: 'legacy', epoch: 2 });
+    await (await t.start()).tick(signal());
+    expect(outputs(t.sent[3]!.body).at(-1)).toContain('no longer holds its work');
+    expect(t.ran).toEqual([]);
+    expect(t.recordAction).not.toHaveBeenCalled();
+    expect(t.toDan()).toEqual([]);
+    expect(await t.queue.explain({ limit: 10 })).toEqual([expect.objectContaining({ processedAt: null })]);
+    expect(t.brainLines).toContainEqual(expect.objectContaining({ reason: 'route_changed' }));
+  });
+
+  it('starts no direct request when the served version names a skill this build does not ship', async () => {
+    const t = await dormantPath([]);
+    t.serving.mockResolvedValue({ version: '8', instructions: 'PI rules', skills: ['../definition'] });
+    expect((await t.wake()).error?.detail).toBe('instructions_unavailable');
+    expect(t.sent).toEqual([]);
   });
 
   it('runs nothing from an answer that refuses and calls tools, and keeps the change waiting', async () => {
@@ -385,15 +492,22 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     const t = await dormantPath([scored, () => new Response('busy', { status: 503 }), quiet]);
     await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'failed', claimed: 1 });
     expect(await t.queue.explain({ limit: 10 })).toEqual([expect.objectContaining({ processedAt: null })]);
+    expect((await t.background.read()).health).toMatchObject({ status: 'degraded', reason: 'failures' });
 
     t.advance(Math.max((await t.queue.nextDueAt())!.getTime() - t.now().getTime(), MIN_WAKE_GAP_MS));
     await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
+    expect((await t.background.read()).health).toMatchObject({ status: 'ok' });
     expect(await t.queue.explain({ limit: 10 })).toEqual([expect.objectContaining({
       processedAt: expect.any(Date), outcome: 'background_outreach:quiet:unchanged',
     })]);
     expect(t.sent).toHaveLength(3);
     expect(t.toDan()).toEqual([]);
     expect(t.chatFetch).not.toHaveBeenCalled();
+    // One deduplicated change, two admitted assessments, of which only the second is a retry.
+    expect(t.store.turns.map((turn) => turn.outcome)).toEqual(['failed', 'ok']);
+    expect(t.brainLines.map(({ reason, events, retried }) => ({ reason, events, retried }))).toEqual([
+      { reason: 'pi_unavailable', events: 1, retried: undefined }, { reason: 'done', events: 1, retried: 1 },
+    ]);
   });
 });
 
