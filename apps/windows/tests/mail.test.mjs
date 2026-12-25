@@ -11,7 +11,7 @@ import { createMailStore, visibleItems } from "../src/mail/mail-store.ts";
 import { MailError } from "../src/mail/mail-types.ts";
 import { parseAddresses, isEmail, size, decodeEntities, emptyWords } from "../src/mail/format.ts";
 import { createMailCache } from "../src/mail/mail-cache.ts";
-import { deriveSelection } from "../src/mail/assist.ts";
+import { deriveSelection, findDraftId, isUnsent } from "../src/mail/assist.ts";
 import { bodyOf, readsBody } from "../src/mail/body.ts";
 import { mailWorkspaceEvent } from "../src/mail/useMailBackground.ts";
 import { homeFilter, homeCount, homeNote, readHomeCount, writeHomeCount, homeRows } from "../src/mail/home.ts";
@@ -1255,6 +1255,24 @@ test("assist selection: a saved draft speaks for itself, a dirty or foreign one 
   assert.equal(deriveSelection({ ...base, assist: false }), null);
   assert.equal(deriveSelection({ ...base, ready: false }), null);
   assert.equal(deriveSelection({ ...base, accountId: null }), null);
+});
+
+test("a saved, unsent reply is never read as the email, and Edit draft finds the draft behind its message", async () => {
+  const mail = { threadId: "t1", messageId: "m1", revision: "r-m1", labelIds: ["INBOX"] };
+  const reply = { threadId: "t1", messageId: "d-msg", revision: "r-d", labelIds: ["DRAFT"] };
+  const base = { ready: true, assist: true, accountId: "a1", writing: false, composerSelection: null, detail: { messages: [mail, reply] }, active: "" };
+  assert.equal(deriveSelection(base).messageId, "m1", "the newest email, not the reply Jarvis saved after it");
+  assert.equal(deriveSelection({ ...base, active: "d-msg" }).messageId, "d-msg", "what Dan points at stays the target");
+  assert.equal(deriveSelection({ ...base, detail: { messages: [reply] } }).messageId, "d-msg", "a conversation that is only a draft");
+
+  const r = rig();
+  const [row] = (await r.adapter.threads({ folder: "inbox" })).items;
+  const created = await r.adapter.createDraft({ mode: "reply", threadId: row.threadId, messageId: row.messageId }, r.uuid());
+  const saved = (await r.adapter.drafts()).items.find(item => item.draftId === created.draftId);
+  const [unsent] = (await r.adapter.detail(saved.threadId)).messages;
+  assert.equal(isUnsent(unsent), true);
+  assert.equal(await findDraftId(r.adapter, unsent.messageId), created.draftId);
+  assert.equal(await findDraftId(r.adapter, row.messageId), null, "an email that is not a draft has none");
 });
 
 test("home widget: needs reply is the default view, the count is per account and bounded", () => {

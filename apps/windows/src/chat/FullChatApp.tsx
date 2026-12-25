@@ -43,6 +43,7 @@ import { useControl, useControlPart } from "../control/useWorkspaceControl";
 import { useMailBackground } from "../mail/useMailBackground";
 import { SendBar } from "../mail/SendBar";
 import { onMailAsk } from "../mail/assist";
+import { currentFollowUp } from "../home/briefing-store.mjs";
 
 function DestinationPart({ name, state = null }: { name: "chat" | "search"; state?: unknown }) {
   useControlPart(useControl(), name, [], state);
@@ -189,7 +190,10 @@ export default function FullChatApp({
   useLayoutEffect(()=>{setSideChat(false);setSearchDetail(false);},[page,account]);
   // "Ask Jarvis" on a mail sends the request through the ordinary Chat turn, beside the page when there is room.
   const ask=useRef<(text:string)=>boolean>(()=>false);
-  ask.current=text=>{chat.dispatch({type:"send",text});if(available)setSideChat(true);else openDestination("chat");return true;};
+  ask.current=text=>{
+    // A follow-up to a running reply, or a turn about a held Home message, cannot carry the selected mail, so neither is sent.
+    if(!chat.state.voice&&(chat.turnBusy||currentFollowUp()))return false;
+    chat.dispatch({type:"send",text});if(available)setSideChat(true);else openDestination("chat");return true;};
   useEffect(()=>onMailAsk(text=>ask.current(text)),[]);
   const host=record?document.querySelector<HTMLElement>(".desktop-columns"):null;
   function inspectNote(id:string,parent?:Detail){
@@ -343,8 +347,8 @@ export default function FullChatApp({
         {call&&<CallComposer chat={chat} reduced={reduced} backgroundMotion={appearance.profile?.effective["background-motion"]!==false}/>}
         </div>
       </div>
-      <Feedback feed={attention} alerts={attention.alerts} key={account} library={library}/>
-      <SendBar key={account} account={account} openMail={()=>openDestination("mail")}/>
+      <Feedback feed={attention} alerts={attention.alerts} key={"notices:"+account} library={library}/>
+      <SendBar key={"sends:"+account} account={account} openMail={()=>openDestination("mail")}/>
       {beat<3&&<div className={"jv jv-opening"+(beat===2?" is-leaving":"")} aria-hidden="true">
         <span className="jv-opening__orb"><JarvisOrb reduced={false} activity={beat===0?"connecting":beat===1?"thinking":"idle"}/></span>
         <b>{[..."Jarvis"].map((letter,i)=><i key={i} style={{animationDelay:.55+i*.07+"s"}}>{letter}</i>)}</b>

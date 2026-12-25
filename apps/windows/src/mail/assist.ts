@@ -1,4 +1,4 @@
-import type { Detail, Message, Selection } from "./mail-types.ts";
+import type { Detail, MailAdapter, Message, Selection } from "./mail-types.ts";
 
 /**
  * What the app window shares with Chat and Voice about Mail: the one message Dan has open (or the saved draft he is writing),
@@ -23,14 +23,31 @@ export function deriveSelection(input: { ready: boolean; assist: boolean; accoun
   return message ? { accountId: input.accountId, threadId: message.threadId, messageId: message.messageId, revision: message.revision } : null;
 }
 
+/** A saved, unsent Gmail draft. It sits in its conversation like a message but was never received or sent. */
+export const isUnsent = (message: Pick<Message, "labelIds">) => !!message.labelIds?.includes("DRAFT");
+
 /**
- * The one message Mail acts on in an open conversation. Nothing chosen means the latest; a chosen message (Home's target, a click)
- * is exactly that message with its own confirmed revision, and when it is no longer in the conversation the answer is null, never the latest.
+ * The one message Mail acts on in an open conversation. Nothing chosen means the latest one that is not an unsent draft, so a reply
+ * Jarvis saved never takes the place of the mail Dan is reading; a chosen message (Home's target, a click) is exactly that message with
+ * its own confirmed revision, and when it is no longer in the conversation the answer is null, never the latest.
  */
 export function chosenMessage(detail: Detail | null | undefined, active: string): Message | null {
   if (!detail) return null;
-  if (!active) return detail.messages.at(-1) ?? null;
+  if (!active) return detail.messages.filter(m => !isUnsent(m)).at(-1) ?? detail.messages.at(-1) ?? null;
   return detail.messages.find(m => m.messageId === active) ?? null;
+}
+
+/** Which saved draft a message of a conversation is. Only Gmail's drafts list says, so it is read; null when it is not there (changed or sent). */
+export async function findDraftId(adapter: Pick<MailAdapter, "drafts">, messageId: string): Promise<string | null> {
+  let cursor: string | undefined;
+  for (let page = 0; page < 5; page++) {
+    const found = await adapter.drafts(cursor);
+    const row = found.items.find(t => t.messageId === messageId);
+    if (row) return row.draftId ?? null;
+    if (!found.nextCursor) return null;
+    cursor = found.nextCursor;
+  }
+  return null;
 }
 
 /** The saved draft a selection came from, with its own revision: what a later `GET /mail/sends?draftId&revision` needs. */

@@ -112,6 +112,8 @@ let captured,wire,connected=false,micActive=false;
   // message revision only; `null` clears. The renderer owns it, so a call ending does not reset it.
   let mail=null,mailHeld=null;
   const mailKey=value=>value?[value.accountId,value.threadId,value.messageId,value.revision].join(" "):"";
+  /** True while the server of a bound call still holds another Mail selection than the window shows. */
+  const mailBehind=()=>ready&&!ending&&!optIn&&updates&&!!bound&&boundOn===socket&&mailKey(mail)!==mailKey(mailHeld);
   let timingHandshake=false,audioSent=false,negotiatedTiming=false;
   // A call about one Home message: `optIn` marks the whole connection; `brief` is the exact reference, held until the first
   // audio carries it once. It never replays, and the call never reconnects.
@@ -216,15 +218,19 @@ let captured,wire,connected=false,micActive=false;
     const next=await contextOf(capture);
     const selected=mail,mailChanged=mailKey(selected)!==mailKey(mailHeld);
     if(!next||socket!==ws||boundOn!==ws||!ready||ending||!updates||(keyOf(next)===keyOf(bound)&&!mailChanged))return;
+    // The server drops its Mail selection with a change of workspace session, surface or tab, so it goes again with one.
+    const withMail=mailChanged||(!!selected&&["sessionId","surface","tabId"].some(key=>bound.origin[key]!==next.origin[key]));
     bind(next,ws);
     offered={revision:++revision,context:next};
     mailHeld=selected;
-    ws.send(JSON.stringify({type:"jarvis.voice.windows.context",revision,windowsOrigin:next.origin,...(next.grant?{windowsTabGrant:next.grant}:{}),...(mailChanged?{mailSelection:selected}:{})}));
+    ws.send(JSON.stringify({type:"jarvis.voice.windows.context",revision,windowsOrigin:next.origin,...(next.grant?{windowsTabGrant:next.grant}:{}),...(withMail?{mailSelection:selected}:{})}));
     timing.contextUpdateSent();
     // Nothing shows as shared until the server says it took this revision.
     notify("windows-share",{tab:null});
   }
   function updated(event){
+    // A refusal also clears the server's Mail selection, so the next change sends it again.
+    if(event.applied===false)mailHeld=null;
     if(!offered||event.revision!==offered.revision||typeof event.applied!=="boolean")return;
     timing.contextUpdateResult(event.applied);
     const tab=shown(offered.context),context=offered.context;offered=undefined;
@@ -413,6 +419,14 @@ let captured,wire,connected=false,micActive=false;
    *  `microphoneSuspended:true` only when this connection advertised it and the microphone is open on it (a manual mute sends
    *  `jarvis.microphone.muted`, which closes it); it is evaluated for this one frame and kept nowhere. */
   function sendText(clientMessageId,text,signal){
+    // A typed question must not overtake the Mail selection it is about, so a change still on its way goes out first.
+    if(mailBehind()){
+      const pressed=mailKey(mail);
+      return refresh().then(()=>{
+        if(mailKey(mail)!==pressed||mailBehind())throw new Error(refusals.mail);
+        return sendText(clientMessageId,text,signal);
+      });
+    }
     const suspended=signal?.microphoneSuspended===true&&suspendedOk&&micActive;
     const frame=inputTextFrame(clientMessageId,text,undefined,undefined,suspended);
     if(!frame)throw new Error(refusals.invalid);

@@ -142,6 +142,8 @@ export interface MailAdapter {
   /** Removes the label from every thread. The threads stay. */
   deleteLabel(id: string, revision: string): Promise<void>;
   threads(query: ThreadsQuery): Promise<Page>;
+  /** Gmail's own drafts list, never a saved copy: each row names its draft and that draft's message. */
+  drafts(cursor?: string): Promise<Page>;
   home(filter: HomeFilter, limit: number): Promise<Page>;
   detail(threadId: string, messageId?: string): Promise<Detail>;
   changes(cursor: string): Promise<Changes>;

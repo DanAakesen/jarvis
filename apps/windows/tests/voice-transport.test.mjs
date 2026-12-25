@@ -95,6 +95,7 @@ import { join } from "node:path";
 import { lineDecoder, startBrowserHost } from "../electron/browser-host.mjs";
 import { registerPanelBrowser } from "../electron/panel-browser.mjs";
 import { workspaceFeed } from "../electron/workspace-feed.mjs";
+import { refusals } from "../shared/voice-text-wire.mjs";
 
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(done => setImmediate(done)); };
 /** Main's share path as `main.mjs` and `owner-service.mjs` wire it: the real panel over a stand-in WebView2 helper, the
@@ -1214,6 +1215,54 @@ test("an email cleared while the first typed message is taken is revoked by an u
     socket.receive(accepted(next.id));
     assert.equal((await again).status, "accepted");
   } finally { voice.reset(); }
+});
+
+test("a typed question pressed right after another email opens goes after that selection, and not at all if it changes meanwhile", async () => {
+  const { socket, voice, open } = boundCall(true);
+  const other = { ...sel, messageId: "m9", revision: "msg-rev-9" };
+  try {
+    voice.selectMail(sel);
+    await open();
+    const first = typed();
+    const bound = voice.sendText(first.id, first.text);
+    socket.receive(accepted(first.id));
+    await bound; await settle();
+    const before = socket.sent.length;
+
+    voice.selectMail(other);
+    const next = typed(2);
+    const result = voice.sendText(next.id, next.text);
+    await settle();
+    assert.deepEqual(socket.sent.slice(before).map(frame => [frame.type, frame.mailSelection?.messageId]),
+      [["jarvis.voice.windows.context", "m9"], ["jarvis.voice.input_text", undefined]], "the server holds the new email before the words about it");
+    socket.receive(accepted(next.id));
+    assert.equal((await result).status, "accepted");
+
+    voice.selectMail(sel);
+    const late = typed(3);
+    const moved = voice.sendText(late.id, late.text);
+    voice.selectMail(null);
+    await assert.rejects(moved, new Error(refusals.mail));
+    assert.equal(textFrames(socket).some(frame => frame.clientMessageId === late.id), false);
+  } finally { voice.reset(); }
+});
+
+test("a new surface or a refused update sends the selected email again, because the server dropped it", async () => {
+  const c = await sharingCall();
+  const selection = { accountId: "a1", threadId: "t1", messageId: "m2", revision: "msg-rev-3" };
+  const context = revision => ({ type: "jarvis.voice.windows.context", revision, windowsOrigin: c.origin(c.B), mailSelection: selection });
+  try {
+    c.voice.selectMail(selection);
+    await c.voice.start(c.feed.captureOrigin());
+    const [socket] = c.sockets;
+    socket.receive({ type: "jarvis.session.ready", sessionId: "voice", windowsVoiceContextUpdates: true });
+    c.voice.send(mic); c.voice.send(audio);
+    await c.focus(c.B);
+    assert.deepEqual(socket.sent.at(-1), context(1));
+    socket.receive({ type: "jarvis.voice.windows.context.result", revision: 1, applied: false });
+    await c.focus(c.B);
+    assert.deepEqual(socket.sent.at(-1), context(2));
+  } finally { await c.close(); }
 });
 
 test("the interrupt capability is passed on only as exactly true, and only from a well-formed ready", async () => {
