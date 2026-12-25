@@ -199,7 +199,7 @@ describe('pc_act on an app UI Automation cannot read', () => {
     const done = await asked('pc_act', { goal: 'Click the Brush tool' }, 'Pick the brush tool in Paint.');
     expect(done.outcome).toBe('ok');
     // Nothing on this PC can show that the picture click did anything.
-    expect(done.result).toMatchObject({ status: 'unverified', steps: 2 });
+    expect(done.result).toMatchObject({ status: 'unverified', steps: 1 });
     expect(pcWorldOf(world.context).pc.commands.map((entry) => entry.command)).toContain('click_point');
   });
 });

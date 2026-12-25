@@ -3269,16 +3269,34 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(h.pc.clicked).toEqual(['Start demo']);
     });
 
-    it('says only the first step was done when the request asked for more', async () => {
+    it('reports only part done when the request asked for more', async () => {
       const { h, results } = await clickDemo('Chat', {
         painted: { application: 'vscode', labels: [demoButton], after: demoStarted },
         goal: 'Click "Start demo" and then close the window', words: 'Klik på Start demo og luk vinduet',
       });
 
       expect(results).toMatchObject([{
-        outcome: 'ok', result: { status: 'unverified', result: expect.stringContaining('only the first step') },
+        outcome: 'ok', result: { status: 'unverified', result: expect.stringContaining('nothing more of the request') },
       }]);
       expect(h.pc.clicked).toEqual(['Start demo']);
+    });
+
+    it.each([
+      ['completed once new words show there', 'Click the record button', 'Recording', 'completed', 'saw it change'],
+      ['unverified when nothing new shows there', 'Click the record button', 'Idle', 'unverified', 'nothing changed there'],
+      ['part done when asked twice', 'Click the record button twice', 'Recording', 'unverified', 'nothing more'],
+    ])('ends at one click the vision model found, %s', async (_case, goal, after, status, said) => {
+      const locateElements = vi.fn<PcActVisionModel['locateElements']>(async () => [{
+        index: 0, role: 'button', name: 'Record', bounds: { x: 390 / 1280, y: 290 / 720, width: 80 / 1280, height: 40 / 720 },
+      }]);
+      const { h, results } = await clickDemo('Chat', {
+        front: 'mspaint', goal, words: goal, planner: sureOfRun, vision: { locateElements },
+        painted: { application: 'mspaint', labels: [['Idle', 400, 300]], after: [[after, 400, 300]] },
+      });
+
+      expect(results).toMatchObject([{ outcome: 'ok', result: { status, result: expect.stringContaining(said) } }]);
+      expect(h.pc.clicked).toEqual(['Idle']);
+      expect(locateElements).toHaveBeenCalledOnce();
     });
 
     it.each(literalChannels)(

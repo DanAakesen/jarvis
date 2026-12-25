@@ -785,6 +785,7 @@ async function changedAt(
 const moreWords = new Set([
   ...pointerVerbs,
   ...'and then afterwards close save send delete scroll og derefter bagefter så luk gem slet rul'.split(' '),
+  ...'twice times double until gange indtil'.split(' '),
 ]);
 
 /** Whether the goal asks for more than the one click on the named control. */
@@ -796,7 +797,7 @@ function asksMore(goal: string, clicked: string): boolean {
     const at = words.indexOf(word);
     if (at >= 0) words.splice(at, 1);
   }
-  return words.some((word) => moreWords.has(word));
+  return words.some((word) => moreWords.has(word) || /^\d+x$/u.test(word));
 }
 
 /** Pictures the window and asks the vision model for its controls, keeping neither the picture nor its text. */
@@ -1156,7 +1157,7 @@ function visualClickResult(
     steps,
     textEntered,
     submission: 'unverified',
-    result: more ? `${seen} That was only the first step; the rest of the request was not done.` : seen,
+    result: more ? `${seen} Jarvis stopped there and did nothing more of the request.` : seen,
   };
 }
 
@@ -1232,15 +1233,12 @@ export async function runPcAct(
         : undefined;
       let shown = namesClick && read ? namedLabels(goal, read) : undefined;
       let snapshot: PcActSnapshot = rawSnapshot;
-      // Set when the click is on the window's own words rather than a control.
-      let fromLabels = false;
       if (sparse && bridge.actPoint) {
         const located = shown?.explicit ? undefined
           : await locateVisually(bridge, options, rawSnapshot.application, deadline).catch((error: unknown) => {
             if (deadline.aborted || !shown) throw error;
             return undefined;
           });
-        fromLabels = located === undefined;
         snapshot = located ?? labelSnapshot(shown!);
       }
       const decide = async (from: PcActSnapshot): Promise<PcActDecision | null> => {
@@ -1278,7 +1276,6 @@ export async function runPcAct(
               labelled.elements[second.targetIndex]?.index === second.targetIndex) {
             decision = second;
             snapshot = labelled;
-            fromLabels = true;
           } else if (overrides) {
             throw new ToolRefusal(`The window shows "${shownName(shown.labels[0]!.name)}", but Jarvis could not ` +
               'choose it safely, so nothing was clicked. Say which control you mean.');
@@ -1440,8 +1437,8 @@ export async function runPcAct(
       const changed = snapshot.visual && operation === 'click' && read
         ? await changedAt(bridge, target!, read, signal, deadline) : undefined;
       logStep(options.onStep, step, operation, 'completed');
-      // A click on the window's words is the whole request: another one would be a guess.
-      if (fromLabels && operation === 'click') {
+      // For a click request, one click in the picture ends the run, whether the words or the vision model found it.
+      if (clicks && snapshot.visual && operation === 'click') {
         return visualClickResult(step, textEntered, target!.name, changed, asksMore(goal, target!.name));
       }
       if (snapshot.visual && operation === 'click' && !changed) {
