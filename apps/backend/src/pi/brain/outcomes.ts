@@ -22,7 +22,7 @@ export const isBrainFailureDetail = (value: unknown): value is string =>
 /** What one pass of the ticker decided. `idle` and `active_activation` are not here: they never looked at the queue. */
 export const brainTickOutcomes = [
   'off', 'paused', 'no_sources', 'empty', 'spaced', 'daily_budget', 'daily_cap', 'budget_exhausted', 'quiet_hours',
-  'policy_changed', 'filtered', 'watches_unavailable', 'digest_reserved', 'waiting', 'done', 'reflected', 'failed',
+  'policy_changed', 'filtered', 'watches_unavailable', 'digest_reserved', 'waiting', 'route_blocked', 'done', 'reflected', 'failed',
 ] as const;
 export type BrainTickOutcome = (typeof brainTickOutcomes)[number];
 
@@ -48,7 +48,7 @@ export const brainLogReasons = [
   'morning_message_missing', 'morning_delivery_failed', 'priority_unavailable',
   'action_receipt_stored', 'action_receipt_delivery_failed', 'action_receipt_abandoned',
   'held_outreach_returned', 'held_notice_sent', 'held_notice_failed', 'x_unread_notice_sent', 'x_unread_notice_failed',
-  'claim_lost',
+  'claim_lost', 'route_blocked', 'route_unreadable', 'route_unsupported', 'route_changed',
 ] as const;
 export type BrainLogReason = (typeof brainLogReasons)[number];
 

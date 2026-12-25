@@ -16,6 +16,7 @@ import type {
   AppearancePreferences, CalendarSettings, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, TimeoutSettings,
 } from '@jarvis/contracts';
 import { PiSettingsError } from '../pi/settings.js';
+import { readBrainRoute } from '../pi/brain/route.js';
 import { planWorkMirrorDefaultsWithoutBackfill, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
 import {
   defaultRoleModels, fallbackModelCatalogue, isCompatibleVoiceDeployment, isDecisionDeployment, isRoleModelSupported,
@@ -1411,6 +1412,15 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     return { month, watches: await app.settingsStore.readXUsage(month) };
   });
 
+  /**
+   * A route switch or rollback starts a new write epoch, so a version read before it must not change anything. Empty while the
+   * route has never changed (versions stay as they were); undefined when the route cannot be read.
+   */
+  async function routeVersionSuffix(): Promise<string | undefined> {
+    const pin = await readBrainRoute(app.settingsStore);
+    return pin && (pin.epoch > 0 ? `.e${pin.epoch}` : '');
+  }
+
   app.get('/settings/pi', async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
     if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
@@ -1420,11 +1430,12 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       return reply.code(503).send({ error: 'PI settings are unavailable.' });
     }
     try {
+      const suffix = await routeVersionSuffix() ?? '';
       const payload = await app.piSettings.read({ fresh: wantsFreshModelCatalogue(request) });
       if (!isPiSettings(payload)) {
         return reply.code(503).send({ error: 'PI settings are unavailable.' });
       }
-      return payload;
+      return suffix ? { ...payload, version: payload.version + suffix } : payload;
     } catch (error) {
       if (error instanceof PiSettingsError) {
         return reply.code(error.statusCode).send({ error: error.message });
@@ -1446,11 +1457,19 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       return reply.code(400).send({ error: 'Provide model, reasoningEffort, and expectedVersion.' });
     }
     try {
-      const payload = await app.piSettings.update(request.body);
+      const suffix = await routeVersionSuffix();
+      if (suffix === undefined) return reply.code(503).send({ error: 'PI settings are unavailable.' });
+      const { expectedVersion } = request.body;
+      if (!expectedVersion.endsWith(suffix)) {
+        return reply.code(409).send({ error: 'PI serving version changed. Refresh and try again.' });
+      }
+      const payload = await app.piSettings.update(
+        suffix ? { ...request.body, expectedVersion: expectedVersion.slice(0, -suffix.length) } : request.body,
+      );
       if (!isPiSettings(payload)) {
         return reply.code(503).send({ error: 'PI settings verification failed.' });
       }
-      return payload;
+      return suffix ? { ...payload, version: payload.version + suffix } : payload;
     } catch (error) {
       if (error instanceof PiSettingsError) {
         return reply.code(error.statusCode).send({ error: error.message });

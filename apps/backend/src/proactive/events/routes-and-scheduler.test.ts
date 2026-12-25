@@ -1454,7 +1454,7 @@ describe('two processes on one store: a restart never takes a run another revisi
 });
 
 describe('a manual check that fails', () => {
-  async function manual(options: { run: () => Promise<void>; breakFinish?: boolean }) {
+  async function manual(options: { run: () => Promise<void>; breakFinish?: boolean; canRun?: () => Promise<boolean> }) {
     const app = Fastify();
     app.decorateRequest('principal', null);
     app.addHook('onRequest', async (request) => { (request as unknown as { principal: unknown }).principal = { objectId: OWNER }; });
@@ -1464,6 +1464,7 @@ describe('a manual check that fails', () => {
     registerProactiveRoutes(app as never, {
       store, ownerObjectId: OWNER, todoWritesEnabled: false, alertsEnabled: true, pushEnabled: true,
       databaseAvailable: false, registerItemDetail: true, now: () => NOW, run: options.run,
+      ...(options.canRun ? { canRun: options.canRun } : {}),
     });
     await app.ready();
     return { app, store, warn };
@@ -1482,6 +1483,17 @@ describe('a manual check that fails', () => {
     expect((await app.inject({ method: 'POST', url: '/proactive/runs' })).statusCode).toBe(202);
     await vi.waitFor(() => expect(warn).toHaveBeenCalledWith({ reason: 'internal_error', stage: 'manual_run_finish', errorClass: 'Error' }, 'proactive.failed'));
     expect(JSON.stringify(warn.mock.calls)).not.toContain('private');
+    await app.close();
+  });
+
+  it('is refused before it claims a run while the route blocks new work', async () => {
+    const run = vi.fn(async () => {});
+    const { app, store } = await manual({ run, canRun: async () => false });
+    const response = await app.inject({ method: 'POST', url: '/proactive/runs' });
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({ error: 'not_available' });
+    expect(await store.runs.list(1)).toEqual([]);
+    expect(run).not.toHaveBeenCalled();
     await app.close();
   });
 });

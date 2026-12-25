@@ -161,6 +161,7 @@ import { createSituationTools } from './pi/situation-tools.js';
 import { createPiArea } from './pi/area.js';
 import { createPiAreaTools } from './pi/area-tools.js';
 import { createBrain, type Brain, type BrainOptions } from './pi/brain/runner.js';
+import { createBrainRouteGate } from './pi/brain/route.js';
 import { createProfileReflectionJob, reflectionResponseSchema } from './pi/brain/reflection.js';
 import { reflectionFailureReasons } from './pi/brain/outcomes.js';
 import { createManagedVaultMapStore } from './pi/managed-vault-map.js';
@@ -2682,6 +2683,8 @@ try {
       brain: (queue, afterScheduledWake) => {
         brainHandle = createBrain({
           briefing, afterScheduledWake, queue, gateway: piGateway, proactive: proactiveStore, piStore, comms: brainComms,
+          // Only the legacy route has a transport. Any other stored route, or an unreadable one, claims nothing.
+          route: createBrainRouteGate(settingsStore, ['legacy']),
           ...(piActionReceipts ? { actionReceipts: piActionReceipts } : {}),
           ...(runReflection ? { runReflection } : {}),
           ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}),

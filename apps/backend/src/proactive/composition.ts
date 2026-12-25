@@ -255,6 +255,7 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     now,
     ...(events?.runScheduled ? {
       run: events.runScheduled,
+      ...(events.canClaim ? { canRun: events.canClaim } : {}),
       worstCaseDkk: () => options.brain
         ? (options.piWakePreflightDkk ? options.piWakePreflightDkk() : PI_WAKE_PREFLIGHT_DKK)
         : 0.79,

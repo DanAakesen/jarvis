@@ -48,6 +48,7 @@ import {
 import type { PiActionCertainty, PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
 import { refusedBy, type BrainLogReason, type BrainTickOutcome, type WakeRefusal } from './outcomes.js';
+import { legacyRouteGate, type BrainRouteBlock, type BrainRouteGate, type BrainRoutePin } from './route.js';
 import { MAX_WAKE_EVENTS, activationEvidence, formatWake, parseMorningCheckIn, wakeDecisions } from './wake.js';
 import { MAIL_SINCE_LOOK_MAX_HOURS } from './coming-up.js';
 import {
@@ -218,6 +219,8 @@ interface WatchContext {
 export interface BrainOptions {
   readonly briefing?: import('../../home/briefing.js').HomeBriefingService | undefined;
   readonly queue: EventQueueStore;
+  /** Which route may claim work. Without it, the legacy route. */
+  readonly route?: BrainRouteGate | undefined;
   readonly gateway: Pick<PiGateway, 'runBrain'> & Partial<Pick<PiGateway, 'activeModel' | 'activePricingModel'>>;
   readonly proactive: Pick<ProactiveStore, 'settings' | 'spend' | 'runs' | 'items'> & Partial<Pick<ProactiveStore, 'sources'>>;
   readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns' | 'recentOutreach' | 'recordTurnDelivery'>>;
@@ -302,6 +305,16 @@ export function createBrain(options: BrainOptions) {
     try { options.logger?.[level]?.(data, message); } catch { /* Logging cannot change a wake. */ }
   };
   const log = (level: 'info' | 'warn', data: LogFields & { reason: BrainLogReason }) => emit(level, 'pi.brain', data);
+  const route = options.route ?? legacyRouteGate;
+  let routeBlockedBy: BrainRouteBlock | undefined;
+  /** The route new work may be claimed on, or undefined. A block is logged when it starts or changes. */
+  const claimableRoute = async (): Promise<BrainRoutePin | undefined> => {
+    const claimable = await route.claimable();
+    const blocked = 'blocked' in claimable ? claimable.blocked : undefined;
+    if (blocked && blocked !== routeBlockedBy) log('warn', { reason: blocked });
+    routeBlockedBy = blocked;
+    return 'pin' in claimable ? claimable.pin : undefined;
+  };
   let nextWorkAt: Date | null = null;
   let lastWakeAt = 0;
   let lastTick: BrainTickRecord | null = null;
@@ -536,8 +549,13 @@ export function createBrain(options: BrainOptions) {
   const reachedOwner = (outcome: PiBrainRunResult, finalMessageSent = false) =>
     outcome.run.sent.length > 0 || Boolean(outcome.run.reported?.size) || finalMessageSent;
 
-  /** Only a stored message, an explicit judgement, or a terminal source decision can finish a change. */
-  async function settleWake(events: readonly QueuedEvent[], outcome: PiBrainRunResult, runId: string, at: Date, succeeded = outcome.ok) {
+  /**
+   * Only a stored message, an explicit judgement, or a terminal source decision can finish a change.
+   * `routeLost`: the route changed while this run worked. Only what it already did is recorded; everything it left undecided goes
+   * back to the queue, without costing an attempt, for the route that is active now.
+   */
+  async function settleWake(events: readonly QueuedEvent[], outcome: PiBrainRunResult, runId: string, at: Date, succeeded = outcome.ok,
+    routeLost = false) {
     const { run } = outcome;
     const { quiet } = wakeDecisions(succeeded ? outcome.text : '');
     // A failed wake's closing statement counts only as an explicit per-event quiet judgement of an X post whose text this wake gave
@@ -554,6 +572,7 @@ export function createBrain(options: BrainOptions) {
     const returning: HeldEvent[] = [];
     const unreadX: QueuedEvent[] = [];
     const settled: { id: string; outcome: string; batchId: string; reopenable: boolean }[] = [];
+    const released: string[] = [];
     const held = heldOutreach(outcome);
     const unnamed = !run.heldEventIds?.length && !run.sent.length && held &&
       (events.length === 1 || isCorrectableHold(held.reason)) ? held : undefined;
@@ -581,6 +600,7 @@ export function createBrain(options: BrainOptions) {
       else if (run.inboxEventIds?.includes(id)) finish(backgroundOutreachReceipt('quiet', 'inbox_only'));
       else if (!missingRead && !run.incomplete?.has(id) && told.has(id)) finish(digest ? 'digest sent outreach' : backgroundOutreachReceipt('sent'));
       else if (run.previouslyTold?.has(id)) finish(backgroundOutreachReceipt('quiet', 'covered'));
+      else if (routeLost) released.push(id);
       else if (unsaved && event.kind !== 'action.resume') {
         returning.push({ event, held: { reason: unsaved.reason, ...(unsaved.code ? { code: unsaved.code } : {}) } });
       } else if (options.isLiveSourceTextUnavailable?.(event)) {
@@ -620,6 +640,11 @@ export function createBrain(options: BrainOptions) {
       }
     }
     if (settled.length) await queue.settle(settled, at);
+    if (routeLost) {
+      if (released.length) await queue.retryLater(released, at, 'deferred');
+      wake(at);
+      log('warn', { reason: 'route_changed', events: released.length });
+    }
     await tellOwnerUnreadX(unreadX, at, { batchId: runId });
     const again = returning.filter(({ event }) => event.attempts < MAX_EVENT_ATTEMPTS);
     const retryAt = new Date(at.getTime() + MIN_WAKE_GAP_MS);
@@ -1151,6 +1176,11 @@ export function createBrain(options: BrainOptions) {
     const settings = await proactive.settings.read();
     if (settings.paused) return result('paused');
     if (!Object.values(settings.sources).some(Boolean)) return result('no_sources');
+    const pin = await claimableRoute();
+    if (!pin) {
+      wake(new Date(current.getTime() + RETRY_MS));
+      return result('route_blocked');
+    }
     const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
     const screened = await waiting(current, budgetLimit, signal, settings.schedule);
     if (screened.deferred && !screened.events.length) wake(new Date(current.getTime() + RETRY_MS));
@@ -1359,10 +1389,11 @@ export function createBrain(options: BrainOptions) {
     const briefingEvidence = options.briefing ? new BriefingEvidence() : undefined;
     const sections = await wakeSources(settings, current, signal, prepared, survivors, briefingEvidence, evidence => priorityEvidence.push(evidence));
     const reviewWatches = settings.sources.notes && reviewDue(survivors, extra);
+    const holdsLease = async () => claimsHeld(survivors, now()) && await route.holds(pin);
     const outcome = await options.gateway.runBrain({
       briefing: options.briefing, briefingEvidence, dueWatch: extra.due.length > 0,
       changes: survivors, reviewWatches, mailContext: settings.sources.mail, startJob: jobQueue(queue, now),
-      holdsLease: async () => claimsHeld(survivors, now()),
+      holdsLease,
       runId,
       activationType,
       activationSource,
@@ -1395,9 +1426,10 @@ export function createBrain(options: BrainOptions) {
       wake: wakeFacts(trigger, outcome.ok, outcome.run, survivors.length),
       estimatedDkk: outcome.costDkk, capAccountedDkk: outcome.capAccountedDkk, createdAt: at,
     }).then(() => slots.reconcile(runId)).catch(() => log('warn', { reason: 'spend_record_failed' }));
-    if (claimsHeld(survivors, now())) await watches?.afterRun({ runId, costDkk: outcome.costDkk, events: survivors.length, run: outcome.run, due: extra.due }, signal)
+    const routeLost = !await route.holds(pin);
+    if (!routeLost && claimsHeld(survivors, now())) await watches?.afterRun({ runId, costDkk: outcome.costDkk, events: survivors.length, run: outcome.run, due: extra.due }, signal)
       .catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
-    await settleWake(survivors, outcome, runId, at);
+    await settleWake(survivors, outcome, runId, at, outcome.ok, routeLost);
     const record: DecisionRecord = {
       runId, at, events: survivors, extra: [...extra.lines, ...priorityEvidence.map(evidence =>
         'Current priority revision supplied: ' + evidence.ref)], result: outcome, errorMessage: outcome.error?.code,
@@ -1438,6 +1470,8 @@ export function createBrain(options: BrainOptions) {
     const current = now();
     const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
     const sweep = Boolean(claim.run.slot) && claim.run.trigger !== 'manual';
+    const pin = await claimableRoute();
+    if (!pin) { await finishWithoutWake(claim, 'skipped', 'route_blocked'); return; }
     const slot = await slots.status();
     if (slot.used >= slot.allowed) { await finishWithoutWake(claim, 'skipped', 'daily_cap'); return; }
     const wakePricingModel = activePricingModel();
@@ -1506,7 +1540,7 @@ export function createBrain(options: BrainOptions) {
       : [];
     const reviewWatches = settings.sources.notes && (morningCheckIn || reviewDue(folded, extra));
     // Each effect also renews this look's run; once another process has taken the run over, this one starts nothing more.
-    const holdsLease = async () => claimsHeld(folded, now()) &&
+    const holdsLease = async () => claimsHeld(folded, now()) && await route.holds(pin) &&
       proactive.runs.heartbeat(claim.run.id, claim.generation, now()).catch(() => false);
     const outcome = await options.gateway.runBrain({
       briefing: options.briefing, briefingEvidence, dueWatch: extra.due.length > 0,
@@ -1548,8 +1582,8 @@ export function createBrain(options: BrainOptions) {
     } else if (morningCheckIn && outcome.run.sent.length > 1) {
       morningFailure = 'morning_delivery_failed';
     } else if (morningCheckIn && outcome.ok && !await holdsLease()) {
-      // Another process has taken this look over; its check-in is the one Dan gets.
-      morningFailure = 'claim_lost';
+      // Another process has taken this look over (its check-in is the one Dan gets), or the route changed.
+      morningFailure = await route.holds(pin) ? 'claim_lost' : 'route_changed';
     } else if (morningCheckIn && outcome.ok) {
       const message = parseMorningCheckIn(outcome.text);
       if (message.text) {
@@ -1652,9 +1686,11 @@ export function createBrain(options: BrainOptions) {
     }
     await notifyDurableActions(outcome);
     await recordTurnDelivery(outcome.run.runId, outcome.run.sent.length - sentBeforeDelivery);
-    const succeeded = outcome.ok && morningFailure === undefined;
-    const failedReason: BrainLogReason = morningFailure ?? outcome.error?.code ?? (outcome.outcome === 'ok' ? 'failed' : outcome.outcome);
-    if (folded.length) await settleWake(folded, outcome, claim.run.id, at, succeeded);
+    const routeLost = !await route.holds(pin);
+    const succeeded = !routeLost && outcome.ok && morningFailure === undefined;
+    const failedReason: BrainLogReason = morningFailure ?? (routeLost ? 'route_changed' : undefined) ??
+      outcome.error?.code ?? (outcome.outcome === 'ok' ? 'failed' : outcome.outcome);
+    if (folded.length) await settleWake(folded, outcome, claim.run.id, at, succeeded, routeLost);
     // As on the tick path: a ledger write that fails is logged, it does not turn a wake that happened into a failed run.
     await options.proactive.spend.record({
       runId: claim.run.id,
@@ -1713,8 +1749,13 @@ export function createBrain(options: BrainOptions) {
     /** The exact same PI path for a 07:00/18:00 sweep or an owner-requested Check now. */
     runScheduled,
     async deferScheduledSlot(_slot: string, at: Date): Promise<boolean> {
+      if (!await claimableRoute()) return true;
       const currentSlots = await slots.status();
       return currentSlots.lastAt !== null && at.getTime() - Date.parse(currentSlots.lastAt) < MIN_WAKE_GAP_MS;
+    },
+    /** False while the route blocks claims; an owner's Check now is then refused before it claims a run. */
+    async canClaim(): Promise<boolean> {
+      return Boolean(await claimableRoute());
     },
     async enabled(signal: AbortSignal): Promise<boolean> {
       return brainEnabled(signal);
@@ -1743,7 +1784,7 @@ export function createBrain(options: BrainOptions) {
       if (nextWorkAt !== null && nextWorkAt <= current) nextWorkAt = null;
       running = calendarDiscovery.run({}, runTick, signal).then(async (tick): Promise<BrainTick> => {
         // Another wake may have replaced a later deadline; read the queue again so no event is lost. Blocked outcomes keep their own deadline.
-        if (!['off', 'paused', 'budget_exhausted', 'daily_cap', 'spaced', 'daily_budget', 'waiting'].includes(tick.outcome)) {
+        if (!['off', 'paused', 'budget_exhausted', 'daily_cap', 'spaced', 'daily_budget', 'waiting', 'route_blocked'].includes(tick.outcome)) {
           const due = await queue.nextDueAt().catch(() => null);
           if (due) wake(new Date(Math.max(due.getTime(), lastWakeAt + MIN_WAKE_GAP_MS)));
           const extraDue = await nextWatchDue(signal).catch(() => 'retry' as const);

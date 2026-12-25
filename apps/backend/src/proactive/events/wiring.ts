@@ -37,6 +37,8 @@ export interface EventConsumer {
     signal?: AbortSignal,
   ): Promise<void>;
   deferScheduledSlot?(slot: string, now: Date): Promise<boolean>;
+  /** False while new work may not be claimed, so a manual run is refused before it exists. */
+  canClaim?(): Promise<boolean>;
 }
 
 export interface EventPathOptions {
@@ -73,6 +75,7 @@ export interface EventPath {
   stop(): Promise<void>;
   runScheduled?: EventConsumer['runScheduled'];
   deferScheduledSlot?: EventConsumer['deferScheduledSlot'];
+  canClaim?: EventConsumer['canClaim'];
   /** Why events were late or dropped, from their stored scores. */
   explain: (query: EventExplainQuery) => Promise<DecisionExplanation[]>;
 }
@@ -182,6 +185,7 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
   });
   return {
     sink, outreach, runScheduled: pipeline.runScheduled, deferScheduledSlot: pipeline.deferScheduledSlot,
+    canClaim: pipeline.canClaim,
     explain: async (query) => {
       const now = options.now();
       const { schedule } = await options.store.settings.read();

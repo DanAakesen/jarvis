@@ -9,6 +9,7 @@ import type { ModelCatalogueService } from '../core/model-catalog.js';
 import { piModelOptions } from '../core/model-catalog.js';
 import { registerSettingsRoutes, type SettingsStore } from '../core/settings.js';
 import { PI_MODEL, PI_REASONING_EFFORT } from './definition.js';
+import { BRAIN_ROUTE_KEY } from './brain/route.js';
 import { createPiGateway } from './gateway.js';
 import type { PiActivationService } from './activation.js';
 import { createMemoryPiStore } from './store.js';
@@ -1237,6 +1238,45 @@ describe('HTTP /settings/pi contract, auth, fresh catalogue, and wire compatibil
     const genericBody = genericGet.json() as { settings: { roles: { chat: { model: string; reasoningEffort: string } } } };
     expect(genericBody.settings.roles.chat).toBeDefined();
 
+    await app.close();
+  });
+
+  it('refuses a version read before a route switch or rollback, even when the serving agent version did not change', async () => {
+    const ownerObjectId = 'owner-oid-1';
+    const { fetchImpl, state } = createFakeFoundry({ pinnedVersion: '4' });
+    const catalogue = makeCatalogueService(armCatalogue());
+    let route: string | undefined;
+    const app = Fastify();
+    app.decorate('ownerObjectId', ownerObjectId);
+    app.decorate('modelCatalogue', catalogue);
+    app.decorate('settingsStore', { ...createMemorySettingsStore(), readInternal: async (key: string) => key === BRAIN_ROUTE_KEY ? route : undefined });
+    app.decorate('piSettings', createPiSettingsService({
+      projectEndpoint: FOUNDRY_PROJECT_ENDPOINT, agentName: 'jarvis-pi', getToken: async () => 'token-1',
+      modelCatalogue: catalogue, fetch: fetchImpl, sleep: async () => {},
+    }));
+    app.addHook('preHandler', async (req) => { req.principal = { objectId: ownerObjectId, name: 'Test', issuer: 'test', scopes: [] }; });
+    registerSettingsRoutes(app);
+    const read = async () => (await app.inject({ method: 'GET', url: '/settings/pi' })).json() as { version: string };
+    const save = async (expectedVersion: string) => app.inject({
+      method: 'PATCH', url: '/settings/pi', payload: { model: 'gpt-6-luna', reasoningEffort: 'medium', expectedVersion },
+    });
+
+    const before = await read();
+    expect(before.version).toBe('4');
+    // A switch to direct and its rollback: the route is legacy again, at a newer epoch.
+    route = JSON.stringify({ route: 'legacy', epoch: 2 });
+    expect((await save(before.version)).statusCode).toBe(409);
+    expect(state.requests.filter((request) => request.method !== 'GET')).toHaveLength(0);
+
+    const after = await read();
+    expect(after.version).toBe('4.e2');
+    expect(isPiSettings(after)).toBe(true);
+    const saved = await save(after.version);
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json()).toMatchObject({ model: 'gpt-6-luna', version: '5.e2' });
+
+    route = 'not a route';
+    expect((await save('5.e2')).statusCode).toBe(503);
     await app.close();
   });
 

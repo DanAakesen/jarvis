@@ -32,6 +32,7 @@ import { memoryActionReceipts, memoryConversations, memoryVault, scriptedGateway
 import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
 import { MIN_WAKE_GAP_MS, createBrain, heldEventNotice, type BrainOptions } from './runner.js';
+import { createBrainRouteGate } from './route.js';
 import { parseMorningCheckIn, MAX_WAKE_EVENTS, actionRule, calendarTravelCheck, eventWakeScope, mailCalendarCheck, quietMailRule, workDeclinedRule } from './wake.js';
 import { readWakeSources } from './wake-sources.js';
 import { GoogleApiError, type GoogleApiClient } from '../../google/api-client.js';
@@ -80,6 +81,7 @@ function setup(options: {
   priority?: BrainOptions['priority'];
   readSnoozedIdentities?: BrainOptions['readSnoozedIdentities'];
   activePricingModel?: () => string | null;
+  route?: BrainOptions['route'];
 } = {}) {
   const clock = { t: new Date(options.start ?? '2026-11-16T10:00:00Z') };
   const now = () => clock.t;
@@ -121,6 +123,7 @@ function setup(options: {
     ...(options.readXWatchlist ? { readXWatchlist: options.readXWatchlist } : {}),
     ...(options.wasLiveSourceTextPresented ? { wasLiveSourceTextPresented: options.wasLiveSourceTextPresented } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
+    ...(options.route ? { route: options.route } : {}),
   });
   const ready = (async () => {
     await piStore.writeBrainSwitch(owner, options.enabled ?? true, now(), signal());
@@ -213,6 +216,50 @@ it('keeps morning prose even with an opening brace, and never delivers a private
   }
   expect(parseMorningCheckIn('{"log":"Private decision"}')).toEqual({ text: '' });
   expect(parseMorningCheckIn('{"title":"Today","log":"Private')).toEqual({ text: '' });
+});
+
+describe('the brain route fence', () => {
+  const moved = (route: string, epoch: number) => JSON.stringify({ route, epoch });
+
+  it('claims nothing while the stored route is one this build cannot run: no tick wake, a skipped look, no slot taken', async () => {
+    const route = createBrainRouteGate({ readInternal: async () => moved('direct', 1) }, ['legacy']);
+    const t = setup({ route });
+    await t.enqueue(failedReminder);
+    await expect(t.tick()).resolves.toMatchObject({ outcome: 'route_blocked', claimed: 0 });
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T12:00', now: t.now() }))!, signal());
+    expect(await t.proactive.runs.latest()).toMatchObject({ status: 'skipped', reason: 'route_blocked' });
+    await expect(t.brain.deferScheduledSlot('2026-11-16T18:00', t.now())).resolves.toBe(true);
+    await expect(t.brain.canClaim()).resolves.toBe(false);
+    expect(t.gateway.wakes).toEqual([]);
+    expect(await t.queue.claim(t.now(), 10, 60_000)).toEqual([expect.objectContaining({ attempts: 1 })]);
+  });
+
+  it('ends a running wake\'s authority when the route moves: no write, and its event goes back at no attempt cost', async () => {
+    let stored: string | undefined;
+    const route = createBrainRouteGate({ readInternal: async () => stored }, ['legacy']);
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    const externalWrite = vi.fn();
+    const door = await durableDoor(receipts, externalWrite);
+    let answer: { outcome?: string } | undefined;
+    try {
+      const t = setup({ route, receipts, decide: async ({ run, body }) => {
+        // A switch and its rollback both happen while the model is thinking: same route, newer epoch.
+        stored = moved('legacy', 2);
+        answer = await door.rename(run.runId, 'Weekly sync', run.holdsLease);
+        return { text: JSON.stringify({ quiet: Object.fromEntries([...body.matchAll(/^- ([\da-f-]{36}) \|/gmu)].map(m => [m[1], 'no_action'])) }) };
+      } });
+      await t.enqueue(failedReminder);
+      await t.tick();
+      expect(answer).toMatchObject({ outcome: 'refused' });
+      expect(externalWrite).not.toHaveBeenCalled();
+      expect(receipts.pending()).toEqual([]);
+      expect(sentToDan(t)).toHaveLength(0);
+      // The model said quiet, but its route no longer owned the decision: the event is open at once, with no attempt spent.
+      expect(await t.queue.claim(t.now(), 10, 60_000)).toEqual([expect.objectContaining({ attempts: 1 })]);
+    } finally {
+      await door.close();
+    }
+  });
 });
 
 describe('autonomous durable action receipts', () => {

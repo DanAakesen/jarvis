@@ -57,6 +57,8 @@ export interface ProactiveRouteOptions {
   registerItemDetail: boolean;
   now: () => Date;
   run?: (claim: { run: RunSummary; generation: number }, signal?: AbortSignal) => Promise<void>;
+  /** False while PI's route blocks new work; a manual run is then refused before it claims anything. */
+  canRun?: () => Promise<boolean>;
   worstCaseDkk?: () => number | null | Promise<number | null>;
   /** Present when the event-driven path is on. */
   outreach?: OutreachStore;
@@ -532,7 +534,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
           options.store.runs.countManualSince(copenhagenDayStart(now)),
         ]);
         if (recent > 0 || today >= 6) return reply.code(429).send({ error: 'rate_limited' });
-        if (!options.run) return reply.code(503).send({ error: 'not_available' });
+        if (!options.run || options.canRun && !await options.canRun()) return reply.code(503).send({ error: 'not_available' });
         const claim = await options.store.runs.claim({ trigger: 'manual', slot: null, now });
         if (!claim) {
           const latest = await options.store.runs.running(now);
