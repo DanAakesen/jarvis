@@ -4,8 +4,10 @@ import { RELEASED_RUN_REASON } from './types.js';
 
 const FIRST_RETRY_MS = 1_000;
 const MAX_RETRY_MS = 30_000;
-/** Well inside the shutdown deadline, for a database that does not answer. */
+/** Every wait open this long after the first close ends then, well inside the shutdown deadline. */
 const CLOSE_WAIT_MS = 2_000;
+/** A release that comes after that is still waited for, until this long after the first close at the latest. */
+const LAST_WAIT_MS = 4_000;
 
 export interface ReleasedRunsOptions {
   runs: Pick<ProactiveStore['runs'], 'finish'>;
@@ -27,6 +29,7 @@ export function createReleasedRuns(options: ReleasedRunsOptions) {
   let wait = FIRST_RETRY_MS;
   let closing = false;
   let closeWait: Promise<void> | undefined;
+  let waitsOver = false;
 
   async function writeOne(id: string, generation: number) {
     // Once closing there is no later retry, so a refused write is made once more at once.
@@ -53,19 +56,34 @@ export function createReleasedRuns(options: ReleasedRunsOptions) {
   function flush(): Promise<void> {
     if (!pending.size) return Promise.resolve();
     return new Promise<void>((resolve) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
       const done = () => {
-        clearTimeout(timer);
         waiting.delete(done);
         resolve();
       };
       waiting.add(done);
-      // Once closing, a database that never answers may not hold the close.
-      if (closing) {
-        timer = setTimeout(done, CLOSE_WAIT_MS);
-        timer.unref();
-      }
       void write().then(done);
+      if (waitsOver) done();
+    });
+  }
+
+  function endWaits() {
+    for (const done of waiting) done();
+  }
+
+  /**
+   * The first close starts both deadlines. Waits share them whenever they began, so a database that never answers
+   * holds the shutdown no longer, however late a release or another close comes.
+   */
+  function startDeadlines(): Promise<void> {
+    setTimeout(() => {
+      waitsOver = true;
+      endWaits();
+    }, LAST_WAIT_MS).unref();
+    return new Promise<void>((resolve) => {
+      setTimeout(() => {
+        endWaits();
+        resolve();
+      }, CLOSE_WAIT_MS).unref();
     });
   }
 
@@ -99,13 +117,13 @@ export function createReleasedRuns(options: ReleasedRunsOptions) {
     /**
      * One more write while the database is still open, and no retries after it. Call it before waiting for anything that may
      * itself be waiting on an older write, which may never answer: those waits end with this one. Each call writes what is
-     * still pending, and all calls together hold the shutdown for one close wait at most. Never rejects.
+     * still pending; the returned promise resolves no later than the first call's close wait. Never rejects.
      */
     close(): Promise<void> {
       closing = true;
       clearTimeout(retry);
       const older = [...waiting];
-      closeWait ??= new Promise<void>((resolve) => { setTimeout(resolve, CLOSE_WAIT_MS).unref(); });
+      closeWait ??= startDeadlines();
       return Promise.race([flush().then(() => { for (const done of older) done(); }), closeWait]);
     },
   };

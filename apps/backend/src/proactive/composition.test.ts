@@ -71,25 +71,42 @@ async function buildHeldBrain(
     conversations: memoryConversations().store, ownerObjectId: OWNER, push: () => {}, announce: () => {}, now,
   });
   const gateway = scriptedGateway(async () => ({ text: '{"message":"Good morning.","quiet":{}}' }));
+  let brain: ReturnType<typeof holdWhileRehearsing> | undefined;
   registerProactive(app as never, {
     enabled: true, ownerObjectId: OWNER, store, now,
-    brain: (queue) => holdWhileRehearsing(createBrain({
+    brain: (queue) => (brain = holdWhileRehearsing(createBrain({
       queue, gateway, proactive: store, piStore, comms,
       decisionLog: createDecisionLog({ area: createPiArea({ vault: memoryVault() }) }), owner: OWNER, timeZone: 'Europe/Copenhagen', now,
       route: createBrainRouteGate({ readInternal: readRoute }, ['legacy']),
-    }), () => false),
+    }), () => false)),
   });
   // `index.ts` registers the database's close after this composition; Fastify runs close hooks last registered first.
   const database = { closed: false };
   app.addHook('onClose', async () => { database.closed = true; });
   await app.ready();
-  const checkNow = () => app.inject({ method: 'POST', url: '/proactive/runs' });
+  const checkNow = () => app.inject({ method: 'POST', url: '/proactive/runs', headers: { authorization: 'Bearer owner.test.token' } });
   const manualRuns = async () => (await store.runs.list(10)).filter((run) => run.trigger === 'manual');
-  return { app, store, checkNow, manualRuns, database, wakes: gateway.wakes };
+  return { app, store, checkNow, manualRuns, database, wakes: gateway.wakes, brainBusy: () => brain?.busy };
+}
+
+const realTimeout = setTimeout; // taken before any test fakes the clock
+
+/** Unlike `vi.waitFor`, which moves a faked clock on every poll, this leaves the clock where the test put it. */
+async function until(check: () => unknown) {
+  const giveUp = Date.now() + 10_000;
+  for (;;) {
+    try {
+      await check();
+      return;
+    } catch (error) {
+      if (Date.now() > giveUp) throw error;
+    }
+    await new Promise((resolve) => realTimeout(resolve, 10));
+  }
 }
 
 /** Past PI's minimum gap, with the next check's run unable to read the route after the claim. */
-async function blockedNextCheck(intoInterval = 0) {
+async function blockedNextCheck(intoInterval = 0, app = bareApp()) {
   const clock = { time: SLOT_TIME.getTime() };
   let reads = 0;
   let failingRead = 0;
@@ -97,8 +114,9 @@ async function blockedNextCheck(intoInterval = 0) {
     reads += 1;
     if (reads === failingRead) throw new Error('database unavailable');
     return undefined;
-  }, () => new Date(clock.time));
-  await vi.waitFor(async () => expect(await built.store.runs.latest()).toMatchObject({ slot: '2026-11-16T07:00', status: 'done' }));
+  }, () => new Date(clock.time), undefined, app);
+  await until(async () => expect(await built.store.runs.latest()).toMatchObject({ slot: '2026-11-16T07:00', status: 'done' }));
+  await until(() => expect(built.brainBusy()).toBe(false)); // the next tick writes no release while the sweep's run is in flight
   clock.time += 60 * 60_000; // past PI's minimum gap after the morning sweep
   if (intoInterval) await vi.advanceTimersByTimeAsync(intoInterval); // into the scheduler's 30 s interval
   failingRead = reads + 2;
@@ -109,8 +127,8 @@ async function blockedNextCheck(intoInterval = 0) {
  * Check now whose run cannot read the route after the claim, while neither the run nor the route can write its release.
  * `recover` is the database answering again.
  */
-async function lostRelease(intoInterval = 0) {
-  const built = await blockedNextCheck(intoInterval);
+async function lostRelease(intoInterval = 0, app = bareApp()) {
+  const built = await blockedNextCheck(intoInterval, app);
   const { store, checkNow, manualRuns, wakes } = built;
   const write = store.runs.finish.bind(store.runs);
   const database = { up: false, write };
@@ -120,7 +138,7 @@ async function lostRelease(intoInterval = 0) {
   });
   const wakesBefore = wakes.length;
   expect((await checkNow()).statusCode).toBe(202);
-  await vi.waitFor(() => expect(finish).toHaveBeenCalledTimes(2)); // the run's own write, then the route's
+  await until(() => expect(finish).toHaveBeenCalledTimes(2)); // the run's own write, then the route's
   expect(wakes).toHaveLength(wakesBefore);
   const [refused] = await manualRuns();
   expect(refused).toMatchObject({ status: 'running' });
@@ -136,12 +154,13 @@ function beginShutdown(app: unknown) {
   return state;
 }
 
-/** The real app, where the reply notification pass ahead of the scheduler in the shutdown never ends. */
-function appStuckElsewhere() {
+/** The real app, where the reply notification pass ahead of the scheduler in the shutdown takes `stop`, by default for ever. */
+function appStuckElsewhere(stop = () => unanswered<void>()) {
   const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
   const output = new Writable({ write(_chunk, _encoding, done) { done(); } });
   return buildApp(config, createLogger(config, undefined, output), {
-    replyNotificationWorker: { notify() {}, runOnce: async () => 0, start() {}, stop: () => unanswered<void>() },
+    auth: async () => ({ objectId: OWNER, tenantId: OWNER, displayName: 'Owner' }),
+    replyNotificationWorker: { notify() {}, runOnce: async () => 0, start() {}, stop },
   }) as unknown as FastifyInstance;
 }
 
@@ -211,7 +230,7 @@ describe('proactive composition: a release the database did not take', () => {
         finish.mockImplementation(() => new Promise<boolean>(() => {}));
       }
       const closing = app.close();
-      await vi.waitFor(() => expect(finish.mock.calls.length).toBeGreaterThan(2));
+      await until(() => expect(finish.mock.calls.length).toBeGreaterThan(2));
       await vi.advanceTimersByTimeAsync(2_000);
       await closing;
       expect(await manualRuns()).toEqual([expect.objectContaining({ status })]);
@@ -220,7 +239,11 @@ describe('proactive composition: a release the database did not take', () => {
     }
   });
 
-  it('waits for a Check now that releases long after the shutdown began', async () => {
+  it.each([
+    ['long after the shutdown began and the write is answered', 3_000, true, { status: 'skipped', reason: 'route_blocked' }],
+    ['long after the shutdown began and the write is never answered', 3_000, false, { status: 'running' }],
+    ['after every release wait has ended', 4_200, false, { status: 'running' }],
+  ])('drains when a Check now releases %s', async (_name, releasedAt, answers, row) => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
       const clock = { time: SLOT_TIME.getTime() };
@@ -232,12 +255,13 @@ describe('proactive composition: a release the database did not take', () => {
         reads += 1;
         return reads === heldRead ? held : undefined;
       }, () => new Date(clock.time));
-      await vi.waitFor(async () => expect(await store.runs.latest()).toMatchObject({ status: 'done' }));
+      await until(async () => expect(await store.runs.latest()).toMatchObject({ status: 'done' }));
       clock.time += 60 * 60_000;
       const write = store.runs.finish.bind(store.runs);
-      // The run's own write is refused; the route's is answered, but not at once.
+      // The run's own write is refused; the route's is not answered at once, if at all.
       const finish = vi.spyOn(store.runs, 'finish')
         .mockImplementation(async (...args) => {
+          if (!answers) return unanswered();
           await new Promise((resolve) => setTimeout(resolve, 100));
           if (database.closed) throw new Error('connection closed');
           return write(...args);
@@ -245,14 +269,14 @@ describe('proactive composition: a release the database did not take', () => {
         .mockRejectedValueOnce(new Error('database unavailable'));
       heldRead = reads + 2;
       expect((await checkNow()).statusCode).toBe(202);
-      await vi.waitFor(() => expect(reads).toBe(heldRead));
-      const closing = app.close();
-      await vi.advanceTimersByTimeAsync(3_000);
+      await until(() => expect(reads).toBe(heldRead));
+      const stopping = beginShutdown(app);
+      await vi.advanceTimersByTimeAsync(releasedAt);
       fail(new Error('database unavailable'));
-      await vi.waitFor(() => expect(finish).toHaveBeenCalledTimes(2));
-      await vi.advanceTimersByTimeAsync(2_000);
-      await closing;
-      expect(await manualRuns()).toEqual([expect.objectContaining({ status: 'skipped', reason: 'route_blocked' })]);
+      await until(() => expect(finish).toHaveBeenCalledTimes(2));
+      await vi.advanceTimersByTimeAsync(4_500 - releasedAt); // 4.5 s of the 5 s the shutdown has
+      expect(stopping.outcome).toBe('stopped');
+      expect(await manualRuns()).toEqual([expect.objectContaining(row)]);
     } finally {
       vi.useRealTimers();
     }
@@ -335,7 +359,7 @@ describe('proactive composition: a restart while a release write is never answer
       };
     }, makeApp());
     database = built.database;
-    await vi.waitFor(() => expect(writes).toBe(2));
+    await until(() => expect(writes).toBe(2));
     const stopping = beginShutdown(built.app);
     await vi.advanceTimersByTimeAsync(4_999);
     expect(await built.store.runs.latest()).toMatchObject({ status: 'skipped', reason: 'route_blocked' });
@@ -355,7 +379,7 @@ describe('proactive composition: a restart while a release write is never answer
       finish.mockImplementationOnce(() => answer === 'refused' ? Promise.reject(new Error('database unavailable')) : unanswered());
     }
     expect((await checkNow()).statusCode).toBe(202);
-    await vi.waitFor(() => expect(finish).toHaveBeenCalledTimes(2));
+    await until(() => expect(finish).toHaveBeenCalledTimes(2));
     const stopping = beginShutdown(app);
     await vi.advanceTimersByTimeAsync(4_999);
     expect(stopping.outcome).toBe('stopped');
@@ -387,12 +411,28 @@ describe('proactive composition: a restart while a release write is never answer
     expect(wakes).toEqual([]);
   });
 
+  it('ends every wait at one deadline when no write is answered, also with a close just before it', async () => {
+    // The scheduler, and so its own close, is reached 1,999 ms into the shutdown; a tick fires before that.
+    const app = appStuckElsewhere(() => new Promise<void>((resolve) => { setTimeout(resolve, 1_999); }));
+    const { checkNow, manualRuns, finish } = await lostRelease(29_000, app);
+    finish.mockImplementation(() => unanswered());
+    const waiting = checkNow().then((response) => response.statusCode);
+    await until(() => expect(finish).toHaveBeenCalledTimes(3));
+    const stopping = beginShutdown(app);
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(finish).toHaveBeenCalledTimes(5); // the first close's write and the tick's
+    await vi.advanceTimersByTimeAsync(501);
+    expect(stopping.outcome).toBe('stopped');
+    expect(await waiting).toBe(409);
+    expect(await manualRuns()).toEqual([expect.objectContaining({ status: 'running' })]);
+  });
+
   it('answers a check still waiting on that write, and claims nothing for it', async () => {
     const { app, store, checkNow, manualRuns, finish, recover } = await lostRelease();
     recover();
     finish.mockImplementationOnce(() => unanswered());
     const waiting = checkNow().then((response) => response.statusCode);
-    await vi.waitFor(() => expect(finish).toHaveBeenCalledTimes(3));
+    await until(() => expect(finish).toHaveBeenCalledTimes(3));
     const stopping = beginShutdown(app);
     await vi.advanceTimersByTimeAsync(4_999);
     expect(stopping.outcome).toBe('stopped');
