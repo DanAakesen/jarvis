@@ -425,7 +425,7 @@ struct JarvisCameraScreen: View {
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
         }
-        .background(design.palette.surfaceSunken.ignoresSafeArea())
+        .background(design.palette.surfaceSunken.ignoresSafeArea()) // design-guard: allow opaqueSurfaceFill — camera ground under live media
         .jarvisMotion(.fast, value: model.phase)
         .task { await model.start() }
         .onAppear {
@@ -462,7 +462,7 @@ struct JarvisCameraScreen: View {
             livePicture.transition(.opacity)
         case .captured:
             ZStack {
-                design.palette.surfaceSunken
+                design.palette.surfaceSunken // design-guard: allow opaqueSurfaceFill — letterbox of a taken photo
                 if let image = model.preview {
                     JarvisFilledPicture(image: image)
                 }
@@ -497,7 +497,7 @@ struct JarvisCameraScreen: View {
 
     private func problemBackdrop(systemImage: String, title: String, message: String?) -> some View {
         ZStack {
-            design.palette.surfaceSunken
+            design.palette.surfaceSunken // design-guard: allow opaqueSurfaceFill — camera ground while there is no picture
             JarvisPictureMessage(systemImage: systemImage, title: title, message: message)
         }
         .transition(.opacity)
@@ -751,7 +751,7 @@ struct JarvisCameraScreen: View {
             }
         }
         .frame(width: JarvisCameraMetrics.flashMenuWidth)
-        .background(design.palette.surfaceRaised, in: shape)
+        .background(design.palette.surfaceRaised, in: shape) // design-guard: allow opaqueSurfaceFill — menu over live camera; a backdrop crop would cut a hole in the picture
         .overlay { shape.strokeBorder(design.palette.lineStrong, lineWidth: JarvisPictureMetrics.ringWidth) }
         .shadow(color: Color.black.opacity(JarvisCameraMetrics.flashMenuShadowOpacity),
                 radius: JarvisCameraMetrics.flashMenuShadowRadius)

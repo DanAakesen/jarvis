@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace Jarvis.PcHost.Core;
 
 public enum WindowPointAction
@@ -21,7 +23,9 @@ public sealed record WindowCaptureFrame(
     int WindowHeight,
     int Width,
     int Height,
-    byte[] Png);
+    byte[] Png,
+    WindowIdentity Identity = default,
+    Func<bool>? SameTabs = null);
 
 public sealed record WindowCaptureResult(
     string SnapshotId,
@@ -33,7 +37,24 @@ public sealed record WindowCaptureResult(
 public interface IWindowCaptureProvider
 {
     WindowCaptureFrame? Capture(CancellationToken cancellationToken);
-    void ActAt(WindowCaptureFrame frame, int x, int y, WindowPointAction action, CancellationToken cancellationToken);
+    void ActAt(WindowCaptureFrame frame, int x, int y, WindowPointAction action, CancellationToken cancellationToken,
+        Action? stillTargeted = null);
+}
+
+// What point input reads and moves on the desktop right before it is sent.
+internal interface IPointDesktop
+{
+    IntPtr Foreground { get; }
+    WindowIdentity? Identify(IntPtr handle);
+    (int Left, int Top, int Width, int Height)? Bounds(IntPtr handle);
+    bool MoveCursor(int x, int y);
+    (int X, int Y)? Cursor();
+    // The window that takes mouse input at this point, which may be a control inside another window.
+    IntPtr WindowAt(int x, int y);
+    IntPtr Root(IntPtr handle);
+    IntPtr Owner(IntPtr handle);
+    string ClassName(IntPtr handle);
+    uint Thread(IntPtr handle);
 }
 
 public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
@@ -66,12 +87,17 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         }
     }
 
+    internal void InvalidateSnapshot() => _snapshot = null;
+
+    internal WindowIdentity? SnapshotIdentity => _snapshot?.Frame.Identity;
+
     public void ActAt(
         string snapshotId,
         int x,
         int y,
         WindowPointAction action,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action? stillTargeted = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var snapshot = _snapshot;
@@ -84,7 +110,94 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
             throw new WindowCaptureRefusedException("not_allowed");
 
         _snapshot = null;
-        provider.ActAt(snapshot.Frame, x, y, action, cancellationToken);
+        provider.ActAt(snapshot.Frame, x, y, action, cancellationToken, stillTargeted);
+    }
+
+    // The tabs are held before the picture is taken and read again right after it, so a picture taken while they
+    // changed takes no input, even once they have changed back. Looking at it is still allowed.
+    internal static Func<bool>? PictureWithTabs(Func<Func<bool>?> holdTabs, Action takePicture)
+    {
+        var sameTabs = holdTabs();
+        takePicture();
+        return sameTabs?.Invoke() == false ? () => false : sameTabs;
+    }
+
+    // The sensitive-field check is slow, so focus and the window are read after it, right before the input.
+    internal static (int X, int Y) ScreenPoint(
+        WindowCaptureFrame frame,
+        int x,
+        int y,
+        Func<bool> sensitive,
+        Func<IntPtr> foreground,
+        Func<IntPtr, WindowIdentity?> identify,
+        Func<IntPtr, (int Left, int Top, int Width, int Height)?> bounds)
+    {
+        if (sensitive()) throw new WindowCaptureRefusedException("blocked");
+        RequireInPlace(frame, foreground, identify, bounds);
+        return (frame.Left + Math.Min(frame.WindowWidth - 1, (int)((x + 0.5) * frame.WindowWidth / frame.Width)),
+            frame.Top + Math.Min(frame.WindowHeight - 1, (int)((y + 0.5) * frame.WindowHeight / frame.Height)));
+    }
+
+    internal static void SendAt(
+        WindowCaptureFrame frame,
+        int x,
+        int y,
+        Func<bool> sensitive,
+        IPointDesktop desktop,
+        Action send,
+        CancellationToken cancellationToken,
+        Action? stillTargeted = null)
+    {
+        var point = ScreenPoint(frame, x, y, sensitive,
+            () => desktop.Foreground, desktop.Identify, desktop.Bounds);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!desktop.MoveCursor(point.X, point.Y)) throw new WindowCaptureRefusedException("failed");
+        // Reading the tabs takes longer than the window checks below, so it comes before them.
+        if (frame.SameTabs?.Invoke() == false) throw new WindowCaptureRefusedException("stale");
+        // Hovering can itself raise another window, and Dan can stop the command while the pointer moves.
+        var target = RequireInPlace(frame, () => desktop.Foreground, desktop.Identify, desktop.Bounds);
+        RequireUnderPointer(target, point, desktop);
+        stillTargeted?.Invoke();
+        cancellationToken.ThrowIfCancellationRequested();
+        send();
+    }
+
+    // Input goes to whatever is under the pointer, not to the window in front: a notification can cover that
+    // window, and Dan can move the mouse. Scaling between screens can shift the pointer by a pixel or two.
+    private static void RequireUnderPointer(IntPtr target, (int X, int Y) point, IPointDesktop desktop)
+    {
+        if (desktop.Cursor() is not { } cursor ||
+            Math.Abs(cursor.X - point.X) > 2 || Math.Abs(cursor.Y - point.Y) > 2 ||
+            !IsPartOf(desktop.WindowAt(cursor.X, cursor.Y), target, desktop))
+            throw new WindowCaptureRefusedException("stale");
+    }
+
+    // The window itself, a control in it, or a popup, list or menu it shows.
+    private static bool IsPartOf(IntPtr hit, IntPtr target, IPointDesktop desktop)
+    {
+        var top = desktop.Root(hit);
+        // Win32 menus and combo box lists are not always owned by their window.
+        if (top != IntPtr.Zero && desktop.ClassName(top) is "#32768" or "ComboLBox" &&
+            desktop.Thread(top) == desktop.Thread(target))
+            return true;
+        for (var depth = 0; top != IntPtr.Zero && depth < 8; depth++, top = desktop.Root(desktop.Owner(top)))
+            if (top == target) return true;
+        return false;
+    }
+
+    private static IntPtr RequireInPlace(
+        WindowCaptureFrame frame,
+        Func<IntPtr> foreground,
+        Func<IntPtr, WindowIdentity?> identify,
+        Func<IntPtr, (int Left, int Top, int Width, int Height)?> bounds)
+    {
+        if (!long.TryParse(frame.WindowId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var windowId))
+            throw new WindowCaptureRefusedException("stale");
+        var handle = new IntPtr(windowId);
+        if (!frame.Identity.IsVerifiable || foreground() != handle || identify(handle) != frame.Identity ||
+            bounds(handle) != (frame.Left, frame.Top, frame.WindowWidth, frame.WindowHeight))
+            throw new WindowCaptureRefusedException("stale");
+        return handle;
     }
 
     private static bool IsValidFrame(WindowCaptureFrame frame) =>

@@ -248,7 +248,7 @@ struct JarvisNoteToolListSheet: View {
                 .foregroundStyle(palette.inkMuted).frame(width: NoteSpace.s6).accessibilityHidden(true)
             Text(tool.title).font(JarvisFont.font(size: 14)).foregroundStyle(palette.ink)
         }
-        .listRowBackground(palette.surface)
+        .listRowBackground(Rectangle().fill(JarvisSurfaceStyle(color: palette.surface)))
         .listRowSeparatorTint(palette.line)
     }
 }

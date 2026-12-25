@@ -10,7 +10,88 @@ assert SPEC.loader
 SPEC.loader.exec_module(guard)
 
 
+APP = Path(__file__).resolve().parents[2] / "apps/ios/Jarvis"
+
+
 class DesignGuardTests(unittest.TestCase):
+    def test_floating_panels_keep_the_shared_backdrop_ground(self):
+        # A panel above the navigation that paints its own surface hides the personal backdrop.
+        for name, start, ground in (
+            ("JarvisControls.swift", "struct JarvisDockSurface", "JarvisFloatingFill("),
+            ("JarvisControls.swift", "struct JarvisFloatingSurface", "JarvisFloatingFill("),
+            ("JarvisControls.swift", "private struct JarvisSelectionRow", ".jarvisFloatingBackdrop("),
+            ("JarvisDesignComponents.swift", "struct JarvisToast", "JarvisFloatingFill("),
+            ("JarvisSearchResults.swift", "struct JarvisSearchResultsOverlay", "JarvisFloatingFill("),
+            ("VoiceScreen.swift", "private var controls: some View", "JarvisFloatingFill("),
+            ("WorkspacesView.swift", "private var searchField", ".jarvisFloatingBackdrop("),
+            ("JarvisControls.swift", "struct JarvisTabStrip", ".jarvisFloatingBackdrop("),
+            ("JarvisDesignComponents.swift", "struct JarvisPanelBackground", "JarvisFloatingFill("),
+            ("JarvisDesignComponents.swift", "struct JarvisStatusBanner", "JarvisFloatingFill("),
+            ("JarvisCalendarPage.swift", "private func draftsBanner", "isFloating: true"),
+            ("JarvisDictateCapture.swift", "struct JarvisDictateStatus", "isFloating: true"),
+            ("JarvisChatScreen.swift", "private var nowBar", "JarvisFloatingFill("),
+            # Over live video the ground stays plain: a wallpaper crop would cut a hole in the picture.
+            ("JarvisDesignSystem.swift", "struct JarvisFloatingFill", "!floatsOverPicture"),
+            # Over a backdrop the ground mixes like a card: surfaceRaised there washes the backdrop out.
+            ("JarvisDesignSystem.swift", "struct JarvisFloatingFill",
+             "(color ?? design.palette.surface).opacity(surfaceOpacity)"),
+            ("VoiceControlViews.swift", "struct VoiceFooter", r".environment(\.jarvisFloatsOverPicture, isOnPicture)"),
+            # Cards, menus, notices and dragged chips over content hide it, but follow the backdrop.
+            ("JarvisControls.swift", "struct JarvisGlassBackground", "JarvisFloatingFill(shape: outline"),
+            ("JarvisDesignSystem.swift", "func jarvisMenuSurface()", "JarvisFloatingFill("),
+            ("JarvisComposerPlusMenu.swift", "struct JarvisComposerPlusMenu", ".jarvisMenuSurface()"),
+            ("JarvisQuickActions.swift", "private var popoverContent", ".jarvisMenuSurface()"),
+            ("VoiceControlViews.swift", "private struct VoiceAddButton", ".jarvisMenuSurface()"),
+            ("JarvisAppShell.swift", "struct JarvisLiftedPage", "JarvisFloatingFill("),
+            ("VoiceStageViews.swift", "struct VoiceMessageBox", "JarvisFloatingFill("),
+            ("JarvisCalendarEditorView.swift", "struct JarvisCalendarEditorBox", "JarvisFloatingFill("),
+            # In-page fills that the screen rule cannot see, because they sit in shared components or a variable.
+            ("JarvisControls.swift", "private struct JarvisSelectionLens",
+             "JarvisSurfaceStyle(color: palette.surfaceRaised)"),
+            ("JarvisDesignComponents.swift", "struct JarvisStatusBanner",
+             "JarvisSurfaceStyle(color: palette.surfaceRaised)"),
+            ("JarvisTaskSwipe.swift", "private func button(", "JarvisSurfaceStyle(color: fill"),
+        ):
+            with self.subTest(panel=start):
+                source = (APP / name).read_text(encoding="utf-8")
+                body = source[source.index(start):]
+                end = body.find("\n}\n")
+                self.assertIn(ground, body[:end] if end >= 0 else body)
+
+    def test_calendar_event_fills_let_the_backdrop_through(self):
+        # A tinted event mixed with the opaque surface hides the personal backdrop.
+        for name, start, ground in (
+            ("JarvisCalendarAgenda.swift", "private func allDayChip", "JarvisSurfaceStyle("),
+            ("JarvisCalendarChip.swift", "private func ground(", "JarvisSurfaceStyle("),
+            ("JarvisCalendarChip.swift", "private func ground(", "JarvisFloatingFill(shape: shape, color: tinted)"),
+        ):
+            with self.subTest(fill=start, ground=ground):
+                source = (APP / name).read_text(encoding="utf-8")
+                body = source[source.index(start):]
+                self.assertIn(ground, body[:body.index("\n    }\n")])
+
+    def test_seeded_opaque_surface_fill_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text(
+                "card.background(palette.surface, in: shape)\n"
+                "shape.fill(design.palette.surfaceRaised)\n"
+                "menu.presentationBackground(isOn ? design.palette.surfaceRaised : .clear)\n"
+                ".background {\n    design.palette.page\n}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["opaqueSurfaceFill"], 4)
+            file.write_text(
+                "shape.fill(JarvisSurfaceStyle(color: palette.surface))\n"
+                "shape.fill(design.palette.surfaceRaised.opacity(0.82))\n"
+                "colour.mix(with: palette.surface, by: 0.5)\n"
+                "design.palette.surfaceSunken // design-guard: allow opaqueSurfaceFill — live video\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(guard.scan(root), {})
+
     def test_seeded_glass_violation_fails(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

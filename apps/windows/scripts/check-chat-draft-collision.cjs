@@ -19,7 +19,7 @@ const check = async()=>{
  const tick=ms=>new Promise(r=>setTimeout(r,ms));
  let S,chat,feed,event,root;
  const posts=[];
- const newServer=name=>({name,draft:{text:D,revision:1},messages:[],active:null,seq:100,queue:null,started:Date.now(),sentRevision:0,sentMessageId:null,sentSession:'here',refusal:null,lose:false});
+ const newServer=name=>({name,draft:{text:D,revision:1},messages:[],active:null,seq:100,queue:null,started:Date.now(),sentRevision:0,sentMessageId:null,sentSession:'here',refusal:null,lose:false,saves:[]});
  const row=(role,text)=>({id:String(++S.seq),role,text,at:new Date().toISOString()});
  const log=(device,real,kind,text,rev,status,id,consumed)=>posts.push({scn:S.name,device:(device==='windows'?'Windows':device)+(real?' (real hook)':' (simulated)'),kind,id:id??'-',text,rev:rev??'-',status,consumed:!!consumed});
  // Backend addMessage: the message is saved first, then the draft is consumed only when its revision still matches.
@@ -137,21 +137,16 @@ const check = async()=>{
  await tick(60);
  if(S.draft.text!==D||S.draft.revision!==1||chat.state.draft!==D)throw Error('A: the shared draft left before the phone POST was accepted');
  if(count('A enter-first',p=>p.status==='409')!==1)throw Error('A: the phone did not queue exactly once');
+ // One Enter adds the draft to the visible reply. The phone's queued POST is invisible to Windows; the server accepts exactly one of
+ // the two for this draft revision, and refuses the phone's queued turn with draft_already_sent.
  await enter();
- if(count('A enter-first',p=>p.device.startsWith('Windows'))!==0)throw Error('A: ordinary Enter posted during a reply: '+JSON.stringify(posts.filter(p=>p.scn==='A enter-first')));
- if(!chat.error.startsWith('A reply is still running')||/another device|waits/i.test(chat.error))throw Error('A: no truthful refusal: '+chat.error);
- if(chat.state.draft!==D||S.draft.revision!==1)throw Error('A: the refused Enter changed the draft');
- // Only Dan's explicit choice of the exact visible reply steers it. The phone's queued POST is invisible to Windows; the server now
- // accepts exactly one of the two for this draft revision, and refuses the phone's queued turn with draft_already_sent.
- chat.steerReply(chat.runningTurn.id);
- await tick(250);
- if(count('A enter-first',p=>p.device.startsWith('Windows')&&p.kind==='steer'&&p.status==='accepted')!==1)throw Error('A: the explicit steer did not post once: error="'+chat.error+'" posts='+JSON.stringify(posts.filter(p=>p.scn==='A enter-first')));
- if(chat.state.draft!==''||S.draft.revision!==2)throw Error('A: the accepted steer did not consume the draft');
+ if(count('A enter-first',p=>p.device.startsWith('Windows')&&p.kind==='steer'&&p.status==='accepted')!==1||count('A enter-first',p=>p.device.startsWith('Windows'))!==1)throw Error('A: Enter did not add to the reply once: error="'+chat.error+'" posts='+JSON.stringify(posts.filter(p=>p.scn==='A enter-first')));
+ if(chat.state.draft!==''||S.draft.revision!==2)throw Error('A: the accepted follow-up did not consume the draft');
  finish();phone.flush();
  await tick(100);
  if(accepted('A enter-first',D)!==1||count('A enter-first',p=>p.device==='iPhone (simulated)'&&p.status==='409 draft_already_sent')!==1)throw Error('A: expected one acceptance and the phone\'s queued turn refused: '+JSON.stringify(posts.filter(p=>p.scn==='A enter-first')));
  await step('A');
- out.push('A: ordinary Enter while the phone\'s POST is queued: 0 Windows POSTs, the draft and the notice stay. Only the explicit "Steer this reply" posted (1 steer, accepted); the phone\'s queued turn for the same revision was then refused with draft_already_sent: 1 accepted.');
+ out.push('A: Enter while the phone\'s POST is queued added the draft to the running reply once; the phone\'s queued turn for the same revision was then refused with draft_already_sent: 1 accepted.');
 
  // B1. The phone's queued POST was accepted first; Windows still follows it as another device's reply and has not read the new draft yet.
  await mount('B1 phone-first, reply running');
@@ -160,13 +155,11 @@ const check = async()=>{
  await until(()=>chat.foreignTurn,'B1 foreign');
  if(chat.state.draft!==D)throw Error('B1: Windows should still show the old draft before it refreshes');
  await enter();
- if(count('B1 phone-first, reply running',p=>p.device.startsWith('Windows'))!==0)throw Error('B1: Windows posted into the phone\'s reply');
- if(!chat.error.startsWith('A reply is still running')||chat.state.draft!==D)throw Error('B1: no notice, or the draft was lost');
- feed({type:'conversation',started:true});
- await until(()=>chat.state.draft==='','B1 refresh');
- if(count('B1 phone-first, reply running',p=>p.device.startsWith('Windows'))!==0)throw Error('B1: a refresh posted');
+ if(count('B1 phone-first, reply running',p=>p.device.startsWith('Windows')&&p.status==='409 draft_already_sent')!==1||accepted('B1 phone-first, reply running',D)!==1)throw Error('B1: expected the stale follow-up refused: '+JSON.stringify(posts.filter(p=>p.scn==='B1 phone-first, reply running')));
+ if(chat.state.draft!==''||chat.error!==alreadySentNotice)throw Error('B1: the refused follow-up left a draft or a wrong notice: "'+chat.error+'"');
+ if(S.messages.filter(m=>m.role==='dan'&&m.text===D).length!==1)throw Error('B1: a duplicate message was stored');
  await step('B1');
- out.push('B1: phone accepted first while its reply runs: Enter is refused with the notice (0 Windows POSTs); after the conversation event the draft is empty.');
+ out.push('B1: phone accepted first while its reply runs: Enter posted the stale revision once, the server refused it with draft_already_sent and Windows stored no second copy.');
 
  // B2. Same, but the phone's reply has finished and Windows has not read the draft yet (the conversation event or probe has not landed).
  await mount('B2 phone-first, stale window');
@@ -208,14 +201,12 @@ const check = async()=>{
  await until(()=>chat.foreignTurn,'C foreign');
  if(S.draft.text!==D2||chat.state.draft!==D2)throw Error('C: the stale phone POST disturbed the newer draft');
  await enter();
- if(count('C distinct edits',p=>p.device.startsWith('Windows'))!==0)throw Error('C: Windows posted into the phone\'s reply');
+ if(count('C distinct edits',p=>p.device.startsWith('Windows')&&p.kind==='steer'&&p.status==='accepted')!==1||count('C distinct edits',p=>p.device.startsWith('Windows'))!==1)throw Error('C: Enter did not add to the phone\'s reply once: error="'+chat.error+'" posts='+JSON.stringify(posts.filter(p=>p.scn==='C distinct edits')));
  finish();
  await until(()=>!chat.busy,'C idle');
- if(chat.state.draft!==D2)throw Error('C: later draft lost');
- await enter();
  if(accepted('C distinct edits',D)!==1||accepted('C distinct edits',D2)!==1||S.draft.text!==''||chat.state.draft!=='')throw Error('C: expected two distinct accepted messages');
  await step('C');
- out.push('C: distinct edits: the phone\'s text and Windows\' edited text were each accepted once, nothing posted automatically, the newer draft survived the stale POST.');
+ out.push('C: distinct edits: the phone\'s text started its reply and Windows\' edited text was added to it with one Enter, each accepted once; the newer draft survived the stale POST.');
 
  // C2. Typing after the phone's acceptance but before Windows has read the consumed draft: a conflict, nothing posted, text kept.
  await mount('C2 typing in the stale window');

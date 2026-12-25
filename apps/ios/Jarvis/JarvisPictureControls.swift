@@ -37,7 +37,15 @@ enum JarvisPictureMetrics {
     static let shutterInset: CGFloat = 7
     static let shutterPressedScale: CGFloat = 0.9
 
-    /// The round and pill buttons that lie on the live video: `page` at this opacity, 36 pt high.
+    static let bareIcon: CGFloat = 20
+    static let nearShadowOpacity = 0.73
+    static let nearShadowRadius: CGFloat = 1.5
+    static let nearShadowY: CGFloat = 1
+    static let farShadowOpacity = 0.6
+    static let farShadowRadius: CGFloat = 6
+    static let farShadowY: CGFloat = 2
+
+    /// The pill buttons and words on the live video: `page` at this opacity, 36 pt high.
     static let onVideoGroundOpacity = 0.78
     static let onVideoHeight: CGFloat = 36
     static let onVideoIcon: CGFloat = 17
@@ -271,12 +279,26 @@ struct JarvisPictureMessage: View {
     }
 }
 
-/// A small round button on the live video: 36 pt of `page` at 78%, inside a 44 pt touch area.
-struct JarvisVideoRoundButton: View {
+extension View {
+    /// Keeps white icons and words readable over any video, without a box behind them.
+    func jarvisOnVideoShadow(_ isOn: Bool = true) -> some View {
+        shadow(
+            color: Color.black.opacity(isOn ? JarvisPictureMetrics.nearShadowOpacity : 0),
+            radius: JarvisPictureMetrics.nearShadowRadius, y: JarvisPictureMetrics.nearShadowY
+        )
+        .shadow(
+            color: Color.black.opacity(isOn ? JarvisPictureMetrics.farShadowOpacity : 0),
+            radius: JarvisPictureMetrics.farShadowRadius, y: JarvisPictureMetrics.farShadowY
+        )
+    }
+}
+
+/// A bare icon on the live video: white with a drop shadow, in a 44 pt touch area. A lit one takes the accent.
+struct JarvisVideoBareButton: View {
     let title: String
     let systemImage: String
-    var diameter = JarvisPictureMetrics.onVideoHeight
-    var iconSize = JarvisPictureMetrics.onVideoIcon
+    var iconSize = JarvisPictureMetrics.bareIcon
+    var isLit = false
     var identifier = ""
     let action: () -> Void
 
@@ -286,13 +308,13 @@ struct JarvisVideoRoundButton: View {
         Button(action: action) {
             JarvisIcon(systemName: systemImage)
                 .font(JarvisFont.font(size: iconSize, weight: .medium))
-                .foregroundStyle(design.palette.ink)
-                .frame(width: diameter, height: diameter)
-                .background(design.palette.page.opacity(JarvisPictureMetrics.onVideoGroundOpacity), in: Circle())
+                .foregroundStyle(isLit ? design.palette.accent : Color.white)
+                .jarvisOnVideoShadow()
                 .frame(width: JarvisPictureMetrics.touchTarget, height: JarvisPictureMetrics.touchTarget)
                 .contentShape(Rectangle())
         }
         .buttonStyle(JarvisPressableRowButtonStyle())
+        .jarvisMotion(.fast, value: isLit)
         .accessibilityLabel(title)
         .accessibilityIdentifier(identifier)
     }

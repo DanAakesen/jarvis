@@ -82,12 +82,7 @@ public struct JarvisGymLogEntry: Equatable, Sendable {
     public let distanceUnit: String?
 
     public var workoutType: String {
-        if let healthActivity { return healthActivity }
-        switch workoutKind {
-        case .gym: return "gym"
-        case .run: return "running"
-        case .other: return "other"
-        }
+        healthActivity ?? (workoutKind == .run ? "running" : "other")
     }
 
     public var workoutKind: JarvisHealthLogic.WorkoutKind {
@@ -101,8 +96,11 @@ public struct JarvisGymLogEntry: Equatable, Sendable {
         )
     }
 
-    /// Only gym (strength / manual gym splits) and running sessions count as workouts.
+    /// Only traditional strength (gym) and running sessions count as workouts.
     public var isCountedWorkout: Bool { workoutKind.isCountedWorkout }
+
+    /// A record of muscles trained. It is never a workout, so it adds no session, duration, energy or activity.
+    public var isMuscleLog: Bool { manualWorkoutID != nil && !muscleGroups.isEmpty && workoutKind != .run }
 
     public init(
         performedAt: Date,
@@ -153,8 +151,9 @@ public struct JarvisUnavailableGymLogStore: JarvisGymLogStore {
 }
 
 /// Reads workouts from several sources. One source failing does not hide the others; an error is thrown only when
-/// every source fails. Matching sessions within two hours count once, retaining the primary log and filling missing
-/// metrics and identities from the other source.
+/// every source fails. The same Apple Health workout counts once, and a logged run within two hours of its workout
+/// counts once, retaining the log and filling missing metrics and identities from the other source. Muscle logs are
+/// never matched to a workout here; `JarvisMuscleDays` associates them by day. Nothing matched here is stored.
 public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
     private let primary: any JarvisGymLogStore
     private let others: [any JarvisGymLogStore]
@@ -229,7 +228,8 @@ public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
                         performedAt: existing.performedAt,
                         session: existing.session == .other ? candidate.session : existing.session,
                         muscleGroups: existing.muscleGroups.isEmpty ? candidate.muscleGroups : existing.muscleGroups,
-                        durationMinutes: existing.durationMinutes > 0 ? existing.durationMinutes : candidate.durationMinutes,
+                        durationMinutes: existing.durationMinutes <= 0
+                            ? candidate.durationMinutes : existing.durationMinutes,
                         activeKilocalories: existing.activeKilocalories > 0
                             ? existing.activeKilocalories : candidate.activeKilocalories,
                         manualWorkoutID: existing.manualWorkoutID ?? candidate.manualWorkoutID,

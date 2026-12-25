@@ -4,7 +4,7 @@ import SwiftUI
 /// The captions under the state line (`.jv-cc`): the current line large and in ink, the earlier ones small and
 /// faint. A few lines follow the state line (and a window above it) directly instead of sinking to the bottom of a
 /// tall area; once they fill it, the newest stays in view at the bottom and the top fades out over 34 pt. Speaker
-/// names stay in the accessibility label only.
+/// names stay in the accessibility label only. While the camera is shown, `VoiceCameraCaptions` draws them instead.
 struct VoiceCaptionsView: View {
     let model: VoiceScreenModel
     /// When a Voice window is visible, earlier captions recede to at most one short previous line by default while
@@ -198,7 +198,7 @@ struct VoiceCaptionsView: View {
                     }
                 }
             }
-            .mask { captionTopFadeMask(fades: compactOverflows) }
+            .mask { VoiceCaptionTopFade(fades: compactOverflows) }
         }
         .padding(.top, topPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -295,7 +295,7 @@ struct VoiceCaptionsView: View {
                     }
                 }
             }
-            .mask { captionTopFadeMask(fades: overflows) }
+            .mask { VoiceCaptionTopFade(fades: overflows) }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .accessibilityElement(children: canCollapse ? .contain : .combine)
@@ -353,46 +353,57 @@ struct VoiceCaptionsView: View {
         }
     }
 
-    private func captionTopFadeMask(fades: Bool) -> some View {
+    private func spokenEntry(_ entry: VoiceCaptionEntry) -> String {
+        VoiceCaptionSpeech.entry(entry)
+    }
+
+    private var accessibilityLabel: String {
+        VoiceCaptionSpeech.transcript(entries)
+    }
+
+    private var sentMediaStrip: some View {
+        VoiceSentMediaStrip(media: model.sentMedia)
+    }
+}
+
+/// Fades older words out at the top once the captions scroll.
+struct VoiceCaptionTopFade: View {
+    let fades: Bool
+
+    var body: some View {
         VStack(spacing: 0) {
             LinearGradient(colors: [fades ? .clear : .black, .black], startPoint: .top, endPoint: .bottom)
                 .frame(height: VoiceDesign.captionFade)
             Color.black
         }
     }
+}
 
-    private func spokenEntry(_ entry: VoiceCaptionEntry) -> String {
-        let language = JarvisAppLanguage.default
+/// What a caption says to VoiceOver: who spoke and the words.
+enum VoiceCaptionSpeech {
+    static func entry(_ entry: VoiceCaptionEntry) -> String {
         let speaker = JarvisNotesLocalization.string(
-            entry.speaker == .dan ? .voiceCaptionYou : .voiceCaptionJarvis, language: language
+            entry.speaker == .dan ? .voiceCaptionYou : .voiceCaptionJarvis, language: .default
         )
         return "\(speaker). \(entry.text)"
     }
 
-    private var accessibilityLabel: String {
-        let language = JarvisAppLanguage.default
-        let spoken = entries.map { entry in
-            let speaker = JarvisNotesLocalization.string(
-                entry.speaker == .dan ? .voiceCaptionYou : .voiceCaptionJarvis, language: language
-            )
-            return "\(speaker). \(entry.text)"
-        }
-        return ([JarvisNotesLocalization.string(.voiceCaptionsLabel, language: language)] + spoken)
+    static func transcript(_ entries: [VoiceCaptionEntry]) -> String {
+        ([JarvisNotesLocalization.string(.voiceCaptionsLabel, language: .default)] + entries.map(Self.entry))
             .filter { !$0.isEmpty }
             .joined(separator: ". ")
     }
+}
 
-    private func mediaLabel(_ kind: VoiceSentMedia.Kind) -> String {
-        switch kind {
-        case .photo: JarvisVoiceLocalization.string(.sentPhoto)
-        case .video: JarvisVoiceLocalization.string(.sentVideo)
-        case .screen: JarvisVoiceLocalization.string(.sentScreen)
-        }
-    }
+/// The pictures sent in this call, above the captions.
+struct VoiceSentMediaStrip: View {
+    let media: [VoiceSentMedia]
 
-    private var sentMediaStrip: some View {
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
         HStack(spacing: VoiceDesign.pagerGap) {
-            ForEach(model.sentMedia) { media in
+            ForEach(media) { media in
                 if let image = UIImage(data: media.jpeg) {
                     Image(uiImage: image)
                         .resizable()
@@ -408,10 +419,18 @@ struct VoiceCaptionsView: View {
                                     .jarvisPadding(.xxSmall)
                             }
                         }
-                        .accessibilityLabel(mediaLabel(media.kind))
+                        .accessibilityLabel(label(media.kind))
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .center)
+    }
+
+    private func label(_ kind: VoiceSentMedia.Kind) -> String {
+        switch kind {
+        case .photo: JarvisVoiceLocalization.string(.sentPhoto)
+        case .video: JarvisVoiceLocalization.string(.sentVideo)
+        case .screen: JarvisVoiceLocalization.string(.sentScreen)
+        }
     }
 }

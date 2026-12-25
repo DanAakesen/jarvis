@@ -61,7 +61,7 @@ struct JarvisComposerPlusMenu: View {
         .popover(isPresented: $isOpen, attachmentAnchor: .point(.top), arrowEdge: .bottom) {
             menu
                 .presentationCompactAdaptation(.popover)
-                .presentationBackground(design.palette.surfaceRaised) // design-guard: allow sheetChrome — the menu is a raised surface, not a sheet
+                .jarvisMenuSurface()
         }
     }
 

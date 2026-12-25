@@ -138,30 +138,53 @@ public enum JarvisHealthLogic {
     private static let manualGymDestinationPattern =
         #"(?:^|[^\p{L}\p{N}])(?:to|from|til|fra)\s+(?:the\s+)?gym(?:$|[^\p{L}\p{N}])"#
 
+    /// Labels that name no Apple activity, so alone they cannot prove Traditional Strength Training.
+    static let genericStrengthLabels: Set<String> = [
+        "gym", "gymworkout", "gymsession", "strength", "strengthtraining", "weighttraining", "weightlifting"
+    ]
+
     public static func workoutKind(_ value: String?, activityIdentifier: String? = nil) -> WorkoutKind {
         let normalized = normalizedWorkoutType(value)
         let direct = directWorkoutKind(normalized)
         if direct.isCountedWorkout { return direct }
-        if fallbackAppleWorkoutTypes.contains(normalized), let activityIdentifier {
-            return directWorkoutKind(normalizedWorkoutType(activityIdentifier))
+        guard let activityIdentifier else { return .other }
+        let fallback = directWorkoutKind(normalizedWorkoutType(activityIdentifier))
+        if fallbackAppleWorkoutTypes.contains(normalized) { return fallback }
+        // Beside a generic label only the source's own Traditional Strength Training identity counts.
+        return genericStrengthLabels.contains(normalized) && fallback == .gym ? .gym : .other
+    }
+
+    /// A workout known only by a generic strength label. Its Apple type is unknown, so it is not counted.
+    public static func isUnverifiedStrength(_ value: String?, activityIdentifier: String? = nil) -> Bool {
+        guard !isCountedWorkout(value, activityIdentifier: activityIdentifier) else { return false }
+        let type = normalizedWorkoutType(value)
+        let identifier = normalizedWorkoutType(activityIdentifier)
+        // An identifier that names an Apple activity settles what the workout was.
+        if !genericStrengthLabels.contains(identifier),
+           JarvisHealthLocalization.workoutName(activityIdentifier, language: .en)
+            != JarvisHealthLocalization.string(.workout, language: .en) {
+            return false
         }
-        return .other
+        return genericStrengthLabels.contains(type)
+            || (fallbackAppleWorkoutTypes.contains(type) && genericStrengthLabels.contains(identifier))
+    }
+
+    public static func isUnverifiedStrength(row: [String: JSONValue]) -> Bool {
+        func text(_ key: String) -> String? {
+            guard case .string(let string)? = row[key] else { return nil }
+            return string
+        }
+        return isUnverifiedStrength(text("workout_type"), activityIdentifier: text("activity_identifier"))
     }
 
     private static func directWorkoutKind(_ normalized: String) -> WorkoutKind {
+        // Only Apple Health Traditional Strength Training (50) is a gym session.
         if let code = UInt(normalized) {
-            if code == 20 || code == 50 { return .gym }
+            if code == 50 { return .gym }
             if code == 37 { return .run }
             return .other
         }
-        if [
-            "gym", "gymworkout", "gymsession", "strength", "strengthtraining",
-            "traditionalstrengthtraining", "functionalstrengthtraining", "weighttraining", "weightlifting",
-            "chest", "back", "arms", "legs",
-            "chesttricepscore", "backbicepscore", "armsshoulders", "legscore"
-        ].contains(normalized) {
-            return .gym
-        }
+        if normalized == "traditionalstrengthtraining" { return .gym }
         if [
             "run", "runs", "running",
             "outdoorrun", "outdoorrunning", "indoorrun", "indoorrunning",
@@ -202,11 +225,11 @@ public enum JarvisHealthLogic {
         return .other
     }
 
-    /// Classifies a workout using its activity type, optional `activity_identifier` fallback, and explicit manual
-    /// metadata (muscle groups, session type, title). Mirrors backend `workout-type.ts`:
+    /// Classifies a workout using its activity type, optional `activity_identifier` fallback, and for a manual entry
+    /// its muscle groups, session type and title:
     /// - bare equipment like "treadmill" is ambiguous unless backed by a running identifier
     /// - a known non-counted Apple Health type (e.g. walking) wins over a conflicting identifier
-    /// - manual cardio counts as a run only when its title names an explicit run ("Morning run", "Løbetur")
+    /// - a manual entry is never a gym session; it counts only as a run its title or session names
     public static func workoutKind(
         type: String?,
         activityIdentifier: String? = nil,
@@ -216,34 +239,18 @@ public enum JarvisHealthLogic {
         isManual: Bool = false
     ) -> WorkoutKind {
         let synced = workoutKind(type, activityIdentifier: activityIdentifier)
-        if synced.isCountedWorkout { return synced }
-
-        let normalizedType = normalizedWorkoutType(type)
-        if !isManual && !fallbackAppleWorkoutTypes.contains(normalizedType) {
-            return .other
-        }
+        guard isManual else { return synced }
+        if synced == .run { return .run }
 
         if !muscleGroups.isEmpty {
-            if muscleGroups.contains(where: { $0 != .cardio }) { return .gym }
-            return classifyManualTitle(title) == .run ? .run : .other
+            guard muscleGroups.allSatisfy({ $0 == .cardio }) else { return .other }
+        } else {
+            let normalizedSession = (session ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !["", "cardio", "other"].contains(normalizedSession) {
+                return workoutKind(normalizedSession) == .run ? .run : .other
+            }
         }
-
-        let normalizedSession = (session ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if [
-            "strength", "gym",
-            "chest", "back", "arms", "legs",
-            "chest_triceps_core", "back_biceps_core", "arms_shoulders", "legs_core"
-        ].contains(normalizedSession) {
-            return .gym
-        }
-        if normalizedSession == "cardio" {
-            return classifyManualTitle(title) == .run ? .run : .other
-        }
-        if !normalizedSession.isEmpty && normalizedSession != "other" {
-            let fromSession = workoutKind(normalizedSession)
-            if fromSession.isCountedWorkout { return fromSession }
-        }
-        return isManual ? classifyManualTitle(title) : .other
+        return classifyManualTitle(title) == .run ? .run : .other
     }
 
     /// Classifies a query or merged workout row dictionary without requiring target-local `JSONValue` extensions.
@@ -354,8 +361,7 @@ public enum JarvisHealthLogic {
     }
 }
 
-/// Identifies the same HealthKit workout on the phone and in retained sync data.
-/// A legacy manual gym log has no HealthKit id; it follows Home's two-hour gym-session match.
+/// Identifies the same HealthKit workout on the phone and in retained sync data, and a logged run with its workout.
 public struct JarvisHealthWorkoutIdentity: Sendable {
     public enum Source: Sendable { case healthKit, manual }
     public let source: Source

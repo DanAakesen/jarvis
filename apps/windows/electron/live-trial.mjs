@@ -13,18 +13,24 @@
 // exists (every package); it is exercised offline with a fake RTCPeerConnection and has not run in Chromium.
 //
 // A provider switch is End, then the other start. What survives it is Dan's: the typed draft lives with the composer, and a message whose outcome is unknown
-// stays unknown. It is sent again only on the provider that has it in doubt, and only on that connection (each transport enforces that); the other provider
-// refuses it, because a second send there could save it twice. It is NOT one conversation: a Live call opens its own conversation on the host.
+// stays unknown. It is sent again only on the provider that has it in doubt; the other provider refuses it, because a second send there could save it twice.
+// Realtime repeats it only on that connection; Live also after a reconnect or in a later call, exactly as first sent (each transport enforces that). It is NOT
+// one conversation: a Live call opens its own conversation on the host.
 //
-// The Windows context is a second port, and it is only ever for a tab Dan explicitly shared: `windows: { shared(), resolve(), revoke(tabId, grant), holds(tabId, grant) }`. `shared()` says, synchronously and
-// before anything else, which tab the press shared (`{ tabId, title }`), or nothing. No share means nothing is resolved, nothing is named and the offer is exactly `{type, sdp}`: where Dan
-// is, and a typed turn, never travel without a share. A share is named only when this call's entry frame advertised `windowsContext: true` (b871710ab) AND `windowsUnshare: true` (d6ba0e83d, a share Dan can
+// The Windows context is a second port: `windows: { shared(), resolve(), follow?(), revoke(tabId, grant), holds(tabId, grant) }`. `shared()` says, synchronously and
+// before anything else, which tab the press shared (`{ tabId, title }`), or nothing. With no share the offer names only where Dan is (`windowsOrigin`, never a grant), and only to a host that advertised
+// `windowsContext`: it is what lets Live move the app, as Realtime does, and it gives no control of a page. An origin that cannot be resolved is left out, and one the host denies is offered once more
+// without it, so it never costs Dan the call; the started result then says `windows: "unavailable"`, because Live cannot move the app in this call and Dan is told. A share is named only when this call's entry frame advertised `windowsContext: true` (b871710ab) AND `windowsUnshare: true` (d6ba0e83d, a share Dan can
 // take back; shared/live-wire.mjs `validEntry`, the host's own signals). Nothing else grants a tab: a video share, `screen` included, is Dan's picture and gives Jarvis no control of the browser, so a host that did not advertise both gets the ordinary call
 // with exactly the offer it knew before (a `screen` video is still declared, with no origin and no grant), and the result says `sharing: "unavailable"` so Dan is told that Live
-// cannot use the tab. When it did, the context is resolved once per call, from the capture of the press (never from the current focus), after the entry and the peer's offer and before the one offer;
-// it is never recomputed, retried or dropped to make a call start: a context that cannot be resolved (the share ended, or no grant), or one the host denies, is an honest refusal
+// cannot use the tab. The first context is resolved once, from the capture of the press (never from the current focus), after the entry and the peer's offer and before the offer;
+// a share's context is never recomputed, retried or dropped to make a call start: one that cannot be resolved (the share ended, or no grant), or one the host denies, is an honest refusal
 // (`windows_context_unavailable`) and Dan presses Live again for a new one. The grant it holds (the browser tab Dan shared) is released once on every way out of the call, which also mints a fresh
 // one for the tab that stays shared, so no call, and no later one, reuses another's grant. `sharing: "taken"` on a started call says only that the host accepted the offer that named it.
+//
+// During a call that began with an origin, `contextChanged()` (owner-service, on each workspace snapshot) reads where Dan is now through `windows.follow()` and the transport tells a host that takes updates
+// (`windowsContextUpdates`). Only the place moves: no grant is sent again, and a tab he shared stays the only tab the call may act on. A typed message with a view, or one sent again in a later call,
+// goes only while the host holds the place `windows.place()` named at Send, so the frame and the active window never belong to different pages.
 //
 // Dan can take the tab back and keep the call: the browser panel's own stop (or closing the tab) is reported by owner-service as `shareChanged()`, and a tab whose grant the panel no longer holds (`windows.holds`,
 // which is also false for a share that was ended and started again: a share is one call's) is unshared. The local stop comes first and is immediate: the held grant is dropped and released in the same
@@ -59,6 +65,10 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
   let held;
   // Dan took the tab back during this call: no grant is named again, and the call does not say it took one.
   let unshared = false;
+  // Whether the call began with an origin (the host has nothing to move without one), which call this is, and the updates in order.
+  let placed = false;
+  let calls = 0;
+  let moving = Promise.resolve();
   // id -> the provider that has this message in doubt.
   const suspect = new Map();
 
@@ -90,6 +100,19 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
     return unshare();
   }
 
+  /** Dan's app says where he is may have changed: the open call is told, one update at a time and each reading where he is then. */
+  function contextChanged() {
+    const call = calls;
+    const open = () => call === calls && mode === "live";
+    if (!open() || !placed || typeof windows?.follow !== "function") return moving;
+    moving = moving.then(async () => {
+      if (!open()) return;
+      const origin = await windows.follow();
+      if (origin && open()) transport.move(origin);
+    }).catch(() => undefined);
+    return moving;
+  }
+
   transport.subscribe(event => {
     if (event.type === lateReceiptType) { suspect.delete(event.clientMessageId); return; }
     // The call ended by itself (the host, a lost socket, a revoked session): the device stops and the controls are idle again without an End press.
@@ -106,6 +129,8 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
 
   async function begin(briefing) {
     unshared = false;
+    placed = false;
+    ++calls;
     // The tab this press shared, read before any await: the one share this call may name, never the current focus.
     const shared = windows?.shared?.();
     let entry;
@@ -123,6 +148,8 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
     if (ending) return leave({ status: "ended", mode: "starting" });
 
     let context;
+    // The host takes an origin and this call starts without one, so Live cannot move the app: Dan is told.
+    let unplaced = false;
     // "unavailable": Dan shared a tab and this host cannot take it (it advertised no `windowsContext`), cannot let him take it back (no `windowsUnshare`, whatever video is declared), or this port cannot tell
     // when the panel stops it. The call is the ordinary one and Dan is told.
     const takesTab = entry.windowsContext === true && entry.windowsUnshare === true && typeof windows?.holds === "function";
@@ -135,10 +162,23 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
       // The shared tab and its grant together, or nothing: a share that ended, moved or lost its grant (Dan may have stopped it while it was being resolved) is refused, never sent without the grant.
       if (named?.grant && named.origin?.surface === "browser" && named.origin.tabId === shared.tabId && holds(held)) context = { windowsOrigin: named.origin, windowsTabGrant: named.grant };
       if (!context) return leave({ status: "refused", reason: windowsContextRefusal });
+    } else if (!shared && entry.windowsContext === true) {
+      let named;
+      try { named = await windows?.resolve?.(); } catch { unplaced = true; }
+      if (ending) return leave({ status: "ended", mode: "starting" });
+      if (named?.origin && !named.grant) context = { windowsOrigin: named.origin };
     }
 
     let answer;
-    try { answer = await transport.offer(sdp, context, share, reserveVideo, briefing); } catch { return leave({ status: "refused", reason: "offer_refused" }); }
+    try {
+      answer = await transport.offer(sdp, context, share, reserveVideo, briefing);
+      // Only an origin with no share is dropped after a denial: a denied share stays refused.
+      if (context && !context.windowsTabGrant && answer.status === "denied" && answer.reason === windowsContextRefusal && !ending) {
+        context = undefined;
+        unplaced = true;
+        answer = await transport.offer(sdp, context, share, reserveVideo, briefing);
+      }
+    } catch { return leave({ status: "refused", reason: "offer_refused" }); }
     if (answer.status === "ready") {
       if (ending) return leave({ status: "ended", mode: "starting" });
       // A host that did not negotiate the video gets none: the peer drops it before the answer is applied, so no track is left sending to a call that does not take it.
@@ -150,7 +190,10 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
       }
       if (ending) return leave({ status: "ended", mode: "starting" });
       mode = "live";
-      return { status: "started", mode: "live", video: answer.video, ...(share ? { share } : {}), ...(reserveVideo && answer.video === true ? { reserved: [...entry.shares] } : {}), ...(context && !unshared ? { sharing: "taken" } : sharing ? { sharing } : {}) };
+      placed = context !== undefined;
+      // Dan may have moved while the call was being set up.
+      contextChanged();
+      return { status: "started", mode: "live", video: answer.video, ...(share ? { share } : {}), ...(reserveVideo && answer.video === true ? { reserved: [...entry.shares] } : {}), ...(context?.windowsTabGrant && !unshared ? { sharing: "taken" } : sharing ? { sharing } : {}), ...(unplaced ? { windows: "unavailable" } : {}) };
     }
     closePeer();
     if (answer.status === "denied") return leave({ status: "refused", reason: answer.reason });
@@ -184,11 +227,13 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
     return { status: "idle" };
   }
 
-  async function sendText(id, text) {
+  async function sendText(id, text, view) {
     const provider = mode === "live" ? transport : mode === "realtime" ? realtime : undefined;
     if (!provider) throw new Error(refusals.idle);
     if (suspect.has(id) && suspect.get(id) !== provider) throw new Error(refusals.unknown);
-    const result = await provider.sendText(id, text);
+    // A call that told the host where Dan is also checks that it still holds the place he pressed Send in.
+    const place = provider === transport && placed && typeof windows?.place === "function" ? { at: () => windows.place(), settled: contextChanged } : undefined;
+    const result = await provider.sendText(id, text, view, ...(place ? [place] : []));
     if (result?.status === "unconfirmed") suspect.set(id, provider);
     else suspect.delete(id);
     return result;
@@ -247,5 +292,6 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
     reset: () => { armed = false; suspect.clear(); },
     /** The browser panel says a share changed (the tab's Share was turned off, or the tab closed): the shared tab Live holds is taken back if the panel no longer holds it. */
     shareChanged,
+    contextChanged,
   };
 }

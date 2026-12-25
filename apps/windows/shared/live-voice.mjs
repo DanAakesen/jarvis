@@ -17,7 +17,7 @@
 // the only mute (`mute`): it disables the outgoing track on this device and nothing else, so Jarvis's voice keeps playing, typing keeps reaching the call and no work is touched.
 import { deviceEffects, executorOf } from "./live-wire.mjs";
 import { briefingCallNotices, briefingCallRefusals } from "./home-briefing-wire.mjs";
-import { lateReceiptType, refusals, validReady, validReplyUnavailable } from "./voice-text-wire.mjs";
+import { acceptsVisualFrames, lateReceiptType, refusals, validReady, validReplyUnavailable } from "./voice-text-wire.mjs";
 
 export const liveMessages = Object.freeze({
   failed: "That didn't work.",
@@ -36,6 +36,7 @@ export const liveMessages = Object.freeze({
   microphone: "Live needs the microphone.",
   context: "Live could not use the shared page. Share it again, or stop sharing and start Live without it.",
   sharingUnavailable: "Live cannot use the page you shared with this host.",
+  windowsUnavailable: "Live cannot control the app in this call. Start Live again to retry.",
   unshare: "Live ended because Jarvis could not confirm it stopped using the page you shared.",
   videoUnavailable: "This Jarvis host does not take that video.",
   videoNotTaken: "Jarvis did not take the video, so nothing is shared.",
@@ -297,7 +298,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
       const attempt = mine.starting;
       mine.starting = null;
       attempt.ended = true;
-      try { attempt.feed.stop(); } catch { /* the page's feed is gone already */ }
+      for (const feed of [attempt.feed, attempt.next]) try { feed?.stop(); } catch { /* the page's feed is gone already */ }
     }
     releaseFeed(mine);
     try { mine.peer?.close(); } catch { /* the device is gone already */ }
@@ -369,7 +370,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     try {
       const result = await live.settleFromHistory();
       for (const verdict of result?.verdicts ?? []) {
-        if (verdict?.status === "saved" && typeof verdict.id === "string" && typeof verdict.messageId === "string") callbacks.late?.({ clientMessageId: verdict.id, status: "accepted", messageId: verdict.messageId });
+        if (verdict?.status === "saved" && typeof verdict.id === "string" && typeof verdict.messageId === "string") callbacks.late?.({ clientMessageId: verdict.id, status: "accepted", messageId: verdict.messageId, ...(verdict.dispatch === "undispatched" ? { dispatch: "undispatched" } : {}) });
       }
       for (const found of result?.answers ?? []) {
         if (found && typeof found.messageId === "string" && typeof found.answerMessageId === "string" && typeof found.sessionId === "string") callbacks.answered?.({ messageId: found.messageId, answerMessageId: found.answerMessageId, sessionId: found.sessionId });
@@ -394,7 +395,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
   /** `briefing` is the Home message `{id, revision}` Dan opened the call from, handed to main untouched: main checks it, and the host decides whether it is still the card. */
   async function start(briefing) {
     if (run) return "busy";
-    const mine = latest = run = { stream: null, peer: null, live: false, ready: false, between: false, endedEarly: undefined, work: new Map(), feed: null, share: null, revoked: new Set(), reserved: new Set(), starting: null };
+    const mine = latest = run = { stream: null, peer: null, live: false, ready: false, looks: false, between: false, endedEarly: undefined, work: new Map(), feed: null, share: null, revoked: new Set(), reserved: new Set(), starting: null, bound: new Map() };
     video?.began?.();
     callbacks.error("");
     callbacks.began?.();
@@ -429,9 +430,12 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
         // The row is shown only for what the host took: "taken" is the host's own acceptance of the offer that named the tab, and the title is the page's own words.
         if (result.sharing === "taken" && tab && typeof tab.id === "string" && typeof tab.title === "string") { mine.shared = true; callbacks.shared?.({ id: tab.id, title: tab.title }); }
         else if (result.sharing === "unavailable") callbacks.patch({ liveNote: liveMessages.sharingUnavailable });
+        if (result.windows === "unavailable") callbacks.patch({ liveNote: liveMessages.windowsUnavailable });
         mine.reserved = reservedBy(result);
         shareBegan(mine, result, picture);
         publishShare(mine);
+        // The offered feed may have ended while the call was connecting, before anything could report it.
+        if (mine.share?.state === "running" && video?.current() !== mine.feed) void stopVideo();
         // A feed Dan selected while the call was connecting missed the offer: on a call that reserved video it is his choice now, and goes through the same mid-call path.
         const later = video?.current();
         if (later && later !== picture && mine.reserved.size > 0) void startVideo(later);
@@ -529,6 +533,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
   function videoEnded(feed) {
     const mine = run;
     if (mine?.starting?.feed === feed) mine.starting.ended = true;
+    if (mine?.starting && mine.starting.next === feed) mine.starting.next = undefined;
     if (mine?.share?.state === "running" && mine.feed === feed) void stopVideo();
   }
 
@@ -540,7 +545,9 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
   async function startVideo(feed) {
     const mine = run;
     const source = feed?.source;
-    if (!mine?.live || mine.starting || (source !== "camera" && source !== "screen")) return;
+    if (!mine?.live || (source !== "camera" && source !== "screen")) return;
+    // Chosen while the host still owes its answer about a choice Dan already stopped: it is asked for next, after that one is told `stopped`.
+    if (mine.starting) { if (mine.starting.ended) mine.starting.next = feed; return; }
     const share = mine.share;
     if (share?.state === "running" || share?.state === "revoked") return;
     const drop = () => { try { feed.stop(); } catch { /* gone already */ } };
@@ -554,10 +561,11 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     if (mine.peer.videoRefused?.()) { drop(); say(mine, liveMessages.videoNotTaken); return; }
     const attempt = mine.starting = { feed, ended: false };
     const finish = () => { if (mine.starting === attempt) mine.starting = null; };
+    const startNext = () => { if (attempt.next) void startVideo(attempt.next); };
     let result;
     try { result = await live.share(source, "started"); } catch { result = { status: "unconfirmed", reason: "send_failed" }; }
     if (run !== mine) { drop(); return; }
-    if (attempt.ended || mine.revoked.has(source)) { finish(); drop(); if (result?.status === "applied") tellStopped(mine, source); return; }
+    if (attempt.ended || mine.revoked.has(source)) { finish(); drop(); if (result?.status === "applied") tellStopped(mine, source); startNext(); return; }
     if (result?.status !== "applied") { finish(); drop(); say(mine, liveMessages.videoRefused); return; }
     let attached = true;
     try { await mine.peer.attachVideo(feed.stream); } catch { attached = false; }
@@ -568,6 +576,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
       drop();
       tellStopped(mine, source);
       if (!attached && !attempt.ended && !mine.revoked.has(source)) say(mine, liveMessages.videoResume);
+      startNext();
       return;
     }
     finish();
@@ -698,16 +707,32 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     return ask(mine, subject, () => (item.executor === "provider" && !item.kept ? live.stopWork(item.delegationId) : live.stopRetained(item.callId)), item);
   }
 
-  async function sendText(clientMessageId, text) {
+  /**
+   * `look` reads one frame `{source, frame}` from the page's preview of what is shared. It is asked at once on Send, only when the call takes a view and is sharing; nothing new is captured.
+   * The frame is stamped with the running share's generation (`live.share.bound`), so main refuses it once that share has ended.
+   */
+  async function sendText(clientMessageId, text, look) {
     const mine = run;
     const refused = message => ({ status: "refused", message });
     if (!mine?.live) return refused(mine ? refusals.connecting : refusals.idle);
     if (mine.between) return refused(refusals.reconnecting);
     if (!mine.ready) return refused(refusals.waiting);
+    let view;
+    // A share still being started has no view to take yet, and the words alone would be answered without the view Dan is choosing.
+    const starting = mine.starting;
+    const pending = starting && (starting.ended ? starting.next : starting.feed);
+    if (look && mine.looks && pending && !mine.revoked.has(pending.source)) return refused(refusals.view);
+    if (look && mine.looks && mine.share?.state === "running") {
+      // The preview must be of the very feed this call is sending: a sharing call never sends a message without it unsaid.
+      try { if (video?.current() === mine.feed) view = look(); } catch { /* refused below */ }
+      const generation = mine.bound.get(mine.share.source);
+      if (view?.source !== mine.share.source || generation === undefined) return refused(refusals.view);
+      view = { ...view, generation };
+    }
     try {
-      const result = await live.sendText(clientMessageId, text);
-      // The call ended or another began while it waited: nothing here may claim the message arrived.
-      if (run !== mine) return { status: "unconfirmed", stale: true };
+      const result = await live.sendText(clientMessageId, text, ...(view ? [view] : []));
+      // The call ended or another began while it waited: only the server's own receipt may still say what happened to the message.
+      if (run !== mine) return result?.status === "accepted" || result?.status === "rejected" ? { ...result, stale: true } : { status: "unconfirmed", stale: true };
       if (result?.status === "unconfirmed") void settle();
       return result;
     } catch (error) {
@@ -740,7 +765,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     if (!mine) return;
     switch (event.type) {
       case "jarvis.voice.input_text.ready":
-        if (validReady(event)) { mine.ready = true; if (mine.live && !mine.between) callbacks.patch({ voiceText: "ready" }); }
+        if (validReady(event)) { mine.ready = true; mine.looks = acceptsVisualFrames(event); if (mine.live && !mine.between) callbacks.patch({ voiceText: "ready" }); }
         return;
       case "live.phase":
         if (event.phase === "between") { mine.between = true; mine.ready = false; mine.interrupted = false; if (mine.live) { callbacks.patch({ voiceText: "reconnecting" }); callbacks.status("Reconnecting…"); } }
@@ -768,6 +793,9 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
         return;
       case "live.session.ended":
         sessionEnded(mine, event);
+        return;
+      case "live.share.bound":
+        mine.bound.set(event.source, event.generation);
         return;
       // The host withdrew consent for a source: the capture stops at once, and a new call is the only way to share again.
       case "live.share.revoke":

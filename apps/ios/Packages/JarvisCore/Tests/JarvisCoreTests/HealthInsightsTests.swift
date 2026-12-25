@@ -46,13 +46,10 @@ final class HealthInsightsTests: XCTestCase {
     }
 
     func testWorkoutKindCountsOnlyGymStrengthAndRuns() {
+        // Only Apple Health Traditional Strength Training (50) is a gym session.
         for gym in [
-            "gym", "gym_workout", "gym_session", "strength", "strength_training", "traditional_strength_training",
-            "functional_strength_training", "traditional_strenght_training", "weight_training", "weightlifting",
-            "20", "50", "healthkit_20", "healthkit_50", "HKWorkoutActivityType(rawValue: 50)",
-            "HKWorkoutActivityType(rawValue: 20)", "HKWorkoutActivityType.init(rawValue: 20)",
-            "chest", "back", "arms", "legs",
-            "chest_triceps_core", "back_biceps_core", "arms_shoulders", "legs_core",
+            "traditional_strength_training", "traditional_strenght_training", "50", "healthkit_50",
+            "HKWorkoutActivityType(rawValue: 50)",
         ] {
             XCTAssertEqual(JarvisHealthLogic.workoutKind(gym), .gym, gym)
             XCTAssertTrue(JarvisHealthLogic.isCountedWorkout(gym), gym)
@@ -76,6 +73,9 @@ final class HealthInsightsTests: XCTestCase {
             "cross_training", "11", "healthkit_11", "HKWorkoutActivityType(rawValue: 11)",
             "core_training", "59", "healthkit_59", "HKWorkoutActivityType(rawValue: 59)",
             "flexibility", "other", "",
+            "functional_strength_training", "20", "healthkit_20", "HKWorkoutActivityType(rawValue: 20)",
+            "HKWorkoutActivityType.init(rawValue: 20)", "gym", "strength", "strength_training", "weightlifting",
+            "chest", "legs_core",
         ] {
             XCTAssertEqual(JarvisHealthLogic.workoutKind(excluded), .other, excluded)
             XCTAssertFalse(JarvisHealthLogic.isCountedWorkout(excluded), excluded)
@@ -86,10 +86,14 @@ final class HealthInsightsTests: XCTestCase {
         XCTAssertEqual(JarvisHealthLogic.workoutKind("walking", activityIdentifier: "37"), .other)
         XCTAssertEqual(JarvisHealthLogic.workoutKind("treadmill_walk", activityIdentifier: "running"), .other)
 
-        // Manual gym split (including core) counts as gym; manual cardio/other counts as run only with an explicit run title.
+        // A logged muscle entry is never a session; manual cardio/other counts as a run only with an explicit title.
         XCTAssertEqual(
             JarvisHealthLogic.workoutKind(type: "other", session: nil, muscleGroups: [.core], isManual: true),
-            .gym
+            .other
+        )
+        XCTAssertEqual(
+            JarvisHealthLogic.workoutKind(type: "gym", session: "chest", muscleGroups: [], isManual: true),
+            .other
         )
         XCTAssertEqual(
             JarvisHealthLogic.workoutKind(type: "core_training", session: nil, muscleGroups: [], isManual: false),
@@ -129,6 +133,37 @@ final class HealthInsightsTests: XCTestCase {
             ]),
             .run
         )
+    }
+
+    func testAGenericStrengthLabelNeedsTraditionalStrengthEvidence() {
+        let unknown = JarvisHealthLocalization.string(.workoutUnverifiedStrength, language: .en)
+        for label in ["gym", "strength", "Strength_Training", "strenght_training", "weight_training",
+                      "weightlifting", "gym_workout", "Gym Session"] {
+            for identifier in [nil, "", "gym", "9999"] as [String?] {
+                XCTAssertEqual(JarvisHealthLogic.workoutKind(label, activityIdentifier: identifier), .other, label)
+                XCTAssertTrue(JarvisHealthLogic.isUnverifiedStrength(label, activityIdentifier: identifier), label)
+            }
+            for identifier in ["traditional_strength_training", "Traditional Strength Training", "50",
+                               "HKWorkoutActivityType(rawValue: 50)"] {
+                XCTAssertEqual(JarvisHealthLogic.workoutKind(label, activityIdentifier: identifier), .gym, label)
+                XCTAssertFalse(JarvisHealthLogic.isUnverifiedStrength(label, activityIdentifier: identifier), label)
+            }
+            // Another known Apple activity settles it: not a gym session, a run or an open question.
+            for identifier in ["20", "functional_strength_training", "walking", "37"] {
+                XCTAssertEqual(JarvisHealthLogic.workoutKind(label, activityIdentifier: identifier), .other, label)
+                XCTAssertFalse(JarvisHealthLogic.isUnverifiedStrength(label, activityIdentifier: identifier), label)
+            }
+        }
+        XCTAssertTrue(JarvisHealthLogic.isUnverifiedStrength("other", activityIdentifier: "weightlifting"))
+        for type in ["walking", "other", "running", "functional_strength_training", "traditional_strength_training", ""] {
+            XCTAssertFalse(JarvisHealthLogic.isUnverifiedStrength(type), type)
+        }
+        // A title is a guess, so it neither counts a synced row nor changes what is unknown about it.
+        let titled: [String: JSONValue] = [
+            "workout_type": .string("other"), "title": .string("Traditional Strength Training"),
+        ]
+        XCTAssertEqual(JarvisHealthLogic.workoutKind(row: titled), .other)
+        XCTAssertEqual(WatchTraining.name(["workout_type": .string("gym"), "healthkit_id": .string("hk")]), unknown)
     }
 
     func testLiftRecordsMarkGainOverEarlierBestAndStrengthComparesNinetyDaysBack() throws {

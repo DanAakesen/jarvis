@@ -9,6 +9,12 @@ namespace Jarvis.PcHost.Core;
 
 public sealed record BrowserTab(string Id, string Title, string Url, bool Focused);
 
+// An address opened in a tab the extension created. No id when the extension is too old to name it.
+public sealed record OpenedTab(string? TabId);
+
+// An address handed to a browser on this PC without the extension, so no tab is known.
+public sealed record OpenedWithoutExtension(bool Opened, string Note);
+
 public sealed record BrowserElement(int Index, string Role, string Name, string Value);
 
 public sealed record BrowserSnapshot(
@@ -39,6 +45,7 @@ public sealed class BrowserExecutor : IDisposable
     private readonly Uri _targetsUri;
     private readonly IExtensionBrowserPort? _extensionPort;
     private readonly KeyboardExecutor? _keyboardExecutor;
+    private readonly Func<WindowIdentity?>? _focusedWindow;
     private readonly ConcurrentDictionary<string, TargetSession> _sessions = new(StringComparer.Ordinal);
 
     public BrowserExecutor(
@@ -47,10 +54,12 @@ public sealed class BrowserExecutor : IDisposable
         HttpClient? httpClient = null,
         Uri? targetsUri = null,
         IExtensionBrowserPort? extensionPort = null,
-        KeyboardExecutor? keyboardExecutor = null)
+        KeyboardExecutor? keyboardExecutor = null,
+        Func<WindowIdentity?>? focusedWindow = null)
     {
         _isEnabled = isEnabled;
         _focusedWindowTitle = focusedWindowTitle;
+        _focusedWindow = focusedWindow;
         _extensionPort = extensionPort;
         _keyboardExecutor = keyboardExecutor;
         if (_extensionPort is not null) _extensionPort.TabRemoved += OnExtensionTabRemoved;
@@ -102,9 +111,14 @@ public sealed class BrowserExecutor : IDisposable
         if (extension?.IsConnected != true) return openInDefaultBrowser(normalized);
         if (!_isEnabled()) throw new BrowserActionRefusedException("browser_off");
 
-        await extension.OpenUrlAsync(normalized, cancellationToken).ConfigureAwait(false);
-        return new { opened = true };
+        return new OpenedTab(await extension.OpenUrlAsync(normalized, cancellationToken).ConfigureAwait(false));
     }
+
+    /// <summary>The one selected tab of the Chrome window in front, or null when the extension cannot prove one.</summary>
+    public async Task<string?> ShownTabIdAsync(CancellationToken cancellationToken) =>
+        _isEnabled() && _extensionPort?.IsConnected == true
+            ? await FrontTabIdAsync(cancellationToken).ConfigureAwait(false)
+            : null;
 
     private async Task<object> ListTabsAsync(int offset, CancellationToken cancellationToken)
     {
@@ -114,10 +128,13 @@ public sealed class BrowserExecutor : IDisposable
             {
                 var extensionPage = await _extensionPort.ListTabsAsync(offset, TabsPerPage, cancellationToken).ConfigureAwait(false);
                 var extensionForegroundTitle = _focusedWindowTitle();
+                // The other pages can hold a second match, so a candidate is checked against all of them.
+                var frontId = extensionPage.Tabs.Any(tab => tab.Focused && IsFocused(tab.Title, extensionForegroundTitle))
+                    ? await FrontTabIdAsync(cancellationToken).ConfigureAwait(false)
+                    : null;
                 return new
                 {
-                    tabs = extensionPage.Tabs.Select(tab =>
-                        tab with { Focused = IsFocused(tab.Title, extensionForegroundTitle) }).ToArray(),
+                    tabs = extensionPage.Tabs.Select(tab => tab with { Focused = tab.Id == frontId }).ToArray(),
                     nextOffset = extensionPage.NextOffset,
                 };
             }
@@ -130,12 +147,15 @@ public sealed class BrowserExecutor : IDisposable
         var pageTargets = targets.Where(target => target.Type == "page").Take(5000).ToArray();
         RemoveClosedSessions(pageTargets);
         var foregroundTitle = _focusedWindowTitle();
+        // The debugging port does not say which tab is selected, so a repeated title marks none.
+        var matches = pageTargets.Where(target => IsFocused(target.Title, foregroundTitle)).Take(2).ToArray();
+        var focusedId = matches is [var match] ? match.Id : null;
         var page = pageTargets.Skip(offset).Take(TabsPerPage).ToArray();
         var tabs = page.Select(target => new BrowserTab(
             target.Id,
             Limit(target.Title, 300),
             Limit(target.Url, 2048),
-            IsFocused(target.Title, foregroundTitle))).ToArray();
+            target.Id == focusedId)).ToArray();
         int? nextOffset = offset + tabs.Length < pageTargets.Length ? offset + tabs.Length : null;
         return new { tabs, nextOffset };
     }
@@ -253,10 +273,14 @@ public sealed class BrowserExecutor : IDisposable
             {
                 if (!_isEnabled()) throw new BrowserActionRefusedException("browser_off");
                 if (_keyboardExecutor is null) throw new BrowserActionRefusedException("not_allowed");
-                if (!IsFocused(target.Title, _focusedWindowTitle()) ||
-                    await IsSensitiveFocusedAsync(session, cancellationToken).ConfigureAwait(false))
+                // Read before the tab check, so input can only reach the window that passed it.
+                if (_focusedWindow?.Invoke() is not { } window ||
+                    await IsSensitiveFocusedAsync(session, cancellationToken).ConfigureAwait(false) ||
+                    await FrontTabIdAsync(cancellationToken).ConfigureAwait(false) != tabId)
                     throw new BrowserActionRefusedException("blocked");
-                return _keyboardExecutor.Execute(action, arguments, cancellationToken);
+                // Asked again after the provider's slow field check: a tab switch keeps the same window.
+                return _keyboardExecutor.Execute(action, arguments, window, cancellationToken,
+                    () => FrontTabIdAsync(cancellationToken).GetAwaiter().GetResult() == tabId);
             }
 
             var observed = snapshot.Elements[index];
@@ -339,10 +363,12 @@ public sealed class BrowserExecutor : IDisposable
         TargetSession session,
         CancellationToken cancellationToken)
     {
+        // The installed extension accepts only this evaluate shape; a boolean still comes back by value.
         using var response = await session.SendAsync("Runtime.evaluate", new
         {
             expression = FocusedSensitiveExpression,
-            returnByValue = true,
+            objectGroup = $"jarvis-{Guid.NewGuid():D}",
+            returnByValue = false,
             awaitPromise = false,
         }, cancellationToken).ConfigureAwait(false);
         var result = response.RootElement.GetProperty("result");
@@ -350,6 +376,33 @@ public sealed class BrowserExecutor : IDisposable
         return !result.TryGetProperty("result", out var value) ||
             !value.TryGetProperty("value", out var sensitive) ||
             sensitive.ValueKind != JsonValueKind.False;
+    }
+
+    /// <summary>The only tab that is both selected and titled like the window in front, or null.</summary>
+    private async Task<string?> FrontTabIdAsync(CancellationToken cancellationToken)
+    {
+        var tabs = new List<BrowserTab>();
+        if (_extensionPort?.IsConnected == true)
+        {
+            for (var offset = 0; offset < 5000; offset += TabsPerPage)
+            {
+                var page = await _extensionPort.ListTabsAsync(offset, TabsPerPage, cancellationToken)
+                    .ConfigureAwait(false);
+                tabs.AddRange(page.Tabs);
+                if (page.NextOffset is null) break;
+            }
+        }
+        else
+        {
+            tabs.AddRange((await GetTargetsAsync(cancellationToken).ConfigureAwait(false))
+                .Where(target => target.Type == "page")
+                .Select(target => new BrowserTab(target.Id, target.Title, target.Url, true)));
+        }
+
+        var title = _focusedWindowTitle();
+        return tabs.Where(tab => tab.Focused && IsFocused(tab.Title, title)).Take(2).ToArray() is [var only]
+            ? only.Id
+            : null;
     }
 
     private async Task<CdpTarget> FindTargetAsync(string id, CancellationToken cancellationToken)
@@ -521,7 +574,7 @@ public sealed class BrowserExecutor : IDisposable
 
     private const string FocusedSensitiveExpression = """
         (() => {
-          const e = document.activeElement;
+          const e = Array.from(document.querySelectorAll(':focus')).pop() || document.activeElement;
           if (!e || e.tagName === 'IFRAME') return true;
           const text = [e.type, e.autocomplete, e.name, e.id, e.getAttribute('aria-label'),
             e.getAttribute('placeholder'), e.labels && Array.from(e.labels).map(label => label.textContent).join(' ')].join(' ');
@@ -728,6 +781,8 @@ public sealed class BrowserExecutor : IDisposable
                 var payload = JsonSerializer.SerializeToUtf8Bytes(new { id, method, @params = parameters }, JsonOptions);
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 timeout.CancelAfter(TimeSpan.FromSeconds(5));
+                // The linked token can hear of a Stop late; the command's own token says so at once.
+                cancellationToken.ThrowIfCancellationRequested();
                 await _socket.SendAsync(payload, WebSocketMessageType.Text, true, timeout.Token).ConfigureAwait(false);
                 var buffer = new byte[8192];
                 using var message = new MemoryStream();

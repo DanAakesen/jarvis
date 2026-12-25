@@ -38,17 +38,26 @@ public sealed record UiAutomationControl(
 public sealed record UiAutomationView(
     string Application,
     string WindowId,
-    IReadOnlyList<UiAutomationControl> Controls);
+    IReadOnlyList<UiAutomationControl> Controls,
+    WindowIdentity Identity = default,
+    Func<bool>? SameTabs = null);
 
 public interface IUiAutomationProvider
 {
     UiAutomationView? Observe(CancellationToken cancellationToken);
 
+    // The reading input is bound to. It also holds the window's selected tabs, such as the Chrome tab.
+    UiAutomationView? ObserveForInput(CancellationToken cancellationToken) => Observe(cancellationToken);
+
+    // Acts only while the target window is still in front. stillTargeted runs right before the effect and throws
+    // when the window no longer shows what was named.
     void Act(
         UiAutomationControl control,
         UiAutomationAction action,
         string? value,
-        CancellationToken cancellationToken);
+        WindowIdentity target,
+        CancellationToken cancellationToken,
+        Action? stillTargeted = null);
 }
 
 internal enum UiAutomationFreshness
@@ -117,6 +126,8 @@ public sealed class UiAutomationExecutor
 
     internal void InvalidateSnapshot() => _snapshot = null;
 
+    internal WindowIdentity? SnapshotIdentity => _snapshot?.View.Identity;
+
     internal UiAutomationFreshness TryVerifyWindow(
         string snapshotId,
         CancellationToken cancellationToken,
@@ -133,7 +144,7 @@ public sealed class UiAutomationExecutor
 
         var current = _provider.Observe(cancellationToken);
         if (current is null || current.Application != snapshot.View.Application ||
-            current.WindowId != snapshot.View.WindowId)
+            current.WindowId != snapshot.View.WindowId || current.Identity != snapshot.View.Identity)
         {
             return UiAutomationFreshness.WindowChanged;
         }
@@ -184,10 +195,21 @@ public sealed class UiAutomationExecutor
         return UiAutomationFreshness.Current;
     }
 
+    internal string? ControlId(string snapshotId, int index) =>
+        _snapshot is { } snapshot && snapshot.Id == snapshotId && index >= 0 && index < snapshot.Controls.Length
+            ? snapshot.Controls[index].RuntimeId
+            : null;
+
+    internal void RequireSameTabs(string snapshotId)
+    {
+        if (_snapshot is { } snapshot && snapshot.Id == snapshotId && snapshot.View.SameTabs?.Invoke() == false)
+            throw new UiAutomationRefusedException("stale");
+    }
+
     public UiAutomationSnapshot Observe(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var view = _provider.Observe(cancellationToken);
+        var view = _provider.ObserveForInput(cancellationToken);
         if (view is null) throw new UiAutomationRefusedException("not_found");
         if (!UiAutomationPolicy.IsAllowedApplication(view.Application))
             throw new UiAutomationRefusedException("not_allowed");
@@ -203,10 +225,13 @@ public sealed class UiAutomationExecutor
             .ToArray());
     }
 
-    public void EnsureCurrentWindow(string snapshotId, CancellationToken cancellationToken)
+    /// <summary>The snapshot's window, for input that has to re-check it at the last moment.</summary>
+    public WindowIdentity EnsureCurrentWindow(string snapshotId, CancellationToken cancellationToken)
     {
-        if (TryVerifyWindow(snapshotId, cancellationToken, out _) != UiAutomationFreshness.Current)
+        if (TryVerifyWindow(snapshotId, cancellationToken, out var view) != UiAutomationFreshness.Current ||
+            view is null)
             throw new UiAutomationRefusedException("stale");
+        return view.Identity;
     }
 
     public bool Act(
@@ -215,7 +240,9 @@ public sealed class UiAutomationExecutor
         UiAutomationAction action,
         string? value,
         bool confirmed,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action? stillTargeted = null,
+        bool lineBreaks = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var snapshot = _snapshot;
@@ -227,7 +254,7 @@ public sealed class UiAutomationExecutor
         }
 
         if (action == UiAutomationAction.Type &&
-            (value is null || !UiAutomationPolicy.IsSafeText(value)))
+            (value is null || !UiAutomationPolicy.IsSafeText(value, lineBreaks)))
         {
             throw new UiAutomationRefusedException("blocked");
         }
@@ -244,7 +271,7 @@ public sealed class UiAutomationExecutor
             return false;
 
         cancellationToken.ThrowIfCancellationRequested();
-        _provider.Act(current, action, value, cancellationToken);
+        _provider.Act(current, action, value, snapshot.View.Identity, cancellationToken, stillTargeted);
         _snapshot = null;
         return true;
     }
@@ -286,7 +313,8 @@ public static partial class UiAutomationPolicy
     private static partial Regex AllCapsPinPattern();
 
     public static bool IsAllowedApplication(string application) =>
-        !string.IsNullOrWhiteSpace(application) && ApplicationNamePattern().IsMatch(application);
+        !string.IsNullOrWhiteSpace(application) && (ApplicationNamePattern().IsMatch(application) ||
+            application.Equals("notepad++", StringComparison.OrdinalIgnoreCase));
 
     public static bool IsSensitiveControl(string name) =>
         SensitiveControlPattern().IsMatch(name) ||
@@ -304,12 +332,16 @@ public static partial class UiAutomationPolicy
 
     public static bool IsDestructiveControl(string name) => DestructiveControlPattern().IsMatch(name);
 
-    public static bool IsSafeText(string value) =>
-        value.Length is > 0 and <= 4_096 &&
-        !value.Any(char.IsControl) &&
-        !SensitiveIdentifierPattern().IsMatch(value) &&
-        !Regex.IsMatch(value, @"(?<!\d)\d{4,8}(?!\d)", RegexOptions.CultureInvariant) &&
-        !HasLuhnCardNumber(value);
+    public static bool IsSafeText(string value, bool lineBreaks = false)
+    {
+        if (value.Length is not (> 0 and <= 4_096)) return false;
+        // A number split over two lines is still that number.
+        if (lineBreaks) value = value.Replace('\r', ' ').Replace('\n', ' ');
+        return !value.Any(char.IsControl) &&
+            !SensitiveIdentifierPattern().IsMatch(value) &&
+            !Regex.IsMatch(value, @"(?<!\d)\d{4,8}(?!\d)", RegexOptions.CultureInvariant) &&
+            !HasLuhnCardNumber(value);
+    }
 
     private static bool HasLuhnCardNumber(string value)
     {

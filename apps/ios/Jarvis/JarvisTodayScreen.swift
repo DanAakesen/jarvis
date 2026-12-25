@@ -66,6 +66,8 @@ struct JarvisTodayScreen: View {
     var factoryClient: JarvisFactoryClient? = nil
     @ObservedObject var delivery: FactoryDeliveryHomeModel
     var onOpenFactory: () -> Void = {}
+    /// Home opens Health at a tab; the briefing opens Overview.
+    var onOpenHealth: (JarvisHealthTab) -> Void = { _ in }
 
     /// Fixture runs never read delivery: the Factory page's fixture answers each request once, in order.
     private var deliveryClient: JarvisFactoryClient? { fixtureMode ? nil : factoryClient }
@@ -222,7 +224,8 @@ struct JarvisTodayScreen: View {
 
     @ViewBuilder private func card(_ section: JarvisHomeSection) -> some View {
         switch section {
-        case .activity: JarvisTodayActivityCard(model: model, language: language)
+        case .activity:
+            JarvisTodayActivityCard(model: model, language: language, openTraining: { onOpenHealth(.training) })
         case .briefing: todayPanel
         case .delivery: FactoryDeliveryHomeCard(model: delivery, language: language, onOpen: onOpenFactory)
         case .due: duePanel
@@ -294,7 +297,8 @@ struct JarvisTodayScreen: View {
         JarvisHomeBriefingPanel(
             store: model.briefing,
             language: language,
-            onRetry: { Task { await model.briefing.reload() } }
+            onRetry: { Task { await model.briefing.reload() } },
+            openHealth: { onOpenHealth(.overview) }
         )
     }
 

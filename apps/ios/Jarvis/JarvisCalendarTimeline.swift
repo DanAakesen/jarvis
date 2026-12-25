@@ -351,10 +351,11 @@ struct JarvisCalendarDays: View {
     }
 
     @ViewBuilder private func dayColumn(day: Date, index: Int, column: CGFloat) -> some View {
-        ForEach(slots(day)) { slot in
+        let daySlots = slots(day)
+        ForEach(daySlots) { slot in
             let width = column / CGFloat(slot.lanes)
             let isActive = dragging == slot.id
-            eventBlock(slot, width: width, column: column)
+            eventBlock(slot, width: width, column: column, coversEarlier: coversEarlier(slot, in: daySlots))
                 .offset(
                     x: gutter + CGFloat(index) * column + CGFloat(slot.lane) * width + (isActive ? shift.width : 0),
                     y: slot.start * hour + (isActive ? shift.height : 0)
@@ -363,7 +364,15 @@ struct JarvisCalendarDays: View {
         }
     }
 
-    private func eventBlock(_ slot: Slot, width: CGFloat, column: CGFloat) -> some View {
+    /// A short event is drawn taller than it lasts, so the next one lies over its text.
+    private func coversEarlier(_ slot: Slot, in slots: [Slot]) -> Bool {
+        slots.contains { other in
+            other.id != slot.id && other.entry.end <= slot.entry.start
+                && other.start * hour + JarvisCalendarMetrics.minimumEventHeight > slot.start * hour
+        }
+    }
+
+    private func eventBlock(_ slot: Slot, width: CGFloat, column: CGFloat, coversEarlier: Bool) -> some View {
         let entry = slot.entry
         let colour = JarvisCalendarPalette.colour(slot: model.colourSlot(for: entry), palette: palette)
         let height = max(JarvisCalendarMetrics.minimumEventHeight, (slot.end - slot.start) * hour - JarvisCalendarMetrics.eventInset)
@@ -381,7 +390,8 @@ struct JarvisCalendarDays: View {
                 detail: height > hour * 0.9 && slot.lanes == 1 ? format.time(entry.start) : nil,
                 tone: .calendar(colour),
                 height: height,
-                titleLines: slot.lanes > 1 ? 1 : (height > hour * 1.4 ? 3 : (height > hour ? 2 : 1))
+                titleLines: slot.lanes > 1 ? 1 : (height > hour * 1.4 ? 3 : (height > hour ? 2 : 1)),
+                isSolid: isActive || coversEarlier
             )
             .frame(width: max(1, width - JarvisCalendarMetrics.eventInset), height: height, alignment: .topLeading)
             .opacity(isPast && !isActive ? JarvisCalendarMetrics.pastOpacity : 1)
@@ -564,7 +574,8 @@ struct JarvisCalendarDays: View {
         if let session = model.editor {
             let geometry = editorGeometry(session, viewport: viewport)
             let boxWidth = max(1, width - gutter - theme.spacing.small * 2)
-            JarvisCalendarEditorBox(session: session, model: model, isShort: true, maxHeight: geometry.maxHeight)
+            JarvisCalendarEditorBox(session: session, model: model, isShort: true, maxHeight: geometry.maxHeight,
+                                    isFloating: true)
                 .frame(width: boxWidth)
                 .padding(.leading, gutter + theme.spacing.small)
                 .padding(.top, geometry.top)

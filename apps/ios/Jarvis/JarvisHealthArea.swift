@@ -3,12 +3,6 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
-/// How one dashboard pass reads: `cacheOnly` paints cached data without any request, `force` refreshes everything.
-struct JarvisHealthLoadMode {
-    var cacheOnly = false
-    var force = false
-}
-
 struct JarvisHealthMetricSeries {
     let metricName: String
     let title: JarvisHealthLocalizationKey
@@ -19,6 +13,8 @@ struct JarvisHealthDashboardData {
     let preset: JarvisHealthPeriodPreset
     var capabilities: JarvisHealthCapabilities?
     var workouts = JarvisHealthRead.loading
+    /// Records of muscles trained. They are not workouts, so they are never among `workouts`.
+    var muscleLogs: [JarvisGymLogEntry] = []
     var steps = JarvisHealthRead.loading
     var activeEnergy = JarvisHealthRead.loading
     var exerciseTime = JarvisHealthRead.loading
@@ -34,6 +30,13 @@ struct JarvisHealthDashboardData {
     var nutritionTargets: JarvisNutritionTargets?
     var todayBudget: JarvisTodayNutritionBudget?
     var budgetFailure: JarvisHealthFailure?
+    /// This week (body composition, protein and goals), the last 30 days (budget on logged days) and the weekly lines.
+    /// Optional extras: a failed read leaves its values empty rather than raising the page notice.
+    var progress: JarvisHealthProgress?
+    /// The last read of this week's progress failed, so `progress` may be older than the budget read.
+    var progressFailed = false
+    var monthProgress: JarvisHealthProgress?
+    var weekly: JarvisHealthWeeklyAssessment?
     var trainingTargetFailure: JarvisHealthFailure?
     var nutritionTargetFailure: JarvisHealthFailure?
     /// The first pass of a load has not finished: no targets or budget yet. Cards then draw the shared placeholder.
@@ -43,11 +46,6 @@ struct JarvisHealthDashboardData {
     static let readKeyPaths: [WritableKeyPath<JarvisHealthDashboardData, JarvisHealthRead>] = [
         \.workouts, \.steps, \.activeEnergy, \.exerciseTime, \.nutritionDays, \.sleep, \.metricCatalog, \.sync,
     ]
-
-    /// A read of this load has not answered yet. That is loading, never a failure.
-    var hasReadInFlight: Bool {
-        Self.readKeyPaths.contains { self[keyPath: $0].state == .loading } || bodyMetrics.contains { $0.read.state == .loading }
-    }
 
     /// A new network pass starts: every row on screen is from the cache or an earlier load until this one replaces it.
     mutating func markAwaitingRefresh() {
@@ -146,13 +144,17 @@ struct JarvisHealthArea: View {
     private let presentNewLiftAfterLoading: Bool
     /// The Home model, so the plus menu opens the very same log sheets as the Home tiles.
     private let gymModel: JarvisTodayModel?
+    /// Counts uploads of today's energy made while the app is open.
+    private let energyRevision: Int
 
+    @State private var handledEnergyRevision: Int
     @State private var healthSyncState: JarvisHealthSyncState?
     @State private var scaleRefreshFailed = false
     @State private var isRefreshingFromPull = false
     private let periodPreset: JarvisHealthPeriodPreset = .thirtyDays
     @State private var sleepTimeline = JarvisSleepTimeline(segments: [])
     @State private var goals = JarvisHealthGoals.load()
+    @State private var sharedSleep: JarvisSharedSleepGoal?
     @State private var refreshVersion = 0
     @State private var pendingMeal: JarvisManualMeal?
     @State private var mealSheetPresented = false
@@ -163,9 +165,8 @@ struct JarvisHealthArea: View {
     @State private var todayMeals: [JarvisMealLogPage.Meal] = []
     @State private var mealsLoading = true
     @State private var mealsFailed = false
-    @State private var bodyAll: [[String: JSONValue]]?
-    @State private var bodyAllLoading = false
-    @State private var bodyAllFailed = false
+    /// A tab another page asked for; cleared once this page shows it.
+    @Binding private var requestedTab: JarvisHealthTab?
     @State private var dashboard: JarvisHealthDashboardData?
     @State private var dashboardPeriod: JarvisHealthPeriod?
     @State private var dashboardLoadID: UUID?
@@ -205,12 +206,15 @@ struct JarvisHealthArea: View {
         now: Date = Date(),
         presentNewLiftAfterLoading: Bool = false,
         gymModel: JarvisTodayModel? = nil,
+        energyRevision: Int = 0,
         onSyncAppleHealth: (() async -> JarvisHealthSyncState?)? = nil,
         onSyncScale: ((JarvisHealthClient) async throws -> Bool)? = nil,
         onMealPhoto: ((Data) -> Void)? = nil,
-        quickAction: Binding<JarvisQuickAction?> = .constant(nil)
+        quickAction: Binding<JarvisQuickAction?> = .constant(nil),
+        requestedTab: Binding<JarvisHealthTab?> = .constant(nil)
     ) {
         _quickAction = quickAction
+        _requestedTab = requestedTab
         self.client = client
         self.language = language
         self.observeRefreshEvents = observeRefreshEvents
@@ -221,6 +225,8 @@ struct JarvisHealthArea: View {
         self.onSyncScale = onSyncScale
         self.presentNewLiftAfterLoading = presentNewLiftAfterLoading
         self.gymModel = gymModel
+        self.energyRevision = energyRevision
+        _handledEnergyRevision = State(initialValue: energyRevision)
     }
 
     private var liftsAvailable: Bool {
@@ -242,7 +248,7 @@ struct JarvisHealthArea: View {
         page
         .tint(JarvisPalette.shared.primaryColor)
         .onAppear { goals = JarvisHealthGoals.load() }
-        // Log meal and Log workout from Home open the same sheets as this page's buttons (#2523).
+        // Log meal and Log muscles from Home open the same sheets as this page's buttons (#2523).
         .task(id: quickAction) {
             switch quickAction {
             case .logMeal?:
@@ -259,6 +265,12 @@ struct JarvisHealthArea: View {
         .environment(\.locale, language.locale)
         .task(id: "\(periodPreset.rawValue)-\(refreshVersion)") {
             await loadDashboard(force: refreshVersion > 0)
+        }
+        // Waits for a load in flight, which may have read some values before the upload.
+        .task(id: "\(energyRevision)-\(isLoading)") {
+            guard handledEnergyRevision != energyRevision, !isLoading else { return }
+            handledEnergyRevision = energyRevision
+            await refreshEnergyReads()
         }
         .task(id: "\(dashboard?.capabilities != nil || dashboard?.failure != nil)-\(liftsAvailable)-\(refreshVersion)") {
             await loadLifts()
@@ -377,18 +389,23 @@ struct JarvisHealthArea: View {
 
     /// Scan meal from Home starts on the Nutrition tab, where its button is.
     private var page: some View {
-        JarvisHealthPage(snapshot: snapshot, actions: actions, tab: quickAction == .scanMeal ? .nutrition : .overview)
+        JarvisHealthPage(snapshot: snapshot, actions: actions,
+                         tab: quickAction == .scanMeal ? .nutrition : requestedTab ?? .overview,
+                         requestedTab: requestedTab)
     }
 
     private var snapshot: JarvisHealthSnapshot {
+        var shownGoals = goals
+        shownGoals.sleepHours = sharedSleep?.hours
         var value = JarvisHealthSnapshot(
             data: withDeviceWorkouts(currentDashboard),
             today: period.endDate,
             now: now,
-            goals: goals,
+            goals: shownGoals,
             night: sleepTimeline,
             language: language
         )
+        value.sleepGoalUnavailable = sharedSleep?.isUnavailable == true
         value.lifts = lifts
         value.liftsLoading = liftsLoading && !liftsLoaded
         value.liftsFailed = liftFailure != nil && liftFailure != .unavailable
@@ -411,9 +428,6 @@ struct JarvisHealthArea: View {
         value.deletingLiftID = deletingLiftID
         value.canLog = gymModel != nil
         value.canLogMeal = client != nil
-        value.bodyAll = bodyAll
-        value.bodyAllLoading = bodyAllLoading
-        value.bodyAllFailed = bodyAllFailed
         value.client = client
         value.dashboardLoadID = dashboardLoadID
         value.isRefreshing = isRefreshingFromPull
@@ -451,7 +465,7 @@ struct JarvisHealthArea: View {
                 if liftFailure != nil, liftFailure != .unavailable { await loadLifts(more: liftFailedMore) }
             }
         }
-        value.loadAllBody = { await loadAllBody() }
+        value.requestedTabHandled = { requestedTab = nil }
         value.photo = onMealPhoto
         value.scanRequestHandled = { if quickAction == .scanMeal { quickAction = nil } }
         return value
@@ -473,22 +487,6 @@ struct JarvisHealthArea: View {
         } catch is CancellationError {
         } catch {
             mealsFailed = true
-        }
-    }
-
-    @MainActor
-    private func loadAllBody() async {
-        guard let client, !bodyAllLoading else { return }
-        bodyAllLoading = true
-        defer { bodyAllLoading = false }
-        do {
-            let history = try await client.bodyHistory(matching: nil)
-            try Task.checkCancellation()
-            bodyAll = history
-            bodyAllFailed = false
-        } catch is CancellationError {
-        } catch {
-            bodyAllFailed = true
         }
     }
 
@@ -681,7 +679,9 @@ struct JarvisHealthArea: View {
             guard let id = entry.manualWorkoutID else { return false }
             return !merged.contains(id)
         }
-        let workouts = deviceWorkouts + older
+        let all = deviceWorkouts + older
+        data.muscleLogs = all.filter(\.isMuscleLog).sorted { $0.performedAt > $1.performedAt }
+        let workouts = all.filter { !$0.isMuscleLog }
         func instant(_ raw: String?) -> Date? {
             guard let raw else { return nil }
             formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -692,12 +692,14 @@ struct JarvisHealthArea: View {
         var identities = data.workouts.items.map { row -> JarvisHealthWorkoutIdentity? in
             guard let start = instant(row["start_at"]?.stringValue) else { return nil }
             let kind = JarvisHealthLogic.workoutKind(row: row)
+            let healthKitID = row["healthkit_id"]?.stringValue
+                ?? (row["manual_workout_id"] == nil ? row["id"]?.stringValue : nil)
             return JarvisHealthWorkoutIdentity(
                 id: row["id"]?.stringValue,
                 start: start,
                 kind: kind,
                 source: row["manual_workout_id"] == nil ? .healthKit : .manual,
-                healthKitID: row["healthkit_id"]?.stringValue ?? (row["manual_workout_id"] == nil ? row["id"]?.stringValue : nil)
+                healthKitID: healthKitID
             )
         }
         for entry in workouts {
@@ -726,6 +728,11 @@ struct JarvisHealthArea: View {
             }
             if let index = matchedIndex {
                 if let id = entry.healthKitID { data.workouts.items[index]["healthkit_id"] = .string(id) }
+                // The device knows the Apple activity behind a saved row that only carries a generic label.
+                if let activity = entry.healthActivity,
+                   JarvisHealthLogic.isUnverifiedStrength(row: data.workouts.items[index]) {
+                    data.workouts.items[index]["workout_type"] = .string(activity)
+                }
                 if data.workouts.items[index]["duration_seconds"]?.numberValue == nil, entry.durationMinutes > 0 {
                     data.workouts.items[index]["duration_seconds"] = .number(entry.durationMinutes * 60)
                 }
@@ -760,6 +767,16 @@ struct JarvisHealthArea: View {
             data.workouts.items.append(row)
             identities.append(identity)
         }
+        let muscles = JarvisMuscleDays(data.muscleLogs)
+        for index in data.workouts.items.indices
+        where JarvisHealthLogic.workoutKind(row: data.workouts.items[index]) == .gym {
+            let row = data.workouts.items[index]
+            guard let day = instant(row["start_at"]?.stringValue).map(JarvisMuscleDays.day)
+                ?? row["workout_date"]?.stringValue else { continue }
+            let groups = muscles.groups(on: day)
+            data.workouts.items[index]["muscle_groups"] = groups.isEmpty
+                ? nil : .array(groups.map { .string($0.rawValue) })
+        }
         data.workouts.state = data.workouts.items.isEmpty ? (deviceWorkoutsFailed ? .failed : .empty) : .available
         if deviceWorkoutsFailed { data.workouts.isStale = true }
         return data
@@ -769,6 +786,8 @@ struct JarvisHealthArea: View {
     private static func attachManualDetails(_ entry: JarvisGymLogEntry, to row: inout [String: JSONValue]) {
         guard let manualID = entry.manualWorkoutID else { return }
         row["manual_workout_id"] = .string(manualID)
+        // A joined run may cross midnight; as on Home and the server, it counts on the log's day.
+        row["workout_date"] = .string(JarvisHealthPeriod.make(.today, now: entry.performedAt).endDate)
         row["muscle_groups"] = .array(entry.muscleGroups.map { .string($0.rawValue) })
         if let title = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
            row["title"] == nil {
@@ -821,8 +840,8 @@ struct JarvisHealthArea: View {
     }
 
     /// Reads through the repositories. A cache-only pass paints the cached dashboard at once (no request), then the
-    /// normal pass refreshes only what is stale. `force` (pull to refresh, a saved workout, a sync event) refreshes
-    /// everything.
+    /// normal pass reads the shared goals again and refreshes the histories that are stale. `force` (pull to refresh,
+    /// foreground, a saved workout, a sync event) refreshes everything.
     @MainActor
     private func loadDashboard(force: Bool = false) async {
         if observeRefreshEvents { now = Date() }
@@ -844,6 +863,21 @@ struct JarvisHealthArea: View {
         await buildDashboard(mode: JarvisHealthLoadMode(force: force), period: selectedPeriod, loadID: loadID)
     }
 
+    /// Today's energy upload can land after this page has read. Only the reads it changes are asked again.
+    @MainActor
+    private func refreshEnergyReads() async {
+        guard let client, let loadID = dashboardLoadID, dashboard?.capabilities != nil else { return }
+        let selectedPeriod = period
+        let mode = JarvisHealthLoadMode(force: true)
+        async let budget: Void = loadTodayBudget(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
+        async let progress: Void = loadProgress(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
+        async let energy = publishRead(
+            \.activeEnergy, source: .metrics, queryPeriod: selectedPeriod, metric: "active_energy_burned", limit: 100,
+            client: client, mode: mode, period: selectedPeriod, loadID: loadID
+        )
+        _ = await (budget, progress, energy)
+    }
+
     private func ownsDashboardLoad(_ loadID: UUID, period selectedPeriod: JarvisHealthPeriod) -> Bool {
         !Task.isCancelled && dashboardLoadID == loadID && period == selectedPeriod
     }
@@ -860,13 +894,44 @@ struct JarvisHealthArea: View {
         }
 
         async let reads: Void = loadDashboardReads(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
-        async let training: Void = loadTrainingTargets(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
-        async let nutrition: Void = loadNutritionTargets(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
-        async let budget: Void = loadTodayBudget(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
+        async let sleepGoal: Void = loadSleepGoal(client: client, mode: mode)
+        let goals = mode.forSharedGoals
+        async let training: Void = loadTrainingTargets(client: client, mode: goals, period: selectedPeriod, loadID: loadID)
+        async let nutrition: Void = loadNutritionTargets(client: client, mode: goals, period: selectedPeriod, loadID: loadID)
+        async let budget: Void = loadTodayBudget(client: client, mode: goals, period: selectedPeriod, loadID: loadID)
+        async let progress: Void = loadProgress(client: client, mode: goals, period: selectedPeriod, loadID: loadID)
         _ = await (training, nutrition, budget)
         // A cache-only pass may have found nothing, so only an answer from the network ends the placeholder.
         if !mode.cacheOnly, ownsDashboardLoad(loadID, period: selectedPeriod) { dashboard?.loading = false }
-        await reads
+        _ = await (reads, progress, sleepGoal)
+    }
+
+    @MainActor
+    private func loadSleepGoal(client: JarvisHealthClient, mode: JarvisHealthLoadMode) async {
+        let value = await JarvisAppCache.sleepTarget(client: client, cacheOnly: mode.cacheOnly)
+        if !Task.isCancelled { sharedSleep = value }
+    }
+
+    @MainActor
+    private func loadProgress(
+        client: JarvisHealthClient, mode: JarvisHealthLoadMode, period selectedPeriod: JarvisHealthPeriod, loadID: UUID
+    ) async {
+        let day = selectedPeriod.endDate
+        async let week: (value: JarvisHealthProgress?, failure: JarvisHealthFailure?) = resolved(
+            .health, scope: "progress:week:\(day)", mode: mode
+        ) { try await client.fetchHealthProgress(period: "week", validator: $0) }
+        async let month: (value: JarvisHealthProgress?, failure: JarvisHealthFailure?) = resolved(
+            .health, scope: "progress:30d:\(day)", mode: mode
+        ) { try await client.fetchHealthProgress(period: "30d", validator: $0) }
+        async let weekly: (value: JarvisHealthWeeklyAssessment?, failure: JarvisHealthFailure?) = resolved(
+            .health, scope: "progress:weekly:\(day)", mode: mode
+        ) { try await client.fetchWeeklyAssessment(validator: $0) }
+        let results = await (week, month, weekly)
+        guard ownsDashboardLoad(loadID, period: selectedPeriod) else { return }
+        if let value = results.0.value, value.date == day { dashboard?.progress = value }
+        dashboard?.progressFailed = results.0.failure != nil
+        if let value = results.1.value, value.date == day { dashboard?.monthProgress = value }
+        if let value = results.2.value { dashboard?.weekly = value }
     }
 
     @MainActor

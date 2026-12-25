@@ -143,7 +143,7 @@ private struct JarvisTaskSwipe: ViewModifier {
                     .font(JarvisFont.font(size: JarvisTaskMetrics.swipeIcon, weight: .semibold))
                     .foregroundStyle(tint ?? palette.ink)
                     .frame(width: JarvisTaskMetrics.swipePillWidth, height: JarvisTaskMetrics.swipePillHeight)
-                    .background { shape.fill(fill) }
+                    .background { shape.fill(JarvisSurfaceStyle(color: fill, isSolid: tint != nil)) }
                     .overlay { shape.strokeBorder(stroke, lineWidth: 1) }
                 Text(action.title)
                     .font(JarvisFont.font(size: JarvisTaskMetrics.swipeCaption, weight: .medium))

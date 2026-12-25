@@ -60,7 +60,7 @@ export function ChatComposer({
   yieldFocus?: boolean;
 }) {
   const { state, dispatch } = chat;
-  // Steer and Stop belong to a typed Chat turn. A Voice call that is speaking or thinking is not one.
+  // Stop and a follow-up belong to a typed Chat turn. A Voice call that is speaking or thinking is not one.
   const busy = chat.turnBusy;
   // In a live call, Send and Enter are a message to that call: its own session, never a Chat turn, whatever the microphone does.
   const inVoice = chat.live && state.voice;
@@ -111,15 +111,14 @@ export function ChatComposer({
     el.focus({preventScroll:true});
     el.setSelectionRange(result.start,result.end);
   },[dictating,composer,chat.dictationResult]);
-  // A running reply, this app's own or one it only follows, is never steered by Send or Enter: only the explicit action below
-  // does, for the exact reply shown here. In a Voice call Send is the call's own message and this does not apply.
-  const running = chat.live && !inVoice ? chat.runningTurn : null;
-  const steer = running && !chat.stopping && !dictating && text.trim() ? () => chat.steerReply(running.id) : null;
   const sendLabel = inVoice ? "Send to Jarvis in Voice" : "Send message";
   // While Ask Jarvis dictation runs, the Dock's trailing button is Send, not Voice: it finishes the dictation and sends the final text.
-  // The widget's mini bar keeps finishing only, and a turn that cannot be steered keeps its Stop.
+  // The widget's mini bar keeps finishing only, and the preview, which cannot steer, keeps its Stop.
   const dictationSend = dictating && !bar && !(busy && !chat.live);
-  const slot = dictationSend ? "send" : busy && !(inVoice && text.trim()) ? "stop" : text.trim() ? "send" : "voice";
+  // While a reply runs, an empty field offers Stop and text offers Send, which adds it to that reply. Stop then stays beside Send.
+  const sends = !!text.trim() && (inVoice || chat.live && !dictating);
+  const slot = dictationSend ? "send" : busy && !sends ? "stop" : text.trim() ? "send" : "voice";
+  const stopBeside = chat.turnBusy && !inVoice && slot === "send";
   // The finished dictation sends through the one normal path below, from the latest render, and never after this composer is gone.
   const alive = useRef(true), sendFinal = useRef<(value: string) => void>(() => {});
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
@@ -145,7 +144,7 @@ export function ChatComposer({
   }, [open, monitors, setMenu]);
   const submit = (value: string) => {
     if ((busy && !chat.live) || !value.trim()) return;
-    if(inVoice){dispatch({type:"send",text:value});onSend?.();return;}
+    if(inVoice){dispatch({type:"send",text:value,look:visual.sample});onSend?.();return;}
     if(visual.starting)return;
     try{
       const frame=visual.sample();
@@ -193,9 +192,6 @@ export function ChatComposer({
       {followUp&&<div className="composer-files" aria-label="Home message for this follow-up"><span><ChatCircle size={14}/>{followUp.headline}<IconButton label="Remove the Home message" onClick={()=>forgetFollowUp()}><X size={12}/></IconButton></span></div>}
       {!!chat.attachments.items.length&&<div className="composer-files" aria-label="Files to send" aria-busy={chat.attachments.uploading}>{chat.attachments.items.map(item=><span key={item.key}><File size={14}/>{item.file.name}<IconButton disabled={chat.attachments.uploading} label={"Remove "+item.file.name} onClick={()=>chat.attachments.clear([item.key])}><X size={12}/></IconButton></span>)}</div>}
       {chat.conflict && <div role="alert">Your draft changed on another device. <Button type="button" onClick={()=>chat.chooseDraft(false)}>Use other draft</Button><Button type="button" onClick={()=>chat.chooseDraft(true)}>Keep mine</Button><details><summary>Compare</summary><p>{chat.conflict.text}</p></details></div>}
-      {steer && <div className="composer-sync">
-        <Button type="button" variant="quiet" onClick={steer}>Steer this reply</Button>
-      </div>}
       {!!chat.kept.length&&<ul className="composer-kept" aria-label="Messages Jarvis did not confirm, oldest first">{chat.kept.map((request,index)=>{
         const name=(request.kind==="steer"?"Follow-up ":"Message ")+(index+1)+": "+request.text;
         return <li key={request.id}>
@@ -220,9 +216,9 @@ export function ChatComposer({
   if(state.voice&&!inlineVoice&&!typeDuringCall)return <VoiceBar chat={chat} compact={bar} onOpen={onOpenVoice} onEnd={()=>{ended.current=true;dispatch({type:"voice",active:false});}}/>;
   if(camera)return <CameraCapture onClose={()=>setCamera(false)} onPhoto={file=>chat.attachments.add([file])}/>;
   if(bar)return <ComposerBar bind={element=>{composer.current=element;}} text={text} voiceStarting={chat.voiceStarting} busy={busy} live={chat.live} dictating={dictating} slot={slot} sendLabel={sendLabel}
-    send={send} steer={steer ?? undefined} stop={()=>dispatch({type:"stop"})} voice={onVoice} toggleDictation={toggleDictation} cancelDictation={()=>dispatch({type:"cancel-capture"})}
-    draft={value=>dispatch({type:"draft",text:value})}/>;
-  return <ComposerDock id={full?"home-message":"widget-message"} field={composer} bind={focusComposer} text={text} voiceStarting={chat.voiceStarting} busy={busy} live={chat.live} dictating={dictating} dictationSend={dictationSend} slot={slot} sendLabel={sendLabel}
+    send={send} stop={()=>dispatch({type:"stop"})} voice={onVoice} toggleDictation={toggleDictation} cancelDictation={()=>dispatch({type:"cancel-capture"})}
+    draft={value=>dispatch({type:"draft",text:value})} stopBeside={stopBeside}/>;
+  return <ComposerDock id={full?"home-message":"widget-message"} field={composer} bind={focusComposer} text={text} voiceStarting={chat.voiceStarting} busy={busy} live={chat.live} dictating={dictating} dictationSend={dictationSend} slot={slot} stopBeside={stopBeside} sendLabel={sendLabel}
     more={open} setMore={setMenu} menuLabel={monitors?"Choose a screen":undefined} plus={plus} menu={menu} menuItems={menuItems} choose={choose} menuDisabled={attachmentsFull}
     send={send} stop={()=>dispatch({type:"stop"})} voice={onVoice} toggleDictation={toggleDictation} cancelDictation={()=>dispatch({type:"cancel-capture"})}
     draft={value=>{onActivity?.();dispatch({type:"draft",text:value});}} paste={files=>chat.attachments.add(files)} reduced={reduced}

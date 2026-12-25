@@ -193,15 +193,15 @@ test("a 409 body that does not validate is an uncertain outcome: generic wording
 test("a busy conversation and each refused steer are told apart from a draft that was already sent and from a generic 409",async()=>{
   const send=createChatTransport(async(method,path)=>path==="/conversation/sessions"?Response.json({id:"7"}):refused(409,{error:"x",code:"chat_turn_active",sessionId:"7",turnId:"10",own:false,draftRevision:3}),()=>{});
   const busy=await send.send("Shared",3).catch(e=>e);
-  assert.match(busy.message,/Another reply is still running[\s\S]*not sent[\s\S]*Steer this reply/);
+  assert.match(busy.message,/Another reply is still running[\s\S]*not sent[\s\S]*Send it again to add it/);
   assert.doesNotMatch(busy.message,/HTTP 409|already/);
-  // A reply being stopped is not "still running": Steer would be refused too, so the wording says wait, never steer, and names no file or draft change.
+  // A reply being stopped is not "still running": a follow-up would be refused too, so the wording says wait, and names no file or draft change.
   const stopping=createChatTransport(async(method,path)=>path==="/conversation/sessions"?Response.json({id:"7"}):refused(409,{error:"x",code:"chat_turn_active",sessionId:"7",turnId:"10",stopping:true,draftRevision:3}),()=>{});
   const stopped=await stopping.send("Shared",3).catch(e=>e);
   assert.match(stopped.message,/being stopped[\s\S]*not sent[\s\S]*Send it again/);
-  assert.doesNotMatch(stopped.message,/HTTP 409|Steer this reply/);
+  assert.doesNotMatch(stopped.message,/HTTP 409|add it to that reply/);
   const falsy=createChatTransport(async(method,path)=>path==="/conversation/sessions"?Response.json({id:"7"}):refused(409,{error:"x",code:"chat_turn_active",sessionId:"7",stopping:false,draftRevision:3}),()=>{});
-  assert.match((await falsy.send("Shared",3).catch(e=>e)).message,/still running[\s\S]*Steer this reply/);
+  assert.match((await falsy.send("Shared",3).catch(e=>e)).message,/still running[\s\S]*Send it again to add it/);
   const forged=createChatTransport(async(method,path)=>path==="/conversation/sessions"?Response.json({id:"7"}):refused(409,{error:"x",code:"chat_turn_active",sessionId:"7",stopping:"yes",draftRevision:3}),()=>{});
   await assert.rejects(forged.send("Shared",3),/HTTP 409[\s\S]*does not show why/);
   const wording={no_active_turn:/already finished/,turn_stopping:/being stopped/,turn_finishing:/just finishing/,turn_mismatch:/different reply is running/};

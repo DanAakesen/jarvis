@@ -5,13 +5,19 @@ namespace Jarvis.PcHost.Core;
 public interface IKeyboardProvider
 {
     bool IsSensitiveFieldFocused(CancellationToken cancellationToken);
-    void SendKeys(IReadOnlyList<string> sequence, CancellationToken cancellationToken);
-    void TypeFocused(string text, CancellationToken cancellationToken);
+    // Both send only while the target is in front; they never switch to it. stillTargeted is asked right
+    // before the input, for what the window cannot show, such as the selected browser tab.
+    void SendKeys(IReadOnlyList<string> sequence, WindowIdentity target, CancellationToken cancellationToken,
+        Func<bool>? stillTargeted = null);
+    void TypeFocused(string text, WindowIdentity target, CancellationToken cancellationToken,
+        Func<bool>? stillTargeted = null);
 }
 
 public sealed class KeyboardExecutor(IKeyboardProvider provider)
 {
-    public object Execute(string action, JsonElement arguments, CancellationToken cancellationToken)
+    public object Execute(
+        string action, JsonElement arguments, WindowIdentity target, CancellationToken cancellationToken,
+        Func<bool>? stillTargeted = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (action == "keys")
@@ -39,7 +45,7 @@ public sealed class KeyboardExecutor(IKeyboardProvider provider)
         if (action == "type_focused")
         {
             var text = arguments.GetProperty("text").GetString()!;
-            provider.TypeFocused(text, cancellationToken);
+            provider.TypeFocused(text, target, cancellationToken, stillTargeted);
             return new { acted = true, action };
         }
 
@@ -57,7 +63,7 @@ public sealed class KeyboardExecutor(IKeyboardProvider provider)
             };
         }
 
-        provider.SendKeys(keys, cancellationToken);
+        provider.SendKeys(keys, target, cancellationToken, stillTargeted);
         return new { acted = true, action };
     }
 }

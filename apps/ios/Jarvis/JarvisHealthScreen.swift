@@ -23,6 +23,8 @@ extension JarvisHealthSnapshot {
 struct JarvisHealthPage: View {
     let snapshot: JarvisHealthSnapshot
     let actions: JarvisHealthActions
+    /// A tab another page asked for while this one was already on screen.
+    let requestedTab: JarvisHealthTab?
     @State private var tab: JarvisHealthTab
     @State private var span: JarvisHealthSpan
     @State private var syncOpen: Bool
@@ -31,13 +33,16 @@ struct JarvisHealthPage: View {
     /// The series the tabs draw, read out of the rows once per snapshot rather than in every redraw.
     @State private var derivedCache = JarvisHealthDerivedCache()
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     init(
         snapshot: JarvisHealthSnapshot, actions: JarvisHealthActions,
-        tab: JarvisHealthTab = .overview, span: JarvisHealthSpan = .month, syncOpen: Bool = false
+        tab: JarvisHealthTab = .overview, span: JarvisHealthSpan = .month, syncOpen: Bool = false,
+        requestedTab: JarvisHealthTab? = nil
     ) {
         self.snapshot = snapshot
         self.actions = actions
+        self.requestedTab = requestedTab
         _tab = State(initialValue: tab)
         _span = State(initialValue: span)
         _syncOpen = State(initialValue: syncOpen)
@@ -54,17 +59,14 @@ struct JarvisHealthPage: View {
             decorate: { page in page.environment(\.locale, snapshot.language.locale) },
             footer: { bar }
         )
+        .task(id: requestedTab) {
+            guard let requestedTab else { return }
+            tab = requestedTab
+            actions.requestedTabHandled()
+        }
         .sheet(isPresented: $syncOpen) {
             JarvisHealthSyncSheet(snapshot: snapshot, actions: actions, format: format)
                 .jarvisSheetChrome(detents: [.medium, .large])
-        }
-        .task(id: span) {
-            if span == .all, tab == .body, snapshot.bodyAll == nil { await actions.loadAllBody() }
-        }
-        .onChange(of: tab) { _, value in
-            if value == .body, span == .all, snapshot.bodyAll == nil, !snapshot.bodyAllLoading {
-                Task { await actions.loadAllBody() }
-            }
         }
     }
 
@@ -101,48 +103,45 @@ struct JarvisHealthPage: View {
 
     // MARK: Tab bar
 
-    /// The period this tab shows: a choice the tab does not offer (All outside Body) falls back to its longest one.
-    private var tabSpan: JarvisHealthSpan { span.resolved(for: tab) }
-
     private var bar: some View {
-        let options = JarvisHealthSpan.options(for: tab)
-        return VStack(spacing: theme.spacing.small) {
+        VStack(spacing: theme.spacing.small) {
             if tab == .overview { logDock }
-            JarvisFloatingBar(showsSearch: false) {
-                JarvisHealthTabBar(
-                    title: copy.text(.title),
-                    items: JarvisHealthTab.allCases.map {
-                        JarvisTabItem(tag: $0, title: $0.title, identifier: "health.tab.\($0.rawValue)")
-                    },
-                    selection: $tab
-                )
-                // The Overview is always this week, so it has no period to choose.
-                if !options.isEmpty {
-                    JarvisFloatingBarSeparator()
-                    JarvisMenuButton(
-                        title: "Period", systemImage: "calendar", identifier: "health.span", text: tabSpan.title,
-                        hint: "The period of this tab's charts and totals.", value: tabSpan.title,
-                        showsBackground: false
-                    ) {
-                        ForEach(options) { option in
-                            Button {
-                                span = option
-                            } label: {
-                                if option == tabSpan {
-                                    Label(option.title, systemImage: "checkmark")
-                                } else {
-                                    Text(option.title)
-                                }
-                            }
-                            .accessibilityIdentifier("health.span.\(option.rawValue)")
-                        }
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .layoutPriority(1)
-                }
+            // The period is named beside its icon when there is room; the icon alone still speaks it.
+            ViewThatFits(in: .horizontal) {
+                if !dynamicTypeSize.isAccessibilitySize { tabBar(showsPeriodTitle: true) }
+                tabBar(showsPeriodTitle: false)
             }
         }
         .padding(.vertical, theme.spacing.small)
+    }
+
+    private func tabBar(showsPeriodTitle: Bool) -> some View {
+        JarvisFloatingBar(isHug: true, showsSearch: false) {
+            JarvisFloatingBarTabs(
+                title: copy.text(.title),
+                items: JarvisHealthTab.allCases.map {
+                    JarvisTabItem(tag: $0, title: $0.title, identifier: "health.tab.\($0.rawValue)")
+                },
+                selection: $tab,
+                isHug: true
+            )
+            JarvisFloatingBarSeparator()
+            JarvisFloatingBarMenu(
+                title: span.shortTitle,
+                systemImage: "calendar",
+                showsTitle: showsPeriodTitle,
+                isActive: span != .month,
+                identifier: "health.span",
+                accessibilityTitle: "Period: \(span.title)"
+            ) {
+                Picker("Period", selection: $span) {
+                    ForEach(JarvisHealthSpan.allCases) { option in
+                        Text(option.title).tag(option)
+                            .accessibilityIdentifier("health.span.\(option.rawValue)")
+                    }
+                }
+            }
+        }
     }
 
     /// The Overview's log buttons, floating above the tabs within thumb reach. They open the same sheets as Home.
@@ -159,7 +158,7 @@ struct JarvisHealthPage: View {
             )
             .frame(maxWidth: .infinity)
             JarvisFloatingBarButton(
-                title: "Log workout", systemImage: "figure.run", showsTitle: true, isDisabled: !snapshot.canLog,
+                title: "Log muscles", systemImage: "figure.strengthtraining.traditional", showsTitle: true, isDisabled: !snapshot.canLog,
                 identifier: "health.overview.logWorkout", action: actions.logWorkout
             )
             .frame(maxWidth: .infinity)
@@ -169,19 +168,18 @@ struct JarvisHealthPage: View {
     // MARK: Content
 
     private var scroll: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: theme.spacing.large) {
-                notices
-                tabContent
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: theme.spacing.large) {
+                    notices
+                    tabContent { proxy.scrollTo(JarvisHealthOverviewTab.sleepAnchor, anchor: .top) }
+                }
+                .padding(.horizontal, theme.spacing.large)
+                .padding(.top, theme.spacing.small)
+                .padding(.bottom, theme.spacing.large)
             }
-            .padding(.horizontal, theme.spacing.large)
-            .padding(.top, theme.spacing.small)
-            .padding(.bottom, theme.spacing.large)
-        }
-        .scrollIndicators(.hidden)
-        .refreshable {
-            await actions.refresh()
-            if span == .all, tab == .body || snapshot.bodyAll != nil { await actions.loadAllBody() }
+            .scrollIndicators(.hidden)
+            .refreshable { await actions.refresh() }
         }
     }
 
@@ -195,7 +193,7 @@ struct JarvisHealthPage: View {
         }
         if snapshot.workoutWriteFailed {
             JarvisFailureNotice(
-                title: "The workout change could not be confirmed. Refresh before trying again."
+                title: "The change could not be confirmed. Refresh before trying again."
             )
             .accessibilityIdentifier("health.workout.writeError")
         }
@@ -213,22 +211,17 @@ struct JarvisHealthPage: View {
         }
     }
 
-    @ViewBuilder private var tabContent: some View {
+    @ViewBuilder private func tabContent(showSleep: @escaping () -> Void) -> some View {
         let derived = derivedCache.derived(for: snapshot)
         switch tab {
         case .overview:
-            JarvisHealthOverviewTab(snapshot: snapshot, derived: derived, actions: actions, format: format) { tab = $0 }
+            JarvisHealthOverviewTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: span,
+                                    open: { tab = $0 }, showSleep: showSleep)
         case .training:
-            JarvisHealthTrainingTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: tabSpan,
+            JarvisHealthTrainingTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: span,
                                     state: $training)
-        case .steps:
-            JarvisHealthStepsTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: tabSpan)
-        case .sleep:
-            JarvisHealthSleepTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: tabSpan)
         case .nutrition:
-            JarvisHealthNutritionTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: tabSpan)
-        case .body:
-            JarvisHealthBodyTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: tabSpan)
+            JarvisHealthNutritionTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: span)
         }
     }
 }

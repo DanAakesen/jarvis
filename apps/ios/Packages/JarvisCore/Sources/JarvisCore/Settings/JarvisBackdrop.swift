@@ -111,6 +111,15 @@ public enum JarvisBackdropRules {
     public static let notAPicture = "That file is not a PNG, JPEG or WebP picture."
     public static let tooLarge = "That picture is over 10 MB. Choose a smaller one."
 
+    /// How solid an in-page surface (panel, card, row, field, sheet fill) is over a chosen colour or picture at the
+    /// default Glass, and the least it may become. The dotted page keeps solid surfaces.
+    public static let surfaceOpacity = 0.74
+    public static let surfaceOpacityFloor = 0.62
+
+    public static func surfaceOpacity(glass: Double) -> Double {
+        JarvisMaterialSettings.floatingOpacity(surfaceOpacity, glass: glass, floor: surfaceOpacityFloor)
+    }
+
     /// A 32-character lowercase hex name, the first half of the stored picture's SHA-256.
     public static func isRevision(_ value: String) -> Bool {
         value.utf8.count == 32 && value.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }

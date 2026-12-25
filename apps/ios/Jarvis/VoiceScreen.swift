@@ -71,6 +71,8 @@ struct VoiceScreenView: View {
     /// lift both follow where the footer really is.
     @State private var footerBottom: CGFloat = 0
     @State private var footerTop: CGFloat?
+    /// The caption words already dropped in under the camera, kept while the preview changes size.
+    @State private var captionCascade = VoiceCaptionCascadeStore()
     @ScaledMetric(relativeTo: .body) private var scaledCaptionOlderSize = JarvisFont.readable(VoiceDesign.captionOlderSize)
     @ScaledMetric(relativeTo: .body) private var scaledCaptionCurrentSize = JarvisFont.readable(VoiceDesign.captionCurrentSize)
 
@@ -105,7 +107,8 @@ struct VoiceScreenView: View {
                         showsPlus: $showsPlus,
                         expandedWindow: $expandedWindow,
                         onEnd: endVoice,
-                        isOnPicture: showsFullScreenVideo
+                        isOnPicture: showsFullScreenVideo,
+                        isCompact: isCameraLayout
                     )
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controlsBlock = $0 }
                     // Whatever of the footer the keyboard covers, so Send and the field are never under it.
@@ -215,6 +218,9 @@ struct VoiceScreenView: View {
         .onChange(of: model.offersTyping) { _, offered in
             if !offered { typedFocused = false }
         }
+        .onChange(of: model.isCaptionsEnabled) { _, enabled in
+            if !enabled { captionCascade.cascade.reset() }
+        }
         .fullScreenCover(isPresented: $showsCameraScreen, onDismiss: { model.refreshCameraPosition() }) {
             JarvisCameraScreen(
                 sharedCapture: model.isCameraEnabled ? model.camera : nil,
@@ -285,8 +291,20 @@ struct VoiceScreenView: View {
     }
 
     /// The stage uses the height down to the controls, so a tall phone shows no empty band above them, and closes up
-    /// around a short window instead of leaving a gap under it. The camera and photo windows fill their slot.
+    /// around a short window instead of leaving a gap under it. The camera and photo windows fill their slot, and the
+    /// small camera preview at the top keeps the orb under it.
     private func stageLayout(size: CGSize, insets: EdgeInsets) -> VoiceStageLayout {
+        if let previewBottom = topPreviewBottom(size: size, insets: insets) {
+            return .underPreview(
+                previewBottom: previewBottom,
+                availableHeight: Double(
+                    size.height - controlsTopClearance(insets: insets, size: size) - VoiceDesign.columnTopInset
+                ),
+                maximumOrbDiameter: Double(size.width - 2 * VoiceDesign.columnSideInset),
+                stateLineHeight: stateLineHeight.map(Double.init) ?? VoiceStageLayout.stateHeight,
+                compactCaptionsMinimumHeight: compactCaptionsMinimumHeight
+            )
+        }
         let fillsSlot = showsVideoWindow || photoWindowData != nil
         return .fitting(
             hasWindow: windowPresent || fillsSlot,
@@ -299,6 +317,18 @@ struct VoiceScreenView: View {
             stateLineHeight: stateLineHeight.map(Double.init) ?? VoiceStageLayout.stateHeight,
             compactCaptionsMinimumHeight: compactCaptionsMinimumHeight
         )
+    }
+
+    /// Where the small preview ends while it sits at the top of the stage and no window or keyboard takes the room.
+    private func topPreviewBottom(size: CGSize, insets: EdgeInsets) -> Double? {
+        guard videoMode == .small, keyboardTop == nil, !windowPresent, photoWindowData == nil,
+              previewPosition.y < VoiceDesign.cameraPreviewTopBand else { return nil }
+        let preview = VoiceVideoPreviewLayout(
+            areaWidth: Double(size.width), areaHeight: Double(size.height),
+            bottomClearance: Double(controlsTopClearance(insets: insets, size: size)),
+            pictureAspect: model.liveCameraPreviewFeed == nil ? nil : previewAspect
+        )
+        return preview.center(at: previewPosition).y + preview.height / 2
     }
 
     /// While the keyboard is up the orb, state line and captions pack into the room above the typed composer, so the
@@ -387,9 +417,14 @@ struct VoiceScreenView: View {
 
     private var showsFullScreenVideo: Bool { videoMode == .expanded }
 
+    /// The camera is shown: a quieter state line, caption lines without a box and compact voice actions.
+    private var isCameraLayout: Bool { videoMode == .small || videoMode == .expanded }
+
     private var fullScreenVideoControls: VoiceFullScreenVideoControls {
         VoiceFullScreenVideoControls(
             status: AnyView(fullScreenVideoStatus),
+            captions: AnyView(fullScreenVideoCaptions),
+            captionsMinimumHeight: CGFloat(compactCaptionsMinimumHeight),
             notices: AnyView(fullScreenVideoNotices),
             canSwitch: canSwitchVideo,
             hasTorch: model.hasTorch,
@@ -405,35 +440,41 @@ struct VoiceScreenView: View {
     }
 
     private var fullScreenVideoStatus: some View {
-        stateLine(cameraNote: model.isCameraInterrupted ? voice(.videoPaused) : nil, isOnPicture: true)
-            .jarvisTypeBoundary()
+        stateLine(
+            cameraNote: model.isCameraInterrupted ? voice(.videoPaused) : nil, style: .pill, isOnPicture: true
+        )
+        .jarvisTypeBoundary()
     }
 
-    /// The captions, when CC is on, and whatever the call has to say. The stage under the video draws neither.
+    /// The captions, when CC is on, right under the state pill. The stage under the video draws none.
+    private var fullScreenVideoCaptions: some View {
+        Group {
+            if model.isCaptionsEnabled && !isError {
+                VoiceCameraCaptions(model: model, cascade: captionCascade, isOnPicture: true)
+                    .opacity(isReconnecting ? VoiceDesign.captionsReconnectingOpacity : 1)
+                    .padding(.horizontal, VoiceDesign.columnSideInset - VoiceScreenMetrics.voiceVideoFrameInset)
+                    .transition(.opacity)
+            }
+        }
+        .jarvisAnimation(VoiceDesign.fadeAnimation, value: model.isCaptionsEnabled)
+        .jarvisTypeBoundary()
+    }
+
+    /// Whatever the call has to say. The stage under the video draws none.
     private var fullScreenVideoNotices: some View {
         VStack(spacing: theme.spacing.small) {
-            if model.isCaptionsEnabled && model.captionEntries.contains(where: {
-                !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            }) {
-                VoiceCaptionsView(
-                    model: model,
-                    isCompactForWindow: true,
-                    compactMinHeight: CGFloat(compactCaptionsMinimumHeight)
-                )
-                .frame(height: CGFloat(compactCaptionsMinimumHeight))
-                .padding(.horizontal, VoiceDesign.messagePaddingX)
-                .padding(.top, VoiceDesign.columnGap)
-                .modifier(VoiceTextGround(isOn: true))
-            }
             message
         }
         .jarvisTypeBoundary()
     }
 
-    private func stateLine(cameraNote: String?, isOnPicture: Bool = false) -> VoiceStateLine {
+    private func stateLine(
+        cameraNote: String?, style: VoiceStateLine.Style = .detailed, isOnPicture: Bool = false
+    ) -> VoiceStateLine {
         VoiceStateLine(
+            style: style,
             text: stateText,
-            model: isError ? nil : model.callModelTitle,
+            model: isError || style != .detailed ? nil : model.callModelTitle,
             detail: stateDetail,
             sharing: model.isScreenSharing || model.liveShowsScreen ? voice(.sharingScreen) : nil,
             cameraNote: cameraNote,
@@ -636,10 +677,7 @@ struct VoiceScreenView: View {
             // The state line, captions and any message keep the standard gap, so a large caption never touches the
             // state line (#2449).
             VStack(spacing: theme.spacing.medium) {
-                stateLine(
-                    cameraNote: model.isCameraEnabled || model.isCameraStarting || model.liveShowsCamera
-                        ? voice(model.isCameraInterrupted ? .videoPaused : .videoOn) : nil
-                )
+                stateLine(cameraNote: columnCameraNote, style: isCameraLayout ? .plain : .detailed)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { stateLineHeight = $0 }
                 .opacity(dimmed ? VoiceDesign.sheetDimmedOpacity : 1)
                 .contentShape(Rectangle())
@@ -651,13 +689,20 @@ struct VoiceScreenView: View {
 
                 // Over the full screen video the captions and messages are drawn there, never twice.
                 if showsCaptionsArea && layout.showsCaptions && !showsFullScreenVideo {
-                    VoiceCaptionsView(
-                        model: model,
-                        isCompactForWindow: windowPresent || keyboardTop != nil,
-                        compactMinHeight: CGFloat(compactCaptionsMinimumHeight)
-                    )
-                        .opacity(isReconnecting ? VoiceDesign.captionsReconnectingOpacity : 1)
-                        .transition(.opacity)
+                    Group {
+                        if isCameraLayout {
+                            VoiceCameraCaptions(model: model, cascade: captionCascade)
+                                .frame(minHeight: CGFloat(compactCaptionsMinimumHeight), maxHeight: .infinity)
+                        } else {
+                            VoiceCaptionsView(
+                                model: model,
+                                isCompactForWindow: windowPresent || keyboardTop != nil,
+                                compactMinHeight: CGFloat(compactCaptionsMinimumHeight)
+                            )
+                        }
+                    }
+                    .opacity(isReconnecting ? VoiceDesign.captionsReconnectingOpacity : 1)
+                    .transition(.opacity)
                 }
 
                 if !showsFullScreenVideo { message }
@@ -672,6 +717,14 @@ struct VoiceScreenView: View {
         .jarvisAnimation(VoiceDesign.fadeAnimation, value: expandedWindow)
         .jarvisAnimation(VoiceDesign.fadeAnimation, value: showsCaptionsArea)
         .jarvisAnimation(VoiceDesign.fadeAnimation, value: layout.showsCaptions)
+    }
+
+    /// The video is on screen, so the camera layout only says when it is paused. A Live preview put away still says
+    /// that the camera is on.
+    private var columnCameraNote: String? {
+        if isCameraLayout { return model.isCameraInterrupted ? voice(.videoPaused) : nil }
+        guard model.isCameraEnabled || model.isCameraStarting || model.liveShowsCamera else { return nil }
+        return voice(model.isCameraInterrupted ? .videoPaused : .videoOn)
     }
 
     @ViewBuilder
@@ -992,9 +1045,9 @@ struct VoiceStoppedNotice: View {
     }
 }
 
-/// A Live call that opened has ended, by Dan's End, by leaving the app or by the host: its usage can be checked from
-/// Chat, Home or any page, without starting Voice again. It stays until the usage page is opened, Dan closes it, a new
-/// call starts, or the account changes. A call the host ended while it was minimised has its own notice first.
+/// A Live call ended on a fault: its usage can be checked from Chat, Home or any page, without starting Voice again.
+/// It stays until the usage page is opened, Dan closes it, a new call starts, or the account changes. A call the host
+/// ended while it was minimised has its own notice first.
 struct LiveUsageNotice: View {
     @Environment(\.jarvisOpenLiveUsage) private var openUsage
     let model: VoiceScreenModel
@@ -1165,7 +1218,7 @@ struct VoiceMiniBar: View {
         .padding(.trailing, VoiceDesign.miniPaddingTrailing)
         .padding(.vertical, VoiceDesign.miniPaddingVertical)
         .frame(minHeight: VoiceDesign.miniHeight)
-        .background(palette.surfaceRaised, in: shape)
+        .background { JarvisFloatingFill(shape: shape) }
         .overlay {
             shape.strokeBorder(palette.lineStrong, lineWidth: VoiceDesign.controlRingWidth)
             shape.strokeBorder(palette.accent.opacity(VoiceDesign.miniRing), lineWidth: VoiceDesign.controlRingWidth)

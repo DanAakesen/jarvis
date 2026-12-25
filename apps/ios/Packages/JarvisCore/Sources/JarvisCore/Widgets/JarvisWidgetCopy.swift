@@ -141,6 +141,11 @@ public enum JarvisWidgetFormat {
         JarvisWidgetCopy.ofGoal.formatted(JarvisNumberFormat.compactOneDecimal(goal, language: language), language: language)
     }
 
+    /// "3/4", or just the count when no target is set.
+    public static func progress(_ done: Int, of target: Int) -> String {
+        target > 0 ? "\(done)/\(target)" : "\(done)"
+    }
+
     /// Steps in full below 1,000 and with k above: "6,4k" / "6.4k".
     public static func count(_ value: Int, language: JarvisAppLanguage) -> String {
         JarvisNumberFormat.compactOneDecimal(value, language: language)

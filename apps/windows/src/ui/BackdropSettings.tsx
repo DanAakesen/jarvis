@@ -1,9 +1,10 @@
-import { useRef, useState, type CSSProperties } from "react";
+import { useRef, useState } from "react";
 import { Trash, WarningCircle } from "@phosphor-icons/react";
-import { backdropImageLimits, isBackdropRevision } from "@jarvis/contracts";
+import { backdropImageLimits, isBackdropRevision, readableBackdropColor } from "@jarvis/contracts";
 import { adjustedBackdropColor, pictureLook } from "../design/backdrop.mjs";
 import { Row, Section } from "../settings/parts";
 import { useBackdropVeil } from "./backdropVeil";
+import { ColourPicker } from "./ColourPicker";
 import { Backdrop, useBackdrop } from "./useBackdrop";
 
 const choices = [["dots", "Dots"], ["color", "Colour"], ["image", "Picture"]] as const;
@@ -91,11 +92,10 @@ export function BackdropSettings({values, saved, changes, edit}: {values: Appear
     </Row>
     <input ref={picker} hidden type="file" accept="image/png,image/jpeg,image/webp" aria-label="Choose a backdrop picture"
       onChange={e => { const file = e.target.files?.[0]; e.target.value = ""; if (file) void pick(file); }}/>
-    {chosen === "color" && !candidate && <Row plain label="Colour" help={adjusted ? `Shown as ${adjusted} so text stays readable.` : "Text stays readable on it. A colour that is too strong is softened."} dirty={"backdrop-color" in changes}>
-      <span className="jv-sub jv-mono">{colour ?? start[preview.mode]}</span>
-      <span className="jv-colour" style={{"--swatch": adjusted ?? colour ?? start[preview.mode]} as CSSProperties}>
-        <input aria-label="Backdrop colour" type="color" value={colour ?? start[preview.mode]} onChange={e => edit({"backdrop-color": e.target.value.toUpperCase()})}/></span>
-    </Row>}
+    {chosen === "color" && !candidate && <ColourPicker label="Colour" name="Backdrop colour" value={colour ?? start[preview.mode]} dirty={"backdrop-color" in changes}
+      help={adjusted ? `Shown as ${adjusted} so text stays readable.` : "Text stays readable on it. A colour that is too strong is softened."}
+      drawn={hex => (["Dark", "Light"] as const).map(mode => ({mode, hex: readableBackdropColor(hex, mode === "Dark" ? "dark" : "light")}))}
+      onPick={hex => edit({"backdrop-color": hex})}/>}
     {candidate && <Row plain label="New picture" help={busy ? "Uploading…" : "Only shown here so far. Use it to add it to your changes, then save Appearance."}>
       <button type="button" className="jv-btn jv-btn--sm jv-btn--primary" disabled={busy || !native || unreadable} title={noPictures} onClick={() => void use()}>Use this picture</button>
       <button type="button" className="jv-btn jv-btn--sm" disabled={busy} onClick={() => { setProblem(""); setCandidate(null); }}>Cancel</button>
