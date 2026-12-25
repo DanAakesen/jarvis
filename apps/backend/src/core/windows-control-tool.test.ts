@@ -7,9 +7,9 @@ import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
-import { createJevPcActPlanner, newDocumentWrite, writeRequest, type PcActPlanner, type PcActStop } from '../pc/pc-act.js';
+import { createJevPcActPlanner, newDocumentWrite, writeRequest, type PcActPlanner, type PcActStop, type PcActVisionModel } from '../pc/pc-act.js';
 import { createPcModule, pcNotOriginComputer, pcTurn } from '../pc/pc-tools.js';
-import { FakePc, snapshotIdFor } from '../pi/conformance/groups/pc-fake.testkit.js';
+import { FakePc, snapshotIdFor, type PaintedWindow } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { isSameApp } from './app-launch.js';
 import { createPiVoiceTurns, type PiVoiceTurn, type PiVoiceTurnLog } from '../voice/pi-voice.js';
 import { VOICE_TOOL_ASK_JARVIS, VOICE_TOOL_CONTROL_WINDOWS } from '../voice/tool-contract.js';
@@ -1436,10 +1436,12 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     function pcHarness(
       options: Parameters<typeof createHarness>[0] & {
         pcActPlanner?: PcActPlanner; pcClient?: string; onPcActStop?: (stop: PcActStop) => void;
+        pcActVisionModel?: PcActVisionModel;
       },
     ) {
       const tools = createPcModule({
         pcActPlanner: options.pcActPlanner ?? { decide: async () => null },
+        ...(options.pcActVisionModel ? { pcActVisionModel: options.pcActVisionModel } : {}),
         ...(options.onPcActStop ? { onPcActStop: options.onPcActStop } : {}),
       }).tools.map((tool) => ({ ...tool, moduleId: 'pc' }));
       const h = createHarness({ ...options, extraTools: [...tools, ...(options.extraTools ?? [])] });
@@ -1897,6 +1899,11 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         .toMatchObject({ status: 'unverified', reply: expect.stringContaining('cannot verify') });
       expect(pcAppTerminal('pc_act', 'ok', { status: 'completed', steps: 2, textEntered: true, submission: 'not_attempted' }))
         .toEqual({ status: 'completed', reply: 'Typed it in the app on your PC; I pressed nothing after it.' });
+      // A click that could not be checked must not be told as typing.
+      const unchecked = 'Jarvis clicked "Start demo" once but could not read the window to check what happened.';
+      expect(pcAppTerminal('pc_act', 'ok', {
+        status: 'unverified', steps: 1, textEntered: false, submission: 'unverified', result: unchecked,
+      })).toEqual({ status: 'unverified', reply: unchecked });
     });
 
     it('presses nothing once Stop arrives while pc_act is choosing', async () => {
@@ -3036,6 +3043,139 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         expect(h.pc.typed).toEqual(typed);
       },
     );
+
+    const startDemo: PcActPlanner = {
+      decide: async ({ snapshot }) => {
+        const index = snapshot.elements.findIndex(({ name }) => name === 'Start demo');
+        return index < 0
+          ? { operation: 'blocked', confidence: 0.99 }
+          : { operation: 'click', targetIndex: index, confidence: 0.99 };
+      },
+    };
+    const demoButton = ['Start demo', 400, 300] as const;
+    const demoStarted = [['Demo running', 400, 300]] as const;
+
+    // Dan asks with Jarvis in front of the window; its button is painted beside controls accessibility lists.
+    async function clickDemo(channel: 'Chat' | 'Live control_windows' | 'Live ask_jarvis', options: {
+      readonly painted?: PaintedWindow; readonly front?: string; readonly calls?: number;
+      readonly vision?: PcActVisionModel;
+    }) {
+      const goal = 'Click "Start demo"';
+      const words = 'Klik på Start demo';
+      const results: unknown[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_act'),
+        pcActPlanner: startDemo,
+        ...(options.vision ? { pcActVisionModel: options.vision } : {}),
+        async *piStream(_input, { callTool }) {
+          for (let call = 0; call < (options.calls ?? 1); call += 1) {
+            results.push((await callTool('pc_act', { goal })).body);
+          }
+          yield 'Done.';
+        },
+      });
+      if (options.painted) h.pc.painted = options.painted;
+      h.pc.switchTo(options.front ?? 'vscode');
+      h.pc.switchTo('jarvis');
+      let reply: unknown;
+      if (channel === 'Chat') await h.sendChat(words);
+      else {
+        h.messages.push({ id: '4711', sessionId: '101', role: 'dan', text: words, model: null, at: new Date() });
+        reply = await handOffToPi(createVoiceToolExecutor({
+          ...liveHost(h, []),
+          piTurns: createPiVoiceTurns({
+            agent: {
+              async *stream() {
+                results.push((await h.app.inject({
+                  method: 'POST', url: '/tools/pc_act', payload: { goal },
+                  headers: {
+                    authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json',
+                    'x-jarvis-pi': 'turn', 'x-jarvis-message-id': '4711',
+                  },
+                })).json());
+                yield 'Done.';
+              },
+            },
+            signal: new AbortController().signal, speak: () => {}, busy: () => {}, log: () => {},
+          }),
+        })).execute({
+          request: {
+            tool: channel === 'Live ask_jarvis' ? VOICE_TOOL_ASK_JARVIS : VOICE_TOOL_CONTROL_WINDOWS,
+            callId: 'call-1', turnId: 'turn-1', text: words, messageId: '4711', sessionId: '101',
+            carPlay: false, typed: false, windowsOrigin: { ownerId: h.owner, clientId: h.lease, surface: 'desktop' },
+          },
+          signal: new AbortController().signal, isCurrent: () => true, dispatched: () => {},
+        });
+      }
+      const sent = (command: string) => h.pc.commands.filter((entry) => entry.command === command);
+      return { h, results, sent, reply };
+    }
+
+    it.each([
+      ['Chat', undefined],
+      // control_windows runs pc_act itself, so its reply must not deny the click.
+      ['Live control_windows', { ok: true, message: 'Pressed it in the app on your PC.' }],
+      ['Live ask_jarvis', undefined],
+    ] as const)(
+      'behind Jarvis, %s clicks a painted button accessibility does not list, once', async (channel, said) => {
+        const { h, results, sent, reply } = await clickDemo(channel, {
+          painted: { application: 'vscode', labels: [demoButton], after: demoStarted },
+        });
+
+        if (said) expect(reply).toMatchObject({ output: said });
+        else expect(results).toMatchObject([{ outcome: 'ok', result: { status: 'completed' } }]);
+        expect(sent('focus_window')[0]!.arguments).toEqual({ windowId: snapshotIdFor('window', 'vscode') });
+        expect(h.pc.clicked).toEqual(['Start demo']);
+        expect(sent('window_capture')).toEqual([]);
+      },
+    );
+
+    it('reports an unchanged window as unverified and does not click the painted button again', async () => {
+      const { h, results } = await clickDemo('Chat', {
+        painted: { application: 'vscode', labels: [demoButton] }, calls: 2,
+      });
+
+      expect(results).toMatchObject([
+        { outcome: 'ok', result: { status: 'unverified' } },
+        { outcome: 'refused', result: { refused: expect.stringContaining('already clicked') } },
+      ]);
+      expect(h.pc.clicked).toEqual(['Start demo']);
+    });
+
+    it.each([
+      ['shows the label in two places', { application: 'vscode', labels: [demoButton, ['Start demo', 400, 500]] },
+        'more than one place'],
+      ['is on a PC app that cannot read window text', undefined, 'declined'],
+    ] as const)('clicks nothing when the window %s', async (_case, painted, refusal) => {
+      const { results, sent } = await clickDemo('Chat', painted ? { painted } : {});
+
+      expect(results).toMatchObject([{ outcome: 'refused', result: { refused: expect.stringContaining(refusal) } }]);
+      expect(sent('click_point')).toEqual([]);
+    });
+
+    it('asks the vision model only when the window\'s words name no such control', async () => {
+      const locateElements = vi.fn<PcActVisionModel['locateElements']>(async () => [
+        { index: 0, role: 'button', name: 'Start demo', bounds: { x: 0.3, y: 0.4, width: 0.1, height: 0.05 } },
+      ]);
+      const { results, sent } = await clickDemo('Chat', {
+        painted: { application: 'vscode', labels: [['Help', 100, 500]] }, vision: { locateElements },
+      });
+
+      expect(results).toMatchObject([{ outcome: 'ok' }]);
+      expect(locateElements).toHaveBeenCalledOnce();
+      expect(sent('click_point')).toHaveLength(1);
+    });
+
+    it('reads the window\'s words when the vision model fails in an app that lists no controls', async () => {
+      const { h, results } = await clickDemo('Chat', {
+        front: 'mspaint',
+        painted: { application: 'mspaint', labels: [demoButton], after: demoStarted },
+        vision: { locateElements: async () => { throw new Error('unavailable'); } },
+      });
+
+      expect(results).toMatchObject([{ outcome: 'ok', result: { status: 'completed' } }]);
+      expect(h.pc.clicked).toEqual(['Start demo']);
+    });
 
     it.each(literalChannels)(
       'hands %s to PI when Decision is unsure of the words, keeping the one open', async (channel) => {

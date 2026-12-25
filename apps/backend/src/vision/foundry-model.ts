@@ -197,7 +197,8 @@ export function createFoundryScreenVisionModel(
             ],
           }],
           response_format: { type: 'json_object' },
-          max_tokens: 1_000,
+          // Not max_tokens (HTTP 400, L112); reasoning tokens share this cap.
+          max_completion_tokens: 4_000,
         }),
         signal: requestSignal,
       });

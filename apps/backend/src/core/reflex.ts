@@ -3841,7 +3841,9 @@ export function pcAppTerminal(tool: string, outcome: ToolCallOutcome, result: un
   if (value?.status === 'unverified') {
     return {
       status: 'unverified',
-      reply: 'Typed it and pressed something in the app on your PC, but I cannot verify what was sent. Check the app.',
+      // Without typed text the result itself says what was pressed and what could not be checked.
+      reply: value.textEntered === false && typeof value.result === 'string' ? value.result
+        : 'Typed it and pressed something in the app on your PC, but I cannot verify what was sent. Check the app.',
     };
   }
   if (value?.textEntered === true) {
@@ -3849,9 +3851,9 @@ export function pcAppTerminal(tool: string, outcome: ToolCallOutcome, result: un
   }
   return {
     status: 'completed',
-    reply: value?.steps === 1
-      ? 'Nothing was pressed: the app on your PC already showed that done.'
-      : value?.submission === 'unverified' ? 'Pressed it in the app on your PC.' : 'Done in the app on your PC.',
+    reply: value?.submission === 'unverified' ? 'Pressed it in the app on your PC.'
+      : value?.steps === 1 ? 'Nothing was pressed: the app on your PC already showed that done.'
+      : 'Done in the app on your PC.',
   };
 }
 

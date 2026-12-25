@@ -106,6 +106,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             "uia_act" => ActOnUiAutomation(command.Arguments, cancellationToken),
             "window_capture" => ObserveNamed(command.Arguments, () => _windowCapture.Capture(cancellationToken),
                 capture: true),
+            "window_text" => ObserveNamed(command.Arguments, () => _windowCapture.ReadText(cancellationToken),
+                capture: true),
             "click_point" => ActOnPoint(command.Command, command.Arguments, cancellationToken),
             "scroll_point" => ActOnPoint(command.Command, command.Arguments, cancellationToken),
             "clipboard_read" => ReadClipboard(cancellationToken),
@@ -275,33 +277,9 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
 
     public WindowCaptureFrame? Capture(CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        if (WindowsUiAutomationProvider.IsSensitiveControlFocused())
-            throw new WindowCaptureRefusedException("blocked");
-
-        var handle = GetForegroundWindow();
-        if (handle == IntPtr.Zero || IsIconic(handle) || !GetWindowRect(handle, out var rect))
-            throw new WindowCaptureRefusedException("not_found");
-        var width = rect.Right - rect.Left;
-        var height = rect.Bottom - rect.Top;
-        if (width is <= 0 or > 16_384 || height is <= 0 or > 16_384 ||
-            (long)width * height > 50_000_000)
-            throw new WindowCaptureRefusedException("failed");
-
-        var targetWidth = Math.Min(width, 1280);
-        var targetHeight = Math.Min(height, 720);
-        var scale = Math.Min((double)targetWidth / width, (double)targetHeight / height);
-        targetWidth = Math.Max(1, (int)Math.Round(width * scale));
-        targetHeight = Math.Max(1, (int)Math.Round(height * scale));
-        using var source = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-        var sameTabs = WindowCaptureExecutor.PictureWithTabs(
-            () => WindowsUiAutomationProvider.HoldShownTab(handle, cancellationToken),
-            () =>
-            {
-                using var graphics = Graphics.FromImage(source);
-                graphics.CopyFromScreen(rect.Left, rect.Top, 0, 0, new Size(width, height),
-                    CopyPixelOperation.SourceCopy);
-            });
+        var (handle, rect, lastInput, source, sameTabs) = PictureFrontWindow(cancellationToken);
+        using var picture = source;
+        var (targetWidth, targetHeight) = FrameSize(picture.Width, picture.Height);
 
         byte[] png;
         for (;;)
@@ -311,7 +289,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             using (var graphics = Graphics.FromImage(target))
             {
                 graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                graphics.DrawImage(source, 0, 0, targetWidth, targetHeight);
+                graphics.DrawImage(picture, 0, 0, targetWidth, targetHeight);
             }
             using var stream = new MemoryStream();
             target.Save(stream, ImageFormat.Png);
@@ -325,6 +303,68 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         }
 
         cancellationToken.ThrowIfCancellationRequested();
+        return FrontFrame(handle, rect, targetWidth, targetHeight, png, lastInput, sameTabs);
+    }
+
+    public (WindowCaptureFrame Frame, IReadOnlyList<WindowTextWord> Words)? ReadText(
+        CancellationToken cancellationToken)
+    {
+        var (handle, rect, lastInput, source, sameTabs) = PictureFrontWindow(cancellationToken);
+        using var picture = source;
+        var (width, height) = FrameSize(picture.Width, picture.Height);
+        var words = WindowsTextRecognizer.Read(picture, width, height, cancellationToken);
+        return (FrontFrame(handle, rect, width, height, [], lastInput, sameTabs), words);
+    }
+
+    // The front window at full size, refused while a secret field has the focus. The caller disposes the picture.
+    private (IntPtr Handle, NativeRect Rect, uint LastInput, Bitmap Picture, Func<bool>? SameTabs) PictureFrontWindow(
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (WindowsUiAutomationProvider.IsSensitiveControlFocused())
+            throw new WindowCaptureRefusedException("blocked");
+
+        var handle = GetForegroundWindow();
+        if (handle == IntPtr.Zero || IsIconic(handle) || !GetWindowRect(handle, out var rect))
+            throw new WindowCaptureRefusedException("not_found");
+        var width = rect.Right - rect.Left;
+        var height = rect.Bottom - rect.Top;
+        if (width is <= 0 or > 16_384 || height is <= 0 or > 16_384 ||
+            (long)width * height > 50_000_000)
+            throw new WindowCaptureRefusedException("failed");
+
+        // Read before the picture, so input during it also counts.
+        var lastInput = ((IPointDesktop)this).LastInput;
+        var picture = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        try
+        {
+            var sameTabs = WindowCaptureExecutor.PictureWithTabs(
+                () => WindowsUiAutomationProvider.HoldShownTab(handle, cancellationToken),
+                () =>
+                {
+                    using var graphics = Graphics.FromImage(picture);
+                    graphics.CopyFromScreen(rect.Left, rect.Top, 0, 0, new Size(width, height),
+                        CopyPixelOperation.SourceCopy);
+                });
+            return (handle, rect, lastInput, picture, sameTabs);
+        }
+        catch
+        {
+            picture.Dispose();
+            throw;
+        }
+    }
+
+    // The size click_point's coordinates are given in.
+    private static (int Width, int Height) FrameSize(int width, int height)
+    {
+        var scale = Math.Min((double)Math.Min(width, 1280) / width, (double)Math.Min(height, 720) / height);
+        return (Math.Max(1, (int)Math.Round(width * scale)), Math.Max(1, (int)Math.Round(height * scale)));
+    }
+
+    private WindowCaptureFrame FrontFrame(IntPtr handle, NativeRect rect, int width, int height, byte[] png,
+        uint lastInput, Func<bool>? sameTabs)
+    {
         var app = ProcessName(handle) switch
         {
             "code" => "vscode",
@@ -333,8 +373,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         };
         return new WindowCaptureFrame(
             app, handle.ToInt64().ToString(System.Globalization.CultureInfo.InvariantCulture),
-            rect.Left, rect.Top, width, height, targetWidth, targetHeight, png, Identify(handle) ?? default,
-            sameTabs);
+            rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top, width, height, png,
+            Identify(handle) ?? default, sameTabs, lastInput);
     }
 
     public void ActAt(
@@ -923,6 +963,15 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     }
 
     uint IPointDesktop.Thread(IntPtr handle) => GetWindowThreadProcessId(handle, out _);
+
+    uint IPointDesktop.LastInput
+    {
+        get
+        {
+            var info = new LastInputInfo { Size = (uint)Marshal.SizeOf<LastInputInfo>() };
+            return GetLastInputInfo(ref info) ? info.Time : 0;
+        }
+    }
 
     IReadOnlyList<IntPtr> IWindowSystem.Windows()
     {
@@ -1550,6 +1599,17 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetClassName(IntPtr handle, StringBuilder name, int maxCount);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LastInputInfo
+    {
+        public uint Size;
+        public uint Time;
+    }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetLastInputInfo(ref LastInputInfo info);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct NativePoint

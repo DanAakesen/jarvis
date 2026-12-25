@@ -55,7 +55,8 @@ public static class CommandPolicy
             "browser_act" => IsBrowserAction(arguments),
             "uia_snapshot" => !arguments.EnumerateObject().Any() || IsWindowReference(arguments),
             "uia_act" => IsUiAutomationAction(arguments),
-            "window_capture" => !arguments.EnumerateObject().Any() || IsWindowReference(arguments),
+            "window_capture" or "window_text" =>
+                !arguments.EnumerateObject().Any() || IsWindowReference(arguments),
             "click_point" => IsPointAction(arguments, "click"),
             "scroll_point" => IsPointAction(arguments, "scroll"),
             "clipboard_read" => !arguments.EnumerateObject().Any(),
@@ -69,7 +70,8 @@ public static class CommandPolicy
 
     public static bool IsControlAction(string command) => command is
         "open_url" or "open_app" or "close_app" or "open_folder" or "open_file" or "focus_window" or "uia_act" or
-        "browser_act" or "media" or "window_capture" or "click_point" or "scroll_point" or "clipboard_write";
+        "browser_act" or "media" or "window_capture" or "window_text" or "click_point" or "scroll_point" or
+        "clipboard_write";
 
     public static bool IsValidClipboardText(string? value) =>
         value is not null &&

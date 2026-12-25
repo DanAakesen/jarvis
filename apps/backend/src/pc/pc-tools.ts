@@ -34,6 +34,7 @@ import {
   hasQuotedText,
   isObservedApplication,
   newDocumentWrite,
+  readWindowText,
   runPcAct,
   UnconfirmedInput,
   writeRequest,
@@ -49,7 +50,7 @@ export const DEFAULT_STARTUP_GRACE_MS = 2 * 60_000;
 export const pcNotOriginComputer = 'Jarvis could not confirm that the connected PC is the computer this request came from, so nothing was sent.';
 const controlActions = new Set<PcCommand['name']>([
   'open_url', 'open_app', 'close_app', 'open_folder', 'focus_window', 'uia_act', 'browser_act', 'media',
-  'window_capture', 'click_point', 'scroll_point', 'open_file', 'clipboard_write',
+  'window_capture', 'window_text', 'click_point', 'scroll_point', 'open_file', 'clipboard_write',
 ]);
 const mediaActions = ['play_pause', 'next', 'previous', 'volume_up', 'volume_down', 'mute'] as const;
 const observationNotFound = 'The foreground Windows app or requested control was not found.';
@@ -247,6 +248,7 @@ export type PcCommand =
       };
   }
   | { name: 'window_capture'; arguments: Record<string, never> | { windowId: string } }
+  | { name: 'window_text'; arguments: Record<string, never> | { windowId: string } }
   | {
     name: 'click_point';
     arguments: { snapshotId: string; x: number; y: number; confirmed: boolean };
@@ -528,7 +530,7 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
     if (error === 'blocked') throw new ToolRefusal(
       name === 'uia_act'
         ? 'That Windows control is sensitive or unsupported; no action was performed.'
-        : name === 'window_capture' || name === 'click_point' || name === 'scroll_point'
+        : name === 'window_capture' || name === 'window_text' || name === 'click_point' || name === 'scroll_point'
           ? 'Screen capture or visual control is blocked while a sensitive field is focused.'
           : isKeyboardCommand(command)
             ? 'Nothing was typed or pressed: Chrome has to be the window in front, and the focused field must not be a sensitive one.'
@@ -549,7 +551,7 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
       mayHaveHappened,
     );
     if (error === 'not_found') throw new ToolRefusal(
-      name === 'window_capture'
+      name === 'window_capture' || name === 'window_text'
         ? captureNotFound
         : name.startsWith('uia_')
           ? observationNotFound
@@ -595,6 +597,14 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     return unconfirmed ? writtenDocument.unconfirmed : noNewDocument;
   };
   const turnDocuments = new Map<string, TurnDocument[]>();
+  // Visual controls each request has clicked, so a repeated call does not click one again.
+  const turnClicks = new Map<string, Set<string>>();
+  const clicksOf = (turn: string): Set<string> => {
+    const clicks = turnClicks.get(turn) ?? new Set<string>();
+    turnClicks.set(turn, clicks);
+    if (turnClicks.size > maxTurnTargets) turnClicks.delete(turnClicks.keys().next().value!);
+    return clicks;
+  };
   const documentsOf = (turn: string): TurnDocument[] => {
     const documents = turnDocuments.get(turn) ?? [];
     turnDocuments.set(turn, documents);
@@ -1224,6 +1234,20 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
                 throw error;
               }
             },
+            readText: async (commandSignal) => {
+              if (!pc.servesDesktop('window_text')) return undefined;
+              await guarded.checkWindow(commandSignal, 'uia_snapshot');
+              let result;
+              try {
+                result = await guarded.captureText(commandSignal);
+              } catch (error) {
+                // A PC app from before this command existed refuses it.
+                if (error instanceof ToolRefusal && error.message === pcRefused) return undefined;
+                throw error;
+              }
+              await guarded.checkWindow(commandSignal, 'uia_snapshot');
+              return result;
+            },
             actPoint: async (action, commandSignal) => {
               step.input = true;
               await guarded.checkWindow(commandSignal, 'uia_snapshot');
@@ -1337,6 +1361,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               visionDeployment: settings.roles.vision.model,
               ...(inBlankDocument ? { newDocument: true } : {}),
               ...(ownDocument ? { stopAfterSave: true } : {}),
+              ...(turnId ? { visualClicks: clicksOf(turnId) } : {}),
               ...(options.runRequested ? { runRequested: options.runRequested } : {}),
               ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
             });
@@ -1580,6 +1605,7 @@ function guardedPcActBridge(
 ): PcActBridge & {
   checkWindow: (signal: AbortSignal, source?: 'uia_snapshot' | 'window_capture') => Promise<void>;
   captureWindow: (signal: AbortSignal) => Promise<Record<string, unknown>>;
+  captureText: (signal: AbortSignal) => Promise<Record<string, unknown>>;
   sendInput: (command: PcCommand, signal: AbortSignal) => Promise<Record<string, unknown>>;
   usedWindow: () => string | undefined;
   usedDocument: (signal: AbortSignal) => Promise<PcDocument | undefined>;
@@ -1690,6 +1716,8 @@ function guardedPcActBridge(
     sendInput,
     captureWindow: (signal) => pc.execute(
       { name: 'window_capture', arguments: windowId ? { windowId } : {} }, signal, logger).catch(refuseMoved),
+    captureText: (signal) => pc.execute(
+      { name: 'window_text', arguments: windowId ? { windowId } : {} }, signal, logger).catch(refuseMoved),
     observe: async (signal) => {
       const unbound = !windowId;
       // A window without a title has no id yet, so ask again for as long as nothing has been sent.
@@ -2202,6 +2230,7 @@ function validResult(command: PcCommand['name'], value: unknown): value is Recor
   if (command === 'uia_snapshot') return validUiAutomationSnapshot(value);
   if (command === 'uia_act') return validUiAutomationAction(value);
   if (command === 'window_capture') return validWindowCapture(value);
+  if (command === 'window_text') return readWindowText(value) !== undefined;
   if (command === 'click_point') return validPointActionResult(value, 'click');
   if (command === 'scroll_point') return validPointActionResult(value, 'scroll');
   if (command === 'browser_tabs') return validBrowserTabs(value);

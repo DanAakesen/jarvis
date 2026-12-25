@@ -31,6 +31,8 @@ const requestTimeoutMs = 1_200;
 const maxResponseBytes = 256 * 1024;
 const minActionableElements = 3;
 const maxVisionElements = 20;
+const maxTextWords = 2_000;
+const maxTextWordLength = 64;
 const maxCapturePngBytes = 750_000;
 const maxCaptureBase64Characters = Math.ceil(maxCapturePngBytes / 3) * 4;
 const uiRoles = new Set([
@@ -103,6 +105,8 @@ export interface PcActBridge {
   windowTitle?(signal: AbortSignal): Promise<string>;
   browserContext?(signal: AbortSignal): Promise<{ title: string; url: string }>;
   capture?(signal: AbortSignal): Promise<unknown>;
+  /** The words the PC reads from the front window's pixels, or undefined when it cannot read them. */
+  readText?(signal: AbortSignal): Promise<unknown>;
   act(action: PcActBridgeAction, signal: AbortSignal): Promise<unknown>;
   actPoint?(action: {
     readonly snapshotId: string;
@@ -150,6 +154,8 @@ export interface PcActOptions {
   readonly newDocument?: boolean;
   /** The target is a document Jarvis made, so saving it opens Save As, which is Dan's to answer. */
   readonly stopAfterSave?: boolean;
+  /** `app|label` of each visual control already clicked for this request; it is not clicked again unless asked. */
+  readonly visualClicks?: Set<string>;
   readonly runRequested?: <T>(
     summary: string,
     action: () => Promise<T>,
@@ -535,6 +541,233 @@ function visualCenter(
   };
 }
 
+interface PcActWord {
+  readonly text: string;
+  readonly line: number;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface PcActText {
+  readonly snapshotId: string;
+  readonly application: string;
+  readonly width: number;
+  readonly height: number;
+  readonly words: readonly PcActWord[];
+}
+
+/** The PC's `window_text` answer: words with their pixel boxes inside the picture `click_point` points into. */
+export function readWindowText(value: unknown): PcActText | undefined {
+  if (!isRecord(value) || Object.keys(value).length !== 5 ||
+      typeof value.snapshotId !== 'string' ||
+      !/^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(value.snapshotId) ||
+      !isObservedApplication(value.application) ||
+      !Number.isInteger(value.width) || (value.width as number) < 1 || (value.width as number) > 1280 ||
+      !Number.isInteger(value.height) || (value.height as number) < 1 || (value.height as number) > 720 ||
+      !Array.isArray(value.words) || value.words.length > maxTextWords) return undefined;
+  const { width, height } = value as { width: number; height: number };
+  const valid = value.words.every((word) => isRecord(word) && Object.keys(word).length === 6 &&
+    typeof word.text === 'string' && word.text.length > 0 && word.text.length <= maxTextWordLength &&
+    !hasControlCharacters(word.text) &&
+    [word.line, word.x, word.y, word.width, word.height].every((n) => Number.isInteger(n) && (n as number) >= 0) &&
+    (word.width as number) > 0 && (word.height as number) > 0 &&
+    (word.x as number) + (word.width as number) <= width && (word.y as number) + (word.height as number) <= height);
+  return valid ? value as unknown as PcActText : undefined;
+}
+
+const goalWords = (value: string): string[] =>
+  value.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+const pointerVerbs = new Set('click press tap select choose open hit switch toggle klik tryk vælg åbn skift slå'.split(' '));
+const entryVerbs = new Set('write type insert enter fill paste skriv skrive indtast indsæt udfyld'.split(' '));
+// Never a control's name on their own.
+const smallWords = new Set('the a an in on to of at please i på den det en et til af'.split(' '));
+// Words of the request, not of the control it names.
+const requestWords = new Set([
+  ...smallWords, ...pointerVerbs, ...'button link tab menu icon knap knappen linket fanen menuen ikonet'.split(' '),
+]);
+const positionWords = new Set((
+  'left right top bottom upper lower first second third last ' +
+  'venstre højre øverste nederste øverst nederst første anden tredje sidste'
+).split(' '));
+const repeatRequest = /(?<!\p{L})(?:twice|again|times|gange|igen|until|indtil)(?!\p{L})|(?<![\p{L}\p{N}])\d+\s*x(?!\p{L})/iu;
+
+/** Whether the goal asks only to click something, so a label read from the screen may answer it. */
+function asksToClick(goal: string): boolean {
+  const words = goalWords(goal.replace(quotedToken, ' '));
+  return words.some((word) => pointerVerbs.has(word)) && !words.some((word) => entryVerbs.has(word));
+}
+
+const shownName = (name: string): string =>
+  name.replace(/[^\p{L}\p{N} .,:'/-]/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 80);
+
+/** Each line's words split where the gap is wider than a space, giving one button or link label per segment. */
+function screenLabels(text: PcActText) {
+  const lines = new Map<number, PcActWord[]>();
+  for (const word of text.words) lines.set(word.line, [...lines.get(word.line) ?? [], word]);
+  return [...lines.values()].flatMap((line) => {
+    line.sort((left, right) => left.x - right.x);
+    const height = Math.max(...line.map((word) => word.height));
+    const segments: PcActWord[][] = [];
+    for (const word of line) {
+      const last = segments.at(-1)?.at(-1);
+      if (last && word.x - (last.x + last.width) <= height * 1.5) segments.at(-1)!.push(word);
+      else segments.push([word]);
+    }
+    return segments.map((segment) => {
+      const name = segment.map((word) => word.text).join(' ').slice(0, 128);
+      return {
+        name,
+        words: goalWords(name),
+        x: Math.min(...segment.map((word) => word.x)),
+        y: Math.min(...segment.map((word) => word.y)),
+        right: Math.max(...segment.map((word) => word.x + word.width)),
+        bottom: Math.max(...segment.map((word) => word.y + word.height)),
+      };
+    });
+  });
+}
+
+/**
+ * The window's labels the goal names, as visual controls to choose from; undefined when none does. It never depends
+ * on how many controls Windows accessibility reported.
+ */
+function textSnapshot(goal: string, text: PcActText): PcActSnapshot | undefined {
+  const words = goalWords(goal);
+  const verb = words.findIndex((word) => pointerVerbs.has(word));
+  if (verb >= 0) words.splice(verb, 1);
+  const said = ` ${words.join(' ')} `;
+  const labels = screenLabels(text).filter((label) => label.words.join('').length >= 2 &&
+    !label.words.every((word) => smallWords.has(word)) && !sensitiveLabel(label.name));
+  const phrase = (label: typeof labels[number]) => ` ${label.words.join(' ')} `;
+  let matches = labels.filter((label) => said.includes(phrase(label)));
+  matches = matches.filter((label) => !matches.some((other) =>
+    other.words.length > label.words.length && phrase(other).includes(phrase(label))));
+  if (!matches.length) {
+    const wanted = words.filter((word) => !requestWords.has(word));
+    matches = wanted.length
+      ? labels.filter((label) => label.words.length <= 4 && wanted.every((word) => label.words.includes(word)))
+      : [];
+  }
+  if (!matches.length) return undefined;
+  if (!words.some((word) => positionWords.has(word)) && new Set(matches.map(phrase)).size < matches.length) {
+    throw new ToolRefusal(
+      `The window shows "${shownName(matches[0]!.name)}" in more than one place, so Jarvis did not click it. Say which one.`,
+    );
+  }
+  return {
+    snapshotId: text.snapshotId,
+    application: text.application,
+    visual: { width: text.width, height: text.height },
+    elements: matches.slice(0, maxVisionElements).map((label, index) => {
+      const x = label.x / text.width;
+      const y = label.y / text.height;
+      return {
+        index,
+        role: 'control',
+        name: label.name,
+        bounds: {
+          x,
+          y,
+          width: Math.min(1 - x, (label.right - label.x) / text.width),
+          height: Math.min(1 - y, (label.bottom - label.y) / text.height),
+        },
+      };
+    }),
+  };
+}
+
+async function readFrontText(
+  bridge: PcActBridge, application: string, signal: AbortSignal,
+): Promise<PcActText | undefined> {
+  if (!bridge.readText) return undefined;
+  try {
+    const text = readWindowText(await bridge.readText(signal));
+    return text?.application === application ? text : undefined;
+  } catch (error) {
+    // A refusal says why the window may not be read; a failed read just leaves nothing to choose from.
+    if (signal.aborted || !(error instanceof ToolFailure)) throw error;
+    return undefined;
+  }
+}
+
+/** The window's words without numbers, so a ticking clock is not a change. */
+function textSignature(text: PcActText): string {
+  return text.words.map((word) => word.text.toLowerCase())
+    .filter((word) => !/^[\d.,:/%-]+$/u.test(word)).sort().join('\n');
+}
+
+/** Whether the window's words changed after a click; undefined when the window cannot be read again. */
+async function textChanged(
+  bridge: PcActBridge, application: string, before: string, signal: AbortSignal, deadline: AbortSignal,
+): Promise<boolean | undefined> {
+  try {
+    for (const pause of [300, 500, 700]) {
+      await wait(pause, deadline);
+      const after = await readFrontText(bridge, application, deadline);
+      if (!after) return undefined;
+      if (textSignature(after) !== before) return true;
+    }
+    return false;
+  } catch (error) {
+    if (signal.aborted) throw error;
+    return undefined;
+  }
+}
+
+/** Pictures the window and asks the vision model for its controls, keeping neither the picture nor its text. */
+async function locateVisually(
+  bridge: PcActBridge, options: PcActOptions, application: string, signal: AbortSignal,
+): Promise<PcActSnapshot> {
+  const capture = readCapture(await bridge.capture!(signal));
+  if (!capture || capture.application !== application) {
+    throw new ToolFailure('The foreground Windows window could not be safely captured.');
+  }
+  let candidates: unknown;
+  try {
+    candidates = await options.visionModel!.locateElements({
+      image: capture.image,
+      model: options.visionDeployment ?? defaultSettings.roles.vision.model,
+      signal,
+    });
+  } finally {
+    capture.image.fill(0);
+  }
+  if (!validVisionElements(candidates)) {
+    throw new ToolFailure('The visual controls could not be safely identified.');
+  }
+  if (candidates.length === 0) {
+    throw new ToolRefusal('No safe visual controls were found. Please clarify the target or change the window.');
+  }
+  return {
+    snapshotId: capture.snapshotId,
+    application,
+    elements: candidates,
+    visual: { width: capture.width, height: capture.height },
+  };
+}
+
+/**
+ * A second look at the window's pixels for a click accessibility could not place: its own words first, read on the PC,
+ * then the vision model. Nothing is chosen here; a failure leaves the first decision to be refused as before.
+ */
+async function lookAgain(
+  goal: string, bridge: PcActBridge, options: PcActOptions, application: string, signal: AbortSignal,
+): Promise<{ readonly snapshot: PcActSnapshot; readonly before: string | undefined } | undefined> {
+  const read = await readFrontText(bridge, application, signal);
+  const before = read && textSignature(read);
+  const found = read && textSnapshot(goal, read);
+  if (found) return { snapshot: found, before };
+  if (!options.visionModel || !bridge.capture) return undefined;
+  try {
+    return { snapshot: await locateVisually(bridge, options, application, signal), before };
+  } catch (error) {
+    if (signal.aborted) throw error;
+    return undefined;
+  }
+}
+
 function validActed(value: unknown, action: string): boolean {
   return isRecord(value) && Object.keys(value).length === 2 &&
     value.acted === true && value.action === action;
@@ -561,7 +794,7 @@ function approvalSummary(
     : application === 'explorer'
       ? 'File Explorer'
       : application.replace(/[^\p{L}\p{N} ._+-]/gu, ' ').slice(0, 80);
-  const targetName = target.name.replace(/[^\p{L}\p{N} .,:'/-]/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 80);
+  const targetName = shownName(target.name);
   const description = targetName ? `${target.role} "${targetName}"` : target.role;
   return operation === 'type'
     ? `Replace text in the ${description} in ${appName}.`
@@ -847,6 +1080,23 @@ function pcActResult(steps: number, textEntered: boolean, maySend: boolean, pres
   };
 }
 
+function visualClickResult(
+  steps: number, textEntered: boolean, name: string, changed: boolean | undefined,
+): PcActResult {
+  const clicked = `Jarvis clicked "${shownName(name)}" once`;
+  return {
+    status: changed ? 'completed' : 'unverified',
+    steps,
+    textEntered,
+    submission: 'unverified',
+    result: changed ? `${clicked} and the window changed.`
+      : changed === false
+        ? `${clicked}, but the window's text did not change, so Jarvis cannot tell that anything happened. ` +
+          'It did not click again.'
+        : `${clicked} but could not read the window to check what happened. It did not click again.`,
+  };
+}
+
 export async function runPcAct(
   input: unknown,
   request: FastifyRequest,
@@ -864,6 +1114,8 @@ export async function runPcAct(
   let pressed = false;
   let pressedSinceTyping = false;
   let maySend = false;
+  let lookedAgain = false;
+  const clicked = options.visualClicks ?? new Set<string>();
   for (let step = 1; step <= maxSteps; step += 1) {
     if (deadline.aborted) break;
     let operation: PcActOperation = 'blocked';
@@ -884,35 +1136,20 @@ export async function runPcAct(
         if (!context.url) throw new ToolRefusal('The foreground Chrome site cannot be verified.');
       }
       let snapshot: PcActSnapshot = rawSnapshot;
-      let capture: PcActCapture | undefined;
+      // Set for a click read from the pixels after accessibility did not offer it; its effect is then checked.
+      let verify: { readonly before: string | undefined } | undefined;
       if (rawSnapshot.elements.length < minActionableElements &&
           options.visionModel && bridge.capture && bridge.actPoint) {
-        capture = readCapture(await bridge.capture(deadline));
-        if (!capture || capture.application !== rawSnapshot.application) {
-          throw new ToolFailure('The foreground Windows window could not be safely captured.');
-        }
-        let candidates: unknown;
         try {
-          candidates = await options.visionModel.locateElements({
-            image: capture.image,
-            model: options.visionDeployment ?? defaultSettings.roles.vision.model,
-            signal: deadline,
-          });
-        } finally {
-          capture.image.fill(0);
+          snapshot = await locateVisually(bridge, options, rawSnapshot.application, deadline);
+        } catch (error) {
+          if (deadline.aborted || !asksToClick(goal)) throw error;
+          const read = await readFrontText(bridge, rawSnapshot.application, deadline);
+          const found = read && textSnapshot(goal, read);
+          if (!found) throw error;
+          snapshot = found;
+          verify = { before: textSignature(read) };
         }
-        if (!validVisionElements(candidates)) {
-          throw new ToolFailure('The visual controls could not be safely identified.');
-        }
-        if (candidates.length === 0) {
-          throw new ToolRefusal('No safe visual controls were found. Please clarify the target or change the window.');
-        }
-        snapshot = {
-          snapshotId: capture.snapshotId,
-          application: rawSnapshot.application,
-          elements: candidates,
-          visual: { width: capture.width, height: capture.height },
-        };
       }
       const jevStartedAt = performance.now();
       const result = await options.planner.decide({
@@ -922,8 +1159,30 @@ export async function runPcAct(
         logJevFailure(request, reflexSourceForRequest(request), jevStartedAt, result.failure, result.provider);
         throw new ToolRefusal('The decision provider could not return a valid PC decision. Please try again.');
       }
-      const decision = result;
+      let decision = result;
       if (deadline.aborted) throw deadline.reason;
+      // Accessibility did not give the control the click names, so look at the window itself, once per request.
+      if (!lookedAgain && !snapshot.visual && !options.newDocument && !pressed && !textEntered &&
+          bridge.actPoint && asksToClick(goal) && decision && decision.operation !== 'done' &&
+          decision.operation !== 'wait' &&
+          (decision.operation === 'blocked' || decision.confidence < jevChoiceConfidenceThreshold ||
+            (decision.operation === 'click' && decision.targetIndex === undefined))) {
+        lookedAgain = true;
+        const found = await lookAgain(goal, bridge, options, rawSnapshot.application, deadline);
+        if (found) {
+          const second = await options.planner.decide({
+            goal, step, previousActions, snapshot: found.snapshot,
+          }, deadline);
+          if (deadline.aborted) throw deadline.reason;
+          if (second && !isJevFailure(second) && second.operation === 'click' &&
+              second.confidence >= jevChoiceConfidenceThreshold && second.targetIndex !== undefined &&
+              found.snapshot.elements[second.targetIndex]?.index === second.targetIndex) {
+            decision = second;
+            snapshot = found.snapshot;
+            verify = { before: found.before };
+          }
+        }
+      }
       if (!decision || !validProbability(decision.confidence) ||
           !['click', 'type', 'type_focused', 'keys', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked']
             .includes(decision.operation) ||
@@ -972,6 +1231,20 @@ export async function runPcAct(
       if (snapshot.visual && ['type', 'type_focused', 'keys'].includes(operation)) {
         throw new ToolRefusal('Visual fallback cannot safely type or send keyboard input to an unidentified target.');
       }
+      // A control found in the picture is clicked once per request unless it asks for more.
+      const clickKey = snapshot.visual && operation === 'click'
+        ? `${snapshot.application}|${goalWords(target!.name).join(' ')}` : undefined;
+      if (clickKey && clicked.has(clickKey) && !repeatRequest.test(goal)) {
+        const name = shownName(target!.name);
+        if (!pressed) throw new ToolRefusal(`Jarvis already clicked "${name}" for this request and did not click it again.`);
+        return {
+          status: 'unverified',
+          steps: step,
+          textEntered,
+          submission: 'unverified',
+          result: `Jarvis clicked "${name}" once and did not click it again; check that it did what you meant.`,
+        };
+      }
 
       const action = async (confirmed: boolean): Promise<void> => {
         if (deadline.aborted) throw deadline.reason;
@@ -987,8 +1260,15 @@ export async function runPcAct(
             ...point,
             action: operation,
             ...(operation === 'click' ? { confirmed } : {}),
-          }, deadline);
-          if (validActed(result, operation)) return;
+          }, deadline).catch((error: unknown) => {
+            // An unanswered click may have landed.
+            if (clickKey && error instanceof UnconfirmedInput) clicked.add(clickKey);
+            throw error;
+          });
+          if (validActed(result, operation)) {
+            if (clickKey) clicked.add(clickKey);
+            return;
+          }
           throw new ToolFailure('The visual Windows control action did not complete.');
         }
         const result = operation === 'keys'
@@ -1054,7 +1334,12 @@ export async function runPcAct(
         pressedSinceTyping = true;
         maySend ||= textEntered;
       }
+      const changed = verify?.before !== undefined && operation === 'click'
+        ? await textChanged(bridge, snapshot.application, verify.before, signal, deadline)
+        : undefined;
       logStep(options.onStep, step, operation, 'completed');
+      // The click read from the picture is the whole request: another one would be a guess.
+      if (verify && operation === 'click') return visualClickResult(step, textEntered, target!.name, changed);
       if (options.stopAfterSave && operation === 'keys' && isSaveKeySequence(decision.keys!)) {
         return {
           status: 'unverified',

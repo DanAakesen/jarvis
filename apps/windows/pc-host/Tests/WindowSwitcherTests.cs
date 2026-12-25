@@ -1,3 +1,5 @@
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.Text.Json;
 using Jarvis.PcHost.Core;
 using Xunit;
@@ -1386,6 +1388,7 @@ public sealed partial class WindowSwitcherTests
         public IntPtr Owner(IntPtr handle) => Owners.GetValueOrDefault(handle);
         public string ClassName(IntPtr handle) => Classes.GetValueOrDefault(handle, "Window");
         public uint Thread(IntPtr handle) => Threads.GetValueOrDefault(handle);
+        public uint LastInput { get; set; }
     }
 
     [Fact]
@@ -2370,6 +2373,82 @@ public sealed partial class WindowSwitcherTests
         public void ActAt(WindowCaptureFrame frame, int x, int y, WindowPointAction action,
             CancellationToken cancellationToken, Action? stillTargeted = null) => WindowCaptureExecutor.SendAt(
             frame, x, y, sensitive, _pointer, send, cancellationToken, stillTargeted);
+
+        // Dan's mouse and keyboard, as the pointer checks read them.
+        public void UseMouse() => _pointer.LastInput++;
+
+        public (WindowCaptureFrame Frame, IReadOnlyList<WindowTextWord> Words)? ReadText(
+            CancellationToken cancellationToken) => (new WindowCaptureFrame(
+                Application, "7", 100, 200, 800, 600, 400, 300, [], Seen,
+                WindowCaptureExecutor.PictureWithTabs(() => HoldTabs(cancellationToken), WhilePictured),
+                _pointer.LastInput),
+            [new WindowTextWord("Gem", 0, 40, 20, 30, 10), new WindowTextWord(new string('x', 80), 1, 0, 40, 200, 10)]);
+    }
+
+    [Fact]
+    public async Task WindowText_ClicksAWordThroughThePointChecksUnlessDanUsedTheInput()
+    {
+        _desktop.Foreground = _desktop.Add(7, "Draft - Editor", "editor", processId: 70);
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++);
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input);
+        async Task<JsonElement> Run(string command, object arguments) => JsonSerializer.SerializeToElement(
+            await executor.ExecuteAsync(new BridgeCommand("1", "command", command,
+                JsonSerializer.SerializeToElement(arguments)), CancellationToken.None));
+        Task<JsonElement> Click(string snapshotId) =>
+            Run("click_point", new { snapshotId, x = 55, y = 25, confirmed = false });
+
+        var read = await Run("window_text", new { });
+        var words = read.GetProperty("Words").EnumerateArray().ToList();
+        Assert.Equal("Gem", words[0].GetProperty("Text").GetString());
+        Assert.Equal(64, words[1].GetProperty("Text").GetString()!.Length);
+
+        await Click(read.GetProperty("SnapshotId").GetString()!);
+        Assert.Equal(1, sent);
+
+        // Dan scrolled or moved the mouse after the picture, so what was seen there may be gone.
+        var again = await Run("window_text", new { });
+        input.UseMouse();
+        Assert.Equal("stale", (await Assert.ThrowsAsync<WindowCaptureRefusedException>(
+            () => Click(again.GetProperty("SnapshotId").GetString()!))).Code);
+        Assert.Equal(1, sent);
+    }
+
+    // Windows' own recognition on a drawn picture: no window, screen or network is involved.
+    [Fact]
+    public void WindowText_ReadsDrawnLabelsAtTheirPlacesAndLeavesOutSecrets()
+    {
+        using var picture = new Bitmap(1600, 900, PixelFormat.Format32bppArgb);
+        using (var graphics = Graphics.FromImage(picture))
+        using (var font = new Font("Segoe UI", 34, GraphicsUnit.Pixel))
+        {
+            graphics.Clear(Color.White);
+            graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            graphics.DrawString("Gem kladde", font, Brushes.Black, 900, 600);
+            graphics.DrawString("Password: hunter two", font, Brushes.Black, 100, 100);
+            graphics.DrawString("Order 48213377 shipped", font, Brushes.Black, 100, 300);
+        }
+
+        var words = WindowsTextRecognizer.Read(picture, 800, 450, CancellationToken.None);
+
+        var save = Assert.Single(words, word => word.Text == "Gem");
+        Assert.InRange(save.X, 445, 465);
+        Assert.InRange(save.Y, 295, 320);
+        Assert.Contains(words, word => word.Text == "kladde" && word.Line == save.Line);
+        Assert.Contains(words, word => word.Text == "shipped");
+        Assert.DoesNotContain(words, word => word.Text.Contains("hunter") || word.Text.Any(char.IsDigit));
+    }
+
+    [Fact]
+    public void WindowText_IsAskedForAndPausedLikeAPicture()
+    {
+        static bool Valid(object arguments) =>
+            CommandPolicy.IsValid("window_text", JsonSerializer.SerializeToElement(arguments));
+
+        Assert.True(Valid(new { }));
+        Assert.True(Valid(new { windowId = Guid.NewGuid().ToString("D") }));
+        Assert.False(Valid(new { x = 1 }));
+        Assert.True(CommandPolicy.IsControlAction("window_text"));
     }
 
     [Fact]

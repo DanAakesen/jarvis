@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 const executable = fileURLToPath(new URL("../dist/native/pc-host/Jarvis.PcHost.exe", import.meta.url)).replace(/\.asar([\\/])/, ".asar.unpacked$1");
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const commands = new Set(["open_url", "open_app", "close_app", "open_folder", "open_file", "focus_window", "media", "clipboard_read", "clipboard_write",
-  "active_window", "previous_window", "uia_snapshot", "uia_act", "window_capture", "click_point", "scroll_point", "browser_tabs", "browser_snapshot", "browser_act"]);
+  "active_window", "previous_window", "uia_snapshot", "uia_act", "window_capture", "window_text", "click_point", "scroll_point", "browser_tabs", "browser_snapshot", "browser_act"]);
 const errors = new Set(["not_allowed", "not_found", "paused", "browser_off", "blocked", "stale", "covered", "too_large", "failed"]);
 /** The Chrome extension's native-messaging host. The name is new, so the old bridge's extension keeps its own. */
 export const chromeHost = "com.jarvis.desktop", chromeExtension = "emeeijaopandgohikamdpjajpmkkdlbg";

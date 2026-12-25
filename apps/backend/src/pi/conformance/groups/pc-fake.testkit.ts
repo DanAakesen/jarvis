@@ -81,6 +81,23 @@ const repoFiles = new Set(['jarvis\\README.md', 'jarvis\\apps\\backend\\package.
 /** A real 1x1 PNG: the capture validators check the PNG signature and the base64 round trip. */
 const onePixelPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 
+/** Text painted into one app's window that accessibility does not report: label, left, top. */
+export interface PaintedWindow {
+  readonly application: string;
+  readonly labels: readonly (readonly [text: string, x: number, y: number])[];
+  /** What the window shows after any click; unchanged when absent. */
+  readonly after?: PaintedWindow['labels'];
+}
+
+const wordBoxes = (labels: PaintedWindow['labels']) => labels.flatMap(([label, x, y], line) => {
+  let left = x;
+  return label.split(' ').map((text) => {
+    const box = { text, line, x: left, y, width: text.length * 12, height: 20 };
+    left += box.width + 8;
+    return box;
+  });
+});
+
 /** A stable, valid UUID for a snapshot or window, so a case can name what a fresh call returns. */
 export function snapshotIdFor(kind: 'uia' | 'capture' | 'tab' | 'window', key: string): string {
   const hex = createHash('sha256').update(`${kind}:${key}`).digest('hex');
@@ -108,6 +125,10 @@ export class FakePc {
   readonly cancelled: string[] = [];
   /** How the PC app takes `newDocument`: an older one refuses the argument, `unproven` cannot confirm the new tab. */
   newDocuments: 'supported' | 'older' | 'unproven' = 'supported';
+  /** A PC app that reads window text answers for this window; without it `window_text` is refused, as by an older app. */
+  painted?: PaintedWindow;
+  /** The painted label under each click, or '' for a click on no label. */
+  readonly clicked: string[] = [];
   /** Empty documents made for Dan by id, each of which takes one write. */
   private readonly documents = new Map<string, { application: string; written: boolean }>();
   private observedId: unknown;
@@ -252,7 +273,22 @@ export class FakePc {
         const front = this.observed(args);
         return { snapshotId: snapshotIdFor('capture', front.application), application: front.application, width: 1280, height: 720, png: onePixelPng };
       }
-      case 'click_point': return { acted: true, action: 'click' };
+      case 'window_text': {
+        const front = this.observed(args);
+        if (this.painted?.application !== front.application) throw new Refused('not_allowed');
+        return { snapshotId: snapshotIdFor('capture', front.application), application: front.application, width: 1280,
+          height: 720, words: wordBoxes(this.painted.labels) };
+      }
+      case 'click_point': {
+        if (this.painted) {
+          const { x, y } = args as { x: number; y: number };
+          const hit = wordBoxes(this.painted.labels).find((box) =>
+            x >= box.x && x < box.x + box.width && y >= box.y && y < box.y + box.height);
+          this.clicked.push(hit ? this.painted.labels[hit.line]![0] : '');
+          if (this.painted.after) this.painted = { ...this.painted, labels: this.painted.after };
+        }
+        return { acted: true, action: 'click' };
+      }
       case 'scroll_point': return { acted: true, action: args.direction === 'up' ? 'scroll_up' : 'scroll_down' };
       case 'clipboard_read': return { text: this.clipboard };
       case 'clipboard_write': { this.clipboard = asString(args.text); return { written: true }; }

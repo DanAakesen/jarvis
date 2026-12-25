@@ -25,7 +25,8 @@ public sealed record WindowCaptureFrame(
     int Height,
     byte[] Png,
     WindowIdentity Identity = default,
-    Func<bool>? SameTabs = null);
+    Func<bool>? SameTabs = null,
+    uint? LastInput = null);
 
 public sealed record WindowCaptureResult(
     string SnapshotId,
@@ -34,9 +35,21 @@ public sealed record WindowCaptureResult(
     int Height,
     string Png);
 
+// A word read off the picture, in the picture's coordinates. Words of one line share its number.
+public sealed record WindowTextWord(string Text, int Line, int X, int Y, int Width, int Height);
+
+public sealed record WindowTextResult(
+    string SnapshotId,
+    string Application,
+    int Width,
+    int Height,
+    IReadOnlyList<WindowTextWord> Words);
+
 public interface IWindowCaptureProvider
 {
     WindowCaptureFrame? Capture(CancellationToken cancellationToken);
+    // The same window, read as words on this PC. Its frame carries no picture.
+    (WindowCaptureFrame Frame, IReadOnlyList<WindowTextWord> Words)? ReadText(CancellationToken cancellationToken);
     void ActAt(WindowCaptureFrame frame, int x, int y, WindowPointAction action, CancellationToken cancellationToken,
         Action? stillTargeted = null);
 }
@@ -55,6 +68,8 @@ internal interface IPointDesktop
     IntPtr Owner(IntPtr handle);
     string ClassName(IntPtr handle);
     uint Thread(IntPtr handle);
+    // When Dan last used the mouse or the keyboard.
+    uint LastInput { get; }
 }
 
 public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
@@ -62,6 +77,9 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
     private const int MaxImageWidth = 1280;
     private const int MaxImageHeight = 720;
     private const int MaxPngBytes = 750_000;
+    // Keeps the reply within the bridge's size.
+    private const int MaxWords = 2_000;
+    private const int MaxWordLength = 64;
     private static readonly TimeSpan SnapshotLifetime = TimeSpan.FromSeconds(30);
     private static readonly byte[] PngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
     private SnapshotState? _snapshot;
@@ -85,6 +103,22 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         {
             Array.Clear(frame.Png);
         }
+    }
+
+    // The words with their places, to click one of them as a point of this snapshot.
+    public WindowTextResult ReadText(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        _snapshot = null;
+        if (provider.ReadText(cancellationToken) is not var (frame, words))
+            throw new WindowCaptureRefusedException("not_found");
+        if (!IsValidWindow(frame)) throw new WindowCaptureRefusedException("failed");
+        var id = Guid.NewGuid().ToString("D");
+        _snapshot = new SnapshotState(id, frame, DateTimeOffset.UtcNow);
+        return new WindowTextResult(id, frame.Application, frame.Width, frame.Height, words
+            .Take(MaxWords)
+            .Select(word => word.Text.Length > MaxWordLength ? word with { Text = word.Text[..MaxWordLength] } : word)
+            .ToList());
     }
 
     internal void InvalidateSnapshot() => _snapshot = null;
@@ -151,6 +185,8 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         var point = ScreenPoint(frame, x, y, sensitive,
             () => desktop.Foreground, desktop.Identify, desktop.Bounds);
         cancellationToken.ThrowIfCancellationRequested();
+        // Since the picture Dan may have scrolled, typed or moved the mouse: what was seen there may be gone.
+        if (frame.LastInput is { } seen && desktop.LastInput != seen) throw new WindowCaptureRefusedException("stale");
         if (!desktop.MoveCursor(point.X, point.Y)) throw new WindowCaptureRefusedException("failed");
         // Reading the tabs takes longer than the window checks below, so it comes before them.
         if (frame.SameTabs?.Invoke() == false) throw new WindowCaptureRefusedException("stale");
@@ -200,14 +236,17 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         return handle;
     }
 
-    private static bool IsValidFrame(WindowCaptureFrame frame) =>
+    private static bool IsValidWindow(WindowCaptureFrame frame) =>
         frame.Application.Length is > 0 and <= 128 &&
         UiAutomationPolicy.IsAllowedApplication(frame.Application) &&
         frame.WindowId.Length is > 0 and <= 32 &&
         frame.WindowWidth is > 0 and <= 16_384 &&
         frame.WindowHeight is > 0 and <= 16_384 &&
         frame.Width is > 0 and <= MaxImageWidth &&
-        frame.Height is > 0 and <= MaxImageHeight &&
+        frame.Height is > 0 and <= MaxImageHeight;
+
+    private static bool IsValidFrame(WindowCaptureFrame frame) =>
+        IsValidWindow(frame) &&
         frame.Png.Length is >= 8 and <= MaxPngBytes &&
         frame.Png.AsSpan(0, PngSignature.Length).SequenceEqual(PngSignature);
 

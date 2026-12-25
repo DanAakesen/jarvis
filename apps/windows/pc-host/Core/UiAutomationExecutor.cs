@@ -323,9 +323,15 @@ public static partial class UiAutomationPolicy
 
     internal static bool IsSensitiveLabel(string name) =>
         IsSensitiveControl(name) ||
-        SensitiveLabelPattern().IsMatch(name) ||
-        AllCapsPinPattern().IsMatch(name) ||
-        HasLuhnCardNumber(name);
+        NamesSecret(name);
+
+    // The words that mark a secret, without the rule that any longer number could be one.
+    internal static bool NamesSecret(string text) =>
+        SensitiveControlPattern().IsMatch(text) ||
+        SensitiveIdentifierPattern().IsMatch(text) ||
+        SensitiveLabelPattern().IsMatch(text) ||
+        AllCapsPinPattern().IsMatch(text) ||
+        HasLuhnCardNumber(text);
 
     public static bool IsSensitiveFocusedControl(bool isPassword, string? name) =>
         isPassword || IsSensitiveControl(name ?? string.Empty);

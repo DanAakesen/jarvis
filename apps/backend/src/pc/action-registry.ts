@@ -45,6 +45,7 @@ export const pcCommandTools = {
   uia_snapshot: 'pc_act',
   uia_act: 'pc_act',
   window_capture: 'pc_act',
+  window_text: 'pc_act',
   click_point: 'pc_act',
   scroll_point: 'pc_act',
   browser_tabs: 'pc_browser_tabs',
