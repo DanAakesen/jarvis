@@ -3,6 +3,7 @@ import { reasoningEfforts, type PiBackgroundSettings, type PiSettingsUpdate } fr
 import { piModelOptions, type ModelCatalogueReader, type PiModelOptions } from '../core/model-catalog.js';
 import type { SettingsStore } from '../core/settings.js';
 import { brainHealth } from './brain/health.js';
+import { BRAIN_ROUTE_KEY, parseBrainRoute, type BrainRoutePin } from './brain/route.js';
 import type { PiBrainSelection } from './gateway.js';
 import { hasVerifiedPiPricing } from './pricing.js';
 import { PiSettingsError } from './settings.js';
@@ -18,7 +19,8 @@ export interface PiBackgroundSettingsService {
   selection(): PiBrainSelection | undefined;
   refresh(): Promise<PiBrainSelection | undefined>;
   read(options?: { readonly fresh?: boolean }): Promise<PiBackgroundSettingsRead>;
-  update(input: PiSettingsUpdate): Promise<PiBackgroundSettingsRead>;
+  /** Saves only while `route` is still the stored route at the same epoch, checked in the write's own transaction. */
+  update(input: PiSettingsUpdate, route: BrainRoutePin): Promise<PiBackgroundSettingsRead>;
 }
 
 interface StoredSelection {
@@ -66,10 +68,10 @@ export function createPiBackgroundSettings(input: {
   const now = input.now ?? (() => new Date());
   let cached: PiBrainSelection | undefined;
 
-  async function readRaw(): Promise<string | undefined> {
+  async function readRaw(key = PI_BACKGROUND_MODEL_KEY): Promise<string | undefined> {
     if (!settingsStore.readInternal) throw unavailable('PI settings are unavailable.');
     try {
-      return await settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY);
+      return await settingsStore.readInternal(key);
     } catch {
       throw unavailable('PI settings are unavailable.');
     }
@@ -130,9 +132,12 @@ export function createPiBackgroundSettings(input: {
       return cached;
     },
     read,
-    async update({ model, reasoningEffort, expectedVersion }) {
+    async update({ model, reasoningEffort, expectedVersion }, route) {
       const raw = await readRaw();
       if (expectedVersion !== revision(raw)) throw conflict();
+      const routeRaw = await readRaw(BRAIN_ROUTE_KEY);
+      const pin = parseBrainRoute(routeRaw);
+      if (pin?.route !== route.route || pin.epoch !== route.epoch) throw conflict();
       const options = await readOptions(true);
       const underlying = options.underlyingModelByDeployment[model.toLowerCase()];
       if (!resolve({ model, reasoningEffort }, options) || !hasVerifiedPiPricing(underlying)) {
@@ -143,6 +148,7 @@ export function createPiBackgroundSettings(input: {
       try {
         ({ ok: written } = await settingsStore.compareAndWriteInternal(
           PI_BACKGROUND_MODEL_KEY, raw, JSON.stringify({ model, reasoningEffort, updatedAt: now().toISOString() }),
+          [{ key: BRAIN_ROUTE_KEY, expected: routeRaw }],
         ));
       } catch {
         throw unavailable('PI settings could not be saved.');

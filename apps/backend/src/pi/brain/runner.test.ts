@@ -1401,6 +1401,27 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(rows.find(row => row.source === 'x')?.processedAt).toBeNull();
   });
 
+  it.each([
+    ['closing', async () => ({ watches: [] })],
+    ['putting off', async () => { throw new Error('offline'); }],
+  ])('keeps the claim another worker takes while a fallback read is %s the row it only peeked', async (_action, watchlist) => {
+    let takeOver: (() => Promise<unknown>) | undefined;
+    const t = setup({
+      priority: { screen: async () => { throw new Error('offline'); } },
+      readXWatchlist: async () => { await takeOver?.(); takeOver = undefined; return watchlist(); },
+    });
+    await t.ready;
+    await t.proactive.settings.patch({ sources: { x: true } });
+    const { id } = await t.queue.enqueue({ ...event(612, 'x'), kind: 'watch.matched',
+      detail: { postId: '612', watchIds: ['p'], delivery: 'push' } }, t.now());
+    const successor = holdingClaims(t.queue);
+    takeOver = () => successor.claimIds(t.now(), [id], 60_000);
+    await t.tick();
+    expect(await t.queue.explain({ limit: 1 })).toMatchObject([{ processedAt: null }]);
+    await successor.settle([{ id, outcome: 'quiet' }], t.now());
+    expect(await t.queue.explain({ limit: 1 })).toMatchObject([{ outcome: 'quiet' }]);
+  });
+
   it('bounds X-forced prompt wakes across deploys, folds bursts within the gap, protects the reserve and 07:00 wake, and ignores reset echoes (#2462)', async () => {
     const expired = new Set<string>();
     const scorer = createFakeScorer({

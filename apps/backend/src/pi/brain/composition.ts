@@ -26,7 +26,10 @@ export interface PiBrainCompositionSources {
 }
 
 export interface PiBrainComposition {
-  /** PI's own model setting. Clients use it on either route; nothing is read until something asks. */
+  /**
+   * PI's own model setting, only where this build composes the direct route, so a stored direct route alone enables no
+   * controls. Nothing is read until something asks.
+   */
   readonly background: PiBackgroundSettingsService | undefined;
   readonly route: BrainRouteGate;
   readonly directBrain: PiBrainTransport | undefined;
@@ -56,16 +59,10 @@ export async function readBundledSkill(name: string, signal?: AbortSignal): Prom
 /** Builds every part of PI's background route, so the same code serves production and a direct build. */
 export function composePiBrain(sources: PiBrainCompositionSources): PiBrainComposition {
   const { settingsStore, modelCatalogue, projectEndpoint, getToken, piSettings, fetcher } = sources;
-  const backgroundSettings = (screeningFailures?: () => number) => settingsStore
-    ? createPiBackgroundSettings({
-      settingsStore, modelCatalogue, turns: sources.turns, screeningFailures,
-      ...(sources.onSettingsChanged ? { onChanged: sources.onSettingsChanged } : {}),
-    })
-    : undefined;
 
   if (!sources.supported.includes('direct') || !settingsStore || !projectEndpoint || !getToken || !piSettings) {
     return {
-      background: backgroundSettings(),
+      background: undefined,
       route: createBrainRouteGate(settingsStore, sources.supported.filter((route) => route !== 'direct')),
       directBrain: undefined,
       onDoor: undefined,
@@ -77,7 +74,10 @@ export function composePiBrain(sources: PiBrainCompositionSources): PiBrainCompo
   let door: PiDoorFactory | undefined;
   const selection = () => background.selection();
   const scorer = createPiPriorityScorer({ projectEndpoint, getToken, selection, ...(fetcher ? { fetcher } : {}) });
-  const background = backgroundSettings(() => scorer.consecutiveFailures())!;
+  const background = createPiBackgroundSettings({
+    settingsStore, modelCatalogue, turns: sources.turns, screeningFailures: () => scorer.consecutiveFailures(),
+    ...(sources.onSettingsChanged ? { onChanged: sources.onSettingsChanged } : {}),
+  });
   const gate = createBrainRouteGate(settingsStore, sources.supported);
   return {
     background,

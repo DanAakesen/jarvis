@@ -393,7 +393,7 @@ The internal setting `pi.brain_route.v1` holds `{route: "legacy" | "direct", epo
 These fences also apply on the current route:
 
 - A run keeps the route and epoch it was claimed under. A switch or rollback ends its authority: it starts no further effect and returns undecided changes without spending an attempt.
-- A claim is named by its `claimed_until`, and each run names only the claims it took or read. Settle and retry change a claimed row only for that name. Without a name, settle changes only a row with no live claim and retry only an unclaimed one. Priority screening closes only rows no claim holds.
+- A claim is named by its `claimed_until`, and each run names only the claims it took or read. Settle and retry change a claimed row only for that name. Without a name, settle changes only a row with no live claim and retry only an unclaimed one. When priority screening fails and the wake reads rows without claiming them, both its writes say they hold nothing and give the actual time, so they land on a free or run-out row and never on one claimed again meanwhile. Priority screening closes only rows no claim holds.
 - Within 30 seconds of a claim running out, the wake starts no further effect, publishes no briefing and sends no server notice. That check reads the claim's own expiry, not the database, so claim fencing alone does not fence effects. Revisions built before these fences write without them.
 - Startup recovery fails only runs whose lease has expired, so a new revision cannot end a live run in the old one, and a scheduled slot is not marked handled while another run holds its lease. An orphaned run can show `running` until that lease expires (10 minutes).
 - A blocked route (unsupported or unreadable) delays a check instead of spending it. A scheduled slot is not claimed, and Check now answers 503 before a run exists. A run that finds the route blocked after its claim is released (`skipped`, `route_blocked`): it uses no manual allowance, and the same slot row is claimed again once the route allows. If no release write gets through and the process stops, the run ends like any interrupted one.
@@ -406,7 +406,7 @@ These fences also apply on the current route:
 - The route re-reads PI's deployment before each direct claim. Instructions come from PI's served agent version and skill text from the image; a served skill the image lacks sends nothing.
 - Reflection and the inbox review still ask a non-PI model, so they are held on the direct route.
 
-PI's model is `pi.background_model.v1`, separate from Chat's serving agent. `GET/PATCH /settings/pi/background` reads and saves it, with a version that includes the route epoch. On the legacy route the GET answers `{available: false}` and the PATCH 409, so iPhone and Windows show nothing new. `/settings/pi` stays Chat's; after a route change its version gains `.e<epoch>`, so a version read before a switch or rollback cannot write.
+PI's model is `pi.background_model.v1`, separate from Chat's serving agent. `GET/PATCH /settings/pi/background` reads and saves it, with a version that includes the route epoch. On the legacy route the GET answers `{available: false}` and the PATCH 409, so iPhone and Windows show nothing new. The controls exist only in a process that composes and runs the direct worker; a stored `direct` route without one answers 503 on both. A save lands only while the model's version, the route and the epoch still match, checked and written in one transaction. `/settings/pi` stays Chat's; after a route change its version gains `.e<epoch>`, so a version read before a switch or rollback cannot write.
 
 Not covered by the direct route:
 
@@ -417,7 +417,15 @@ Not covered by the direct route:
 
 Client gaps: after a direct save, a model deployment lists the raw role `pi-background` and stays in use after a rollback. No voice or text tool changes PI's model (`set_jarvis_model` sets the Chat role). The web client is unchanged.
 
-Activation is a later change and needs: `direct` added to the supported routes and a writer for `pi.brain_route.v1` (none exists); every older revision drained (they ignore the fences); two-backend, timeout and restart proof on Azure SQL (the claim SQL has run only on a local SQL Server); a live check of the Responses reply and the model name it reports; and a decision on the paths above. Backoff and scorer health are kept in memory per instance.
+Activation is a later change and needs: `direct` added to the supported routes and a writer for `pi.brain_route.v1` (none exists); every older revision drained (they ignore the fences); two-backend, timeout and restart proof on Azure SQL (the claim SQL has run only on a local SQL Server); a live check of the Responses reply and the model name it reports; and a decision on the paths above.
+
+Cutover gates still open in the code, to close before activation:
+
+- **Dispatch ownership.** Claim, route and source switches are checked before a write's receipt and job handle are prepared; after that only cancellation is checked before it is sent.
+- **Expired heartbeat.** The heartbeat renews a `running` run whose lease has run out, until another claim marks it `lease_lost`.
+- **Restart dedup.** Apart from already-delivered X posts and action notices, a message is deduped only on the same run and text, or the same text that day. Write-ahead receipts are reused only within one wake, and only Vault task and mail-booking jobs leave a resume handle. So a change judged again after a restart can be told or written again.
+- **Valid outcomes and health.** A completed reply with any text counts as a successful assessment, even one that decides nothing about its changes (they stay queued). Health reads ledger turns by deployment name, and backoff and scorer failures are in memory per instance; none of these is per route or epoch.
+- **Pinned pricing and usage.** The wake's budget check and the model call read PI's model separately, so a save between them can reserve at one model's price and record the cost at another's.
 
 ## Reply push and reminders
 

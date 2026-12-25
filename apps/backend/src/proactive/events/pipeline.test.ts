@@ -272,6 +272,24 @@ describe('queue', () => {
     expect(await queue.claim(later, 10, 60_000)).toEqual([]);
     expect(await queue.claim(new Date(retryAt.getTime() + 1), 10, 60_000)).toHaveLength(1);
   });
+  it('lets writes from a peek taken before another worker’s claim neither release nor close that claim', async () => {
+    const queue = createMemoryEventQueueStore();
+    const { id } = await queue.enqueue(event(), at);
+    await queue.peekDue(at, 10);
+    const successor = holdingClaims(queue);
+    await successor.claim(at, 10, 60_000);
+    const unheld = new Map([[id, null]]);
+    const later = new Date(at.getTime() + 1_000);
+    await queue.retryLater([id], new Date(at.getTime() + 300_000), undefined, undefined, undefined, unheld, later);
+    await queue.settle([{ id, outcome: 'source changed' }], later, unheld);
+    expect(await queue.explain({ limit: 1 })).toMatchObject([{ processedAt: null }]);
+    expect(await queue.claim(later, 10, 60_000)).toEqual([]);
+    // Once that claim has run out, the same write lands.
+    const expired = new Date(at.getTime() + 61_000);
+    await queue.retryLater([id], new Date(expired.getTime() + 300_000), undefined, undefined, undefined, unheld, expired);
+    expect(await queue.claim(expired, 10, 60_000)).toEqual([]);
+    expect(await queue.claim(new Date(expired.getTime() + 300_000), 10, 60_000)).toHaveLength(1);
+  });
   it('rejects a malformed source or an empty summary', async () => {
     const queue = createMemoryEventQueueStore();
     await expect(queue.enqueue(event({ source: 'Bad Source' }), at)).rejects.toThrow('source');

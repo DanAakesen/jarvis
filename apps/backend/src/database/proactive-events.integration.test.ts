@@ -290,6 +290,27 @@ describe('proactive event queue on SQL Server', () => {
     expect(await row(byId.id)).toEqual({ processed_at: null, claimed_until: null });
   });
 
+  it('lets no unheld write from a read before another replica’s claim release or close that claim', async () => {
+    await pool.request().query('DELETE dbo.proactive_events');
+    const { id } = await queue.enqueue(event('peeked-then-claimed'), now);
+    expect(await queue.peekDue(now, 1)).toMatchObject([{ id }]);
+    const successor = holdingClaims(createProactiveEventStore(pool, owner));
+    expect(await successor.claim(now, 1, 60_000)).toHaveLength(1);
+    const unheld = new Map([[id, null]]);
+    const later = new Date(now.getTime() + 1_000);
+    await queue.retryLater([id], new Date(now.getTime() + 300_000), undefined, undefined, undefined, unheld, later);
+    await queue.settle([{ id, outcome: 'source changed' }], later, unheld);
+    const row = async () => (await pool.request().input('id', sql.UniqueIdentifier, id)
+      .query<{ processed_at: Date | null; claimed_until: Date | null; retry_at: Date | null }>(
+        'SELECT processed_at, claimed_until, retry_at FROM dbo.proactive_events WHERE id = @id;')).recordset[0];
+    expect(await row()).toEqual({ processed_at: null, claimed_until: new Date(now.getTime() + 60_000), retry_at: null });
+    // Once that claim has run out, the same write lands.
+    const expired = new Date(now.getTime() + 61_000);
+    const retryAt = new Date(expired.getTime() + 300_000);
+    await queue.retryLater([id], retryAt, undefined, undefined, undefined, unheld, expired);
+    expect(await row()).toEqual({ processed_at: null, claimed_until: null, retry_at: retryAt });
+  });
+
   it('claims owner-class events before background ones, each in arrival order, and peeks in the same order', async () => {
     await pool.request().query('DELETE dbo.proactive_events');
     const at = (ms: number) => new Date(now.getTime() + ms);

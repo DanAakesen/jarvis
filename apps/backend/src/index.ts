@@ -810,7 +810,6 @@ try {
     } : undefined,
     piSettings,
   });
-  const piBackgroundSettings = piBrain.background;
   const piGateway = config.pi && config.foundryProjectEndpoint && credential && piStore && settingsStore && piActivations
     ? createPiGateway({
       environment: piEnvironment,
@@ -1481,6 +1480,10 @@ try {
       } : {}),
     }) : undefined;
   const brainComms = piGateway && piStore && piArea ? chatDelivery : undefined;
+  // PI's brain worker is built exactly when this holds, and PI's own model controls exist only with that worker, on top of
+  // the composition offering them only where the direct route can run.
+  const runsBrain = config.proactiveEnabled && piGateway && piStore && brainComms && piArea && proactiveStore;
+  const piBackgroundSettings = runsBrain ? piBrain.background : undefined;
   // Standing watches: private free-text operational records, woken by the same ticker, listed and stopped from chat.
   const picture = piArea && piStore && proactiveStore ? createPicture({
     unreadable: () => logger.warn({ reason: 'picture_unreadable' }, 'pi.watches'),
@@ -2701,7 +2704,7 @@ try {
     pollWatches: picture?.poll,
     registerEventSink: (sink: ProactiveEventSink) => { proactiveEventSink = sink; },
     // PI reads the event queue instead of the old one-shot pipeline; the Proactive Background PI switch decides whether it wakes.
-    ...(piGateway && piStore && brainComms && piArea && proactiveStore ? {
+    ...(runsBrain ? {
       brain: (queue, afterScheduledWake) => {
         brainHandle = createBrain({
           briefing, afterScheduledWake, queue, gateway: piGateway, proactive: proactiveStore, piStore, comms: brainComms,

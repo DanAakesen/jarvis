@@ -166,8 +166,12 @@ export interface SettingsStore {
   write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[], profileChange?: ProfileChange, internalWrites?: readonly InternalSettingWrite[]): Promise<void>;
   readInternal?(key: string): Promise<string | undefined>;
   writeInternal?(key: string, value: string): Promise<void>;
-  /** Transactional compare-and-set on the stored raw value; `expected` undefined means the key must be absent. */
-  compareAndWriteInternal?(key: string, expected: string | undefined, value: string): Promise<InternalCompareResult>;
+  /**
+   * Transactional compare-and-set on the stored raw value; `expected` undefined means the key must be absent. Every guard
+   * must also still match, in the same transaction.
+   */
+  compareAndWriteInternal?(key: string, expected: string | undefined, value: string,
+    guards?: readonly InternalSettingGuard[]): Promise<InternalCompareResult>;
   readProfileHistory?(): Promise<ProfileHistoryEntry[]>;
   readXUsage?(month: string): Promise<{ id: string; postReads: number; estimatedUsd: number }[]>;
 }
@@ -177,6 +181,8 @@ export interface ProfileHistoryEntry { readonly field: 'soul' | 'about_me'; read
 
 export class XWatchlistConflict extends Error {}
 
+/** Another stored value a compare-and-set also requires; `expected` undefined means the key must be absent. */
+export interface InternalSettingGuard { readonly key: string; readonly expected: string | undefined }
 export type InternalCompareResult = { readonly ok: true } | { readonly ok: false; readonly current: string | undefined };
 /** With `expected` set (null: key must be absent) the write commits only if the stored raw value still matches. */
 export interface InternalSettingWrite { readonly key: string; readonly value: string; readonly expected?: string | null }
@@ -1521,7 +1527,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       }
       const payload = await app.piBackgroundSettings.update({
         ...request.body, expectedVersion: expectedVersion.slice(0, -suffix.length),
-      });
+      }, pin);
       return { ...payload, version: payload.version + suffix };
     } catch (error) {
       if (error instanceof PiSettingsError) return reply.code(error.statusCode).send({ error: error.message });

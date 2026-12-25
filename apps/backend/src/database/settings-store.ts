@@ -53,12 +53,14 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
           WHEN MATCHED THEN UPDATE SET value = source.value, updated_at = SYSUTCDATETIME()
           WHEN NOT MATCHED THEN INSERT (scope, [key], value) VALUES (source.scope, source.[key], source.value);`);
     },
-    async compareAndWriteInternal(key, expected, value) {
+    async compareAndWriteInternal(key, expected, value, guards = []) {
       const transaction = new sql.Transaction(pool);
       try {
         await transaction.begin();
         const current = await readInternalForUpdate(transaction, key);
-        if (current !== expected) {
+        let matches = current === expected;
+        for (const guard of guards) matches &&= await readInternalForUpdate(transaction, guard.key) === guard.expected;
+        if (!matches) {
           await transaction.rollback();
           return { ok: false, current };
         }

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
 import { isPiBackgroundSettings, isPiSettings, isPiSettingsUpdate } from '@jarvis/contracts';
 import type { ModelCatalogue } from '@jarvis/contracts';
@@ -28,7 +28,8 @@ import {
   createPiSettingsService,
   handlePiFoundryActivation,
 } from './settings.js';
-import { createPiBackgroundSettings } from './background-settings.js';
+import { createPiBackgroundSettings, type PiBackgroundSettingsService } from './background-settings.js';
+import { composePiBrain } from './brain/composition.js';
 
 const FOUNDRY_PROJECT_ENDPOINT = 'https://demo.services.ai.azure.com/api/projects/demo';
 
@@ -1420,8 +1421,12 @@ describe('PI keeps a model of its own apart from Chat', () => {
       store: {
         ...createMemorySettingsStore(),
         readInternal: async (key: string) => key === BRAIN_ROUTE_KEY ? route : values.get(key),
-        compareAndWriteInternal: async (key: string, expected: string | undefined, value: string) => {
-          if (values.get(key) !== expected) return { ok: false as const, current: values.get(key) };
+        compareAndWriteInternal: async (key: string, expected: string | undefined, value: string,
+          guards: readonly { readonly key: string; readonly expected: string | undefined }[] = []) => {
+          const stored = (name: string) => name === BRAIN_ROUTE_KEY ? route : values.get(name);
+          if (stored(key) !== expected || guards.some((guard) => stored(guard.key) !== guard.expected)) {
+            return { ok: false as const, current: stored(key) };
+          }
           values.set(key, value);
           return { ok: true as const };
         },
@@ -1429,9 +1434,10 @@ describe('PI keeps a model of its own apart from Chat', () => {
     };
   }
 
-  function serve(settings: ReturnType<typeof routedStore>, foundry = createFakeFoundry({ pinnedVersion: '4' })) {
-    const catalogue = makeCatalogueService(armCatalogue());
-    const own = createPiBackgroundSettings({ settingsStore: settings.store, modelCatalogue: catalogue });
+  function serve(settings: ReturnType<typeof routedStore>, foundry = createFakeFoundry({ pinnedVersion: '4' }),
+    catalogue = makeCatalogueService(armCatalogue()), controls?: PiBackgroundSettingsService | null) {
+    const own = controls === undefined
+      ? createPiBackgroundSettings({ settingsStore: settings.store, modelCatalogue: catalogue }) : controls;
     const app = Fastify();
     app.decorate('ownerObjectId', owner);
     app.decorate('modelCatalogue', catalogue);
@@ -1449,7 +1455,7 @@ describe('PI keeps a model of its own apart from Chat', () => {
     const get = async (url: string) => (await app.inject({ method: 'GET', url })).json();
     const patch = (url: string, model: string, reasoningEffort: string, expectedVersion: string) =>
       app.inject({ method: 'PATCH', url, payload: { model, reasoningEffort, expectedVersion } });
-    return { app, own, get, patch };
+    return { app, own: own!, get, patch };
   }
 
   it('offers PI no model of its own while the current route serves, and writes nothing', async () => {
@@ -1514,6 +1520,35 @@ describe('PI keeps a model of its own apart from Chat', () => {
     expect(current.model).toBe('gpt-6-luna');
     expect((await patch(background, 'gpt-6.1-terra', 'low', current.version)).statusCode).toBe(200);
     expect((await patch(background, 'pi-luna-alias', 'low', current.version)).statusCode).toBe(409);
+    await app.close();
+  });
+
+  it('saves nothing when the route moves on while the live catalogue is read', async () => {
+    const settings = routedStore();
+    settings.switchTo('direct', 1);
+    const catalogue = makeCatalogueService(async (options) => {
+      if (options?.fresh) settings.switchTo('direct', 2);
+      return armCatalogue();
+    });
+    const { app, get, patch } = serve(settings, undefined, catalogue);
+    const { version } = await get(background);
+    expect((await patch(background, 'gpt-6-luna', 'low', version)).statusCode).toBe(409);
+    expect(settings.values.size).toBe(0);
+    await app.close();
+  });
+
+  it('enables no controls for a stored direct route in a build that runs no direct worker', async () => {
+    const settings = routedStore();
+    settings.switchTo('direct', 1);
+    const catalogue = makeCatalogueService(armCatalogue());
+    const composed = composePiBrain({
+      supported: ['legacy'], settingsStore: settings.store, modelCatalogue: catalogue, projectEndpoint: FOUNDRY_PROJECT_ENDPOINT,
+      getToken: async () => 'token-1', piSettings: { readServingInstructions: vi.fn() },
+    });
+    const { app, get, patch } = serve(settings, undefined, catalogue, composed.background ?? null);
+    expect(await get(background)).toEqual({ error: 'PI settings are unavailable.' });
+    expect((await patch(background, 'gpt-6-luna', 'low', 'x.e1')).statusCode).toBe(503);
+    expect(settings.values.size).toBe(0);
     await app.close();
   });
 });

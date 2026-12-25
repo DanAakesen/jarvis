@@ -30,8 +30,8 @@ export function holdingClaims(queue: EventQueueStore): EventQueueStore {
     claim: async (...args) => remember(await queue.claim(...args)),
     claimIds: async (...args) => remember(await queue.claimIds(...args)),
     settle: (settlements, now, given) => queue.settle(settlements, now, given ?? leases(settlements.map(({ id }) => id))),
-    retryLater: (ids, retryAt, reason, receipt, noticeWakeId, given) =>
-      queue.retryLater(ids, retryAt, reason, receipt, noticeWakeId, given ?? leases(ids)),
+    retryLater: (ids, retryAt, reason, receipt, noticeWakeId, given, now) =>
+      queue.retryLater(ids, retryAt, reason, receipt, noticeWakeId, given ?? leases(ids), now),
   };
   // Every other method stays the store's own.
   return Object.assign(Object.create(queue) as EventQueueStore, guarded);

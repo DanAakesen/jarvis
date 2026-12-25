@@ -434,14 +434,18 @@ export function createBrain(options: BrainOptions) {
     const inputs = await sourceEligibility(events, () => proactive.settings.read(),
       readWatches ? () => bounded(readWatches(), diagnosticReadMs) : undefined);
     const active: QueuedEvent[] = [];
+    // A fallback peek holds no claim, and another worker may take one during the reads above: its writes name no claim and
+    // land only while none holds the row at the actual time of writing.
+    const unheld = (id: string) => claimed ? undefined : new Map([[id, null]]);
     for (const event of events) {
       const input = inputs.get(event.id);
       if (input?.defer) {
         const retryAt = new Date(at.getTime() + RETRY_MS);
-        await queue.retryLater([event.id], retryAt, claimed ? 'deferred' : undefined);
+        await queue.retryLater([event.id], retryAt, claimed ? 'deferred' : undefined, undefined, undefined,
+          unheld(event.id), claimed ? undefined : now());
         wake(retryAt);
       } else if (input?.unavailable || input?.receipt) {
-        await queue.settle([{ id: event.id, outcome: input.unavailable ?? input.receipt! }], at);
+        await queue.settle([{ id: event.id, outcome: input.unavailable ?? input.receipt! }], claimed ? at : now(), unheld(event.id));
       } else if (notice && input?.matches?.every(watch => watch.delivery !== 'push')) {
         await queue.settle([{ id: event.id, outcome: event.heldOutreach ?? 'source changed' }], at);
       } else if (!notice && input?.matches) {

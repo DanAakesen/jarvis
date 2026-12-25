@@ -279,8 +279,8 @@ function settingsInMemory(): SettingsStore {
     read: async () => ({}),
     write: async () => {},
     readInternal: async (key) => values.get(key),
-    compareAndWriteInternal: async (key, expected, value) => {
-      if (values.get(key) !== expected) return { ok: false };
+    compareAndWriteInternal: async (key, expected, value, guards = []) => {
+      if (values.get(key) !== expected || guards.some((guard) => values.get(guard.key) !== guard.expected)) return { ok: false };
       values.set(key, value);
       return { ok: true };
     },
@@ -314,7 +314,8 @@ describe('composing the background route', () => {
       supported: ['legacy'], settingsStore, modelCatalogue: { read: readCatalogue }, projectEndpoint: project,
       getToken, piSettings: { readServingInstructions }, fetcher: fetcher as unknown as typeof fetch,
     });
-    expect([composed.directBrain, composed.onDoor, composed.priority]).toEqual([undefined, undefined, undefined]);
+    expect([composed.background, composed.directBrain, composed.onDoor, composed.priority])
+      .toEqual([undefined, undefined, undefined, undefined]);
     await expect(composed.route.claimable()).resolves.toEqual({ blocked: 'route_unsupported' });
     const work = vi.fn(async () => 'done');
     expect(composed.legacyModelWork(work, 'deferred')).toBe(work);
@@ -366,7 +367,10 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       }),
     });
     const background = composed!.background!;
-    await background.update({ model: 'gpt-6.1-terra', reasoningEffort: 'low', expectedVersion: (await background.read()).version });
+    await background.update(
+      { model: 'gpt-6.1-terra', reasoningEffort: 'low', expectedVersion: (await background.read()).version },
+      { route: 'direct', epoch: 1 },
+    );
     await t.store.writeBrainSwitch(owner, true, now(), signal());
     const queue = createMemoryEventQueueStore();
     const comms = createBrainComms({ conversations: conversations.store, ownerObjectId: owner, push: () => {}, announce: () => {}, now });

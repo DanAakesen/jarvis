@@ -329,10 +329,11 @@ export interface EventQueueStore extends PriorityQueueStore {
   settle(settlements: readonly EventSettlement[], now: Date, leases?: ReadonlyMap<string, Date | null>): Promise<void>;
   /**
    * Gives claimed events back until `retryAt`. `held`, the receipt of a wake that held a message about them, stays on the
-   * waiting row. It names claims as `settle` does; having no clock, without a name it changes only an unclaimed event.
+   * waiting row. It names claims as `settle` does. Without a name it changes only an event no live claim holds at `now`, the
+   * actual current time and never `retryAt`; without `now`, only an unclaimed one.
    */
   retryLater(ids: readonly string[], retryAt: Date, reason?: 'deferred', held?: string, noticeWakeId?: string,
-    leases?: ReadonlyMap<string, Date>): Promise<void>;
+    leases?: ReadonlyMap<string, Date | null>, now?: Date): Promise<void>;
   /** Records a model call before it is made; every call counts toward the daily limit, whatever its outcome. */
   startBatch(
     batchId: string,
@@ -706,10 +707,10 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
         row.reopenable = reopenable === true;
       }
     },
-    async retryLater(ids, retryAt, reason, held, _noticeWakeId, leases) {
+    async retryLater(ids, retryAt, reason, held, _noticeWakeId, leases, now) {
       for (const id of ids) {
         const row = rows.get(id);
-        if (!row || row.processedAt || lostLease(row, leases?.get(id))) continue;
+        if (!row || row.processedAt || lostLease(row, leases?.get(id), now)) continue;
         if (reason === 'deferred' && row.claimedUntil) row.attempts = Math.max(0, row.attempts - 1);
         if (held !== undefined) row.outcome = held.slice(0, 400);
         row.claimedUntil = null;

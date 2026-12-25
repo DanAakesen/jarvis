@@ -565,6 +565,32 @@ describe('real SQL Server migration contract', () => {
     }
   });
 
+  it('writes a guarded setting only while every guard still holds, also against a change committing meanwhile', async () => {
+    const migrations = new URL('../../../../db/migrations/', import.meta.url);
+    const core = '0001_core_tables.sql';
+    await pool.request().batch(await readFile(new URL(core, migrations), 'utf8'));
+    try {
+      const store = createSettingsStore(pool);
+      const route = { key: 'pi.brain_route.v1', expected: '{"route":"direct","epoch":1}' };
+      const model = 'pi.background_model.v1';
+      const [first, late] = ['{"model":"first"}', '{"model":"late"}'];
+      await store.writeInternal!(route.key, route.expected);
+      expect(await store.compareAndWriteInternal!(model, undefined, first, [route])).toEqual({ ok: true });
+      // A route switch still committing when the write starts must be seen by the write.
+      const switching = new sql.Transaction(pool);
+      await switching.begin();
+      await switching.request().input('key', sql.NVarChar(128), route.key)
+        .query(`UPDATE dbo.settings SET value=N'{"route":"direct","epoch":2}' WHERE scope=N'global' AND [key]=@key;`);
+      const write = store.compareAndWriteInternal!(model, first, late, [route]);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      await switching.commit();
+      expect(await write).toEqual({ ok: false, current: first });
+      expect(await store.readInternal!(model)).toBe(first);
+    } finally {
+      await pool.request().batch(await readFile(new URL('down/' + core, migrations), 'utf8'));
+    }
+  });
+
   it('fails only an expired proactive run lease at startup and fences out the old holder', async () => {
     const files = ['0054_proactive_push.sql', '0055_proactive_foundation.sql', '0145_proactive_schedule.sql'];
     const migration = (path: string) => readFile(new URL('../../../../db/migrations/' + path, import.meta.url), 'utf8');
