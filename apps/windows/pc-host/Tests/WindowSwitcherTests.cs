@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Jarvis.PcHost.Core;
 using Xunit;
@@ -2625,6 +2626,199 @@ public sealed partial class WindowSwitcherTests
             () => Click(again.GetProperty("SnapshotId").GetString()!))).Code);
         Assert.Equal(1, sent);
     }
+
+    [Fact]
+    public void UserInput_CountsDanButNotWhatProgramsSendOrARestingMouse()
+    {
+        var counter = new UserInputCounter();
+        counter.PlacePointer(100, 100);
+        var start = counter.Generation;
+
+        Press(counter, injected: true);
+        Point(counter, 0x200, 500, 500, injected: true);
+        Point(counter, 0x201, 100, 100, injected: true);
+        Point(counter, 0x200, 103, 97);
+        Hooked(data => counter.Keyboard(0x101, data), 65, 30, 0x80);
+        // Jarvis puts the pointer somewhere, which Windows can report like Dan's own move.
+        counter.PlacePointer(700, 400);
+        Point(counter, 0x200, 701, 400);
+        Assert.Equal(start, counter.Generation);
+
+        foreach (var used in new Action[]
+        {
+            () => Press(counter), () => Point(counter, 0x200, 720, 400), () => Point(counter, 0x201, 720, 400),
+            () => Point(counter, 0x204, 720, 400), () => Point(counter, 0x20A, 720, 400),
+        })
+        {
+            var before = counter.Generation;
+            used();
+            Assert.NotEqual(before, counter.Generation);
+        }
+    }
+
+    [Theory]
+    [InlineData("key", "gap")]
+    [InlineData("mouse", "gap")]
+    [InlineData("wheel", "gap")]
+    [InlineData("key", "captured")]
+    [InlineData("mouse", "captured")]
+    [InlineData("key", "checks")]
+    [InlineData("mouse", "checks")]
+    [InlineData("stop", "checks")]
+    public async Task PointInput_IsRefusedOnceDanUsesThePcSinceTheRequestBegan(string device, string when)
+    {
+        _desktop.Foreground = _desktop.Add(7, "Draft - Editor", "editor", processId: 70);
+        var counter = new UserInputCounter();
+        counter.PlacePointer(100, 100);
+        using var stop = new CancellationTokenSource();
+        void Dan()
+        {
+            if (device == "key") Press(counter);
+            else if (device == "mouse") Point(counter, 0x200, 300, 300);
+            else if (device == "wheel") Point(counter, 0x20A, 100, 100);
+            else stop.Cancel();
+        }
+        var sent = 0;
+        var checks = () => { };
+        var input = new SyntheticInput(_desktop, () => { checks(); return false; }, () =>
+        {
+            // What Jarvis's own input looks like to the hooks.
+            counter.PlacePointer(500, 500);
+            Point(counter, 0x200, 500, 500);
+            Point(counter, 0x201, 500, 500, injected: true);
+            Press(counter, injected: true);
+            sent++;
+        });
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input,
+            userInput: counter);
+        async Task<string> Capture() => JsonSerializer.SerializeToElement(await executor.ExecuteAsync(
+            new BridgeCommand("1", "command", "window_capture", JsonSerializer.SerializeToElement(new { })),
+            CancellationToken.None)).GetProperty("SnapshotId").GetString()!;
+        Task<object> Click(string snapshotId, long since) => executor.ExecuteAsync(new BridgeCommand(
+            "1", "command", "click_point",
+            JsonSerializer.SerializeToElement(new { snapshotId, x = 10, y = 20, confirmed = false }),
+            InputSince: since), stop.Token);
+
+        var since = counter.Generation;
+        await Click(await Capture(), since);
+        await Click(await Capture(), since);
+        Assert.Equal(2, sent);
+
+        if (when == "gap") Dan();
+        var snapshotId = await Capture();
+        if (when == "captured") Dan();
+        if (when == "checks") checks = Dan;
+        if (device == "stop")
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Click(snapshotId, since));
+        else
+            Assert.Equal("user_input",
+                (await Assert.ThrowsAsync<CommandRefusedException>(() => Click(snapshotId, since))).Code);
+        Assert.Equal(2, sent);
+
+        // What Dan asks next starts from what the PC has counted by then.
+        if (device == "stop") return;
+        checks = () => { };
+        await Click(await Capture(), counter.Generation);
+        Assert.Equal(3, sent);
+    }
+
+    [Theory]
+    [InlineData("type")]
+    [InlineData("type_focused")]
+    [InlineData("keys")]
+    public async Task ControlInput_IsRefusedWhenDanTakesOverDuringTheLastChecks(string action)
+    {
+        _desktop.Foreground = _desktop.Add(7, "Draft - Editor", "editor", processId: 70);
+        var counter = new UserInputCounter();
+        var sent = 0;
+        var checks = () => { };
+        var input = new SyntheticInput(_desktop, () => { checks(); return false; }, () => sent++);
+        var executor = new WindowsCommandExecutor(
+            new KeyboardExecutor(new WindowsKeyboardProvider(() => _desktop.Foreground,
+                handle => _desktop.Describe(handle)?.Identity, input.Sensitive,
+                events => { sent++; return (uint)events.Length; })),
+            null, _desktop, uiAutomation: input, capture: input, userInput: counter);
+        async Task<JsonElement> Run(string command, object arguments, long? since = null) =>
+            JsonSerializer.SerializeToElement(await executor.ExecuteAsync(new BridgeCommand("1", "command", command,
+                JsonSerializer.SerializeToElement(arguments), InputSince: since), CancellationToken.None));
+        async Task Act(long since)
+        {
+            var snapshotId = (await Run("uia_snapshot", new { })).GetProperty("SnapshotId").GetString()!;
+            await Run("uia_act", action switch
+            {
+                "type" => new { snapshotId, action, elementIndex = 0, text = "hi", confirmed = false },
+                "type_focused" => new { snapshotId, action, text = "hi" },
+                _ => (object)new { snapshotId, action, keys = new[] { "Enter" }, closeIntent = false, confirmed = false },
+            }, since);
+        }
+
+        var since = counter.Generation;
+        await Act(since);
+        Assert.Equal(1, sent);
+
+        checks = () => Press(counter);
+        Assert.Equal("user_input", (await Assert.ThrowsAsync<CommandRefusedException>(() => Act(since))).Code);
+        Assert.Equal(1, sent);
+    }
+
+    [Theory]
+    [InlineData("focus_window")]
+    [InlineData("close_app")]
+    [InlineData("open_app")]
+    public async Task WindowCommands_AreRefusedOnceDanUsesThePc(string command)
+    {
+        var editor = _desktop.Add(2, "Untitled - Notepad", "notepad");
+        var counter = new UserInputCounter();
+        var started = 0;
+        var whileListed = () => { };
+        IReadOnlyList<InstalledApp> Listed()
+        {
+            whileListed();
+            return [new InstalledApp("Notepad", @"C:\jarvis-test-missing\notepad.lnk")];
+        }
+        var executor = new WindowsCommandExecutor(null, null, _desktop, Listed,
+            startApp: _ => started++, userInput: counter);
+        var since = counter.Generation;
+        Task<object> Run(WindowsCommandExecutor on) => on.ExecuteAsync(new BridgeCommand("1", "command", command,
+            JsonSerializer.SerializeToElement(command == "focus_window"
+                ? new { title = "Untitled - Notepad" }
+                : (object)new { app = "Notepad" }), WindowIdentity: true, InputSince: since), CancellationToken.None);
+        async Task Refused(WindowsCommandExecutor on) => Assert.Equal("user_input",
+            (await Assert.ThrowsAsync<CommandRefusedException>(() => Run(on))).Code);
+
+        // While the installed apps are read, when the command reads them at all.
+        whileListed = () => Press(counter);
+        if (command == "focus_window") Press(counter);
+        await Refused(executor);
+        // A PC app that could not watch for Dan's input refuses what was sent with a count.
+        await Refused(new WindowsCommandExecutor(null, null, _desktop, Listed, startApp: _ => started++));
+
+        Assert.Equal(0, started);
+        Assert.Empty(_desktop.CloseRequests);
+        Assert.Empty(_desktop.Activations);
+        Assert.NotEqual(editor, _desktop.Foreground);
+    }
+
+    // As the low-level hooks report input: a structure whose flags say whether a program sent it.
+    private static void Hooked(Action<IntPtr> report, params int[] fields)
+    {
+        var data = Marshal.AllocHGlobal(32);
+        try
+        {
+            for (var at = 0; at < 8; at++) Marshal.WriteInt32(data, at * 4, at < fields.Length ? fields[at] : 0);
+            report(data);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(data);
+        }
+    }
+
+    private static void Press(UserInputCounter counter, bool injected = false) =>
+        Hooked(data => counter.Keyboard(0x100, data), 65, 30, injected ? 0x10 : 0);
+
+    private static void Point(UserInputCounter counter, int message, int x, int y, bool injected = false) =>
+        Hooked(data => counter.Mouse(message, data), x, y, 0, injected ? 0x1 : 0);
 
     // Windows' own recognition on a drawn picture: no window, screen or network is involved.
     [Fact]

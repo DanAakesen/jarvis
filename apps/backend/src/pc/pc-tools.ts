@@ -28,13 +28,14 @@ import {
   isSafeKeySequence,
   type KeySequence,
 } from '../core/keyboard-actions.js';
-import { PcInputLedger, interruptedInput } from './input-ledger.js';
+import { PcInputLedger, interruptedInput, unverifiedInput } from './input-ledger.js';
 import {
   checkPcActGoal,
   describePcActStop,
   hasQuotedText,
   isObservedApplication,
   newDocumentWrite,
+  notActed,
   readWindowText,
   runPcAct,
   staleControl,
@@ -164,6 +165,8 @@ const isPinned = (target: { windowId?: string | undefined; document?: PcDocument
   target?.windowId !== undefined || (target?.document !== undefined && 'tabId' in target.document);
 /** Where a direct control call records the window its PC action used. */
 export const pcUsedWindow = new AsyncLocalStorage<PcWindowUse>();
+// What the request a PC command belongs to has sent, so every tool and input path of it shares one record.
+const pcLedger = new AsyncLocalStorage<PcInputLedger>();
 /** Every tool that works on the PC or in a Jarvis browser calls this first, so it cannot leave an older use standing. */
 export function startPcUse(): void {
   const turn = pcTurn.getStore();
@@ -481,6 +484,8 @@ export class PcDispatcher {
       outcome = 'ok';
       return result;
     } catch (error) {
+      // Nothing can say whether unanswered input happened, so this request sends no more.
+      if (sendsInput(command) && !scrolls(command) && !notActed(error)) pcLedger.getStore()?.seal();
       outcome = error instanceof ToolRefusal ? 'refused' : 'error';
       throw error;
     } finally {
@@ -499,13 +504,25 @@ export class PcDispatcher {
     if (windowsUnboundTurn.getStore() || (origin && !this.desktop?.isOriginHost(origin))) {
       throw new ToolRefusal(this.desktop?.connected || this.legacy?.connected ? pcNotOriginComputer : pcNotOpen);
     }
+    const ledger = pcLedger.getStore();
+    // Once Dan has taken over nothing more acts on his PC, and input that could not be verified is the last sent.
+    if (ledger?.interrupted && actsOnPc(command)) throw new ToolRefusal(`${interruptedInput} Tell Dan.`);
+    if (ledger?.sealed && sendsInput(command)) throw new ToolRefusal(unverifiedInput);
     if (host === 'bridge') return this.legacy!.execute(command, signal);
     if (host !== 'desktop') {
       throw new ToolRefusal(this.desktop?.connected ? 'This version of Jarvis on the PC cannot do that yet.' : pcNotOpen);
     }
     const desktop = this.desktop!;
     if (desktop.controlPaused && controlActions.has(command.name)) throw new ToolRefusal(pcPaused);
-    return readPcReply(command, await desktop.request(command.name, command.arguments, signal));
+    const reply = await desktop.request(
+      command.name, command.arguments, signal, actsOnPc(command) ? ledger?.userInputSince : undefined);
+    if (isRecord(reply)) {
+      if (typeof reply.userInput === 'number') ledger?.observeUserInput(reply.userInput);
+      if (reply.error === 'user_input') ledger?.stop();
+      // The PC's general failure may follow input that already went out.
+      if (reply.error === 'failed' && sendsInput(command) && !scrolls(command)) ledger?.seal();
+    }
+    return readPcReply(command, reply);
   }
 
   private statusChanged(): void {
@@ -527,6 +544,19 @@ export class PcDispatcher {
     }
   }
 }
+
+/** Reading the window does nothing on the PC; every other control command does. */
+const actsOnPc = (command: PcCommand): boolean =>
+  controlActions.has(command.name) && command.name !== 'window_capture' && command.name !== 'window_text';
+
+/** Presses, types or changes something in an app. Opening or switching to one is not counted. */
+const sendsInput = (command: PcCommand): boolean =>
+  ['uia_act', 'media', 'close_app', 'click_point', 'scroll_point'].includes(command.name) ||
+  (command.name === 'browser_act' && command.arguments.action !== 'wait');
+
+const scrolls = (command: PcCommand): boolean => command.name === 'scroll_point' ||
+  ((command.name === 'uia_act' || command.name === 'browser_act') &&
+    ['scroll', 'scroll_up', 'scroll_down'].includes(command.arguments.action));
 
 /** Typing keys or text into Chrome's focused field: the PC's `blocked` answer then has two possible causes. */
 function isKeyboardCommand(command: PcCommand): boolean {
@@ -562,6 +592,8 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
     );
     if (error === 'covered') throw new ToolRefusal('That browser element is covered by another page element; it was not activated.');
     if (error === 'taken') throw new ToolRefusal(takenOver);
+    // Dan used his mouse or keyboard after this request began, so the PC did not act.
+    if (error === 'user_input') throw new ToolRefusal(interruptedInput);
     if (error === 'has_text') throw new ToolRefusal(notepadHoldsText);
     if (error === 'not_found' && name.startsWith('browser_')) throw new ToolRefusal('Chrome or the requested local tab is unavailable.');
     if (error === 'not_found' && name === 'close_app') throw new ToolRefusal('No open window of that app was found; nothing was closed.');
@@ -594,12 +626,22 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
 
 export function createPcModule(options: PcModuleOptions = {}): PcModule {
   const pc = new PcDispatcher(options);
+  // What each request has sent to the PC, so no later call in it sends the same thing again.
+  const turnLedgers = new Map<string, PcInputLedger>();
+  const ledgerOf = (turn: string): PcInputLedger => {
+    const ledger = turnLedgers.get(turn) ?? new PcInputLedger();
+    turnLedgers.set(turn, ledger);
+    if (turnLedgers.size > maxTurnTargets) turnLedgers.delete(turnLedgers.keys().next().value!);
+    return ledger;
+  };
   const bound = <T extends BackendModule['tools'][number]>(tool: T): T => ({
     ...tool,
     execute: (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
       if (!options.desktop) pc.bind(request.server.workspaceCommands.desktopPc);
       startPcUse();
-      const run = () => pcActionScope()(() => tool.execute(input, request, signal));
+      const turnId = currentConfirmationTurn();
+      const ledger = turnId ? ledgerOf(turnId) : new PcInputLedger();
+      const run = () => pcLedger.run(ledger, () => pcActionScope()(() => tool.execute(input, request, signal)));
       // Nothing of this turn works on the PC before the apps it launched have their receipts.
       const launched = turnAppLaunches(request.server?.toolCallStore ?? undefined);
       return launched.length
@@ -626,14 +668,6 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     return unconfirmed ? writtenDocument.unconfirmed : noNewDocument;
   };
   const turnDocuments = new Map<string, TurnDocument[]>();
-  // What each request has sent to the PC, so no later call in it sends the same thing again.
-  const turnLedgers = new Map<string, PcInputLedger>();
-  const ledgerOf = (turn: string): PcInputLedger => {
-    const ledger = turnLedgers.get(turn) ?? new PcInputLedger();
-    turnLedgers.set(turn, ledger);
-    if (turnLedgers.size > maxTurnTargets) turnLedgers.delete(turnLedgers.keys().next().value!);
-    return ledger;
-  };
   const documentsOf = (turn: string): TurnDocument[] => {
     const documents = turnDocuments.get(turn) ?? [];
     turnDocuments.set(turn, documents);
@@ -1206,7 +1240,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           };
           let probed: Promise<unknown> | undefined;
           // Both click paths, and every call of this request, share what it has already sent.
-          const ledger = turnId ? ledgerOf(turnId) : new PcInputLedger();
+          const ledger = pcLedger.getStore() ?? new PcInputLedger();
           const bridge: PcActBridge = {
             observe: async (commandSignal) => {
               if (probed !== undefined) {
@@ -1425,7 +1459,6 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
                 },
                 ledger,
                 ownerMessage,
-                targetChanged,
                 ...(options.runRequested ? { runRequested: options.runRequested } : {}),
                 ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
               });
@@ -1496,8 +1529,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
         sensitive: true,
         execute: (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
           holdUse();
-          const turnId = currentConfirmationTurn();
-          return runCodexPrompt(pc, open, input, request, signal, options, turnId ? ledgerOf(turnId) : undefined);
+          return runCodexPrompt(pc, open, input, request, signal, options, pcLedger.getStore());
         },
       }] : []),
     ] as BackendModule['tools']).map(bound),
@@ -2165,6 +2197,8 @@ async function runCodexPrompt(
     throw new ToolRefusal('Jarvis did not enter the prompt in Codex, so it was not sent.');
   }
   if (result.status === 'completed') {
+    // The text is in the box unsent, so no later key in this request may send it.
+    ledger?.seal();
     throw new ToolFailure(
       `Jarvis typed the prompt into ${into} but pressed nothing after it, so it was not sent. Check Codex before asking again.`,
       { outcomeUnknown: true },

@@ -93,12 +93,13 @@ export type PcInputBlock = 'repeat' | 'complete' | 'planned' | 'unplanned' | 'un
 
 export const interruptedInput =
   'Jarvis stopped sending input for this request, because the window changed or the mouse or keyboard was used.';
+export const unverifiedInput =
+  'Jarvis could not verify what it had already sent for this request, so it sent nothing more.';
 
 /** Why a claim was refused, in words for Dan. */
 export function blockedMessage(input: PcInput, reason: PcInputBlock): string {
   if (reason === 'interrupted') return interruptedInput;
-  if (reason === 'unverified')
-    return 'Jarvis could not verify what it had already sent for this request, so it sent nothing more.';
+  if (reason === 'unverified') return unverifiedInput;
   if (reason === 'complete')
     return `Jarvis already did what this request asked and did not ${
       input.kind === 'keys' ? 'send keys' : input.kind === 'text' ? 'type' : 'click'} again.`;
@@ -120,7 +121,10 @@ export class PcInputLedger {
   private readonly plans = new Map<string, readonly string[]>();
   private doubtful = false;
   private locked = false;
+  private inputSealed = false;
   private stopped = false;
+  // The PC app's count of Dan's own input when this request first reached it.
+  private baseline: number | undefined;
 
   /**
    * Reserves one input before it is sent. It runs without awaiting, so parallel calls cannot both claim it.
@@ -172,17 +176,27 @@ export class PcInputLedger {
       },
       unconfirmed: () => {
         this.doubtful = true;
-        this.lock();
+        this.seal();
       },
     };
   }
 
-  /**
-   * Once what was sent cannot be verified, the request sends nothing more: the same action can otherwise go out
-   * again another way, such as by key or by the other kind of click, which nothing here can recognise.
-   */
+  /** After a refused claim nothing more is claimed, so what was refused cannot go out another way. */
   lock(): void {
     if (this.records.length) this.locked = true;
+  }
+
+  /**
+   * Once something was sent whose outcome cannot be verified, the request sends no further input by any tool: the
+   * same action can otherwise go out again another way, such as by key, which nothing here can recognise.
+   */
+  seal(): void {
+    this.inputSealed = true;
+    this.locked = true;
+  }
+
+  get sealed(): boolean {
+    return this.inputSealed;
   }
 
   /** Dan took over, or what Jarvis looked at is gone: nothing more goes out for this request, sent or not. */
@@ -192,6 +206,17 @@ export class PcInputLedger {
 
   get interrupted(): boolean {
     return this.stopped;
+  }
+
+  /** Every answer carries the count; a later one that differs means Dan used his mouse or keyboard meanwhile. */
+  observeUserInput(count: number): void {
+    this.baseline ??= count;
+    if (count !== this.baseline) this.stop();
+  }
+
+  /** The count the PC must still be at to act for this request. */
+  get userInputSince(): number | undefined {
+    return this.baseline;
   }
 
   /** The list this request's clicks follow, and how many of them are made. */

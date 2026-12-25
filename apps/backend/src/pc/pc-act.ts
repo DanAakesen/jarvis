@@ -1314,7 +1314,8 @@ export async function runPcAct(
   // Said of a click in the picture that nothing proved; the run cannot end as completed after it.
   let unproven: string | undefined;
   const settle = (result: PcActResult): PcActResult => {
-    if (unproven !== undefined) ledger.lock();
+    // Neither a click nothing proved nor a press that may have sent text is followed by more input.
+    if (unproven !== undefined || maySend) ledger.seal();
     const proven: PcActResult = unproven === undefined ? result : {
       ...result, status: 'unverified', result: result.textEntered ? `${unproven} ${result.result}` : unproven,
     };
@@ -1502,6 +1503,7 @@ export async function runPcAct(
         if (typeof claimed === 'string') {
           const blocked = blockedMessage(effect, claimed);
           if (!pressed && !textEntered) throw new ToolRefusal(`${blocked} Check the app. Do not try it another way.`);
+          ledger.seal();
           return {
             status: 'unverified',
             steps: step,
@@ -1601,7 +1603,7 @@ export async function runPcAct(
         }
       } catch (error) {
         if (!sent) claim?.release();
-        else if (claim) ledger.lock();
+        else if (claim) ledger.seal();
         if (!sent || !claim || !(error instanceof UnconfirmedInput)) throw error;
         claim.unconfirmed();
         if (deadline.aborted) throw error;
@@ -1637,7 +1639,7 @@ export async function runPcAct(
       logStep(options.onStep, step, operation, 'completed');
       // For a click request, one click in the picture ends the run, whether the words or the vision model found it.
       if (clicks && snapshot.visual && operation === 'click') {
-        if (!changed) ledger.lock();
+        if (!changed) ledger.seal();
         // Only the planner's own judgement says nothing else was asked for.
         const whole = decision.completes === true && (decision.times ?? 1) === 1;
         return settle(visualClickResult(step, textEntered, target!.name, changed, whole));
@@ -1648,6 +1650,7 @@ export async function runPcAct(
           'so it cannot tell that it worked.';
       }
       if (options.stopAfterSave && operation === 'keys' && isSaveKeySequence(decision.keys!)) {
+        ledger.seal();
         return {
           status: 'unverified',
           steps: step,
@@ -1663,7 +1666,9 @@ export async function runPcAct(
       logStep(options.onStep, step, operation, error instanceof ToolRefusal ? 'refused' : 'error');
       // Scrolling sends nothing, so only an unanswered type or press leaves the outcome open.
       const unconfirmed = error instanceof UnconfirmedInput && !operation.startsWith('scroll');
-      if ((textEntered || pressed) && (deadline.aborted || !options.targetChanged?.(error))) ledger.lock();
+      // A run that ends short of the request sends no more, unless only its window moved: a later call may go back to it.
+      if ((textEntered || pressed) &&
+          (deadline.aborted || unproven !== undefined || !options.targetChanged?.(error))) ledger.seal();
       throw afterInput(
         signal.aborted ? new ToolRefusal('PC task stopped before completion.')
           : deadline.aborted ? new ToolRefusal('PC task reached its 30-second time limit before completion.')
@@ -1673,7 +1678,7 @@ export async function runPcAct(
     }
   }
 
-  if (textEntered || pressed) ledger.lock();
+  if (textEntered || pressed) ledger.seal();
   throw afterInput(new ToolRefusal(
     signal.aborted ? 'PC task stopped before completion.'
       : deadline.aborted ? 'PC task reached its 30-second time limit before completion.'

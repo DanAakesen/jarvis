@@ -49,3 +49,23 @@ test("a PC command runs in the helper and gets exactly one receipt", { skip: pro
   ]);
   host.stop();
 });
+
+test("Dan's input count travels to the helper and back with the receipt", { skip: process.platform !== "win32" }, async () => {
+  const fake = helper(), posts = [];
+  const host = createPcHost({ userData: mkdtempSync(join(tmpdir(), "pc-host-")), appVersion: "1.0.0", start: () => fake.child });
+  await host.start();
+  host.attach("11111111-1111-4111-8111-111111111111", async (path, body) => { posts.push([path, body]); });
+  const id = "22222222-2222-4222-8222-222222222222", second = "33333333-3333-4333-8333-333333333333";
+  const point = { snapshotId: "a".repeat(32), x: 1, y: 1 };
+  host.command({ id, command: "click_point", arguments: point, expiresAt: Date.now() + 15000, userInput: true });
+  host.command({ id: second, command: "click_point", arguments: point, expiresAt: Date.now() + 15000, userInput: true, inputSince: 7340032 });
+  await tick();
+  assert.deepEqual(fake.written.filter(m => m.type === "command").map(m => [m.userInput, m.inputSince]),
+    [[true, undefined], [true, 7340032]]);
+  fake.say({ id, type: "result", result: { acted: true, action: "click" }, userInput: 7340032 });
+  fake.say({ id: second, type: "error", error: "user_input", userInput: 7340033 });
+  await tick();
+  assert.deepEqual(posts.filter(([path]) => path.endsWith("/receipt")).map(([, body]) => [body.error ?? body.type, body.userInput]),
+    [["result", 7340032], ["user_input", 7340033]]);
+  host.stop();
+});

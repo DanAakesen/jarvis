@@ -12,11 +12,14 @@ namespace Jarvis.PcHost;
 //   in   {"type":"command","id","command","arguments"}   one of the 19 PC commands; they take effect in arrival
 //                                                        order, except that app opens and web pages start
 //                                                        together, and clipboard and volume do not wait for them.
-//                                                        "windowIdentity": true asks for window ids in results
+//                                                        "windowIdentity": true asks for window ids in results,
+//                                                        "userInput": true for a count of Dan's own keyboard and
+//                                                        mouse use, and "inputSince": <count> refuses the command
+//                                                        with "user_input" once that count has changed
 //        {"type":"cancel","id"}                          stops a queued or running command before its next effect
 //        {"type":"settings","controlPaused","chrome","wakeWord","wakeWordModelPath"}
 //        {"type":"voice_state","active"}                 the wake word listener releases the microphone
-//   out  {"id","type":"result","result"} or {"id","type":"error","error"}
+//   out  {"id","type":"result","result"} or {"id","type":"error","error"}, with "userInput" when asked for
 //        {"type":"state","extension":bool,"wakeWord":bool}
 //        {"type":"wake","at":"YYYY-MM-DDTHH:mm:ss.sssZ"}
 // Chrome starts the same program as the extension's native-messaging host; then it only relays frames to the
@@ -55,6 +58,7 @@ sealed class HostContext : ApplicationContext
         System.Threading.Channels.Channel.CreateBounded<BridgeCommand>(16);
     private readonly CommandCancellations _cancellations;
     private readonly NativeMessagingBrowserPort _extension = new();
+    private readonly UserInputHook _userInput = UserInputHook.Start();
     private readonly BrowserExecutor _browser;
     private readonly WindowsCommandExecutor _commands;
     private volatile bool _paused, _chrome = true, _wakeWanted;
@@ -74,7 +78,7 @@ sealed class HostContext : ApplicationContext
         _browser = new BrowserExecutor(() => _chrome, WindowsCommandExecutor.ReadActiveWindowTitle,
             extensionPort: _extension, keyboardExecutor: keyboard,
             focusedWindow: WindowsCommandExecutor.IdentifyForeground);
-        _commands = new WindowsCommandExecutor(keyboard, _dispatcher);
+        _commands = new WindowsCommandExecutor(keyboard, _dispatcher, _userInput.Counter);
         // Which windows Dan had in front, noted as it happens (EVENT_SYSTEM_FOREGROUND), starting with this one.
         _foregroundChanged = (_, _, window, _, _, _, _) =>
         {
@@ -96,6 +100,7 @@ sealed class HostContext : ApplicationContext
         try { _extension.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(1)); } catch { }
         if (_foregroundHook != IntPtr.Zero) _ = UnhookWinEvent(_foregroundHook);
         _browser.Dispose();
+        _userInput.Dispose();
         _dispatcher.Dispose();
         base.ExitThreadCore();
     }
@@ -189,7 +194,9 @@ sealed class HostContext : ApplicationContext
         {
             var cancelled = _cancellations.Start(command.Id, TimeSpan.FromSeconds(14));
             if (cancelled.IsCancellationRequested) return;
-            object response;
+            BridgeResponse response;
+            // Read before the command runs, so that what Dan does during it shows as a change.
+            var counted = _commands.UserInputAt(command);
             try
             {
                 if (!CommandPolicy.IsValid(command.Command, command.Arguments))
@@ -203,14 +210,17 @@ sealed class HostContext : ApplicationContext
                     value = await _commands.OpenInBrowserAsync(
                         () => _browser.OpenUrlAsync(command.Arguments.GetProperty("url").GetString()!,
                             _commands.OpenUrlInDefaultBrowser, cancelled),
-                        cancelled, command.TabIdentity, turn with { Paused = () => _paused }).ConfigureAwait(false);
+                        cancelled, command.TabIdentity, turn with { Paused = () => _paused }, command.InputSince)
+                        .ConfigureAwait(false);
                 }
                 else if (command.Command.StartsWith("browser_", StringComparison.Ordinal))
                 {
+                    _commands.RequireNoUserInput(command.InputSince);
                     if (!_chrome) throw new CommandRefusedException("browser_off");
                     // Chrome is reached through the extension only; the bridge's debugging-port route is not kept.
                     if (!_extension.IsConnected) throw new CommandRefusedException("not_found");
-                    value = await _browser.ExecuteAsync(command, cancelled).ConfigureAwait(false);
+                    value = await _browser.ExecuteAsync(command, cancelled,
+                        () => _commands.RequireNoUserInput(command.InputSince)).ConfigureAwait(false);
                 }
                 else
                 {
@@ -227,7 +237,7 @@ sealed class HostContext : ApplicationContext
             catch (UiAutomationRefusedException exception) { response = Failure(command.Id, exception.Code); }
             catch (WindowCaptureRefusedException exception) { response = Failure(command.Id, exception.Code); }
             catch { response = Failure(command.Id, "failed"); }
-            await WriteAsync(response).ConfigureAwait(false);
+            await WriteAsync(response with { UserInput = counted }).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
         finally { _cancellations.Remove(command.Id); }

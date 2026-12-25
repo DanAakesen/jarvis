@@ -1847,6 +1847,20 @@ describe('what pc_act and codex_prompt can say about typing and sending', () => 
     expect(await rejection(act([]))).toBeInstanceOf(ToolRefusal);
   });
 
+  it('sends no key afterwards for a Codex prompt it left unsent', async () => {
+    const channel = new DesktopPcChannel();
+    const pc = new FakePc(channel);
+    pc.attach();
+    const steps: object[] = [type(), done, enter, done];
+    const { tools } = createPcModule({ desktop: channel, pcActPlanner: { decide: async () => steps.shift() } as never });
+    const execute = (name: string, input: unknown) => withConfirmationTurn('201', async () =>
+      tools.find((entry) => entry.name === name)!.execute(input, request, live()));
+
+    await rejection(execute('codex_prompt', { prompt: 'hello' }));
+    await rejection(execute('pc_act', { goal: 'Press Enter' }));
+    expect(pc.commands.filter((entry) => entry.command === 'uia_act')).toHaveLength(1);
+  });
+
   it('does not report a Codex prompt as sent when nothing was pressed after typing it', async () => {
     expect(await rejection(prompt([type(), done]))).toMatchObject({
       outcomeUnknown: true, message: expect.stringContaining('it was not sent'),
@@ -1875,13 +1889,18 @@ describe('pc_act clicking from pictures of the window', () => {
     const front = { ...calculator };
     let view = 0;
     const pc = {
-      onClick: () => { view += 1; }, stale: false, failed: false,
+      onClick: () => { view += 1; }, onCapture: () => {}, onAsk: () => {}, stale: false, failed: false,
+      onSend: (command: string) => { void command; },
+      // The PC app's count of Dan's own mouse and keyboard input, which what Jarvis sends never adds to.
+      userInput: 1000,
       elements: [] as { index: number; role: string; name: string }[],
     };
     const sent: { command: string; args: Record<string, unknown> }[] = [];
+    const performed: string[] = [];
     const taken: string[] = [];
     const respond = (command: string, args: Record<string, unknown>): Record<string, unknown> | string => {
-      if (command === 'uia_act') return { acted: true, action: 'click' };
+      if (command === 'uia_act') return { acted: true, action: args.action ?? 'click' };
+      if (command === 'media') return { controlled: true, action: args.action };
       if (command === 'window_text') return 'not_allowed';
       if (command === 'active_window') return { title: front.title, windowId: front.windowId };
       if (command === 'previous_window') return { windowId: target, application: calculator.application };
@@ -1899,6 +1918,7 @@ describe('pc_act clicking from pictures of the window', () => {
       if (command === 'uia_snapshot') {
         return { snapshotId: randomUUID(), application: front.application, elements: pc.elements };
       }
+      pc.onCapture();
       taken.push(randomUUID());
       return { snapshotId: taken.at(-1), application: front.application, width: 100, height: 80, png: picture(view) };
     };
@@ -1907,18 +1927,26 @@ describe('pc_act clicking from pictures of the window', () => {
     const client = randomUUID();
     channel.connect('owner', session, (frame) => {
       if (frame.event !== 'pc-command') return true;
-      const { id, command, arguments: args } = frame.data as {
-        id: string; command: string; arguments: Record<string, unknown>;
+      const { id, command, arguments: args, userInput, inputSince } = frame.data as {
+        id: string; command: string; arguments: Record<string, unknown>; userInput?: boolean; inputSince?: number;
       };
       sent.push({ command, args });
       queueMicrotask(() => {
-        const result = respond(command, args);
-        channel.receipt('owner', session, id,
-          typeof result === 'string' ? { type: 'error', error: result } : { type: 'result', result });
+        pc.onSend(command);
+        // As the PC app does: the count is read first, and a command sent against an older one is refused.
+        const counted = pc.userInput;
+        const result = inputSince !== undefined && inputSince !== counted ? 'user_input' : respond(command, args);
+        if (typeof result !== 'string') performed.push(command);
+        channel.receipt('owner', session, id, {
+          ...(typeof result === 'string' ? { type: 'error', error: result } : { type: 'result', result }),
+          ...(userInput ? { userInput: counted } : {}),
+        });
       });
       return true;
     }, client);
-    channel.updateStatus('owner', session, { controlPaused: false, wakeWord: false, capabilities: ['apps', 'windows'] });
+    channel.updateStatus('owner', session, {
+      controlPaused: false, wakeWord: false, capabilities: ['apps', 'windows', 'media'],
+    });
 
     const asked: { goal: string; view: number; clicked: readonly string[] }[] = [];
     const listed: Parameters<PcPointModel['next']>[0]['plan'][] = [];
@@ -1926,6 +1954,7 @@ describe('pc_act clicking from pictures of the window', () => {
       next: async ({ goal, image, clicked, plan }) => {
         asked.push({ goal, view: image[8]!, clicked: [...clicked] });
         listed.push(plan);
+        pc.onAsk();
         return points.shift()!;
       },
     };
@@ -1937,9 +1966,84 @@ describe('pc_act clicking from pictures of the window', () => {
       Object.assign(front, { windowId: jarvis, title: 'Jarvis', application: 'jarvis' });
       return windowsTurn.run({ ownerId: 'owner', clientId: client, surface: 'desktop' }, () => act(goal, turn));
     };
+    const tool = (name: string, input: unknown, turn = '401') => withConfirmationTurn(turn, () =>
+      tools.find((entry) => entry.name === name)!.execute(input, heard, live()) as Promise<unknown>);
     const of = (command: string) => sent.filter((entry) => entry.command === command).map((entry) => entry.args);
-    return { act, fromJarvis, front, pc, asked, listed, taken, sent, of, decide, target, jarvis };
+    return { act, fromJarvis, tool, front, pc, asked, listed, taken, sent, performed, of, decide, target, jarvis };
   }
+
+  type PicturePc = ReturnType<typeof start>['pc'];
+  const sevenThenThree = (): PcPoint[] => [{ ...point(10, 20, '7'), plan: ['7', '3'] }, point(40, 20, '3', 2), finished];
+
+  it.each<[string, number, (pc: PicturePc, takeOver: () => void) => void]>([
+    ['in the pause before the next picture', 1, (pc, takeOver) => {
+      const redraw = pc.onClick;
+      pc.onClick = () => { redraw(); setTimeout(takeOver, 50); };
+    }],
+    ['while an unchanged window is pictured again', 1, (pc, takeOver) => {
+      let pictures = 0;
+      pc.onClick = () => undefined;
+      pc.onCapture = () => { if (++pictures === 2) takeOver(); };
+    }],
+    ['after the next picture was taken', 1, (pc, takeOver) => {
+      let asks = 0;
+      pc.onAsk = () => { if (++asks === 2) takeOver(); };
+    }],
+    ['as the next click reaches the PC', 2, (pc, takeOver) => {
+      let clicks = 0;
+      pc.onSend = (command) => { if (command === 'click_point' && ++clicks === 2) takeOver(); };
+    }],
+  ])('sends nothing more for a request once Dan uses the PC %s', async (_, attempts, arrange) => {
+    const points = sevenThenThree();
+    const { act, tool, pc, of, performed } = start(points, {}, 'Press 7 then 3');
+    const clicked = () => performed.filter((command) => command === 'click_point').length;
+    arrange(pc, () => { pc.userInput += 1; });
+
+    expect(await act('Press 7 then 3')).toMatchObject({
+      status: 'unverified', result: expect.stringContaining('mouse or keyboard was used'),
+    });
+    expect((await rejection(act('Press 7 then 3'))).message).toContain('mouse or keyboard was used');
+    expect((await rejection(tool('pc_media', { action: 'mute' }))).message).toContain('mouse or keyboard was used');
+    expect(of('click_point')).toHaveLength(attempts);
+    expect(clicked()).toBe(1);
+    expect(performed).not.toContain('media');
+
+    // What Dan says next is a new request.
+    points.splice(0, points.length, point(40, 20, '3'), finished);
+    await act('Press 3', '402');
+    expect(clicked()).toBe(2);
+  });
+
+  it('clicks nothing more once Stop arrives in the pause before the next picture', async () => {
+    const stop = new AbortController();
+    const { act, pc, of } = start(sevenThenThree(), {}, 'Press 7 then 3');
+    const redraw = pc.onClick;
+    pc.onClick = () => { redraw(); setTimeout(() => stop.abort(), 50); };
+
+    await rejection(act('Press 7 then 3', '401', stop.signal));
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  it.each(['none', 'other'] as const)(
+    'sends nothing more for a request that ends unproven when the model then answers %s', async (kind) => {
+      const points: PcPoint[] = [{ ...point(10, 20, '7'), plan: ['7', '3'] }, { kind }, point(40, 20, '3', 2), finished];
+      const { act, of } = start(points, {}, 'Press 7 then 3');
+
+      expect(await act('Press 7 then 3')).toMatchObject({ status: 'unverified' });
+      expect((await rejection(act('Press 7 then 3'))).message).toContain('could not verify');
+      expect(of('click_point')).toHaveLength(1);
+    });
+
+  it('sends no key another way after a click in the picture ends unproven', async () => {
+    const enter = { operation: 'keys', confidence: 1, keys: ['Enter'] };
+    const { act, of } = start(
+      [{ ...point(10, 20, '='), plan: ['='] }, { kind: 'other' }, { kind: 'other' }],
+      { pcActPlanner: { decide: async () => enter } as never }, 'Press equals');
+
+    expect(await act('Press equals')).toMatchObject({ status: 'unverified' });
+    expect((await rejection(act('Press equals'))).message).toContain('could not verify');
+    expect(of('uia_act')).toEqual([]);
+  });
 
   it('clicks each point read from the target window until the request looks done', async () => {
     const { act, asked, listed, taken, of, decide, target } = start(
@@ -2286,6 +2390,7 @@ describe('one requested input has one effect, even when nothing shows it', () =>
       if (command === 'uia_snapshot') return { snapshotId: randomUUID(), application: 'widget', elements };
       if (command === 'window_capture')
         return { snapshotId: randomUUID(), application: 'widget', width: 1, height: 1, png };
+      if (command === 'media') return { controlled: true, action: args.action };
       return { acted: true, action: args.action ?? 'click' };
     };
     channel.connect('owner', session, (frame) => {
@@ -2299,15 +2404,33 @@ describe('one requested input has one effect, even when nothing shows it', () =>
         error === undefined ? { type: 'result', result: respond(command, args) } : { type: 'error', error }));
       return true;
     });
-    channel.updateStatus('owner', session, { controlPaused: false, wakeWord: false, capabilities: ['apps', 'windows'] });
+    channel.updateStatus('owner', session, {
+      controlPaused: false, wakeWord: false, capabilities: ['apps', 'windows', 'media'],
+    });
     const { tools } = createPcModule({
       desktop: channel, pcActPlanner: { decide: async () => plan() } as never,
       ...(options.pcPointModel ? { pcPointModel: options.pcPointModel } : {}),
     });
-    const act = (goal = 'Click Alpha', turn = '501') => withConfirmationTurn(turn, () =>
-      tools.find((tool) => tool.name === 'pc_act')!.execute({ goal }, request, live()) as Promise<unknown>);
-    return { act, of, sent };
+    const tool = (name: string, input: unknown, turn = '501') => withConfirmationTurn(turn, () =>
+      tools.find((entry) => entry.name === name)!.execute(input, request, live()) as Promise<unknown>);
+    const act = (goal = 'Click Alpha', turn = '501') => tool('pc_act', { goal }, turn);
+    return { act, tool, of, sent };
   }
+
+  it('sends no further input by any tool after a command whose outcome is unknown', async () => {
+    const { act, tool, of } = start(() => click(0), {
+      broken: (command) => command === 'media' ? null : undefined,
+    });
+
+    await rejection(tool('pc_media', { action: 'play_pause' }));
+    expect((await rejection(tool('pc_media', { action: 'play_pause' }))).message).toContain('could not verify');
+    expect((await rejection(act())).message).toContain('could not verify');
+    expect(of('media')).toHaveLength(1);
+    expect(of('uia_act')).toEqual([]);
+
+    await act('Click Alpha', '502');
+    expect(of('uia_act')).toHaveLength(1);
+  });
 
   it('presses once however often the planner and repeated calls ask', async () => {
     const { act, of } = start(() => click(0));
@@ -2339,6 +2462,18 @@ describe('one requested input has one effect, even when nothing shows it', () =>
     await rejection(act());
     expect((await rejection(act('Try it another way'))).message).toContain('could not verify');
     expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('sends nothing another way after a message it may have sent', async () => {
+    const steps = [type('one'), enter, done];
+    const { act, tool, of } = start(() => steps.shift()!, { elements: [{ index: 0, role: 'edit', name: 'Message' }] });
+
+    expect(await act('Type "one" and press Enter')).toMatchObject({ status: 'unverified', textEntered: true });
+    expect((await rejection(tool('pc_media', { action: 'mute' }))).message).toContain('could not verify');
+    expect(of('media')).toEqual([]);
+
+    await tool('pc_media', { action: 'mute' }, '502');
+    expect(of('media')).toHaveLength(1);
   });
 
   it('sends nothing another way after a click in the picture changed nothing', async () => {

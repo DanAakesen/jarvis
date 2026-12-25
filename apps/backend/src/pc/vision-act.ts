@@ -3,7 +3,7 @@ import type { FastifyRequest } from 'fastify';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import type { FoundryModelUsage } from '../core/usage.js';
 import type { ImageJsonModel } from '../vision/foundry-model.js';
-import { blockedMessage, PcInputLedger, planKey, textKey, type PcInput } from './input-ledger.js';
+import { blockedMessage, interruptedInput, PcInputLedger, planKey, textKey, type PcInput } from './input-ledger.js';
 import {
   afterInput,
   checkPcActGoal,
@@ -170,7 +170,6 @@ export interface VisionActOptions {
   readonly ledger?: PcInputLedger;
   /** Dan's own message of this turn, which says how often a press was asked for. */
   readonly ownerMessage?: string | undefined;
-  readonly targetChanged?: PcActOptions['targetChanged'];
   readonly runRequested?: PcActOptions['runRequested'];
   readonly onStep?: PcActOptions['onStep'];
 }
@@ -208,17 +207,17 @@ export async function runVisionAct(
     ...result, status: 'unverified',
     result: `${result.result} An earlier input of this request was not confirmed, so check the app.`,
   };
-  const unverified = (step: number, why: string): PcActResult => ({
-    status: 'unverified',
+  const clicked = (step: number, why: string, status: PcActResult['status']): PcActResult => ({
+    status,
     steps: step,
     textEntered: false,
     submission: 'unverified',
     result: `Jarvis clicked ${clicks.map((click) => named(click.target)).join(', then ')}. ${why}`,
   });
-  // For a stop where nothing showed what the last click did.
-  const unproven = (step: number, why: string): PcActResult => {
-    ledger.lock();
-    return unverified(step, why);
+  // Nothing showed that the request is done, so no later call of it may send the rest, or the same another way.
+  const unverified = (step: number, why: string): PcActResult => {
+    ledger.seal();
+    return clicked(step, why, 'unverified');
   };
   const picture = async (bounded = deadline): Promise<PcActCapture | undefined> => {
     const { application } = await observeForInput(bridge, bounded);
@@ -227,6 +226,11 @@ export async function runVisionAct(
     if (!taken || taken.application !== application) {
       taken?.image.fill(0);
       throw new ToolFailure('The foreground Windows window could not be safely captured.');
+    }
+    // The PC reported Dan's own input while this was taken, so no model reads it.
+    if (ledger.interrupted) {
+      taken.image.fill(0);
+      throw new ToolRefusal(interruptedInput);
     }
     return taken;
   };
@@ -279,16 +283,17 @@ export async function runVisionAct(
       if (point.kind === 'done') {
         logStep(options.onStep, step, 'done', 'completed');
         if (clicks.length && unchanged) {
-          return unproven(step, 'The window did not change after the last click, so check it.');
+          return unverified(step, 'The window did not change after the last click, so check it.');
         }
         const listed = ledger.planned(goal, wholeRequest);
         const short = listed && listed.made < listed.targets.length
           ? `after ${listed.made} of ${listed.targets.length} planned clicks` : undefined;
         // Only a call for part of Dan's message may be done before his whole list is.
         if (short && coversAll) {
-          ledger.lock();
           const judged = `From the window it judged the request done ${short}, so check it.`;
-          return clicks.length ? unverified(step, judged) : {
+          if (clicks.length) return unverified(step, judged);
+          ledger.seal();
+          return {
             status: 'unverified', steps: step, textEntered: false, submission: 'unverified',
             result: `Jarvis clicked nothing more. ${judged}`,
           };
@@ -300,11 +305,10 @@ export async function runVisionAct(
           });
         }
         const judged = short ? `this part done ${short}` : 'the request done';
-        return settle({ ...unverified(step, `From the window it judged ${judged}.`), status: 'completed' });
+        return settle(clicked(step, `From the window it judged ${judged}.`, 'completed'));
       }
       if (point.kind !== 'click') {
         if (clicks.length) {
-          if (unchanged) ledger.lock();
           return unverified(step, point.kind === 'other'
             ? 'The rest needs typing, keys or scrolling, which it did not do.'
             : 'It found nothing more to click safely, so it stopped.');
@@ -314,12 +318,12 @@ export async function runVisionAct(
           'Say what to click as the window shows it.');
       }
       operation = 'click';
-      if (clicks.length >= maxClicks) return unproven(step, `It stopped after ${maxClicks} clicks.`);
+      if (clicks.length >= maxClicks) return unverified(step, `It stopped after ${maxClicks} clicks.`);
       const { x, y, target, completes } = point;
       const last = clicks.at(-1);
       if (unchanged && last &&
           Math.abs(last.x - x) <= samePointPixels && Math.abs(last.y - y) <= samePointPixels) {
-        return unproven(step, 'The window did not change, so it did not click there again.');
+        return unverified(step, 'The window did not change, so it did not click there again.');
       }
       // A repeated call for what this turn already sent clicks nothing, unless a list says what is left.
       if (!clicks.length && !ledger.planned(goal, wholeRequest) && ledger.sentFor(goal, application)) {
@@ -334,7 +338,8 @@ export async function runVisionAct(
         if (clicks.length) {
           return unverified(step, claim === 'unplanned'
             ? 'Then the next click did not match what was asked, so it stopped.'
-            : 'It did not click that again; check what it did.');
+            : claim === 'interrupted' || claim === 'unverified' ? blockedMessage(effect, claim)
+              : 'It did not click that again; check what it did.');
         }
         throw new ToolRefusal(`${blockedMessage(effect, claim)} Check the window.`);
       }
@@ -365,7 +370,7 @@ export async function runVisionAct(
           // An unanswered click may have landed.
           claim.unconfirmed();
           remember();
-        } else ledger.lock();
+        } else ledger.seal();
         throw error;
       }
       logStep(options.onStep, step, operation, 'completed');
@@ -374,12 +379,13 @@ export async function runVisionAct(
       const listed = ledger.planned(goal, wholeRequest);
       const next = listed?.targets[listed.made];
       if (completes && next !== undefined && (coversAll || planKey(next) === planKey(target))) {
-        return unproven(step, 'It also judged that the last click, though it had listed more, so it stopped.');
+        return unverified(step, 'It also judged that the last click, though it had listed more, so it stopped.');
       }
     } catch (error) {
       logStep(options.onStep, step, operation, error instanceof ToolRefusal ? 'refused' : 'error');
       const stale = error instanceof ToolRefusal && error.message === staleControl;
-      if (clicks.length && (deadline.aborted || !options.targetChanged?.(error))) ledger.lock();
+      // However it ends here, the clicks that went out are not shown to have done the request.
+      if (clicks.length) ledger.seal();
       // A later failure still says what was already clicked; an unanswered click or a stop stays an error.
       if (clicks.length && !signal.aborted && !(error instanceof UnconfirmedInput)) {
         return unverified(step, stale

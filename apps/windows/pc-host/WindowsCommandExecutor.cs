@@ -47,11 +47,13 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     // Apps started and not yet answered.
     private readonly ConcurrentDictionary<string, bool> _opening = new(StringComparer.OrdinalIgnoreCase);
     private readonly ForegroundTrail _trail = new();
+    private readonly UserInputCounter? _userInput;
     // The window each kind of observation named, so input based on it is held to the same target.
     private string? _observedWindow, _capturedWindow;
 
-    public WindowsCommandExecutor(KeyboardExecutor? keyboard = null, Control? clipboardDispatcher = null)
-        : this(keyboard, clipboardDispatcher, null, launchLog: AppendLaunchLog)
+    public WindowsCommandExecutor(KeyboardExecutor? keyboard = null, Control? clipboardDispatcher = null,
+        UserInputCounter? userInput = null)
+        : this(keyboard, clipboardDispatcher, null, launchLog: AppendLaunchLog, userInput: userInput)
     {
     }
 
@@ -59,8 +61,10 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         Func<IReadOnlyList<InstalledApp>>? installedApps = null, IUiAutomationProvider? uiAutomation = null,
         IWindowCaptureProvider? capture = null, Action<ProcessStartInfo>? startApp = null,
         Action<string>? launchLog = null,
-        Func<IntPtr, CancellationToken, Task<BlankTab>>? openBlankTab = null)
+        Func<IntPtr, CancellationToken, Task<BlankTab>>? openBlankTab = null,
+        UserInputCounter? userInput = null)
     {
+        _userInput = userInput;
         _openBlankTab = openBlankTab ?? WindowsUiAutomationProvider.OpenBlankTabAsync;
         _launchLog = launchLog;
         _startApp = startApp ?? StartApp;
@@ -85,6 +89,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         cancellationToken.ThrowIfCancellationRequested();
         if (!CommandPolicy.IsValid(command.Command, command.Arguments))
             throw new CommandRefusedException("not_allowed");
+        var since = command.InputSince;
+        RequireNoUserInput(since);
         _processes.Clear();
 
         return command.Command switch
@@ -92,35 +98,55 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             "open_url" => OpenUrlInDefaultBrowser(command.Arguments.GetProperty("url").GetString()!),
             "open_app" => await OpenAppAsync(command.Arguments.GetProperty("app").GetString()!,
                 command.Arguments.TryGetProperty("newDocument", out var blank) && blank.GetBoolean(),
-                command.WindowIdentity, turn ?? CommandTurn.Alone, cancellationToken).ConfigureAwait(false),
-            "close_app" => CloseApp(command.Arguments.GetProperty("app").GetString()!, cancellationToken),
+                command.WindowIdentity, turn ?? CommandTurn.Alone, since, cancellationToken).ConfigureAwait(false),
+            "close_app" => CloseApp(command.Arguments.GetProperty("app").GetString()!, since, cancellationToken),
             "media" => ControlMedia(command.Arguments.GetProperty("action").GetString()!, cancellationToken),
             "open_folder" => await OpenRepoPathAsync(command.Arguments.GetProperty("relativePath").GetString()!,
-                expectFile: false, command.WindowIdentity, cancellationToken).ConfigureAwait(false),
+                expectFile: false, command.WindowIdentity, since, cancellationToken).ConfigureAwait(false),
             "open_file" => await OpenRepoPathAsync(command.Arguments.GetProperty("relativePath").GetString()!,
-                expectFile: true, command.WindowIdentity, cancellationToken).ConfigureAwait(false),
+                expectFile: true, command.WindowIdentity, since, cancellationToken).ConfigureAwait(false),
             "active_window" => ReadActiveWindow(command.WindowIdentity),
             "previous_window" => ReadPreviousWindow(command.Arguments),
-            "focus_window" => await FocusWindowAsync(command.Arguments, command.WindowIdentity, cancellationToken)
-                .ConfigureAwait(false),
+            "focus_window" => await FocusWindowAsync(command.Arguments, command.WindowIdentity, since,
+                cancellationToken).ConfigureAwait(false),
             "uia_snapshot" => ObserveNamed(command.Arguments, () => _uiAutomation.Observe(cancellationToken)),
-            "uia_act" => ActOnUiAutomation(command.Arguments, cancellationToken),
+            "uia_act" => ActOnUiAutomation(command.Arguments, since, cancellationToken),
             "window_capture" => ObserveNamed(command.Arguments, () => _windowCapture.Capture(cancellationToken),
                 capture: true),
             "window_text" => ObserveNamed(command.Arguments, () => _windowCapture.ReadText(cancellationToken),
                 capture: true),
-            "click_point" => ActOnPoint(command.Command, command.Arguments, cancellationToken),
-            "scroll_point" => ActOnPoint(command.Command, command.Arguments, cancellationToken),
+            "click_point" => ActOnPoint(command.Command, command.Arguments, since, cancellationToken),
+            "scroll_point" => ActOnPoint(command.Command, command.Arguments, since, cancellationToken),
             "clipboard_read" => ReadClipboard(cancellationToken),
             "clipboard_write" => WriteClipboard(command.Arguments.GetProperty("text").GetString()!, cancellationToken),
             _ => throw new CommandRefusedException("not_allowed"),
         };
     }
 
+    // The number a reply carries for a backend that asks. It is read before the command runs, so that what Dan
+    // does during it shows as a change.
+    internal long? UserInputAt(BridgeCommand command) => command.ReportUserInput ? _userInput?.Generation : null;
+
+    // Once Dan has used the PC since the request began, nothing more is sent for it. A PC app that cannot watch
+    // for that sends nothing for a request that relies on it.
+    internal void RequireNoUserInput(long? since)
+    {
+        if (UsedSince(since)) throw new CommandRefusedException("user_input");
+    }
+
+    private bool UsedSince(long? since) => since is { } seen && _userInput?.Generation != seen;
+
+    // Nor is a window raised over what Dan is doing by then.
+    private CommandTurn StoppedByUser(CommandTurn? turn, long? since)
+    {
+        var order = turn ?? CommandTurn.Alone;
+        return order with { Paused = () => order.Paused() || UsedSince(since) };
+    }
+
     /// <summary>Opens a web address and replies once Chrome is in front, or after a short wait when it is not.</summary>
     public async Task<object> OpenInBrowserAsync(
         Func<Task<object>> open, CancellationToken cancellationToken, bool tabIdentity = false,
-        CommandTurn? turn = null)
+        CommandTurn? turn = null, long? inputSince = null)
     {
         _processes.Clear();
         InvalidateSnapshots();
@@ -132,9 +158,13 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             switched = await _switcher.OpenAsync(
                 window => window.ProcessName == "chrome" && !IsAnotherBrowserApp("chrome", window.AppId),
                 windows => windows.FirstOrDefault(),
-                async () => result = await open().ConfigureAwait(false),
-                TimeSpan.FromSeconds(3), TimeSpan.FromMilliseconds(300), cancellationToken, turn)
-                .ConfigureAwait(false);
+                async () =>
+                {
+                    RequireNoUserInput(inputSince);
+                    result = await open().ConfigureAwait(false);
+                },
+                TimeSpan.FromSeconds(3), TimeSpan.FromMilliseconds(300), cancellationToken,
+                StoppedByUser(turn, inputSince)).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (result is not null)
         {
@@ -452,7 +482,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             stillTargeted);
     }
 
-    private object ActOnPoint(string command, JsonElement arguments, CancellationToken cancellationToken)
+    private object ActOnPoint(
+        string command, JsonElement arguments, long? since, CancellationToken cancellationToken)
     {
         var action = command switch
         {
@@ -472,7 +503,11 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             arguments.GetProperty("y").GetInt32(),
             action,
             cancellationToken,
-            () => RequireStillNamed(_capturedWindow));
+            () =>
+            {
+                RequireStillNamed(_capturedWindow);
+                RequireNoUserInput(since);
+            });
         var actionName = action switch
         {
             WindowPointAction.Click => "click",
@@ -498,7 +533,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     }
 
     // Dan uses Chrome only: never hand a website to the Windows default browser (Edge).
-    private object ActOnUiAutomation(JsonElement arguments, CancellationToken cancellationToken)
+    private object ActOnUiAutomation(JsonElement arguments, long? since, CancellationToken cancellationToken)
     {
         var snapshotId = arguments.GetProperty("snapshotId").GetString()!;
         // Asked again right before the input: the sensitive-field check takes long enough for a tab switch.
@@ -506,6 +541,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         {
             RequireStillNamed(_observedWindow);
             _uiAutomation.RequireSameTabs(snapshotId);
+            RequireNoUserInput(since);
         }
         StillTargeted();
         NewDocument? newDocument = null;
@@ -644,7 +680,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     }
 
     private async Task<object> OpenAppAsync(
-        string app, bool newDocument, bool windowIdentity, CommandTurn turn, CancellationToken cancellationToken)
+        string app, bool newDocument, bool windowIdentity, CommandTurn turn, long? since,
+        CancellationToken cancellationToken)
     {
         var started = Stopwatch.GetTimestamp();
         var received = DateTime.UtcNow;
@@ -685,12 +722,14 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 turn.Launched();
                 await turn.Earlier.WaitAsync(cancellationToken).ConfigureAwait(false);
                 if (turn.Paused()) throw new CommandRefusedException("paused");
-                if (await ShowBlankTabAsync(running.Identity, turn, cancellationToken)
+                RequireNoUserInput(since);
+                if (await ShowBlankTabAsync(running.Identity, turn, since, cancellationToken)
                         .ConfigureAwait(false) is { } shown)
                     return OpenedResult(match.Name, shown, windowIdentity);
             }
             using var pending = await _switcher.StartAsync(wanted, () =>
             {
+                RequireNoUserInput(since);
                 _startApp(start);
                 return Task.CompletedTask;
             }, cancellationToken).ConfigureAwait(false);
@@ -702,14 +741,14 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             var remaining = TimeSpan.FromSeconds(newDocument ? 10 : 12) - Stopwatch.GetElapsedTime(started);
             var result = await _switcher.ConfirmAppAsync(pending,
                 remaining > AppTimeout ? AppTimeout : remaining > AppSettle ? remaining : AppSettle,
-                AppSettle, cancellationToken, () => !turn.Paused()).ConfigureAwait(false);
+                AppSettle, cancellationToken, () => !turn.Paused() && !UsedSince(since)).ConfigureAwait(false);
             _launchLog?.Invoke(FormattableString.Invariant(
                 $"{received:O} open_app packaged={match.IsPackaged} foundMs={found.TotalMilliseconds:F0} spawnedMs={spawned.TotalMilliseconds:F0} doneMs={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} front={result.InFront} window={result.WindowId is not null}"));
             _ = _openableApps.Refresh();
             // A window just started can hold earlier text, so its id alone is not handed out for a new document.
             if (newDocument)
                 result = result.WindowId is { } id && _switcher.FindById(id) is { } opened &&
-                    await ShowBlankTabAsync(opened, turn, cancellationToken)
+                    await ShowBlankTabAsync(opened, turn, since, cancellationToken)
                         .ConfigureAwait(false) is { } tab
                     ? tab
                     : new SwitchResult(null, false);
@@ -724,11 +763,14 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     // Null when the window has no "new tab", and then nothing in it was changed. Without a window id, no empty tab
     // of its own was proven and nothing may be typed.
     private async Task<SwitchResult?> ShowBlankTabAsync(
-        WindowIdentity window, CommandTurn turn, CancellationToken cancellationToken)
+        WindowIdentity window, CommandTurn turn, long? since, CancellationToken cancellationToken)
     {
+        var order = StoppedByUser(turn, since);
         // Raised first: a minimized window keeps its editor out of sight, and typing needs the front anyway.
-        if (turn.Paused() || await _switcher.FocusAsync(window, cancellationToken).ConfigureAwait(false) is null ||
-            turn.Paused())
+        if (order.Paused() ||
+            await _switcher.FocusAsync(window, cancellationToken, () => !order.Paused())
+                .ConfigureAwait(false) is null ||
+            order.Paused())
             return new SwitchResult(null, false);
         var tab = await _openBlankTab(window.Handle, cancellationToken).ConfigureAwait(false);
         if (!tab.Supported) return null;
@@ -1052,7 +1094,11 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             ? (rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top)
             : null;
 
-    bool IPointDesktop.MoveCursor(int x, int y) => SetCursorPos(x, y);
+    bool IPointDesktop.MoveCursor(int x, int y)
+    {
+        _userInput?.PlacePointer(x, y);
+        return SetCursorPos(x, y);
+    }
 
     (int X, int Y)? IPointDesktop.Cursor() => GetCursorPos(out var point) ? (point.X, point.Y) : null;
 
@@ -1189,7 +1235,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     }
 
     // Graceful close: the app receives WM_CLOSE and can still ask to save unsaved work.
-    private object CloseApp(string app, CancellationToken cancellationToken)
+    private object CloseApp(string app, long? since, CancellationToken cancellationToken)
     {
         var wanted = InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(app));
         if (wanted.Length < 2) throw new CommandRefusedException("not_allowed");
@@ -1234,9 +1280,14 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 now.Identity != window.Identity || !Wanted(now)) continue;
             // Checked after the second look, so a Stop during it still keeps the window open.
             cancellationToken.ThrowIfCancellationRequested();
+            if (UsedSince(since)) break;
             if (_windows.RequestClose(window.Identity.Handle)) closed++;
         }
-        if (closed == 0) throw new CommandRefusedException("failed");
+        if (closed == 0)
+        {
+            RequireNoUserInput(since);
+            throw new CommandRefusedException("failed");
+        }
         return new { closing = true, windows = closed };
     }
 
@@ -1423,7 +1474,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     }
 
     private async Task<object> OpenRepoPathAsync(
-        string relativePath, bool expectFile, bool windowIdentity, CancellationToken cancellationToken)
+        string relativePath, bool expectFile, bool windowIdentity, long? since, CancellationToken cancellationToken)
     {
         if (!RepoPathResolver.TryResolve(RepoRoot, relativePath, expectFile, out var fullPath))
             throw new CommandRefusedException("not_found");
@@ -1435,17 +1486,18 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         InvalidateSnapshots();
         return await OpenInEditorAsync(_switcher, fullPath, expectFile, windowIdentity, () =>
         {
+            RequireNoUserInput(since);
             using var process = Process.Start(start);
             // Best-effort as for open_app; the confirmed window decides the result.
             if (process is not null) _ = AllowSetForegroundWindow((uint)process.Id);
             return Task.CompletedTask;
-        }, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken, StoppedByUser(null, since)).ConfigureAwait(false);
     }
 
     // "opened" needs a VS Code title carrying the whole path. The default titles carry only the leaf name, which a
     // namesake shares, so they report no more than the launch.
     internal static async Task<object> OpenInEditorAsync(WindowSwitcher switcher, string fullPath, bool file,
-        bool windowIdentity, Func<Task> launch, CancellationToken cancellationToken)
+        bool windowIdentity, Func<Task> launch, CancellationToken cancellationToken, CommandTurn? turn = null)
     {
         var path = Path.TrimEndingDirectorySeparator(fullPath);
         var names = CodeWindowNaming(Path.GetFileName(path));
@@ -1461,7 +1513,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             // An already open namesake is only raised when VS Code had no other window to open this in.
             windows => windows.FirstOrDefault(proves) ??
                 OnlyOne(windows.Where(window => editors.Count == 1 || !namesakes.Contains(window.Identity))),
-            launch, editors.Count == 0 ? AppTimeout : EditorTimeout, EditorSettle, cancellationToken)
+            launch, editors.Count == 0 ? AppTimeout : EditorTimeout, EditorSettle, cancellationToken, turn)
             .ConfigureAwait(false);
         var front = result.InFront && switcher.IsInFront(result.WindowId!) ? switcher.FindById(result.WindowId!) : null;
         if (switcher.Find(proves).FirstOrDefault(window => window.Identity == front) is { } shown)
@@ -1528,7 +1580,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         one.ProcessId == other.ProcessId && one.ProcessStartTicks == other.ProcessStartTicks;
 
     private async Task<object> FocusWindowAsync(
-        JsonElement arguments, bool windowIdentity, CancellationToken cancellationToken)
+        JsonElement arguments, bool windowIdentity, long? since, CancellationToken cancellationToken)
     {
         var requested = arguments.TryGetProperty("windowId", out var id) ? id.GetString()! : null;
         var window = (requested is not null
@@ -1536,18 +1588,23 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             : _switcher.FindByTitle(arguments.GetProperty("title").GetString()!)) ??
             throw new CommandRefusedException("not_found");
         // From is the Jarvis window Dan asked from: the target is raised only while he is still there or in it.
-        Func<bool>? mayActivate = null;
+        Func<bool>? fromJarvis = null;
         if (arguments.TryGetProperty("from", out var asked))
         {
             var from = _switcher.FindById(asked.GetString()!);
-            mayActivate = () => _windows.Foreground == window.Handle ||
+            fromJarvis = () => _windows.Foreground == window.Handle ||
                 _windows.RootOwner(_windows.Foreground) == window.Handle ||
                 from is { } jarvis && IsJarvisInFront(jarvis);
-            if (!mayActivate()) throw new CommandRefusedException("taken");
+            if (!fromJarvis()) throw new CommandRefusedException("taken");
         }
         InvalidateSnapshots();
-        var windowId = await _switcher.FocusAsync(window, cancellationToken, mayActivate).ConfigureAwait(false) ??
-            throw new CommandRefusedException(mayActivate?.Invoke() == false ? "taken" : "failed");
+        var windowId = await _switcher.FocusAsync(window, cancellationToken,
+            () => !UsedSince(since) && fromJarvis?.Invoke() != false).ConfigureAwait(false);
+        if (windowId is null)
+        {
+            RequireNoUserInput(since);
+            throw new CommandRefusedException(fromJarvis?.Invoke() == false ? "taken" : "failed");
+        }
         // Raising the window can change what it shows.
         if (requested is not null && _switcher.FindById(requested) is null)
             throw new CommandRefusedException("not_found");

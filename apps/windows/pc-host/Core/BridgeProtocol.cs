@@ -12,13 +12,19 @@ public sealed record BridgeCommand(
     // Set by a backend that accepts window ids and `foreground: false`; older backends get the old result shapes.
     [property: JsonPropertyName("windowIdentity")] bool WindowIdentity = false,
     // Set by a backend that accepts `tab` in open, app and window-switch receipts.
-    [property: JsonPropertyName("tabIdentity")] bool TabIdentity = false);
+    [property: JsonPropertyName("tabIdentity")] bool TabIdentity = false,
+    // Set by a backend that wants the count of Dan's own input on the reply.
+    [property: JsonPropertyName("userInput")] bool ReportUserInput = false,
+    // That count when the request began: a command that acts is refused once it has changed.
+    [property: JsonPropertyName("inputSince")] long? InputSince = null);
 
 public sealed record BridgeResponse(
     [property: JsonPropertyName("id")] string Id,
     [property: JsonPropertyName("type")] string Type,
     [property: JsonPropertyName("result")] object? Result = null,
-    [property: JsonPropertyName("error")] string? Error = null);
+    [property: JsonPropertyName("error")] string? Error = null,
+    [property: JsonPropertyName("userInput")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? UserInput = null);
 
 public static class BridgeProtocol
 {
