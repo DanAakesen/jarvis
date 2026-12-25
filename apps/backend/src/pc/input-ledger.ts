@@ -8,10 +8,10 @@ export type PcInput =
   | { kind: 'keys'; app: string; keys: string; after?: string | undefined }
   | { kind: 'text'; app: string; text: string; element?: string | undefined };
 
-/** Which of the requested clicks this is, from 1, and how many the request asks for, as the model judged them. */
-export interface PcClickStep {
-  readonly number: number;
-  readonly of: number;
+/** What a click model says with a click: every click asked for, in order, and which of them this one is, from 1. */
+export interface PcPlannedClick {
+  readonly plan?: readonly string[] | undefined;
+  readonly step?: number | undefined;
 }
 
 export interface PcInputClaim {
@@ -40,7 +40,22 @@ function near(one: Extract<PcInput, { kind: 'point' }>, other: Extract<PcInput, 
   return !said.length || !known.length || said.some((word) => known.includes(word));
 }
 
-const textKey = (text: string): string => text.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ').trim();
+export const textKey = (text: string): string => text.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ').trim();
+
+// A name of punctuation alone, such as a decimal point, keeps its own text.
+export const planKey = (name: string): string => labelKey(name) || textKey(name);
+
+const isClick = (input: PcInput): boolean => input.kind === 'control' || input.kind === 'point';
+
+/** Whether this is the planned click. A listed control's role may follow either name. */
+function isPlanned(input: PcInput, planned: string): boolean {
+  const wanted = planKey(planned);
+  if (input.kind === 'point') return planKey(input.label) === wanted;
+  if (input.kind !== 'control') return false;
+  const name = planKey(input.name);
+  const role = input.role.toLowerCase();
+  return name === wanted || name === `${wanted} ${role}` || `${name} ${role}` === wanted;
+}
 
 function sameInput(one: PcInput, other: PcInput): boolean {
   if (one.app !== other.app) return false;
@@ -74,7 +89,7 @@ export const describeInput = (input: PcInput): string => {
 const nameOf = (input: PcInput): string =>
   input.kind === 'control' ? input.name || input.role : input.kind === 'point' ? input.label || 'that spot' : '';
 
-export type PcInputBlock = 'repeat' | 'complete' | 'unverified' | 'interrupted';
+export type PcInputBlock = 'repeat' | 'complete' | 'planned' | 'unplanned' | 'unverified' | 'interrupted';
 
 export const interruptedInput =
   'Jarvis stopped sending input for this request, because the window changed or the mouse or keyboard was used.';
@@ -87,6 +102,8 @@ export function blockedMessage(input: PcInput, reason: PcInputBlock): string {
   if (reason === 'complete')
     return `Jarvis already did what this request asked and did not ${
       input.kind === 'keys' ? 'send keys' : input.kind === 'text' ? 'type' : 'click'} again.`;
+  if (reason === 'planned') return 'Jarvis already made every click this request asked for and did not click again.';
+  if (reason === 'unplanned') return 'Jarvis did not click: that was not the next click this request asked for.';
   if (input.kind === 'keys') return 'Jarvis already sent those keys for this request and did not send keys again.';
   if (input.kind === 'text') return 'Jarvis already typed that text for this request and did not type again.';
   return `Jarvis already clicked "${nameOf(input)}" for this request and did not click again.`;
@@ -94,20 +111,26 @@ export function blockedMessage(input: PcInput, reason: PcInputBlock): string {
 
 export class PcInputLedger {
   private records: {
-    input: PcInput; goal: string; limit: number; closes?: string | undefined; step?: PcClickStep | undefined;
+    input: PcInput; goal: string; limit: number;
+    /** The scope whose list this click was claimed under, so that list says how often it repeats. */
+    listed?: string | undefined;
+    closes?: string | undefined;
   }[] = [];
+  /** The clicks each request was first said to ask for; '' holds the list read from Dan's whole message. */
+  private readonly plans = new Map<string, readonly string[]>();
   private doubtful = false;
   private locked = false;
   private stopped = false;
 
   /**
    * Reserves one input before it is sent. It runs without awaiting, so parallel calls cannot both claim it.
-   * `times` is how often the request asks for this input, `completes` that this finishes it, and `step` which of the
-   * requested clicks it is. A step goes out once, whatever its control is called or wherever it is by then.
+   * `times` is how often the request asks for this input and `completes` that this finishes it. `planned` comes from
+   * a click model's list of every click the request asks for: the first list stands, and clicks go out only in its
+   * order, however a later look names a control or wherever it finds one.
    */
   claim(input: PcInput, goal: string, options: {
     times?: number | undefined; completes?: boolean | undefined; wholeRequest?: boolean | undefined;
-    step?: PcClickStep | undefined;
+    planned?: PcPlannedClick | undefined;
   } = {}): PcInputClaim | PcInputBlock {
     if (this.stopped) return 'interrupted';
     const asked = textKey(goal);
@@ -116,27 +139,33 @@ export class PcInputLedger {
       return reason;
     };
     if (this.records.some((record) => record.closes === '' || record.closes === asked)) return refuse('complete');
-    let step = options.step;
-    if (step) {
-      // Counted from Dan's whole message the steps hold for the turn, from one call's goal only for that goal.
-      const counted = this.records.filter((record) => record.step && (options.wholeRequest || record.goal === asked));
-      // The first count stands, so a later look at a changed window cannot ask for more clicks.
-      step = { number: step.number, of: counted[0]?.step!.of ?? step.of };
-      if (step.number > step.of) return refuse('complete');
-      if (counted.some((record) => record.step!.number === step!.number)) return refuse('repeat');
+    // Read from Dan's whole message a list and an end hold for the turn, from one call's goal only for that goal.
+    const scope = options.wholeRequest ? '' : asked;
+    const clicked = this.clicks(scope);
+    const given = options.planned;
+    const plan = isClick(input)
+      ? this.plans.get(scope) ??
+        (given && (given.plan?.length ? given.plan : [input.kind === 'point' ? input.label : '']))
+      : undefined;
+    if (plan) {
+      if (clicked.length >= plan.length) return refuse('planned');
+      if ((given && (given.step ?? 1) !== clicked.length + 1) || !isPlanned(input, plan[clicked.length]!))
+        return refuse('unplanned');
     }
-    const made = this.records.filter((record) => sameInput(record.input, input));
-    const limit = made[0]?.limit ?? Math.min(Math.max(Math.trunc(options.times ?? 1) || 1, 1), maxPcRepeats);
+    // A list says which of its clicks repeat; anything else goes out as often as it was asked for.
+    const made = this.records.filter((record) => !(plan && record.listed === scope) && sameInput(record.input, input));
+    const limit = made[0]?.limit ??
+      (plan ? 1 : Math.min(Math.max(Math.trunc(options.times ?? 1) || 1, 1), maxPcRepeats));
     if (made.length >= limit) return refuse('repeat');
     if (this.locked) return 'unverified';
     // Typing never ends a request, or a wrong answer would block the press that sends it.
-    const finishes = options.completes === true && input.kind !== 'text' && made.length + 1 >= limit;
+    const finishes = options.completes === true && input.kind !== 'text' &&
+      (plan ? clicked.length + 1 >= plan.length : made.length + 1 >= limit);
     const record = {
-      input, goal: asked, limit, step,
-      // Read from Dan's whole message it ends the request; from one call's goal, only that goal.
-      closes: finishes ? (options.wholeRequest ? '' : asked) : undefined,
+      input, goal: asked, limit, listed: plan ? scope : undefined, closes: finishes ? scope : undefined,
     };
     this.records.push(record);
+    if (plan && !this.plans.has(scope)) this.plans.set(scope, [...plan]);
     return {
       release: () => {
         this.records = this.records.filter((other) => other !== record);
@@ -163,6 +192,18 @@ export class PcInputLedger {
 
   get interrupted(): boolean {
     return this.stopped;
+  }
+
+  /** The list this request's clicks follow, and how many of them are made. */
+  planned(goal: string, wholeRequest: boolean):
+  { readonly targets: readonly string[]; readonly made: number } | undefined {
+    const scope = wholeRequest ? '' : textKey(goal);
+    const targets = this.plans.get(scope);
+    return targets && { targets, made: this.clicks(scope).length };
+  }
+
+  private clicks(scope: string) {
+    return this.records.filter((record) => isClick(record.input) && (scope === '' || record.goal === scope));
   }
 
   /** Whether this turn already sent the app something for the same goal. */

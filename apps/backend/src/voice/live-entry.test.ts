@@ -8137,19 +8137,19 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       const presser = (beforeAnswer?: (answer: number) => void | Promise<void>): PcPointModel => {
         let answers = 0;
         return {
-          next: async ({ goal, clicked }): Promise<Point> => {
+          next: async ({ goal, clicked, plan }): Promise<Point> => {
             await beforeAnswer?.(++answers);
             const asked: string[] = goal.match(/[\d+]/gu) ?? [];
             const key = asked[clicked.length];
             if (!key) return { kind: 'done' };
             const [x, y] = centres[key]!;
-            return { kind: 'click', x, y, target: key, step: clicked.length + 1, steps: asked.length,
-              times: asked.filter(other => other === key).length, completes: clicked.length + 1 === asked.length };
+            return { kind: 'click', x, y, target: key, step: clicked.length + 1, ...(plan ? {} : { plan: asked }),
+              completes: clicked.length + 1 === asked.length };
           },
         };
       };
       /** Asks for 7 again whatever has been pressed. */
-      const insisting: PcPointModel = { next: async () => ({ kind: 'click', x: 15, y: 20, target: '7', step: 1, steps: 1, completes: true }) };
+      const insisting: PcPointModel = { next: async () => ({ kind: 'click', x: 15, y: 20, target: '7', step: 1, completes: true }) };
       const actsInTheWindow: NonNullable<NonNullable<CallOptions>['reflexClassifier']> = {
         classify: async (text, targets) => {
           const found = targets.find(({ choice }) => choice === 'pc_app_act');
@@ -8307,11 +8307,12 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         ['moved', { x: 60, y: 20, target: '7' }],
         ['renamed', { x: 15, y: 20, target: '7 key' }],
         ['renamed and nudged', { x: 30, y: 24, target: '7 key' }],
-      ])('presses once when the model expects more clicks than asked and finds the key again, %s', async (_how, again) => {
+        ['renamed and moved far', { x: 200, y: 100, target: 'Seven' }],
+      ])('presses once when a later look claims more presses and finds the key again, %s', async (_how, again) => {
         let answers = 0;
         const { ask, clicksSent } = await calculatorCall({ next: async () => (++answers === 1
-          ? { kind: 'click', x: 15, y: 20, target: '7', step: 1, steps: 3 }
-          : { kind: 'click', ...again, step: 2, steps: 3 }) });
+          ? { kind: 'click', x: 15, y: 20, target: '7', plan: ['7'], step: 1 }
+          : { kind: 'click', ...again, plan: ['7', '7', '7'], step: 2 }) });
         await ask(1, 'Press 7.', 'control_windows');
         expect(clicksSent()).toBe(1);
       });

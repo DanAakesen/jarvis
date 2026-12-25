@@ -3086,6 +3086,16 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     };
     const demoButton = ['Start demo', 400, 300] as const;
     const demoStarted = [['Demo running', 400, 300]] as const;
+    // What Jev also answers about its click. One click is only called done when it is asked once and nothing follows it.
+    const judging = (
+      planner: PcActPlanner, extent: { readonly times?: number; readonly completes?: true } = { completes: true },
+    ): PcActPlanner => ({
+      decide: async (input, signal) => {
+        const decision = await planner.decide(input, signal);
+        return decision && !('failure' in decision) && decision.operation === 'click'
+          ? { ...decision, ...extent } : decision;
+      },
+    });
 
     // Dan moves to another app as the PC takes this command.
     function movesOn(h: ReturnType<typeof pcHarness>, command: string, after?: string): void {
@@ -3277,10 +3287,10 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
       'behind Jarvis with nothing shared, %s clicks once from a picture of Dan\'s window', async (channel) => {
         const next = vi.fn<PcPointModel['next']>()
-          .mockResolvedValueOnce({ kind: 'click', x: 430, y: 310, target: 'Start demo', step: 1, steps: 1 })
+          .mockResolvedValueOnce({ kind: 'click', x: 430, y: 310, target: 'Start demo', plan: ['Start demo'], step: 1 })
           .mockResolvedValueOnce({ kind: 'done' })
           // Asked again for the same message, the model finds the button somewhere else.
-          .mockResolvedValueOnce({ kind: 'click', x: 620, y: 500, target: 'Start demo', step: 1, steps: 1 })
+          .mockResolvedValueOnce({ kind: 'click', x: 620, y: 500, target: 'Start demo', plan: ['Start demo'], step: 1 })
           .mockResolvedValue({ kind: 'done' });
         const { h, results, sent, askAgain } = await clickDemo(channel, {
           painted: { application: 'vscode', labels: [demoButton], after: demoStarted }, points: { next }, calls: 2,
@@ -3318,7 +3328,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     ] as const)(
       'behind Jarvis, %s clicks a painted button accessibility does not list, once', async (channel, said) => {
         const { h, results, sent, reply } = await clickDemo(channel, {
-          painted: { application: 'vscode', labels: [demoButton], after: demoStarted },
+          painted: { application: 'vscode', labels: [demoButton], after: demoStarted }, planner: judging(startDemo),
         });
 
         if (said) expect(reply).toMatchObject({ output: said });
@@ -3384,7 +3394,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     it('clicks the painted button in an app that lists no controls without the vision model', async () => {
       const locateElements = vi.fn<PcActVisionModel['locateElements']>(async () => []);
       const { h, results } = await clickDemo('Chat', {
-        front: 'mspaint',
+        front: 'mspaint', planner: judging(startDemo),
         painted: { application: 'mspaint', labels: [demoButton], after: demoStarted },
         vision: { locateElements },
       });
@@ -3404,7 +3414,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
     it('clicks the label showing in the window over a confident choice of another control', async () => {
       const { h, results, sent } = await clickDemo('Chat', {
-        painted: { application: 'vscode', labels: [demoButton], after: demoStarted }, planner: sureOfRun,
+        painted: { application: 'vscode', labels: [demoButton], after: demoStarted }, planner: judging(sureOfRun),
       });
 
       expect(results).toMatchObject([{ outcome: 'ok', result: { status: 'completed' } }]);
@@ -3574,16 +3584,20 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(h.pc.clicked).toEqual(['Start demo']);
     });
 
+    const once = { completes: true } as const;
+    const twice = { completes: true, times: 2 } as const;
     it.each([
-      ['completed once new words show there', 'Click the record button', 'Recording', 'completed', 'saw it change'],
-      ['unverified when nothing new shows there', 'Click the record button', 'Idle', 'unverified', 'nothing changed there'],
-      ['part done when asked twice', 'Click the record button twice', 'Recording', 'unverified', 'nothing more'],
-    ])('ends at one click the vision model found, %s', async (_case, goal, after, status, said) => {
+      ['completed once new words show there', '', once, 'Recording', 'completed', 'saw it change'],
+      ['unverified when nothing new shows there', '', once, 'Idle', 'unverified', 'nothing changed there'],
+      ['part done when asked twice', ' twice', twice, 'Recording', 'unverified', 'nothing more'],
+      ['part done when more may follow', ' and then stop', {}, 'Recording', 'unverified', 'nothing more'],
+    ] as const)('ends at one click the vision model found, %s', async (_case, rest, extent, after, status, said) => {
       const locateElements = vi.fn<PcActVisionModel['locateElements']>(async () => [{
         index: 0, role: 'button', name: 'Record', bounds: { x: 390 / 1280, y: 290 / 720, width: 80 / 1280, height: 40 / 720 },
       }]);
+      const goal = `Click the record button${rest}`;
       const { h, results } = await clickDemo('Chat', {
-        front: 'mspaint', goal, words: goal, planner: sureOfRun, vision: { locateElements },
+        front: 'mspaint', goal, words: goal, planner: judging(sureOfRun, extent), vision: { locateElements },
         painted: { application: 'mspaint', labels: [['Idle', 400, 300]], after: [[after, 400, 300]] },
       });
 

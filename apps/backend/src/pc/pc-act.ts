@@ -843,24 +843,6 @@ async function changedAt(
   }
 }
 
-const moreWords = new Set([
-  ...pointerVerbs,
-  ...'and then afterwards close save send delete scroll og derefter bagefter så luk gem slet rul'.split(' '),
-  ...'twice times double until gange indtil'.split(' '),
-]);
-
-/** Whether the goal asks for more than the one click on the named control. */
-function asksMore(goal: string, clicked: string): boolean {
-  const words = goalWords(goal.replace(quotedToken, ' '));
-  const verb = words.findIndex((word) => pointerVerbs.has(word));
-  if (verb >= 0) words.splice(verb, 1);
-  for (const word of goalWords(clicked)) {
-    const at = words.indexOf(word);
-    if (at >= 0) words.splice(at, 1);
-  }
-  return words.some((word) => moreWords.has(word) || /^\d+x$/u.test(word));
-}
-
 /** A fresh read of the front window, refused unless Jarvis may click and type in it. */
 export async function observeForInput(bridge: PcActBridge, signal: AbortSignal): Promise<PcActSnapshot> {
   const observed = await bridge.observe(signal);
@@ -1272,7 +1254,7 @@ function pcActResult(steps: number, textEntered: boolean, maySend: boolean, pres
 }
 
 function visualClickResult(
-  steps: number, textEntered: boolean, name: string, changed: boolean | undefined, more: boolean,
+  steps: number, textEntered: boolean, name: string, changed: boolean | undefined, whole: boolean,
 ): PcActResult {
   const clicked = `Jarvis clicked "${shownName(name)}" once`;
   const seen = changed ? `${clicked} and saw it change.`
@@ -1280,11 +1262,11 @@ function visualClickResult(
       ? `${clicked}, but nothing changed there, so Jarvis cannot tell that anything happened. It did not click again.`
       : `${clicked} but could not read the window to check what happened. It did not click again.`;
   return {
-    status: changed && !more ? 'completed' : 'unverified',
+    status: changed && whole ? 'completed' : 'unverified',
     steps,
     textEntered,
     submission: 'unverified',
-    result: more ? `${seen} Jarvis stopped there and did nothing more of the request.` : seen,
+    result: whole ? seen : `${seen} Jarvis stopped there and did nothing more of the request.`,
   };
 }
 
@@ -1656,7 +1638,9 @@ export async function runPcAct(
       // For a click request, one click in the picture ends the run, whether the words or the vision model found it.
       if (clicks && snapshot.visual && operation === 'click') {
         if (!changed) ledger.lock();
-        return settle(visualClickResult(step, textEntered, target!.name, changed, asksMore(goal, target!.name)));
+        // Only the planner's own judgement says nothing else was asked for.
+        const whole = decision.completes === true && (decision.times ?? 1) === 1;
+        return settle(visualClickResult(step, textEntered, target!.name, changed, whole));
       }
       if (snapshot.visual && operation === 'click' && !changed) {
         unproven ??= `Jarvis clicked "${shownName(target!.name)}" once ` +
