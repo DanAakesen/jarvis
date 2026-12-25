@@ -2010,6 +2010,8 @@ describe('pc_act clicking from pictures of the window', () => {
     expect(allowing.of('click_point')).toEqual([expect.objectContaining({ confirmed: true })]);
   });
 
+  it('independent single effect after redraw', async () => { const {act,of}=start([...Array.from({length:9},(_,i)=>point(10+i%3,20+i%2,'3')),finished]); await act('Klik nu på 3'); expect(of('click_point')).toHaveLength(1); });
+
   it('does not click again when the same request is repeated in one turn', async () => {
     const { act, of } = start([point(10, 20, 'Five'), finished, point(10, 20, 'Five')]);
     await act('Click five');
