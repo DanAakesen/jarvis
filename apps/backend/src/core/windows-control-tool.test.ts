@@ -3095,7 +3095,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     // Dan asks with Jarvis in front of the window; its button is painted beside controls accessibility lists.
     async function clickDemo(channel: 'Chat' | 'Live control_windows' | 'Live ask_jarvis', options: {
       readonly painted?: PaintedWindow; readonly front?: string; readonly calls?: number;
-      readonly vision?: PcActVisionModel; readonly movesOnAt?: string;
+      readonly vision?: PcActVisionModel; readonly movesOnAt?: string; readonly listed?: FakePc['listed'];
       readonly goal?: string; readonly words?: string; readonly planner?: PcActPlanner;
     }) {
       const { goal = 'Click "Start demo"', words = 'Klik på Start demo' } = options;
@@ -3112,6 +3112,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         },
       });
       if (options.painted) h.pc.painted = options.painted;
+      h.pc.listed = options.listed;
       h.pc.switchTo(options.front ?? 'vscode');
       h.pc.switchTo('jarvis');
       if (options.movesOnAt) movesOn(h, options.movesOnAt);
@@ -3249,6 +3250,47 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(results).toMatchObject([{ outcome: 'ok', result: { status: 'completed' } }]);
       expect(h.pc.clicked).toEqual(['Start demo']);
       expect(sent('uia_act')).toEqual([]);
+    });
+
+    // Jev is sure of a control that only contains what Dan named.
+    const nearControls = [['button', 'Run'], ['button', 'Start demo settings'], ['edit', 'Search']] as const;
+    const sureOfNear: PcActPlanner = {
+      decide: async ({ snapshot, previousActions }) => {
+        if (previousActions.length) return { operation: 'done', confidence: 0.99 };
+        const exact = snapshot.elements.findIndex(({ name }) => name === 'Start demo');
+        const near = snapshot.elements.findIndex(({ name }) => name === 'Start demo settings');
+        return { operation: 'click', targetIndex: exact < 0 ? near : exact, confidence: 0.99 };
+      },
+    };
+
+    it.each(['Click "Start demo"', 'Klik på Start demo'])(
+      'never takes a control that only contains the name for it: %s', async (goal) => {
+        const read = await clickDemo('Chat', {
+          goal, planner: sureOfNear, listed: { vscode: nearControls },
+          painted: { application: 'vscode', labels: [['Start demo settings', 100, 300], demoButton], after: demoStarted },
+        });
+
+        expect(read.h.pc.clicked).toEqual(['Start demo']);
+        expect(read.sent('uia_act')).toEqual([]);
+
+        // A PC app that cannot read window text leaves nothing to confirm the name with.
+        const unread = await clickDemo('Chat', { goal, planner: sureOfNear, listed: { vscode: nearControls } });
+
+        expect(unread.results).toMatchObject([{
+          outcome: 'refused',
+          result: { refused: expect.stringContaining('could not confirm a control named "start demo"') },
+        }]);
+        expect([...unread.sent('uia_act'), ...unread.sent('click_point')]).toEqual([]);
+      },
+    );
+
+    it('clicks the listed control of exactly that name among near ones, without reading the window', async () => {
+      const { sent } = await clickDemo('Chat', {
+        planner: sureOfNear, listed: { vscode: [...nearControls, ['button', 'Start demo']] },
+      });
+
+      expect(sent('uia_act')).toMatchObject([{ arguments: { action: 'click', elementIndex: 3 } }]);
+      expect(sent('window_text')).toEqual([]);
     });
 
     const synced = (when: string) => [demoButton, [`Synced ${when}`, 700, 40]] as const;

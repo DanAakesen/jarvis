@@ -127,6 +127,8 @@ export class FakePc {
   newDocuments: 'supported' | 'older' | 'unproven' = 'supported';
   /** A PC app that reads window text answers for this window; without it `window_text` is refused, as by an older app. */
   painted?: PaintedWindow;
+  /** Controls an app lists in place of its installed ones. */
+  listed?: Partial<Record<string, DesktopApp['controls']>>;
   /** The painted label under each click, or '' for a click on no label. */
   readonly clicked: string[] = [];
   /** Empty documents made for Dan by id, each of which takes one write. */
@@ -212,7 +214,11 @@ export class FakePc {
 
   // ---- The desktop -------------------------------------------------------------------------------------------------------
 
-  private app(application: string): DesktopApp { return installed.find((entry) => entry.application === application)!; }
+  private app(application: string): DesktopApp {
+    const app = installed.find((entry) => entry.application === application)!;
+    const controls = this.listed?.[application];
+    return controls ? { ...app, controls } : app;
+  }
   private get front(): DesktopApp { return this.app(this.windows[this.foreground] ?? 'vscode'); }
   /** As the PC app does: a switch asked from Jarvis is refused once that window is no longer in front. */
   private stillAskingFrom(from: unknown): void {

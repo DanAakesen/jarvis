@@ -842,7 +842,8 @@ describe('a pc_act run keeps to the window it started in', () => {
       if (command === 'window_capture') return { ...capture(), application: front.application };
       if (command === 'uia_snapshot') {
         const snapshot = {
-          ...field(front.application), elements: [{ index: 0, role: 'edit', name: `Note on ${front.tabs[0]}` }],
+          // The tab is in parentheses, so the control is still the one "Click the note" names.
+          ...field(front.application), elements: [{ index: 0, role: 'edit', name: `Note (${front.tabs[0]})` }],
         };
         after.snapshot?.();
         return snapshot;
@@ -1683,7 +1684,7 @@ describe('a pc_act run keeps to the window it started in', () => {
     expect(await rejection(pc.run())).toMatchObject({
       outcomeUnknown: true, message: expect.stringContaining('no longer showing'),
     });
-    expect(pc.planned).toEqual(['Note on tab-1']);
+    expect(pc.planned).toEqual(['Note (tab-1)']);
   });
 
   it('plans from the page of the tab it holds when the tab changes during the first look', async () => {
@@ -1692,7 +1693,7 @@ describe('a pc_act run keeps to the window it started in', () => {
     pc.after.snapshot = () => { pc.front.tabs = ['tab-2']; pc.after.snapshot = undefined; };
 
     await pc.run();
-    expect(pc.planned).toEqual(['Note on tab-2']);
+    expect(pc.planned).toEqual(['Note (tab-2)']);
   });
 
   it('holds a window that gets its id before anything was sent', async () => {
