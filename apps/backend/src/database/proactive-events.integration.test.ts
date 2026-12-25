@@ -262,12 +262,22 @@ describe('proactive event queue on SQL Server', () => {
     await stale.retryLater([id], later);
     // A caller that only read the row, as priority screening does, closes nothing a claim holds.
     await queue.settle([{ id, outcome: 'screened' }], later, new Map([[id, null]]));
-    const row = async () => (await pool.request().input('id', sql.UniqueIdentifier, id)
+    const row = async (of = id) => (await pool.request().input('id', sql.UniqueIdentifier, of)
       .query<{ processed_at: Date | null; claimed_until: Date | null }>(
         'SELECT processed_at, claimed_until FROM dbo.proactive_events WHERE id = @id;')).recordset[0];
     expect(await row()).toEqual({ processed_at: null, claimed_until: new Date(later.getTime() + 60_000) });
     await successor.settle([{ id, outcome: 'quiet' }], later);
     expect((await row())?.processed_at).not.toBeNull();
+
+    // A claim taken by id returns its lease too, so a batch claimed that way is fenced alike.
+    const byId = await queue.enqueue(event('fenced-by-id'), later);
+    const first = holdingClaims(createProactiveEventStore(pool, owner));
+    expect(await first.claimIds(later, [byId.id], 60_000)).toMatchObject([{ leaseToken: new Date(later.getTime() + 60_000) }]);
+    const latest = new Date(later.getTime() + 61_000);
+    expect(await holdingClaims(createProactiveEventStore(pool, owner)).claimIds(latest, [byId.id], 60_000)).toHaveLength(1);
+    await first.settle([{ id: byId.id, outcome: 'quiet' }], latest);
+    await first.retryLater([byId.id], latest);
+    expect(await row(byId.id)).toEqual({ processed_at: null, claimed_until: new Date(latest.getTime() + 60_000) });
   });
 
   it('claims owner-class events before background ones, each in arrival order, and peeks in the same order', async () => {
