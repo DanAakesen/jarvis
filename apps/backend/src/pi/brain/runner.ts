@@ -223,7 +223,7 @@ export interface BrainOptions {
   readonly queue: EventQueueStore;
   /** Which route may claim work. Without it, the legacy route. */
   readonly route?: BrainRouteGate | undefined;
-  readonly gateway: Pick<PiGateway, 'runBrain'> & Partial<Pick<PiGateway, 'activeModel' | 'activePricingModel' | 'brainPricingModel'>>;
+  readonly gateway: Pick<PiGateway, 'runBrain'> & Partial<Pick<PiGateway, 'activeModel' | 'activePricingModel' | 'brainSelection'>>;
   readonly proactive: Pick<ProactiveStore, 'settings' | 'spend' | 'runs' | 'items'> & Partial<Pick<ProactiveStore, 'sources'>>;
   readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns' | 'recentOutreach' | 'recordTurnDelivery'>>;
   readonly comms: BrainComms;
@@ -388,9 +388,14 @@ export function createBrain(options: BrainOptions) {
   const activePricingModel = () => options.gateway.activePricingModel
     ? options.gateway.activePricingModel()
     : options.gateway.activeModel?.();
-  // The direct route is priced by PI's own deployment, never by Chat's model.
-  const pricingModelFor = (brainRoute: BrainRoute) => brainRoute === 'direct'
-    ? options.gateway.brainPricingModel?.() ?? null : activePricingModel();
+  // The direct route is priced by PI's own deployment, never by Chat's model. A wake keeps the deployment it was priced on.
+  const wakeModel = (brainRoute: BrainRoute) => {
+    const directSelection = brainRoute === 'direct' ? options.gateway.brainSelection?.() : undefined;
+    return {
+      pricingModel: brainRoute === 'direct' ? directSelection?.underlyingModel ?? null : activePricingModel(),
+      directSelection,
+    };
+  };
 
   type Screened = { events: QueuedEvent[] } & Partial<Pick<ScreenResult, 'decisions' | 'nextForcedAt' | 'deferred'>>;
   const wakesNow = (screened: Screened, event: QueuedEvent) =>
@@ -408,7 +413,7 @@ export function createBrain(options: BrainOptions) {
       const preStatus = await slots.status().catch(() => null);
       const allowXWatchPromptWake = preStatus !== null && canForceXWatchPromptWake(preStatus, current, schedule);
       const turnsAvailable = async () => {
-        const wakePreflightDkk = verifiedPiWakePreflightDkk(pricingModelFor(brainRoute));
+        const wakePreflightDkk = verifiedPiWakePreflightDkk(wakeModel(brainRoute).pricingModel);
         if (wakePreflightDkk === null) return false;
         const [status, spent] = await Promise.all([slots.status(), proactive.spend.monthTotal(monthKey(current))]);
         return status.used < status.allowed && budgetDkk > 0 && canRunWithinBudget(budgetDkk, spent, wakePreflightDkk);
@@ -1275,7 +1280,7 @@ export function createBrain(options: BrainOptions) {
       wake(nextCopenhagenDayStart(current));
       return result('daily_cap');
     }
-    const wakePricingModel = pricingModelFor(pin.route);
+    const { pricingModel: wakePricingModel, directSelection } = wakeModel(pin.route);
     const wakePreflightDkk = verifiedPiWakePreflightDkk(wakePricingModel);
     if (wakePreflightDkk === null) {
       log('warn', { reason: 'unverified_model_pricing' });
@@ -1429,7 +1434,7 @@ export function createBrain(options: BrainOptions) {
     const reviewWatches = settings.sources.notes && reviewDue(survivors, extra);
     const holdsLease = async () => claimsHeld(survivors, now()) && await route.holds(pin);
     const outcome = await options.gateway.runBrain({
-      route: pin.route,
+      route: pin.route, directSelection,
       briefing: options.briefing, briefingEvidence, dueWatch: extra.due.length > 0,
       changes: survivors, reviewWatches, mailContext: settings.sources.mail, startJob: jobQueue(queue, now),
       holdsLease,
@@ -1520,7 +1525,7 @@ export function createBrain(options: BrainOptions) {
     }
     const slot = await slots.status();
     if (slot.used >= slot.allowed) { await finishWithoutWake(claim, 'skipped', 'daily_cap'); return; }
-    const wakePricingModel = pricingModelFor(pin.route);
+    const { pricingModel: wakePricingModel, directSelection } = wakeModel(pin.route);
     const wakePreflightDkk = verifiedPiWakePreflightDkk(wakePricingModel);
     if (wakePreflightDkk === null) {
       await finishWithoutWake(claim, 'failed', 'unverified_model_pricing');
@@ -1589,7 +1594,7 @@ export function createBrain(options: BrainOptions) {
     const holdsLease = async () => claimsHeld(folded, now()) && await route.holds(pin) &&
       proactive.runs.heartbeat(claim.run.id, claim.generation, now()).catch(() => false);
     const outcome = await options.gateway.runBrain({
-      route: pin.route,
+      route: pin.route, directSelection,
       briefing: options.briefing, briefingEvidence, dueWatch: extra.due.length > 0,
       changes: folded, reviewWatches, mailContext: settings.sources.mail, startJob: jobQueue(queue, now), holdsLease,
       runId: claim.run.id,

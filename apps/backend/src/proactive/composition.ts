@@ -65,7 +65,7 @@ export interface ProactiveCompositionOptions extends ContextDependencies {
   usageStore?: UsageStore;
   taskStore?: TaskStore;
   registerVaultPushHandler?: (handler: () => void) => void;
-  piWakePreflightDkk?: () => number | null;
+  piWakePreflightDkk?: () => number | null | Promise<number | null>;
   pushStore?: PushStore;
   alertLedgerStore?: AlertLedgerStore;
   reminderStore?: ProactiveReminderStore;

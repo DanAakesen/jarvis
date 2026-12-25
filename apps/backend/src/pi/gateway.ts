@@ -331,6 +331,8 @@ export interface BrainWakeInput {
   readonly authorizeContinuation?: (observed: PiUsage) => Promise<boolean>;
   /** The route the wake was claimed under; `direct` never uses Chat's agent, conversation or model. */
   readonly route?: BrainRoute | undefined;
+  /** PI's deployment as the caller priced a direct wake, so a save during the wake does not move it. */
+  readonly directSelection?: PiBrainSelection | undefined;
 }
 
 export interface PiGateway extends ConversationAgent {
@@ -355,8 +357,8 @@ export interface PiGateway extends ConversationAgent {
   status(signal: AbortSignal): Promise<PiStatus>;
   activeModel?(): string;
   activePricingModel?(): string | null;
-  /** The priced model of a direct wake, or null without a usable selection. It never falls back to Chat's. */
-  brainPricingModel?(): string | null;
+  /** PI's deployment for a direct wake, or undefined without a usable selection. It never falls back to Chat's. */
+  brainSelection?(): PiBrainSelection | undefined;
   setCapabilityNote?(read: () => PiCapabilityNote): void;
   /** Low-level streaming used by the deploy smoke; it never touches the owner's conversation. */
   readonly smokeKit: {
@@ -2147,7 +2149,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const started = performance.now();
     const direct = input.route === 'direct';
     const directBrain = direct ? options.directBrain : undefined;
-    const directSelection = directBrain?.selection();
+    const directSelection = direct ? input.directSelection ?? directBrain?.selection() : undefined;
     const turnSelection: PiBrainSelection = direct
       ? directSelection ?? { model: 'unconfigured', underlyingModel: null, effort: 'none' }
       : activeSelection();
@@ -2399,7 +2401,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     stream, warm, status, runBrain, rehearseBrain, takesCorrections: true,
     activeModel: () => activeSelection().model,
     activePricingModel: () => activeSelection().underlyingModel,
-    brainPricingModel: () => options.directBrain?.selection()?.underlyingModel ?? null,
+    brainSelection: () => options.directBrain?.selection(),
     setCapabilityNote(read) { capabilityNote = read; },
     smokeKit: {
       async withConversation(signal, run) {

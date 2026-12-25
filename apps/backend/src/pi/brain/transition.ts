@@ -1,0 +1,109 @@
+import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
+import type { SettingsStore } from '../../core/settings.js';
+import type { EventQueueStore } from '../../proactive/events/event-queue.js';
+import type { ProactiveStore } from '../../proactive/store.js';
+import { PI_BACKGROUND_MODEL_KEY, type PiBackgroundSettingsService } from '../background-settings.js';
+import { verifiedPiWakePreflightDkk } from '../pricing.js';
+import { PiSettingsError } from '../settings.js';
+import { BRAIN_ROUTE_KEY, parseBrainRoute, type BrainRoute, type BrainRoutePin } from './route.js';
+
+/** Longer than a run's ten-minute lease, so a crashed worker's claims expire within one drain. */
+const DRAIN_TIMEOUT_MS = 11 * 60_000;
+const DRAIN_POLL_MS = 1_000;
+
+export interface BrainRouteSwitchOptions {
+  readonly settingsStore: Required<Pick<SettingsStore, 'readInternal' | 'compareAndWriteInternal'>>;
+  readonly to: BrainRoute;
+  /** Only a build that composes the direct route has PI's own model. */
+  readonly background?: Pick<PiBackgroundSettingsService, 'read' | 'refresh' | 'update'> | undefined;
+  /** Chat's current model, saved as PI's only when PI has none. */
+  readonly seed?: { readonly model: string; readonly reasoningEffort: string } | undefined;
+  readonly queue: Pick<EventQueueStore, 'recovery'>;
+  readonly runs: Pick<ProactiveStore['runs'], 'running'>;
+  /** True while this process is still working a wake, sweep, reflection or inbox review. */
+  readonly busy: () => boolean;
+  readonly onSwitched?: ((pin: BrainRoutePin) => void) | undefined;
+  readonly now?: (() => Date) | undefined;
+  readonly drainTimeoutMs?: number | undefined;
+  readonly wait?: ((ms: number, signal?: AbortSignal) => Promise<unknown>) | undefined;
+}
+
+export type BrainRouteSwitchResult =
+  | { readonly outcome: 'switched' | 'resumed' | 'unchanged'; readonly pin: BrainRoutePin }
+  | { readonly outcome: 'not_drained' | 'conflict' }
+  | { readonly outcome: 'refused'; readonly reason: 'route_unreadable' | 'route_unsupported' | 'model_unavailable' };
+
+const refused = (reason: Extract<BrainRouteSwitchResult, { outcome: 'refused' }>['reason']) =>
+  ({ outcome: 'refused', reason }) as const;
+
+/**
+ * Moves PI's background judgment to either route at a newer epoch: pause new claims, let claimed work finish, then flip
+ * once. Nothing is replayed or moved; unclaimed events wait in the queue. Every write is a compare-and-set, and running
+ * it again finishes or cancels a switch that stopped part-way. Nothing in production calls it yet.
+ */
+export async function switchBrainRoute(
+  options: BrainRouteSwitchOptions,
+  signal?: AbortSignal,
+): Promise<BrainRouteSwitchResult> {
+  const { settingsStore, to, queue, runs, busy } = options;
+  const now = options.now ?? (() => new Date());
+  const wait = options.wait ?? ((ms: number, abort?: AbortSignal) => sleep(ms, undefined, abort ? { signal: abort } : {}));
+  const write = async (expected: string | undefined, value: unknown, guards?: Parameters<typeof settingsStore.compareAndWriteInternal>[3]) =>
+    (await settingsStore.compareAndWriteInternal(BRAIN_ROUTE_KEY, expected, JSON.stringify(value), guards)).ok;
+
+  let raw: string | undefined;
+  try { raw = await settingsStore.readInternal(BRAIN_ROUTE_KEY); } catch { return refused('route_unreadable'); }
+  const record = parseBrainRoute(raw);
+  if (!record) return refused('route_unreadable');
+  const from: BrainRoutePin = { route: record.route, epoch: record.epoch };
+  if (record.route === to) {
+    if (!record.paused) return { outcome: 'unchanged', pin: from };
+    return await write(raw, from) ? { outcome: 'resumed', pin: from } : { outcome: 'conflict' };
+  }
+
+  let model: string | undefined;
+  if (to === 'direct') {
+    const { background, seed } = options;
+    if (!background) return refused('route_unsupported');
+    if (seed && await settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY) === undefined) {
+      try {
+        await background.update({ ...seed, expectedVersion: (await background.read()).version }, from);
+      } catch (error) {
+        if (!(error instanceof PiSettingsError)) throw error;
+        return error.statusCode === 409 ? { outcome: 'conflict' } : refused('model_unavailable');
+      }
+    }
+    // Read before the check, so a model saved during the drain fails the flip instead of running unchecked.
+    model = await settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY);
+    const selection = await background.refresh();
+    if (!selection || verifiedPiWakePreflightDkk(selection.underlyingModel ?? null) === null) return refused('model_unavailable');
+  }
+
+  let paused = raw!;
+  if (!record.paused) {
+    paused = JSON.stringify({ route: 'paused', from: from.route, epoch: from.epoch, id: randomUUID() });
+    const { ok } = await settingsStore.compareAndWriteInternal(BRAIN_ROUTE_KEY, raw, paused);
+    if (!ok) return { outcome: 'conflict' };
+  }
+  const restore = () => write(paused, from);
+  const pin: BrainRoutePin = { route: to, epoch: from.epoch + 1 };
+  try {
+    const deadline = now().getTime() + (options.drainTimeoutMs ?? DRAIN_TIMEOUT_MS);
+    while (busy() || (await queue.recovery(now())).leased > 0 || await runs.running(now()) !== null) {
+      if (now().getTime() >= deadline) return await restore() ? { outcome: 'not_drained' } : { outcome: 'conflict' };
+      signal?.throwIfAborted();
+      await wait(DRAIN_POLL_MS, signal);
+      signal?.throwIfAborted();
+    }
+    if (!await write(paused, pin, to === 'direct' ? [{ key: PI_BACKGROUND_MODEL_KEY, expected: model }] : [])) {
+      await restore();
+      return { outcome: 'conflict' };
+    }
+  } catch (error) {
+    await restore().catch(() => false);
+    throw error;
+  }
+  options.onSwitched?.(pin);
+  return { outcome: 'switched', pin };
+}

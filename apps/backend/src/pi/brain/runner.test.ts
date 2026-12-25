@@ -357,9 +357,9 @@ describe('the brain route fence', () => {
     const logs = captureLogs();
     const t = setup({
       route: piBrain.route, start: '2026-11-16T17:00:30Z', logger: logs.logger,
-      runReflection: piBrain.legacyModelWork(async (): Promise<'done' | 'idle' | 'deferred'> =>
+      runReflection: piBrain.judgmentWork(async (): Promise<'done' | 'idle' | 'deferred'> =>
         (await reflection.run(signal())).outcome === 'completed' ? 'done' : 'idle', 'deferred'),
-      afterScheduledWake: piBrain.legacyModelWork(review, undefined),
+      afterScheduledWake: piBrain.judgmentWork(review, undefined),
     });
     const brain = holdWhileRehearsing(t.brain, () => false);
     const scheduler = createProactiveScheduler({
@@ -445,7 +445,7 @@ describe('runs that overlap, and calls that land late', () => {
 describe('a wake on the direct route, judged only by PI\'s own model', () => {
   const direct = () => createBrainRouteGate({ readInternal: async () => JSON.stringify({ route: 'direct', epoch: 1 }) }, ['legacy', 'direct']);
   const priced = (t: ReturnType<typeof setup>, model: string | null = 'gpt-6.1-terra') => {
-    Object.assign(t.gateway, { brainPricingModel: () => model });
+    Object.assign(t.gateway, { brainSelection: () => model ? { model, underlyingModel: model, effort: 'low' } : undefined });
     return t;
   };
 

@@ -1528,9 +1528,8 @@ try {
     ...(taskStore ? { taskStore } : {}),
     ...(memoryStore ? { memoryStore } : {}),
   });
-  const currentPiWakePreflightDkk = () => verifiedPiWakePreflightDkk(
-    piGateway?.activePricingModel ? piGateway.activePricingModel() : piGateway?.activeModel?.(),
-  );
+  const legacyPiPricingModel = () => piGateway?.activePricingModel ? piGateway.activePricingModel() : piGateway?.activeModel?.();
+  const currentPiWakePreflightDkk = () => piBrain.wakePreflightDkk(legacyPiPricingModel);
   let homeGenerator: HomeGenerator | undefined;
   const homeUsageRecorder = usageStore?.recordFoundryUsage;
   const homeModel: HomeModel | undefined = approvalEndpoint && credential && homeUsageRecorder ? createFoundryHomeModel({
@@ -2340,8 +2339,9 @@ try {
           return token.token;
         },
         selectModel: async () => {
-          const catalogue = await modelCatalogue.read();
-          const selected = chooseApprovalModel(catalogue, routineModel);
+          const judgment = await piBrain.judgment(routineModel);
+          if (!judgment) return undefined;
+          const selected = chooseApprovalModel(await modelCatalogue.read(), judgment.model);
           return selected ? { ...selected, maxCompletionTokens: 4096 } : undefined;
         },
         recordUsage: async (usage) => { inboxUsage.push(usage); await usageStore.recordFoundryUsage!(usage); },
@@ -2394,6 +2394,7 @@ try {
       let attempted = false;
       let deferred = false;
       let spendMonth = monthKey(at);
+      let reservedDkk = PI_WAKE_PREFLIGHT_DKK;
       const noAdmission = new Error('Reflection did not receive a background slot');
       let reflectionStage = 'read_inputs';
       const wake = { trigger: 'reflection' as const, ok: false, profile: false, memories: 0, map: false };
@@ -2436,13 +2437,19 @@ try {
           }),
           now: () => new Date(),
           generate: async (prompt, requestSignal) => {
-            const selected = chooseApprovalModel(await modelCatalogue.read(), routineModel);
-            if (!selected) throw new Error('The reflection model is unavailable');
+            const judgment = await piBrain.judgment(routineModel);
+            const selected = judgment && chooseApprovalModel(await modelCatalogue.read(), judgment.model);
+            if (!judgment || !selected) throw new Error('The reflection model is unavailable');
+            // PI's own deployment reserves its verified price; the legacy route keeps the flat estimate.
+            const preflightDkk = judgment.pricingModel === undefined
+              ? PI_WAKE_PREFLIGHT_DKK : verifiedPiWakePreflightDkk(judgment.pricingModel);
+            if (preflightDkk === null) throw new Error('The reflection model is unavailable');
+            reservedDkk = preflightDkk;
             const reservation = await slots.reserve({
               runId, eventCount: 0, activationType: 'scheduled',
               // The same SQL-backed activation-window dedupe keeps this job once daily across restarts.
               digestWindow: dayKey(at) + 'T21:00',
-              policyRevision: proactiveSettingsRevision(settings), worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
+              policyRevision: proactiveSettingsRevision(settings), worstCaseDkk: reservedDkk,
             });
             if (!reservation.allowed) {
               deferred = reservation.reason === 'spaced' || reservation.reason === 'policy_changed';
@@ -2485,7 +2492,7 @@ try {
         return 'failed';
       } finally {
         if (admitted) {
-          const estimatedDkk = attempted && !usage.length ? PI_WAKE_PREFLIGHT_DKK :
+          const estimatedDkk = attempted && !usage.length ? reservedDkk :
             usage.reduce((sum, item) => sum + estimateCost(item.model, item.inputTokens, item.outputTokens, item.cache).estimatedDkk, 0);
           await proactiveStore.spend.record({
             runId, wake, month: spendMonth, inputTokens: usage.reduce((sum, item) => sum + item.inputTokens, 0),
@@ -2652,7 +2659,8 @@ try {
       owner: config.auth.ownerObjectId, timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       // The live X text is peeked, never taken: a rehearsal must not change what the real review of that post records.
       scorer: priorityScorer, rankingContext, sourceInputs, wake: piGateway.rehearseBrain,
-      wakePreflightDkk: currentPiWakePreflightDkk,
+      // A rehearsal wakes the legacy route, so it is priced on that route's model.
+      wakePreflightDkk: () => verifiedPiWakePreflightDkk(legacyPiPricingModel()),
       context: { ...brainContext, takeLiveSourceContext: liveXContext.peek, ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}) },
       brainBusy: () => heldBrain?.busy ?? false,
     })
@@ -2674,7 +2682,7 @@ try {
     } : {}),
     ...(piSituationService ? { situation: piSituationService } : {}),
     ...(brainControl ? { background: brainControl } : {}),
-    ...(inboxNudgeHook ? { reviewInbox: piBrain.legacyModelWork(inboxNudgeHook, undefined) } : {}),
+    ...(inboxNudgeHook ? { reviewInbox: piBrain.judgmentWork(inboxNudgeHook, undefined) } : {}),
     healthEnabled: config.healthEnabled === true,
     ...(nativeProactive ? { hasNativeRecipients: nativeProactive.hasRecipients } : {}),
     ...(memoryStore ? { memoryStore } : {}),
@@ -2711,7 +2719,7 @@ try {
           // Any stored route this build cannot run, or an unreadable one, claims nothing.
           route: piBrain.route,
           ...(piActionReceipts ? { actionReceipts: piActionReceipts } : {}),
-          ...(runReflection ? { runReflection: piBrain.legacyModelWork(runReflection, 'deferred') } : {}),
+          ...(runReflection ? { runReflection: piBrain.judgmentWork(runReflection, 'deferred') } : {}),
           ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}),
           ...brainContext,
           isLiveSourceTextUnavailable: (event) =>

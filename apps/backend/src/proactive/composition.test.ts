@@ -446,6 +446,7 @@ describe('proactive composition: Check now while PI\'s route is blocked', () => 
   it.each([
     ['unreadable', async (): Promise<string> => { throw new Error('database unavailable'); }],
     ['unsupported', async (): Promise<string> => JSON.stringify({ route: 'direct', epoch: 1 })],
+    ['paused by a switch', async (): Promise<string> => JSON.stringify({ route: 'paused', from: 'legacy', epoch: 0, id: 'switch' })],
   ])('answers 503 while the route is %s, with no run and no allowance used, then runs once it is back', async (_name, blocked) => {
     let read: () => Promise<string | undefined> = blocked;
     const { app, store, checkNow, manualRuns } = await buildHeldBrain(() => read());

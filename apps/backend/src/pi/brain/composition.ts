@@ -4,6 +4,7 @@ import type { SettingsStore } from '../../core/settings.js';
 import type { PriorityServiceOptions } from '../../proactive/events/priority/service.js';
 import { createPiBackgroundSettings, type PiBackgroundSettingsService } from '../background-settings.js';
 import type { PiBrainTransport } from '../gateway.js';
+import { verifiedPiWakePreflightDkk } from '../pricing.js';
 import type { PiSettingsService } from '../settings.js';
 import type { PiStore } from '../store.js';
 import { createDirectBrain, type PiBrainSkill } from './direct.js';
@@ -37,10 +38,14 @@ export interface PiBrainComposition {
   readonly onDoor: ((door: PiDoorFactory) => void) | undefined;
   readonly priority: PriorityServiceOptions['pi'];
   /**
-   * Background judgment that still asks a non-PI model (reflection, the inbox review): it runs on the legacy route and
-   * gives `held` on any other, so it never stands in for PI.
+   * The model for PI's other judgments (reflection, the inbox review): `configured` on the legacy route, PI's own
+   * priced deployment on the direct route. Undefined means PI holds the work; another model never stands in.
    */
-  legacyModelWork<A extends unknown[], R>(run: (...args: A) => Promise<R>, held: R): (...args: A) => Promise<R>;
+  judgment(configured: string): Promise<{ readonly model: string; readonly pricingModel?: string | null } | undefined>;
+  /** Runs work that needs `judgment`, or gives `held` while PI has none. */
+  judgmentWork<A extends unknown[], R>(run: (...args: A) => Promise<R>, held: R): (...args: A) => Promise<R>;
+  /** The worst case of one PI wake on the active route; `legacyModel` names what prices it on the legacy route. */
+  wakePreflightDkk(legacyModel: () => string | null | undefined): Promise<number | null>;
 }
 
 const bundledSkills = new URL('../../../../../agents/pi/skills/', import.meta.url);
@@ -67,7 +72,9 @@ export function composePiBrain(sources: PiBrainCompositionSources): PiBrainCompo
       directBrain: undefined,
       onDoor: undefined,
       priority: undefined,
-      legacyModelWork: (run) => run,
+      judgment: async (configured) => ({ model: configured }),
+      judgmentWork: (run) => run,
+      wakePreflightDkk: async (legacyModel) => verifiedPiWakePreflightDkk(legacyModel()),
     };
   }
 
@@ -79,6 +86,13 @@ export function composePiBrain(sources: PiBrainCompositionSources): PiBrainCompo
     ...(sources.onSettingsChanged ? { onChanged: sources.onSettingsChanged } : {}),
   });
   const gate = createBrainRouteGate(settingsStore, sources.supported);
+  /** PI's deployment for direct work, read fresh: null on the legacy route, undefined while PI has none it can price. */
+  const piDeployment = async () => {
+    const record = await readBrainRoute(settingsStore);
+    if (record?.route === 'legacy') return null;
+    const selected = record && await background.refresh();
+    return selected && verifiedPiWakePreflightDkk(selected.underlyingModel ?? null) !== null ? selected : undefined;
+  };
   return {
     background,
     route: {
@@ -102,7 +116,16 @@ export function composePiBrain(sources: PiBrainCompositionSources): PiBrainCompo
     }),
     onDoor: (factory) => { door = factory; },
     priority: { model: () => selection()?.model, scorer },
-    legacyModelWork: (run, held) => async (...args) =>
-      (await readBrainRoute(settingsStore))?.route === 'legacy' ? run(...args) : held,
+    async judgment(configured) {
+      const selected = await piDeployment();
+      return selected === null ? { model: configured }
+        : selected && { model: selected.model, pricingModel: selected.underlyingModel ?? null };
+    },
+    judgmentWork: (run, held) => async (...args) => await piDeployment() === undefined ? held : run(...args),
+    async wakePreflightDkk(legacyModel) {
+      const selected = await piDeployment();
+      if (selected === null) return verifiedPiWakePreflightDkk(legacyModel());
+      return selected ? verifiedPiWakePreflightDkk(selected.underlyingModel ?? null) : null;
+    },
   };
 }
