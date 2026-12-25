@@ -520,22 +520,47 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             StillTargeted();
             if (newDocument is null) return;
             var editor = newDocument.Editor;
-            // Focus is asked last, after the slower reading of the window.
-            if (newDocument.Written || (control is not null && control != editor.ControlId) ||
-                !editor.StillEmpty() || (control is null && !editor.HasFocus()))
+            var refusal = newDocument.Written ? "written"
+                : control is not null && control != editor.ControlId ? "other_control"
+                : WhyNotBlank(editor, control is null, StillTargeted, cancellationToken);
+            if (refusal is not null)
+            {
+                LogNewDocument(refusal);
                 throw new UiAutomationRefusedException("stale");
+            }
             newDocument.Written = true;
         }
         var actionName = arguments.GetProperty("action").GetString()!;
+        // An accepted input alone does not prove what a new document now holds, so it is read back.
+        object Written(string wanted)
+        {
+            if (newDocument is null) return new { acted = true, action = actionName };
+            if (!Shows(newDocument.Editor, wanted, cancellationToken))
+            {
+                LogNewDocument("readback_mismatch");
+                return new { acted = true, action = actionName, written = false };
+            }
+            // A value set whole can leave the cursor before it.
+            newDocument.Editor.CaretToEnd();
+            return new { acted = true, action = actionName };
+        }
         if (actionName is "keys" or "type_focused")
         {
+            var typed = actionName == "type_focused" ? arguments.GetProperty("text").GetString() : null;
+            // Keystrokes into a new Notepad tab can arrive garbled, so its one write is set whole.
+            if (typed is not null && newDocument is { Written: false } && UiAutomationPolicy.IsSafeText(typed) &&
+                _uiAutomation.TypableIndex(snapshotId, newDocument.Editor.ControlId) is { } editorIndex &&
+                _uiAutomation.Act(snapshotId, editorIndex, UiAutomationAction.Type, typed, false, cancellationToken,
+                    () => Write(null)))
+                return Written(typed);
             var window = _uiAutomation.EnsureCurrentWindow(snapshotId, cancellationToken);
-            return _keyboard.Execute(actionName, arguments, window, cancellationToken, () =>
+            var sent = _keyboard.Execute(actionName, arguments, window, cancellationToken, () =>
             {
                 if (actionName == "keys" && ChangesNoText(arguments.GetProperty("keys"))) StillTargeted();
                 else Write(null);
                 return true;
             });
+            return typed is null ? sent : Written(typed);
         }
         var action = actionName switch
         {
@@ -560,15 +585,51 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             cancellationToken,
             action == UiAutomationAction.Type ? () => Write(target) : StillTargeted,
             lineBreaks: newDocument is not null);
-        return acted
-            ? new { acted = true, action = actionName }
-            : new
+        return !acted
+            ? new
             {
                 confirmationRequired = true,
                 actionKind = "computer_use",
                 summary = "Activate a potentially destructive Windows control.",
-            };
+            }
+            : action == UiAutomationAction.Type ? Written(text!) : new { acted = true, action = actionName };
     }
+
+    // A tab just opened can take a moment to have the focus or to be read to the end. A reading that does not yet
+    // prove its editor empty is tried again; nothing is written without one that does.
+    private string? WhyNotBlank(
+        BlankEditor editor, bool needsFocus, Action stillTargeted, CancellationToken cancellationToken)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            // Focus is asked last, after the slower reading of the window.
+            var refusal = !editor.StillEmpty() ? "not_empty" : needsFocus && !editor.HasFocus() ? "no_focus" : null;
+            // The input's own check of the front window ran before any waiting, so it is looked at again.
+            if (refusal is null)
+                return attempt == 1 || _switcher.IsInFront(_observedWindow!) ? null : "not_in_front";
+            if (attempt == 6) return refusal;
+            cancellationToken.WaitHandle.WaitOne(50);
+            cancellationToken.ThrowIfCancellationRequested();
+            stillTargeted();
+        }
+    }
+
+    private static bool Shows(BlankEditor editor, string wanted, CancellationToken cancellationToken)
+    {
+        // An editor adds its own last paragraph mark and keeps one kind of line break.
+        static string Plain(string text) => text.ReplaceLineEndings("\n").TrimEnd('\n');
+        var waited = Stopwatch.StartNew();
+        do
+        {
+            if (editor.Text() is { } shown && Plain(shown) == Plain(wanted)) return true;
+        }
+        while (waited.Elapsed < TimeSpan.FromSeconds(1) && !cancellationToken.WaitHandle.WaitOne(50));
+        return false;
+    }
+
+    // Why a write into a new document was refused or not proven, on this PC only: no text or name is written.
+    private void LogNewDocument(string reason) =>
+        _launchLog?.Invoke(FormattableString.Invariant($"{DateTime.UtcNow:O} new_document reason={reason}"));
 
     public object OpenUrlInDefaultBrowser(string value)
     {

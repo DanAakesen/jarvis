@@ -3621,6 +3621,31 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(stops[0]).toMatchObject({ reason: 'write_unconfirmed', newDocument: true });
     });
 
+    it('reports a new document that does not show the text as unconfirmed and adds nothing more', async () => {
+      const results: unknown[] = [];
+      const stops: PcActStop[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        pcActPlanner: scriptedPcAct([typeIntoEditor, typeIntoEditor]),
+        onPcActStop: (stop) => stops.push(stop),
+        async *piStream(_input, { callTool }) {
+          await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            results.push((await callTool('pc_act', { goal: twoLineGoal })).body);
+          }
+          yield 'Checked.';
+        },
+      });
+      h.pc.garblesDocuments = true;
+
+      await h.sendChat(writing);
+
+      expect(results).toMatchObject([{ outcome: 'error' }, { outcome: 'refused' }]);
+      expect(JSON.stringify(results[0])).toContain('does not show exactly the requested text');
+      expect(h.pc.commands.filter(({ command }) => command === 'uia_act')).toHaveLength(1);
+      expect(stops[0]).toMatchObject({ reason: 'write_unconfirmed', newDocument: true });
+    });
+
     it.each([
       ['an ordinary window', false, typeIntoEditor, `Type "${taskLines}" into Notepad`],
       ['an ordinary window, escaped', false, typeIntoEditor, `Type ${JSON.stringify(taskLines)} into Notepad`],

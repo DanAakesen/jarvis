@@ -2047,7 +2047,19 @@ public sealed partial class WindowSwitcherTests
         public Action? Pressed { get; init; }
         public string Text { get; set; } = "";
         public string ControlId { get; set; } = "";
-        public bool Focused { get; set; }
+        // How many readings still find no focus, as with a tab just opened.
+        public int UnfocusedReadings { get; set; }
+        private bool _focused;
+        public bool Focused
+        {
+            get
+            {
+                if (UnfocusedReadings == 0) return _focused;
+                UnfocusedReadings--;
+                return false;
+            }
+            set => _focused = value;
+        }
         public string Id { get; } = Guid.NewGuid().ToString();
         public int Read { get; private set; }
 
@@ -2074,6 +2086,7 @@ public sealed partial class WindowSwitcherTests
         public void Press(Element element) => element.Pressed!();
         public bool IsEmpty(Element element) => element.Text.Length == 0;
         public bool HasFocus(Element element) => element.Focused;
+        public string? Text(Element element) => element.Text;
         public string ControlId(Element element) => element.ControlId;
         public bool IsChromium { get; init; }
         public bool OutOfTime { get; init; }
@@ -2145,6 +2158,10 @@ public sealed partial class WindowSwitcherTests
         var input = new SyntheticInput(_desktop, sensitive ?? (() => false), send ?? (() => { }))
         {
             Application = "notepad",
+        };
+        input.Typed = (window, text) =>
+        {
+            if (editor(window) is { } typedInto) typedInto.Editor.Text = text;
         };
         provided?.Invoke(input);
         var keyboard = new KeyboardExecutor(new WindowsKeyboardProvider(() => _desktop.Foreground,
@@ -2294,6 +2311,69 @@ public sealed partial class WindowSwitcherTests
             "focus moves" => () => editor.Editor.Focused = false,
             _ => () => { },
         };
+
+        if (writes) await write();
+        else Assert.Equal("stale", await Refusal(write));
+
+        Assert.Equal(writes ? 1 : 0, sent);
+    }
+
+    [Theory]
+    // The editor takes the text whole. One the reading cannot set takes keystrokes. Both are read back.
+    [InlineData("type", "1", "mere tekst", true)]
+    [InlineData("type", "1", "mere ttttt", false)]
+    [InlineData("type_focused", "1", "mere tekst", true)]
+    [InlineData("type_focused", "1", "mere ttttt", false)]
+    [InlineData("type_focused", "9", "mere tekst", true)]
+    [InlineData("type_focused", "9", "mere ttttt", false)]
+    public async Task NewDocument_SaysWrittenOnlyWhenItsEditorShowsTheText(
+        string action, string editorId, string arrives, bool written)
+    {
+        AddNotepad(7);
+        _desktop.Foreground = _chat;
+        TabbedEditor editor = new("Dan's text");
+        editor.Editor.ControlId = editorId;
+        var sent = 0;
+        SyntheticInput input = null!;
+        var (_, run) = NotepadHost(_ => editor, () => { }, () =>
+        {
+            sent++;
+            editor.Editor.Text = arrives;
+        }, provided: made => input = made);
+        var windowId = (await run("open_app", new { app = "Notepad", newDocument = true }))
+            .GetProperty("windowId").GetString()!;
+        var snapshotId = (await run("uia_snapshot", new { windowId })).GetProperty("SnapshotId").GetString();
+        object arguments = action == "type"
+            ? new { snapshotId, action, elementIndex = 0, text = "mere tekst", confirmed = false }
+            : new { snapshotId, action, text = "mere tekst" };
+
+        var result = await run("uia_act", arguments);
+
+        Assert.Equal(
+            written
+                ? $$"""{"acted":true,"action":"{{action}}"}"""
+                : $$"""{"acted":true,"action":"{{action}}","written":false}""",
+            result.GetRawText());
+        Assert.Equal((1, editorId == "1" ? 1 : 0), (sent, input.Values.Count));
+        // Whatever arrived, nothing is added to it.
+        Assert.Equal("stale", await Refusal(await Write(run, windowId, action)));
+        Assert.Equal(1, sent);
+    }
+
+    [Theory]
+    [InlineData(3, true)]
+    [InlineData(100, false)]
+    public async Task NewDocument_WaitsShortlyForItsNewTabToTakeTheFocus(int readings, bool writes)
+    {
+        AddNotepad(7);
+        _desktop.Foreground = _chat;
+        TabbedEditor editor = new("Dan's text");
+        var sent = 0;
+        var (_, run) = NotepadHost(_ => editor, () => { }, () => sent++);
+        var windowId = (await run("open_app", new { app = "Notepad", newDocument = true }))
+            .GetProperty("windowId").GetString()!;
+        var write = await Write(run, windowId, "type_focused");
+        editor.Editor.UnfocusedReadings = readings;
 
         if (writes) await write();
         else Assert.Equal("stale", await Refusal(write));
@@ -2459,6 +2539,8 @@ public sealed partial class WindowSwitcherTests
 
         public List<string?> Values { get; } = [];
 
+        public Action<IntPtr, string>? Typed { get; set; }
+
         // The window a reading binds to; the real providers take whichever is in front at that moment.
         public WindowIdentity Seen { get; set; } = Editor;
 
@@ -2491,6 +2573,7 @@ public sealed partial class WindowSwitcherTests
             InputGuard.Run(target, () => desktop.Foreground, handle => desktop.Describe(handle)?.Identity, () =>
             {
                 Values.Add(value);
+                if (action == UiAutomationAction.Type) Typed?.Invoke(target.Handle, value!);
                 send();
             }, cancellationToken, stillTargeted);
         }

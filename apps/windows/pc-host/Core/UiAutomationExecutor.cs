@@ -203,6 +203,13 @@ public sealed class UiAutomationExecutor
             ? snapshot.Controls[index].RuntimeId
             : null;
 
+    internal int? TypableIndex(string snapshotId, string controlId) =>
+        _snapshot is { } snapshot && snapshot.Id == snapshotId &&
+        Array.FindIndex(snapshot.Controls, control => control.CanType && control.RuntimeId == controlId)
+            is >= 0 and var index
+            ? index
+            : null;
+
     internal void RequireSameTabs(string snapshotId)
     {
         if (_snapshot is { } snapshot && snapshot.Id == snapshotId && snapshot.View.SameTabs?.Invoke() == false)

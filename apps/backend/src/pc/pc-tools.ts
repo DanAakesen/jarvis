@@ -78,6 +78,7 @@ const unprovenWindow = 'This PC app did not identify the window, so Jarvis stopp
 const unprovenTab = 'Jarvis cannot tell which Chrome tab is in front, so it stopped before another step.';
 const documentMoved = 'The window now shows another tab or document than the one Jarvis was using for Dan, or it cannot be verified, so nothing was clicked or typed. If he means what is showing now, switch to that window with pc_open target window first; otherwise ask him.';
 const unconfirmedInput = 'The PC did not confirm an input, so it may or may not have happened.';
+const documentMismatch = 'The new document does not show exactly the requested text. Check it before trying again.';
 const codexMoved = 'Codex is no longer in front, so Jarvis stopped. Check Codex before sending the prompt again.';
 // The PC matches app names loosely, so only the name in its receipt says that this is Codex.
 const codexAppName = /^(?:openai )?codex(?: \((?:beta|preview)\))?$/iu;
@@ -567,6 +568,8 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
     throw new ToolFailure(pcCommandFailed);
   }
   if (response.type !== 'result' || !validResult(name, response.result)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
+  // The PC read its new document back after the write, and it does not show the text.
+  if (name === 'uia_act' && response.result.written === false) throw new ToolFailure(documentMismatch, mayHaveHappened);
   return response.result;
 }
 
@@ -2325,8 +2328,10 @@ function validUiAutomationSnapshot(value: Record<string, unknown>): boolean {
 }
 
 function validUiAutomationAction(value: Record<string, unknown>): boolean {
-  return (Object.keys(value).length === 2 && value.acted === true &&
-      ['click', 'type', 'keys', 'type_focused', 'scroll_up', 'scroll_down'].includes(String(value.action))) ||
+  const acted = value.acted === true &&
+    ['click', 'type', 'keys', 'type_focused', 'scroll_up', 'scroll_down'].includes(String(value.action));
+  return (Object.keys(value).length === 2 && acted) ||
+    (Object.keys(value).length === 3 && acted && value.written === false) ||
     (Object.keys(value).length === 3 && value.confirmationRequired === true &&
       value.actionKind === 'computer_use' &&
       value.summary === 'Activate a potentially destructive Windows control.');

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows.Automation;
+using System.Windows.Automation.Text;
 using Jarvis.PcHost.Core;
 
 namespace Jarvis.PcHost;
@@ -81,6 +82,23 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         public bool IsEmpty(AutomationElement element) => IsEmptyEditor(element);
 
         public bool HasFocus(AutomationElement element) => element.Current.HasKeyboardFocus;
+
+        public string? Text(AutomationElement element)
+        {
+            if (element.TryGetCurrentPattern(TextPattern.Pattern, out var text))
+                return ((TextPattern)text).DocumentRange.GetText(-1);
+            return element.TryGetCurrentPattern(ValuePattern.Pattern, out var value)
+                ? ((ValuePattern)value).Current.Value
+                : null;
+        }
+
+        public void CaretToEnd(AutomationElement element)
+        {
+            if (!element.TryGetCurrentPattern(TextPattern.Pattern, out var text)) return;
+            var end = ((TextPattern)text).DocumentRange.Clone();
+            end.MoveEndpointByRange(TextPatternRangeEndpoint.Start, end, TextPatternRangeEndpoint.End);
+            end.Select();
+        }
 
         public string ControlId(AutomationElement element) => ControlIdOf(element);
 

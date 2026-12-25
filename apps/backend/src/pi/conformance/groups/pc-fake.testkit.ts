@@ -121,6 +121,8 @@ export class FakePc {
   clipboard = 'Meeting notes: call Anna at 10 about the invoice';
   readonly tabs: ChromeTab[] = initialTabs();
   readonly typed: string[] = [];
+  /** Text written into a new document arrives changed, so the PC app reads it back as not written. */
+  garblesDocuments = false;
   /** Ids of commands the backend told the PC to abandon. */
   readonly cancelled: string[] = [];
   /** How the PC app takes `newDocument`: an older one refuses the argument, `unproven` cannot confirm the new tab. */
@@ -356,9 +358,12 @@ export class FakePc {
       if (document.written) throw new Refused('stale');
       document.written = true;
     }
+    const receipt = document && this.garblesDocuments && (action === 'type' || action === 'type_focused')
+      ? { acted: true, action, written: false }
+      : { acted: true, action };
     if (action === 'keys' || action === 'type_focused') {
       if (action === 'type_focused') this.typed.push(asString(args.text));
-      return { acted: true, action };
+      return receipt;
     }
     const index = args.elementIndex;
     if (typeof index !== 'number' || !front.controls[index]) throw new Refused('stale');
@@ -367,7 +372,7 @@ export class FakePc {
       return { confirmationRequired: true, actionKind: 'computer_use', summary: 'Activate a potentially destructive Windows control.' };
     }
     if (action === 'type') this.typed.push(asString(args.text));
-    return { acted: true, action };
+    return receipt;
   }
 
   // ---- Chrome and its extension --------------------------------------------------------------------------------------------
