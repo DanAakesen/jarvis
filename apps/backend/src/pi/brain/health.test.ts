@@ -31,4 +31,8 @@ describe('direct brain health', () => {
       .toMatchObject({ status: 'degraded', reason: 'model_not_priced' });
     expect(brainHealth([turn(0, 'failed')], terra, false)).toMatchObject({ status: 'inactive' });
   });
+
+  it('counts screening calls that failed since the last answer, which leave no turn behind', () => {
+    expect(brainHealth([turn(1, 'ok')], terra, true, 2)).toMatchObject({ status: 'degraded', reason: 'failures', consecutiveFailures: 2 });
+  });
 });

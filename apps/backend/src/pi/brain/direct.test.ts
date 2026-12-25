@@ -4,16 +4,29 @@ import { buildApp } from '../../app.js';
 import { createPiAuth } from '../../auth/pi-credential.js';
 import { loadConfig } from '../../config.js';
 import { coreModule } from '../../core/index.js';
+import type { ModelCatalogue } from '../../core/model-catalog.js';
+import type { SettingsStore } from '../../core/settings.js';
 import type { JarvisTool } from '../../core/tool-registry.js';
+import type { PiActionReceiptStore } from '../../database/pi-action-receipts.js';
+import { createMemoryEventQueueStore } from '../../proactive/events/event-queue.js';
+import { createPriorityService } from '../../proactive/events/priority/service.js';
 import { createMemoryProactiveStore } from '../../proactive/store.js';
 import { createPiActivationService } from '../activation.js';
+import { createPiArea } from '../area.js';
+import { createPiBackgroundSettings } from '../background-settings.js';
 import { createPiGateway, type PiBrainSelection, type PiGateway } from '../gateway.js';
 import { createPiRoutes } from '../routes.js';
 import { createMemoryPiSituationStore, createPiSituationService } from '../situation.js';
 import { createMemoryPiStore } from '../store.js';
 import { createPiTurnRegistry } from '../turns.js';
+import { memoryActionReceipts, memoryConversations, memoryVault } from './brain.testkit.js';
+import { createBrainComms } from './comms.js';
+import { createDecisionLog } from './decision-log.js';
 import { createDirectBrain } from './direct.js';
 import type { PiDoorFactory } from './door.js';
+import { createBrainRouteGate } from './route.js';
+import { MIN_WAKE_GAP_MS, createBrain } from './runner.js';
+import { createPiPriorityScorer } from './scorer.js';
 
 // The model is scripted; the gateway, activation, tool door and tool dispatch are the real ones.
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
@@ -42,9 +55,10 @@ const outputs = (body: Body) => body.input.filter((item) => item.type === 'funct
 
 async function setup(replies: Reply[] = [], options: {
   selection?: PiBrainSelection | undefined; transport?: boolean; fallback?: Reply; token?: () => Promise<string>;
+  readSelection?: () => PiBrainSelection | undefined; now?: () => Date; actionReceipts?: PiActionReceiptStore;
 } = {}) {
   const selection = 'selection' in options ? options.selection : terra;
-  const now = () => new Date('2026-11-16T10:00:00Z');
+  const now = options.now ?? (() => new Date('2026-11-16T10:00:00Z'));
   const registry = createPiTurnRegistry();
   const auth = createPiAuth(config.auth.tenantId, 'A'.repeat(43));
   const proactive = createMemoryProactiveStore(owner);
@@ -67,7 +81,7 @@ async function setup(replies: Reply[] = [], options: {
   });
   let door: PiDoorFactory | undefined;
   const directBrain = createDirectBrain({
-    projectEndpoint: project, selection: () => selection, door: () => door,
+    projectEndpoint: project, selection: options.readSelection ?? (() => selection), door: () => door,
     getToken: options.token ?? (async () => 'token'),
     instructions: async () => ({ instructions: 'PI rules', skills: [
       { name: 'jarvis-brain', description: 'Wake rules', instructions: 'BRAIN SKILL' },
@@ -90,7 +104,10 @@ async function setup(replies: Reply[] = [], options: {
   const app = buildApp(config, undefined, {
     modules: [coreModule, { id: 'probe', tools: probes, registerRoutes: async () => {} }, {
       id: 'pi', tools: [],
-      registerRoutes: createPiRoutes({ gateway, registry, auth, monthlyCapDkk: 20, situation, onDoor: (factory) => { door = factory; } }),
+      registerRoutes: createPiRoutes({
+        gateway, registry, auth, monthlyCapDkk: 20, situation, actionReceipts: options.actionReceipts,
+        onDoor: (factory) => { door = factory; },
+      }),
     }],
     auth: async () => ({ objectId: owner, tenantId: config.auth.tenantId, displayName: 'Owner' }),
     toolCallStore: { record: async () => {} },
@@ -232,3 +249,113 @@ describe('the direct background route', () => {
     expect(authorize).toHaveBeenCalledWith(expect.objectContaining({ inputTokens: 1000, outputTokens: 100 }));
   });
 });
+
+function settingsInMemory(): SettingsStore {
+  const values = new Map<string, string>();
+  return {
+    read: async () => ({}),
+    write: async () => {},
+    readInternal: async (key) => values.get(key),
+    compareAndWriteInternal: async (key, expected, value) => {
+      if (values.get(key) !== expected) return { ok: false };
+      values.set(key, value);
+      return { ok: true };
+    },
+  };
+}
+
+describe('the whole dormant path, from a queued change to Dan', () => {
+  const catalogue: ModelCatalogue = {
+    source: 'arm',
+    deployments: [{
+      name: 'gpt-6.1-terra', model: 'gpt-6.1-terra', version: '1', sku: 'GlobalStandard', capacity: 10,
+      capabilities: ['chat', 'responses'], reasoningEfforts: ['low', 'medium'],
+    }],
+  };
+  const signal = () => new AbortController().signal;
+  const scored: Reply = () => answered([say(JSON.stringify({ scores: [{ ref: 0, score: 85, reasons: ['policy_match'] }] }))]);
+
+  async function dormantPath(replies: Reply[]) {
+    const clock = { t: new Date('2026-11-16T10:00:00Z') };
+    const now = () => clock.t;
+    const background = createPiBackgroundSettings({
+      settingsStore: settingsInMemory(), modelCatalogue: { read: async () => catalogue }, now,
+    });
+    await background.update({ model: 'gpt-6.1-terra', reasoningEffort: 'low', expectedVersion: (await background.read()).version });
+    const receipts = memoryActionReceipts(owner, now);
+    const conversations = memoryConversations({ receipts });
+    const t = await setup(replies, { readSelection: () => background.selection(), now, actionReceipts: receipts });
+    await t.store.writeBrainSwitch(owner, true, now(), signal());
+    const queue = createMemoryEventQueueStore();
+    const comms = createBrainComms({ conversations: conversations.store, ownerObjectId: owner, push: () => {}, announce: () => {}, now });
+    const legacyScore = vi.fn(async () => { throw new Error('the legacy scorer must not run'); });
+    // A new runner over the same stores stands in for a restarted process: it reads the queue again on start.
+    const start = async () => {
+      const brain = createBrain({
+        queue, gateway: t.gateway, proactive: t.proactive, piStore: t.store, comms, actionReceipts: receipts, owner, now,
+        timeZone: 'Europe/Copenhagen', decisionLog: createDecisionLog({ area: createPiArea({ vault: memoryVault() }) }),
+        route: createBrainRouteGate({ readInternal: async () => JSON.stringify({ route: 'direct', epoch: 1 }) }, ['legacy', 'direct']),
+        priority: createPriorityService({
+          queue, policies: t.proactive.priorities, spend: t.proactive.spend, scorer: { worstCaseDkk: () => 0, score: legacyScore },
+          pi: {
+            model: () => background.selection()?.model,
+            scorer: createPiPriorityScorer({
+              projectEndpoint: project, getToken: async () => 'token', selection: () => background.selection(),
+              fetcher: t.modelFetch as unknown as typeof fetch,
+            }),
+          },
+        }),
+      });
+      await brain.start();
+      return brain;
+    };
+    await queue.enqueue(
+      { source: 'calendar', kind: 'calendar.changed', dedupeKey: 'calendar:1', summary: 'Design review moved', occurredAt: now() }, now(),
+    );
+    const advance = (ms: number) => { clock.t = new Date(clock.t.getTime() + ms); };
+    const toDan = () => conversations.messages.filter((message) => message.role === 'jarvis').map((message) => message.text);
+    return { ...t, now, queue, start, advance, legacyScore, toDan };
+  }
+
+  it('screens with PI’s saved model, changes through the tool door and tells Dan once in his existing Chat', async () => {
+    const t = await dormantPath([
+      scored,
+      () => answered([call('find_tools', { query: 'probe' })]),
+      () => answered([call('call_tool', { name: 'create_issue', arguments: {} })]),
+      () => answered([say('{"log":"Raised an issue for the moved review."}')]),
+    ]);
+    await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
+    expect(t.sent.map((request) => request.body.model)).toEqual(Array(4).fill('gpt-6.1-terra'));
+    expect(t.sent[0]!.body.input).toEqual(expect.arrayContaining([expect.objectContaining({ role: 'system' })]));
+    expect(t.ran).toHaveLength(1);
+    expect(t.toDan()).toEqual([expect.stringContaining('I created a probe issue.')]);
+    expect(t.chatFetch).not.toHaveBeenCalled();
+    expect(t.legacyScore).not.toHaveBeenCalled();
+
+    t.advance(MIN_WAKE_GAP_MS);
+    await (await t.start()).tick(signal());
+    expect(t.sent).toHaveLength(4);
+    expect(t.ran).toHaveLength(1);
+    expect(t.toDan()).toHaveLength(1);
+  });
+
+  it('keeps a change it could not assess and judges it after a restart, without asking Chat', async () => {
+    const quiet: Reply = (body) => {
+      const id = /- ([\da-f-]{36}) \|/u.exec(JSON.stringify(body.input))![1]!;
+      return answered([say(JSON.stringify({ quiet: { [id]: 'unchanged' } }))]);
+    };
+    const t = await dormantPath([scored, () => new Response('busy', { status: 503 }), quiet]);
+    await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'failed', claimed: 1 });
+    expect(await t.queue.explain({ limit: 10 })).toEqual([expect.objectContaining({ processedAt: null })]);
+
+    t.advance(Math.max((await t.queue.nextDueAt())!.getTime() - t.now().getTime(), MIN_WAKE_GAP_MS));
+    await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
+    expect(await t.queue.explain({ limit: 10 })).toEqual([expect.objectContaining({
+      processedAt: expect.any(Date), outcome: 'background_outreach:quiet:unchanged',
+    })]);
+    expect(t.sent).toHaveLength(3);
+    expect(t.toDan()).toEqual([]);
+    expect(t.chatFetch).not.toHaveBeenCalled();
+  });
+});
+

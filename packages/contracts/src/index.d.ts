@@ -726,6 +726,25 @@ export interface PiSettingsUpdate {
 export const piSettingsUpdateSchema: Readonly<Record<string, unknown>>;
 export function isPiSettings(value: unknown): value is PiSettings;
 export function isPiSettingsUpdate(value: unknown): value is PiSettingsUpdate;
+export interface PiBackgroundHealth {
+  status: 'ok' | 'degraded' | 'unknown' | 'inactive';
+  reason?: 'no_model' | 'model_not_priced' | 'failures';
+  consecutiveFailures: number;
+  lastSuccessAt: string | null;
+  lastFailureAt: string | null;
+}
+export type PiBackgroundSettings =
+  | { readonly available: false }
+  | {
+    readonly available: true;
+    model: string | null;
+    reasoningEffort: string | null;
+    version: string;
+    models: string[];
+    reasoningEffortsByModel: Record<string, string[]>;
+    health: PiBackgroundHealth;
+  };
+export function isPiBackgroundSettings(value: unknown): value is PiBackgroundSettings;
 export const generatedViewRenderers: readonly [
   'table', 'list', 'detail', 'text', 'timeline', 'chart', 'task-card', 'status', 'image', 'html-app',
   'knowledge-graph', 'code', 'map', 'calendar-schedule',

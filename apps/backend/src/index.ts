@@ -150,6 +150,7 @@ import { buildMailReplyStyleContext, buildPiContext, buildPiEnvironment, buildPi
 import { createPiGateway } from './pi/gateway.js';
 import { chatTurnKinds } from './pi/store.js';
 import { createPiBudgetSettings } from './pi/budget-settings.js';
+import { createPiBackgroundSettings } from './pi/background-settings.js';
 import { createPiSettingsService, handlePiFoundryActivation } from './pi/settings.js';
 import { createPiRoutes } from './pi/routes.js';
 import { azureToolPrefix, createRemoteMcpBridge, githubToolPrefix } from './pi/remote-mcp.js';
@@ -790,6 +791,17 @@ try {
         nowEventHub.publish({ type: 'settings_changed', scope: 'models' });
       },
       log: (event, fields) => logger.info({ msg: event, ...fields }, event),
+    })
+    : undefined;
+  // Dormant: it reads nothing until a direct route serves and something asks.
+  const piBackgroundSettings = config.pi && settingsStore
+    ? createPiBackgroundSettings({
+      settingsStore,
+      modelCatalogue,
+      ...(piStore ? { turns: piStore } : {}),
+      onChanged: () => {
+        nowEventHub.publish({ type: 'settings_changed', scope: 'models' });
+      },
     })
     : undefined;
   const piGateway = config.pi && config.foundryProjectEndpoint && credential && piStore && settingsStore && piActivations
@@ -2171,6 +2183,7 @@ try {
       },
     }) } : {}),
     ...(piSettings ? { piSettings } : {}),
+    ...(piBackgroundSettings ? { piBackgroundSettings } : {}),
     ...(modelDeploymentWorkflow ? { modelDeploymentWorkflow } : {}),
     ...(approvalInterpreter ? { approvalInterpreter } : {}),
     ...(decisionsAvailable ? { reflexClassifier } : {}),

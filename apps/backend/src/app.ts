@@ -151,6 +151,7 @@ export interface BuildAppOptions {
   readonly runtimeModelAssignments?: () => RuntimeModelAssignments;
   readonly foundryAgentAdmin?: FoundryAgentAdmin | null;
   readonly piSettings?: import('./pi/settings.js').PiSettingsService | null;
+  readonly piBackgroundSettings?: import('./pi/background-settings.js').PiBackgroundSettingsService | null;
   readonly modelDeploymentWorkflow?: ModelDeploymentWorkflow | null;
   readonly credentialStatusStore?: CredentialStatusStore;
   readonly renewCodexCredential?: () => ReturnType<typeof runCodexRenewalOnce>;
@@ -244,6 +245,7 @@ declare module 'fastify' {
     runtimeModelAssignments: () => RuntimeModelAssignments;
     foundryAgentAdmin: FoundryAgentAdmin | null;
     piSettings: import('./pi/settings.js').PiSettingsService | null;
+    piBackgroundSettings: import('./pi/background-settings.js').PiBackgroundSettingsService | null;
     modelDeploymentWorkflow: ModelDeploymentWorkflow | null;
     credentialStatusStore: CredentialStatusStore | null;
     renewCodexCredential: (() => ReturnType<typeof runCodexRenewalOnce>) | null;
@@ -496,6 +498,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   })));
   app.decorate('foundryAgentAdmin', options.foundryAgentAdmin ?? null);
   app.decorate('piSettings', options.piSettings ?? null);
+  app.decorate('piBackgroundSettings', options.piBackgroundSettings ?? null);
   app.decorate('modelDeploymentWorkflow', options.modelDeploymentWorkflow ?? null);
   app.decorate('credentialStatusStore', options.credentialStatusStore ?? null);
   app.decorate('renewCodexCredential', options.renewCodexCredential ?? null);

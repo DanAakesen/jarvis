@@ -8,7 +8,7 @@ import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from 
 import { capabilityIndex } from './capability-index.js';
 import {
   appearanceBuiltInThemeAccents, appearanceBuiltInThemeIds, appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
-  calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isBackdropSelection, isCodexReasoningEffort, isModelCatalogue, isPiSettings, isPiSettingsUpdate, isValidAppearanceThemeId, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
+  calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isBackdropSelection, isCodexReasoningEffort, isModelCatalogue, isPiBackgroundSettings, isPiSettings, isPiSettingsUpdate, isValidAppearanceThemeId, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
   memorySettingsBounds, memorySettingsSchema,
   timeoutSettingsBounds, timeoutSettingsSchema,
 } from '@jarvis/contracts';
@@ -1474,6 +1474,57 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       if (error instanceof PiSettingsError) {
         return reply.code(error.statusCode).send({ error: error.message });
       }
+      request.log.warn('pi.settings_update_failed');
+      return reply.code(503).send({ error: 'PI settings update failed.' });
+    }
+  });
+
+  // PI's own model. It exists only while PI judges on the direct route, so the current route's clients see nothing new.
+  app.get('/settings/pi/background', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    try {
+      const pin = await readBrainRoute(app.settingsStore);
+      if (pin && pin.route !== 'direct') return { available: false as const };
+      if (!pin || !app.piBackgroundSettings) return reply.code(503).send({ error: 'PI settings are unavailable.' });
+      const payload = await app.piBackgroundSettings.read({ fresh: wantsFreshModelCatalogue(request) });
+      if (!isPiBackgroundSettings(payload)) return reply.code(503).send({ error: 'PI settings are unavailable.' });
+      return { ...payload, version: `${payload.version}.e${pin.epoch}` };
+    } catch (error) {
+      if (error instanceof PiSettingsError) return reply.code(error.statusCode).send({ error: error.message });
+      request.log.warn('pi.settings_read_failed');
+      return reply.code(503).send({ error: 'PI settings are unavailable.' });
+    }
+  });
+
+  app.patch('/settings/pi/background', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    if (!isPiSettingsUpdate(request.body)) {
+      return reply.code(400).send({ error: 'Provide model, reasoningEffort, and expectedVersion.' });
+    }
+    try {
+      const pin = await readBrainRoute(app.settingsStore);
+      if (pin && pin.route !== 'direct') {
+        return reply.code(409).send({ error: 'PI has no model of its own while the current route serves.' });
+      }
+      if (!pin || !app.piBackgroundSettings) return reply.code(503).send({ error: 'PI settings are unavailable.' });
+      // A version from before a switch or rollback carries an older epoch, even when the saved model did not change.
+      const suffix = `.e${pin.epoch}`;
+      const { expectedVersion } = request.body;
+      if (!expectedVersion.endsWith(suffix)) {
+        return reply.code(409).send({ error: 'PI serving version changed. Refresh and try again.' });
+      }
+      const payload = await app.piBackgroundSettings.update({
+        ...request.body, expectedVersion: expectedVersion.slice(0, -suffix.length),
+      });
+      return { ...payload, version: payload.version + suffix };
+    } catch (error) {
+      if (error instanceof PiSettingsError) return reply.code(error.statusCode).send({ error: error.message });
       request.log.warn('pi.settings_update_failed');
       return reply.code(503).send({ error: 'PI settings update failed.' });
     }

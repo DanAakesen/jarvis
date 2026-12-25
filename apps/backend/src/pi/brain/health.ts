@@ -14,11 +14,14 @@ export interface BrainHealth {
 /**
  * The direct route's health from the turn ledger, newest turn first. One failed, missing or malformed answer is degraded:
  * its changes are still waiting. Turns are matched by deployment name, and a cancelled turn says nothing about the model.
+ * Failed screening calls are not turns, so their count since the last answer is passed in.
  */
-export function brainHealth(turns: readonly PiStoredTurn[], selection: PiBrainSelection | undefined, active: boolean): BrainHealth {
+export function brainHealth(
+  turns: readonly PiStoredTurn[], selection: PiBrainSelection | undefined, active: boolean, screeningFailures = 0,
+): BrainHealth {
   const own = turns.filter(turn => turn.kind === 'brain' && turn.model === selection?.model && turn.outcome !== 'cancelled');
   const firstSuccess = own.findIndex(turn => turn.outcome === 'ok');
-  const consecutiveFailures = firstSuccess === -1 ? own.length : firstSuccess;
+  const consecutiveFailures = (firstSuccess === -1 ? own.length : firstSuccess) + screeningFailures;
   const reason = !selection ? 'no_model'
     : !hasVerifiedPiPricing(selection.underlyingModel) ? 'model_not_priced'
       : consecutiveFailures > 0 ? 'failures' : undefined;

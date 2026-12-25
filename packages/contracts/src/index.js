@@ -502,25 +502,43 @@ export function isPiSettingsUpdate(value) {
     typeof value.expectedVersion === 'string' && piIdentifierPattern.test(value.expectedVersion);
 }
 
-export function isPiSettings(value) {
-  if (!isObject(value) ||
-      Object.keys(value).length !== 5 ||
-      typeof value.model !== 'string' || !piIdentifierPattern.test(value.model) ||
-      typeof value.reasoningEffort !== 'string' || !reasoningEfforts.includes(value.reasoningEffort) ||
-      typeof value.version !== 'string' || !piIdentifierPattern.test(value.version) ||
-      !Array.isArray(value.models) || value.models.length > 1_000 ||
-      !value.models.every((model) => typeof model === 'string' && piIdentifierPattern.test(model)) ||
-      new Set(value.models).size !== value.models.length ||
-      !isObject(value.reasoningEffortsByModel)) return false;
-  const effortKeys = Object.keys(value.reasoningEffortsByModel);
-  if (effortKeys.length !== value.models.length ||
-      effortKeys.some((key) => !value.models.includes(key))) return false;
+const piModelList = (models, reasoningEffortsByModel) => {
+  if (!Array.isArray(models) || models.length > 1_000 ||
+      !models.every((model) => typeof model === 'string' && piIdentifierPattern.test(model)) ||
+      new Set(models).size !== models.length ||
+      !isObject(reasoningEffortsByModel)) return false;
+  const effortKeys = Object.keys(reasoningEffortsByModel);
+  if (effortKeys.length !== models.length ||
+      effortKeys.some((key) => !models.includes(key))) return false;
   return effortKeys.every((key) => {
-    const efforts = value.reasoningEffortsByModel[key];
+    const efforts = reasoningEffortsByModel[key];
     return Array.isArray(efforts) && efforts.length > 0 &&
       efforts.every((effort) => typeof effort === 'string' && reasoningEfforts.includes(effort)) &&
       new Set(efforts).size === efforts.length;
   });
+};
+
+export function isPiSettings(value) {
+  return isObject(value) &&
+    Object.keys(value).length === 5 &&
+    typeof value.model === 'string' && piIdentifierPattern.test(value.model) &&
+    typeof value.reasoningEffort === 'string' && reasoningEfforts.includes(value.reasoningEffort) &&
+    typeof value.version === 'string' && piIdentifierPattern.test(value.version) &&
+    piModelList(value.models, value.reasoningEffortsByModel);
+}
+
+/** PI's own model while it judges on the direct route; `{ available: false }` while the current route serves. */
+export function isPiBackgroundSettings(value) {
+  if (!isObject(value) || typeof value.available !== 'boolean') return false;
+  if (!value.available) return Object.keys(value).length === 1;
+  const { model, reasoningEffort, version, health } = value;
+  return Object.keys(value).length === 7 &&
+    (model === null
+      ? reasoningEffort === null
+      : typeof model === 'string' && piIdentifierPattern.test(model) && reasoningEfforts.includes(reasoningEffort)) &&
+    typeof version === 'string' && piIdentifierPattern.test(version) &&
+    piModelList(value.models, value.reasoningEffortsByModel) &&
+    isObject(health) && ['ok', 'degraded', 'unknown', 'inactive'].includes(health.status);
 }
 
 export const generatedViewRenderers = Object.freeze([
