@@ -620,6 +620,78 @@ describe('real SQL Server migration contract', () => {
     }
   });
 
+  it('recovers a rolled-back Google claim release and a rolled-back batch settlement without another POST', async () => {
+    const migrations = new URL('../../../../db/migrations/', import.meta.url);
+    const core = '0001_core_tables.sql';
+    await pool.request().batch(await readFile(new URL(core, migrations), 'utf8'));
+    try {
+      const store = createSettingsStore(pool);
+      const writes = ['first', 'second'].map(content => ({
+        messageId: 'cleanup-fixture', effect: 'event:' + content, content, turn: {}, subject: content,
+      }));
+      const signal = AbortSignal.timeout(60_000);
+      const rolledBack: string[] = [];
+      const first = googleWriteLedger({ ...store, async compareAndWriteInternal(key, expected, value, guards) {
+        try {
+          return await store.compareAndWriteInternal!(key, expected, value, guards);
+        } catch (error) {
+          // Remove just the injected failure after the real transaction rolls back.
+          const release = key.startsWith('google.write.') && value === '[]';
+          const settlement = key.startsWith('google.batch.') && value === '[]';
+          if (!release && !settlement) throw error;
+          rolledBack.push(release ? 'release' : 'settlement');
+          await pool.request().batch(release
+            ? 'ALTER TABLE dbo.settings DROP CONSTRAINT CK_test_release;'
+            : 'ALTER TABLE dbo.settings DROP CONSTRAINT CK_test_settlement;');
+          throw error;
+        }
+      } });
+      const claim = await first.beginBatch(writes);
+      await pool.request().batch(`
+        ALTER TABLE dbo.settings ADD CONSTRAINT CK_test_release CHECK ([key] NOT LIKE 'google.write.%' OR value <> '[]');
+        ALTER TABLE dbo.settings ADD CONSTRAINT CK_test_settlement CHECK ([key] NOT LIKE 'google.targets.%' OR value <> '[]');`);
+      let posts = 0;
+      await expect(first.once({ ...writes[0]!, batchToken: claim.token! }, async () => {
+        posts++;
+        throw new GoogleApiError('throttled', 429);
+      }, signal)).rejects.toMatchObject({ kind: 'throttled' });
+      await claim.finish!([{ status: 'failed' }, { status: 'not_attempted' }]);
+      expect(rolledBack).toEqual(['release', 'settlement']);
+      expect(posts).toBe(1);
+      const second = googleWriteLedger(createSettingsStore(pool));
+      const retry = await second.beginBatch(writes);
+      expect(retry.token).toBeDefined();
+      for (const write of writes) {
+        const result = await second.once({ ...write, batchToken: retry.token! },
+          async () => ({ status: 'completed', eventId: String(++posts) }), signal);
+        expect(result.kind).toBe('written');
+      }
+      await retry.finish!([{ status: 'completed' }, { status: 'completed' }]);
+      expect((await googleWriteLedger(createSettingsStore(pool)).beginBatch(writes)).replay).toEqual(['completed', 'completed']);
+      expect(posts).toBe(3);
+
+      // Lose the release reply only after another worker has claimed the same mail.
+      // That worker loses Google's reply. Its pending claim must survive cleanup.
+      const mail = { ...writes[0]!, effect: 'mail:fixture' };
+      let sends = 0;
+      const send = async () => { sends++; throw new GoogleApiError('uncertain'); };
+      const stale = googleWriteLedger({ ...store, async compareAndWriteInternal(key, expected, value, guards) {
+        const result = await store.compareAndWriteInternal!(key, expected, value, guards);
+        if (result.ok && value === '[]' && sends === 0) {
+          await expect(googleWriteLedger(createSettingsStore(pool)).once(mail, send, signal)).rejects.toMatchObject({ kind: 'uncertain' });
+          throw new Error('lost release acknowledgement');
+        }
+        return result;
+      } });
+      await expect(stale.once(mail, async () => { throw new GoogleApiError('throttled', 429); }, signal))
+        .rejects.toMatchObject({ kind: 'throttled' });
+      expect(await googleWriteLedger(createSettingsStore(pool)).once(mail, send, signal)).toEqual({ kind: 'earlier' });
+      expect(sends).toBe(1);
+    } finally {
+      await pool.request().batch(await readFile(new URL('down/' + core, migrations), 'utf8'));
+    }
+  });
+
   it('writes a guarded setting only while every guard still holds, also against a change committing meanwhile', async () => {
     const migrations = new URL('../../../../db/migrations/', import.meta.url);
     const core = '0001_core_tables.sql';

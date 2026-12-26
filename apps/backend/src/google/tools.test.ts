@@ -1087,6 +1087,96 @@ describe('repeating a write', () => {
     });
 
   const writeCases = [...effects, { name: 'calendar_create_events', input: batch }];
+  it.each([
+    ...writeCases.map(test => ({ ...test, fault: 'claim cleanup', failure: 'OAuth' })),
+    ...['OAuth', 'cancellation', '429'].map(failure => ({ name: 'calendar_create_events', input: batch, fault: 'batch settlement', failure })),
+  ])('$name recovers from one $fault rollback after $failure without retrying Google', async ({ name, input, fault, failure }) => {
+    const shared = sqlStore();
+    const stop = new AbortController();
+    let attempts = 0;
+    let posts = 0;
+    let refreshes = 0;
+    const provider = createGoogleApiClient({
+      tokens: createGoogleTokenProvider({
+        getCredentials: async () => ({ clientId: 'fixture', clientSecret: 'fixture', refreshToken: 'fixture' }),
+        onInvalidGrant: async () => {},
+        fetch: async () => {
+          refreshes++;
+          return failure === 'OAuth' ? new Response(null, { status: 503 }) : Response.json({ access_token: 'fixture', expires_in: 3600 });
+        },
+      }),
+      fetch: async () => { posts++; return new Response(null, { status: 429 }); },
+    });
+    const worker = tools({}, { ...shared, async compareAndWriteInternal(key, expected, value, guards) {
+      if (value === '[]' && key.startsWith(fault === 'claim cleanup' ? 'google.write.' : 'google.batch.') && ++attempts === 1) {
+        throw new Error('transaction rolled back');
+      }
+      const result = await shared.compareAndWriteInternal!(key, expected, value, guards);
+      if (result.ok && failure === 'cancellation' && key.startsWith('google.write.')) stop.abort();
+      return result;
+    } }, undefined, provider);
+    const failed = await worker.call(name, input, danMessage, undefined, stop.signal);
+    expect(failed.result).not.toHaveProperty('outcomeUnknown');
+    expect(refreshes).toBe(failure === 'cancellation' ? 0 : 1);
+    const retry = tools({}, shared);
+    const replay = tools({}, shared);
+    await retry.call(name, input);
+    await replay.call(name, input);
+    expect([posts, writes(retry.calls).length, writes(replay.calls).length]).toEqual([
+      failure === '429' ? 1 : 0, name === 'calendar_create_events' ? 2 : 1, 0,
+    ]);
+    expect(attempts).toBe(2);
+  });
+
+  it.each(writeCases)('$name stale cleanup after a lost commit reply cannot remove an identical successor', async ({ name, input }) => {
+    for (const confirmed of [false, true]) {
+      const values = new Map<string, string>();
+      const shared = sqlStore(() => false, values);
+      const successor = tools(confirmed ? {} : { fail: () => new GoogleApiError('uncertain') }, shared);
+      const target = name === 'calendar_create_events' ? 'google.batch.' : 'google.write.';
+      let lost = false;
+      let after: Map<string, string> | undefined;
+      const first = tools({ fail: () => throttled() }, { ...shared, async compareAndWriteInternal(key, expected, value, guards) {
+        const result = await shared.compareAndWriteInternal!(key, expected, value, guards);
+        if (result.ok && !lost && key.startsWith(target) && value === '[]') {
+          lost = true;
+          await successor.call(name, input);
+          after = new Map(values);
+          throw new Error('cleanup committed and acknowledgement lost');
+        }
+        return result;
+      } });
+      await first.call(name, input);
+      expect(lost).toBe(true);
+      expect(values).toEqual(after);
+      expect(writes(first.calls)).toHaveLength(1);
+      expect(writes(successor.calls)).toHaveLength(confirmed && name === 'calendar_create_events' ? 2 : 1);
+      const replay = tools({}, shared);
+      const result = await replay.call(name, input);
+      expect(writes(replay.calls)).toHaveLength(0);
+      expect(result.result).toMatchObject(confirmed ? { status: 'completed' } :
+        name === 'calendar_create_events' ? { outcomeUnknown: true } : { status: 'unverified' });
+    }
+  });
+
+  it.each(writeCases)('$name bounds cleanup attempts and retains a claim through a persistent outage', async ({ name, input }) => {
+    const shared = sqlStore();
+    let attempts = 0;
+    const first = tools({ fail: () => throttled() }, { ...shared, async compareAndWriteInternal(key, expected, value, guards) {
+      if (value === '[]') {
+        attempts++;
+        throw new Error('persistent write failure');
+      }
+      return shared.compareAndWriteInternal!(key, expected, value, guards);
+    } });
+    await first.call(name, input);
+    expect(writes(first.calls)).toHaveLength(1);
+    expect(attempts).toBe(name === 'calendar_create_events' ? 4 : 2);
+    const retry = tools({}, shared);
+    await retry.call(name, input);
+    expect(writes(retry.calls)).toHaveLength(0);
+  });
+
   it.each(writeCases)('$name keeps the claim after a possible provider write', async ({ name, input }) => {
     for (const fault of ['connection', 'response', 'abort', 'unclassified']) {
       const shared = sqlStore();
@@ -1412,7 +1502,7 @@ describe('repeating a write', () => {
       await tools({ fail: item => item.method === 'POST' ? new GoogleApiError('uncertain') : undefined }, store).call(name, input);
       const [key, raw] = [...values][0]!;
       const [entry] = JSON.parse(raw);
-      expect(entry).toEqual({ content: expect.stringMatching(/^[a-f0-9]{64}$/u) });
+      expect(entry).toEqual({ content: expect.stringMatching(/^[a-f0-9]{64}$/u), owner: expect.stringMatching(/^[a-f0-9-]{36}$/u) });
       for (const result of [undefined, { status: 'unverified', detail: 'private text' }]) {
         values.set(key, JSON.stringify([{ ...entry, label: 'private title', result }]));
         const readOnly = tools({}, sqlStore(() => true, values));
@@ -1427,6 +1517,12 @@ describe('repeating a write', () => {
           expect(values.get(key)).toBe(raw);
         }
       }
+      const legacy = JSON.stringify([{ content: entry.content }]);
+      values.set(key, legacy);
+      const restart = tools({}, store);
+      expect((await restart.call(name, input)).result).toMatchObject({ status: 'unverified', replayed: true });
+      expect(writes(restart.calls)).toHaveLength(0);
+      expect(values.get(key)).toBe(legacy);
     });
 
   it.each(effects)('$name keeps the claim when Google succeeded but the result save failed', async ({ name, input }) => {

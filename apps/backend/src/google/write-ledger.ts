@@ -30,14 +30,16 @@ export type GoogleWriteOutcome =
   /** The message already wrote something else with this effect, so this may be the same action in other words. */
   | { readonly kind: 'conflict'; readonly completed: boolean; readonly blockedBatch?: boolean };
 
-interface Entry { readonly content: string; readonly result?: Record<string, unknown> }
+interface Entry { readonly content: string; readonly owner?: string; readonly result?: Record<string, unknown> }
 
 // Keep only the evidence needed to answer a replay. Drop old labels, free text and other fields
 // even on read, without ever discarding an unsettled claim or upgrading its certainty.
 function compact(entry: Entry): Entry {
   if (!entry || !/^[a-f0-9]{64}$/u.test(entry.content)) throw new TypeError('Invalid Google write claim');
-  const { content, result } = entry;
-  if (result?.status !== 'completed') return { content };
+  const { content, owner, result } = entry;
+  if (result?.status !== 'completed') {
+    return typeof owner === 'string' && /^[a-f0-9-]{36}$/u.test(owner) ? { content, owner } : { content };
+  }
   return { content, result: {
     status: 'completed',
     ...(typeof result.eventId === 'string' ? { eventId: result.eventId } : {}),
@@ -58,6 +60,16 @@ const digest = (value: string) => createHash('sha256').update(value).digest('hex
 const keyOf = (write: GoogleWrite) => `google.write.${digest(JSON.stringify([write.messageId, write.effect]))}`;
 type BatchStatus = 'completed' | 'unverified' | 'failed' | 'not_attempted';
 const targetsKey = (messageId: string) => `google.targets.${digest(messageId)}`;
+
+// A thrown transaction may have rolled back or committed and lost its reply.
+// Retry only a storage operation that rereads and checks its original owner.
+async function retryOwnedCleanup(cleanup: () => Promise<unknown>, warn: (error: unknown) => void) {
+  try { await cleanup(); }
+  catch (error) {
+    warn(error);
+    await cleanup().catch(warn);
+  }
+}
 interface Reservation {
   token: string;
   key: string;
@@ -262,7 +274,7 @@ export function googleWriteLedger(store?: SettingsStore) {
         // transaction proves it stayed in preflight. A partial batch keeps its fence.
         const disposition = retryable && claimError ? 'preflight' :
           retryable || items.every(item => item.status === 'completed') ? 'release' : 'retain';
-        await recordBatch(registry, own, marker, value, disposition).catch(warn);
+        await retryOwnedCleanup(() => recordBatch(registry, own, marker, value, disposition), warn);
       } };
     } catch (error) {
       // No provider dispatch is possible until beginBatch returns.
@@ -280,6 +292,7 @@ export function googleWriteLedger(store?: SettingsStore) {
   ): Promise<GoogleWriteOutcome> {
     const key = keyOf(write);
     const content = digest(write.content);
+    const owner = randomUUID();
     const together = new Set([write.content, ...write.together ?? []].map(digest));
     const subject = digest(write.subject.normalize('NFC').trim().toLowerCase());
     const prior = new Map(completed.get(write.turn));
@@ -294,17 +307,24 @@ export function googleWriteLedger(store?: SettingsStore) {
             (!prior.has(entry.content) || prior.get(entry.content) === subject)));
           if (conflicts.length) return { value: { kind: 'conflict', completed: conflicts.every(entry => !!entry.result) } };
           if (blocked) return { value: { kind: 'conflict', completed: false, blockedBatch: true } };
-          return { entries: [...entries, { content }], value: undefined };
+          return { entries: [...entries, { content, owner }], value: undefined };
         }, write.effect.startsWith('event:') ? write : undefined);
       } catch (error) {
         log?.warn?.(safeErrorFields(error), 'google.write_record_failed');
         throw new GoogleWriteNotRecorded();
       }
       if (claimed) return claimed;
-      // A record that cannot be saved keeps the claim, which reads as unknown.
-      const settle = (change: (entries: Entry[]) => Entry[]) => update(key, (entries) => ({ entries: change(entries), value: undefined }))
-        .catch((error) => { log?.warn?.(safeErrorFields(error), 'google.write_record_failed'); });
-      const release = () => settle((entries) => entries.filter((entry) => entry.content !== content));
+      // An identical request can claim the same content after a committed release.
+      // Neither a late release nor a late result belongs to that new attempt.
+      const warn = (error: unknown) => log?.warn?.(safeErrorFields(error), 'google.write_record_failed');
+      const settle = (result?: Record<string, unknown>) => update(key, entries => {
+        const index = entries.findIndex(entry => entry.owner === owner && entry.content === content && !entry.result);
+        if (index < 0) return { value: undefined };
+        if (result) entries[index] = compact({ content, result });
+        else entries.splice(index, 1);
+        return { entries, value: undefined };
+      });
+      const release = () => retryOwnedCleanup(() => settle(), warn);
       if (signal.aborted) {
         await release();
         throw new GoogleWriteNotStarted();
@@ -319,7 +339,7 @@ export function googleWriteLedger(store?: SettingsStore) {
         if (error instanceof GoogleApiError && error.kind !== 'uncertain') await release();
         throw error;
       }
-      await settle((entries) => entries.map((entry) => entry.content === content ? compact({ content, result }) : entry));
+      await settle(result).catch(warn);
       if (result.status === 'completed') {
         const seen = completed.get(write.turn) ?? new Map<string, string>();
         seen.set(content, subject);
