@@ -50,7 +50,11 @@ export function nutritionTargetsRoutes(access: NutritionTargetsAccess, sources?:
       // No body schema: Fastify's Ajv would coerce or strip fields before this strict parser saw them.
       const parsed = parseNutritionTargetsPatch(request.body);
       if (!parsed.ok) return reply.code(400).send({ error: parsed.reason });
-      return bounded(request, reply, async signal => presentNutritionTargets(await access(request).write(parsed.patch, signal)));
+      return bounded(request, reply, async signal => {
+        const saved = await access(request).write(parsed.patch, signal);
+        app.nowEventHub.publish({ type: 'refresh' });
+        return presentNutritionTargets(saved);
+      });
     });
   };
 }
