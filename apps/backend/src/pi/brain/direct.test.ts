@@ -861,6 +861,56 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       await expect(moveTo(t, 'direct', { seed: { model, reasoningEffort } })).resolves.toMatchObject({ outcome: 'switched' });
     });
 
+    it('keeps an active PI model able to run reflection and the inbox review, on edits, resume and drift', async () => {
+      const options: { catalogue: ModelCatalogue } = { catalogue: narrow };
+      const t = await dormantPath([], options);
+      t.composed.judgmentWork(async () => 'done', 'deferred');
+      const pin = { route: 'direct', epoch: 1 } as const;
+      const before = await t.background.read();
+      expect(before.models).toEqual(['gpt-6.1-terra']);
+      for (const [model, reasoningEffort] of unfit) {
+        await expect(t.background.update({ model, reasoningEffort, expectedVersion: before.version }, pin))
+          .rejects.toMatchObject({ statusCode: 400, code: 'invalid_selection' });
+      }
+      await expect(t.background.read()).resolves.toMatchObject({ version: before.version, health: { status: 'unknown' } });
+      await expect(moveTo(t, 'direct')).resolves.toEqual({ outcome: 'unchanged', pin });
+
+      // The saved deployment is redeployed without Chat Completions.
+      const lost = (name: string) => ({ ...catalogue, deployments: [
+        ...narrow.deployments.map((d) => d.name === name ? { ...d, capabilities: ['responses'] } : d),
+        { ...catalogue.deployments[0]!, name: 'pi-spare', capabilities: name === 'pi-spare' ? ['responses'] : ['chat', 'responses'] },
+      ] } satisfies ModelCatalogue);
+      options.catalogue = lost('gpt-6.1-terra');
+      await expect(t.background.read()).resolves.toMatchObject({
+        model: 'gpt-6.1-terra', models: ['pi-spare'], health: { status: 'degraded', reason: 'no_model' },
+      });
+      // Wakes still run on it; only the two judgments wait.
+      expect(t.background.selection()).toMatchObject({ model: 'gpt-6.1-terra' });
+
+      const refusal = { outcome: 'refused', reason: 'judgment_unsupported' };
+      await expect(moveTo(t, 'direct')).resolves.toEqual(refusal);
+      await pause(t, 'direct', 1);
+      const paused = await t.routeRaw();
+      await expect(moveTo(t, 'direct')).resolves.toEqual(refusal);
+      expect(await t.routeRaw()).toBe(paused);
+      // Choosing a capable model while paused lets the switch resume.
+      const { version } = await t.background.read();
+      await t.background.update({ model: 'pi-spare', reasoningEffort: 'low', expectedVersion: version }, pin);
+      // A model saved between the check and the resume keeps the pause.
+      const settingsStore: Path['settingsStore'] = { ...t.settingsStore, compareAndWriteInternal: async (...args) => {
+        if (args[0] === BRAIN_ROUTE_KEY) await saveModel(t, luna);
+        return t.settingsStore.compareAndWriteInternal(...args);
+      } };
+      await expect(moveTo(t, 'direct', { settingsStore })).resolves.toEqual({ outcome: 'conflict' });
+      expect(await t.routeRaw()).toBe(paused);
+      await saveModel(t, 'pi-spare');
+      await expect(moveTo(t, 'direct')).resolves.toEqual({ outcome: 'resumed', pin });
+
+      // Rolling back never needs a capable model.
+      options.catalogue = lost('pi-spare');
+      await expect(moveTo(t, 'legacy')).resolves.toMatchObject({ outcome: 'switched' });
+    });
+
     it('blocks new claims while paused but not started work, and a re-run finishes or cancels a stopped switch', async () => {
       const t = await dormantPath([], { route: null });
       await pause(t, 'legacy', 0);

@@ -89,8 +89,15 @@ export function composePiBrain(sources: PiBrainCompositionSources): PiBrainCompo
   let door: PiDoorFactory | undefined;
   const selection = () => background.selection();
   const scorer = createPiPriorityScorer({ projectEndpoint, getToken, selection, ...(fetcher ? { fetcher } : {}) });
+  let judges = false;
+  /** A deployment at its lowest Chat Completions effort. Only the live catalogue counts: the static list cannot confirm it. */
+  const lowEffort = async (deployment: string) => {
+    const catalogue = await modelCatalogue.read();
+    return catalogue.source === 'arm' ? chooseApprovalModel(catalogue, deployment) : undefined;
+  };
+  const canJudge = async (deployment: string) => !judges || await lowEffort(deployment) !== undefined;
   const background = createPiBackgroundSettings({
-    settingsStore, modelCatalogue, turns: sources.turns, screeningFailures: () => scorer.consecutiveFailures(),
+    settingsStore, modelCatalogue, turns: sources.turns, screeningFailures: () => scorer.consecutiveFailures(), canJudge,
     ...(sources.onSettingsChanged ? { onChanged: sources.onSettingsChanged } : {}),
   });
   const gate = createBrainRouteGate(settingsStore, sources.supported);
@@ -103,11 +110,6 @@ export function composePiBrain(sources: PiBrainCompositionSources): PiBrainCompo
     return selected && underlyingModel && verifiedPiWakePreflightDkk(underlyingModel) !== null
       ? { ...selected, underlyingModel } : undefined;
   };
-  /** A deployment at its lowest Chat Completions effort. Only the live catalogue counts: the static list cannot confirm it. */
-  const lowEffort = async (deployment: string) => {
-    const catalogue = await modelCatalogue.read();
-    return catalogue.source === 'arm' ? chooseApprovalModel(catalogue, deployment) : undefined;
-  };
   const completionModel = async (selected: PiBrainSelection & { readonly underlyingModel: string }) => {
     const chosen = await lowEffort(selected.model);
     return chosen && {
@@ -115,7 +117,6 @@ export function composePiBrain(sources: PiBrainCompositionSources): PiBrainCompo
       servedBy: (served: unknown) => servedSelectedModel(selected, served),
     };
   };
-  let judges = false;
   return {
     background,
     route: {
@@ -151,7 +152,7 @@ export function composePiBrain(sources: PiBrainCompositionSources): PiBrainCompo
         return selected === null || (selected && await completionModel(selected)) ? run(...args) : held;
       };
     },
-    canJudge: async (deployment) => !judges || await lowEffort(deployment) !== undefined,
+    canJudge,
     async wakePreflightDkk(legacyModel) {
       const selected = await piDeployment();
       if (selected === null) return verifiedPiWakePreflightDkk(legacyModel());

@@ -58,18 +58,33 @@ export async function switchBrainRoute(
   const write = async (expected: string | undefined, value: unknown, guards?: Parameters<typeof settingsStore.compareAndWriteInternal>[3]) =>
     (await settingsStore.compareAndWriteInternal(BRAIN_ROUTE_KEY, expected, JSON.stringify(value), guards)).ok;
 
+  /** Whether PI's saved model can run the direct route, with the guard that keeps it unchanged until the write. */
+  const directModel = async () => {
+    const { background, canJudge } = options;
+    if (!background) return refused('route_unsupported');
+    // Read before the check, so a model saved after it fails the write instead of running unchecked.
+    const model = await settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY);
+    const selection = await background.refresh();
+    if (!selection || verifiedPiWakePreflightDkk(selection.underlyingModel ?? null) === null) return refused('model_unavailable');
+    if (!await canJudge(selection.model)) return refused('judgment_unsupported');
+    return { guards: [{ key: PI_BACKGROUND_MODEL_KEY, expected: model }] };
+  };
+
   let raw: string | undefined;
   try { raw = await settingsStore.readInternal(BRAIN_ROUTE_KEY); } catch { return refused('route_unreadable'); }
   const record = parseBrainRoute(raw);
   if (!record) return refused('route_unreadable');
   const from: BrainRoutePin = { route: record.route, epoch: record.epoch };
   if (record.route === to) {
+    // Already on direct is checked too: a model that no longer fits is reported, and a paused route stays paused.
+    const checked = to === 'direct' ? await directModel() : { guards: [] };
+    if ('outcome' in checked) return checked;
     if (!record.paused) return { outcome: 'unchanged', pin: from };
     signal?.throwIfAborted();
-    return await write(raw, from) ? { outcome: 'resumed', pin: from } : { outcome: 'conflict' };
+    return await write(raw, from, checked.guards) ? { outcome: 'resumed', pin: from } : { outcome: 'conflict' };
   }
 
-  let model: string | undefined;
+  let guards: Parameters<typeof settingsStore.compareAndWriteInternal>[3] = [];
   if (to === 'direct') {
     const { background, seed, canJudge } = options;
     if (!background) return refused('route_unsupported');
@@ -85,11 +100,9 @@ export async function switchBrainRoute(
         return error.statusCode === 409 ? { outcome: 'conflict' } : refused('model_unavailable');
       }
     }
-    // Read before the check, so a model saved during the drain fails the flip instead of running unchecked.
-    model = await settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY);
-    const selection = await background.refresh();
-    if (!selection || verifiedPiWakePreflightDkk(selection.underlyingModel ?? null) === null) return refused('model_unavailable');
-    if (!await canJudge(selection.model)) return refused('judgment_unsupported');
+    const checked = await directModel();
+    if ('outcome' in checked) return checked;
+    guards = checked.guards;
   }
 
   let paused = raw!;
@@ -112,7 +125,7 @@ export async function switchBrainRoute(
     }
     // Idle queues never enter the loop, so the flip has its own check.
     signal?.throwIfAborted();
-    if (!await write(paused, pin, to === 'direct' ? [{ key: PI_BACKGROUND_MODEL_KEY, expected: model }] : [])) {
+    if (!await write(paused, pin, guards)) {
       await restore();
       return { outcome: 'conflict' };
     }

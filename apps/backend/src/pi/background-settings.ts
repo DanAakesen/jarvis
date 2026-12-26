@@ -64,10 +64,13 @@ export function createPiBackgroundSettings(input: {
   readonly modelCatalogue: ModelCatalogueReader;
   readonly turns?: Pick<PiStore, 'recentTurns'> | undefined;
   readonly screeningFailures?: (() => number) | undefined;
+  /** Whether PI's other judgments could run on this deployment too. */
+  readonly canJudge?: ((deployment: string) => Promise<boolean>) | undefined;
   readonly onChanged?: () => void;
   readonly now?: () => Date;
 }): PiBackgroundSettingsService {
   const { settingsStore, modelCatalogue } = input;
+  const canJudge = input.canJudge ?? (async () => true);
   const now = input.now ?? (() => new Date());
   let cached: PiBrainSelection | undefined;
 
@@ -113,10 +116,17 @@ export function createPiBackgroundSettings(input: {
     }
   }
 
-  /** Only deployments with a verified price can be chosen, because PI never spends at an unknown rate. */
+  /**
+   * Only deployments that have a verified price, because PI never spends at an unknown rate, and that can serve PI's
+   * other judgments can be chosen. A saved one that no longer can is reported as not offered.
+   */
   async function read(options?: { readonly fresh?: boolean }): Promise<PiBackgroundSettingsRead> {
     const { raw, stored, options: all } = await load(options?.fresh);
-    const models = all.models.filter(model => hasVerifiedPiPricing(all.underlyingModelByDeployment[model.toLowerCase()]));
+    const priced = all.models.filter(model => hasVerifiedPiPricing(all.underlyingModelByDeployment[model.toLowerCase()]));
+    const capable = await Promise.all(priced.map(canJudge));
+    const models = priced.filter((_, index) => capable[index]);
+    const measured = await health();
+    const drifted = cached && measured.reason !== 'model_not_priced' && !await canJudge(cached.model);
     return {
       available: true,
       model: stored?.model ?? null,
@@ -124,7 +134,7 @@ export function createPiBackgroundSettings(input: {
       version: revision(raw),
       models,
       reasoningEffortsByModel: Object.fromEntries(models.map(model => [model, all.reasoningEffortsByModel[model]!])),
-      health: await health(),
+      health: drifted ? { ...measured, status: 'degraded', reason: 'no_model' } : measured,
     };
   }
 
@@ -145,6 +155,10 @@ export function createPiBackgroundSettings(input: {
       const underlying = options.underlyingModelByDeployment[model.toLowerCase()];
       if (!resolve({ model, reasoningEffort }, options) || !hasVerifiedPiPricing(underlying)) {
         throw new PiSettingsError(400, 'invalid_selection', 'That model and reasoning effort cannot run PI.');
+      }
+      if (!await canJudge(model)) {
+        throw new PiSettingsError(400, 'invalid_selection',
+          'That model cannot run PI’s reflection and inbox review. Choose another one.');
       }
       if (!settingsStore.compareAndWriteInternal) throw unavailable('PI settings are unavailable.');
       let written: boolean;
