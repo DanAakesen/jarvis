@@ -20,6 +20,7 @@ import { ConfigurationError } from '../../configuration-error.js';
 import type { EventQueueStore } from './event-queue.js';
 import { eventSourceSwitches, contextOnlyReason, type OutreachChannel, type ProactiveEventSink } from './types.js';
 import type { PiSituationService } from '../../pi/situation.js';
+import { readBrainRoute } from '../../pi/brain/route.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
 import { createGoogleChangeStore } from '../../database/google-change-store.js';
 import { createGoogleChanges } from './google-changes.js';
@@ -188,7 +189,8 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
       googleSourceStatuses: () => options.store.sources.list(),
     } : {}),
     ...(options.situation ? {
-      observe: (source, result, signal) => options.situation!.observe(source, result, signal),
+      ...(options.brain ? { directPoll: async () => (await readBrainRoute(options.settingsStore))?.route === 'direct' } : {}),
+      observe: (source, result, signal, readAt) => options.situation!.observe(source, result, signal, readAt),
     } : {}),
     ...(pipeline.enabled ? { allowed: () => pipeline.enabled!(AbortSignal.timeout(5_000)).catch(() => false) } : {}),
     ...(options.logger ? { logger: options.logger } : {}),

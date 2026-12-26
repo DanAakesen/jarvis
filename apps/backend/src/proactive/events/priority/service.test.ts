@@ -54,6 +54,47 @@ const asFake = (scorer: PriorityScorer) => scorer as FakeScorer;
 const ownerMail = { ownerDirect: true };
 
 describe('scoring at screening', () => {
+  it('restores a reconciled commitment deadline on direct before scoring and deciding whether to wait', async () => {
+    const scorer = createFakeScorer({ answer: () => ({
+      scores: [{ ref: 0, score: 25, reasons: ['low_signal'] }],
+      usage: { model: 'gpt-6-luna', inputTokens: 10, outputTokens: 20 },
+    }) });
+    const { queue, screen } = setup({ pi: { scorer, model: () => 'pi' } });
+    const { id } = await queue.enqueue({ ...eventInput('followup', 'commitment.due'), occurredAt: NOW,
+      notBeforeAt: NOW, detail: { dueAt: NOW.toISOString() } }, minutesBefore(5));
+    const result = await screen(NOW, 100, 30, 'direct');
+    expect(scorer.calls[0]!.inputs[0]).toMatchObject({ ownerDirect: true, subjectInMinutes: 0 });
+    expect(result.decisions.get(id)?.decision).toBe('wake');
+  });
+
+  it('uses only the cited class history in direct scoring and preserves a time-critical commitment on fallback', async () => {
+    const measure = async (useful: number, wrong: number, model = false) => {
+      const history = { sent: 4, quiet: 8, useful, wrong };
+      const queue = memoryQueue();
+      const read = vi.spyOn(queue, 'outcomeStats').mockResolvedValue(new Map([['mail:message.new', history]]));
+      const scorer = createFakeScorer();
+      const t = setup({ queue, ...(model ? { pi: { scorer, model: () => 'pi' } } : {}) });
+      const mail = await arrive(queue, minutesBefore(1), 'mail', 'message.new');
+      const urgent = await arrive(queue, minutesBefore(1), 'mail', 'message.new', { importance: 'critical', subjectAt: minutesAfter(20) });
+      await arrive(queue, minutesBefore(1), 'calendar', 'event.created');
+      const result = await t.screen(NOW, 100, 2, 'direct');
+      expect(read).toHaveBeenCalledWith(expect.any(Date), 'direct');
+      expect(result.ordered.some(event => event.id === urgent)).toBe(true);
+      if (model) {
+        expect(scorer.calls[0]!.inputs.find(input => input.signature === 'mail:message.new')?.history).toEqual(history);
+        expect(scorer.calls[0]!.inputs.find(input => input.signature === 'calendar:event.created')?.history).toBeNull();
+        expect(t.logs.some(({ fields }) => fields.model === 3 && fields.ratedHistory === 2)).toBe(true);
+      }
+      expect(result.closed).toBe(0);
+      return [(await t.explain()).get(mail)?.priority?.score, ...result.ordered.map(event => event.id === urgent ? 'urgent' : event.source)];
+    };
+    expect(await measure(0, 0)).toEqual([23, 'urgent', 'mail']);
+    expect(await measure(0, 2)).toEqual([23, 'urgent', 'mail']);
+    expect(await measure(0, 3)).toEqual([19, 'urgent', 'calendar']);
+    expect(await measure(3, 0)).toEqual([34, 'urgent', 'mail']);
+    await measure(0, 1, true);
+  });
+
   it.each(['direct', 'legacy'] as const)('settles %s cancellation according to whether fetch started', async route => {
     for (const dispatched of [false, true]) {
       const controller = new AbortController();

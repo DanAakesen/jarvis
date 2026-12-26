@@ -286,7 +286,8 @@ export interface PiSituationService {
     readonly expectedHash: string | null;
     readonly sources?: readonly SourceId[];
   }, signal: AbortSignal): Promise<void>;
-  observe(source: SourceId, result: SourceResult, signal: AbortSignal): Promise<{
+  /** Direct poll reads may wait for another source's commit. Check freshness from the start of the read. */
+  observe(source: SourceId, result: SourceResult, signal: AbortSignal, directReadAt?: Date): Promise<{
     readonly changed: boolean;
     readonly baseline: boolean;
     readonly admissible: boolean;
@@ -1096,14 +1097,16 @@ export function createPiSituationService(options: {
     next: PiSituationState,
     policy: { readonly settings: ProactiveSettings },
     at: Date,
+    directPoll = false,
   ): PiSituationFollowUpAction[] {
     const desired = currentSituationFollowUpActions(next, policy.settings, at);
     const eligible = new Map(desired.map((entry) =>
       [entry.followUpId, entry] as const));
-    const ids = new Set([
-      ...(previous?.followUps.map(({ id: value }) => value) ?? []),
-      ...next.followUps.map(({ id: value }) => value),
-    ]);
+    // Projected watches own their clock. A watch undated on both sides never owned a
+    // queue deadline to cancel. A previously dated entry still needs its cancellation.
+    const ids = new Set([...(previous?.followUps ?? []), ...next.followUps]
+      .filter(entry => !directPoll || entry.dueAt !== null || !entry.id.startsWith('watch:'))
+      .map(entry => entry.id));
     const actions: PiSituationFollowUpAction[] = [];
     for (const followUpId of ids) {
       const desiredAction = eligible.get(followUpId);
@@ -1196,6 +1199,7 @@ export function createPiSituationService(options: {
     source: SourceId,
     result: SourceResult,
     signal: AbortSignal,
+    directReadAt?: Date,
   ): Promise<{ readonly changed: boolean; readonly baseline: boolean; readonly admissible: boolean }> {
     const settings = await options.proactive.settings.read();
     if (!settings.sources[source]) {
@@ -1204,7 +1208,7 @@ export function createPiSituationService(options: {
     }
     const observedAt = Number.isFinite(Date.parse(result.observedAt))
       ? result.observedAt : now().toISOString();
-    const verifiedAt = now().toISOString();
+    const verifiedAt = (directReadAt ?? now()).toISOString();
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const policy = await currentPolicy(signal);
       const status = policy.statuses.find((entry) => entry.id === source);
@@ -1215,6 +1219,7 @@ export function createPiSituationService(options: {
       const observationInvalidated = status?.invalidatedAt !== undefined &&
         status.invalidatedAt !== null &&
         Date.parse(verifiedAt) <= Date.parse(status.invalidatedAt);
+      if (directReadAt && observationInvalidated) return { changed: false, baseline: false, admissible: false };
       let current = await options.store.read(options.owner, signal);
       if (!current) {
         current = await options.store.initialize(
@@ -1470,7 +1475,7 @@ export function createPiSituationService(options: {
           (existing.materialHash ?? null) === (ref.materialHash ?? null)));
       const canonicalState = canonicalizePiSituationState(projectedState, knownAuthority, true);
       const stateChanged = piSituationHash(canonicalState) !== current.hash;
-      const actions = followUpActions(previous, canonicalState, effectivePolicy, now());
+      const actions = followUpActions(previous, canonicalState, effectivePolicy, now(), directReadAt !== undefined);
       const authorityChanged = result.state === 'ok' && observedAuthorityRefs.some((fresh) => {
         const old = current!.authoritativeRefs.find((entry) =>
           entry.source === fresh.source && entry.id === fresh.id && entry.invalidatedAt === null);
@@ -1568,8 +1573,8 @@ export function createPiSituationService(options: {
       if (changed) wakeEvents?.();
       return { changed, pending: false };
     },
-    async observe(source, result, signal) {
-      return observeResult(source, result, signal);
+    async observe(source, result, signal, directReadAt) {
+      return observeResult(source, result, signal, directReadAt);
     },
     async refresh(source, signal) {
       const settings = await options.proactive.settings.read();

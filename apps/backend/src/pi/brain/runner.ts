@@ -75,6 +75,14 @@ const RESCREEN_MS = 60_000;
 const defaultMaxAgeMs = 24 * HOUR_MS;
 /** Marks an event whose direct-route assessment failed, so no score or age heuristic closes it unjudged. */
 const ASSESSMENT_FAILED = 'assessment failed';
+/** A paid try judged nothing. A due change that carries this has had its one prompt retry. */
+const PAID_ASSESSMENT_FAILED = 'assessment failed after paid work';
+const awaitsPaidRetry = (held: string | undefined) => held === undefined || held === ASSESSMENT_FAILED ||
+  held === 'review pending' || held === 'fresh review pending' || held === 'action pending';
+/** Direct replies that were paid for, judged nothing and would likely repeat for the same input. */
+const PAID_DEAD_ENDS: ReadonlySet<string> = new Set(['max_output_tokens', 'reduced_response_truncated', 'content_filter',
+  'incomplete_response', 'empty_response', 'refused', 'client_call_without_id', 'client_tool_round_limit',
+  'too_many_client_calls', 'served_model_mismatch']);
 /** True when the event was found after its age window closed: 24 hours after it happened, 48 for a news article. */
 const foundTooLate = (event: Pick<QueuedEvent, 'source' | 'occurredAt' | 'receivedAt'>) =>
   event.receivedAt.getTime() - event.occurredAt.getTime() > eventMaxAgeMs(event);
@@ -827,12 +835,13 @@ export function createBrain(options: BrainOptions) {
       return true;
     }, AbortSignal.timeout(diagnosticReadMs))();
     const { run } = outcome;
-    // Replaying the same paid prefix cannot buy the missing continuation. Rest only the
+    // Replaying the same paid input buys the same dead end. Rest only the
     // unchanged rows until the next regular look. Material changes get their own queue row.
-    let budgetRetry: Date | undefined;
-    if (direct && outcome.error?.code === 'pi_budget_exhausted' && outcome.error.detail === 'background_continuation_budget') {
+    let paidRest: Date | undefined;
+    if (direct && ((outcome.error?.code === 'pi_budget_exhausted' && outcome.error.detail === 'background_continuation_budget') ||
+        PAID_DEAD_ENDS.has(outcome.error?.detail ?? ''))) {
       const nextLook = new Date(Math.min(nextSlotAfter(at, schedule).at.getTime(), nextDigestAt(at, schedule).getTime()));
-      budgetRetry = monthKey(nextLook) === monthKey(at) ? nextLook : nextCopenhagenDayStart(at);
+      paidRest = monthKey(nextLook) === monthKey(at) ? nextLook : nextCopenhagenDayStart(at);
     }
     const { quiet } = wakeDecisions(succeeded ? outcome.text : '');
     // A failed wake's closing statement counts only as an explicit per-event quiet judgement of an X post whose text this wake gave
@@ -908,12 +917,39 @@ export function createBrain(options: BrainOptions) {
         else finish('unread:text_unavailable');
       } else if (direct && !succeeded && !(!missingRead && refusal && refusal.reason !== 'message_limit')) {
         // No judgement came back: the change stays queued and keeps its tries.
+        // A follow-up only becomes claimable when due. It may already be past subjectAt
+        // or have no signal on the SQL path. Reuse the producer's owner class for CI and Deploy.
         const urgent = event.kind === 'action.resume' || isPromptXWatchEvent(event) || event.source === 'reminder' ||
+          event.source === 'followup' || (event.source === 'github' && isOwnerEvent(event)) ||
           event.source === 'alert' || event.signals?.importance === 'critical' || event.priority?.reasons.includes('time_critical') ||
-          (budgetRetry && event.signals?.subjectAt && event.signals.subjectAt > at && event.signals.subjectAt <= budgetRetry);
-        const retryAt = refusal ? nextCopenhagenDayStart(at) : budgetRetry && !urgent ? budgetRetry : directRetryAt(at);
-        await queue.retryLater([id], retryAt, 'deferred', event.heldOutreach ?? ASSESSMENT_FAILED);
-        wake(retryAt);
+          (paidRest && event.signals?.subjectAt && event.signals.subjectAt > at && event.signals.subjectAt <= paidRest);
+        let next = refusal ? nextCopenhagenDayStart(at) : directRetryAt(at);
+        let hold = event.heldOutreach ?? ASSESSMENT_FAILED;
+        let counted = false;
+        if (!refusal) {
+          // A due change gets one prompt retry after paid work judged nothing, then waits for the next regular look. A change
+          // held for another reason keeps that hold, so its tries are counted instead. A restart keeps both.
+          const first = paidRest !== undefined && awaitsPaidRetry(event.heldOutreach);
+          const otherHold = paidRest !== undefined && !first && event.heldOutreach !== PAID_ASSESSMENT_FAILED &&
+            event.attempts < MAX_EVENT_ATTEMPTS - 1;
+          if (paidRest) {
+            if (urgent && (first || otherHold)) {
+              if (first) hold = PAID_ASSESSMENT_FAILED;
+              counted = otherHold;
+              if (paidRest < next) next = paidRest;
+            } else next = paidRest;
+          }
+          // One try just before a nearer deadline, whatever the backoff. The first prompt retry never waits past it.
+          const due = event.signals?.subjectAt;
+          if (due && due > at) {
+            const lead = new Date(due.getTime() - RETRY_MS);
+            const last = lead > at ? lead : urgent && first && next >= due
+              ? new Date(Math.min(at.getTime() + RESCREEN_MS, due.getTime() - 1)) : undefined;
+            if (last && last < next) next = last;
+          }
+        }
+        await queue.retryLater([id], next, counted ? undefined : 'deferred', hold);
+        wake(next);
       } else if (event.kind === 'action.resume' &&
         (run.incomplete?.has(id) || refusal || reason !== 'covered' || !rereadResumed(event, outcome))) {
         if (reviewExhausted(event, at)) await finishUnresolved(event, at, runId);
@@ -1425,8 +1461,18 @@ export function createBrain(options: BrainOptions) {
       ), diagnosticReadMs);
     } catch {
       log('warn', { reason: 'feedback_unavailable' });
-      return undefined;
+      return null;
     }
+  }
+
+  function feedbackTrace(feedback: Awaited<ReturnType<typeof feedbackForWake>>, events: readonly QueuedEvent[]):
+    Pick<BrainWakeInput, 'feedbackContext' | 'feedbackSources'> {
+    // Recovery can remove a change after selection. Attribute the hint only to the sources still in the request.
+    const sources = new Set<string>(events.flatMap(event => eventSourceSwitches(event)));
+    return {
+      feedbackContext: feedback === null ? 'unavailable' : feedback?.rating ?? 'none',
+      feedbackSources: feedback?.matchedSources?.filter(source => sources.has(source)).join(',') ?? '',
+    };
   }
 
   /** One exact notice per month and state, as a chat message, so a stopped brain is never silent. */
@@ -1781,6 +1827,7 @@ export function createBrain(options: BrainOptions) {
       return {
         freshInput, excludedWatches: extra.excluded,
         route: pin.route, directSelection,
+        ...(direct ? feedbackTrace(feedback, events) : {}),
         briefing: options.briefing, briefingEvidence, dueWatch: extra.due.length > 0,
         changes: events, reviewWatches, mailContext: settings.sources.mail, startJob: jobQueue(queue, now),
         holdsLease,
@@ -1792,7 +1839,7 @@ export function createBrain(options: BrainOptions) {
           runId, activationType, activationSource, reviewWatches,
           now: current, timeZone: options.timeZone, events, sections: [...extra.sections, ...sections, ...(options.takeLiveSourceContext?.(events) ?? [])],
           brainInstructions: settings.brainInstructions,
-          policyNote: policyNote(settings), budgetNote, feedback,
+          policyNote: policyNote(settings), budgetNote, feedback: feedback ?? undefined,
         }),
         authorizeContinuation: authorizeContinuation({
           runId,
@@ -2013,6 +2060,7 @@ export function createBrain(options: BrainOptions) {
       return {
         freshInput, excludedWatches: extra.excluded,
         route: pin.route, directSelection,
+        ...(pin.route === 'direct' ? feedbackTrace(feedback, events) : {}),
         briefing: options.briefing, briefingEvidence, dueWatch: extra.due.length > 0,
         changes: events, reviewWatches, mailContext: settings.sources.mail, startJob: jobQueue(queue, now), holdsLease,
         runId: claim.run.id,
@@ -2032,7 +2080,7 @@ export function createBrain(options: BrainOptions) {
             ? [settings.brainInstructions ?? defaultBrainInstructions, morningRitualInstructionFor(settings.schedule)].join('\n')
             : settings.brainInstructions,
           policyNote: policyNote(settings),
-          feedback,
+          feedback: feedback ?? undefined,
           budgetNote,
           morningCheckIn, reviewWatches,
         }),

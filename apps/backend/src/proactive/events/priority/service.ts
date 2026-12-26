@@ -306,10 +306,11 @@ export function createPriorityService(options: PriorityServiceOptions) {
     const updated = new Map<string, EventPriority>();
     const pending = needsScore.slice(0, MAX_SCORED_PER_SCREEN);
     let model = 0;
+    let ratedHistory = 0;
     let fallback = 0;
     if (pending.length > 0) {
       let history: ReadonlyMap<string, TrackRecord> = new Map();
-      try { history = await queue.outcomeStats(new Date(now.getTime() - policy.historyDays * DAY_MS)); } catch {
+      try { history = await queue.outcomeStats(new Date(now.getTime() - policy.historyDays * DAY_MS), route); } catch {
         log('warn', { event: 'pi.priority', reason: 'history_unreadable' });
       }
       const inputs: Pending[] = pending.map((event, index) => {
@@ -326,6 +327,12 @@ export function createPriorityService(options: PriorityServiceOptions) {
         const batch = inputs.slice(start, start + SCORE_BATCH_SIZE)
           .map(({ event, input }, index) => ({ event, input: { ...input, ref: index } }));
         const result = await scoreBatch(active, batch, policy, picture.text, now, budgetDkk, signal, remaining);
+        if (route === 'direct') {
+          for (const { event, input } of batch) {
+            if (input.history && (input.history.useful || input.history.wrong) &&
+                result.priorities.get(event.id)?.method === 'model') ratedHistory += 1;
+          }
+        }
         for (const [id, priority] of result.priorities) {
           updated.set(id, { ...priority, contextHash: scoreStamp(prefix, priority) });
         }
@@ -338,7 +345,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
     const events = window
       .filter((event) => (event.priority && current(event.priority)) || updated.has(event.id))
       .map((event) => updated.has(event.id) ? { ...event, priority: updated.get(event.id)! } : event);
-    return { events, model, fallback, unsaved };
+    return { events, model, fallback, unsaved, ratedHistory };
   }
 
   return {
@@ -397,7 +404,11 @@ export function createPriorityService(options: PriorityServiceOptions) {
           unavailable.push({ id: event.id, outcome: source.unavailable });
           continue;
         }
-        const current = projectSource(event, source);
+        // SQL reconciliation preserves the original due instant as occurredAt but can omit
+        // the in-memory producer's signals. A retry can move notBeforeAt, never the promise.
+        const change = direct && event.source === 'followup' && event.kind === 'commitment.due' && !event.signals?.subjectAt
+          ? { ...event, signals: { ownerDirect: true, ...event.signals, subjectAt: event.occurredAt } } : event;
+        const current = projectSource(change, source);
         if (event.kind === 'action.resume' || reviewExhausted(event, now) || picture?.sourceEnabled?.(current) === false) {
           fixed.push({ ...current, priority: undefined });
         } else if (direct && source?.receipt) {
@@ -420,7 +431,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
       // without overwriting audit data or spending on a temporary context.
       const scored = picture && prefix
         ? await withScores(window, sources, policy, picture, prefix, startedAt, input)
-        : { events: window.map(event => ({ ...event, priority: undefined })), model: 0, fallback: window.length, unsaved: new Set<string>() };
+        : { events: window.map(event => ({ ...event, priority: undefined })), model: 0, fallback: window.length, ratedHistory: 0, unsaved: new Set<string>() };
       signal.throwIfAborted();
       // Score a direct receipt once for the audit trail. It has already been delivered and needs no turn.
       const receipts: { id: string; outcome: string }[] = [];
@@ -472,6 +483,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
         log('info', {
           event: 'pi.priority', policyVersion: policy.version, waiting: window.length, closed, collapsed, held,
           model: scored.model, fallback: scored.fallback, deferred, wake, wait: waits.length,
+          ...(direct ? { ratedHistory: scored.ratedHistory } : {}),
         });
       }
       const taken = new Set([...plan.ordered.filter(({ id }) => plan.decisions.get(id)?.decision !== 'wait'), ...waits]

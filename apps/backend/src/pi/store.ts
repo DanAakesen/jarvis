@@ -107,6 +107,8 @@ export interface PiProactiveMessageFeedback {
   readonly messageId: string;
   readonly rating: 'useful' | 'wrong';
   readonly text: string;
+  /** Intersection with the requested sources. Never includes message or event identifiers. */
+  readonly matchedSources?: readonly string[];
 }
 
 export interface PiStore {
@@ -267,6 +269,7 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
       owner = owner.toLowerCase();
       const message = messages.find(entry => entry.ownerObjectId?.toLowerCase() === owner && entry.messageId === messageId && entry.text);
       if (!message?.text) return false;
+      if (feedback.get(`${owner}:${messageId}`)?.rating === rating) return true;
       feedback.set(`${owner}:${messageId}`, { owner, messageId, rating, text: message.text, at,
         sources: message.evidence?.map(item => item.source) ?? [] });
       return true;
@@ -283,7 +286,8 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
       const votes = [...feedback.values()].filter(entry => entry.owner === owner.toLowerCase())
         .sort((a, b) => b.at.getTime() - a.at.getTime());
       const latest = votes.find(vote => vote.sources.some(source => sources?.includes(source))) ?? votes[0];
-      return latest ? { messageId: latest.messageId, rating: latest.rating, text: latest.text } : undefined;
+      return latest ? { messageId: latest.messageId, rating: latest.rating, text: latest.text,
+        ...(sources?.length ? { matchedSources: sources.filter(source => latest.sources.includes(source)) } : {}) } : undefined;
     },
     async recordLook(watch, runId, at) { looks.push({ watch, runId, at, costDkk: 0 }); },
     async allocateRunCost(runId, perLookDkk) { for (const look of looks) if (look.runId === runId) look.costDkk = perLookDkk; },
