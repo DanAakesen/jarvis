@@ -58,7 +58,18 @@ const digest = (value: string) => createHash('sha256').update(value).digest('hex
 const keyOf = (write: GoogleWrite) => `google.write.${digest(JSON.stringify([write.messageId, write.effect]))}`;
 type BatchStatus = 'completed' | 'unverified' | 'failed' | 'not_attempted';
 const targetsKey = (messageId: string) => `google.targets.${digest(messageId)}`;
-interface Reservation { token: string; key: string; targets: string[] }
+interface Reservation {
+  token: string;
+  key: string;
+  targets: string[];
+  /** Only the original ordered request may replace a worker before its first event claim.
+   * Absence includes older, possibly dispatched batches and must never authorize takeover. */
+  preflight?: string;
+}
+
+function ownerMarker(raw: string | undefined) {
+  return raw !== undefined && /^\{"owner":"[0-9a-f-]{36}"\}$/u.test(raw);
+}
 
 function reservations(raw?: string): Reservation[] {
   const rows: Reservation[] = JSON.parse(raw ?? '[]');
@@ -96,7 +107,8 @@ export function googleWriteLedger(store?: SettingsStore) {
       // may have reserved this time since we read it, even if the event row is unchanged.
       const registry = admission && targetsKey(admission.messageId);
       const guard = registry ? { key: registry, expected: await read(registry) } : undefined;
-      const owner = guard && reservations(guard.expected).find(row => row.targets.includes(key));
+      const rows = guard ? reservations(guard.expected) : [];
+      const owner = rows.find(row => row.targets.includes(key));
       if (admission?.batchToken && owner?.token !== admission.batchToken) throw new Error('Missing Google batch reservation');
       const next = change(clean, admission?.batchToken ? undefined : owner);
       const value = JSON.stringify(next.entries ?? clean);
@@ -106,6 +118,19 @@ export function googleWriteLedger(store?: SettingsStore) {
       if (!next.entries) {
         await swap(key, raw, value).catch(() => undefined);
         return next.value;
+      }
+      if (admission?.batchToken && owner?.preflight && guard) {
+        // The first event claim and any replacement contend on the same row. Only the
+        // winner may proceed to the event ledger and Google. A lost acknowledgement
+        // here leaves the reservation sealed, even if no event receipt ever arrives.
+        delete owner.preflight;
+        const sealed = JSON.stringify(rows);
+        const admitted = await swap(guard.key, guard.expected, sealed, { key, expected: raw });
+        if (!admitted.ok) {
+          raw = await read(key);
+          continue;
+        }
+        guard.expected = sealed;
       }
       const written = await swap(key, raw, value, guard);
       if (written.ok) return next.value;
@@ -132,30 +157,61 @@ export function googleWriteLedger(store?: SettingsStore) {
     let raw = await read(registry);
     for (let attempt = 0; attempt < 8; attempt++) {
       const rows = reservations(raw);
-      if (action === 'reserve') {
+      let next: Reservation[];
+      let replaced = false;
+      if (action === 'release') {
+        next = rows.filter(row => row.token !== own.token);
+        if (next.length === rows.length) return { overlaps: [], replaced: false };
+      } else {
         const overlaps = rows.filter(row => row.targets.some(target => own.targets.includes(target)));
-        if (overlaps.length) return overlaps;
+        const prior = overlaps[0];
+        if (prior && (overlaps.length !== 1 || !prior.preflight || prior.preflight !== own.preflight || prior.key !== own.key)) {
+          return { overlaps, replaced: false };
+        }
+        replaced = !!prior;
+        const reservation = { ...own };
+        if (!prior) {
+          // Adopting an orphaned receipt must never manufacture proof of preflight.
+          const receipt = await read(own.key);
+          if (receipt !== undefined && receipt !== '[]') delete reservation.preflight;
+        }
+        next = [...rows.filter(row => row !== prior), reservation];
       }
-      const next = action === 'release' ? rows.filter(row => row.token !== own.token) : [...rows, own];
-      if (next.length === rows.length) return [];
       const written = await swap(registry, raw, JSON.stringify(next));
-      if (written.ok) return [];
+      if (written.ok) return { overlaps: [], replaced };
       raw = written.current;
     }
     throw new Error('Google batch reservations are contended');
+  }
+
+  // Fence both marker installation and settlement. A paused worker must not be able
+  // to overwrite its replacement's receipt, even before the replacement reads it.
+  async function recordBatch(registry: string, own: Reservation, expected: string | undefined, value: string) {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const raw = await read(registry);
+      if (!reservations(raw).some(row => row.token === own.token)) return false;
+      const result = await swap(own.key, expected, value, { key: registry, expected: raw });
+      if (result.ok) return true;
+      if (result.current !== expected) return false;
+    }
+    return false;
   }
 
   async function beginBatch(writes: readonly GoogleWrite[], log?: FastifyBaseLogger) {
     const ids = writes.map(write => digest(write.content));
     const key = `google.batch.${digest(JSON.stringify([writes[0]!.messageId, [...ids].sort()]))}`;
     const registry = targetsKey(writes[0]!.messageId);
-    const own = { token: randomUUID(), key, targets: [...new Set(writes.map(keyOf))] };
+    const own = { token: randomUUID(), key, targets: [...new Set(writes.map(keyOf))], preflight: digest(JSON.stringify(ids)) };
+    const marker = JSON.stringify({ owner: own.token });
     const warn = (error: unknown) => log?.warn?.(safeErrorFields(error), 'google.batch_record_failed');
     const release = () => changeReservation(registry, own, 'release').catch(warn);
-    let reserved = false;
+    let releaseOnFailure = false;
     try {
-      const overlaps = await changeReservation(registry, own, 'reserve');
-      reserved = !overlaps.length;
+      const { overlaps, replaced } = await changeReservation(registry, own, 'reserve');
+      const reserved = !overlaps.length;
+      // Replaced preflights may already own a marker. Keep that pairing across
+      // another outage so a future retry still has positive proof of preflight.
+      releaseOnFailure = reserved && !replaced;
       // Check every target first. Otherwise a rewritten or reordered batch could post a later
       // item before discovering an earlier unresolved write. The claim in once() closes races.
       const targets = new Map<string, Promise<Entry[]>>();
@@ -168,7 +224,7 @@ export function googleWriteLedger(store?: SettingsStore) {
       // the exact marker only after preflight so a failed read leaves no stale marker.
       const receipts = await Promise.all((reserved ? [own] : overlaps).map(row => read(row.key)));
       const current = receipts[0];
-      const previous = !reserved || (current !== undefined && current !== '[]');
+      const previous = !reserved || (current !== undefined && current !== '[]' && !(replaced && ownerMarker(current)));
       const prior: Record<string, BatchStatus> = Object.assign({}, ...receipts.map(raw => JSON.parse(raw ?? '{}')));
       const evidence = rows.map((entries, index) => entries.find(entry => entry.content === ids[index]));
       const statuses = rows.map((entries, index): BatchStatus => {
@@ -182,7 +238,7 @@ export function googleWriteLedger(store?: SettingsStore) {
       });
       if (previous || statuses.includes('unverified')) {
         // A competing worker may have claimed the batch but not reached its first item.
-        if (previous && !statuses.includes('unverified') && receipts.some(raw => !raw || raw === '{}')) {
+        if (previous && !statuses.includes('unverified') && receipts.some(raw => !raw || raw === '{}' || ownerMarker(raw))) {
           const pending = statuses.findIndex((status, index) => status === 'not_attempted' &&
             (reserved || overlaps.some(row => row.targets.includes(keyOf(writes[index]!)))));
           if (pending >= 0) statuses[pending] = 'unverified';
@@ -194,17 +250,20 @@ export function googleWriteLedger(store?: SettingsStore) {
           optedOut: evidence.some(entry => entry?.result?.workCalendarOptedOut === true),
         };
       }
-      if (!(await swap(key, current, '{}')).ok) throw new Error('Google batch changed during preflight');
+      // A marker CAS can commit and then throw. Its replaceable reservation must
+      // survive in that case, and only the original batch may supersede it.
+      releaseOnFailure = false;
+      if (!await recordBatch(registry, own, current, marker)) throw new Error('Google batch changed during preflight');
       return { token: own.token, finish: async (items: readonly { status: string }[]) => {
         const retryable = items.every(item => item.status === 'failed' || item.status === 'not_attempted');
         const value = retryable ? '[]' : JSON.stringify(Object.fromEntries(items.map((item, index) => [ids[index], item.status])));
         // A lost settlement leaves the batch claimed. Never resume its tail automatically.
-        const written = await swap(key, '{}', value).catch(warn);
-        if (written?.ok && (retryable || items.every(item => item.status === 'completed'))) await release();
+        const written = await recordBatch(registry, own, marker, value).catch(warn);
+        if (written && (retryable || items.every(item => item.status === 'completed'))) await release();
       } };
     } catch (error) {
       // No provider dispatch is possible until beginBatch returns.
-      if (reserved) await release();
+      if (releaseOnFailure) await release();
       warn(error);
       throw new GoogleWriteNotRecorded();
     }

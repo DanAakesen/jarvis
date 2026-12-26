@@ -1008,6 +1008,124 @@ describe('repeating a write', () => {
   ];
   const nextMessage = { ...danMessage, id: '102' };
 
+  it.each(['reservation acknowledgement', 'marker acknowledgement', 'target read and cleanup'])(
+    'recovers an undispatched batch after storage loses the %s', async fault => {
+      const values = new Map<string, string>();
+      const shared = sqlStore(() => false, values);
+      let injected = false;
+      const first = tools({}, {
+        ...shared,
+        async readInternal(key) {
+          if (fault === 'target read and cleanup' && (injected || key.startsWith('google.write.'))) {
+            injected = true;
+            throw new Error('storage offline');
+          }
+          return shared.readInternal!(key);
+        },
+        async compareAndWriteInternal(key, expected, value, guards) {
+          if (fault === 'target read and cleanup' && injected) throw new Error('storage offline');
+          const result = await shared.compareAndWriteInternal!(key, expected, value, guards);
+          if (!injected && result.ok && ((fault === 'reservation acknowledgement' && key.startsWith('google.targets.')) ||
+            (fault === 'marker acknowledgement' && key.startsWith('google.batch.')))) {
+            injected = true;
+            throw new Error('commit acknowledgement lost');
+          }
+          return result;
+        },
+      });
+      expect(await first.call('calendar_create_events', batch)).toMatchObject({ outcome: 'error' });
+      expect(injected).toBe(true);
+      expect(writes(first.calls)).toHaveLength(0);
+      const contender = tools({}, shared);
+      const [train, dinner] = batch.events;
+      await contender.call('calendar_create_events', { events: [dinner, { ...train, subject: 'Rephrased Training' }] });
+      await contender.call('calendar_create_event', dinner!);
+      expect(writes(contender.calls)).toHaveLength(0);
+      const recovered = tools({}, shared);
+      const result = await recovered.call('calendar_create_events', batch);
+      expect({ result: result.result, posts: writes(recovered.calls).length }).toMatchObject({
+        result: { status: 'completed', items: [{ status: 'completed' }, { status: 'completed' }] }, posts: 2,
+      });
+      const replay = tools({}, shared);
+      expect(await replay.call('calendar_create_events', batch)).toMatchObject({ result: { status: 'completed', replayed: true } });
+      expect(writes(replay.calls)).toHaveLength(0);
+    });
+
+  it.each(['before', 'after'])('fences the losing worker when another retries %s the first event claim', async order => {
+    const shared = sqlStore();
+    const paused = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const successorPaused = Promise.withResolvers<void>();
+    const successorResume = Promise.withResolvers<void>();
+    const first = tools({}, { ...shared, async compareAndWriteInternal(key, expected, value, guards) {
+      const admission = key.startsWith('google.targets.') && guards?.some(guard => guard.key.startsWith('google.write.'));
+      if (admission && order === 'before') {
+        paused.resolve();
+        await resume.promise;
+      }
+      const result = await shared.compareAndWriteInternal!(key, expected, value, guards);
+      if (admission && order === 'after' && result.ok) {
+        paused.resolve();
+        await resume.promise;
+      }
+      return result;
+    } });
+    const second = tools({}, { ...shared, async compareAndWriteInternal(key, expected, value, guards) {
+      if (key.startsWith('google.targets.') && guards?.some(guard => guard.key.startsWith('google.write.'))) {
+        successorPaused.resolve();
+        await successorResume.promise;
+      }
+      return shared.compareAndWriteInternal!(key, expected, value, guards);
+    } });
+    const original = first.call('calendar_create_events', batch);
+    await paused.promise;
+    const retry = second.call('calendar_create_events', batch);
+    try {
+      if (order === 'before') {
+        await successorPaused.promise;
+        resume.resolve();
+        await original;
+      } else {
+        expect(await retry).toMatchObject({ result: { status: 'partial', replayed: true } });
+      }
+      // The winner is paused. Neither a stale finish nor a changed request may
+      // clear its reservation and sneak a POST past the single-event guard.
+      const contender = tools({}, shared);
+      const [train, dinner] = batch.events;
+      await contender.call('calendar_create_events', { events: [dinner, { ...train, subject: 'Rephrased Training' }] });
+      await contender.call('calendar_create_event', dinner!);
+      expect(writes(contender.calls)).toHaveLength(0);
+    } finally {
+      resume.resolve();
+      successorResume.resolve();
+    }
+    const outcomes = await Promise.all([original, retry]);
+    expect(outcomes[order === 'before' ? 1 : 0]).toMatchObject({ result: { status: 'completed' } });
+    expect([writes(first.calls).length, writes(second.calls).length]).toEqual(order === 'before' ? [0, 2] : [2, 0]);
+    const replay = tools({}, shared);
+    expect(await replay.call('calendar_create_events', batch)).toMatchObject({ result: { replayed: true, status: 'completed' } });
+    expect(writes(replay.calls)).toHaveLength(0);
+  });
+
+  it.each(['{}', '{"owner":"5b0e7a11-3c2d-4f10-9a01-000000000001"}'])(
+    'never supersedes an ambiguous marker %s without a surviving reservation or event row', async marker => {
+      const values = new Map<string, string>();
+      const shared = sqlStore(() => false, values);
+      await tools({}, shared).call('calendar_create_events', batch);
+      const key = [...values.keys()].find(name => name.startsWith('google.batch.'))!;
+      values.clear();
+      values.set(key, marker);
+      for (let restart = 0; restart < 2; restart++) {
+        const retry = tools({}, shared);
+        expect(await retry.call('calendar_create_events', batch)).toMatchObject({
+          result: { replayed: true, items: [{ status: 'unverified' }, { status: 'not_attempted' }] },
+        });
+        await retry.call('calendar_create_event', batch.events[1]!);
+        expect(writes(retry.calls)).toHaveLength(0);
+        expect(values.get(key)).toBe(marker);
+      }
+    });
+
   it('reserves the whole request before target reads even when another worker rewrites and reverses the batch', async () => {
     const shared = sqlStore();
     const claimed = Promise.withResolvers<void>();
@@ -1071,7 +1189,7 @@ describe('repeating a write', () => {
     const first = tools({ fail: item => item.method === 'POST' ? new GoogleApiError('uncertain') : undefined }, {
       ...shared, async compareAndWriteInternal(key, expected, value, guards) {
         const result = await shared.compareAndWriteInternal!(key, expected, value, guards);
-        if (key.startsWith('google.batch.') && value === '{}') crash = new Map(values);
+        if (key.startsWith('google.write.') && result.ok) crash = new Map(values);
         return result;
       },
     });
