@@ -868,6 +868,17 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
               AND lease_until > @now;`);
         return rowsAffected[0] === 1;
       },
+      async ownsRun(id, generation, now) {
+        const { recordset } = await pool.request()
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('id', sql.UniqueIdentifier, id)
+          .input('generation', sql.BigInt, generation)
+          .input('now', sql.DateTime2, now)
+          .query(`SELECT 1 AS held FROM dbo.proactive_runs
+            WHERE owner_object_id = @owner AND id = @id AND status = N'running' AND claim_generation = @generation
+              AND lease_until > @now;`);
+        return recordset.length === 1;
+      },
       async heartbeat(id, generation, now) {
         const { rowsAffected } = await pool.request()
           .input('owner', sql.UniqueIdentifier, owner)

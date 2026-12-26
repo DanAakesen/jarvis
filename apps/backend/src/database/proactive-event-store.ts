@@ -913,10 +913,11 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       }]));
     },
 
-    async explain({ eventId, since, limit }) {
+    async explain({ eventId, since, limit, reconciliation }) {
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner).input('limit', sql.Int, limit)
         .input('id', sql.UniqueIdentifier, eventId ?? null).input('since', sql.DateTime2, since ?? null)
+        .input('reconciliation', sql.Bit, reconciliation ?? false)
         .query<{
           id: string; source: string; kind: string; occurred_at: Date | string; received_at: Date | string; processed_at: Date | string | null;
           outcome: string | null; priority_context: string | null; priority_score: number | null; priority_reasons: string | null;
@@ -929,6 +930,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             signal_subject_at, signal_owner_direct, signal_importance, signal_group, attempts
           FROM dbo.proactive_events
           WHERE owner_object_id = @owner AND (@id IS NULL OR id = @id) AND (@since IS NULL OR received_at >= @since)
+            AND (@reconciliation = 0 OR outcome = N'legacy effect needs reconciliation')
           ORDER BY received_at DESC, id;`);
       return recordset.map((row): EventPriorityRecord => ({
         occurredAt: date(row.occurred_at), id: row.id.toLowerCase(), source: row.source, kind: row.kind, receivedAt: date(row.received_at),

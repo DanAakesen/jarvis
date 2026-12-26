@@ -693,9 +693,10 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       // Ratings of messages are kept in SQL only.
       return new Map([...stats].map(([key, { sent, quiet }]) => [key, { sent, quiet, useful: 0, wrong: 0 }]));
     },
-    async explain({ eventId, since, limit }) {
+    async explain({ eventId, since, limit, reconciliation }) {
       return [...rows.values()]
-        .filter((row) => eventId ? row.id === eventId : !since || row.receivedAt >= since)
+        .filter(row => (!eventId || row.id === eventId) && (!since || row.receivedAt >= since)
+          && (!reconciliation || row.outcome === 'legacy effect needs reconciliation'))
         .sort((left, right) => right.receivedAt.getTime() - left.receivedAt.getTime())
         .slice(0, limit)
         .map((row): EventPriorityRecord => ({

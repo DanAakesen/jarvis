@@ -642,7 +642,8 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       const limitValue = query.limit ?? '20';
       const limit = typeof limitValue === 'string' && /^\d+$/u.test(limitValue) ? Number(limitValue) : Number.NaN;
       const since = typeof query.since === 'string' ? new Date(query.since) : undefined;
-      if (Object.keys(query).some((key) => !['id', 'since', 'limit'].includes(key)) ||
+      if (Object.keys(query).some((key) => !['id', 'since', 'limit', 'reconciliation'].includes(key)) ||
+          (query.reconciliation !== undefined && query.reconciliation !== 'required') ||
           !Number.isInteger(limit) || limit < 1 || limit > 100 ||
           (query.id !== undefined && (typeof query.id !== 'string' || !uuidPattern.test(query.id))) ||
           (query.since !== undefined && (since === undefined || Number.isNaN(since.getTime())))) {
@@ -650,6 +651,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       }
       return {
         events: await options.explainEvents({
+          ...(query.reconciliation ? { reconciliation: true } : {}),
           limit, ...(typeof query.id === 'string' ? { eventId: query.id.toLowerCase() } : {}),
           ...(since ? { since } : {}),
         }),

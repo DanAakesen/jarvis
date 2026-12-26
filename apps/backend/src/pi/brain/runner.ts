@@ -102,10 +102,10 @@ const RECHECK_MS = 250;
 const pause = (attempt: number) => new Promise<void>((resolve) => { setTimeout(resolve, RECHECK_MS * attempt); });
 
 /**
- * Whether a run may still act. A "no" the stores give is final. When they cannot answer they are asked again, and while they
- * stay silent the run goes on only if what it last confirmed cannot have run out.
+ * A negative answer is final. Lost responses are retried with the same identity.
+ * Time remaining on an earlier lease cannot prove that a revocable claim still exists.
  */
-function holding(check: () => Promise<boolean>, provable: () => boolean, signal: AbortSignal): () => Promise<boolean> {
+function holding(check: () => Promise<boolean>, signal: AbortSignal): () => Promise<boolean> {
   let lost = false;
   return async () => {
     for (let attempt = 1; ; attempt += 1) {
@@ -116,7 +116,7 @@ function holding(check: () => Promise<boolean>, provable: () => boolean, signal:
         return !lost && !signal.aborted;
       } catch {
         if (lost || signal.aborted) return false;
-        if (attempt > RECHECKS) return provable();
+        if (attempt > RECHECKS) return false;
         await pause(attempt);
       }
     }
@@ -408,7 +408,7 @@ export function createBrain(options: BrainOptions) {
   /** A claim that ran out belongs to a later worker, which does that work itself. */
   let serverRoute: () => Promise<boolean> = async () => false;
   function pinEffects(pin: BrainRoutePin, signal: AbortSignal) {
-    const onRoute = holding(() => route.holds(pin), () => false, signal);
+    const onRoute = holding(() => route.holds(pin), signal);
     serverRoute = onRoute;
     const claims = queue;
     const settle = claims.settle;
@@ -427,7 +427,7 @@ export function createBrain(options: BrainOptions) {
     const renew = holding(async () => {
       await claims.renew(now(), LEASE_MS);
       return claims.held(events, now());
-    }, () => claims.held(events, now()), AbortSignal.timeout(diagnosticReadMs));
+    }, AbortSignal.timeout(diagnosticReadMs));
     const held = await renew() && await serverRoute() && claims.held(events, now());
     if (!held) log('warn', { reason: 'claim_lost', events: events.length });
     return held;
@@ -660,9 +660,12 @@ export function createBrain(options: BrainOptions) {
    * `direct`: a wake without an answer from PI's own model leaves its changes queued, and unjudged ones are never closed.
    */
   async function settleWake(events: readonly QueuedEvent[], outcome: PiBrainRunResult, runId: string, at: Date, succeeded = outcome.ok,
-    routeLost = false, direct = false) {
+    routeLost = false, direct = false, interrupted = false) {
     // A claim that ran out during the wake stays lost, and what PI left undecided under it is judged again.
-    await queue.renew(now(), LEASE_MS).catch(() => undefined);
+    const verified = await holding(async () => {
+      await queue.renew(now(), LEASE_MS);
+      return true;
+    }, AbortSignal.timeout(diagnosticReadMs))();
     const { run } = outcome;
     const { quiet } = wakeDecisions(succeeded ? outcome.text : '');
     // A failed wake's closing statement counts only as an explicit per-event quiet judgement of an X post whose text this wake gave
@@ -707,7 +710,7 @@ export function createBrain(options: BrainOptions) {
       else if (run.inboxEventIds?.includes(id)) finish(backgroundOutreachReceipt('quiet', 'inbox_only'));
       else if (!missingRead && !run.incomplete?.has(id) && told.has(id)) finish(digest ? 'digest sent outreach' : backgroundOutreachReceipt('sent'));
       else if (run.previouslyTold?.has(id)) finish(backgroundOutreachReceipt('quiet', 'covered'));
-      else if (routeLost || !queue.held([event], now())) released.push(id);
+      else if (interrupted || !verified || routeLost || !queue.held([event], now())) released.push(id);
       else if (unsaved && event.kind !== 'action.resume') {
         returning.push({ event, held: { reason: unsaved.reason, ...(unsaved.code ? { code: unsaved.code } : {}) } });
       } else if (run.reconciliationRequired?.has(id) && !refusal) {
@@ -1497,8 +1500,13 @@ export function createBrain(options: BrainOptions) {
     const lease = holding(async () => {
       await claims.renew(now(), LEASE_MS);
       return claims.held(survivors, now());
-    }, () => survivors.length > 0 && claims.held(survivors, now()), signal);
-    const holdsLease = async () => await lease() && await onRoute() && claims.held(survivors, now());
+    }, signal);
+    let interrupted = false;
+    const holdsLease = async () => {
+      const current = await lease() && await onRoute() && claims.held(survivors, now());
+      if (!current) interrupted = true;
+      return current;
+    };
     const abandon = async (reserved: boolean): Promise<RanTick> => {
       const sameRoute = await onRoute();
       const at = now();
@@ -1600,7 +1608,7 @@ export function createBrain(options: BrainOptions) {
     if (!routeLost && await holdsLease()) await watches?.afterRun({ runId, costDkk: outcome.costDkk, events: survivors.length, run: outcome.run, due: extra.due }, signal)
       .catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
     countDirect(pin.route, outcome.ok);
-    await settleWake(survivors, outcome, runId, at, outcome.ok, routeLost, direct);
+    await settleWake(survivors, outcome, runId, at, outcome.ok, routeLost, direct, interrupted);
     const record: DecisionRecord = {
       runId, at, events: survivors, extra: [...extra.lines, ...priorityEvidence.map(evidence =>
         'Current priority revision supplied: ' + evidence.ref)], result: outcome, errorMessage: outcome.error?.code,
@@ -1705,11 +1713,17 @@ export function createBrain(options: BrainOptions) {
     // Each effect also renews this look's run and claims; once either is gone, this one starts nothing more.
     const provable = () => hold.until() - CLAIM_MARGIN_MS > now().getTime() && claims.held(folded, now());
     const lease = holding(async () => {
-      if (!await hold.beat()) return false;
+      // A lost heartbeat can be checked independently by generation. Still renew every folded event.
+      if (!await hold.beat().catch(() => proactive.runs.ownsRun(claim.run.id, claim.generation, now()))) return false;
       await claims.renew(now(), LEASE_MS);
       return claims.held(folded, now());
-    }, provable, signal);
-    const holdsLease = async () => await lease() && await onRoute() && provable();
+    }, signal);
+    let interrupted = false;
+    const holdsLease = async () => {
+      const current = await lease() && await onRoute() && provable();
+      if (!current) interrupted = true;
+      return current;
+    };
     const lostTo = async (): Promise<BrainLogReason> => await onRoute() ? 'claim_lost' : signal.aborted ? 'aborted' : 'route_changed';
     // Before the wake nothing has happened: a look that lost its claim or its route gives everything back and frees its slot.
     const abandon = async (reserved: boolean): Promise<ScheduledRunResult> => {
@@ -1755,7 +1769,7 @@ export function createBrain(options: BrainOptions) {
     const feedback = await feedbackForWake(signal);
     if (!await holdsLease()) return abandon(true);
     // A restart may free a preparing slot only until this generation commits its intent to invoke the model.
-    if (sweep && !await holding(() => proactive.runs.beginWake(claim.run.id, claim.generation, now()), () => false, signal)()) {
+    if (sweep && !await holding(() => proactive.runs.beginWake(claim.run.id, claim.generation, now()), signal)()) {
       return abandon(true);
     }
     const outcome = await options.gateway.runBrain({
@@ -1928,7 +1942,7 @@ export function createBrain(options: BrainOptions) {
     const failedReason: BrainLogReason = signal.aborted ? 'aborted' : morningFailure ?? (routeLost ? 'route_changed' : undefined) ??
       outcome.error?.code ?? (outcome.outcome === 'ok' ? 'failed' : outcome.outcome);
     countDirect(pin.route, outcome.ok);
-    if (folded.length) await settleWake(folded, outcome, claim.run.id, at, succeeded, routeLost, pin.route === 'direct');
+    if (folded.length) await settleWake(folded, outcome, claim.run.id, at, succeeded, routeLost, pin.route === 'direct', interrupted);
     // As on the tick path: a ledger write that fails is logged, it does not turn a wake that happened into a failed run.
     await options.proactive.spend.record({
       runId: claim.run.id,

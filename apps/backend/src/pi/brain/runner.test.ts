@@ -207,10 +207,10 @@ async function durableDoor(
     close: () => app.close(),
     /** One wake of the run `runId` renames the meeting through the door, for the claimed changes `sources`. */
     async rename(
-      runId: string, text: string, holdsLease?: () => Promise<boolean>, sources?: readonly string[],
+      runId: string, text: string, holdsLease?: () => Promise<boolean>, sources?: readonly string[], wake?: import('../turns.js').PiBrainRun,
     ): Promise<{ outcome?: string; result?: { refused?: string } }> {
       const grant = registry.open({ ownerObjectId: owner, sessionId: '', messageId: '', signal: signal(),
-        brain: { runId, sent: [], wrote: [], looked: [], actions: [], holdsLease, ...(sources ? { sources } : {}) } });
+        brain: wake ?? { runId, sent: [], wrote: [], looked: [], actions: [], holdsLease, ...(sources ? { sources } : {}) } });
       grant.discovered.add('calendar_update_event');
       const response = await app.inject({
         method: 'POST', url: '/pi/mcp', remoteAddress: '10.0.0.9',
@@ -930,6 +930,88 @@ describe('autonomous durable action receipts', () => {
     await afterRestart.brain.start();
     expect(afterRestart.pushes).toHaveLength(0);
     expect(sentToDan(t)).toHaveLength(1);
+  });
+
+  it.each(['cancel', 'supersede', 'lost replies', 'offline', 'unknown', 'one reply', 'normal'])(
+    'checks current authority after write-ahead (%s)', async mode => {
+      const receipts = memoryActionReceipts(owner);
+      const write = vi.fn();
+      const door = await durableDoor(receipts, write);
+      const allowed = mode === 'normal' || mode === 'one reply';
+      const t = setup({ receipts, decide: async ({ run }) => {
+        const save = receipts.record.bind(receipts);
+        vi.spyOn(receipts, 'record').mockImplementationOnce(async input => {
+          const result = await save(input);
+          t.advance(5);
+          if (mode === 'supersede') await t.queue.enqueue({ ...failedReminder, summary: 'Superseded' }, t.now());
+          else if (!allowed && mode !== 'unknown') await t.queue.cancel(failedReminder.dedupeKey, t.now(), 'cancelled');
+          const renew = t.queue.renewClaims.bind(t.queue);
+          let calls = 0;
+          vi.spyOn(t.queue, 'renewClaims').mockImplementation(async (...args) => {
+            calls += 1;
+            if (calls <= 3 && (mode === 'offline' || mode === 'unknown')) throw new Error('unavailable');
+            const renewed = await renew(...args);
+            if (calls <= (mode === 'lost replies' ? 3 : mode === 'one reply' ? 1 : 0)) throw new Error('reply lost');
+            return renewed;
+          });
+          return result;
+        });
+        const response = await door.rename(run.runId, 'Weekly sync', run.holdsLease, run.sources);
+        expect(response.outcome).toBe(allowed ? 'ok' : 'refused');
+        return { text: '{}' };
+      } });
+      try {
+        await t.enqueue(failedReminder);
+        await t.tick();
+        expect(write).toHaveBeenCalledTimes(allowed ? 1 : 0);
+        if (!allowed) {
+          expect(receipts.pending()).toEqual([]);
+          expect(sentToDan(t)).toEqual([]);
+        }
+        if (mode === 'unknown') expect(await t.queue.explain({ limit: 1 })).toMatchObject([{ attempts: 0, processedAt: null }]);
+      } finally { await door.close(); }
+    });
+
+  it.each([true, false])('only holds possible sources of an unlinked old write (B deferred at write time: %s)', async deferred => {
+    const at = (offset: number) => new Date(Date.parse('2026-11-16T10:00:00Z') + offset);
+    const queue = createMemoryEventQueueStore();
+    const proactive = createMemoryProactiveStore(owner);
+    const input = { ...event(905), ...(deferred ? { notBeforeAt: at(-1000) } : {}) };
+    const a = (await queue.enqueue(event(904), at(-120000))).id;
+    const b = (await queue.enqueue(input, at(-119000))).id;
+    const claims = holdingClaims(queue);
+    const possible = (await claims.claim(at(-61000), 10, 360000)).map(row => row.id);
+    expect(new Set(possible)).toEqual(new Set(deferred ? [a] : [a, b]));
+    await claims.retryLater(possible, at(-500), 'deferred');
+    const received = new Map([[a, at(-120000)], [b, at(-119000)]]);
+    let clock = at(-60000);
+    const receipts = memoryActionReceipts(owner, () => clock, received, deferred ? new Map([[b, at(-1000)]]) : undefined);
+    const old = receiptFor(88, 89, { tool: 'calendar_update_event', certainty: 'unconfirmed', confirmation: 'Could not verify the rename.' });
+    await receipts.record(old);
+    await receipts.ready(owner, old.runId);
+    const write = vi.fn();
+    const door = await durableDoor(receipts, write);
+    const conversations = memoryConversations({ receipts });
+    try {
+      for (const hours of [0, 1, 25]) {
+        clock = at(hours * 3600000);
+        const t = setup({ queue, proactive, receipts, conversations, start: clock.toISOString(), decide: async ({ run }) => {
+          await door.rename(run.runId, 'Rename meeting B', undefined, undefined, run);
+          if (!hours) expect(run.reconciliationRequired).toEqual(new Set(possible));
+          return { text: hours ? JSON.stringify({ quiet: { [b]: 'no_action' } }) : '{}' };
+        } });
+        await t.ready;
+        await t.brain.start();
+        t.brain.wake();
+        await t.tick();
+        if (hours === 25) expect(t.gateway.wakes).toHaveLength(0);
+        expect((await queue.enqueue(input, clock)).inserted).toBe(false);
+      }
+      expect(write).toHaveBeenCalledTimes(deferred ? 1 : 0);
+      const rows = await queue.explain({ limit: 2 });
+      expect(new Set(rows.filter(row => row.outcome === 'legacy effect needs reconciliation').map(row => row.id))).toEqual(new Set(possible));
+      expect(rows.every(row => row.processedAt)).toBe(true);
+    } finally { await door.close(); }
   });
 
   it('quarantines only an ambiguous old effect and never pays to retry it across restarts', async () => {

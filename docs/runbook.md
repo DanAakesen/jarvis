@@ -99,11 +99,12 @@ FROM dbo.proactive_events WHERE processed_at IS NULL;
 SELECT certainty, IIF(message_id IS NULL, 0, 1) AS delivered, COUNT_BIG(*) AS receipts,
   COUNT_BIG(CASE WHEN lease_until > @now THEN 1 END) AS live_delivery_claims,
   COUNT_BIG(CASE WHEN source_event_id IS NULL THEN 1 END) AS missing_source
-FROM dbo.pi_action_receipts
+FROM dbo.pi_action_receipts AS r
 WHERE certainty <> 'failed' AND (message_id IS NULL OR certainty = 'unconfirmed' OR EXISTS (
-  SELECT 1 FROM dbo.proactive_events e WHERE e.owner_object_id = pi_action_receipts.owner_object_id
-    AND e.processed_at IS NULL AND (e.id = pi_action_receipts.source_event_id
-      OR (pi_action_receipts.source_event_id IS NULL AND e.received_at <= pi_action_receipts.created_at))))
+  SELECT 1 FROM dbo.proactive_events e WHERE e.owner_object_id = r.owner_object_id
+    AND e.processed_at IS NULL AND (e.id = r.source_event_id
+      OR (r.source_event_id IS NULL AND e.received_at <= r.created_at
+        AND (e.not_before_at IS NULL OR e.not_before_at <= r.created_at)))))
 GROUP BY certainty, IIF(message_id IS NULL, 0, 1);
 ```
 
@@ -127,6 +128,8 @@ node dist/pi/brain/route-cli.js status
 ```
 
 The command pauses new claims, waits for the shared worker including Inbox and reflection, running looks and event leases, then rechecks the saved value, deployment, effort, pricing, Responses and Chat Completions capability before the guarded write. Require success and readback of the new route and epoch. After any lost response, inspect status first. On a pause, rerun toward the target to finish or toward its source to cancel. A conflicting command must reread state. A blocked or stale command is never evidence of a switch.
+
+Use the owner-only `GET /proactive/events/explain?reconciliation=required` for ambiguous event IDs, sources and times. Check the receipt in Chat and compare the actual source record before correcting only a verified omission in Chat. The closed event remains as historical evidence. Re-enqueuing the identical input cannot restart it. For an older receipt with no source ID, the event must have arrived and reached its earliest possible claim time by receipt creation. A later retry deadline or zero attempts cannot rule it out.
 
 Confirm one owner, one briefing and one Inbox review. A pending greeting review can resume without resending the message. Investigate a `started` review before any retry. Verify actual served deployment and usage for screening, wake, reflection and Inbox, plus a managed Chat turn on the same conversation. Change PI from one client and verify Chat is unchanged on the other, then reverse roles and repeat after restart. Separate message storage, outbox acceptance and phone delivery. Stop on duplicates, missing work, wrong serving model or unsupported pricing.
 

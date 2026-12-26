@@ -135,7 +135,8 @@ const matchQuery = `SELECT CONVERT(varchar(36), id) AS id, certainty, confirmati
         SELECT LOWER(CONVERT(varchar(36), e.id)) AS id FROM OPENJSON(@sources) AS wanted
         INNER JOIN dbo.proactive_events AS e ON e.id = TRY_CONVERT(uniqueidentifier, wanted.value)
         WHERE e.owner_object_id = @owner AND e.processed_at IS NULL
-          AND (e.id = receipt.source_event_id OR (receipt.source_event_id IS NULL AND e.received_at <= receipt.created_at))
+          AND (e.id = receipt.source_event_id OR (receipt.source_event_id IS NULL AND e.received_at <= receipt.created_at
+            AND (e.not_before_at IS NULL OR e.not_before_at <= receipt.created_at)))
         FOR JSON PATH
       ) END AS legacy_refs,
       CASE WHEN run_id = @run OR EXISTS (SELECT 1 FROM OPENJSON(source_events) AS stored

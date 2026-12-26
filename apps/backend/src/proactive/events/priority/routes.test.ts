@@ -42,6 +42,23 @@ const patch = (app: Awaited<ReturnType<typeof build>>['app'], payload: unknown) 
   app.inject({ method: 'PATCH', url: '/proactive/settings', payload: payload as Record<string, unknown> });
 
 describe('priorities policy over the settings API', () => {
+  it('surfaces unresolved effects to the owner without retrying or claiming delivery', async () => {
+    const { app, queue } = await build();
+    const input = { source: 'calendar', kind: 'calendar.changed', dedupeKey: 'one', summary: 'Private meeting', occurredAt: NOW };
+    const { id } = await queue.enqueue(input, NOW);
+    await queue.settle([{ id, outcome: 'legacy effect needs reconciliation', reopenable: false }], NOW);
+    await queue.enqueue({ ...input, dedupeKey: 'two' }, new Date(+NOW + 1));
+    const url = '/proactive/events/explain?reconciliation=required&limit=1';
+    const result = await app.inject({ method: 'GET', url });
+    expect(result.json().events).toMatchObject([{ id, deliveryConfirmed: false, why: expect.stringContaining('Check the original record') }]);
+    expect(result.body).not.toContain(input.summary);
+    expect((await queue.enqueue(input, NOW)).inserted).toBe(false);
+    await app.close();
+    const outsider = await build('99999999-9999-4999-8999-999999999999');
+    expect((await outsider.app.inject({ method: 'GET', url })).statusCode).toBe(403);
+    await outsider.app.close();
+  });
+
   it('rejects retired writes, including mixed patches, with no partial changes', async () => {
     const { app, store } = await build();
     const before = await store.settings.read();

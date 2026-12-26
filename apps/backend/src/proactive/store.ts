@@ -137,6 +137,8 @@ export interface ProactiveRunsStore {
   beginWake(id: string, generation: number, now: Date): Promise<boolean>;
   /** Extends a live lease only. An expired run counts as finished everywhere, so its holder cannot revive it. */
   heartbeat(id: string, generation: number, now: Date): Promise<boolean>;
+  /** Read back a scheduled claim after losing a heartbeat response. */
+  ownsRun(id: string, generation: number, now: Date): Promise<boolean>;
   /**
    * Ends a running claim. `done` once the lease has run out is stored as `failed`/`claim_lost` and returns false.
    * `freeReclaimed`: the run did nothing, so its release also lands after another process closed the run-out lease.
@@ -539,6 +541,10 @@ export function createMemoryProactiveStore(
         if (!run) return false;
         run.reason = null;
         return true;
+      },
+      async ownsRun(id, generation, now) {
+        return runs.some(run => run.id === id && run.generation === generation && run.status === 'running' &&
+          run.leaseUntil > now.getTime());
       },
       async heartbeat(id, generation, now) {
         const run = runs.find((entry) => entry.id === id && entry.status === 'running' && entry.generation === generation &&

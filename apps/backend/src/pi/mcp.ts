@@ -835,7 +835,7 @@ export function createPiMcpRoutes(options: {
       if (written && 'refusal' in written) return refused(grant, name, written.refusal);
       const ahead = written;
       // Storing the write-ahead takes time, so the claim is checked again before anything is sent.
-      const moved = ahead ? await claimLost(grant, name) : undefined;
+      const moved = remoteEffect !== 'read' ? await claimLost(grant, name) : undefined;
       if (moved) {
         await ahead?.discard();
         return moved;
@@ -1174,6 +1174,8 @@ export function createPiMcpRoutes(options: {
         try {
           if (job && grant.brain) {
             if (!grant.brain.startJob || !options.actionReceipts) return failed(false);
+            const lost = await claimLost(grant, tool.name);
+            if (lost) return lost;
             complete = await grant.brain.startJob(job);
             if (job.eventRef) (grant.brain.incomplete ??= new Set()).add(job.eventRef);
           }
@@ -1185,7 +1187,7 @@ export function createPiMcpRoutes(options: {
         if (written && 'refusal' in written) return refused(grant, tool.name, written.refusal);
         const ahead = written;
         // Storing the write-ahead takes time, so the claim is checked again before dispatch. A job keeps its resume handle.
-        const moved = ahead ? await claimLost(grant, tool.name) : undefined;
+        const moved = effect !== 'read' ? await claimLost(grant, tool.name) : undefined;
         if (moved) {
           await ahead?.discard();
           return moved;

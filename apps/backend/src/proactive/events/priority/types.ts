@@ -140,6 +140,7 @@ export interface EventPriorityRecord {
 }
 
 export interface EventExplainQuery {
+  readonly reconciliation?: boolean;
   readonly eventId?: string | undefined;
   readonly since?: Date | undefined;
   readonly limit: number;
