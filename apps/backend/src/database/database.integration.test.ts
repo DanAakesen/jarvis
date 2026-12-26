@@ -783,10 +783,16 @@ describe('real SQL Server migration contract', () => {
     }
   });
 
+  const readMigration = (path: string) => readFile(new URL('../../../../db/migrations/' + path, import.meta.url), 'utf8');
+  const runMigrations = [
+    '0054_proactive_push.sql',
+    '0055_proactive_foundation.sql',
+    '0145_proactive_schedule.sql',
+    '0169_pi_run_review.sql',
+  ];
+
   it('fails only an expired proactive run lease at startup and fences out the old holder', async () => {
-    const files = ['0054_proactive_push.sql', '0055_proactive_foundation.sql', '0145_proactive_schedule.sql'];
-    const migration = (path: string) => readFile(new URL('../../../../db/migrations/' + path, import.meta.url), 'utf8');
-    for (const file of files) await pool.request().batch(await migration(file));
+    for (const file of runMigrations) await pool.request().batch(await readMigration(file));
     try {
       const owner = randomUUID();
       const at = new Date('2026-11-15T07:00:00.000Z');
@@ -805,14 +811,12 @@ describe('real SQL Server migration contract', () => {
     } finally {
       // 0145 cannot be rolled back while a run has one of its slot names.
       await pool.request().batch('DELETE dbo.proactive_runs;');
-      for (const file of [...files].reverse()) await pool.request().batch(await migration('down/' + file));
+      for (const file of [...runMigrations].reverse()) await pool.request().batch(await readMigration('down/' + file));
     }
   });
 
   it('finishes a run past its lease as lost, and frees a reclaimed one only for the holder that did nothing', async () => {
-    const files = ['0054_proactive_push.sql', '0055_proactive_foundation.sql', '0145_proactive_schedule.sql'];
-    const migration = (path: string) => readFile(new URL('../../../../db/migrations/' + path, import.meta.url), 'utf8');
-    for (const file of files) await pool.request().batch(await migration(file));
+    for (const file of runMigrations) await pool.request().batch(await readMigration(file));
     try {
       const at = new Date('2026-11-17T06:00:00.000Z');
       const after = (minutes: number) => new Date(at.getTime() + minutes * 60_000);
@@ -839,14 +843,12 @@ describe('real SQL Server migration contract', () => {
       expect(await release(true)).toBe(false);
     } finally {
       await pool.request().batch('DELETE dbo.proactive_runs;');
-      for (const file of [...files].reverse()) await pool.request().batch(await migration('down/' + file));
+      for (const file of [...runMigrations].reverse()) await pool.request().batch(await readMigration('down/' + file));
     }
   });
 
   it('reopens a released proactive slot on its one row, fences the old holder and counts no released manual run', async () => {
-    const files = ['0054_proactive_push.sql', '0055_proactive_foundation.sql', '0145_proactive_schedule.sql'];
-    const migration = (path: string) => readFile(new URL('../../../../db/migrations/' + path, import.meta.url), 'utf8');
-    for (const file of files) await pool.request().batch(await migration(file));
+    for (const file of runMigrations) await pool.request().batch(await readMigration(file));
     try {
       const owner = randomUUID();
       const at = new Date('2026-11-16T17:00:00.000Z');
@@ -872,7 +874,7 @@ describe('real SQL Server migration contract', () => {
       expect(await runs.countManualSince(at)).toBe(1);
     } finally {
       await pool.request().batch('DELETE dbo.proactive_runs;');
-      for (const file of [...files].reverse()) await pool.request().batch(await migration('down/' + file));
+      for (const file of [...runMigrations].reverse()) await pool.request().batch(await readMigration('down/' + file));
     }
   });
 
@@ -1427,9 +1429,6 @@ describe('real SQL Server migration contract', () => {
       const priorityDown = await readFile(new URL('../../../../db/migrations/down/0131_pi_event_priority.sql', import.meta.url), 'utf8');
       await pool.request().batch(proactiveSchema);
       await pool.request().batch(foundationSchema);
-      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0169_pi_run_review.sql', import.meta.url), 'utf8'));
-      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0166_pi_cache_usage.sql', import.meta.url), 'utf8'));
-      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0168_pi_spend_cap.sql', import.meta.url), 'utf8'));
       await pool.request().batch(preferencesSchema);
       await pool.request().batch(eventsSchema);
       await pool.request().batch(schema);
@@ -1437,8 +1436,6 @@ describe('real SQL Server migration contract', () => {
       await pool.request().batch(watchSchema);
       await pool.request().batch(situationSchema);
       await pool.request().batch(integritySchema);
-      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0165_pi_inbox_review.sql', import.meta.url), 'utf8'));
-      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0167_pi_inbox_review_claim.sql', import.meta.url), 'utf8'));
       await pool.request().batch(outboxSchema);
       await pool.request().batch(reviewSchema);
       await pool.request().batch(generationSchema);
@@ -1456,7 +1453,20 @@ describe('real SQL Server migration contract', () => {
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0146_proactive_daily_limits.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0149_home_briefing.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0151_home_briefing_generation.sql', import.meta.url), 'utf8'));
-      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0170_pi_spend_pending.sql', import.meta.url), 'utf8'));
+      // Keep pi_worker in place until the claim format rollback has checked for active workers.
+      const piMigrations = [
+        '0161_pi_action_operation.sql',
+        '0162_event_claim_identity.sql',
+        '0163_pi_worker.sql',
+        '0164_event_claim_deadline.sql',
+        '0165_pi_inbox_review.sql',
+        '0166_pi_cache_usage.sql',
+        '0167_pi_inbox_review_claim.sql',
+        '0168_pi_spend_cap.sql',
+        '0169_pi_run_review.sql',
+        '0170_pi_spend_pending.sql',
+      ];
+      for (const file of piMigrations) await pool.request().batch(await readMigration(file));
       const signal = new AbortController().signal;
       const store = createPiStore(pool);
       const owner = randomUUID();
@@ -2883,8 +2893,7 @@ describe('real SQL Server migration contract', () => {
         await pool.request().batch(
           "DELETE FROM dbo.proactive_spend WHERE kind = 'home'; DELETE FROM dbo.home_briefing_settings;");
         await pool.request().batch('DELETE FROM dbo.pi_situation_ref_authority;');
-        await rollback('0170', await readFile(new URL('../../../../db/migrations/down/0170_pi_spend_pending.sql', import.meta.url), 'utf8'));
-        await rollback('0169', await readFile(new URL('../../../../db/migrations/down/0169_pi_run_review.sql', import.meta.url), 'utf8'));
+        for (const file of [...piMigrations].reverse()) await rollback(file, await readMigration('down/' + file));
         await rollback('0151', await readFile(new URL('../../../../db/migrations/down/0151_home_briefing_generation.sql', import.meta.url), 'utf8'));
         await rollback('0149', await readFile(new URL('../../../../db/migrations/down/0149_home_briefing.sql', import.meta.url), 'utf8'));
         await rollback('0146', await readFile(new URL('../../../../db/migrations/down/0146_proactive_daily_limits.sql', import.meta.url), 'utf8'));
@@ -2900,8 +2909,6 @@ describe('real SQL Server migration contract', () => {
         await rollback('0100', generationDown);
         await rollback('0099', reviewDown);
         await rollback('0098', outboxDown);
-        await pool.request().batch(await readFile(new URL('../../../../db/migrations/down/0167_pi_inbox_review_claim.sql', import.meta.url), 'utf8'));
-        await pool.request().batch(await readFile(new URL('../../../../db/migrations/down/0165_pi_inbox_review.sql', import.meta.url), 'utf8'));
         await rollback('0097', integrityDown);
         await rollback('0090', situationDown);
         await rollback('watch', watchDown);
