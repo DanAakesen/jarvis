@@ -2042,7 +2042,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       }
       // A completed HTTP response can contain just a tool call and its progress note. Its
       // recorded receipt still belongs to Dan even when the model never writes the answer.
-      if (grant.receipts.length && !retainedReply && !segment.trim()) {
+      // Even long pre-tool text retained in the stream cannot answer a later partial booking.
+      if (grant.receipts.length && !segment.trim() && (!retainedReply || hasItemizedBooking(grant.receipts))) {
         if (!visualIsTheAnswer(grant)) throw new PiGatewayError('pi_failed', 'no_reply', { detail: 'no_final_reply' });
         try { input.onVisualAnswer?.(); } catch { /* Observing the turn never changes it. */ }
       }

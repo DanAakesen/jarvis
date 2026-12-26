@@ -29,6 +29,7 @@ type Order = 'read first' | 'booking first';
 
 interface Scenario {
   completion?: string;
+  progress?: number;
   silent?: boolean;
   lateTranscript?: string;
   readback?: string;
@@ -128,12 +129,23 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
   const completion = scenario.completion;
   const stream = completion && order === 'booking first'
     ? [...batch, { say: 'Begge aftaler er oprettet.' }, ...summary] : script;
-  world.foundry.enqueue({ steps: [...stream, { say: completion ?? 'Begge aftaler er oprettet.' }],
+  if (scenario.progress) {
+    world.foundry.enqueue({ steps: [
+      { say: 'Jeg undersøger kalenderen. '.repeat(60).slice(0, scenario.progress) }, ...stream,
+      ...(scenario.progress === 501 ? [] : [{ say: '  ' }]),
+    ] });
+  } else world.foundry.enqueue({ steps: [...stream, { say: completion ?? 'Begge aftaler er oprettet.' }],
     ...(completion ? {} : { failWith: scenario.silent || scenario.save ? 'server_error' : 'rate_limit_exceeded' }) });
   let delivered: string | undefined;
   if (mode === 'chat') {
     const turn = await world.chat.turn(request);
     const again = await world.chat.reattach(turn.sessionId, world.store.messages[0]!.id);
+    if (scenario.progress) {
+      for (const result of [turn, again]) {
+        expect(result.events.filter(event => event.name === 'done').map(event => event.data.text))
+          .toEqual([expect.stringContaining('1 er uafklaret (Middag).')]);
+      }
+    }
     if (completion) {
       delivered = turn.events.filter(event => event.name === 'delta').map(event => event.data.text).join('');
       for (const result of [turn, again]) {
@@ -256,10 +268,11 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
   }
   expect(messages).toHaveLength(2);
   const answer = messages[1]!.text;
-  if (completion) {
+  if (completion || scenario.progress) {
     expect(messages[1]!.replyToTurnId).toBe(messages[0]!.id);
-    expect(world.taps.flatMap(tap => tap.chunks)).toEqual([answer]);
-    if (mode !== 'typed') expect(delivered).toBe(answer);
+    if (completion) expect(world.taps.flatMap(tap => tap.chunks)).toEqual([answer]);
+    if (mode !== 'typed' && mode !== 'chat') expect(delivered).toBe(answer);
+    if (mode === 'chat' && completion) expect(delivered).toBe(answer);
     const source = mode === 'chat' ? 'chat' : 'voice';
     for (const title of ['Træning', 'Middag']) {
       const search = await world.app.inject({ method: 'GET', url: '/conversation/search?q=' + encodeURIComponent(title) + '&source=' + source,
@@ -360,6 +373,8 @@ it('withholds partial booking claims before Stop and ignores a late completion',
 }, 90_000);
 
 for (const mode of modes) {
+  it.each([500, 501, 1300])(mode + ' keeps the partial receipt after %i characters of progress without a final reply', progress =>
+    exercise(mode, 'uncertain', 'windows', progress === 1300 ? 'read first' : undefined, { progress }), 90_000);
   it(mode + ' replaces a misleading completion with the verified itemized booking', () =>
     exercise(mode, 'uncertain', 'windows', undefined, { completion: 'Begge aftaler er oprettet.' }), 90_000);
   it(mode + ' keeps the other result alongside a truthful partial booking completion', () =>
