@@ -165,7 +165,7 @@ const sessions = listReadout({
   noun: { en: { one: 'training session', many: 'training sessions' }, da: { one: 'træningspas', many: 'træningspas' } },
   describe: (session, language) => [
     // A matched session can carry Dan's own title, even when it happens to be an English activity name.
-    session.source === 'apple_health' ? activityName(session.name, language) : session.name,
+    session.source === 'apple_health' || session.generatedActivityName === true ? activityName(session.name, language) : session.name,
     spokenDay(session.date, language),
     finite(session.durationMinutes) ? `${number(session.durationMinutes, language)} min` : undefined,
   ],
