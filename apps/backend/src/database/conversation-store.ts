@@ -1,3 +1,4 @@
+import { fencedPiStatement } from './pi-worker.js';
 import { insertReplyNotificationDeliveries } from './reply-notification-outbox.js';
 import { parseRuntimeTest, validateRuntimeSessionId } from '../core/runtime-session.js';
 import { createRuntimeSessionStore } from './runtime-session-store.js';
@@ -659,6 +660,21 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       return row ? messageFromRow(row) : null;
     },
 
+    async takeInboxReview(owner, runId) {
+      const request = pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.Char(36), runId ?? null);
+      const result = await request.query<{ runId: string; trigger: 'scheduled' | 'catchup' }>(fencedPiStatement(request, `
+        ;WITH pending AS (SELECT TOP (1) * FROM dbo.pi_message WITH (UPDLOCK, ROWLOCK)
+          WHERE owner_object_id = @owner AND inbox_review IN ('scheduled', 'catchup')
+            AND (@run IS NULL OR run_id = @run) ORDER BY id)
+        UPDATE pending SET inbox_review = 'started'
+        OUTPUT RTRIM(inserted.run_id) AS runId, deleted.inbox_review AS [trigger];`));
+      return result.recordset[0];
+    },
+    async finishInboxReview(owner, runId) {
+      const request = pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.Char(36), runId);
+      await request.query(fencedPiStatement(request, `UPDATE dbo.pi_message SET inbox_review = NULL
+        WHERE owner_object_id = @owner AND run_id = @run AND inbox_review = 'started';`));
+    },
     async addProactiveMessage(input): Promise<AddProactiveMessageResult> {
       input.signal?.throwIfAborted();
       // Event labels come from proactive_events.summary (nvarchar(400)). A receipt may
@@ -904,13 +920,14 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           .input('text', sql.NVarChar(1500), input.text)
           .input('evidence', sql.NVarChar(sql.MAX), JSON.stringify(input.evidence))
           .input('followUps', sql.NVarChar(sql.MAX), JSON.stringify(input.followUpIds))
+          .input('review', sql.VarChar(12), input.reviewAfter ?? null)
           .input('actionReceipt', sql.Bit, input.actionReceipt === true);
         await activeRequest.query(`INSERT dbo.pi_message (
             at, run_id, session_id, message_id, text_hash,
-            owner_object_id, message_text, evidence_json, follow_up_ids_json, action_receipt
+            owner_object_id, message_text, evidence_json, follow_up_ids_json, action_receipt, inbox_review
           ) VALUES (
             @at, @run, @session, @message, @hash,
-            @owner, @text, @evidence, @followUps, @actionReceipt
+            @owner, @text, @evidence, @followUps, @actionReceipt, @review
           );`);
         let pushDeliveries: number | undefined;
         if (delivery) {

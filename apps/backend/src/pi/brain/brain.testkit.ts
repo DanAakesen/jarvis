@@ -263,6 +263,7 @@ export function memoryConversations(options: {
   } as unknown as Pick<ConversationStore, 'getHistory' | 'getSession' | 'createSession' | 'addMessage'> & {
     addProactiveMessage: NonNullable<ConversationStore['addProactiveMessage']>;
   };
+  const reviews = new Map<string, 'scheduled' | 'catchup' | 'started'>();
   const atomic = async (input: Parameters<NonNullable<ConversationStore['addProactiveMessage']>>[0]) => {
     const key = `${input.ownerObjectId.toLowerCase()}:${input.runId}:${input.textHash}`;
     const cover = (messageId: string) => {
@@ -336,6 +337,7 @@ export function memoryConversations(options: {
       const failure = options.failBeforeCommit?.();
       if (failure) throw failure instanceof Error ? failure : new Error('chat store unavailable');
       cover(message.id);
+      if (input.reviewAfter) reviews.set(input.runId, input.reviewAfter);
       const outreachId = input.outreachHistory ? `outreach-${outreach.length + 1}` : undefined;
       if (input.outreachHistory && outreachId) outreach.push({ id: outreachId, ...input.outreachHistory, body: input.text, messageId: message.id });
       return {
@@ -360,7 +362,18 @@ export function memoryConversations(options: {
       !receipt.runId.startsWith('tibo-reset:') &&
       !receipt.runId.startsWith('legacy-tasks:'),
     ).length;
-  Object.assign(store, { addProactiveMessage: atomic, countProactiveMessagesSince });
+  Object.assign(store, {
+    addProactiveMessage: atomic, countProactiveMessagesSince,
+    async takeInboxReview(_owner: string, runId?: string) {
+      for (const [id, trigger] of reviews) {
+        if (trigger === 'started' || (runId && id !== runId)) continue;
+        reviews.set(id, 'started');
+        return { runId: id, trigger };
+      }
+      return undefined;
+    },
+    async finishInboxReview(_owner: string, runId: string) { reviews.delete(runId); },
+  });
   return { store, messages, sessions, addMessageInputs, proactiveReceipts, outreach };
 }
 

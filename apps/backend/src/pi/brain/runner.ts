@@ -1312,6 +1312,10 @@ export function createBrain(options: BrainOptions) {
     }
     const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
     const onRoute = pinEffects(pin, signal);
+    if (reviewDueAt <= now().getTime()) {
+      if (!await onRoute()) return result('route_blocked');
+      await reviewInbox(signal);
+    }
     const direct = pin.route === 'direct';
     const screened = await waiting(current, budgetLimit, signal, pin.route, settings.schedule);
     if (screened.deferred && !screened.events.length) wake(new Date(current.getTime() + RETRY_MS));
@@ -1621,11 +1625,24 @@ export function createBrain(options: BrainOptions) {
     return finished;
   }
 
-  async function reviewInbox(claim: SweepClaim, signal: AbortSignal) {
+  let reviewDueAt = Infinity;
+  async function reviewInbox(signal: AbortSignal, claim?: SweepClaim, storedGreeting = false) {
     if (signal.aborted || !options.afterScheduledWake) return;
-    await options.afterScheduledWake({
-      runId: claim.run.id, trigger: claim.run.trigger, now: now(), signal, facts: [], sources: [], findings: [],
-    }).catch(() => log('warn', { reason: 'inbox_review_failed' }));
+    const durable = (!claim || storedGreeting) && !!options.comms.takeReview;
+    try {
+      const pending = durable ? await options.comms.takeReview!(claim?.run.id)
+        : claim && { runId: claim.run.id, trigger: claim.run.trigger };
+      if (!pending) { reviewDueAt = Infinity; return; }
+      signal.throwIfAborted();
+      await options.afterScheduledWake({ ...pending, now: now(), signal, facts: [], sources: [], findings: [] });
+      if (durable) await options.comms.finishReview!(pending.runId);
+      reviewDueAt = claim ? Infinity : now().getTime();
+    } catch {
+      // A failure before claim leaves a pending review. After claim the result is
+      // uncertain, retained as started for reconciliation, never blindly repeated.
+      reviewDueAt = now().getTime() + RETRY_MS;
+      log('warn', { reason: 'inbox_review_failed' });
+    }
   }
 
   async function runScheduledOnce(claim: SweepClaim, signal: AbortSignal, hold: RunHold): Promise<ScheduledRunResult> {
@@ -1827,7 +1844,9 @@ export function createBrain(options: BrainOptions) {
           entry.origin === 'event' && entry.ref !== null && named.has(entry.ref),
         );
         const morningEvidence = [...activationEvidence(cited), ...citedWatchEvidence];
-        const baseMessage = { ...message, text: baseText, ...(morningEvidence.length ? { evidence: morningEvidence } : {}) };
+        const reviewAfter = options.afterScheduledWake && claim.run.trigger !== 'manual' ? claim.run.trigger : undefined;
+        if (reviewAfter) reviewDueAt = now().getTime() + RETRY_MS;
+        const baseMessage = { ...message, ...(reviewAfter ? { reviewAfter } : {}), text: baseText, ...(morningEvidence.length ? { evidence: morningEvidence } : {}) };
         const told = actions.length ? `${baseText}\n\n${actionReceiptText(actions)}` : '';
         const withActions = told && Array.from(told).length <= MAX_BRAIN_MESSAGE_CHARACTERS
           // The lock screen keeps the check-in's own words; what was changed stays in Chat (as with message_dan).
@@ -1938,7 +1957,7 @@ export function createBrain(options: BrainOptions) {
     const storedOutreach = succeeded && !folded.some(isDigestChange) ? outreachResult(outcome, morningMessageSent) : null;
     const finished = await proactive.runs.finish(claim.run.id, claim.generation, succeeded ? 'done' : 'failed',
       succeeded ? storedOutreach : failedReason, 0, now());
-    if (finished && succeeded) await reviewInbox(claim, signal);
+    if (finished && succeeded) await reviewInbox(signal, claim, morningMessageSent && claim.run.trigger !== 'manual');
     // A look that outlived its run is stored as failed: whoever holds the run now does the rest.
     const lapsed = succeeded && !finished;
     log(succeeded && !lapsed ? 'info' : 'warn', {
@@ -2054,6 +2073,7 @@ export function createBrain(options: BrainOptions) {
     async status() { return slots.status(); },
     /** Reads the queue once at startup, so work left by a restart is picked up, and says whether the owner's switch is on. */
     async start(): Promise<void> {
+      if (options.afterScheduledWake && options.comms.takeReview) reviewDueAt = now().getTime();
       await logState();
       await flushReadyActionReceipts();
       const due = await queue.nextDueAt();
@@ -2069,7 +2089,7 @@ export function createBrain(options: BrainOptions) {
       if (scheduledActive) return Promise.resolve({ outcome: 'active_activation', claimed: 0 });
       if (running) return running;
       const current = now();
-      if ((nextWorkAt === null || nextWorkAt > current) && !reflectionDue(current)) {
+      if ((nextWorkAt === null || nextWorkAt > current) && reviewDueAt > current.getTime() && !reflectionDue(current)) {
         return Promise.resolve({ outcome: 'idle', claimed: 0 });
       }
       if (nextWorkAt !== null && nextWorkAt <= current) nextWorkAt = null;
@@ -2079,6 +2099,9 @@ export function createBrain(options: BrainOptions) {
         wake(new Date(now().getTime() + RETRY_MS));
         return { outcome: 'route_blocked', claimed: 0 };
       }, owned => keeping(keep, () => calendarDiscovery.run({}, runTick, owned))).then(async (tick): Promise<BrainTick> => {
+        if (reviewDueAt <= current.getTime() && ['off', 'paused', 'route_blocked'].includes(tick.outcome)) {
+          reviewDueAt = current.getTime() + RETRY_MS;
+        }
         // Another wake may have replaced a later deadline; read the queue again so no event is lost. Blocked outcomes keep their own deadline.
         if (!['off', 'paused', 'budget_exhausted', 'daily_cap', 'spaced', 'daily_budget', 'waiting', 'route_blocked', 'claim_lost']
           .includes(tick.outcome)) {

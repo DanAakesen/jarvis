@@ -268,3 +268,5 @@ The follow-up [0143_reminder_actions.sql](0143_reminder_actions.sql) extends bot
 `0163_pi_worker.sql` gives each owner one renewable PI worker token across processes and routes. A crash leaves at most a ten-minute lease. Stop and drain all workers before removing the table.
 
 `0164_event_claim_deadline.sql` mirrors the lease deadline. The check rejects an older binary's claim or renewal without the matching deadline, including an expired row retaining a UUID. First drain and stop every old worker. Keep the compatible binary and schema on route rollback. Foreign closures invalidate claim identity, including cancellation, replacement and receipt delivery.
+
+`0165_pi_inbox_review.sql` stores a pending scheduled or catch-up review with its greeting. A worker claims it once, recording started until success. A started review of uncertain outcome requires reconciliation. Never replay the whole morning.

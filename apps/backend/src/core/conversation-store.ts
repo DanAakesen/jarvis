@@ -329,8 +329,12 @@ export interface ConversationStore {
     /** The stored message of the press, as `addMessage` returned it. */
     readonly requestMessageId: string;
   }): Promise<UndispatchedResult>;
+  /** Only a pending greeting review can be started. A started review is never blindly repeated. */
+  takeInboxReview?(owner: string, runId?: string): Promise<{ runId: string; trigger: 'scheduled' | 'catchup' } | undefined>;
+  finishInboxReview?(owner: string, runId: string): Promise<void>;
   /** Atomically stores a proactive chat message and its durable continuation receipt. */
   addProactiveMessage?(input: {
+    readonly reviewAfter?: 'scheduled' | 'catchup';
     readonly signal?: AbortSignal;
     readonly sessionId: string;
     readonly text: string;

@@ -33,6 +33,8 @@ export type BrainPushState = 'sent' | 'queued' | 'refused' | 'failed' | 'no_devi
 
 export interface BrainCommsOptions {
   readonly conversations: Pick<ConversationStore, 'getHistory' | 'getSession' | 'createSession' | 'addMessage'> & {
+    readonly takeInboxReview?: ConversationStore['takeInboxReview'];
+    readonly finishInboxReview?: ConversationStore['finishInboxReview'];
     readonly addProactiveMessage?: ConversationStore['addProactiveMessage'];
   };
   readonly ownerObjectId: string;
@@ -152,6 +154,7 @@ function storeRefusal(error: unknown): BrainCommsRefusal | undefined {
 }
 
 export interface BrainCommsSend {
+  readonly reviewAfter?: 'scheduled' | 'catchup';
   /** A check-in with receipts and its plain fallback share the same atomic delivery key. */
   readonly checkInText?: string;
   readonly text: string;
@@ -264,6 +267,7 @@ export function createBrainComms(options: BrainCommsOptions) {
         ? effectiveDailyOutreachLimit({ dailyOutreachLimit: await options.dailyOutreachLimit() })
         : MAX_BRAIN_MESSAGES_PER_DAY;
       const saveInput = {
+        ...(input.reviewAfter ? { reviewAfter: input.reviewAfter } : {}),
         signal,
         sessionId: session.id,
         text,
@@ -382,6 +386,10 @@ export function createBrainComms(options: BrainCommsOptions) {
       ...(keyedByWords && !newlyStored && message.text !== text ? { storedText: message.text } : {}) };
   }
   return {
+    ...(options.conversations.takeInboxReview && options.conversations.finishInboxReview ? {
+      takeReview: (runId?: string) => options.conversations.takeInboxReview!(options.ownerObjectId, runId),
+      finishReview: (runId: string) => options.conversations.finishInboxReview!(options.ownerObjectId, runId),
+    } : {}),
     send(input: BrainCommsSend, run: PiBrainRun, signal: AbortSignal): Promise<BrainCommsSent> {
       const turn = admission.then(() => admit(input, run, signal), () => admit(input, run, signal));
       admission = turn.catch(() => undefined);

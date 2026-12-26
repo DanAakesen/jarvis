@@ -4341,6 +4341,13 @@ describe('a 07:00 check-in whose claim or delivery cannot be confirmed for a mom
       expect(second.t.gateway.wakes).toEqual([]);
       expect(sentToDan(first.t).map(message => message.text)).toEqual(['Good morning.\n\nI added the task.']);
       expect(first.reviewed).not.toHaveBeenCalled();
+      await second.t.brain.start();
+      await second.t.tick();
+      await second.t.brain.start();
+      await second.t.tick();
+      expect(second.reviewed).toHaveBeenCalledTimes(1);
+      expect(second.t.gateway.wakes).toHaveLength(0);
+      expect(sentToDan(first.t)).toHaveLength(1);
       expect(await first.t.proactive.runs.latest()).toMatchObject({ status: 'failed' });
     } finally {
       vi.useRealTimers();
