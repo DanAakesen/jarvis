@@ -716,8 +716,8 @@ export function useLibrary(account: string | null) {
     };
   }
   function newTask(){suggestTask("",null,scope);}
-  function suggestTask(title:string,dueAt:string|null,targetScope:Scope) {
-    tasks.show(buildTaskDraft(title,dueAt,targetScope), false);
+  function suggestTask(title:string,dueAt:string|null,targetScope:Scope,time="") {
+    tasks.show({...buildTaskDraft(title,dueAt,targetScope),time}, false);
   }
   function togglePreviewNotePin(note:Note){
     const pinned=!note.pinned;localNotes.change({...note,pinned});

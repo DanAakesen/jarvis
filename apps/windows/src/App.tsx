@@ -53,6 +53,7 @@ import FullChatApp from "./chat/FullChatApp";
 import { NotesView, TasksView } from "./library/LibraryView";
 import { useExitGuard } from "./ui/useExitGuard";
 import { rememberWindow, windowMemory } from "./ui/window-memory";
+import { suggestionDeadline } from "./ui/proactive-data";
 import { localDate, useLibrary } from "./library/useLibrary";
 import "./design/tokens.css";
 import "./design/components.css";
@@ -622,7 +623,8 @@ export function App() {
     if(library.saving||draft&&(!anchor||JSON.stringify(anchor)!==JSON.stringify(draft)))return false;
     const scope=item.suggestionScope==="work"?"Work":"Personal";
     library.setScope(scope);
-    library.suggestTask(item.title,item.dueAt,scope);
+    const {due,time}=suggestionDeadline(item.dueAt);
+    library.suggestTask(item.title,due,scope,time);
     openDestination("tasks");
     return true;
   },()=>openDestination("factory"),()=>{if(fullApp)openDestination("chat");else openChat();});
