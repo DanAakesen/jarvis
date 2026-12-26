@@ -110,6 +110,39 @@ test("Live selected Mail waits for the current acknowledgment and never retarget
   transport.reset();
 });
 
+test("A retry of an unconfirmed press says how the Mail selection differs and is never moved to another email", async () => {
+  const { transport, typed, sent, say, lapse, receipt } = await typedCall({ windowsMail: true });
+  const a = { accountId: "a", threadId: "t", messageId: "m", revision: "r1" };
+  const ack = () => say({ type: liveTypes.windowsContextResult, revision: sent.findLast(frame => frame.revision !== undefined).revision, applied: true });
+  const send = async press => {
+    const held = transport.sendText(press, "Read this");
+    await tick();
+    return { held };
+  };
+  const unasked = "11111111-2222-4333-8444-555555555555";
+  const plain = await send(unasked);
+  lapse();
+  assert.equal((await plain.held).status, "unconfirmed");
+  transport.selectMail(a);
+  ack();
+  await assert.rejects(transport.sendText(unasked, "Read this"), { message: refusals.mailRetryNone });
+  const first = await send(id);
+  lapse();
+  assert.equal((await first.held).status, "unconfirmed");
+  for (const [selection, message] of [[{ ...a, messageId: "n" }, refusals.mailRetryOther], [null, refusals.mailRetryOther], [{ ...a, revision: "r2" }, refusals.mailRetryChanged]]) {
+    transport.selectMail(selection);
+    await assert.rejects(transport.sendText(id, "Read this"), { message });
+  }
+  assert.equal(typed().length, 2, "a refused retry sends nothing");
+  transport.selectMail(a);
+  ack();
+  const retry = await send(id);
+  assert.deepEqual(typed()[2].mailSelection, a);
+  receipt("accepted", { messageId: "42" });
+  assert.equal((await retry.held).status, "accepted");
+  transport.reset();
+});
+
 test("Live selected Mail refuses an unsupported host without sending unbound text", async () => {
   const { transport, typed } = await typedCall();
   const mail = { accountId: "a", threadId: "t", messageId: "m", revision: "r" };

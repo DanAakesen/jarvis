@@ -118,6 +118,13 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
   let pending;
   let mail = null;
   const mailKey = value => value ? JSON.stringify([value.accountId, value.threadId, value.messageId, value.revision]) : "";
+  /** Why a retry cannot go: it stays with the Mail selection its press was first sent with and is never moved to the one selected now. */
+  const mailRetryRefusal = (first, now) => {
+    if (!first) return refusals.mailRetryNone;
+    const [accountId, threadId, messageId] = JSON.parse(first);
+    return now && now.accountId === accountId && now.threadId === threadId && now.messageId === messageId
+      ? refusals.mailRetryChanged : refusals.mailRetryOther;
+  };
   function selectMail(value) {
     const next = validMailSelection(value) ? { ...value } : null;
     if (mailKey(mail) === mailKey(next)) return;
@@ -289,8 +296,8 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     const binding = current.binding;
     const selected = current.windowsMail && current.origin ? mail : null;
     const key = mailKey(selected);
-    if ((expectedMail !== undefined && (!validMailSelection(expectedMail) || key !== mailKey(expectedMail))) ||
-        (earlier && earlier.mailKey !== key)) throw new Error(refusals.mail);
+    if (earlier && earlier.mailKey !== key) throw new Error(mailRetryRefusal(earlier.mailKey, selected));
+    if (expectedMail !== undefined && (!validMailSelection(expectedMail) || key !== mailKey(expectedMail))) throw new Error(refusals.mail);
     const ws = current.ws;
     // The account and the conversation the press was first sent in: the only ones History may settle it for, whatever call is running when it is read.
     const owner = earlier?.owner ?? current.ownerId;
