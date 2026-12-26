@@ -487,6 +487,37 @@ describe('proactive composition: Check now while PI\'s route is blocked', () => 
     expect(await store.runs.countManualSince(new Date(0))).toBe(1);
     await app.close();
   });
+
+  it('frees a check whose lapsed lease another revision closed before the model ran, though its first release write fails', async () => {
+    let time = SLOT_TIME.getTime();
+    let reads = 0;
+    let stallingRead = 0;
+    const built = await buildHeldBrain(async () => {
+      reads += 1;
+      if (reads === stallingRead) {
+        time += 11 * 60_000;
+        await built.store.runs.markInterruptedOnStartup(new Date(time));
+      }
+      return undefined;
+    }, () => new Date(time));
+    const { app, store, checkNow, manualRuns, wakes } = built;
+    await vi.waitFor(async () => expect(await store.runs.latest()).toMatchObject({ slot: '2026-11-16T07:00', status: 'done' }));
+    time += 60 * 60_000; // past PI's minimum gap after the morning sweep
+    const wakesBefore = wakes.length;
+    stallingRead = reads + 2; // the run's own route read
+    vi.spyOn(store.runs, 'finish').mockRejectedValueOnce(new Error('database unavailable'));
+    expect((await checkNow()).statusCode).toBe(202);
+    await vi.waitFor(async () => expect(await manualRuns()).toEqual([
+      expect.objectContaining({ status: 'skipped', reason: 'route_blocked' }),
+    ]));
+    expect(wakes).toHaveLength(wakesBefore);
+    expect(await store.runs.countManualSince(new Date(0))).toBe(0);
+
+    expect((await checkNow()).statusCode).toBe(202);
+    await vi.waitFor(async () => expect((await manualRuns()).map((run) => run.status).sort()).toEqual(['done', 'skipped']));
+    expect(wakes).toHaveLength(wakesBefore + 1);
+    await app.close();
+  });
 });
 
 describe('proactive composition: the brain is the only scheduled path', () => {

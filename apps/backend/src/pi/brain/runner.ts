@@ -16,7 +16,7 @@ import {
   afterHoldReceipt, backgroundOutreachDecision, backgroundOutreachReceipt, digestHeldReceipt, isCorrectableHold, outreachRefusalReason, returnedHold,
   type BackgroundOutreachDecision, type EventQueueStore, type OutreachHoldReason, type OutreachRefusalCode,
 } from '../../proactive/events/event-queue.js';
-import { holdingClaims } from '../../proactive/events/lease-guard.js';
+import { CLAIM_MARGIN_MS, holdingClaims } from '../../proactive/events/lease-guard.js';
 import { MAX_EVENT_ATTEMPTS, X_REVIEW_FAILED, X_UNREAD_NOTICE_PENDING, reviewExhausted } from '../../proactive/events/rules.js';
 import type { PriorityService, ScreenResult } from '../../proactive/events/priority/service.js';
 import {
@@ -28,7 +28,10 @@ import {
   dayKey, effectiveProactiveSchedule, isMorningSlotKey, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
 } from '../../proactive/time.js';
 import type { ProactiveSchedule } from '../../proactive/types.js';
-import { RELEASED_RUN_REASON, sourceIds, type FindingsStoredContext, type ScheduledRunResult, type SourceId } from '../../proactive/types.js';
+import {
+  RELEASED_RUN_REASON, RUN_LEASE_MS, sourceIds, type FindingsStoredContext, type RunClaim, type ScheduledRunResult,
+  type SourceId,
+} from '../../proactive/types.js';
 import { effectiveDailyXWatchChecksLimit, proactiveSettingsRevision } from '../../proactive/preferences.js';
 import {
   verifiedPiCostDkk, verifiedPiWakePreflightDkk, type PiUsage,
@@ -43,7 +46,7 @@ import type { PiBrainRunResult, PiGateway } from '../gateway.js';
 import type { PiProactiveEvidence, PiStore } from '../store.js';
 import {
   BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, RECENT_ACTION_WINDOW_MS, actionReceiptText, reconcileWakeActions,
-  type BrainComms, type BrainCommsSend, type DeliveredActionSnapshot,
+  type BrainComms, type BrainCommsSend, type BrainCommsSent, type DeliveredActionSnapshot,
 } from './comms.js';
 import type { PiActionCertainty, PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
@@ -90,6 +93,31 @@ async function keeping<T>(beat: () => Promise<boolean>, work: () => Promise<T>):
   }, KEEP_MS);
   timer.unref();
   try { return await work(); } finally { clearInterval(timer); }
+}
+
+/** A store that gives no answer is asked again this many times, a moment apart. */
+const RECHECKS = 2;
+const RECHECK_MS = 250;
+const pause = (attempt: number) => new Promise<void>((resolve) => { setTimeout(resolve, RECHECK_MS * attempt); });
+
+/**
+ * Whether a run may still act. A "no" the stores give is final. When they cannot answer they are asked again, and while they
+ * stay silent the run goes on only if what it last confirmed cannot have run out.
+ */
+function holding(check: () => Promise<boolean>, provable: () => boolean, signal: AbortSignal): () => Promise<boolean> {
+  let lost = false;
+  return async () => {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        const held = await check();
+        lost ||= !held;
+        return held;
+      } catch {
+        if (attempt > RECHECKS || signal.aborted) return !lost && provable();
+        await pause(attempt);
+      }
+    }
+  };
 }
 
 /** A diagnostic read must never hold up a tick, a wake or startup. */
@@ -309,7 +337,10 @@ export interface BrainTickRecord {
 type RanTick = BrainTick & { readonly outcome: BrainTickOutcome };
 
 /** A claimed run of the 07:00 or 18:00 sweep, or of an owner's Check now. */
-type SweepClaim = { run: { id: string; slot: string | null; trigger: 'scheduled' | 'catchup' | 'manual' }; generation: number };
+type SweepClaim = RunClaim<{ id: string; slot: string | null; trigger: 'scheduled' | 'catchup' | 'manual'; startedAt?: string }>;
+
+/** The hold on a run row: `beat` renews it, `until` is how long it is known to last (0 once it is known to be gone). */
+interface RunHold { readonly beat: () => Promise<boolean>; readonly until: () => number }
 
 /**
  * The brain loop on the PI agent: trigger (the 30 s ticker finds events in the queue or a due watch),
@@ -1407,14 +1438,12 @@ export function createBrain(options: BrainOptions) {
         : { snoozedIdentities: reserveSnoozed })
       : null;
     // From here the wake answers to its claims: one that lost them before the model starts gives everything back.
-    const holdsLease = async () => {
-      try {
-        await claims.renew(now(), LEASE_MS);
-        return claims.held(survivors, now()) && await route.holds(pin);
-      } catch { return false; }
-    };
+    const holdsLease = holding(async () => {
+      await claims.renew(now(), LEASE_MS);
+      return claims.held(survivors, now()) && await route.holds(pin);
+    }, () => survivors.length > 0 && claims.held(survivors, now()), signal);
     const abandon = async (reserved: boolean): Promise<RanTick> => {
-      const sameRoute = await route.holds(pin);
+      const sameRoute = await route.holds(pin).catch(() => true);
       const at = now();
       if (survivors.length > 0) await queue.retryLater(survivors.map(({ id }) => id), at, 'deferred').catch(() => undefined);
       if (reserved) await slots.release(runId).catch(() => log('warn', { reason: 'reservation_release_failed' }));
@@ -1510,7 +1539,8 @@ export function createBrain(options: BrainOptions) {
       wake: wakeFacts(trigger, outcome.ok, outcome.run, survivors.length),
       estimatedDkk: outcome.costDkk, capAccountedDkk: outcome.capAccountedDkk, createdAt: at,
     }).then(() => slots.reconcile(runId)).catch(() => log('warn', { reason: 'spend_record_failed' }));
-    const routeLost = !await route.holds(pin);
+    const routeLost = !await holding(() => route.holds(pin),
+      () => survivors.length > 0 && claims.held(survivors, now()), signal)();
     if (!routeLost && await holdsLease()) await watches?.afterRun({ runId, costDkk: outcome.costDkk, events: survivors.length, run: outcome.run, due: extra.due }, signal)
       .catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
     countDirect(pin.route, outcome.ok);
@@ -1546,7 +1576,7 @@ export function createBrain(options: BrainOptions) {
     }).catch(() => log('warn', { reason: 'inbox_review_failed' }));
   }
 
-  async function runScheduledOnce(claim: SweepClaim, signal: AbortSignal = new AbortController().signal): Promise<ScheduledRunResult> {
+  async function runScheduledOnce(claim: SweepClaim, signal: AbortSignal, hold: RunHold): Promise<ScheduledRunResult> {
     const claims = queue;
     const state = await options.piStore.readBrainSwitch(options.owner, signal);
     if (!state.enabled) { await finishWithoutWake(claim, 'skipped', 'background_off'); return; }
@@ -1599,22 +1629,23 @@ export function createBrain(options: BrainOptions) {
     const morningCheckIn = isMorningSlotKey(claim.run.slot);
     const folded = sweep ? await claimSweepDigest(current, settings, screened, pin.route === 'direct') : [];
     // Each effect also renews this look's run and claims; once either is gone, this one starts nothing more.
-    const holdsLease = async () => {
-      try {
-        if (!await proactive.runs.heartbeat(claim.run.id, claim.generation, now())) return false;
-        await claims.renew(now(), LEASE_MS);
-        return claims.held(folded, now()) && await route.holds(pin);
-      } catch { return false; }
-    };
-    const lostTo = async (): Promise<BrainLogReason> => await route.holds(pin) ? 'claim_lost' : 'route_changed';
+    const provable = () => hold.until() - CLAIM_MARGIN_MS > now().getTime() && claims.held(folded, now());
+    const holdsLease = holding(async () => {
+      if (!await hold.beat()) return false;
+      await claims.renew(now(), LEASE_MS);
+      return claims.held(folded, now()) && await route.holds(pin);
+    }, provable, signal);
+    const lostTo = async (): Promise<BrainLogReason> => await route.holds(pin).catch(() => true) ? 'claim_lost' : 'route_changed';
     // Before the wake nothing has happened: a look that lost its claim or its route gives everything back and frees its slot.
     const abandon = async (reserved: boolean): Promise<ScheduledRunResult> => {
       const reason = await lostTo();
       if (folded.length) await queue.retryLater(folded.map(({ id }) => id), now(), 'deferred').catch(() => undefined);
       if (reserved) await slots.release(claim.run.id).catch(() => log('warn', { reason: 'reservation_release_failed' }));
       log('warn', { reason, trigger: claim.run.trigger, events: folded.length });
-      // As for a closed route, the caller repeats this write until it lands, so it is not awaited.
-      void proactive.runs.finish(claim.run.id, claim.generation, 'skipped', RELEASED_RUN_REASON, 0, now(), true).catch(() => false);
+      // As for a closed route, the caller repeats this write until it lands, so it is not awaited. The claim says it may
+      // also free a lapsed lease that another process has closed meanwhile, so the repeat asks for the same.
+      claim.freeReclaimed = true;
+      void proactive.runs.finish(claim.run.id, claim.generation, 'skipped', RELEASED_RUN_REASON, 0, now(), claim.freeReclaimed).catch(() => false);
       return RELEASED_RUN_REASON;
     };
     if (!await holdsLease()) return abandon(false);
@@ -1774,28 +1805,38 @@ export function createBrain(options: BrainOptions) {
               if (!check.ok) throw new Error(check.reason);
             }
           }
-          // The checks above take time, so the claim is checked again right before the check-in is sent.
-          if (!await holdsLease()) morningFailure = await lostTo();
-          else if (withActions) {
-            try {
-              await options.comms.send(withActions, outcome.run, signal);
-              rememberDelivered(actions);
-              morningMessageSent = true;
-            } catch {
-              // The check-in alone is a new send, so it needs the claim as much as the first one did.
-              if (!await holdsLease()) morningFailure = await lostTo();
-              else {
-                const retry = await options.comms.send(baseMessage, outcome.run, signal);
-                // The combined write committed but its reply was lost. Its receipts and evidence went with it.
-                if (retry.delivery === 'existing' && !outcome.run.sent.some(sent => sent.messageId === retry.messageId)) {
-                  outcome.run.sent.push({ messageId: retry.messageId, text: told, title: message.notificationTitle ?? null,
-                    actionIds: withActions.actionIds, eventRefs: morningEvidence.flatMap(entry => entry.ref ? [entry.ref] : []) });
-                }
-                morningMessageSent = true;
+          // The checks above take time, so the claim is checked again right before the check-in is sent. A send that fails is
+          // repeated under the same identity, which finds a message that was stored before its answer was lost.
+          const deliver = async (send: BrainCommsSend) => {
+            for (let attempt = 1; ; attempt += 1) {
+              if (!await holdsLease()) return undefined;
+              try { return await options.comms.send(send, outcome.run, signal); } catch (error) {
+                if (error instanceof BrainCommsRefusal || signal.aborted || attempt > RECHECKS) throw error;
+                await pause(attempt);
               }
             }
-          } else {
-            await options.comms.send(baseMessage, outcome.run, signal);
+          };
+          let words = baseMessage.text;
+          let sent: BrainCommsSent | undefined;
+          if (withActions && await holdsLease()) {
+            words = withActions.text;
+            sent = await options.comms.send(withActions, outcome.run, signal).catch(() => undefined);
+          }
+          if (!sent) {
+            words = baseMessage.text;
+            sent = await deliver(baseMessage);
+          }
+          if (!sent) morningFailure = await lostTo();
+          else {
+            words = sent.storedText ?? words;
+            // The stored words say which send it was: one with the receipts covers them.
+            const covers = withActions !== undefined && words.trim() === withActions.text.trim();
+            if (sent.delivery === 'existing' && !outcome.run.sent.some(entry => entry.messageId === sent!.messageId)) {
+              outcome.run.sent.push({ messageId: sent.messageId, text: words, title: message.notificationTitle ?? null,
+                ...(covers ? { actionIds: withActions.actionIds } : {}),
+                eventRefs: morningEvidence.flatMap(entry => entry.ref ? [entry.ref] : []) });
+            }
+            if (covers) rememberDelivered(actions);
             morningMessageSent = true;
           }
         } catch { morningFailure = 'morning_delivery_failed'; }
@@ -1805,7 +1846,7 @@ export function createBrain(options: BrainOptions) {
     }
     await notifyDurableActions(outcome);
     await recordTurnDelivery(outcome.run.runId, outcome.run.sent.length - sentBeforeDelivery);
-    const routeLost = !await route.holds(pin);
+    const routeLost = !await holding(() => route.holds(pin), provable, signal)();
     const succeeded = !routeLost && outcome.ok && morningFailure === undefined;
     const failedReason: BrainLogReason = morningFailure ?? (routeLost ? 'route_changed' : undefined) ??
       outcome.error?.code ?? (outcome.outcome === 'ok' ? 'failed' : outcome.outcome);
@@ -1864,12 +1905,22 @@ export function createBrain(options: BrainOptions) {
     scheduledActive = true;
     const claims = queue = holdingClaims(options.queue);
     // Preparation can outlast the ten-minute run lease and the six-minute claims, so both are kept while the look runs.
+    let runUntil = claim.run.startedAt ? Date.parse(claim.run.startedAt) + RUN_LEASE_MS : 0;
+    const hold: RunHold = {
+      until: () => runUntil,
+      beat: async () => {
+        const at = now();
+        const held = await proactive.runs.heartbeat(claim.run.id, claim.generation, at);
+        runUntil = held ? at.getTime() + RUN_LEASE_MS : 0;
+        return held;
+      },
+    };
     const keep = async () => {
-      if (!await proactive.runs.heartbeat(claim.run.id, claim.generation, now())) return false;
+      if (!await hold.beat()) return false;
       await claims.renew(now(), LEASE_MS);
       return true;
     };
-    try { return await keeping(keep, () => calendarDiscovery.run({}, runScheduledOnce, claim, signal)); }
+    try { return await keeping(keep, () => calendarDiscovery.run({}, runScheduledOnce, claim, signal, hold)); }
     finally { scheduledActive = false; }
   }
 

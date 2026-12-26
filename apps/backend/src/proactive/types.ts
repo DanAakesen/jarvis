@@ -24,6 +24,15 @@ export type RunSummary = {
 export const RELEASED_RUN_REASON = 'route_blocked';
 /** What a claimed run reports back. For a released run the caller writes the release again, in case the run's own write failed. */
 export type ScheduledRunResult = typeof RELEASED_RUN_REASON | void;
+/** A claimed run as it is handed to whoever runs it. */
+export interface RunClaim<Run = RunSummary> {
+  run: Run;
+  generation: number;
+  /** Set by a run that gave itself up having done nothing, so its release also lands once another process has closed its lapsed lease. */
+  freeReclaimed?: boolean;
+}
+/** A run row is held this long after its claim or its last heartbeat. */
+export const RUN_LEASE_MS = 10 * 60_000;
 
 export type SourceStatus = {
   id: SourceId;

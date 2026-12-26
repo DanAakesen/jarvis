@@ -172,6 +172,14 @@ export interface BrainCommsSend {
   readonly needs?: MessageNeed;
 }
 
+export interface BrainCommsSent {
+  messageId: string;
+  sessionId: string;
+  delivery: BrainPushState;
+  /** The stored words, when an earlier send under the same key stored other words than these. */
+  storedText?: string;
+}
+
 /**
  * The brain's voice: a chat message from Jarvis, stored in the owner's conversation and, by default, pushed. There are no tiers and no
  * second channel: what the brain decides to say is a chat message. The message is always stored; the push follows the delivery
@@ -181,9 +189,7 @@ export interface BrainCommsSend {
 export function createBrainComms(options: BrainCommsOptions) {
   // Admission (the daily count and the repeat check) and recording must not interleave, or parallel sends would all pass.
   let admission: Promise<unknown> = Promise.resolve();
-  async function admit(input: BrainCommsSend, run: PiBrainRun, signal: AbortSignal): Promise<{
-    messageId: string; sessionId: string; delivery: BrainPushState;
-  }> {
+  async function admit(input: BrainCommsSend, run: PiBrainRun, signal: AbortSignal): Promise<BrainCommsSent> {
     const at = options.now();
     const text = input.text.trim();
     if (!text) throw new BrainCommsRefusal('The message is empty. Nothing was sent.');
@@ -357,12 +363,14 @@ export function createBrainComms(options: BrainCommsOptions) {
         }
       }
     }
-    return { messageId: message.id, sessionId: session.id, delivery };
+    // Only a key made from the words (a check-in's, with or without receipts) can find other words than these. A run or event key
+    // expects new wording on a replay.
+    const keyedByWords = textHash === hash(input.checkInText?.trim() ?? text);
+    return { messageId: message.id, sessionId: session.id, delivery,
+      ...(keyedByWords && !newlyStored && message.text !== text ? { storedText: message.text } : {}) };
   }
   return {
-    send(input: BrainCommsSend, run: PiBrainRun, signal: AbortSignal): Promise<{
-      messageId: string; sessionId: string; delivery: BrainPushState;
-    }> {
+    send(input: BrainCommsSend, run: PiBrainRun, signal: AbortSignal): Promise<BrainCommsSent> {
       const turn = admission.then(() => admit(input, run, signal), () => admit(input, run, signal));
       admission = turn.catch(() => undefined);
       return turn;

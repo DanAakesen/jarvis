@@ -2,7 +2,7 @@ import { errorClassName } from '../logging.js';
 import { createReleasedRuns, type ReleasedRuns } from './released-runs.js';
 import { isReleased, type ProactiveStore } from './store.js';
 import { canonicalBriefingSlotIdentity, latestSlotAtOrBefore } from './time.js';
-import { RELEASED_RUN_REASON, type RunSummary, type ScheduledRunResult } from './types.js';
+import { RELEASED_RUN_REASON, type RunClaim, type ScheduledRunResult } from './types.js';
 
 /** Where the scheduler failed: what `proactive.failed` says besides `internal_error`. */
 type FailureStage = 'startup' | 'slot' | 'run' | 'run_finish' | 'event_tick';
@@ -11,7 +11,7 @@ export interface ProactiveSchedulerOptions {
   store: ProactiveStore;
   now: () => Date;
   /** What a 07:00 or 18:00 slot starts. Without it only the event tick runs, so no slot is ever claimed. */
-  run?: ((claim: { run: RunSummary; generation: number }, signal?: AbortSignal) => Promise<ScheduledRunResult>) | undefined;
+  run?: ((claim: RunClaim, signal?: AbortSignal) => Promise<ScheduledRunResult>) | undefined;
   /** Temporarily defer a slot before its durable one-per-slot claim (for example while wake spacing expires). */
   deferSlot?: ((slot: string, now: Date) => Promise<boolean>) | undefined;
   logger?: { warn: (fields: object, message: string) => void } | undefined;
@@ -32,9 +32,10 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions) {
   const releases = options.releases
     ?? createReleasedRuns({ runs: options.store.runs, now: options.now, logger: options.logger });
 
-  /** Whether the slot has had its one run: a row of its own that is neither running nor released. */
+  /** Whether the slot has had its one run: a row of its own that is neither running, released nor still to be released. */
   async function slotSettled(slotIdentity: string) {
     return (await options.store.runs.list(50)).some((run) => run.slot !== null && run.status !== 'running' && !isReleased(run)
+      && !releases.has(run.id)
       && (canonicalBriefingSlotIdentity(run.slot) ?? run.slot) === slotIdentity);
   }
 
@@ -64,7 +65,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions) {
     if (options.deferSlot && await options.deferSlot(slot.key, now)) return;
     // Nothing is claimed once the shutdown has begun: a run it cut off would settle the slot.
     if (stopped || releases.closing) return;
-    const claim = await options.store.runs.claim({
+    const claim: RunClaim | null = await options.store.runs.claim({
       trigger: age < 5 * 60_000 ? 'scheduled' : 'catchup',
       slot: slot.key,
       now,
@@ -91,7 +92,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions) {
         } else if (await options.run!(claim, controller.signal) === RELEASED_RUN_REASON) {
           // Nothing was done, so the slot is looked at again.
           handledSlots.delete(slotIdentity);
-          await releases.release(claim.run.id, claim.generation);
+          await releases.release(claim.run.id, claim.generation, claim.freeReclaimed);
         }
       } catch (error) {
         const aborted = controller.signal.aborted;

@@ -28,7 +28,7 @@ import { createOwnerReminderHandlers } from './owner-reminders-http.js';
 import { withoutRefusalCode } from './events/event-queue.js';
 import {
   findingCategories, RELEASED_RUN_REASON, sourceIds,
-  type Item, type RunSummary, type ScheduledRunResult, type SourceId, type SourceStatus,
+  type Item, type RunClaim, type ScheduledRunResult, type SourceId, type SourceStatus,
 } from './types.js';
 import {
   sourceLabels,
@@ -58,7 +58,7 @@ export interface ProactiveRouteOptions {
   databaseAvailable: boolean;
   registerItemDetail: boolean;
   now: () => Date;
-  run?: (claim: { run: RunSummary; generation: number }, signal?: AbortSignal) => Promise<ScheduledRunResult>;
+  run?: (claim: RunClaim, signal?: AbortSignal) => Promise<ScheduledRunResult>;
   /** False while PI's route blocks new work; a manual run is then refused before it claims anything. */
   canRun?: () => Promise<boolean>;
   /** Releases still waiting for the database; shared with the scheduler, so a check also writes a sweep's. */
@@ -548,7 +548,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         if (!options.run || options.canRun && !await options.canRun()) return reply.code(503).send({ error: 'not_available' });
         // A check still waiting here when the shutdown began claims nothing: an interrupted run would cost allowance.
         if (releases.closing) return reply.code(503).send({ error: 'not_available' });
-        const claim = await options.store.runs.claim({ trigger: 'manual', slot: null, now });
+        const claim: RunClaim | null = await options.store.runs.claim({ trigger: 'manual', slot: null, now });
         if (!claim) {
           const latest = await options.store.runs.running(now);
           if (latest?.status !== 'running') {
@@ -563,7 +563,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         void reply.code(202).send({ run: claim.run });
         const controller = new AbortController();
         const task = Promise.resolve().then(() => options.run!(claim, controller.signal)).then(async (result) => {
-          if (result === RELEASED_RUN_REASON) await releases.release(claim.run.id, claim.generation);
+          if (result === RELEASED_RUN_REASON) await releases.release(claim.run.id, claim.generation, claim.freeReclaimed);
         }, async (error) => {
           app.log.warn({ reason: 'internal_error', stage: 'manual_run', errorClass: errorClassName(error) }, 'proactive.failed');
           await options.store.runs.finish(claim.run.id, claim.generation, 'failed', 'internal_error', 0, options.now());

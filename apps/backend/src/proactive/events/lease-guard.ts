@@ -24,6 +24,8 @@ export function holdingClaims(queue: EventQueueStore): HeldClaims {
   const tokens = new Map<string, Date>();
   const taken = new Set<string>();
   const closed = new Set<string>();
+  // Names a renewal that never answered may have given a claim. The row holds one of them or the name known before.
+  const doubted = new Map<string, Date[]>();
   const remember = (events: QueuedEvent[]) => {
     for (const event of events) if (event.leaseToken) tokens.set(event.id, event.leaseToken);
     return events;
@@ -33,6 +35,18 @@ export function holdingClaims(queue: EventQueueStore): HeldClaims {
     return remember(events);
   };
   const leases = (ids: readonly string[]) => new Map(ids.flatMap(id => tokens.has(id) ? [[id, tokens.get(id)!] as const] : []));
+  /** Writes under the known names, then again under each doubted one: the store changes a row only for the name it holds. */
+  const named = async (ids: readonly string[], write: (some: readonly string[], names: ReadonlyMap<string, Date>) => Promise<void>) => {
+    await write(ids, leases(ids));
+    for (let round = 0; ; round += 1) {
+      const names = new Map(ids.flatMap(id => {
+        const name = doubted.get(id)?.[round];
+        return name ? [[id, name] as const] : [];
+      }));
+      if (names.size === 0) return;
+      await write([...names.keys()], names);
+    }
+  };
   // A renewal changes the name of a claim, so it never runs beside a settle or retry that uses the old one.
   let tail: Promise<unknown> = Promise.resolve();
   const inTurn = <T>(work: () => Promise<T>): Promise<T> => {
@@ -50,19 +64,35 @@ export function holdingClaims(queue: EventQueueStore): HeldClaims {
     },
     claim: async (...args) => claimed(await queue.claim(...args)),
     claimIds: async (...args) => claimed(await queue.claimIds(...args)),
-    settle: (settlements, now, given) =>
-      inTurn(() => queue.settle(settlements, now, given ?? leases(settlements.map(({ id }) => id)))),
-    retryLater: (ids, retryAt, reason, receipt, noticeWakeId, given, now) =>
-      inTurn(() => queue.retryLater(ids, retryAt, reason, receipt, noticeWakeId, given ?? leases(ids), now)),
+    settle: (settlements, now, given) => inTurn(() => given ? queue.settle(settlements, now, given)
+      : named(settlements.map(({ id }) => id),
+        (some, names) => queue.settle(settlements.filter(({ id }) => some.includes(id)), now, names))),
+    retryLater: (ids, retryAt, reason, receipt, noticeWakeId, given, now) => inTurn(() => given
+      ? queue.retryLater(ids, retryAt, reason, receipt, noticeWakeId, given, now)
+      : named(ids, (some, names) => queue.retryLater(some, retryAt, reason, receipt, noticeWakeId, names, now))),
     renew: (now, leaseMs) => inTurn(async () => {
-      const mine = new Map([...taken].flatMap(id => closed.has(id) ? [] : [[id, tokens.get(id)!] as const]));
-      if (mine.size === 0) return;
-      const renewed = await queue.renewClaims(now, leaseMs, mine);
-      for (const [id, token] of mine) {
-        const next = renewed.get(id);
-        if (next) tokens.set(id, next);
-        // Processed while the claim still held, by this worker or a newer version of the event, so nobody else took it.
-        else if (next === null && token > now) closed.add(id);
+      let asked = new Map([...taken].flatMap(id => closed.has(id) ? [] : [[id, tokens.get(id)!] as const]));
+      for (let round = 0; asked.size > 0; round += 1) {
+        const renewed = await queue.renewClaims(now, leaseMs, asked).catch((error: unknown) => {
+          // It may have renamed any of these claims before its answer was lost.
+          const name = new Date(now.getTime() + leaseMs);
+          for (const id of asked.keys()) doubted.set(id, [...(doubted.get(id) ?? []), name]);
+          throw error;
+        });
+        const again = new Map<string, Date>();
+        for (const [id, token] of asked) {
+          const next = renewed.get(id);
+          if (next === undefined) {
+            const name = doubted.get(id)?.[round];
+            if (name) again.set(id, name);
+            continue;
+          }
+          doubted.delete(id);
+          if (next) tokens.set(id, next);
+          // Processed while the claim still held, by this worker or a newer version of the event, so nobody else took it.
+          else if (token > now) closed.add(id);
+        }
+        asked = again;
       }
     }),
     held: (events, now) => claimsHeld(

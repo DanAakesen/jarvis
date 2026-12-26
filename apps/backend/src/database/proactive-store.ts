@@ -23,7 +23,7 @@ import {
   type ProactiveStore,
 } from '../proactive/store.js';
 import {
-  findingCategories, RELEASED_RUN_REASON, sourceIds, type FindingCategory, type Item, type ProactiveSettings,
+  findingCategories, RELEASED_RUN_REASON, RUN_LEASE_MS, sourceIds, type FindingCategory, type Item, type ProactiveSettings,
   type RunSummary, type SourceId, type SourceStatus, type SuggestionScope,
 } from '../proactive/types.js';
 import { findingAllowed, itemAllowed } from '../proactive/policy.js';
@@ -760,7 +760,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             .input('id', sql.UniqueIdentifier, randomUUID())
             .input('now', sql.DateTime2, now)
             .input('dayStart', sql.DateTime2, copenhagenDayStart(now))
-            .input('lease', sql.DateTime2, new Date(now.getTime() + 10 * 60_000))
+            .input('lease', sql.DateTime2, new Date(now.getTime() + RUN_LEASE_MS))
             .input('released', sql.NVarChar(64), RELEASED_RUN_REASON);
           const { recordset } = await request.query<RunRow>(`DECLARE @lockResult int;
             DECLARE @lockResource nvarchar(255) = CONCAT(N'jarvis.proactive.runs:', LOWER(CONVERT(nvarchar(36), @owner)));
@@ -827,7 +827,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           .input('id', sql.UniqueIdentifier, id)
           .input('generation', sql.BigInt, generation)
           .input('now', sql.DateTime2, now)
-          .input('lease', sql.DateTime2, new Date(now.getTime() + 10 * 60_000))
+          .input('lease', sql.DateTime2, new Date(now.getTime() + RUN_LEASE_MS))
           .query(`UPDATE dbo.proactive_runs SET lease_until = @lease
             WHERE owner_object_id = @owner AND id = @id AND status = N'running' AND claim_generation = @generation
               AND lease_until > @now;`);

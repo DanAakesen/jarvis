@@ -290,6 +290,32 @@ describe('queue', () => {
     expect(await queue.claim(expired, 10, 60_000)).toEqual([]);
     expect(await queue.claim(new Date(expired.getTime() + 300_000), 10, 60_000)).toHaveLength(1);
   });
+  it.each([['every claim', 2], ['the first claim', 1]] as const)(
+    'still closes and releases its claims after a renewal that committed %s lost its answer', async (_name, committed) => {
+      const queue = createMemoryEventQueueStore();
+      await queue.enqueue(event(), at);
+      await queue.enqueue(event(), at);
+      let failing = true;
+      const flaky = Object.assign(Object.create(queue) as EventQueueStore, {
+        renewClaims: async (now: Date, leaseMs: number, held: ReadonlyMap<string, Date>) => {
+          if (!failing) return queue.renewClaims(now, leaseMs, held);
+          failing = false;
+          await queue.renewClaims(now, leaseMs, new Map([...held].slice(0, committed)));
+          throw new Error('connection lost');
+        },
+      });
+      const claims = holdingClaims(flaky);
+      const taken = await claims.claim(at, 10, 60_000);
+      const soon = new Date(at.getTime() + 30_000);
+      await expect(claims.renew(soon, 60_000)).rejects.toThrow('connection lost');
+      await claims.settle([{ id: taken[0]!.id, outcome: 'quiet' }], soon);
+      const later = new Date(at.getTime() + 31_000);
+      await claims.renew(later, 60_000);
+      expect(claims.held(taken, new Date(later.getTime() + 20_000))).toBe(true);
+      await claims.retryLater([taken[1]!.id], later);
+      expect(await queue.claim(later, 10, 60_000)).toMatchObject([{ id: taken[1]!.id }]);
+      expect(await queue.explain({ eventId: taken[0]!.id, limit: 1 })).toMatchObject([{ outcome: 'quiet' }]);
+    });
   it('renews only a claim that still holds, so a run-out one stays lost', async () => {
     const queue = createMemoryEventQueueStore();
     const { id } = await queue.enqueue(event(), at);

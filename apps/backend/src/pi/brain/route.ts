@@ -16,7 +16,7 @@ export type BrainRouteBlock = 'route_unreadable' | 'route_paused' | 'route_unsup
 export interface BrainRouteGate {
   /** The route new work runs on, or why none may run. A blocked route claims nothing. */
   claimable(): Promise<{ readonly pin: BrainRoutePin } | { readonly blocked: BrainRouteBlock }>;
-  /** True while a run's route is still the active one, at the same epoch. */
+  /** True while a run's route is still the active one, at the same epoch. Rejects when the stored route cannot be read. */
   holds(pin: BrainRoutePin): Promise<boolean>;
 }
 
@@ -64,7 +64,8 @@ export function createBrainRouteGate(
     },
     async holds(pin) {
       // A pause keeps the outgoing route and epoch, so work already claimed finishes before the switch.
-      const current = await readBrainRoute(store);
+      // A read that fails rejects: unlike a stored route that differs, it says nothing about whether the route moved.
+      const current = store?.readInternal ? parseBrainRoute(await store.readInternal(BRAIN_ROUTE_KEY)) : LEGACY;
       return current?.route === pin.route && current.epoch === pin.epoch;
     },
   };

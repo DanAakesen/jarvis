@@ -9,7 +9,7 @@ import {
   ProactiveSettingsConflictError,
 } from './preferences.js';
 import {
-  findingCategories, RELEASED_RUN_REASON, sourceIds, type FindingCategory, type Item, type ProactiveSchedule,
+  findingCategories, RELEASED_RUN_REASON, RUN_LEASE_MS, sourceIds, type FindingCategory, type Item, type ProactiveSchedule,
   type ProactiveSettings, type RunSummary, type SourceId, type SourceStatus, type SuggestionScope,
   type SuggestionScopePreference,
 } from './types.js';
@@ -477,7 +477,7 @@ export function createMemoryProactiveStore(
               manual.filter((run) => Date.parse(run.startedAt) >= copenhagenDayStart(now).getTime()).length >= 6) return null;
         }
         const startedAt = now.toISOString();
-        const leaseUntil = now.getTime() + 10 * 60_000;
+        const leaseUntil = now.getTime() + RUN_LEASE_MS;
         // A released slot run is written again, because a slot has one row for good.
         const reopened = slotRuns[0];
         if (reopened) {
@@ -506,7 +506,7 @@ export function createMemoryProactiveStore(
         const run = runs.find((entry) => entry.id === id && entry.status === 'running' && entry.generation === generation &&
           entry.leaseUntil > now.getTime());
         if (!run) return false;
-        run.leaseUntil = now.getTime() + 10 * 60_000;
+        run.leaseUntil = now.getTime() + RUN_LEASE_MS;
         return true;
       },
       async finish(id, generation, status, reason, findingCount, finishedAt, freeReclaimed = false) {
