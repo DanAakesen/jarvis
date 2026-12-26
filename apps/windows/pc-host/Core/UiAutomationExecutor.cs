@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using System.Text.Json.Serialization;
 
 namespace Jarvis.PcHost.Core;
 
@@ -15,7 +16,8 @@ public sealed class UiAutomationRefusedException(string code) : Exception
     public string Code { get; } = code;
 }
 
-public sealed record UiAutomationNode(int Index, string Role, string Name);
+public sealed record UiAutomationNode(int Index, string Role, string Name,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ControlRef = null);
 
 public sealed record UiAutomationSnapshot(
     string SnapshotId,
@@ -129,7 +131,11 @@ public sealed class UiAutomationExecutor
         _snapshot = new SnapshotState(id, view, controls, createdAt);
     }
 
-    internal void InvalidateSnapshot() => _snapshot = null;
+    internal void InvalidateSnapshot()
+    {
+        _snapshot = null;
+        _namesakes = null;
+    }
 
     internal WindowIdentity? SnapshotIdentity => _snapshot?.View.Identity;
 
@@ -226,9 +232,46 @@ public sealed class UiAutomationExecutor
             throw new UiAutomationRefusedException("stale");
     }
 
-    public UiAutomationSnapshot Observe(CancellationToken cancellationToken)
+    // A reference says only which members of this exact set survived a redraw. Runtime ids
+    // and window handles stay local. A replacement gets a new set, never a new sibling.
+    private sealed record Namesakes(WindowIdentity Window, string WindowId, string App, DateTimeOffset Since,
+        Dictionary<(string Role, string Name), Dictionary<string, string>> Groups);
+    private Namesakes? _namesakes;
+
+    private Dictionary<string, string> IdentifyNamesakes(UiAutomationView view, UiAutomationControl[] controls,
+        Namesakes? previous, DateTimeOffset now)
+    {
+        var refs = new Dictionary<string, string>();
+        if (!view.Identity.IsVerifiable || view.Identity.Handle == IntPtr.Zero || view.Identity.ProcessId == 0) return refs;
+        var prior = previous is not null && previous.Window == view.Identity && previous.WindowId == view.WindowId &&
+            previous.App == view.Application && now >= previous.Since && now - previous.Since < SnapshotLifetime
+            ? previous : null;
+        var current = new Namesakes(view.Identity, view.WindowId, view.Application, prior?.Since ?? now, new());
+        var counts = view.Controls.Where(control => !string.IsNullOrEmpty(control.RuntimeId))
+            .CountBy(control => control.RuntimeId).ToDictionary();
+        foreach (var group in controls.Where(c => c.CanClick).GroupBy(c => (c.Role, c.Name)))
+        {
+            var ids = group.Select(c => c.RuntimeId).ToArray();
+            if (ids.Length < 2 || ids.Any(id => counts[id] != 1)) continue;
+            if (prior is null || !prior.Groups.TryGetValue(group.Key, out var members) ||
+                members.Count != ids.Length || !ids.All(members.ContainsKey))
+            {
+                var set = Guid.NewGuid().ToString("N");
+                members = new();
+                for (var i = 0; i < ids.Length; i++) members.Add(ids[i], $"{set}:{i}");
+            }
+            current.Groups.Add(group.Key, members);
+            foreach (var (id, reference) in members) refs.Add(id, reference);
+        }
+        if (refs.Count > 0) _namesakes = current;
+        return refs;
+    }
+
+    public UiAutomationSnapshot Observe(CancellationToken cancellationToken, bool controlIdentity = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        var previous = _namesakes;
+        _namesakes = null;
         var view = _provider.ObserveForInput(cancellationToken);
         if (view is null) throw new UiAutomationRefusedException("not_found");
         if (!UiAutomationPolicy.IsAllowedApplication(view.Application))
@@ -239,9 +282,12 @@ public sealed class UiAutomationExecutor
             .Take(MaxElements)
             .ToArray();
         var id = Guid.NewGuid().ToString("D");
-        _snapshot = new SnapshotState(id, view, controls, _clock());
+        var now = _clock();
+        var refs = controlIdentity ? IdentifyNamesakes(view, controls, previous, now) : null;
+        _snapshot = new SnapshotState(id, view, controls, now);
         return new UiAutomationSnapshot(id, view.Application, controls
-            .Select((control, index) => new UiAutomationNode(index, control.Role, control.Name))
+            .Select((control, index) => new UiAutomationNode(index, control.Role, control.Name,
+                refs?.GetValueOrDefault(control.RuntimeId)))
             .ToArray());
     }
 
@@ -282,9 +328,12 @@ public sealed class UiAutomationExecutor
         }
 
         var selected = snapshot.Controls[index];
-        if (TryVerifyControl(snapshotId, selected, action, cancellationToken, out var current, requireUniqueRuntimeId: replace) !=
+        var matchUnique = replace || action == UiAutomationAction.Click;
+        if ((matchUnique && snapshot.View.Controls.Count(control => control.RuntimeId == selected.RuntimeId) != 1) ||
+            TryVerifyControl(snapshotId, selected, action, cancellationToken, out var current, requireUniqueRuntimeId: matchUnique) !=
             UiAutomationFreshness.Current || current is null)
         {
+            _namesakes = null;
             throw new UiAutomationRefusedException("stale");
         }
 

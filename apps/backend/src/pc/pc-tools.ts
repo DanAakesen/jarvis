@@ -39,6 +39,7 @@ import {
   newDocumentWrite,
   maxGoalLength,
   sensitiveGoal,
+  validControlShape,
   notActed,
   readWindowText,
   runPcAct,
@@ -2530,7 +2531,7 @@ function validUiAutomationSnapshot(value: Record<string, unknown>): boolean {
     /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(value.snapshotId) &&
     isObservedApplication(value.application) &&
     Array.isArray(value.elements) && value.elements.length <= 100 &&
-    value.elements.every((element, index) => isRecord(element) && Object.keys(element).length === 3 &&
+    value.elements.every((element, index) => isRecord(element) && validControlShape(element) &&
       element.index === index && typeof element.role === 'string' && element.role.length <= 64 &&
       typeof element.name === 'string' && element.name.length <= 256 && !hasControlCharacters(element.name));
 }

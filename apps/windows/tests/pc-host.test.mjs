@@ -36,9 +36,10 @@ test("a PC command runs in the helper and gets exactly one receipt", { skip: pro
   host.command({ id: "44444444-4444-4444-8444-444444444444", command: "media", arguments: { action: "mute" }, expiresAt: Date.now() - 1 });
   // A backend that accepts window and tab ids says so, and the helper must hear it.
   host.command({ id: "55555555-5555-4555-8555-555555555555", command: "active_window", arguments: {}, expiresAt: Date.now() + 15000, windowIdentity: true, tabIdentity: true });
+  host.command({ id: "66666666-6666-4666-8666-666666666666", command: "uia_snapshot", arguments: {}, expiresAt: Date.now() + 15000, controlIdentity: true });
   await tick();
-  assert.deepEqual(fake.written.filter(m => m.type === "command").map(m => [m.command, m.windowIdentity, m.tabIdentity]),
-    [["media", undefined, undefined], ["active_window", true, true]]);
+  assert.deepEqual(fake.written.filter(m => m.type === "command").map(m => [m.command, m.windowIdentity, m.tabIdentity, m.controlIdentity]),
+    [["media", undefined, undefined, undefined], ["active_window", true, true, undefined], ["uia_snapshot", undefined, undefined, true]]);
   fake.say({ id, type: "result", result: { controlled: true, action: "mute" }, error: null });
   fake.say({ id, type: "result", result: { controlled: true, action: "mute" }, error: null });
   await tick();

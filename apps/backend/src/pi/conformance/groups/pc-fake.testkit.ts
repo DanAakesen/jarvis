@@ -131,6 +131,7 @@ export class FakePc {
   painted?: PaintedWindow;
   /** Controls an app lists in place of its installed ones. */
   listed?: Partial<Record<string, DesktopApp['controls']>>;
+  controlRefs?: readonly (string | undefined)[];
   /** The painted label under each click, or '' for a click on no label. */
   readonly clicked: string[] = [];
   /** Dan has used the mouse or keyboard since the last picture, so the PC refuses to click in it. */
@@ -200,7 +201,7 @@ export class FakePc {
   }
 
   /** Called for every command frame the backend writes; the answer comes back as one receipt. */
-  private receive(session: string, message: { id: string; command: string; arguments: Args }): void {
+  private receive(session: string, message: { id: string; command: string; arguments: Args; controlIdentity?: boolean }): void {
     this.commands.push({ command: message.command, arguments: message.arguments });
     if (this.mode === 'silent') return;
     if (this.mode === 'drops') { setImmediate(() => this.detach()); return; }
@@ -209,7 +210,7 @@ export class FakePc {
     else if (this.mode === 'garbled') reply = { type: 'result', result: { unexpected: true } };
     else {
       try {
-        const result = this.execute(message.command, message.arguments);
+        const result = this.execute(message.command, message.arguments, message.controlIdentity);
         reply = { type: 'result', result: this.mode === 'inconsistent' ? this.skewed(message.command, result) : result };
       } catch (error) {
         if (!(error instanceof Refused)) throw error;
@@ -254,7 +255,7 @@ export class FakePc {
     this.recent = [application, ...this.recent.filter((entry) => entry !== application)];
   }
 
-  private execute(command: string, args: Args): Result {
+  private execute(command: string, args: Args, controlIdentity = false): Result {
     if (command.startsWith('browser_')) return this.browser(command, args);
     switch (command) {
       case 'open_url': return this.openUrl(asString(args.url));
@@ -295,7 +296,9 @@ export class FakePc {
         this.observedId = args.windowId;
         return {
           snapshotId: snapshotIdFor('uia', front.application), application: front.application,
-          elements: front.controls.map(([role, name], index) => ({ index, role, name })),
+          elements: front.controls.map(([role, name], index) => ({
+            index, role, name, ...(controlIdentity && this.controlRefs?.[index] ? { controlRef: this.controlRefs[index] } : {}),
+          })),
         };
       }
       case 'uia_act': return this.uiaAct(args);

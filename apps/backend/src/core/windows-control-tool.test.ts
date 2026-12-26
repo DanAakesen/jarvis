@@ -1684,6 +1684,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         (async (_: unknown, init?: RequestInit) => {
           const next = script.shift() ?? {};
           if (validate) {
+            // Includes previousActions and state.elements. No continuity evidence reaches grounding or history.
+            expect.soft(String(init?.body)).not.toMatch(/controlRef|[a-f0-9]{32}:\d/u);
             const { questions } = JSON.parse(String(init?.body)) as DecisionBody;
             for (const [key, value] of Object.entries(next)) {
               if (questions?.[key]?.type === 'noul') continue;
@@ -3276,6 +3278,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       readonly painted?: PaintedWindow; readonly front?: string; readonly calls?: number;
       readonly retryGoal?: string; readonly concurrent?: boolean;
       readonly afterClick?: (pc: FakePc) => void;
+      readonly controlRefs?: FakePc['controlRefs'];
       readonly vision?: PcActVisionModel; readonly movesOnAt?: string; readonly listed?: FakePc['listed'];
       readonly goal?: string; readonly words?: string; readonly planner?: PcActPlanner; readonly points?: PcPointModel;
       readonly capture?: FakePc['captureMode'];
@@ -3289,6 +3292,9 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       const h = pcHarness({
         onDecision: pcDecision('pc_app_act'),
         pcActPlanner: options.planner ?? startDemo,
+        ...(options.controlRefs ? { onLog: (line: string) => {
+          expect.soft(line).not.toMatch(/controlRef|[a-f0-9]{32}:\d/u);
+        } } : {}),
         ...(options.vision ? { pcActVisionModel: options.vision } : {}),
         ...(options.points ? { pcPointModel: options.points } : {}),
         async *piStream(_input, { callTool }) {
@@ -3302,6 +3308,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       if (options.painted) h.pc.painted = options.painted;
       h.pc.captureMode = options.capture ?? 'current';
       h.pc.listed = options.listed;
+      if (options.controlRefs) h.pc.controlRefs = options.controlRefs;
       h.pc.switchTo(options.front ?? 'vscode');
       h.pc.switchTo('jarvis');
       if (options.movesOnAt) movesOn(h, options.movesOnAt);
@@ -3770,6 +3777,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           const { sent, reply } = await clickDemo(channel, {
             words, goal: words, painted: { application: 'vscode', labels: [] },
             listed: { vscode: [['button', '7'], ['button', '7'], ['button', '8']] },
+            controlRefs: ['a'.repeat(32) + ':0', 'a'.repeat(32) + ':1'],
             points: { next: async () => ({ kind: 'other' }) },
             planner: scriptedPcAct([{ ...click, target: 'element_0', completes: 'no' },
               { ...click, target: 'element_' + second, completes: 'yes' }, { operation: 'done' }]),
@@ -3881,6 +3889,55 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       const outcome = { mode: 'outcome', actions: [], excluded: [] };
       expect(await run(outcome)).toEqual(outcome);
     });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'same-name continuity follows physical controls through a redraw in %s', async channel => {
+        const first = ['left', 'right', 'other'];
+        const shifted = ['other', 'left', 'right'];
+        const left = 'a'.repeat(32) + ':0';
+        const right = 'a'.repeat(32) + ':1';
+        const refs = [undefined, left, right];
+        const controls = (order: string[]) => ({ vscode: order.map(side => ['button', side === 'other' ? '8' : '7'] as const) });
+        const cases: [string, string[], (string | undefined)[], number, boolean, string[]][] = [
+          ['shifted same', shifted, refs, 1, false, ['left']],
+          ['shifted different', shifted, refs, 2, false, ['left', 'right']],
+          ['swapped', ['right', 'left', 'other'], [right, left], 0, false, ['left', 'right']],
+          ['explicit repeat', shifted, refs, 1, true, ['left', 'left']],
+          ['substituted repeat', shifted, refs, 2, true, ['left']],
+          ['missing', shifted, [], 2, false, ['left']],
+          ['ambiguous', shifted, [undefined, left, left], 2, true, ['left']],
+          ['recreated', shifted, [undefined, 'b'.repeat(32) + ':0', 'b'.repeat(32) + ':1'], 2, false, ['left']],
+          ['old host', shifted, [], 1, true, ['left']],
+        ];
+        for (const [mode, order, after, index, repeat, expected] of cases) {
+          const words = repeat ? 'Click the left 7 twice' : 'Click the left 7 then the right 7';
+          const click = { operation: 'click', times: repeat ? 'two' : 'once' };
+          const planner = proofPlanner([
+            { ...click, target: 'element_0', owner_intent: 'ordered', completes: repeat ? 'yes' : 'no' },
+            { ...click, target: 'element_' + index, owner_intent: repeat ? 'description' : 'ordered',
+              written_name: 'none', completes: 'yes' }, { operation: 'done' },
+          ], requested(repeat ? [ownerStep('click', '7', 'left 7', 2)] :
+            [ownerStep('click', '7', 'left 7'), ownerStep('click', '7', 'right 7')]));
+          const { sent, reply, results } = await clickDemo(channel, {
+            words, goal: words, planner, listed: controls(first), controlRefs: mode === 'old host' ? [] : [left, right],
+            painted: { application: 'vscode', labels: [] }, points: { next: async () => ({ kind: 'other' }) },
+            afterClick: pc => { pc.listed = controls(order); pc.controlRefs = after; },
+          });
+          planner.check(words);
+          const hits = sent('uia_act').map((row, i) => (i ? order : first)[Number(row.arguments.elementIndex)]);
+          expect.soft(hits, mode).toEqual(expected);
+          expect.soft(sent('click_point')).toHaveLength(0);
+          expect.soft(JSON.stringify({ reply, results }), mode).not.toMatch(/controlRef|[a-f0-9]{32}:\d/u);
+          if (expected.length < 2) {
+            expect.soft(JSON.stringify(reply), mode).not.toContain('Done.');
+            if (channel !== 'Chat') expect.soft(reply, mode).toMatchObject({ output: {
+              status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true,
+            } });
+          } else if (channel === 'Live control_windows') expect.soft(reply, mode).toMatchObject({ output: { status: 'completed' } });
+          else expect.soft(JSON.stringify(reply), mode).toContain('Done.');
+          await closeApps();
+        }
+      }, 120000);
 
     it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
       'RECHECK owner evidence across fallback and edits on %s', async channel => {

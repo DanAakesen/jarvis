@@ -121,6 +121,7 @@ export function createPcHost({ userData, appVersion, emit = () => {}, onWake = (
       write({ type: "command", id: frame.id, command: frame.command, arguments: frame.arguments,
         ...(frame.windowIdentity === true ? { windowIdentity: true } : {}),
         ...(frame.tabIdentity === true ? { tabIdentity: true } : {}),
+        ...(frame.command === "uia_snapshot" && frame.controlIdentity === true ? { controlIdentity: true } : {}),
         ...(frame.userInput === true ? { userInput: true } : {}),
         ...(Number.isSafeInteger(frame.inputSince) ? { inputSince: frame.inputSince } : {}) });
     },

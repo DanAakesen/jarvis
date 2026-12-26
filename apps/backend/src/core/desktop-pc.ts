@@ -57,7 +57,7 @@ export type DesktopPcFrame =
     event: 'pc-command';
     data: {
       id: string; command: string; arguments: Record<string, unknown>; expiresAt: number;
-      windowIdentity: true; tabIdentity: true; userInput: true; inputSince?: number;
+      windowIdentity: true; tabIdentity: true; controlIdentity?: true; userInput: true; inputSince?: number;
     };
   }
   | { event: 'pc-cancel'; data: { id: string } }
@@ -187,6 +187,7 @@ export class DesktopPcChannel {
       event: 'pc-command',
       data: {
         id, command, arguments: args, expiresAt: Date.now() + this.timeoutMs, windowIdentity: true, tabIdentity: true,
+        ...(command === 'uia_snapshot' ? { controlIdentity: true as const } : {}),
         userInput: true, ...(inputSince === undefined ? {} : { inputSince }),
       },
     };

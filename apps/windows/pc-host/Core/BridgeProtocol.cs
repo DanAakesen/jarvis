@@ -16,7 +16,8 @@ public sealed record BridgeCommand(
     // Set by a backend that wants the count of Dan's own input on the reply.
     [property: JsonPropertyName("userInput")] bool ReportUserInput = false,
     // That count when the request began: a command that acts is refused once it has changed.
-    [property: JsonPropertyName("inputSince")] long? InputSince = null);
+    [property: JsonPropertyName("inputSince")] long? InputSince = null,
+    [property: JsonPropertyName("controlIdentity")] bool ControlIdentity = false);
 
 public sealed record BridgeResponse(
     [property: JsonPropertyName("id")] string Id,

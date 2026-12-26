@@ -109,7 +109,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             "previous_window" => ReadPreviousWindow(command.Arguments),
             "focus_window" => await FocusWindowAsync(command.Arguments, command.WindowIdentity, since,
                 cancellationToken).ConfigureAwait(false),
-            "uia_snapshot" => ObserveNamed(command.Arguments, () => _uiAutomation.Observe(cancellationToken)),
+            "uia_snapshot" => ObserveNamed(command.Arguments, () => _uiAutomation.Observe(cancellationToken, command.ControlIdentity)),
             "uia_act" => ActOnUiAutomation(command.Arguments, since, cancellationToken),
             "window_capture" => ObserveNamed(command.Arguments, () => _windowCapture.Capture(cancellationToken,
                 command.Arguments.TryGetProperty("withText", out _)),

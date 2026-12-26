@@ -257,7 +257,7 @@ export class PcActionPlan {
   }
 
   // A changed index alone can be a redraw. Require a second requested occurrence
-  // and a choice between namesakes on both screens before distinguishing indices.
+  // and two different members of the same host-verified group.
   distinctControl(name: string, identity: string): boolean {
     const next = this.order?.requested.find(ref => ref.start >= this.through);
     const previous = this.steps.filter(step => step.kind === 'click' && step.target === planKey(name));
@@ -364,7 +364,7 @@ export class PcActionPlan {
 
 export class PcInputLedger {
   private records: {
-    input: PcInput; goal: string; limit: number;
+    input: PcInput; goal: string; limit: number; identity?: string | undefined;
     /** The scope whose list this click was claimed under, so that list says how often it repeats. */
     listed?: string | undefined;
     closes?: string | undefined;
@@ -476,10 +476,15 @@ export class PcInputLedger {
         return refuse('unplanned');
     }
     // A list says which of its clicks repeat; anything else goes out as often as it was asked for.
-    const distinct = input.kind === 'control' && options.identity !== undefined &&
-      this.actions.distinctControl(input.name, options.identity);
-    const made = this.records.filter((record) => !(plan && record.listed === scope) && sameInput(record.input, input) &&
-      !(distinct && record.input.kind === 'control' && record.input.index !== input.index));
+    const made = this.records.filter((record) => !(plan && record.listed === scope) && sameInput(record.input, input));
+    if (input.kind === 'control' && made.length && (options.identity !== undefined || made[0]?.identity !== undefined)) {
+      const current = options.identity;
+      // Missing evidence, a new window, or any change to the set leaves continuity unknown.
+      if (!current || made.some(record => !record.identity || record.identity.slice(0, 32) !== current.slice(0, 32)))
+        return refuse('unverified');
+      if (this.actions.distinctControl(input.name, current)) made.length = 0;
+      else if (made.some(record => record.identity !== current)) return refuse('repeat');
+    }
     const limit = made[0]?.limit ??
       (plan ? 1 : Math.min(Math.max(Math.trunc(options.times ?? 1) || 1, 1), maxPcRepeats));
     if (made.length >= limit) return refuse('repeat');
@@ -488,7 +493,7 @@ export class PcInputLedger {
     const finishes = this.actions.completion(options.completes) === true && input.kind !== 'text' &&
       (plan ? clicked.length + 1 >= plan.length : made.length + 1 >= limit);
     const record = {
-      input, goal: asked, limit, listed: plan ? scope : undefined, closes: finishes ? scope : undefined,
+      input, goal: asked, limit, identity: options.identity, listed: plan ? scope : undefined, closes: finishes ? scope : undefined,
     };
     this.records.push(record);
     if (plan && !this.plans.has(scope)) this.plans.set(scope, [...plan]);

@@ -506,6 +506,14 @@ export function isObservedApplication(value: unknown): value is string {
   return typeof value === 'string' && (/^[\p{L}\p{N}_.-]{1,128}$/u.test(value) || /^notepad\+\+$/iu.test(value));
 }
 
+// Host continuity is ledger evidence only. Keep it off planner inputs, activity and history.
+const references = new WeakMap<PcActElement, string>();
+export function validControlShape(element: Record<string, unknown>): boolean {
+  const size = Object.keys(element).length;
+  return size === 3 || (size === 4 && typeof element.controlRef === 'string' &&
+    /^[a-f0-9]{32}:(?:0|[1-9]\d?)$/u.test(element.controlRef));
+}
+
 function validSnapshot(value: unknown): value is PcActSnapshot {
   return isRecord(value) && Object.keys(value).length === 3 &&
     typeof value.snapshotId === 'string' &&
@@ -513,7 +521,7 @@ function validSnapshot(value: unknown): value is PcActSnapshot {
     isObservedApplication(value.application) &&
     Array.isArray(value.elements) && value.elements.length <= 100 &&
     value.elements.every((element, index) => isRecord(element) &&
-      Object.keys(element).length === 3 && element.index === index &&
+      validControlShape(element) && element.index === index &&
       typeof element.role === 'string' && uiRoles.has(element.role) &&
       typeof element.name === 'string' && element.name.length <= 256 &&
       !hasControlCharacters(element.name) &&
@@ -894,7 +902,12 @@ export async function observeForInput(bridge: PcActBridge, signal: AbortSignal):
     refuseGmailComputerAccess(context.url, context.title);
     if (!context.url) throw new ToolRefusal('The foreground Chrome site cannot be verified.');
   }
-  return observed;
+  return { ...observed, elements: observed.elements.map(element => {
+    const { index, role, name } = element;
+    const listed = { index, role, name };
+    if ('controlRef' in element && typeof element.controlRef === 'string') references.set(listed, element.controlRef);
+    return listed;
+  }) };
 }
 
 /** Pictures the window and asks the vision model for its controls, keeping neither the picture nor its text. */
@@ -1636,8 +1649,12 @@ export async function runPcAct(
         : operation === 'type' || operation === 'type_focused' ? 'text' : 'scroll';
       const value = kind === 'keys' ? decision.keys!.join(' ') : kind === 'text' ? decision.text!
         : kind === 'click' ? named && carries(target!) ? named : target!.name : operation;
-      const identity = kind === 'click' && snapshot.elements.filter(item =>
-        labelKey(item.name) === labelKey(value)).length > 1 ? String(target!.index) : undefined;
+      const peers = kind === 'click' ? snapshot.elements.filter(item =>
+        labelKey(item.name) === labelKey(value) && item.role === target!.role) : [];
+      // An empty reference distinguishes uncertain namesakes from an ordinary single control.
+      const ids = peers.map(item => references.get(item));
+      const identity = peers.length < 2 ? undefined : snapshot.visual ? JSON.stringify(target!.bounds)
+        : ids.includes(undefined) || new Set(ids).size !== peers.length ? '' : references.get(target!) ?? '';
       // A description can place a neighbouring control without asking to click its written reference.
       const description = effect?.kind === 'control' && decision.intent?.kind === 'description' &&
         named === undefined && decision.label === undefined;
