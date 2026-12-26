@@ -1580,10 +1580,11 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       expect(t.toDan()).toHaveLength(0);
     });
 
-    it('retries due commitments and failed Deploy before the digest when a paid continuation cannot fit', async () => {
+    it('gives due commitments and failed Deploy one prompt retry after a paid continuation cannot fit', async () => {
+      const paid = () => onLuna([{ type: 'reasoning', encrypted_content: '大'.repeat(90_000) }, call('find_tools', { query: 'probe' })]);
       const t = await dormantPath([
         () => onLuna([say(JSON.stringify({ scores: [0, 1, 2].map(ref => ({ ref, score: 85, reasons: ['policy_match'] })) }))]),
-        () => onLuna([{ type: 'reasoning', encrypted_content: '大'.repeat(90_000) }, call('find_tools', { query: 'probe' })]),
+        paid, paid,
       ], { catalogue: withLuna });
       await saveModel(t, luna);
       await t.background.refresh();
@@ -1595,7 +1596,17 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'failed', claimed: 3 });
       expect(t.sent).toHaveLength(2);
       t.advance(MIN_WAKE_GAP_MS);
-      expect((await t.queue.peekDue(t.now(), 3)).map(event => event.source).sort()).toEqual(['followup', 'github']);
+      expect((await t.queue.peekDue(t.now(), 3)).map(event => [event.source, event.heldOutreach]).sort()).toEqual([
+        ['followup', 'assessment failed after paid work'], ['github', 'assessment failed after paid work'],
+      ]);
+      // The retry is paid too. Both now wait for the digest, also after a restart.
+      await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'failed', claimed: 2 });
+      expect(t.sent).toHaveLength(3);
+      expect(await t.queue.nextDueAt()).toEqual(new Date('2026-11-16T13:00:00Z'));
+      t.advance(60 * 60_000);
+      expect((await (await t.start()).tick(signal())).outcome).toBe('idle');
+      expect(t.sent).toHaveLength(3);
+      expect(t.toDan()).toHaveLength(0);
     });
 
     it('rests a paid Luna change across restart when neither response fits and still admits fresh critical work', async () => {

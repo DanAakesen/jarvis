@@ -75,6 +75,10 @@ const RESCREEN_MS = 60_000;
 const defaultMaxAgeMs = 24 * HOUR_MS;
 /** Marks an event whose direct-route assessment failed, so no score or age heuristic closes it unjudged. */
 const ASSESSMENT_FAILED = 'assessment failed';
+/** A paid try judged nothing. A due change that carries this has had its one prompt retry. */
+const PAID_ASSESSMENT_FAILED = 'assessment failed after paid work';
+const awaitsPaidRetry = (held: string | undefined) => held === undefined || held === ASSESSMENT_FAILED ||
+  held === 'review pending' || held === 'fresh review pending' || held === 'action pending';
 /** True when the event was found after its age window closed: 24 hours after it happened, 48 for a news article. */
 const foundTooLate = (event: Pick<QueuedEvent, 'source' | 'occurredAt' | 'receivedAt'>) =>
   event.receivedAt.getTime() - event.occurredAt.getTime() > eventMaxAgeMs(event);
@@ -831,7 +835,7 @@ export function createBrain(options: BrainOptions) {
     // unchanged rows until the next regular look. Material changes get their own queue row.
     let budgetRetry: Date | undefined;
     if (direct && ((outcome.error?.code === 'pi_budget_exhausted' && outcome.error.detail === 'background_continuation_budget') ||
-        outcome.error?.detail === 'reduced_response_truncated')) {
+        outcome.error?.detail === 'reduced_response_truncated' || outcome.error?.detail === 'max_output_tokens')) {
       const nextLook = new Date(Math.min(nextSlotAfter(at, schedule).at.getTime(), nextDigestAt(at, schedule).getTime()));
       budgetRetry = monthKey(nextLook) === monthKey(at) ? nextLook : nextCopenhagenDayStart(at);
     }
@@ -915,9 +919,20 @@ export function createBrain(options: BrainOptions) {
           event.source === 'followup' || (event.source === 'github' && isOwnerEvent(event)) ||
           event.source === 'alert' || event.signals?.importance === 'critical' || event.priority?.reasons.includes('time_critical') ||
           (budgetRetry && event.signals?.subjectAt && event.signals.subjectAt > at && event.signals.subjectAt <= budgetRetry);
-        const retryAt = refusal ? nextCopenhagenDayStart(at) : budgetRetry && !urgent ? budgetRetry : directRetryAt(at);
-        await queue.retryLater([id], retryAt, 'deferred', event.heldOutreach ?? ASSESSMENT_FAILED);
-        wake(retryAt);
+        const retryAt = refusal ? nextCopenhagenDayStart(at) : directRetryAt(at);
+        let next = retryAt;
+        let hold = event.heldOutreach ?? ASSESSMENT_FAILED;
+        // A due change gets one prompt retry after paid work judged nothing. After that it takes the next regular look,
+        // or one last try just before a nearer deadline. The hold stays on the unchanged row, so a restart keeps it.
+        if (budgetRetry && !refusal) {
+          if (urgent && awaitsPaidRetry(event.heldOutreach)) hold = PAID_ASSESSMENT_FAILED;
+          else {
+            const beforeDue = event.signals?.subjectAt && new Date(event.signals.subjectAt.getTime() - RETRY_MS);
+            next = beforeDue && beforeDue > retryAt && beforeDue < budgetRetry ? beforeDue : budgetRetry;
+          }
+        }
+        await queue.retryLater([id], next, 'deferred', hold);
+        wake(next);
       } else if (event.kind === 'action.resume' &&
         (run.incomplete?.has(id) || refusal || reason !== 'covered' || !rereadResumed(event, outcome))) {
         if (reviewExhausted(event, at)) await finishUnresolved(event, at, runId);
