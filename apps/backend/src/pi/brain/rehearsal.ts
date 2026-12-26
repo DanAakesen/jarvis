@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { RecordedEvent } from '../../database/proactive-event-store.js';
-import { canRunWithinBudget, effectiveProactiveBudget } from '../../proactive/budget.js';
+import { canRunWithinBudget, effectiveProactiveBudget, releaseUnusedSpend } from '../../proactive/budget.js';
 import { createMemoryEventQueueStore, returnedHold, type EventQueueStore } from '../../proactive/events/event-queue.js';
 import { eventSourceSwitches } from '../../proactive/events/types.js';
 import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
@@ -189,18 +189,28 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   let costDkk = 0;
   let capAccountedDkk = 0;
   const recordedCharges = new Set<string>();
+  const attempted = new Set<string>();
+  const continued = new Set<string>();
+  const uncertain = new Set<string>();
   const reservations = new Map<string, number>();
   const realSpend = options.proactive.spend;
   const spend: RehearsalOptions['proactive']['spend'] = {
     ...(realSpend.reserveSpend ? {
       reserveSpend: async input => {
         const createdAt = wallClock();
+        attempted.add(input.runId);
+        uncertain.add(input.runId);
         const allowed = await realSpend.reserveSpend!({ ...input, createdAt, month: monthKey(createdAt), kind: 'rehearsal' });
+        uncertain.delete(input.runId);
         if (allowed) reservations.set(input.runId, input.amount);
         return allowed;
       },
       releaseSpend: async runId => {
-        await realSpend.releaseSpend?.(runId);
+        // A top-up shares its ID with a request already sent. Only its eventual
+        // usage can settle that hold, even when the top-up reply is lost.
+        if (continued.has(runId) || !realSpend.releaseSpend) return;
+        await realSpend.releaseSpend(runId);
+        uncertain.delete(runId);
         reservations.delete(runId);
       },
     } : {}),
@@ -280,11 +290,12 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
     slots: {
       status: slotStatus,
       async reconcile() { /* No turn was reserved. */ },
-      async release(runId) { await spend.releaseSpend?.(runId); },
+      async release(runId) { await releaseUnusedSpend(spend, runId); },
       // Reserve money only. No live event, daily turn, or delivery row belongs to rehearsal.
       async reserve(input) {
         const status = await slotStatus();
         if (options.wake && spend.reserveSpend) {
+          if (input.continuationObservedDkk !== undefined) continued.add(input.runId);
           const amount = (input.continuationObservedDkk ?? 0) + (input.worstCaseDkk ?? 0);
           const limit = effectiveProactiveBudget((await proactive.settings.read()).monthlyBudgetDkk);
           try {
@@ -292,7 +303,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
               return { allowed: false, reason: 'budget_exhausted', status };
             }
           } catch {
-            if (input.continuationObservedDkk === undefined) await spend.releaseSpend?.(input.runId).catch(() => undefined);
+            if (input.continuationObservedDkk === undefined) await releaseUnusedSpend(spend, input.runId).catch(() => undefined);
             return { allowed: false, reason: 'budget_exhausted', status };
           }
         } else if (input.continuationObservedDkk !== undefined) {
@@ -367,7 +378,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   // A failed settlement may have committed. Read only this rehearsal's IDs,
   // including pending holds and the exact decimal values used by admission.
   let unresolved: RehearsalReport['unresolved'];
-  const ids = [...recordedCharges, ...reservations.keys()];
+  const ids = [...new Set([...attempted, ...recordedCharges])];
   if (realSpend.rehearsalTotals && ids.length) {
     const totals = await realSpend.rehearsalTotals(ids).catch(() => undefined);
     if (!totals) unresolved = 'unknown';
@@ -375,6 +386,8 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
       ({ costDkk, capAccountedDkk } = totals);
       if (totals.holds) unresolved = { holds: totals.holds, heldDkk: totals.heldDkk };
     }
+  } else if (uncertain.size) {
+    unresolved = 'unknown';
   } else if (reservations.size) {
     const heldDkk = [...reservations.values()].reduce((sum, amount) => sum + amount, 0);
     unresolved = { holds: reservations.size, heldDkk };

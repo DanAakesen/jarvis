@@ -1,3 +1,4 @@
+import { settlementCeiling } from '../core/usage-pricing.js';
 import { randomUUID } from 'node:crypto';
 import type { HomeBriefingStatus } from '@jarvis/contracts';
 import { homePromptMaxBytes, type BriefingTrigger, type HomeBriefingService } from './briefing.js';
@@ -104,7 +105,8 @@ export const backoffMs = (failures: number) =>
 export function admit(
   input: { run: HomeRun; settings: HomeSettings; ledger: HomeLedger; at: Date; manual: boolean; basis?: string; worstCaseDkk: number },
 ): { reason: HomeRefusal; retryAt?: number } | undefined {
-  const { run, settings, ledger, manual, worstCaseDkk } = input;
+  const { run, settings, ledger, manual } = input;
+  const worstCaseDkk = settlementCeiling(input.worstCaseDkk);
   const at = input.at.getTime();
   if (run.runId && run.leaseUntil !== null && run.leaseUntil > at) return { reason: 'running' };
   if (ledger.paused) return { reason: 'paused' };
@@ -170,7 +172,7 @@ export function createHomeGenerationStore(backend: HomeBackend): HomeGenerationS
       if (refusal) return { ok: false, reason: refusal.reason, ...(refusal.retryAt === undefined ? {} : { retryAt: refusal.retryAt }) };
       const today = dayKey(input.now);
       await tx.saveRun({
-        ...run, runId: input.runId, trigger: input.trigger, leaseUntil: at + homeLeaseMs, reservedDkk: input.worstCaseDkk,
+        ...run, runId: input.runId, trigger: input.trigger, leaseUntil: at + homeLeaseMs, reservedDkk: settlementCeiling(input.worstCaseDkk),
         monthKey: month, attemptedAt: at, dayKey: today, runsToday: (run.dayKey === today ? run.runsToday : 0) + 1,
       });
       return { ok: true };
@@ -339,7 +341,7 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
       return;
     }
     modelMissing = false;
-    probe = { dkk: quote.worstCaseDkk, at: now().getTime() };
+    probe = { dkk: settlementCeiling(quote.worstCaseDkk), at: now().getTime() };
   }
 
   async function run(signal: AbortSignal): Promise<HomeTickResult> {
@@ -374,7 +376,7 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
       note({ result: 'skipped', reason: 'prompt_too_large', trigger: plan.trigger }, 'warn');
       return { result: 'skipped', reason: 'prompt_too_large' };
     }
-    const worstCaseDkk = quote.worstCaseDkk;
+    const worstCaseDkk = settlementCeiling(quote.worstCaseDkk);
     const runId = newRunId();
     const claim = await store.claim({ runId, trigger: plan.trigger, basis: plan.basis, now: at, worstCaseDkk }, signal);
     if (!claim.ok) {

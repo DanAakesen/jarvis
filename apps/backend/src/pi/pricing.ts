@@ -1,4 +1,4 @@
-import { foundryTokenCosts, hasVerifiedFoundryTokenRate, highestFoundryTokenCosts } from '../core/usage-pricing.js';
+import { foundryReservationDkk, foundryTokenCosts, hasVerifiedFoundryTokenRate, highestFoundryTokenCosts } from '../core/usage-pricing.js';
 import { PI_MODEL } from './definition.js';
 
 export interface PiUsage {
@@ -75,8 +75,9 @@ export function conservativeUnverifiedPiCapDkk(
 }
 
 export function verifiedPiWakePreflightDkk(model: string | null | undefined = PI_MODEL): number | null {
-  return verifiedPiCostDkk(PI_WAKE_PREFLIGHT_USAGE, model);
+  if (!model || !hasVerifiedPiPricing(model)) return null;
+  return foundryReservationDkk(model, PI_WAKE_PREFLIGHT_USAGE.inputTokens, PI_WAKE_PREFLIGHT_USAGE.outputTokens);
 }
 
 /** Default proactive wake reservation for `gpt-6.1-terra`. */
-export const PI_WAKE_PREFLIGHT_DKK = piCostDkk(PI_WAKE_PREFLIGHT_USAGE, PI_MODEL);
+export const PI_WAKE_PREFLIGHT_DKK = verifiedPiWakePreflightDkk(PI_MODEL)!;

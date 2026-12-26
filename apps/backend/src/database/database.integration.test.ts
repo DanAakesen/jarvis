@@ -185,6 +185,27 @@ async function homeGenerationScenario() {
     await held.proactive.spend.releaseSpend!(review.runId);
   }
 
+  // Exercise the real decimal(9,4) writer with a quote between stored units, in both lock orders.
+  for (const amount of [0.8829, 0.882901, 0.882924]) {
+    const allowed = amount === 0.8829;
+    for (const homeFirst of [true, false]) {
+      const t = await fresh(1);
+      const id = randomUUID();
+      const hold = () => t.proactive.spend.reserveSpend!({ ...review, runId: id, amount });
+      if (homeFirst) {
+        expect((await t.claim(randomUUID(), 0.1170758)).ok).toBe(true);
+        expect(await hold()).toBe(allowed);
+      } else {
+        expect(await hold()).toBe(true);
+        expect((await t.claim(randomUUID(), 0.1170758)).ok).toBe(allowed);
+      }
+      const reserved = (await t.home.peek(review.month, signal)).run.reservedDkk;
+      expect(reserved).toBe(homeFirst || allowed ? 0.1171 : 0);
+      expect(reserved + await t.proactive.spend.monthTotal(review.month)).toBeLessThanOrEqual(1);
+      await t.proactive.spend.releaseSpend!(id);
+    }
+  }
+
   // Home holds the cap, then PI is refused; once Home settles below the cap PI is admitted and then holds the cap against Home.
   const sequential = await fresh(1);
   const firstRun = randomUUID();

@@ -1,4 +1,4 @@
-import { inputCache, servedModelName } from './usage-pricing.js';
+import { inputCache, jsonReservationDkk, servedModelName, settlementCeiling } from './usage-pricing.js';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ModelCatalogue } from '@jarvis/contracts';
@@ -141,7 +141,7 @@ function safeStatusCode(value: number): number | undefined {
 }
 
 /** A scoped background caller can reserve each billable request. Other JSON callers share no state with it. */
-export const jsonCallAdmission = new AsyncLocalStorage<(eventId: string) => Promise<{
+export const jsonCallAdmission = new AsyncLocalStorage<(eventId: string, amount: number) => Promise<{
   release(): Promise<void>;
   settle(usage: FoundryModelUsage): Promise<void>;
 } | undefined>>();
@@ -174,13 +174,19 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
   };
   return async (prompt, signal) => {
     signal.throwIfAborted();
-    const selected = await options.selectModel(signal);
-    if (!selected) {
+    const selection = await options.selectModel(signal);
+    if (!selection) {
       reportFailure('model_unavailable');
       return undefined;
     }
     signal.throwIfAborted();
-    if (selected.model.length > MAX_APPROVAL_MODEL_NAME_CHARS || selected.reasoningEffort.length > 16) {
+    const admit = jsonCallAdmission.getStore();
+    // Legacy Inbox selections can omit the limit. Pin the same explicit limit
+    // as the current Inbox composition before serializing or pricing anything.
+    const selected = admit && selection.maxCompletionTokens === undefined
+      ? { ...selection, maxCompletionTokens: 4096 } : selection;
+    if (selected.model.length > MAX_APPROVAL_MODEL_NAME_CHARS || selected.reasoningEffort.length > 16 ||
+        (admit && (!Number.isSafeInteger(selected.maxCompletionTokens) || selected.maxCompletionTokens <= 0))) {
       reportFailure('invalid_model_selection');
       return undefined;
     }
@@ -198,8 +204,8 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
 
     // Reserve at the actual transport boundary, including every call within a review.
     const eventId = randomUUID();
-    const admit = jsonCallAdmission.getStore();
-    const hold = admit && await admit(eventId);
+    const hold = admit && await admit(eventId,
+      settlementCeiling(jsonReservationDkk(selected.pricingModel ?? selected.model, body, selected.maxCompletionTokens)));
     if (admit && !hold) return undefined;
     if (signal.aborted) {
       await hold?.release();

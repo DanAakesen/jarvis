@@ -1,6 +1,6 @@
 import { isRoleModelSupported, routineModel, type ModelCatalogueReader } from '../../../core/model-catalog.js';
 import { FOUNDRY_SCOPE } from '../../../foundry/client.js';
-import { estimateCost } from '../../budget.js';
+import { foundryReservationDkk, settlementCeiling } from '../../../core/usage-pricing.js';
 import { boundedJson, cancellable, foundryChatEndpoint, InvalidModelOutput } from '../../model.js';
 import { EVENT_CONTENT_MAX_BYTES } from '../content.js';
 import { modelReasonCodes, type PriorityReason, type PriorityScorer, type ScoreInput, type ScorerAnswer } from './types.js';
@@ -54,7 +54,7 @@ export function scorerWorstCaseDkk(
 ): number {
   const input = Buffer.byteLength(SCORER_SYSTEM_PROMPT) + contextBytes +
     count * PER_EVENT_INPUT_BYTES + FRAMING_TOKENS;
-  return estimateCost(model, input, outputTokens).estimatedDkk;
+  return settlementCeiling(foundryReservationDkk(model, input, outputTokens));
 }
 
 function object(value: unknown): Record<string, unknown> {

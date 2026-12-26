@@ -3184,8 +3184,8 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     });
 
     it('wakes for a due owner retry even after a background-only wake was refused in between', async () => {
-      // A 1 DKK cap leaves about 0.07 DKK a day, already spent, so every background-only wake is held.
-      const t = setup({ start: '2026-11-16T23:00:00Z', budgetDkk: 1, spentTodayDkk: 0.1 });
+      // A 1.2 DKK cap leaves about 0.09 DKK a day, already spent, so every background-only wake is held.
+      const t = setup({ start: '2026-11-16T23:00:00Z', budgetDkk: 1.2, spentTodayDkk: 0.1 });
       await t.ready;
       // An owner mail whose wake failed is retried 15 minutes from now.
       await t.enqueue(mail(1, t.now()));
@@ -3213,7 +3213,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       // With no allowance today a repository event is refused.
       const due = new Date('2026-11-16T23:40:00Z');
       const t = setup({
-        start: '2026-11-16T23:00:00Z', budgetDkk: 1, spentTodayDkk: 0.1,
+        start: '2026-11-16T23:00:00Z', budgetDkk: 1.2, spentTodayDkk: 0.1,
         extras: {
           nextDueAt: async () => later === 'watch' ? due : null,
           sections: async () => ({ sections: [], lines: [], due: [] }),
@@ -3323,16 +3323,16 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
   it('reconciles a cache-heavy wake, admits a reservation that exactly fits, and stops at the cap', async () => {
     const turns = [
       { text: 'Silence.', inputTokens: 100_000, cachedTokens: 95_000, outputTokens: 2_000 },
-      { text: 'Silence.', inputTokens: 90_000, outputTokens: 6_000 },
+      { text: 'Silence.', inputTokens: 90_000, cacheWriteTokens: 90_000, outputTokens: 6_000 },
     ];
     const t = setup({ budgetDkk: 30, decide: async () => turns.shift()! });
-    await t.proactive.spend.record({ runId: 'earlier', month: '2026-11', inputTokens: 1, outputTokens: 1, estimatedDkk: 29.0632, createdAt: t.now() });
+    await t.proactive.spend.record({ runId: 'earlier', month: '2026-11', inputTokens: 1, outputTokens: 1, estimatedDkk: 28.9111, createdAt: t.now() });
     await t.enqueue(event(1));
     expect((await t.tick()).outcome).toBe('done');
-    expect(await t.proactive.spend.monthTotal('2026-11')).toBeCloseTo(29.196, 6);
+    expect(await t.proactive.spend.monthTotal('2026-11')).toBeCloseTo(29.0439, 6);
     t.advance(MIN_WAKE_GAP_MS);
     await t.enqueue(event(2));
-    expect((await t.tick()).outcome).toBe('done'); // 29.196 + 0.804 DKK == 30 DKK.
+    expect((await t.tick()).outcome).toBe('done'); // 29.0439 + 0.9561 DKK == 30 DKK.
     expect(await t.proactive.spend.monthTotal('2026-11')).toBeCloseTo(30, 6);
     t.advance(MIN_WAKE_GAP_MS);
     await t.enqueue(event(3));
@@ -3374,7 +3374,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
   });
 
   it('uses model-aware wake preflight and fails cleanly instead of undercounting when active PI pricing is unverified', async () => {
-    // Budget of 0.35 DKK fits gpt-6-luna preflight (~0.079 DKK) but must hold for gpt-6.1-terra (~0.804 DKK).
+    // Budget of 0.35 DKK fits gpt-6-luna preflight (~0.079 DKK) but must hold for gpt-6.1-terra (~0.9561 DKK).
     const luna = setup({ budgetDkk: 0.35, activePricingModel: () => 'gpt-6-luna' });
     await luna.enqueue(event(1));
     expect((await luna.tick()).outcome).toBe('done');
@@ -3668,7 +3668,7 @@ describe('priority screening before a wake', () => {
 
       // With today's allowance spent, a waiting owner mail beside a background event does not lift it. The refused tick looks
       // again at the mail's forced wake 90 minutes after it arrived, not at once (the mail is already due) and not at midnight.
-      const night = setup({ start: '2026-11-16T23:00:00Z', scorer: byClass({ news: 60, mail: 35 }), budgetDkk: 1, spentTodayDkk: 0.1 });
+      const night = setup({ start: '2026-11-16T23:00:00Z', scorer: byClass({ news: 60, mail: 35 }), budgetDkk: 1.2, spentTodayDkk: 0.1 });
       await night.ready;
       await night.enqueue(ownerMail(1, night.now()));
       await night.enqueue(news(2, night.now()));

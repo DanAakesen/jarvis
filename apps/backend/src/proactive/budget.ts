@@ -1,6 +1,14 @@
 import { type InputCache, foundryTokenCosts, highestFoundryTokenCosts } from '../core/usage-pricing.js';
 import { daysLeftInMonth } from './time.js';
 
+/** Only use when a new reservation never reached inference or was explicitly rejected.
+ * The SQL delete is conditional on the hold still being unsettled. Never retry dispatch. */
+export async function releaseUnusedSpend(store: { releaseSpend?(runId: string): Promise<void> }, runId: string) {
+  if (!store.releaseSpend) return;
+  const release = () => store.releaseSpend!(runId);
+  await release().catch(release);
+}
+
 export type BudgetState = 'ok' | 'warn' | 'exhausted';
 export const PROACTIVE_HARD_CAP_DKK = 1000;
 

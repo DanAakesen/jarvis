@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { canRunWithinBudget, estimateUsageCost } from '../../budget.js';
+import { canRunWithinBudget, estimateUsageCost, releaseUnusedSpend } from '../../budget.js';
 import { monthKey } from '../../time.js';
 import type { BrainRoute } from '../../../pi/brain/route.js';
 import type { ProactiveSpendStore } from '../../store.js';
@@ -228,14 +228,14 @@ export function createPriorityService(options: PriorityServiceOptions) {
           return fallbackAll('budget_cap');
         }
       } catch {
-        await spend.releaseSpend?.(runId).catch(() => undefined);
+        await releaseUnusedSpend(spend, runId).catch(() => undefined);
         return fallbackAll('scorer_unavailable');
       }
     }
 
     const timeout = AbortSignal.timeout(Math.max(1, Math.min(SCORER_TIMEOUT_MS, timeoutMs)));
     if (signal.aborted) {
-      await spend.releaseSpend?.(runId).catch(() => log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' }));
+      await releaseUnusedSpend(spend, runId).catch(() => log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' }));
       signal.throwIfAborted();
     }
     let answer: ScorerAnswer;
@@ -262,7 +262,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
       // Keep the unpriced reservation for reconciliation. It is not reported usage.
       log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' });
     } else {
-      await spend.releaseSpend?.(runId).catch(() => log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' }));
+      await releaseUnusedSpend(spend, runId).catch(() => log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' }));
     }
     signal.throwIfAborted();
     const byRef = new Map(answer.scores.map((entry) => [entry.ref, entry]));

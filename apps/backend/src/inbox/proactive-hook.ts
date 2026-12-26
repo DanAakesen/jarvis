@@ -1,18 +1,15 @@
 import { jsonCallAdmission } from '../core/approval-interpreter-foundry.js';
 import type { FoundryModelUsage } from '../core/usage.js';
 import {
-  budgetState, canRunWithinBudget, effectiveProactiveBudget, estimateUsageCost,
+  budgetState, effectiveProactiveBudget, estimateUsageCost, releaseUnusedSpend,
 } from '../proactive/budget.js';
 import type { FindingsStoredContext, InboxReviewResult } from '../proactive/types.js';
 import type { ProactiveStore } from '../proactive/store.js';
 import { dayKey, monthKey } from '../proactive/time.js';
-import { highestFoundryTokenCosts } from '../core/usage-pricing.js';
 import type { MissedCaptureAudit } from './audit.js';
 import type { InboxNudgePass, NudgeDelivery, ProactiveReactions } from './nudge.js';
 import { AUDIT_DAY_KEY, WEEKLY_WEEK_KEY, type InboxOpsStore, type InboxSpendKind } from './ops.js';
 
-/** A review reads at most about 14 000 tokens and writes at most 4 096; priced at the highest known rate until measured. */
-const worstCaseTokens = { input: 14_000, output: 4_096 } as const;
 /** The design's inbox daily ceiling, inside the shared monthly proactive budget. Counted per replica. */
 export const INBOX_DAILY_CEILING_DKK = 1;
 
@@ -114,15 +111,13 @@ export function createInboxNudgeHook(options: {
       spentToday = Math.max(spentToday, rows.filter((row) => row.day === today).reduce((sum, row) => sum + row.estimatedDkk, 0));
     }
     const month = monthKey(at);
-    const worstCase = highestFoundryTokenCosts(worstCaseTokens.input, worstCaseTokens.output);
-    const worstCaseDkk = worstCase.inputDkk + worstCase.outputDkk;
     let spentMonth = await options.store.spend.monthTotal(month);
 
     // ok is false when the budget or the daily ceiling says stop; otherwise value is what the work returned.
     const stage = async <T>(kind: InboxSpendKind, work: () => Promise<T>): Promise<{ ok: boolean; value?: T }> => {
       if (spentToday >= INBOX_DAILY_CEILING_DKK) { log({ outcome: 'daily_ceiling' }); return { ok: false }; }
       const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
-      if (budgetLimit === 0 || !canRunWithinBudget(budgetLimit, spentMonth, worstCaseDkk)) {
+      if (spentMonth >= budgetLimit) {
         log({ outcome: 'budget_exhausted' });
         return { ok: false };
       }
@@ -147,10 +142,10 @@ export function createInboxNudgeHook(options: {
           });
         } catch { log({ outcome: 'spend_not_recorded' }); }
       };
-      const admit = async (runId: string) => {
+      const admit = async (runId: string, worstCaseDkk: number) => {
         const createdAt = options.now();
         const release = async () => {
-          await spend.releaseSpend?.(runId).catch(() => log({ outcome: 'spend_not_recorded' }));
+          await releaseUnusedSpend(spend, runId).catch(() => log({ outcome: 'spend_not_recorded' }));
         };
         if (spentToday >= INBOX_DAILY_CEILING_DKK) { log({ outcome: 'daily_ceiling' }); return; }
         try {

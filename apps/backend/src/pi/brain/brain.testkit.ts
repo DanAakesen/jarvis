@@ -396,7 +396,7 @@ export interface ScriptedWake {
  */
 export function scriptedGateway(
   decide: (wake: ScriptedWake) => Promise<{
-    text: string; tools?: PiBrainRunResult['toolResults']; fail?: boolean; inputTokens?: number; cachedTokens?: number; outputTokens?: number;
+    text: string; tools?: PiBrainRunResult['toolResults']; fail?: boolean; inputTokens?: number; cachedTokens?: number; cacheWriteTokens?: number; outputTokens?: number;
   }>,
 ): Pick<PiGateway, 'runBrain'> & { readonly wakes: ScriptedWake[] } {
   const wakes: ScriptedWake[] = [];
@@ -415,7 +415,9 @@ export function scriptedGateway(
       const wake = { runId: input.runId, body: input.body, run, estimatedInputTokens };
       wakes.push(wake);
       const decision = await decide(wake);
-      const usage = { inputTokens: decision.inputTokens ?? estimatedInputTokens, cachedTokens: decision.cachedTokens ?? 0, outputTokens: decision.outputTokens ?? 300 };
+      const usage = { inputTokens: decision.inputTokens ?? estimatedInputTokens, cachedTokens: decision.cachedTokens ?? 0,
+        ...(decision.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: decision.cacheWriteTokens }),
+        outputTokens: decision.outputTokens ?? 300 };
       const costDkk = piCostDkk(usage);
       return {
         ok: decision.fail !== true, text: decision.text, usage, costDkk, capAccountedDkk: costDkk, costStatus: 'verified', estimated: false, outcome: decision.fail ? 'failed' : 'ok',

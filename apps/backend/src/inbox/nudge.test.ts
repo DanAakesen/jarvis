@@ -426,6 +426,36 @@ describe('inbox nudge hook', () => {
     expect(await store.spend.monthTotal('2026-11')).toBeCloseTo(2 * 0.006403, 7);
   });
 
+  it('admits a small affordable request, then defers a longer one before fetch at the same cap', async () => {
+    const { context } = proactive();
+    const store = createMemoryProactiveStore();
+    await store.settings.patch({ monthlyBudgetDkk: 100, sources: { ...(await store.settings.read()).sources, notes: true } });
+    await store.spend.record({ runId: 'earlier', month: '2026-11', createdAt: now, estimatedDkk: 99.99, inputTokens: 1, outputTokens: 1 });
+    const reserve = vi.spyOn(store.spend, 'reserveSpend');
+    const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+      expect(url).toBe('https://fixture.invalid');
+      expect(JSON.parse(String(init?.body))).toMatchObject({ model: 'deployment', max_completion_tokens: 32 });
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: '{}' } }], usage: { prompt_tokens: 100, completion_tokens: 5 },
+      });
+    });
+    const complete = createFoundryJsonCompletion({
+      scope: 'test', endpoint: 'https://fixture.invalid', getToken: async () => 'synthetic', fetcher,
+      selectModel: async () => ({ model: 'deployment', pricingModel: 'gpt-6.1-terra', reasoningEffort: 'none', maxCompletionTokens: 32 }),
+      recordUsage: async () => {},
+    });
+    const run = async () => {
+      expect(await complete({ system: 's', user: 'u' }, signal)).toBe('{}');
+      expect(await complete({ system: 's', user: '字'.repeat(10000) }, signal)).toBeUndefined();
+      return { status: 'failed' };
+    };
+    expect(await createInboxNudgeHook({ store, now: () => now, pass: () => ({ run }) as never })(context)).toBe('deferred');
+    expect(fetcher).toHaveBeenCalledOnce();
+    const bytes = Buffer.byteLength(String(fetcher.mock.calls[0]![1]?.body));
+    expect(reserve.mock.calls.map(([r]) => r.amount)).toEqual([bytes, bytes + 29999].map(n =>
+      Math.ceil(((n + 256) * 839 + 32 * 3350) / 10000) / 10000));
+  });
+
   it('forwards actual cache counters on the Inbox judgment', async () => {
     const { store, spend, context } = proactive();
     const usage: FoundryModelUsage[] = [];
@@ -501,7 +531,7 @@ describe('inbox nudge hook', () => {
   });
 
   it('does not run when paused, when notes are off, when the budget is gone, or after the daily ceiling', async () => {
-    for (const overrides of [{ paused: true }, { notes: false }, { budget: 0 }, { spent: 99.99 }]) {
+    for (const overrides of [{ paused: true }, { notes: false }, { budget: 0 }, { spent: 100 }]) {
       const { store, context } = proactive(overrides);
       const run = vi.fn();
       await createInboxNudgeHook({ pass: () => ({ run }) as never, store: store as never, takeUsage: () => [], now: () => now })(context);

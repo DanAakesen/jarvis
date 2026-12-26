@@ -170,6 +170,29 @@ export function servedModelName(served: unknown, requested: string): string {
   return typeof served === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(served) ? served : requested;
 }
 
+/** Reservation only. A cache miss can be billed as a write. Never manufacture a cache report. */
+export function foundryReservationDkk(model: string, input: number, output: number): number {
+  if (![input, output].every(n => Number.isSafeInteger(n) && n >= 0)) throw new RangeError('Invalid token bound');
+  const rate = ratesDkkPerMillionTokens.get(model.trim().toLowerCase());
+  const candidates = rate ? [rate] : [...ratesDkkPerMillionTokens.values()];
+  const inputRate = Math.max(...candidates.map(r => r === terraRates ? Math.max(r.input, terraRates.cacheWrite) : r.input));
+  const outputRate = Math.max(...candidates.map(r => r.output));
+  return roundCost((input * inputRate + output * outputRate) / 1_000_000);
+}
+
+/** Two text messages, framing and an optional response schema. Use the complete
+ * UTF-8 envelope as a byte bound plus the scorer's framing allowance. */
+export function jsonReservationDkk(model: string, body: string, limit: number): number {
+  return foundryReservationDkk(model, Buffer.byteLength(body, 'utf8') + 256, limit);
+}
+
+/** SQL settlement and Home holds use decimal(9,4). Keep exact fits exact. */
+export function settlementCeiling(amount: number): number {
+  if (!Number.isFinite(amount) || amount < 0) throw new RangeError('Invalid cost bound');
+  const units = Math.round(amount * 10_000);
+  return (units / 10_000 >= amount ? units : units + 1) / 10_000;
+}
+
 export function highestFoundryTokenCosts(inputTokens: number, outputTokens: number) {
   const costs = [...ratesDkkPerMillionTokens.keys()].map((model) => foundryTokenCosts(model, inputTokens, outputTokens)!);
   return {

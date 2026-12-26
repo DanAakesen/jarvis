@@ -121,6 +121,56 @@ describe('PI rehearsal', () => {
     expect(await live.peekDue(at, 10)).toHaveLength(2);
   });
 
+  it.each(['held', 'unknown', 'continuation'])('retains the original ID on a lost reservation reply (%s)', async mode => {
+    const proactive = createMemoryProactiveStore(owner);
+    const piStore = createMemoryPiStore(() => at);
+    await piStore.writeBrainSwitch(owner, true, at, AbortSignal.timeout(1000));
+    const morning = new Date('2026-11-16T06:00:00Z');
+    const live = createMemoryEventQueueStore();
+    const slots = createPiBackgroundSlotService({ queue: live, proactive, now: () => morning });
+    const reserve = proactive.spend.reserveSpend!;
+    const ids: string[] = [];
+    let held = 0;
+    proactive.spend.reserveSpend = async input => {
+      ids.push(input.runId);
+      expect(await reserve(input)).toBe(true);
+      held = input.amount;
+      if (mode === 'continuation' && ids.length === 1) return true;
+      throw new Error('lost commit response');
+    };
+    const cleanup = vi.fn(async () => { throw new Error('cleanup unavailable'); });
+    proactive.spend.releaseSpend = cleanup;
+    const totals = vi.fn(async (keys: readonly string[]) => {
+      expect(keys).toEqual([ids[0]]);
+      if (mode === 'unknown') throw new Error('readback unavailable');
+      return { holds: 1, heldDkk: held, capAccountedDkk: held, costDkk: 0 };
+    });
+    proactive.spend.rehearsalTotals = totals;
+    let sent = 0;
+    const report = await rehearse({
+      recorded: [], at: morning, look: true, owner, timeZone: 'Europe/Copenhagen', proactive, piStore, rankingContext: sampleRanking,
+      scorer: createFakeScorer(), policies: createMemoryPriorityPolicyStore(), slotStatus: () => slots.status(),
+      outcomeStats: since => live.outcomeStats(since), wallClock: () => morning,
+      route: { claimable: async () => ({ pin: { route: 'direct', epoch: 5 } }), holds: async () => true },
+      brainSelection: () => ({ model: 'pi-deployment', underlyingModel: 'gpt-6.1-terra', effort: 'low' }),
+      async wake(input) {
+        sent++;
+        const allowed = await input.authorizeContinuation!({ inputTokens: 1000, cachedTokens: 0, outputTokens: 100 });
+        expect(allowed).toBe(false);
+        return { ok: false, outcome: 'failed', estimated: false, text: '', costStatus: 'unverified', costDkk: 0, capAccountedDkk: 0,
+          usage: { inputTokens: 0, cachedTokens: 0, outputTokens: 0 }, firstTextMs: null, totalMs: 1, toolResults: [],
+          run: { runId: input.runId, sent: [], actions: [], wrote: [], looked: [] } };
+      },
+    });
+    expect(sent).toBe(mode === 'continuation' ? 1 : 0);
+    expect(ids).toHaveLength(mode === 'continuation' ? 2 : 1);
+    expect(new Set(ids).size).toBe(1);
+    expect(cleanup).toHaveBeenCalledTimes(mode === 'continuation' ? 0 : 2);
+    expect(totals).toHaveBeenCalledWith([ids[0]]);
+    expect(report.unresolved).toEqual(mode === 'unknown' ? 'unknown' : { holds: 1, heldDkk: held });
+    expect(await proactive.spend.monthTotal(monthKey(morning))).toBe(held);
+  });
+
   it('keeps an unpriced direct rehearsal out of reported spend and charges the cap once', async () => {
     const proactive = createMemoryProactiveStore(owner);
     const piStore = createMemoryPiStore(() => at);
