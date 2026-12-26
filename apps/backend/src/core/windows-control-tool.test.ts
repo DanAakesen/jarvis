@@ -3732,6 +3732,26 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       });
 
     it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      '%s separates two requested occurrences of identically named listed controls', async channel => {
+        for (const second of [0, 1]) {
+          const words = 'Click left 7 then right 7';
+          const click = { operation: 'click', owner_intent: 'ordered', times: 'once' };
+          const { sent, reply } = await clickDemo(channel, {
+            words, goal: words, painted: { application: 'vscode', labels: [] },
+            listed: { vscode: [['button', '7'], ['button', '7'], ['button', '8']] },
+            points: { next: async () => ({ kind: 'other' }) },
+            planner: scriptedPcAct([{ ...click, target: 'element_0', completes: 'no' },
+              { ...click, target: 'element_' + second, completes: 'yes' }, { operation: 'done' }]),
+          });
+          expect.soft(sent('uia_act').map(row => row.arguments.elementIndex)).toEqual(second ? [0, 1] : [0]);
+          if (channel === 'Chat') expect.soft(String(reply).includes('Done.')).toBe(Boolean(second));
+          else if (channel === 'Live ask_jarvis' && second)
+            expect.soft(reply).toMatchObject({ output: { ok: true, answer: 'Done.' } });
+          else expect.soft(reply).toMatchObject({ output: { status: second ? 'completed' : 'unverified' } });
+        }
+      });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
       'RECHECK owner evidence across fallback and edits on %s', async channel => {
         const done = { operation: 'done' };
         const keys = { operation: 'keys', key_sequence: 'keys_5', completes: 'yes' };

@@ -233,6 +233,15 @@ export class PcActionPlan {
     return ownerSpans(this.request ?? '', target).find(span => span.start >= this.through && !this.excluded.has(span.start));
   }
 
+  // A changed index alone can be a redraw. Require a second requested occurrence
+  // and a choice between namesakes on both screens before distinguishing indices.
+  distinctControl(name: string, identity: string): boolean {
+    const next = this.order?.requested.find(ref => ref.start >= this.through);
+    const previous = this.steps.filter(step => step.kind === 'click' && step.target === planKey(name));
+    return next?.operation === 'click' && next.value === textKey(name) && previous.length > 0 &&
+      previous.every(step => step.identity !== undefined && step.identity !== identity && step.times === 1);
+  }
+
   private repeatAllowed(kind: RequestedStep['kind'], target: string, identity?: string) {
     const made = this.steps.filter(step => step.kind === kind && step.target === planKey(target) &&
       step.identity === identity);
@@ -401,6 +410,7 @@ export class PcInputLedger {
   claim(input: PcInput, goal: string, options: {
     times?: number | undefined; completes?: boolean | undefined; wholeRequest?: boolean | undefined;
     planned?: PcPlannedClick | undefined;
+    identity?: string | undefined;
   } = {}): PcInputClaim | PcInputBlock {
     if (this.stopped) return 'interrupted';
     const asked = textKey(goal);
@@ -423,7 +433,10 @@ export class PcInputLedger {
         return refuse('unplanned');
     }
     // A list says which of its clicks repeat; anything else goes out as often as it was asked for.
-    const made = this.records.filter((record) => !(plan && record.listed === scope) && sameInput(record.input, input));
+    const distinct = input.kind === 'control' && options.identity !== undefined &&
+      this.actions.distinctControl(input.name, options.identity);
+    const made = this.records.filter((record) => !(plan && record.listed === scope) && sameInput(record.input, input) &&
+      !(distinct && record.input.kind === 'control' && record.input.index !== input.index));
     const limit = made[0]?.limit ??
       (plan ? 1 : Math.min(Math.max(Math.trunc(options.times ?? 1) || 1, 1), maxPcRepeats));
     if (made.length >= limit) return refuse('repeat');

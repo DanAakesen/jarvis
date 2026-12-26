@@ -1643,7 +1643,7 @@ export async function runPcAct(
       let claim: PcInputClaim | undefined;
       if (effect) {
         const claimed = ledger.claim(effect, goal, {
-          times: decision.times, completes: decision.completes, wholeRequest: options.ownerMessage !== undefined,
+          identity, times: decision.times, completes: decision.completes, wholeRequest: options.ownerMessage !== undefined,
         });
         if (typeof claimed === 'string') {
           const blocked = blockedMessage(effect, claimed);
