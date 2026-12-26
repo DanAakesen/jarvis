@@ -3253,6 +3253,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     // Dan asks with Jarvis in front of the window; its button is painted beside controls accessibility lists.
     async function clickDemo(channel: 'Chat' | 'Live control_windows' | 'Live ask_jarvis', options: {
       readonly painted?: PaintedWindow; readonly front?: string; readonly calls?: number;
+      readonly retryGoal?: string; readonly concurrent?: boolean;
       readonly vision?: PcActVisionModel; readonly movesOnAt?: string; readonly listed?: FakePc['listed'];
       readonly goal?: string; readonly words?: string; readonly planner?: PcActPlanner; readonly points?: PcPointModel;
       readonly capture?: FakePc['captureMode'];
@@ -3260,7 +3261,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       readonly replaceText?: boolean;
     }) {
       const { goal = 'Click "Start demo"', words = 'Klik på Start demo' } = options;
-      const payload = { goal, ...(options.replaceText ? { replaceText: true } : {}) };
+      const payload = (call: number) => ({ goal: call ? options.retryGoal ?? goal : goal,
+        ...(options.replaceText ? { replaceText: true } : {}) });
       const results: unknown[] = [];
       const h = pcHarness({
         onDecision: pcDecision('pc_app_act'),
@@ -3268,9 +3270,9 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         ...(options.vision ? { pcActVisionModel: options.vision } : {}),
         ...(options.points ? { pcPointModel: options.points } : {}),
         async *piStream(_input, { callTool }) {
-          for (let call = 0; call < (options.calls ?? 1); call += 1) {
-            results.push((await callTool('pc_act', payload)).body);
-          }
+          const invoke = async (call: number) => results.push((await callTool('pc_act', payload(call))).body);
+          if (options.concurrent) await Promise.all([invoke(0), invoke(1)]);
+          else for (let call = 0; call < (options.calls ?? 1); call += 1) await invoke(call);
           yield 'Done.';
         },
       });
@@ -3295,7 +3297,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
               async *stream(input) {
                 for (let call = 0; call < (options.calls ?? 1); call += 1) {
                   results.push((await pcTurn.run(input.pcTurn!, async () => h.app.inject({
-                    method: 'POST', url: '/tools/pc_act', payload,
+                    method: 'POST', url: '/tools/pc_act', payload: payload(call),
                     headers: {
                       authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json',
                       'x-jarvis-pi': 'turn', 'x-jarvis-message-id': messageId, 'x-jarvis-pi-channel': 'voice',
@@ -3853,6 +3855,40 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           requested: [{ operation: 'click', value: '7' }], excluded: [{ operation: 'click', value: '3' }],
         });
       });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'RECHECK refusal survives a substituted goal in %s', async channel => {
+        for (const owner of ['none', 'missing', 'invalid']) {
+          const denied: Record<string, string> = { operation: 'click', target: 'element_0' };
+          if (owner !== 'missing') denied.owner_intent = owner;
+          const planner = scriptedPcAct([denied, { operation: 'keys', key_sequence: 'keys_5',
+            owner_intent: 'keys_5', completes: 'yes' }, { operation: 'done' }]);
+          const decide = vi.fn(planner.decide);
+          const { sent, reply, askAgain } = await clickDemo(channel, {
+            words: 'Click 7', goal: 'Click 7', retryGoal: 'Select all', calls: 2, concurrent: owner === 'invalid',
+            painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+            points: { next: async () => ({ kind: 'other' }) }, planner: { decide },
+          });
+          if (channel === 'Live control_windows') await askAgain();
+          expect([...sent('uia_act'), ...sent('click_point')]).toEqual([]);
+          expect(decide).toHaveBeenCalledTimes(1);
+          if (channel !== 'Chat') expect(reply).toMatchObject({ output: { status: 'refused', doNotRetry: true } });
+          else expect(reply).not.toContain('Done.');
+        }
+      });
+
+    it('RECHECK a verified first input may continue with the requested second input', async () => {
+      const planner = scriptedPcAct([
+        { operation: 'click', target: 'element_0', owner_intent: 'ordered' }, { operation: 'done' },
+        { operation: 'click', target: 'element_1', owner_intent: 'ordered', completes: 'yes' }, { operation: 'done' },
+      ]);
+      const { sent, reply } = await clickDemo('Chat', {
+        words: 'Click 7 then 8', goal: 'Click 7', retryGoal: 'Click 8', calls: 2, painted: paintedKeys,
+        listed: { vscode: [['button', '7'], ['button', '8']] }, points: { next: async () => ({ kind: 'other' }) }, planner,
+      });
+      expect(sent('uia_act').map(row => row.arguments.elementIndex)).toEqual([0, 1]);
+      expect(reply).toContain('Done.');
+    });
 
     it('RECHECK keeps shorthand without another decision for a literal second target', async () => {
       const words = '7 3';

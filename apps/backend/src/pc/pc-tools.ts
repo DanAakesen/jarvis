@@ -40,6 +40,7 @@ import {
   notActed,
   readWindowText,
   runPcAct,
+  refusedOwnerIntent,
   staleControl,
   UnconfirmedInput,
   writeRequest,
@@ -664,11 +665,16 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           .then(() => afterAppLaunches(launched, run))
         : run();
       const turn = pcTurn.getStore();
-      if (!turn || tool.name !== 'pc_act') return execute();
+      if (tool.name !== 'pc_act') return execute();
       // This boundary also sees a refusal before observation, including a lost host, focus or input counter.
-      // Start synchronously so turn.used belongs to the last call started, even with concurrent tools.
-      const invoke = async () => execute();
-      return invoke().then(result => {
+      // Serialize this turn's proposals so a concurrent retry cannot pass an unresolved owner decision.
+      const invoke = ledger.runAction(async () => {
+        signal.throwIfAborted();
+        if (ledger.actions.refused) throw new ToolRefusal(refusedOwnerIntent);
+        return execute();
+      });
+      if (!turn) return invoke;
+      return invoke.then(result => {
         if (ledger.outstanding && !ledger.sealed) {
           turn.unconfirmed = true;
           turn.unverifiedResult = ledger.outstanding;

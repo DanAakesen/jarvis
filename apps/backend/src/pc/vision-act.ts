@@ -5,9 +5,10 @@ import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import type { FoundryModelUsage } from '../core/usage.js';
 import type { ImageJsonModel } from '../vision/foundry-model.js';
 import { keySequencesFor } from '../core/keyboard-actions.js';
-import { blockedMessage, interruptedInput, ownerSpans, PcInputLedger, planKey, textKey, type PcClickIntent, type PcInput, type OwnerIntent } from './input-ledger.js';
+import { blockedMessage, interruptedInput, ownerSpans, PcInputLedger, planKey, textKey, type PcClickIntent, type PcInput } from './input-ledger.js';
 import {
   afterInput,
+  refusedOwnerIntent,
   checkPcActGoal,
   irreversibleActionPattern,
   logStep,
@@ -194,10 +195,15 @@ const named = (target: string): string => {
 const disagreed = 'The requested control or number of presses did not match the proposed clicks, so Jarvis did not click.';
 
 async function decideClick(planner: PcActPlanner, request: string, snapshot: PcActSnapshot,
-  previousActions: readonly string[], signal: AbortSignal, ownerOptions: Record<string, OwnerIntent>): Promise<PcClickIntent> {
+  previousActions: readonly string[], signal: AbortSignal, ledger: PcInputLedger): Promise<PcClickIntent> {
   const choice = await planner.decide({
-    goal: request, ownerMessage: request, step: previousActions.length + 1, previousActions, snapshot, ownerOptions,
+    goal: request, ownerMessage: request, step: previousActions.length + 1, previousActions, snapshot,
+    ownerOptions: ledger.actions.intentOptions(),
   }, signal);
+  if (choice && !isJevFailure(choice) && choice.intent?.kind === 'none') {
+    ledger.actions.refuse();
+    throw new ToolRefusal(refusedOwnerIntent);
+  }
   if (!choice || isJevFailure(choice) || !(choice.confidence >= jevChoiceConfidenceThreshold) ||
       choice.operation !== 'click') throw new ToolRefusal(disagreed);
   const element = choice.targetIndex === undefined ? undefined : snapshot.elements[choice.targetIndex];
@@ -399,7 +405,7 @@ export async function runVisionAct(
       const requested = !ledger.sealed && first >= 0 && (!ledger.hasClicks || prior) &&
         made < list.length && planKey(list[made]!) === planKey(point.target) && (point.step ?? 1) === made + 1;
       const decide = () => decideClick(options.planner, ownerMessage ?? goal,
-        text.words.length ? visibleChoices(text) : frame!.snapshot, ledger.history(), deadline, ledger.actions.intentOptions());
+        text.words.length ? visibleChoices(text) : frame!.snapshot, ledger.history(), deadline, ledger);
       let selected = requested ? await ledger.clickIntent(goal, wholeRequest, first, decide) : undefined;
       if (selected) {
         const separate = selected.bounds && selected.times === 1 && list.filter(item =>

@@ -43,6 +43,7 @@ const maxGoalLength = 4_000;
 const maxSteps = 20;
 const maxRunMs = 30_000;
 export const recheckMs = 5_000;
+export const refusedOwnerIntent = 'The proposed input does not match the original PC request. Jarvis stopped.';
 // The index of each is one less than how often it asks for.
 const countChoices = ['once', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'until'];
 const requestTimeoutMs = 1_200;
@@ -1142,6 +1143,17 @@ export function createJevPcActPlanner(
       if (!payload || isJevFailure(payload)) return payload;
       const answers = payload.answers;
       const operation = readChoice(answers.operation);
+      const sureChoice = (answer: unknown): string | undefined => {
+        const read = readChoice(answer);
+        return read && read.confidence >= jevChoiceConfidenceThreshold ? read.choice : undefined;
+      };
+      const intent = sureChoice(answers.owner_intent);
+      const ownerIntent = intent ? intents.get(intent) : undefined;
+      // Waiting and checking completion propose no input. A refusal of intent, including
+      // an unreadable judgment on a proposed effect, must survive a changed tool goal.
+      if (intents.size && operation?.choice !== 'done' && operation?.choice !== 'wait' &&
+          (!ownerIntent || ownerIntent.kind === 'none'))
+        return { operation: 'blocked', confidence: operation?.confidence ?? 0, intent: { kind: 'none' } };
       const operations: readonly PcActOperation[] = input.snapshot.visual
         ? ['click', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked']
         : ['click', 'type', 'keys', 'type_focused', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked'];
@@ -1159,19 +1171,11 @@ export function createJevPcActPlanner(
         return { operation: selected, confidence };
       }
       // Only a sure answer may repeat an input or say the request ends with it.
-      const sureChoice = (answer: unknown): string | undefined => {
-        const read = readChoice(answer);
-        return read && read.confidence >= jevChoiceConfidenceThreshold ? read.choice : undefined;
-      };
       const times = Math.min(countChoices.indexOf(sureChoice(answers.times) ?? 'once') + 1, maxPcRepeats);
       const completion = sureChoice(answers.completes);
-      const intent = sureChoice(answers.owner_intent);
-      const ownerIntent = intent ? intents.get(intent) : undefined;
-      if (ownerIntent?.kind === 'none') return { operation: 'blocked', confidence, intent: ownerIntent };
-      if (intents.size && (!ownerIntent ||
-          (ownerIntent.kind === 'description' && sureChoice(answers.written_name) !== 'none') ||
-          (ownerIntent.kind === 'named' && (!label || !sureChoice(answers.written_name)))))
-        return { failure: 'invalid_answer' };
+      if ((ownerIntent?.kind === 'description' && sureChoice(answers.written_name) !== 'none') ||
+          (ownerIntent?.kind === 'named' && (!label || !sureChoice(answers.written_name))))
+        return { operation: 'blocked', confidence, intent: { kind: 'none' } };
       const extent = {
         ...(ownerIntent ? { intent: ownerIntent } : {}),
         ...(times > 1 ? { times } : {}),
@@ -1500,7 +1504,10 @@ export async function runPcAct(
           throw new ToolRefusal('The decision provider could not return a valid PC decision. Please try again.');
         }
         if (deadline.aborted) throw deadline.reason;
-        if (result?.intent?.kind === 'none') throw new ToolRefusal('The proposed input does not match the original PC request. Jarvis stopped.');
+        if (result?.intent?.kind === 'none') {
+          ledger.actions.refuse();
+          throw new ToolRefusal(refusedOwnerIntent);
+        }
         if (namesClick && !declared && result?.label !== undefined) {
           declared = true;
           named = result.label;
@@ -1661,7 +1668,7 @@ export async function runPcAct(
             return { status: 'unverified', steps: step, textEntered, submission: 'unverified',
               result: ledger.outstanding ?? 'Jarvis stopped before an input that did not match the request.' };
           }
-          throw new ToolRefusal('The proposed input does not match the original PC request. Jarvis stopped.');
+          throw new ToolRefusal(refusedOwnerIntent);
         }
       }
 

@@ -154,6 +154,11 @@ export function ownerSpans(request: string, value: string): SourceSpan[] {
  */
 export class PcActionPlan {
   private request?: string;
+  private denied = false;
+
+  /** A rejected owner judgment belongs to this turn, even before a window or input is claimed. */
+  refuse() { this.denied = true; }
+  get refused() { return this.denied; }
   private readonly references = new Map<number, SourceSpan>();
   private readonly steps: RequestedStep[] = [];
   private readonly shortcuts = new Set<string>();
@@ -259,7 +264,10 @@ export class PcActionPlan {
     const previous = this.steps.at(-1);
     const position = this.steps.length;
     const authorizedRepeat = this.repeatAllowed(kind, target, identity);
-    if (!intent || intent.kind === 'none') return false;
+    if (this.denied || !intent || intent.kind === 'none') {
+      this.refuse();
+      return false;
+    }
     if (intent.kind === 'order') {
       if (!intent.requested.length || (kind !== 'keys' && kind !== 'click')) return false;
       if (!this.order) {
@@ -315,6 +323,18 @@ export class PcInputLedger {
   private readonly pendingPoints = new Set<string>();
   private readonly edits = new Map<string, boolean>();
   readonly actions = new PcActionPlan();
+  private actionTail: Promise<void> = Promise.resolve();
+
+  /** Resolve concurrent proposals in arrival order. Only the original request's pc_act calls queue here. */
+  async runAction<T>(run: () => Promise<T>): Promise<T> {
+    const earlier = this.actionTail;
+    let release!: () => void;
+    this.actionTail = new Promise<void>(resolve => { release = resolve; });
+    try {
+      await earlier;
+      return await run();
+    } finally { release(); }
+  }
 
   /** Even a successful subgoal can leave the original request unfinished. */
   get outstanding(): string | undefined {
