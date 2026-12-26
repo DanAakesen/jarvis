@@ -306,7 +306,8 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
           // Dan's: one he stopped, one a newer turn replaced and one whose grant ended (the signal covers all three) has no answer to keep.
           if (answer.trim() && run.isCurrent() && !run.signal.aborted) {
             // A typed answer reaches the model only once the host has stored it.
-            replies.answered(turnEpochs.get(asked.turnId), answer, asked.typed ? () => Promise.resolve(true) : () => storeAnswer(asked, answer));
+            replies.answered(turnEpochs.get(asked.turnId), answer, asked.typed ? () => Promise.resolve(true)
+              : () => storeAnswer(asked, answer, settlement.itemizedBooking, run.replyStopped));
           }
         }
       }
@@ -339,12 +340,12 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   // The PI row belongs to the delegation. A lost acknowledgement must never turn the same answer into a speech row.
   // Only retry storage, under the same guarded key. Neither a receipt nor a transcript says what Dan heard.
   const answered = new Map<string, Promise<boolean>>();
-  const storeAnswer = (asked: VoiceToolRequest, text: string): Promise<boolean> => {
+  const storeAnswer = (asked: VoiceToolRequest, text: string, itemizedBooking?: true, stopped?: () => boolean): Promise<boolean> => {
     const earlier = answered.get(asked.turnId);
     if (earlier) return earlier;
     const write = writes.then(async () => {
       // A write that has not started when the grant ends never starts; one already started is never cancelled.
-      if (context.signal.aborted) {
+      if (context.signal.aborted || (itemizedBooking && stopped?.())) {
         app.log.warn({ outcome: 'grant_ended' }, 'voice.live_entry.answer_stored');
         return false;
       }
@@ -358,7 +359,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       };
       try {
         const message = await context.store.addMessage(input).catch(error => {
-          if (context.signal.aborted) throw error;
+          if (itemizedBooking ? !context.canRetryBookingAnswer(stopped) : context.signal.aborted) throw error;
           // The same store operation returns the original row if the first insert landed. Never search History by text.
           return context.store.addMessage(input);
         });

@@ -317,6 +317,8 @@ export interface LiveEntryBindContext {
   readonly grant: LiveCallGrant;
   /** Aborts when the entry ends, for any reason. */
   readonly signal: AbortSignal;
+  /** Storage only, after the first authorized itemized booking insert failed. */
+  readonly canRetryBookingAnswer: (stopped?: () => boolean) => boolean;
   /**
    * The hooks for a spoken owner message. Call `acceptRequest()` when the request is accepted, before any await of its own storage,
    * and keep the opaque view for that request only. Where the join owner's storage CREATES Dan's message (never for one it found
@@ -725,6 +727,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     const typedWrites = new Set<Promise<unknown>>();
     // Set only while a deliberate End or hang-up drains writes already started by this grant.
     let answerDrain: { readonly deadline: number; readonly done: Promise<void> } | undefined;
+    const canRetryBookingAnswer = (stopped?: () => boolean) =>
+      !stopped?.() && (!finished || (answerDrain !== undefined && clock.now() < answerDrain.deadline));
     let beforeTypedSave: LiveEntryBindings['beforeTypedSave'];
     let typedAnswerStored: LiveEntryBindings['typedAnswerStored'];
 
@@ -856,8 +860,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       // A lost acknowledgement and a rejected insert look alike. Finish the same authorized
       // owner/session/press write once, even during a deliberate close. Never restart the turn.
       const write = save().catch(error => {
-        if (!reply.itemizedBooking || reply.stopped?.()) throw error;
-        if (finished && (!answerDrain || clock.now() >= answerDrain.deadline)) throw error;
+        if (!reply.itemizedBooking || !canRetryBookingAnswer(reply.stopped)) throw error;
         return save();
       });
       typedWrites.add(write);
@@ -909,7 +912,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       if (!conversation) return;
       try {
         // A replacement may need to enter before the old writer settles. Only a deliberate hang-up
-        // drains already-authorized saves. The grant, transport and model have stopped synchronously.
+        // drains already-authorized saves. Finishing the grant never waits to close its sockets.
         const pending = reason === 'end' || reason === 'hangup' ? [...typedWrites, ...(pendingAnswers?.() ?? [])] : [];
         if (pending.length) {
           const deadline = clock.now() + bounds.closeMs;
@@ -929,6 +932,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     function finish(reason: EndReason, close?: { readonly code: number; readonly reason: string }): void {
       if (finished) return;
       finished = true;
+      // Register the drain before abort or close can synchronously re-enter socketClosed and drop revocation.
+      // Only a lost socket can leave this conversation open for the owner's return.
+      const retain = reason === 'socket' && own !== undefined && (readySent || returned);
+      teardown = retain || handedOver ? Promise.resolve() : endConversation(reason);
       // The grant's stop binding ends first, once and whatever ended the grant (replaced, revoked, End, failure, lost socket): nothing the
       // transport does while it closes can then be joined to a device receipt, a receipt after this is `not_stopped`, and Dan's stop of
       // its motion refuses. A reconnect of the same grant never reaches here, and the Windows app's own Stop is not this link's to end.
@@ -938,10 +945,6 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         log.warn({ where: 'stop_link', failure: safeFailure(error) }, 'voice.live_entry.error');
       }
       cancelReoffer?.();
-      // A lost socket is the one end that leaves the conversation for its owner to return to, and only once the client has learned its id
-      // (a `ready` went out, or it named the id itself). End, hangup, content, a replacement, a revocation, a shutdown and a failure never
-      // do.
-      const retain = reason === 'socket' && own !== undefined && (readySent || returned);
       // Before `abort`, which would discard the frames a return to this conversation may still need.
       visuals?.close(retain || (reason === 'replaced' && handedOver));
       abort.abort();
@@ -974,7 +977,6 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         } catch { /* the socket is already gone */ }
         try { connection.close(code, text); } catch { /* the socket is already gone */ }
       }
-      teardown = retain || handedOver ? Promise.resolve() : endConversation(reason);
     }
 
     const fail = (error: unknown) => {
@@ -1241,6 +1243,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           store,
           grant: minted,
           signal: abort.signal,
+          canRetryBookingAnswer,
           acceptRequest,
           anchorRequest,
           request: connection.request,

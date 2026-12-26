@@ -114,6 +114,8 @@ export interface VoiceToolRun {
    * keeps that decision (its audio epoch) apart, so a cut-off answer does not discard a lookup still running.
    */
   isCurrent(): boolean;
+  /** Live can receive Stop for this exact call after its work settled, while its answer is still saving. */
+  replyStopped?(): boolean;
   /** Called exactly where an effect may first exist, so an interruption after it is reported as uncertain, never as "not started". */
   dispatched(): void;
   /** A control call is going on to PI, so the host may treat it as a lookup from here: stoppable and not cut by talking over Jarvis. */

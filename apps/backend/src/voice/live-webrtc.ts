@@ -874,6 +874,7 @@ function fingerprint(frame: Readonly<Record<string, unknown>>): string {
 export function createLiveTransport(options: LiveTransportOptions): LiveTransport {
   const { grant, clock, bounds } = options;
   const ledger = new Map<string, LiveLedgerEntry>();
+  const stoppedReplies = new WeakSet<LiveLedgerEntry>();
   const retained = new Map<string, RetainedCall>();
   const requests = new Map<string, { readonly fingerprint: string; readonly outcome: RecordedOutcome }>();
   const allowedVideo = new Set<LiveShareSource>(grant.video);
@@ -1303,6 +1304,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
         const asOf = (entry && speechStopsAtListing.get(entry)) ?? speechStops;
         const settlement = await lane.execute({
           ...run,
+          replyStopped: () => !entry || stoppedReplies.has(entry),
           progress: note => {
             if (entry?.outcome === 'running' && run.isCurrent()) sayProgress(n, asOf, note);
           },
@@ -1472,7 +1474,9 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       mark('stop.applied', { n: epoch });
       return stoppedResult(stopped ? [lookup.lookup] : []);
     }
-    if (!ledger.has(key)) return rejected('unknown_work');
+    const entry = ledger.get(key);
+    if (!entry) return rejected('unknown_work');
+    stoppedReplies.add(entry);
     mark('stop.received', { n: epoch });
     const stopped = stopRetained(key, 'stopped');
     mark('stop.applied', { n: epoch });
@@ -1497,6 +1501,10 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       return rejected('malformed');
     }
     mark('stop.received', epoch);
+    // A settled delegation can still have an answer in storage. Withhold its retry without changing the work receipt.
+    for (const entry of ledger.values()) {
+      if (!delegationId || (entry.epoch === epoch.n && entry.delegationId === delegationId)) stoppedReplies.add(entry);
+    }
     const own = entriesOf(epoch, stopWork(epoch, 'stopped', delegationId ? [delegationId] : undefined));
     // Stopping everything includes what this grant kept from a lost session and every host lookup this grant still has running, whichever
     // session asked for it (W14). A stop of one delegation touches neither. Each lookup is stopped on its own terms: one still queued
