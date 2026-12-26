@@ -145,6 +145,8 @@ export type PcActBridgeAction =
     readonly action: 'click' | 'type' | 'scroll_up' | 'scroll_down';
     readonly confirmed?: boolean;
     readonly text?: string;
+    /** Lets `type` set its value over text already there; `confirmed` never does. */
+    readonly replace?: true;
   }
   | {
     readonly snapshotId: string;
@@ -905,10 +907,11 @@ function needsApproval(
   goal: string,
   target: PcActElement,
   confirmOverwrites: boolean,
+  replaces: boolean,
 ): boolean {
   return operation === 'click'
     ? irreversibleActionPattern.test(`${goal} ${target.role} ${target.name}`)
-    : confirmOverwrites && overwritePattern.test(goal);
+    : confirmOverwrites && (replaces || overwritePattern.test(goal));
 }
 
 function approvalSummary(
@@ -1212,8 +1215,9 @@ export function createJevPcActPlanner(
 /** The refusals that need no PC, in the order `runPcAct` applies them. `codex_prompt` applies them before it opens Codex. */
 export function checkPcActGoal(
   input: unknown, request: FastifyRequest, multiline = false,
-): asserts input is { goal: string } {
-  if (!isRecord(input) || Object.keys(input).length !== 1 ||
+): asserts input is { goal: string; replaceText?: boolean } {
+  if (!isRecord(input) || Object.keys(input).some((key) => key !== 'goal' && key !== 'replaceText') ||
+      (input.replaceText !== undefined && typeof input.replaceText !== 'boolean') ||
       typeof input.goal !== 'string' || !input.goal.trim() || input.goal.length > maxGoalLength ||
       (multiline ? hasControlCharactersBesidesLineBreaks : hasControlCharacters)(input.goal)) {
     throw new ToolRefusal(`Provide a PC goal between 1 and ${maxGoalLength} characters.`);
@@ -1302,6 +1306,8 @@ export async function runPcAct(
     (async (_summary, action, actionSignal) => { actionSignal.throwIfAborted(); return action(); });
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(maxRunMs)]);
   const goal = input.goal.trim();
+  // Only this structured choice lets typed text replace what is there; no wording of the goal does.
+  const replaces = input.replaceText === true;
   const ledger = options.ledger ?? new PcInputLedger();
   // Inputs of this turn already sent come first, so a later call moves on instead of repeating them.
   const previousActions: string[] = ledger.history();
@@ -1565,6 +1571,7 @@ export async function runPcAct(
               action: operation as 'click' | 'type' | 'scroll_up' | 'scroll_down',
               ...(operation === 'click' || operation === 'type' ? { confirmed } : {}),
               ...(operation === 'type' ? { text: decision.text } : {}),
+              ...(operation === 'type' && replaces ? { replace: true as const } : {}),
             }, deadline));
         if (validActed(result, operation)) return;
         if (isRecord(result) && Object.keys(result).length === 3 &&
@@ -1581,10 +1588,11 @@ export async function runPcAct(
       try {
         try {
           if ((operation === 'click' || operation === 'type') &&
-              needsApproval(operation, goal, target!, options.confirmOverwrites !== false)) {
+              needsApproval(operation, goal, target!, options.confirmOverwrites !== false, replaces)) {
             await runRequested(
               approvalSummary(operation, snapshot.application, target!),
-              () => action(true),
+              // An approval confirms a risky control; for typing, only `replaceText` may also let it replace text.
+              () => action(operation === 'click' || replaces),
               deadline,
             );
           } else if (operation === 'keys' &&

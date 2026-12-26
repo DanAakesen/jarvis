@@ -252,7 +252,8 @@ public sealed class UiAutomationExecutor
         bool confirmed,
         CancellationToken cancellationToken,
         Action? stillTargeted = null,
-        bool lineBreaks = false)
+        bool lineBreaks = false,
+        bool replace = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var snapshot = _snapshot;
@@ -282,8 +283,9 @@ public sealed class UiAutomationExecutor
 
         cancellationToken.ThrowIfCancellationRequested();
         var atInput = stillTargeted;
-        // Text Dan has in Notepad is only replaced when he asked to overwrite it, whatever named the editor.
-        if (action == UiAutomationAction.Type && !confirmed && snapshot.View.Application == "notepad")
+        // Text Dan has in Notepad is only replaced when the command says to, whatever named the editor. An
+        // approval, such as one for its name, never implies that.
+        if (action == UiAutomationAction.Type && !replace && snapshot.View.Application == "notepad")
             atInput = () =>
             {
                 stillTargeted?.Invoke();

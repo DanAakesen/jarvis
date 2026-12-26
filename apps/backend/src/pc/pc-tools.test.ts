@@ -402,6 +402,7 @@ describe('codex_prompt', () => {
 describe('follow-on input of the same request', () => {
   const moved = 'Jarvis could not confirm that the window this request opened is in front, so it stopped. Switch to it with pc_open and check it before continuing.';
   const appMoved = (app: string) => `Jarvis could not confirm that the window this request opened is in front, so it stopped. pc_open target window with value "${app}" returns to that same window; check it before continuing.`;
+  const lost = 'Jarvis could not confirm that the window this task started in is in front, so it stopped. Check it before continuing.';
   const goal = { goal: 'Type "milk" into the note' };
   const notepad = { target: 'app', value: 'Notepad' };
   const noteField = () => ({ snapshotId: randomUUID(), application: 'Notepad', elements: [{ index: 0, role: 'edit', name: 'Note' }] });
@@ -504,35 +505,42 @@ describe('follow-on input of the same request', () => {
     expect((await acting).message).toBe(moved);
   });
 
-  it('rechecks and captures that window, and enters nothing once it has left the front', async () => {
+  it('rechecks and captures that window, and ends the request once it has left the front', async () => {
     const { app, run, sent, lastArguments } = setup();
     const windowId = randomUUID();
-    const opening = run('101', 'pc_open', { target: 'window', value: 'Notes' });
-    await sent(1);
-    app.answer({ type: 'result', result: { activated: true, windowId } });
-    // A window switch also reads what is in front, to know whether it shows Chrome tabs.
-    await sent(2);
-    app.answer({ type: 'result', result: { title: 'Notes', windowId } });
-    await opening;
+    const open = async (turn: string, count: number) => {
+      const opening = run(turn, 'pc_open', { target: 'window', value: 'Notes' });
+      await sent(count);
+      app.answer({ type: 'result', result: { activated: true, windowId } });
+      // A window switch also reads what is in front, to know whether it shows Chrome tabs.
+      await sent(count + 1);
+      app.answer({ type: 'result', result: { title: 'Notes', windowId } });
+      await opening;
+    };
+    await open('101', 1);
     const typing = rejection(run('101', 'pc_act', goal));
     await sent(3);
     app.answer({ type: 'result', result: noteField() });
     await sent(4);
     expect(lastArguments()).toEqual({ windowId });
     app.answer({ type: 'error', error: 'not_found' });
-    expect((await typing).message).toBe(moved);
+    expect((await typing).message).toBe(lost);
+    // It was read and then gave way, so nothing more is sent for this request.
+    await rejection(run('101', 'pc_act', goal));
+    expect(commands(app.frames)).toHaveLength(4);
 
     // A sparse tree takes the picture path, which names the same window.
-    const looking = rejection(run('101', 'pc_act', goal));
-    await sent(5);
-    app.answer({ type: 'result', result: { ...noteField(), elements: [] } });
-    await sent(6);
-    app.answer({ type: 'result', result: noteField() });
+    await open('102', 5);
+    const looking = rejection(run('102', 'pc_act', goal));
     await sent(7);
+    app.answer({ type: 'result', result: { ...noteField(), elements: [] } });
+    await sent(8);
+    app.answer({ type: 'result', result: noteField() });
+    await sent(9);
     expect(commands(app.frames).at(-1)).toBe('window_capture');
     expect(lastArguments()).toEqual({ windowId });
     app.answer({ type: 'error', error: 'not_found' });
-    expect((await looking).message).toBe(moved);
+    expect((await looking).message).toBe(lost);
     expect(commands(app.frames)).not.toContain('uia_act');
   });
 
@@ -805,6 +813,8 @@ describe('a pc_act run keeps to the window it started in', () => {
       noWindow: false, background: false,
       // How the PC refuses a switch asked from the Jarvis window.
       fromRefusal: undefined as 'taken' | 'not_allowed' | undefined,
+      // Runs as an input reaches the PC, which then refuses it as stale, as the real host does once the window changed.
+      staleInput: undefined as (() => void) | undefined,
     };
     const after: { snapshot?: () => void; input?: () => void; wait?: () => void; decide?: () => void; focus?: () => void } = {};
     const lateReceipts: (() => void)[] = [];
@@ -858,6 +868,11 @@ describe('a pc_act run keeps to the window it started in', () => {
         id: string; command: string; arguments: { offset?: number; action?: string; windowId?: string };
       };
       const send = () => {
+        if (command === 'uia_act' && front.staleInput) {
+          front.staleInput();
+          channel.receipt('owner', session, id, { type: 'error', error: 'stale' });
+          return;
+        }
         const result = answer(command, args);
         // Opt in: as the real host does, refuse a read bound to a window that is not in front.
         const elsewhere = front.bindsReads && !!args.windowId && args.windowId !== front.windowId;
@@ -1024,6 +1039,20 @@ describe('a pc_act run keeps to the window it started in', () => {
       expect(pc.focused).toEqual([]);
       expect(pc.inputs()).toBe(0);
     });
+  });
+
+  it('brings no window back after another one took a run whose press the PC refused as stale', async () => {
+    const pc = scripted('click', 'done');
+    const target = randomUUID();
+    Object.assign(pc.front, { windowId: target, bindsReads: true });
+    await pc.named();
+    pc.front.staleInput = () => { pc.front.windowId = randomUUID(); };
+
+    await rejection(pc.run());
+    await rejection(pc.call('pc_open', { target: 'window', value: target }));
+
+    expect(pc.focused).toEqual([]);
+    expect(pc.inputs()).toBe(0);
   });
 
   it.each<[string, Partial<ReturnType<typeof scripted>['front']>, PcWindowUse['document']]>([
@@ -1480,8 +1509,8 @@ describe('a pc_act run keeps to the window it started in', () => {
 
   it.each([
     ['raises it', false, 2],
-    ['cannot raise it', true, 1],
-  ])('returns to the opened window by its id when a sibling took the front and the PC %s', async (_case, refuses, sent) => {
+    ['cannot raise it', true, 0],
+  ])('returns to the opened window by its id when a sibling is in front before anything was read and the PC %s', async (_case, refuses, sent) => {
     const pc = scripted('click', 'type', 'done');
     const opened = randomUUID();
     const sibling = randomUUID();
@@ -1490,11 +1519,11 @@ describe('a pc_act run keeps to the window it started in', () => {
     const turn: PcTurn = {};
     const use = (name: string, input: unknown) => pcTurn.run(turn, () => pc.call(name, input));
     await use('pc_open', { target: 'app', value: 'Notepad' });
-    // The first input leaves a second, equally named window in front.
-    pc.after.input = () => { pc.front.windowId = sibling; delete pc.after.input; };
+    // A second, equally named window takes the front before the first look.
+    pc.front.windowId = sibling;
     const stopped = await rejection(use('pc_act', { goal: 'Type "hello" in a new tab' }));
     expect(stopped.message).toContain('value "Notepad" returns to that same window');
-    expect(pc.inputs()).toBe(1);
+    expect(pc.inputs()).toBe(0);
 
     pc.front.refusesFocus = refuses;
     if (!refuses) pc.after.focus = () => { pc.front.windowId = opened; };
@@ -1510,6 +1539,25 @@ describe('a pc_act run keeps to the window it started in', () => {
     if (refuses) await rejection(retry);
     else expect(await retry).toMatchObject({ status: 'completed' });
     expect(pc.inputs()).toBe(sent);
+  });
+
+  it('ends the request when a sibling takes the front after a press, and returns to neither', async () => {
+    const pc = scripted('click', 'type', 'done');
+    const opened = randomUUID();
+    Object.assign(pc.front, { windowId: opened, bindsReads: true });
+    await pc.named();
+    const turn: PcTurn = {};
+    const use = (name: string, input: unknown) => pcTurn.run(turn, () => pc.call(name, input));
+    await use('pc_open', { target: 'app', value: 'Notepad' });
+    pc.after.input = () => { pc.front.windowId = randomUUID(); delete pc.after.input; };
+    const stopped = await rejection(use('pc_act', { goal: 'Type "hello" in a new tab' }));
+    expect(stopped.message).toContain('window this task started in');
+    expect(stopped.message).toContain('already sent');
+
+    await rejection(use('pc_open', { target: 'window', value: 'Notepad' }));
+    await rejection(use('pc_act', { goal: 'Type "hello"' }));
+    expect(pc.focused).toEqual([]);
+    expect(pc.inputs()).toBe(1);
   });
 
   it('types nothing after a switch to another window than the opened one is refused', async () => {
@@ -1872,6 +1920,98 @@ describe('what pc_act and codex_prompt can say about typing and sending', () => 
   });
 });
 
+describe('pc_act keeps the text in Notepad unless Dan asked to replace it', () => {
+  const set = (text: string) => ({ operation: 'type', confidence: 1, targetIndex: 0, text });
+  const atCursor = (text: string) => ({ operation: 'type_focused', confidence: 1, text });
+  const done = { operation: 'done', confidence: 1 };
+
+  /** Notepad on a PC app that sets `type` over what is there only when told to, as old (`confirmed`) and new ones do. */
+  async function notepad(text: string, steps: object[], input: unknown) {
+    const channel = new DesktopPcChannel();
+    const session = randomUUID();
+    const editor = { text };
+    const sent: Record<string, unknown>[] = [];
+    const approvals: string[] = [];
+    channel.connect('owner', session, (frame) => {
+      if (frame.event !== 'pc-command') return true;
+      const { id, command, arguments: args } = frame.data as {
+        id: string; command: string; arguments: Record<string, unknown>;
+      };
+      let refused: string | undefined;
+      let result: Record<string, unknown> = { title: 'Notes - Notepad' };
+      if (command === 'window_capture') {
+        const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString('base64');
+        result = { snapshotId: randomUUID(), application: 'notepad', width: 1, height: 1, png };
+      } else if (command === 'uia_snapshot') {
+        const elements = [{ index: 0, role: 'control', name: 'Text editor' }];
+        result = { snapshotId: randomUUID(), application: 'notepad', elements };
+      } else if (command === 'uia_act') {
+        sent.push(args);
+        if (args.action === 'type' && editor.text && args.confirmed !== true && args.replace !== true) refused = 'has_text';
+        else editor.text = (args.action === 'type' ? '' : editor.text) + String(args.text);
+        result = { acted: true, action: args.action };
+      }
+      queueMicrotask(() => channel.receipt('owner', session, id,
+        refused ? { type: 'error', error: refused } : { type: 'result', result }));
+      return true;
+    });
+    channel.updateStatus('owner', session, { controlPaused: false, wakeWord: false, capabilities: ['windows'] });
+    const { tools } = createPcModule({
+      desktop: channel,
+      pcActPlanner: { decide: async () => steps.shift() } as never,
+      runRequested: async (summary, action) => { approvals.push(summary); return action(); },
+    });
+    const outcome = await withConfirmationTurn('301', () =>
+      tools.find((entry) => entry.name === 'pc_act')!.execute(input, request, live()) as Promise<unknown>)
+      .catch((error: unknown) => error);
+    return { editor, sent, approvals, outcome };
+  }
+
+  it.each([
+    'Append "hello" to my Notepad document. Do not overwrite any existing text.',
+    'Append "overwrite" in Notepad',
+    'Skriv "overwrite" i Notesblok uden at overskrive noget',
+  ])('sets nothing over text that is already there for: %s', async (goal) => {
+    const wanted = /"([^"]+)"/u.exec(goal)![1]!;
+    const { editor, sent, outcome } = await notepad('Shopping list', [set(wanted), done], { goal });
+
+    expect(editor.text).toBe('Shopping list');
+    expect(sent).toEqual([expect.objectContaining({ action: 'type', confirmed: false })]);
+    expect(sent[0]).not.toHaveProperty('replace');
+    expect(outcome).toMatchObject({ message: expect.stringContaining('nothing was typed or replaced') });
+  });
+
+  it.each([
+    'Replace the text in my Notepad document with "hello"',
+    'Erstat teksten i Notesblok med "hello"',
+  ])('sets new text over the old only when replacing is asked for: %s', async (goal) => {
+    const { editor, sent, approvals, outcome } =
+      await notepad('Shopping list', [set('hello'), done], { goal, replaceText: true });
+
+    expect(outcome).toMatchObject({ status: 'completed', textEntered: true });
+    expect(editor.text).toBe('hello');
+    expect(sent).toEqual([expect.objectContaining({ action: 'type', confirmed: true, replace: true })]);
+    expect(approvals).toHaveLength(1);
+  });
+
+  it('adds text at the cursor, or writes into an empty tab, without any replacing', async () => {
+    const goal = 'Append "hello" to my Notepad document. Do not overwrite any existing text.';
+    const appended = await notepad('Shopping list ', [atCursor('hello'), done], { goal });
+    const fresh = await notepad('', [set('overwrite'), done], { goal: 'Write "overwrite" in the new tab' });
+
+    expect(appended.editor.text).toBe('Shopping list hello');
+    expect(fresh.editor.text).toBe('overwrite');
+    expect([...appended.sent, ...fresh.sent].filter((args) => 'replace' in args || args.confirmed === true)).toEqual([]);
+  });
+
+  it('takes replaceText only as a yes or no', async () => {
+    const { sent, outcome } = await notepad('', [set('hello'), done], { goal: 'Type "hello"', replaceText: 'yes' });
+
+    expect(outcome).toBeInstanceOf(ToolRefusal);
+    expect(sent).toEqual([]);
+  });
+});
+
 describe('pc_act clicking from pictures of the window', () => {
   // The last byte says how often the window has redrawn, so each test sees which picture was asked about.
   const picture = (view: number) => Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, view]).toString('base64');
@@ -1969,7 +2109,10 @@ describe('pc_act clicking from pictures of the window', () => {
     const tool = (name: string, input: unknown, turn = '401') => withConfirmationTurn(turn, () =>
       tools.find((entry) => entry.name === name)!.execute(input, heard, live()) as Promise<unknown>);
     const of = (command: string) => sent.filter((entry) => entry.command === command).map((entry) => entry.args);
-    return { act, fromJarvis, tool, front, pc, asked, listed, taken, sent, performed, of, decide, target, jarvis };
+    /** A call of one Chat turn from the Windows app. */
+    const fromWindows = <T>(turn: PcTurn, run: () => Promise<T>) => windowsTurn.run(
+      { ownerId: 'owner', clientId: client, surface: 'desktop' }, () => pcTurn.run(turn, run));
+    return { act, fromJarvis, fromWindows, tool, front, pc, asked, listed, taken, sent, performed, of, decide, target, jarvis };
   }
 
   type PicturePc = ReturnType<typeof start>['pc'];
@@ -2043,6 +2186,58 @@ describe('pc_act clicking from pictures of the window', () => {
     expect(await act('Press equals')).toMatchObject({ status: 'unverified' });
     expect((await rejection(act('Press equals'))).message).toContain('could not verify');
     expect(of('uia_act')).toEqual([]);
+  });
+
+  // A second window of the same app and title stands in front, which only its id tells apart.
+  it.each<[string, number, (pc: PicturePc, takeOver: () => void) => void]>([
+    ['once the picture was read', 0, (pc, takeOver) => {
+      let asks = 0;
+      pc.onAsk = () => { if (++asks === 1) takeOver(); };
+    }],
+    ['after the first click', 1, (pc, takeOver) => {
+      const redraw = pc.onClick;
+      pc.onClick = () => { redraw(); takeOver(); };
+    }],
+    ['as the click reaches the PC, which refuses it as stale', 1, (pc, takeOver) => {
+      pc.onSend = (command) => { if (command === 'click_point') { pc.stale = true; takeOver(); } };
+    }],
+  ])('neither clicks in another window nor brings the first back once it took over %s', async (_, clicks, arrange) => {
+    const { act, tool, fromWindows, front, pc, of } = start(sevenThenThree(), {}, 'Press 7 then 3');
+    const turn: PcTurn = {};
+    arrange(pc, () => { front.windowId = randomUUID(); });
+    const press = () => fromWindows(turn, () => act('Press 7 then 3'));
+
+    await press().catch(() => undefined);
+    await rejection(press());
+    await rejection(fromWindows(turn, () => tool('pc_open', { target: 'window', value: 'Calculator' })));
+
+    expect(of('click_point')).toHaveLength(clicks);
+    expect(of('focus_window')).toEqual([]);
+  });
+
+  it('retries a failed run only in the window it was working in, and brings nothing back once it is gone', async () => {
+    const { act, tool, front, pc, of } = start([point(10, 20, '7'), finished], {}, 'Press 7');
+    let asks = 0;
+    pc.onAsk = () => { if (++asks === 1) throw new Error('The model is down'); };
+    await rejection(act('Press 7'));
+    front.windowId = randomUUID();
+
+    expect((await rejection(act('Press 7'))).message).toContain('window this task started in');
+    await rejection(tool('pc_open', { target: 'window', value: 'Calculator' }));
+    expect(of('click_point')).toEqual([]);
+    expect(of('focus_window')).toEqual([]);
+  });
+
+  it('leaves the request free to open a window again after a finished run lost the front', async () => {
+    const { act, tool, front, pc, of } = start([point(10, 20, '7'), finished]);
+    let asks = 0;
+    pc.onAsk = () => { if (++asks === 2) front.windowId = randomUUID(); };
+
+    expect(await act('Press 7')).toMatchObject({ status: 'completed' });
+    await tool('pc_open', { target: 'window', value: 'Calculator' });
+
+    expect(of('click_point')).toHaveLength(1);
+    expect(of('focus_window')).toHaveLength(1);
   });
 
   it('clicks each point read from the target window until the request looks done', async () => {

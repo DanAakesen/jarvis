@@ -232,8 +232,12 @@ public static class CommandPolicy
             "click" => HasOnly(arguments, common.Append("confirmed").ToArray()) &&
                 arguments.TryGetProperty("confirmed", out var confirmed) &&
                 (confirmed.ValueKind is JsonValueKind.True or JsonValueKind.False),
-            // Line breaks pass here; the executor takes them only into a new document's own editor.
-            "type" => HasOnly(arguments, common.Append("text").Append("confirmed").ToArray()) &&
+            // Line breaks pass here; the executor takes them only into a new document's own editor. `replace`
+            // is the only thing that lets a value go over text already there; an approval never does.
+            "type" => HasOnly(arguments, arguments.TryGetProperty("replace", out var replace)
+                    ? [.. common, "text", "confirmed", "replace"]
+                    : [.. common, "text", "confirmed"]) &&
+                (replace.ValueKind is JsonValueKind.Undefined or JsonValueKind.True or JsonValueKind.False) &&
                 arguments.TryGetProperty("confirmed", out var confirmed) &&
                 (confirmed.ValueKind is JsonValueKind.True or JsonValueKind.False) &&
                 HasBoundedString(arguments, "text", 4_096, lineBreaks: true) &&

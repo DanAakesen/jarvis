@@ -630,7 +630,8 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       const previous = !windowsOrigin ? undefined
         : overtaken ? controlOf(request.sessionId, windowsOrigin.clientId, undefined, windowSaidOver(place, windowsOrigin.clientId))
           : previousControl(request.sessionId, windowsOrigin.clientId);
-      const pcTurn = overtakable(order, heldTo(previous) ?? {});
+      // Without Windows access, as on the iPhone, it holds no window and only carries back what PI's tools could not confirm.
+      const pcTurn: PcTurn = windowsOrigin ? overtakable(order, heldTo(previous) ?? {}) : {};
       const after = windowsOrigin ? opensBefore(order, request.sessionId, windowsOrigin.clientId) : [];
       if (after.length) pcTurn.after = after;
       const pcRun = windowsOrigin ? { order, sessionId: request.sessionId, clientId: windowsOrigin.clientId, pcTurn } : undefined;
@@ -707,7 +708,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
         ...(voiceConversationContext ? { voiceConversationContext } : {}),
         ...(voiceConversationMessageIds?.length ? { voiceConversationMessageIds } : {}),
-        ...(windowsOrigin ? { pcTurn } : {}),
+        pcTurn,
         startedAt,
       }).catch((error: unknown) => {
         settlePcTurn(false);

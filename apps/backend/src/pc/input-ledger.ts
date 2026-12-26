@@ -125,6 +125,8 @@ export class PcInputLedger {
   private stopped = false;
   // The PC app's count of Dan's own input when this request first reached it.
   private baseline: number | undefined;
+  /** The window an unfinished run of this request works in. Another one in its place is a takeover, not a new target. */
+  runWindow: string | undefined;
 
   /**
    * Reserves one input before it is sent. It runs without awaiting, so parallel calls cannot both claim it.

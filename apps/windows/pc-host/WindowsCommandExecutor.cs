@@ -620,7 +620,9 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 arguments.GetProperty("confirmed").GetBoolean(),
             cancellationToken,
             action == UiAutomationAction.Type ? () => Write(target) : StillTargeted,
-            lineBreaks: newDocument is not null);
+            lineBreaks: newDocument is not null,
+            replace: action == UiAutomationAction.Type &&
+                arguments.TryGetProperty("replace", out var replace) && replace.GetBoolean());
         return !acted
             ? new
             {

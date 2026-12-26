@@ -2483,6 +2483,27 @@ public sealed partial class WindowSwitcherTests
         Assert.Equal(valid, CommandPolicy.IsValid("uia_act", JsonSerializer.SerializeToElement(arguments)));
     }
 
+    [Theory]
+    [InlineData("type", "true", true)]
+    [InlineData("type", "false", true)]
+    [InlineData("type", "\"yes\"", false)]
+    [InlineData("click", "true", false)]
+    [InlineData("type_focused", "true", false)]
+    public void ReplacingTextIsAYesOrNoOnAValueThatIsSetWhole(string action, string replace, bool valid)
+    {
+        var id = Guid.NewGuid().ToString("D");
+        var rest = action switch
+        {
+            "type" => "\"elementIndex\":0,\"text\":\"hi\",\"confirmed\":false,",
+            "click" => "\"elementIndex\":0,\"confirmed\":false,",
+            _ => "\"text\":\"hi\",",
+        };
+        using var arguments = JsonDocument.Parse(
+            $"{{\"snapshotId\":\"{id}\",\"action\":\"{action}\",{rest}\"replace\":{replace}}}");
+
+        Assert.Equal(valid, CommandPolicy.IsValid("uia_act", arguments.RootElement));
+    }
+
     // The code the bridge answers with.
     private static async Task<string?> Refusal(Func<Task> act) => await Record.ExceptionAsync(act) switch
     {

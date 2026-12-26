@@ -519,12 +519,14 @@ public sealed class ExternalWindowControlProjectorTests
     }
 
     [Theory]
-    [InlineData("notepad", false, true, "has_text")]
-    [InlineData("notepad", false, false, null)]
-    [InlineData("notepad", true, true, null)]
-    [InlineData("vscode", false, true, null)]
+    [InlineData("notepad", false, true, false, "has_text")]
+    [InlineData("notepad", false, false, false, null)]
+    // An approval, such as one for a risky-sounding name, never allows replacing what is there.
+    [InlineData("notepad", true, true, false, "has_text")]
+    [InlineData("notepad", false, true, true, null)]
+    [InlineData("vscode", false, true, false, null)]
     public void LegacyUiAutomationExecutor_KeepsNotepadTextUnlessOverwritingWasAsked(
-        string application, bool confirmed, bool holdsText, string? refusal)
+        string application, bool confirmed, bool holdsText, bool replace, string? refusal)
     {
         var provider = new SyntheticUiAutomationProvider(View(
             application, "9009", Control("1", "edit", "Text editor", canClick: false, canType: true)))
@@ -534,7 +536,8 @@ public sealed class ExternalWindowControlProjectorTests
         var executor = new UiAutomationExecutor(provider);
         var snapshot = executor.Observe(CancellationToken.None);
         void Write() => executor.Act(
-            snapshot.SnapshotId, 0, UiAutomationAction.Type, "hej Dan", confirmed, CancellationToken.None);
+            snapshot.SnapshotId, 0, UiAutomationAction.Type, "hej Dan", confirmed, CancellationToken.None,
+            replace: replace);
 
         if (refusal is null) Write();
         else Assert.Equal(refusal, Assert.Throws<UiAutomationRefusedException>(Write).Code);

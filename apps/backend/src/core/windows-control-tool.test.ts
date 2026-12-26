@@ -3076,6 +3076,27 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       },
     );
 
+    it('writes over the open Notepad tab only when replacing was asked for', async () => {
+      const h = pcHarness({
+        pcActPlanner: {
+          decide: async ({ previousActions }) => previousActions.length
+            ? { operation: 'done', confidence: 0.99 }
+            : { operation: 'type', targetIndex: 0, text: 'hej Dan', confidence: 0.99 },
+        },
+        async *piStream(_input, { callTool }) {
+          await callTool('pc_act', { goal: 'Type "hej Dan" into Notepad', replaceText: true });
+          yield 'Replaced.';
+        },
+      });
+      h.pc.switchTo('notepad');
+
+      await h.sendChat('Replace what my Notepad tab says with hej Dan');
+
+      expect(h.pc.commands.filter(({ command }) => command === 'open_app')).toEqual([]);
+      expect(h.pc.commands.filter(({ command }) => command === 'uia_act').map(({ arguments: args }) => args))
+        .toMatchObject([{ action: 'type', text: 'hej Dan', confirmed: true, replace: true }]);
+    });
+
     const startDemo: PcActPlanner = {
       decide: async ({ snapshot }) => {
         const index = snapshot.elements.findIndex(({ name }) => name === 'Start demo');
@@ -3350,6 +3371,71 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         { outcome: 'refused', result: { refused: expect.stringContaining('already clicked') } },
       ]);
       expect(h.pc.clicked).toEqual(['Start demo']);
+    });
+
+    // A Live turn on the iPhone has no Windows origin, yet PI's PC tools still act on the connected PC.
+    it.each([
+      ['an iPhone', 'iphone', undefined],
+      ['the Windows app', 'windows', undefined],
+      ['a Windows app on another computer', 'windows', 'another-pc'],
+    ] as const)('tells %s Live turn when its click could not be confirmed', async (_from, voiceScope, pcClient) => {
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_act'), pcActPlanner: startDemo, ...(pcClient ? { pcClient } : {}),
+      });
+      h.pc.painted = { application: 'vscode', labels: [demoButton] };
+      h.pc.switchTo('vscode');
+      h.messages.push({
+        id: '4711', sessionId: '101', role: 'dan', text: 'Klik på Start demo', model: null, at: new Date(),
+      });
+      const results: unknown[] = [];
+      const turns: PiVoiceTurn[] = [];
+      const piTurns = createPiVoiceTurns({
+        agent: {
+          async *stream(input) {
+            // As pi/mcp.ts runs PI's tool calls: on the turn's object, or on one of its own when it got none.
+            results.push((await pcTurn.run(input.pcTurn ?? {}, async () => h.app.inject({
+              method: 'POST', url: '/tools/pc_act', payload: { goal: 'Click "Start demo"' },
+              headers: {
+                authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json',
+                'x-jarvis-pi': 'turn', 'x-jarvis-message-id': '4711', 'x-jarvis-pi-channel': 'voice',
+              },
+            }))).json());
+            yield 'Done.';
+          },
+        },
+        signal: new AbortController().signal, speak: () => {}, busy: () => {}, log: () => {},
+      });
+      const reply = await createVoiceToolExecutor({
+        ...liveHost(h, []), voiceScope,
+        piTurns: { ...piTurns, run: (turn) => { turns.push(turn); return piTurns.run(turn); } },
+      }).execute({
+        request: {
+          tool: VOICE_TOOL_ASK_JARVIS, callId: 'call-1', turnId: 'turn-1', text: 'Klik på Start demo',
+          messageId: '4711', sessionId: '101', carPlay: false, typed: false,
+          ...(voiceScope === 'windows' ? {
+            windowsOrigin: { ownerId: h.owner, clientId: h.lease, surface: 'desktop' as const },
+          } : {}),
+        },
+        signal: new AbortController().signal, isCurrent: () => true, dispatched: () => {},
+      });
+
+      if (pcClient) {
+        expect(results).toMatchObject([{ outcome: 'refused', result: { refused: pcNotOriginComputer } }]);
+        expect(h.pc.commands).toEqual([]);
+        expect(reply).not.toHaveProperty('output.status');
+        return;
+      }
+      expect(results).toMatchObject([{ outcome: 'ok', result: { status: 'unverified' } }]);
+      expect(h.pc.clicked).toEqual(['Start demo']);
+      expect(reply).toMatchObject({ output: {
+        ok: true, status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true,
+      } });
+      // Sharing what happened gives an iPhone turn no say over Windows.
+      if (voiceScope === 'iphone') {
+        expect(turns[0]).not.toHaveProperty('windowsOrigin');
+        expect(turns[0]).not.toHaveProperty('windowsOwnerRequest');
+        expect(turns[0]!.pcTurn ?? {}).not.toHaveProperty('overtaken');
+      }
     });
 
     it.each([
