@@ -1,7 +1,6 @@
-import { inputCache, type InputCache } from '../../core/usage-pricing.js';
+import { foundryReservationDkk, inputCache, settlementCeiling, type InputCache } from '../../core/usage-pricing.js';
 import { isRoleModelSupported, type ModelCatalogueReader } from '../../core/model-catalog.js';
 import { FOUNDRY_SCOPE } from '../../foundry/client.js';
-import { estimateCost } from '../budget.js';
 import { boundedJson, cancellable, foundryChatEndpoint, InvalidModelOutput } from '../model.js';
 import { buildEventPrompt, EVENT_PROMPT_MAX_BYTES, EVENT_SYSTEM_PROMPT, type EventPromptInput } from './event-prompt.js';
 import { outreachCategories, outreachTiers, type OutreachDecision, type QuietDecision } from './types.js';
@@ -96,7 +95,7 @@ export function createFoundryEventReasoner(options: FoundryEventReasonerOptions)
   return {
     worstCaseDkk() {
       // One byte per input token overestimates content tokens, including framing and JSON overhead.
-      return estimateCost(EVENT_REASONER_MODEL, EVENT_PROMPT_MAX_BYTES + 4_096, EVENT_MAX_COMPLETION_TOKENS).estimatedDkk;
+      return settlementCeiling(foundryReservationDkk(EVENT_REASONER_MODEL, EVENT_PROMPT_MAX_BYTES + 4_096, EVENT_MAX_COMPLETION_TOKENS));
     },
     async reason(input, signal) {
       signal.throwIfAborted();

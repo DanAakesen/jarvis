@@ -87,9 +87,10 @@ import { createChatAcceptanceProbes } from './core/chat-canary.js';
 import { FOUNDRY_SCOPE, FoundryClient } from './foundry/client.js';
 import { createApprovalInterpreter } from './core/approval-interpreter.js';
 import {
-  chooseApprovalModel, createFoundryApprovalModel, createFoundryJsonCompletion,
+  chooseApprovalModel, createFoundryApprovalModel, createFoundryJsonCompletion, foundryJsonRequestBody,
   type FoundryJsonCompletionFailure,
 } from './core/approval-interpreter-foundry.js';
+import { jsonReservationDkk, settlementCeiling } from './core/usage-pricing.js';
 import { createWatchTaskSubmissionStore } from './database/watch-task-submission-store.js';
 import { createDictateCaptureStore } from './database/dictate-capture-store.js';
 import { createJevPcActPlanner } from './pc/pc-act.js';
@@ -143,6 +144,7 @@ import { createInboxRoutes } from './inbox/routes.js';
 import { createInboxMcpRoutes } from './inbox/mcp.js';
 import { createPiAuth } from './auth/pi-credential.js';
 import { createPiStore } from './database/pi-store.js';
+import { createWakeWorkStore } from './database/pi-wake-work.js';
 import { createPiActionReceiptStore } from './database/pi-action-receipts.js';
 import { createPiSituationStore } from './database/pi-situation-store.js';
 import { createVaultPiContext, gateVaultReadOnNotesSource } from './pi/vault-context.js';
@@ -188,7 +190,7 @@ import { createInboxStatusRoute } from './inbox/status.js';
 import { createMissedCaptureAudit } from './inbox/audit.js';
 import { NUDGE_STYLE_KEY } from './inbox/ops.js';
 import { createInboxOpsStore } from './database/inbox-ops-store.js';
-import { estimateCost } from './proactive/budget.js';
+import { estimateCost, judgmentSpend, judgmentCache } from './proactive/budget.js';
 import { dayKey, monthKey } from './proactive/time.js';
 import { effectiveDailyOutreachLimit, proactiveSettingsRevision } from './proactive/preferences.js';
 import { createInboxCapture } from './inbox/capture.js';
@@ -383,8 +385,8 @@ try {
   const usageStore = database ? createUsageStore(database.pool, {
     onLiveUsageError: (error) => logger.warn({ failure: errorClassName(error) }, 'usage.live_unavailable'),
   }) : undefined;
-  const memoryStore = database ? createMemoryStore(database.pool) : undefined;
-  const settingsStore = database ? createSettingsStore(database.pool) : undefined;
+  const memoryStore = database ? createMemoryStore(database.pool, config.auth.ownerObjectId) : undefined;
+  const settingsStore = database ? createSettingsStore(database.pool, config.auth.ownerObjectId) : undefined;
   const readXWatchlist = settingsStore ? async () => (await readSettings(settingsStore)).xWatchlist : undefined;
   const reflectionCursor = database ? createProfileReflectionCursorStore(database.pool, config.auth.ownerObjectId) : undefined;
   const workspaceHtmlArtifactStore = database ? new WorkspaceHtmlArtifactStore(database.pool) : undefined;
@@ -794,10 +796,9 @@ try {
       log: (event, fields) => logger.info({ msg: event, ...fields }, event),
     })
     : undefined;
-  // Production runs PI's legacy route only, so nothing below builds or reads anything for the direct route. Adding 'direct'
-  // to `supported` is the activation step; a stored direct route is refused until then.
+  // The stored epoch selects one background route. An absent key continues serving legacy.
   const piBrain = composePiBrain({
-    supported: ['legacy'],
+    supported: ['legacy', 'direct'],
     settingsStore: config.pi ? settingsStore : undefined,
     modelCatalogue,
     turns: piStore,
@@ -820,6 +821,7 @@ try {
       resolveMonthlyCapDkk: (signal) => piBudgetSettings.read(signal),
       timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       store: piStore, registry: piRegistry, activations: piActivations,
+      ...(database ? { wakeWorkStore: createWakeWorkStore(database.pool, config.auth.ownerObjectId) } : {}),
       ...(piSettings ? { activeSelection: () => piSettings.activeSelection() } : {}),
       ...(piBrain.directBrain ? { directBrain: piBrain.directBrain } : {}),
       getToken: async (scope, signal) => {
@@ -984,9 +986,9 @@ try {
     log: (fields) => logger.info({ msg: 'inbox.write', ...fields }, 'inbox.write'),
   }) : undefined;
   const inboxIndex = inboxStore && database
-    ? createInboxIndex({ store: createInboxIndexStore(database.pool), inbox: inboxStore })
+    ? createInboxIndex({ store: createInboxIndexStore(database.pool, config.auth.ownerObjectId), inbox: inboxStore })
     : undefined;
-  const inboxOps = config.inboxEnabled && database ? createInboxOpsStore(database.pool) : undefined;
+  const inboxOps = config.inboxEnabled && database ? createInboxOpsStore(database.pool, config.auth.ownerObjectId) : undefined;
   const inboxCredentials = config.inboxEnabled && database
     ? new InboxCaptureCredentials(createInboxCaptureCredentialStore(database.pool), config.auth.ownerObjectId)
     : undefined;
@@ -1537,9 +1539,8 @@ try {
     ...(taskStore ? { taskStore } : {}),
     ...(memoryStore ? { memoryStore } : {}),
   });
-  const currentPiWakePreflightDkk = () => verifiedPiWakePreflightDkk(
-    piGateway?.activePricingModel ? piGateway.activePricingModel() : piGateway?.activeModel?.(),
-  );
+  const legacyPiPricingModel = () => piGateway?.activePricingModel ? piGateway.activePricingModel() : piGateway?.activeModel?.();
+  const currentPiWakePreflightDkk = () => piBrain.wakePreflightDkk(legacyPiPricingModel);
   let homeGenerator: HomeGenerator | undefined;
   const homeUsageRecorder = usageStore?.recordFoundryUsage;
   const homeModel: HomeModel | undefined = approvalEndpoint && credential && homeUsageRecorder ? createFoundryHomeModel({
@@ -2342,7 +2343,6 @@ try {
       logger,
     })
     : undefined;
-  const inboxUsage: FoundryModelUsage[] = [];
   const inboxNudgeHook = config.inboxNudgesEnabled && config.proactiveEnabled && inboxStore && inboxIndex && proactiveStore &&
       approvalEndpoint && credential && settingsStore && usageStore?.recordFoundryUsage
     ? (() => {
@@ -2354,11 +2354,10 @@ try {
           return token.token;
         },
         selectModel: async () => {
-          const catalogue = await modelCatalogue.read();
-          const selected = chooseApprovalModel(catalogue, routineModel);
+          const selected = await piBrain.judgment(routineModel);
           return selected ? { ...selected, maxCompletionTokens: 4096 } : undefined;
         },
-        recordUsage: async (usage) => { inboxUsage.push(usage); await usageStore.recordFoundryUsage!(usage); },
+        recordUsage: async (usage) => usageStore.recordFoundryUsage!(usage),
         onFailure: onFoundryJsonFailure,
       });
       const audit = conversationStore?.readDanMessagesSince
@@ -2374,7 +2373,6 @@ try {
         store: proactiveStore,
         ops: inboxOps,
         audit,
-        takeUsage: () => inboxUsage.splice(0),
         now: () => new Date(),
         log: (fields) => logger.info({ msg: 'inbox.nudge', ...fields }, 'inbox.nudge'),
         pass: (context) => createInboxNudgePass({
@@ -2408,6 +2406,7 @@ try {
       let attempted = false;
       let deferred = false;
       let spendMonth = monthKey(at);
+      let reservedDkk = PI_WAKE_PREFLIGHT_DKK;
       const noAdmission = new Error('Reflection did not receive a background slot');
       let reflectionStage = 'read_inputs';
       const wake = { trigger: 'reflection' as const, ok: false, profile: false, memories: 0, map: false };
@@ -2450,13 +2449,23 @@ try {
           }),
           now: () => new Date(),
           generate: async (prompt, requestSignal) => {
-            const selected = chooseApprovalModel(await modelCatalogue.read(), routineModel);
+            const selected = await piBrain.judgment(routineModel);
             if (!selected) throw new Error('The reflection model is unavailable');
+            const model = { ...selected, maxCompletionTokens: 3072 };
+            const request = { system: 'Return the requested reflection JSON. No tools are available.', user: prompt };
+            // Retain the reflection allowance and cover the exact direct request even on a model mismatch.
+            const preflightDkk = selected.pricingModel === undefined
+              ? PI_WAKE_PREFLIGHT_DKK : verifiedPiWakePreflightDkk(selected.pricingModel);
+            if (preflightDkk === null) throw new Error('The reflection model is unavailable');
+            reservedDkk = selected.servedBy ? Math.max(preflightDkk, settlementCeiling(jsonReservationDkk(
+              selected.pricingModel ?? selected.model, foundryJsonRequestBody(model, request, reflectionResponseSchema),
+              model.maxCompletionTokens, true,
+            ))) : preflightDkk;
             const reservation = await slots.reserve({
               runId, eventCount: 0, activationType: 'scheduled',
               // The same SQL-backed activation-window dedupe keeps this job once daily across restarts.
               digestWindow: dayKey(at) + 'T21:00',
-              policyRevision: proactiveSettingsRevision(settings), worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
+              policyRevision: proactiveSettingsRevision(settings), worstCaseDkk: reservedDkk,
             });
             if (!reservation.allowed) {
               deferred = reservation.reason === 'spaced' || reservation.reason === 'policy_changed';
@@ -2473,12 +2482,12 @@ try {
                 if (!token) throw new Error('Reflection identity unavailable');
                 return token.token;
               },
-              selectModel: async () => ({ ...selected, maxCompletionTokens: 3072 }),
+              selectModel: async () => model,
               recordUsage,
               onFailure: onFoundryJsonFailure,
               fetcher: (input, init) => { attempted = true; return fetch(input, init); },
             });
-            const result = await complete({ system: 'Return the requested reflection JSON. No tools are available.', user: prompt }, requestSignal);
+            const result = await complete(request, requestSignal);
             if (!result) throw new Error('Reflection returned no usable proposal');
             return result;
           },
@@ -2499,12 +2508,17 @@ try {
         return 'failed';
       } finally {
         if (admitted) {
-          const estimatedDkk = attempted && !usage.length ? PI_WAKE_PREFLIGHT_DKK :
-            usage.reduce((sum, item) => sum + estimateCost(item.model, item.inputTokens, item.outputTokens, item.cache).estimatedDkk, 0);
+          const charges = usage.map(judgmentSpend);
+          const estimatedDkk = charges.reduce((sum, item) => sum + item.estimatedDkk, 0);
+          const capAccountedDkk = attempted && !usage.length ? reservedDkk :
+            charges.reduce((sum, item) => sum + item.capAccountedDkk, 0);
           await proactiveStore.spend.record({
-            runId, wake, month: spendMonth, inputTokens: usage.reduce((sum, item) => sum + item.inputTokens, 0),
+            runId, wake, month: spendMonth, ...judgmentCache(usage),
+            ...(usage.some(item => item.role === 'embeddings')
+              ? { judgmentCache: judgmentCache(usage.filter(item => item.role !== 'embeddings')).cache } : {}),
+            inputTokens: usage.reduce((sum, item) => sum + item.inputTokens, 0),
             outputTokens: usage.reduce((sum, item) => sum + item.outputTokens, 0),
-            estimatedDkk, createdAt: new Date(),
+            estimatedDkk, capAccountedDkk, createdAt: new Date(),
           }).then(() => slots.reconcile(runId)).catch(() => logger.warn({ reason: 'spend_record_failed' }, 'pi.reflection'));
         }
       }
@@ -2666,7 +2680,8 @@ try {
       owner: config.auth.ownerObjectId, timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       // The live X text is peeked, never taken: a rehearsal must not change what the real review of that post records.
       scorer: priorityScorer, rankingContext, sourceInputs, wake: piGateway.rehearseBrain,
-      wakePreflightDkk: currentPiWakePreflightDkk,
+      route: piBrain.route, pi: piBrain.priority, brainSelection: piGateway.brainSelection,
+      activePricingModel: piGateway.activePricingModel, wakePreflightDkk: currentPiWakePreflightDkk,
       context: { ...brainContext, takeLiveSourceContext: liveXContext.peek, ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}) },
       brainBusy: () => heldBrain?.busy ?? false,
     })
@@ -2688,7 +2703,7 @@ try {
     } : {}),
     ...(piSituationService ? { situation: piSituationService } : {}),
     ...(brainControl ? { background: brainControl } : {}),
-    ...(inboxNudgeHook ? { reviewInbox: piBrain.legacyModelWork(inboxNudgeHook, undefined) } : {}),
+    ...(inboxNudgeHook ? { reviewInbox: piBrain.judgmentWork(inboxNudgeHook, 'deferred') } : {}),
     healthEnabled: config.healthEnabled === true,
     ...(nativeProactive ? { hasNativeRecipients: nativeProactive.hasRecipients } : {}),
     ...(memoryStore ? { memoryStore } : {}),
@@ -2725,7 +2740,7 @@ try {
           // Any stored route this build cannot run, or an unreadable one, claims nothing.
           route: piBrain.route,
           ...(piActionReceipts ? { actionReceipts: piActionReceipts } : {}),
-          ...(runReflection ? { runReflection: piBrain.legacyModelWork(runReflection, 'deferred') } : {}),
+          ...(runReflection ? { runReflection: piBrain.judgmentWork(runReflection, 'deferred') } : {}),
           ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}),
           ...brainContext,
           isLiveSourceTextUnavailable: (event) =>

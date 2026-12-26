@@ -1,3 +1,4 @@
+import { fencePiCommit } from './pi-worker.js';
 import sql from 'mssql';
 import { storedWatches } from '../proactive/source-priority.js';
 import { defaultTiboResetWatch } from '@jarvis/contracts';
@@ -23,7 +24,7 @@ async function mergeInternal(transaction: sql.Transaction, key: string, value: s
       WHEN NOT MATCHED THEN INSERT (scope, [key], value) VALUES (source.scope, source.[key], source.value);`);
 }
 
-export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
+export function createSettingsStore(pool: sql.ConnectionPool, workerOwner?: string): SettingsStore {
   return {
     async read(area) {
       const keys = area === 'appearance' ? appearanceStoreKeys : settingsStoreKeys;
@@ -196,6 +197,7 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
               WHEN NOT MATCHED THEN INSERT (scope, [key], value) VALUES (source.scope, source.[key], source.value);`);
         }
         for (const internal of internalWrites) await mergeInternal(transaction, internal.key, internal.value);
+        await fencePiCommit(transaction, workerOwner);
         await transaction.commit();
       } catch (error) {
         try { await transaction.rollback(); } catch { /* Preserve the sanitized store error. */ }

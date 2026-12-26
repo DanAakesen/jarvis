@@ -86,24 +86,36 @@ export interface ScoreInput {
 }
 
 export interface ScorerUsage {
+  readonly cache?: import('../../../core/usage-pricing.js').InputCache;
+  readonly estimatedInput?: boolean;
   readonly model: string;
   readonly inputTokens: number;
   readonly outputTokens: number;
+  /** Another model answered, so the count is priced at the highest verified rate. */
+  readonly pricingUnverified?: boolean;
 }
 
 export interface ScorerAnswer {
   readonly scores: readonly { readonly ref: number; readonly score: number; readonly reasons: readonly PriorityReason[] }[];
   /** Set when the model was called, even if the answer was unusable, so the spend is still recorded. */
   readonly usage?: ScorerUsage | undefined;
+  /** A request may have incurred usage without reporting it. Preserve its hold. */
+  readonly usageUnknown?: boolean;
   /** Why no scores came back. A scorer that cannot answer reports this instead of throwing. */
   readonly failure?: 'unavailable' | 'invalid' | undefined;
 }
 
-/** The model call behind an interface. Tests use a fake; production uses the Foundry implementation. */
+export interface ScoringRequest {
+  readonly context: string;
+  readonly inputs: readonly ScoreInput[];
+}
+
 export interface PriorityScorer {
+  /** Dynamic deployments bind the priced request before the asynchronous reservation. */
+  prepare?(request: ScoringRequest): { amount: number; score(signal: AbortSignal): Promise<ScorerAnswer> };
   /** Upper bound of one batch call in DKK, checked against the monthly cap before the call is made. */
   worstCaseDkk(count: number, context: string): number;
-  score(request: { readonly context: string; readonly inputs: readonly ScoreInput[] }, signal: AbortSignal): Promise<ScorerAnswer>;
+  score(request: ScoringRequest, signal: AbortSignal): Promise<ScorerAnswer>;
 }
 
 /** What a settled event was closed with. These outcomes are shown to people; the link to a summary is the `collapsedInto` column. */
@@ -136,6 +148,7 @@ export interface EventPriorityRecord {
 }
 
 export interface EventExplainQuery {
+  readonly reconciliation?: boolean;
   readonly eventId?: string | undefined;
   readonly since?: Date | undefined;
   readonly limit: number;

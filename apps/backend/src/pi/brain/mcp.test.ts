@@ -1,3 +1,4 @@
+import { withWakeReadEvidence } from './read-evidence.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../../app.js';
 import { createPiAuth } from '../../auth/pi-credential.js';
@@ -715,6 +716,18 @@ describe('GitHub through the Jarvis door', () => {
     expect(called).toEqual(['gh_issue_write:{"title":"x"}', 'gh_issue_write:{"title":"x"}']);
   });
 
+  it('sends no GitHub write when the claim is lost after the first check, while it is being recorded', async () => {
+    const { github, called } = bridge();
+    const { tool, wake } = setup(github);
+    const grant = wake();
+    const holdsLease = vi.fn(async () => false).mockResolvedValueOnce(true);
+    Object.assign(grant.brain!, { holdsLease });
+    await tool('find_tools', { turn: grant.turn, query: 'github issue write' });
+    expect((await tool('call_tool', { turn: grant.turn, name: 'gh_issue_write', arguments: {} })).outcome).toBe('refused');
+    expect(called).toEqual([]);
+    expect(grant.brain!.actions ?? []).toEqual([]);
+  });
+
   it('routes each remote tool to its own server by prefix', async () => {
     const calls: string[] = [];
     const make = (prefix: string, name: string): RemoteMcpBridge => ({
@@ -804,6 +817,130 @@ describe('07:00 morning delivery', () => {
   });
 });
 
+describe('a background message about a change already told', () => {
+  const change = (ref: string, materialHash: string, identity = 'github:workflow_run:42') => ({
+    source: 'factory' as const, ref, identity, materialHash, label: 'Deploy', origin: 'event' as const,
+    observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z',
+  });
+  function told() {
+    const state = setup();
+    let run = 0;
+    const claim = (entries = [change('event-1', 'm1')]) => {
+      const grant = state.wake();
+      // Each wake is its own run; a tool call finds its wake by run id.
+      Object.assign(grant.brain!, { runId: `run-${run += 1}`, sources: entries.map(entry => entry.ref) });
+      grant.brain!.evidence = entries;
+      grant.discovered.add('message_dan');
+      return grant;
+    };
+    const say = (grant: ReturnType<typeof claim>, text: string, extra: Record<string, unknown> = {}) => state.tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text, category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: grant.brain!.sources, ...extra,
+      },
+    });
+    const stored = () => [...state.conversations.proactiveReceipts.values()];
+    return { ...state, claim, say, stored };
+  }
+
+  it('allows distinct findings even for the same cited Vault revision', async () => {
+    const { claim, say, stored } = told();
+    await say(claim(), 'Deploy 42 failed.');
+    for (const [index, sha] of ['a', 'a', 'b', 'c'].entries()) {
+      const current = claim();
+      const { evidence } = withWakeReadEvidence(current.brain!, 'vault_read',
+        { sha: sha.repeat(40), path: 'Incident.md', content: 'Recovery plan ' + sha },
+        new Date(Date.parse('2026-11-16T10:00:00Z') + index * 1000)) as { evidence: unknown };
+      await say(current, 'New evidence ' + index, index === 3 ? {} : { evidenceSources: ['factory', 'notes'], evidence: [evidence] });
+      expect(stored()).toHaveLength(2 + index);
+    }
+  });
+
+  it.each(['new', 'repeat', 'unversioned', 'failed'])('checks the material evidence behind the same trigger (%s)', async kind => {
+    const { claim, say, stored, setSituationRefs, conversations } = told();
+    await say(claim(), 'Deploy 42 failed.');
+    const entry = change('cause-92', 'a'.repeat(64), 'github:issue:92');
+    setSituationRefs([{ ...entry, id: entry.ref, label: 'Issue 92', materialHash: kind === 'unversioned' ? null : entry.materialHash }]);
+    const { source, ref, identity, observedAt, verifiedAt } = entry;
+    const details = { evidence: [{ source, ref, identity, observedAt, verifiedAt, label: 'Issue 92' }] };
+    const current = claim();
+    if (kind === 'failed') vi.spyOn(conversations.store, 'addProactiveMessage').mockRejectedValueOnce(new Error('down'));
+    const answer = await say(current, 'Issue 92 identifies a data loss risk in Deploy 42.', details);
+    if (kind === 'failed') {
+      expect(current.brain!.previouslyTold?.size ?? 0).toBe(0);
+      expect(current.brain!.heldEvents).toEqual({ 'event-1': 'delivery_failed' });
+    } else {
+      expect(answer.outcome).toBe('ok');
+      if (kind === 'repeat') expect((await say(claim(), 'Issue 92 identifies a data loss risk in Deploy 42.', details)).outcome).toBe('refused');
+      expect(stored()).toHaveLength(2);
+    }
+  });
+
+  it('keeps one exact delivery about a claimed change', async () => {
+    const { claim, say, stored, pushes } = told();
+    expect((await say(claim(), 'The deploy failed.')).outcome).toBe('ok');
+    const retry = claim();
+    const again = await say(retry, 'The deploy failed.');
+    expect(again.outcome).toBe('refused');
+    expect(String(again.result.refused)).toContain('already');
+    expect(stored()).toHaveLength(1);
+    expect(pushes).toHaveLength(1);
+    expect(retry.brain!.previouslyTold).toEqual(new Set(['event-1']));
+  }, 15_000);
+
+  it('gives the change back when a different finding about it cannot be saved', async () => {
+    const { claim, say, conversations } = told();
+    await say(claim(), 'The deploy failed.');
+    const retry = claim();
+    await say(retry, 'The deploy failed.');
+    vi.spyOn(conversations.store, 'addProactiveMessage').mockRejectedValueOnce(new Error('database down'));
+    const separate = await say(retry, 'Deploy 42 also blocks the release.');
+    expect(separate.outcome).not.toBe('ok');
+    expect(retry.brain!.previouslyTold?.size ?? 0).toBe(0);
+    expect(retry.brain!.heldEvents).toEqual({ 'event-1': 'delivery_failed' });
+  }, 15_000);
+
+  it('stores an exact concurrent delivery once', async () => {
+    const { claim, say, stored, pushes } = told();
+    const outcomes = await Promise.all([say(claim(), 'The deploy failed.'), say(claim(), 'The deploy failed.')]);
+    expect(outcomes.map(answer => answer.outcome).sort()).toEqual(['ok', 'refused']);
+    expect(stored()).toHaveLength(1);
+    expect(pushes).toHaveLength(1);
+  }, 15_000);
+
+  it('sends distinct findings about one event, another version or an unrelated change', async () => {
+    const { claim, say, pushes } = told();
+    await say(claim(), 'The deploy failed.');
+    expect((await say(claim(), 'Deploy 42 also blocks the release.')).outcome).toBe('ok');
+    expect((await say(claim([change('event-1', 'm2')]), 'Deploy 42 failed again.')).outcome).toBe('ok');
+    expect((await say(claim([change('event-2', 'm1', 'github:workflow_run:43')]), 'Deploy 43 failed.')).outcome).toBe('ok');
+    const mixed = claim([change('event-1', 'm1'), change('event-3', 'm9', 'github:workflow_run:44')]);
+    expect((await say(mixed, 'Deploys 42 and 44 failed.')).outcome).toBe('ok');
+    expect(pushes).toHaveLength(5);
+  }, 15_000);
+
+  it('returns the same message when a scheduled delivery is retried', async () => {
+    const { wake, tool, registry, conversations, pushes } = setup();
+    const review = async (text: string) => {
+      const grant = wake('2026-11-16T13:00');
+      grant.discovered.add('message_dan');
+      const answer = await tool('call_tool', {
+        turn: grant.turn, name: 'message_dan', arguments: {
+          text, category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'],
+          evidence: [{ source: 'factory', ref: 'github:workflow_run:42', identity: 'github:workflow_run:42',
+            label: 'Deploy 42', observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z' }],
+        },
+      });
+      // The retry keeps the scheduled run id after its first attempt ended.
+      registry.close(grant.turn);
+      return answer;
+    };
+    expect((await review('The deploy failed.')).outcome).toBe('ok');
+    expect((await review('The deploy failed.')).outcome).toBe('ok');
+    expect(conversations.proactiveReceipts.size).toBe(1);
+    expect(pushes).toHaveLength(1);
+  }, 15_000);
+});
+
 describe('background delivery after durable actions', () => {
   it('delivers through POST /tools/message_dan whatever needs holds, and records only a known value (#2412)', async () => {
     const { tool, wake, pushes } = setup();
@@ -873,6 +1010,82 @@ describe('background delivery after durable actions', () => {
     const lines = (conversations.messages.at(-1)?.text ?? '').split('\n').filter(line => line.startsWith('• '));
     expect(lines).toEqual([`• ${generic}`, `• ${generic}`, `• ${generic}`]);
   }, 15_000);
+
+  it.each([
+    ['unconfirmed', 'I created both issues.'],
+    ['failed', 'Both issues have been created.'],
+    ['unconfirmed', 'Begge sager er oprettet.'],
+  ] as const)('reports mixed action outcomes from receipts (%s, %s)', async (certainty, claim) => {
+    const { tool, wake, conversations } = setup();
+    const grant = wake();
+    grant.brain!.evidence = [{
+      source: 'factory', ref: 'event-action-1', identity: 'github:workflow_run:42', label: 'Deploy 42',
+      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
+    }, {
+      source: 'calendar', ref: 'appointment', identity: 'meeting-9', label: 'Dentist moved to 12:00',
+      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
+    }];
+    grant.brain!.actions = [
+      { id: 'action-1', tool: 'create_issue', certainty: 'confirmed', confirmation: 'I created issue A.' },
+      { id: 'action-2', tool: 'create_issue', certainty, confirmation: 'I could not confirm issue B.' },
+    ];
+    grant.discovered.add('message_dan');
+    const send = (text: string, appointment = false) => tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text, title: text, category: 'status', suggestionScope: 'unknown',
+        evidenceSources: [appointment ? 'calendar' : 'factory'], eventIds: [appointment ? 'appointment' : 'event-action-1'],
+      },
+    });
+    expect((await send(claim + ' The deployment finished.')).outcome).toBe('ok');
+    const message = conversations.messages.at(-1)?.text;
+    expect(message).toContain('I created issue A.');
+    expect(message).toContain('I could not confirm issue B.');
+    expect(message).toContain('Deploy 42');
+    expect(message).not.toContain(claim);
+    expect(JSON.stringify(conversations.addMessageInputs.at(-1)?.replyNotification)).not.toContain(claim);
+    expect((await send('Begge sager er oprettet. The appointment is now at noon.', true)).outcome).toBe('ok');
+    expect(conversations.messages.at(-1)?.text).toBe('Dentist moved to 12:00');
+    expect(grant.brain!.sent[1]).toMatchObject({ eventRefs: ['appointment'] });
+    expect(grant.brain!.sent[1]).not.toHaveProperty('actionIds');
+    const notification = JSON.stringify(conversations.addMessageInputs.at(-1)?.replyNotification);
+    expect(notification).not.toContain('Begge');
+    expect(notification).not.toContain('Dentist');
+  });
+
+  it.each(['missing', 'oversize'] as const)('leaves a %s finding out of both the message and durable coverage', async mode => {
+    const { tool, wake, conversations } = setup();
+    const grant = wake();
+    const run = grant.brain!;
+    const delivery = vi.fn(async () => {});
+    run.work = {
+      delivery, observe: async (_tool, _args, _asked, execute) => execute(),
+      prepare: async () => {}, finish: async () => {}, together: () => false, recovered: new Map(),
+    };
+    const source = {
+      source: 'calendar', observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
+    } as const;
+    run.evidence = [
+      { ...source, ref: 'a', identity: 'calendar:1', label: 'Meeting moved' },
+      { ...source, ref: 'b', identity: 'calendar:2', label: mode === 'missing' ? '' : 'D'.repeat(1_500) },
+    ];
+    run.actions = [
+      { id: 'action-1', tool: 'create_issue', certainty: 'confirmed', confirmation: 'I created issue A.' },
+      { id: 'action-2', tool: 'create_issue', certainty: 'unconfirmed', confirmation: 'I could not confirm issue B.' },
+    ];
+    grant.discovered.add('message_dan');
+    const result = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: 'Both issues are open. Your appointments changed.', category: 'status', suggestionScope: 'unknown',
+        evidenceSources: ['calendar'], eventIds: ['a', 'b'],
+      },
+    });
+    expect(result.outcome).toBe('ok');
+    expect(run.sent).toMatchObject([{ eventRefs: ['a'], actionIds: ['action-1', 'action-2'] }]);
+    expect(delivery).toHaveBeenCalledExactlyOnceWith(run.runId, expect.any(String), ['a']);
+    expect(run.pendingFindings).toEqual(new Set(['b']));
+    expect(conversations.messages.at(-1)?.text).toContain('Meeting moved');
+    expect(conversations.messages.at(-1)?.text).not.toContain('DDD');
+  });
 
   it('appends the changes after the policy checks, so they cannot change the category or cause a refusal, and keeps them off the lock screen', async () => {
     const { tool, wake, conversations } = setup();
@@ -1003,6 +1216,57 @@ describe('background delivery after durable actions', () => {
     expect(backedByPrior.result).not.toHaveProperty('unconfirmedActionClaim');
     expect(conversations.messages.at(-1)?.text).toBe("I've added your appointment and the travel time.");
     expect(conversations.messages.at(-1)?.text).not.toContain('no confirmed action receipt');
+  }, 15_000);
+
+  it('sends nothing from message_dan when the claim is lost while it prepares the message', async () => {
+    let lost = false;
+    const { tool, wake, pushes, conversations } = setupWith({
+      actionReceipts: { discard: async () => {}, hasRecentSucceeded: async () => { lost = true; return false; } },
+    }, []);
+    const grant = wake();
+    Object.assign(grant.brain!, { holdsLease: async () => !lost });
+    grant.discovered.add('message_dan');
+    const result = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: 'I updated the calendar for the deploy window.', category: 'status', suggestionScope: 'unknown',
+        evidenceSources: ['factory'], evidence: [{ source: 'factory', ref: 'github:workflow_run:42', identity: 'github:workflow_run:42',
+          label: 'Deploy 42', observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z' }],
+      },
+    });
+    expect(result).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('no longer holds its work') } });
+    expect(pushes).toEqual([]);
+    expect(conversations.addMessageInputs).toEqual([]);
+  }, 15_000);
+
+  it('writes no watch finding once the claim is gone, and sends nothing when it is lost during that write', async () => {
+    let lost = false;
+    const deliverXFinding = vi.fn(async () => {
+      lost = true;
+      return { id: 'a'.repeat(32), path: 'Inbox/Watch finding.md', title: 'Desktop handoffs', text: 'Desktop handoffs are available.', inboxOnly: false };
+    });
+    const { tool, wake, pushes, conversations, proactive } = setupWith({ deliverXFinding }, []);
+    await proactive.settings.patch({ sources: { x: true } });
+    const grant = wake();
+    grant.brain!.evidence = [{
+      source: 'x', ref: 'post:100', identity: 'post:100', label: 'Watched post',
+      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event', xDelivery: 'push',
+    }];
+    Object.assign(grant.brain!, { holdsLease: async () => !lost });
+    grant.discovered.add('message_dan');
+    const message = () => tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: 'Desktop handoffs are available.', category: 'news', suggestionScope: 'personal', evidenceSources: ['x'], eventIds: ['post:100'],
+      },
+    });
+    await expect(message()).resolves.toMatchObject({ outcome: 'refused' });
+    expect(deliverXFinding).toHaveBeenCalledTimes(1);
+
+    Object.assign(grant.brain!, { holdsLease: vi.fn(async () => false).mockResolvedValueOnce(true) });
+    deliverXFinding.mockClear();
+    await expect(message()).resolves.toMatchObject({ outcome: 'refused' });
+    expect(deliverXFinding).not.toHaveBeenCalled();
+    expect(pushes).toEqual([]);
+    expect(conversations.addMessageInputs).toEqual([]);
   }, 15_000);
 
   it.each(['queued', 'failed'] as const)('tells the model not to resend message_dan when push state is %s', async (pushResult) => {

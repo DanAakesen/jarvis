@@ -1,3 +1,5 @@
+import { createWakeWorkStore } from './pi-wake-work.js';
+import { piWorker } from '../proactive/worker-context.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { defaultTiboResetWatch, type XWatch } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
@@ -115,6 +117,116 @@ async function homeGenerationScenario() {
     };
   };
 
+  // Unpriced rehearsal has no batch. Its cap reserve survives a retry without becoming reported spend.
+  const rehearsal = await fresh(1);
+  const spend = rehearsal.proactive.spend;
+  const entry = { runId: randomUUID(), month: '2026-11', kind: 'rehearsal' as const, inputTokens: 1000, outputTokens: 100,
+    createdAt: at, estimatedDkk: 0, capAccountedDkk: 0.01005 };
+  expect(await spend.reserveSpend!({ ...entry, amount: 0.02, limit: 1 })).toBe(true);
+  expect(await spend.monthTotal(entry.month)).toBeCloseTo(0.02, 7);
+  expect(await spend.rehearsalTotals!([entry.runId])).toEqual({ costDkk: 0, capAccountedDkk: 0.02, heldDkk: 0.02, holds: 1 });
+  expect(await spend.monthTotal(entry.month, 'reported')).toBe(0);
+  expect((await rehearsal.pi(0.988)).allowed).toBe(false);
+  expect((await rehearsal.claim(randomUUID(), 0.988)).ok).toBe(false);
+  await spend.record(entry);
+  await spend.record({ ...entry, capAccountedDkk: 0.6 });
+  expect(await spend.monthTotal('2026-11')).toBeCloseTo(0.01005, 7);
+  expect(await spend.rehearsalTotals!([entry.runId, entry.runId]))
+    .toEqual({ costDkk: 0, capAccountedDkk: 0.01005, heldDkk: 0, holds: 0 });
+  expect(await spend.monthTotal('2026-11', 'reported')).toBe(0);
+  expect(await spend.monthTotalOfKind('2026-11', 'rehearsal')).toBe(0);
+  expect((await spend.dayTotals('2026-11', dayStart)).day).toBe(0);
+  expect((await rehearsal.claim(randomUUID(), 0.995)).ok).toBe(false);
+
+  const scoring = await fresh(1);
+  const score = { ...entry, kind: 'scoring' as const, runId: randomUUID(), estimatedDkk: 0.01645, capAccountedDkk: 0.01645 };
+  expect(await scoring.proactive.spend.reserveSpend!({ ...score, amount: 0.03, limit: 1 })).toBe(true);
+  const restarted = createProactiveStore(pool, scoring.owner).spend;
+  await Promise.all([scoring.proactive.spend.record(score), restarted.record(score)]);
+  expect(await restarted.monthTotal(score.month)).toBeCloseTo(0.0165, 3);
+  expect((await scoring.pi(0.988)).allowed).toBe(false);
+  expect((await scoring.claim(randomUUID(), 0.988)).ok).toBe(false);
+
+  // Inbox shares the cap in either order. The hold stays a turn and survives failed ledger posting.
+  const inbox = await fresh(1);
+  const review = { ...score, kind: 'turn' as const, runId: randomUUID(), amount: 0.016439, limit: 1,
+    estimatedDkk: 0.0164, capAccountedDkk: 0.0164 };
+  const shared = inbox.proactive.spend;
+  expect(await shared.reserveSpend!(review)).toBe(true);
+  const nextReview = { ...review, runId: randomUUID() };
+  expect(await shared.reserveSpend!({ ...nextReview, amount: 0.9836 })).toBe(false);
+  expect(await shared.reserveSpend!({ ...nextReview, amount: 0.983561 })).toBe(true);
+  expect(await shared.monthTotal(review.month)).toBe(1);
+  await shared.releaseSpend!(nextReview.runId);
+  expect((await inbox.pi(0.9836)).allowed).toBe(false);
+  expect((await inbox.claim(randomUUID(), 0.9836)).ok).toBe(false);
+  const undoInbox = await readFile(new URL('../../../../db/migrations/down/0171_pi_inbox_spend.sql', import.meta.url), 'utf8');
+  await expect(pool.request().batch(undoInbox)).rejects.toThrow(/Reconcile pending Inbox charges/);
+  await pool.request().batch(`CREATE TRIGGER dbo.test_inbox_post ON dbo.proactive_spend AFTER INSERT AS
+    BEGIN THROW 51000, 'posting unavailable', 1; END`);
+  try {
+    await shared.record(review);
+    expect(await shared.monthTotal(review.month)).toBe(review.capAccountedDkk);
+    expect((await inbox.claim(randomUUID(), 0.988)).ok).toBe(false);
+  } finally { await pool.request().batch('DROP TRIGGER dbo.test_inbox_post;'); }
+  const recovered = createProactiveStore(pool, inbox.owner).spend;
+  await Promise.all([shared.recoverSpend!(), recovered.recoverSpend!()]);
+  await recovered.record(review);
+  expect(await recovered.monthTotalOfKind(review.month, 'turn')).toBe(review.estimatedDkk);
+  expect((await recovered.dayTotals(review.month, dayStart)).day).toBe(review.estimatedDkk);
+  await pool.request().batch(undoInbox);
+  await pool.request().batch(await readFile(new URL('../../../../db/migrations/0171_pi_inbox_spend.sql', import.meta.url), 'utf8'));
+  for (const first of ['pi', 'home']) {
+    const held = await fresh(1);
+    if (first === 'pi') expect((await held.pi(0.9836)).allowed).toBe(true);
+    else expect((await held.claim(randomUUID(), 0.9836)).ok).toBe(true);
+    expect(await held.proactive.spend.reserveSpend!(review)).toBe(false);
+    expect(await held.proactive.spend.reserveSpend!({ ...review, amount: 0.0164 })).toBe(true);
+    await held.proactive.spend.releaseSpend!(review.runId);
+  }
+
+  for (const other of ['pi', 'home']) for (const first of [true, false]) for (const amount of [0.2503, 0.250301]) {
+    const t = await fresh(1);
+    const id = randomUUID();
+    const standalone = () => t.proactive.spend.reserveSpend!({ ...review, runId: id, amount });
+    const competing = async () => other === 'pi' ? (await t.pi(0.7497)).allowed : (await t.claim(randomUUID(), 0.7497)).ok;
+    expect(await (first ? standalone() : competing())).toBe(true);
+    expect(await (first ? competing() : standalone())).toBe(amount === 0.2503);
+    expect(await t.held() + await t.proactive.spend.monthTotal(review.month)).toBeLessThanOrEqual(1);
+    await t.proactive.spend.releaseSpend!(id);
+  }
+  for (const piFirst of [true, false]) {
+    const t = await fresh(1);
+    const batch = async () => (await t.pi(0.749701)).allowed;
+    const id = randomUUID();
+    const standalone = () => t.proactive.spend.reserveSpend!({ ...review, runId: id, amount: 0.2503 });
+    expect(await (piFirst ? batch() : standalone())).toBe(true);
+    expect(await (piFirst ? standalone() : batch())).toBe(false);
+    expect(await t.held()).toBe(piFirst ? 0.7498 : 0);
+    await t.proactive.spend.releaseSpend!(id);
+  }
+
+  // Exercise the real decimal(9,4) writer with a quote between stored units, in both lock orders.
+  for (const amount of [0.8829, 0.882901, 0.882924]) {
+    const allowed = amount === 0.8829;
+    for (const homeFirst of [true, false]) {
+      const t = await fresh(1);
+      const id = randomUUID();
+      const hold = () => t.proactive.spend.reserveSpend!({ ...review, runId: id, amount });
+      if (homeFirst) {
+        expect((await t.claim(randomUUID(), 0.1170758)).ok).toBe(true);
+        expect(await hold()).toBe(allowed);
+      } else {
+        expect(await hold()).toBe(true);
+        expect((await t.claim(randomUUID(), 0.1170758)).ok).toBe(allowed);
+      }
+      const reserved = (await t.home.peek(review.month, signal)).run.reservedDkk;
+      expect(reserved).toBe(homeFirst || allowed ? 0.1171 : 0);
+      expect(reserved + await t.proactive.spend.monthTotal(review.month)).toBeLessThanOrEqual(1);
+      await t.proactive.spend.releaseSpend!(id);
+    }
+  }
+
   // Home holds the cap, then PI is refused; once Home settles below the cap PI is admitted and then holds the cap against Home.
   const sequential = await fresh(1);
   const firstRun = randomUUID();
@@ -191,6 +303,20 @@ async function homeGenerationScenario() {
       .toEqual([`turn:${batch.toLowerCase()}`, `home:${runId}`].sort());
     expect(await racer.held()).toBe(0);
   }
+
+  // A reservation nothing was sent for is freed, its turn with it; a settled wake stays counted.
+  const freed = await fresh(1);
+  const freedQueue = createProactiveEventStore(pool, freed.owner);
+  const wakes = async () => (await pool.request().input('owner', sql.UniqueIdentifier, freed.owner)
+    .query<{ id: string }>('SELECT id FROM dbo.proactive_event_batches WHERE owner_object_id = @owner')).recordset.map(row => row.id);
+  expect(await freed.pi(0.6)).toMatchObject({ allowed: true, status: { used: 1 } });
+  await freedQueue.releaseBatch((await wakes())[0]!);
+  expect(await freed.held()).toBe(0);
+  expect(await freed.pi(0.6)).toMatchObject({ allowed: true, status: { used: 1 } });
+  const [settledWake] = await wakes();
+  await settleWake(freed, settledWake!);
+  await freedQueue.releaseBatch(settledWake!);
+  expect(await wakes()).toEqual([settledWake]);
 
   // A run that died holding its reservation keeps it against PI until a later claim turns it into a hold.
   const crashed = await fresh(1);
@@ -742,10 +868,16 @@ describe('real SQL Server migration contract', () => {
     }
   });
 
+  const readMigration = (path: string) => readFile(new URL('../../../../db/migrations/' + path, import.meta.url), 'utf8');
+  const runMigrations = [
+    '0054_proactive_push.sql',
+    '0055_proactive_foundation.sql',
+    '0145_proactive_schedule.sql',
+    '0169_pi_run_review.sql',
+  ];
+
   it('fails only an expired proactive run lease at startup and fences out the old holder', async () => {
-    const files = ['0054_proactive_push.sql', '0055_proactive_foundation.sql', '0145_proactive_schedule.sql'];
-    const migration = (path: string) => readFile(new URL('../../../../db/migrations/' + path, import.meta.url), 'utf8');
-    for (const file of files) await pool.request().batch(await migration(file));
+    for (const file of runMigrations) await pool.request().batch(await readMigration(file));
     try {
       const owner = randomUUID();
       const at = new Date('2026-11-15T07:00:00.000Z');
@@ -756,20 +888,52 @@ describe('real SQL Server migration contract', () => {
       // A starting revision must leave the lease the serving revision still holds.
       expect(await starting.markInterruptedOnStartup(after(1))).toBe(0);
       expect(await serving.heartbeat(claim!.run.id, claim!.generation, after(1))).toBe(true);
+      // An expired lease stays expired: its holder cannot revive it.
+      expect(await serving.heartbeat(claim!.run.id, claim!.generation, after(11))).toBe(false);
       expect(await starting.markInterruptedOnStartup(after(12))).toBe(1);
       expect(await serving.heartbeat(claim!.run.id, claim!.generation, after(12))).toBe(false);
       expect(await serving.finish(claim!.run.id, claim!.generation, 'done', null, 0, after(12))).toBe(false);
     } finally {
       // 0145 cannot be rolled back while a run has one of its slot names.
       await pool.request().batch('DELETE dbo.proactive_runs;');
-      for (const file of [...files].reverse()) await pool.request().batch(await migration('down/' + file));
+      for (const file of [...runMigrations].reverse()) await pool.request().batch(await readMigration('down/' + file));
+    }
+  });
+
+  it('finishes a run past its lease as lost, and frees a reclaimed one only for the holder that did nothing', async () => {
+    for (const file of runMigrations) await pool.request().batch(await readMigration(file));
+    try {
+      const at = new Date('2026-11-17T06:00:00.000Z');
+      const after = (minutes: number) => new Date(at.getTime() + minutes * 60_000);
+      const runs = createProactiveStore(pool, randomUUID()).runs;
+      const input = { trigger: 'scheduled' as const, slot: '2026-11-17T07:00', now: at, preparing: true };
+      const preparing = (await runs.claim(input))!;
+      await runs.markInterruptedOnStartup(after(11));
+      const slow = (await runs.claim({ ...input, now: after(11) }))!;
+      expect(slow.run.id).toBe(preparing.run.id);
+      expect(await runs.beginWake(preparing.run.id, preparing.generation, after(11))).toBe(false);
+      expect(await runs.finish(preparing.run.id, preparing.generation, 'skipped', 'route_blocked', 0, after(11), true)).toBe(false);
+      expect(await runs.beginWake(slow.run.id, slow.generation, after(11))).toBe(true);
+      expect(await runs.finish(slow.run.id, slow.generation, 'done', null, 0, after(22))).toBe(false);
+      expect(await runs.latest()).toMatchObject({ id: slow.run.id, status: 'failed', reason: 'claim_lost' });
+
+      const lost = (await runs.claim({ trigger: 'scheduled', slot: '2026-11-17T18:00', now: after(11) }))!;
+      expect(await runs.markInterruptedOnStartup(after(21))).toBe(1);
+      const release = (freeReclaimed?: boolean) =>
+        runs.finish(lost.run.id, lost.generation, 'skipped', 'route_blocked', 0, after(22), freeReclaimed);
+      expect(await release()).toBe(false);
+      expect(await release(true)).toBe(true);
+      expect(await runs.claim({ trigger: 'catchup', slot: '2026-11-17T18:00', now: after(23) }))
+        .toMatchObject({ run: { id: lost.run.id, status: 'running' } });
+      expect(await release(true)).toBe(false);
+    } finally {
+      await pool.request().batch('DELETE dbo.proactive_runs;');
+      for (const file of [...runMigrations].reverse()) await pool.request().batch(await readMigration('down/' + file));
     }
   });
 
   it('reopens a released proactive slot on its one row, fences the old holder and counts no released manual run', async () => {
-    const files = ['0054_proactive_push.sql', '0055_proactive_foundation.sql', '0145_proactive_schedule.sql'];
-    const migration = (path: string) => readFile(new URL('../../../../db/migrations/' + path, import.meta.url), 'utf8');
-    for (const file of files) await pool.request().batch(await migration(file));
+    for (const file of runMigrations) await pool.request().batch(await readMigration(file));
     try {
       const owner = randomUUID();
       const at = new Date('2026-11-16T17:00:00.000Z');
@@ -795,7 +959,7 @@ describe('real SQL Server migration contract', () => {
       expect(await runs.countManualSince(at)).toBe(1);
     } finally {
       await pool.request().batch('DELETE dbo.proactive_runs;');
-      for (const file of [...files].reverse()) await pool.request().batch(await migration('down/' + file));
+      for (const file of [...runMigrations].reverse()) await pool.request().batch(await readMigration('down/' + file));
     }
   });
 
@@ -1374,10 +1538,98 @@ describe('real SQL Server migration contract', () => {
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0146_proactive_daily_limits.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0149_home_briefing.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0151_home_briefing_generation.sql', import.meta.url), 'utf8'));
+      // Keep pi_worker in place until the claim format rollback has checked for active workers.
+      const piMigrations = [
+        '0161_pi_action_operation.sql',
+        '0162_event_claim_identity.sql',
+        '0163_pi_worker.sql',
+        '0164_event_claim_deadline.sql',
+        '0165_pi_inbox_review.sql',
+        '0166_pi_cache_usage.sql',
+        '0167_pi_inbox_review_claim.sql',
+        '0168_pi_spend_cap.sql',
+        '0169_pi_run_review.sql',
+        '0170_pi_spend_pending.sql',
+        '0171_pi_inbox_spend.sql',
+        '0172_pi_wake_work.sql',
+        '0173_pi_wake_assessment.sql',
+      ];
+      for (const file of piMigrations) await pool.request().batch(await readMigration(file));
       const signal = new AbortController().signal;
       const store = createPiStore(pool);
       const owner = randomUUID();
       try {
+        const work = createWakeWorkStore(pool, owner);
+        const key = 'b'.repeat(64);
+        const op = 'c'.repeat(64);
+        const original = randomUUID();
+        const writers = [randomUUID(), randomUUID()];
+        const attempts = await Promise.allSettled(writers.map(id => work.plan([key], original, id, [op])));
+        expect(attempts.filter(a => a.status === 'fulfilled')).toHaveLength(1);
+        const winner = writers[attempts.findIndex(a => a.status === 'fulfilled')]!;
+        await work.plan([key], original, winner, [op]);
+        await work.delivery(winner, op, original, 'd'.repeat(64));
+        await expect(piWorker.run({ owner, token: randomUUID(), signal, current: () => true }, () => work.finish(winner)))
+          .rejects.toThrow(/worker lease lost/);
+        expect(await createWakeWorkStore(pool, owner).read([key])).toMatchObject([{ run: original, operation: op, finished: false }]);
+        const receipt = randomUUID();
+        const other = 'e'.repeat(64);
+        await work.plan([key], original, winner, [other]);
+        await pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.Char(36), original)
+          .input('receipt', sql.UniqueIdentifier, receipt).query(`
+            INSERT dbo.pi_action_receipts(id, owner_object_id, run_id, tool, certainty, confirmation, operation_key, source_events)
+              VALUES (@receipt, @owner, @run, 'create_issue', 'unconfirmed', 'Uncertain', REPLICATE('e',64), N'[]');
+            INSERT dbo.pi_message(owner_object_id, run_id, session_id, message_id, text_hash)
+              VALUES (@owner, @run, 1, 23, REPLICATE('d',64));`);
+        const recovered = await createWakeWorkStore(pool, owner).read([key]);
+        expect(recovered.find(row => row.operation === other)?.receipt?.toLowerCase()).toBe(receipt);
+        expect(recovered.find(row => row.operation === other)?.certainty).toBe('unconfirmed');
+        expect(String(recovered.find(row => row.operation === op)?.message)).toBe('23');
+        expect(recovered.some(row => row.mixedActions)).toBe(false);
+        // A non-additive receipt belongs to the report even without a journal operation.
+        // The operation join must still identify only the actual matching dispatch.
+        await pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.Char(36), randomUUID())
+          .query(`INSERT dbo.pi_action_receipts(id, owner_object_id, run_id, tool, certainty, confirmation, source_events)
+            VALUES (NEWID(), @owner, @run, 'calendar_move_event', 'confirmed', 'Moved', N'[]');`);
+        expect((await work.read([key])).some(row => row.mixedActions)).toBe(false);
+        await pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.Char(36), original)
+          .query(`INSERT dbo.pi_action_receipts(id, owner_object_id, run_id, tool, certainty, confirmation, source_events)
+            VALUES (NEWID(), @owner, @run, 'calendar_move_event', 'confirmed', 'Moved', N'[]');`);
+        const mixed = await work.read([key]);
+        expect(mixed).toHaveLength(2);
+        expect(mixed.every(row => row.mixedActions)).toBe(true);
+        expect(mixed.filter(row => row.receipt).map(row => row.receipt?.toLowerCase())).toEqual([receipt]);
+        await work.finish(winner);
+        expect((await work.read([key])).every(row => row.finished)).toBe(true);
+        // All links guard against replay, even across a lost commit reply. Only A was actually cited.
+        const firstKey = '1'.repeat(64), secondKey = '2'.repeat(64), deliveryRun = randomUUID(), deliveryWriter = randomUUID();
+        const delivery = '3'.repeat(64);
+        await work.plan([firstKey, secondKey], deliveryRun, deliveryWriter, [delivery], { messages: [delivery], prior: [] });
+        await work.delivery(deliveryWriter, delivery, original, 'd'.repeat(64), [firstKey]);
+        // The matching run and hash alone cannot tell us what the stored message contained.
+        expect((await work.read([firstKey]))[0]?.assessment).toBeNull();
+        await pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.Char(36), original)
+          .input('evidence', sql.NVarChar(sql.MAX), JSON.stringify([{ workKey: firstKey }])).query(`
+            UPDATE dbo.pi_message SET evidence_json = @evidence WHERE owner_object_id = @owner AND run_id = @run;`);
+        const siblings = await work.read([firstKey, secondKey]);
+        expect(siblings.find(row => row.key === firstKey)?.assessment).toBe('sent');
+        expect(siblings.find(row => row.key === secondKey)?.assessment).toBeNull();
+        await work.finish(deliveryWriter, { [firstKey]: 'sent' });
+        const stale = await work.read([secondKey]);
+        const retried = randomUUID(), nextOp = '4'.repeat(64);
+        await work.plan([secondKey], randomUUID(), retried, [nextOp], { messages: [nextOp], prior: stale });
+        await expect(work.plan([secondKey], randomUUID(), randomUUID(), [op], { messages: [], prior: stale }))
+          .rejects.toThrow(/already started/);
+        await work.finish(retried, { [secondKey]: 'quiet' });
+        expect((await work.read([secondKey])).find(row => row.operation === nextOp)?.assessment).toBe('quiet');
+        await expect(work.plan([secondKey], randomUUID(), randomUUID(), [op], { messages: [], prior: await work.read([secondKey]) }))
+          .rejects.toThrow(/already started/);
+        await expect(pool.request().batch(await readMigration('down/0173_pi_wake_assessment.sql'))).rejects.toThrow(/Reconcile/);
+        await pool.request().input('owner', sql.UniqueIdentifier, owner).query(`
+          DELETE FROM dbo.pi_message WHERE owner_object_id = @owner;
+          DELETE FROM dbo.pi_action_receipts WHERE owner_object_id = @owner;`);
+        await expect(pool.request().batch(await readMigration('down/0172_pi_wake_work.sql'))).rejects.toThrow(/Reconcile/);
+        await pool.request().input('owner', sql.UniqueIdentifier, owner).query('DELETE FROM dbo.pi_wake_work WHERE owner_object_id = @owner');
         expect(await store.getConversation(owner, signal)).toBeNull();
         const first = await store.bindConversation(owner, 'jarvis-pi', 'conv_1', signal);
         expect(first).toMatchObject({ agentName: 'jarvis-pi', conversationId: 'conv_1', warmedAt: null, contextHash: null });
@@ -2800,6 +3052,7 @@ describe('real SQL Server migration contract', () => {
         await pool.request().batch(
           "DELETE FROM dbo.proactive_spend WHERE kind = 'home'; DELETE FROM dbo.home_briefing_settings;");
         await pool.request().batch('DELETE FROM dbo.pi_situation_ref_authority;');
+        for (const file of [...piMigrations].reverse()) await rollback(file, await readMigration('down/' + file));
         await rollback('0151', await readFile(new URL('../../../../db/migrations/down/0151_home_briefing_generation.sql', import.meta.url), 'utf8'));
         await rollback('0149', await readFile(new URL('../../../../db/migrations/down/0149_home_briefing.sql', import.meta.url), 'utf8'));
         await rollback('0146', await readFile(new URL('../../../../db/migrations/down/0146_proactive_daily_limits.sql', import.meta.url), 'utf8'));

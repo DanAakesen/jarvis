@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { canRunWithinBudget, estimateCost } from '../../budget.js';
+import { canRunWithinBudget, judgmentSpend, releaseUnusedSpend } from '../../budget.js';
 import { monthKey } from '../../time.js';
 import type { BrainRoute } from '../../../pi/brain/route.js';
 import type { ProactiveSpendStore } from '../../store.js';
@@ -77,7 +77,7 @@ export interface PriorityServiceOptions {
    * nothing and leaves the judgment to the wake.
    */
   readonly pi?: { readonly model: () => string | undefined; readonly scorer: PriorityScorer } | undefined;
-  readonly spend: Pick<ProactiveSpendStore, 'monthTotal' | 'record'>;
+  readonly spend: Pick<ProactiveSpendStore, 'monthTotal' | 'record' | 'reserveSpend' | 'releaseSpend'>;
   readonly newRunId?: () => string;
   /** Wall clock for the per-screen deadline; tests replace it. */
   readonly clock?: () => number;
@@ -219,28 +219,52 @@ export function createPriorityService(options: PriorityServiceOptions) {
     const month = monthKey(now);
     let spent: number;
     try { spent = await spend.monthTotal(month); } catch { return fallbackAll('scorer_unavailable'); }
-    if (!canRunWithinBudget(budgetDkk, spent, active.worstCaseDkk(batch.length, context))) return fallbackAll('budget_cap');
+    const request = { context, inputs: batch.map(({ input }) => input) };
+    const prepared = active.prepare?.(request);
+    const amount = prepared?.amount ?? active.worstCaseDkk(batch.length, context);
+    if (!canRunWithinBudget(budgetDkk, spent, amount)) return fallbackAll('budget_cap');
+    const runId = newRunId();
+    if (spend.reserveSpend) {
+      try {
+        if (!await spend.reserveSpend({ runId, month, kind: 'scoring', createdAt: now, amount, limit: budgetDkk })) {
+          return fallbackAll('budget_cap');
+        }
+      } catch {
+        await releaseUnusedSpend(spend, runId).catch(() => undefined);
+        return fallbackAll('scorer_unavailable');
+      }
+    }
 
     const timeout = AbortSignal.timeout(Math.max(1, Math.min(SCORER_TIMEOUT_MS, timeoutMs)));
+    if (signal.aborted) {
+      await releaseUnusedSpend(spend, runId).catch(() => log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' }));
+      signal.throwIfAborted();
+    }
     let answer: ScorerAnswer;
     try {
-      answer = await active.score(
-        { context, inputs: batch.map(({ input }) => input) },
-        AbortSignal.any([signal, timeout]),
-      );
+      const deadline = AbortSignal.any([signal, timeout]);
+      answer = await (prepared ? prepared.score(deadline) : active.score(request, deadline));
     } catch {
-      signal.throwIfAborted();
-      answer = { scores: [], failure: 'unavailable' };
+      // An implementation throwing without dispatch evidence cannot prove a free call.
+      answer = { scores: [], failure: 'unavailable', usageUnknown: true };
     }
     if (answer.usage) {
-      const { estimatedDkk } = estimateCost(answer.usage.model, answer.usage.inputTokens, answer.usage.outputTokens);
       unflushed.push({
-        runId: newRunId(), month, inputTokens: answer.usage.inputTokens, outputTokens: answer.usage.outputTokens,
-        estimatedDkk, createdAt: now, kind: 'scoring',
+        runId, month, inputTokens: answer.usage.inputTokens, outputTokens: answer.usage.outputTokens,
+        ...(answer.usage.cache ? { cache: answer.usage.cache } : {}),
+        ...(answer.usage.estimatedInput ? { estimatedInput: true } : {}),
+        ...judgmentSpend(answer.usage),
+        createdAt: now, kind: 'scoring',
       });
       // The answer was paid for, so it is used; the next batch waits until the spend is stored.
       if (!(await flushSpend())) log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' });
+    } else if (answer.usageUnknown) {
+      // Keep the unpriced reservation for reconciliation. It is not reported usage.
+      log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' });
+    } else {
+      await releaseUnusedSpend(spend, runId).catch(() => log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' }));
     }
+    signal.throwIfAborted();
     const byRef = new Map(answer.scores.map((entry) => [entry.ref, entry]));
     const answered = batch.map((_, ref) => {
       const entry = byRef.get(ref);

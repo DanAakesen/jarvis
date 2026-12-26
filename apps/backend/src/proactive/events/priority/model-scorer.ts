@@ -1,6 +1,6 @@
 import { isRoleModelSupported, routineModel, type ModelCatalogueReader } from '../../../core/model-catalog.js';
 import { FOUNDRY_SCOPE } from '../../../foundry/client.js';
-import { estimateCost } from '../../budget.js';
+import { foundryReservationDkk, settlementCeiling } from '../../../core/usage-pricing.js';
 import { boundedJson, cancellable, foundryChatEndpoint, InvalidModelOutput } from '../../model.js';
 import { EVENT_CONTENT_MAX_BYTES } from '../content.js';
 import { modelReasonCodes, type PriorityReason, type PriorityScorer, type ScoreInput, type ScorerAnswer } from './types.js';
@@ -46,15 +46,17 @@ export function scorerAnswerTokens(count: number): number {
   return count * PER_EVENT_OUTPUT_TOKENS + FRAMING_TOKENS;
 }
 
+export function scorerInputBound(count: number, contextBytes: number): number {
+  return Buffer.byteLength(SCORER_SYSTEM_PROMPT) + contextBytes + count * PER_EVENT_INPUT_BYTES + FRAMING_TOKENS;
+}
+
 export function scorerWorstCaseDkk(
   count: number,
   contextBytes: number,
   model: string = PRIORITY_SCORER_MODEL,
   outputTokens: number = scorerAnswerTokens(count),
 ): number {
-  const input = Buffer.byteLength(SCORER_SYSTEM_PROMPT) + contextBytes +
-    count * PER_EVENT_INPUT_BYTES + FRAMING_TOKENS;
-  return estimateCost(model, input, outputTokens).estimatedDkk;
+  return settlementCeiling(foundryReservationDkk(model, scorerInputBound(count, contextBytes), outputTokens));
 }
 
 function object(value: unknown): Record<string, unknown> {
@@ -101,6 +103,7 @@ export function createFoundryPriorityScorer(options: FoundryPriorityScorerOption
       signal.throwIfAborted();
       if (!endpoint) return { scores: [], failure: 'unavailable' };
       let usage: ScorerAnswer['usage'];
+      let dispatched = false;
       const work = async (): Promise<ScorerAnswer> => {
         const catalogue = await options.modelCatalogue.read();
         if (!catalogue.deployments.some((deployment) =>
@@ -121,12 +124,14 @@ export function createFoundryPriorityScorer(options: FoundryPriorityScorerOption
         const token = await options.getCredentialToken(FOUNDRY_SCOPE, signal);
         signal.throwIfAborted();
         if (typeof token !== 'string' || !token.trim() || /[\r\n]/u.test(token)) throw new Error('Token unavailable');
+        dispatched = true;
         const response = await fetcher(endpoint, {
           method: 'POST', redirect: 'error', signal,
           headers: { Authorization: 'Bearer '.concat(token), Accept: 'application/json', 'Content-Type': 'application/json' },
           body,
         });
         if (!response.ok || response.redirected) {
+          if (response.status < 500 && response.status !== 408) dispatched = false;
           void response.body?.cancel().catch(() => undefined);
           throw new Error('Model unavailable');
         }
@@ -146,10 +151,10 @@ export function createFoundryPriorityScorer(options: FoundryPriorityScorerOption
       };
       try { return await cancellable(work(), signal); }
       catch (error) {
-        signal.throwIfAborted();
+        // Return dispatch evidence even on cancellation so admission can settle first.
         return {
           scores: [], failure: error instanceof InvalidModelOutput ? 'invalid' : 'unavailable',
-          ...(usage ? { usage } : {}),
+          ...(usage ? { usage } : dispatched ? { usageUnknown: true } : {}),
         };
       }
     },

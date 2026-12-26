@@ -80,6 +80,72 @@ If an unhealthy revision is serving and the known-good revision is compatible, u
 
 **Task reminder snoozes** ([migration 0143](../db/migrations/0143_reminder_actions.sql)). Keep the schema in place. Older workers skip automatic reminders in the `snoozed` state. Roll forward promptly to a compatible worker. If the rollback lasts beyond 24 hours after the task deadline, the worker marks the snooze expired on roll-forward. The reminder never fires even though the owner received `moved`.
 
+### PI worker handover and route rollback
+
+**First image change, before migrations 0161–0173.** The binary format and the active route are separate decisions. The new image can keep running the legacy route. A process started from the old image ignores route pauses and the worker token, even with no ingress. Migration 0164 can reject its deadline-only writes immediately. Matching deadlines and foreign closures can still pass that check. A cold start of the older image rejects the longer migration ledger. Ordinary overlapping revision deployment is unsafe for this first change.
+
+1. Schedule the change outside morning and evening look windows. Follow the [interactive Google drain](#first-deployment-of-the-interactive-google-write-ledger) too. Before admitting the migrating image, stop new scheduled, manual, event, reflection, Inbox, rehearsal and outbox work. Use an outgoing revision with `JARVIS_PROACTIVE_ENABLED=false` and the **existing** migration list if Chat must continue during maintenance. Drain outstanding work on the original worker. Deactivate every PI-enabled old revision and job, including zero-traffic replicas, and verify zero old replicas, jobs and active connections through the control plane. Prevent restart or autoscaling of those revisions. Do not rely on an ingress change, a route pause, or a switch in the app. If an old worker cannot be proved stopped, hold the migration.
+
+   **Freeze infrastructure deployments while proactive work is disabled.** [Bicep](../infra/main.bicep) sets `JARVIS_PROACTIVE_ENABLED=true`, so Deploy or a manual Bicep run turns it back on. Hold those runs, including merges to `main` that trigger Deploy, until proactive work is meant to run again.
+2. Run these read-only counts before schema application, then again after the longest remaining lease. Use the authorized database for this deployment. Require no running work, no live claims and no pending dispatch. Investigate expired running rows and ambiguous writes. A nonempty queue may safely remain only after reconciliation. Keep counts and revision identities in the release evidence, never personal content.
+
+```sql
+DECLARE @now datetime2(7) = SYSUTCDATETIME();
+SELECT COUNT_BIG(*) AS running, COUNT_BIG(CASE WHEN lease_until <= @now THEN 1 END) AS expired
+FROM dbo.proactive_runs WHERE status = 'running';
+SELECT COUNT_BIG(*) AS pending,
+  COUNT_BIG(CASE WHEN claimed_until > @now THEN 1 END) AS leased,
+  COUNT_BIG(CASE WHEN attempts = 0 THEN 1 END) AS zero_attempts,
+  COUNT_BIG(CASE WHEN retry_at > @now THEN 1 END) AS deferred
+FROM dbo.proactive_events WHERE processed_at IS NULL;
+SELECT certainty, IIF(message_id IS NULL, 0, 1) AS delivered, COUNT_BIG(*) AS receipts,
+  COUNT_BIG(CASE WHEN lease_until > @now THEN 1 END) AS live_delivery_claims,
+  COUNT_BIG(CASE WHEN source_event_id IS NULL THEN 1 END) AS missing_source
+FROM dbo.pi_action_receipts AS r
+WHERE certainty <> 'failed' AND (message_id IS NULL OR certainty = 'unconfirmed' OR EXISTS (
+  SELECT 1 FROM dbo.proactive_events e WHERE e.owner_object_id = r.owner_object_id
+    AND e.processed_at IS NULL AND (e.id = r.source_event_id
+      OR (r.source_event_id IS NULL AND e.received_at <= r.created_at
+        AND (e.not_before_at IS NULL OR e.not_before_at <= r.created_at
+          OR JSON_VALUE(CASE WHEN ISJSON(e.detail_json) = 1 THEN e.detail_json ELSE N'{}' END, '$.digest') = N'true')))))
+GROUP BY certainty, IIF(message_id IS NULL, 0, 1);
+```
+
+3. Match all retained work, including deferred zero-attempt rows, against prior confirmed, reported and unconfirmed effects. A scheduled sweep can take a digest before its deadline. Include digests received before or at the receipt time even if their deadline is later. For ordinary events a future eligibility time still excludes an unlinked receipt. Check the original system for each unresolved effect, including delivered receipts, missing source IDs and interrupted work with no receipt. A delivered message proves only delivery. Preserve the existing report outbox and history. If the effect happened, reconcile only that work as complete. If absence is proved, authorize a single corrected retry tied to that source. If unsure, keep the work isolated and visible for reconciliation. Never clear a lease or classify ambiguity as failure to force replay. Any repair of stored production data is a separate authorized operation.
+4. Only after verifying cessation, apply the new image with PI disabled, verify the migration ledger through 0173 and run the counts again. Verify the 0164 check is enabled and trusted, and no PI worker is live. Confirm the role of any previous route setting before enabling the one compatible PI worker. Preserve every existing model, instruction, agent resource, conversation and receipt. Confirm the worker actually runs legacy first. Check for overdue scheduled work and verify the next due briefing instead of manually replaying a time slot.
+
+```sql
+SELECT is_disabled, is_not_trusted FROM sys.check_constraints
+WHERE name = 'CK_proactive_events_claim_format';
+SELECT COUNT_BIG(*) AS active_workers FROM dbo.pi_worker WHERE lease_until > SYSUTCDATETIME();
+SELECT COUNT_BIG(*) AS unresolved FROM dbo.proactive_events WHERE outcome = 'legacy effect needs reconciliation';
+SELECT inbox_review, COUNT_BIG(*) AS reviews,
+  COUNT_BIG(CASE WHEN inbox_review_claim IS NOT NULL OR inbox_review = 'started' THEN 1 END) AS started
+FROM dbo.pi_message WHERE inbox_review IS NOT NULL GROUP BY inbox_review;
+```
+
+**Changing routes on the compatible image.** The release owner runs the [operator command](../apps/backend/src/pi/brain/route-cli.ts) inside the serving container. There is no public switch endpoint. Use the epoch returned by status. With no saved PI selection, supply the explicitly chosen deployment and effort once as two extra arguments to `direct`. An existing selection is never replaced by that command. Running status reads settings and counts without running migrations or inference.
+
+```sh
+node dist/pi/brain/route-cli.js status
+node dist/pi/brain/route-cli.js direct <current-epoch>
+node dist/pi/brain/route-cli.js status
+```
+
+The command pauses new claims, waits for the shared worker including Inbox and reflection, running looks and event leases, then rechecks the saved value, deployment, effort, pricing, Responses and Chat Completions capability before the guarded write. Require success and readback of the new route and epoch. After any lost response, inspect status first. On a pause, rerun toward the target to finish or toward its source to cancel. A conflicting command must reread state. A blocked or stale command is never evidence of a switch.
+
+Use the owner-only `GET /proactive/events/explain?reconciliation=required` for ambiguous event IDs, sources and times. Check the receipt in Chat and compare the actual source record before correcting only a verified omission in Chat. The closed event remains as historical evidence. Re-enqueuing the identical input cannot restart it. For an older receipt with no source ID, the event must have arrived and reached its earliest possible claim time by receipt creation. A later retry deadline or zero attempts cannot rule it out.
+
+Before binary rollback inspect `dbo.pi_wake_work` against the original action receipts and delivery hashes. Check unfinished judgments and missing or uncertain receipts separately. Keep the table and both ledgers for route rollback. Migrations 0173 and 0172 refuse reversal while references remain. Verify per-version assessments separately from batch completion and notices. A missing message needs its original receipt check and source-led retry. A missing action outcome requires reconciliation. Never replay an effect from the absence of a receipt.
+
+For the monthly cap, read `dbo.pi_budget_spend` with settled batch actuals taking precedence. A row in `dbo.pi_spend_pending` with a NULL estimate holds money for an unknown outcome. Reconcile it against provider evidence before any authorized correction. A non-NULL estimate is an incurred charge already counted in both views. Startup retries posting the same run without invoking a model. Each Inbox model call uses its own usage event ID as the turn reservation ID (0171). Include outstanding Home and batch reservations when checking remaining capacity. Rehearsal totals include unresolved holds and identify them separately. Never add pending rows to the budget view again, clear holds to unblock inference or downgrade with outstanding spend.
+
+Confirm one owner, one briefing and one Inbox review. Pending reviews resume without resending a greeting or repeating a wake. Check both greeting records and successful runs without greetings (0169), including Check now. Never downgrade while a run review is outstanding. Route status shows `inboxReviews.pending`, `inboxReviews.held` and `inboxReviews.started`. A known pre-execution failure keeps the review pending. After three deferrals it stays held for operator reconciliation. Check the deployment, budget, Inbox and actual source before a targeted correction. After a drain, check outstanding claims against the original run, Inbox cards, nudge state and edits. A started claim includes earlier 0165 rows and 0167 rows with a claim UUID. A callback may or may not have run. Never clear a token or replay a greeting to force a review. Reconcile only an observed missing item through its ordinary owner action, retaining the original evidence. Verify actual served deployment and usage for screening, wake, reflection and Inbox, plus a managed Chat turn on the same conversation. Change PI from one client and verify Chat is unchanged on the other, then reverse roles and repeat after restart. Separate message storage, outbox acceptance and phone delivery. Stop on duplicates, missing work, wrong serving model or unsupported pricing.
+
+**Accounting check.** Rehearsals report the selected route, verified cost or unverified status, and a separate total against the cap. A synthetic Terra example with 1,000 input and 100 output tokens, 600 reads and 100 writes costs 0.006403 DKK before SQL rounding. For a screening at that price followed by a wake without cache evidence, expect 0.0064 DKK reported and 0.016450 DKK against the SQL monthly cap (0.0064 plus the 0.010050 reserve). The general Usage export for a wake does not include that screening. A settled batch takes priority over an override. A replay must not increment either total.
+
+**Route rollback.** Run `node dist/pi/brain/route-cli.js legacy <current-epoch>` on this same binary, then read status and verify a newer legacy epoch, direct work drained and no second owner. Recheck retained events, actions, outreach and greeting, then verify Chat and both saved choices after restart. Keep all migrations, the compatible image and legacy resources. For an image issue roll forward with a compatible repair. Never start a pre-fence worker against the newer ledger or remove schema as a route rollback. A future format downgrade requires a separately reviewed reverse outage, zero live and expired identified claims, full effect and review reconciliation and a matching migration ledger before any old worker starts.
+
 **GPT-Live 1.2 usage** ([migration 0158](../db/migrations/0158_live_voice_calls.sql)). Keep the table in place: its rows are the only record of the seconds the provider reported and of whether each session was confirmed closed, and the down script refuses (error 51158) while any exists. A revision from before 0158 ignores the table and records no Live calls, so those calls are missing from the Usage report until you roll forward. Rolling forward needs nothing else: the new revision applies any pending migration before it listens. If the Live table cannot be read at runtime, `GET /usage` still answers with everything else and `liveUsageUnavailable: true`, and `usage.live_unavailable` is logged; that is unknown Live usage, not zero.
 
 ### Coding runner rollout and rollback

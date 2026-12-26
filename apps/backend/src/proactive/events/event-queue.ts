@@ -241,6 +241,7 @@ export interface EventBatchReservation {
 }
 
 export interface EventBatchReserveInput {
+  readonly generation?: number;
   readonly batchId: string;
   /** Called by the store after it has acquired the exact owner reservation lock. */
   readonly sampleTime: () => {
@@ -302,6 +303,13 @@ export interface EventBatchReserveResult {
 
 /** The queue is a table read by the existing ticker. State is derived from columns, never an enum. */
 export interface EventQueueStore extends PriorityQueueStore {
+  /** Final dispatch decision. SQL reads the route, worker, optional run and every claim under one lock boundary. */
+  authorizeDispatch(input: {
+    pin: import('../../pi/brain/route.js').BrainRoutePin;
+    events: readonly QueuedEvent[];
+    now: Date;
+    run?: { id: string; generation: number; held: () => Promise<boolean> };
+  }): Promise<'held' | 'lost' | 'route_changed'>;
   readonly supportsSituationOutbox: boolean;
   reconcileSituationOutbox(at: Date, signal: AbortSignal): Promise<{
     readonly changed: boolean;
@@ -322,18 +330,25 @@ export interface EventQueueStore extends PriorityQueueStore {
   /** A scheduled wake can also claim only digest changes due by its next collection window. */
   claim(now: Date, limit: number, leaseMs: number, digestBefore?: Date): Promise<QueuedEvent[]>;
   /**
-   * A claimed event is changed only for a caller that names its claim (its `leaseToken`) in `leases`, so neither a stale
+   * A claimed event is changed only for a caller that names its claim (its `claimId`) in `leases`, so neither a stale
    * worker nor one that only read the event can close or release another's work. Without a name (absent or `null`) only an
    * event no live claim holds is changed.
    */
-  settle(settlements: readonly EventSettlement[], now: Date, leases?: ReadonlyMap<string, Date | null>): Promise<void>;
+  settle(settlements: readonly EventSettlement[], now: Date, leases?: ReadonlyMap<string, string | null>): Promise<void>;
   /**
    * Gives claimed events back until `retryAt`. `held`, the receipt of a wake that held a message about them, stays on the
    * waiting row. It names claims as `settle` does. Without a name it changes only an event no live claim holds at `now`, the
    * actual current time and never `retryAt`; without `now`, only an unclaimed one.
    */
   retryLater(ids: readonly string[], retryAt: Date, reason?: 'deferred', held?: string, noticeWakeId?: string,
-    leases?: ReadonlyMap<string, Date | null>, now?: Date): Promise<void>;
+    leases?: ReadonlyMap<string, string | null>, now?: Date): Promise<void>;
+  /**
+   * Extends claims the caller still holds, given by event id and claim token. A renewed event maps to its new deadline and an
+   * already processed one to null. One whose claim ran out or moved is left out, and is never revived.
+   */
+  renewClaims(now: Date, leaseMs: number, held: ReadonlyMap<string, string>): Promise<Map<string, Date | null>>;
+  /** Gives back the reservation of a model call that was never made, so it counts against no limit. */
+  releaseBatch(batchId: string, generation?: number): Promise<void>;
   /** Records a model call before it is made; every call counts toward the daily limit, whatever its outcome. */
   startBatch(
     batchId: string,
@@ -464,6 +479,8 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
   const usedUrgentBypassKeys = new Set<string>();
   let latestUrgentBypass: { at: Date; reason: UrgentSpacingBypassReason } | null = null;
   const reservedDkk = new Map<string, { amount: number; month: string }>();
+  const generations = new Map<string, number>();
+  const undoReservation = new Map<string, () => void>();
   let continuationReservationInFlight = false;
   let reserveTail: Promise<void> = Promise.resolve();
   const withReserveLock = async <T>(work: () => Promise<T>): Promise<T> => {
@@ -493,10 +510,10 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
     (!digestBefore || row.detail.digest === true) &&
     (row.notBeforeAt == null || row.notBeforeAt <= (digestBefore ?? now)) &&
     (row.retryAt === null || row.retryAt <= now) && (row.claimedUntil === null || row.claimedUntil <= now);
-  const claimedView = (row: MemoryRow): QueuedEvent => ({ ...view(row), leaseToken: row.claimedUntil! });
+  const claimedView = (row: MemoryRow): QueuedEvent => ({ ...view(row), claimId: row.claimId, leaseToken: row.claimedUntil! });
   /** True when the caller names a claim that no longer holds the row, or names none while one does. */
-  const lostLease = (row: MemoryRow, token: Date | null | undefined, now?: Date) => token
-    ? row.claimedUntil?.getTime() !== token.getTime()
+  const lostLease = (row: MemoryRow, token: string | null | undefined, now?: Date) => token
+    ? row.claimId !== token || !row.claimedUntil
     : row.claimedUntil !== null && (!now || row.claimedUntil > now);
   return {
     /** Memory only: marks a row as protected, as SQL marks rows waiting before migration 0131. The PI rehearsal copies the flag. */
@@ -541,6 +558,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       if (reopensPrevious) {
         if (active) {
           active.processedAt = now;
+          active.claimId = undefined;
           active.claimedUntil = null;
           active.outcome = 'superseded by material change';
           active.reopenable = true;
@@ -555,6 +573,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       }
       if (active) {
         active.processedAt = now;
+        active.claimId = undefined;
         active.claimedUntil = null;
         active.outcome = 'superseded by material change';
         active.reopenable = true;
@@ -579,6 +598,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       for (const row of rows.values()) {
         if (row.identity !== identity || row.processedAt !== null) continue;
         row.processedAt = now;
+        row.claimId = undefined;
         row.claimedUntil = null;
         row.outcome = reason.slice(0, 400);
         row.reopenable = true;
@@ -591,6 +611,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       for (const row of rows.values()) {
         if (row.source !== source || row.processedAt !== null) continue;
         row.processedAt = now;
+        row.claimId = undefined;
         row.claimedUntil = null;
         row.outcome = outcome.slice(0, 400);
         row.reopenable = false;
@@ -617,6 +638,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       const claimed = [...rows.values()].filter((row) => due(row, now, digestBefore))
         .sort(compareEventsForClaim).slice(0, limit);
       for (const row of claimed) {
+        row.claimId = randomUUID();
         row.claimedUntil = new Date(now.getTime() + leaseMs);
         row.attempts += 1;
       }
@@ -658,6 +680,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       for (const id of ids) {
         const row = rows.get(id);
         if (!row || !due(row, now)) continue;
+        row.claimId = randomUUID();
         row.claimedUntil = new Date(now.getTime() + leaseMs);
         row.attempts += 1;
         claimed.push(row);
@@ -677,9 +700,10 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       // Ratings of messages are kept in SQL only.
       return new Map([...stats].map(([key, { sent, quiet }]) => [key, { sent, quiet, useful: 0, wrong: 0 }]));
     },
-    async explain({ eventId, since, limit }) {
+    async explain({ eventId, since, limit, reconciliation }) {
       return [...rows.values()]
-        .filter((row) => eventId ? row.id === eventId : !since || row.receivedAt >= since)
+        .filter(row => (!eventId || row.id === eventId) && (!since || row.receivedAt >= since)
+          && (!reconciliation || row.outcome === 'legacy effect needs reconciliation'))
         .sort((left, right) => right.receivedAt.getTime() - left.receivedAt.getTime())
         .slice(0, limit)
         .map((row): EventPriorityRecord => ({
@@ -701,6 +725,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
           row.collapsedInto = collapsedInto;
         }
         row.processedAt = now;
+        row.claimId = row.claimedUntil && row.claimedUntil > now ? leases?.get(id) ?? undefined : undefined;
         row.claimedUntil = null;
         row.outcome = outcome.slice(0, 400);
         row.batchId = batchId ?? null;
@@ -714,6 +739,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
         if (reason === 'deferred' && row.claimedUntil) row.attempts = Math.max(0, row.attempts - 1);
         if (held !== undefined) row.outcome = held.slice(0, 400);
         row.claimedUntil = null;
+        row.claimId = undefined;
         row.retryAt = retryAt;
       }
     },
@@ -726,9 +752,42 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       batches.push(reservation);
       batchIds.set(batchId, reservation);
     },
-    async reconcileBatch(batchId) { reservedDkk.delete(batchId); },
+    async authorizeDispatch({ events, now, run }) {
+      if (run && !await run.held()) return 'lost';
+      return events.every(({ id, claimId }) => {
+        const row = rows.get(id);
+        return claimId && row?.claimId === claimId && (row.processedAt !== null || (row.claimedUntil && row.claimedUntil > now));
+      }) ? 'held' : 'lost';
+    },
+    async renewClaims(now, leaseMs, held) {
+      const renewed = new Map<string, Date | null>();
+      for (const [id, token] of held) {
+        const row = rows.get(id);
+        if (!row || row.claimId !== token) continue;
+        if (row.processedAt !== null) { renewed.set(id, null); continue; }
+        if (!row.claimedUntil || row.claimedUntil <= now) continue;
+        row.claimedUntil = new Date(now.getTime() + leaseMs);
+        renewed.set(id, row.claimedUntil);
+      }
+      return renewed;
+    },
+    async reconcileBatch(batchId) { reservedDkk.delete(batchId); undoReservation.delete(batchId); },
+    async releaseBatch(batchId, generation) {
+      await withReserveLock(async () => {
+        if (generations.get(batchId) !== generation) return;
+        if (reservedDkk.has(batchId)) undoReservation.get(batchId)?.();
+        undoReservation.delete(batchId);
+      });
+    },
     async reserveBatch(input) {
       return withReserveLock(async () => {
+        const previous = generations.get(input.batchId);
+        const transfer = previous !== undefined && input.generation !== undefined && input.generation > previous &&
+          input.continuationObservedDkk === undefined && reservedDkk.has(input.batchId);
+        if (transfer) {
+          undoReservation.get(input.batchId)?.();
+          undoReservation.delete(input.batchId);
+        }
         const existing = batchIds.get(input.batchId);
         const last = batches.at(-1) ?? null;
         const sampled = input.sampleTime();
@@ -739,6 +798,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
           reason,
           status: { used, allowed: input.fallbackAllowed, last },
         });
+        if (previous !== undefined && !transfer && (existing || (input.generation ?? 0) < previous) && previous !== input.generation) return denied('policy_changed');
         if (existing) {
           if (input.continuationObservedDkk !== undefined) {
             if (continuationReservationInFlight) return denied('budget_exhausted');
@@ -826,13 +886,26 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
           ...(input.xWatchPromptWake ? { xWatchPromptWake: true } : {}),
         } as const;
         batches.push(reservation);
+        if (input.generation !== undefined) generations.set(input.batchId, input.generation);
         batchIds.set(input.batchId, reservation);
         reservedDkk.set(input.batchId, { amount: input.worstCaseDkk, month: monthKey(at) });
         if (input.digestWindow) digestWindows.add(input.digestWindow);
-        if (applyUrgentBypass && input.urgentSpacingBypass) {
-          usedUrgentBypassKeys.add(input.urgentSpacingBypass.key);
-          latestUrgentBypass = { at: new Date(at), reason: input.urgentSpacingBypass.reason };
+        const previousBypass = latestUrgentBypass;
+        const bypass = applyUrgentBypass ? input.urgentSpacingBypass : undefined;
+        if (bypass) {
+          usedUrgentBypassKeys.add(bypass.key);
+          latestUrgentBypass = { at: new Date(at), reason: bypass.reason };
         }
+        const recordedBypass = latestUrgentBypass;
+        undoReservation.set(input.batchId, () => {
+          batches.splice(batches.indexOf(reservation), 1);
+          batchIds.delete(input.batchId);
+          reservedDkk.delete(input.batchId);
+          if (input.digestWindow) digestWindows.delete(input.digestWindow);
+          if (!bypass) return;
+          usedUrgentBypassKeys.delete(bypass.key);
+          if (latestUrgentBypass === recordedBypass) latestUrgentBypass = previousBypass;
+        });
         return {
           allowed: true,
           ...(applyUrgentBypass && input.urgentSpacingBypass ? { urgentSpacingBypassed: input.urgentSpacingBypass.reason } : {}),

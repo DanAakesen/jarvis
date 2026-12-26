@@ -1,3 +1,4 @@
+import { isMorningSlotKey } from '../proactive/time.js';
 import { inputCache, type InputCache } from '../core/usage-pricing.js';
 import { OWNER_CONTEXT_ALOUD } from '../core/owner-context-aloud.js';
 import { changeBasis, isWatchChange } from './watch/picture.js';
@@ -30,7 +31,8 @@ import { azureToolPrefix } from './remote-mcp.js';
 import {
   allTurnKinds, chatTurnKinds, piTurnCostStatus, type PiProactiveEvidence, type PiSpendSummary, type PiStore, type PiStoredTurn, type PiTurnKind, type PiTurnRecord,
 } from './store.js';
-import { briefingInstruction } from './brain/wake.js';
+import { inspectWork, wakeWork, type WakeProgress, type WakeWorkStore } from './brain/work.js';
+import { actionSources, briefingInstruction } from './brain/wake.js';
 import { BriefingEvidence } from '../home/briefing-evidence.js';
 import { BriefingTurnError, type BriefingAssessment, type HomeBriefingService } from '../home/briefing.js';
 import type { PiBrainRun, PiRehearsalLog, PiTurnGrant, PiTurnRegistry } from './turns.js';
@@ -59,8 +61,11 @@ export type PiEvent =
   | { readonly kind: 'round_start'; readonly round: number; readonly answered: number }
   /** Calls already answered by the harness. PI normally has its built-ins disabled. */
   | { readonly kind: 'round_calls'; readonly native: number }
-  /** One response of the turn completed, with its own usage; `done` carries the sum, so only a failed turn needs these. */
-  | { readonly kind: 'round_done'; readonly usage: PiUsage; readonly servedModel?: string }
+  /**
+   * One response completed with its own usage. Direct settlement prices each separately. `done` carries the token sum.
+   * `otherModel` names a model other than the selected one that served it, so its tokens are not priced as that one's.
+   */
+  | { readonly kind: 'round_done'; readonly usage: PiUsage; readonly servedModel?: string; readonly otherModel?: string }
   | { readonly kind: 'done'; readonly usage: PiUsage; readonly responseId: string | null; readonly rounds?: number; readonly answered?: number; readonly final?: PiFinal; readonly servedModel?: string };
 
 /**
@@ -212,6 +217,7 @@ export interface PiGatewayOptions {
   };
   /** Runs a wake on the background route, on PI's own model. Without it a direct wake fails and Chat's agent is never used. */
   readonly directBrain?: PiBrainTransport | undefined;
+  readonly wakeWorkStore?: WakeWorkStore;
 }
 
 /** `model` is the deployment a request names; `underlyingModel` is what it serves and is priced as. */
@@ -222,13 +228,15 @@ export interface PiBrainSelection {
 }
 
 export interface PiBrainRequest {
+  readonly progress?: WakeProgress | undefined;
   /** The wake's message, opening with its turn line, as the managed agent receives it. */
   readonly message: string;
   readonly turn: string;
   /** Read once when the wake starts, so a setting changed during the wake cannot change its model or price. */
   readonly selection: PiBrainSelection;
   readonly signal: AbortSignal;
-  readonly authorizeContinuation?: ((observed: PiUsage) => Promise<boolean>) | undefined;
+  readonly authorizeContinuation?: BrainWakeInput['authorizeContinuation'];
+  readonly holdsLease?: PiBrainRun['holdsLease'];
   readonly onStage?: (stage: BrainGatewayStage, round: number) => void;
 }
 
@@ -243,7 +251,9 @@ export interface PiBrainRunResult {
   readonly text: string;
   readonly usage: PiUsage;
   readonly costDkk: number;
-  /** Only for budget admission. An unverified turn has no reportable cost. */
+  /** Reportable subtotal of priced direct requests when the whole turn cannot be priced. */
+  readonly pricedSubtotalDkk?: number;
+  /** Only for budget admission. An unverified turn has no verified total. */
   readonly capAccountedDkk: number;
   readonly costStatus: 'verified' | 'unverified';
   /** True when the provider never reported usage and the cost is the conservative estimate. */
@@ -321,6 +331,9 @@ interface PiTurnInput extends ConversationAgentInput {
 }
 
 export interface BrainWakeInput {
+  /** Rebuild the wake if another writer left work between admission and dispatch. */
+  readonly freshInput?: (events: NonNullable<BrainWakeInput['changes']>, excluded: ReadonlySet<string>) => BrainWakeInput;
+  readonly excludedWatches?: ReadonlySet<string> | undefined;
   readonly briefing?: HomeBriefingService | undefined;
   readonly briefingEvidence?: BriefingEvidence | undefined;
   readonly dueWatch?: boolean;
@@ -335,13 +348,16 @@ export interface BrainWakeInput {
   readonly activationSource?: string | null;
   readonly slotKey?: string | null;
   readonly evidence?: readonly PiProactiveEvidence[] | undefined;
-  /** Background-only admission for another model response, based on completed response usage. */
-  readonly authorizeContinuation?: (observed: PiUsage) => Promise<boolean>;
+  /** Reprice the same reservation. Direct supplies the serialized request bound from round one. */
+  readonly authorizeContinuation?: (observed: PiUsage & { capAccountedDkk?: number }, bound?: { inputTokens: number; outputTokens: number }) => Promise<boolean>;
   /** The route the wake was claimed under; `direct` never uses Chat's agent, conversation or model. */
   readonly route?: BrainRoute | undefined;
+  /** PI's deployment as the caller priced a direct wake, so a save during the wake does not move it. */
+  readonly directSelection?: PiBrainSelection | undefined;
 }
 
 export interface PiGateway extends ConversationAgent {
+  readonly wakeWorkStore?: WakeWorkStore;
   stream(input: PiTurnInput, authorization: string, signal: AbortSignal): AsyncIterable<ConversationAgentChunk>;
   /** True when `stream` honours `input.continuation`; a caller that cannot rely on it must not promise a correction is carried. */
   readonly takesCorrections?: true;
@@ -363,8 +379,8 @@ export interface PiGateway extends ConversationAgent {
   status(signal: AbortSignal): Promise<PiStatus>;
   activeModel?(): string;
   activePricingModel?(): string | null;
-  /** The priced model of a direct wake, or null without a usable selection. It never falls back to Chat's. */
-  brainPricingModel?(): string | null;
+  /** PI's deployment for a direct wake, or undefined without a usable selection. It never falls back to Chat's. */
+  brainSelection?(): PiBrainSelection | undefined;
   setCapabilityNote?(read: () => PiCapabilityNote): void;
   /** Low-level streaming used by the deploy smoke; it never touches the owner's conversation. */
   readonly smokeKit: {
@@ -419,10 +435,11 @@ function createSpendTracker() {
     },
     estimate(): PiUsage | undefined {
       if (!started) return completed;
+      const writes = completed?.cacheWriteTokens ?? completed?.partialCacheWriteTokens;
       return {
         estimatedInput: true,
         ...(completed?.cacheUnknown ? { cacheUnknown: true } : {}),
-        ...(completed?.cacheWriteTokens ? { cacheWriteTokens: completed.cacheWriteTokens } : {}),
+        ...(writes ? { partialCacheWriteTokens: writes } : {}),
         inputTokens: (completed?.inputTokens ?? 0) + ESTIMATED_PROMPT_TOKENS, cachedTokens: completed?.cachedTokens ?? 0,
         outputTokens: (completed?.outputTokens ?? 0) + Math.ceil(characters / 3),
       };
@@ -442,12 +459,14 @@ function untouched(error: unknown, phase: StreamPhase, grant: PiTurnGrant | unde
 const monthStart = (now: Date) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
 // Each response.completed ends one request. The gateway's final done already contains this sum.
 export function addResponseUsage(previous: PiUsage | undefined, next: PiUsage): PiUsage {
-  const writes = (previous?.cacheWriteTokens ?? 0) + (next.cacheWriteTokens ?? 0);
+  const writes = (previous?.cacheWriteTokens ?? previous?.partialCacheWriteTokens ?? 0)
+    + (next.cacheWriteTokens ?? next.partialCacheWriteTokens ?? 0);
+  const complete = (!previous || previous.cacheWriteTokens !== undefined) && next.cacheWriteTokens !== undefined;
   return {
     inputTokens: (previous?.inputTokens ?? 0) + next.inputTokens,
     cachedTokens: (previous?.cachedTokens ?? 0) + next.cachedTokens,
     outputTokens: (previous?.outputTokens ?? 0) + next.outputTokens,
-    ...(writes ? { cacheWriteTokens: writes } : {}),
+    ...(complete ? { cacheWriteTokens: writes } : writes ? { partialCacheWriteTokens: writes } : {}),
     ...(previous?.cacheUnknown || next.cacheUnknown ? { cacheUnknown: true } : {}),
     ...(previous?.estimatedInput || next.estimatedInput ? { estimatedInput: true } : {}),
   };
@@ -1465,10 +1484,10 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let next: readonly unknown[] = [{ role: 'user', content: input }];
     let answered = 0;
     const resolved = new Set<string>();
-    let total: PiUsage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
+    let total: PiUsage | undefined;
     type RoundResult = ReturnType<typeof respondRound> extends AsyncGenerator<unknown, infer Result> ? Result : never;
     for (let round = 1; ; round += 1) {
-      if (round > 1 && authorizeContinuation && !await authorizeContinuation({ ...total })) {
+      if (total && authorizeContinuation && !await authorizeContinuation({ ...total })) {
         throw new PiGatewayError('pi_budget_exhausted', 'allowance_used', { detail: 'background_budget_reservation' });
       }
       // A correction rides in the follow-up request, under the turn's own reference, so it keeps the turn's grant and origin. It is
@@ -1637,6 +1656,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         ...(usage.cacheUnknown || usage.estimatedInput ? {} : { cache: {
           cachedTokens: usage.cachedTokens,
           ...(usage.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: usage.cacheWriteTokens }),
+          ...(usage.partialCacheWriteTokens ? { partialCacheWriteTokens: usage.partialCacheWriteTokens } : {}),
         } }),
         eventId,
         ...(!costVerified ? { pricingUnverified: true } : {}),
@@ -2188,7 +2208,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const started = performance.now();
     const direct = input.route === 'direct';
     const directBrain = direct ? options.directBrain : undefined;
-    const directSelection = directBrain?.selection();
+    const directSelection = direct ? input.directSelection ?? directBrain?.selection() : undefined;
     const turnSelection: PiBrainSelection = direct
       ? directSelection ?? { model: 'unconfigured', underlyingModel: null, effort: 'none' }
       : activeSelection();
@@ -2196,12 +2216,15 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const timeoutMs = options.brainTimeoutMs ?? 240_000;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     let assessment: BriefingAssessment | undefined;
-    const run: PiBrainRun = {
+    const makeRun = (input: BrainWakeInput): PiBrainRun => ({
+      sources: actionSources(input.changes ?? [], input.evidence),
       reviewWatches: input.reviewWatches === true,
+      excludedWatches: input.excludedWatches,
       mailContext: input.mailContext === true,
       startJob: input.startJob,
       holdsLease: input.holdsLease,
       watchChanges: input.changes?.filter(isWatchChange) ?? [],
+      changes: new Map(input.changes?.map(event => [event.id, event])),
       basis: new Map(input.changes?.flatMap(e => changeBasis(e).slice(0, 1).map(b => [e.id, b] as const))),
       runId: input.runId,
       sent: [],
@@ -2210,9 +2233,21 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       looked: [],
       evidence: input.evidence ? [...input.evidence] : [],
       ...(rehearsal ? { rehearsal } : {}),
-    };
+    });
+    let run = makeRun(input);
     let grant: PiTurnGrant | undefined;
     let usage: PiUsage | undefined;
+    // A round another model answered is recorded under that model, apart from PI's own.
+    let matchedUsage: PiUsage | undefined;
+    // Estimated requests still consume the same hold, but have no observed cache split.
+    let estimatedUsage: PiUsage | undefined;
+    // Keep billed requests in integer micro-DKK. A later unknown reply cannot revoke
+    // earlier cache discounts or make another model's tokens look like PI usage.
+    let pricedMicros = 0;
+    let fallbackMicros = 0;
+    let unpricedUsage: PiUsage | undefined;
+    const directCharge = () => (pricedMicros + fallbackMicros) / 1_000_000;
+    let otherModel: { readonly name: string; readonly usage: PiUsage } | undefined;
     let rounds: number | undefined;
     let firstTextMs: number | null = null;
     let outcome: PiTurnRecord['outcome'];
@@ -2237,7 +2272,23 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       if (!hasVerifiedPiPricing(turnSelection.underlyingModel)) {
         throw new PiGatewayError('pi_unavailable', 'unreachable', { detail: 'unverified_model_pricing' });
       }
-      if (!direct) conversationId = await createConversation(deadline, input.runId);
+      const store = !rehearsal ? options.wakeWorkStore : undefined;
+      const snapshot = store ? await inspectWork(store, input) : undefined;
+      let assess = true;
+      if (snapshot?.recovered.size) {
+        const { recovered } = snapshot;
+        const fresh = input.changes?.filter(e => !recovered.has(e.id)) ?? [];
+        const scheduled = input.activationType === 'scheduled' && !recovered.has('slot');
+        const watch = [...snapshot.refs.keys()].some(id => id.startsWith('watch:') && !recovered.has(id));
+        if (input.freshInput) {
+          const excluded = new Set([...recovered.keys()].filter(id => id.startsWith('watch:')).map(id => id.slice(6)));
+          input = input.freshInput(fresh, excluded);
+          run = makeRun(input);
+          assess = fresh.length > 0 || scheduled || watch || isMorningSlotKey(input.slotKey);
+        } else assess = isMorningSlotKey(input.slotKey);
+        run.recovered = recovered;
+        if (store?.notified) run.markNotified = store.notified;
+      }
       trace.stage = 'context';
       const context = await options.context(deadline);
       trace.stage = 'activation';
@@ -2254,44 +2305,71 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         signal: deadline,
       });
       grant = activation.grant;
-      trace.stage = 'prepare';
-      if (!rehearsal && input.briefing) {
-        const briefing = input.briefing;
-        const readSignal = AbortSignal.any([deadline, AbortSignal.timeout(2000)]);
-        const changed = !!input.changes?.length || input.dueWatch === true || input.activationSource === 'watch';
-        const evidence = input.briefingEvidence ?? BriefingEvidence.fromText(input.body);
-        evidence.include(input.changes ?? [], input.evidence ?? []);
-        assessment = await untilAborted(() => briefing.prepare(activation.situation, changed, readSignal, evidence), readSignal).catch(() => {
-          log('pi.home_briefing_unavailable', { stage: 'prepare' });
-          return undefined;
+      const progress = store ? await wakeWork(store, input, grant, snapshot) : undefined;
+      // A morning briefing is a separate final-answer delivery. Its original
+      // run id and comms receipt still govern it after an interrupted action.
+      if (assess) {
+        if (progress) run.work = progress;
+        if (!direct) conversationId = await createConversation(deadline, input.runId);
+        deadline.throwIfAborted();
+        trace.stage = 'prepare';
+        if (!rehearsal && input.briefing) {
+          const briefing = input.briefing;
+          const readSignal = AbortSignal.any([deadline, AbortSignal.timeout(2000)]);
+          const changed = !!input.changes?.length || input.dueWatch === true || input.activationSource === 'watch';
+          const evidence = input.briefingEvidence ?? BriefingEvidence.fromText(input.body);
+          evidence.include(input.changes ?? [], input.evidence ?? []);
+          assessment = await untilAborted(() => briefing.prepare(activation.situation, changed, readSignal, evidence), readSignal).catch(() => {
+            log('pi.home_briefing_unavailable', { stage: 'prepare' });
+            return undefined;
+          });
+          if (assessment) run.stageBriefing = assessment.stage;
+        }
+        const note = direct ? capabilityNote?.().text : overviewFor(conversationId!)?.text;
+        const message = formatTurn({
+          context: [context, activation.context].filter(Boolean).join('\n\n'),
+          turn: grant.turn, now: now(), timeZone: options.timeZone, text: assessment ? input.body + '\n\n' + briefingInstruction(assessment.prompt) : input.body,
+          ...(note ? { notes: [note] } : {}),
         });
-        if (assessment) run.stageBriefing = assessment.stage;
-      }
-      const note = direct ? capabilityNote?.().text : overviewFor(conversationId!)?.text;
-      const message = formatTurn({
-        context: [context, activation.context].filter(Boolean).join('\n\n'),
-        turn: grant.turn, now: now(), timeZone: options.timeZone, text: assessment ? input.body + '\n\n' + briefingInstruction(assessment.prompt) : input.body,
-        ...(note ? { notes: [note] } : {}),
-      });
-      const events = directBrain
-        ? directBrain.respond({
-            message, turn: grant.turn, selection: turnSelection, signal: deadline, authorizeContinuation: input.authorizeContinuation,
-            onStage: (stage, round) => {
-              trace.stage = stage;
-              trace.round = round;
-              if (stage === 'response_body') trace.headersReceived = true;
-            },
-          })
-        : respond(conversationId!, message, deadline,
-          responseTurn(grant, started + timeoutMs, grant.activation?.id ?? input.runId, trace), input.authorizeContinuation);
-      for await (const event of events) {
-        spend.note(event);
-        if (event.kind === 'tool' || event.kind === 'tool_done' || event.kind === 'delta' || event.kind === 'done') trace.sawModelActivity = true;
-        if (event.kind === 'delta') {
-          firstTextMs ??= Math.round(performance.now() - started);
-          text += event.text;
-        } else if (event.kind === 'done') { usage = event.usage; rounds = event.rounds; servedModel = event.servedModel; }
-        else if (event.kind === 'round_done' && event.servedModel) servedModel = event.servedModel; // a rejected answer's, for the log
+        const events = directBrain
+          ? directBrain.respond({
+              message, progress, turn: grant.turn, selection: turnSelection, signal: deadline,
+              authorizeContinuation: input.authorizeContinuation && ((observed, bound) =>
+                input.authorizeContinuation!(matchedUsage || estimatedUsage || unpricedUsage
+                  ? { ...observed, capAccountedDkk: directCharge() } : observed, bound)),
+              holdsLease: input.holdsLease,
+              onStage: (stage, round) => {
+                trace.stage = stage;
+                trace.round = round;
+                if (stage === 'response_body') trace.headersReceived = true;
+              },
+            })
+          : respond(conversationId!, message, deadline,
+            responseTurn(grant, started + timeoutMs, grant.activation?.id ?? input.runId, trace), input.authorizeContinuation);
+        for await (const event of events) {
+          spend.note(event);
+          if (event.kind === 'tool' || event.kind === 'tool_done' || event.kind === 'delta' || event.kind === 'done') trace.sawModelActivity = true;
+          if (event.kind === 'delta') {
+            firstTextMs ??= Math.round(performance.now() - started);
+            text += event.text;
+          } else if (event.kind === 'done') { usage = event.usage; rounds = event.rounds; servedModel = event.servedModel; }
+          else if (event.kind === 'round_done') {
+            if (event.otherModel) otherModel = { name: event.otherModel, usage: event.usage };
+            if (direct) {
+              const price = event.otherModel ? null : verifiedPiCostDkk(event.usage, turnSelection.underlyingModel);
+              if (price === null) {
+                fallbackMicros += Math.round(conservativeUnverifiedPiCapDkk(event.usage) * 1_000_000);
+                if (!event.otherModel) unpricedUsage = addResponseUsage(unpricedUsage, event.usage);
+              } else {
+                pricedMicros += Math.round(price * 1_000_000);
+                if (event.usage.estimatedInput) estimatedUsage = addResponseUsage(estimatedUsage, event.usage);
+                else matchedUsage = addResponseUsage(matchedUsage, event.usage);
+              }
+            } else if (!event.otherModel) matchedUsage = addResponseUsage(matchedUsage, event.usage);
+            if (event.servedModel) servedModel = event.servedModel; // a rejected answer's, for the log
+          }
+        }
+        await progress?.finish(text);
       }
       trace.stage = 'complete';
       outcome = 'ok';
@@ -2309,6 +2387,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       totalMs = Math.round(performance.now() - started);
       if (grant) options.registry.close(grant.turn);
       delete run.stageBriefing;
+      delete run.work;
       if (conversationId) await cleanupScratchConversation(conversationId, 'brain');
     }
     const toolResults = grant ? [...grant.results] : [];
@@ -2318,8 +2397,12 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     }
     // As for chat: a wake that reached the model without a usage report is charged at an estimate, so the stop cannot be dodged.
     const billed = usage ?? spend.estimate();
-    const estimated = billed !== undefined && (usage === undefined || billed.estimatedInput === true);
-    const verifiedCost = billed ? verifiedPiCostDkk(billed, turnSelection.underlyingModel) : 0;
+    // A refused direct continuation (such as HTTP 429) can end the turn with
+    // only completed, measured rounds and no final 'done' event.
+    const estimated = billed !== undefined && ((!direct && usage === undefined) || billed.estimatedInput === true);
+    const perRequest = direct && !!(matchedUsage || estimatedUsage || unpricedUsage || otherModel);
+    const verifiedCost = perRequest ? (otherModel || unpricedUsage ? null : directCharge())
+      : billed ? (otherModel ? null : verifiedPiCostDkk(billed, turnSelection.underlyingModel)) : 0;
     const costVerified = verifiedCost !== null;
     const costDkk = verifiedCost ?? 0;
     if (assessment && grant && outcome === 'ok') {
@@ -2349,7 +2432,28 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
             : grant.actions.count > 0 ? 'action' : 'silence'
           : 'failed',
       } : {}),
-    }, billed, `pi:brain:${input.runId}`, turnSelection.underlyingModel ?? null, costVerified);
+    }, perRequest || otherModel ? matchedUsage : billed, `pi:brain:${input.runId}`, turnSelection.underlyingModel ?? null,
+    perRequest || otherModel ? matchedUsage !== undefined && verifiedPiCostDkk(matchedUsage, turnSelection.underlyingModel) !== null : costVerified);
+    if (!rehearsal && estimatedUsage) {
+      await options.recordUsage?.({
+        model: turnSelection.underlyingModel ?? turnSelection.model,
+        inputTokens: estimatedUsage.inputTokens, outputTokens: estimatedUsage.outputTokens,
+        eventId: `pi:brain:${input.runId}:estimated`, pricingUnverified: true,
+      }).catch(() => log('pi.usage_record_failed', { kind: 'brain' }));
+    }
+    if (!rehearsal && unpricedUsage) {
+      await options.recordUsage?.({
+        model: turnSelection.underlyingModel ?? turnSelection.model,
+        inputTokens: unpricedUsage.inputTokens, outputTokens: unpricedUsage.outputTokens,
+        eventId: `pi:brain:${input.runId}${matchedUsage ? ':unpriced' : ''}`, pricingUnverified: true,
+      }).catch(() => log('pi.usage_record_failed', { kind: 'brain' }));
+    }
+    if (!rehearsal && otherModel) {
+      await options.recordUsage?.({
+        model: otherModel.name, inputTokens: otherModel.usage.inputTokens, outputTokens: otherModel.usage.outputTokens,
+        eventId: `pi:brain:${input.runId}:other-model`, pricingUnverified: true,
+      }).catch(() => log('pi.usage_record_failed', { kind: 'brain' }));
+    }
     const fields = {
       configuredModel: turnSelection.model, configuredEffort: turnSelection.effort, ...(servedModel ? { servedModel } : {}),
       stage: trace.stage, round: trace.round, attempt: trace.attempt, headersReceived: trace.headersReceived,
@@ -2376,7 +2480,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     if (!rehearsal && !direct) reportRuntime('chat', outcome, 'brain');
     return {
       ok: outcome === 'ok', text: text.trim(), usage: billed ?? { inputTokens: 0, cachedTokens: 0, outputTokens: 0 }, costDkk,
-      capAccountedDkk: verifiedCost ?? (billed ? conservativeUnverifiedPiCapDkk(billed) : 0),
+      ...(perRequest && !costVerified ? { pricedSubtotalDkk: pricedMicros / 1_000_000 } : {}),
+      capAccountedDkk: perRequest ? directCharge() : verifiedCost ?? (billed ? conservativeUnverifiedPiCapDkk(billed) : 0),
       costStatus: costVerified ? 'verified' : 'unverified',
       estimated, outcome, firstTextMs, totalMs, toolResults, run, rounds,
       ...(failure ? { error: failure } : {}),
@@ -2438,9 +2543,10 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
 
   return {
     stream, warm, status, runBrain, rehearseBrain, takesCorrections: true,
+    ...(options.wakeWorkStore ? { wakeWorkStore: options.wakeWorkStore } : {}),
     activeModel: () => activeSelection().model,
     activePricingModel: () => activeSelection().underlyingModel,
-    brainPricingModel: () => options.directBrain?.selection()?.underlyingModel ?? null,
+    brainSelection: () => options.directBrain?.selection(),
     setCapabilityNote(read) { capabilityNote = read; },
     smokeKit: {
       async withConversation(signal, run) {

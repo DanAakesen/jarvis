@@ -16,7 +16,7 @@ async function query<T>(request: sql.Request, statement: string, signal: AbortSi
   finally { signal.removeEventListener('abort', cancel); }
 }
 
-function proactiveEvidence(value: unknown): value is PiProactiveMessageContext['evidence'][number] {
+export function proactiveEvidence(value: unknown): value is PiProactiveMessageContext['evidence'][number] {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const entry = value as Record<string, unknown>;
   return typeof entry.source === 'string' &&

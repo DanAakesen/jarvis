@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { RecordedEvent } from '../../database/proactive-event-store.js';
-import { canRunWithinBudget, effectiveProactiveBudget } from '../../proactive/budget.js';
+import { canRunWithinBudget, effectiveProactiveBudget, releaseUnusedSpend } from '../../proactive/budget.js';
 import { createMemoryEventQueueStore, returnedHold, type EventQueueStore } from '../../proactive/events/event-queue.js';
 import { eventSourceSwitches } from '../../proactive/events/types.js';
 import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
@@ -13,7 +13,7 @@ import {
 import type { PriorityScorer } from '../../proactive/events/priority/types.js';
 import type { EventConsumer } from '../../proactive/events/wiring.js';
 import { contentOf } from '../../proactive/events/content.js';
-import type { ProactiveStore } from '../../proactive/store.js';
+import { createMemoryProactiveStore, type ProactiveStore } from '../../proactive/store.js';
 import { latestSlotAtOrBefore, monthKey } from '../../proactive/time.js';
 import { proactiveNotificationAlert } from '../../push/reply-notifications.js';
 import type { PiBackgroundSlotStatus } from '../activation-slots.js';
@@ -31,7 +31,7 @@ import { createBrain, heldEventNotice, type BrainOptions, type BrainTick } from 
  * pause, spacing, daily turn fuse, daily allowance, monthly cap). Production state is only read. Nothing is claimed, settled, closed, folded or
  * rescored in the live queue, no turn is reserved, no message is stored or pushed, and nothing is logged with content.
  *
- * With `wake` (only inside the serving backend, through the gateway's `rehearseBrain`) the wake runs on the hosted agent: the MCP door
+ * With `wake` (only inside the serving backend, through the gateway's `rehearseBrain`) the wake runs on the selected PI route: the MCP door
  * runs read-only tools for real and stubs the rest, and `message_dan` runs its checks and records the message instead of sending it.
  * Without it the wake is captured, not run. Every model call is stored as spend of kind `rehearsal`.
  *
@@ -64,8 +64,12 @@ export interface RehearsalOptions {
   /** How earlier events of each class ended in production (read-only). */
   readonly outcomeStats: EventQueueStore['outcomeStats'];
   readonly scorer: PriorityScorer;
+  readonly pi?: PriorityServiceOptions['pi'];
+  readonly route?: BrainOptions['route'];
+  readonly brainSelection?: PiGateway['brainSelection'];
+  readonly activePricingModel?: PiGateway['activePricingModel'];
   readonly context?: BrainContextReaders | undefined;
-  /** Runs the wake on the hosted agent in rehearsal mode. Without it the wake is captured, not run. */
+  /** Runs the wake on the active background route in rehearsal mode. Without it the wake is captured, not run. */
   readonly wake?: PiGateway['runBrain'] | undefined;
   /** Pretend a turn is free now (no spacing, daily turn fuse or spend today), to see what the wake would get. */
   readonly freeTurn?: boolean;
@@ -103,14 +107,18 @@ export interface RehearsedWake {
   readonly activationSource: string;
   readonly events: number;
   readonly body: string;
-  /** What the hosted agent did, when the wake was run. */
+  readonly route: 'legacy' | 'direct';
+  /** Actual wake evidence, absent during a preview. */
   readonly run?: {
     readonly ok: boolean;
     readonly outcome: string;
     readonly error?: string | undefined;
     readonly rounds?: number | undefined;
     readonly inputTokens: number;
-    readonly cachedTokens: number;
+    readonly cachedTokens?: number;
+    readonly cacheWriteTokens?: number;
+    readonly capAccountedDkk: number;
+    readonly costStatus: 'verified' | 'unverified';
     readonly outputTokens: number;
     readonly costDkk: number;
     readonly estimated: boolean;
@@ -136,7 +144,9 @@ export interface RehearsalReport {
   readonly messages: readonly WouldBeMessage[];
   /** Counts and codes the brain and the screening logged; never content. */
   readonly notes: readonly string[];
+  readonly unresolved?: { holds: number; heldDkk: number } | 'unknown';
   readonly costDkk: number;
+  readonly capAccountedDkk: number;
 }
 
 const notRun = (runId: string): PiBrainRunResult => ({
@@ -177,24 +187,58 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   const notes: string[] = [];
   const note = (message: string) => (data: LogFields) => { notes.push(describeNote(message, data)); };
   let costDkk = 0;
+  let capAccountedDkk = 0;
+  const recordedCharges = new Set<string>();
+  const attempted = new Set<string>();
+  const continued = new Set<string>();
+  const uncertain = new Set<string>();
+  const reservations = new Map<string, number>();
+  const realSpend = options.proactive.spend;
   const spend: RehearsalOptions['proactive']['spend'] = {
-    monthTotal: (month, view) => options.proactive.spend.monthTotal(month, view),
+    ...(realSpend.reserveSpend ? {
+      reserveSpend: async input => {
+        const createdAt = wallClock();
+        attempted.add(input.runId);
+        uncertain.add(input.runId);
+        const allowed = await realSpend.reserveSpend!({ ...input, createdAt, month: monthKey(createdAt), kind: 'rehearsal' });
+        uncertain.delete(input.runId);
+        if (allowed) reservations.set(input.runId, input.amount);
+        return allowed;
+      },
+      releaseSpend: async runId => {
+        // A top-up shares its ID with a request already sent. Only its eventual
+        // usage can settle that hold, even when the top-up reply is lost.
+        if (continued.has(runId) || !realSpend.releaseSpend) return;
+        await realSpend.releaseSpend(runId);
+        uncertain.delete(runId);
+        reservations.delete(runId);
+      },
+    } : {}),
+    monthTotal: (_month, view) => options.proactive.spend.monthTotal(monthKey(wallClock()), view),
     monthTotalOfKind: (month, kind) => options.proactive.spend.monthTotalOfKind(month, kind),
     dayTotals: (month, dayStart) => options.proactive.spend.dayTotals(month, dayStart),
     async record(entry) {
       // Only what reached a model is stored, always as rehearsal spend in the current month.
-      if (entry.estimatedDkk <= 0 && entry.inputTokens + entry.outputTokens === 0) return;
+      if ((entry.capAccountedDkk ?? entry.estimatedDkk) <= 0 && entry.inputTokens + entry.outputTokens === 0) {
+        await spend.releaseSpend?.(entry.runId);
+        return;
+      }
       const at = wallClock();
       await options.proactive.spend.record({ ...entry, kind: 'rehearsal', month: monthKey(at), createdAt: at });
+      if (recordedCharges.has(entry.runId)) return;
+      recordedCharges.add(entry.runId);
+      reservations.delete(entry.runId);
       costDkk += entry.estimatedDkk;
+      capAccountedDkk += entry.capAccountedDkk ?? entry.estimatedDkk;
     },
   };
-  // The run row of a rehearsed look is not written; nothing else of the runs store writes.
-  const proactive = { ...options.proactive, spend, runs: { ...options.proactive.runs, async finish() { return true; }, async heartbeat() { return true; } } };
+  // Neither run rows nor the worker lease of a synthetic look belong in production.
+  const proactive = { ...options.proactive, spend, runs: { ...createMemoryProactiveStore(options.owner).runs,
+    async finish() { return true; }, async ownsRun() { return true; }, async heartbeat() { return true; }, async beginWake() { return true; } } };
 
   let screening: ScreenResult | undefined;
   const service = createPriorityService({
-    queue, scorer: options.scorer, spend,
+    queue, scorer: options.scorer, pi: options.pi, spend,
     policies: options.policies, context: options.rankingContext, sourceInputs: options.sourceInputs,
     log: (level, fields) => note(`pi.priority.${level}`)(fields),
   });
@@ -207,9 +251,11 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   };
   let wake: Omit<RehearsedWake, 'events'> | undefined;
   let result: PiBrainRunResult | undefined;
-  const gateway: Pick<PiGateway, 'runBrain'> = {
+  const gateway: BrainOptions['gateway'] = {
+    ...(options.brainSelection ? { brainSelection: options.brainSelection } : {}),
+    ...(options.activePricingModel ? { activePricingModel: options.activePricingModel } : {}),
     async runBrain(input, signal) {
-      wake = { activationType: input.activationType ?? 'event', activationSource: input.activationSource ?? 'event', body: toRecordedIds(input.body) };
+      wake = { route: input.route ?? 'legacy', activationType: input.activationType ?? 'event', activationSource: input.activationSource ?? 'event', body: toRecordedIds(input.body) };
       result = options.wake ? await options.wake(input, signal) : undefined;
       return result ?? notRun(input.runId);
     },
@@ -239,15 +285,30 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
 
   const brain = createBrain({
     ...options.context,
-    queue, gateway, proactive, piStore, comms, decisionLog,
+    queue, gateway, proactive, piStore, comms, decisionLog, route: options.route,
     owner: options.owner, timeZone: options.timeZone, now,
     slots: {
       status: slotStatus,
       async reconcile() { /* No turn was reserved. */ },
-      // Nothing is reserved. Another model response of the wake is still held to the monthly cap.
+      async release(runId) { await releaseUnusedSpend(spend, runId); },
+      // Reserve money only. No live event, daily turn, or delivery row belongs to rehearsal.
       async reserve(input) {
         const status = await slotStatus();
-        if (input.continuationObservedDkk !== undefined) {
+        if (options.wake && spend.reserveSpend) {
+          // Round one reprices an existing provisional hold with zero observed usage.
+          // It can still be released on a pre-transport refusal or a rejected request.
+          if ((input.continuationObservedDkk ?? 0) > 0) continued.add(input.runId);
+          const amount = (input.continuationObservedDkk ?? 0) + (input.worstCaseDkk ?? 0);
+          const limit = effectiveProactiveBudget((await proactive.settings.read()).monthlyBudgetDkk);
+          try {
+            if (!await spend.reserveSpend({ runId: input.runId, kind: 'rehearsal', amount, limit, month: monthKey(now()), createdAt: now() })) {
+              return { allowed: false, reason: 'budget_exhausted', status };
+            }
+          } catch {
+            if (input.continuationObservedDkk === undefined) await releaseUnusedSpend(spend, input.runId).catch(() => undefined);
+            return { allowed: false, reason: 'budget_exhausted', status };
+          }
+        } else if (input.continuationObservedDkk !== undefined) {
           const [settings, spent] = await Promise.all([proactive.settings.read(), spend.monthTotal(monthKey(wallClock()))]);
           if (!canRunWithinBudget(effectiveProactiveBudget(settings.monthlyBudgetDkk), spent + input.continuationObservedDkk, input.worstCaseDkk ?? 0)) {
             return { allowed: false, reason: 'budget_exhausted', status };
@@ -316,7 +377,26 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   const notice = returned.length ? heldEventNotice(returned) : undefined;
   const alert = notice && proactiveNotificationAlert({ text: notice.text, notificationTitle: notice.notificationTitle ?? null, notificationBody: notice.notificationBody ?? null });
   const fromHeld: WouldBeMessage[] = notice && alert ? [{ from: 'held_notice', chat: notice.text, pushTitle: alert.title, pushBody: alert.body }] : [];
+  // A failed settlement may have committed. Read only this rehearsal's IDs,
+  // including pending holds and the exact decimal values used by admission.
+  let unresolved: RehearsalReport['unresolved'];
+  const ids = [...new Set([...attempted, ...recordedCharges])];
+  if (realSpend.rehearsalTotals && ids.length) {
+    const totals = await realSpend.rehearsalTotals(ids).catch(() => undefined);
+    if (!totals) unresolved = 'unknown';
+    else {
+      ({ costDkk, capAccountedDkk } = totals);
+      if (totals.holds) unresolved = { holds: totals.holds, heldDkk: totals.heldDkk };
+    }
+  } else if (uncertain.size) {
+    unresolved = 'unknown';
+  } else if (reservations.size) {
+    const heldDkk = [...reservations.values()].reduce((sum, amount) => sum + amount, 0);
+    unresolved = { holds: reservations.size, heldDkk };
+    capAccountedDkk += heldDkk;
+  }
   return {
+    ...(unresolved ? { unresolved } : {}),
     at: options.at, loaded: options.recorded.length,
     processedInProduction: options.recorded.filter(({ processedAt }) => processedAt !== null).length,
     copied: original.size, screening, ...tick, look, events, notes,
@@ -324,13 +404,16 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
       ...wake, events: decisions[0]?.events.length ?? 0,
       ...(result ? { run: {
         ok: result.ok, outcome: result.outcome, error: result.error?.code, rounds: result.rounds,
-        inputTokens: result.usage.inputTokens, cachedTokens: result.usage.cachedTokens, outputTokens: result.usage.outputTokens,
+        inputTokens: result.usage.inputTokens, outputTokens: result.usage.outputTokens,
+        ...(result.usage.cacheUnknown || result.usage.estimatedInput ? {} : { cachedTokens: result.usage.cachedTokens }),
+        ...(result.usage.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: result.usage.cacheWriteTokens }),
+        capAccountedDkk: result.capAccountedDkk ?? result.costDkk, costStatus: result.costStatus ?? 'verified',
         costDkk: result.costDkk, estimated: result.estimated, statement: toRecordedIds(result.text),
         calls: log?.calls ?? [], refusalCodes: result.run.refusalCodes ?? [],
       } } : {}),
     } : undefined,
     messages: [...fromWake, ...fromTick, ...fromHeld],
-    costDkk,
+    costDkk, capAccountedDkk,
   };
 }
 
@@ -377,7 +460,9 @@ export function formatRehearsal(report: RehearsalReport, options: { readonly sho
     add(`   ${report.wake.activationType}/${report.wake.activationSource} with ${report.wake.events} events and a ${report.wake.body.length}-character message${options.showWake ? ':' : ' (--show-wake prints it).'}`);
     if (options.showWake) add(report.wake.body.split('\n').map((line) => `   | ${line}`).join('\n'));
     if (run) {
-      add(`   Ran on the hosted agent: ${run.ok ? 'ok' : `failed (${run.error ?? run.outcome})`}, ${run.rounds ?? '?'} rounds, ${run.inputTokens} input tokens (${run.cachedTokens} cached), ${run.outputTokens} output tokens, ${run.costDkk.toFixed(4)} DKK${run.estimated ? ' (estimated)' : ''}.`);
+      const price = run.costStatus === 'unverified' ? 'unverified cost' : run.costDkk.toFixed(6) + ' DKK';
+      const outcome = run.ok ? 'ok' : `failed (${run.error ?? run.outcome})`;
+      add(`   ${report.wake.route} PI wake, ${outcome}, ${run.rounds ?? '?'} rounds, ${run.inputTokens} input tokens (${run.cachedTokens ?? 'unknown'} cached, ${run.cacheWriteTokens ?? 'unknown'} cache writes), ${run.outputTokens} output tokens, ${price}${run.estimated ? ' (estimated)' : ''}, ${run.capAccountedDkk.toFixed(6)} DKK against cap.`);
       if (run.calls.length === 0) add('   No tool calls.');
       for (const call of run.calls) {
         const label = call.handling === 'stubbed' ? 'STUBBED' : call.handling === 'message' ? 'MESSAGE' : 'ran';
@@ -408,7 +493,11 @@ export function formatRehearsal(report: RehearsalReport, options: { readonly sho
       ? '   Push: none'
       : `   Push: ${message.pushTitle ?? ''} / ${message.pushBody ?? '(by the watch\'s own delivery choice)'}`);
   }
-  add(`Cost: ${report.costDkk.toFixed(4)} DKK, stored as spend of kind rehearsal.`);
+  if (report.unresolved === 'unknown') add('Reported rehearsal spend and total against cap unavailable. Check the spend ledger.');
+  else {
+    add(`Reported rehearsal spend ${report.costDkk.toFixed(6)} DKK. Total against cap ${report.capAccountedDkk.toFixed(6)} DKK.`);
+    if (report.unresolved) add(`Unresolved reservations included in that total: ${report.unresolved.holds} (${report.unresolved.heldDkk.toFixed(6)} DKK).`);
+  }
   add();
   add('Events (oldest first): id | source:kind | production outcome | rehearsal score | rehearsal outcome | summary | content');
   for (const event of report.events) {
@@ -486,7 +575,7 @@ export interface RehearsalRunnerOptions extends Omit<RehearsalOptions, 'recorded
   /** True while the real brain is in a tick or a scheduled run. */
   readonly brainBusy?: () => boolean;
   /** Model-aware preflight worst-case cost for a rehearsed wake; null when verified pricing is unavailable. */
-  readonly wakePreflightDkk?: () => number | null;
+  readonly wakePreflightDkk?: () => number | null | Promise<number | null>;
 }
 
 /**
@@ -502,7 +591,10 @@ export function createRehearsalRunner(options: RehearsalRunnerOptions) {
       if (active) return refused('another rehearsal is running.');
       if (request.wake && !options.wake) return refused('the wake can only be rehearsed inside the serving backend.');
       active = true;
+      // The seven-minute deadline is shorter than the shared ten-minute worker lease.
+      const token = randomUUID();
       try {
+        if (!await options.proactive.runs.acquireWorker(token, new Date())) return refused('another PI worker is active.');
         if (options.brainBusy?.()) return refused('a real PI wake is running; try again in a minute.');
         // A hung read, scorer or wake must not hold the real brain: at the deadline the run is aborted and the hold released.
         const deadline = AbortSignal.timeout(REHEARSAL_DEADLINE_MS);
@@ -516,6 +608,7 @@ export function createRehearsalRunner(options: RehearsalRunnerOptions) {
           text: `Failed: the rehearsal passed its ${REHEARSAL_DEADLINE_MS / 60_000}-minute deadline and was stopped. The real brain is free again; any model spend so far is stored as rehearsal spend.\n`,
         };
       } finally {
+        await options.proactive.runs.releaseWorker(token).catch(() => undefined);
         active = false;
       }
     },
@@ -529,14 +622,21 @@ export function createRehearsalRunner(options: RehearsalRunnerOptions) {
     const at = request.at ?? new Date(Math.max(...recorded.map(({ event }) => event.receivedAt.getTime())) + 1_000);
     const settings = await options.proactive.settings.read();
     const batches = Math.ceil(Math.min(recorded.length, MAX_SCORED_PER_SCREEN) / SCORE_BATCH_SIZE);
+    const gate = await options.route?.claimable();
+    if (gate && 'blocked' in gate) return refused('the PI route is paused or unavailable.');
+    const direct = gate?.pin.route === 'direct';
+    if (direct && (!options.pi || !options.brainSelection?.()?.underlyingModel)) return refused('the PI model is unavailable.');
     const wakePreflightDkk = request.wake
-      ? (options.wakePreflightDkk ? options.wakePreflightDkk() : PI_WAKE_PREFLIGHT_DKK)
+      ? (options.wakePreflightDkk ? await options.wakePreflightDkk() : PI_WAKE_PREFLIGHT_DKK)
       : 0;
     if (wakePreflightDkk === null) {
       return refused('verified pricing for the active PI model is unavailable.');
     }
     // Reserve the maximum UTF-8 bytes per UTF-16 code unit without reading any personal context for preflight.
-    const worstCaseDkk = batches * scorerWorstCaseDkk(SCORE_BATCH_SIZE, MAX_RANKING_PAYLOAD * 3) + wakePreflightDkk;
+    const scoring = direct ? options.pi!.scorer.worstCaseDkk(SCORE_BATCH_SIZE, '界'.repeat(MAX_RANKING_PAYLOAD))
+      : scorerWorstCaseDkk(SCORE_BATCH_SIZE, MAX_RANKING_PAYLOAD * 3);
+    if (direct && scoring <= 0) return refused('verified pricing for PI screening is unavailable.');
+    const worstCaseDkk = batches * scoring + wakePreflightDkk;
     const limitDkk = effectiveProactiveBudget(settings.monthlyBudgetDkk);
     const spentDkk = await options.proactive.spend.monthTotal(monthKey(new Date()));
     if (limitDkk <= 0 || !canRunWithinBudget(limitDkk, spentDkk, worstCaseDkk)) {

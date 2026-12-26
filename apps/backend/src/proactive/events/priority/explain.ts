@@ -110,6 +110,9 @@ function sentence(
       if (record.outcome === 'x:inbox_only') return 'The alert was saved to Inbox only.';
       return `${scored} It was part of a turn.`;
     case 'closed_other':
+      if (record.outcome === 'legacy effect needs reconciliation') {
+        return 'An earlier action may already have changed this source. Automatic retries stopped. Check the original record and the receipt in Chat. If work is missing, request only that change in Chat.';
+      }
       if (record.outcome === 'stale') return `${scored} ${staleSentence(record)}`;
       if (record.outcome === 'baseline') return 'It was already there when its source was first read, so it was recorded without a review.';
       return `${scored} It was closed with: ${record.outcome ?? 'no outcome'}.`;

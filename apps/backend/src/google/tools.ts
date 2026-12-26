@@ -1651,6 +1651,8 @@ export function createGoogleModule(
       sensitive: true,
       explainInvalidInput: (input) => explainDateTimes(input, ['startDateTime', 'endDateTime']),
       wakeRefusal: travelWakeRefusal,
+      // A rerun recognises the block it wrote and can finish a journey that was only partly written.
+      wakeRepeatable: true,
       receipt: {
         intent: (input) => `add ${about('travel block', input.summary)} to your calendar`,
         changed: (result, input) => {

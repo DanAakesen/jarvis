@@ -1,13 +1,14 @@
+import { jsonReservationDkk, servedModelName, settlementCeiling } from '../../core/usage-pricing.js';
 import { FOUNDRY_AGENT_SCOPE } from '../../core/chat-agent.js';
 import { readFoundryObject } from '../../core/managed-target-reader.js';
 import {
-  buildScorerPrompt, parseScorerOutput, SCORER_SYSTEM_PROMPT, scorerAnswerTokens, scorerWorstCaseDkk,
+  buildScorerPrompt, parseScorerOutput, SCORER_SYSTEM_PROMPT, scorerAnswerTokens, scorerInputBound,
 } from '../../proactive/events/priority/model-scorer.js';
-import type { PriorityScorer, ScorerAnswer, ScorerUsage } from '../../proactive/events/priority/types.js';
+import type { PriorityScorer, ScorerAnswer, ScorerUsage, ScoringRequest } from '../../proactive/events/priority/types.js';
 import { cancellable, InvalidModelOutput } from '../../proactive/model.js';
 import { normalizeFoundryProjectEndpoint } from '../../voice/realtime-protocol.js';
 import type { PiBrainSelection } from '../gateway.js';
-import { hasVerifiedPiPricing } from '../pricing.js';
+import { directRequestBoundDkk, hasVerifiedPiPricing, piUsageDetails, type PiUsage } from '../pricing.js';
 import { finalText, mayHaveBeenSent, refused, responseUsage, servedSelectedModel } from './direct.js';
 
 /**
@@ -39,41 +40,36 @@ export function createPiPriorityScorer(options: PiPriorityScorerOptions): PiPrio
     const underlying = selection?.underlyingModel;
     return selection && underlying && hasVerifiedPiPricing(underlying) ? { ...selection, underlying } : undefined;
   };
-  return {
-    consecutiveFailures: () => failures,
-    worstCaseDkk(count, context) {
-      const chosen = priced();
-      return chosen
-        ? scorerWorstCaseDkk(count, Buffer.byteLength(context), chosen.underlying, outputLimit(count, chosen.effort))
-        : 0;
-    },
-    async score({ context, inputs }, signal) {
+  const prepare = ({ context, inputs }: ScoringRequest) => {
+    const chosen = priced();
+    if (!chosen) return { amount: 0, score: async (): Promise<ScorerAnswer> => ({ scores: [], failure: 'unavailable' }) };
+    const limit = outputLimit(inputs.length, chosen.effort);
+    const body = JSON.stringify({
+      model: chosen.model,
+      input: [
+        { role: 'system', content: [{ type: 'input_text', text: SCORER_SYSTEM_PROMPT }] },
+        { role: 'user', content: [{ type: 'input_text', text: buildScorerPrompt(context, inputs) }] },
+      ],
+      text: { format: { type: 'json_object' } },
+      reasoning: { effort: chosen.effort },
+      max_output_tokens: limit,
+      store: false,
+    });
+    const amount = settlementCeiling(jsonReservationDkk(chosen.underlying, body, limit, true));
+    const score = async (signal: AbortSignal): Promise<ScorerAnswer> => {
       signal.throwIfAborted();
-      const chosen = priced();
-      if (!chosen) return { scores: [], failure: 'unavailable' };
       let usage: ScorerUsage | undefined;
-      const record = (tokens: { inputTokens: number; outputTokens: number }) => {
-        usage = { model: chosen.underlying, inputTokens: tokens.inputTokens, outputTokens: tokens.outputTokens };
+      const record = (tokens: PiUsage) => {
+        usage = { model: chosen.underlying, ...piUsageDetails(tokens), inputTokens: tokens.inputTokens, outputTokens: tokens.outputTokens };
       };
       const work = async (): Promise<ScorerAnswer> => {
-        const body = JSON.stringify({
-          model: chosen.model,
-          input: [
-            { role: 'system', content: [{ type: 'input_text', text: SCORER_SYSTEM_PROMPT }] },
-            { role: 'user', content: [{ type: 'input_text', text: buildScorerPrompt(context, inputs) }] },
-          ],
-          text: { format: { type: 'json_object' } },
-          reasoning: { effort: chosen.effort },
-          max_output_tokens: outputLimit(inputs.length, chosen.effort),
-          store: false,
-        });
         const token = await options.getToken(FOUNDRY_AGENT_SCOPE, signal);
         signal.throwIfAborted();
         if (typeof token !== 'string' || !token.trim() || /[\r\n]/u.test(token)) throw new Error('Token unavailable');
         // Unknown usage is never zero: from here on the request is charged unless the failure shows it was not billed.
         const estimate = (replyCharacters = 0) => ({
-          inputTokens: Math.ceil(Buffer.byteLength(body) / 3),
-          outputTokens: Math.max(scorerAnswerTokens(inputs.length), Math.ceil(replyCharacters / 3)),
+          inputTokens: Math.ceil(Buffer.byteLength(body) / 3), cachedTokens: 0, estimatedInput: true,
+          outputTokens: Math.min(limit, Math.max(scorerAnswerTokens(inputs.length), Math.ceil(replyCharacters / 3))),
         });
         record(estimate());
         let response: Response;
@@ -94,7 +90,11 @@ export function createPiPriorityScorer(options: PiPriorityScorerOptions): PiPrio
         const reply = await readFoundryObject(response, signal).catch(() => { throw new InvalidModelOutput(); });
         const output: readonly unknown[] = Array.isArray(reply.output) ? reply.output : [];
         record(responseUsage(reply.usage) ?? estimate(JSON.stringify(output).length));
-        if (reply.status !== 'completed' || !servedSelectedModel(chosen, reply.model) || refused(output)) throw new InvalidModelOutput();
+        const served = servedSelectedModel(chosen, reply.model);
+        if (!served && (typeof reply.model === 'string' || reply.status === 'completed')) {
+          usage = { ...usage!, model: servedModelName(reply.model, chosen.model), pricingUnverified: true };
+        }
+        if (reply.status !== 'completed' || !served || refused(output)) throw new InvalidModelOutput();
         let decoded: unknown;
         try { decoded = JSON.parse(finalText(output)); } catch { throw new InvalidModelOutput(); }
         return { scores: parseScorerOutput(decoded), usage: usage! };
@@ -104,14 +104,26 @@ export function createPiPriorityScorer(options: PiPriorityScorerOptions): PiPrio
         failures = answer.scores.length ? 0 : failures + 1;
         return answer;
       } catch (error) {
-        // A request already sent is recorded even when the deadline gave up on it.
-        if (!usage) signal.throwIfAborted();
+        // The estimate is installed immediately before fetch. A cancelled token wait
+        // cannot reach fetch, even if the token resolves after cancellation.
         failures += 1;
         return {
           scores: [], failure: error instanceof InvalidModelOutput ? 'invalid' : 'unavailable',
           ...(usage ? { usage } : {}),
         };
       }
+    };
+    return { amount, score };
+  };
+  return {
+    consecutiveFailures: () => failures,
+    worstCaseDkk(count, context) {
+      const chosen = priced();
+      return chosen ? settlementCeiling(directRequestBoundDkk(chosen.underlying, {
+        inputTokens: scorerInputBound(count, Buffer.byteLength(context)), outputTokens: outputLimit(count, chosen.effort),
+      })) : 0;
     },
+    prepare,
+    score: (request, signal) => prepare(request).score(signal),
   };
 }

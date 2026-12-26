@@ -36,6 +36,8 @@ export interface ConversationMessage {
 }
 
 export interface ProactiveConversationEvidence {
+  /** Immutable wake version for crash recovery. Assigned by the server only. */
+  readonly workKey?: string;
   readonly source: string;
   readonly ref: string | null;
   readonly identity: string | null;
@@ -46,9 +48,24 @@ export interface ProactiveConversationEvidence {
   readonly materialHash?: string | null;
 }
 
+/** A stored PI message that a new one may repeat. */
+export interface ToldProactiveMessage {
+  readonly messageId: string;
+  readonly runId: string;
+  readonly text: string;
+  readonly evidence: readonly ProactiveConversationEvidence[];
+}
+
+/** Whether Dan was already told what a new proactive message is about. Read and checked in the message's own transaction. */
+export interface ProactiveToldCheck {
+  /** Only messages with the same delivery hash are read. */
+  covers(messages: readonly ToldProactiveMessage[]): { readonly ids: readonly string[]; readonly text: string } | undefined;
+}
+
 export type AddProactiveMessageResult =
   | { readonly status: 'stored'; readonly message: ConversationMessage; readonly pushDeliveries?: number; readonly outreachId?: string }
-  | { readonly status: 'existing'; readonly message: ConversationMessage }
+  | { readonly status: 'existing'; readonly message: ConversationMessage; readonly evidence?: readonly ProactiveConversationEvidence[] }
+  | { readonly status: 'already_told'; readonly message: null; readonly earlier: { readonly ids: readonly string[]; readonly text: string } }
   | { readonly status: 'daily_limit'; readonly message: null; readonly limit?: number }
   | { readonly status: 'duplicate' | 'session_missing'; readonly message: null };
 
@@ -349,8 +366,12 @@ export interface ConversationStore {
     /** The stored message of the press, as `addMessage` returned it. */
     readonly requestMessageId: string;
   }): Promise<UndispatchedResult>;
+  /** Only a pending greeting review can be started. A started review is never blindly repeated. */
+  takeInboxReview?(owner: string, token: string, runId?: string): Promise<{ runId: string; trigger: 'scheduled' | 'catchup' } | undefined>;
+  finishInboxReview?(owner: string, token: string, runId: string, deferred?: boolean): Promise<void>;
   /** Atomically stores a proactive chat message and its durable continuation receipt. */
   addProactiveMessage?(input: {
+    readonly reviewAfter?: 'scheduled' | 'catchup';
     readonly signal?: AbortSignal;
     readonly sessionId: string;
     readonly text: string;
@@ -380,6 +401,8 @@ export interface ConversationStore {
     };
     /** The message is a receipt for an autonomous action: it does not count toward the daily proactive message limit. */
     readonly actionReceipt?: boolean;
+    /** Refuses a message about something Dan was already told, with status `covered`. */
+    readonly toldCheck?: ProactiveToldCheck;
     readonly at: Date;
     readonly dayStart: Date;
     readonly maxMessages: number;

@@ -9,7 +9,7 @@ import { createProactiveEventStore } from '../../database/proactive-event-store.
 import { createProactiveOutreachStore } from '../../database/proactive-outreach-store.js';
 import type { SystemPushOutcome, SystemPushRequest } from '../push-delivery.js';
 import type { ProactiveStore } from '../store.js';
-import type { ProactiveSource, ScheduledRunResult } from '../types.js';
+import type { ProactiveSource, RunClaim, ScheduledRunResult } from '../types.js';
 import { createNowCardChannel, createPushChannel } from './channels.js';
 import { createMemoryEventQueueStore } from './event-queue.js';
 import { createMemoryOutreachStore, type OutreachStore } from './outreach-store.js';
@@ -33,7 +33,7 @@ export interface EventConsumer {
   tick(signal: AbortSignal): Promise<unknown>;
   enabled?(signal: AbortSignal): Promise<boolean>;
   runScheduled?(
-    claim: { run: { id: string; slot: string | null; trigger: 'scheduled' | 'catchup' | 'manual' }; generation: number },
+    claim: RunClaim<{ id: string; slot: string | null; trigger: 'scheduled' | 'catchup' | 'manual' }>,
     signal?: AbortSignal,
   ): Promise<ScheduledRunResult>;
   deferScheduledSlot?(slot: string, now: Date): Promise<boolean>;
