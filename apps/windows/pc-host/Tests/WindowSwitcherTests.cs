@@ -2665,6 +2665,23 @@ public sealed partial class WindowSwitcherTests
         System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
 
     [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void Notepad_DifferentFocusOrSelectionDuringValueReadRefusesTheOriginalEditor(bool move, bool select)
+    {
+        var focusedControl = 1;
+        var selected = false;
+        var matched = WindowsUiAutomationProvider.MatchesEditor(HashOf("first"),
+            () => focusedControl == 1, () => !selected, () =>
+            {
+                if (move) focusedControl = 2;  // A second editor in the same foreground window.
+                selected = select;
+                return "first";
+            });
+        Assert.False(matched);
+    }
+
+    [Theory]
     [InlineData("first", false, true)]
     [InlineData("first ", false, false)]
     [InlineData("before first after", false, false)]

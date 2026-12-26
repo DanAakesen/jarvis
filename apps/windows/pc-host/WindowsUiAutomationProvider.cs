@@ -227,20 +227,35 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
     }
 
     // Do not read out the selected text. Only a collapsed range proves there is a caret.
+    private static bool HasCaret(AutomationElement element)
+    {
+        if (!element.TryGetCurrentPattern(TextPattern.Pattern, out var pattern)) return false;
+        var ranges = ((TextPattern)pattern).GetSelection();
+        return ranges.Length == 1 && ranges[0].CompareEndpoints(TextPatternRangeEndpoint.Start,
+            ranges[0], TextPatternRangeEndpoint.End) == 0;
+    }
+
     public bool HasSelection()
     {
         try
         {
             var focused = AutomationElement.FocusedElement;
-            if (focused is null || !focused.TryGetCurrentPattern(TextPattern.Pattern, out var pattern)) return true;
-            var ranges = ((TextPattern)pattern).GetSelection();
-            return ranges.Length != 1 || ranges[0].CompareEndpoints(TextPatternRangeEndpoint.Start,
-                ranges[0], TextPatternRangeEndpoint.End) != 0;
+            return focused is null || !HasCaret(focused);
         }
         catch (Exception ex) when (ex is InvalidOperationException or ElementNotAvailableException or COMException)
         {
             throw new UiAutomationRefusedException("stale");
         }
+    }
+
+    internal static bool MatchesEditor(string expectedHash, Func<bool> focused, Func<bool> caret, Func<string> read)
+    {
+        if (!focused() || !caret()) return false;
+        var text = read();
+        if (text.Length is 0 or > 4096) return false;
+        var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text));
+        return string.Equals(Convert.ToHexString(hash), expectedHash, StringComparison.OrdinalIgnoreCase) &&
+            caret() && focused();
     }
 
     // Compare the exact value SetValue would replace. Neither the value nor its digest leaves this process.
@@ -249,13 +264,11 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         try
         {
             if (control.NativeElement is not AutomationElement element ||
-                element.Current.ControlType != ControlType.Document || !element.Current.HasKeyboardFocus ||
+                element.Current.ControlType != ControlType.Document ||
                 !element.TryGetCurrentPattern(ValuePattern.Pattern, out var value) ||
-                ((ValuePattern)value).Current.IsReadOnly || HasSelection()) return false;
-            var text = ((ValuePattern)value).Current.Value;
-            if (text.Length is 0 or > 4096) return false;
-            var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text));
-            return string.Equals(Convert.ToHexString(hash), expectedHash, StringComparison.OrdinalIgnoreCase);
+                ((ValuePattern)value).Current.IsReadOnly) return false;
+            return MatchesEditor(expectedHash, () => element.Current.HasKeyboardFocus,
+                () => HasCaret(element), () => ((ValuePattern)value).Current.Value);
         }
         catch (Exception ex) when (ex is InvalidOperationException or ElementNotAvailableException or COMException)
         {
