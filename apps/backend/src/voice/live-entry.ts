@@ -171,7 +171,8 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * no `responseId`) and Dan stops just that one from either device with `jarvis.live.stop {target: {kind: 'retained_work', epoch, callId}}`,
  * at the epoch it started in, while other lookups, playback and a reconnect go on (a delegation stop, `speech` and a hangup never touch
  * it; `all_work` stops it together with the grant's other work: queued is `never_started`, dispatched is `unconfirmed`, across epochs).
- * The broker ends its own wait, withholds a late result (nothing is stored or voiced after it) and, only if the turn had
+ * A Stop during an answer insert leaves the completed lookup and its insert alone. It withholds speech and any storage retry.
+ * For a running lookup the broker ends its own wait, withholds a late result and, only if the turn had
  * been dispatched, calls the join's `stopRunningWork({callId}, tool)`; a turn still queued on the lane is never started and nothing is
  * cancelled for it. The entry wraps that one callback so it can only reach the typed turn it ran itself: it keeps a record (grant, epoch,
  * dispatched) of each typed turn it hands to the broker and forwards the cancel at most once, only for a record whose grant is still this
@@ -298,13 +299,15 @@ LiveTransportOptions,
    */
   readonly onLifecycle?: (event: LiveLifecycleEvent) => void;
   /** Awaited before a typed message of this call is saved, so what was said before it is in History first. */
+  /** Snapshot only. Never flush speech or start work after the grant ends. */
+  readonly pendingAnswers?: () => readonly Promise<unknown>[];
   readonly beforeTypedSave?: () => Promise<unknown>;
   /** Called once a typed turn's answer is in History, with the turn's `clientMessageId` and the answer's message id. */
   readonly typedAnswerStored?: (clientMessageId: string, messageId: string) => void;
   /** Called as a typed message of that epoch is accepted; the returned handle is told how its turn ended. */
   readonly typedMessageSent?: (epoch: number) => LiveTypedSend | undefined;
   /** Called once a typed answer is written, or queued, to that epoch's model as append `eventId`, before any later provider event. */
-  readonly typedAnswerHandedOff?: (epoch: number, eventId: string) => void;
+  readonly typedAnswerHandedOff?: (epoch: number, eventId: string, itemizedBooking?: true) => void;
 };
 
 export interface LiveEntryBindContext {
@@ -314,6 +317,8 @@ export interface LiveEntryBindContext {
   readonly grant: LiveCallGrant;
   /** Aborts when the entry ends, for any reason. */
   readonly signal: AbortSignal;
+  /** Storage only, for an accepted itemized answer reaching the queue head or retrying once. */
+  readonly canRetryBookingAnswer: (stopped?: () => boolean) => boolean;
   /**
    * The hooks for a spoken owner message. Call `acceptRequest()` when the request is accepted, before any await of its own storage,
    * and keep the opaque view for that request only. Where the join owner's storage CREATES Dan's message (never for one it found
@@ -431,8 +436,8 @@ export interface LiveEntryConnection {
 export interface LiveEntry {
   /** One parsed JSON object from the authenticated socket. */
   receive(frame: Readonly<Record<string, unknown>>): void;
-  /** The socket is gone: nothing more is sent, and the call ends. */
-  socketClosed(): void;
+  /** Ends the call synchronously. Keep revocation registered until the bounded answer drain finishes. */
+  socketClosed(): Promise<void>;
   /** Dan's owner session was revoked. */
   revoke(): void;
   /**
@@ -718,6 +723,13 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // The view taken when a typed frame arrived, for the one `persist` the broker calls synchronously inside that `receive`. It is
     // spent there, before any await, so it belongs to that request only and a later write can never reuse it.
     let accepting: { readonly id: string; readonly view: RequestView } | undefined;
+    let pendingAnswers: LiveEntryBindings['pendingAnswers'];
+    let captureBookingAnswers: LiveEntryBindings['captureBookingAnswers'];
+    const typedWrites = new Set<Promise<unknown>>();
+    // Set only while a deliberate End or hang-up drains writes already accepted by this grant.
+    let answerDrain: { readonly deadline: number; readonly done: Promise<void> } | undefined;
+    const canRetryBookingAnswer = (stopped?: () => boolean) =>
+      !stopped?.() && (!finished || (answerDrain !== undefined && clock.now() < answerDrain.deadline));
     let beforeTypedSave: LiveEntryBindings['beforeTypedSave'];
     let typedAnswerStored: LiveEntryBindings['typedAnswerStored'];
 
@@ -839,13 +851,21 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         log.warn({ outcome: 'grant_ended' }, 'voice.live_entry.typed_answer');
         throw new LiveTypedAnswerNotStored('grant_ended');
       }
-      const result = await saveTypedAnswer(store, {
+      const save = () => saveTypedAnswer(store, {
         owner: ownerKey,
         sessionId: reply.jarvisSessionId,
         requestMessageId: reply.messageId,
         text: reply.text,
         model: null,
       });
+      // A lost acknowledgement and a rejected insert look alike. Finish the same authorized
+      // owner/session/press write once, even during a deliberate close. Never restart the turn.
+      const write = save().catch(error => {
+        if (!reply.itemizedBooking || !canRetryBookingAnswer(reply.stopped)) throw error;
+        return save();
+      });
+      typedWrites.add(write);
+      const result = await write.finally(() => typedWrites.delete(write));
       if (result.status === 'stored') {
         typedAnswerStored?.(reply.clientMessageId, result.message.id);
         log.info({ outcome: 'stored' }, 'voice.live_entry.typed_answer');
@@ -889,11 +909,22 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       }
     };
 
-    const endConversation = async (): Promise<void> => {
+    const endConversation = async (reason: EndReason): Promise<void> => {
       if (!conversation) return;
       try {
-        const id = await conversation;
-        await store.endSession(id, { allowWallClockFallback: false });
+        // A replacement may need to enter before the old writer settles. Only a deliberate hang-up
+        // drains already-authorized saves. Finishing the grant never waits to close its sockets.
+        const pending = reason === 'end' || reason === 'hangup' ? [...typedWrites, ...(pendingAnswers?.() ?? [])] : [];
+        if (pending.length) {
+          const deadline = clock.now() + bounds.closeMs;
+          const done = new Promise<void>(resolve => {
+            const cancel = clock.after(bounds.closeMs, resolve);
+            void Promise.allSettled(pending).then(() => { cancel(); resolve(); });
+          });
+          answerDrain = { deadline, done };
+          try { await done; } finally { answerDrain = undefined; }
+        }
+        await store.endSession(await conversation, { allowWallClockFallback: false });
       } catch (error) {
         log.warn({ failure: safeFailure(error) }, 'voice.live_entry.conversation_end_failed');
       }
@@ -901,7 +932,13 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
 
     function finish(reason: EndReason, close?: { readonly code: number; readonly reason: string }): void {
       if (finished) return;
+      // The broker takes the same snapshot inside a validated hang-up before cancelling the delegation.
+      if (reason === 'end') captureBookingAnswers?.();
       finished = true;
+      // Register the drain before abort or close can synchronously re-enter socketClosed and drop revocation.
+      // Only a lost socket can leave this conversation open for the owner's return.
+      const retain = reason === 'socket' && own !== undefined && (readySent || returned);
+      teardown = retain || handedOver ? Promise.resolve() : endConversation(reason);
       // The grant's stop binding ends first, once and whatever ended the grant (replaced, revoked, End, failure, lost socket): nothing the
       // transport does while it closes can then be joined to a device receipt, a receipt after this is `not_stopped`, and Dan's stop of
       // its motion refuses. A reconnect of the same grant never reaches here, and the Windows app's own Stop is not this link's to end.
@@ -911,10 +948,6 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         log.warn({ where: 'stop_link', failure: safeFailure(error) }, 'voice.live_entry.error');
       }
       cancelReoffer?.();
-      // A lost socket is the one end that leaves the conversation for its owner to return to, and only once the client has learned its id
-      // (a `ready` went out, or it named the id itself). End, hangup, content, a replacement, a revocation, a shutdown and a failure never
-      // do.
-      const retain = reason === 'socket' && own !== undefined && (readySent || returned);
       // Before `abort`, which would discard the frames a return to this conversation may still need.
       visuals?.close(retain || (reason === 'replaced' && handedOver));
       abort.abort();
@@ -947,7 +980,6 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         } catch { /* the socket is already gone */ }
         try { connection.close(code, text); } catch { /* the socket is already gone */ }
       }
-      teardown = retain || handedOver ? Promise.resolve() : endConversation();
     }
 
     const fail = (error: unknown) => {
@@ -1214,6 +1246,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           store,
           grant: minted,
           signal: abort.signal,
+          canRetryBookingAnswer,
           acceptRequest,
           anchorRequest,
           request: connection.request,
@@ -1266,7 +1299,9 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             cancel(identity, tool, epoch);
           };
         }
-        const { observeProvider, onLifecycle: observeLifecycle, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, typedMessageSent, typedAnswerHandedOff, ...transportBindings } = bindings;
+        const { observeProvider, onLifecycle: observeLifecycle, pendingAnswers: pendingSpoken, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, typedMessageSent, typedAnswerHandedOff, ...transportBindings } = bindings;
+        pendingAnswers = pendingSpoken;
+        captureBookingAnswers = bindings.captureBookingAnswers;
         beforeTypedSave = saidFirst;
         typedAnswerStored = answerNamed;
         // Every provider event also reaches the typed input, which reads only transcript fragments, so a stored answer's reply-aloud append
@@ -1390,11 +1425,11 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         const answered: typeof answeredTurn = {
           ...answeredTurn,
           ...(visuals ? { visual: visuals.resolve, confirmVisual: visuals.confirm } : {}),
-          speak: (content, eventId) => {
+          speak: (content, eventId, itemizedBooking) => {
             const epoch = answeredTurn.epoch();
             const outcome = answeredTurn.speak(content, eventId);
             if (epoch !== undefined && (outcome === 'sent' || outcome === 'queued')) {
-              try { typedAnswerHandedOff?.(epoch, eventId); } catch (error) { log.warn({ where: 'typed_handed_off', failure: safeFailure(error) }, 'voice.live_entry.error'); }
+              try { typedAnswerHandedOff?.(epoch, eventId, itemizedBooking); } catch (error) { log.warn({ where: 'typed_handed_off', failure: safeFailure(error) }, 'voice.live_entry.error'); }
             }
             return outcome;
           },
@@ -1689,8 +1724,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       },
       socketClosed() {
         finish('socket');
+        return answerDrain?.done ?? Promise.resolve();
       },
       revoke() {
+        answerDrain = undefined;
         finish('revoked');
       },
       async shutdown(closerWaitMs) {
@@ -1707,6 +1744,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         await usageRecorder?.idle();
       },
       async replace(handover = false) {
+        answerDrain = undefined;
         handedOver = handover;
         finish('replaced');
         await teardown;
@@ -1831,9 +1869,13 @@ function registerLiveEntryRoute(app: LiveEntryApp, host: LiveEntryHost): void {
       }
       entry.receive(frame);
     });
+    let disconnected = false;
     const gone = () => {
-      unregisterSessionConnection();
-      entry.socketClosed();
+      if (disconnected) return;
+      disconnected = true;
+      // End closes the socket before its answer write settles. Sign-out can still revoke that
+      // write's retry until the drain ends. The provider's separate close never extends this wait.
+      void entry.socketClosed().finally(unregisterSessionConnection);
       // A closer the broker already runs for this call keeps the shutdown hook until Foundry answers or the close deadline passes.
       void entry.shutdown().finally(() => { app.shutdownConnections.delete(shutdown); });
     };

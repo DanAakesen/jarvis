@@ -124,6 +124,107 @@ const initialize = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo
 const live = () => new AbortController().signal;
 
 describe('PI MCP server', () => {
+  it.each([
+    ['read', 'preParsing'], ['action', 'preParsing'], ['read', 'preHandler'], ['action', 'preHandler'],
+  ] as const)('closes the inner %s request once if the turn expires in %s', async (effect, phase) => {
+    const deadline = new AbortController();
+    const execute = vi.fn(async () => ({ done: true }));
+    const name = 'probe_pending';
+    const { app, registry, tool, recorded } = setup([], {
+      tools: [{ ...probe, name, execution: { defaultEffect: effect }, execute }],
+    });
+    const responses: number[] = [];
+    app.addHook('preParsing', async (request, reply, payload) => {
+      if (request.url === `/tools/${name}`) {
+        reply.raw.on('finish', () => responses.push(reply.statusCode));
+        if (phase === 'preParsing') deadline.abort(new DOMException('Turn expired', 'TimeoutError'));
+      }
+      return payload;
+    });
+    app.addHook('preHandler', async request => {
+      if (request.url === `/tools/${name}` && phase === 'preHandler') deadline.abort();
+    });
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: deadline.signal });
+    grant.discovered.add(name);
+    const result = await tool('call_tool', { turn: grant.turn, name, arguments: { text: 'test' } });
+    expect(deadline.signal.aborted).toBe(true);
+    expect(result).toMatchObject({ status: 200, isError: true, body: { outcome: 'error' } });
+    expect(execute).not.toHaveBeenCalled();
+    expect(recorded).toEqual([]);
+    expect(responses).toEqual([408]);
+    expect(grant.writeOutcomes).toEqual([{ tool: name, effect, outcome: 'error', changed: false }]);
+    expect(grant.receipts).toEqual([]);
+  });
+
+  it('checks Stop again when confirmation returns to a queued phone write', async () => {
+    const stop = new AbortController();
+    const execute = vi.fn(async () => ({ saved: true }));
+    const name = 'probe_phone';
+    const { app, registry, tool } = setup([], { tools: [{ ...probe, name, execution: { defaultEffect: 'action' }, execute }] });
+    const confirm = vi.fn(async () => { stop.abort(); });
+    app.phoneSessionStore = { isActive: async () => true } as never;
+    app.ownerInteractions = { requestConfirmation: confirm } as never;
+    const responses: number[] = [];
+    // Exercise the phone wrapper on the same in-process route, with the turn signal supplied by the door.
+    app.addHook('preHandler', async (request, reply) => {
+      if (request.url !== `/tools/${name}`) return;
+      request.headers['x-jarvis-phone-session-id'] = '8';
+      reply.raw.on('finish', () => responses.push(reply.statusCode));
+    });
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: stop.signal });
+    grant.discovered.add(name);
+    const result = await tool('call_tool', { turn: grant.turn, name, arguments: { text: 'test' } });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(execute).not.toHaveBeenCalled();
+    expect(responses).toEqual([200]);
+    expect(result).toMatchObject({ status: 200, isError: false, body: { outcome: 'refused', result: { refused: 'Turn ended before dispatch' } } });
+    expect(grant.writeOutcomes).toEqual([{ tool: name, effect: 'action', outcome: 'refused', changed: false }]);
+  });
+
+  it.each(['confirmed', 'uncertain'] as const)('keeps a %s write outcome if Stop follows dispatch', async outcome => {
+    const stop = new AbortController();
+    const name = 'probe_save';
+    const execute = vi.fn(async () => {
+      stop.abort();
+      if (outcome === 'uncertain') throw new ToolFailure('No acknowledgement.', { outcomeUnknown: true });
+      return { saved: true };
+    });
+    const { registry, tool, recorded } = setup([], { tools: [{
+      ...probe, name, execution: { defaultEffect: 'action' }, execute,
+      receipt: { intent: () => 'save the note', changed: result => result.saved ? 'I saved the note.' : undefined },
+    }] });
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: stop.signal });
+    grant.discovered.add(name);
+    const result = await tool('call_tool', { turn: grant.turn, name, arguments: { text: 'test' } });
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(recorded).toHaveLength(1);
+    expect(result.status).toBe(200);
+    if (outcome === 'confirmed') {
+      expect(result.body).toMatchObject({ outcome: 'ok', result: { saved: true } });
+      expect(grant.writeOutcomes).toEqual([{ tool: name, effect: 'action', outcome: 'ok', changed: true }]);
+      expect(grant.receipts).toMatchObject([{ action: true, confirmation: 'I saved the note.' }]);
+    } else {
+      expect(result.body).toMatchObject({ outcome: 'error', result: { outcomeUnknown: true } });
+      expect(grant.writeOutcomes).toEqual([{ tool: name, effect: 'action', outcome: 'error', changed: false, outcomeUnknown: true }]);
+      expect(grant.receipts).toMatchObject([{ action: true, unresolved: expect.anything() }]);
+    }
+  });
+
+  it.each([['pc_probe', true], ['probe_pending', false]] as const)(
+    'keeps in-flight turn cancellation scoped to screen controls (%s)', async (name, cancelled) => {
+      const deadline = new AbortController();
+      const execute = vi.fn<JarvisTool['execute']>(async (_input, _request, signal) => {
+        deadline.abort();
+        return { cancelled: signal.aborted };
+      });
+      const { registry, tool } = setup([], { tools: [{ ...probe, name, execution: { defaultEffect: 'read' }, execute }] });
+      const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: deadline.signal });
+      grant.discovered.add(name);
+      const result = await tool('call_tool', { turn: grant.turn, name, arguments: { text: 'test' } });
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(result.body).toMatchObject({ outcome: 'ok', result: { cancelled } });
+    });
+
   it('discovers the SQL PI note reader in interactive turns and wakes', async () => {
     const area = { list: async () => [], read: async () => null };
     const { registry, tool } = setup([], {

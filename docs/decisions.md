@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-26 · Keep Calendar results with the original request ([#2838](https://github.com/DanAakesen/jarvis/pull/2838))
+
+Chat, Voice and History use itemized booking receipts. Keep confirmed, failed, uncertain and untouched entries separate. Recover a missing answer from the receipt without repeating a booking. An unrelated or unidentified voice transcript cannot confirm an action.
+
+End lets an answer already in progress finish within its deadline. Stop withdraws pending speech and further answer storage and prevents remaining inserts. Preserve the actual outcome of a dispatched write. Independent synthetic tests covered both orders of speech and Stop. Verify provider outcomes and History on each device separately.
+
 ### 2026-12-26 · Report cancelled and stale checks consistently ([#2837](https://github.com/DanAakesen/jarvis/pull/2837))
 
 Factory, `pr_get` and `checks_list` share one classification. Count cancelled and stale checks as failures. Preserve skipped and neutral conclusions without counting either as passed. Report uncertainty for incomplete evidence. Leave untrusted names out of spoken and text summaries and retain structured names and IDs for log lookup.

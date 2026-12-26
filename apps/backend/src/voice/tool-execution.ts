@@ -83,7 +83,7 @@ export function voiceTurnOrigin(
 // What a tool body decides; execute() puts the request's identity on it.
 type Outcome = Omit<VoiceToolOutputSettlement, 'identity'> | typeof abandoned;
 
-const output = (value: VoiceToolOutput, visualAnswer = false): Outcome => ({
+const output = (value: VoiceToolOutput, visualAnswer = false): Omit<VoiceToolOutputSettlement, 'identity'> => ({
   kind: 'output',
   output: value,
   visualAnswer,
@@ -730,14 +730,20 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // every other failure goes out as a failure with its words as they are.
       const recovered = (result.outcome === 'failed' || result.outcome === 'timeout') && result.answeredFromResult === true &&
         (result.reply ?? '').trim() !== '' && draftCommitOutcome === undefined && !result.writeReceipts?.length;
-      return output({
-        ok: result.outcome === 'ok' || recovered,
-        outcome: recovered ? 'ok' : result.outcome,
+      // PI can complete successfully even when some or all appointments remain unconfirmed.
+      const outcome = recovered ? 'ok' : result.itemizedBooking && result.outcome === 'ok' ? 'failed' : result.outcome;
+      const settlement = output({
+        ok: outcome === 'ok',
+        outcome,
         ...(result.visualShown ? { visual: 'shown' } : { answer: result.reply }),
         ...(launchProblem ? { appLaunchProblem: launchProblem } : {}),
         ...(draftCommitOutcome ? { draftCommitOutcome } : {}),
-        ...(draftCommitOutcome === 'uncertain' ? { uncertainEffect: true, doNotRetry: true } : {}),
+        ...(draftCommitOutcome === 'uncertain' || result.retainedResult === 'mixed_change' || result.retainedResult === 'unverified_booking'
+          ? { uncertainEffect: true, doNotRetry: true }
+          : result.retainedResult === 'partial_change' || result.retainedResult === 'failed_booking' ? { doNotRetry: true } : {}),
       }, result.visualShown === true && result.outcome === 'ok' && !launchProblem);
+      return result.retainedResult && draftCommitOutcome === undefined && !result.visualShown
+        ? { ...settlement, retainedResult: result.retainedResult, ...(result.itemizedBooking ? { itemizedBooking: true } : {}) } : settlement;
     } finally {
       signal.removeEventListener('abort', stopPiTurn);
       if (draftCommitToken && !draftCommitSettled) {

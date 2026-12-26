@@ -238,6 +238,7 @@ export function readVerifiedCalendarIdentity(event: unknown): NativeResultCalend
 }
 
 function calendarFallbackSpec(
+  kind: 'calendar' | 'calendar-schedule',
   summary: { readonly title: string; readonly sourceLabel?: string; readonly items: readonly CalendarFallbackItem[] } | undefined,
   eventCount: number,
   incompleteReason?: string,
@@ -257,7 +258,10 @@ function calendarFallbackSpec(
     ? items
     : [{ title: eventCount === 1 ? '1 calendar event' : `${eventCount} calendar events` }];
   const shownText = listItems.slice(0, 3).map((item) => item.description ? `${item.title} (${item.description})` : item.title).join('; ');
-  const summaryText = cleanText(incompleteReason ? `${incompleteReason} ${shownText}` : shownText, 1_000) || title;
+  // A booking card displays its reason alongside this summary. Keep the summary useful on its own
+  // without repeating the retry warning. Schedule summaries still need their specific coverage gap.
+  const prefix = !incompleteReason ? '' : kind === 'calendar' ? 'Confirmed events include ' : incompleteReason + ' ';
+  const summaryText = cleanText(prefix + shownText, 1_000) || title;
   return {
     title,
     summary: summaryText,
@@ -304,6 +308,7 @@ export function stageVerifiedCalendarEvents(
     calendarEntries: normalized.entries,
     exactIndexAlignment,
     fallback: calendarFallbackSpec(
+      'calendar',
       { title, sourceLabel, items: normalized.entries.map((entry) => entry.item) },
       normalized.entries.length,
       options.incompleteReason,
@@ -476,6 +481,7 @@ function buildSchedule(
     entries: kept,
     options: resolved,
     fallback: calendarFallbackSpec(
+      'calendar-schedule',
       { title: cleanText(options.title, 200) || 'Calendar', items: kept.map((entry) => entry.item) },
       kept.length,
       incompleteReason,
@@ -885,6 +891,7 @@ export class NativeResultBuffer {
           candidate.calendarEntries = remainingEntries;
           candidate.payload = { kind: 'calendar', events: remainingEntries.map((item) => item.identity) };
           candidate.fallback = calendarFallbackSpec(
+            'calendar',
             {
               title: candidate.calendarTitle ?? 'Calendar',
               ...(candidate.calendarSourceLabel ? { sourceLabel: candidate.calendarSourceLabel } : {}),

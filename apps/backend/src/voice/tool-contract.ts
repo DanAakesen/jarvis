@@ -1,3 +1,4 @@
+import type { RetainedResult } from '../pi/tool-telling.js';
 import type { VisualContext } from '../core/visual-context.js';
 import type { MailSnapshot } from '../google/mail-selection.js';
 import type { BriefingTurn } from '../home/briefing.js';
@@ -113,6 +114,10 @@ export interface VoiceToolRun {
    * keeps that decision (its audio epoch) apart, so a cut-off answer does not discard a lookup still running.
    */
   isCurrent(): boolean;
+  /** Live can receive Stop for this exact call after its work settled, while its answer is still saving. */
+  replyStopped?(): boolean;
+  /** Reuse the saved typed press's own writer if Live ends before the model returns its booking result. */
+  keepTypedBooking?(text: string): Promise<void>;
   /** Called exactly where an effect may first exist, so an interruption after it is reported as uncertain, never as "not started". */
   dispatched(): void;
   /** A control call is going on to PI, so the host may treat it as a lookup from here: stoppable and not cut by talking over Jarvis. */
@@ -146,6 +151,10 @@ export interface VoiceToolOutputSettlement {
   readonly output: VoiceToolOutput;
   /** A visual on Dan's screen was the whole answer, so the model has nothing to say. */
   readonly visualAnswer: boolean;
+  /** Internal evidence for History. Never part of the output sent to the model. */
+  readonly retainedResult?: RetainedResult;
+  /** Server-side evidence that the answer was built from a partially completed booking, independent of provider speech. */
+  readonly itemizedBooking?: true;
   /** Set only on a control call that did nothing and is owed to PI; `handOffToPi` consumes it, so no adapter sends it. */
   readonly handOff?: typeof VOICE_TOOL_ASK_JARVIS;
 }
