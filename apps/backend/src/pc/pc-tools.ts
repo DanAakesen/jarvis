@@ -28,34 +28,50 @@ import {
   isSafeKeySequence,
   type KeySequence,
 } from '../core/keyboard-actions.js';
+import { PcInputLedger, interruptedInput, unverifiedInput } from './input-ledger.js';
 import {
+  captureText,
   checkPcActGoal,
   describePcActStop,
+  hasMultipleValues,
   hasQuotedText,
   isObservedApplication,
   newDocumentWrite,
+  maxGoalLength,
+  sensitiveGoal,
+  validControlShape,
+  notActed,
+  readWindowText,
   runPcAct,
+  refusedOwnerIntent,
+  staleControl,
   UnconfirmedInput,
+  writeRequest,
   type PcActBridge,
   type PcActStepReached,
   type PcActStop,
   type PcActOptions,
   type PcActPlanner,
+  type PcActResult,
   type PcActVisionModel,
 } from './pc-act.js';
+import { runVisionAct, type PcPointModel } from './vision-act.js';
 
 export const DEFAULT_STARTUP_GRACE_MS = 2 * 60_000;
 export const pcNotOriginComputer = 'Jarvis could not confirm that the connected PC is the computer this request came from, so nothing was sent.';
 const controlActions = new Set<PcCommand['name']>([
   'open_url', 'open_app', 'close_app', 'open_folder', 'focus_window', 'uia_act', 'browser_act', 'media',
-  'window_capture', 'click_point', 'scroll_point', 'open_file', 'clipboard_write',
+  'window_capture', 'window_text', 'click_point', 'scroll_point', 'open_file', 'clipboard_write',
 ]);
 const mediaActions = ['play_pause', 'next', 'previous', 'volume_up', 'volume_down', 'mute'] as const;
 const observationNotFound = 'The foreground Windows app or requested control was not found.';
 // The process name of the installed Jarvis app, as its snapshots report it.
 const jarvisApplication = 'jarvis';
+// The plain-text editor whose writes go to a new tab, so nothing Dan already has is changed.
+const noteEditor = 'Notepad';
 const jarvisInFront = 'Jarvis itself is the window in front, so nothing was clicked or typed in it. Switch to the window Dan means with pc_open target window first; if it is unclear which, ask him. Name Jarvis there only if he means Jarvis.';
 const captureNotFound = 'The foreground Windows window is unavailable.';
+const captureBlocked = 'Screen capture or visual control is blocked while a sensitive field is focused.';
 const unconfirmedOpen = 'The page, app or window this request opened was not confirmed in front, so nothing was clicked or typed. For a website use browser_do; otherwise switch to it with pc_open target window first.';
 const overtakenRequest = 'A later request has since used the PC, so nothing was clicked or typed for this one. If you know which window Dan meant, switch to it with pc_open target window first; otherwise tell him.';
 const overtakenRun = 'A later request has since used the PC, so Jarvis stopped before another step. Check what was already done before continuing.';
@@ -65,12 +81,22 @@ const appWindowMoved = (app: string): string =>
   `Jarvis could not confirm that the window this request opened is in front, so it stopped. pc_open target window with value "${app}" returns to that same window; check it before continuing.`;
 const startedWindowMoved = 'Jarvis could not confirm that the window this task started in is in front, so it stopped. Check it before continuing.';
 const carriedWindowMoved = 'Jarvis could not confirm that the window it last used for Dan is in front, so nothing was clicked or typed. If he means another window, switch to it with pc_open target window first; otherwise ask him.';
+const takenOver = 'Dan moved to another window while this ran, so nothing was clicked or typed. Tell him, and ask which window he means if it is unclear.';
+const notepadHoldsText = 'That Notepad tab already holds text, so nothing was typed or replaced. Open a new empty tab and write there.';
 const applicationChanged = 'The foreground Windows application changed. Observe it again before acting.';
 const tabChanged = 'The page this task started on is no longer showing, so Jarvis stopped. Check it before continuing.';
 const unprovenWindow = 'This PC app did not identify the window, so Jarvis stopped before another step. Updating the Jarvis Windows app may help.';
 const unprovenTab = 'Jarvis cannot tell which Chrome tab is in front, so it stopped before another step.';
 const documentMoved = 'The window now shows another tab or document than the one Jarvis was using for Dan, or it cannot be verified, so nothing was clicked or typed. If he means what is showing now, switch to that window with pc_open target window first; otherwise ask him.';
 const unconfirmedInput = 'The PC did not confirm an input, so it may or may not have happened.';
+// Stops because the target is no longer what Jarvis was working in. Each has its own way back, so they alone do not
+// leave the turn's sent input unverified.
+const targetStops = new Set([
+  observationNotFound, captureNotFound, openedWindowMoved, startedWindowMoved, carriedWindowMoved, takenOver,
+  overtakenRequest, overtakenRun, applicationChanged, tabChanged, unprovenWindow, unprovenTab, documentMoved,
+  staleControl,
+]);
+const documentMismatch = 'The new document does not show exactly the requested text. Check it before trying again.';
 const codexMoved = 'Codex is no longer in front, so Jarvis stopped. Check Codex before sending the prompt again.';
 // The PC matches app names loosely, so only the name in its receipt says that this is Codex.
 const codexAppName = /^(?:openai )?codex(?: \((?:beta|preview)\))?$/iu;
@@ -127,10 +153,14 @@ const forgottenOpen = 'Jarvis no longer knows which window this request opened, 
 // `overtaken`: asked at the moment of use, true once a later request has had the PC.
 // `opening`: this turn's latest open. `after`: the opens of earlier requests still at work, latest first, which input
 // goes after unless this turn opens something itself. `onCall`: told of each PC call. `wrote`: no more text is typed
-// into that app's other windows, where typing replaces what is there.
+// into that app's other windows, where typing replaces what is there. `unconfirmed`: an action in an app may not
+// have done what was asked, so the turn's answer must not read as done.
 export type PcTurn = {
   target?: TurnTarget; used?: PcWindowUse; acted?: true; overtaken?: () => boolean; wrote?: PcWritten;
-  opening?: PcOpening; after?: readonly Promise<PcOpening | undefined>[]; onCall?: () => void;
+  opening?: PcOpening; after?: readonly Promise<PcOpening | undefined>[]; onCall?: () => void; unconfirmed?: true;
+  /** Factual PC outcome shared across all entry points. A verified correction replaces a refusal. */
+  refusal?: string;
+  unverifiedResult?: string;
 };
 // `verified`: what the open proved it landed on, if anything. `refused`: nothing opened. `newDocumentOf`: the app it
 // asked for a new document, which never hands input to an earlier window.
@@ -144,6 +174,8 @@ const isPinned = (target: { windowId?: string | undefined; document?: PcDocument
   target?.windowId !== undefined || (target?.document !== undefined && 'tabId' in target.document);
 /** Where a direct control call records the window its PC action used. */
 export const pcUsedWindow = new AsyncLocalStorage<PcWindowUse>();
+// What the request a PC command belongs to has sent, so every tool and input path of it shares one record.
+const pcLedger = new AsyncLocalStorage<PcInputLedger>();
 /** Every tool that works on the PC or in a Jarvis browser calls this first, so it cannot leave an older use standing. */
 export function startPcUse(): void {
   const turn = pcTurn.getStore();
@@ -216,7 +248,9 @@ export type PcCommand =
   | { name: 'open_folder'; arguments: { relativePath: string } }
   | { name: 'open_file'; arguments: { relativePath: string } }
   | { name: 'active_window'; arguments: Record<string, never> }
-  | { name: 'focus_window'; arguments: { title: string } | { windowId: string } }
+  // `from` is the Jarvis window Dan asked from; the PC refuses once he has moved on from it.
+  | { name: 'previous_window'; arguments: { from: string } }
+  | { name: 'focus_window'; arguments: { title: string } | { windowId: string; from?: string } }
   | { name: 'uia_snapshot'; arguments: Record<string, never> | { windowId: string } }
   | {
     name: 'uia_act';
@@ -227,6 +261,8 @@ export type PcCommand =
       action: 'click' | 'type' | 'scroll_up' | 'scroll_down';
       confirmed?: boolean;
       text?: string;
+      replace?: true;
+      expectedValueHash?: string;
       }
 
       | {
@@ -242,10 +278,11 @@ export type PcCommand =
         text: string;
       };
   }
-  | { name: 'window_capture'; arguments: Record<string, never> | { windowId: string } }
+  | { name: 'window_capture'; arguments: { windowId?: string; withText?: true } }
+  | { name: 'window_text'; arguments: Record<string, never> | { windowId: string } }
   | {
     name: 'click_point';
-    arguments: { snapshotId: string; x: number; y: number; confirmed: boolean };
+    arguments: { snapshotId: string; x: number; y: number; confirmed: boolean; expectedLabel?: string };
   }
   | {
     name: 'scroll_point';
@@ -351,6 +388,8 @@ export interface PcModuleOptions {
   readonly onStatusError?: (error: unknown) => void;
   readonly pcActPlanner?: PcActPlanner;
   readonly pcActVisionModel?: PcActVisionModel;
+  /** Enables the direct loop: one click from each fresh picture of the target window. */
+  readonly pcPointModel?: PcPointModel;
   readonly onPcActStep?: PcActOptions['onStep'];
   readonly onPcActStop?: (stop: PcActStop) => void;
   readonly runRequested?: <T>(
@@ -456,6 +495,8 @@ export class PcDispatcher {
       outcome = 'ok';
       return result;
     } catch (error) {
+      // Nothing can say whether unanswered input happened, so this request sends no more.
+      if (sendsInput(command) && !scrolls(command) && !notActed(error)) pcLedger.getStore()?.seal();
       outcome = error instanceof ToolRefusal ? 'refused' : 'error';
       throw error;
     } finally {
@@ -474,13 +515,31 @@ export class PcDispatcher {
     if (windowsUnboundTurn.getStore() || (origin && !this.desktop?.isOriginHost(origin))) {
       throw new ToolRefusal(this.desktop?.connected || this.legacy?.connected ? pcNotOriginComputer : pcNotOpen);
     }
+    const ledger = pcLedger.getStore();
+    // Once Dan has taken over nothing more acts on his PC, and input that could not be verified is the last sent.
+    if (ledger?.interrupted && actsOnPc(command)) throw new ToolRefusal(`${interruptedInput} Tell Dan.`);
+    if (ledger?.sealed && sendsInput(command)) throw new ToolRefusal(unverifiedInput);
     if (host === 'bridge') return this.legacy!.execute(command, signal);
     if (host !== 'desktop') {
       throw new ToolRefusal(this.desktop?.connected ? 'This version of Jarvis on the PC cannot do that yet.' : pcNotOpen);
     }
     const desktop = this.desktop!;
     if (desktop.controlPaused && controlActions.has(command.name)) throw new ToolRefusal(pcPaused);
-    return readPcReply(command, await desktop.request(command.name, command.arguments, signal));
+    // Either can move the front window itself, so an unfinished run no longer holds the next one to its window.
+    if (ledger && (command.name === 'close_app' ||
+        (command.name === 'browser_act' && command.arguments.action !== 'wait'))) ledger.runWindow = undefined;
+    const reply = await desktop.request(
+      command.name, command.arguments, signal, actsOnPc(command) ? ledger?.userInputSince : undefined);
+    if (isRecord(reply)) {
+      if (typeof reply.userInput === 'number' && Number.isSafeInteger(reply.userInput) && reply.userInput >= 0)
+        ledger?.observeUserInput(reply.userInput);
+      else if (ledger?.userInputSince !== undefined ||
+          (command.name === 'window_capture' && command.arguments.withText && reply.type === 'result')) ledger?.stop();
+      if (reply.error === 'user_input' || reply.error === 'taken') ledger?.stop();
+      // The PC's general failure may follow input that already went out.
+      if (reply.error === 'failed' && sendsInput(command) && !scrolls(command)) ledger?.seal();
+    }
+    return readPcReply(command, reply);
   }
 
   private statusChanged(): void {
@@ -503,6 +562,19 @@ export class PcDispatcher {
   }
 }
 
+/** Reading the window does nothing on the PC; every other control command does. */
+const actsOnPc = (command: PcCommand): boolean =>
+  controlActions.has(command.name) && command.name !== 'window_capture' && command.name !== 'window_text';
+
+/** Presses, types or changes something in an app. Opening or switching to one is not counted. */
+const sendsInput = (command: PcCommand): boolean =>
+  ['uia_act', 'media', 'close_app', 'click_point', 'scroll_point'].includes(command.name) ||
+  (command.name === 'browser_act' && command.arguments.action !== 'wait');
+
+const scrolls = (command: PcCommand): boolean => command.name === 'scroll_point' ||
+  ((command.name === 'uia_act' || command.name === 'browser_act') &&
+    ['scroll', 'scroll_up', 'scroll_down'].includes(command.arguments.action));
+
 /** Typing keys or text into Chrome's focused field: the PC's `blocked` answer then has two possible causes. */
 function isKeyboardCommand(command: PcCommand): boolean {
   return command.name === 'browser_act' &&
@@ -515,6 +587,8 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
   if (!isRecord(response)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
   if (response.type === 'error') {
     const error = response.error;
+    if (error === 'not_allowed' && command.name === 'window_capture' && command.arguments.withText)
+      throw new ToolRefusal('Update the Jarvis Windows app for paired picture and text capture, then retry. Nothing was clicked.');
     if (error === 'not_allowed') throw new ToolRefusal(pcRefused);
     if (error === 'browser_off') throw new ToolRefusal('Chrome automation is off in the Jarvis app settings on the PC.');
     if (error === 'paused') throw new ToolRefusal(pcPaused);
@@ -524,18 +598,22 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
     if (error === 'blocked') throw new ToolRefusal(
       name === 'uia_act'
         ? 'That Windows control is sensitive or unsupported; no action was performed.'
-        : name === 'window_capture' || name === 'click_point' || name === 'scroll_point'
-          ? 'Screen capture or visual control is blocked while a sensitive field is focused.'
+        : name === 'window_capture' || name === 'window_text' || name === 'click_point' || name === 'scroll_point'
+          ? captureBlocked
           : isKeyboardCommand(command)
             ? 'Nothing was typed or pressed: Chrome has to be the window in front, and the focused field must not be a sensitive one.'
             : 'Typing into a password, payment-card, one-time-code, or other sensitive field is blocked.',
     );
     if (error === 'stale') throw new ToolRefusal(
       name.startsWith('uia_') || name === 'click_point' || name === 'scroll_point'
-        ? 'That Windows control is stale. Take a new snapshot before acting.'
+        ? staleControl
         : 'That browser element is stale. Take a new snapshot before acting.',
     );
     if (error === 'covered') throw new ToolRefusal('That browser element is covered by another page element; it was not activated.');
+    if (error === 'taken') throw new ToolRefusal(takenOver);
+    // Dan used his mouse or keyboard after this request began, so the PC did not act.
+    if (error === 'user_input') throw new ToolRefusal(interruptedInput);
+    if (error === 'has_text') throw new ToolRefusal(notepadHoldsText);
     if (error === 'not_found' && name.startsWith('browser_')) throw new ToolRefusal('Chrome or the requested local tab is unavailable.');
     if (error === 'not_found' && name === 'close_app') throw new ToolRefusal('No open window of that app was found; nothing was closed.');
     if (error === 'not_found' && name === 'open_app') throw new ToolRefusal('No installed app matched that name; nothing was launched.');
@@ -545,32 +623,84 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
       mayHaveHappened,
     );
     if (error === 'not_found') throw new ToolRefusal(
-      name === 'window_capture'
+      name === 'window_capture' || name === 'window_text'
         ? captureNotFound
         : name.startsWith('uia_')
           ? observationNotFound
           : 'The requested app, folder, or window was not found.',
     );
+    // The desktop host also answers this when something failed after its click or keys went out.
+    if (name === 'uia_act' || name === 'click_point' || name === 'scroll_point') {
+      throw new ToolFailure(
+        'The PC could not complete that command, so it may or may not have happened.', mayHaveHappened,
+      );
+    }
     throw new ToolFailure(pcCommandFailed);
   }
   if (response.type !== 'result' || !validResult(name, response.result)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
+  // The PC read its new document back after the write, and it does not show the text.
+  if (name === 'uia_act' && response.result.written === false) throw new ToolFailure(documentMismatch, mayHaveHappened);
   return response.result;
 }
 
 export function createPcModule(options: PcModuleOptions = {}): PcModule {
   const pc = new PcDispatcher(options);
+  // What each request has sent to the PC, so no later call in it sends the same thing again.
+  const turnLedgers = new Map<string, PcInputLedger>();
+  const ledgerOf = (turn: string): PcInputLedger => {
+    const ledger = turnLedgers.get(turn) ?? new PcInputLedger();
+    turnLedgers.set(turn, ledger);
+    if (turnLedgers.size > maxTurnTargets) turnLedgers.delete(turnLedgers.keys().next().value!);
+    return ledger;
+  };
   const bound = <T extends BackendModule['tools'][number]>(tool: T): T => ({
     ...tool,
     execute: (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
       if (!options.desktop) pc.bind(request.server.workspaceCommands.desktopPc);
       startPcUse();
-      const run = () => pcActionScope()(() => tool.execute(input, request, signal));
+      const turnId = currentConfirmationTurn();
+      const ledger = turnId ? ledgerOf(turnId) : new PcInputLedger();
+      const run = () => pcLedger.run(ledger, () => pcActionScope()(() => tool.execute(input, request, signal)));
       // Nothing of this turn works on the PC before the apps it launched have their receipts.
       const launched = turnAppLaunches(request.server?.toolCallStore ?? undefined);
-      return launched.length
+      const execute = () => launched.length
         ? untilAborted(Promise.all(launched.map((launch) => launch.settled)), signal)
           .then(() => afterAppLaunches(launched, run))
         : run();
+      const turn = pcTurn.getStore();
+      if (tool.name !== 'pc_act') return execute();
+      // This boundary also sees a refusal before observation, including a lost host, focus or input counter.
+      // Serialize this turn's proposals so a concurrent retry cannot pass an unresolved owner decision.
+      const invoke = ledger.runAction(async () => {
+        signal.throwIfAborted();
+        if (ledger.actions.refused) throw new ToolRefusal(refusedOwnerIntent);
+        return execute();
+      });
+      if (!turn) return invoke;
+      return invoke.then(result => {
+        if (ledger.outstanding && !ledger.sealed) {
+          turn.unconfirmed = true;
+          turn.unverifiedResult = ledger.outstanding;
+        } else if (isRecord(result) && result.status === 'completed' && !ledger.sealed) {
+          delete turn.refusal;
+          if (!turn.acted || !turn.unverifiedResult || ledger.hasClicks || result.textEntered === true) {
+            delete turn.unconfirmed;
+            delete turn.unverifiedResult;
+          }
+        }
+        return result;
+      }, (error: unknown) => {
+        const reason = error instanceof ToolRefusal || error instanceof ToolFailure
+          ? error.message : 'Jarvis could not complete the PC request.';
+        if (ledger.outstanding || ledger.sealed || (error instanceof ToolFailure && error.outcomeUnknown)) {
+          turn.unconfirmed = true;
+          turn.unverifiedResult ??= ledger.outstanding ?? reason;
+        } else if (!turn.acted || !ledger.history().length) {
+          // A successful open is not evidence that the action inside that window happened.
+          turn.refusal = reason;
+        }
+        throw error;
+      });
     },
   });
   const targets = createTurnTargets();
@@ -1042,13 +1172,18 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
         description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Control any foreground Windows app with one Jev decision per fresh snapshot. Sparse UI Automation trees use transient visual targets for clicks or scrolling, never typing; UI Automation typing is limited to explicit quoted, non-sensitive values. Text of several lines can only go into a new, empty document opened with newDocument, which takes one write: put all of it in one quoted value, one item per line, in one call. Website tasks use Chrome through browser_do, never Edge. Execute requested actions without another approval.',
         inputSchema: {
           type: 'object',
-          properties: { goal: { type: 'string', minLength: 1, maxLength: 4_000 } },
+          properties: {
+            goal: { type: 'string', minLength: 1, maxLength: 4_000 },
+            replaceText: { type: 'boolean', description: 'True only when Dan explicitly asked to replace text already there.' },
+          },
           required: ['goal'],
           additionalProperties: false,
         },
         reflexSafe: true,
         sensitive: true,
-        execute: async (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
+        execute: async function actOnPc(
+          input: unknown, request: FastifyRequest, signal: AbortSignal, newTab = false,
+        ): Promise<unknown> {
           const use = holdUse();
           inheritDocument();
           await followOpen(use, signal);
@@ -1060,24 +1195,32 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           }
           const lacked = lackedApp(target);
           const turnId = currentConfirmationTurn();
+          // Not even a window is brought back to the front once Dan has taken over this request.
+          if (turnId && turnLedgers.get(turnId)?.interrupted) throw new ToolRefusal(`${interruptedInput} Tell Dan.`);
           const documents = turnId ? turnDocuments.get(turnId) ?? [] : [];
           if (target && ('unconfirmed' in target || (unnamed && pc.namesWindows())))
             throw new ToolRefusal(lacked ? noDocument(lacked, documents) : unconfirmedOpen);
           const settings = request.server.settingsStore
             ? await readSettings(request.server.settingsStore, await request.server.modelCatalogue.read())
             : defaultSettings;
+          // Both click paths, and every call of this request, share what it has already sent.
+          const ledger = pcLedger.getStore() ?? new PcInputLedger();
           // A carried lack names no window: the run takes the one in front and is stopped there if it is that app.
-          const held = !lacked && target && ('windowId' in target || 'document' in target) ? target : undefined;
-          if (!isPinned(held) && isOvertaken()) throw new ToolRefusal(overtakenRequest);
+          const named = !lacked && target && ('windowId' in target || 'document' in target) ? target : undefined;
+          if (!isPinned(named) && isOvertaken()) throw new ToolRefusal(overtakenRequest);
+          // A retry after an unfinished run works on in that run's window, never in whatever is in front by then.
+          const resumed = !lacked && !target ? ledger.runWindow : undefined;
+          const held: typeof named = named ?? (resumed ? { windowId: resumed } : undefined);
           // A tab without a url is the one an open receipt named; no run has started there.
           const started = held?.document !== undefined &&
             !('tabId' in held.document && held.document.url === undefined);
           const openedApp = held && 'apps' in held && !held.carried ? held.apps?.[0] : undefined;
           const heldMoved = held?.carried ? carriedWindowMoved
-            : openedApp ? appWindowMoved(openedApp) : started ? startedWindowMoved : openedWindowMoved;
-          let guarded = guardedPcActBridge(pc, request.log, held, heldMoved);
+            : openedApp ? appWindowMoved(openedApp) : started || resumed ? startedWindowMoved : openedWindowMoved;
+          const taken = { ledger, message: startedWindowMoved };
+          let guarded = guardedPcActBridge(pc, request.log, named, heldMoved, { ...taken, seed: resumed });
           // Also true for a follow-up carried back to that document, which may save it but never write to it.
-          const ownDocument = held?.windowId !== undefined && blankDocuments.has(held.windowId);
+          const ownDocument = named?.windowId !== undefined && blankDocuments.has(named.windowId);
           const inBlankDocument = ownDocument && !held!.carried;
           const writing = inBlankDocument
             ? documents.find((entry) => isSameApp(blankDocuments.get(held!.windowId!)!, entry.app)) : undefined;
@@ -1129,8 +1272,42 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             const turn = pcTurn.getStore();
             if (turn) turn.wrote = { app: application, text };
           };
+          // Dan types or speaks to Jarvis, so "here" is the window he worked in behind it. This is the Jarvis window
+          // he asked from, once this run went back to that window.
+          let askedFrom: string | undefined;
+          const behindJarvis = async (commandSignal: AbortSignal): Promise<unknown> => {
+            const from = guarded.usedWindow();
+            if (!from || !windowsTurn.getStore() || isOvertaken() || !pc.servesDesktop('previous_window') ||
+                /(?<!\p{L})(?:in|on|inside|i|på)\s+(?:the\s+)?jarvis(?!\p{L})/iu.test(goal) ||
+                (held && !held.carried) ||
+                (held?.windowId !== undefined && typedWindows.has(`${turnId} ${held.windowId}`))) return undefined;
+            let windowId: string;
+            try {
+              const previous = await pc.execute(
+                { name: 'previous_window', arguments: { from } }, commandSignal, request.log);
+              windowId = previous.windowId as string;
+              await pc.execute({ name: 'focus_window', arguments: { windowId, from } }, commandSignal, request.log);
+            } catch (error) {
+              if (commandSignal.aborted || !(error instanceof ToolRefusal || error instanceof ToolFailure) ||
+                  error.message === takenOver) throw error;
+              return undefined;
+            }
+            // A follow-up held to another window stays held, so only a scroll goes to this one.
+            const sameTarget = held?.windowId === undefined || held.windowId === windowId;
+            guarded = guardedPcActBridge(
+              pc, request.log, sameTarget ? { ...held, windowId } : { windowId }, carriedWindowMoved, taken);
+            if (sameTarget) switched = undefined;
+            askedFrom = from;
+            return guarded.observe(commandSignal);
+          };
+          let probed: Promise<unknown> | undefined;
           const bridge: PcActBridge = {
             observe: async (commandSignal) => {
+              if (probed !== undefined) {
+                const first = probed;
+                probed = undefined;
+                return first;
+              }
               step = {};
               let snapshot;
               try {
@@ -1142,18 +1319,29 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
                   return guarded.observe(commandSignal);
                 });
               } catch (error) {
+                // An unfinished run of this request worked in this window, so another one there now was a takeover.
+                if (!observed && held?.windowId !== undefined && held.windowId === ledger.runWindow &&
+                    error instanceof ToolRefusal && error.message === heldMoved) {
+                  ledger.stop();
+                  throw error;
+                }
                 if (observed || !held?.carried || !(error instanceof ToolRefusal) ||
                     (error.message !== carriedWindowMoved && error.message !== documentMoved)) throw error;
                 // A later request put it there, not Dan.
                 if (isOvertaken()) throw new ToolRefusal(overtakenRequest);
                 switched = error;
-                guarded = guardedPcActBridge(pc, request.log);
+                guarded = guardedPcActBridge(pc, request.log, undefined, openedWindowMoved, taken);
                 snapshot = await guarded.observe(commandSignal);
               }
               observed = true;
               application = isRecord(snapshot) && typeof snapshot.application === 'string' ? snapshot.application : '';
+              if (application === jarvisApplication && (switched || !held?.windowId) && !guarded.sent()) {
+                snapshot = await behindJarvis(commandSignal) ?? snapshot;
+                application = isRecord(snapshot) && typeof snapshot.application === 'string' ? snapshot.application : '';
+              }
               // Jarvis is never taken just because it is in front.
               if (application === jarvisApplication && (switched || !held?.windowId)) throw new ToolRefusal(jarvisInFront);
+              if (guarded.usedWindow()) ledger.runWindow = guarded.usedWindow();
               return snapshot;
             },
             windowTitle: (commandSignal) => guarded.windowTitle!(commandSignal),
@@ -1171,9 +1359,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
                 throw error;
               }
             },
-            capture: async (commandSignal) => {
+            capture: async (commandSignal, withText) => {
               await guarded.checkWindow(commandSignal, 'uia_snapshot');
-              const result = await guarded.captureWindow(commandSignal);
+              const result = await guarded.captureWindow(commandSignal, withText);
               try {
                 await guarded.checkWindow(commandSignal, 'uia_snapshot');
                 return result;
@@ -1185,9 +1373,24 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
                 throw error;
               }
             },
+            readText: async (commandSignal) => {
+              if (!pc.servesDesktop('window_text')) return undefined;
+              await guarded.checkWindow(commandSignal, 'uia_snapshot');
+              let result;
+              try {
+                result = await guarded.captureText(commandSignal);
+              } catch (error) {
+                // A PC app from before this command existed refuses it, and a focused secret field blocks reading.
+                if (error instanceof ToolRefusal && (error.message === pcRefused || error.message === captureBlocked))
+                  return undefined;
+                throw error;
+              }
+              await guarded.checkWindow(commandSignal, 'uia_snapshot');
+              return result;
+            },
             actPoint: async (action, commandSignal) => {
               step.input = true;
-              await guarded.checkWindow(commandSignal, 'uia_snapshot');
+              await guarded.checkWindow(commandSignal, 'uia_snapshot').catch(notYetSent);
               return guarded.sendInput(
               action.action === 'click'
                 ? {
@@ -1197,6 +1400,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
                     x: action.x,
                     y: action.y,
                     confirmed: action.confirmed ?? false,
+                    ...(action.expectedLabel === undefined ? {} : { expectedLabel: action.expectedLabel }),
                   },
                 }
                 : {
@@ -1209,19 +1413,36 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
                   },
                 },
               commandSignal,
-              );
+              ).catch((error: unknown) => {
+                // The PC refuses a click in a picture once the mouse or keyboard was used, or the window changed.
+                if (error instanceof ToolRefusal && error.message === staleControl) ledger.stop();
+                throw error;
+              });
             },
           };
+          const ownerMessage = (await readAttachedOwnerMessage(request, signal).catch(() => undefined))?.text;
+          const readOwner = options.pcActPlanner!.readOwner;
+          if (readOwner && (!ownerMessage?.trim() || ownerMessage.length > maxGoalLength || sensitiveGoal(ownerMessage) ||
+              !await ledger.actions.prepare(ownerMessage, readOwner, signal))) {
+            ledger.actions.refuse();
+            throw new ToolRefusal(refusedOwnerIntent);
+          }
           let stoppedIn: string | undefined;
           const planner: PcActPlanner = {
+            ...(options.pcActPlanner!.verifyReplacement
+              ? { verifyReplacement: options.pcActPlanner!.verifyReplacement.bind(options.pcActPlanner) } : {}),
             decide: async (choice, commandSignal) => {
               step = { asked: choice };
               const bound = writing && !writing.text && !guarded.sent() && choice.step === 1
-                ? newDocumentWrite(choice.goal,
-                  (await readAttachedOwnerMessage(request, commandSignal).catch(() => undefined))?.text,
-                  choice.snapshot)
+                ? newDocumentWrite(choice.goal, ownerMessage, choice.snapshot)
                 : undefined;
-              const decision = bound ?? await options.pcActPlanner!.decide(choice, commandSignal);
+              // The first write is proven by its words alone. After an earlier input, Decision also judges it; the
+              // action stays this exact write, so that answer can only let it through or stop it.
+              const judged = bound && ledger.actions.active && !ledger.actions.expected
+                ? await options.pcActPlanner!.decide(choice, commandSignal) : undefined;
+              const decision = !bound ? await options.pcActPlanner!.decide(choice, commandSignal)
+                : judged === undefined ? { ...bound, intent: { kind: 'text' as const } }
+                : judged && !isJevFailure(judged) ? { ...bound, intent: judged.intent } : judged;
               step.decision = decision;
               // Nothing has been written, so a quoted text cannot already be there.
               if (writing && !writing.text && !guarded.sent() && decision && !isJevFailure(decision) &&
@@ -1260,14 +1481,88 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               unconfirmed: writing?.text === 'unconfirmed', switched: Boolean(switched),
             }));
           };
-          let acted;
+          // A write meant for Notepad goes into a new tab: typing into a tab replaces what is there, and where the
+          // write would otherwise be refused a new tab takes it. A write that already has its place keeps going there,
+          // and one Dan asked to replace text with goes where that text is.
+          const replaces = isRecord(input) && input.replaceText === true;
+          const write = !newTab && !replaces && !hasMultipleValues(ownerMessage ?? goal) && windowsTurn.getStore() && !inBlankDocument && !lacked && turnId &&
+              pc.servesDesktop('open_app') && !documents.some((entry) => isSameApp(entry.app, noteEditor)) &&
+              !(pcTurn.getStore()?.wrote && isSameApp(pcTurn.getStore()!.wrote!.app, noteEditor))
+            ? writeRequest(goal) : undefined;
+          if (write) {
+            checkPcActGoal(input, request, true);
+            probed = bridge.observe(signal);
+            const unseen: unknown = await probed.then(() => undefined, (error: unknown) => error);
+            const jarvisOnly = unseen instanceof ToolRefusal && unseen.message === jarvisInFront;
+            // Several lines stay refused outside a document the caller asked to be new, or one behind Jarvis.
+            const needsTab = (unseen === undefined || jarvisOnly) &&
+              (write.text === undefined || !/[\r\n]/u.test(write.text) || askedFrom !== undefined || jarvisOnly) &&
+              (write.namesNotepad || (!jarvisOnly && !switched && isSameApp(application, noteEditor)));
+            const text = needsTab ? write.text ?? await dictatedWords(request, signal) : undefined;
+            if (text !== undefined) {
+              const expected = ledger.actions.expected;
+              if (expected && (expected.kind !== 'text' || expected.target !== text)) throw new ToolRefusal(refusedOwnerIntent);
+              const retyped = { goal: `Type ${JSON.stringify(text)} into the text editor` };
+              checkPcActGoal(retyped, request, true);
+              // The new tab comes to the front, so not once Dan, or a later request, has moved on from what this run
+              // looked at.
+              const seen = guarded.usedWindow();
+              const front = seen
+                ? await pc.execute({ name: 'active_window', arguments: {} }, signal, request.log) : undefined;
+              if (front && front.windowId !== seen && front.windowId !== askedFrom) {
+                reportStop();
+                if (isOvertaken()) throw new ToolRefusal(overtakenRequest);
+                ledger.stop();
+                throw new ToolRefusal(takenOver);
+              }
+              await guarded.refuseOvertaken(signal).catch((error: unknown) => {
+                reportStop();
+                throw error;
+              });
+              const opened = await open(
+                { target: 'app', value: noteEditor, newDocument: true }, signal, request.log);
+              if (opened.newDocument !== true) {
+                reportStop();
+                throw new ToolRefusal(noNewDocument);
+              }
+              return actOnPc(retyped, request, signal, true);
+            }
+          }
+          let acted: PcActResult | undefined;
+          const targetChanged = (error: unknown): boolean =>
+            error instanceof ToolRefusal && (targetStops.has(error.message) || error.message === heldMoved);
           try {
-            acted = await runPcAct(input, request, signal, bridge, {
+            // Clicking goes straight from pictures of the window. A document Jarvis made needs typing or keys.
+            if (!replaces && options.pcPointModel && !inBlankDocument && !ownDocument &&
+                pc.servesDesktop('window_capture') && pc.servesDesktop('click_point')) {
+              acted = await runVisionAct(input, request, signal, bridge, {
+                model: options.pcPointModel,
+                ...(options.pcActVisionModel ? { visionModel: options.pcActVisionModel,
+                  visionDeployment: settings.roles.vision.model } : {}),
+                planner: options.pcActPlanner!,
+                beforeCapture: (app) => {
+                  // Chrome's controls are read from the page, and a window Dan switched to is left to the planner.
+                  if (switched || app === 'chrome') return false;
+                  const unmadeHere = documents.find((entry) => entry.failed && isSameApp(app, entry.app));
+                  if (!unmadeHere) return true;
+                  stoppedIn = unmadeHere.app;
+                  throw new ToolRefusal(noDocument(unmadeHere.app, documents));
+                },
+                ledger,
+                ownerMessage,
+                ...(options.runRequested ? { runRequested: options.runRequested } : {}),
+                ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
+              });
+            }
+            acted ??= await runPcAct(input, request, signal, bridge, {
               planner,
               ...(options.pcActVisionModel ? { visionModel: options.pcActVisionModel } : {}),
               visionDeployment: settings.roles.vision.model,
               ...(inBlankDocument ? { newDocument: true } : {}),
               ...(ownDocument ? { stopAfterSave: true } : {}),
+              ledger,
+              ownerMessage,
+              targetChanged,
               ...(options.runRequested ? { runRequested: options.runRequested } : {}),
               ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
             });
@@ -1296,6 +1591,14 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           // A run can end as finished without ever typing the text.
           if (!acted.textEntered && (writing ? !writing.text : !guarded.sent())) reportStop();
           noteActed();
+          const turn = pcTurn.getStore();
+          // A duplicate call that sent nothing cannot undo the original completed receipt.
+          const duplicate = !guarded.sent() && !ledger.sealed && !ledger.outstanding && ledger.actions.completedRequest;
+          if (turn && acted.status === 'unverified' && !duplicate) {
+            turn.unconfirmed = true;
+            turn.unverifiedResult ??= acted.result;
+          }
+          if (!ledger.outstanding) ledger.runWindow = undefined;
           if (switched) {
             recordKept();
             return acted;
@@ -1323,7 +1626,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
         sensitive: true,
         execute: (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
           holdUse();
-          return runCodexPrompt(pc, open, input, request, signal, options);
+          return runCodexPrompt(pc, open, input, request, signal, options, pcLedger.getStore());
         },
       }] : []),
     ] as BackendModule['tools']).map(bound),
@@ -1475,6 +1778,12 @@ async function readWindowsObservation(
   }
 }
 
+/** Dan's unquoted words, when writing them into a new note is all his message asks. */
+async function dictatedWords(request: FastifyRequest, signal: AbortSignal): Promise<string | undefined> {
+  const said = await readAttachedOwnerMessage(request, signal).catch(() => undefined);
+  return said ? await request.server.reflexClassifier?.literalText?.(said.text, signal, true) ?? undefined : undefined;
+}
+
 /**
  * Dan types in Jarvis, so its own window can be in front of the one his request named. That window is raised only from
  * there; the caller's bound read is what proves it is in front.
@@ -1487,7 +1796,13 @@ async function raiseFromJarvis(pc: PcDispatcher, windowId: string, signal: Abort
     if (!isWindowId(front.windowId) || typeof front.title !== 'string' || !/^Jarvis(?: |$)/u.test(front.title)) return false;
     const shown = await pc.execute({ name: 'uia_snapshot', arguments: { windowId: front.windowId } }, signal, logger);
     if (typeof shown.application !== 'string' || shown.application.toLowerCase() !== jarvisApplication) return false;
-    await pc.execute({ name: 'focus_window', arguments: { windowId } }, signal, logger);
+    try {
+      await pc.execute({ name: 'focus_window', arguments: { windowId, from: front.windowId } }, signal, logger);
+    } catch (error) {
+      // An older PC app takes no `from` and raises the window as before.
+      if (!(error instanceof ToolRefusal && error.message === pcRefused)) throw error;
+      await pc.execute({ name: 'focus_window', arguments: { windowId } }, signal, logger);
+    }
     return true;
   } catch (error) {
     // A closed window or a lost focus race leaves the caller's own refusal standing.
@@ -1497,15 +1812,26 @@ async function raiseFromJarvis(pc: PcDispatcher, windowId: string, signal: Abort
   }
 }
 
+/** The checks before an input only read the PC, so their failure never leaves that input's outcome open. */
+function notYetSent(error: unknown): never {
+  if (error instanceof ToolFailure && error.outcomeUnknown) throw new ToolFailure(error.message);
+  throw error;
+}
+
 function guardedPcActBridge(
   pc: PcDispatcher,
   logger: PcTimingLogger,
   target?: { windowId?: string | undefined; document?: PcDocument },
   moved = openedWindowMoved,
+  // Ends the request once a window this run read gives way, so neither a retry nor an open goes to another one.
+  // `seed`: the window an unfinished run of this request worked in.
+  stop?: { ledger: PcInputLedger; message: string; seed?: string | undefined },
 ): PcActBridge & {
   checkWindow: (signal: AbortSignal, source?: 'uia_snapshot' | 'window_capture') => Promise<void>;
-  captureWindow: (signal: AbortSignal) => Promise<Record<string, unknown>>;
+  captureWindow: (signal: AbortSignal, withText?: true) => Promise<Record<string, unknown>>;
+  captureText: (signal: AbortSignal) => Promise<Record<string, unknown>>;
   sendInput: (command: PcCommand, signal: AbortSignal) => Promise<Record<string, unknown>>;
+  refuseOvertaken: (signal: AbortSignal) => Promise<void>;
   usedWindow: () => string | undefined;
   usedDocument: (signal: AbortSignal) => Promise<PcDocument | undefined>;
   boundTab: () => PcDocument | undefined;
@@ -1515,8 +1841,10 @@ function guardedPcActBridge(
   const strict = () => pc.namesWindows();
   let observedApplication: string | undefined;
   let sent: { evidence: string | undefined } | undefined;
-  // The window pc_open named, or else the first one in front that has an id before anything is sent.
-  let windowId = target?.windowId;
+  // The window pc_open named or an unfinished run worked in, or else the first one in front that has an id before
+  // anything is sent.
+  let windowId = target?.windowId ?? stop?.seed;
+  let seenWindow = false;
   let boundTitle: string | undefined;
   let movedMessage = moved;
   const activeWindow = async (signal: AbortSignal) => {
@@ -1525,10 +1853,16 @@ function guardedPcActBridge(
     return { title: result.title, windowId: result.windowId };
   };
   // A bound read is refused once another window takes the front, so input cannot follow it there.
-  const refuseMoved = (error: unknown): never => {
+  const refuseMoved = (error: unknown, takeover = true): never => {
     if (windowId && error instanceof ToolRefusal &&
-        (error.message === observationNotFound || error.message === captureNotFound))
+        (error.message === observationNotFound || error.message === captureNotFound)) {
+      // A window this run had read gave way to another, so nothing more acts for this request.
+      if (takeover && seenWindow && stop) {
+        stop.ledger.stop();
+        throw new ToolRefusal(stop.message);
+      }
       throw new ToolRefusal(movedMessage);
+    }
     throw error;
   };
   // What earlier input went to. It is proven still showing before this run's first input; after that, the run's
@@ -1540,14 +1874,17 @@ function guardedPcActBridge(
   let shown: { id: string; url: string; alone: boolean } | undefined;
   let tab: string | undefined;
   let loneTab: string | undefined;
-  const read = (source: 'uia_snapshot' | 'window_capture', signal: AbortSignal) =>
+  const read = (source: 'uia_snapshot' | 'window_capture', signal: AbortSignal, takeover = true) =>
     readWindowsObservation(pc, source, signal, logger, windowId, strict() ? (found) => {
       shown = found;
       tab = found.id;
       startTab ??= found.id;
       if (found.id === startTab) startUrl = found.url;
       loneTab = found.alone ? found.id : undefined;
-    } : undefined, strict() && (!windowId || (!sent && expectedTab !== undefined))).catch(refuseMoved);
+    } : undefined, strict() && (!windowId || (!sent && expectedTab !== undefined))).then((result) => {
+      seenWindow ||= windowId !== undefined;
+      return result;
+    }, (error: unknown) => refuseMoved(error, takeover));
   const verifyDocument = async (application: unknown, signal: AbortSignal): Promise<void> => {
     if (!expected || sent) return;
     const showing = 'tabId' in expected
@@ -1560,14 +1897,25 @@ function guardedPcActBridge(
   };
   const tabDocument = (): PcDocument | undefined =>
     startTab && startUrl ? { tabId: startTab, url: startUrl } : undefined;
+  // Without window ids only another app in front shows a takeover.
+  const refuseApplication = (): never => {
+    if (!windowId) stop?.ledger.stop();
+    throw new ToolRefusal(applicationChanged);
+  };
   // Each recheck uses the other native snapshot store, preserving the action's original binding.
   const checkWindow = async (signal: AbortSignal, source: 'uia_snapshot' | 'window_capture' = 'window_capture') => {
     const current = await read(source, signal);
-    if (!observedApplication || current.application !== observedApplication)
-      throw new ToolRefusal(applicationChanged);
+    if (!observedApplication || current.application !== observedApplication) refuseApplication();
     await verifyDocument(current.application, signal);
     // One Chrome window shows many tabs, so the tab this run started on has to still be showing.
     if (strict() && tab !== startTab) throw new ToolRefusal(tabChanged);
+  };
+  // The front window this run bound may still be acted on after a later request, while it shows the same thing.
+  const refuseOvertaken = async (signal: AbortSignal) => {
+    if (isPinned(target) || !isOvertaken()) return;
+    const front = boundTitle ? await activeWindow(signal) : undefined;
+    if (!front || front.windowId !== windowId || documentTitle(front.title) !== boundTitle)
+      throw new ToolRefusal(sent ? overtakenRun : overtakenRequest);
   };
   const sendInput = async (command: PcCommand, signal: AbortSignal) => {
     // The PC ties each input to the window of its snapshot. A further one also needs proof that it is the same
@@ -1576,18 +1924,16 @@ function guardedPcActBridge(
     const evidence = windowId ?? (inChrome ? loneTab : undefined);
     if (sent && strict() && (!evidence || evidence !== sent.evidence))
       throw new ToolRefusal(inChrome ? unprovenTab : unprovenWindow);
-    // The front window this run bound may still take input after a later request, while it shows the same thing.
-    if (!isPinned(target) && isOvertaken()) {
-      const front = boundTitle ? await activeWindow(signal) : undefined;
-      if (!front || front.windowId !== windowId || documentTitle(front.title) !== boundTitle)
-        throw new ToolRefusal(sent ? overtakenRun : overtakenRequest);
-    }
+    await refuseOvertaken(signal).catch(notYetSent);
     signal.throwIfAborted();
     try {
       const result = await pc.execute(command, signal, logger);
       if (result.acted === true) sent ??= { evidence };
       return result;
     } catch (error) {
+      // The PC calls a step stale when the window lost the front as well, so read the window again to tell.
+      if (windowId && command.name === 'uia_act' && error instanceof ToolRefusal && error.message === staleControl)
+        await read('uia_snapshot', signal).catch(() => undefined);
       if (error instanceof ToolRefusal || (error instanceof ToolFailure && !error.outcomeUnknown)) throw error;
       // The command left for the PC, so a stop, time limit or lost reply does not mean nothing happened.
       throw new UnconfirmedInput(error instanceof ToolFailure ? error.message : unconfirmedInput);
@@ -1596,6 +1942,7 @@ function guardedPcActBridge(
   return {
     usedWindow: () => windowId,
     sent: () => sent !== undefined,
+    refuseOvertaken,
     boundTab: () => !expected || sent ? tabDocument() : undefined,
     usedDocument: async (signal) => {
       if (expected && !sent) return expected;
@@ -1604,7 +1951,8 @@ function guardedPcActBridge(
         const until = AbortSignal.any([signal, AbortSignal.timeout(2_000)]);
         const front = await activeWindow(until);
         // Another id may be this window's own dialog. Only a read of this window tells that from another app.
-        if (windowId && front.windowId !== windowId) await read('uia_snapshot', until);
+        // The run is over by now, so losing the front here ends nothing.
+        if (windowId && front.windowId !== windowId) await read('uia_snapshot', until, false);
         return { title: documentTitle(front.title) };
       } catch {
         return { unverified: true };
@@ -1613,8 +1961,11 @@ function guardedPcActBridge(
     windowTitle: async (signal) => (await activeWindow(signal)).title,
     checkWindow,
     sendInput,
-    captureWindow: (signal) => pc.execute(
-      { name: 'window_capture', arguments: windowId ? { windowId } : {} }, signal, logger).catch(refuseMoved),
+    captureWindow: (signal, withText) => pc.execute(
+      { name: 'window_capture', arguments: { ...(windowId ? { windowId } : {}), ...(withText ? { withText } : {}) } },
+      signal, logger).catch(refuseMoved),
+    captureText: (signal) => pc.execute(
+      { name: 'window_text', arguments: windowId ? { windowId } : {} }, signal, logger).catch(refuseMoved),
     observe: async (signal) => {
       const unbound = !windowId;
       // A window without a title has no id yet, so ask again for as long as nothing has been sent.
@@ -1633,8 +1984,7 @@ function guardedPcActBridge(
       await verifyDocument(result.application, signal);
       if (strict()) {
         // An owned dialog keeps a pinned window in front; without an id only the application can be held.
-        if (unbound && observedApplication && result.application !== observedApplication)
-          throw new ToolRefusal(applicationChanged);
+        if (unbound && observedApplication && result.application !== observedApplication) refuseApplication();
         if (result.application === 'chrome' && tab !== startTab) throw new ToolRefusal(tabChanged);
       }
       observedApplication = result.application;
@@ -1642,7 +1992,7 @@ function guardedPcActBridge(
     },
     browserContext: (signal) => readBrowserTarget(pc, undefined, signal, logger),
     act: async (action, signal) => {
-      await checkWindow(signal);
+      await checkWindow(signal).catch(notYetSent);
       return sendInput({ name: 'uia_act', arguments: action }, signal);
     },
   };
@@ -1914,6 +2264,7 @@ async function runCodexPrompt(
   request: FastifyRequest,
   signal: AbortSignal,
   options: PcModuleOptions,
+  ledger: PcInputLedger | undefined,
 ): Promise<Record<string, unknown>> {
   const use = pcTurn.getStore()?.used;
   if (!isRecord(input) || Object.keys(input).length !== 1 ||
@@ -1953,10 +2304,12 @@ async function runCodexPrompt(
   }
   const into = windowId ? 'Codex' : 'the window in front after opening Codex';
 
-  const bridge = guardedPcActBridge(pc, request.log, windowId ? { windowId } : undefined, codexMoved);
+  const bridge = guardedPcActBridge(pc, request.log, windowId ? { windowId } : undefined, codexMoved,
+    ledger ? { ledger, message: codexMoved } : undefined);
   const result = await runPcAct({ goal }, request, signal, bridge, {
     planner: options.pcActPlanner!,
     confirmOverwrites: false,
+    ...(ledger ? { ledger } : {}),
     ...(options.runRequested ? { runRequested: options.runRequested } : {}),
     ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
   });
@@ -1964,6 +2317,8 @@ async function runCodexPrompt(
     throw new ToolRefusal('Jarvis did not enter the prompt in Codex, so it was not sent.');
   }
   if (result.status === 'completed') {
+    // The text is in the box unsent, so no later key in this request may send it.
+    ledger?.seal();
     throw new ToolFailure(
       `Jarvis typed the prompt into ${into} but pressed nothing after it, so it was not sent. Check Codex before asking again.`,
       { outcomeUnknown: true },
@@ -2116,6 +2471,9 @@ function validResult(command: PcCommand['name'], value: unknown): value is Recor
   if (command === 'active_window') {
     return typeof value.title === 'string' && value.title.length <= 200 && hasOptionalWindowId(value);
   }
+  if (command === 'previous_window') {
+    return Object.keys(value).length === 2 && isWindowId(value.windowId) && isAppName(value.application);
+  }
   if (command === 'focus_window') {
     const { tab, ...rest } = value;
     return rest.activated === true && hasOptionalWindowId(rest) &&
@@ -2124,6 +2482,7 @@ function validResult(command: PcCommand['name'], value: unknown): value is Recor
   if (command === 'uia_snapshot') return validUiAutomationSnapshot(value);
   if (command === 'uia_act') return validUiAutomationAction(value);
   if (command === 'window_capture') return validWindowCapture(value);
+  if (command === 'window_text') return readWindowText(value) !== undefined;
   if (command === 'click_point') return validPointActionResult(value, 'click');
   if (command === 'scroll_point') return validPointActionResult(value, 'scroll');
   if (command === 'browser_tabs') return validBrowserTabs(value);
@@ -2155,7 +2514,7 @@ function hasOptionalWindowId(value: Record<string, unknown>): boolean {
 }
 
 function validWindowCapture(value: Record<string, unknown>): boolean {
-  return Object.keys(value).length === 5 &&
+  return ('words' in value ? Object.keys(value).length === ('ocr' in value ? 7 : 6) && captureText(value) !== undefined : Object.keys(value).length === 5) &&
     typeof value.snapshotId === 'string' &&
     /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(value.snapshotId) &&
     isObservedApplication(value.application) &&
@@ -2177,14 +2536,16 @@ function validUiAutomationSnapshot(value: Record<string, unknown>): boolean {
     /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(value.snapshotId) &&
     isObservedApplication(value.application) &&
     Array.isArray(value.elements) && value.elements.length <= 100 &&
-    value.elements.every((element, index) => isRecord(element) && Object.keys(element).length === 3 &&
+    value.elements.every((element, index) => isRecord(element) && validControlShape(element) &&
       element.index === index && typeof element.role === 'string' && element.role.length <= 64 &&
       typeof element.name === 'string' && element.name.length <= 256 && !hasControlCharacters(element.name));
 }
 
 function validUiAutomationAction(value: Record<string, unknown>): boolean {
-  return (Object.keys(value).length === 2 && value.acted === true &&
-      ['click', 'type', 'keys', 'type_focused', 'scroll_up', 'scroll_down'].includes(String(value.action))) ||
+  const acted = value.acted === true &&
+    ['click', 'type', 'keys', 'type_focused', 'scroll_up', 'scroll_down'].includes(String(value.action));
+  return (Object.keys(value).length === 2 && acted) ||
+    (Object.keys(value).length === 3 && acted && value.written === false) ||
     (Object.keys(value).length === 3 && value.confirmationRequired === true &&
       value.actionKind === 'computer_use' &&
       value.summary === 'Activate a potentially destructive Windows control.');

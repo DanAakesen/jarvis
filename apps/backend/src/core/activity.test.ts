@@ -17,14 +17,17 @@ afterEach(async () => {
 describe('Jarvis tool activity events', () => {
   it.each([
     ['ok', async () => ({ secret: 'private result' })],
+    ['ok', async () => ({ status: 'partial', items: [{ status: 'unverified' }] })],
     ['refused', async () => { throw new ToolRefusal('private refusal detail'); }],
     ['error', async () => { throw new ToolFailure('private failure detail'); }],
-  ] as const)('publishes only the recorded %s outcome', async (outcome, execute) => {
+    ['error', async () => { throw new ToolFailure('private failure detail', { outcomeUnknown: true }); }, true],
+  ] as const)('publishes only the recorded %s outcome', async (outcome, execute, unknown = false) => {
     const recorded: { outcome: string }[] = [];
     const tools: BackendModule = {
       id: 'activity-test',
       tools: [{
         name: 'activity_test',
+        execution: { defaultEffect: 'read' },
         description: 'Test an activity outcome.',
         inputSchema: {
           type: 'object',
@@ -63,6 +66,10 @@ describe('Jarvis tool activity events', () => {
     expect(response.statusCode).toBe(200);
     expect(recorded).toHaveLength(1);
     expect(recorded[0]?.outcome).toBe(outcome);
+    const details = unknown ? { outcomeUnknown: true } : {};
+    expect(recorded[0]).toMatchObject({ result: { redacted: true, ...details } });
+    expect(events.every(isJarvisActivityEvent)).toBe(true);
+    expect((events[1] as { outcomeUnknown?: true }).outcomeUnknown).toBe(unknown ? true : undefined);
     expect(events).toHaveLength(2);
     expect(events[0]).toMatchObject({
       type: 'tool-call-started',
@@ -81,7 +88,7 @@ describe('Jarvis tool activity events', () => {
       .toBe((events[1] as { activityId: string }).activityId);
     expect(JSON.stringify(events)).not.toMatch(/private|argument|secret|result|transcript/iu);
     expect(events.every((event) => Object.keys(event as object).every((key) =>
-      ['type', 'activityId', 'source', 'toolName', 'outcome', 'messageId'].includes(key)))).toBe(true);
+      ['type', 'activityId', 'source', 'toolName', 'outcome', 'messageId', ...Object.keys(details)].includes(key)))).toBe(true);
   });
 
   it('adds status opened_unverified additively on tool-call-finished and tool_calls audit for unverified browser_do opens', async () => {

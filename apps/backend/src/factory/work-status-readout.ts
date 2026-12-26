@@ -29,6 +29,12 @@ const pullChecks: Words = {
   passed: { en: 'checks passed', da: 'checks bestået' },
   failed: { en: 'checks failed', da: 'checks fejlede' },
 };
+const checkDetails: Words = {
+  cancelled: { en: 'cancelled', da: 'annulleret' },
+  stale: { en: 'stale', da: 'forældet' },
+  skipped: { en: 'skipped', da: 'sprunget over' },
+  neutral: { en: 'neutral', da: 'med neutralt resultat' },
+};
 const deploymentStates: Words = {
   verified: { en: 'verified', da: 'bekræftet' },
   not_required: { en: 'not needed', da: 'ikke nødvendig' },
@@ -68,6 +74,15 @@ function tally(values: readonly unknown[], words: Words, language: ReadoutLangua
   const named = Object.keys(words).filter(key => counts.has(key)).map(key => `${counts.get(key)} ${words[key]![language]}`);
   const rest = counts.get('');
   return [...named, ...(rest ? [`${rest} ${otherState[language]}`] : [])].join(', ');
+}
+
+/** Keep the board verdict (including branch rules and commit status), qualifying it with exact job outcomes. */
+function checkStatus(pull: Record<string, unknown>, lang: ReadoutLanguage) {
+  if (pull.state !== 'open' || !known(pullChecks, pull.checks)) return undefined;
+  const status = pullChecks[pull.checks]![lang];
+  if (!Array.isArray(pull.checkRuns)) return status;
+  const details = pull.checkRuns.flatMap(run => isRecord(run) && known(checkDetails, run.conclusion) ? [run.conclusion] : []);
+  return details.length ? `${status} (${tally(details, checkDetails, lang)})` : status;
 }
 
 /** Open work that is failing comes first, so it is never the pull request that falls outside the first few. */
@@ -160,7 +175,7 @@ export const workStatusReadout: NonNullable<JarvisTool['readout']> = (result, _i
     ...shown.map(pull => words.pull(
       pull.number as number,
       pull.state === 'open' && pull.draft === true ? pullStates.draft![lang] : pullStates[pull.state as string]![lang],
-      pull.state === 'open' && known(pullChecks, pull.checks) ? pullChecks[pull.checks]![lang] : undefined,
+      checkStatus(pull, lang),
     )),
     pulls.length > shown.length ? words.morePulls(pulls.length - shown.length) : undefined,
     deployments.length > 0

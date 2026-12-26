@@ -1,3 +1,4 @@
+import type { BookingResult, RetainedResult } from '../pi/tool-telling.js';
 import { mailNote, type MailSnapshot } from '../google/mail-selection.js';
 import { bindWindowsTurn, blockWindowsActionsForTurn, markWindowsScopeUnbound, releaseWindowsTurn, windowsTurnRequest, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { bindPhoneTurn, releasePhoneTurn, type PhoneTurnOrigin } from '../core/phone-origin.js';
@@ -116,6 +117,9 @@ export interface PiVoiceTurnsOptions {
    * the turn is cancelled, superseded, times out or ends. Called synchronously; it must not wait.
    */
   readonly tool?: (activity: PiVoiceToolActivity) => void;
+  readonly onIncompleteCalendarBatch?: (messageId: string) => void;
+  /** Called once per dispatched batch. The returned observer ends the pending interval at the provider outcome. */
+  readonly onCalendarBatchDispatch?: (messageId: string) => (confirmed: boolean) => void;
   readonly deadlineMs?: number;
   readonly now?: () => number;
 }
@@ -134,6 +138,9 @@ export interface PiVoiceTurnResult {
    * turn as answered reads this field.
    */
   readonly answeredFromResult?: boolean;
+  /** A receipt or partial readout, distinct from a complete read or a successful model turn. */
+  readonly retainedResult?: RetainedResult;
+  readonly itemizedBooking?: true;
   /** Server-observed write tool receipts recorded by PI during this turn (never inferred from reply text or read tools). */
   readonly writeReceipts?: readonly PiTurnWriteOutcome[];
 }
@@ -216,6 +223,8 @@ export interface PiVoiceTurns {
    * nothing and answers `failed` with no tool run, and a second turn of a message that already started one is still allowed.
    */
   run(turn: PiVoiceTurn): Promise<PiVoiceTurnResult>;
+  /** Snapshot only for the exact authorized job. No interaction with the model or the speaker. */
+  bookingAtEnd(messageId: string, delegationId: string): string | undefined;
   /** Stops the turn started for that delegation and says nothing more, or every turn in flight when none is named. */
   cancel(delegationId?: string): void;
   /**
@@ -355,7 +364,9 @@ type CorrectionLane = ReturnType<typeof createCorrectionLane>;
 export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
   const now = options.now ?? (() => performance.now());
   const deadlineMs = options.deadlineMs ?? PI_VOICE_TURN_DEADLINE_MS;
-  const inFlight = new Map<AbortController, { delegationId: string | undefined; speaks: boolean; lane: CorrectionLane }>();
+  const inFlight = new Map<AbortController, {
+    delegationId: string | undefined; speaks: boolean; lane: CorrectionLane; booking?: () => string | undefined;
+  }>();
   const identity = originIdentity(randomBytes(32));
   // Every admitted correction of this connection by its message id, so a resend gets the same answer after its turn is gone.
   const admitted = new Map<string, Correction>();
@@ -421,6 +432,8 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     let reply: string | undefined;
     let visualShown = false;
     let answeredFromResult = false;
+    let itemizedBooking = false;
+    let retainedResult: RetainedResult | undefined;
     const engine = turn.fastPath?.reply ? 'fast_path' : 'pi';
     try {
       signal.throwIfAborted();
@@ -457,6 +470,18 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
             : {}),
           onVisualAnswer() { visualShown = true; },
           onEffects(possible) { effectsPossible = possible; },
+          ...(options.onIncompleteCalendarBatch ? { onIncompleteCalendarBatch: () => options.onIncompleteCalendarBatch?.(turn.messageId) } : {}),
+          ...(options.onCalendarBatchDispatch ? { onCalendarBatchDispatch: () => options.onCalendarBatchDispatch!(turn.messageId) } : {}),
+          ...(turn.delegationId !== undefined ? {
+            onBookingRecovery(read: () => string | undefined) {
+              const active = inFlight.get(controller);
+              if (active) active.booking = read;
+            },
+            onBookingAnswer(kind: BookingResult) {
+              itemizedBooking = true;
+              retainedResult = kind;
+            },
+          } : {}),
           onTurnDeadline(text) {
             if (timeoutSpoken || options.signal.aborted || controller.signal.aborted) return;
             timeoutSpoken = true;
@@ -492,6 +517,8 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
         outcome = deadline.aborted || gatewayFailure?.code === 'pi_timeout' ? 'timeout' : 'failed';
         endReason = outcome === 'timeout' ? 'timeout' : 'failed';
         answeredFromResult = gatewayFailure?.answered === true;
+        itemizedBooking = gatewayFailure?.itemizedBooking === true;
+        retainedResult = gatewayFailure?.retainedResult;
         // An error nobody expected says nothing about what ran: the engine's own ledger decides whether to warn.
         reply = gatewayFailure?.spokenMessage ??
           failureWords(detectLanguage([turn.text]), !nothingRan());
@@ -530,6 +557,8 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       hadToolActivity,
       ...(visualOnly ? { visualShown: true } : {}),
       ...(answeredFromResult ? { answeredFromResult: true } : {}),
+      ...(itemizedBooking ? { itemizedBooking: true } : {}),
+      ...(retainedResult ? { retainedResult } : {}),
       writeReceipts,
     };
   }
@@ -580,6 +609,14 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     },
     run(turn) {
       return launch(turn, false);
+    },
+    bookingAtEnd(messageId, delegationId) {
+      for (const [controller, active] of inFlight) {
+        if (!controller.signal.aborted && active.lane.messageId === messageId && active.delegationId === delegationId) {
+          return active.booking?.();
+        }
+      }
+      return undefined;
     },
     cancel(delegationId) {
       for (const [controller, entry] of [...inFlight]) {

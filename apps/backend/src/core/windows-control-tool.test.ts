@@ -7,9 +7,12 @@ import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
-import { createJevPcActPlanner, newDocumentWrite, type PcActPlanner, type PcActStop } from '../pc/pc-act.js';
+import { createJevPcActPlanner, newDocumentWrite, writeRequest, type PcActPlanner, type PcActStop, type PcActVisionModel } from '../pc/pc-act.js';
 import { createPcModule, pcNotOriginComputer, pcTurn } from '../pc/pc-tools.js';
-import { FakePc, snapshotIdFor } from '../pi/conformance/groups/pc-fake.testkit.js';
+import { offlineOwner, requested, step as ownerStep } from '../pc/owner-plan.testkit.js';
+import type { OwnerResponse } from '../pc/owner-plan.js';
+import type { PcPointModel } from '../pc/vision-act.js';
+import { FakePc, snapshotIdFor, type PaintedWindow } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { isSameApp } from './app-launch.js';
 import { createPiVoiceTurns, type PiVoiceTurn, type PiVoiceTurnLog } from '../voice/pi-voice.js';
 import { VOICE_TOOL_ASK_JARVIS, VOICE_TOOL_CONTROL_WINDOWS } from '../voice/tool-contract.js';
@@ -78,9 +81,10 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
   // What an answered turn still owes PI is kept per owner and session for the whole process.
   let sessionSeq = 1_000;
 
-  afterEach(async () => {
+  const closeApps = async () => {
     await Promise.all(apps.splice(0).map((app) => app.close()));
-  });
+  };
+  afterEach(closeApps);
 
   function createHarness(options: {
     readonly onDecision?: (body: { text?: string; questions?: Record<string, { type?: string; criteria?: Record<string, string> }> }) => Response | Promise<Response>;
@@ -1436,10 +1440,13 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     function pcHarness(
       options: Parameters<typeof createHarness>[0] & {
         pcActPlanner?: PcActPlanner; pcClient?: string; onPcActStop?: (stop: PcActStop) => void;
+        pcActVisionModel?: PcActVisionModel; pcPointModel?: PcPointModel;
       },
     ) {
       const tools = createPcModule({
         pcActPlanner: options.pcActPlanner ?? { decide: async () => null },
+        ...(options.pcActVisionModel ? { pcActVisionModel: options.pcActVisionModel } : {}),
+        ...(options.pcPointModel ? { pcPointModel: options.pcPointModel } : {}),
         ...(options.onPcActStop ? { onPcActStop: options.onPcActStop } : {}),
       }).tools.map((tool) => ({ ...tool, moduleId: 'pc' }));
       const h = createHarness({ ...options, extraTools: [...tools, ...(options.extraTools ?? [])] });
@@ -1486,7 +1493,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         pcDecision('pc_app_close', 'Notepad'),
       ];
       const decide = vi.fn<PcActPlanner['decide']>()
-        .mockResolvedValueOnce({ operation: 'click', confidence: 0.99, targetIndex: 1 })
+        .mockResolvedValueOnce({ intent: { kind: 'named' }, operation: 'click', confidence: 0.99, targetIndex: 1 })
         .mockResolvedValue({ operation: 'done', confidence: 0.99 });
       const h = pcHarness({
         pcActPlanner: { decide },
@@ -1671,16 +1678,56 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     });
 
     /** The real pc_act planner against a scripted Decision endpoint: one entry per step it is asked to choose. */
-    function scriptedPcAct(script: Array<Record<string, string>>, confidence = 0.99): PcActPlanner {
+    function scriptedPcAct(script: Array<Record<string, string>>, confidence = 0.99, validate = false): PcActPlanner {
       return createJevPcActPlanner(
         async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
-        (async () => {
+        (async (_: unknown, init?: RequestInit) => {
+          const next = script.shift() ?? {};
+          if (validate) {
+            // Includes previousActions and state.elements. No continuity evidence reaches grounding or history.
+            expect.soft(String(init?.body)).not.toMatch(/controlRef|[a-f0-9]{32}:\d/u);
+            const { questions } = JSON.parse(String(init?.body)) as DecisionBody;
+            for (const [key, value] of Object.entries(next)) {
+              if (questions?.[key]?.type === 'noul') continue;
+              expect.soft(Object.keys(questions?.[key]?.criteria ?? {}), key).toContain(value);
+            }
+          }
           const answers = Object.fromEntries(
-            Object.entries(script.shift() ?? {}).map(([key, value]) => [key, choice(value, confidence)]));
+            Object.entries(next).map(([key, value]) => [
+              key, ['win_app_single_action', 'win_app_explicit_save', 'whole_request'].includes(key) ? noul(Number(value)) : choice(value, confidence),
+            ]));
           return new Response(JSON.stringify({ answers }), { status: 200, headers: { 'content-type': 'application/json' } });
         }) as typeof fetch,
       );
     }
+
+    function proofPlanner(script: Array<Record<string, string>>, answer: OwnerResponse, finish?: string) {
+      const owner = offlineOwner(answer, finish);
+      return { ...scriptedPcAct(script, 0.99, true), ...owner };
+    }
+
+    it('asks Decision for the written name of what to click, keeping a quoted name whole', async () => {
+      const asked: Array<Record<string, string>> = [];
+      const planner = createJevPcActPlanner(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        (async (_input: unknown, init?: RequestInit) => {
+          const criteria = (JSON.parse(String(init?.body)) as DecisionBody).questions!.written_name!.criteria!;
+          asked.push(criteria);
+          const name = Object.keys(criteria).find((key) => criteria[key] === '"Start demo"')!;
+          return new Response(JSON.stringify({ answers: {
+            operation: choice('click', 0.99), target: choice('element_0', 0.99), written_name: choice(name, 0.99),
+          } }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }) as typeof fetch,
+      );
+      const decide = (goal: string) => planner.decide({
+        goal, step: 1, previousActions: [],
+        snapshot: { snapshotId: randomUUID(), application: 'vscode', elements: [{ index: 0, role: 'button', name: 'Run' }] },
+      }, new AbortController().signal);
+
+      expect(await decide('Klik på Start demo')).toMatchObject({ operation: 'click', label: 'Start demo' });
+      expect(await decide('Click "Start demo"')).toMatchObject({ label: 'Start demo' });
+      expect(Object.values(asked[1]!)).toEqual([expect.any(String), '"Start demo"']);
+    });
 
     it.each([
       ['jev', 'https://api.typesafe.ai/v1/systemone', 'jev-latest', 'jev-key'],
@@ -1689,7 +1736,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       async (provider, url, model, token) => {
         const sent: Array<[string, string, string | null]> = [];
         const routes = [pcDecision('pc_app_open', 'Notepad'), pcDecision('pc_app_act'), pcDecision('pc_app_act')];
-        const steps: Array<Record<string, string>> = [{ operation: 'click', target: 'element_0' }, { operation: 'done' }];
+        const steps: Array<Record<string, string>> = [{ owner_intent: 'ordered', operation: 'click', target: 'element_0' }, { operation: 'done' }];
         const decisions = createDecisionResolver({
           getProvider: async () => provider,
           getJevApiKey: async () => 'jev-key',
@@ -1815,10 +1862,9 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     it.each(['voice', 'chat'] as const)(
       'carries one PC journey from %s: switch app, click, type, scroll, stop and return', async (input) => {
         const steps = [
-          { operation: 'click', target: 'element_0' }, { operation: 'done' },
-          { operation: 'type', target: 'element_0', text_value: 'value_0' }, { operation: 'done' },
-          { operation: 'scroll_down', target: 'element_0' }, { operation: 'done' },
-          { operation: 'scroll_down', target: 'element_0' },
+          { owner_intent: 'ordered', operation: 'click', target: 'element_0' }, { operation: 'done' },
+          { owner_intent: 'scroll', operation: 'scroll_down', target: 'element_0' }, { operation: 'done' },
+          { owner_intent: 'scroll', operation: 'scroll_down', target: 'element_0' },
         ];
         // Answered by what was said: Chat asks once before PI and control_windows asks again.
         const route = (body: DecisionBody) => {
@@ -1841,10 +1887,15 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         let hold = false;
         vi.spyOn(channel, 'receipt').mockImplementation((...args) =>
           !(hold && h.pc.commands.at(-1)?.command === 'uia_act') && receipt(...args));
-        const run = (text: string, signal = new AbortController().signal) => input === 'voice'
-          ? startWindowsVoiceFastPath(voiceRequest(h), classifier, text, randomUUID(),
-              { ownerId: h.owner, clientId: h.lease, surface: 'desktop' }, signal)
-          : h.sendChat(text);
+        let spoken = 9_000;
+        const run = (text: string, signal = new AbortController().signal) => {
+          if (input === 'chat') return h.sendChat(text);
+          // Live stores what Dan said under a numeric id, which binds the turn's one write.
+          const id = String(spoken += 1);
+          h.messages.push({ id, sessionId: '101', role: 'dan', text, model: null, at: new Date() });
+          return startWindowsVoiceFastPath(voiceRequest(h), classifier, text, id,
+            { ownerId: h.owner, clientId: h.lease, surface: 'desktop' }, signal);
+        };
 
         for (const text of [
           'Open Notepad', 'Click the text editor', 'Type "buy milk tomorrow" into the text editor', 'Scroll down',
@@ -1874,12 +1925,13 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         hold = false;
         await run('Go back to Visual Studio Code');
 
+        // The quoted write goes into a new tab, so what the open tab already holds stays.
         expect(h.pc.commands
           .filter(({ command }) => command === 'open_app' || command === 'uia_act')
           .map(({ command, arguments: args }) => [command, args.action ?? args.app]))
           .toEqual([
-            ['open_app', 'Notepad'], ['uia_act', 'click'], ['uia_act', 'type'], ['uia_act', 'scroll_down'],
-            ['uia_act', 'scroll_down'], ['open_app', 'Visual Studio Code'],
+            ['open_app', 'Notepad'], ['uia_act', 'click'], ['open_app', 'Notepad'], ['uia_act', 'type_focused'],
+            ['uia_act', 'scroll_down'], ['uia_act', 'scroll_down'], ['open_app', 'Visual Studio Code'],
           ]);
         expect(h.pc.typed).toEqual(['buy milk tomorrow']);
       });
@@ -1897,13 +1949,18 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         .toMatchObject({ status: 'unverified', reply: expect.stringContaining('cannot verify') });
       expect(pcAppTerminal('pc_act', 'ok', { status: 'completed', steps: 2, textEntered: true, submission: 'not_attempted' }))
         .toEqual({ status: 'completed', reply: 'Typed it in the app on your PC; I pressed nothing after it.' });
+      // A click that could not be checked must not be told as typing.
+      const unchecked = 'Jarvis clicked "Start demo" once but could not read the window to check what happened.';
+      expect(pcAppTerminal('pc_act', 'ok', {
+        status: 'unverified', steps: 1, textEntered: false, submission: 'unverified', result: unchecked,
+      })).toEqual({ status: 'unverified', reply: unchecked });
     });
 
     it('presses nothing once Stop arrives while pc_act is choosing', async () => {
       const stop = new AbortController();
       const decide = vi.fn<PcActPlanner['decide']>(async () => {
         stop.abort();
-        return { operation: 'click', confidence: 0.99, targetIndex: 1 };
+        return { intent: { kind: 'named' }, operation: 'click', confidence: 0.99, targetIndex: 1 };
       });
       const classifier = voiceClassifier(pcDecision('pc_app_act'));
       const h = pcHarness({ reflexClassifier: classifier, pcActPlanner: { decide }, async *piStream() {} });
@@ -2869,7 +2926,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
     const writing = 'Write my vault tasks in a new Notepad tab';
     const taskLines = 'Call the dentist\nFinish the report\nBook the train';
-    const typeIntoEditor = { operation: 'type', target: 'element_0', text_value: 'value_0' };
+    const typeIntoEditor = { owner_intent: 'text', operation: 'type', target: 'element_0', text_value: 'value_0' };
 
     const literalMessage = 'Åbn Notesblok i en ny tom fane og skriv præcis to linjer, Fyrtårn på første linje og '
       + 'Havbrise på anden linje. Gem ikke dokumentet.';
@@ -3022,9 +3079,1748 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(launches(h)).toBe(1);
       expect(h.pc.typed).toEqual(typed);
       expect(inputs(h)).toHaveLength(typed.length);
+      const from = snapshotIdFor('window', 'jarvis');
       expect(h.pc.commands.filter(({ command }) => command === 'focus_window').map(({ arguments: args }) => args))
-        .toEqual(typed.length ? [{ windowId: tab }] : []);
+        .toEqual(typed.length ? [{ windowId: tab, from }] : []);
       expect(h.messages.at(-1)!.text).toContain(typed.length ? 'Typed it' : 'Nothing was typed');
+    });
+
+    // Dan's own order: open Notepad, then ask for the words while Jarvis holds the focus.
+    it.each([
+      ['types once in a new tab, in Chat', 'Chat', ['hej Dan']],
+      ['types once in a new tab, in Live control_windows', 'Live control_windows', ['hej Dan']],
+      ['types once in a new tab, in Live ask_jarvis', 'Live ask_jarvis', ['hej Dan']],
+      ['makes no tab when Decision says it asks for more, in Live control_windows', 'Live control_windows', []],
+      ['lowercase Notepad in Chat', 'Chat', ['hej dan'], true],
+      ['lowercase Notepad in Live control_windows', 'Live control_windows', ['hej dan'], true],
+      ['lowercase Notepad in Live ask_jarvis', 'Live ask_jarvis', ['hej dan'], true],
+      ['offline lowercase Notepad in Chat', 'Chat', ['hej dan'], true, true],
+      ['offline lowercase Notepad in Live control_windows', 'Live control_windows', ['hej dan'], true, true],
+      ['offline lowercase Notepad in Live ask_jarvis', 'Live ask_jarvis', ['hej dan'], true, true],
+    ] as const)(
+      'behind Jarvis, "Skriv hej Dan" %s', async (_case, channel, typed, lowercase = false, proof = false) => {
+        const words = lowercase ? 'skriv hej dan' : 'Skriv hej Dan';
+        const goal = lowercase ? 'Type "hej dan" into Notepad' : 'Type "hej Dan" into Notepad';
+        let opening = true;
+        const planner = proof ? proofPlanner([], requested([ownerStep('text', 'hej dan')])) : undefined;
+        const h = pcHarness({
+          ...(planner ? { pcActPlanner: planner } : {}),
+          onDecision: async (body) => {
+            const state = (body as { state: { text: string; tokens?: readonly string[] } }).state;
+            if (state.tokens) {
+              return decisionResponse(body, {
+                literal_lines: choice('count_1', 0.99), literal_in_order: noul(0.99),
+                literal_only_write: noul(typed.length ? 0.99 : 0.02),
+                literal_at_0: choice('none', 0.99), literal_at_1: choice('line_start', 0.99),
+                literal_at_2: choice('line_next', 0.99),
+              });
+            }
+            return opening
+              ? alsoOpens(lowercase ? 'notepad' : 'Notesblok', { only: true })(body) : pcDecision('pc_app_act')(body);
+          },
+          async *piStream(_input, { callTool }) {
+            await callTool('pc_act', { goal });
+            yield 'Written.';
+          },
+        });
+        const live = createVoiceToolExecutor({
+          ...liveHost(h, []),
+          piTurns: createPiVoiceTurns({
+            agent: {
+              async *stream() {
+                await h.app.inject({
+                  method: 'POST', url: '/tools/pc_act', payload: { goal },
+                  headers: {
+                    authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json',
+                    'x-jarvis-pi': 'turn', 'x-jarvis-message-id': '4712',
+                  },
+                });
+                yield 'Written.';
+              },
+            },
+            signal: new AbortController().signal, speak: () => {}, busy: () => {}, log: () => {},
+          }),
+        });
+        const say = async (text: string, id: string, tool: string) => {
+          if (channel === 'Chat') return h.sendChat(text);
+          h.messages.push({ id, sessionId: '101', role: 'dan', text, model: null, at: new Date() });
+          return handOffToPi(live).execute({
+            request: {
+              tool: tool as typeof VOICE_TOOL_ASK_JARVIS, callId: `call-${id}`, turnId: `turn-${id}`, text,
+              messageId: id, sessionId: '101', carPlay: false, typed: false,
+              windowsOrigin: { ownerId: h.owner, clientId: h.lease, surface: 'desktop' },
+            },
+            signal: new AbortController().signal, isCurrent: () => true, dispatched: () => {},
+          });
+        };
+
+        await say(lowercase ? 'åben notepad' : 'Åbn Notesblok', '4711', VOICE_TOOL_CONTROL_WINDOWS);
+        opening = false;
+        h.pc.switchTo('jarvis');
+        const before = h.pc.commands.length;
+        await say(words, '4712', channel === 'Live ask_jarvis' ? VOICE_TOOL_ASK_JARVIS : VOICE_TOOL_CONTROL_WINDOWS);
+
+        const followUp = h.pc.commands.slice(before);
+        const sent = (command: string) =>
+          followUp.filter((entry) => entry.command === command).map(({ arguments: args }) => args);
+        const from = snapshotIdFor('window', 'jarvis');
+        expect(sent('previous_window')).toEqual([{ from }]);
+        expect(sent('focus_window')[0]).toEqual({ windowId: snapshotIdFor('window', 'notepad'), from });
+        expect(sent('open_app')).toEqual(typed.length ? [{ app: 'Notepad', newDocument: true }] : []);
+        planner?.check(words);
+        // One line is typed at the cursor of the proven empty tab, which the PC checks.
+        expect(sent('uia_act')).toMatchObject(typed.map((text) => ({ action: 'type_focused', text })));
+        expect(h.pc.typed).toEqual(typed);
+      },
+    );
+
+    it('does not treat an unscoped whole-tab request as an exact match', async () => {
+      const h = pcHarness({
+        pcActPlanner: {
+          decide: async ({ previousActions }) => previousActions.length
+            ? { operation: 'done', confidence: 0.99 }
+            : { intent: { kind: 'text' }, operation: 'type', targetIndex: 0, text: 'hej Dan', confidence: 0.99 },
+        },
+        async *piStream(_input, { callTool }) {
+          await callTool('pc_act', { goal: 'Type "hej Dan" into Notepad', replaceText: true });
+          yield 'Replaced.';
+        },
+      });
+      h.pc.switchTo('notepad');
+
+      const reply = await h.sendChat('Replace what my Notepad tab says with hej Dan');
+
+      expect(h.pc.commands.filter(({ command }) => command === 'open_app')).toEqual([]);
+      expect(h.pc.commands.filter(({ command }) => command === 'uia_act')).toHaveLength(0);
+      expect(reply.body).not.toContain('Replaced.');
+    });
+
+    const startDemo: PcActPlanner = {
+      decide: async ({ snapshot }) => {
+        const index = snapshot.elements.findIndex(({ name }) => name === 'Start demo');
+        return index < 0
+          ? { operation: 'blocked', confidence: 0.99 }
+          : { intent: { kind: 'named' }, operation: 'click', targetIndex: index, confidence: 0.99 };
+      },
+    };
+    const demoButton = ['Start demo', 400, 300] as const;
+    const demoStarted = [['Demo running', 400, 300]] as const;
+    // What Jev also answers about its click. One click is only called done when it is asked once and nothing follows it.
+    const judging = (
+      planner: PcActPlanner, extent: { readonly times?: number; readonly completes?: true } = { completes: true },
+    ): PcActPlanner => ({
+      decide: async (input, signal) => {
+        const decision = await planner.decide(input, signal);
+        return decision && !('failure' in decision) && decision.operation === 'click'
+          ? { ...decision, ...extent } : decision;
+      },
+    });
+
+    // Dan moves to another app as the PC takes this command.
+    function movesOn(h: ReturnType<typeof pcHarness>, command: string, after?: string): void {
+      const record = h.pc.commands.push.bind(h.pc.commands);
+      h.pc.commands.push = (...sent) => {
+        if (sent[0]?.command === command && (!after || h.pc.commands.some((entry) => entry.command === after)))
+          h.pc.switchTo('spotify');
+        return record(...sent);
+      };
+    }
+
+    it('opens no tab and types nothing once Dan moves on after his window was raised', async () => {
+      const results: unknown[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_act'),
+        async *piStream(_input, { callTool }) {
+          results.push((await callTool('pc_act', { goal: 'Type "hej Dan" into Notepad' })).body);
+          yield 'Done.';
+        },
+      });
+      h.pc.switchTo('notepad');
+      h.pc.switchTo('jarvis');
+      movesOn(h, 'active_window', 'focus_window');
+
+      await h.sendChat('Skriv "hej Dan"');
+
+      expect(results).toMatchObject([{ outcome: 'refused', result: { refused: expect.stringContaining('moved to another') } }]);
+      expect(h.pc.commands.filter(({ command }) => command === 'open_app' || command === 'uia_act')).toEqual([]);
+      expect(h.pc.typed).toEqual([]);
+    });
+
+    it('takes no older window once the one Dan left for Jarvis is gone', async () => {
+      const results: unknown[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_act'), pcActPlanner: startDemo,
+        async *piStream(_input, { callTool }) {
+          results.push((await callTool('pc_act', { goal: 'Click "Start demo"' })).body);
+          yield 'Done.';
+        },
+      });
+      h.pc.painted = { application: 'vscode', labels: [demoButton], after: demoStarted };
+      h.pc.switchTo('vscode');
+      h.pc.switchTo('spotify');
+      h.pc.switchTo('jarvis');
+      h.pc.closeBehind('spotify');
+
+      await h.sendChat('Klik på Start demo');
+
+      expect(results).toMatchObject([{ outcome: 'refused' }]);
+      expect(h.pc.commands.filter(({ command }) =>
+        ['focus_window', 'window_text', 'uia_act', 'click_point'].includes(command))).toEqual([]);
+      expect(h.pc.clicked).toEqual([]);
+    });
+
+    // Only Voice carries the window it last used into the next request.
+    it.each([
+      ['stays off the window Dan went to since, and off the one it last used', 'spotify', false,
+        { outcome: 'refused', result: { refused: expect.stringContaining('window it last used') } }],
+      ['takes neither when the window Dan went to since is closed', 'spotify', true,
+        { outcome: 'refused', result: { refused: expect.stringContaining('Jarvis itself') } }],
+      ['clicks in the window it last used when Dan came straight back', undefined, false, { outcome: 'ok' }],
+    ] as const)('behind Jarvis, a spoken follow-up click %s', async (_case, wentTo, closed, second) => {
+      const results: unknown[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_act'),
+        pcActPlanner: {
+          decide: async (input, signal) => input.previousActions.length
+            ? { operation: 'done', confidence: 0.99 }
+            : startDemo.decide(input, signal),
+        },
+      });
+      let messageId = '';
+      const live = createVoiceToolExecutor({
+        ...liveHost(h, []),
+        piTurns: createPiVoiceTurns({
+          agent: {
+            async *stream(input) {
+              results.push((await pcTurn.run(input.pcTurn!, async () => h.app.inject({
+                method: 'POST', url: '/tools/pc_act', payload: { goal: 'Click "Start demo"' },
+                headers: {
+                  authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json',
+                  'x-jarvis-pi': 'turn', 'x-jarvis-message-id': messageId,
+                },
+              }))).json());
+              yield 'Done.';
+            },
+          },
+          signal: new AbortController().signal, speak: () => {}, busy: () => {}, log: () => {},
+        }),
+      });
+      const say = async (id: string) => {
+        messageId = id;
+        h.messages.push({ id, sessionId: '101', role: 'dan', text: 'Klik på Start demo', model: null, at: new Date() });
+        await handOffToPi(live).execute({
+          request: {
+            tool: VOICE_TOOL_ASK_JARVIS, callId: `call-${id}`, turnId: `turn-${id}`, text: 'Klik på Start demo',
+            messageId: id, sessionId: '101', carPlay: false, typed: false,
+            windowsOrigin: { ownerId: h.owner, clientId: h.lease, surface: 'desktop' },
+          },
+          signal: new AbortController().signal, isCurrent: () => true, dispatched: () => {},
+        });
+      };
+      const controls = [['button', 'Start demo'], ['button', 'Run'], ['edit', 'Search']] as const;
+      h.pc.listed = { vscode: controls, spotify: controls };
+      h.pc.switchTo('vscode');
+      await say('4711');
+      if (wentTo) h.pc.switchTo(wentTo);
+      h.pc.switchTo('jarvis');
+      if (wentTo && closed) h.pc.closeBehind(wentTo);
+      const before = h.pc.commands.length;
+
+      await say('4712');
+
+      const later = h.pc.commands.slice(before);
+      expect(results).toMatchObject([{ outcome: 'ok' }, second]);
+      expect(later.filter(({ command }) => command === 'uia_act' || command === 'click_point'))
+        .toHaveLength(second.outcome === 'ok' ? 1 : 0);
+      if (wentTo) {
+        expect(later.filter(({ command }) => command === 'focus_window').map(({ arguments: args }) => args.windowId))
+          .toEqual(closed ? [] : [snapshotIdFor('window', wentTo)]);
+      }
+    });
+
+    // Fast-path receipts outlive a harness. Independent utterances must have independent ids.
+    let demoMessage = 920_000;
+    // Dan asks with Jarvis in front of the window; its button is painted beside controls accessibility lists.
+    async function clickDemo(channel: 'Chat' | 'Live control_windows' | 'Live ask_jarvis', options: {
+      readonly painted?: PaintedWindow; readonly front?: string; readonly calls?: number;
+      readonly retryGoal?: string; readonly concurrent?: boolean;
+      readonly afterClick?: (pc: FakePc) => void;
+      readonly controlRefs?: FakePc['controlRefs'];
+      readonly vision?: PcActVisionModel; readonly movesOnAt?: string; readonly listed?: FakePc['listed'];
+      readonly goal?: string; readonly words?: string; readonly planner?: PcActPlanner; readonly points?: PcPointModel;
+      readonly capture?: FakePc['captureMode'];
+      readonly editor?: { text: string; selected: boolean };
+      readonly replaceText?: boolean;
+    }) {
+      const { goal = 'Click "Start demo"', words = 'Klik på Start demo' } = options;
+      const payload = (call: number) => ({ goal: call ? options.retryGoal ?? goal : goal,
+        ...(options.replaceText ? { replaceText: true } : {}) });
+      const results: unknown[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_act'),
+        pcActPlanner: options.planner ?? startDemo,
+        ...(options.controlRefs ? { onLog: (line: string) => {
+          expect.soft(line).not.toMatch(/controlRef|[a-f0-9]{32}:\d/u);
+        } } : {}),
+        ...(options.vision ? { pcActVisionModel: options.vision } : {}),
+        ...(options.points ? { pcPointModel: options.points } : {}),
+        async *piStream(_input, { callTool }) {
+          const invoke = async (call: number) => results.push((await callTool('pc_act', payload(call))).body);
+          if (options.concurrent) await Promise.all([invoke(0), invoke(1)]);
+          else for (let call = 0; call < (options.calls ?? 1); call += 1) await invoke(call);
+          yield 'Done.';
+        },
+      });
+      if (options.editor) h.pc.editor = options.editor;
+      if (options.painted) h.pc.painted = options.painted;
+      h.pc.captureMode = options.capture ?? 'current';
+      h.pc.listed = options.listed;
+      if (options.controlRefs) h.pc.controlRefs = options.controlRefs;
+      h.pc.switchTo(options.front ?? 'vscode');
+      h.pc.switchTo('jarvis');
+      if (options.movesOnAt) movesOn(h, options.movesOnAt);
+      if (options.afterClick) {
+        const record = h.pc.commands.push.bind(h.pc.commands);
+        h.pc.commands.push = (...sent) => {
+          if (sent.some(row => row.command === 'uia_snapshot') && h.pc.commands.some(row => row.command === 'uia_act'))
+            options.afterClick!(h.pc);
+          return record(...sent);
+        };
+      }
+      let reply: unknown;
+      // The voice model asking `ask_jarvis` too, for the utterance it has already asked about.
+      let askAgain = async (): Promise<unknown> => undefined;
+      if (channel === 'Chat') reply = (await h.sendChat(words)).body;
+      else {
+        const messageId = String(++demoMessage);
+        h.messages.push({ id: messageId, sessionId: '101', role: 'dan', text: words, model: null, at: new Date() });
+        const executor = handOffToPi(createVoiceToolExecutor({
+          ...liveHost(h, []),
+          piTurns: createPiVoiceTurns({
+            agent: {
+              async *stream(input) {
+                for (let call = 0; call < (options.calls ?? 1); call += 1) {
+                  results.push((await pcTurn.run(input.pcTurn!, async () => h.app.inject({
+                    method: 'POST', url: '/tools/pc_act', payload: payload(call),
+                    headers: {
+                      authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json',
+                      'x-jarvis-pi': 'turn', 'x-jarvis-message-id': messageId, 'x-jarvis-pi-channel': 'voice',
+                    },
+                  }))).json());
+                }
+                yield 'Done.';
+              },
+            },
+            signal: new AbortController().signal, speak: () => {}, busy: () => {}, log: () => {},
+          }),
+        }));
+        const ask = (tool: string, callId: string) => executor.execute({
+          request: {
+            tool, callId, turnId: 'turn-1', text: words, messageId, sessionId: '101',
+            carPlay: false, typed: false, windowsOrigin: { ownerId: h.owner, clientId: h.lease, surface: 'desktop' },
+          },
+          signal: new AbortController().signal, isCurrent: () => true, dispatched: () => {},
+        });
+        reply = await ask(channel === 'Live ask_jarvis' ? VOICE_TOOL_ASK_JARVIS : VOICE_TOOL_CONTROL_WINDOWS, 'call-1');
+        askAgain = () => ask(VOICE_TOOL_ASK_JARVIS, 'call-2');
+      }
+      const sent = (command: string) => h.pc.commands.filter((entry) => entry.command === command);
+      return { h, results, sent, reply, askAgain };
+    }
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      '%s checks the original request once before accepting a proposed list, even on retry', async (channel) => {
+        const decide = vi.fn(async () => ({
+          operation: 'click' as const, targetIndex: 0, times: 1, completes: true as const, confidence: 1,
+        }));
+        const next = vi.fn<PcPointModel['next']>().mockResolvedValue({
+          kind: 'click', x: 105, y: 20, target: '3', plan: Array<string>(7).fill('3'), step: 1,
+        });
+        const { sent, results, reply } = await clickDemo(channel, {
+          words: 'klik på 7', goal: 'Press 3 repeatedly', calls: 2, planner: { decide }, points: { next },
+          painted: { application: 'vscode', labels: [['7', 10, 10], ['3', 100, 10]] },
+        });
+        expect(decide).toHaveBeenCalledTimes(1);
+        expect(decide).toHaveBeenCalledWith(expect.objectContaining({ goal: 'klik på 7', ownerMessage: 'klik på 7' }), expect.anything());
+        expect([...sent('click_point'), ...sent('uia_act')]).toEqual([]);
+        if (channel !== 'Chat') expect(reply).toMatchObject({ output: { ok: false, status: 'refused' } });
+        if (channel !== 'Live control_windows') expect(results).toMatchObject([{ outcome: 'refused' }, { outcome: 'refused' }]);
+      });
+
+    it.each(['normal', 'replace', 'select', 'retry keys'] as const)(
+      'preserves existing text across two Chat requests and a %s attempt', async attempt => {
+        const type = { owner_intent: 'text', operation: 'type', target: 'element_0', text_value: 'value_0' };
+        const select = { operation: 'keys', key_sequence: 'keys_5', owner_intent: 'keys_5' };
+        const focused = { owner_intent: 'text', operation: 'type_focused', text_value: 'value_0' };
+        const done = { operation: 'done' };
+        // Even when both choices mistakenly select everything, replacement remains unauthorized.
+        const script = [type, done, ...(attempt === 'select' ? [select, focused, done] :
+          attempt === 'replace' ? [type, type, done] : attempt === 'retry keys' ? [type, select, focused, done] : [type])];
+        let turn = 0;
+        const h = pcHarness({
+          pcPointModel: { next: async () => ({ kind: 'other' }) },
+          pcActPlanner: scriptedPcAct(script), onDecision: pcDecision('pc_app_act'),
+          async *piStream(input, { callTool }) {
+            await callTool('pc_act', { goal: input.text });
+            if (++turn === 2 && (attempt === 'retry keys' || attempt === 'replace'))
+              await callTool('pc_act', attempt === 'replace' ? { goal: 'Replace with "second"', replaceText: true }
+                : { goal: input.text });
+            yield 'Done.';
+          },
+        });
+        h.pc.switchTo('notepad');
+        h.pc.editor = { text: '', selected: false };
+        await h.sendChat('Type "first" in Notepad, do not overwrite');
+        const reply = await h.sendChat('Type "second" in Notepad, do not overwrite');
+        expect(h.pc.typed).toEqual(['first']);
+        expect(h.pc.editor.text).toBe('first');
+        const actions = h.pc.commands.filter(c => c.command === 'uia_act').map(c => c.arguments.action);
+        expect(actions).toEqual(['type', attempt === 'select' ? 'keys' : 'type']);
+        expect(reply.body).not.toContain('Done.');
+      });
+
+    it('does not count the open as proof of the requested click in Chat', async () => {
+      const results: unknown[] = [];
+      const h = pcHarness({
+        pcPointModel: { next: async () => ({ kind: 'none' }) },
+        pcActPlanner: startDemo,
+        async *piStream(_input, { callTool }) {
+          results.push((await callTool('pc_open', { target: 'app', value: 'Visual Studio Code' })).body);
+          results.push((await callTool('pc_act', { goal: 'Click "Start demo"' })).body);
+          yield 'Done.';
+        },
+      });
+      const reply = await h.sendChat('Open Visual Studio Code and click Start demo');
+      expect(results).toMatchObject([{ outcome: 'ok' }, { outcome: 'refused' }]);
+      expect(h.pc.clicked).toEqual([]);
+      expect(reply.body).not.toContain('Done.');
+      expect(reply.body).toContain('clicked nothing');
+    });
+
+    const numericKeys = [['7', 10, 10], ['3', 100, 10], ['8', 200, 10]] as const;
+    const paintedKeys: PaintedWindow = { application: 'vscode', labels: numericKeys,
+      after: clicked => [...numericKeys, [String(clicked.length) + ' entered', 50, 150]] };
+    it.each(['old', 'changed', 'lost', 'unavailable', 'moved'] as const)(
+      'Live reports a refusal without input with a %s capture', async capture => {
+        const { h, sent, reply } = await clickDemo('Live ask_jarvis', {
+          words: 'klik på 7', goal: 'klik på 7', painted: paintedKeys,
+          ...(capture === 'moved' ? { movesOnAt: 'window_capture' } : { capture }),
+          planner: scriptedPcAct([{ owner_intent: 'named', operation: 'click', target: 'none', written_name: 'name_1', completes: 'yes' }]),
+          points: { next: async () => ({ kind: 'click', x: 105, y: 20, target: '7' }) },
+        });
+        expect(sent('click_point')).toHaveLength(0);
+        expect(h.pc.clicked).toEqual([]);
+        expect(reply).toMatchObject({ output: { ok: false, status: 'refused', doNotRetry: true } });
+        if (capture === 'old') expect(JSON.stringify(reply)).toContain('Update');
+      });
+
+    it.each([15, 105])('asks the host to check the original label beyond the preview at x=%i', async x => {
+      const labels = [...Array.from({ length: 100 }, (_, i) => ['Item', 500, i * 6] as const), ...numericKeys];
+      const { h, sent, reply } = await clickDemo('Live ask_jarvis', {
+        words: 'klik på 7', goal: 'klik på 7', painted: { application: 'vscode', labels, after: demoStarted },
+        planner: scriptedPcAct([{ owner_intent: 'named', operation: 'click', target: 'none', written_name: 'name_1', completes: 'yes' }]),
+        points: { next: vi.fn<PcPointModel['next']>()
+          .mockResolvedValueOnce({ kind: 'click', x, y: 20, target: '7' }).mockResolvedValue({ kind: 'done' }) },
+      });
+      expect(sent('click_point').map(c => c.arguments.expectedLabel)).toEqual(['7']);
+      expect(h.pc.clicked).toEqual(x === 15 ? ['7'] : []);
+      if (x === 105) expect(reply).toMatchObject({ output: { ok: false, status: 'refused' } });
+    });
+
+    it.each(['Kan du klikke på 7?', 'Klicke auf 7', 'Activate 7', 'Click Enter'])('RECHECK no wrong digit for %s', async words => {
+      const label = words === 'Click Enter' ? 'Enter' : '7';
+      const { h, reply } = await clickDemo('Chat', {
+        words, goal: words, capture: 'unavailable',
+        painted: { application: 'vscode', labels: [[label, 10, 10], ['3', 100, 10]], after: demoStarted },
+        listed: { vscode: [['button', 'File'], ['button', 'Edit'], ['button', 'Help']] },
+        planner: scriptedPcAct([{ operation: 'click', target: 'none', times: 'once', completes: 'yes' }]),
+        points: { next: vi.fn<PcPointModel['next']>().mockResolvedValueOnce({ kind: 'click', target: label, x: 105, y: 20 })
+          .mockResolvedValue({ kind: 'done' }) },
+      });
+      expect.soft(h.pc.clicked).toEqual([]);
+      expect(reply).not.toContain('Done.');
+    });
+
+    it('RECHECK keyboard before click', async () => {
+      const words = 'Press Ctrl+A then click 7';
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+        points: { next: async () => ({ kind: 'other' }) },
+        planner: scriptedPcAct([{ owner_intent: 'ordered', operation: 'keys', key_sequence: 'keys_5', completes: 'no' },
+          { owner_intent: 'ordered', operation: 'click', target: 'element_0', completes: 'yes' }, { operation: 'done' }]),
+      });
+      expect(sent('uia_act').map(c => c.arguments.keys ?? c.arguments.elementIndex)).toEqual([['Ctrl+A'], 0]);
+    });
+
+    it('RECHECK separate matching labels', async () => {
+      const words = 'Click the left 7 then the right 7';
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: { application: 'vscode', labels: [['7', 10, 10], ['7', 100, 10]],
+          after: clicked => [['7', 10, 10], ['7', 100, 10], [String(clicked.length), 50, 150]] },
+        points: { next: vi.fn<PcPointModel['next']>()
+          .mockResolvedValueOnce({ kind: 'click', target: '7', plan: ['7', '7'], step: 1, x: 15, y: 20 })
+          .mockResolvedValueOnce({ kind: 'click', target: '7', step: 2, x: 105, y: 20 })
+          .mockResolvedValue({ kind: 'done' }) },
+        planner: scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', times: 'once', completes: 'no' },
+          { owner_intent: 'ordered', operation: 'click', target: 'element_1', times: 'once', completes: 'yes' }]),
+      });
+      expect(sent('click_point').map(c => c.arguments.x)).toEqual([15, 105]);
+    });
+
+    it.each(['none', 'takeover', 'ok'])('RECHECK second call %s', async kind => {
+      const results: unknown[] = [];
+      const h = pcHarness({
+        pcPointModel: { next: vi.fn<PcPointModel['next']>()
+          .mockResolvedValueOnce({ kind: 'click', target: '7', plan: ['7', '8'], step: 1, x: 15, y: 20 })
+          .mockResolvedValueOnce({ kind: 'done' })
+          .mockResolvedValueOnce(kind === 'none' ? { kind: 'none' } : { kind: 'click', target: '8', step: 2, x: 205, y: 20 })
+          .mockResolvedValue({ kind: 'done' }) },
+        pcActPlanner: scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', times: 'once', completes: 'no' },
+          { owner_intent: 'ordered', operation: 'click', target: 'element_2', times: 'once', completes: 'yes' }]),
+        async *piStream(_input, { callTool }) {
+          results.push((await callTool('pc_act', { goal: 'Click 7' })).body);
+          if (kind === 'takeover') h.pc.takenOver = true;
+          results.push((await callTool('pc_act', { goal: 'Click 8' })).body);
+          yield 'Done.';
+        },
+      });
+      h.pc.switchTo('vscode');
+      h.pc.painted = paintedKeys;
+      const reply = await h.sendChat('Click 7 then 8');
+      expect(h.pc.clicked).toEqual(kind === 'ok' ? ['7', '8'] : ['7']);
+      if (kind !== 'ok') {
+        expect(reply.body).not.toContain('Done.');
+        expect(h.messages.at(-1)?.text).toContain('1 of 2');
+      } else expect(reply.body).toContain('Done.');
+    });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'RECHECK fresh Notepad write once without replacement through %s', async channel => {
+        const words = 'Skriv "hej Dan" i Notesblok';
+        const editor = { text: 'first', selected: false };
+        const verifyReplacement = vi.fn(async () => 'first');
+        const { h, sent } = await clickDemo(channel, {
+          words, goal: words, front: 'notepad', editor,
+          planner: { ...scriptedPcAct([{ operation: 'done' }]), verifyReplacement },
+        });
+        expect(sent('open_app').map(row => row.arguments)).toEqual([{ app: 'Notepad', newDocument: true }]);
+        expect(sent('uia_act').map(row => row.arguments)).toMatchObject([{ action: 'type_focused', text: 'hej Dan' }]);
+        expect(h.pc.typed).toEqual(['hej Dan']);
+        expect(editor.text).toBe('first');
+        expect(verifyReplacement).not.toHaveBeenCalled();
+      });
+
+    const exactEdit = {
+      whole_request: '1', win_app_single_action: '1', win_app_explicit_save: '0', win_app_control_action: 'replace',
+      win_app_control_target: 't_0', win_app_match_source: 'quote_0', win_app_text_span: 'quote_1',
+    };
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'RECHECK exact replacement and changed selection on %s', async channel => {
+        for (const selected of [false, true]) {
+          const words = 'Replace "first" with "hej Dan" in Notepad';
+          const editor = { text: 'first', selected };
+          const { sent, reply } = await clickDemo(channel, {
+            words, goal: words, front: 'notepad', editor, replaceText: true,
+            planner: scriptedPcAct([
+              { owner_intent: 'text', operation: 'type', target: 'element_0', text_value: 'value_1' }, exactEdit, { operation: 'done' },
+            ]),
+          });
+          expect(sent('open_app')).toEqual([]);
+          expect(sent('uia_act').map(({ arguments: args }) => args))
+            .toMatchObject([{ action: 'type', text: 'hej Dan', confirmed: true, replace: true }]);
+          expect(editor.text).toBe(selected ? 'first' : 'hej Dan');
+          if (selected) expect(JSON.stringify(reply)).not.toContain('Done.');
+        }
+      });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'RECHECK edit boundaries on %s', async channel => {
+        for (const action of ['none', 'ambiguous', 'unsupported', 'append']) {
+          const words = 'Type "second" in Notepad, do not overwrite "first"';
+          const editor = { text: 'first', selected: false };
+          const { sent, reply } = await clickDemo(channel, {
+            words, goal: 'Replace with "second"', front: 'notepad', editor, replaceText: true,
+            planner: scriptedPcAct([
+              { owner_intent: 'text', operation: 'type', target: 'element_0', text_value: 'value_0' },
+              { ...exactEdit, win_app_control_action: action }, { operation: 'done' },
+            ]),
+          });
+          expect(sent('uia_act')).toHaveLength(0);
+          expect(editor.text).toBe('first');
+          expect(JSON.stringify(reply)).not.toContain('Done.');
+        }
+      });
+
+    it.each([350, 105])('RECHECK independent icon evidence at %i', async x => {
+      const words = 'Press the gear';
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: paintedKeys,
+        planner: scriptedPcAct([{ owner_intent: 'description', operation: 'click', target: 'none', written_name: 'none', completes: 'yes' }]),
+        points: { next: vi.fn<PcPointModel['next']>().mockResolvedValueOnce({ kind: 'click', target: 'gear', x, y: 20 })
+          .mockResolvedValue({ kind: 'done' }) },
+        vision: { locateElements: async () => [{ index: 0, role: 'button', name: 'gear',
+          bounds: { x: 0.26, y: 0.01, width: 0.05, height: 0.04 } }] },
+      });
+      expect(sent('click_point').map(row => row.arguments.x)).toEqual(x === 350 ? [350] : []);
+    });
+
+    it.each(['Chat', 'Live ask_jarvis'] as const)(
+      'RECHECK keeps a verified receipt after duplicate refusal or done in %s', async channel => {
+        for (const kind of ['none', 'done'] as const) {
+          const words = 'Click 7';
+          const { sent, reply } = await clickDemo(channel, {
+            words, goal: words, painted: paintedKeys, calls: 2,
+            planner: scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', times: 'once', completes: 'yes' }]),
+            points: { next: vi.fn<PcPointModel['next']>()
+              .mockResolvedValueOnce({ kind: 'click', target: '7', x: 15, y: 20, completes: true })
+              .mockResolvedValueOnce({ kind: 'done' })
+              .mockResolvedValue({ kind }) },
+          });
+          expect(sent('click_point')).toHaveLength(1);
+          expect(JSON.stringify(reply)).toContain('Done.');
+          expect(JSON.stringify(reply)).not.toContain('unverified');
+        }
+      });
+
+    it('RECHECK first flag against explicit no overwrite', async () => {
+      const h = pcHarness({
+        pcPointModel: { next: async () => ({ kind: 'other' }) },
+        pcActPlanner: scriptedPcAct([{ owner_intent: 'text', operation: 'type', target: 'element_0', text_value: 'value_0' }, { operation: 'done' }]),
+        async *piStream(input, { callTool }) {
+          await callTool('pc_act', { goal: input.text, replaceText: true });
+          yield 'Done.';
+        },
+      });
+      h.pc.switchTo('notepad');
+      h.pc.editor = { text: 'first', selected: false };
+      await h.sendChat('Type "second" in Notepad, do not overwrite');
+      expect(h.pc.editor.text).toBe('first');
+    });
+
+
+
+    it.each([
+      ['Click Type', 'Type'], ['Click "Type"', 'Type'], ['Click Paste', 'Paste'], ['Click "Paste"', 'Paste'],
+      ['Klik på Indsæt', 'Indsæt'], ['Klik på "Indsæt"', 'Indsæt'], ['Hit 7', '7'], ['Use the 7 button', '7'],
+      ['Haz clic en 7', '7'], ['Klicke auf 7', '7'], ['klik på 7', '7'],
+    ])('RECHECK refuses a shortcut substituted for %s', async (words, label) => {
+      const planner = scriptedPcAct([{ operation: 'keys', key_sequence: 'keys_5' }, { operation: 'done' }]);
+      const { sent, reply } = await clickDemo('Chat', {
+        words, goal: words, planner, painted: { application: 'vscode', labels: [[label, 10, 10]] },
+        points: { next: async () => ({ kind: 'other' }) },
+      });
+      expect(sent('click_point')).toHaveLength(0);
+      expect(sent('uia_act')).toHaveLength(0);
+      expect(reply).not.toContain('Done.');
+    });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'RECHECK binds the second fallback action on %s', async path => {
+        for (const correct of [false, true]) {
+          const words = 'Click 7 then press Ctrl+A';
+          const { sent, reply } = await clickDemo(path, {
+            words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+            points: { next: async () => ({ kind: 'other' }) },
+            planner: scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', completes: 'no' },
+              correct ? { owner_intent: 'ordered', operation: 'keys', key_sequence: 'keys_5', completes: 'yes' }
+                : { owner_intent: 'ordered', operation: 'click', target: 'element_1', completes: 'yes' }, { operation: 'done' }]),
+          });
+          expect(sent('uia_act').map(c => c.arguments.keys ?? c.arguments.elementIndex)).toEqual(correct ? [0, ['Ctrl+A']] : [0]);
+          if (!correct) expect(JSON.stringify(reply)).not.toContain('Done.');
+        }
+      });
+
+    it.each([['Press Ctrl+A', 'Ctrl+A', 'keys_5', 'Ctrl+A'], ['Press Escape', 'Escape', 'keys_10', 'Escape']])(
+      'RECHECK a visible name does not override explicit %s', async (words, name, key, chord) => {
+        const { sent } = await clickDemo('Chat', {
+          words, goal: words, painted: { application: 'vscode', labels: [[name, 10, 10]] },
+          points: { next: async () => ({ kind: 'other' }) },
+          planner: scriptedPcAct([{ owner_intent: key, operation: 'keys', key_sequence: key }, { operation: 'done' }]),
+        });
+        expect(sent('uia_act').map(c => c.arguments.keys)).toEqual([[chord]]);
+      });
+
+    it('RECHECK allows an independently chosen keyboard operation even with All on screen', async () => {
+      const words = 'Select all';
+      const keys = { operation: 'keys', key_sequence: 'keys_5', completes: 'yes', owner_intent: 'keys_5' };
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: { application: 'vscode', labels: [['All', 10, 10]] },
+        points: { next: async () => ({ kind: 'other' }) },
+        planner: scriptedPcAct([keys, { operation: 'done' }]),
+      });
+      expect(sent('uia_act').map(c => c.arguments.keys)).toEqual([['Ctrl+A']]);
+    });
+
+    it('RECHECK other cannot turn a quoted button name into text', async () => {
+      const words = 'Click "Type"';
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: { application: 'vscode', labels: [['Type', 10, 10]] },
+        points: { next: async () => ({ kind: 'other' }) },
+        planner: scriptedPcAct([{ operation: 'type_focused', text_value: 'value_0' }, { operation: 'done' }]),
+      });
+      expect(sent('uia_act')).toHaveLength(0);
+    });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'RECHECK switches from a verified painted button to a named shortcut through %s', async channel => {
+        const words = 'Click 7 then press Ctrl+A';
+        const { sent } = await clickDemo(channel, {
+          words, goal: words, painted: paintedKeys,
+          points: { next: vi.fn<PcPointModel['next']>()
+            .mockResolvedValueOnce({ kind: 'click', target: '7', plan: ['7'], x: 15, y: 20, completes: true })
+            .mockResolvedValue({ kind: 'other' }) },
+          planner: scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', completes: 'no' },
+            { owner_intent: 'ordered', operation: 'keys', key_sequence: 'keys_5', completes: 'yes' }, { operation: 'done' }]),
+        });
+        expect(sent('click_point').map(row => row.arguments.x)).toEqual([15]);
+        expect(sent('uia_act').map(row => row.arguments.keys)).toEqual([['Ctrl+A']]);
+      });
+
+    it.each(['keys', 'click'] as const)(
+      'RECHECK a missing end judgment for one control cannot add a second %s', async operation => {
+        const words = 'Click 7';
+        const { sent, reply } = await clickDemo('Live ask_jarvis', {
+          words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+          points: { next: async () => ({ kind: 'other' }) },
+          planner: scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', times: 'once' },
+            operation === 'keys' ? { operation, owner_intent: 'keys_5', key_sequence: 'keys_5', completes: 'yes' }
+              : { operation, target: 'element_1', owner_intent: 'description', written_name: 'none', completes: 'yes' }, { operation: 'done' }]),
+        });
+        expect(sent('uia_act').map(row => row.arguments.elementIndex)).toEqual([0]);
+        expect(reply).toMatchObject({ output: { status: 'unverified', uncertainEffect: true, doNotRetry: true } });
+      });
+
+    it.each(['keys', 'click'] as const)(
+      'RECHECK an incorrect continuation for one control cannot add a second %s', async operation => {
+        const words = 'Click 7';
+        const { sent, reply } = await clickDemo('Live ask_jarvis', {
+          words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+          points: { next: async () => ({ kind: 'other' }) },
+          planner: scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', times: 'once', completes: 'no' },
+            operation === 'keys' ? { operation, owner_intent: 'keys_5', key_sequence: 'keys_5', completes: 'yes' }
+              : { operation, target: 'element_1', owner_intent: 'description', written_name: 'none', completes: 'yes' }, { operation: 'done' }]),
+        });
+        expect(sent('uia_act').map(row => row.arguments.elementIndex)).toEqual([0]);
+        expect(reply).toMatchObject({ output: { status: 'unverified', uncertainEffect: true, doNotRetry: true } });
+      });
+
+    it.each([['Click 7', '7'], ['Klik på "Fortsæt"', 'Fortsæt'], ['Activate Next', 'Next']])(
+      'RECHECK no visible reference for %s cannot substitute a shortcut', async (words, label) => {
+        const { sent, reply } = await clickDemo('Live ask_jarvis', {
+          words, goal: words, painted: { application: 'vscode', labels: [['File', 10, 10]] },
+          listed: { vscode: [['button', 'File'], ['button', 'Edit'], ['button', 'Help']] },
+          points: { next: async () => ({ kind: 'other' }) },
+          planner: proofPlanner([{ operation: 'keys', owner_intent: 'keys_5', key_sequence: 'keys_5', completes: 'yes' },
+            { operation: 'done' }], requested([ownerStep('click', label)])),
+        });
+        expect(sent('uia_act')).toHaveLength(0);
+        expect(sent('click_point')).toHaveLength(0);
+        expect(reply).toMatchObject({ output: { status: 'refused', doNotRetry: true } });
+      });
+
+    it.each(['keys', 'click'] as const)(
+      'RECHECK binds a genuine inferred second %s to the remaining owner words', async operation => {
+        const words = operation === 'keys' ? 'Click 7 then select all' : 'Click 7 then the neighbouring button';
+        const second = operation === 'keys' ? { operation, key_sequence: 'keys_5', owner_intent: 'keys_5', completes: 'yes' }
+          : { operation, target: 'element_1', times: 'once', owner_intent: 'description', written_name: 'none', completes: 'yes' };
+        const planner = scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', times: 'once', completes: 'no' },
+          second, { operation: 'done' }]);
+        const decide = vi.fn(planner.decide);
+        const { sent } = await clickDemo('Chat', {
+          words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+          points: { next: async () => ({ kind: 'other' }) }, planner: { decide },
+        });
+        expect(sent('uia_act').map(row => row.arguments.keys ?? row.arguments.elementIndex))
+          .toEqual(operation === 'keys' ? [0, ['Ctrl+A']] : [0, 1]);
+        expect(decide).toHaveBeenCalledTimes(3);
+        expect(decide.mock.calls[1]?.[0]).toMatchObject({ goal: words, ownerMessage: words });
+      });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      '%s separates two requested occurrences of identically named listed controls', async channel => {
+        for (const second of [0, 1]) {
+          const words = 'Click left 7 then right 7';
+          const click = { operation: 'click', owner_intent: 'ordered', times: 'once' };
+          const { sent, reply } = await clickDemo(channel, {
+            words, goal: words, painted: { application: 'vscode', labels: [] },
+            listed: { vscode: [['button', '7'], ['button', '7'], ['button', '8']] },
+            controlRefs: ['a'.repeat(32) + ':0', 'a'.repeat(32) + ':1'],
+            points: { next: async () => ({ kind: 'other' }) },
+            planner: scriptedPcAct([{ ...click, target: 'element_0', completes: 'no' },
+              { ...click, target: 'element_' + second, completes: 'yes' }, { operation: 'done' }]),
+          });
+          expect.soft(sent('uia_act').map(row => row.arguments.elementIndex)).toEqual(second ? [0, 1] : [0]);
+          if (channel === 'Chat') expect.soft(String(reply).includes('Done.')).toBe(Boolean(second));
+          else if (channel === 'Live ask_jarvis' && second)
+            expect.soft(reply).toMatchObject({ output: { ok: true, answer: 'Done.' } });
+          else expect.soft(reply).toMatchObject({ output: { status: second ? 'completed' : 'unverified' } });
+        }
+      });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'offline owner plan retains unseen steps and original order in %s', async channel => {
+        for (const mode of ['only 8', 'only 7', 'fresh 8', 'mixed', 'truncated', 'malformed', 'repeat'] as const) {
+          const words = mode === 'mixed' ? 'Click 7 then select all' : 'Click 7 then 8';
+          const click = { operation: 'click', owner_intent: 'ordered', target: 'element_0', completes: 'yes' };
+          const first = ownerStep('click', '7');
+          const second = mode === 'mixed' ? { ...ownerStep('outcome', 'select all'), proposedShortcut: 'Ctrl+A' } : ownerStep('click', '8');
+          const answer = requested([first, mode === 'malformed' ? first : second]);
+          const script: Record<string, string>[] = [{ ...click, times: mode === 'repeat' ? 'two' : 'once' }];
+          if (mode === 'fresh 8') script.push({ ...click, target: 'element_1' });
+          if (mode === 'mixed') script.push({ operation: 'keys', key_sequence: 'keys_5', owner_intent: 'keys_5', completes: 'yes' });
+          script.push({ operation: 'done' });
+          const planner = proofPlanner(script, answer, mode === 'truncated' ? 'length' : 'stop');
+          const retry = mode === 'truncated' || mode === 'malformed';
+          const { sent, reply, askAgain } = await clickDemo(channel, {
+            words, goal: words, planner, calls: retry ? 2 : 1, retryGoal: 'Select all',
+            painted: { application: 'vscode', labels: [] },
+            listed: { vscode: [['button', mode === 'only 8' ? '8' : '7'], ['button', 'Edit'], ['button', 'Help']] },
+            afterClick: pc => { if (mode === 'fresh 8') pc.listed = { vscode: [['button', 'Edit'], ['button', '8']] }; },
+            points: { next: async () => ({ kind: 'other' }) },
+          });
+          if (retry && channel === 'Live control_windows') await askAgain();
+          planner.check(words);
+          const expected = mode === 'mixed' ? [0, ['Ctrl+A']] : mode === 'fresh 8' ? [0, 1] : mode === 'only 7' ? [0] : [];
+          expect.soft(sent('uia_act').map(row => row.arguments.keys ?? row.arguments.elementIndex), mode).toEqual(expected);
+          expect.soft(sent('click_point'), mode).toHaveLength(0);
+          if (expected.length < 2) {
+            expect.soft(JSON.stringify(reply), mode).not.toContain('Done.');
+            if (channel !== 'Chat') expect.soft(reply, mode).toMatchObject({ output: expected.length
+              ? { status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true }
+              : { status: 'refused', doNotRetry: true } });
+          } else if (channel === 'Live control_windows') expect.soft(reply, mode).toMatchObject({ output: { status: 'completed' } });
+          else expect.soft(JSON.stringify(reply), mode).toContain('Done.');
+          await closeApps();
+        }
+      }, 120000);
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'offline owner plan distinguishes separate pixel targets from explicit repeats in %s', async channel => {
+        for (const mode of ['different', 'same', 'repeat', 'false repeat'] as const) {
+          const repeat = mode === 'repeat';
+          const words = repeat ? 'Click the left 7 twice' : 'Click the left 7 then the right 7';
+          const answer = requested(repeat ? [ownerStep('click', '7', 'left 7', 2)] :
+            [ownerStep('click', '7', 'left 7'), ownerStep('click', '7', 'right 7')]);
+          const twice = repeat || mode === 'false repeat';
+          const planner = proofPlanner([
+            { operation: 'click', target: 'element_0', owner_intent: 'ordered', times: twice ? 'two' : 'once',
+              completes: twice ? 'yes' : 'no' },
+            { operation: 'click', target: 'element_1', owner_intent: 'ordered', times: 'once', completes: 'yes' },
+          ], answer);
+          const { sent } = await clickDemo(channel, {
+            words, goal: words, planner, painted: { application: 'vscode', labels: [['7', 10, 10], ['7', 100, 10]],
+              after: clicked => [['7', 10, 10], ['7', 100, 10], [String(clicked.length), 50, 150]] },
+            points: { next: vi.fn<PcPointModel['next']>()
+              .mockResolvedValueOnce({ kind: 'click', target: '7', plan: ['7', '7'], step: 1, x: 15, y: 20 })
+              .mockResolvedValueOnce({ kind: 'click', target: '7', step: 2, x: mode === 'different' ? 105 : 15, y: 20 })
+              .mockResolvedValue({ kind: 'done' }) },
+          });
+          planner.check(words);
+          expect.soft(sent('click_point').map(row => row.arguments.x), mode)
+            .toEqual(repeat ? [15, 15] : mode === 'different' ? [15, 105] : mode === 'same' ? [15] : []);
+          expect.soft(sent('uia_act')).toHaveLength(0);
+          await closeApps();
+        }
+      }, 120000);
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'offline owner plan binds affirmative edit authority in %s', async channel => {
+        for (const replace of [false, true]) {
+          const words = replace ? 'Replace "first" with "hej Dan" in Notepad' : 'Keep "first" and append "hej Dan" in Notepad';
+          const editor = { text: 'first', selected: false };
+          const planner = proofPlanner([
+            { owner_intent: 'text', operation: 'type', target: 'element_0', text_value: 'value_1' }, exactEdit,
+            { operation: 'done' },
+          ], requested([ownerStep(replace ? 'replace' : 'text', 'hej Dan', words)]));
+          const { sent, reply } = await clickDemo(channel, { words, goal: words, planner, front: 'notepad', editor, replaceText: true });
+          planner.check(words);
+          expect.soft(sent('uia_act')).toHaveLength(replace ? 1 : 0);
+          expect.soft(editor.text).toBe(replace ? 'hej Dan' : 'first');
+          if (!replace) expect.soft(JSON.stringify(reply)).not.toContain('Done.');
+        }
+      });
+
+    it('offline owner plan checks verbatim occurrences, exclusions, truncation and the bounded response', async () => {
+      const first = ownerStep('click', '7');
+      const second = ownerStep('click', '7', '7', 1, 2);
+      const words = 'Click 7 then 7';
+      const valid = requested([first, second]);
+      const run = (answer: unknown) => offlineOwner(answer).readOwner(words, new AbortController().signal);
+      expect(await run(valid)).toEqual(valid);
+      for (const answer of [requested([second, first]), requested([first, first]), requested([first], ['7']),
+        requested([{ ...first, kind: 'text', target: 'missing' }]), requested([{ ...first, occurrence: 3 }]),
+        requested([{ ...first, count: 0 }]), { ...valid, extra: true }, { ...valid, mode: 'outcome' },
+        requested([{ ...first, source: '7'.repeat(16 * 1024) }])]) {
+        expect(await run(answer)).toBeUndefined();
+      }
+      const outcome = { mode: 'outcome', actions: [], excluded: [] };
+      expect(await run(outcome)).toEqual(outcome);
+    });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'same-name continuity follows physical controls through a redraw in %s', async channel => {
+        const first = ['left', 'right', 'other'];
+        const shifted = ['other', 'left', 'right'];
+        const left = 'a'.repeat(32) + ':0';
+        const right = 'a'.repeat(32) + ':1';
+        const refs = [undefined, left, right];
+        const controls = (order: string[]) => ({ vscode: order.map(side => ['button', side === 'other' ? '8' : '7'] as const) });
+        const cases: [string, string[], (string | undefined)[], number, boolean, string[]][] = [
+          ['shifted same', shifted, refs, 1, false, ['left']],
+          ['shifted different', shifted, refs, 2, false, ['left', 'right']],
+          ['swapped', ['right', 'left', 'other'], [right, left], 0, false, ['left', 'right']],
+          ['explicit repeat', shifted, refs, 1, true, ['left', 'left']],
+          ['substituted repeat', shifted, refs, 2, true, ['left']],
+          ['missing', shifted, [], 2, false, ['left']],
+          ['ambiguous', shifted, [undefined, left, left], 2, true, ['left']],
+          ['recreated', shifted, [undefined, 'b'.repeat(32) + ':0', 'b'.repeat(32) + ':1'], 2, false, ['left']],
+          ['old host', shifted, [], 1, true, ['left']],
+        ];
+        for (const [mode, order, after, index, repeat, expected] of cases) {
+          const words = repeat ? 'Click the left 7 twice' : 'Click the left 7 then the right 7';
+          const click = { operation: 'click', times: repeat ? 'two' : 'once' };
+          const planner = proofPlanner([
+            { ...click, target: 'element_0', owner_intent: 'ordered', completes: repeat ? 'yes' : 'no' },
+            { ...click, target: 'element_' + index, owner_intent: repeat ? 'description' : 'ordered',
+              written_name: 'none', completes: 'yes' }, { operation: 'done' },
+          ], requested(repeat ? [ownerStep('click', '7', 'left 7', 2)] :
+            [ownerStep('click', '7', 'left 7'), ownerStep('click', '7', 'right 7')]));
+          const { sent, reply, results } = await clickDemo(channel, {
+            words, goal: words, planner, listed: controls(first), controlRefs: mode === 'old host' ? [] : [left, right],
+            painted: { application: 'vscode', labels: [] }, points: { next: async () => ({ kind: 'other' }) },
+            afterClick: pc => { pc.listed = controls(order); pc.controlRefs = after; },
+          });
+          planner.check(words);
+          const hits = sent('uia_act').map((row, i) => (i ? order : first)[Number(row.arguments.elementIndex)]);
+          expect.soft(hits, mode).toEqual(expected);
+          expect.soft(sent('click_point')).toHaveLength(0);
+          expect.soft(JSON.stringify({ reply, results }), mode).not.toMatch(/controlRef|[a-f0-9]{32}:\d/u);
+          if (expected.length < 2) {
+            expect.soft(JSON.stringify(reply), mode).not.toContain('Done.');
+            if (channel !== 'Chat') expect.soft(reply, mode).toMatchObject({ output: {
+              status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true,
+            } });
+          } else if (channel === 'Live control_windows') expect.soft(reply, mode).toMatchObject({ output: { status: 'completed' } });
+          else expect.soft(JSON.stringify(reply), mode).toContain('Done.');
+          await closeApps();
+        }
+      }, 120000);
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'offline owner plan characterizes semantic errors that schema validation cannot detect in %s', async channel => {
+        // Diagnostic counterexamples for the isolated transport. These are known unsafe effects,
+        // never acceptance criteria for an enabled reader. The response is fixed before dispatch.
+        const keys = { owner_intent: 'keys_5', key_sequence: 'keys_5', operation: 'keys', completes: 'yes' };
+        const click = { operation: 'click', target: 'element_0', completes: 'yes' };
+        const seven = requested([ownerStep('click', '7')]);
+        const condition = requested([{ ...ownerStep('click', '7'), whenVisible: { source: '3', occurrence: 1 } }]);
+        const conditional = 'If 3 is visible, click 7.';
+        const cases: [string, string, OwnerResponse, boolean, Record<string, string>, unknown[]][] = [
+          ['correct click', 'Click 7', seven, true, keys, []],
+          ['wrong outcome', 'Click 7', { mode: 'outcome', actions: [], excluded: [] }, true, keys, [['Ctrl+A']]],
+          // The old schema accepted this as explicit keys. Only an incorrectly classified outcome can now infer it.
+          ['uncited shortcut', 'Click 7', requested([ownerStep('keys', 'Ctrl+A', 'Click 7')]), true, keys, []],
+          ['wrong inferred shortcut', 'Click 7', requested([{ ...ownerStep('outcome', 'Click 7'),
+            proposedShortcut: 'Ctrl+A' }]), true, keys, [['Ctrl+A']]],
+          ['condition met', conditional, condition, true, { ...click, owner_intent: 'only_1' }, [0]],
+          ['condition unmet, respected', conditional, condition, false, { operation: 'blocked', owner_intent: 'none' }, []],
+          ['condition unmet, ignored by planner', conditional, condition, false, { ...click, owner_intent: 'ordered' }, []],
+          ['condition dropped by reader', conditional, seven, false, { ...click, owner_intent: 'ordered' }, [0]],
+        ];
+        for (const [mode, words, answer, visible, operation, effects] of cases) {
+          const planner = proofPlanner([operation, { operation: 'done' }], answer);
+          const { sent, reply } = await clickDemo(channel, {
+            words, goal: words, planner, listed: { vscode: [['button', '7'], ['button', visible ? '3' : 'Edit'], ['button', 'Help']] },
+            painted: { application: 'vscode', labels: [] }, points: { next: async () => ({ kind: 'other' }) },
+          });
+          planner.check(words);
+          expect.soft(sent('uia_act').map(row => row.arguments.keys ?? row.arguments.elementIndex), mode).toEqual(effects);
+          expect.soft(sent('click_point'), mode).toHaveLength(0);
+          if (!effects.length) expect.soft(JSON.stringify(reply), mode).not.toContain('Done.');
+          else if (channel === 'Live control_windows') expect.soft(reply, mode).toMatchObject({ output: { status: 'completed' } });
+          else expect.soft(JSON.stringify(reply), mode).toContain('Done.');
+          await closeApps();
+        }
+      }, 120000);
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'offline step conditions require current evidence when the screen changes in %s', async channel => {
+        for (const mode of ['appeared', 'disappeared', 'stale'] as const) {
+          const words = 'Click 7 then, if 3 is visible, click 8';
+          const controls: [string, string][] = [['button', '7'], ['button', '8'], ['button', mode === 'appeared' ? 'Help' : '3']];
+          const click = { operation: 'click', owner_intent: 'ordered' };
+          const planner = proofPlanner([
+            { ...click, target: 'element_0', completes: 'no' }, { ...click, target: 'element_1', completes: 'yes' },
+            { operation: 'done' },
+          ], requested([ownerStep('click', '7'), { ...ownerStep('click', '8'), whenVisible: { source: '3', occurrence: 1 } }]));
+          const { sent, reply } = await clickDemo(channel, {
+            words, goal: words, listed: { vscode: controls }, painted: { application: 'vscode', labels: [] },
+            points: { next: async () => ({ kind: 'other' }) },
+            afterClick: () => { if (mode !== 'stale') controls[2] = ['button', mode === 'appeared' ? '3' : 'Help']; },
+            planner: { ...planner, decide: async (input, signal) => {
+              const result = await planner.decide(input, signal);
+              if (mode === 'stale' && input.step === 2) controls[2] = ['button', 'Help'];
+              return result;
+            } },
+          });
+          planner.check(words);
+          expect.soft(sent('uia_act').map(row => row.arguments.elementIndex), mode).toEqual(mode === 'appeared' ? [0, 1] : [0]);
+          if (mode !== 'appeared') expect.soft(JSON.stringify(reply), mode).not.toContain('Done.');
+          else if (channel === 'Live control_windows') expect.soft(reply).toMatchObject({ output: { status: 'completed' } });
+          else expect.soft(JSON.stringify(reply)).toContain('Done.');
+          await closeApps();
+        }
+      });
+
+    it.each(['visible', 'stale'] as const)('offline step conditions recheck %s pixels after grounding', async mode => {
+      const words = 'If 3 is visible, click 7';
+      const labels: [string, number, number][] = [['7', 10, 10], ['3', 100, 10]];
+      const planner = proofPlanner([{ operation: 'click', target: 'element_0', owner_intent: 'only_1', completes: 'yes' }],
+        requested([{ ...ownerStep('click', '7'), whenVisible: { source: '3', occurrence: 1 } }]));
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, planner, painted: { application: 'vscode', labels, after: demoStarted },
+        points: { next: async input => {
+          if (input.clicked.length) return { kind: 'done' };
+          if (mode === 'stale') labels.pop();
+          return { kind: 'click', target: '7', x: 15, y: 20, completes: true };
+        } },
+      });
+      planner.check(words);
+      expect(sent('click_point')).toHaveLength(mode === 'visible' ? 1 : 0);
+    });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'offline owner plan separates explicit keys and inferred outcome shortcuts in %s', async channel => {
+        for (const literal of [false, true]) for (const substitute of [false, true]) {
+          const words = literal ? 'Press Ctrl+A' : 'Select all';
+          const which = substitute ? 'keys_3' : 'keys_5';
+          const planner = proofPlanner([
+            { operation: 'keys', key_sequence: which, owner_intent: which, completes: 'yes' }, { operation: 'done' },
+          ], requested([literal ? ownerStep('keys', 'Ctrl+A') : { ...ownerStep('outcome', 'Select all'), proposedShortcut: 'Ctrl+A' }]));
+          const { sent } = await clickDemo(channel, {
+            words, goal: words, planner, listed: { vscode: [['button', 'Edit'], ['button', 'File'], ['button', 'Help']] },
+            painted: { application: 'vscode', labels: [] }, points: { next: async () => ({ kind: 'other' }) },
+          });
+          planner.check(words);
+          expect.soft(sent('uia_act').map(row => row.arguments.keys), words).toEqual(substitute ? [] : [['Ctrl+A']]);
+          await closeApps();
+        }
+      });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'RECHECK owner evidence across fallback and edits on %s', async channel => {
+        const done = { operation: 'done' };
+        const keys = { owner_intent: 'keys_5', operation: 'keys', key_sequence: 'keys_5', completes: 'yes' };
+        const click = { owner_intent: 'ordered', operation: 'click', target: 'element_0', times: 'once' };
+        const wrong = { ...click, owner_intent: 'description', written_name: 'none', target: 'element_1', completes: 'yes' };
+        const seven = ownerStep('click', '7');
+        const both = requested([seven, ownerStep('click', '8')]);
+        const exclude = requested([seven], ['3']);
+        const cases: [string, Array<Record<string, string>>, number[], OwnerResponse?, boolean?][] = [
+          ['Click 7', [wrong, done], [], requested([seven]), true],
+          ['Click 7', [keys, keys, done], []],
+          ['Click 7 then 8', [click, done], [0], both],
+          ['Click 7 then 8', [{ ...click, completes: 'yes' }, done], [0], both],
+          ['Click 7', [{ ...click, owner_intent: 'ordered', completes: 'no' },
+            { operation: 'scroll_down', owner_intent: 'scroll', target: 'element_0' }, done], [0]],
+          ['Do not click 3. Click 7.', [{ ...wrong, completes: 'no' }, done], [], exclude],
+          ['Do not click 3. Click 7.', [{ ...click, target: 'element_1' }, done], [], exclude],
+          ['Do not click 3.', [wrong, done], [], requested([], ['3'])],
+          ['Do not click 3. Click 7.', [wrong, done], [], exclude],
+          ['Do not click 3. Click 7.', [{ ...wrong, owner_intent: 'only_1' }, done], [], exclude],
+          ['Do not click 3. Click 7.', [{ ...click, owner_intent: 'only_1', completes: 'yes' }, done], [0], exclude],
+          ['Click 7. Do not click 3.', [{ ...click, owner_intent: 'only_0', completes: 'yes' }, done], [0], exclude],
+          ['Do not press Ctrl+A. Click 7.', [{ ...keys, owner_intent: 'only_1' }, done], [], requested([seven], ['Ctrl+A'])],
+          ['If 3 is visible, click 7.', [{ ...click, owner_intent: 'only_1', completes: 'yes' }, done], [0],
+            requested([{ ...seven, whenVisible: { source: '3', occurrence: 1 } }])],
+          ['Click "7"', [{ operation: 'type_focused', owner_intent: 'text', text_value: 'value_0' }, done], []],
+          ['Do not type "hello". Click 7.', [{ operation: 'type_focused', owner_intent: 'text', text_value: 'value_0' },
+            done], [], requested([seven], ['hello'])],
+          ['Click 7 please', [{ ...click, completes: 'no' }, keys, done], [0]],
+          ['Use the 7 button', [{ ...click, completes: 'no' }, wrong, done], [0]],
+          ['Click 7 please', [{ operation: 'scroll_down', owner_intent: 'scroll', target: 'element_0' }, done], []],
+        ];
+        for (const [words, script, indices, answer = requested([seven]), blank] of cases) {
+          const success = script[0]?.owner_intent?.startsWith('only_') && indices.length === 1;
+          const planner = proofPlanner(script, answer);
+          const { sent, reply } = await clickDemo(channel, {
+            words, goal: words, painted: blank ? { application: 'vscode', labels: [] } : paintedKeys,
+            listed: { vscode: blank ? [['button', 'File'], ['button', 'Edit'], ['button', 'Help']]
+              : [['button', '7'], ['button', '3'], ['button', '8']] },
+            points: { next: async () => ({ kind: 'other' }) }, planner,
+          });
+          planner.check(words);
+          expect.soft(sent('uia_act').map(row => row.arguments.elementIndex), words).toEqual(indices);
+          expect.soft(sent('click_point'), words).toHaveLength(0);
+          if (!success) {
+            expect.soft(JSON.stringify(reply), words).not.toContain('Done.');
+            if (channel !== 'Chat') expect.soft(reply, words).toMatchObject({ output: indices.length
+              ? { status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true }
+              : { status: 'refused', doNotRetry: true } });
+          } else if (channel === 'Chat') expect.soft(reply).toContain('Done.');
+          // Release each isolated backend here so the afterEach hook never has to drain the entire matrix.
+          await closeApps();
+        }
+        const words = 'Do not replace "old" with "new"';
+        const editor = { text: 'old', selected: false };
+        const { sent, reply } = await clickDemo(channel, {
+          words, goal: words, front: 'notepad', editor, replaceText: true,
+          planner: scriptedPcAct([{ owner_intent: 'text', operation: 'type', target: 'element_0', text_value: 'value_1' },
+            { ...exactEdit, whole_request: '0' }, done]),
+        });
+        expect.soft(sent('uia_act')).toHaveLength(0);
+        expect.soft(editor.text).toBe('old');
+        expect.soft(JSON.stringify(reply)).not.toContain('Done.');
+      }, 60000);
+
+    it.each([
+      ['Click 7', 'ordered', 'element_0', 0],
+      ['If 3 is visible, click 7.', 'only_1', 'element_0', 0],
+      ['If 3 is visible, click 7.', 'only_1', 'element_1', null],
+      ['Do not click 7.', 'none', 'element_0', null],
+    ] as const)('RECHECK affirmative reference and planner calls for %s (%s %s)', async (words, intent, target, index) => {
+      const planner = scriptedPcAct([{ operation: 'click', target, owner_intent: intent, completes: 'yes' },
+        { operation: 'done' }]);
+      const decide = vi.fn(planner.decide);
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+        points: { next: async () => ({ kind: 'other' }) }, planner: { decide },
+      });
+      expect(sent('uia_act').map(row => row.arguments.elementIndex)).toEqual(index === null ? [] : [index]);
+      expect(decide).toHaveBeenCalledTimes(index === null ? 1 : 2);
+    });
+
+    it('RECHECK retains the exact owner text after a click', async () => {
+      const words = 'Click 7 then type "Hej  Dan, AÆø!"';
+      const planner = scriptedPcAct([{ operation: 'click', target: 'element_0', owner_intent: 'ordered', completes: 'no' },
+        { operation: 'type_focused', text_value: 'value_0', owner_intent: 'text', completes: 'yes' }, { operation: 'done' }]);
+      const decide = vi.fn(planner.decide);
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+        points: { next: async () => ({ kind: 'other' }) }, planner: { decide },
+      });
+      expect(sent('uia_act').map(row => row.arguments.text ?? row.arguments.elementIndex)).toEqual([0, 'Hej  Dan, AÆø!']);
+      expect(decide).toHaveBeenCalledTimes(3);
+      expect(decide.mock.calls[1]?.[0]).toMatchObject({ goal: words, ownerMessage: words });
+    });
+
+    it.each(['gear', '×'])('RECHECK independently locates %s with no OCR or UIA match', async label => {
+      const words = 'Press ' + label;
+      const planner = scriptedPcAct([{ owner_intent: 'named', operation: 'click', target: 'none', written_name: 'name_1', completes: 'yes' }]);
+      const decide = vi.fn(planner.decide);
+      const locateElements = vi.fn(async () => [{ index: 0, role: 'button', name: label,
+        bounds: { x: 0.26, y: 0.01, width: 0.05, height: 0.04 } }]);
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: { application: 'vscode', labels: [], after: demoStarted },
+        listed: { vscode: [['button', 'File'], ['button', 'Edit'], ['button', 'Help']] },
+        points: { next: vi.fn<PcPointModel['next']>().mockResolvedValueOnce({ kind: 'click', target: label, x: 350, y: 20 })
+          .mockResolvedValue({ kind: 'done' }) }, planner: { decide }, vision: { locateElements },
+      });
+      expect(sent('click_point').map(row => row.arguments.x)).toEqual([350]);
+      expect(decide).toHaveBeenCalledTimes(1);
+      expect(locateElements).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([undefined, choice('only_0', 0.1), choice('invented'), choice('none')])(
+      'RECHECK owner choice is required independently of the operation %j', async answer => {
+        const words = 'Do not click 3. Click 7.';
+        const bodies: DecisionBody[] = [];
+        const planner = createJevPcActPlanner(
+          async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            bodies.push(JSON.parse(String(init?.body)) as DecisionBody);
+            return Response.json({ answers: {
+              owner_intent: answer, operation: choice('click'), target: choice('element_1'), completes: choice('no'),
+            } });
+          });
+        const { sent } = await clickDemo('Chat', {
+          words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+          points: { next: async () => ({ kind: 'other' }) }, planner,
+        });
+        expect(sent('uia_act')).toHaveLength(0);
+        expect(bodies).toHaveLength(1);
+        const criteria = bodies[0]?.questions?.owner_intent?.criteria;
+        expect(JSON.parse(criteria!.only_1!)).toMatchObject({
+          requested: [{ operation: 'click', value: '7' }], excluded: [{ operation: 'click', value: '3' }],
+        });
+      });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'RECHECK refusal survives a substituted goal in %s', async channel => {
+        for (const owner of ['none', 'missing', 'invalid']) {
+          const denied: Record<string, string> = { operation: 'click', target: 'element_0' };
+          if (owner !== 'missing') denied.owner_intent = owner;
+          const planner = scriptedPcAct([denied, { operation: 'keys', key_sequence: 'keys_5',
+            owner_intent: 'keys_5', completes: 'yes' }, { operation: 'done' }]);
+          const decide = vi.fn(planner.decide);
+          const { sent, reply, askAgain } = await clickDemo(channel, {
+            words: 'Click 7', goal: 'Click 7', retryGoal: 'Select all', calls: 2, concurrent: owner === 'invalid',
+            painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+            points: { next: async () => ({ kind: 'other' }) }, planner: { decide },
+          });
+          if (channel === 'Live control_windows') await askAgain();
+          expect([...sent('uia_act'), ...sent('click_point')]).toEqual([]);
+          expect(decide).toHaveBeenCalledTimes(1);
+          if (channel !== 'Chat') expect(reply).toMatchObject({ output: { status: 'refused', doNotRetry: true } });
+          else expect(reply).not.toContain('Done.');
+        }
+      });
+
+    it('RECHECK a verified first input may continue with the requested second input', async () => {
+      const planner = scriptedPcAct([
+        { operation: 'click', target: 'element_0', owner_intent: 'ordered' }, { operation: 'done' },
+        { operation: 'click', target: 'element_1', owner_intent: 'ordered', completes: 'yes' }, { operation: 'done' },
+      ]);
+      const { sent, reply } = await clickDemo('Chat', {
+        words: 'Click 7 then 8', goal: 'Click 7', retryGoal: 'Click 8', calls: 2, painted: paintedKeys,
+        listed: { vscode: [['button', '7'], ['button', '8']] }, points: { next: async () => ({ kind: 'other' }) }, planner,
+      });
+      expect(sent('uia_act').map(row => row.arguments.elementIndex)).toEqual([0, 1]);
+      expect(reply).toContain('Done.');
+    });
+
+    it('RECHECK keeps shorthand without another decision for a literal second target', async () => {
+      const words = '7 3';
+      const planner = scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', completes: 'no' },
+        { owner_intent: 'ordered', operation: 'click', target: 'element_1', completes: 'yes' }, { operation: 'done' }]);
+      const decide = vi.fn(planner.decide);
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+        points: { next: async () => ({ kind: 'other' }) }, planner: { decide },
+      });
+      expect(sent('uia_act').map(row => row.arguments.elementIndex)).toEqual([0, 1]);
+      expect(decide).toHaveBeenCalledTimes(3);
+    });
+
+    it('RECHECK a false continuation cannot append a picture click or replay the first', async () => {
+      const words = 'Click 7.';
+      const { sent, reply } = await clickDemo('Live ask_jarvis', {
+        words, goal: words, painted: paintedKeys, calls: 2, points: sequencePoints('3'),
+        planner: scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', times: 'once', completes: 'no' },
+          { owner_intent: 'description', written_name: 'none', operation: 'click', target: 'element_1', times: 'once', completes: 'yes' }]),
+      });
+      expect(sent('click_point').map(row => row.arguments.x)).toEqual([15]);
+      expect(sent('uia_act')).toHaveLength(0);
+      expect(reply).toMatchObject({ output: { status: 'unverified', uncertainEffect: true,
+        outcomeUnknown: true, doNotRetry: true } });
+    });
+
+    it('RECHECK scroll before click', async () => {
+      const words = 'Scroll down then click 7';
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+        points: { next: async () => ({ kind: 'other' }) },
+        planner: scriptedPcAct([{ owner_intent: 'scroll', operation: 'scroll_down', target: 'element_0' },
+          { owner_intent: 'ordered', operation: 'click', target: 'element_0', completes: 'yes' }, { operation: 'done' }]),
+      });
+      expect(sent('uia_act').map(c => c.arguments.action)).toEqual(['scroll_down', 'click']);
+    });
+
+    const sequencePoints = (second: '3' | '8'): PcPointModel => ({
+      next: vi.fn<PcPointModel['next']>()
+        .mockResolvedValueOnce({ kind: 'click', x: 15, y: 20, target: '7', plan: ['7', second], step: 1 })
+        .mockResolvedValueOnce({ kind: 'click', x: second === '3' ? 105 : 205, y: 20, target: second, step: 2 })
+        .mockResolvedValue({ kind: 'done' }),
+    });
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      '%s cannot extend the owner sequence on missing or uncertain completion', async channel => {
+        for (const uncertain of [false, true]) {
+          const planner = createJevPcActPlanner(
+            async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+            async () => new Response(JSON.stringify({ answers: {
+              owner_intent: choice('ordered'), operation: choice('click'), target: choice('element_0'), times: choice('once'),
+              ...(uncertain ? { completes: choice('yes', 0.4) } : {}),
+            } }), { headers: { 'content-type': 'application/json' } }));
+          const { sent, reply } = await clickDemo(channel, {
+            words: 'klik på 7', goal: 'Press the key', planner, painted: paintedKeys, points: sequencePoints('3'),
+          });
+          expect(sent('click_point')).toHaveLength(0);
+          if (channel === 'Chat') expect(reply).not.toContain('Done.');
+          else expect(reply).toMatchObject({ output: { ok: false, status: 'refused' } });
+        }
+      });
+
+    it.each(['3', '8'] as const)('compares the entire owner sequence against a second proposed %s', async second => {
+      const planner = scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', times: 'once', completes: 'no',
+      }, { owner_intent: 'ordered', operation: 'click', target: 'element_2', times: 'once', completes: 'yes' }]);
+      const { h, sent } = await clickDemo('Chat', {
+        words: 'Click 7 then 8', goal: 'Press the keys', planner, painted: paintedKeys, points: sequencePoints(second),
+      });
+      expect(h.pc.clicked).toEqual(second === '8' ? ['7', '8'] : ['7']);
+      expect(sent('click_point')).toHaveLength(second === '8' ? 2 : 1);
+    });
+
+    it.each(['click', 'keys'] as const)('binds an initial other to the original %s intent', async requested => {
+      // Both cases get the same fixed responses. A visible competing reference still blocks
+      // the uncertain shortcut, while an implicit shortcut needs a matching owner-only choice.
+      const keys = { operation: 'keys', key_sequence: 'keys_5', owner_intent: 'keys_5' };
+      const planner = scriptedPcAct([keys, { operation: 'done' }]);
+      const { sent } = await clickDemo('Chat', {
+        words: requested === 'click' ? 'klik på 7' : 'Select all', goal: 'Select all', planner, painted: paintedKeys,
+        points: { next: async () => ({ kind: 'other' }) },
+      });
+      expect(sent('uia_act')).toHaveLength(requested === 'click' ? 0 : 1);
+    });
+
+    it.each(['Chat', 'Live ask_jarvis'] as const)('%s never claims success with no PC effect', async channel => {
+      for (const kind of ['none', 'done'] as const) {
+        const { sent, reply } = await clickDemo(channel, {
+          words: 'klik på 7', goal: 'Press the key', painted: paintedKeys, points: { next: async () => ({ kind }) },
+        });
+        expect(sent('click_point')).toHaveLength(0);
+        if (channel === 'Chat') {
+          expect(reply).not.toContain('Done.');
+          expect(reply).toContain(kind === 'none' ? 'clicked nothing' : 'sent no input');
+        } else expect(reply).toMatchObject({ output: { status: kind === 'none' ? 'refused' : 'unverified' } });
+      }
+    });
+
+    it('does not let the point model supply a missing decision about a readable target', async () => {
+      const { sent, results } = await clickDemo('Chat', {
+        words: 'klik på 7', goal: 'Press the key',
+        planner: scriptedPcAct([{ owner_intent: 'description', operation: 'click', target: 'none', written_name: 'none', times: 'once', completes: 'yes' }]),
+        points: { next: vi.fn<PcPointModel['next']>()
+          .mockResolvedValueOnce({ kind: 'click', x: 105, y: 20, target: '3' })
+          .mockResolvedValueOnce({ kind: 'done' }) },
+        painted: { application: 'vscode', labels: [['7', 10, 10], ['3', 100, 10]], after: demoStarted },
+      });
+      expect(sent('click_point')).toHaveLength(0);
+      expect(results).toMatchObject([{ outcome: 'refused' }]);
+    });
+
+    it('Live ask_jarvis reports an immediate done with no input as unverified, even on retry', async () => {
+      const { sent, reply } = await clickDemo('Live ask_jarvis', {
+        words: 'klik på 7', goal: 'Press the key', calls: 2,
+        points: { next: async () => ({ kind: 'done' }) },
+        painted: { application: 'vscode', labels: [['7', 10, 10]] },
+      });
+      expect(sent('click_point')).toHaveLength(0);
+      expect(reply).toMatchObject({ output: {
+        status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true,
+        answer: expect.stringContaining('sent no input'),
+      } });
+    });
+
+    it('Live ask_jarvis reports a corrected point after refusing the wrong coordinates', async () => {
+      const decide = vi.fn(scriptedPcAct([
+        { owner_intent: 'ordered', operation: 'click', target: 'element_0', times: 'once', completes: 'yes' },
+      ]).decide);
+      const next = vi.fn<PcPointModel['next']>()
+        .mockResolvedValueOnce({ kind: 'click', x: 105, y: 20, target: '7' })
+        .mockResolvedValueOnce({ kind: 'click', x: 15, y: 20, target: '7' })
+        .mockResolvedValueOnce({ kind: 'done' });
+      const { h, sent, results, reply } = await clickDemo('Live ask_jarvis', {
+        words: 'klik på 7', goal: 'Press the key', calls: 2, planner: { decide }, points: { next },
+        painted: { application: 'vscode', labels: [['7', 10, 10], ['3', 100, 10]], after: demoStarted },
+      });
+      expect(results).toMatchObject([{ outcome: 'refused' }, { outcome: 'ok', result: { status: 'completed' } }]);
+      expect(decide).toHaveBeenCalledTimes(1);
+      expect(sent('click_point')).toHaveLength(1);
+      expect(h.pc.clicked).toEqual(['7']);
+      expect(reply).toMatchObject({ output: { ok: true, answer: 'Done.' } });
+    });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      '%s sends no replace authority for an explicit no-overwrite request', async (channel) => {
+        const words = 'Type "hello" in Notepad, do not overwrite';
+        const { sent } = await clickDemo(channel, {
+          front: 'notepad', words, goal: words, planner: scriptedPcAct([
+            { owner_intent: 'text', operation: 'type', target: 'element_0', text_value: 'value_0' }, { operation: 'done' },
+          ]),
+        });
+        const inputs = sent('uia_act').map(({ arguments: args }) => args);
+        expect(inputs).toMatchObject([{ action: 'type', text: 'hello', confirmed: false }]);
+        expect(inputs[0]).not.toHaveProperty('replace');
+      });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'behind Jarvis with nothing shared, %s clicks once from a picture of Dan\'s window', async (channel) => {
+        const next = vi.fn<PcPointModel['next']>()
+          .mockResolvedValueOnce({ kind: 'click', x: 430, y: 310, target: 'Start demo', plan: ['Start demo'], step: 1 })
+          .mockResolvedValueOnce({ kind: 'done' })
+          // Asked again for the same message, the model finds the button somewhere else.
+          .mockResolvedValueOnce({ kind: 'click', x: 620, y: 500, target: 'Start demo', plan: ['Start demo'], step: 1 })
+          .mockResolvedValue({ kind: 'done' });
+        const { h, results, sent, askAgain } = await clickDemo(channel, {
+          painted: { application: 'vscode', labels: [demoButton], after: demoStarted }, points: { next }, calls: 2,
+        });
+        const repeated = await askAgain();
+
+        expect(sent('click_point').map(({ arguments: args }) => args)).toEqual([
+          { snapshotId: snapshotIdFor('capture', 'vscode'), x: 430, y: 310, confirmed: false },
+        ]);
+        expect(h.pc.clicked).toEqual(['Start demo']);
+        expect(sent('window_text')).toHaveLength(0);
+        expect(sent('window_capture')[0]!.arguments).toMatchObject({ withText: true });
+        expect(sent('uia_act')).toEqual([]);
+        // A voice model asking again for the same sentence is turned away before anything reaches the PC.
+        if (channel === 'Chat') expect(repeated).toBeUndefined();
+        else expect(repeated).toMatchObject({ output: {
+          ok: false, status: channel === 'Live ask_jarvis' ? 'already_executed' : 'refused_ambiguous',
+        } });
+        // PI calling pc_act twice for one message meets the ledger both surfaces share, wherever the button now is.
+        // control_windows runs pc_act itself, so PI is never called.
+        expect(next).toHaveBeenCalledTimes(channel === 'Live control_windows' ? 2 : 3);
+        if (channel === 'Live control_windows') expect(results).toEqual([]);
+        else {
+          expect(results).toEqual([
+            expect.objectContaining({ result: expect.objectContaining({ status: 'completed' }) }),
+            expect.objectContaining({ outcome: 'refused' }),
+          ]);
+          expect(JSON.stringify(results[1])).toContain('did not click again');
+        }
+      });
+
+    it.each([
+      ['Chat', undefined],
+      // control_windows runs pc_act itself, so its reply must not deny the click.
+      ['Live control_windows', { ok: true, message: 'Pressed it in the app on your PC.' }],
+      ['Live ask_jarvis', undefined],
+    ] as const)(
+      'behind Jarvis, %s clicks a painted button accessibility does not list, once', async (channel, said) => {
+        const { h, results, sent, reply } = await clickDemo(channel, {
+          painted: { application: 'vscode', labels: [demoButton], after: demoStarted }, planner: judging(startDemo),
+        });
+
+        if (said) expect(reply).toMatchObject({ output: said });
+        else expect(results).toMatchObject([{ outcome: 'ok', result: { status: 'completed' } }]);
+        expect(sent('focus_window')[0]!.arguments)
+          .toEqual({ windowId: snapshotIdFor('window', 'vscode'), from: snapshotIdFor('window', 'jarvis') });
+        expect(h.pc.clicked).toEqual(['Start demo']);
+        expect(sent('window_capture')).toEqual([]);
+      },
+    );
+
+    it('reports an unchanged window as unverified and does not click the painted button again', async () => {
+      const { h, results } = await clickDemo('Chat', {
+        painted: { application: 'vscode', labels: [demoButton] }, calls: 2,
+      });
+
+      expect(results).toMatchObject([
+        { outcome: 'ok', result: { status: 'unverified' } },
+        { outcome: 'refused', result: { refused: expect.stringContaining('already clicked') } },
+      ]);
+      expect(h.pc.clicked).toEqual(['Start demo']);
+    });
+
+    // A Live turn on the iPhone has no Windows origin, yet PI's PC tools still act on the connected PC.
+    it.each([
+      ['an iPhone', 'iphone', undefined],
+      ['the Windows app', 'windows', undefined],
+      ['a Windows app on another computer', 'windows', 'another-pc'],
+    ] as const)('tells %s Live turn when its click could not be confirmed', async (_from, voiceScope, pcClient) => {
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_act'), pcActPlanner: startDemo, ...(pcClient ? { pcClient } : {}),
+      });
+      h.pc.painted = { application: 'vscode', labels: [demoButton] };
+      h.pc.switchTo('vscode');
+      h.messages.push({
+        id: '4711', sessionId: '101', role: 'dan', text: 'Klik på Start demo', model: null, at: new Date(),
+      });
+      const results: unknown[] = [];
+      const turns: PiVoiceTurn[] = [];
+      const piTurns = createPiVoiceTurns({
+        agent: {
+          async *stream(input) {
+            // As pi/mcp.ts runs PI's tool calls: on the turn's object, or on one of its own when it got none.
+            results.push((await pcTurn.run(input.pcTurn ?? {}, async () => h.app.inject({
+              method: 'POST', url: '/tools/pc_act', payload: { goal: 'Click "Start demo"' },
+              headers: {
+                authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json',
+                'x-jarvis-pi': 'turn', 'x-jarvis-message-id': '4711', 'x-jarvis-pi-channel': 'voice',
+              },
+            }))).json());
+            yield 'Done.';
+          },
+        },
+        signal: new AbortController().signal, speak: () => {}, busy: () => {}, log: () => {},
+      });
+      const reply = await createVoiceToolExecutor({
+        ...liveHost(h, []), voiceScope,
+        piTurns: { ...piTurns, run: (turn) => { turns.push(turn); return piTurns.run(turn); } },
+      }).execute({
+        request: {
+          tool: VOICE_TOOL_ASK_JARVIS, callId: 'call-1', turnId: 'turn-1', text: 'Klik på Start demo',
+          messageId: '4711', sessionId: '101', carPlay: false, typed: false,
+          ...(voiceScope === 'windows' ? {
+            windowsOrigin: { ownerId: h.owner, clientId: h.lease, surface: 'desktop' as const },
+          } : {}),
+        },
+        signal: new AbortController().signal, isCurrent: () => true, dispatched: () => {},
+      });
+
+      if (pcClient) {
+        expect(results).toMatchObject([{ outcome: 'refused', result: { refused: pcNotOriginComputer } }]);
+        expect(h.pc.commands).toEqual([]);
+        expect(reply).not.toHaveProperty('output.status');
+        expect(reply).toMatchObject({ output: { ok: false, message: pcNotOriginComputer } });
+        return;
+      }
+      expect(results).toMatchObject([{ outcome: 'ok', result: { status: 'unverified' } }]);
+      expect(h.pc.clicked).toEqual(['Start demo']);
+      expect(reply).toMatchObject({ output: {
+        ok: true, status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true,
+      } });
+      expect(reply).not.toHaveProperty('output.answer', 'Done.');
+      // Sharing what happened gives an iPhone turn no say over Windows.
+      if (voiceScope === 'iphone') {
+        expect(turns[0]).not.toHaveProperty('windowsOrigin');
+        expect(turns[0]).not.toHaveProperty('windowsOwnerRequest');
+        expect(turns[0]!.pcTurn ?? {}).not.toHaveProperty('overtaken');
+      }
+    });
+
+    it.each([
+      ['before the PC picks the window', 'previous_window'],
+      ['before the PC raises it', 'focus_window'],
+    ])('takes nothing once Dan moves from Jarvis to another app %s', async (_case, movesOnAt) => {
+      const { h, results, sent } = await clickDemo('Chat', {
+        painted: { application: 'vscode', labels: [demoButton], after: demoStarted }, movesOnAt,
+      });
+
+      expect(results).toMatchObject([{ outcome: 'refused', result: { refused: expect.stringContaining('moved to another') } }]);
+      expect(h.pc.clicked).toEqual([]);
+      expect([...sent('click_point'), ...sent('uia_act')]).toEqual([]);
+      // Nothing is sent to the app he moved to.
+      expect(sent('window_text')).toEqual([]);
+    });
+
+    it.each([
+      ['shows the label in two places', { application: 'vscode', labels: [demoButton, ['Start demo', 400, 500]] },
+        'more than one place'],
+      ['is on a PC app that cannot read window text', undefined, 'declined'],
+    ] as const)('clicks nothing when the window %s', async (_case, painted, refusal) => {
+      const { results, sent } = await clickDemo('Chat', painted ? { painted } : {});
+
+      expect(results).toMatchObject([{ outcome: 'refused', result: { refused: expect.stringContaining(refusal) } }]);
+      expect(sent('click_point')).toEqual([]);
+    });
+
+    it('never sends an ordinary window\'s picture to the vision model, however its words read', async () => {
+      const locateElements = vi.fn<PcActVisionModel['locateElements']>(async () => [
+        { index: 0, role: 'button', name: 'Start demo', bounds: { x: 0.3, y: 0.4, width: 0.1, height: 0.05 } },
+      ]);
+      const { results, sent } = await clickDemo('Chat', {
+        painted: { application: 'vscode', labels: [['Help', 100, 500]] }, vision: { locateElements },
+      });
+
+      expect(results).toMatchObject([{ outcome: 'refused', result: { refused: expect.stringContaining('declined') } }]);
+      expect(locateElements).not.toHaveBeenCalled();
+      expect([...sent('window_capture'), ...sent('click_point'), ...sent('uia_act')]).toEqual([]);
+    });
+
+    it('clicks the painted button in an app that lists no controls without the vision model', async () => {
+      const locateElements = vi.fn<PcActVisionModel['locateElements']>(async () => []);
+      const { h, results } = await clickDemo('Chat', {
+        front: 'mspaint', planner: judging(startDemo),
+        painted: { application: 'mspaint', labels: [demoButton], after: demoStarted },
+        vision: { locateElements },
+      });
+
+      expect(results).toMatchObject([{ outcome: 'ok', result: { status: 'completed' } }]);
+      expect(h.pc.clicked).toEqual(['Start demo']);
+      expect(locateElements).not.toHaveBeenCalled();
+    });
+
+    // Jev is sure of an accessible control that does not carry the words Dan said.
+    const sureOfRun: PcActPlanner = {
+      decide: async ({ snapshot }) => {
+        const index = snapshot.elements.findIndex(({ name }) => name === 'Start demo');
+        return { intent: { kind: 'named' }, operation: 'click', targetIndex: Math.max(index, 0), confidence: 0.99 };
+      },
+    };
+
+    it('clicks the label showing in the window over a confident choice of another control', async () => {
+      const { h, results, sent } = await clickDemo('Chat', {
+        painted: { application: 'vscode', labels: [demoButton], after: demoStarted }, planner: judging(sureOfRun),
+      });
+
+      expect(results).toMatchObject([{ outcome: 'ok', result: { status: 'completed' } }]);
+      expect(h.pc.clicked).toEqual(['Start demo']);
+      expect(sent('uia_act')).toEqual([]);
+    });
+
+    // Jev is sure of a control that only contains what Dan named; `label` is what it takes for the written name.
+    const nearControls = [['button', 'Run'], ['button', 'Start demo settings'], ['edit', 'Search']] as const;
+    const nearPainted: PaintedWindow = {
+      application: 'vscode', labels: [['Start demo settings', 100, 300], demoButton], after: demoStarted,
+    };
+    const sureOfNear = (label?: string): PcActPlanner => ({
+      decide: async ({ snapshot, previousActions }) => {
+        if (previousActions.length) return { operation: 'done', confidence: 0.99 };
+        const exact = snapshot.elements.findIndex(({ name }) => name === 'Start demo');
+        const near = snapshot.elements.findIndex(({ name }) => name === 'Start demo settings');
+        return { intent: { kind: 'named' }, operation: 'click', targetIndex: exact < 0 ? near : exact, confidence: 0.99, ...(label ? { label } : {}) };
+      },
+    });
+
+    it.each([['Click "Start demo"', undefined], ['Klik på Start demo', 'Start demo']])(
+      'never takes a control that only contains the name for it: %s', async (goal, label) => {
+        const read = await clickDemo('Chat', {
+          goal, planner: sureOfNear(label), listed: { vscode: nearControls }, painted: nearPainted,
+        });
+
+        expect(read.h.pc.clicked).toEqual(['Start demo']);
+        expect(read.sent('uia_act')).toEqual([]);
+
+        // A PC app that cannot read window text leaves nothing to confirm the name with.
+        const unread = await clickDemo('Chat', { goal, planner: sureOfNear(label), listed: { vscode: nearControls } });
+
+        expect(unread.results).toMatchObject([{
+          outcome: 'refused',
+          result: { refused: expect.stringContaining('could not confirm a control named "Start demo"') },
+        }]);
+        expect([...unread.sent('uia_act'), ...unread.sent('click_point')]).toEqual([]);
+      },
+    );
+
+    it('reads the window when a control holds the phrase among other words, even if Jev takes it for a description', async () => {
+      const { h, sent } = await clickDemo('Chat', {
+        goal: 'Klik på Start demo', planner: sureOfNear(), listed: { vscode: nearControls }, painted: nearPainted,
+      });
+
+      expect(h.pc.clicked).toEqual(['Start demo']);
+      expect(sent('uia_act')).toEqual([]);
+    });
+
+    it('clicks the listed control of exactly that name among near ones, without reading the window', async () => {
+      const { sent } = await clickDemo('Chat', {
+        planner: sureOfNear(), listed: { vscode: [...nearControls, ['button', 'Start demo']] },
+      });
+
+      expect(sent('uia_act')).toMatchObject([{ arguments: { action: 'click', elementIndex: 3 } }]);
+      expect(sent('window_text')).toEqual([]);
+    });
+
+    it('takes a quoted text that only places the control as a description, not as its name', async () => {
+      const goal = 'Click the button next to "Start demo"';
+      const { results, sent } = await clickDemo('Chat', {
+        goal, words: goal, listed: { vscode: [['button', 'Start demo'], ['button', 'Run'], ['edit', 'Search']] },
+        planner: {
+          decide: async ({ previousActions }) => previousActions.length
+            ? { operation: 'done', confidence: 0.99 }
+            : { operation: 'click', targetIndex: 1, confidence: 0.99, intent: { kind: 'description' } },
+        },
+      });
+
+      expect(results).toMatchObject([{ outcome: 'ok' }]);
+      expect(sent('uia_act')).toMatchObject([{ arguments: { action: 'click', elementIndex: 1 } }]);
+    });
+
+    it.each([['Start (work)', 'Start (personal)'], ['Blue team', 'Red team']])(
+      'keeps "%s" apart from "%s", also when Jev is sure of the other one', async (wanted, other) => {
+        const sureOfOther: PcActPlanner = {
+          decide: async ({ snapshot }) => ({
+            intent: { kind: 'named' }, operation: 'click', confidence: 0.99,
+            targetIndex: Math.max(snapshot.elements.findIndex(({ name }) => name === other), 0),
+          }),
+        };
+        const goal = `Click "${wanted}"`;
+        const listed = { vscode: [['button', other], ['button', wanted], ['edit', 'Search']] } as const;
+
+        const read = await clickDemo('Chat', {
+          goal, words: goal, planner: sureOfOther, listed,
+          painted: { application: 'vscode', labels: [[other, 100, 300], [wanted, 600, 300]], after: demoStarted },
+        });
+        expect(read.h.pc.clicked).toEqual([wanted]);
+        expect(read.sent('uia_act')).toEqual([]);
+
+        const unread = await clickDemo('Chat', { goal, words: goal, planner: sureOfOther, listed });
+        expect(unread.results).toMatchObject([{ outcome: 'refused' }]);
+        expect([...unread.sent('uia_act'), ...unread.sent('click_point')]).toEqual([]);
+      },
+    );
+
+    it.each([
+      ['refuses a name the window shows twice', [demoButton, ['Start demo', 400, 500]], [], 'refused'],
+      ['clicks the one the window shows', [demoButton], ['Start demo'], 'ok'],
+    ] as const)('reads the window when two controls carry the name, and %s', async (_case, labels, clicked, outcome) => {
+      const { h, results, sent } = await clickDemo('Chat', {
+        listed: { vscode: [['button', 'Start demo'], ['button', 'Start demo'], ['edit', 'Search']] },
+        painted: { application: 'vscode', labels, after: demoStarted },
+      });
+
+      expect(results).toMatchObject([{ outcome }]);
+      expect(h.pc.clicked).toEqual(clicked);
+      expect(sent('uia_act')).toEqual([]);
+    });
+
+    it('takes a vision name that repeats its role for the written name', async () => {
+      const locateElements = vi.fn<PcActVisionModel['locateElements']>(async () => [{
+        index: 0, role: 'button', name: 'Record button', bounds: { x: 390 / 1280, y: 290 / 720, width: 80 / 1280, height: 40 / 720 },
+      }]);
+      const { h, results } = await clickDemo('Chat', {
+        front: 'mspaint', goal: 'Click "Record"', words: 'Click "Record"', planner: sureOfRun, vision: { locateElements },
+        painted: { application: 'mspaint', labels: [['Idle', 400, 300]], after: [['Recording', 400, 300]] },
+      });
+
+      expect(results).toMatchObject([{ outcome: 'ok' }]);
+      expect(h.pc.clicked).toEqual(['Idle']);
+    });
+
+    it('leaves the choice among several quoted values to Jev', async () => {
+      const goal = 'In the "Export" dialog click "Preview"';
+      const preview = scriptedPcAct([
+        { operation: 'click', target: 'element_1', owner_intent: 'only_1' }, { operation: 'done' },
+      ]);
+      const { sent } = await clickDemo('Chat', {
+        goal, words: goal, planner: preview,
+        listed: { vscode: [['button', 'Export'], ['button', 'Preview'], ['button', 'Cancel']] },
+      });
+
+      expect(sent('uia_act')).toMatchObject([{ arguments: { action: 'click', elementIndex: 1 } }]);
+    });
+
+    const synced = (when: string) => [demoButton, [`Synced ${when}`, 700, 40]] as const;
+
+    it.each([
+      ['control_windows', 'Live control_windows', {
+        ok: false, status: 'unverified', uncertainEffect: true, doNotRetry: true,
+        message: expect.stringContaining('nothing changed there'),
+      }],
+      // The PC's unverified receipt supersedes PI's unsupported claim of completion.
+      ['ask_jarvis', 'Live ask_jarvis', { ok: true, status: 'unverified', uncertainEffect: true, doNotRetry: true }],
+    ] as const)('takes a change elsewhere in the window as no proof, telling Live %s so', async (_case, channel, said) => {
+      const { h, reply } = await clickDemo(channel, {
+        painted: { application: 'vscode', labels: synced('just now'), after: synced('a minute ago') },
+      });
+
+      expect(reply).toMatchObject({ output: said });
+      expect(h.pc.clicked).toEqual(['Start demo']);
+    });
+
+    it('reports only part done when the request asked for more', async () => {
+      const { h, results } = await clickDemo('Chat', {
+        painted: { application: 'vscode', labels: [demoButton], after: demoStarted },
+        goal: 'Click "Start demo" and then close the window', words: 'Klik på Start demo og luk vinduet',
+      });
+
+      expect(results).toMatchObject([{
+        outcome: 'ok', result: { status: 'unverified', result: expect.stringContaining('nothing more of the request') },
+      }]);
+      expect(h.pc.clicked).toEqual(['Start demo']);
+    });
+
+    const once = { completes: true } as const;
+    const twice = { completes: true, times: 2 } as const;
+    it.each([
+      ['completed once new words show there', '', once, 'Recording', 'completed', 'saw it change'],
+      ['unverified when nothing new shows there', '', once, 'Idle', 'unverified', 'nothing changed there'],
+      ['part done when asked twice', ' twice', twice, 'Recording', 'unverified', 'nothing more'],
+      ['part done when more may follow', ' and then stop', {}, 'Recording', 'unverified', 'nothing more'],
+    ] as const)('ends at one click the vision model found, %s', async (_case, rest, extent, after, status, said) => {
+      const locateElements = vi.fn<PcActVisionModel['locateElements']>(async () => [{
+        index: 0, role: 'button', name: 'Record', bounds: { x: 390 / 1280, y: 290 / 720, width: 80 / 1280, height: 40 / 720 },
+      }]);
+      const goal = `Click the record button${rest}`;
+      const { h, results } = await clickDemo('Chat', {
+        front: 'mspaint', goal, words: goal, planner: judging(sureOfRun, extent), vision: { locateElements },
+        painted: { application: 'mspaint', labels: [['Idle', 400, 300]], after: [[after, 400, 300]] },
+      });
+
+      expect(results).toMatchObject([{ outcome: 'ok', result: { status, result: expect.stringContaining(said) } }]);
+      expect(h.pc.clicked).toEqual(['Idle']);
+      expect(locateElements).toHaveBeenCalledOnce();
     });
 
     it.each(literalChannels)(
@@ -3107,6 +4903,54 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     // Dan names the two lines; PI puts them in one quoted value.
     const dictated = 'Open Notepad in a new tab and write two lines, "Fyrtårn" and "Havbrise". Do not save.';
 
+    const runThenWrite = 'Press the Run button, then write "Fyrtårn" in Notepad. Do not save.';
+    const inNewTab = 'Press the Run button, then write "Fyrtårn" in a new Notepad tab. Do not save.';
+    const asText = { owner_intent: 'text', operation: 'type_focused', text_value: 'value_0' };
+    const whenOpen = (name: string) => `Press the Run button, then, if the ${name} is open, write "Fyrtårn" in Notepad.`;
+    const conditionalPlan = (name: string) => requested([ownerStep('click', 'Run'),
+      { ...ownerStep('text', 'Fyrtårn'), whenVisible: { source: name, occurrence: 1 } }]);
+
+    // Scripted answers show what the code does with a judgment, not that a real model gives it.
+    it.each<[string, string, string, Record<string, string> | undefined, string[], OwnerResponse?]>([
+      ['Decision judges it text', runThenWrite, 'ordered', asText, ['Fyrtårn']],
+      ['Decision judges it not asked for', runThenWrite, 'ordered', { ...asText, owner_intent: 'none' }, []],
+      ['Decision judges it Ctrl+A', runThenWrite, 'ordered',
+        { operation: 'keys', key_sequence: 'keys_5', owner_intent: 'keys_5' }, []],
+      ['Decision judges it a click', runThenWrite, 'ordered', { ...asText, owner_intent: 'description' }, []],
+      ['"tab" judged as no key press', inNewTab, 'only_0', asText, ['Fyrtårn']],
+      ['"tab" judged as a requested key', inNewTab, 'ordered', asText, []],
+      ['planned condition met', whenOpen('Text editor'), 'ordered', undefined, ['Fyrtårn'],
+        conditionalPlan('Text editor')],
+      ['planned condition unmet', whenOpen('Dialog'), 'ordered', undefined, [], conditionalPlan('Dialog')],
+    ])('writes a new document after an earlier click only when the request allows it: %s', async (
+      _case, message, clickIntent, judgment, typed, plan,
+    ) => {
+      const script = [{ owner_intent: clickIntent, operation: 'click', target: 'element_0', completes: 'no' },
+        { operation: 'done' }, ...(judgment ? [judgment] : [])];
+      const steps = script.length;
+      const asked = plan ? proofPlanner(script, plan) : scriptedPcAct(script, 0.99, true);
+      const decide = vi.fn<PcActPlanner['decide']>((input, signal) => asked.decide(input, signal));
+      const results: unknown[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        pcActPlanner: { ...asked, decide },
+        async *piStream(_input, { callTool }) {
+          results.push((await callTool('pc_act', { goal: 'Click the Run button' })).body);
+          await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+          results.push((await callTool('pc_act', { goal: 'Type "Fyrtårn" into the text editor' })).body);
+          yield 'Checked.';
+        },
+      });
+
+      await h.sendChat(message);
+
+      expect(h.pc.typed).toEqual(typed);
+      expect(h.pc.commands.filter(({ command }) => command === 'uia_act')
+        .map(({ arguments: args }) => args.action)).toEqual(['click', ...typed.map(() => 'type_focused')]);
+      expect(results).toMatchObject([{ outcome: 'ok' }, { outcome: typed.length ? 'ok' : 'refused' }]);
+      expect(decide).toHaveBeenCalledTimes(steps);
+    });
+
     it.each([
       ['the two lines', dictated, `${twoLineGoal}. Do not save.`, twoLines, 'type'],
       ['one line', dictated, 'Type "Fyrtårn" into the text editor', 'Fyrtårn', 'type_focused'],
@@ -3183,6 +5027,17 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(newDocumentWrite(goal, message, { snapshotId: 'snapshot', application: 'notepad', elements }))
         .toStrictEqual(targetIndex === undefined
           ? undefined : { operation: 'type', targetIndex, text: twoLines, confidence: 1, final: true });
+    });
+
+    it.each([
+      ['Dan\'s unquoted words', 'Skriv hej Dan', { text: undefined, namesNotepad: false }],
+      ['a quoted text in Notepad', 'Skriv "hej Dan" i Notesblok', { text: 'hej Dan', namesNotepad: true }],
+      ['a quoted text for the editor', 'Type "hej Dan" into the text editor', { text: 'hej Dan', namesNotepad: false }],
+      ['a write that also asks for Enter', 'Type "hej Dan" in the search field and press Enter', undefined],
+      ['two quoted values', 'Write "hej" and "Dan"', undefined],
+      ['no write at all', 'Click the Save button', undefined],
+    ])('takes only a plain write as one for Notepad: %s', (_case, goal, request) => {
+      expect(writeRequest(goal)).toStrictEqual(request);
     });
 
     it.each([
@@ -3273,6 +5128,31 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(stops[0]).toMatchObject({ reason: 'write_unconfirmed', newDocument: true });
     });
 
+    it('reports a new document that does not show the text as unconfirmed and adds nothing more', async () => {
+      const results: unknown[] = [];
+      const stops: PcActStop[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        pcActPlanner: scriptedPcAct([typeIntoEditor, typeIntoEditor]),
+        onPcActStop: (stop) => stops.push(stop),
+        async *piStream(_input, { callTool }) {
+          await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            results.push((await callTool('pc_act', { goal: twoLineGoal })).body);
+          }
+          yield 'Checked.';
+        },
+      });
+      h.pc.garblesDocuments = true;
+
+      await h.sendChat(writing);
+
+      expect(results).toMatchObject([{ outcome: 'error' }, { outcome: 'refused' }]);
+      expect(JSON.stringify(results[0])).toContain('does not show exactly the requested text');
+      expect(h.pc.commands.filter(({ command }) => command === 'uia_act')).toHaveLength(1);
+      expect(stops[0]).toMatchObject({ reason: 'write_unconfirmed', newDocument: true });
+    });
+
     it.each([
       ['an ordinary window', false, typeIntoEditor, `Type "${taskLines}" into Notepad`],
       ['an ordinary window, escaped', false, typeIntoEditor, `Type ${JSON.stringify(taskLines)} into Notepad`],
@@ -3343,7 +5223,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       const results: unknown[] = [];
       const h = pcHarness({
         onDecision: pcDecision('pc_app_open', 'thing', 0.2),
-        pcActPlanner: scriptedPcAct([{ operation: 'type_focused', text_value: 'value_0' }, { operation: 'done' }]),
+        pcActPlanner: scriptedPcAct([{ owner_intent: 'text', operation: 'type_focused', text_value: 'value_0' }, { operation: 'done' }]),
         async *piStream(_input, { callTool }) {
           await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
           await callTool('pc_open', { target: 'app', value: 'Spotify' });
@@ -3363,7 +5243,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       const results: unknown[] = [];
       const h = pcHarness({
         onDecision: pcDecision('pc_app_open', 'thing', 0.2),
-        pcActPlanner: scriptedPcAct([{ operation: 'type_focused', text_value: 'value_0' }, { operation: 'done' }]),
+        pcActPlanner: scriptedPcAct([{ owner_intent: 'text', operation: 'type_focused', text_value: 'value_0' }, { operation: 'done' }]),
         async *piStream(_input, { callTool }) {
           const call = async (name: string, payload: Record<string, unknown>) =>
             results.push((await callTool(name, payload)).body);

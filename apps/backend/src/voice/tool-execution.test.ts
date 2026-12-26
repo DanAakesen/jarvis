@@ -180,6 +180,63 @@ describe('Voice tool execution boundary', () => {
     });
   });
 
+  describe('PC and Calendar receipts in one Voice settlement', () => {
+    const refusal = { refusal: 'The window changed.' };
+    const uncertain = { unconfirmed: true, unverifiedResult: 'The click was not verified.' };
+    const flags = { status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true };
+    const booking = {
+      ...okTurn, retainedResult: 'partial_change', itemizedBooking: true,
+      reply: 'Training was booked. Dinner was not booked.',
+    } as const;
+
+    async function settle(pc: NonNullable<PiVoiceTurn['pcTurn']>, result: PiVoiceTurnResult, stop = false) {
+      const fx = fixture({ holdPi: true });
+      const job = run(fx, request());
+      const pending = createVoiceToolExecutor(fx.host).execute(job.run);
+      await vi.waitFor(() => expect(fx.piRuns).toHaveLength(1));
+      Object.assign(fx.piRuns[0]!.pcTurn!, pc);
+      if (stop) job.supersede();
+      fx.releasePi(result);
+      const settlement = await pending;
+      expect(fx.piRuns).toHaveLength(1);
+      expect(fx.events.filter(event => event === 'dispatched')).toHaveLength(1);
+      return settlement;
+    }
+
+    it('keeps the PC-only refusal and uncertain words over a misleading success', async () => {
+      expect(await settle(refusal, okTurn)).toMatchObject({
+        output: { ok: false, status: 'refused', message: refusal.refusal, doNotRetry: true },
+      });
+      expect(await settle(uncertain, okTurn)).toMatchObject({
+        output: { answer: uncertain.unverifiedResult, ...flags },
+      });
+    });
+
+    it.each([
+      ['partial_change', booking.reply],
+      ['failed_booking', 'Neither appointment was booked.'],
+      ['mixed_change', 'Training was booked. Dinner could not be verified.'],
+      ['unverified_booking', 'Neither appointment could be verified.'],
+    ] as const)('preserves %s without write receipts, alone and alongside a PC result',
+      async (retainedResult, reply) => {
+        for (const pc of [{}, refusal, uncertain]) {
+          const settlement = await settle(pc, { ...booking, retainedResult, reply });
+          expect(settlement).toMatchObject({
+            retainedResult, itemizedBooking: true,
+            output: { ok: false, outcome: 'failed', answer: reply, doNotRetry: true, ...(pc === uncertain ? flags : {}) },
+          });
+          if (settlement.kind === 'output') {
+            expect(settlement.output.uncertainEffect).toBe(pc === uncertain || retainedResult === 'mixed_change' ||
+              retainedResult === 'unverified_booking' ? true : undefined);
+          }
+        }
+      });
+
+    it('abandons a late mixed result after Stop without dispatching again', async () => {
+      expect(await settle(uncertain, booking, true)).toEqual({ kind: 'abandoned' });
+    });
+  });
+
   it('routes a Windows-origin turn to Windows and never names a phone', async () => {
     const fx = fixture({ voiceScope: 'windows' });
     const executor = createVoiceToolExecutor(fx.host);
@@ -278,10 +335,12 @@ describe('Voice tool execution boundary', () => {
     let turn = 0;
     return async (
       outcome: Record<string, unknown>,
-      { session = 'session-1', client = 'pc-1', usedWindowId = '' } = {},
+      { session = 'session-1', client = 'pc-1', usedWindowId = '', unconfirmed = false } = {},
     ) => {
       vi.mocked(startWindowsVoiceFastPath).mockImplementationOnce(async () => {
         if (usedWindowId) pcUsedWindow.getStore()!.windowId = usedWindowId;
+        // As a pc_act does whose click went in but showed no result.
+        if (unconfirmed) Object.assign(pcTurn.getStore()!, { acted: true, unconfirmed: true });
         return outcome as never;
       });
       turn += 1;
@@ -292,6 +351,13 @@ describe('Voice tool execution boundary', () => {
       return (vi.mocked(startWindowsVoiceFastPath).mock.lastCall![6] as { followUp?: true }).followUp === true;
     };
   }
+
+  it('still takes the next command as a follow-up after a click that could not be confirmed', async () => {
+    const speak = speaker(fixture({ voiceScope: 'windows' }));
+
+    expect(await speak({ terminalStatus: 'unverified' }, { unconfirmed: true })).toBe(false);
+    expect(await speak({ terminalStatus: 'completed', reply: 'Opened.' })).toBe(true);
+  });
 
   it('treats a command as a follow-up only for a fresh confirmed action in the same session on the same computer', async () => {
     let now = 0;

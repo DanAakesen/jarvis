@@ -203,6 +203,8 @@ interface ActiveToolBatch {
   readonly slots: PendingToolCallSlot[];
   /** When its outputs were all in the conversation, on the clock of resume creates (see `resultClock`). */
   outputsAt?: number;
+  /** PI's own answer, before any speaker readback or coalescing with another request. */
+  piAnswer?: { readonly facts: string; readonly booking: boolean };
 }
 
 interface OutputGroup {
@@ -215,6 +217,10 @@ interface OutputGroup {
   readonly startedAt: number;
   lastDeltaAt: number;
   readonly answers?: InputGroup;
+  /** Only a single-owner tool resume can stand for this verified action answer. */
+  readonly booking?: string;
+  /** Each original request has its own PI result. The combined speech has no single owner. */
+  readonly jointReadback?: true;
   messageId?: string;
   /** The latest text a write was requested for, so an unchanged text is not written again. */
   requestedText: string;
@@ -224,6 +230,9 @@ interface OutputGroup {
   adopted?: boolean;
   /** The provider ended this reply with `response.done` completed and no tool call: the only proof it is a finished answer. */
   finalReply?: boolean;
+  /** Only a completed response bound to one spoken input may own its receipts. */
+  spokenAnswer?: InputGroup;
+  linked?: boolean;
   /** The tail of this group's write chain: writes of one group run in request order and always store the latest text. */
   persisting?: Promise<void>;
   lastPersistedAt: number;
@@ -330,6 +339,19 @@ const realClock: VoiceRelayClock = {
 function closeSocket(socket: WebSocket, code: number, reason: string): void {
   if (socket.readyState === WebSocket.OPEN) socket.close(code, reason);
   else if (socket.readyState === WebSocket.CONNECTING) socket.terminate();
+}
+
+// Refusals are explicit store results. Only a transient SQL failure or an indeterminate
+// acknowledgement can justify a second attempt of the same keyed write.
+function mayRetryAnswer(error: unknown): boolean {
+  if (!(error instanceof Error) || error instanceof TypeError || error.name === 'AbortError') return false;
+  if ('number' in error && typeof error.number === 'number') {
+    return [547, 1205, 1222, 40197, 40501, 40613].includes(error.number);
+  }
+  if ('code' in error && typeof error.code === 'string') {
+    return ['ETIMEOUT', 'ETIMEDOUT', 'ECONNRESET', 'ECONNCLOSED', 'ESOCKET'].includes(error.code);
+  }
+  return error.name === 'Error';
 }
 
 function safeFailure(error: unknown): string {
@@ -533,8 +555,10 @@ function registerVoiceRoute(
       return;
     }
 
+    let sessionRevoked = false;
     const unregisterSessionConnection = request.ownerSession
       ? app.ownerSessionConnections?.register(request.ownerSession.id, () => {
+        sessionRevoked = true;
         closeSession(1008, 'Session ended');
       }) ?? (() => {})
       : () => {};
@@ -679,6 +703,10 @@ function registerVoiceRoute(
     let pendingAnnouncementTimer: ReturnType<typeof setTimeout> | undefined;
     let openedOutputGroups = 0;
     let endTimer: ReturnType<typeof setTimeout> | undefined;
+    let endDeadline = Infinity;
+    let deliberateEnd = false;
+    let settleTerminal!: () => void;
+    const terminalDone = new Promise<void>(resolve => { settleTerminal = resolve; });
     let persistenceQueue = Promise.resolve();
     const toolTasks = new Set<Promise<void>>();
     const seenProviderEventIds = new Set<string>();
@@ -1175,17 +1203,23 @@ function registerVoiceRoute(
       pendingAnnouncementTimer = undefined;
     };
 
+    const rememberCompletedOutput = (id: string) => {
+      if (completedOutputResponseIds.size >= MAX_PROVIDER_EVENT_IDS) {
+        const oldest = completedOutputResponseIds.values().next().value;
+        if (oldest) completedOutputResponseIds.delete(oldest);
+      }
+      completedOutputResponseIds.add(id);
+    };
+
     const finishOutputGroup = (group: OutputGroup, terminal: 'completed' | 'cancelled' = 'completed', finalReply = false) => {
       if (group.completed) return;
       group.completed = true;
       if (terminal === 'completed' && finalReply) group.finalReply = true;
-      if (group.providerResponseId) {
-        if (completedOutputResponseIds.size >= MAX_PROVIDER_EVENT_IDS) {
-          const oldest = completedOutputResponseIds.values().next().value;
-          if (oldest) completedOutputResponseIds.delete(oldest);
-        }
-        completedOutputResponseIds.add(group.providerResponseId);
-      }
+      // The speaker can paraphrase or contradict PI. Never label PI's facts as a transcript.
+      // A silent, interrupted or unfinished response still has its original End fallback.
+      if (group.booking) group.text = group.finalReply && group.text.trim() ? group.booking : '';
+      if (group.jointReadback) group.text = '';
+      if (group.providerResponseId) rememberCompletedOutput(group.providerResponseId);
       if (activeOutput === group) activeOutput = undefined;
       // Only this reply leaves the ledger: a cancel names one reply, and another reply's queued audio is still owed a cut.
       if (terminal === 'cancelled') {
@@ -1206,7 +1240,7 @@ function registerVoiceRoute(
           responseId: group.id,
         });
       }
-      if (group.toolCallId === null) {
+      if (group.toolCallId === null && !group.booking) {
         const renderedGreeting = group.announcementSource === 'greeting' && sessionId && group.text.trim()
           ? startupGreeting.onRenderedSpeech(sessionId, group.text, terminal)
           : false;
@@ -1225,18 +1259,25 @@ function registerVoiceRoute(
 
     // Every output write in flight, so session end stores them before it closes the session.
     const pendingOutputWrites = new Set<Promise<void>>();
+    // The verified answer stays with the original request until a linked write succeeds.
+    const bookingAnswers = new Map<InputGroup, { facts: string; batch?: ActiveToolBatch; attempted?: boolean; stopped?: boolean }>();
+    const jointAnswers = new WeakSet<InputGroup>();
     // Every typed press save in flight, with the never-dispatched record it may owe, so session end waits for both.
     const pendingPressWrites = new Set<Promise<void>>();
 
     const persistOutput = (group: OutputGroup): Promise<void> => {
-      if (!group.text.trim() || group.requestedText === group.text) return group.persisting ?? Promise.resolve();
+      if (group.jointReadback || (group.booking && !group.finalReply) || !group.text.trim() || (group.requestedText === group.text && (!group.spokenAnswer || group.linked))) {
+        return group.persisting ?? Promise.resolve();
+      }
       group.requestedText = group.text;
       const write = (group.persisting ?? Promise.resolve())
         .then(() => settleOwnerTurnBefore(group))
         .then(() => serializePersistence(async () => {
           // Read at write time: a write queued behind an older one stores the newest text and never reverts it.
           const text = group.text;
-          if (group.storedText === text || group.adopted) return;
+          // A long reply can already have been saved as partial text before response.done.
+          const replyToTurnId = group.spokenAnswer?.persisted?.id;
+          if ((group.storedText === text && (!replyToTurnId || group.linked)) || group.adopted) return;
           if (!sessionId) throw new Error('Voice session was not created');
           if (group.messageId && store.updateMessage) {
             const updated = await store.updateMessage({
@@ -1244,6 +1285,7 @@ function registerVoiceRoute(
               sessionId,
               role: 'jarvis',
               text,
+              ...(replyToTurnId ? { replyToTurnId } : {}),
             });
             if (!updated) throw new Error('Voice transcript was not updated');
           } else {
@@ -1251,6 +1293,7 @@ function registerVoiceRoute(
               throw new Error('Voice transcript limit reached');
             }
             const press = group.answers;
+            const model = group.booking ? 'pi' : GPT_REALTIME_DEPLOYMENT;
             // A typed press has one stored answer, derived from its stored message: a second write for it, from a retry or another
             // adapter, finds that answer instead of adding one. Only a reply the provider ended as completed with no tool call can be
             // it: a spoken preamble before a lookup, a partial one, a cancelled or disconnected one and a wall-clock close are earlier
@@ -1262,7 +1305,7 @@ function registerVoiceRoute(
                 sessionId,
                 requestMessageId: press.persisted.id,
                 text,
-                model: GPT_REALTIME_DEPLOYMENT,
+                model,
                 language,
               })
               : undefined;
@@ -1274,8 +1317,9 @@ function registerVoiceRoute(
               sessionId,
               role: 'jarvis',
               text,
-              model: GPT_REALTIME_DEPLOYMENT,
-              sourceItemId: group.id,
+              model,
+              sourceItemId: group.booking && replyToTurnId ? `realtime-answer:${replyToTurnId}` : group.id,
+              ...(replyToTurnId ? { replyToTurnId } : {}),
             });
             if (!message) throw new Error('Voice transcript was not stored');
             if (stored && press) press.answerSaved = true;
@@ -1289,6 +1333,8 @@ function registerVoiceRoute(
             group.messageId = message.id;
           }
           group.storedText = text;
+          if (group.finalReply && group.answers && (replyToTurnId || group.answers.answerSaved)) bookingAnswers.delete(group.answers);
+          if (replyToTurnId) group.linked = true;
           app.nowEventHub.publish({ type: 'refresh' });
         })).then(() => {
           if (group.messageId) recordStoredVoiceTurn('jarvis', group.id, group.messageId);
@@ -1337,7 +1383,11 @@ function registerVoiceRoute(
         ? existingBinding?.owner
         : (announcementSource === null && toolCallId === null ? shiftNextUnansweredInput(bargeInEpoch) : undefined);
       const owner = announcementSource !== null ? undefined : boundOwner;
+      const booking = owner && existingBinding?.kind === 'tool_resume' && !existingBinding.covers?.some(batch => batch.owner !== owner)
+        ? bookingAnswers.get(owner)?.facts : undefined;
       const group: OutputGroup = {
+        ...(owner && existingBinding?.kind === 'tool_resume' && jointAnswers.has(owner) ? { jointReadback: true } : {}),
+        ...(booking ? { booking } : {}),
         id: `voice_${randomUUID().replaceAll('-', '')}`,
         ...(effectiveResponseId ? { providerResponseId: effectiveResponseId } : {}),
         toolCallId,
@@ -2646,6 +2696,9 @@ function registerVoiceRoute(
         stopBatch(batch);
       }
       for (const batch of owedResumes) if (matches(batch)) stopped.add(batch);
+      for (const pending of bookingAnswers.values()) {
+        if (pending.batch && stopped.has(pending.batch)) pending.stopped = true;
+      }
       owedResumes = owedResumes.filter(batch => !stopped.has(batch));
       if (stopped.size > 0) {
         log.info({ stopped: stopped.size, channel: 'voice', language }, 'voice.work_stopped');
@@ -2760,6 +2813,22 @@ function registerVoiceRoute(
       if (!owedResumes.includes(batch)) {
         batch.outputsAt = (resultClock += 1);
         owedResumes.push(batch);
+        // A single speaker response can cover several owners. Save their answers
+        // separately as soon as both are owed, even if End precedes response.created.
+        if (owedResumes.length > 1) {
+          // A failed or silent lookup still participates in the shared response.
+          const ready = owedResumes.filter(pending => !pending.controller.signal.aborted);
+          if (ready.some(pending => pending.piAnswer?.booking) && ready.some(pending => pending.owner !== batch.owner)) {
+            for (const { owner, piAnswer } of ready) {
+              if (jointAnswers.has(owner)) continue;
+              jointAnswers.add(owner);
+              if (!piAnswer) continue;
+              const write = savePiAnswer(owner, piAnswer.facts);
+              pendingOutputWrites.add(write);
+              void write.finally(() => pendingOutputWrites.delete(write));
+            }
+          }
+        }
       }
       requestToolResume();
     };
@@ -2954,7 +3023,14 @@ function registerVoiceRoute(
         // A result for any other call, response or delegation is never handed to this slot: it fails like any tool error and
         // each unanswered slot gets the generic failure under its own call id.
         if (!voiceToolIdentityMatches(settlement.identity, issuedIdentity)) throw new Error('voice_tool_identity_mismatch');
-        sendFunctionCallOutputOnce(slot, settlement.output);
+        const handedOff = sendFunctionCallOutputOnce(slot, settlement.output);
+        if (handedOff && toolBatchIsCurrent(batch, signal) && isLookupSlot(slot) &&
+            (settlement.output.ok === true || settlement.retainedResult || settlement.itemizedBooking ||
+              settlement.output.outcome === 'failed' || settlement.output.outcome === 'timeout') &&
+            typeof settlement.output.answer === 'string' && settlement.output.answer.trim()) {
+          if (!batch.piAnswer?.booking) batch.piAnswer = { facts: settlement.output.answer, booking: settlement.itemizedBooking === true };
+          if (settlement.itemizedBooking) bookingAnswers.set(ownerGroup, { facts: batch.piAnswer.facts, batch });
+        }
         // A visual on Dan's screen was the whole answer: the result is handed over but Realtime is not asked to speak.
         if (settlement.visualAnswer && batch.slots.length === 1) silentVisualAnswer = true;
       }
@@ -3462,6 +3538,7 @@ function registerVoiceRoute(
           closeSession(1009, 'Voice output transcript too large');
           return;
         }
+        if (group.booking || group.jointReadback) return;
         sendClient({
           type: 'jarvis.voice.output_transcript.delta',
           responseId: group.id,
@@ -3488,6 +3565,7 @@ function registerVoiceRoute(
           if (!group) return;
           if (!group.text.trim()) {
             group.text = event.transcript;
+            if (group.booking || group.jointReadback) return;
             sendClient({
               type: 'jarvis.voice.output_transcript.delta',
               responseId: group.id,
@@ -3571,6 +3649,13 @@ function registerVoiceRoute(
         const staleOrCancelledDone = Boolean(
           doneBinding && (doneBinding.cancelled || doneBinding.epoch !== bargeInEpoch),
         );
+        // Even a completely silent resume is finished. A late delta or transcript.done
+        // for its id must not open another output group or take over the next turn.
+        if (doneBinding?.kind === 'tool_resume' && doneBinding.owner && (jointAnswers.has(doneBinding.owner) ||
+            (bookingAnswers.has(doneBinding.owner) && !doneBinding.covers?.some(batch => batch.owner !== doneBinding.owner))) &&
+            activeOutput?.providerResponseId !== doneBinding.responseId) {
+          rememberCompletedOutput(doneBinding.responseId);
+        }
         const spokeAudio = activeOutput !== undefined && activeOutput.hasAudio &&
           (!doneResponseId || !activeOutput.providerResponseId || activeOutput.providerResponseId === doneResponseId);
         if (!doneResponseId || doneResponseId === activeResponseId) {
@@ -3580,11 +3665,14 @@ function registerVoiceRoute(
         if (activeOutput && (!doneResponseId || !activeOutput.providerResponseId || activeOutput.providerResponseId === doneResponseId)) {
           // Only this event proves a finished answer: completed, current, and ended without a tool call (a spoken preamble before a
           // lookup ends with one). A cancel, a stale response, a close or a timer never does.
-          finishOutputGroup(
-            activeOutput,
-            staleOrCancelledDone ? 'cancelled' : terminal,
-            terminal === 'completed' && !staleOrCancelledDone && extractCompletedResponseFunctionCalls(event).calls.length === 0,
-          );
+          const finalReply = terminal === 'completed' && !staleOrCancelledDone &&
+            extractCompletedResponseFunctionCalls(event).calls.length === 0;
+          const owner = doneBinding?.owner;
+          if (finalReply && owner && !owner.typed && doneBinding.responseId === activeOutput.providerResponseId &&
+              activeOutput.answers === owner && !doneBinding.covers?.some(batch => batch.owner !== owner)) {
+            activeOutput.spokenAnswer = owner;
+          }
+          finishOutputGroup(activeOutput, staleOrCancelledDone ? 'cancelled' : terminal, finalReply);
           if (terminal === 'completed' && !staleOrCancelledDone) {
             app.systemStatusReader.recordEvidence('foundry.voice', {
               status: 'ok',
@@ -3673,6 +3761,62 @@ function registerVoiceRoute(
       }
     };
 
+    const withinEnd = () => !termination.isTerminal && performance.now() < endDeadline;
+    const canRetryBooking = () => deliberateEnd && withinEnd() && termination.phase === 'finalizing-clean' &&
+      !sessionRevoked && browser.readyState === WebSocket.OPEN && ownerObjectId.toLowerCase() === app.ownerObjectId.toLowerCase();
+
+    const savePiAnswer = async (owner: InputGroup, text: string) => {
+      const request = owner.persisted;
+      if (!request || !sessionId || request.sessionId !== sessionId || owner.answerSaved) return;
+      const pending = bookingAnswers.get(owner);
+      if (pending?.attempted || pending?.stopped) return;
+      if (pending) pending.attempted = true;
+      const retryUntil = performance.now() + Math.min(drainTimeoutMs, CLEAN_END_TIMEOUT_MS);
+      const model = 'pi';
+      const answer = { sessionId, text, model, language };
+      // SQL locks the existing press key or the spoken request key. A lost acknowledgement and
+      // a rejected insert get the identical write, never a new message or another PI turn.
+      const save = async () => {
+        if (!owner.typed) return store.addMessage({
+          ...answer, role: 'jarvis', replyToTurnId: request.id, sourceItemId: `realtime-answer:${request.id}`,
+        });
+        const saved = await saveTypedAnswer(store, { ...answer, owner: ownerObjectId, requestMessageId: request.id });
+        return saved.status === 'unavailable' ? null : saved.message;
+      };
+      try {
+        if (!withinEnd() || sessionRevoked || request.role !== 'dan') throw new Error('Booking answer expired');
+        const saved = await save().catch(async (error: unknown) => {
+          // A deadlock victim can retry its exact keyed insert once while the call is still open.
+          // Draining on End must never grant a third attempt or extend this write's budget.
+          const activeDeadlock = pending && jointAnswers.has(owner) && error instanceof Error &&
+            'number' in error && error.number === 1205;
+          const allowed = () => !pending?.stopped && performance.now() < retryUntil && (canRetryBooking() ||
+            (activeDeadlock && termination.isActive && !sessionRevoked && !controller.signal.aborted &&
+              !pending.batch?.controller.signal.aborted && browser.readyState === WebSocket.OPEN &&
+              ownerObjectId.toLowerCase() === app.ownerObjectId.toLowerCase()));
+          if (!allowed() || !mayRetryAnswer(error)) throw error;
+          if (ownerSessionId && !await app.ownerSessionConnections?.isConnectionSessionActive(ownerSessionId)) throw error;
+          if (!allowed()) throw error;
+          return save();
+        });
+        if (!saved || saved.sessionId !== sessionId || saved.role !== 'jarvis' || saved.replyToTurnId !== request.id ||
+            saved.text !== text || saved.model !== model) {
+          throw new Error('Booking answer refused');
+        }
+        owner.answerSaved = true;
+        bookingAnswers.delete(owner);
+        if (jointAnswers.has(owner)) {
+          const id = `realtime-answer:${request.id}`;
+          recordVoiceHistory('jarvis', id, text, owner.id);
+          recordStoredVoiceTurn('jarvis', id, saved.id);
+        }
+        app.nowEventHub.publish({ type: 'refresh' });
+      } catch (error) {
+        persistenceFailed = true;
+        log.warn({ failure: safeFailure(error) }, 'voice.booking_answer_failed');
+      }
+    };
+
     const finalizeSession = (allowWallClockFallback: boolean) => {
       finalization ??= (async () => {
         if (activeOutput && !activeOutput.completed) {
@@ -3688,10 +3832,11 @@ function registerVoiceRoute(
           await persistOwnerGroup(open, 'session_end');
         }
         await drainOutputWrites();
+        for (const [owner, { facts }] of bookingAnswers) await savePiAnswer(owner, facts);
         const transcriptsPersisted = !persistenceFailed;
         if (!sessionId || !await store.endSession(
           sessionId,
-          voiceSessionUsage(allowWallClockFallback && transcriptsPersisted),
+          voiceSessionUsage(allowWallClockFallback && transcriptsPersisted && withinEnd()),
         )) throw new Error('Voice session was not ended');
         if (!transcriptsPersisted) throw new Error('Voice transcripts were not fully stored');
       })();
@@ -3699,14 +3844,19 @@ function registerVoiceRoute(
     };
 
     function beginTerminalTeardown(effect: Extract<VoiceTerminationEffect, { type: 'finalize' }>): void {
-      if (terminalTeardownStarted) return;
       terminalTeardownStarted = true;
+      // One budget covers storage and the terminal frame. A write already in SQL may finish
+      // after the socket has closed. Only the state machine can settle the client.
+      const budget = Math.min(drainTimeoutMs, CLEAN_END_TIMEOUT_MS);
+      endDeadline = performance.now() + budget;
+      endTimer = setTimeout(() => {
+        handleTerminationEffect(termination.apply({ type: termination.phase === 'sending-ack' ? 'ack-failed' : 'finalization-failed' }));
+      }, budget);
+      endTimer.unref();
       recordMaiAudioUsage();
       // The closing totals, so an early startup failure does not leave its all-zero counters as the only record.
       if (maiTranscription) log.info(maiDiagnosticFields(), 'voice.mai_session_summary');
       maiTranscription?.close(effect.reason);
-      clearTimeout(endTimer);
-      endTimer = undefined;
       clearPendingAnnouncementWait();
       pendingResponseCreates.length = 0;
       pendingToolResponseCallId = null;
@@ -3739,34 +3889,35 @@ function registerVoiceRoute(
       startupGreeting.cancel();
       controller.abort();
       for (const grant of windowsGrants) revokeWindowsGrant(grant);
-      unregisterSessionConnection();
       if (upstream) closeSocket(upstream, effect.closeCode, effect.reason);
     }
 
     function handleTerminationEffect(effect: VoiceTerminationEffect): void {
+      if (effect.type === 'close-ended' || effect.type === 'close-failed') {
+        unregisterSessionConnection();
+        settleTerminal();
+        clearTimeout(endTimer);
+        endTimer = undefined;
+        diagnostics.summary('relay', effect.closeCode);
+      }
       switch (effect.type) {
         case 'none':
           return;
         case 'finalize':
+          if (terminalTeardownStarted) return;
           beginTerminalTeardown(effect);
           void finalizeSession(effect.allowWallClockFallback).then(() => {
-            handleTerminationEffect(termination.apply({ type: 'finalization-succeeded' }));
+            handleTerminationEffect(termination.apply({ type: withinEnd() ? 'finalization-succeeded' : 'finalization-failed' }));
           }).catch(() => {
             log.warn('voice.session_persistence_failed');
             handleTerminationEffect(termination.apply({ type: 'finalization-failed' }));
           });
           return;
         case 'send-ack':
-          clearTimeout(endTimer);
           if (browser.readyState !== WebSocket.OPEN) {
             handleTerminationEffect(termination.apply({ type: 'ack-failed' }));
             return;
           }
-          endTimer = setTimeout(
-            () => handleTerminationEffect(termination.apply({ type: 'ack-failed' })),
-            drainTimeoutMs,
-          );
-          endTimer.unref();
           sendClient({ type: 'jarvis.session.ended' }, (error) => {
             handleTerminationEffect(termination.apply({
               type: error ? 'ack-failed' : 'ack-sent',
@@ -3774,16 +3925,10 @@ function registerVoiceRoute(
           });
           return;
         case 'close-ended':
-          clearTimeout(endTimer);
-          endTimer = undefined;
-          diagnostics.summary('relay', effect.closeCode);
           if (!activityFinished) publishActivity('ended', 'session_ended');
           closeSocket(browser, effect.closeCode, effect.reason);
           return;
         case 'close-failed': {
-          clearTimeout(endTimer);
-          endTimer = undefined;
-          diagnostics.summary('relay', effect.closeCode);
           const retryable = effect.closeCode === VOICE_STARTUP_CLOSE_CODE ||
             effect.closeCode === 1011 || effect.closeCode === 1012;
           if (effect.notifyClient && browser.readyState === WebSocket.OPEN) {
@@ -3864,6 +4009,18 @@ function registerVoiceRoute(
       }
       if (event.type === 'jarvis.session.end') {
         if (termination.isEnding) return;
+        deliberateEnd = true;
+        // A verified batch can be in the tool ledger before the model closes its stream. Use the same
+        // per-request writer as a finished booking, before cancelling the outstanding PI turns.
+        for (const batch of activeToolBatches) {
+          const owner = batch.owner;
+          if (!owner.persisted || bookingAnswers.has(owner) || !toolBatchIsCurrent(batch, batch.controller.signal)) continue;
+          for (const slot of batch.slots) {
+            if (!slot.dispatched || slot.settled) continue;
+            const facts = piTurns.bookingAtEnd(owner.persisted.id, slot.entry.callId);
+            if (facts) bookingAnswers.set(owner, { facts });
+          }
+        }
         requestGracefulEnd('Voice session ended');
         return;
       }
@@ -4060,7 +4217,7 @@ function registerVoiceRoute(
 
     const shutdown = async () => {
       closeSession(1012, 'Service restarting; reconnect');
-      await finalization;
+      await terminalDone;
     };
     app.shutdownConnections.add(shutdown);
     browser.once('close', () => app.shutdownConnections.delete(shutdown));

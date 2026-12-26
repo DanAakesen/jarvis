@@ -26,6 +26,7 @@ import type { MemoryConversationStore } from './parity-memory-store.testkit.js';
  */
 
 export interface FakeVault {
+  loseWriteAckAt?: number;
   readonly files: Map<string, { content: string; sha: string }>;
   readonly writes: Array<{ path: string; expectedSha: string | undefined }>;
 }
@@ -38,12 +39,15 @@ function createFakeVault(today: string): { vault: FakeVault; client: unknown; in
   const put = (path: string, content: string) => { const sha = shaOf(content); files.set(path, { content, sha }); return sha; };
   put('Personal/Personal tasks.md', `# Personal tasks\n\n- [ ] Pay rent 📅 ${today}\n`);
   put('Personal/Ideas.md', '# Ideas\n\nA reading list for the winter.\n');
+  const vault: FakeVault = { files, writes };
   const client = {
     async read(path: string) { const file = files.get(path); return file ? { path, sha: file.sha, content: file.content } : null; },
     async write(path: string, content: string, _message: string, expectedSha: string | undefined) {
       writes.push({ path, expectedSha });
       if (files.get(path)?.sha !== expectedSha) throw new VaultWriteConflictError();
-      return put(path, content);
+      const sha = put(path, content);
+      if (vault.loseWriteAckAt === writes.length) throw new Error('Vault acknowledgement lost');
+      return sha;
     },
     async tree() { return [...files].map(([path, file]) => ({ path, sha: file.sha, size: Buffer.byteLength(file.content) })); },
   };
@@ -63,7 +67,7 @@ function createFakeVault(today: string): { vault: FakeVault; client: unknown; in
     // Reads the vault directly, so a note saved a moment ago is found without waiting for the background index.
     async searchByTerms(terms: readonly string[], limit: number) { return hits(terms, limit); },
   } as unknown as VaultIndexStore;
-  return { vault: { files, writes }, client, indexStore };
+  return { vault, client, indexStore };
 }
 
 export interface FakeGym {
@@ -111,6 +115,8 @@ export interface Nutrition {
   readonly store: FakeNutrition;
   /** The operation of every `health_food_review` handler run; the tool audit redacts a sensitive tool's arguments. */
   readonly reviews: string[];
+  /** Every meal store write, counted before the store replays a repeated commit. */
+  readonly writes: string[];
   /** The text model that reads Dan's answer to a shown estimate (`healthTextModel` in production). A scenario sets it. */
   reader: ApprovalModelPort;
 }
@@ -119,7 +125,12 @@ function createNutrition(owner: string): { nutrition: Nutrition; tools: JarvisTo
   const context = { owner, down: new Set<string>() } as unknown as ConformanceContext;
   const meals = new FakeNutrition(context, createHealthChanges());
   const targets = new FakeNutritionTargets({ restingKcal: 2700, deficitKcal: 300, proteinGrams: 150 });
-  const nutrition: Nutrition = { store: meals, reviews: [], reader: async () => JSON.stringify({ status: 'unanswered' }) };
+  const nutrition: Nutrition = { store: meals, reviews: [], writes: [], reader: async () => JSON.stringify({ status: 'unanswered' }) };
+  const store = meals as unknown as Record<string, (...args: unknown[]) => unknown>;
+  for (const operation of ['resolveEstimate', 'log', 'correct', 'remove']) {
+    const write = store[operation]!.bind(meals);
+    store[operation] = (...args) => { nutrition.writes.push(operation); return write(...args); };
+  }
   const frida = new FridaLookupAdapter(fridaStubFetch(context));
   const review = healthFoodReviewTool(() => meals, Date.now, (input, _request, signal) => frida.lookup(input, signal), (prompt, signal) => nutrition.reader(prompt, signal));
   return {

@@ -19,7 +19,8 @@ import { defaultSettings, type SettingsStore } from '../core/settings.js';
 import { workspaceCommandTool } from '../core/workspace-commands.js';
 import type { DesktopPcFrame } from '../core/desktop-pc.js';
 import { createPcModule, pcTurn, type PcTurn } from '../pc/pc-tools.js';
-import type { PcActDecision } from '../pc/pc-act.js';
+import type { PcActDecision, PcActPlanner } from '../pc/pc-act.js';
+import type { PcPointModel } from '../pc/vision-act.js';
 import { FakePc } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { coreModule } from '../core/index.js';
 import {
@@ -36,7 +37,7 @@ import { registerNowRoutes } from '../core/now.js';
 import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
 import type { ReflexClassifier } from '../core/reflex.js';
 import { registerWindowsBrowserReceipt, type WindowsBrowserFrame } from '../core/windows-browser.js';
-import { isWindowsScopeUnboundForMessage, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { isWindowsScopeUnboundForMessage, toolCancel, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { createLogger } from '../logging.js';
 import { PiGatewayError } from '../pi/errors.js';
 import type { BriefingTurn } from '../home/briefing.js';
@@ -174,7 +175,7 @@ function createFakeStore(firstMessageId = 1): FakeStore {
   let pressGate: { reached(): void; wait: Promise<void> } | undefined;
   let answerGate: { reached(): void; wait: Promise<void> } | undefined;
   let lostAnswerAck = false;
-  const asMessage = (row: FakeStore['messages'][number]) => ({ ...row, model: null, at: new Date() }) as unknown as ConversationMessage;
+  const asMessage = (row: FakeStore['messages'][number]) => ({ ...row, model: row.model ?? null, at: new Date() }) as unknown as ConversationMessage;
   const receiptOfMessage = (owner: string, messageId: string) =>
     [...receipts.values()].find(item => item.owner === owner && item.messageId === messageId);
   const answerFor = (sessionId: string, requestId: string) =>
@@ -504,6 +505,8 @@ function simulatedProvider() {
     /** The PC window a follow-up's tools are held to. */
     readonly pcTurn: unknown;
     readonly aborted: boolean;
+    /** The turn's own signal, which the MCP door hands to a tool that moves Dan's screen. */
+    readonly signal: AbortSignal;
     /** The Home card the turn was handed, if any: reading it asks Home again, as the gateway does just before it uses the text. */
     readonly homeBriefing: BriefingTurn | undefined;
     /** The words of every correction this turn's follow-up requests carried. */
@@ -542,6 +545,7 @@ function simulatedProvider() {
         visualContext: input.visualContext,
         pcTurn: input.pcTurn,
         get aborted() { return signal.aborted; },
+        signal,
         homeBriefing: input.homeBriefing,
         carried: [],
         finish: text => finish(text),
@@ -2005,8 +2009,7 @@ describe('Live entry: typed text, saved once and handed off once', () => {
 });
 
 describe('Live entry: the one Jarvis answer to a typed press', () => {
-  async function answered(harness: Harness) {
-    const device = harness.device();
+  async function answered(harness: Harness, device = harness.device()) {
     const call = await enter(harness, device);
     await device.waitFor(() => device.typed.view().ready, 'typed ready');
     device.sendTyped('What is next today?');
@@ -2062,6 +2065,81 @@ describe('Live entry: the one Jarvis answer to a typed press', () => {
     harness.held.get(harness.started[1]!.callId)!('Lunch.');
     await until(() => commentary(harness, call.sessionId).length === 1, 'the next answer written to Foundry');
     expect(harness.store.messages.filter(message => message.role === 'jarvis').map(message => message.text)).toEqual(['Your next meeting is at ten.', 'Lunch.']);
+  });
+
+  function trackOwnerCleanup(harness: Harness) {
+    const registry = harness.app.ownerSessionConnections!;
+    const register = registry.register.bind(registry);
+    const removed = vi.fn();
+    vi.spyOn(registry, 'register').mockImplementation((id, revoke) => {
+      const unregister = register(id, revoke);
+      return () => { removed(); unregister(); };
+    });
+    return removed;
+  }
+
+  it('releases the owner registration once when the same socket errors and closes', async () => {
+    const harness = await startHarness();
+    const removed = trackOwnerCleanup(harness);
+    const device = harness.device({ token: iphoneToken });
+    await enter(harness, device);
+    const [socket] = harness.app.websocketServer.clients;
+    socket!.emit('error', new Error('test disconnect'));
+    socket!.terminate();
+    await closed(device);
+    await until(() => harness.app.websocketServer.clients.size === 0, 'socket closed');
+    await quiet();
+    expect(removed).toHaveBeenCalledTimes(1);
+    expect(harness.logged('voice.live_entry.ended')).toBe(1);
+  });
+
+  it('refuses to resume an explicitly ended call while its answer is still saving', async () => {
+    const harness = await startHarness();
+    const { device, call, callId } = await answered(harness);
+    const saving = harness.store.gateNextAnswer();
+    harness.gates.push(saving);
+    harness.held.get(callId)!('Your next meeting is at ten.');
+    await saving.reached;
+    device.end();
+    await closed(device);
+    try {
+      const next = harness.device();
+      await next.waitFor(() => next.state() === 'entry', 'new socket');
+      next.offer(offerSdp(2), { resume: call.jarvisSessionId });
+      await next.waitFor(() => next.of('jarvis.live.refused').length === 1, 'refusal during drain');
+      expect(next.of('jarvis.live.refused')[0]).toMatchObject({ reason: 'conversation_unavailable' });
+      expect(harness.store.ended).toHaveLength(0);
+      expect(harness.service.creates).toHaveLength(1);
+    } finally { saving.release(); }
+    await until(() => harness.store.ended.length === 1, 'original session closed');
+    expect(harness.store.messages.filter(m => m.role === 'jarvis')).toHaveLength(1);
+  });
+
+  it('bounds the End wait for an in-flight answer without keeping the grant alive', async () => {
+    const harness = await startHarness();
+    const removed = trackOwnerCleanup(harness);
+    const { device, call, callId } = await answered(harness, harness.device({ token: iphoneToken }));
+    const saving = harness.store.gateNextAnswer();
+    harness.gates.push(saving);
+    harness.held.get(callId)!('Your next meeting is at ten.');
+    await saving.reached;
+    device.end();
+    await closed(device);
+    try {
+      await until(() => harness.closes(call.sessionId) === 1, 'provider close');
+      harness.service.closeSession(call.sessionId, 'close_requested');
+      await quiet();
+      expect(harness.binds[0]!.signal.aborted).toBe(true);
+      harness.clock.advance(PROPOSED_LIVE_BOUNDS.closeMs - 1);
+      expect(removed).not.toHaveBeenCalled();
+      expect(harness.store.ended).toHaveLength(0);
+      harness.clock.advance(1);
+      await until(() => harness.store.ended.length === 1, 'bounded close');
+      expect(removed).toHaveBeenCalledTimes(1);
+    } finally { saving.release(); }
+    await quiet();
+    expect(harness.started).toHaveLength(1);
+    expect(commentary(harness, call.sessionId)).toEqual([]);
   });
 
   it('a rejection that settles after the call was replaced is withheld: no notice reaches the old or the new call, the committed answer stays in History, and the new call is untouched', async () => {
@@ -2634,7 +2712,7 @@ describe('Live entry: Dan stops just the typed lookup, and only that dispatched 
     expect(reused.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
   });
 
-  it('a stop while the answer is being saved finds nothing running, cancels nothing, and the answer is stored and voiced once; a press sent again starts no second turn', async () => {
+  it('a stop while the answer is being saved leaves the lookup complete and the stored reply silent even on redelivery', async () => {
     const harness = await startHarness();
     const { device, call, callId } = await typedRunning(harness);
     const saving = harness.store.gateNextAnswer();
@@ -2646,9 +2724,9 @@ describe('Live entry: Dan stops just the typed lookup, and only that dispatched 
     expect(await stopNamed(device, { kind: 'all_work' })).toEqual({ status: 'nothing_running' });
     expect(harness.cancels).toEqual([]);
     saving.release();
-    await until(() => commentary(harness, call.sessionId).length === 1, 'the answer written to Foundry');
+    await until(() => harness.store.messages.some(m => m.role === 'jarvis'), 'stored reply');
     await quiet();
-    expect(commentary(harness, call.sessionId)).toHaveLength(1);
+    expect(commentary(harness, call.sessionId)).toHaveLength(0);
     expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([expect.objectContaining({ sourceItemId: 'typed-answer:1', text: 'Your next meeting is at ten.' })]);
 
     // The id is used up: a stop finds nothing, and the same press sent again is acknowledged as saved without a second turn or lookup.
@@ -2660,7 +2738,7 @@ describe('Live entry: Dan stops just the typed lookup, and only that dispatched 
     expect(harness.started).toHaveLength(1);
     expect(typedStarts(device)).toHaveLength(1);
     expect(harness.cancels).toEqual([]);
-    expect(commentary(harness, call.sessionId)).toHaveLength(1);
+    expect(commentary(harness, call.sessionId)).toHaveLength(0);
   });
 
   it('a replaced call ends its typed turn without a cancel naming it: a late answer is never stored or voiced, and the new call cannot name the old lookup', async () => {
@@ -7935,13 +8013,15 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       pc.mode = 'healthy';
       call(3, 9_000, 'Click the File menu.');
       await until(() => choose !== undefined, 'the step choice');
-      expect(pc.commands.map(({ command }) => command)).toEqual(['open_app', 'open_app', 'active_window', 'uia_snapshot']);
+      // No accessible control carries the named word, so the window is checked, read on the PC and observed again first.
+      const beforeChoice = ['open_app', 'open_app', 'active_window', 'uia_snapshot', 'uia_snapshot', 'window_text', 'uia_snapshot'];
+      expect(pc.commands.map(({ command }) => command)).toEqual(beforeChoice);
       const stopAct = device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
       await device.waitFor(() => device.results.has(stopAct), 'the second stop result');
       expect(device.results.get(stopAct)).toMatchObject({ result: { status: 'applied', stoppedCallIds: ['call-3'] } });
-      choose!({ operation: 'click', confidence: 0.99, targetIndex: 1 });
+      choose!({ intent: { kind: 'named' as const }, operation: 'click', confidence: 0.99, targetIndex: 1 });
       await quiet();
-      expect(pc.commands).toHaveLength(4);
+      expect(pc.commands).toHaveLength(beforeChoice.length);
 
       expect(commands).toEqual([]);
       expect(provider.runs).toEqual([]);
@@ -8089,24 +8169,29 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
 
     type CallOptions = Parameters<typeof startTrialCall>[0];
     /** A Windows call with Dan's PC attached, whose spoken words and PI's PC tools run through the real routes. */
-    const spokenPcCall = async (planner: PcActPlanner, classifier: NonNullable<NonNullable<CallOptions>['reflexClassifier']>) => {
+    const spokenPcCall = async (planner: PcActPlanner, classifier: NonNullable<NonNullable<CallOptions>['reflexClassifier']>,
+      pcPointModel?: PcPointModel, firstMessageId?: number) => {
       let pc!: FakePc;
       const piAuth = createPiAuth(config.auth.tenantId, 'B'.repeat(43));
       const { app, service, store, provider, device, sessionId } = await startTrialCall({
-        scope: 'windows', windowsApp: { commands: [] }, piAuth,
+        scope: 'windows', windowsApp: { commands: [] }, piAuth, ...(firstMessageId ? { firstMessageId } : {}),
         beforeDial: (app, lease) => {
           pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
           pc.attach();
         },
-        pcTools: { pcActPlanner: planner },
+        pcTools: { pcActPlanner: planner, ...(pcPointModel ? { pcPointModel } : {}) },
         reflexClassifier: classifier,
       });
       store.store.getHistory = async () => ({ messages: store.messages }) as never;
-      const say = (turn: number, offset: number, words: string, name = 'ask_jarvis') => {
-        service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: offset - 900, end_ms: offset - 100 });
+      /** The provider delegates, with no new words of Dan's unless `say` sent some first. */
+      const delegate = (turn: number, offset: number, name = 'ask_jarvis') => {
         service.emit(sessionId, { type: 'session.delegation.created', offset_ms: offset, delegation: { id: `delegation-${turn}`, type: 'delegation', target: 'responses', response_id: `resp_${turn}` } });
         service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${turn}`, name, arguments: '{"request":"model paraphrase"}' } } });
         service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.completed' } });
+      };
+      const say = (turn: number, offset: number, words: string, name = 'ask_jarvis') => {
+        service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: offset - 900, end_ms: offset - 100 });
+        delegate(turn, offset, name);
       };
       const outputs = () => service.received(sessionId).filter(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output');
       // PI calls its tools on the tool route with the turn's PC target, as pi/mcp.ts does.
@@ -8115,15 +8200,292 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         headers: { authorization: `Bearer ${piAuth.dispatch.token}`, 'x-jarvis-message-id': run.messageId, 'x-jarvis-pi': 'turn' },
       })).json() as Record<string, unknown>);
       const receipt = (index: number) => JSON.parse((outputs()[index]!.item as { output: string }).output) as Record<string, unknown>;
-      return { app, pc, provider, device, say, outputs, receipt, tool };
+      return { app, pc, provider, device, say, delegate, outputs, receipt, tool };
     };
+
+    describe('one visible effect per intended step, clicked from pictures of the window', () => {
+      const keys = [['7', 10, 10], ['3', 100, 10], ['5', 200, 10], ['+', 290, 10]] as const;
+      const centres: Readonly<Record<string, readonly [number, number]>> = { '7': [15, 20], '3': [105, 20], '5': [205, 20], '+': [295, 20] };
+      type Point = Awaited<ReturnType<PcPointModel['next']>>;
+      /** Fixed replies, independent of both what was asked and what Decision selects. */
+      const presser = (beforeAnswer?: (answer: number) => void | Promise<void>,
+        scripts = [['7', '3'], ['3']]): PcPointModel => {
+        let answers = 0;
+        let asked: string[] = [];
+        return {
+          next: async ({ clicked, plan }): Promise<Point> => {
+            await beforeAnswer?.(++answers);
+            if (!clicked.length) asked = scripts.shift() ?? [];
+            const key = asked[clicked.length];
+            if (!key) return { kind: 'done' };
+            const [x, y] = centres[key]!;
+            return { kind: 'click', x, y, target: key, step: clicked.length + 1, ...(plan ? {} : { plan: asked }),
+              completes: clicked.length + 1 === asked.length };
+          },
+        };
+      };
+      /** Asks for 7 again whatever has been pressed. */
+      const insisting: PcPointModel = { next: async () => ({ kind: 'click', x: 15, y: 20, target: '7', step: 1, completes: true }) };
+      const actsInTheWindow: NonNullable<NonNullable<CallOptions>['reflexClassifier']> = {
+        classify: async (text, targets) => {
+          const found = targets.find(({ choice }) => choice === 'pc_app_act');
+          return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+            target: found ? { ...found, arguments: { ...found.arguments, goal: text } } : null };
+        },
+      };
+      /** Message ids no other case used: the fast path's process-wide receipts are keyed by them. */
+      let messageIds = 700_000;
+      /** A call with a calculator in front, whose display shows every key pressed. */
+      const calculatorCall = async (model: PcPointModel = presser(), choices: {
+        targetIndex: number; times: number; completes?: boolean;
+      }[] = [{ targetIndex: 0, times: 1, completes: false }, { targetIndex: 1, times: 1, completes: true }],
+      planner?: PcActPlanner) => {
+        const decide = vi.fn(async () => ({ intent: { kind: 'named' as const }, operation: 'click' as const, confidence: 1, ...choices.shift() }));
+        const call = await spokenPcCall(planner ?? { decide }, actsInTheWindow, model,
+          messageIds += 1_000);
+        const display = (clicked: readonly string[]) => [...keys, [`= ${clicked.join('')}`.trim(), 10, 200] as const];
+        call.pc.switchTo('mspaint');
+        call.pc.painted = { application: 'mspaint', labels: display([]), after: display };
+        const clicksSent = () => call.pc.commands.filter(({ command }) => command === 'click_point').length;
+        const piTurn = async (number: number) => {
+          await until(() => call.provider.runs.length === number, `PI turn ${number}`, 10_000);
+          return call.provider.runs[number - 1]!;
+        };
+        /** One spoken request through Live's quick control, or through PI, which clicks and answers. */
+        const ask = async (turn: number, words: string, through: string) => {
+          call.say(turn, turn * 4_000, words, through);
+          if (through === 'ask_jarvis') {
+            const run = await piTurn(call.provider.runs.length + 1);
+            await call.tool(run, 'pc_act', { goal: words });
+            run.finish('Done.');
+          }
+          await until(() => call.outputs().length === turn, `answer ${turn}`, 10_000);
+        };
+        return { ...call, clicksSent, piTurn, ask, decide };
+      };
+      const paths = ['control_windows', 'ask_jarvis'];
+
+      it.each([
+        ['control_windows', 'low'], ['ask_jarvis', 'low'], ['ask_jarvis', 'none'],
+        ['ask_jarvis', 'done'], ['ask_jarvis', 'other'], ['ask_jarvis', 'wrong'],
+      ])('reports the real effect of %s through the transcript with a %s proposal', async (through, kind) => {
+        const { createJevPcActPlanner } = await import('../pc/pc-act.js');
+        const { createPcPointModel } = await import('../pc/vision-act.js');
+        const choice = (value: string, confidence = 0.99) => ({ type: 'choice', choice: value, confidence });
+        const queue = kind === 'none' ? [{ none: 'unsure' }] : kind === 'done' ? [{ done: true }]
+          : kind === 'other' ? [{ other: 'keys' }] : kind === 'wrong'
+            ? [{ plan: Array<string>(7).fill('3'), target: '3', x: 105, y: 20, step: 1 }]
+            : [{ plan: ['7', '3'], target: '7', x: 15, y: 20, step: 1 },
+              { step: 2, target: '3', x: 105, y: 20, completes: true }];
+        const points = createPcPointModel({
+          model: { imageJson: async () => ({ content: JSON.stringify(queue.shift() ?? { done: true }),
+            inputTokens: 1, outputTokens: 1 }) }, deployment: 'fake', recordUsage: async () => {},
+        });
+        const requests: string[] = [];
+        const planner = createJevPcActPlanner(
+          async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'fake' }),
+          async (_url, init) => {
+            const body = JSON.parse(String(init?.body)) as { state: { request: string } };
+            requests.push(body.state.request);
+            const action = kind === 'other' ? { operation: choice('keys'), key_sequence: choice('keys_5') }
+              : { operation: choice('click'), target: choice('element_0'), written_name: choice('name_1') };
+            return Response.json({ answers: { ...action, owner_intent: choice('ordered'), times: choice('once'), completes: choice('yes', 0.4) } });
+          });
+        const call = await calculatorCall(points, [], planner);
+        await call.ask(1, 'klik på 7', through!);
+        expect(requests).toEqual(kind === 'none' || kind === 'done' ? [] : ['klik på 7']);
+        expect(call.clicksSent()).toBe(0);
+        expect(call.pc.commands.filter(c => c.command === 'uia_act')).toEqual([]);
+        expect(call.receipt(0)).toMatchObject(kind === 'done'
+          ? { status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true }
+          : { ok: false, status: 'refused' });
+      });
+
+      it.each(paths)('types 73 for two separate requests, 7 and then 3, through %s', async (through) => {
+        const { pc, ask } = await calculatorCall(presser(undefined, [['7'], ['3']]),
+          [{ targetIndex: 0, times: 1, completes: true }, { targetIndex: 1, times: 1, completes: true }]);
+        await ask(1, 'Press 7.', through);
+        await ask(2, 'Press 3.', through);
+        expect(pc.clicked).toEqual(['7', '3']);
+      });
+
+      it.each(paths)('presses a key twice through %s when the request asks for it twice', async (through) => {
+        const { pc, ask, decide, receipt } = await calculatorCall(presser(undefined, [['5', '+', '5']]), [
+          { targetIndex: 2, times: 2, completes: false }, { targetIndex: 3, times: 1, completes: false },
+        ]);
+        await ask(1, 'Press 5 + 5.', through);
+        expect(pc.clicked).toEqual(['5', '+', '5']);
+        expect(decide).toHaveBeenCalledTimes(2);
+        expect(receipt(0)).toMatchObject({ ok: true });
+        expect(receipt(0)).not.toHaveProperty('uncertainEffect', true);
+      });
+
+      it.each(['none', 'takeover'])('retains the partial click receipt through PI after %s', async why => {
+        const queue: Point[] = [
+          { kind: 'click', plan: ['7', '3'], target: '7', step: 1, x: 15, y: 20 },
+          { kind: 'done' }, { kind: 'none' },
+        ];
+        const call = await calculatorCall({ next: async () => queue.shift()! });
+        call.say(1, 1_000, 'Press 7 then 3', 'ask_jarvis');
+        const run = await call.piTurn(1);
+        await call.tool(run, 'pc_act', { goal: 'Press 7' });
+        if (why === 'takeover') call.pc.takenOver = true;
+        await call.tool(run, 'pc_act', { goal: 'Press 3' });
+        run.finish('Done.');
+        await until(() => call.outputs().length === 1, 'partial receipt', 10_000);
+        expect(call.pc.clicked).toEqual(['7']);
+        expect(call.receipt(0)).toMatchObject({
+          status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true,
+        });
+        expect(JSON.stringify(call.receipt(0))).toContain('1 of 2');
+      });
+
+      it.each(paths)('rejects seven threes before any input for one seven through %s', async (through) => {
+        const { clicksSent, ask, decide, receipt } = await calculatorCall(presser(undefined, [Array<string>(7).fill('3')]));
+        await ask(1, 'klik på 7', through);
+        expect(clicksSent()).toBe(0);
+        expect(decide).toHaveBeenCalledTimes(1);
+        expect(decide).toHaveBeenCalledWith(expect.objectContaining({ goal: 'klik på 7' }), expect.anything());
+        expect(receipt(0)).toMatchObject({ ok: false, status: 'refused' });
+        expect(receipt(0)).not.toHaveProperty('answer', 'Done.');
+      });
+
+      it.each(paths)('accepts seven threes exactly once through %s', async (through) => {
+        const presses = Array<string>(7).fill('3');
+        const { pc, ask, clicksSent, decide } = await calculatorCall(presser(undefined, [presses]), [{ targetIndex: 1, times: 7 }]);
+        await ask(1, 'tryk på 3 syv gange', through);
+        expect(pc.clicked).toEqual(presses);
+        expect(clicksSent()).toBe(7);
+        expect(decide).toHaveBeenCalledTimes(1);
+      });
+
+      it('clicks once when PI asks for the same press again in other words', async () => {
+        const { say, piTurn, tool, clicksSent } = await calculatorCall(insisting, [{ targetIndex: 0, times: 1, completes: true }]);
+        say(1, 1_000, 'Press 7.');
+        const run = await piTurn(1);
+        await tool(run, 'pc_act', { goal: 'Press 7' });
+        expect(await tool(run, 'pc_act', { goal: 'Click the seven key' })).toMatchObject({ outcome: 'refused' });
+        expect(clicksSent()).toBe(1);
+        run.finish('Pressed 7.');
+      });
+
+      it.each(paths)('does not click again for a repeated delegation of words already handled through %s', async (through) => {
+        const { provider, ask, delegate, outputs, receipt, clicksSent } = await calculatorCall(insisting, [{ targetIndex: 0, times: 1, completes: true }]);
+        await ask(1, 'Press 7.', through);
+        // Delegated again for the same words, then later with nothing new said.
+        delegate(2, 4_000, through);
+        await until(() => outputs().length === 2, 'the repeat', 10_000);
+        delegate(3, 6_000, through);
+        await until(() => outputs().length === 3, 'the later repeat', 10_000);
+        expect(receipt(1)).toMatchObject({ status: 'already_executed', doNotRetry: true });
+        expect(receipt(2)).toMatchObject({ status: 'uncorrelated_turn' });
+        expect(provider.runs).toHaveLength(through === 'ask_jarvis' ? 1 : 0);
+        expect(clicksSent()).toBe(1);
+      });
+
+      it.each(paths)('sends no second click through %s when the PC does not confirm the first', async (through) => {
+        const { app, say, piTurn, tool, outputs, receipt, clicksSent } = await calculatorCall();
+        const channel = app.workspaceCommands.desktopPc;
+        const deliver = channel.receipt.bind(channel);
+        vi.spyOn(channel, 'receipt').mockImplementation((owner, session, id, reply) => deliver(owner, session, id,
+          JSON.stringify(reply).includes('"action":"click"') ? { type: 'error', error: 'failed' } : reply));
+        say(1, 1_000, 'Press 7 then 3.', through);
+        if (through === 'ask_jarvis') {
+          const run = await piTurn(1);
+          await tool(run, 'pc_act', { goal: 'Press 7 then 3.' });
+          await tool(run, 'pc_act', { goal: 'Press 3.' });
+          run.finish('I could not confirm the click.');
+        }
+        await until(() => outputs().length === 1, 'the answer', 10_000);
+        expect(receipt(0)).toMatchObject({ status: 'unverified', uncertainEffect: true, doNotRetry: true });
+        expect(clicksSent()).toBe(1);
+      });
+
+      it.each(paths)('sends no further click through %s once Dan stops the work', async (through) => {
+        let release = () => {};
+        const held = new Promise<void>(resolve => { release = resolve; });
+        let pictures = 0;
+        const { pc, device, say, piTurn, tool, clicksSent } = await calculatorCall(presser(async (answer) => {
+          pictures = answer;
+          if (answer === 2) await held;
+        }));
+        say(1, 1_000, 'Press 7 then 3.', through);
+        const run = through === 'ask_jarvis' ? await piTurn(1) : undefined;
+        const act = (goal: string) => run && toolCancel.run(run.signal, () => tool(run, 'pc_act', { goal }));
+        const clicking = act('Press 7 then 3.');
+        await until(() => pictures === 2, 'the picture after the first click', 10_000);
+        device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+        await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'the stopped work');
+        release();
+        await clicking;
+        await act('Press 3.');
+        await quiet(100);
+        expect(clicksSent()).toBe(1);
+        expect(pc.clicked).toEqual(['7']);
+      });
+
+      it.each(paths)('sends nothing more through %s once Dan uses the mouse or keyboard, until he asks again', async (through) => {
+        const { pc, say, piTurn, tool, ask, outputs, receipt, clicksSent } = await calculatorCall(presser((answer) => {
+          if (answer === 2) pc.takenOver = true;
+        }), [{ targetIndex: 0, times: 1, completes: false }, { targetIndex: 1, times: 1, completes: true },
+          { targetIndex: 1, times: 1, completes: true }]);
+        say(1, 4_000, 'Press 7 then 3.', through);
+        if (through === 'ask_jarvis') {
+          const run = await piTurn(1);
+          expect(JSON.stringify(await tool(run, 'pc_act', { goal: 'Press 7 then 3.' }))).toContain('mouse or keyboard');
+          pc.takenOver = false;
+          await tool(run, 'pc_act', { goal: 'Press 3.' });
+          run.finish('You took over.');
+        }
+        await until(() => outputs().length === 1, 'the answer', 10_000);
+        if (through === 'control_windows') expect(JSON.stringify(receipt(0))).toContain('mouse or keyboard');
+        pc.takenOver = false;
+        // One click landed and one was refused by the PC.
+        expect(clicksSent()).toBe(2);
+        await ask(2, 'Press 3.', through);
+        expect(pc.clicked).toEqual(['7', '3']);
+      });
+
+      it.each(paths)('sends nothing more through %s once another window comes to the front', async (through) => {
+        const { app, pc, say, piTurn, tool, outputs, clicksSent } = await calculatorCall();
+        const channel = app.workspaceCommands.desktopPc;
+        const deliver = channel.receipt.bind(channel);
+        vi.spyOn(channel, 'receipt').mockImplementation((owner, session, id, reply) => {
+          if (JSON.stringify(reply).includes('"action":"click"')) pc.switchTo('notepad');
+          return deliver(owner, session, id, reply);
+        });
+        say(1, 1_000, 'Press 7 then 3.', through);
+        if (through === 'ask_jarvis') {
+          const run = await piTurn(1);
+          await tool(run, 'pc_act', { goal: 'Press 7 then 3.' });
+          await tool(run, 'pc_act', { goal: 'Press 3.' });
+          run.finish('Another window came up.');
+        }
+        await until(() => outputs().length === 1, 'the answer', 10_000);
+        expect(clicksSent()).toBe(1);
+      });
+
+      it.each([
+        ['moved', { x: 60, y: 20, target: '7' }],
+        ['renamed', { x: 15, y: 20, target: '7 key' }],
+        ['renamed and nudged', { x: 30, y: 24, target: '7 key' }],
+        ['renamed and moved far', { x: 200, y: 100, target: 'Seven' }],
+      ])('presses once when a later look claims more presses and finds the key again, %s', async (_how, again) => {
+        let answers = 0;
+        const { ask, clicksSent } = await calculatorCall({ next: async () => (++answers === 1
+          ? { kind: 'click', x: 15, y: 20, target: '7', plan: ['7'], step: 1 }
+          : { kind: 'click', ...again, plan: ['7', '7', '7'], step: 2 }) }, [{ targetIndex: 0, times: 1, completes: true }]);
+        await ask(1, 'Press 7.', 'control_windows');
+        expect(clicksSent()).toBe(1);
+      });
+    });
 
     it.each(['has closed it', 'is still closing it'])(
       'keeps words queued behind a busy PI turn out of what comes to the front once a faster command %s', async (state) => {
         const { app, pc, provider, say, outputs, tool } = await spokenPcCall(
           { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length > 0
             ? { operation: 'done', confidence: 1 }
-            : { operation: 'type', targetIndex: 2, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } },
+            : { intent: { kind: 'text' as const }, operation: 'type', targetIndex: 2, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } },
           {
             classify: async (text, targets) => {
               const closing = text.startsWith('Close');
@@ -8177,7 +8539,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       const { pc, provider, say, outputs, receipt, tool } = await spokenPcCall(
         { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length > 0
           ? { operation: 'done', confidence: 1 }
-          : { operation: 'type', targetIndex: 0, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } },
+          : { intent: { kind: 'text' as const }, operation: 'type', targetIndex: 0, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } },
         {
           classify: async (text, targets) => {
             const opening = text.startsWith('Open');
@@ -8215,8 +8577,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     const typesQuoted: PcActPlanner = { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length > 0
       ? { operation: 'done', confidence: 1 }
       : goal.startsWith('Scroll')
-        ? { operation: 'scroll_down', targetIndex: 1, confidence: 1 }
-        : { operation: 'type', targetIndex: 1, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } };
+        ? { intent: { kind: 'scroll' as const }, operation: 'scroll_down', targetIndex: 1, confidence: 1 }
+        : { intent: { kind: 'text' as const }, operation: 'type', targetIndex: 1, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } };
     const opensSpotifyOrActs: NonNullable<NonNullable<CallOptions>['reflexClassifier']> = {
       classify: async (text, targets) => {
         const opening = text.startsWith('Open Spotify');
@@ -8357,32 +8719,43 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     });
 
     it.each([
-      { window: 'an untitled window', before: '', after: '', typed: false },
-      { window: 'the same window, now showing another document,', before: 'draft', after: 'other', typed: false },
-      { window: 'the same window still showing the same document', before: 'draft', after: 'draft', typed: true },
-    ])('after a faster command acts while it decides, types into $window: $typed', async ({ before, after, typed }) => {
-      let decide: (() => void) | undefined;
+      { window: 'an untitled window', app: 'Notepad++', before: '', after: '', typed: false },
+      { window: 'the same window, now showing another document,', app: 'Notepad++', before: 'draft', after: 'other', typed: false },
+      { window: 'the same window still showing the same document', app: 'Notepad++', before: 'draft', after: 'draft', typed: true },
+      // Notepad takes the words in a new tab without asking for a decision, so its first look is held instead.
+      { window: 'a Notepad now showing another document', app: 'Notepad', before: 'draft', after: 'other', typed: false },
+      { window: 'a Notepad still showing the same document', app: 'Notepad', before: 'draft', after: 'draft', typed: true },
+    ])('after a faster command acts before it types, types into $window: $typed', async ({ app, before, after, typed }) => {
+      let proceed: (() => void) | undefined;
       const { pc, provider, say, outputs, tool } = await spokenPcCall({
         decide: async (choice, signal) => {
-          if (choice.previousActions.length === 0) await new Promise<void>(resolve => { decide = resolve; });
+          if (app !== 'Notepad' && choice.previousActions.length === 0) {
+            await new Promise<void>(resolve => { proceed = resolve; });
+          }
           return typesQuoted.decide(choice, signal);
         },
       }, {
         classify: async (text, targets) => {
           const found = targets.find(({ choice }) => choice === 'pc_app_open');
           return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
-            target: found ? { ...found, arguments: { ...found.arguments, value: 'Notepad' } } : null };
+            target: found ? { ...found, arguments: { ...found.arguments, value: app } } : null };
         },
       });
       const fake = pc as unknown as {
         execute: (command: string, args: Record<string, unknown>) => Record<string, unknown>;
         bringToFront: (application: string) => void;
+        receive: (session: string, message: { command: string }) => void;
       };
       const execute = fake.execute.bind(pc);
       let title = before;
       fake.execute = (command, args) => command !== 'active_window' ? execute(command, args)
         : title ? { ...execute(command, args), title } : { title };
-      fake.bringToFront('notepad');
+      const receive = fake.receive.bind(pc);
+      fake.receive = (session, message) => {
+        if (app !== 'Notepad' || message.command !== 'uia_snapshot' || proceed) return receive(session, message);
+        proceed = () => receive(session, message);
+      };
+      fake.bringToFront(app.toLowerCase());
 
       say(1, 1_000, 'What is new today?');
       await until(() => provider.runs.length === 1, 'the first PI turn');
@@ -8390,16 +8763,16 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       provider.runs[0]!.finish('Nothing much.');
       await until(() => provider.runs.length === 2, 'the queued words');
       const typing = tool(provider.runs[1]!, 'pc_act', { goal: 'Type "hello"' });
-      await until(() => decide !== undefined, 'the decision');
-      say(3, 9_000, 'Open a new Notepad.', 'control_windows');
+      await until(() => proceed !== undefined, 'the look or decision');
+      say(3, 9_000, `Open a new ${app}.`, 'control_windows');
       await until(() => outputs().length === 2, 'the faster command');
       title = after;
-      decide!();
+      proceed!();
 
       if (typed) expect(await typing).toMatchObject({ outcome: 'ok' });
       else expectOvertaken(await typing);
       expect(pc.typed).toEqual(typed ? ['hello'] : []);
-      provider.runs[1]!.finish('Another Notepad was opened meanwhile.');
+      provider.runs[1]!.finish(`Another ${app} was opened meanwhile.`);
     });
 
     it.each(['PI', 'the quick control'])(
@@ -8600,7 +8973,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         { decide: async ({ goal, previousActions, snapshot }): Promise<PcActDecision> => {
           if (previousActions.length > 0) return { operation: 'done', confidence: 1 };
           typedInto.push(snapshot.application);
-          return { operation: 'type', targetIndex: snapshot.elements.find(({ role }) => role === 'edit')!.index,
+          return { intent: { kind: 'text' as const }, operation: 'type', targetIndex: snapshot.elements.find(({ role }) => role === 'edit')!.index,
             text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 };
         } },
         { classify: async (text, targets) => {
@@ -8617,7 +8990,9 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       const receive = fake.receive.bind(pc);
       let answerOpen: (() => void) | undefined;
       fake.receive = (session, message) => {
-        if (message.command === 'open_app' && message.arguments.app === 'Notepad') answerOpen = () => receive(session, message);
+        // Only the open Dan asked for: the words then open a tab of their own.
+        if (message.command === 'open_app' && message.arguments.app === 'Notepad' && !answerOpen)
+          answerOpen = () => receive(session, message);
         else receive(session, message);
       };
       const status = (turn: number) => {
@@ -8652,8 +9027,11 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       pc.mode = 'healthy';
       await until(() => status(4) !== undefined, 'the waiting words');
       expect(status(4)).toBe(into.length === 2 ? 'completed' : 'refused');
-      expect(typedInto).toEqual(into);
+      // Notepad takes the words in a new tab of what was opened, which asks no decision.
+      expect(typedInto).toEqual(into.filter(app => app !== 'notepad'));
       expect(pc.typed).toEqual(into.length === 2 ? ['milk', 'hello'] : ['milk']);
+      expect(pc.commands.filter(({ command, arguments: args }) => command === 'open_app' && args.newDocument)
+        .map(({ arguments: args }) => args)).toEqual(into.includes('notepad') ? [{ app: 'Notepad', newDocument: true }] : []);
       await piOpen;
       if (by === 'PI') provider.runs[0]!.finish('Notepad is open.');
     });
@@ -9600,9 +9978,11 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       const say = (delta: string, start_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
       say('Call Mum.', 100);
       const sent = words.typedMessageSent();
+      expect(sent.hasLaterSpeech?.()).toBe(false);
       if (ending === 'replayed') sent.replayed();
       if (ending === 'unanswered') sent.unanswered();
       say(' Tomorrow.', 2_000);
+      expect(sent.hasLaterSpeech?.()).toBe(true);
       words.observe({ type: 'session.delegation.created', offset_ms: 4_000, delegation: { id: 'd' } });
       return words.read('d');
     };
@@ -10052,6 +10432,74 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       { text: 'It will rain after noon.', voicesAnswer: false },
       { text: 'Rain after noon.', voicesAnswer: false },
     ]);
+  });
+
+  it.each([false, true])('parts a Live booking from an overlapping question after a late typed append boundary (late input %s)', late => {
+    const said: string[] = [];
+    const replies = createLiveSpokenReplies({ clock: manualClock(), emit: speech => said.push(speech.text), heard: async () => 'his' });
+    const fragment = (side: 'input' | 'output', delta: string, start_ms: number, end_ms: number) =>
+      replies.observe({ type: `session.${side}_transcript.delta`, delta, start_ms, end_ms });
+    replies.bookingReadback({ eventId: 'typed' });
+    fragment('output', 'Earlier answer.', 1400, 1900);
+    fragment('output', 'Misleading summary.', 2100, 3200);
+    replies.observe({ type: 'session.thinking.appended', client_event_id: 'typed', start_ms: 2000 });
+    if (!late) fragment('input', 'What colour is my suitcase?', 2800, 3500);
+    fragment('output', 'It is blue.', 3600, 4500);
+    if (late) fragment('input', 'What colour is my suitcase?', 2800, 3500);
+    replies.end();
+    expect(said).toEqual(['Earlier answer.', 'Misleading summary.', 'It is blue.']);
+  });
+
+  it.each(['spoken', 'typed'])('retains the same ambiguous %s fragments whether the second refers to a booking or two files', mode => {
+    const said: string[] = [];
+    const replies = createLiveSpokenReplies({ clock: manualClock(), heard: async () => 'owner', emit: speech => {
+      expect(speech.voices).toBeUndefined();
+      said.push(speech.text);
+    } });
+    replies.observe({ type: 'session.delegation.created', delegation: { id: 'first' }, offset_ms: 1200 });
+    replies.answered('One confirmed, one unverified.', async () => true);
+    replies.bookingReadback(mode === 'typed' ? { eventId: 'append' } : { delegationId: 'first' });
+    if (mode === 'typed') replies.observe({ type: 'session.thinking.appended', client_event_id: 'append', start_ms: 2000 });
+    replies.observe({ type: 'session.output_transcript.delta', delta: 'I checked.', start_ms: 2100, end_ms: 3000 });
+    replies.observe({ type: 'session.output_transcript.delta', delta: 'Both are ready.', start_ms: 5200, end_ms: 6500 });
+    replies.end();
+    expect(said).toEqual(['I checked.', 'Both are ready.']);
+  });
+
+  it('keeps unbound speech on either side of a partial booking handoff, even after a pause', () => {
+    const clock = manualClock();
+    const said: string[] = [];
+    const replies = createLiveSpokenReplies({ clock, emit: speech => said.push(speech.text), heard: async () => 'his' });
+    const fragment = (side: 'input' | 'output', delta: string, start_ms: number) =>
+      replies.observe({ type: `session.${side}_transcript.delta`, delta, start_ms, end_ms: start_ms + 100 });
+    const handoff = (id: string, offset_ms: number) =>
+      replies.observe({ type: 'session.delegation.created', delegation: { id }, offset_ms });
+    handoff('first', 500);
+    fragment('output', 'Checking.', 550);
+    replies.answered('One confirmed, one unverified.', async () => true);
+    replies.bookingReadback({ delegationId: 'first' });
+    fragment('output', 'Both ', 700);
+    fragment('output', 'booked.', 800);
+    fragment('input', 'Next question?', 950);
+    fragment('output', 'Next answer.', 1_100);
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+    handoff('second', 1_300);
+    replies.bookingReadback({ delegationId: 'first' });
+    fragment('output', 'Different handoff.', 1_400);
+    replies.flush();
+    replies.bookingReadback({ eventId: 'append' });
+    replies.observe({ type: 'session.thinking.appended', client_event_id: 'append', start_ms: 2_000 });
+    fragment('output', 'Earlier speech.', 1_700);
+    fragment('output', 'Typed misstatement.', 2_100);
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+    fragment('output', 'Separate speech.', 4_500);
+    replies.flush();
+    replies.bookingReadback({ eventId: 'silent' });
+    clock.advance(LIVE_SPEECH_VOICING_MS + 1);
+    fragment('output', 'After expiry.', 23_000);
+    replies.end();
+    expect(said).toEqual(['Checking.', 'Both booked.', 'Next answer.', 'Different handoff.', 'Earlier speech.',
+      'Typed misstatement.', 'Separate speech.', 'After expiry.']);
   });
 
   it('takes speech after new words from Dan as a reply to him: after one word only three still repeat PI, after more none do', async () => {

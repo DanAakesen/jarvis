@@ -21,6 +21,7 @@ import { createXPostStore } from './x-post-store.js';
 import { createSettingsStore } from './settings-store.js';
 import { googleWriteLedger, GoogleWriteNotRecorded } from '../google/write-ledger.js';
 import { GoogleApiError } from '../google/api-client.js';
+import { withWriteClaim } from '../icloud/write-claims.js';
 import { compareAndWriteXDailyPostCap } from '../core/settings.js';
 import { createNotesFolderOrderStore } from './notes-folder-order-store.js';
 import { createPiSituationStore } from './pi-situation-store.js';
@@ -538,6 +539,29 @@ describe('real SQL Server migration contract', () => {
       await app.close();
       await batchFile('down/' + xReads);
       await batchFile('down/' + core);
+    }
+  });
+
+  it('stores iCloud write claims under the real binary settings key constraint', async () => {
+    const migrations = new URL('../../../../db/migrations/', import.meta.url);
+    const core = '0001_core_tables.sql';
+    await pool.request().batch(await readFile(new URL(core, migrations), 'utf8'));
+    try {
+      const store = createSettingsStore(pool);
+      const calendar = 'icloud:AbCdEF12_-3456Gh';
+      const key = 'icloud.writes.' + createHash('sha256').update(calendar).digest('hex');
+      await expect(store.compareAndWriteInternal!('icloud.writes.' + calendar, undefined, '[]'))
+        .rejects.toMatchObject({ number: 547 });
+      await withWriteClaim(store, calendar, 'swim', { slot: 'later', request: 'edit' }, () => new Date(), async guard => {
+        await guard.reserve();
+        await guard.verify();
+        expect(JSON.parse((await store.readInternal!(key))!)).toMatchObject([{ pending: true }]);
+        await expect(withWriteClaim(createSettingsStore(pool), calendar, 'swim', undefined, () => new Date(),
+          async () => { throw Error('Overlapping write reached CalDAV'); })).rejects.toMatchObject({ status: 409 });
+      });
+      expect(await store.readInternal!(key)).toBe('[]');
+    } finally {
+      await pool.request().batch(await readFile(new URL('down/' + core, migrations), 'utf8'));
     }
   });
 

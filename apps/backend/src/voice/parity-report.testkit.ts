@@ -471,8 +471,8 @@ export const channelDifferences: Rules = {
 /**
  * Live stores PI's confirmed answer once per answered turn (`live-entry-trial.ts`), and GPT-Live's own speech as separate messages from its
  * output transcript (`live-spoken-replies.ts`). These scenarios send no output transcript, so here the Live side is the Voice side with some
- * answers absent: a turn that did not answer (a failure, one stopped or replaced, or a verified read PI never wrote up, which the executor
- * settles as `failed`) has no Jarvis message unless Live says something, while Voice stores whatever the provider spoke.
+ * answers absent: a turn stopped, replaced or left without a verified answer or change receipt has no Jarvis message unless Live says
+ * something, while Realtime stores whatever the provider spoke.
  */
 const liveStoresAnswersOnly = (voice: readonly string[], live: readonly string[]): boolean =>
   live.length <= voice.length && live.every(text => voice.includes(text));
@@ -492,7 +492,7 @@ export const liveDifferences: Rules = {
       live.length === voice.length && voice.every(notes => notes.length === 0) && live.every(notes => notes.length <= 1)) as never,
   },
   'assistant messages stored: text (spoken progress note removed)': {
-    why: 'KNOWN GAP (Live): Live stores PI\'s confirmed answer, so a turn that did not answer (a failure, or a verified read PI never wrote up) has no stored reply on Live, while Voice stores what the provider spoke for it',
+    why: 'KNOWN GAP (Live): Live stores PI\'s confirmed answer, so a turn without a verified answer or confirmed change receipt has no stored reply on Live, while Voice stores what the provider spoke for it',
     allowed: true, holds: ((voice: string[], live: string[]) => liveStoresAnswersOnly(voice, live)) as never,
   },
   'assistant messages stored: start with the spoken progress note': {
