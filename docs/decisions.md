@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-26 · Use feedback from the relevant PI action ([#2862](https://github.com/DanAakesen/jarvis/pull/2862))
+
+Bind a vote to the owner's action report and prefer a matching source over a newer unrelated vote. A changed vote replaces only the vote on that report. Keep a retry opportunity before a time-sensitive deadline, subject to the existing wake interval and budget. Keep native notification delivery independent of the website.
+
 ### 2026-12-26 · Keep returned sources with the original result ([#2859](https://github.com/DanAakesen/jarvis/pull/2859))
 
 Attach optional titles and timing to the original owner message and tool attempt. Chat, Voice and History use the recorded outcome even when those details are missing. Keep presentation data out of model context and keep sensitive audit entries redacted.

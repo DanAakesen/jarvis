@@ -6,6 +6,8 @@
 
 [Project priorities](p0.md) guide delivery. Current work includes [Windows vision-first control](https://github.com/DanAakesen/jarvis/pull/2819), [PI migration](https://github.com/DanAakesen/jarvis/issues/2821), [proactive outreach](https://github.com/DanAakesen/jarvis/issues/2182), [Synapse Chat](https://github.com/DanAakesen/jarvis/issues/2822) and [daily tool parity](https://github.com/DanAakesen/jarvis/issues/2661) across Chat and Voice.
 
+**PI feedback.** The [feedback and retry changes](https://github.com/DanAakesen/jarvis/pull/2862) merged at c4f015a1d. In a synthetic SQL check, a Mail vote took precedence over a newer unrelated vote when PI reviewed Mail and Calendar. The next model input reflected the Mail vote. Check real notification relevance separately. Track short deadlines and reports without a source in [PI follow-up](https://github.com/DanAakesen/jarvis/issues/2255).
+
 **Synapse Chat.** [Deploy 1291](https://github.com/DanAakesen/jarvis/actions/runs/52013364620) shipped the [backend for sources and timing](https://github.com/DanAakesen/jarvis/pull/2859) at b6e010669. Healthy revision 0001107 served the matching image at 100% traffic. On Windows and iPhone, compare a result in Chat or Voice with the same result after reopening History. Missing titles must leave the original outcome visible without repeating the action.
 
 **Factory.** The [board sync](https://github.com/DanAakesen/jarvis/pull/2857) now keeps explicitly active issues in progress on the board and in this plan even when no worker is assigned.
