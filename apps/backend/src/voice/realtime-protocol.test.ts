@@ -734,6 +734,25 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     }
   });
 
+  it.each(['active', 'finalizing-clean', 'sending-ack'] as const)(
+    'keeps the original revocation through cleanup timeout and late completion from %s', phase => {
+      const termination = new VoiceTerminationStateMachine();
+      if (phase !== 'active') termination.apply({ type: 'end-requested', reason: 'End', notifyClient: true });
+      if (phase === 'sending-ack') termination.apply({ type: 'finalization-succeeded' });
+      const failure = { closeCode: 1008, reason: 'Session ended', notifyClient: false } as const;
+      const effects = [
+        termination.apply({ type: 'failed', ...failure }),
+        termination.apply({ type: 'finalization-failed' }),
+        termination.apply({ type: 'finalization-succeeded' }),
+        termination.apply({ type: 'ack-sent' }),
+        termination.apply({ type: 'ack-failed' }),
+      ];
+      expect(effects.filter(effect => effect.type !== 'none' && effect.type !== 'finalize'))
+        .toEqual([{ type: 'close-failed', ...failure }]);
+      expect(termination.phase).toBe('failed');
+    },
+  );
+
   it('ends a SQL session that resolves after startup was cancelled', async () => {
     let resolve!: (session: { id: string }) => void;
     const creation = new Promise<{ id: string }>((done) => { resolve = done; });

@@ -6365,6 +6365,32 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
     // ends sooner makes app.close() drain the same connection and re-report its already handled storage failure.
     const callOver = (relay: Relay) => until(() => relay.app.shutdownConnections.size === 0, 'call over');
 
+    it.each(['conflict', 'End'] as const)('bounds %s while a press is locked and never dispatches the late commit', async cause => {
+      const ledger = pressLedger();
+      let release!: () => void;
+      ledger.state.gate = new Promise<void>(resolve => { release = resolve; });
+      const relay = await connect(ledger, '9019');
+      const id = inputTextId();
+      sendTyped(relay, id, 'Save only this');
+      await until(() => ledger.state.attempts === 1, 'press save started');
+      const closed = new Promise<number>(resolve => relay.browser.once('close', code => resolve(code)));
+      const closeCode = cause === 'conflict' ? 1008 : 1011;
+      try {
+        if (cause === 'conflict') sendTyped(relay, id, 'Conflicting wording');
+        else relay.browser.send(JSON.stringify({ type: 'jarvis.session.end' }));
+        await callOver(relay);
+        expect(await closed).toBe(closeCode);
+        expect(ledger.messages).toEqual([]);
+      } finally { release(); }
+      await until(() => ledger.state.recorded === 1, 'late press recorded as undispatched');
+      expect(ledger.state).toMatchObject({ attempts: 1, marks: 1, answers: 0 });
+      expect(ledger.messages.map(m => m.text)).toEqual(['Save only this']);
+      expect(typedItems(relay)).toEqual([]);
+      expect(receipts(relay)).toEqual([]);
+      expect(relay.received.filter(e => e.type === 'jarvis.session.failed' || e.type === 'jarvis.session.ended'))
+        .toEqual([{ type: 'jarvis.session.failed', closeCode, retryable: cause === 'End' }]);
+    });
+
     it('stores the press first, then dispatches it once and pins the stop in view with the stored id', async () => {
       const ledger = pressLedger();
       let release!: () => void;
