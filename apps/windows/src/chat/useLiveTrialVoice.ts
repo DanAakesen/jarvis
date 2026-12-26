@@ -31,7 +31,7 @@ const after=(ms:number,run:()=>void)=>{const timer=window.setTimeout(run,ms);ret
  */
 /** One frame of what is shared, read from the page's preview. */
 export type Look=()=>{source:"camera"|"screen";frame:string}|undefined;
-export type LiveTrial=Omit<Realtime,"sendText">&{sendText:(id:string,text:string,look?:Look)=>ReturnType<Realtime["sendText"]>;controls:LiveControls|null;starting:boolean};
+export type LiveTrial=Omit<Realtime,"sendText">&{sendText:(id:string,text:string,look?:Look,mail?:import("../mail/mail-types").Selection)=>ReturnType<Realtime["sendText"]>;controls:LiveControls|null;starting:boolean};
 export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime:Realtime):LiveTrial{
   const live=window.jarvisLive,api=window.jarvisWindow;
   const sink=useRef(callbacks);sink.current=callbacks;
@@ -145,7 +145,7 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
     // After the call is down, so releasing a capture tells the host nothing more.
     stopAllCaptures();
   }
-  if(!controller)return {...realtime,start,stop,controls:null,starting,sendText:(id,text)=>realtime.sendText(id,text)};
+  if(!controller)return {...realtime,start,stop,controls:null,starting,sendText:(id,text,_look,mail)=>realtime.sendText(id,text,mail)};
   const {control}=controller;
   return {
     ...realtime,
@@ -158,6 +158,6 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
     stopSharing:()=>{if(sharedTab)stopSharing();else shipped.current.stopSharing();},
     mute(value){if(control.active())control.mute(value);else shipped.current.mute(value);},
     // Only a Live call takes a view with the message; Realtime asks for its own frames.
-    sendText(id,text,look){return control.active()?control.sendText(id,text,look):shipped.current.sendText(id,text);}
+    sendText(id,text,look,mail){return control.active()?control.sendText(id,text,look,mail):shipped.current.sendText(id,text,mail);}
   };
 }

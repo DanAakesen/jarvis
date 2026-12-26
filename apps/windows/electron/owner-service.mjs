@@ -361,8 +361,8 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     send("owner:media-stop",null);
   }
   // A sign-out also clears what a Live call left in doubt; a session expiry or a closed window keeps it for the same account.
-  function clearDevices(preserve=false){resetPanel?.(preserve);stopMedia();if(!preserve)live?.reset();voice.selectMail(null);chat.reset();feed.stop();if(!preserve)pcHost?.stop();artifacts.clear();closeDocuments?.();}
-  handle("mail-selection",value=>{voice.selectMail(value);});
+  function clearDevices(preserve=false){resetPanel?.(preserve);stopMedia();if(!preserve)live?.reset();voice.selectMail(null);live?.selectMail?.(null);chat.reset();feed.stop();if(!preserve)pcHost?.stop();artifacts.clear();closeDocuments?.();}
+  handle("mail-selection",value=>{voice.selectMail(value);live?.selectMail?.(value);});
   handle("chat-send",chat.send);
   handle("chat-resume",chat.resume);
   handle("chat-find",chat.find);

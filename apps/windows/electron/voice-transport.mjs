@@ -127,7 +127,7 @@ let captured,wire,connected=false,micActive=false;
   let timingHandshake=false,audioSent=false,negotiatedTiming=false;
   // A call about one Home message: `optIn` marks the whole connection; `brief` is the exact reference, held until the first
   // audio carries it once. It never replays, and the call never reconnects.
-  let brief,optIn=false;
+  let brief,optIn=false,homeBound=false;
   function cancelCapture(notifyTiming=true){if(notifyTiming&&(pending||upload))timing.visualCancelled();pending=undefined;upload?.abort();upload=undefined;}
   function publishSource(){
     if(!ready||ending||socket?.readyState!==1)return;
@@ -199,7 +199,7 @@ let captured,wire,connected=false,micActive=false;
     settleMail();
     cancelCapture();source=vision=undefined;
     revokeHeld();
-    captured=wire=bound=boundOn=offered=brief=undefined;optIn=false;connected=false;updates=false;revision=0;mailHeld=null;
+    captured=wire=bound=boundOn=offered=brief=undefined;optIn=false;homeBound=false;connected=false;updates=false;revision=0;mailHeld=null;
     timingHandshake=false;audioSent=false;callSettings=undefined;
     settleText({status:"unconfirmed"});unconfirmed.clear();accepted.clear();textInput=false;suspendedOk=false;typedBound=false;gate=undefined;clearWork();
     ++epoch;running=false;ending=false;ready=false;
@@ -294,30 +294,32 @@ let captured,wire,connected=false,micActive=false;
         timing.sessionReady({windowsVision:!!vision,contextUpdates:updates,controlTiming:timingHandshake});
         if(source)publishSource();
       } else if(event.type==="jarvis.voice.home_briefing"){
-        // Only a call that opted in hears this, and the renderer never does: it only ends the call. A bound message is
+        // Only the opted-in connection hears this. A bound message is
         // just bound; it does not say that Jarvis read any source.
-        if(optIn&&ready&&!ending&&validVoiceStatus(event)&&event.status!=="bound")finish("failed",briefingVoiceRefusals[event.status]);
+        if(optIn&&ready&&!ending&&validVoiceStatus(event)){
+          if(event.status!=="bound")finish("failed",briefingVoiceRefusals[event.status]);
+          else if(audioSent&&!brief)homeBound=true;
+        }
         return;
       } else if(event.type===inputTextReadyType){
-        // The capability comes on its own once the provider is ready; a Home call is voice only and never uses it.
-        if(ready&&!ending&&!optIn&&validReady(event)){
+        // A Home call must bind its card before accepting the separate typing and Stop capabilities.
+        if(ready&&!ending&&(!optIn||homeBound)&&validReady(event)){
           // `suspendedOk` belongs to this connection alone: it is cleared on every reconnect and is only set again by the next ready.
           textInput=true;suspendedOk=acceptsSuspendedMicrophone(event);
           emit({type:inputTextReadyType,maxChars:event.maxChars,interruptResponse:interruptsResponse(event),acceptsMicrophoneSuspended:suspendedOk});
         }
         return;
       } else if(event.type===controlReadyType){
-        // Its own frame, once per call. Only this exact shape on this connection allows a stop: `input_text.ready` and `session.ready` never do, a
-        // Home call never has it, and `joins` (never advertised) is dropped here, so the renderer cannot learn or use it.
-        if(ready&&!ending&&!optIn&&validControlReady(event)){workStop=true;emit({type:controlReadyType,workStop:true});}
+        // Its own frame, once per call. Only this exact shape on this connection allows a stop: `input_text.ready` and `session.ready` never do, and `joins` (never advertised) is dropped here, so the renderer cannot learn or use it.
+        if(ready&&!ending&&(!optIn||homeBound)&&validControlReady(event)){workStop=true;emit({type:controlReadyType,workStop:true});}
         return;
       } else if(event.type===workActiveType){
         // The announced set replaces the held one whole, and `[]` clears it. Anything else, or a set before this connection's capability, changes nothing.
-        const next=ready&&!ending&&!optIn&&workStop?validWorkActive(event):null;
+        const next=ready&&!ending&&workStop?validWorkActive(event):null;
         if(next){work=next;emit({type:workActiveType,work:next.map(pair=>({...pair}))});}
         return;
       } else if(event.type===workStopResultType){
-        if(ready&&!ending&&!optIn&&workStop)stopResult(event,ws);
+        if(ready&&!ending&&workStop)stopResult(event,ws);
         return;
       } else if(event.type===receiptType){
         if(ready&&!ending)textReceipt(event,ws);
@@ -470,7 +472,7 @@ let captured,wire,connected=false,micActive=false;
     const frame=inputTextFrame(clientMessageId,text,undefined,undefined,suspended);
     if(!frame)throw new Error(refusals.invalid);
     if(!running||ending)throw new Error(refusals.idle);
-    if(optIn)throw new Error(refusals.briefing);
+    if(optIn&&!textInput)throw new Error(refusals.briefing);
     if(!ready||socket?.readyState!==1)throw new Error(attempts>0?refusals.reconnecting:refusals.connecting);
     if(!textInput)throw new Error(refusals.waiting);
     if(textPending)throw new Error(refusals.pending);
@@ -498,14 +500,14 @@ let captured,wire,connected=false,micActive=false;
   }
   /** Stops ONE announced lookup of the running call, over its own socket. Resolves with the server's own answer for that pair and connection
    *  (`stopped`, `not_running`, or `rejected` with its reason) or `unconfirmed`; throws, having sent nothing, when this connection cannot take
-   *  it: no capability from this connection's `control.ready` (an older server, a Home call), a pair the server did not announce, or no ready
+   *  it: no capability from this connection's `control.ready` (an older server, an unbound Home call), a pair the server did not announce, or no ready
    *  call. It never touches audio, the microphone, a share, the scroll, another lookup or any message, and it is never sent again for a lookup
    *  whose result did not come. A second request for a pair that is already waiting shares the one frame. */
   function stopWork(callId,responseId){
     const frame=stopFrame(callId,responseId);
     if(!frame)throw new Error(workRefusals.invalid);
     if(!running||ending)throw new Error(workRefusals.idle);
-    if(optIn)throw new Error(workRefusals.briefing);
+    if(optIn&&!workStop)throw new Error(workRefusals.briefing);
     if(!ready||socket?.readyState!==1)throw new Error(attempts>0?workRefusals.reconnecting:workRefusals.connecting);
     if(!workStop)throw new Error(workRefusals.capability);
     const key=pairKey(callId,responseId);

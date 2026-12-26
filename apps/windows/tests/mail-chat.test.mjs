@@ -18,7 +18,7 @@ test("Mail assist stays a distinct turn through Chat submission even if the sele
     optimizeDeps: { noDiscovery: true, include: [] },
     plugins: [{ name: "omit-unrelated-views", enforce: "pre",
       resolveId: id => ["../library/useLibrary", "./ToolActivity", "./useDesktopVoice", "./useLiveTrialVoice"].includes(id) ? "\0views" : null,
-      load: id => id === "\0views" ? `export const localDate=()=>'', mergeActivity=()=>[], useLiveTrialVoice=()=>({}),
+      load: id => id === "\0views" ? `export const localDate=()=>'', mergeActivity=()=>[], useLiveTrialVoice=(o,c,realtime)=>({...realtime,sendText:(id,text,look,mail)=>realtime.sendText(id,text,mail)}),
         useDesktopVoice=()=>({sendText:async (...args)=>{window.voice.push(args);return {status:'rejected',reason:'busy'};}});` : null }],
   });
   const old = globalThis.window;
@@ -98,18 +98,17 @@ test("Mail assist stays a distinct turn through Chat submission even if the sele
     initialChat.voiceText = "ready";
     initialChat.liveCall = true;
     setMailSelection(b, target);
+    globalThis.window.voice = voice;
     const live = onMailAsk(render("idle").sendMail);
-    assert.equal(askJarvis(improve, b), false, "Live cannot take the selected draft");
+    assert.equal(askJarvis(improve, b), true, "a Live call takes the selected draft through its own checked transport");
     live();
     initialChat.liveCall = false;
     const realtime = onMailAsk(render("idle").sendMail);
-    globalThis.window.voice = voice;
     assert.equal(askJarvis(improve, b), true);
     setMailSelection(c);
     realtime();
     initialChat.voice = false;
     initialChat.voiceText = null;
-    assert.equal(voice.length, 1);
-    assert.deepEqual(voice[0].slice(1), [improve, b]);
+    assert.deepEqual(voice.map(args => args.slice(1)), [[improve, b], [improve, b]]);
   } finally { globalThis.window = old; await vite.close(); }
 });

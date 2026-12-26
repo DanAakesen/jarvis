@@ -73,6 +73,7 @@
 //     The backend never sees the video track (only the one frame of a typed message above), so nothing here says the model perceived it.
 // Nothing here is a provider command, and nothing says the call was heard: no playback or speech frame exists on this wire.
 import { WINDOWS_VOICE_SCOPE_HEADER, connectVoiceWebSocket } from "./voice-transport.mjs";
+import { validMailSelection } from "../shared/mail-routes.mjs";
 import { acceptsVisualFrames, inputTextFrame, inputTextReadyType, interruptsResponse, lateReceiptType, receiptType, receiptWaitMs, refusals, replyUnavailableType, validReady as validTypedReady, validReceipt, validReplyUnavailable, validView, visualRef, withView } from "../shared/voice-text-wire.mjs";
 import { briefingNoticeType, contextKey, controlFrame, createMotionLedger, endFrame, executorOf, historyVerdict, liveRoute, liveTypes, lookupEnded, lookupFailed, lookupMessageId, offerFrame, publicEvent, publicResult, stopTargets, unshareFrame, validBriefingNotice, validBroker, validContextResult, validControlResult, validEnded, validEntry, validLiveReady, validRefused, validRequestId, validUnshared, windowsContextFrame, workKey } from "../shared/live-wire.mjs";
 
@@ -115,6 +116,38 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
   let generations = 0;
   // Typed text: the message waiting for its receipt, the ids whose outcome is unknown (across calls) and the ids this socket accepted.
   let pending;
+  let mail = null;
+  const mailKey = value => value ? JSON.stringify([value.accountId, value.threadId, value.messageId, value.revision]) : "";
+  function selectMail(value) {
+    const next = validMailSelection(value) ? { ...value } : null;
+    if (mailKey(mail) === mailKey(next)) return;
+    mail = next;
+    const current = live();
+    if (current?.windowsMail && current.origin) move(current.origin);
+  }
+  // Selection changes, expiry and call replacement never release a waiting Send into another context.
+  async function confirmMail(current) {
+    if (!current.windowsMail || !current.origin) throw new Error(refusals.mail);
+    move(current.origin);
+    const revision = current.revision;
+    if (current.placeKey === null || current.mailKey !== mailKey(mail)) throw new Error(refusals.mail);
+    if (current.appliedRevision === revision) return;
+    const applied = await new Promise(resolve => {
+      const settle = ok => {
+        if (current.waitMail !== settle) return;
+        current.waitMail = undefined;
+        cancel();
+        resolve(ok);
+      };
+      current.waitMail = settle;
+      const cancel = after(controlWait, () => {
+        if (current.waitMail !== settle) return;
+        current.placeKey = null; // A deliberate retry needs a fresh revision.
+        settle(false);
+      });
+    });
+    if (!applied || current.revision !== revision) throw new Error(refusals.mail);
+  }
   const doubt = new Map();
   const accepted = new Map();
   const noticed = new Set();
@@ -135,7 +168,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     held.cancel();
     const answer = held.crossed && result.status === "rejected" ? { status: "unconfirmed" } : result;
     if (answer.status === "accepted") accept(answer.messageId, held.ws, { submissionId: held.id, owner: held.owner, conversationId: held.sentIn });
-    if (answer.status === "unconfirmed") doubt.set(held.id, { text: held.text, visual: held.visual, at: held.at, ws: held.ws, owner: held.owner, conversationId: held.conversationId, sentIn: held.sentIn, crossed: held.crossed });
+    if (answer.status === "unconfirmed") doubt.set(held.id, { text: held.text, mailKey: held.mailKey, visual: held.visual, at: held.at, ws: held.ws, owner: held.owner, conversationId: held.conversationId, sentIn: held.sentIn, crossed: held.crossed });
     else doubt.delete(held.id);
     held.resolve(answer);
   }
@@ -242,7 +275,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
    * Types into the running call. Resolves with the receipt (`accepted` = saved, or `rejected`) or `unconfirmed`; throws, having sent nothing. `view` is one frame of what the call is sharing,
    * `{source, frame, generation}`. `place` is given by a call that told the host where Dan is: `at()` names where he is now (or null when that is unknown), `settled()` waits until the host was told.
    */
-  async function sendText(clientMessageId, text, view, place) {
+  async function sendText(clientMessageId, text, view, place, expectedMail) {
     const frame = inputTextFrame(clientMessageId, text);
     if (!frame) throw new Error(refusals.invalid);
     const current = live();
@@ -250,9 +283,14 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     if (current.phase === "connecting" || current.phase === "entry" || current.phase === "offering") throw new Error(refusals.connecting);
     if (current.phase === "between") throw new Error(refusals.reconnecting);
     if (!current.typedReady) throw new Error(refusals.waiting);
-    if (pending || current.viewing) throw new Error(refusals.pending);
+    if (pending || current.viewing || current.waitMail) throw new Error(refusals.pending);
     const earlier = doubt.get(clientMessageId);
     if (earlier && earlier.text !== text) throw new Error(refusals.invalid);
+    const binding = current.binding;
+    const selected = current.windowsMail && current.origin ? mail : null;
+    const key = mailKey(selected);
+    if ((expectedMail !== undefined && (!validMailSelection(expectedMail) || key !== mailKey(expectedMail))) ||
+        (earlier && earlier.mailKey !== key)) throw new Error(refusals.mail);
     const ws = current.ws;
     // The account and the conversation the press was first sent in: the only ones History may settle it for, whatever call is running when it is read.
     const owner = earlier?.owner ?? current.ownerId;
@@ -267,10 +305,18 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     const left = () => (!place ? undefined : now === null ? refusals.reconnecting : place.at() !== now ? refusals.moved : undefined);
     // A retry repeats the view its first frame carried and never takes another.
     const visual = earlier ? earlier.visual : view && current.acceptsVisualFrame ? await upload(current, clientMessageId, view, left) : undefined;
-    if (place && (crossed || (visual && !earlier))) await placeHeld(current, ws, now, place);
+    if (place && (crossed || selected || (visual && !earlier))) await placeHeld(current, ws, now, place);
+    if (current.windowsMail && current.origin && (selected || current.mailKey !== undefined)) {
+      if (mail !== selected || current.waitMail || pending || current.binding !== binding) throw new Error(refusals.mail);
+      await confirmMail(current);
+      if (live() !== current || current.ending || current.phase !== "live" || current.binding !== binding ||
+          mail !== selected || current.appliedRevision !== current.revision || left()) throw new Error(refusals.mail);
+      if (selected) frame.mailSelection = selected;
+    }
+    if (pending || current.viewing) throw new Error(refusals.pending);
     try { ws.send(JSON.stringify(withView(frame, visual))); } catch { throw new Error(refusals.reconnecting); }
     return new Promise(resolve => {
-      const held = { id: clientMessageId, text, visual, at, ws, owner, conversationId, sentIn, crossed, resolve, cancel: () => {} };
+      const held = { id: clientMessageId, text, mailKey: key, visual, at, ws, owner, conversationId, sentIn, crossed, resolve, cancel: () => {} };
       held.cancel = after(receiptWait, () => { if (pending === held) settleText({ status: "unconfirmed" }); });
       pending = held;
     });
@@ -334,6 +380,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     settleControls(current, { status: "unconfirmed" });
     const result = { status: "ended", reason, ...unconfirmed(current) };
     current.phase = "ended";
+    current.waitMail?.(false);
     current.binding = undefined;
     const waiting = [current.starting, current.offering?.resolve, current.endResolve];
     current.starting = current.offering = current.endResolve = undefined;
@@ -407,6 +454,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     current.windowsContext = entry.windowsContext;
     current.windowsUnshare = entry.windowsUnshare;
     current.windowsContextUpdates = entry.windowsContextUpdates === true;
+    current.windowsMail = entry.windowsMail === true;
     current.shares = entry.shares;
     current.reserveVideo = entry.reserveVideo === true;
     current.homeBriefingVersion = entry.homeBriefingVersion;
@@ -464,7 +512,14 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     dropView(current);
     current.bound.clear();
     current.binding = ready.binding;
-    if (!before) { current.contextKey = current.offering.key; current.placeKey = current.offering.place; current.briefed = current.offering.briefed; }
+    if (!before) {
+      current.contextKey = current.offering.key;
+      current.placeKey = current.offering.place;
+      current.briefed = current.offering.briefed;
+      current.origin = current.offering.origin;
+      current.windowsMail &&= !current.briefed && !!current.origin;
+      if (current.windowsMail && mail) move(current.origin);
+    }
     // The declaration belongs to the epoch this answer opens, and so does a withdrawal of it: a new epoch starts with none withdrawn.
     current.revoked = new Set();
     const { resolve, share, reserve } = current.offering;
@@ -670,7 +725,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     // A new offer declares what Dan shares from here on, so an earlier Stop no longer applies to it.
     current.off.clear();
     return new Promise(resolve => {
-      current.offering = { resolve, from, key, place: frame.windowsOrigin ? placeOf(frame.windowsOrigin) : undefined, share: frame.share, reserve: frame.reserveVideo === true, briefed: frame.homeBriefingRef !== undefined };
+      current.offering = { resolve, from, key, origin: frame.windowsOrigin, place: frame.windowsOrigin ? placeOf(frame.windowsOrigin) : undefined, share: frame.share, reserve: frame.reserveVideo === true, briefed: frame.homeBriefingRef !== undefined };
       current.offerTimer = after(offerWait, () => fail(current, "timeout"));
       phase(current, "offering");
     });
@@ -707,16 +762,29 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     // `placeKey` is undefined for a call bound with no origin, which the host has nothing to move.
     if (!current || current.ending || !current.binding || current.windowsContextUpdates !== true || current.placeKey === undefined || current.ws?.readyState !== 1) return false;
     const frame = windowsContextFrame((current.revision ?? 0) + 1, origin);
-    if (!frame || placeOf(frame.windowsOrigin) === current.placeKey) return false;
-    try { current.ws.send(JSON.stringify(frame)); } catch { return false; }
+    if (!frame) return false;
+    const withMail = current.windowsMail && (mail || current.mailKey !== undefined);
+    if (placeOf(frame.windowsOrigin) === current.placeKey && (!withMail || current.mailKey === mailKey(mail))) return false;
+    if (withMail) frame.mailSelection = mail;
+    current.waitMail?.(false);
+    try { current.ws.send(JSON.stringify(frame)); } catch {
+      // If the host might still hold the previous email, no further speech can safely use this call.
+      if (withMail && current.mailKey) fail(current, "disconnected");
+      return false;
+    }
     current.revision = frame.revision;
+    current.origin = frame.windowsOrigin;
+    if (withMail) current.mailKey = mailKey(mail);
     current.placeKey = placeOf(frame.windowsOrigin);
     return true;
   }
   function onContextResult(current, frame) {
     const answer = validContextResult(frame);
     // The host has no origin for this call now; `null` matches no place, so the next move is sent.
-    if (answer && answer.revision === current.revision && !answer.applied) current.placeKey = null;
+    if (!answer || answer.revision !== current.revision) return;
+    if (answer.applied) current.appliedRevision = answer.revision;
+    else current.placeKey = null;
+    current.waitMail?.(answer.applied);
   }
 
   /** A stamped control. Resolves with the host's answer, `unconfirmed` when none came, or a local `rejected` when no call is bound (nothing is sent). `check` judges the decoded answer; `learn` is told of an answer that matched this exact pending request, with the binding it was sent under. */
@@ -849,6 +917,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
   function reset() {
     const current = live();
     if (current) finish(current, "reset");
+    mail = null;
     doubt.clear();
     accepted.clear();
     noticed.clear();
@@ -856,7 +925,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
   }
 
   return {
-    start, offer, unshare, move, end, hangup, stop, stopRetained, share, sendText, forget, settleFromHistory, doubtIds, doubtFor, settleStored, unsureIds, unsureFor, answered, reset,
+    start, offer, unshare, move, selectMail, end, hangup, stop, stopRetained, share, sendText, forget, settleFromHistory, doubtIds, doubtFor, settleStored, unsureIds, unsureFor, answered, reset,
     subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); },
     /** What the renderer may know: the stage and counts. Never a grant, an epoch or a session id. */
     state: () => ({ call: run?.n, phase: run?.phase ?? "idle", bound: !!run?.binding, typedReady: !!run?.typedReady, retained: run ? [...run.retained.values()].filter(item => !item.finished).map(item => item.callId) : [], lookups: run ? [...run.lookups.values()].filter(item => !item.finished && !item.ended).map(item => item.callId) : [], unknown: run ? [...run.lookups.values()].filter(item => item.ended && !item.finished).map(item => item.callId) : [], stopped: run?.motion.stopped() ?? [], effectsRejected: run?.effectsRejected ?? 0, staleDropped: run?.stale ?? 0 }),

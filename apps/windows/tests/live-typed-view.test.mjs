@@ -18,7 +18,7 @@ const tick = () => new Promise(setImmediate);
 const answer = body => ({ json: async () => ({ frameId, capturedAt, turnId: body.turnId }) });
 const stamped = (type, epoch, fields) => ({ type, jarvisSessionId: "42", grantId: "grant", epoch, ...fields });
 
-async function typedCall({ acceptsVisualFrame = true, frames = answer } = {}) {
+async function typedCall({ windowsMail, acceptsVisualFrame = true, frames = answer } = {}) {
   const sent = [], uploads = [], timers = [], events = [];
   let listeners, listener, conversation = 41, epoch = 0;
   const connect = () => {
@@ -34,7 +34,7 @@ async function typedCall({ acceptsVisualFrame = true, frames = answer } = {}) {
   const say = frame => listeners.message({ data: JSON.stringify(frame) });
   /** Offers and binds the next epoch, as a first call or a reconnect does. */
   async function ready() {
-    const offered = transport.offer("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n", undefined, "screen");
+    const offered = transport.offer("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n", windowsMail ? { windowsOrigin: { sessionId: id, surface: "desktop" } } : undefined, "screen");
     say(stamped("jarvis.live.ready", ++epoch, { jarvisSessionId: String(conversation), sdpAnswer: "v=0", video: true }));
     await offered;
     say({ type: "jarvis.voice.input_text.ready", maxChars: 4000, ...(acceptsVisualFrame ? { acceptsVisualFrame: true } : {}) });
@@ -43,7 +43,7 @@ async function typedCall({ acceptsVisualFrame = true, frames = answer } = {}) {
   const join = async () => {
     const entered = transport.start();
     await tick();
-    say({ type: "jarvis.live.entry", experimental: true, scope: "windows", maxSdpChars: 1000, shares: ["screen"] });
+    say({ type: "jarvis.live.entry", experimental: true, scope: "windows", maxSdpChars: 1000, shares: ["screen"], ...(windowsMail ? { windowsContext: true, windowsContextUpdates: true, windowsMail } : {}) });
     await entered;
     conversation += 1;
     epoch = 0;
@@ -76,8 +76,48 @@ async function typedCall({ acceptsVisualFrame = true, frames = answer } = {}) {
     answered = controls.length;
   }
   const shares = () => sent.filter(frame => frame.type === liveTypes.share).map(frame => frame.state);
-  return { transport, uploads, typed, lapse, waits, lapseUpload, say, ready, bind, shared, view: sample, reconnect, receipt, late, listen, applyShares, shares };
+  return { transport, sent, timers, uploads, typed, lapse, waits, lapseUpload, say, ready, bind, shared, view: sample, reconnect, receipt, late, listen, applyShares, shares };
 }
+
+test("Live selected Mail waits for the current acknowledgment and never retargets a stale press", async () => {
+  const { transport, typed, sent, say, receipt, timers } = await typedCall({ windowsMail: true });
+  const a = { accountId: "a", threadId: "t", messageId: "m", revision: "r1" };
+  const b = { ...a, revision: "r2" };
+  const send = selection => transport.sendText(id, "Read this", undefined, undefined, selection);
+  const ack = revision => say({ type: liveTypes.windowsContextResult, revision, applied: true });
+  transport.selectMail(a);
+  assert.deepEqual(sent.at(-1).mailSelection, a);
+  const first = send(a);
+  transport.selectMail(b);
+  ack(1);
+  await assert.rejects(first, { message: refusals.mail });
+  for (const key of Object.keys(b)) await assert.rejects(send({ ...b, [key]: "other" }), { message: refusals.mail });
+  const expired = send(b);
+  timers.filter(t => t.ms === 5000).at(-1).run();
+  await assert.rejects(expired, { message: refusals.mail });
+  ack(2);
+  const current = send(b);
+  assert.equal(sent.at(-1).revision, 3);
+  assert.deepEqual(typed(), []);
+  ack(3);
+  await tick();
+  assert.deepEqual(typed()[0].mailSelection, b);
+  receipt("accepted", { messageId: "42" });
+  assert.equal((await current).status, "accepted");
+  transport.selectMail(null);
+  assert.equal(sent.at(-1).mailSelection, null);
+  await assert.rejects(send(b), { message: refusals.mail });
+  transport.reset();
+});
+
+test("Live selected Mail refuses an unsupported host without sending unbound text", async () => {
+  const { transport, typed } = await typedCall();
+  const mail = { accountId: "a", threadId: "t", messageId: "m", revision: "r" };
+  transport.selectMail(mail);
+  await assert.rejects(transport.sendText(id, "Read this", undefined, undefined, mail), { message: refusals.mail });
+  assert.deepEqual(typed(), []);
+  transport.reset();
+});
 
 /** The page's controller and its real feed registry on top of main's transport, sharing a screen Dan chose before the press. */
 async function pageCall({ connecting = () => {} } = {}) {

@@ -711,7 +711,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
    * `look` reads one frame `{source, frame}` from the page's preview of what is shared. It is asked at once on Send, only when the call takes a view and is sharing; nothing new is captured.
    * The frame is stamped with the running share's generation (`live.share.bound`), so main refuses it once that share has ended.
    */
-  async function sendText(clientMessageId, text, look) {
+  async function sendText(clientMessageId, text, look, expectedMail) {
     const mine = run;
     const refused = message => ({ status: "refused", message });
     if (!mine?.live) return refused(mine ? refusals.connecting : refusals.idle);
@@ -730,7 +730,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
       view = { ...view, generation };
     }
     try {
-      const result = await live.sendText(clientMessageId, text, ...(view ? [view] : []));
+      const result = await live.sendText(clientMessageId, text, ...(expectedMail !== undefined ? [view, expectedMail] : view ? [view] : []));
       // The call ended or another began while it waited: only the server's own receipt may still say what happened to the message.
       if (run !== mine) return result?.status === "accepted" || result?.status === "rejected" ? { ...result, stale: true } : { status: "unconfirmed", stale: true };
       if (result?.status === "unconfirmed") void settle();

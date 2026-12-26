@@ -112,7 +112,7 @@ export const refusals = Object.freeze({
   connecting: "Voice is still connecting. Your message is still here.",
   reconnecting: "Voice is reconnecting. Your message is still here.",
   waiting: "Voice is not ready for a typed message yet. Your message is still here.",
-  briefing: "A call about a Home message is voice only. Your message is still here.",
+  briefing: "Start by asking about the Home message aloud. Your draft stays here.",
   pending: "Jarvis is still confirming your last message. Your message is still here.",
   invalid: "Enter a message of up to 4,000 characters to send in a call.",
   view: "View not included. Your message is still here. Send again, or stop sharing to send it without the view.",

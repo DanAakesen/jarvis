@@ -549,7 +549,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     try{
       mailTurnSubmitted("voice");
       // A retry keeps the view its first send carried; only a new press reads the preview.
-      const result=await (mail?realtimeVoice.sendText(id,text,mail):voice.sendText(id,text,retry?undefined:look));
+      const result=await voice.sendText(id,text,retry?undefined:look,mail);
       if(activeOwner.current!==generation)return;
       voiceSending.current=false;
       if(result.stale&&result.status!=="accepted"&&result.status!=="rejected"){
@@ -827,7 +827,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   // pick up files or wait in the queue whose lifetime depends on the box's text.
   const sendMail:MailAsk=(text,mail)=>{
     if(isBusy(state.phase)||sending.current||pending.current!==null||runningRef.current||
-       voiceSending.current||followUpRef(owner)||recovery||state.liveCall)return false;
+       voiceSending.current||followUpRef(owner)||recovery||(state.liveCall&&!state.voice))return false;
     if(!api){dispatch({type:"send",text,mailSelection:mail});return true;}
     if(!owner||owner!==activeOwner.current)return false;
     if(state.voice){

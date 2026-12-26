@@ -905,7 +905,7 @@ test("typed text goes to the call's own socket while the microphone is muted, wi
   } finally { voice.reset(); }
 });
 
-test("typed text is refused, and nothing is sent, before ready, before the server's capability, on a Home call, when invalid and when idle", async () => {
+test("typed text is refused, and nothing is sent, before ready, before the server's capability, before Home binds, when invalid and when idle", async () => {
   const { socket, voice } = textCall();
   const { id, text } = typed();
   try {
@@ -928,7 +928,15 @@ test("typed text is refused, and nothing is sent, before ready, before the serve
     home.socket.receive(textReady);
     assert.throws(() => home.voice.sendText(id, text), /Home message/);
     assert.equal(textFrames(home.socket).length, 0);
-    assert.equal(home.events.some(e => e.type === "jarvis.voice.input_text.ready"), false, "a Home call never offers typing");
+    assert.equal(home.events.some(e => e.type === "jarvis.voice.input_text.ready"), false, "Home is not bound yet");
+    home.voice.send(mic);
+    home.voice.send(audio);
+    home.socket.receive({ type: "jarvis.voice.home_briefing", status: "bound" });
+    home.socket.receive(textReady);
+    const sent = home.voice.sendText(id, text);
+    assert.deepEqual(textFrames(home.socket), [{ type: "jarvis.voice.input_text", clientMessageId: id, text }]);
+    home.socket.receive(accepted(id));
+    assert.equal((await sent).status, "accepted");
   } finally { home.voice.reset(); }
 });
 
@@ -1595,7 +1603,7 @@ function workCall({ home = false, ...options } = {}) {
   return { sockets, events, voice, ready };
 }
 
-test("a lookup can be stopped only after this connection's own control.ready: never from input_text.ready, a malformed frame or a Home call", async () => {
+test("a lookup can be stopped only after this connection's own control.ready: never from input_text.ready, a malformed frame or an unbound Home call", async () => {
   const { sockets, events, voice, ready } = workCall();
   const p = pair();
   try {
@@ -1617,20 +1625,30 @@ test("a lookup can be stopped only after this connection's own control.ready: ne
     assert.equal(stopFrames(sockets[0]).length, 0);
     assert.equal(sockets[0].sent.length, 0, "nothing at all was sent");
   } finally { voice.reset(); }
-  // A Home call about one message has no lookup to stop, and a later ordinary call gets the capability again.
+  // Only the bound Home call can stop its announced lookup. A later call has its own capability.
   const home = workCall({ home: true });
   try {
     await home.voice.start(capture, ref);
     home.sockets[0].receive(capable); home.sockets[0].receive(controlReady); home.sockets[0].receive(active(p));
     assert.throws(() => home.voice.stopWork(p.callId, p.responseId), /Home message/);
-    assert.deepEqual(workEvents(home.events), [], "a Home call never shows a lookup");
+    assert.deepEqual(workEvents(home.events), [], "Home is not bound yet");
     assert.equal(home.sockets[0].sent.length, 0);
+    home.voice.send(mic);
+    home.voice.send(audio);
+    home.sockets[0].receive({ type: "jarvis.voice.home_briefing", status: "bound" });
+    home.sockets[0].receive(controlReady);
+    home.sockets[0].receive(active(p));
+    assert.throws(() => home.voice.stopWork(p.callId, "resp_other"), /not running any more/);
+    const first = home.voice.stopWork(p.callId, p.responseId);
+    assert.deepEqual(stopFrames(home.sockets[0]), [{ type: "jarvis.voice.work.stop", ...p }]);
+    home.sockets[0].receive(stopResult(p));
+    assert.deepEqual(await first, { status: "stopped" });
     home.voice.reset();
     await home.voice.start();
     home.ready(1); home.sockets[1].receive(active(p));
     const stopping = home.voice.stopWork(p.callId, p.responseId);
     assert.deepEqual(stopFrames(home.sockets[1]), [{ type: "jarvis.voice.work.stop", ...p }]);
-    assert.equal(stopFrames(home.sockets[0]).length, 0, "nothing reached the old call");
+    assert.equal(stopFrames(home.sockets[0]).length, 1, "nothing else reached the old call");
     home.sockets[1].receive(stopResult(p));
     assert.deepEqual(await stopping, { status: "stopped" });
   } finally { home.voice.reset(); }
