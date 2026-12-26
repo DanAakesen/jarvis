@@ -21,6 +21,14 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-26 · Refresh connected devices after a Health goal save ([#2830](https://github.com/DanAakesen/jarvis/pull/2830))
+
+Publish one empty refresh event after an authorized training, sleep or nutrition goal write succeeds. Connected clients read the saved goal from its existing store. Health values stay out of the event stream. Route tests verify that reads, invalid requests and failed writes stay silent.
+
+### 2026-12-26 · Recover completed Health and Factory reads in Chat and Voice ([#2826](https://github.com/DanAakesen/jarvis/pull/2826))
+
+When the model gives no answer, use the completed tool result to summarize food, workouts, targets, tasks, deployments and pull requests in memory. Distinguish missing and partial results. Exclude worker free text, check names and pull request bodies. Offline tests cover recovery without repeating the action. Write permissions and model instructions stay unchanged.
+
 ### 2026-12-25 · Stage direct inference for background PI ([#2818](https://github.com/DanAakesen/jarvis/pull/2818))
 
 Keep the existing worker as the sole production owner during Phase 1. The staged backend path prepares context and uses a separately selected PI model through Foundry Responses. It remains inactive. Every substantive assessment requires inference, including a decision to stay silent. Chat keeps its Copilot harness. The approved Phase 2 switch disables the previous worker and preserves its code and data for rollback. Removal needs a separate discussion.
