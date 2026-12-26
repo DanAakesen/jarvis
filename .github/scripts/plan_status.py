@@ -17,6 +17,7 @@ DEPENDENCY_RANGE = re.compile(
 )
 MAX_DEPENDENCY_RANGE_SIZE = 1000
 WORKER_LABELS = {"Codex", "Copilot", "CopilotLocal", "Dan", "Jarvis"}
+ACTIVE_LABEL = "status: in progress"
 
 
 def flatten_pages(value: Any) -> list[dict[str, Any]]:
@@ -107,8 +108,8 @@ def task_status(
         return current
     open_pr = any(pull.get("state") == "open" for pull in linked_prs)
     labels = {label.get("name") for label in issue.get("labels", [])}
-    worker_claimed = issue.get("state") == "open" and bool(labels & WORKER_LABELS)
-    if open_pr or worker_claimed:
+    active = issue.get("state") == "open" and (bool(labels & WORKER_LABELS) or ACTIVE_LABEL in labels)
+    if open_pr or active:
         return "In progress"
     if issue.get("state") == "closed" and any(pull.get("merged_at") for pull in linked_prs):
         return "Complete"
