@@ -125,7 +125,7 @@ export interface PcActBridge {
   observe(signal: AbortSignal): Promise<unknown>;
   windowTitle?(signal: AbortSignal): Promise<string>;
   browserContext?(signal: AbortSignal): Promise<{ title: string; url: string }>;
-  capture?(signal: AbortSignal): Promise<unknown>;
+  capture?(signal: AbortSignal, withText?: true): Promise<unknown>;
   /** The words the PC reads from the front window's pixels, or undefined when it cannot read them. */
   readText?(signal: AbortSignal): Promise<unknown>;
   act(action: PcActBridgeAction, signal: AbortSignal): Promise<unknown>;
@@ -512,10 +512,11 @@ export interface PcActCapture {
   readonly width: number;
   readonly height: number;
   readonly image: Buffer;
+  readonly text?: PcActText;
 }
 
 export function readCapture(value: unknown): PcActCapture | undefined {
-  if (!isRecord(value) || Object.keys(value).length !== 5 ||
+  if (!isRecord(value) || Object.keys(value).length !== ('words' in value ? 6 : 5) ||
       typeof value.snapshotId !== 'string' ||
       !/^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(value.snapshotId) ||
       !isObservedApplication(value.application) ||
@@ -526,6 +527,8 @@ export function readCapture(value: unknown): PcActCapture | undefined {
       !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(value.png)) {
     return undefined;
   }
+  const text = captureText(value);
+  if ('words' in value && !text) return undefined;
   const image = Buffer.from(value.png, 'base64');
   if (image.length < 8 || image.length > maxCapturePngBytes ||
       image.toString('base64') !== value.png ||
@@ -539,7 +542,14 @@ export function readCapture(value: unknown): PcActCapture | undefined {
     width: value.width as number,
     height: value.height as number,
     image,
+    ...(text ? { text } : {}),
   };
+}
+
+export function captureText(value: Record<string, unknown>): PcActText | undefined {
+  const { snapshotId, application, width, height, words } = value;
+  return Array.isArray(words) && words.length <= 100
+    ? readWindowText({ snapshotId, application, width, height, words }) : undefined;
 }
 
 function validVisionElements(value: unknown): value is readonly PcActElement[] {
@@ -655,7 +665,7 @@ function writtenNames(goal: string): string[] {
 }
 
 /** Each line's words split where the gap is wider than a space, giving one button or link label per segment. */
-function screenLabels(text: PcActText) {
+export function screenLabels(text: PcActText) {
   const lines = new Map<number, PcActWord[]>();
   for (const word of text.words) lines.set(word.line, [...lines.get(word.line) ?? [], word]);
   return [...lines.values()].flatMap((line) => {
@@ -757,6 +767,12 @@ function labelSnapshot(shown: NamedLabels): PcActSnapshot {
       };
     }),
   };
+}
+
+/** Bounded visible choices for Decision, independent of the point model and of the language of the request. */
+export function visibleChoices(text: PcActText): PcActSnapshot {
+  const labels = screenLabels(text).filter(({ name }) => !sensitiveLabel(name)).slice(0, 100);
+  return labelSnapshot({ text, labels, duplicate: false, explicit: false });
 }
 
 // A control carrying the words Dan named is taken as the one he means; a goal naming nothing accepts any control.
@@ -1160,7 +1176,7 @@ export function createJevPcActPlanner(
       const target = readChoice(answers.target);
       if (!target) return { failure: 'invalid_answer' };
       if (target.confidence < jevChoiceConfidenceThreshold || target.choice === 'none') {
-        return { operation: selected, confidence: Math.min(confidence, target.confidence), ...labelled };
+        return { operation: selected, confidence: Math.min(confidence, target.confidence), ...labelled, ...extent };
       }
       const match = /^element_(\d{1,2})$/u.exec(target.choice);
       const targetIndex = match ? Number(match[1]) : -1;
@@ -1241,6 +1257,23 @@ export interface PcActResult {
   readonly result: string;
 }
 
+/** A later model judgement cannot confirm an unanswered input or a change we already failed to verify. */
+export function settlePcAct(ledger: PcInputLedger, result: PcActResult): PcActResult {
+  if (!ledger.sealed || result.status !== 'completed' && result.submission === 'unverified') return result;
+  return {
+    ...result, status: 'unverified', submission: 'unverified',
+    result: 'Jarvis could not verify the earlier input for this request. Check the app.',
+  };
+}
+
+/** Seeing the desired state alone cannot establish that the requested input was sent. */
+export function noPcInput(ledger: PcInputLedger, steps: number): PcActResult {
+  return settlePcAct(ledger, {
+    status: 'unverified', steps, textEntered: false, submission: 'not_attempted',
+    result: 'Jarvis sent no input. The window appeared to be in the requested state, but no action was verified.',
+  });
+}
+
 function pcActResult(steps: number, textEntered: boolean, maySend: boolean, pressedSinceTyping: boolean): PcActResult {
   const result = !textEntered
     ? 'Jev marked the requested goal complete from the current Windows controls.' +
@@ -1309,12 +1342,14 @@ export async function runPcAct(
   // Only this structured choice lets typed text replace what is there; no wording of the goal does.
   const replaces = input.replaceText === true;
   const ledger = options.ledger ?? new PcInputLedger();
+  if (ledger.awaitingPoint(goal)) throw new ToolRefusal('Jarvis could not verify the requested click and did not try another input.');
   // Inputs of this turn already sent come first, so a later call moves on instead of repeating them.
   const previousActions: string[] = ledger.history();
   const asked = options.ownerMessage ? { ownerMessage: options.ownerMessage } : {};
   let textEntered = false;
   let typed: string | undefined;
   let pressed = false;
+  let scrolled = false;
   let pressedSinceTyping = false;
   let maySend = false;
   // Said of a click in the picture that nothing proved; the run cannot end as completed after it.
@@ -1325,10 +1360,7 @@ export async function runPcAct(
     const proven: PcActResult = unproven === undefined ? result : {
       ...result, status: 'unverified', result: result.textEntered ? `${unproven} ${result.result}` : unproven,
     };
-    return !ledger.uncertain || proven.status !== 'completed' ? proven : {
-      ...proven, status: 'unverified',
-      result: `${proven.result} An earlier input of this request was not confirmed, so check the app.`,
-    };
+    return settlePcAct(ledger, proven);
   };
   // One read of the window, sending nothing, may show that an unanswered press did land.
   const looksDone = async (step: number): Promise<boolean> => {
@@ -1458,6 +1490,7 @@ export async function runPcAct(
       }
       if (operation === 'done') {
         logStep(options.onStep, step, operation, 'completed');
+        if (!pressed && !textEntered && !scrolled) return noPcInput(ledger, step);
         return settle(pcActResult(step, textEntered, maySend, pressedSinceTyping));
       }
       if (operation === 'wait') {
@@ -1501,6 +1534,8 @@ export async function runPcAct(
       }
       // One requested input has one effect, so it is claimed before it can leave.
       const effect = pcInput(operation, snapshot, target, decision, typed);
+      if (effect?.kind === 'text' && !ledger.sameEdit(effect.app, replaces))
+        throw new ToolRefusal('The retry changed whether to replace existing text. Jarvis left the text alone.');
       let claim: PcInputClaim | undefined;
       if (effect) {
         const claimed = ledger.claim(effect, goal, {
@@ -1607,7 +1642,7 @@ export async function runPcAct(
           }
         } catch (error) {
           if (!(error instanceof ConfirmationNeeded)) throw error;
-          await runRequested(error.summary, () => action(true), deadline);
+          await runRequested(error.summary, () => action(operation !== 'type' || replaces), deadline);
         }
       } catch (error) {
         if (!sent) claim?.release();
@@ -1632,6 +1667,7 @@ export async function runPcAct(
         throw new UnconfirmedInput(`${error.message.slice(0, 440)} Jarvis did not send it again.`);
       }
 
+      if (operation === 'scroll_up' || operation === 'scroll_down') scrolled = true;
       if (operation === 'type' || operation === 'type_focused') {
         textEntered = true;
         typed = decision.text;

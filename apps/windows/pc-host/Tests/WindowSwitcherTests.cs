@@ -2600,9 +2600,21 @@ public sealed partial class WindowSwitcherTests
             }, cancellationToken, stillTargeted);
         }
 
-        public WindowCaptureFrame? Capture(CancellationToken cancellationToken) => new(
-            Application, "7", 100, 200, 800, 600, 400, 300, [137, 80, 78, 71, 13, 10, 26, 10], Seen,
-            WindowCaptureExecutor.PictureWithTabs(() => HoldTabs(cancellationToken), WhilePictured));
+        public Color Icon { get; set; } = Color.Green;
+        public Color Clock { get; set; } = Color.Blue;
+        public bool DuplicateLabels { get; init; }
+        public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false)
+        {
+            using var picture = new Bitmap(400, 300);
+            using var png = new MemoryStream();
+            picture.SetPixel(12, 21, Icon);
+            picture.SetPixel(399, 299, Icon);
+            picture.SetPixel(320, 55, Clock);
+            picture.Save(png, ImageFormat.Png);
+            return new WindowCaptureFrame(Application, "7", 100, 200, 800, 600, 400, 300, png.ToArray(), Seen,
+                WindowCaptureExecutor.PictureWithTabs(() => HoldTabs(cancellationToken), WhilePictured), _pointer.LastInput,
+                withText && DuplicateLabels ? [new("7", 0, 5, 15, 10, 10), new("7", 1, 45, 15, 10, 10)] : null);
+        }
 
         public void ActAt(WindowCaptureFrame frame, int x, int y, WindowPointAction action,
             CancellationToken cancellationToken, Action? stillTargeted = null) => WindowCaptureExecutor.SendAt(
@@ -2617,6 +2629,59 @@ public sealed partial class WindowSwitcherTests
                 WindowCaptureExecutor.PictureWithTabs(() => HoldTabs(cancellationToken), WhilePictured),
                 _pointer.LastInput),
             [new WindowTextWord("Gem", 0, 40, 20, 30, 10), new WindowTextWord(new string('x', 80), 1, 0, 40, 200, 10)]);
+    }
+
+    [Fact]
+    public void VisionCapture_MaximumPictureAndEscapedWordsFitTheBridge()
+    {
+        var png = new byte[750_000];
+        Array.Fill(png, (byte)0xfb);
+        var words = Enumerable.Repeat(new WindowTextWord(new string('ø', 64), 1999, 1279, 719, 1, 1), 100).ToArray();
+        var frame = new WindowCaptureResult(Guid.NewGuid().ToString(), "editor", 1280, 720, png, words);
+        using var reply = JsonDocument.Parse(BridgeProtocol.Success(Guid.NewGuid().ToString(), frame));
+        var result = reply.RootElement.GetProperty("result");
+        Assert.Equal(png, result.GetProperty("png").GetBytesFromBase64());
+        Assert.Equal(100, result.GetProperty("words").GetArrayLength());
+    }
+
+    [Theory]
+    [InlineData("icons")]
+    [InlineData("edge swapped")]
+    [InlineData("edge unchanged")]
+    [InlineData("identical names")]
+    [InlineData("mouse")]
+    [InlineData("tab")]
+    [InlineData("unchanged")]
+    [InlineData("clock")]
+    public async Task VisionClick_KeepsTheOriginalPixelsInputAndTab(string change)
+    {
+        _desktop.Foreground = _desktop.Add(7, "Editor", "editor", processId: 70);
+        Element first = new() { IsTab = true, Selected = true }, second = new() { IsTab = true };
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++)
+        {
+            Tabs = new(children: [first, second]), Application = "chrome", DuplicateLabels = change == "identical names",
+        };
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input);
+        Task<object> Run(string command, object arguments) => executor.ExecuteAsync(
+            new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(arguments)), CancellationToken.None);
+        var frame = JsonSerializer.SerializeToElement(await Run("window_capture", new { withText = true }));
+        var snapshotId = frame.GetProperty("SnapshotId").GetString();
+        Assert.Equal(input.DuplicateLabels ? 2 : 0, frame.GetProperty("Words").GetArrayLength());
+        var edge = change.StartsWith("edge", StringComparison.Ordinal);
+        Task<object> Click() => Run("click_point", new { snapshotId, x = edge ? 399 : 10, y = edge ? 299 : 20, confirmed = false });
+        if (change == "clock") input.Clock = Color.Red;
+        if (change is "unchanged" or "edge unchanged" or "clock")
+        {
+            await Click();
+            Assert.Equal(1, sent);
+            return;
+        }
+        if (change == "tab") (first.Selected, second.Selected) = (false, true);
+        else if (change == "mouse") input.UseMouse();
+        else input.Icon = Color.Red;
+        Assert.Equal("stale", (await Assert.ThrowsAsync<WindowCaptureRefusedException>(Click)).Code);
+        Assert.Equal(0, sent);
     }
 
     [Fact]

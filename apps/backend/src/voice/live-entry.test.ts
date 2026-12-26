@@ -8133,13 +8133,15 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       const keys = [['7', 10, 10], ['3', 100, 10], ['5', 200, 10], ['+', 290, 10]] as const;
       const centres: Readonly<Record<string, readonly [number, number]>> = { '7': [15, 20], '3': [105, 20], '5': [205, 20], '+': [295, 20] };
       type Point = Awaited<ReturnType<PcPointModel['next']>>;
-      /** Presses the keys a request names, one for each new picture. */
-      const presser = (beforeAnswer?: (answer: number) => void | Promise<void>): PcPointModel => {
+      /** Fixed replies, independent of both what was asked and what Decision selects. */
+      const presser = (beforeAnswer?: (answer: number) => void | Promise<void>,
+        scripts = [['7', '3'], ['3']]): PcPointModel => {
         let answers = 0;
+        let asked: string[] = [];
         return {
-          next: async ({ goal, clicked, plan }): Promise<Point> => {
+          next: async ({ clicked, plan }): Promise<Point> => {
             await beforeAnswer?.(++answers);
-            const asked: string[] = goal.match(/[\d+]/gu) ?? [];
+            if (!clicked.length) asked = scripts.shift() ?? [];
             const key = asked[clicked.length];
             if (!key) return { kind: 'done' };
             const [x, y] = centres[key]!;
@@ -8160,10 +8162,11 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       /** Message ids no other case used: the fast path's process-wide receipts are keyed by them. */
       let messageIds = 700_000;
       /** A call with a calculator in front, whose display shows every key pressed. */
-      const calculatorCall = async (model: PcPointModel = presser()) => {
-        const call = await spokenPcCall({ decide: async () => ({ operation: 'done', confidence: 1 }) }, actsInTheWindow, model,
+      const calculatorCall = async (model: PcPointModel = presser(), choices = [{ targetIndex: 0, times: 1 }, { targetIndex: 1, times: 1 }]) => {
+        const decide = vi.fn(async () => ({ operation: 'click' as const, confidence: 1, ...choices.shift() }));
+        const call = await spokenPcCall({ decide }, actsInTheWindow, model,
           messageIds += 1_000);
-        const display = (clicked: readonly string[]) => [...keys, [`= ${clicked.join('')}`, 10, 200] as const];
+        const display = (clicked: readonly string[]) => [...keys, [`= ${clicked.join('')}`.trim(), 10, 200] as const];
         call.pc.switchTo('mspaint');
         call.pc.painted = { application: 'mspaint', labels: display([]), after: display };
         const clicksSent = () => call.pc.commands.filter(({ command }) => command === 'click_point').length;
@@ -8181,21 +8184,41 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
           }
           await until(() => call.outputs().length === turn, `answer ${turn}`, 10_000);
         };
-        return { ...call, clicksSent, piTurn, ask };
+        return { ...call, clicksSent, piTurn, ask, decide };
       };
       const paths = ['control_windows', 'ask_jarvis'];
 
       it.each(paths)('types 73 for two separate requests, 7 and then 3, through %s', async (through) => {
-        const { pc, ask } = await calculatorCall();
+        const { pc, ask } = await calculatorCall(presser(undefined, [['7'], ['3']]));
         await ask(1, 'Press 7.', through);
         await ask(2, 'Press 3.', through);
         expect(pc.clicked).toEqual(['7', '3']);
       });
 
       it.each(paths)('presses a key twice through %s when the request asks for it twice', async (through) => {
-        const { pc, ask } = await calculatorCall();
+        const { pc, ask, decide } = await calculatorCall(presser(undefined, [['5', '+', '5']]), [{ targetIndex: 2, times: 2 }]);
         await ask(1, 'Press 5 + 5.', through);
         expect(pc.clicked).toEqual(['5', '+', '5']);
+        expect(decide).toHaveBeenCalledTimes(1);
+      });
+
+      it.each(paths)('rejects seven threes before any input for one seven through %s', async (through) => {
+        const { clicksSent, ask, decide, receipt } = await calculatorCall(presser(undefined, [Array<string>(7).fill('3')]));
+        await ask(1, 'klik på 7', through);
+        expect(clicksSent()).toBe(0);
+        expect(decide).toHaveBeenCalledTimes(1);
+        expect(decide).toHaveBeenCalledWith(expect.objectContaining({ goal: 'klik på 7' }), expect.anything());
+        expect(receipt(0)).toMatchObject({ ok: false, status: 'refused' });
+        expect(receipt(0)).not.toHaveProperty('answer', 'Done.');
+      });
+
+      it.each(paths)('accepts seven threes exactly once through %s', async (through) => {
+        const presses = Array<string>(7).fill('3');
+        const { pc, ask, clicksSent, decide } = await calculatorCall(presser(undefined, [presses]), [{ targetIndex: 1, times: 7 }]);
+        await ask(1, 'tryk på 3 syv gange', through);
+        expect(pc.clicked).toEqual(presses);
+        expect(clicksSent()).toBe(7);
+        expect(decide).toHaveBeenCalledTimes(1);
       });
 
       it('clicks once when PI asks for the same press again in other words', async () => {

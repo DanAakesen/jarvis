@@ -30,6 +30,7 @@ import {
 } from '../core/keyboard-actions.js';
 import { PcInputLedger, interruptedInput, unverifiedInput } from './input-ledger.js';
 import {
+  captureText,
   checkPcActGoal,
   describePcActStop,
   hasQuotedText,
@@ -152,6 +153,9 @@ const forgottenOpen = 'Jarvis no longer knows which window this request opened, 
 export type PcTurn = {
   target?: TurnTarget; used?: PcWindowUse; acted?: true; overtaken?: () => boolean; wrote?: PcWritten;
   opening?: PcOpening; after?: readonly Promise<PcOpening | undefined>[]; onCall?: () => void; unconfirmed?: true;
+  /** The PC refused the first proposed click. A later successful point supersedes that refusal. */
+  refusedPoint?: string;
+  unverifiedResult?: string;
 };
 // `verified`: what the open proved it landed on, if anything. `refused`: nothing opened. `newDocumentOf`: the app it
 // asked for a new document, which never hands input to an earlier window.
@@ -268,7 +272,7 @@ export type PcCommand =
         text: string;
       };
   }
-  | { name: 'window_capture'; arguments: Record<string, never> | { windowId: string } }
+  | { name: 'window_capture'; arguments: { windowId?: string; withText?: true } }
   | { name: 'window_text'; arguments: Record<string, never> | { windowId: string } }
   | {
     name: 'click_point';
@@ -521,7 +525,9 @@ export class PcDispatcher {
     const reply = await desktop.request(
       command.name, command.arguments, signal, actsOnPc(command) ? ledger?.userInputSince : undefined);
     if (isRecord(reply)) {
-      if (typeof reply.userInput === 'number') ledger?.observeUserInput(reply.userInput);
+      if (typeof reply.userInput === 'number' && Number.isSafeInteger(reply.userInput) && reply.userInput >= 0)
+        ledger?.observeUserInput(reply.userInput);
+      else if (ledger?.userInputSince !== undefined) ledger.stop();
       if (reply.error === 'user_input' || reply.error === 'taken') ledger?.stop();
       // The PC's general failure may follow input that already went out.
       if (reply.error === 'failed' && sendsInput(command) && !scrolls(command)) ledger?.seal();
@@ -1310,9 +1316,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
                 throw error;
               }
             },
-            capture: async (commandSignal) => {
+            capture: async (commandSignal, withText) => {
               await guarded.checkWindow(commandSignal, 'uia_snapshot');
-              const result = await guarded.captureWindow(commandSignal);
+              const result = await guarded.captureWindow(commandSignal, withText);
               try {
                 await guarded.checkWindow(commandSignal, 'uia_snapshot');
                 return result;
@@ -1471,6 +1477,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
                 pc.servesDesktop('window_capture') && pc.servesDesktop('click_point')) {
               acted = await runVisionAct(input, request, signal, bridge, {
                 model: options.pcPointModel,
+                planner: options.pcActPlanner!,
                 beforeCapture: (app) => {
                   // Chrome's controls are read from the page, and a window Dan switched to is left to the planner.
                   if (switched || app === 'chrome') return false;
@@ -1498,8 +1505,12 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
             });
           } catch (error) {
+            const turn = pcTurn.getStore();
+            if (turn && (ledger.sealed || (error instanceof ToolFailure && error.outcomeUnknown))) turn.unconfirmed = true;
             const nothingSent = !guarded.sent() &&
               (error instanceof ToolRefusal || (error instanceof ToolFailure && !error.outcomeUnknown));
+            if (turn && nothingSent && ledger.awaitingPoint(goal) && error instanceof ToolRefusal)
+              turn.refusedPoint = error.message;
             if (writing ? writing.text !== 'entered' : !guarded.sent()) reportStop();
             if (writing && writing.text !== 'entered' && !guarded.sent()) {
               writing.failed = true;
@@ -1523,7 +1534,11 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           if (!acted.textEntered && (writing ? !writing.text : !guarded.sent())) reportStop();
           noteActed();
           const turn = pcTurn.getStore();
-          if (turn && acted.status === 'unverified') turn.unconfirmed = true;
+          if (turn && ledger.hasClicks) delete turn.refusedPoint;
+          if (turn && acted.status === 'unverified') {
+            turn.unconfirmed = true;
+            if (!acted.textEntered) turn.unverifiedResult ??= acted.result;
+          }
           ledger.runWindow = undefined;
           if (switched) {
             recordKept();
@@ -1754,7 +1769,7 @@ function guardedPcActBridge(
   stop?: { ledger: PcInputLedger; message: string; seed?: string | undefined },
 ): PcActBridge & {
   checkWindow: (signal: AbortSignal, source?: 'uia_snapshot' | 'window_capture') => Promise<void>;
-  captureWindow: (signal: AbortSignal) => Promise<Record<string, unknown>>;
+  captureWindow: (signal: AbortSignal, withText?: true) => Promise<Record<string, unknown>>;
   captureText: (signal: AbortSignal) => Promise<Record<string, unknown>>;
   sendInput: (command: PcCommand, signal: AbortSignal) => Promise<Record<string, unknown>>;
   refuseOvertaken: (signal: AbortSignal) => Promise<void>;
@@ -1887,8 +1902,9 @@ function guardedPcActBridge(
     windowTitle: async (signal) => (await activeWindow(signal)).title,
     checkWindow,
     sendInput,
-    captureWindow: (signal) => pc.execute(
-      { name: 'window_capture', arguments: windowId ? { windowId } : {} }, signal, logger).catch(refuseMoved),
+    captureWindow: (signal, withText) => pc.execute(
+      { name: 'window_capture', arguments: { ...(windowId ? { windowId } : {}), ...(withText ? { withText } : {}) } },
+      signal, logger).catch(refuseMoved),
     captureText: (signal) => pc.execute(
       { name: 'window_text', arguments: windowId ? { windowId } : {} }, signal, logger).catch(refuseMoved),
     observe: async (signal) => {
@@ -2439,7 +2455,7 @@ function hasOptionalWindowId(value: Record<string, unknown>): boolean {
 }
 
 function validWindowCapture(value: Record<string, unknown>): boolean {
-  return Object.keys(value).length === 5 &&
+  return ('words' in value ? Object.keys(value).length === 6 && captureText(value) !== undefined : Object.keys(value).length === 5) &&
     typeof value.snapshotId === 'string' &&
     /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(value.snapshotId) &&
     isObservedApplication(value.application) &&

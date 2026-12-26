@@ -16,10 +16,12 @@ internal static class WindowsTextRecognizer
 
     // Words come back in a picture of the given size, which is the space click_point takes.
     public static IReadOnlyList<WindowTextWord> Read(Bitmap picture, int width, int height,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool optional = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var engine = OcrEngine.TryCreateFromUserProfileLanguages() ?? throw new WindowCaptureRefusedException("failed");
+        var engine = OcrEngine.TryCreateFromUserProfileLanguages();
+        if (engine is null && optional) return [];
+        if (engine is null) throw new WindowCaptureRefusedException("failed");
         var longest = Math.Max(picture.Width, picture.Height);
         var resize = Math.Min(Math.Clamp((double)PreferredSide / longest, 1, 2),
             (double)OcrEngine.MaxImageDimension / longest);

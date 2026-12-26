@@ -1,4 +1,8 @@
 using System.Globalization;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text.Json.Serialization;
 
 namespace Jarvis.PcHost.Core;
 
@@ -26,14 +30,17 @@ public sealed record WindowCaptureFrame(
     byte[] Png,
     WindowIdentity Identity = default,
     Func<bool>? SameTabs = null,
-    uint? LastInput = null);
+    uint? LastInput = null,
+    IReadOnlyList<WindowTextWord>? Words = null);
 
 public sealed record WindowCaptureResult(
     string SnapshotId,
     string Application,
     int Width,
     int Height,
-    string Png);
+    // JSON writes a byte array directly as base64, avoiding a second escape pass on every '+'.
+    byte[] Png,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<WindowTextWord>? Words = null);
 
 // A word read off the picture, in the picture's coordinates. Words of one line share its number.
 public sealed record WindowTextWord(string Text, int Line, int X, int Y, int Width, int Height);
@@ -57,7 +64,7 @@ public sealed record WindowTextResult(
 
 public interface IWindowCaptureProvider
 {
-    WindowCaptureFrame? Capture(CancellationToken cancellationToken);
+    WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false);
     // The same window, read as words on this PC. Its frame carries no picture.
     (WindowCaptureFrame Frame, IReadOnlyList<WindowTextWord> Words)? ReadText(CancellationToken cancellationToken);
     void ActAt(WindowCaptureFrame frame, int x, int y, WindowPointAction action, CancellationToken cancellationToken,
@@ -94,20 +101,21 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
     private static readonly byte[] PngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
     private SnapshotState? _snapshot;
 
-    public WindowCaptureResult Capture(CancellationToken cancellationToken)
+    public WindowCaptureResult Capture(CancellationToken cancellationToken, bool withText = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         _snapshot = null;
-        var frame = provider.Capture(cancellationToken);
+        var frame = provider.Capture(cancellationToken, withText);
         if (frame is null) throw new WindowCaptureRefusedException("not_found");
 
         try
         {
             if (!IsValidFrame(frame)) throw new WindowCaptureRefusedException("failed");
             var id = Guid.NewGuid().ToString("D");
-            _snapshot = new SnapshotState(id, frame, DateTimeOffset.UtcNow);
+            _snapshot = new SnapshotState(id, frame with { Words = null }, DateTimeOffset.UtcNow,
+                withText ? Fingerprints(frame) : null);
             return new WindowCaptureResult(id, frame.Application, frame.Width, frame.Height,
-                Convert.ToBase64String(frame.Png));
+                frame.Png.ToArray(), withText ? BoundedWords(frame.Words ?? [], 100) : null);
         }
         finally
         {
@@ -125,11 +133,14 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         if (!IsValidWindow(frame)) throw new WindowCaptureRefusedException("failed");
         var id = Guid.NewGuid().ToString("D");
         _snapshot = new SnapshotState(id, frame, DateTimeOffset.UtcNow);
-        return new WindowTextResult(id, frame.Application, frame.Width, frame.Height, words
-            .Take(MaxWords)
-            .Select(word => word.Text.Length > MaxWordLength ? word with { Text = word.Text[..MaxWordLength] } : word)
-            .ToList());
+        return new WindowTextResult(id, frame.Application, frame.Width, frame.Height, BoundedWords(words, MaxWords));
     }
+
+    // At most 100 words alongside a 1,000,000-character PNG fit the response limit even with escaped Unicode.
+    private static IReadOnlyList<WindowTextWord> BoundedWords(IReadOnlyList<WindowTextWord> words, int limit) =>
+        words.Take(limit)
+            .Select(word => word.Text.Length > MaxWordLength ? word with { Text = word.Text[..MaxWordLength] } : word)
+            .ToList();
 
     internal void InvalidateSnapshot() => _snapshot = null;
 
@@ -154,7 +165,77 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
             throw new WindowCaptureRefusedException("not_allowed");
 
         _snapshot = null;
+        // A tab, a view or just two icons can switch in place without any user input. This second picture
+        // is only a comparison. It must never replace the original input, tab or window evidence.
+        if (snapshot.Pixels is { } pixels)
+        {
+            var before = snapshot.Frame;
+            var current = provider.Capture(cancellationToken) ?? throw new WindowCaptureRefusedException("stale");
+            try
+            {
+                if (before.Identity != current.Identity || before.WindowId != current.WindowId ||
+                    before.Application != current.Application || before.Width != current.Width || before.Height != current.Height ||
+                    before.Left != current.Left || before.Top != current.Top ||
+                    before.WindowWidth != current.WindowWidth || before.WindowHeight != current.WindowHeight ||
+                    before.LastInput != current.LastInput || before.SameTabs?.Invoke() == false ||
+                    current.SameTabs?.Invoke() == false || !MatchesPoint(current, pixels, x, y) ||
+                    DateTimeOffset.UtcNow - snapshot.CreatedAt > SnapshotLifetime)
+                    throw new WindowCaptureRefusedException("stale");
+            }
+            finally { Array.Clear(current.Png); }
+        }
         provider.ActAt(snapshot.Frame, x, y, action, cancellationToken, stillTargeted);
+    }
+
+    // Keep only tile digests of the PNG the model saw. A distant caret or clock can change, while the
+    // tile under the point and its immediate neighbours must still match, including across tile edges.
+    private const int Tile = 16;
+    private const int Digest = SHA256.HashSizeInBytes;
+    private static int Tiles(int pixels) => (pixels + Tile - 1) / Tile;
+
+    private static bool MatchesPoint(WindowCaptureFrame frame, byte[] original, int x, int y)
+    {
+        var near = new Rectangle((x / Tile - 1) * Tile, (y / Tile - 1) * Tile, Tile * 3, Tile * 3);
+        near.Intersect(new Rectangle(0, 0, frame.Width, frame.Height));
+        var now = Fingerprints(frame, near);
+        var bytes = Tiles(near.Width) * Digest;
+        for (var row = 0; row < Tiles(near.Height); row++)
+        {
+            var start = ((near.Top / Tile + row) * Tiles(frame.Width) + near.Left / Tile) * Digest;
+            if (!original.AsSpan(start, bytes).SequenceEqual(now.AsSpan(row * bytes, bytes))) return false;
+        }
+        return true;
+    }
+
+    private static byte[] Fingerprints(WindowCaptureFrame frame, Rectangle? region = null)
+    {
+        using var stream = new MemoryStream(frame.Png, writable: false);
+        using var bitmap = new Bitmap(stream);
+        if (bitmap.Width != frame.Width || bitmap.Height != frame.Height) throw new WindowCaptureRefusedException("stale");
+        var area = region ?? new Rectangle(0, 0, bitmap.Width, bitmap.Height);
+        var hashes = new byte[Tiles(area.Width) * Tiles(area.Height) * Digest];
+        var block = new byte[Tile * Tile * 4];
+        var data = bitmap.LockBits(area, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            var offset = 0;
+            for (var y = 0; y < area.Height; y += Tile)
+            for (var x = 0; x < area.Width; x += Tile)
+            {
+                var width = Math.Min(Tile, area.Width - x) * 4;
+                var height = Math.Min(Tile, area.Height - y);
+                for (var row = 0; row < height; row++)
+                    Marshal.Copy(data.Scan0 + (y + row) * data.Stride + x * 4, block, row * width, width);
+                SHA256.HashData(block.AsSpan(0, width * height), hashes.AsSpan(offset, Digest));
+                offset += Digest;
+            }
+            return hashes;
+        }
+        finally
+        {
+            Array.Clear(block);
+            bitmap.UnlockBits(data);
+        }
     }
 
     // The tabs are held before the picture is taken and read again right after it, so a picture taken while they
@@ -260,5 +341,5 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         frame.Png.Length is >= 8 and <= MaxPngBytes &&
         frame.Png.AsSpan(0, PngSignature.Length).SequenceEqual(PngSignature);
 
-    private sealed record SnapshotState(string Id, WindowCaptureFrame Frame, DateTimeOffset CreatedAt);
+    private sealed record SnapshotState(string Id, WindowCaptureFrame Frame, DateTimeOffset CreatedAt, byte[]? Pixels = null);
 }

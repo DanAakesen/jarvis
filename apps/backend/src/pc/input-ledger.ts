@@ -14,6 +14,15 @@ export interface PcPlannedClick {
   readonly step?: number | undefined;
 }
 
+/** The independent decision about the first requested control, before any point is accepted. */
+export interface PcClickIntent {
+  readonly target?: string | undefined;
+  readonly times: number;
+  readonly completes: boolean;
+  /** Position disambiguates two identically named controls. */
+  readonly bounds?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | undefined;
+}
+
 export interface PcInputClaim {
   /** The PC definitely did not act. */
   release(): void;
@@ -119,7 +128,9 @@ export class PcInputLedger {
   }[] = [];
   /** The clicks each request was first said to ask for; '' holds the list read from Dan's whole message. */
   private readonly plans = new Map<string, readonly string[]>();
-  private doubtful = false;
+  private readonly intentions = new Map<string, Promise<PcClickIntent>>();
+  private readonly pendingPoints = new Set<string>();
+  private readonly edits = new Map<string, boolean>();
   private locked = false;
   private inputSealed = false;
   private stopped = false;
@@ -127,6 +138,33 @@ export class PcInputLedger {
   private baseline: number | undefined;
   /** The window an unfinished run of this request works in. Another one in its place is a takeover, not a new target. */
   runWindow: string | undefined;
+
+  get hasClicks(): boolean {
+    return this.records.some(({ input }) => isClick(input));
+  }
+
+  /** While the first point remains unresolved, a retry may locate it again but cannot switch to another input. */
+  expectPoint(goal: string, wholeRequest: boolean): void {
+    this.pendingPoints.add(wholeRequest ? '' : textKey(goal));
+  }
+
+  awaitingPoint(goal: string): boolean {
+    return !this.hasClicks && (this.pendingPoints.has('') || this.pendingPoints.has(textKey(goal)));
+  }
+
+  /** One decision even across concurrent calls, a rejected point, or a differently worded retry. */
+  clickIntent(goal: string, wholeRequest: boolean, decide: () => Promise<PcClickIntent>): Promise<PcClickIntent> {
+    const scope = wholeRequest ? '' : textKey(goal);
+    const decision = this.intentions.get(scope) ?? decide();
+    this.intentions.set(scope, decision);
+    return decision;
+  }
+
+  /** A retry of a refused write cannot promote it to a replacement. */
+  sameEdit(app: string, replace: boolean): boolean {
+    if (!this.edits.has(app)) this.edits.set(app, replace);
+    return this.edits.get(app) === replace;
+  }
 
   /**
    * Reserves one input before it is sent. It runs without awaiting, so parallel calls cannot both claim it.
@@ -176,10 +214,7 @@ export class PcInputLedger {
       release: () => {
         this.records = this.records.filter((other) => other !== record);
       },
-      unconfirmed: () => {
-        this.doubtful = true;
-        this.seal();
-      },
+      unconfirmed: () => this.seal(),
     };
   }
 
@@ -237,11 +272,6 @@ export class PcInputLedger {
   sentFor(goal: string, app: string): boolean {
     const asked = textKey(goal);
     return this.records.some((record) => record.goal === asked && record.input.app === app);
-  }
-
-  /** An input left for the PC without an answer, so no later check of this request can call it complete. */
-  get uncertain(): boolean {
-    return this.doubtful;
   }
 
   history(): string[] {

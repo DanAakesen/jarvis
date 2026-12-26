@@ -733,14 +733,20 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // every other failure goes out as a failure with its words as they are.
       const recovered = (result.outcome === 'failed' || result.outcome === 'timeout') && result.answeredFromResult === true &&
         (result.reply ?? '').trim() !== '' && draftCommitOutcome === undefined && !result.writeReceipts?.length;
+      // An unsupported "done" can contradict even an unverified receipt. Keep the PC's own account
+      // unless another outcome also needs to reach Dan.
+      const usePcReceipt = !launchProblem && !draftCommitOutcome && !result.visualShown && !result.writeReceipts?.length;
+      if (usePcReceipt && pcTurn.refusedPoint && !pcTurn.unconfirmed && !pcTurn.acted)
+        return output({ ok: false, status: 'refused', message: pcTurn.refusedPoint, doNotRetry: true });
+      const answer = usePcReceipt && pcTurn.unverifiedResult ? pcTurn.unverifiedResult : result.reply;
       return output({
         ok: result.outcome === 'ok' || recovered,
         outcome: recovered ? 'ok' : result.outcome,
-        ...(result.visualShown ? { visual: 'shown' } : { answer: result.reply }),
+        ...(result.visualShown ? { visual: 'shown' } : { answer }),
         ...(launchProblem ? { appLaunchProblem: launchProblem } : {}),
         ...(draftCommitOutcome ? { draftCommitOutcome } : {}),
         ...(draftCommitOutcome === 'uncertain' ? { uncertainEffect: true, doNotRetry: true } : {}),
-        // Still `ok`, so PI's account of what it could not confirm reaches Dan.
+        // A successful tool call can still describe an unverified effect.
         ...(pcTurn.unconfirmed
           ? { status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } : {}),
       }, result.visualShown === true && result.outcome === 'ok' && !launchProblem);

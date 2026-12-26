@@ -3004,10 +3004,14 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       ['types once in a new tab, in Live control_windows', 'Live control_windows', ['hej Dan']],
       ['types once in a new tab, in Live ask_jarvis', 'Live ask_jarvis', ['hej Dan']],
       ['makes no tab when Decision says it asks for more, in Live control_windows', 'Live control_windows', []],
+      ['lowercase Notepad in Chat', 'Chat', ['hej dan'], true],
+      ['lowercase Notepad in Live control_windows', 'Live control_windows', ['hej dan'], true],
+      ['lowercase Notepad in Live ask_jarvis', 'Live ask_jarvis', ['hej dan'], true],
     ] as const)(
-      'behind Jarvis, "Skriv hej Dan" %s', async (_case, channel, typed) => {
-        const words = 'Skriv hej Dan';
-        const goal = 'Type "hej Dan" into Notepad';
+      'behind Jarvis, "Skriv hej Dan" %s', async (_case, channel, typed, lowercase = false) => {
+        const words = lowercase ? 'skriv hej dan' : 'Skriv hej Dan';
+        const goal = lowercase ? 'Type "hej dan" into Notepad' : 'Type "hej Dan" into Notepad';
+        let opening = true;
         const h = pcHarness({
           onDecision: async (body) => {
             const state = (body as { state: { text: string; tokens?: readonly string[] } }).state;
@@ -3019,8 +3023,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
                 literal_at_2: choice('line_next', 0.99),
               });
             }
-            return state.text.includes('Notesblok')
-              ? alsoOpens('Notesblok', { only: true })(body) : pcDecision('pc_app_act')(body);
+            return opening
+              ? alsoOpens(lowercase ? 'notepad' : 'Notesblok', { only: true })(body) : pcDecision('pc_app_act')(body);
           },
           async *piStream(_input, { callTool }) {
             await callTool('pc_act', { goal });
@@ -3058,7 +3062,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           });
         };
 
-        await say('Åbn Notesblok', '4711', VOICE_TOOL_CONTROL_WINDOWS);
+        await say(lowercase ? 'åben notepad' : 'Åbn Notesblok', '4711', VOICE_TOOL_CONTROL_WINDOWS);
+        opening = false;
         h.pc.switchTo('jarvis');
         const before = h.pc.commands.length;
         await say(words, '4712', channel === 'Live ask_jarvis' ? VOICE_TOOL_ASK_JARVIS : VOICE_TOOL_CONTROL_WINDOWS);
@@ -3240,6 +3245,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       }
     });
 
+    // Fast-path receipts outlive a harness. Independent utterances must have independent ids.
+    let demoMessage = 920_000;
     // Dan asks with Jarvis in front of the window; its button is painted beside controls accessibility lists.
     async function clickDemo(channel: 'Chat' | 'Live control_windows' | 'Live ask_jarvis', options: {
       readonly painted?: PaintedWindow; readonly front?: string; readonly calls?: number;
@@ -3270,7 +3277,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       let askAgain = async (): Promise<unknown> => undefined;
       if (channel === 'Chat') await h.sendChat(words);
       else {
-        h.messages.push({ id: '4711', sessionId: '101', role: 'dan', text: words, model: null, at: new Date() });
+        const messageId = String(++demoMessage);
+        h.messages.push({ id: messageId, sessionId: '101', role: 'dan', text: words, model: null, at: new Date() });
         const executor = handOffToPi(createVoiceToolExecutor({
           ...liveHost(h, []),
           piTurns: createPiVoiceTurns({
@@ -3281,7 +3289,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
                     method: 'POST', url: '/tools/pc_act', payload: { goal },
                     headers: {
                       authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json',
-                      'x-jarvis-pi': 'turn', 'x-jarvis-message-id': '4711', 'x-jarvis-pi-channel': 'voice',
+                      'x-jarvis-pi': 'turn', 'x-jarvis-message-id': messageId, 'x-jarvis-pi-channel': 'voice',
                     },
                   }))).json());
                 }
@@ -3293,7 +3301,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         }));
         const ask = (tool: string, callId: string) => executor.execute({
           request: {
-            tool, callId, turnId: 'turn-1', text: words, messageId: '4711', sessionId: '101',
+            tool, callId, turnId: 'turn-1', text: words, messageId, sessionId: '101',
             carPlay: false, typed: false, windowsOrigin: { ownerId: h.owner, clientId: h.lease, surface: 'desktop' },
           },
           signal: new AbortController().signal, isCurrent: () => true, dispatched: () => {},
@@ -3304,6 +3312,83 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       const sent = (command: string) => h.pc.commands.filter((entry) => entry.command === command);
       return { h, results, sent, reply, askAgain };
     }
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      '%s checks the original request once before accepting a proposed list, even on retry', async (channel) => {
+        const decide = vi.fn(async () => ({
+          operation: 'click' as const, targetIndex: 0, times: 1, completes: true as const, confidence: 1,
+        }));
+        const next = vi.fn<PcPointModel['next']>().mockResolvedValue({
+          kind: 'click', x: 105, y: 20, target: '3', plan: Array<string>(7).fill('3'), step: 1,
+        });
+        const { sent, results, reply } = await clickDemo(channel, {
+          words: 'klik på 7', goal: 'Press 3 repeatedly', calls: 2, planner: { decide }, points: { next },
+          painted: { application: 'vscode', labels: [['7', 10, 10], ['3', 100, 10]] },
+        });
+        expect(decide).toHaveBeenCalledTimes(1);
+        expect(decide).toHaveBeenCalledWith(expect.objectContaining({ goal: 'klik på 7', ownerMessage: 'klik på 7' }), expect.anything());
+        expect([...sent('click_point'), ...sent('uia_act')]).toEqual([]);
+        if (channel !== 'Chat') expect(reply).toMatchObject({ output: { ok: false, status: 'refused' } });
+        if (channel !== 'Live control_windows') expect(results).toMatchObject([{ outcome: 'refused' }, { outcome: 'refused' }]);
+      });
+
+    it('does not let the point model supply a missing decision about a readable target', async () => {
+      const { sent, results } = await clickDemo('Chat', {
+        words: 'klik på 7', goal: 'Press the key',
+        planner: scriptedPcAct([{ operation: 'click', target: 'none', written_name: 'none', times: 'once', completes: 'yes' }]),
+        points: { next: vi.fn<PcPointModel['next']>()
+          .mockResolvedValueOnce({ kind: 'click', x: 105, y: 20, target: '3' })
+          .mockResolvedValueOnce({ kind: 'done' }) },
+        painted: { application: 'vscode', labels: [['7', 10, 10], ['3', 100, 10]], after: demoStarted },
+      });
+      expect(sent('click_point')).toHaveLength(0);
+      expect(results).toMatchObject([{ outcome: 'refused' }]);
+    });
+
+    it('Live ask_jarvis reports an immediate done with no input as unverified, even on retry', async () => {
+      const { sent, reply } = await clickDemo('Live ask_jarvis', {
+        words: 'klik på 7', goal: 'Press the key', calls: 2,
+        points: { next: async () => ({ kind: 'done' }) },
+        painted: { application: 'vscode', labels: [['7', 10, 10]] },
+      });
+      expect(sent('click_point')).toHaveLength(0);
+      expect(reply).toMatchObject({ output: {
+        status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true,
+        answer: expect.stringContaining('sent no input'),
+      } });
+    });
+
+    it('Live ask_jarvis reports a corrected point after refusing the wrong coordinates', async () => {
+      const decide = vi.fn(scriptedPcAct([
+        { operation: 'click', target: 'element_0', times: 'once', completes: 'yes' },
+      ]).decide);
+      const next = vi.fn<PcPointModel['next']>()
+        .mockResolvedValueOnce({ kind: 'click', x: 105, y: 20, target: '7' })
+        .mockResolvedValueOnce({ kind: 'click', x: 15, y: 20, target: '7' })
+        .mockResolvedValueOnce({ kind: 'done' });
+      const { h, sent, results, reply } = await clickDemo('Live ask_jarvis', {
+        words: 'klik på 7', goal: 'Press the key', calls: 2, planner: { decide }, points: { next },
+        painted: { application: 'vscode', labels: [['7', 10, 10], ['3', 100, 10]], after: demoStarted },
+      });
+      expect(results).toMatchObject([{ outcome: 'refused' }, { outcome: 'ok', result: { status: 'completed' } }]);
+      expect(decide).toHaveBeenCalledTimes(1);
+      expect(sent('click_point')).toHaveLength(1);
+      expect(h.pc.clicked).toEqual(['7']);
+      expect(reply).toMatchObject({ output: { ok: true, answer: 'Done.' } });
+    });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      '%s sends no replace authority for an explicit no-overwrite request', async (channel) => {
+        const words = 'Type "hello" in Notepad, do not overwrite';
+        const { sent } = await clickDemo(channel, {
+          front: 'notepad', words, goal: words, planner: scriptedPcAct([
+            { operation: 'type', target: 'element_0', text_value: 'value_0' }, { operation: 'done' },
+          ]),
+        });
+        const inputs = sent('uia_act').map(({ arguments: args }) => args);
+        expect(inputs).toMatchObject([{ action: 'type', text: 'hello', confirmed: false }]);
+        expect(inputs[0]).not.toHaveProperty('replace');
+      });
 
     it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
       'behind Jarvis with nothing shared, %s clicks once from a picture of Dan\'s window', async (channel) => {
@@ -3322,7 +3407,9 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           { snapshotId: snapshotIdFor('capture', 'vscode'), x: 430, y: 310, confirmed: false },
         ]);
         expect(h.pc.clicked).toEqual(['Start demo']);
-        expect([...sent('window_text'), ...sent('uia_act')]).toEqual([]);
+        expect(sent('window_text')).toHaveLength(0);
+        expect(sent('window_capture')[0]!.arguments).toMatchObject({ withText: true });
+        expect(sent('uia_act')).toEqual([]);
         // A voice model asking again for the same sentence is turned away before anything reaches the PC.
         if (channel === 'Chat') expect(repeated).toBeUndefined();
         else expect(repeated).toMatchObject({ output: {
@@ -3430,6 +3517,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(reply).toMatchObject({ output: {
         ok: true, status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true,
       } });
+      expect(reply).not.toHaveProperty('output.answer', 'Done.');
       // Sharing what happened gives an iPhone turn no say over Windows.
       if (voiceScope === 'iphone') {
         expect(turns[0]).not.toHaveProperty('windowsOrigin');
@@ -3647,7 +3735,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         ok: false, status: 'unverified', uncertainEffect: true, doNotRetry: true,
         message: expect.stringContaining('nothing changed there'),
       }],
-      // PI's own words still reach Dan, marked as unconfirmed.
+      // The PC's unverified receipt supersedes PI's unsupported claim of completion.
       ['ask_jarvis', 'Live ask_jarvis', { ok: true, status: 'unverified', uncertainEffect: true, doNotRetry: true }],
     ] as const)('takes a change elsewhere in the window as no proof, telling Live %s so', async (_case, channel, said) => {
       const { h, reply } = await clickDemo(channel, {

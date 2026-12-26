@@ -59,6 +59,9 @@ public static class CommandPolicy
             "browser_act" => IsBrowserAction(arguments),
             "uia_snapshot" => !arguments.EnumerateObject().Any() || IsWindowReference(arguments),
             "uia_act" => IsUiAutomationAction(arguments),
+            "window_capture" when arguments.TryGetProperty("withText", out var withText) =>
+                withText.ValueKind == JsonValueKind.True && (HasOnly(arguments, "withText") ||
+                    HasOnly(arguments, new[] { "windowId", "withText" }) && IsId(arguments, "windowId")),
             "window_capture" or "window_text" =>
                 !arguments.EnumerateObject().Any() || IsWindowReference(arguments),
             "click_point" => IsPointAction(arguments, "click"),

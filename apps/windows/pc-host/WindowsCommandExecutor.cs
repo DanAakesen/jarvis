@@ -111,7 +111,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 cancellationToken).ConfigureAwait(false),
             "uia_snapshot" => ObserveNamed(command.Arguments, () => _uiAutomation.Observe(cancellationToken)),
             "uia_act" => ActOnUiAutomation(command.Arguments, since, cancellationToken),
-            "window_capture" => ObserveNamed(command.Arguments, () => _windowCapture.Capture(cancellationToken),
+            "window_capture" => ObserveNamed(command.Arguments, () => _windowCapture.Capture(cancellationToken,
+                command.Arguments.TryGetProperty("withText", out _)),
                 capture: true),
             "window_text" => ObserveNamed(command.Arguments, () => _windowCapture.ReadText(cancellationToken),
                 capture: true),
@@ -306,7 +307,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         return dispatcher.InvokeRequired ? (T)dispatcher.Invoke((Func<T>)InvokeAction)! : InvokeAction();
     }
 
-    public WindowCaptureFrame? Capture(CancellationToken cancellationToken)
+    public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false)
     {
         var (handle, rect, lastInput, source, sameTabs) = PictureFrontWindow(cancellationToken);
         using var picture = source;
@@ -333,8 +334,21 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 throw new WindowCaptureRefusedException("failed");
         }
 
-        cancellationToken.ThrowIfCancellationRequested();
-        return FrontFrame(handle, rect, targetWidth, targetHeight, png, lastInput, sameTabs);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var frame = FrontFrame(handle, rect, targetWidth, targetHeight, png, lastInput, sameTabs);
+            if (!withText) return frame;
+            // Read the same source bitmap, using the final dimensions after any PNG size reduction.
+            var words = TitleBar.Without(WindowsTextRecognizer.Read(picture, targetWidth, targetHeight, cancellationToken, optional: true),
+                TitleBarHeight(handle), rect.Bottom - rect.Top, targetHeight);
+            return frame with { Words = words };
+        }
+        catch
+        {
+            Array.Clear(png);
+            throw;
+        }
     }
 
     public (WindowCaptureFrame Frame, IReadOnlyList<WindowTextWord> Words)? ReadText(

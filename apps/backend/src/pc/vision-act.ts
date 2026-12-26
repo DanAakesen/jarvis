@@ -1,28 +1,36 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
+import { isJevFailure, jevChoiceConfidenceThreshold } from '../core/jev.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import type { FoundryModelUsage } from '../core/usage.js';
 import type { ImageJsonModel } from '../vision/foundry-model.js';
-import { blockedMessage, interruptedInput, PcInputLedger, planKey, textKey, type PcInput } from './input-ledger.js';
+import { blockedMessage, interruptedInput, PcInputLedger, planKey, textKey, type PcClickIntent, type PcInput } from './input-ledger.js';
 import {
   afterInput,
   checkPcActGoal,
   irreversibleActionPattern,
   logStep,
+  noPcInput,
   notActed,
   observeForInput,
   readCapture,
   recheckMs,
+  screenLabels,
   sensitiveGoal,
+  settlePcAct,
   staleControl,
   UnconfirmedInput,
   validActed,
+  visibleChoices,
   wait,
   type PcActBridge,
   type PcActCapture,
   type PcActOperation,
   type PcActOptions,
+  type PcActPlanner,
   type PcActResult,
+  type PcActSnapshot,
+  type PcActText,
 } from './pc-act.js';
 
 const maxClicks = 8;
@@ -164,6 +172,7 @@ export function createPcPointModel(options: {
 
 export interface VisionActOptions {
   readonly model: PcPointModel;
+  readonly planner: PcActPlanner;
   /** False leaves this window to the ordinary planner; throws where this request may not click. */
   readonly beforeCapture?: (application: string) => boolean;
   /** Everything this turn already sent, so a repeated call does not press the same thing again. */
@@ -179,6 +188,50 @@ const named = (target: string): string => {
   const name = target.replace(/[^\p{L}\p{N} .,:'/+=%×÷−±√-]/gu, ' ').replace(/\s+/gu, ' ').trim();
   return name ? `"${name}"` : 'a control';
 };
+
+const disagreed = 'The requested control or number of presses did not match the proposed clicks, so Jarvis did not click.';
+
+async function decideClick(planner: PcActPlanner, request: string, snapshot: PcActSnapshot,
+  signal: AbortSignal): Promise<PcClickIntent> {
+  const choice = await planner.decide({ goal: request, ownerMessage: request, step: 1, previousActions: [], snapshot }, signal);
+  if (!choice || isJevFailure(choice) || !(choice.confidence >= jevChoiceConfidenceThreshold) ||
+      choice.operation !== 'click') throw new ToolRefusal(disagreed);
+  const element = choice.targetIndex === undefined ? undefined : snapshot.elements[choice.targetIndex];
+  const selected = element?.name;
+  if ((choice.targetIndex !== undefined && !selected) ||
+      (selected && choice.label && planKey(selected) !== planKey(choice.label))) throw new ToolRefusal(disagreed);
+  const duplicate = selected && snapshot.elements.some((item) => item !== element && planKey(item.name) === planKey(selected));
+  return { target: selected || choice.label, times: choice.times ?? 1, completes: choice.completes === true,
+    bounds: duplicate ? element?.bounds : undefined };
+}
+
+function checkIntent(intent: PcClickIntent, point: Extract<PcPoint, { kind: 'click' }>, frame: PcActText) {
+  const list = point.plan ?? [point.target];
+  const first = planKey(point.target);
+  const { bounds } = intent;
+  // A readable control needs an independent selection. A descriptive point alone can locate an unlabelled icon.
+  const matches = screenLabels(frame).filter(({ name }) => planKey(name) === first);
+  if ((!intent.target && matches.length) || (!bounds && matches.length > 1)) throw new ToolRefusal(disagreed);
+  const x = (point.x + 0.5) / frame.width;
+  const y = (point.y + 0.5) / frame.height;
+  if (bounds && (x < bounds.x || x >= bounds.x + bounds.width || y < bounds.y || y >= bounds.y + bounds.height))
+    throw new ToolRefusal(disagreed);
+  if ((intent.target && planKey(intent.target) !== first) ||
+      list.filter((name) => planKey(name) === first).length !== intent.times ||
+      (intent.completes && list.length !== intent.times)) throw new ToolRefusal(disagreed);
+}
+
+/** The OCR boxes and the point share one source picture, coordinate system and input snapshot. */
+function checkLocation(point: Extract<PcPoint, { kind: 'click' }>, text: PcActText) {
+  const { x, y } = point;
+  const labels = screenLabels(text);
+  const key = planKey(point.target);
+  const under = labels.filter((label) => x >= label.x && x < label.right && y >= label.y && y < label.bottom);
+  // An icon can have no text. Where there is a readable label, the point must agree with it.
+  if ((under.length || labels.some((label) => planKey(label.name) === key)) &&
+      (under.length !== 1 || planKey(under[0]!.name) !== key))
+    throw new ToolRefusal('The visible label and click position disagreed, so Jarvis did not click.');
+}
 
 /**
  * Clicks a request out in one window: a fresh picture, one point from the model, one click, and again. It never types,
@@ -203,10 +256,6 @@ export async function runVisionAct(
   const clicks: { readonly x: number; readonly y: number; readonly target: string }[] = [];
   // The picture the last click was chosen from.
   let pressedOn: string | undefined;
-  const settle = (result: PcActResult): PcActResult => !ledger.uncertain || result.status !== 'completed' ? result : {
-    ...result, status: 'unverified',
-    result: `${result.result} An earlier input of this request was not confirmed, so check the app.`,
-  };
   const clicked = (step: number, why: string, status: PcActResult['status']): PcActResult => ({
     status,
     steps: step,
@@ -219,11 +268,12 @@ export async function runVisionAct(
     ledger.seal();
     return clicked(step, why, 'unverified');
   };
-  const picture = async (bounded = deadline): Promise<PcActCapture | undefined> => {
-    const { application } = await observeForInput(bridge, bounded);
+  const picture = async (bounded = deadline) => {
+    const snapshot = await observeForInput(bridge, bounded);
+    const { application } = snapshot;
     if (options.beforeCapture?.(application) === false) return undefined;
-    const taken = readCapture(await bridge.capture!(bounded));
-    if (!taken || taken.application !== application) {
+    const taken = readCapture(await bridge.capture!(bounded, true));
+    if (!taken?.text || taken.application !== application) {
       taken?.image.fill(0);
       throw new ToolFailure('The foreground Windows window could not be safely captured.');
     }
@@ -232,7 +282,7 @@ export async function runVisionAct(
       taken.image.fill(0);
       throw new ToolRefusal(interruptedInput);
     }
-    return taken;
+    return { ...taken, text: taken.text, snapshot };
   };
   const digestOf = (frame: PcActCapture): string => createHash('sha256').update(frame.image).digest('hex');
   const wholeRequest = options.ownerMessage !== undefined;
@@ -246,7 +296,7 @@ export async function runVisionAct(
   // One read of the window, clicking nothing, may show that an unanswered click did land.
   const looksDone = async (): Promise<boolean> => {
     const bounded = AbortSignal.any([deadline, AbortSignal.timeout(recheckMs)]);
-    let frame: PcActCapture | undefined;
+    let frame: Awaited<ReturnType<typeof picture>>;
     try {
       await wait(settleMs, bounded);
       frame = await picture(bounded);
@@ -260,7 +310,7 @@ export async function runVisionAct(
 
   for (let step = 1; ; step += 1) {
     let operation: PcActOperation = 'blocked';
-    let frame: PcActCapture | undefined;
+    let frame: Awaited<ReturnType<typeof picture>>;
     try {
       if (clicks.length) await wait(settleMs, deadline);
       frame = await picture();
@@ -272,9 +322,10 @@ export async function runVisionAct(
       if (!frame) {
         return clicks.length ? unverified(step, 'Then another window was in front, so it stopped.') : undefined;
       }
-      const { snapshotId, application } = frame;
+      const { application } = frame;
       const digest = digestOf(frame);
       const unchanged = digest === pressedOn;
+      const { snapshotId, text } = frame;
       const point = await nextPoint(frame, deadline).catch((error: unknown) => {
         if (deadline.aborted || error instanceof ToolFailure) throw error;
         throw new ToolFailure('The vision model could not read the window, so nothing more was clicked.');
@@ -298,14 +349,9 @@ export async function runVisionAct(
             result: `Jarvis clicked nothing more. ${judged}`,
           };
         }
-        if (!clicks.length) {
-          return settle({
-            status: 'completed', steps: step, textEntered: false, submission: 'not_attempted',
-            result: 'The window already shows what was asked, so Jarvis clicked nothing.',
-          });
-        }
+        if (!clicks.length) return noPcInput(ledger, step);
         const judged = short ? `this part done ${short}` : 'the request done';
-        return settle(clicked(step, `From the window it judged ${judged}.`, 'completed'));
+        return settlePcAct(ledger, clicked(step, `From the window it judged ${judged}.`, 'completed'));
       }
       if (point.kind !== 'click') {
         if (clicks.length) {
@@ -313,11 +359,23 @@ export async function runVisionAct(
             ? 'The rest needs typing, keys or scrolling, which it did not do.'
             : 'It found nothing more to click safely, so it stopped.');
         }
-        if (point.kind === 'other') return undefined;
+        if (point.kind === 'other') {
+          if (ledger.awaitingPoint(goal)) throw new ToolRefusal(disagreed);
+          return undefined;
+        }
         throw new ToolRefusal('Jarvis could not find what to click for this in the window, so it clicked nothing. ' +
           'Say what to click as the window shows it.');
       }
       operation = 'click';
+      // Only a proposed click needs this decision. An initial "other" must not spend a planner step here.
+      if (!ledger.hasClicks && !ledger.sealed) {
+        ledger.expectPoint(goal, wholeRequest);
+        const choices = text.words.length ? visibleChoices(text) : frame.snapshot;
+        const intent = await ledger.clickIntent(goal, wholeRequest,
+          () => decideClick(options.planner, ownerMessage ?? goal, choices, deadline));
+        deadline.throwIfAborted();
+        checkIntent(intent, point, text);
+      }
       if (clicks.length >= maxClicks) return unverified(step, `It stopped after ${maxClicks} clicks.`);
       const { x, y, target, completes } = point;
       const last = clicks.at(-1);
@@ -350,6 +408,7 @@ export async function runVisionAct(
         pressedOn = digest;
       };
       const press = async (): Promise<void> => {
+        checkLocation(point, text);
         deadline.throwIfAborted();
         sent = true;
         const result = await bridge.actPoint!(
