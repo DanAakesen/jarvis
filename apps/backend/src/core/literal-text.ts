@@ -14,8 +14,9 @@ export interface LiteralTextRequest {
   readonly parse: (answers: Record<string, unknown>) => string | null;
 }
 
+/** `gate`, when given, is one more noul question that must hold before any words are returned. */
 export function buildLiteralTextRequest(
-  text: string, maxChoices: number, choiceThreshold: number, noulThreshold: number,
+  text: string, maxChoices: number, choiceThreshold: number, noulThreshold: number, gate?: string,
 ): LiteralTextRequest | null {
   const tokens = [...text.matchAll(tokenPattern)];
   if (tokens.length === 0 || tokens.length > maxTokens || maxChoices < 3) return null;
@@ -40,6 +41,7 @@ export function buildLiteralTextRequest(
       instructions: `Looking only at state.text, Dan asks to have words he gives verbatim typed into a new document. Is state.tokens[${index}] (${JSON.stringify(token[0])}) one of those words or their punctuation? Choose none for the words that ask for it, that name the app or a line, and for punctuation that only separates his request from them.`,
       criteria,
     }])),
+    ...(gate ? { literal_only_write: { type: 'noul', instructions: gate } } : {}),
   };
   const parse = (answers: Record<string, unknown>): string | null => {
     const given = (key: string): string | undefined => {
@@ -48,10 +50,11 @@ export function buildLiteralTextRequest(
           value.confidence >= choiceThreshold && value.confidence <= 1
         ? value.choice : undefined;
     };
-    const order = answers.literal_in_order as { type?: unknown; noul?: unknown } | null | undefined;
-    if (order?.type !== 'noul' || typeof order.noul !== 'number' || !(order.noul >= noulThreshold && order.noul <= 1)) {
-      return null;
-    }
+    const holds = (key: string): boolean => {
+      const value = answers[key] as { type?: unknown; noul?: unknown } | null | undefined;
+      return value?.type === 'noul' && typeof value.noul === 'number' && value.noul >= noulThreshold && value.noul <= 1;
+    };
+    if (!holds('literal_in_order') || (gate && !holds('literal_only_write'))) return null;
     const spans: { start: number; end: number }[] = [];
     let open = false;
     for (const [index, token] of tokens.entries()) {

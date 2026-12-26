@@ -10,6 +10,9 @@ import { windowsTurn } from '../core/windows-origin.js';
 import { FakePc } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { pcToolRoutes } from './action-registry.js';
 import { createPcModule, PcDispatcher, pcTurn, pcUsedWindow, type LegacyPcHost, type PcTurn, type PcWindowUse } from './pc-tools.js';
+import { createFoundryScreenVisionModel } from '../vision/foundry-model.js';
+import { maxGoalLength } from './pc-act.js';
+import { createPcPointModel, readPoint, type PcPoint, type PcPointModel } from './vision-act.js';
 
 const logger = { info: () => undefined };
 const live = () => new AbortController().signal;
@@ -401,6 +404,7 @@ describe('codex_prompt', () => {
 describe('follow-on input of the same request', () => {
   const moved = 'Jarvis could not confirm that the window this request opened is in front, so it stopped. Switch to it with pc_open and check it before continuing.';
   const appMoved = (app: string) => `Jarvis could not confirm that the window this request opened is in front, so it stopped. pc_open target window with value "${app}" returns to that same window; check it before continuing.`;
+  const lost = 'Jarvis could not confirm that the window this task started in is in front, so it stopped. Check it before continuing.';
   const goal = { goal: 'Type "milk" into the note' };
   const notepad = { target: 'app', value: 'Notepad' };
   const noteField = () => ({ snapshotId: randomUUID(), application: 'Notepad', elements: [{ index: 0, role: 'edit', name: 'Note' }] });
@@ -503,35 +507,42 @@ describe('follow-on input of the same request', () => {
     expect((await acting).message).toBe(moved);
   });
 
-  it('rechecks and captures that window, and enters nothing once it has left the front', async () => {
+  it('rechecks and captures that window, and ends the request once it has left the front', async () => {
     const { app, run, sent, lastArguments } = setup();
     const windowId = randomUUID();
-    const opening = run('101', 'pc_open', { target: 'window', value: 'Notes' });
-    await sent(1);
-    app.answer({ type: 'result', result: { activated: true, windowId } });
-    // A window switch also reads what is in front, to know whether it shows Chrome tabs.
-    await sent(2);
-    app.answer({ type: 'result', result: { title: 'Notes', windowId } });
-    await opening;
+    const open = async (turn: string, count: number) => {
+      const opening = run(turn, 'pc_open', { target: 'window', value: 'Notes' });
+      await sent(count);
+      app.answer({ type: 'result', result: { activated: true, windowId } });
+      // A window switch also reads what is in front, to know whether it shows Chrome tabs.
+      await sent(count + 1);
+      app.answer({ type: 'result', result: { title: 'Notes', windowId } });
+      await opening;
+    };
+    await open('101', 1);
     const typing = rejection(run('101', 'pc_act', goal));
     await sent(3);
     app.answer({ type: 'result', result: noteField() });
     await sent(4);
     expect(lastArguments()).toEqual({ windowId });
     app.answer({ type: 'error', error: 'not_found' });
-    expect((await typing).message).toBe(moved);
+    expect((await typing).message).toBe(lost);
+    // It was read and then gave way, so nothing more is sent for this request.
+    await rejection(run('101', 'pc_act', goal));
+    expect(commands(app.frames)).toHaveLength(4);
 
     // A sparse tree takes the picture path, which names the same window.
-    const looking = rejection(run('101', 'pc_act', goal));
-    await sent(5);
-    app.answer({ type: 'result', result: { ...noteField(), elements: [] } });
-    await sent(6);
-    app.answer({ type: 'result', result: noteField() });
+    await open('102', 5);
+    const looking = rejection(run('102', 'pc_act', goal));
     await sent(7);
+    app.answer({ type: 'result', result: { ...noteField(), elements: [] } });
+    await sent(8);
+    app.answer({ type: 'result', result: noteField() });
+    await sent(9);
     expect(commands(app.frames).at(-1)).toBe('window_capture');
     expect(lastArguments()).toEqual({ windowId });
     app.answer({ type: 'error', error: 'not_found' });
-    expect((await looking).message).toBe(moved);
+    expect((await looking).message).toBe(lost);
     expect(commands(app.frames)).not.toContain('uia_act');
   });
 
@@ -802,6 +813,10 @@ describe('a pc_act run keeps to the window it started in', () => {
       tab: undefined as string | undefined,
       // Chrome had shown no window when the page was opened; or an app open left it in the background.
       noWindow: false, background: false,
+      // How the PC refuses a switch asked from the Jarvis window.
+      fromRefusal: undefined as 'taken' | 'not_allowed' | undefined,
+      // Runs as an input reaches the PC, which then refuses it as stale, as the real host does once the window changed.
+      staleInput: undefined as (() => void) | undefined,
     };
     const after: { snapshot?: () => void; input?: () => void; wait?: () => void; decide?: () => void; focus?: () => void } = {};
     const lateReceipts: (() => void)[] = [];
@@ -827,7 +842,7 @@ describe('a pc_act run keeps to the window it started in', () => {
       const named = front.tab ? { tab: front.tab } : {};
       if (command === 'focus_window') {
         focused.push(args);
-        after.focus?.();
+        if (!('from' in args && front.fromRefusal)) after.focus?.();
         return { activated: true, windowId: args.windowId ?? front.windowId, ...named };
       }
       if (command === 'open_app') {
@@ -855,13 +870,20 @@ describe('a pc_act run keeps to the window it started in', () => {
         id: string; command: string; arguments: { offset?: number; action?: string; windowId?: string };
       };
       const send = () => {
+        if (command === 'uia_act' && front.staleInput) {
+          front.staleInput();
+          channel.receipt('owner', session, id, { type: 'error', error: 'stale' });
+          return;
+        }
         const result = answer(command, args);
         // Opt in: as the real host does, refuse a read bound to a window that is not in front.
         const elsewhere = front.bindsReads && !!args.windowId && args.windowId !== front.windowId;
         const hidden = command === 'uia_snapshot' && (front.unreadable || elsewhere);
+        const refused = command !== 'focus_window' ? undefined
+          : front.refusesFocus ? 'not_found' : 'from' in args ? front.fromRefusal : undefined;
         channel.receipt('owner', session, id,
-          hidden || (front.refusesFocus && command === 'focus_window')
-            ? { type: 'error', error: 'not_found' }
+          hidden || refused
+            ? { type: 'error', error: refused ?? 'not_found' }
             : { type: 'result', result });
       };
       if (front.holdsFocus && command === 'focus_window') lateReceipts.push(send);
@@ -913,14 +935,35 @@ describe('a pc_act run keeps to the window it started in', () => {
 
     it.each(['Jarvis', 'Jarvis Widget', 'Jarvis — Windows widget'])(
       'raises the window this request opened from "%s" and clicks there', async (title) => {
-        const { pc, target, show, act } = await openedBehindJarvis('click', 'done');
+        const { pc, target, jarvis, show, act } = await openedBehindJarvis('click', 'done');
         show(title, 'Jarvis');
 
         expect(await act()).toMatchObject({ status: 'completed' });
 
-        expect(pc.focused).toEqual([{ windowId: target }]);
+        expect(pc.focused).toEqual([{ windowId: target, from: jarvis }]);
         expect(pc.inputs()).toBe(1);
       });
+
+    it('takes nothing back once Dan has moved on from Jarvis', async () => {
+      const { pc, show, act } = await openedBehindJarvis('click', 'done');
+      show('Jarvis', 'Jarvis');
+      pc.front.fromRefusal = 'taken';
+
+      expect((await rejection(act())).message).toContain('moved to another window');
+
+      expect(pc.inputs()).toBe(0);
+    });
+
+    it('raises the window on a PC app that cannot say where it was asked from', async () => {
+      const { pc, target, jarvis, show, act } = await openedBehindJarvis('click', 'done');
+      show('Jarvis', 'Jarvis');
+      pc.front.fromRefusal = 'not_allowed';
+
+      expect(await act()).toMatchObject({ status: 'completed' });
+
+      expect(pc.focused).toEqual([{ windowId: target, from: jarvis }, { windowId: target }]);
+      expect(pc.inputs()).toBe(1);
+    });
 
     it.each([
       ['another app', 'Calculator', 'calculator'],
@@ -940,14 +983,14 @@ describe('a pc_act run keeps to the window it started in', () => {
       ['the window has closed', (pc) => { pc.front.refusesFocus = true; }],
       ['another window wins the race', (pc, show) => { pc.after.focus = () => { show('Mail', 'mail', randomUUID()); }; }],
     ])('types nothing when %s', async (_case, spoil) => {
-      const { pc, target, show, act } = await openedBehindJarvis('click', 'done');
+      const { pc, target, jarvis, show, act } = await openedBehindJarvis('click', 'done');
       spoil(pc, show);
 
       const refused = await rejection(act());
 
       expect(refused.message).toContain('could not confirm');
       expect(refused).not.toHaveProperty('outcomeUnknown', true);
-      expect(pc.focused).toEqual([{ windowId: target }]);
+      expect(pc.focused).toEqual([{ windowId: target, from: jarvis }]);
       expect(pc.inputs()).toBe(0);
     });
 
@@ -998,6 +1041,20 @@ describe('a pc_act run keeps to the window it started in', () => {
       expect(pc.focused).toEqual([]);
       expect(pc.inputs()).toBe(0);
     });
+  });
+
+  it('brings no window back after another one took a run whose press the PC refused as stale', async () => {
+    const pc = scripted('click', 'done');
+    const target = randomUUID();
+    Object.assign(pc.front, { windowId: target, bindsReads: true });
+    await pc.named();
+    pc.front.staleInput = () => { pc.front.windowId = randomUUID(); };
+
+    await rejection(pc.run());
+    await rejection(pc.call('pc_open', { target: 'window', value: target }));
+
+    expect(pc.focused).toEqual([]);
+    expect(pc.inputs()).toBe(0);
   });
 
   it.each<[string, Partial<ReturnType<typeof scripted>['front']>, PcWindowUse['document']]>([
@@ -1196,7 +1253,7 @@ describe('a pc_act run keeps to the window it started in', () => {
     expect(turn.used).toEqual({ windowId, document });
 
     const followUp: PcTurn = { target: { windowId, document, carried: true } };
-    expect(await pcTurn.run(followUp, () => pc.call('pc_act', { goal: 'Type "hello"' })))
+    expect(await pcTurn.run(followUp, () => pc.call('pc_act', { goal: 'Type "hello"' }, live(), '302')))
       .toMatchObject({ status: 'completed' });
     expect(pc.inputs()).toBe(2);
   });
@@ -1454,8 +1511,8 @@ describe('a pc_act run keeps to the window it started in', () => {
 
   it.each([
     ['raises it', false, 2],
-    ['cannot raise it', true, 1],
-  ])('returns to the opened window by its id when a sibling took the front and the PC %s', async (_case, refuses, sent) => {
+    ['cannot raise it', true, 0],
+  ])('returns to the opened window by its id when a sibling is in front before anything was read and the PC %s', async (_case, refuses, sent) => {
     const pc = scripted('click', 'type', 'done');
     const opened = randomUUID();
     const sibling = randomUUID();
@@ -1464,11 +1521,11 @@ describe('a pc_act run keeps to the window it started in', () => {
     const turn: PcTurn = {};
     const use = (name: string, input: unknown) => pcTurn.run(turn, () => pc.call(name, input));
     await use('pc_open', { target: 'app', value: 'Notepad' });
-    // The first input leaves a second, equally named window in front.
-    pc.after.input = () => { pc.front.windowId = sibling; delete pc.after.input; };
+    // A second, equally named window takes the front before the first look.
+    pc.front.windowId = sibling;
     const stopped = await rejection(use('pc_act', { goal: 'Type "hello" in a new tab' }));
     expect(stopped.message).toContain('value "Notepad" returns to that same window');
-    expect(pc.inputs()).toBe(1);
+    expect(pc.inputs()).toBe(0);
 
     pc.front.refusesFocus = refuses;
     if (!refuses) pc.after.focus = () => { pc.front.windowId = opened; };
@@ -1484,6 +1541,25 @@ describe('a pc_act run keeps to the window it started in', () => {
     if (refuses) await rejection(retry);
     else expect(await retry).toMatchObject({ status: 'completed' });
     expect(pc.inputs()).toBe(sent);
+  });
+
+  it('ends the request when a sibling takes the front after a press, and returns to neither', async () => {
+    const pc = scripted('click', 'type', 'done');
+    const opened = randomUUID();
+    Object.assign(pc.front, { windowId: opened, bindsReads: true });
+    await pc.named();
+    const turn: PcTurn = {};
+    const use = (name: string, input: unknown) => pcTurn.run(turn, () => pc.call(name, input));
+    await use('pc_open', { target: 'app', value: 'Notepad' });
+    pc.after.input = () => { pc.front.windowId = randomUUID(); delete pc.after.input; };
+    const stopped = await rejection(use('pc_act', { goal: 'Type "hello" in a new tab' }));
+    expect(stopped.message).toContain('window this task started in');
+    expect(stopped.message).toContain('already sent');
+
+    await rejection(use('pc_open', { target: 'window', value: 'Notepad' }));
+    await rejection(use('pc_act', { goal: 'Type "hello"' }));
+    expect(pc.focused).toEqual([]);
+    expect(pc.inputs()).toBe(1);
   });
 
   it('types nothing after a switch to another window than the opened one is refused', async () => {
@@ -1536,7 +1612,7 @@ describe('a pc_act run keeps to the window it started in', () => {
     await pc.named();
     const used: PcWindowUse = {};
 
-    expect(await pcUsedWindow.run(used, pc.run)).toMatchObject({ status: 'completed' });
+    expect(await pcUsedWindow.run(used, pc.run)).toMatchObject({ status: 'unverified', submission: 'not_attempted' });
     expect(used).toEqual({ windowId, document: { title: 'Notes' } });
   });
 
@@ -1559,7 +1635,8 @@ describe('a pc_act run keeps to the window it started in', () => {
 
     if (when === 'before') change(pc.front);
     else pc.after.decide = () => change(pc.front);
-    const followUp = pcTurn.run({ target: { windowId, document: used.document!, carried: true } }, pc.run);
+    const followUp = pcTurn.run({ target: { windowId, document: used.document!, carried: true } },
+      () => pc.call('pc_act', { goal: 'Click the note' }, live(), '302'));
 
     if (proceeds) {
       expect(await followUp).toMatchObject({ status: 'completed' });
@@ -1621,7 +1698,7 @@ describe('a pc_act run keeps to the window it started in', () => {
   });
 
   it('keeps going in Chrome without a window id while only one tab can be the one in front', async () => {
-    const pc = scripted('click', 'click', 'done');
+    const pc = scripted('click', 'scroll_down', 'done');
     pc.front.application = 'chrome';
     await pc.named();
 
@@ -1630,7 +1707,7 @@ describe('a pc_act run keeps to the window it started in', () => {
   });
 
   it('sends one input in Chrome when another tab could be the one in front', async () => {
-    const pc = scripted('click', 'click', 'done');
+    const pc = scripted('click', 'scroll_down', 'done');
     Object.assign(pc.front, { application: 'chrome', tabs: ['tab-1', 'tab-2'] });
     await pc.named();
 
@@ -1641,7 +1718,7 @@ describe('a pc_act run keeps to the window it started in', () => {
   });
 
   it('keeps an older PC app going through Chrome steps, since none of its answers can show the tab', async () => {
-    const pc = scripted('click', 'click', 'done');
+    const pc = scripted('click', 'scroll_down', 'done');
     Object.assign(pc.front, { application: 'chrome', tabs: ['tab-1', 'tab-2'] });
 
     expect(await pc.run()).toMatchObject({ status: 'completed' });
@@ -1671,7 +1748,7 @@ describe('a pc_act run keeps to the window it started in', () => {
   });
 
   it('holds a window that gets its id before anything was sent', async () => {
-    const pc = scripted('wait', 'click', 'click', 'done');
+    const pc = scripted('wait', 'click', 'scroll_down', 'done');
     pc.after.wait = () => { pc.front.windowId = randomUUID(); };
 
     expect(await pc.run()).toMatchObject({ status: 'completed' });
@@ -1820,6 +1897,20 @@ describe('what pc_act and codex_prompt can say about typing and sending', () => 
     expect(await rejection(act([]))).toBeInstanceOf(ToolRefusal);
   });
 
+  it('sends no key afterwards for a Codex prompt it left unsent', async () => {
+    const channel = new DesktopPcChannel();
+    const pc = new FakePc(channel);
+    pc.attach();
+    const steps: object[] = [type(), done, enter, done];
+    const { tools } = createPcModule({ desktop: channel, pcActPlanner: { decide: async () => steps.shift() } as never });
+    const execute = (name: string, input: unknown) => withConfirmationTurn('201', async () =>
+      tools.find((entry) => entry.name === name)!.execute(input, request, live()));
+
+    await rejection(execute('codex_prompt', { prompt: 'hello' }));
+    await rejection(execute('pc_act', { goal: 'Press Enter' }));
+    expect(pc.commands.filter((entry) => entry.command === 'uia_act')).toHaveLength(1);
+  });
+
   it('does not report a Codex prompt as sent when nothing was pressed after typing it', async () => {
     expect(await rejection(prompt([type(), done]))).toMatchObject({
       outcomeUnknown: true, message: expect.stringContaining('it was not sent'),
@@ -1828,5 +1919,1186 @@ describe('what pc_act and codex_prompt can say about typing and sending', () => 
     expect(await prompt([type(), enter, done])).toMatchObject({
       status: 'unverified', submission: 'unverified', result: expect.stringContaining('cannot verify that Codex received it'),
     });
+  });
+});
+
+describe('pc_act keeps the text in Notepad unless Dan asked to replace it', () => {
+  const set = (text: string) => ({ intent: { kind: 'text' }, operation: 'type', confidence: 1, targetIndex: 0, text });
+  const atCursor = (text: string) => ({ operation: 'type_focused', confidence: 1, text });
+  const done = { operation: 'done', confidence: 1 };
+
+  /** Notepad on a PC app that sets `type` over what is there only when told to, as old (`confirmed`) and new ones do. */
+  async function notepad(text: string, steps: object[], input: unknown, confirm = false, replacement?: string) {
+    const channel = new DesktopPcChannel();
+    const session = randomUUID();
+    const editor = { text };
+    const sent: Record<string, unknown>[] = [];
+    const approvals: string[] = [];
+    channel.connect('owner', session, (frame) => {
+      if (frame.event !== 'pc-command') return true;
+      const { id, command, arguments: args } = frame.data as {
+        id: string; command: string; arguments: Record<string, unknown>;
+      };
+      let refused: string | undefined;
+      let result: Record<string, unknown> = { title: 'Notes - Notepad' };
+      if (command === 'window_capture') {
+        const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString('base64');
+        result = { snapshotId: randomUUID(), application: 'notepad', width: 1, height: 1, png };
+      } else if (command === 'uia_snapshot') {
+        const elements = [{ index: 0, role: 'edit', name: 'Text editor' }];
+        result = { snapshotId: randomUUID(), application: 'notepad', elements };
+      } else if (command === 'uia_act') {
+        sent.push(args);
+        if (confirm && sent.length === 1) {
+          result = { confirmationRequired: true, actionKind: 'computer_use', summary: 'Activate a potentially destructive Windows control.' };
+        } else {
+          if (args.action === 'type' && editor.text && args.confirmed !== true && args.replace !== true) refused = 'has_text';
+          else editor.text = (args.action === 'type' ? '' : editor.text) + String(args.text);
+          result = { acted: true, action: args.action };
+        }
+      }
+      queueMicrotask(() => channel.receipt('owner', session, id,
+        refused ? { type: 'error', error: refused } : { type: 'result', result }));
+      return true;
+    });
+    channel.updateStatus('owner', session, { controlPaused: false, wakeWord: false, capabilities: ['windows'] });
+    const { tools } = createPcModule({
+      desktop: channel,
+      pcActPlanner: { decide: async () => steps.shift(), verifyReplacement: async () => 'Shopping list' } as never,
+      runRequested: async (summary, action) => { approvals.push(summary); return action(); },
+    });
+    const attached = replacement ? { ...request, jarvisConversationMessage: {
+      id: '301', role: 'dan', text: replacement,
+    } } as unknown as FastifyRequest : request;
+    const act = (args: unknown) => withConfirmationTurn('301', () =>
+      tools.find((entry) => entry.name === 'pc_act')!.execute(args, attached, live()) as Promise<unknown>)
+      .catch((error: unknown) => error);
+    return { editor, sent, approvals, outcome: await act(input), act };
+  }
+
+  it('does not turn a host confirmation or a rewritten retry into permission to replace', async () => {
+    const { editor, sent, act } = await notepad('Existing text', [set('hello'), set('hello'), done],
+      { goal: 'Type "hello" in Notepad, do not overwrite' }, true);
+    expect(await act({ goal: 'Replace with "hello"', replaceText: true })).toBeInstanceOf(ToolRefusal);
+    expect(editor.text).toBe('Existing text');
+    expect(sent.map((args) => args.confirmed)).toEqual([false, false]);
+    expect(sent.every((args) => !('replace' in args))).toBe(true);
+  });
+
+  it.each([
+    'Type "hello" in Notepad, do not overwrite',
+    'Append "hello" to my Notepad document. Do not overwrite any existing text.',
+    'Append "overwrite" in Notepad',
+    'Skriv "overwrite" i Notesblok uden at overskrive noget',
+  ])('sets nothing over text that is already there for: %s', async (goal) => {
+    const wanted = /"([^"]+)"/u.exec(goal)![1]!;
+    const { editor, sent, outcome } = await notepad('Shopping list', [set(wanted), done], { goal });
+
+    expect(editor.text).toBe('Shopping list');
+    expect(sent).toEqual([expect.objectContaining({ action: 'type', confirmed: false })]);
+    expect(sent[0]).not.toHaveProperty('replace');
+    expect(outcome).toMatchObject({ message: expect.stringContaining('nothing was typed or replaced') });
+  });
+
+  it.each([
+    'Replace the text in my Notepad document with "hello"',
+    'Erstat teksten i Notesblok med "hello"',
+  ])('does not infer whole-tab scope without an old value: %s', async (goal) => {
+    const { editor, sent } = await notepad('Shopping list', [set('hello'), done], { goal, replaceText: true }, false, goal);
+    expect(editor.text).toBe('Shopping list');
+    expect(sent).toHaveLength(0);
+  });
+
+  it.each([
+    'Replace "Shopping list" in my Notepad document with "hello"',
+    'Erstat "Shopping list" i Notesblok med "hello"',
+  ])('sets new text over the old only when replacing is asked for: %s', async (goal) => {
+    const { editor, sent, approvals, outcome } =
+      await notepad('Shopping list', [set('hello'), done], { goal, replaceText: true }, false, goal);
+
+    expect(outcome).toMatchObject({ status: 'completed', textEntered: true });
+    expect(editor.text).toBe('hello');
+    expect(sent).toEqual([expect.objectContaining({ action: 'type', confirmed: true, replace: true })]);
+    expect(approvals).toHaveLength(1);
+  });
+
+  it('adds text at the cursor, or writes into an empty tab, without any replacing', async () => {
+    const goal = 'Append "hello" to my Notepad document. Do not overwrite any existing text.';
+    const appended = await notepad('Shopping list ', [atCursor('hello'), done], { goal });
+    const fresh = await notepad('', [set('overwrite'), done], { goal: 'Write "overwrite" in the new tab' });
+
+    expect(appended.editor.text).toBe('Shopping list hello');
+    expect(fresh.editor.text).toBe('overwrite');
+    expect([...appended.sent, ...fresh.sent].filter((args) => 'replace' in args || args.confirmed === true)).toEqual([]);
+  });
+
+  it('takes replaceText only as a yes or no', async () => {
+    const { sent, outcome } = await notepad('', [set('hello'), done], { goal: 'Type "hello"', replaceText: 'yes' });
+
+    expect(outcome).toBeInstanceOf(ToolRefusal);
+    expect(sent).toEqual([]);
+  });
+});
+
+describe('pc_act clicking from pictures of the window', () => {
+  // The last byte says how often the window has redrawn, so each test sees which picture was asked about.
+  const picture = (view: number) => Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, view]).toString('base64');
+  const point = (x: number, y: number, target: string, step = 1) =>
+    ({ kind: 'click' as const, x, y, target, step });
+  const finished: PcPoint = { kind: 'done' };
+
+  function start(points: PcPoint[], extra: Partial<Parameters<typeof createPcModule>[0]> = {}, said?: string) {
+    // What Dan himself wrote for turn 401, which Chat attaches to every tool call of it.
+    const heard = said === undefined ? request
+      : { ...request, jarvisConversationMessage: { id: '401', role: 'dan', text: said } } as unknown as FastifyRequest;
+    const target = randomUUID();
+    const jarvis = randomUUID();
+    const calculator = { windowId: target, title: 'Calculator', application: 'applicationframehost' };
+    const front = { ...calculator };
+    let view = 0;
+    const pc = {
+      onClick: () => { view += 1; }, onCapture: () => {}, onAsk: () => {}, stale: false, failed: false,
+      onSend: (command: string) => { void command; },
+      // The PC app's count of Dan's own mouse and keyboard input, which what Jarvis sends never adds to.
+      userInput: 1000,
+      reportInput: true,
+      labels: [] as [string, number, number][],
+      textSnapshot: '', tabs: 0,
+      elements: [] as { index: number; role: string; name: string }[],
+    };
+    const sent: { command: string; args: Record<string, unknown> }[] = [];
+    const performed: string[] = [];
+    const taken: string[] = [];
+    const snapshots = new Map<string, { view: number; tabs: number }>();
+    const respond = (command: string, args: Record<string, unknown>): Record<string, unknown> | string => {
+      if (command === 'uia_act') return { acted: true, action: args.action ?? 'click' };
+      if (command === 'media') return { controlled: true, action: args.action };
+      if (command === 'window_text') return 'not_allowed';
+      if (command === 'active_window') return { title: front.title, windowId: front.windowId };
+      if (command === 'previous_window') return { windowId: target, application: calculator.application };
+      if (command === 'focus_window') {
+        Object.assign(front, calculator);
+        return { activated: true, windowId: target };
+      }
+      if (command === 'click_point') {
+        const snapshot = snapshots.get(String(args.snapshotId));
+        if (pc.stale || (snapshot && (snapshot.view !== view || snapshot.tabs !== pc.tabs))) return 'stale';
+        pc.onClick();
+        // The desktop host also answers `failed` when something broke after the click went out.
+        return pc.failed ? 'failed' : { acted: true, action: 'click' };
+      }
+      if (args.windowId && args.windowId !== front.windowId) return 'not_found';
+      if (command === 'uia_snapshot') {
+        return { snapshotId: randomUUID(), application: front.application, elements: pc.elements };
+      }
+      pc.onCapture();
+      taken.push(randomUUID());
+      pc.textSnapshot = taken.at(-1)!;
+      if (args.withText) snapshots.set(pc.textSnapshot, { view, tabs: pc.tabs });
+      return { snapshotId: pc.textSnapshot, application: front.application, width: 100, height: 80, png: picture(view),
+        ...(args.withText ? { ocr: 'complete', words: pc.labels.map(([text, x, y], line) => ({
+          text, x: x - 5, y: y - 5, width: 10, height: 10, line,
+        })) } : {}) };
+    };
+    const channel = new DesktopPcChannel();
+    const session = randomUUID();
+    const client = randomUUID();
+    channel.connect('owner', session, (frame) => {
+      if (frame.event !== 'pc-command') return true;
+      const { id, command, arguments: args, userInput, inputSince } = frame.data as {
+        id: string; command: string; arguments: Record<string, unknown>; userInput?: boolean; inputSince?: number;
+      };
+      sent.push({ command, args });
+      queueMicrotask(() => {
+        pc.onSend(command);
+        // As the PC app does: the count is read first, and a command sent against an older one is refused.
+        const counted = pc.userInput;
+        const result = inputSince !== undefined && inputSince !== counted ? 'user_input' : respond(command, args);
+        if (typeof result !== 'string') performed.push(command);
+        channel.receipt('owner', session, id, {
+          ...(typeof result === 'string' ? { type: 'error', error: result } : { type: 'result', result }),
+          ...(userInput && pc.reportInput ? { userInput: counted } : {}),
+        });
+      });
+      return true;
+    }, client);
+    channel.updateStatus('owner', session, {
+      controlPaused: false, wakeWord: false, capabilities: ['apps', 'windows', 'media'],
+    });
+
+    const asked: { goal: string; view: number; clicked: readonly string[] }[] = [];
+    const listed: Parameters<PcPointModel['next']>[0]['plan'][] = [];
+    const model: PcPointModel = {
+      next: async ({ goal, image, clicked, plan }) => {
+        asked.push({ goal, view: image[8]!, clicked: [...clicked] });
+        listed.push(plan);
+        pc.onAsk();
+        return points.shift()!;
+      },
+    };
+    // Independent decisions for the scripted window. No proposal or goal feeds this queue.
+    const decisions: { label?: string; times?: number; completes?: boolean }[] = [];
+    const decide = vi.fn(async () => ({ intent: { kind: 'description' }, operation: 'click', confidence: 1, ...decisions.shift() }));
+    const { tools } = createPcModule({ desktop: channel, pcActPlanner: { decide } as never, pcPointModel: model, ...extra });
+    const act = (goal = 'Click five then equals', turn = '401', signal = live()) => withConfirmationTurn(turn, () =>
+      tools.find((tool) => tool.name === 'pc_act')!.execute({ goal }, turn === '401' ? heard : {
+        ...request, jarvisConversationMessage: { id: turn, role: 'dan', text: goal },
+      } as unknown as FastifyRequest, signal) as Promise<unknown>);
+    const fromJarvis = (turn?: string, goal?: string) => {
+      Object.assign(front, { windowId: jarvis, title: 'Jarvis', application: 'jarvis' });
+      return windowsTurn.run({ ownerId: 'owner', clientId: client, surface: 'desktop' }, () => act(goal, turn));
+    };
+    const tool = (name: string, input: unknown, turn = '401') => withConfirmationTurn(turn, () =>
+      tools.find((entry) => entry.name === name)!.execute(input, heard, live()) as Promise<unknown>);
+    const of = (command: string) => sent.filter((entry) => entry.command === command).map((entry) => entry.args);
+    /** A call of one Chat turn from the Windows app. */
+    const fromWindows = <T>(turn: PcTurn, run: () => Promise<T>) => windowsTurn.run(
+      { ownerId: 'owner', clientId: client, surface: 'desktop' }, () => pcTurn.run(turn, run));
+    return { act, fromJarvis, fromWindows, tool, front, pc, asked, listed, taken, sent, performed, of, decide, target, jarvis, decisions };
+  }
+
+  it.each(['same', 'different'])('serializes the final owner correction once with a %s tool goal', async mode => {
+    const correction = 'Actually, do not click 3. Click "7" instead.';
+    const owner = 'Click 3.'.padEnd(maxGoalLength - correction.length, ' ') + correction;
+    const texts: string[] = [];
+    const model = createFoundryScreenVisionModel('https://test.services.ai.azure.com/api/projects/test',
+      async () => 'fake', async (_, init) => {
+        const body = JSON.parse(String(init?.body));
+        texts.push(body.messages[1].content[0].text);
+        return Response.json({
+          choices: [{ finish_reason: 'stop', message: { content: '{"done":true}' } }],
+          usage: { prompt_tokens: 1, completion_tokens: 1 },
+        });
+      });
+    const pcPointModel = createPcPointModel({ model, deployment: 'fake', recordUsage: async () => {} });
+    const h = start([], { pcPointModel }, owner);
+    await h.act(mode === 'same' ? owner : 'Click 3.');
+    expect(texts).toHaveLength(1);
+    expect(texts[0]!.split(JSON.stringify(owner))).toHaveLength(2);
+    expect(h.decide).not.toHaveBeenCalled();
+    expect(h.of('click_point')).toHaveLength(0);
+  });
+
+  function labelled(label: string, points: PcPoint[], said?: string, extra: Partial<Parameters<typeof createPcModule>[0]> = {}) {
+    const h = start(points, extra, said);
+    h.pc.labels = [[label, 10, 20]];
+    h.decisions.push({ label });
+    return h;
+  }
+
+  function triangle(points: PcPoint[], x: number, y: number) {
+    return start(points, { pcActVisionModel: { locateElements: async () => [{
+      index: 0, name: 'green triangle', role: 'button',
+      bounds: { x: (x - 3) / 100, y: (y - 3) / 80, width: 0.06, height: 0.075 },
+    }] } }, 'Select the green triangle');
+  }
+
+  type PicturePc = ReturnType<typeof start>['pc'];
+  const sevenThenThree = (): PcPoint[] => [{ ...point(10, 20, '7'), plan: ['7', '3'] }, point(40, 20, '3', 2), finished];
+
+  function twoKeys(points: PcPoint[]) {
+    const h = start(points, {}, 'Press 7 then 3');
+    h.pc.labels = [['7', 10, 20], ['3', 40, 20]];
+    h.decisions.push({ label: '7', completes: false }, { label: '3', completes: true }, { label: '3', completes: true });
+    return h;
+  }
+
+  const sevens = 'klik på 7';
+  const repeated = 'tryk på 3 syv gange';
+  const threes = (): PcPoint[] => [
+    ...Array.from({ length: 7 }, (_, i) => ({ ...point(40, 20, '3', i + 1),
+      ...(i === 0 ? { plan: Array<string>(7).fill('3') } : {}), completes: i === 6 })),
+    finished,
+  ];
+  function keypad(said: string, points: PcPoint[], targetIndex = 0, times = 1) {
+    const decide = vi.fn(async () => ({ intent: { kind: 'named' as const }, operation: 'click' as const, confidence: 1, targetIndex, times, completes: true as const }));
+    const h = start(points, { pcActPlanner: { decide } }, said);
+    h.pc.labels = [['7', 10, 20], ['3', 40, 20]];
+    return { ...h, decide };
+  }
+
+  it.each([
+    ['the wrong first list', threes()],
+    ['the right label on the wrong key', [point(40, 20, '7'), finished]],
+    ['the right key too many times', [{ ...point(10, 20, '7'), plan: ['7', '7'] }, point(10, 20, '7', 2), finished]],
+  ] as const)('rejects %s before the first input', async (_, points) => {
+    const { act, of } = keypad(sevens, [...points]);
+    const receipt = await act(sevens).catch((error: unknown) => error);
+    expect(of('click_point')).toHaveLength(0);
+    expect(receipt).toBeInstanceOf(ToolRefusal);
+  });
+
+  it('does not confirm a press from an immediate done', async () => {
+    const { act, of } = keypad(sevens, [finished]);
+    expect(await act(sevens)).toMatchObject({ status: 'unverified', submission: 'not_attempted' });
+    expect(of('click_point')).toHaveLength(0);
+  });
+
+  it('refuses another route after a bad first point without buying a different decision', async () => {
+    const { act, pc, of, decide } = keypad(sevens, [point(40, 20, '7'), { kind: 'other' }]);
+    pc.elements = [{ index: 0, role: 'button', name: '3' }];
+    await rejection(act(sevens));
+    await rejection(act('Click 3 by control instead'));
+    expect(decide).toHaveBeenCalledTimes(1);
+    expect([...of('uia_act'), ...of('click_point')]).toEqual([]);
+  });
+
+  it('can locate a corrected point on a retry without changing the original intent', async () => {
+    const { act, of, decide, taken } = keypad(sevens, [point(40, 20, '7'), point(10, 20, '7'), finished]);
+    await rejection(act(sevens));
+    expect(await act('Press the key')).toMatchObject({ status: 'completed' });
+    expect(decide).toHaveBeenCalledTimes(1);
+    expect(of('click_point')).toEqual([{ snapshotId: taken[1], x: 10, y: 20, confirmed: false }]);
+  });
+
+  it('keeps an icon available without text or an accessibility control', async () => {
+    const { act, of } = triangle([point(61, 26, 'green triangle'), finished], 61, 26);
+    expect(await act('Select the green triangle')).toMatchObject({ status: 'completed' });
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  it('presses the same target seven times when requested, reading the request once', async () => {
+    const { act, of, decide } = keypad(repeated, threes(), 1, 7);
+    expect(await act('Press the key')).toMatchObject({ status: 'completed', submission: 'unverified' });
+    expect(of('click_point')).toHaveLength(7);
+    expect(decide).toHaveBeenCalledTimes(1);
+    expect(decide).toHaveBeenCalledWith(expect.objectContaining({ goal: repeated }), expect.anything());
+  });
+
+  it('does not click a displaced key on the next frame', async () => {
+    const { act, of, pc } = keypad(repeated, threes(), 1, 7);
+    const redraw = pc.onClick;
+    pc.onClick = () => { redraw(); pc.labels = [['7', 40, 20], ['3', 10, 20]]; };
+    expect(await act(repeated)).toMatchObject({ status: 'unverified' });
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  it.each(['Press left 7 twice', 'Press left 7 then left 7'])('keeps the same repeated identity for %s', async goal => {
+    const { pc, of, act, decide } = keypad(goal, [
+      { ...point(10, 20, '7'), plan: ['7', '7'] }, point(10, 20, '7', 2), finished,
+    ], 0, 2);
+    pc.labels = [['7', 10, 20], ['7', 40, 20]];
+    expect(await act(goal)).toMatchObject({ status: 'completed' });
+    expect(of('click_point').map(row => row.x)).toEqual([10, 10]);
+    expect(decide).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains the chosen duplicate through repeated presses', async () => {
+    const { pc, of, act } = keypad('Press left 7 twice', [
+      { ...point(10, 20, '7'), plan: ['7', '7'] }, point(40, 20, '7', 2), finished,
+    ], 0, 2);
+    pc.labels = [['7', 10, 20], ['7', 40, 20]];
+    expect(await act('Press left 7 twice')).toMatchObject({ status: 'unverified' });
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  it('never promotes an unlocated written label to an icon', async () => {
+    const { act, of } = start([point(40, 20, '7'), finished], {
+      pcActPlanner: { decide: async () => ({ intent: { kind: 'named' as const }, operation: 'click', label: '7', confidence: 1 }) },
+    }, sevens);
+    await rejection(act(sevens));
+    expect(of('click_point')).toHaveLength(0);
+  });
+
+  it('distinguishes two controls with the same label by the independently chosen box', async () => {
+    const { act, of, pc } = keypad('Press the left 7', [point(40, 20, '7'), finished]);
+    pc.labels = [['7', 10, 20], ['7', 40, 20]];
+    await rejection(act('Press the left 7'));
+    expect(of('click_point')).toHaveLength(0);
+  });
+
+  it('grounds a painted label at a varying position without an accessibility name', async () => {
+    const text = 'Token' + randomUUID().slice(0, 6).replace(/\d/gu, 'x');
+    const x = 10 + Math.floor(Math.random() * 75);
+    const y = 10 + Math.floor(Math.random() * 55);
+    const { act, of, pc, taken } = keypad(`Click ${text}`, [point(x, y, text), finished]);
+    pc.labels = [[text, x, y]];
+    pc.elements = Array.from({ length: 60 }, (_, index) => ({ index, name: `Ordinary ${index}`, role: 'button' }));
+    expect(await act(`Click ${text}`)).toMatchObject({ status: 'completed' });
+    expect(of('click_point')).toEqual([{ snapshotId: taken[0], x, y, confirmed: false }]);
+  });
+
+  it.each(['icons', 'identical labels', 'tab', 'user input'])('does not rebind the picture after a silent change of %s', async (change) => {
+    const icon = change !== 'identical labels';
+    const goal = icon ? 'Select the green triangle' : 'Click the left 7';
+    const replies = [point(10, 20, icon ? 'green triangle' : '7'), finished];
+    const { act, pc, of, performed } = icon ? triangle(replies, 10, 20) : keypad(goal, replies);
+    if (!icon) pc.labels = [['7', 10, 20], ['7', 40, 20]];
+    pc.onAsk = () => {
+      if (change === 'tab') pc.tabs++;
+      else if (change === 'user input') pc.userInput++;
+      else pc.onClick(); // redraw without changing the app, title, size or user-input counter
+    };
+    await rejection(act(goal));
+    await rejection(act(goal));
+    expect(performed).not.toContain('click_point');
+    expect(of('window_text')).toHaveLength(0);
+    expect(of('window_capture')).toHaveLength(1);
+  });
+
+  it('charges one serial decision after localization, separately from the combined capture', async () => {
+    // Synthetic stage costs. The second picture verifies the click and needs no second decision.
+    const stages: [string, number][] = [];
+    let ms = 0;
+    const mark = (stage: string, duration: number) => { stages.push([stage, ms]); ms += duration; };
+    const decide = vi.fn(async () => {
+      mark('decision', 80);
+      return { intent: { kind: 'named' as const }, operation: 'click' as const, confidence: 1, targetIndex: 0, times: 1, completes: true as const };
+    });
+    const { pc, act } = start([point(10, 20, '7'), finished], { pcActPlanner: { decide } }, sevens);
+    pc.labels = [['7', 10, 20]];
+    pc.onCapture = () => mark('capture', 20);
+    pc.onAsk = () => mark('point', 100);
+    const redraw = pc.onClick;
+    pc.onClick = () => { mark('input', 0); redraw(); };
+    expect(await act(sevens)).toMatchObject({ status: 'completed' });
+    expect(stages).toEqual([
+      ['capture', 0], ['point', 20], ['decision', 120], ['input', 200], ['capture', 200], ['point', 220],
+    ]);
+  });
+
+  it('uses only the ordinary planner for an initial other with readable text', async () => {
+    const steps = [{ intent: { kind: 'text' as const }, operation: 'type' as const, targetIndex: 0, text: 'hello', confidence: 1, final: true as const }];
+    const decide = vi.fn(async () => steps.shift()!);
+    const goal = 'Type "hello"';
+    const { act, pc, of } = start([{ kind: 'other' }], { pcActPlanner: { decide } }, goal);
+    pc.labels = [['Caption', 10, 20]];
+    pc.elements = [{ role: 'edit', name: 'Editor', index: 0 }];
+    expect(await act(goal)).toMatchObject({ status: 'completed', textEntered: true });
+    expect(decide).toHaveBeenCalledTimes(1);
+    expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('stops when the host stops reporting its input counter', async () => {
+    const { act, of, pc } = twoKeys(sevenThenThree());
+    const redraw = pc.onClick;
+    pc.onClick = () => { redraw(); pc.reportInput = false; };
+    expect(await act('Press 7 then 3')).toMatchObject({ status: 'unverified' });
+    await rejection(act('Press 7 then 3'));
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  it('stops before dispatch on an older host with no counter at all', async () => {
+    const { act, of, performed, pc } = twoKeys(sevenThenThree());
+    pc.reportInput = false;
+    pc.stale = true;
+    await rejection(act('Press 7 then 3'));
+    await rejection(act('Press 7 then 3'));
+    expect(of('click_point')).toHaveLength(0);
+    expect(performed).not.toContain('click_point');
+  });
+
+  it.each<[string, number, (pc: PicturePc, takeOver: () => void) => void]>([
+    ['in the pause before the next picture', 1, (pc, takeOver) => {
+      const redraw = pc.onClick;
+      pc.onClick = () => { redraw(); setTimeout(takeOver, 50); };
+    }],
+    ['while an unchanged window is pictured again', 1, (pc, takeOver) => {
+      let pictures = 0;
+      pc.onClick = () => undefined;
+      pc.onCapture = () => { if (++pictures === 2) takeOver(); };
+    }],
+    ['after the next picture was taken', 1, (pc, takeOver) => {
+      let asks = 0;
+      pc.onAsk = () => { if (++asks === 2) takeOver(); };
+    }],
+    ['as the next click reaches the PC', 2, (pc, takeOver) => {
+      let clicks = 0;
+      pc.onSend = (command) => { if (command === 'click_point' && ++clicks === 2) takeOver(); };
+    }],
+  ])('sends nothing more for a request once Dan uses the PC %s', async (_, attempts, arrange) => {
+    const points = sevenThenThree();
+    const { act, tool, pc, of, performed } = twoKeys(points);
+    const clicked = () => performed.filter((command) => command === 'click_point').length;
+    arrange(pc, () => { pc.userInput += 1; });
+
+    expect(await act('Press 7 then 3')).toMatchObject({
+      status: 'unverified', result: expect.stringContaining('mouse or keyboard was used'),
+    });
+    expect((await rejection(act('Press 7 then 3'))).message).toContain('mouse or keyboard was used');
+    expect((await rejection(tool('pc_media', { action: 'mute' }))).message).toContain('mouse or keyboard was used');
+    expect(of('click_point')).toHaveLength(attempts);
+    expect(clicked()).toBe(1);
+    expect(performed).not.toContain('media');
+
+    // What Dan says next is a new request.
+    points.splice(0, points.length, point(40, 20, '3'), finished);
+    await act('Press 3', '402');
+    expect(clicked()).toBe(2);
+  });
+
+  it('clicks nothing more once Stop arrives in the pause before the next picture', async () => {
+    const stop = new AbortController();
+    const { act, pc, of } = twoKeys(sevenThenThree());
+    const redraw = pc.onClick;
+    pc.onClick = () => { redraw(); setTimeout(() => stop.abort(), 50); };
+
+    await rejection(act('Press 7 then 3', '401', stop.signal));
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  it.each(['none', 'other'] as const)(
+    'sends nothing more for a request that ends unproven when the model then answers %s', async (kind) => {
+      const points: PcPoint[] = [{ ...point(10, 20, '7'), plan: ['7', '3'] }, { kind }, point(40, 20, '3', 2), finished];
+      const { act, of } = twoKeys(points);
+
+      expect(await act('Press 7 then 3')).toMatchObject({ status: 'unverified' });
+      expect((await rejection(act('Press 7 then 3'))).message).toContain('could not verify');
+      expect(of('click_point')).toHaveLength(1);
+    });
+
+  it.each(['done', 'other'] as const)('keeps an unchanged click unverified on retry via %s', async (kind) => {
+    const choices = [{ intent: { kind: 'named' as const }, operation: 'click' as const, label: '7', confidence: 1 }, { operation: 'done' as const, confidence: 1 }];
+    const { act, pc, of, fromWindows } = start([point(10, 20, '7'), finished, { kind }],
+      { pcActPlanner: { decide: async () => choices.shift()! } }, 'klik på 7');
+    const turn: PcTurn = {};
+    pc.labels = [['7', 10, 20]];
+    pc.onClick = () => undefined;
+    const press = () => fromWindows(turn, () => act('klik på 7'));
+    expect(await press()).toMatchObject({ status: 'unverified', submission: 'unverified' });
+    expect(await press()).toMatchObject({ status: 'unverified', submission: 'unverified' });
+    expect(turn.unconfirmed).toBe(true);
+    expect(of('click_point')).toHaveLength(1);
+    expect(of('uia_act')).toHaveLength(0);
+  });
+
+  it('sends no key another way after a click in the picture ends unproven', async () => {
+    const enter = { operation: 'keys', confidence: 1, keys: ['Enter'] };
+    const choices = [{ intent: { kind: 'description' }, operation: 'click', label: '=', confidence: 1 }, enter];
+    const { act, of, pc } = start(
+      [{ ...point(10, 20, '='), plan: ['='] }, { kind: 'other' }, { kind: 'other' }],
+      { pcActPlanner: { decide: async () => choices.shift() } as never }, 'Press equals');
+    pc.labels = [['=', 10, 20]];
+
+    expect(await act('Press equals')).toMatchObject({ status: 'unverified' });
+    expect((await rejection(act('Press equals'))).message).toContain('could not verify');
+    expect(of('uia_act')).toEqual([]);
+  });
+
+  // A second window of the same app and title stands in front, which only its id tells apart.
+  it.each<[string, number, (pc: PicturePc, takeOver: () => void) => void]>([
+    ['once the picture was read', 0, (pc, takeOver) => {
+      let asks = 0;
+      pc.onAsk = () => { if (++asks === 1) takeOver(); };
+    }],
+    ['with physical input during inference', 0, (pc, takeOver) => {
+      pc.onAsk = () => { pc.userInput += 1; takeOver(); };
+    }],
+    ['after the first click', 1, (pc, takeOver) => {
+      const redraw = pc.onClick;
+      pc.onClick = () => { redraw(); takeOver(); };
+    }],
+    ['as the click reaches the PC, which refuses it as stale', 1, (pc, takeOver) => {
+      pc.onSend = (command) => { if (command === 'click_point') { pc.stale = true; takeOver(); } };
+    }],
+  ])('neither clicks in another window nor brings the first back once it took over %s', async (_, clicks, arrange) => {
+    const { act, tool, fromWindows, front, pc, of } = twoKeys(sevenThenThree());
+    const turn: PcTurn = {};
+    arrange(pc, () => { front.windowId = randomUUID(); });
+    const press = () => fromWindows(turn, () => act('Press 7 then 3'));
+
+    await press().catch(() => undefined);
+    await rejection(press());
+    await rejection(fromWindows(turn, () => tool('pc_open', { target: 'window', value: 'Calculator' })));
+
+    expect(of('click_point')).toHaveLength(clicks);
+    expect(of('focus_window')).toEqual([]);
+  });
+
+  it('retries a failed run only in the window it was working in, and brings nothing back once it is gone', async () => {
+    const { act, tool, front, pc, of } = start([point(10, 20, '7'), finished], {}, 'Press 7');
+    let asks = 0;
+    pc.onAsk = () => { if (++asks === 1) throw new Error('The model is down'); };
+    await rejection(act('Press 7'));
+    front.windowId = randomUUID();
+
+    expect((await rejection(act('Press 7'))).message).toContain('window this task started in');
+    await rejection(tool('pc_open', { target: 'window', value: 'Calculator' }));
+    expect(of('click_point')).toEqual([]);
+    expect(of('focus_window')).toEqual([]);
+  });
+
+  it('leaves the request free to open a window again after a finished run lost the front', async () => {
+    const { act, tool, front, pc, of } = labelled('7', [point(10, 20, '7'), finished]);
+    let asks = 0;
+    pc.onAsk = () => { if (++asks === 2) front.windowId = randomUUID(); };
+
+    expect(await act('Press 7')).toMatchObject({ status: 'completed' });
+    await tool('pc_open', { target: 'window', value: 'Calculator' });
+
+    expect(of('click_point')).toHaveLength(1);
+    expect(of('focus_window')).toHaveLength(1);
+  });
+
+  it('clicks each point read from the target window until the request looks done', async () => {
+    const { act, asked, listed, taken, of, decide, target, decisions, pc } = start(
+      [{ ...point(10, 20, 'Five'), plan: ['Five', '='] }, point(30, 40, '=', 2), finished]);
+    pc.labels = [['Five', 10, 20], ['=', 30, 40]];
+    decisions.push({ label: 'Five', completes: false }, { label: '=', completes: true });
+
+    expect(await act()).toEqual({
+      status: 'completed', steps: 3, textEntered: false, submission: 'unverified',
+      result: 'Jarvis clicked "Five", then "=". From the window it judged the request done.',
+    });
+
+    expect(asked).toEqual([
+      { goal: 'Click five then equals', view: 0, clicked: [] },
+      { goal: 'Click five then equals', view: 1, clicked: ['Five'] },
+      { goal: 'Click five then equals', view: 2, clicked: ['Five', '='] },
+    ]);
+    // Every later look is told the first list and how far it has got.
+    expect(listed).toEqual([
+      undefined, { targets: ['Five', '='], made: 1 }, { targets: ['Five', '='], made: 2 },
+    ]);
+    expect(of('click_point')).toEqual([
+      { snapshotId: taken[0], x: 10, y: 20, confirmed: false },
+      { snapshotId: taken[1], x: 30, y: 40, confirmed: false },
+    ]);
+    expect(of('window_capture')).toEqual(Array(3).fill({ windowId: target, withText: true }));
+    expect(decide).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not click the same point again on a window that did not change', async () => {
+    const { act, pc, of } = labelled('Five', [point(10, 20, 'Five'), point(12, 21, 'Five')]);
+    pc.onClick = () => undefined;
+
+    expect(await act()).toMatchObject({
+      status: 'unverified', result: 'Jarvis clicked "Five". The window did not change, so it did not click there again.',
+    });
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  it('leaves a request that needs typing to the planner before anything is clicked', async () => {
+    const decide = vi.fn(async () => ({ operation: 'done' as const, confidence: 1 }));
+    const { act, of } = start([{ kind: 'other' }], { pcActPlanner: { decide } });
+
+    await act('Search the window for milk');
+
+    expect(decide).toHaveBeenCalled();
+    expect(of('click_point')).toEqual([]);
+  });
+
+  it('does not retry a click the PC refused as stale', async () => {
+    const { act, pc, of } = labelled('Five', [point(10, 20, 'Five')]);
+    pc.stale = true;
+
+    expect((await rejection(act())).message).toContain('did not click and will not retry');
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  it.each(['before the first click', 'between two clicks'])(
+    'sends nothing more for a request once Dan takes over %s', async (when) => {
+      const points: PcPoint[] = [{ ...point(10, 20, 'Five'), plan: ['Five', '='] }, point(30, 40, '=', 2)];
+      const { act, pc, of, taken, decisions } = start(points);
+      pc.labels = [['Five', 10, 20], ['=', 30, 40]];
+      decisions.push({ label: 'Five', completes: false }, { label: '=', completes: true }, { label: '=', completes: true });
+      const redraw = pc.onClick;
+      pc.stale = when === 'before the first click';
+      pc.onClick = () => { redraw(); pc.stale = true; };
+      await act().catch(() => undefined);
+      const sent = of('click_point').length;
+      const pictures = taken.length;
+      pc.stale = false;
+
+      expect((await rejection(act('Press equals'))).message).toContain('mouse or keyboard was used');
+      expect(of('click_point')).toHaveLength(sent);
+      expect(taken).toHaveLength(pictures);
+
+      // What Dan says next is a new request.
+      points.splice(0, points.length, point(30, 40, '='), finished);
+      pc.onClick = redraw;
+      await act('Press equals', '402').catch(() => undefined);
+      expect(of('click_point').length).toBeGreaterThan(sent);
+    });
+
+  it('clicks nothing once Stop arrives while the model is reading the picture', async () => {
+    const stop = new AbortController();
+    const { act, of } = start([], {
+      pcPointModel: { next: async () => { stop.abort(); return point(10, 20, 'Five'); } },
+    });
+
+    expect((await rejection(act(undefined, undefined, stop.signal))).message).toBe('PC task stopped before completion.');
+    expect(of('click_point')).toEqual([]);
+  });
+
+  it('clicks no further once another window takes the front', async () => {
+    const { act, pc, front, of, target } = labelled('Five', [point(10, 20, 'Five'), point(30, 40, 'Equals')]);
+    pc.onClick = () => { Object.assign(front, { windowId: randomUUID(), title: 'Save as' }); };
+
+    expect(await act()).toMatchObject({
+      status: 'unverified', result: expect.stringMatching(/^Jarvis clicked "Five"\. .+ so it stopped/u),
+    });
+    expect(of('click_point')).toHaveLength(1);
+    expect(of('window_capture')).toEqual([{ windowId: target, withText: true }]);
+  });
+
+  it('asks before a click that deletes, and clicks nothing when refused', async () => {
+    const refusing = start([point(5, 5, 'Delete')], {
+      runRequested: async () => { throw new ToolRefusal('Dan said no.'); },
+    });
+    refusing.pc.labels = [['Delete', 5, 5]];
+    refusing.decisions.push({ label: 'Delete' });
+    expect((await rejection(refusing.act('Click Delete'))).message).toBe('Dan said no.');
+    expect(refusing.of('click_point')).toEqual([]);
+
+    const approved: string[] = [];
+    const allowing = start([point(5, 5, 'Delete'), finished], {
+      runRequested: async (summary, action) => { approved.push(summary); return action(); },
+    });
+    allowing.pc.labels = [['Delete', 5, 5]];
+    allowing.decisions.push({ label: 'Delete' });
+    await allowing.act('Click Delete');
+    expect(approved).toEqual(['Click "Delete" in applicationframehost.']);
+    expect(allowing.of('click_point')).toEqual([expect.objectContaining({ confirmed: true })]);
+  });
+
+  it('independent single effect after redraw', async () => { const {act,of}=labelled('3', [...Array.from({length:9},(_,i)=>point(10+i%3,20+i%2,'3')),finished]); await act('Klik nu på 3'); expect(of('click_point')).toHaveLength(1); });
+
+  it('does not click again when the same request is repeated in one turn', async () => {
+    const { act, of } = labelled('Five', [point(10, 20, 'Five'), finished, point(10, 20, 'Five')]);
+    await act('Click five');
+
+    expect((await rejection(act('Click five'))).message).toContain('did not click again');
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  // The Calculator failure: the display redraws after the press, so neither an unchanged picture nor the spot of the
+  // click gives a second press away.
+  it.each([
+    ['names the same step again, under another name and a few pixels off', point(13, 22, 'Three')],
+    ['claims a further step it did not list at first', { ...point(60, 70, 'Tre', 2), plan: ['3', 'Tre'] }],
+  ])('presses once for one requested press when the model %s', async (_, again) => {
+    const { act, asked, sent, of } = labelled('3', [point(10, 20, '3'), again], 'Klik nu på 3');
+
+    expect(await act('Klik nu på 3')).toMatchObject({
+      status: 'unverified', result: 'Jarvis clicked "3". It did not click that again; check what it did.',
+    });
+
+    expect(asked.map((entry) => entry.view)).toEqual([0, 1]);
+    expect(of('click_point')).toEqual([expect.objectContaining({ x: 10, y: 20 })]);
+    const after = sent.map((entry) => entry.command)
+      .slice(sent.findIndex((entry) => entry.command === 'click_point') + 1);
+    expect(after).toContain('window_capture');
+    expect(after.filter((command) => !['active_window', 'uia_snapshot', 'window_capture'].includes(command)))
+      .toEqual([]);
+  });
+
+  it('adds no press from a later call of the turn, however it words the goal and names the key', async () => {
+    const { act, of } = labelled('3', [point(10, 20, '3'), finished, point(13, 22, 'Three')], 'Klik nu på 3');
+
+    expect(await act('Klik nu på 3')).toMatchObject({ status: 'completed' });
+    expect((await rejection(act('Press three'))).message).toContain('did not click again');
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  // The first count was wrong, and the next picture has the key under another name somewhere else.
+  it.each([['gives no list', ''], ['lists one press', '"plan":["7"],']])(
+    'presses once when the model %s but counts two and then finds the key renamed and moved', async (_, plan) => {
+      const answer = (given: string) => readPoint(`{${given}}`, 100, 80);
+      const { act, of } = labelled('7', [
+        answer(`${plan}"x":10,"y":20,"target":"7","step":1,"steps":2`),
+        answer('"x":70,"y":60,"target":"Seven","step":2,"steps":2'), finished,
+      ], 'Press 7');
+
+      expect(await act('Press 7')).toMatchObject({ status: 'unverified' });
+      expect(of('click_point')).toEqual([expect.objectContaining({ x: 10, y: 20 })]);
+    });
+
+  it('presses every requested step of a sequence, the same key twice and across two calls', async () => {
+    const { act, asked, listed, of, pc, decisions } = start([
+      { ...point(10, 20, '5'), plan: ['5', '+', '5', '='] }, point(40, 20, '+', 2), finished,
+      point(10, 20, '5', 3), { ...point(70, 70, '=', 4), completes: true }, finished,
+    ], {}, 'Tast 5 + 5 =');
+    pc.labels = [['5', 10, 20], ['+', 40, 20], ['=', 70, 70]];
+    decisions.push({ label: '5', times: 2, completes: false }, { label: '+', completes: false },
+      { label: '5', times: 2, completes: false }, { label: '=', completes: true });
+
+    expect(await act('Tast 5 +')).toMatchObject({
+      status: 'completed', result: expect.stringContaining('judged this part done after 2 of 4 planned clicks'),
+    });
+    expect(await act('Tast 5 =')).toMatchObject({ status: 'completed' });
+
+    expect(of('click_point').map(({ x, y }) => [x, y])).toEqual([[10, 20], [40, 20], [10, 20], [70, 70]]);
+    // The second call numbers on from the first because it is told the list and what that one clicked.
+    expect(asked[3]!.clicked).toEqual(['5', '+']);
+    expect(listed[3]).toEqual({ targets: ['5', '+', '5', '='], made: 2 });
+  });
+
+  it('does not spend a later repeat before the intervening control', async () => {
+    const { pc, decisions, act, of } = start([
+      { ...point(10, 20, '5'), plan: ['5', '5', '+'] }, point(10, 20, '5', 2), point(40, 20, '+', 3),
+    ], {}, 'Press 5 + 5');
+    pc.labels = [['5', 10, 20], ['+', 40, 20]];
+    decisions.push({ label: '5', times: 2, completes: false }, { label: '+', completes: false });
+    expect(await act('Press 5 + 5')).toMatchObject({ status: 'unverified' });
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  it('presses Play and then Pause where both sit at one spot', async () => {
+    const { act, of, pc, decisions } = start([
+      { ...point(50, 50, 'Play'), plan: ['Play', 'Pause'] }, { ...point(50, 50, 'Pause', 2), completes: true }, finished,
+    ], {}, 'Press Play then Pause');
+
+    pc.labels = [['Play', 50, 50]];
+    const redraw = pc.onClick;
+    pc.onClick = () => { redraw(); pc.labels = [['Pause', 50, 50]]; };
+    decisions.push({ label: 'Play', completes: false }, { label: 'Pause', completes: true });
+    expect(await act('Press Play then Pause')).toMatchObject({ status: 'completed' });
+    expect(of('click_point').map(({ x, y }) => [x, y])).toEqual([[50, 50], [50, 50]]);
+  });
+
+  it.each([
+    ['skips a planned click', point(70, 70, '=', 3)],
+    ['names something else as the next one', point(40, 20, 'Clear', 2)],
+  ])('stops without another press when the model %s', async (_, next) => {
+    const { act, of, decisions, pc } = start([{ ...point(10, 20, '5'), plan: ['5', '+', '='] }, next], {}, 'Tast 5 + =');
+    pc.labels = [['5', 10, 20]];
+    decisions.push({ label: '5', completes: false });
+
+    expect(await act('Tast 5 + =')).toMatchObject({
+      status: 'unverified',
+      result: 'Jarvis clicked "5". Then the next click did not match what was asked, so it stopped.',
+    });
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  it('does not call a request done while planned clicks are left', async () => {
+    const { act, of, decisions, pc } = start([{ ...point(10, 20, '5'), plan: ['5', '='] }, finished], {}, 'Tast 5 =');
+    pc.labels = [['5', 10, 20]];
+    decisions.push({ label: '5', completes: false });
+
+    expect(await act('Tast 5 =')).toMatchObject({
+      status: 'unverified', result: expect.stringContaining('after 1 of 2 planned clicks, so check it.'),
+    });
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  it.each(['Press 7', 'Press the 7 key'])(
+    'rejects a repeated press before sending when the independent decision allows one (%s)',
+    async (goal) => {
+      const again = point(70, 60, '7', 2);
+      const { act, of } = start(
+        [{ ...point(10, 20, '7'), plan: ['7', '7'], completes: true }, again, again], {}, 'Press 7');
+
+      expect((await rejection(act(goal))).message).toContain('number of presses');
+      await rejection(act('Press seven'));
+      expect(of('click_point')).toHaveLength(0);
+    });
+
+  it('lets the next part follow a click the model called last for its own part', async () => {
+    const { act, of, decisions, pc } = start([
+      { ...point(10, 20, 'Play'), plan: ['Play', 'Pause'], completes: true }, finished,
+      { ...point(40, 20, 'Pause', 2), completes: true }, finished,
+    ], {}, 'Press Play then Pause');
+
+    pc.labels = [['Play', 10, 20], ['Pause', 40, 20]];
+    decisions.push({ label: 'Play', completes: false }, { label: 'Pause', completes: true });
+    expect(await act('Press Play')).toMatchObject({ status: 'completed' });
+    expect(await act('Press Pause')).toMatchObject({ status: 'completed' });
+    expect(of('click_point')).toHaveLength(2);
+  });
+
+  it('holds a press by control to the clicks listed from the picture', async () => {
+    const press = { intent: { kind: 'named' as const }, operation: 'click', confidence: 1, targetIndex: 0 };
+    const steps: object[] = [{ intent: { kind: 'named' as const }, operation: 'click', confidence: 1, label: 'Five', completes: false }, press, { operation: 'done', confidence: 1 }, press];
+    const { act, pc, of } = start(
+      [{ ...point(10, 20, 'Five'), plan: ['Five', 'Equals'] }, finished, { kind: 'other' }, { kind: 'other' }],
+      { pcActPlanner: { decide: async () => steps.shift()! } as never }, 'Click five then equals');
+    pc.labels = [['Five', 10, 20]];
+    await act('Click five');
+
+    pc.elements = [{ index: 0, role: 'button', name: 'Equals' }];
+    await act('Click equals');
+    expect(of('uia_act')).toHaveLength(1);
+
+    pc.elements = [{ index: 0, role: 'button', name: 'History' }];
+    expect((await rejection(act('Click history'))).message).toContain('already made every click');
+    expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('counts a press by control against a first list read from a later picture', async () => {
+    const steps: object[] = [{ intent: { kind: 'named' as const }, operation: 'click', confidence: 1, targetIndex: 0 }, { operation: 'done', confidence: 1 }];
+    const { act, pc, of } = start(
+      [{ kind: 'other' }, { ...point(10, 20, 'Equals', 2), plan: ['Equals', 'Equals'] }, finished],
+      { pcActPlanner: { decide: async () => steps.shift()! } as never }, 'Press equals');
+    pc.elements = [{ index: 0, role: 'button', name: 'Equals' }];
+    await act('Press equals');
+
+    expect((await rejection(act('Press the equals key'))).message).toContain('already clicked "Equals"');
+    expect(of('uia_act')).toHaveLength(1);
+    expect(of('click_point')).toEqual([]);
+  });
+
+  it('brings back the window behind Jarvis and pictures only that window', async () => {
+    const { fromJarvis, of, target, jarvis } = labelled('Five', [point(10, 20, 'Five'), finished]);
+
+    expect(await fromJarvis()).toMatchObject({ status: 'completed' });
+
+    expect(of('focus_window')).toEqual([{ windowId: target, from: jarvis }]);
+    expect(of('window_capture')).toEqual(Array(2).fill({ windowId: target, withText: true }));
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  it('clicks in the same window again for a later request typed to Jarvis', async () => {
+    const { fromJarvis, asked, taken, of, target, pc, decisions } = start(
+      [point(10, 20, 'Five'), finished, point(30, 40, 'Equals'), finished]);
+    pc.labels = [['Five', 10, 20], ['Equals', 30, 40]];
+    decisions.push({ label: 'Five' }, { label: 'Equals' });
+    await fromJarvis('401', 'Click five');
+
+    expect(await fromJarvis('402', 'Click equals')).toMatchObject({ status: 'completed' });
+
+    expect(of('focus_window')).toHaveLength(2);
+    expect(asked.slice(2)).toEqual([
+      { goal: 'Click equals', view: 1, clicked: [] },
+      { goal: 'Click equals', view: 2, clicked: ['Equals'] },
+    ]);
+    expect(of('click_point').at(-1)).toEqual({ snapshotId: taken[2], x: 30, y: 40, confirmed: false });
+    expect(of('window_capture').every((args) => args.windowId === target)).toBe(true);
+  });
+
+  it('does not click again when the PC says a click it made failed', async () => {
+    const { act, pc, of } = labelled('Five', [point(10, 20, 'Five'), finished, point(10, 20, 'Five')]);
+    pc.failed = true;
+
+    expect(await act('Click five')).toMatchObject({
+      status: 'unverified', result: expect.stringContaining('did not click again'),
+    });
+    expect((await rejection(act('Click five'))).message).toContain('did not click again');
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  it('takes a point only inside the picture, a list it can follow, and a stated doubt over a point', () => {
+    const read = (answer: string) => readPoint(answer, 100, 80);
+    expect(read('{"x":99,"y":79,"target":"Five"}')).toEqual({ kind: 'click', x: 99, y: 79, target: 'Five' });
+    expect(read('{"plan":[" Five\\n","="],"step":1,"x":1,"y":2,"target":"Five","completes":false}'))
+      .toEqual({ kind: 'click', x: 1, y: 2, target: 'Five', plan: ['Five', '='], step: 1 });
+    expect(read('{"plan":[],"step":0,"x":1,"y":2,"target":"Five"}'))
+      .toEqual({ kind: 'click', x: 1, y: 2, target: 'Five' });
+    expect(read('{"x":1,"y":2,"target":"Five","none":"not sure"}')).toEqual({ kind: 'none' });
+    const long = JSON.stringify(Array.from({ length: 21 }, () => '5'));
+    for (const answer of ['{"x":100,"y":2}', '{"x":1.5,"y":2}', 'click five', '[]', '{"plan":"Five","x":1,"y":2}',
+      '{"plan":["Five",""],"x":1,"y":2}', '{"plan":[5],"x":1,"y":2}', `{"plan":${long},"x":1,"y":2}`])
+      expect(() => read(answer)).toThrow(ToolFailure);
+  });
+});
+
+describe('one requested input has one effect, even when nothing shows it', () => {
+  const button = (index: number, name: string) => ({ index, role: 'button', name });
+  const click = (targetIndex: number, declared: { times?: number; completes?: boolean } = {}) =>
+    ({ intent: { kind: 'named' }, operation: 'click', confidence: 1, targetIndex, ...declared });
+  const type = (text: string) => ({ operation: 'type', confidence: 1, targetIndex: 0, text });
+  const enter = { operation: 'keys', confidence: 1, keys: ['Enter'] };
+  const done = { operation: 'done', confidence: 1 };
+
+  /** An app whose window never shows what a press did. `broken` answers a command with an error, or never (null). */
+  function start(plan: () => object, options: {
+    broken?: (command: string, count: number) => string | null | undefined;
+    label?: string;
+    elements?: { index: number; role: string; name: string }[];
+    pcPointModel?: PcPointModel;
+  } = {}) {
+    const channel = new DesktopPcChannel(50);
+    const session = randomUUID();
+    const sent: { command: string; args: Record<string, unknown> }[] = [];
+    const of = (command: string) => sent.filter((entry) => entry.command === command).map((entry) => entry.args);
+    const elements = options.elements ?? [button(0, 'Alpha'), button(1, 'Beta')];
+    const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString('base64');
+    const respond = (command: string, args: Record<string, unknown>): Record<string, unknown> => {
+      if (command === 'active_window') return { title: 'Widget' };
+      if (command === 'uia_snapshot') return { snapshotId: randomUUID(), application: 'widget', elements };
+      if (command === 'window_capture')
+        return { snapshotId: randomUUID(), application: 'widget', width: 1, height: 1, png,
+          ...(args.withText ? { ocr: 'complete', words: [{ text: options.label ?? 'Alpha', x: 0, y: 0, width: 1, height: 1, line: 0 }] } : {}) };
+      if (command === 'media') return { controlled: true, action: args.action };
+      return { acted: true, action: args.action ?? 'click' };
+    };
+    channel.connect('owner', session, (frame) => {
+      if (frame.event !== 'pc-command') return true;
+      const { id, command, arguments: args } = frame.data as {
+        id: string; command: string; arguments: Record<string, unknown>;
+      };
+      sent.push({ command, args });
+      const error = command === 'window_text' ? 'not_allowed' : options.broken?.(command, of(command).length);
+      if (error !== null) queueMicrotask(() => channel.receipt('owner', session, id,
+        error === undefined ? { type: 'result', result: respond(command, args), userInput: 42 } : { type: 'error', error, userInput: 42 }));
+      return true;
+    });
+    channel.updateStatus('owner', session, {
+      controlPaused: false, wakeWord: false, capabilities: ['apps', 'windows', 'media'],
+    });
+    const { tools } = createPcModule({
+      desktop: channel, pcActPlanner: { decide: async () => plan() } as never,
+      ...(options.pcPointModel ? { pcPointModel: options.pcPointModel } : {}),
+    });
+    const tool = (name: string, input: unknown, turn = '501') => withConfirmationTurn(turn, () =>
+      tools.find((entry) => entry.name === name)!.execute(input, request, live()) as Promise<unknown>);
+    const act = (goal = 'Click Alpha', turn = '501') => tool('pc_act', { goal }, turn);
+    return { act, tool, of, sent };
+  }
+
+  it('sends no further input by any tool after a command whose outcome is unknown', async () => {
+    const { act, tool, of } = start(() => click(0), {
+      broken: (command) => command === 'media' ? null : undefined,
+    });
+
+    await rejection(tool('pc_media', { action: 'play_pause' }));
+    expect((await rejection(tool('pc_media', { action: 'play_pause' }))).message).toContain('could not verify');
+    expect((await rejection(act())).message).toContain('could not verify');
+    expect(of('media')).toHaveLength(1);
+    expect(of('uia_act')).toEqual([]);
+
+    await act('Click Alpha', '502');
+    expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('presses once however often the planner and repeated calls ask', async () => {
+    const { act, of } = start(() => click(0));
+
+    expect(await act()).toMatchObject({ status: 'unverified', result: expect.stringContaining('did not click again') });
+    expect((await rejection(act('Press Alpha'))).message).toContain('did not click again');
+    expect(of('uia_act')).toHaveLength(1);
+
+    await act('Click Alpha', '502');
+    expect(of('uia_act')).toHaveLength(2);
+  });
+
+  it('sends nothing more, by key or otherwise, once what it sent cannot be verified', async () => {
+    let next: object = click(0);
+    const { act, of } = start(() => next);
+
+    await act();
+    for (const other of [enter, click(1)]) {
+      next = other;
+      expect((await rejection(act('Try it another way'))).message).toContain('could not verify');
+    }
+    expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('sends nothing more after a press when the run then fails', async () => {
+    const steps: object[] = [click(0), { operation: 'blocked', confidence: 1 }];
+    const { act, of } = start(() => steps.shift() ?? enter);
+
+    await rejection(act());
+    expect((await rejection(act('Try it another way'))).message).toContain('could not verify');
+    expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('sends nothing another way after a message it may have sent', async () => {
+    const steps = [type('one'), enter, done];
+    const { act, tool, of } = start(() => steps.shift()!, { elements: [{ index: 0, role: 'edit', name: 'Message' }] });
+
+    expect(await act('Type "one" and press Enter')).toMatchObject({ status: 'unverified', textEntered: true });
+    expect((await rejection(tool('pc_media', { action: 'mute' }))).message).toContain('could not verify');
+    expect(of('media')).toEqual([]);
+
+    await tool('pc_media', { action: 'mute' }, '502');
+    expect(of('media')).toHaveLength(1);
+  });
+
+  it('sends nothing another way after a click in the picture changed nothing', async () => {
+    const points: PcPoint[] = [{ kind: 'click', x: 0, y: 0, target: 'Three' }, { kind: 'done' }, { kind: 'other' }];
+    const choices = [{ intent: { kind: 'named' }, operation: 'click', confidence: 1, label: 'Three' }, enter];
+    const { act, of } = start(() => choices.shift()!, { label: 'Three', pcPointModel: { next: async () => points.shift()! } });
+
+    expect(await act('Click Three')).toMatchObject({ status: 'unverified' });
+    expect((await rejection(act('Try it another way'))).message).toContain('could not verify');
+    expect(of('click_point')).toHaveLength(1);
+    expect(of('uia_act')).toEqual([]);
+  });
+
+  it('presses once when calls run side by side', async () => {
+    const { act, of } = start(() => click(0));
+
+    await Promise.allSettled([act(), act()]);
+    expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('presses as often as the request is judged to ask for', async () => {
+    const { act, of } = start(() => click(0, { times: 2 }));
+
+    await act('Click Alpha twice');
+    expect(of('uia_act')).toHaveLength(2);
+  });
+
+  it('still presses each different control asked for, in one call or the next', async () => {
+    const steps = [click(0), done, click(1), done];
+    const { act, of } = start(() => steps.shift()!);
+
+    await act('Click Alpha');
+    await act('Click Beta');
+    expect(of('uia_act').map((args) => args.elementIndex)).toEqual([0, 1]);
+  });
+
+  it('lets nothing follow a press judged to finish the request', async () => {
+    const steps = [click(0, { completes: true }), enter];
+    const { act, of } = start(() => steps.shift()!);
+
+    expect(await act()).toMatchObject({
+      status: 'unverified', result: expect.stringContaining('did not send keys again'),
+    });
+    expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('sends the same key after each different text', async () => {
+    const steps = [type('one'), enter, type('two'), enter, done];
+    const { act, of } = start(() => steps.shift()!, { elements: [{ index: 0, role: 'edit', name: 'Message' }] });
+
+    await act('Type "one" and press Enter, then type "two" and press Enter');
+    expect(of('uia_act').map((args) => args.action)).toEqual(['type', 'keys', 'type', 'keys']);
+  });
+
+  it('never resends an unanswered press, and only reads the window afterwards', async () => {
+    const { act, of, sent } = start(() => click(0), {
+      broken: (command) => command === 'uia_act' ? null : undefined,
+    });
+
+    expect((await rejection(act())).message).toContain('did not send it again');
+    const afterwards = sent.map((entry) => entry.command)
+      .slice(sent.findIndex((entry) => entry.command === 'uia_act') + 1);
+    expect(afterwards).toContain('uia_snapshot');
+    expect((await rejection(act())).message).toContain('did not click again');
+    expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('says so when the window looks as asked after an unanswered press', async () => {
+    const steps = [click(0), done];
+    const { act, of } = start(() => steps.shift()!, {
+      broken: (command) => command === 'uia_act' ? null : undefined,
+    });
+
+    expect(await act()).toMatchObject({ status: 'unverified', result: expect.stringContaining('looks as asked') });
+    expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('never resends a press the PC answered with a general failure', async () => {
+    const { act, of } = start(() => click(0), {
+      broken: (command) => command === 'uia_act' ? 'failed' : undefined,
+    });
+
+    expect((await rejection(act())).message).toContain('did not send it again');
+    expect((await rejection(act())).message).toContain('did not click again');
+    expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('may still press after a check before the press got no answer', async () => {
+    const { act, of } = start(() => click(0), {
+      broken: (command, count) => command === 'window_capture' && count === 1 ? null : undefined,
+    });
+
+    expect((await rejection(act())).message).toContain('did not answer in time');
+    expect(of('uia_act')).toEqual([]);
+    await act();
+    expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('does not press by control what it already clicked in the picture', async () => {
+    const points: PcPoint[] = [{ kind: 'click', x: 0, y: 0, target: 'Alpha' }, { kind: 'done' }, { kind: 'other' }];
+    const { act, of } = start(() => click(0), { pcPointModel: { next: async () => points.shift()! } });
+
+    await act();
+    expect((await rejection(act())).message).toContain('did not click again');
+    expect(of('click_point')).toHaveLength(1);
+    expect(of('uia_act')).toEqual([]);
   });
 });

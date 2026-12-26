@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using System.Text.Json.Serialization;
 
 namespace Jarvis.PcHost.Core;
 
@@ -15,7 +16,8 @@ public sealed class UiAutomationRefusedException(string code) : Exception
     public string Code { get; } = code;
 }
 
-public sealed record UiAutomationNode(int Index, string Role, string Name);
+public sealed record UiAutomationNode(int Index, string Role, string Name,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ControlRef = null);
 
 public sealed record UiAutomationSnapshot(
     string SnapshotId,
@@ -48,6 +50,11 @@ public interface IUiAutomationProvider
 
     // The reading input is bound to. It also holds the window's selected tabs, such as the Chrome tab.
     UiAutomationView? ObserveForInput(CancellationToken cancellationToken) => Observe(cancellationToken);
+
+    // Whether the control is an editor that already has text, which setting its value would replace.
+    bool HoldsText(UiAutomationControl control) => false;
+    bool HasSelection() => true;
+    bool HasExactValue(UiAutomationControl control, string expectedHash) => false;
 
     // Acts only while the target window is still in front. stillTargeted runs right before the effect and throws
     // when the window no longer shows what was named.
@@ -124,9 +131,21 @@ public sealed class UiAutomationExecutor
         _snapshot = new SnapshotState(id, view, controls, createdAt);
     }
 
-    internal void InvalidateSnapshot() => _snapshot = null;
+    internal void InvalidateSnapshot()
+    {
+        _snapshot = null;
+        _namesakes = null;
+    }
 
     internal WindowIdentity? SnapshotIdentity => _snapshot?.View.Identity;
+
+    // Called from the keyboard provider's last check, after it has resolved the actual focus.
+    internal void RequireInsertion(string snapshotId, bool destructive)
+    {
+        if (_snapshot?.Id != snapshotId) throw new UiAutomationRefusedException("stale");
+        if (string.Equals(_snapshot.View.Application, "notepad", StringComparison.OrdinalIgnoreCase) && (destructive || _provider.HasSelection()))
+            throw new UiAutomationRefusedException("has_text");
+    }
 
     internal UiAutomationFreshness TryVerifyWindow(
         string snapshotId,
@@ -200,15 +219,59 @@ public sealed class UiAutomationExecutor
             ? snapshot.Controls[index].RuntimeId
             : null;
 
+    internal int? TypableIndex(string snapshotId, string controlId) =>
+        _snapshot is { } snapshot && snapshot.Id == snapshotId &&
+        Array.FindIndex(snapshot.Controls, control => control.CanType && control.RuntimeId == controlId)
+            is >= 0 and var index
+            ? index
+            : null;
+
     internal void RequireSameTabs(string snapshotId)
     {
         if (_snapshot is { } snapshot && snapshot.Id == snapshotId && snapshot.View.SameTabs?.Invoke() == false)
             throw new UiAutomationRefusedException("stale");
     }
 
-    public UiAutomationSnapshot Observe(CancellationToken cancellationToken)
+    // A reference says only which members of this exact set survived a redraw. Runtime ids
+    // and window handles stay local. A replacement gets a new set, never a new sibling.
+    private sealed record Namesakes(WindowIdentity Window, string WindowId, string App, DateTimeOffset Since,
+        Dictionary<(string Role, string Name), Dictionary<string, string>> Groups);
+    private Namesakes? _namesakes;
+
+    private Dictionary<string, string> IdentifyNamesakes(UiAutomationView view, UiAutomationControl[] controls,
+        Namesakes? previous, DateTimeOffset now)
+    {
+        var refs = new Dictionary<string, string>();
+        if (!view.Identity.IsVerifiable || view.Identity.Handle == IntPtr.Zero || view.Identity.ProcessId == 0) return refs;
+        var prior = previous is not null && previous.Window == view.Identity && previous.WindowId == view.WindowId &&
+            previous.App == view.Application && now >= previous.Since && now - previous.Since < SnapshotLifetime
+            ? previous : null;
+        var current = new Namesakes(view.Identity, view.WindowId, view.Application, prior?.Since ?? now, new());
+        var counts = view.Controls.Where(control => !string.IsNullOrEmpty(control.RuntimeId))
+            .CountBy(control => control.RuntimeId).ToDictionary();
+        foreach (var group in controls.Where(c => c.CanClick).GroupBy(c => (c.Role, c.Name)))
+        {
+            var ids = group.Select(c => c.RuntimeId).ToArray();
+            if (ids.Length < 2 || ids.Any(id => counts[id] != 1)) continue;
+            if (prior is null || !prior.Groups.TryGetValue(group.Key, out var members) ||
+                members.Count != ids.Length || !ids.All(members.ContainsKey))
+            {
+                var set = Guid.NewGuid().ToString("N");
+                members = new();
+                for (var i = 0; i < ids.Length; i++) members.Add(ids[i], $"{set}:{i}");
+            }
+            current.Groups.Add(group.Key, members);
+            foreach (var (id, reference) in members) refs.Add(id, reference);
+        }
+        if (refs.Count > 0) _namesakes = current;
+        return refs;
+    }
+
+    public UiAutomationSnapshot Observe(CancellationToken cancellationToken, bool controlIdentity = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        var previous = _namesakes;
+        _namesakes = null;
         var view = _provider.ObserveForInput(cancellationToken);
         if (view is null) throw new UiAutomationRefusedException("not_found");
         if (!UiAutomationPolicy.IsAllowedApplication(view.Application))
@@ -219,9 +282,12 @@ public sealed class UiAutomationExecutor
             .Take(MaxElements)
             .ToArray();
         var id = Guid.NewGuid().ToString("D");
-        _snapshot = new SnapshotState(id, view, controls, _clock());
+        var now = _clock();
+        var refs = controlIdentity ? IdentifyNamesakes(view, controls, previous, now) : null;
+        _snapshot = new SnapshotState(id, view, controls, now);
         return new UiAutomationSnapshot(id, view.Application, controls
-            .Select((control, index) => new UiAutomationNode(index, control.Role, control.Name))
+            .Select((control, index) => new UiAutomationNode(index, control.Role, control.Name,
+                refs?.GetValueOrDefault(control.RuntimeId)))
             .ToArray());
     }
 
@@ -242,7 +308,9 @@ public sealed class UiAutomationExecutor
         bool confirmed,
         CancellationToken cancellationToken,
         Action? stillTargeted = null,
-        bool lineBreaks = false)
+        bool lineBreaks = false,
+        bool replace = false,
+        string? expectedValueHash = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var snapshot = _snapshot;
@@ -260,9 +328,12 @@ public sealed class UiAutomationExecutor
         }
 
         var selected = snapshot.Controls[index];
-        if (TryVerifyControl(snapshotId, selected, action, cancellationToken, out var current) !=
+        var matchUnique = replace || action == UiAutomationAction.Click;
+        if ((matchUnique && snapshot.View.Controls.Count(control => control.RuntimeId == selected.RuntimeId) != 1) ||
+            TryVerifyControl(snapshotId, selected, action, cancellationToken, out var current, requireUniqueRuntimeId: matchUnique) !=
             UiAutomationFreshness.Current || current is null)
         {
+            _namesakes = null;
             throw new UiAutomationRefusedException("stale");
         }
 
@@ -271,7 +342,28 @@ public sealed class UiAutomationExecutor
             return false;
 
         cancellationToken.ThrowIfCancellationRequested();
-        _provider.Act(current, action, value, snapshot.View.Identity, cancellationToken, stillTargeted);
+        var atInput = stillTargeted;
+        // Text Dan has in Notepad is only replaced when the command says to, whatever named the editor. An
+        // approval, such as one for its name, never implies that.
+        if (replace)
+        {
+            if (action != UiAutomationAction.Type || snapshot.View.Application != "notepad" ||
+                expectedValueHash is null || current.Role != "edit" || !confirmed)
+                throw new UiAutomationRefusedException("has_text");
+            atInput = () =>
+            {
+                if (!_provider.HasExactValue(current, expectedValueHash))
+                    throw new UiAutomationRefusedException("has_text");
+                stillTargeted?.Invoke();
+            };
+        }
+        else if (action == UiAutomationAction.Type && snapshot.View.Application == "notepad")
+            atInput = () =>
+            {
+                stillTargeted?.Invoke();
+                if (_provider.HoldsText(current)) throw new UiAutomationRefusedException("has_text");
+            };
+        _provider.Act(current, action, value, snapshot.View.Identity, cancellationToken, atInput);
         _snapshot = null;
         return true;
     }
@@ -323,9 +415,15 @@ public static partial class UiAutomationPolicy
 
     internal static bool IsSensitiveLabel(string name) =>
         IsSensitiveControl(name) ||
-        SensitiveLabelPattern().IsMatch(name) ||
-        AllCapsPinPattern().IsMatch(name) ||
-        HasLuhnCardNumber(name);
+        NamesSecret(name);
+
+    // The words that mark a secret, without the rule that any longer number could be one.
+    internal static bool NamesSecret(string text) =>
+        SensitiveControlPattern().IsMatch(text) ||
+        SensitiveIdentifierPattern().IsMatch(text) ||
+        SensitiveLabelPattern().IsMatch(text) ||
+        AllCapsPinPattern().IsMatch(text) ||
+        HasLuhnCardNumber(text);
 
     public static bool IsSensitiveFocusedControl(bool isPassword, string? name) =>
         isPassword || IsSensitiveControl(name ?? string.Empty);

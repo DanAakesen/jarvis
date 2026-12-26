@@ -46,11 +46,14 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private readonly ConcurrentDictionary<string, NewDocument> _newDocuments = new(StringComparer.OrdinalIgnoreCase);
     // Apps started and not yet answered.
     private readonly ConcurrentDictionary<string, bool> _opening = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ForegroundTrail _trail = new();
+    private readonly UserInputCounter? _userInput;
     // The window each kind of observation named, so input based on it is held to the same target.
     private string? _observedWindow, _capturedWindow;
 
-    public WindowsCommandExecutor(KeyboardExecutor? keyboard = null, Control? clipboardDispatcher = null)
-        : this(keyboard, clipboardDispatcher, null, launchLog: AppendLaunchLog)
+    public WindowsCommandExecutor(KeyboardExecutor? keyboard = null, Control? clipboardDispatcher = null,
+        UserInputCounter? userInput = null)
+        : this(keyboard, clipboardDispatcher, null, launchLog: AppendLaunchLog, userInput: userInput)
     {
     }
 
@@ -58,8 +61,10 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         Func<IReadOnlyList<InstalledApp>>? installedApps = null, IUiAutomationProvider? uiAutomation = null,
         IWindowCaptureProvider? capture = null, Action<ProcessStartInfo>? startApp = null,
         Action<string>? launchLog = null,
-        Func<IntPtr, CancellationToken, Task<BlankTab>>? openBlankTab = null)
+        Func<IntPtr, CancellationToken, Task<BlankTab>>? openBlankTab = null,
+        UserInputCounter? userInput = null)
     {
+        _userInput = userInput;
         _openBlankTab = openBlankTab ?? WindowsUiAutomationProvider.OpenBlankTabAsync;
         _launchLog = launchLog;
         _startApp = startApp ?? StartApp;
@@ -84,6 +89,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         cancellationToken.ThrowIfCancellationRequested();
         if (!CommandPolicy.IsValid(command.Command, command.Arguments))
             throw new CommandRefusedException("not_allowed");
+        var since = command.InputSince;
+        RequireNoUserInput(since);
         _processes.Clear();
 
         return command.Command switch
@@ -91,32 +98,56 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             "open_url" => OpenUrlInDefaultBrowser(command.Arguments.GetProperty("url").GetString()!),
             "open_app" => await OpenAppAsync(command.Arguments.GetProperty("app").GetString()!,
                 command.Arguments.TryGetProperty("newDocument", out var blank) && blank.GetBoolean(),
-                command.WindowIdentity, turn ?? CommandTurn.Alone, cancellationToken).ConfigureAwait(false),
-            "close_app" => CloseApp(command.Arguments.GetProperty("app").GetString()!, cancellationToken),
+                command.WindowIdentity, turn ?? CommandTurn.Alone, since, cancellationToken).ConfigureAwait(false),
+            "close_app" => CloseApp(command.Arguments.GetProperty("app").GetString()!, since, cancellationToken),
             "media" => ControlMedia(command.Arguments.GetProperty("action").GetString()!, cancellationToken),
             "open_folder" => await OpenRepoPathAsync(command.Arguments.GetProperty("relativePath").GetString()!,
-                expectFile: false, command.WindowIdentity, cancellationToken).ConfigureAwait(false),
+                expectFile: false, command.WindowIdentity, since, cancellationToken).ConfigureAwait(false),
             "open_file" => await OpenRepoPathAsync(command.Arguments.GetProperty("relativePath").GetString()!,
-                expectFile: true, command.WindowIdentity, cancellationToken).ConfigureAwait(false),
+                expectFile: true, command.WindowIdentity, since, cancellationToken).ConfigureAwait(false),
             "active_window" => ReadActiveWindow(command.WindowIdentity),
-            "focus_window" => await FocusWindowAsync(command.Arguments, command.WindowIdentity, cancellationToken)
-                .ConfigureAwait(false),
-            "uia_snapshot" => ObserveNamed(command.Arguments, () => _uiAutomation.Observe(cancellationToken)),
-            "uia_act" => ActOnUiAutomation(command.Arguments, cancellationToken),
-            "window_capture" => ObserveNamed(command.Arguments, () => _windowCapture.Capture(cancellationToken),
+            "previous_window" => ReadPreviousWindow(command.Arguments),
+            "focus_window" => await FocusWindowAsync(command.Arguments, command.WindowIdentity, since,
+                cancellationToken).ConfigureAwait(false),
+            "uia_snapshot" => ObserveNamed(command.Arguments, () => _uiAutomation.Observe(cancellationToken, command.ControlIdentity)),
+            "uia_act" => ActOnUiAutomation(command.Arguments, since, cancellationToken),
+            "window_capture" => ObserveNamed(command.Arguments, () => _windowCapture.Capture(cancellationToken,
+                command.Arguments.TryGetProperty("withText", out _)),
                 capture: true),
-            "click_point" => ActOnPoint(command.Command, command.Arguments, cancellationToken),
-            "scroll_point" => ActOnPoint(command.Command, command.Arguments, cancellationToken),
+            "window_text" => ObserveNamed(command.Arguments, () => _windowCapture.ReadText(cancellationToken),
+                capture: true),
+            "click_point" => ActOnPoint(command.Command, command.Arguments, since, cancellationToken),
+            "scroll_point" => ActOnPoint(command.Command, command.Arguments, since, cancellationToken),
             "clipboard_read" => ReadClipboard(cancellationToken),
             "clipboard_write" => WriteClipboard(command.Arguments.GetProperty("text").GetString()!, cancellationToken),
             _ => throw new CommandRefusedException("not_allowed"),
         };
     }
 
+    // The number a reply carries for a backend that asks. It is read before the command runs, so that what Dan
+    // does during it shows as a change.
+    internal long? UserInputAt(BridgeCommand command) => command.ReportUserInput ? _userInput?.Generation : null;
+
+    // Once Dan has used the PC since the request began, nothing more is sent for it. A PC app that cannot watch
+    // for that sends nothing for a request that relies on it.
+    internal void RequireNoUserInput(long? since)
+    {
+        if (UsedSince(since)) throw new CommandRefusedException("user_input");
+    }
+
+    private bool UsedSince(long? since) => since is { } seen && _userInput?.Generation != seen;
+
+    // Nor is a window raised over what Dan is doing by then.
+    private CommandTurn StoppedByUser(CommandTurn? turn, long? since)
+    {
+        var order = turn ?? CommandTurn.Alone;
+        return order with { Paused = () => order.Paused() || UsedSince(since) };
+    }
+
     /// <summary>Opens a web address and replies once Chrome is in front, or after a short wait when it is not.</summary>
     public async Task<object> OpenInBrowserAsync(
         Func<Task<object>> open, CancellationToken cancellationToken, bool tabIdentity = false,
-        CommandTurn? turn = null)
+        CommandTurn? turn = null, long? inputSince = null)
     {
         _processes.Clear();
         InvalidateSnapshots();
@@ -128,9 +159,13 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             switched = await _switcher.OpenAsync(
                 window => window.ProcessName == "chrome" && !IsAnotherBrowserApp("chrome", window.AppId),
                 windows => windows.FirstOrDefault(),
-                async () => result = await open().ConfigureAwait(false),
-                TimeSpan.FromSeconds(3), TimeSpan.FromMilliseconds(300), cancellationToken, turn)
-                .ConfigureAwait(false);
+                async () =>
+                {
+                    RequireNoUserInput(inputSince);
+                    result = await open().ConfigureAwait(false);
+                },
+                TimeSpan.FromSeconds(3), TimeSpan.FromMilliseconds(300), cancellationToken,
+                StoppedByUser(turn, inputSince)).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (result is not null)
         {
@@ -272,7 +307,75 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         return dispatcher.InvokeRequired ? (T)dispatcher.Invoke((Func<T>)InvokeAction)! : InvokeAction();
     }
 
-    public WindowCaptureFrame? Capture(CancellationToken cancellationToken)
+    public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false)
+    {
+        var (handle, rect, lastInput, source, sameTabs) = PictureFrontWindow(cancellationToken);
+        using var picture = source;
+        var (targetWidth, targetHeight) = FrameSize(picture.Width, picture.Height);
+
+        byte[] png;
+        for (;;)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            using var target = new Bitmap(targetWidth, targetHeight, PixelFormat.Format32bppArgb);
+            using (var graphics = Graphics.FromImage(target))
+            {
+                graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                graphics.DrawImage(picture, 0, 0, targetWidth, targetHeight);
+            }
+            using var stream = new MemoryStream();
+            target.Save(stream, ImageFormat.Png);
+            png = stream.ToArray();
+            if (png.Length <= MaxCapturePngBytes) break;
+            Array.Clear(png);
+            targetWidth = (int)(targetWidth * 0.8);
+            targetHeight = (int)(targetHeight * 0.8);
+            if (targetWidth < 320 || targetHeight < 180)
+                throw new WindowCaptureRefusedException("failed");
+        }
+
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var frame = FrontFrame(handle, rect, targetWidth, targetHeight, png, lastInput, sameTabs);
+            if (!withText) return frame;
+            // Read the same source bitmap, using the final dimensions after any PNG size reduction.
+            var words = WindowsTextRecognizer.ReadOptional(picture, targetWidth, targetHeight, cancellationToken);
+            return frame with { Words = words is null ? null : TitleBar.Without(words,
+                TitleBarHeight(handle), rect.Bottom - rect.Top, targetHeight) };
+        }
+        catch
+        {
+            Array.Clear(png);
+            throw;
+        }
+    }
+
+    public (WindowCaptureFrame Frame, IReadOnlyList<WindowTextWord> Words)? ReadText(
+        CancellationToken cancellationToken)
+    {
+        var (handle, rect, lastInput, source, sameTabs) = PictureFrontWindow(cancellationToken);
+        using var picture = source;
+        var (width, height) = FrameSize(picture.Width, picture.Height);
+        var words = TitleBar.Without(WindowsTextRecognizer.Read(picture, width, height, cancellationToken),
+            TitleBarHeight(handle), rect.Bottom - rect.Top, height);
+        return (FrontFrame(handle, rect, width, height, [], lastInput, sameTabs), words);
+    }
+
+    // The window's title bar in screen pixels from its top edge, or 0 when it has none. A menu below it is not part.
+    private static int TitleBarHeight(IntPtr handle)
+    {
+        const int styleIndex = -16, caption = 0x00C00000;
+        if ((GetWindowLong(handle, styleIndex) & caption) != caption) return 0;
+        var dpi = GetDpiForWindow(handle);
+        // SM_CYCAPTION, SM_CYSIZEFRAME and SM_CXPADDEDBORDER.
+        return GetSystemMetricsForDpi(4, dpi) + GetSystemMetricsForDpi(33, dpi) + GetSystemMetricsForDpi(92, dpi);
+    }
+
+    // The front window at full size as it draws itself, refused while a secret field has the focus. The caller
+    // disposes the picture.
+    private (IntPtr Handle, NativeRect Rect, uint LastInput, Bitmap Picture, Func<bool>? SameTabs) PictureFrontWindow(
+        CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (WindowsUiAutomationProvider.IsSensitiveControlFocused())
@@ -287,43 +390,70 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             (long)width * height > 50_000_000)
             throw new WindowCaptureRefusedException("failed");
 
-        var targetWidth = Math.Min(width, 1280);
-        var targetHeight = Math.Min(height, 720);
-        var scale = Math.Min((double)targetWidth / width, (double)targetHeight / height);
-        targetWidth = Math.Max(1, (int)Math.Round(width * scale));
-        targetHeight = Math.Max(1, (int)Math.Round(height * scale));
-        using var source = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-        var sameTabs = WindowCaptureExecutor.PictureWithTabs(
-            () => WindowsUiAutomationProvider.HoldShownTab(handle, cancellationToken),
-            () =>
-            {
-                using var graphics = Graphics.FromImage(source);
-                graphics.CopyFromScreen(rect.Left, rect.Top, 0, 0, new Size(width, height),
-                    CopyPixelOperation.SourceCopy);
-            });
-
-        byte[] png;
-        for (;;)
+        // Read before the picture, so input during it also counts.
+        var lastInput = ((IPointDesktop)this).LastInput;
+        Bitmap? picture = null;
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            using var target = new Bitmap(targetWidth, targetHeight, PixelFormat.Format32bppArgb);
-            using (var graphics = Graphics.FromImage(target))
-            {
-                graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                graphics.DrawImage(source, 0, 0, targetWidth, targetHeight);
-            }
-            using var stream = new MemoryStream();
-            target.Save(stream, ImageFormat.Png);
-            png = stream.ToArray();
-            if (png.Length <= MaxCapturePngBytes) break;
-            Array.Clear(png);
-            targetWidth = (int)(targetWidth * 0.8);
-            targetHeight = (int)(targetHeight * 0.8);
-            if (targetWidth < 320 || targetHeight < 180)
-                throw new WindowCaptureRefusedException("failed");
+            var sameTabs = WindowCaptureExecutor.PictureWithTabs(
+                () => WindowsUiAutomationProvider.HoldShownTab(handle, cancellationToken),
+                () => picture = WindowPicture.Take(handle, new Rectangle(rect.Left, rect.Top, width, height),
+                        ShownWindows(), this, OwnDrawing) ??
+                    throw new WindowCaptureRefusedException("failed"));
+            return (handle, rect, lastInput, picture!, sameTabs);
         }
+        catch
+        {
+            picture?.Dispose();
+            throw;
+        }
+    }
 
-        cancellationToken.ThrowIfCancellationRequested();
+    // The windows on screen, from the top of the stack down.
+    private static List<IntPtr> ShownWindows()
+    {
+        var windows = new List<IntPtr>();
+        EnumWindows((handle, _) =>
+        {
+            if (IsWindowVisible(handle) && !IsIconic(handle) &&
+                !(DwmGetWindowAttribute(handle, 14, out var cloaked, sizeof(int)) == 0 && cloaked != 0))
+                windows.Add(handle);
+            return true;
+        }, IntPtr.Zero);
+        return windows;
+    }
+
+    // The window as it draws itself, whatever covers it; null when it cannot say, or when Windows stretches it for a
+    // screen of another scale, as its drawing then does not line up with where it is clicked.
+    private static Bitmap? OwnDrawing(IntPtr handle, Size size)
+    {
+        if (IsHungAppWindow(handle) ||
+            GetDpiForMonitor(MonitorFromWindow(handle, 2), 0, out var screenDpi, out _) != 0 ||
+            GetDpiForWindow(handle) != screenDpi)
+            return null;
+        var picture = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppArgb);
+        bool drawn;
+        using (var graphics = Graphics.FromImage(picture))
+        {
+            var context = graphics.GetHdc();
+            drawn = PrintWindow(handle, context, 0x2); // PW_RENDERFULLCONTENT
+            graphics.ReleaseHdc(context);
+        }
+        if (drawn) return picture;
+        picture.Dispose();
+        return null;
+    }
+
+    // The size click_point's coordinates are given in.
+    private static (int Width, int Height) FrameSize(int width, int height)
+    {
+        var scale = Math.Min((double)Math.Min(width, 1280) / width, (double)Math.Min(height, 720) / height);
+        return (Math.Max(1, (int)Math.Round(width * scale)), Math.Max(1, (int)Math.Round(height * scale)));
+    }
+
+    private WindowCaptureFrame FrontFrame(IntPtr handle, NativeRect rect, int width, int height, byte[] png,
+        uint lastInput, Func<bool>? sameTabs)
+    {
         var app = ProcessName(handle) switch
         {
             "code" => "vscode",
@@ -332,8 +462,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         };
         return new WindowCaptureFrame(
             app, handle.ToInt64().ToString(System.Globalization.CultureInfo.InvariantCulture),
-            rect.Left, rect.Top, width, height, targetWidth, targetHeight, png, Identify(handle) ?? default,
-            sameTabs);
+            rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top, width, height, png,
+            Identify(handle) ?? default, sameTabs, lastInput);
     }
 
     public void ActAt(
@@ -366,7 +496,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             stillTargeted);
     }
 
-    private object ActOnPoint(string command, JsonElement arguments, CancellationToken cancellationToken)
+    private object ActOnPoint(
+        string command, JsonElement arguments, long? since, CancellationToken cancellationToken)
     {
         var action = command switch
         {
@@ -386,7 +517,11 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             arguments.GetProperty("y").GetInt32(),
             action,
             cancellationToken,
-            () => RequireStillNamed(_capturedWindow));
+            () =>
+            {
+                RequireStillNamed(_capturedWindow);
+                RequireNoUserInput(since);
+            }, arguments.TryGetProperty("expectedLabel", out var expected) ? expected.GetString() : null);
         var actionName = action switch
         {
             WindowPointAction.Click => "click",
@@ -405,6 +540,12 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 "arrowup" or "arrowdown" or "arrowleft" or "arrowright" ||
             (modifiers.Contains("Ctrl") && key.ToLowerInvariant() is "a" or "c" or "s")));
 
+    // A nonempty selection or a selection created earlier in this same batch can turn typing into replacement.
+    private static bool MayErase(JsonElement keys) => keys.GetArrayLength() > 1 || keys.EnumerateArray().Any(chord =>
+        !CommandPolicy.TryParseKeyboardChord(chord.GetString()!, out var modifiers, out var key) ||
+        key.ToLowerInvariant() is "backspace" or "delete" or "insert" ||
+        modifiers.Contains("Ctrl") && key.ToLowerInvariant() is "x" or "z" or "y");
+
     private sealed class NewDocument(BlankEditor editor)
     {
         public BlankEditor Editor { get; } = editor;
@@ -412,7 +553,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     }
 
     // Dan uses Chrome only: never hand a website to the Windows default browser (Edge).
-    private object ActOnUiAutomation(JsonElement arguments, CancellationToken cancellationToken)
+    private object ActOnUiAutomation(JsonElement arguments, long? since, CancellationToken cancellationToken)
     {
         var snapshotId = arguments.GetProperty("snapshotId").GetString()!;
         // Asked again right before the input: the sensitive-field check takes long enough for a tab switch.
@@ -420,6 +561,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         {
             RequireStillNamed(_observedWindow);
             _uiAutomation.RequireSameTabs(snapshotId);
+            RequireNoUserInput(since);
         }
         StillTargeted();
         NewDocument? newDocument = null;
@@ -434,22 +576,52 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             StillTargeted();
             if (newDocument is null) return;
             var editor = newDocument.Editor;
-            // Focus is asked last, after the slower reading of the window.
-            if (newDocument.Written || (control is not null && control != editor.ControlId) ||
-                !editor.StillEmpty() || (control is null && !editor.HasFocus()))
+            var refusal = newDocument.Written ? "written"
+                : control is not null && control != editor.ControlId ? "other_control"
+                : WhyNotBlank(editor, control is null, StillTargeted, cancellationToken);
+            if (refusal is not null)
+            {
+                LogNewDocument(refusal);
                 throw new UiAutomationRefusedException("stale");
+            }
             newDocument.Written = true;
         }
         var actionName = arguments.GetProperty("action").GetString()!;
+        // An accepted input alone does not prove what a new document now holds, so it is read back.
+        object Written(string wanted)
+        {
+            if (newDocument is null) return new { acted = true, action = actionName };
+            if (!Shows(newDocument.Editor, wanted, cancellationToken))
+            {
+                LogNewDocument("readback_mismatch");
+                return new { acted = true, action = actionName, written = false };
+            }
+            // A value set whole can leave the cursor before it.
+            newDocument.Editor.CaretToEnd();
+            return new { acted = true, action = actionName };
+        }
         if (actionName is "keys" or "type_focused")
         {
+            var typed = actionName == "type_focused" ? arguments.GetProperty("text").GetString() : null;
+            // Keystrokes into a new Notepad tab can arrive garbled, so its one write is set whole.
+            if (typed is not null && newDocument is { Written: false } && UiAutomationPolicy.IsSafeText(typed) &&
+                _uiAutomation.TypableIndex(snapshotId, newDocument.Editor.ControlId) is { } editorIndex &&
+                _uiAutomation.Act(snapshotId, editorIndex, UiAutomationAction.Type, typed, false, cancellationToken,
+                    () => Write(null)))
+                return Written(typed);
             var window = _uiAutomation.EnsureCurrentWindow(snapshotId, cancellationToken);
-            return _keyboard.Execute(actionName, arguments, window, cancellationToken, () =>
+            var sent = _keyboard.Execute(actionName, arguments, window, cancellationToken, () =>
             {
                 if (actionName == "keys" && ChangesNoText(arguments.GetProperty("keys"))) StillTargeted();
-                else Write(null);
+                else
+                {
+                    if (newDocument is null)
+                        _uiAutomation.RequireInsertion(snapshotId, actionName == "keys" && MayErase(arguments.GetProperty("keys")));
+                    Write(null);
+                }
                 return true;
             });
+            return typed is null ? sent : Written(typed);
         }
         var action = actionName switch
         {
@@ -473,16 +645,55 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 arguments.GetProperty("confirmed").GetBoolean(),
             cancellationToken,
             action == UiAutomationAction.Type ? () => Write(target) : StillTargeted,
-            lineBreaks: newDocument is not null);
-        return acted
-            ? new { acted = true, action = actionName }
-            : new
+            lineBreaks: newDocument is not null,
+            replace: action == UiAutomationAction.Type &&
+                arguments.TryGetProperty("replace", out var replace) && replace.GetBoolean(),
+            expectedValueHash: arguments.TryGetProperty("expectedValueHash", out var hash) ? hash.GetString() : null);
+        return !acted
+            ? new
             {
                 confirmationRequired = true,
                 actionKind = "computer_use",
                 summary = "Activate a potentially destructive Windows control.",
-            };
+            }
+            : action == UiAutomationAction.Type ? Written(text!) : new { acted = true, action = actionName };
     }
+
+    // A tab just opened can take a moment to have the focus or to be read to the end. A reading that does not yet
+    // prove its editor empty is tried again; nothing is written without one that does.
+    private string? WhyNotBlank(
+        BlankEditor editor, bool needsFocus, Action stillTargeted, CancellationToken cancellationToken)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            // Focus is asked last, after the slower reading of the window.
+            var refusal = !editor.StillEmpty() ? "not_empty" : needsFocus && !editor.HasFocus() ? "no_focus" : null;
+            // The input's own check of the front window ran before any waiting, so it is looked at again.
+            if (refusal is null)
+                return attempt == 1 || _switcher.IsInFront(_observedWindow!) ? null : "not_in_front";
+            if (attempt == 6) return refusal;
+            cancellationToken.WaitHandle.WaitOne(50);
+            cancellationToken.ThrowIfCancellationRequested();
+            stillTargeted();
+        }
+    }
+
+    private static bool Shows(BlankEditor editor, string wanted, CancellationToken cancellationToken)
+    {
+        // An editor adds its own last paragraph mark and keeps one kind of line break.
+        static string Plain(string text) => text.ReplaceLineEndings("\n").TrimEnd('\n');
+        var waited = Stopwatch.StartNew();
+        do
+        {
+            if (editor.Text() is { } shown && Plain(shown) == Plain(wanted)) return true;
+        }
+        while (waited.Elapsed < TimeSpan.FromSeconds(1) && !cancellationToken.WaitHandle.WaitOne(50));
+        return false;
+    }
+
+    // Why a write into a new document was refused or not proven, on this PC only: no text or name is written.
+    private void LogNewDocument(string reason) =>
+        _launchLog?.Invoke(FormattableString.Invariant($"{DateTime.UtcNow:O} new_document reason={reason}"));
 
     public object OpenUrlInDefaultBrowser(string value)
     {
@@ -497,7 +708,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     }
 
     private async Task<object> OpenAppAsync(
-        string app, bool newDocument, bool windowIdentity, CommandTurn turn, CancellationToken cancellationToken)
+        string app, bool newDocument, bool windowIdentity, CommandTurn turn, long? since,
+        CancellationToken cancellationToken)
     {
         var started = Stopwatch.GetTimestamp();
         var received = DateTime.UtcNow;
@@ -538,12 +750,14 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 turn.Launched();
                 await turn.Earlier.WaitAsync(cancellationToken).ConfigureAwait(false);
                 if (turn.Paused()) throw new CommandRefusedException("paused");
-                if (await ShowBlankTabAsync(running.Identity, turn, cancellationToken)
+                RequireNoUserInput(since);
+                if (await ShowBlankTabAsync(running.Identity, turn, since, cancellationToken)
                         .ConfigureAwait(false) is { } shown)
                     return OpenedResult(match.Name, shown, windowIdentity);
             }
             using var pending = await _switcher.StartAsync(wanted, () =>
             {
+                RequireNoUserInput(since);
                 _startApp(start);
                 return Task.CompletedTask;
             }, cancellationToken).ConfigureAwait(false);
@@ -555,14 +769,14 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             var remaining = TimeSpan.FromSeconds(newDocument ? 10 : 12) - Stopwatch.GetElapsedTime(started);
             var result = await _switcher.ConfirmAppAsync(pending,
                 remaining > AppTimeout ? AppTimeout : remaining > AppSettle ? remaining : AppSettle,
-                AppSettle, cancellationToken, () => !turn.Paused()).ConfigureAwait(false);
+                AppSettle, cancellationToken, () => !turn.Paused() && !UsedSince(since)).ConfigureAwait(false);
             _launchLog?.Invoke(FormattableString.Invariant(
                 $"{received:O} open_app packaged={match.IsPackaged} foundMs={found.TotalMilliseconds:F0} spawnedMs={spawned.TotalMilliseconds:F0} doneMs={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} front={result.InFront} window={result.WindowId is not null}"));
             _ = _openableApps.Refresh();
             // A window just started can hold earlier text, so its id alone is not handed out for a new document.
             if (newDocument)
                 result = result.WindowId is { } id && _switcher.FindById(id) is { } opened &&
-                    await ShowBlankTabAsync(opened, turn, cancellationToken)
+                    await ShowBlankTabAsync(opened, turn, since, cancellationToken)
                         .ConfigureAwait(false) is { } tab
                     ? tab
                     : new SwitchResult(null, false);
@@ -577,11 +791,14 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     // Null when the window has no "new tab", and then nothing in it was changed. Without a window id, no empty tab
     // of its own was proven and nothing may be typed.
     private async Task<SwitchResult?> ShowBlankTabAsync(
-        WindowIdentity window, CommandTurn turn, CancellationToken cancellationToken)
+        WindowIdentity window, CommandTurn turn, long? since, CancellationToken cancellationToken)
     {
+        var order = StoppedByUser(turn, since);
         // Raised first: a minimized window keeps its editor out of sight, and typing needs the front anyway.
-        if (turn.Paused() || await _switcher.FocusAsync(window, cancellationToken).ConfigureAwait(false) is null ||
-            turn.Paused())
+        if (order.Paused() ||
+            await _switcher.FocusAsync(window, cancellationToken, () => !order.Paused())
+                .ConfigureAwait(false) is null ||
+            order.Paused())
             return new SwitchResult(null, false);
         var tab = await _openBlankTab(window.Handle, cancellationToken).ConfigureAwait(false);
         if (!tab.Supported) return null;
@@ -905,7 +1122,11 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             ? (rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top)
             : null;
 
-    bool IPointDesktop.MoveCursor(int x, int y) => SetCursorPos(x, y);
+    bool IPointDesktop.MoveCursor(int x, int y)
+    {
+        _userInput?.PlacePointer(x, y);
+        return SetCursorPos(x, y);
+    }
 
     (int X, int Y)? IPointDesktop.Cursor() => GetCursorPos(out var point) ? (point.X, point.Y) : null;
 
@@ -923,6 +1144,15 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
 
     uint IPointDesktop.Thread(IntPtr handle) => GetWindowThreadProcessId(handle, out _);
 
+    uint IPointDesktop.LastInput
+    {
+        get
+        {
+            var info = new LastInputInfo { Size = (uint)Marshal.SizeOf<LastInputInfo>() };
+            return GetLastInputInfo(ref info) ? info.Time : 0;
+        }
+    }
+
     IReadOnlyList<IntPtr> IWindowSystem.Windows()
     {
         var windows = new List<IntPtr>();
@@ -934,6 +1164,22 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         }, IntPtr.Zero);
         return windows;
     }
+
+    bool IWindowSystem.IsWorkWindow(IntPtr handle) =>
+        // WS_EX_TOPMOST, WS_EX_TOOLWINDOW and WS_EX_NOACTIVATE mark overlays such as the Jarvis Live window.
+        !IsIconic(handle) && (GetWindowLong(handle, -20) & (0x8 | 0x80 | 0x08000000)) == 0 &&
+        !(DwmGetWindowAttribute(handle, 14, out var cloaked, sizeof(int)) == 0 && cloaked != 0);
+
+    bool IWindowSystem.IsShellSurface(IntPtr handle) => ProcessName(handle) switch
+    {
+        "startmenuexperiencehost" or "searchhost" or "searchapp" or "shellexperiencehost" or "textinputhost" or
+            "lockapp" or "logonui" => true,
+        // The taskbar, desktop and Alt+Tab are Explorer's; its folder windows and dialogs are worked in.
+        "explorer" => ((IPointDesktop)this).ClassName(handle) is not ("CabinetWClass" or "#32770"),
+        _ => false,
+    };
+
+    WindowIdentity? IWindowSystem.Identify(IntPtr handle) => Identify(handle);
 
     DesktopWindow? IWindowSystem.Describe(IntPtr handle)
     {
@@ -1017,7 +1263,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     }
 
     // Graceful close: the app receives WM_CLOSE and can still ask to save unsaved work.
-    private object CloseApp(string app, CancellationToken cancellationToken)
+    private object CloseApp(string app, long? since, CancellationToken cancellationToken)
     {
         var wanted = InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(app));
         if (wanted.Length < 2) throw new CommandRefusedException("not_allowed");
@@ -1062,9 +1308,14 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 now.Identity != window.Identity || !Wanted(now)) continue;
             // Checked after the second look, so a Stop during it still keeps the window open.
             cancellationToken.ThrowIfCancellationRequested();
+            if (UsedSince(since)) break;
             if (_windows.RequestClose(window.Identity.Handle)) closed++;
         }
-        if (closed == 0) throw new CommandRefusedException("failed");
+        if (closed == 0)
+        {
+            RequireNoUserInput(since);
+            throw new CommandRefusedException("failed");
+        }
         return new { closing = true, windows = closed };
     }
 
@@ -1251,7 +1502,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     }
 
     private async Task<object> OpenRepoPathAsync(
-        string relativePath, bool expectFile, bool windowIdentity, CancellationToken cancellationToken)
+        string relativePath, bool expectFile, bool windowIdentity, long? since, CancellationToken cancellationToken)
     {
         if (!RepoPathResolver.TryResolve(RepoRoot, relativePath, expectFile, out var fullPath))
             throw new CommandRefusedException("not_found");
@@ -1263,17 +1514,18 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         InvalidateSnapshots();
         return await OpenInEditorAsync(_switcher, fullPath, expectFile, windowIdentity, () =>
         {
+            RequireNoUserInput(since);
             using var process = Process.Start(start);
             // Best-effort as for open_app; the confirmed window decides the result.
             if (process is not null) _ = AllowSetForegroundWindow((uint)process.Id);
             return Task.CompletedTask;
-        }, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken, StoppedByUser(null, since)).ConfigureAwait(false);
     }
 
     // "opened" needs a VS Code title carrying the whole path. The default titles carry only the leaf name, which a
     // namesake shares, so they report no more than the launch.
     internal static async Task<object> OpenInEditorAsync(WindowSwitcher switcher, string fullPath, bool file,
-        bool windowIdentity, Func<Task> launch, CancellationToken cancellationToken)
+        bool windowIdentity, Func<Task> launch, CancellationToken cancellationToken, CommandTurn? turn = null)
     {
         var path = Path.TrimEndingDirectorySeparator(fullPath);
         var names = CodeWindowNaming(Path.GetFileName(path));
@@ -1289,7 +1541,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             // An already open namesake is only raised when VS Code had no other window to open this in.
             windows => windows.FirstOrDefault(proves) ??
                 OnlyOne(windows.Where(window => editors.Count == 1 || !namesakes.Contains(window.Identity))),
-            launch, editors.Count == 0 ? AppTimeout : EditorTimeout, EditorSettle, cancellationToken)
+            launch, editors.Count == 0 ? AppTimeout : EditorTimeout, EditorSettle, cancellationToken, turn)
             .ConfigureAwait(false);
         var front = result.InFront && switcher.IsInFront(result.WindowId!) ? switcher.FindById(result.WindowId!) : null;
         if (switcher.Find(proves).FirstOrDefault(window => window.Identity == front) is { } shown)
@@ -1324,17 +1576,63 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
 
     public static string ReadActiveWindowTitle() => ReadTitle(GetForegroundWindow());
 
+    // Another window took the foreground. Called on the UI thread, so it touches nothing commands own.
+    internal void NoteForeground(IntPtr handle)
+    {
+        if (!_windows.IsShellSurface(handle) && _windows.Identify(handle) is { } window) _trail.Note(window);
+    }
+
+    // Dan types in Jarvis, so "here" is the window he last had in front before it, which the stacking order alone
+    // does not tell. Only while he is still in the Jarvis window he asked from.
+    private object ReadPreviousWindow(JsonElement arguments)
+    {
+        if (_switcher.FindById(arguments.GetProperty("from").GetString()!) is not { } from || !IsJarvisInFront(from))
+            throw new CommandRefusedException("taken");
+        // What he was last in outside Jarvis is picked first and checked after: one that has since closed, lost its
+        // title or changed hands, or cannot be worked in (minimised, say), is never swapped for an older one.
+        var last = _trail.Latest(window => !IsSameProcess(window, from));
+        var previous = last is { IsVerifiable: true } found && _windows.IsWorkWindow(found.Handle) &&
+            _windows.Describe(found.Handle) is { } now && now.Identity == found
+                ? now
+                : null;
+        if (previous is null || _switcher.Remember(previous.Identity) is not { } windowId)
+            throw new CommandRefusedException("not_found");
+        return new { windowId, application = previous.ProcessName };
+    }
+
+    private bool IsJarvisInFront(WindowIdentity from) =>
+        _windows.Describe(_windows.Foreground) is { ProcessName: "jarvis" } front &&
+        IsSameProcess(front.Identity, from);
+
+    private static bool IsSameProcess(WindowIdentity one, WindowIdentity other) =>
+        one.ProcessId == other.ProcessId && one.ProcessStartTicks == other.ProcessStartTicks;
+
     private async Task<object> FocusWindowAsync(
-        JsonElement arguments, bool windowIdentity, CancellationToken cancellationToken)
+        JsonElement arguments, bool windowIdentity, long? since, CancellationToken cancellationToken)
     {
         var requested = arguments.TryGetProperty("windowId", out var id) ? id.GetString()! : null;
         var window = (requested is not null
             ? _switcher.FindById(requested)
             : _switcher.FindByTitle(arguments.GetProperty("title").GetString()!)) ??
             throw new CommandRefusedException("not_found");
+        // From is the Jarvis window Dan asked from: the target is raised only while he is still there or in it.
+        Func<bool>? fromJarvis = null;
+        if (arguments.TryGetProperty("from", out var asked))
+        {
+            var from = _switcher.FindById(asked.GetString()!);
+            fromJarvis = () => _windows.Foreground == window.Handle ||
+                _windows.RootOwner(_windows.Foreground) == window.Handle ||
+                from is { } jarvis && IsJarvisInFront(jarvis);
+            if (!fromJarvis()) throw new CommandRefusedException("taken");
+        }
         InvalidateSnapshots();
-        var windowId = await _switcher.FocusAsync(window, cancellationToken).ConfigureAwait(false) ??
-            throw new CommandRefusedException("failed");
+        var windowId = await _switcher.FocusAsync(window, cancellationToken,
+            () => !UsedSince(since) && fromJarvis?.Invoke() != false).ConfigureAwait(false);
+        if (windowId is null)
+        {
+            RequireNoUserInput(since);
+            throw new CommandRefusedException(fromJarvis?.Invoke() == false ? "taken" : "failed");
+        }
         // Raising the window can change what it shows.
         if (requested is not null && _switcher.FindById(requested) is null)
             throw new CommandRefusedException("not_found");
@@ -1505,6 +1803,24 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool IsIconic(IntPtr handle);
 
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern int GetWindowLong(IntPtr handle, int index);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr handle);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr handle, uint flags);
+
+    [DllImport("shcore.dll")]
+    private static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint x, out uint y);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetricsForDpi(int index, uint dpi);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr handle, uint attribute, out int value, int size);
+
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr handle, out uint processId);
 
@@ -1520,10 +1836,29 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private static extern IntPtr WindowFromPoint(NativePoint point);
 
     [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PrintWindow(IntPtr handle, IntPtr context, uint flags);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsHungAppWindow(IntPtr handle);
+
+    [DllImport("user32.dll")]
     private static extern IntPtr GetWindow(IntPtr handle, uint command);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetClassName(IntPtr handle, StringBuilder name, int maxCount);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LastInputInfo
+    {
+        public uint Size;
+        public uint Time;
+    }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetLastInputInfo(ref LastInputInfo info);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct NativePoint

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows.Automation;
+using System.Windows.Automation.Text;
 using Jarvis.PcHost.Core;
 
 namespace Jarvis.PcHost;
@@ -78,16 +79,26 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         public void Press(AutomationElement element) =>
             ((InvokePattern)element.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
 
-        public bool IsEmpty(AutomationElement element)
-        {
-            // An empty rich text editor still reports its last paragraph mark.
-            if (element.TryGetCurrentPattern(TextPattern.Pattern, out var text))
-                return ((TextPattern)text).DocumentRange.GetText(3) is "" or "\r" or "\n" or "\r\n";
-            return element.TryGetCurrentPattern(ValuePattern.Pattern, out var value) &&
-                ((ValuePattern)value).Current.Value.Length == 0;
-        }
+        public bool IsEmpty(AutomationElement element) => IsEmptyEditor(element);
 
         public bool HasFocus(AutomationElement element) => element.Current.HasKeyboardFocus;
+
+        public string? Text(AutomationElement element)
+        {
+            if (element.TryGetCurrentPattern(TextPattern.Pattern, out var text))
+                return ((TextPattern)text).DocumentRange.GetText(-1);
+            return element.TryGetCurrentPattern(ValuePattern.Pattern, out var value)
+                ? ((ValuePattern)value).Current.Value
+                : null;
+        }
+
+        public void CaretToEnd(AutomationElement element)
+        {
+            if (!element.TryGetCurrentPattern(TextPattern.Pattern, out var text)) return;
+            var end = ((TextPattern)text).DocumentRange.Clone();
+            end.MoveEndpointByRange(TextPatternRangeEndpoint.Start, end, TextPatternRangeEndpoint.End);
+            end.Select();
+        }
 
         public string ControlId(AutomationElement element) => ControlIdOf(element);
 
@@ -215,6 +226,69 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
             stillTargeted);
     }
 
+    // Do not read out the selected text. Only a collapsed range proves there is a caret.
+    private static bool HasCaret(AutomationElement element)
+    {
+        if (!element.TryGetCurrentPattern(TextPattern.Pattern, out var pattern)) return false;
+        var ranges = ((TextPattern)pattern).GetSelection();
+        return ranges.Length == 1 && ranges[0].CompareEndpoints(TextPatternRangeEndpoint.Start,
+            ranges[0], TextPatternRangeEndpoint.End) == 0;
+    }
+
+    public bool HasSelection()
+    {
+        try
+        {
+            var focused = AutomationElement.FocusedElement;
+            return focused is null || !HasCaret(focused);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ElementNotAvailableException or COMException)
+        {
+            throw new UiAutomationRefusedException("stale");
+        }
+    }
+
+    internal static bool MatchesEditor(string expectedHash, Func<bool> focused, Func<bool> caret, Func<string> read)
+    {
+        if (!focused() || !caret()) return false;
+        var text = read();
+        if (text.Length is 0 or > 4096) return false;
+        var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text));
+        return string.Equals(Convert.ToHexString(hash), expectedHash, StringComparison.OrdinalIgnoreCase) &&
+            caret() && focused();
+    }
+
+    // Compare the exact value SetValue would replace. Neither the value nor its digest leaves this process.
+    public bool HasExactValue(UiAutomationControl control, string expectedHash)
+    {
+        try
+        {
+            if (control.NativeElement is not AutomationElement element ||
+                element.Current.ControlType != ControlType.Document ||
+                !element.TryGetCurrentPattern(ValuePattern.Pattern, out var value) ||
+                ((ValuePattern)value).Current.IsReadOnly) return false;
+            return MatchesEditor(expectedHash, () => element.Current.HasKeyboardFocus,
+                () => HasCaret(element), () => ((ValuePattern)value).Current.Value);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ElementNotAvailableException or COMException)
+        {
+            return false;
+        }
+    }
+
+    public bool HoldsText(UiAutomationControl control) =>
+        control.NativeElement is AutomationElement element &&
+        element.Current.ControlType == ControlType.Document && !IsEmptyEditor(element);
+
+    private static bool IsEmptyEditor(AutomationElement element)
+    {
+        // An empty rich text editor still reports its last paragraph mark.
+        if (element.TryGetCurrentPattern(TextPattern.Pattern, out var text))
+            return ((TextPattern)text).DocumentRange.GetText(3) is "" or "\r" or "\n" or "\r\n";
+        return element.TryGetCurrentPattern(ValuePattern.Pattern, out var value) &&
+            ((ValuePattern)value).Current.Value.Length == 0;
+    }
+
     private void AddControl(AutomationElement element, ICollection<UiAutomationControl> controls)
     {
         try
@@ -236,7 +310,7 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
 
             controls.Add(new UiAutomationControl(
                 ControlIdOf(element),
-                Role(current.ControlType),
+                canType && current.ControlType == ControlType.Document ? "edit" : Role(current.ControlType),
                 name,
                 current.IsEnabled,
                 current.IsOffscreen,

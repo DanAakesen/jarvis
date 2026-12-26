@@ -6,6 +6,7 @@ import { declaredEffectOf, dispatchFieldsOf, effectOf, ToolFailure, ToolRefusal,
 import { isWorkspaceFastPathOperation, maxWindowsScreenControls } from './workspace-commands.js';
 import { ambiguousViewIds, quotedTitle, windowFactsText, workspaceWindowFacts } from './workspace-context.js';
 import { runFastPathToolCall } from './tool-origin.js';
+import { attachedOwnerMessageId } from './owner-message.js';
 import { startWorkPresentation } from './work-presentation.js';
 import {
   isOpenedUnverifiedBrowserResult,
@@ -267,6 +268,9 @@ const appNamePunctuation = /^[.,;:!?"'()[\]{}…«»“”‘’]+|[.,;:!?"'()[\
 /** The longest message whose app can also be named for an open or close that is all it asks for. */
 const appActionMaxWords = 40;
 
+/** Whether writing Dan's own words into one new document is all he asks. */
+const literalWriteQuestion = 'Looking only at state.text, apart from opening one app, is the only thing Dan asks to have words he gives verbatim in the message typed into a new, empty document there? Answer 0 if any of that text has to be composed, translated, looked up, calculated, chosen or changed, or if he asks for anything else, such as saving, sending, formatting or another app. Telling what not to do, such as not to save, asks for nothing else.';
+
 interface AppNameChoices {
   readonly criteria: Readonly<Record<string, string>>;
   readonly names: ReadonlyMap<string, string>;
@@ -389,10 +393,7 @@ function buildAppOpenQuestions(text: string, maxChoices: number, maxBytes: numbe
       },
     },
     {
-      app_literal_write: {
-        type: 'noul',
-        instructions: 'Looking only at state.text, apart from opening one app, is the only thing Dan asks to have words he gives verbatim in the message typed into a new, empty document there? Answer 0 if any of that text has to be composed, translated, looked up, calculated, chosen or changed, or if he asks for anything else, such as saving, sending, formatting or another app. Telling what not to do, such as not to save, asks for nothing else.',
-      },
+      app_literal_write: { type: 'noul', instructions: literalWriteQuestion },
     },
   ];
   // Each only when it fits beside every app name question. Without the steps, only apps Dan names together start at once.
@@ -745,8 +746,11 @@ export interface ReflexClassifier {
     signal: AbortSignal,
     context?: ReflexContext,
   ): Promise<ReflexClassification | JevFailure | null>;
-  /** The words Dan gave verbatim, one line each, selected from his message; null when not clearly placed. */
-  literalText?(text: string, signal: AbortSignal): Promise<string | null>;
+  /**
+   * The words Dan gave verbatim, one line each, selected from his message; null when not clearly placed.
+   * With `onlyWrite`, also null unless writing them is all he asks.
+   */
+  literalText?(text: string, signal: AbortSignal, onlyWrite?: boolean): Promise<string | null>;
 }
 
 export interface ReflexActionResult {
@@ -2146,9 +2150,9 @@ export function createJevReflexClassifier(
       return result === null ? null : { ...result, provider: decision.provider };
     },
 
-    async literalText(text, signal) {
-      const request = buildLiteralTextRequest(
-        text, maxChoices, jevChoiceConfidenceThreshold, reflexCompleteCommandThreshold);
+    async literalText(text, signal, onlyWrite) {
+      const request = buildLiteralTextRequest(text, maxChoices, jevChoiceConfidenceThreshold,
+        reflexCompleteCommandThreshold, onlyWrite ? literalWriteQuestion : undefined);
       if (!request || signal.aborted) return null;
       try {
         const decision = await resolveTarget(signal);
@@ -3066,7 +3070,12 @@ export async function executeReflexAction(
   try {
     options?.onDispatchStart?.();
     options?.timingHooks?.onDispatchStart?.(options.timingHooks.now());
-    const execute = () => runFastPathToolCall(request, () => target.tool.execute(target.arguments, request, signal));
+    // A voice session request carries no message header, and pc_act reads Dan's message to type his words.
+    const toolRequest = target.tool.name === 'pc_act' && !attachedOwnerMessageId(request)
+      ? Object.assign(Object.create(request) as FastifyRequest, { jarvisMemorySourceMessageId: messageId })
+      : request;
+    const execute = () => runFastPathToolCall(toolRequest,
+      () => target.tool.execute(target.arguments, toolRequest, signal));
     result = /^[1-9][0-9]{0,18}$/u.test(messageId) &&
         BigInt(messageId) <= 9223372036854775807n
       ? await withConfirmationTurn(messageId, execute)
@@ -3162,7 +3171,11 @@ const dispatchStateNotes = {
 
 /** What the turn is told about a reflex action; a refusal or failure never reads as work already done. */
 function reflexActionNote(description: string, outcome: string, result: unknown, confirmation: string): string {
-  if (outcome === 'ok') return `Reflex already did ${description} (ok): ${confirmation}`;
+  if (outcome === 'ok') {
+    return record(result)?.status === 'unverified'
+      ? `Reflex sent ${description} but could not confirm it (unverified): ${confirmation}`
+      : `Reflex already did ${description} (ok): ${confirmation}`;
+  }
   const state = record(result)?.dispatchState;
   const stateNote = typeof state === 'string' ? dispatchStateNotes[state as keyof typeof dispatchStateNotes] : undefined;
   return `Reflex tried ${description} but it was not done (${outcome}${stateNote ? `; ${stateNote}` : ''}): ${confirmation}`;
@@ -3832,7 +3845,9 @@ export function pcAppTerminal(tool: string, outcome: ToolCallOutcome, result: un
   if (value?.status === 'unverified') {
     return {
       status: 'unverified',
-      reply: 'Typed it and pressed something in the app on your PC, but I cannot verify what was sent. Check the app.',
+      // Without typed text the result itself says what was pressed and what could not be checked.
+      reply: value.textEntered === false && typeof value.result === 'string' ? value.result
+        : 'Typed it and pressed something in the app on your PC, but I cannot verify what was sent. Check the app.',
     };
   }
   if (value?.textEntered === true) {
@@ -3840,9 +3855,9 @@ export function pcAppTerminal(tool: string, outcome: ToolCallOutcome, result: un
   }
   return {
     status: 'completed',
-    reply: value?.steps === 1
-      ? 'Nothing was pressed: the app on your PC already showed that done.'
-      : value?.submission === 'unverified' ? 'Pressed it in the app on your PC.' : 'Done in the app on your PC.',
+    reply: value?.submission === 'unverified' ? 'Pressed it in the app on your PC.'
+      : value?.steps === 1 ? 'Nothing was pressed: the app on your PC already showed that done.'
+      : 'Done in the app on your PC.',
   };
 }
 
