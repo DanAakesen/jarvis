@@ -335,6 +335,19 @@ function closeSocket(socket: WebSocket, code: number, reason: string): void {
   else if (socket.readyState === WebSocket.CONNECTING) socket.terminate();
 }
 
+// Refusals are explicit store results. Only a transient SQL failure or an indeterminate
+// acknowledgement can justify a second attempt of the same keyed write.
+function mayRetryAnswer(error: unknown): boolean {
+  if (!(error instanceof Error) || error instanceof TypeError || error.name === 'AbortError') return false;
+  if ('number' in error && typeof error.number === 'number') {
+    return [547, 1205, 1222, 40197, 40501, 40613].includes(error.number);
+  }
+  if ('code' in error && typeof error.code === 'string') {
+    return ['ETIMEOUT', 'ETIMEDOUT', 'ECONNRESET', 'ECONNCLOSED', 'ESOCKET'].includes(error.code);
+  }
+  return error.name === 'Error';
+}
+
 function safeFailure(error: unknown): string {
   return error instanceof Error
     ? error.message.replace(/[^A-Za-z0-9 .:,'()_-]/gu, ' ').slice(0, 120) || 'unknown'
@@ -536,8 +549,10 @@ function registerVoiceRoute(
       return;
     }
 
+    let sessionRevoked = false;
     const unregisterSessionConnection = request.ownerSession
       ? app.ownerSessionConnections?.register(request.ownerSession.id, () => {
+        sessionRevoked = true;
         closeSession(1008, 'Session ended');
       }) ?? (() => {})
       : () => {};
@@ -682,6 +697,10 @@ function registerVoiceRoute(
     let pendingAnnouncementTimer: ReturnType<typeof setTimeout> | undefined;
     let openedOutputGroups = 0;
     let endTimer: ReturnType<typeof setTimeout> | undefined;
+    let endDeadline = Infinity;
+    let deliberateEnd = false;
+    let settleTerminal!: () => void;
+    const terminalDone = new Promise<void>(resolve => { settleTerminal = resolve; });
     let persistenceQueue = Promise.resolve();
     const toolTasks = new Set<Promise<void>>();
     const seenProviderEventIds = new Set<string>();
@@ -3708,20 +3727,39 @@ function registerVoiceRoute(
       }
     };
 
+    const withinEnd = () => !termination.isTerminal && performance.now() < endDeadline;
+    const canRetryBooking = () => deliberateEnd && withinEnd() && termination.phase === 'finalizing-clean' &&
+      !sessionRevoked && browser.readyState === WebSocket.OPEN && ownerObjectId.toLowerCase() === app.ownerObjectId.toLowerCase();
+
     const saveBookingAnswers = async () => {
       for (const [owner, { facts, transcript }] of bookingAnswers) {
         const request = owner.persisted;
         if (!request || !sessionId || request.sessionId !== sessionId || owner.answerSaved) continue;
         const text = transcript ?? facts;
         const model = transcript ? GPT_REALTIME_DEPLOYMENT : 'pi';
+        const answer = { sessionId, text, model, language };
+        // SQL locks the existing press key or the spoken request key. A lost acknowledgement and
+        // a rejected insert get the identical write, never a new message or another PI turn.
+        const save = async () => {
+          if (!owner.typed) return store.addMessage({
+            ...answer, role: 'jarvis', replyToTurnId: request.id, sourceItemId: `realtime-answer:${request.id}`,
+          });
+          const saved = await saveTypedAnswer(store, { ...answer, owner: ownerObjectId, requestMessageId: request.id });
+          return saved.status === 'unavailable' ? null : saved.message;
+        };
         try {
-          if (owner.typed) {
-            const saved = await saveTypedAnswer(store, { owner: ownerObjectId, sessionId, requestMessageId: request.id, text, model, language });
-            if (saved.status === 'unavailable') throw new Error('Booking answer refused');
-          } else {
-            const saved = await store.addMessage({ sessionId, role: 'jarvis', text, model, language, replyToTurnId: request.id });
-            if (!saved) throw new Error('Booking answer refused');
+          if (!withinEnd() || sessionRevoked || request.role !== 'dan') throw new Error('Booking answer expired');
+          const saved = await save().catch(async (error: unknown) => {
+            if (!canRetryBooking() || !mayRetryAnswer(error)) throw error;
+            if (ownerSessionId && !await app.ownerSessionConnections?.isConnectionSessionActive(ownerSessionId)) throw error;
+            if (!canRetryBooking()) throw error;
+            return save();
+          });
+          if (!saved || saved.sessionId !== sessionId || saved.role !== 'jarvis' || saved.replyToTurnId !== request.id ||
+              saved.text !== text || saved.model !== model) {
+            throw new Error('Booking answer refused');
           }
+          owner.answerSaved = true;
           app.nowEventHub.publish({ type: 'refresh' });
         } catch (error) {
           persistenceFailed = true;
@@ -3749,7 +3787,7 @@ function registerVoiceRoute(
         const transcriptsPersisted = !persistenceFailed;
         if (!sessionId || !await store.endSession(
           sessionId,
-          voiceSessionUsage(allowWallClockFallback && transcriptsPersisted),
+          voiceSessionUsage(allowWallClockFallback && transcriptsPersisted && withinEnd()),
         )) throw new Error('Voice session was not ended');
         if (!transcriptsPersisted) throw new Error('Voice transcripts were not fully stored');
       })();
@@ -3757,14 +3795,19 @@ function registerVoiceRoute(
     };
 
     function beginTerminalTeardown(effect: Extract<VoiceTerminationEffect, { type: 'finalize' }>): void {
-      if (terminalTeardownStarted) return;
       terminalTeardownStarted = true;
+      // One budget covers storage and the terminal frame. A write already in SQL may finish
+      // after the socket has closed. Only the state machine can settle the client.
+      const budget = Math.min(drainTimeoutMs, CLEAN_END_TIMEOUT_MS);
+      endDeadline = performance.now() + budget;
+      endTimer = setTimeout(() => {
+        handleTerminationEffect(termination.apply({ type: termination.phase === 'sending-ack' ? 'ack-failed' : 'finalization-failed' }));
+      }, budget);
+      endTimer.unref();
       recordMaiAudioUsage();
       // The closing totals, so an early startup failure does not leave its all-zero counters as the only record.
       if (maiTranscription) log.info(maiDiagnosticFields(), 'voice.mai_session_summary');
       maiTranscription?.close(effect.reason);
-      clearTimeout(endTimer);
-      endTimer = undefined;
       clearPendingAnnouncementWait();
       pendingResponseCreates.length = 0;
       pendingToolResponseCallId = null;
@@ -3797,34 +3840,35 @@ function registerVoiceRoute(
       startupGreeting.cancel();
       controller.abort();
       for (const grant of windowsGrants) revokeWindowsGrant(grant);
-      unregisterSessionConnection();
       if (upstream) closeSocket(upstream, effect.closeCode, effect.reason);
     }
 
     function handleTerminationEffect(effect: VoiceTerminationEffect): void {
+      if (effect.type === 'close-ended' || effect.type === 'close-failed') {
+        unregisterSessionConnection();
+        settleTerminal();
+        clearTimeout(endTimer);
+        endTimer = undefined;
+        diagnostics.summary('relay', effect.closeCode);
+      }
       switch (effect.type) {
         case 'none':
           return;
         case 'finalize':
+          if (terminalTeardownStarted) return;
           beginTerminalTeardown(effect);
           void finalizeSession(effect.allowWallClockFallback).then(() => {
-            handleTerminationEffect(termination.apply({ type: 'finalization-succeeded' }));
+            handleTerminationEffect(termination.apply({ type: withinEnd() ? 'finalization-succeeded' : 'finalization-failed' }));
           }).catch(() => {
             log.warn('voice.session_persistence_failed');
             handleTerminationEffect(termination.apply({ type: 'finalization-failed' }));
           });
           return;
         case 'send-ack':
-          clearTimeout(endTimer);
           if (browser.readyState !== WebSocket.OPEN) {
             handleTerminationEffect(termination.apply({ type: 'ack-failed' }));
             return;
           }
-          endTimer = setTimeout(
-            () => handleTerminationEffect(termination.apply({ type: 'ack-failed' })),
-            drainTimeoutMs,
-          );
-          endTimer.unref();
           sendClient({ type: 'jarvis.session.ended' }, (error) => {
             handleTerminationEffect(termination.apply({
               type: error ? 'ack-failed' : 'ack-sent',
@@ -3832,16 +3876,10 @@ function registerVoiceRoute(
           });
           return;
         case 'close-ended':
-          clearTimeout(endTimer);
-          endTimer = undefined;
-          diagnostics.summary('relay', effect.closeCode);
           if (!activityFinished) publishActivity('ended', 'session_ended');
           closeSocket(browser, effect.closeCode, effect.reason);
           return;
         case 'close-failed': {
-          clearTimeout(endTimer);
-          endTimer = undefined;
-          diagnostics.summary('relay', effect.closeCode);
           const retryable = effect.closeCode === VOICE_STARTUP_CLOSE_CODE ||
             effect.closeCode === 1011 || effect.closeCode === 1012;
           if (effect.notifyClient && browser.readyState === WebSocket.OPEN) {
@@ -3922,6 +3960,7 @@ function registerVoiceRoute(
       }
       if (event.type === 'jarvis.session.end') {
         if (termination.isEnding) return;
+        deliberateEnd = true;
         // A verified batch can be in the tool ledger before the model closes its stream. Use the same
         // per-request writer as a finished booking, before cancelling the outstanding PI turns.
         for (const batch of activeToolBatches) {
@@ -4129,7 +4168,7 @@ function registerVoiceRoute(
 
     const shutdown = async () => {
       closeSession(1012, 'Service restarting; reconnect');
-      await finalization;
+      await terminalDone;
     };
     app.shutdownConnections.add(shutdown);
     browser.once('close', () => app.shutdownConnections.delete(shutdown));

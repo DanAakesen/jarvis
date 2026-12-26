@@ -89,6 +89,26 @@ it('returns the original Live answer to concurrent stores and rejects conflictin
   expect(messages.filter(m => m.role === 'jarvis').map(m => [m.replyToTurnId, m.text])).toEqual([[first!.id, 'Ten.'], [second!.id, 'Ten.']]);
 });
 
+it('keeps one Realtime booking answer for the exact spoken request across writers and a lost acknowledgement', async () => {
+  const store = createConversationStore(pool);
+  const other = createConversationStore(pool);
+  const { id: sessionId } = await store.createSession({ channel: 'voice', language: 'en' });
+  const ask = await store.addMessage({ sessionId, role: 'dan', text: 'Book both', model: null });
+  const replyToTurnId = ask!.id;
+  const answer = { sessionId, role: 'jarvis' as const, model: 'pi', text: 'One confirmed, one unverified.',
+    replyToTurnId, sourceItemId: `realtime-answer:${replyToTurnId}` };
+  expect(await other.addMessage({ ...answer, sourceItemId: 'realtime-answer:wrong' })).toBeNull();
+  const [first, second] = await Promise.all([store.addMessage(answer), other.addMessage(answer)]);
+  expect(first).toMatchObject({ replyToTurnId, text: answer.text });
+  expect(second).toEqual(first);
+  expect(await other.addMessage({ ...answer, model: 'different' })).toBeNull();
+  expect(await other.addMessage({ ...answer, text: 'Both confirmed.' })).toBeNull();
+  await store.endSession(sessionId);
+  expect(await other.addMessage(answer)).toEqual(first);
+  const { messages } = await store.getHistory({ sessionId, limit: 10 });
+  expect(messages.map(m => m.id)).toEqual([replyToTurnId, first!.id]);
+});
+
 it('shares one Jarvis message per reminder occurrence across concurrent delivery attempts', async () => {
   let announced = 0;
   const chat = createConversationStore(pool);

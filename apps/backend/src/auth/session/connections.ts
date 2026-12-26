@@ -55,6 +55,12 @@ export class OwnerSessionConnectionRegistry {
     if (this.connections.size === 0) this.clearTimer();
   }
 
+  /** Recheck a still-registered connection before retrying a write, without extending its expiry. */
+  async isConnectionSessionActive(sessionId: string): Promise<boolean> {
+    return this.connections.has(sessionId) && await this.verifier.isConnectionSessionActive(sessionId) &&
+      this.connections.has(sessionId);
+  }
+
   closeAll(): void {
     const connections = [...this.connections.values()].flatMap((sessionConnections) => [...sessionConnections]);
     this.connections.clear();

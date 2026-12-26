@@ -93,7 +93,7 @@ export function createMemoryConversationStore(messageClock?: () => Date): Memory
         if ('replay' in decision) throw new ConversationSubmissionReceivedError(decision.replay);
         if ('conflict' in decision) throw new ConversationSubmissionConflictError(decision.reason);
       }
-      if (input.role === 'jarvis' && input.sourceItemId?.startsWith('live-answer:')) {
+      if (input.role === 'jarvis' && (input.sourceItemId?.startsWith('live-answer:') || input.sourceItemId?.startsWith('realtime-answer:'))) {
         const rows = messages.filter(message => message.sessionId === input.sessionId);
         if (!rows.some(row => row.role === 'dan' && row.id === input.replyToTurnId)) return null;
         const existing = rows.find(row => row.sourceItemId === input.sourceItemId);

@@ -107,6 +107,8 @@ export interface WorldOptions {
   readonly liveClock?: ReturnType<typeof manualClock>;
   /** `openVoice()` is the call Dan's iPhone makes: `?scope=iphone`, signed in with the phone's own owner session, as the workspace stream is. */
   readonly iphoneVoice?: boolean;
+  readonly voiceDrainMs?: number;
+  readonly isConnectionSessionActive?: (id: string) => Promise<boolean>;
   /** Wire the Chat/Voice continuity owner into the gateway and the relay, as `index.ts` does. */
   readonly continuity?: boolean;
   /** A complete Google client and its clock in place of the `google` stub, e.g. the conformance fake; `googleCalls` then stays empty. */
@@ -608,6 +610,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
   const ownerPrincipal = { objectId: parityOwner, tenantId: config.auth.tenantId, displayName: 'Dan' };
   // Use the device label that production checks against each scope.
   const ownerSessions = {
+    isConnectionSessionActive: options.isConnectionSessionActive ?? (async () => true),
     verify: async (token: string) => token === liveIphoneToken
       ? { ok: true as const, principal: ownerPrincipal, session: { id: 'session-ios-1', prefix: 'ios1', deviceLabel: 'iPhone' }, refresh: false }
       : token === liveWindowsToken
@@ -647,6 +650,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
     modules: [
       ...counted([coreModule, createConversationModule()]),
       createVoiceRelayModule({
+        ...(options.voiceDrainMs !== undefined ? { drainTimeoutMs: options.voiceDrainMs } : {}),
         getToken: async () => 'token',
         connect: () => new WebSocket(upstreamUrl),
         connectTranscription: () => new WebSocket(maiUpstreamUrl),

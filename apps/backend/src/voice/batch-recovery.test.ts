@@ -399,10 +399,12 @@ it.each(heldBookings)('%s preserves a booking receipt on %s before the model rep
   expect(live?.sideband().filter(frame => frame.type === 'session.thinking.append') ?? []).toEqual([]);
 }, 90_000);
 
-async function pendingBookingWorld(liveClock?: ReturnType<typeof manualClock>) {
+async function pendingBookingWorld(liveClock?: ReturnType<typeof manualClock>, realtime?: {
+  voiceDrainMs: number; isConnectionSessionActive: (id: string) => Promise<boolean>;
+}) {
   let posts = 0;
   const world = await createParityWorld({
-    live: true, ...(liveClock ? { liveClock } : {}),
+    live: true, ...(liveClock ? { liveClock } : {}), ...(realtime ? { ...realtime, iphoneVoice: true } : {}),
     google: async (_api, _path, method) => {
       if (method !== 'POST') return {};
       if (++posts === 1) return { id: 'booked' };
@@ -411,6 +413,90 @@ async function pendingBookingWorld(liveClock?: ReturnType<typeof manualClock>) {
   });
   return { world, posts: () => posts };
 }
+
+const realtimeSaves = ['547', 'lost ack', 'denied', 'SQL denied', 'wrong link', 'revoked', 'expired', 'twice', 'late commit', 'late rejection', 'locked close'] as const;
+for (const mode of ['spoken', 'typed'] as const) it.each(realtimeSaves)(
+  mode + ' Realtime End waits for one durable booking within the client deadline (%s)', async fault => {
+    const locked = fault === 'late commit' || fault === 'late rejection' || fault === 'locked close';
+    const { world, posts } = await pendingBookingWorld(undefined, {
+      voiceDrainMs: locked ? 200 : 5_000,
+      isConnectionSessionActive: async id => id === 'session-ios-1' && fault !== 'expired',
+    });
+    archiveWindows(world);
+    savePressReplies(world);
+    let unlock!: () => void;
+    const gate = new Promise<void>(resolve => { unlock = resolve; });
+    const attempts: unknown[] = [];
+    const intercept = async <T>(input: unknown, insert: () => Promise<T>, refused: T): Promise<T> => {
+      attempts.push(input);
+      if (fault === 'twice' || (attempts.length === 1 && fault !== 'locked close')) {
+        await gate;
+        if (fault === 'denied') return refused;
+        if (fault === 'SQL denied') throw Object.assign(new Error('permission denied'), { number: 229 });
+        if (fault === 'late commit' || fault === 'wrong link') return insert();
+        if (fault === 'lost ack') { await insert(); throw new Error('lost acknowledgement'); }
+        throw Object.assign(new Error('insert rejected'), { number: 547 });
+      }
+      return insert();
+    };
+    const typed = world.store.addTypedAnswer!;
+    let committed: Awaited<ReturnType<typeof typed>> | undefined;
+    world.store.addTypedAnswer = input => intercept(input, async () => {
+      if (committed?.status === 'stored') return { status: 'existing', message: committed.message };
+      if (fault === 'wrong link') return { status: 'existing', message: { ...world.store.messages[0]!, role: 'jarvis',
+        model: input.model, text: input.text, replyToTurnId: 'unrelated' } };
+      committed = await typed(input);
+      return committed;
+    }, { status: 'unavailable', reason: 'no_press' });
+    const add = world.store.addMessage.bind(world.store);
+    world.store.addMessage = input => mode === 'spoken' && input.role === 'jarvis' && input.model === 'pi'
+      ? intercept(input, async () => fault === 'wrong link'
+        ? { ...world.store.messages[0]!, role: 'jarvis', text: input.text, model: input.model, replyToTurnId: 'unrelated' }
+        : add(input), null)
+      : add(input);
+    const endSession = world.store.endSession.bind(world.store);
+    const close = vi.spyOn(world.store, 'endSession').mockImplementation(async (...args) => {
+      if (fault === 'locked close') await gate;
+      return endSession(...args);
+    });
+    const voice = await world.openVoice({ scope: 'iphone' });
+    world.foundry.enqueue({ steps: [...batch, { hold: 'before-final' }, { say: 'Begge aftaler er oprettet.' }] });
+    if (mode === 'spoken') voice.say(book);
+    else voice.type(book, press);
+    const terminal = () => voice.received.filter(event => event.type === 'jarvis.session.ended' || event.type === 'jarvis.session.failed');
+    let ending: Promise<void> | undefined;
+    try {
+      await world.foundry.reached('before-final');
+      ending = voice.end();
+      await until(() => fault === 'locked close' ? close.mock.calls.length === 1 : attempts.length === 1, 'held write');
+      expect(terminal()).toEqual([]);
+      if (fault === 'revoked') world.app.ownerSessionConnections!.closeSession('session-ios-1');
+      if (locked) {
+        await until(() => terminal().length > 0, 'bounded failure while storage is locked', 1_500);
+        expect(terminal()).toMatchObject([{ type: 'jarvis.session.failed', retryable: true }]);
+        expect(world.store.sessions[0]?.endedAt).toBeNull();
+      }
+    } finally {
+      unlock();
+      world.foundry.release('before-final');
+      await ending;
+    }
+    await until(() => !!world.store.sessions[0]?.endedAt, 'late close');
+    const recovered = fault === '547' || fault === 'lost ack';
+    expect(terminal()).toMatchObject([{ type: recovered ? 'jarvis.session.ended' : 'jarvis.session.failed' }]);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(attempts).toHaveLength(recovered || fault === 'twice' ? 2 : 1);
+    if (attempts.length === 2) expect(attempts[1]).toEqual(attempts[0]);
+    const requestId = world.store.messages[0]!.id;
+    expect(attempts[0]).toMatchObject(mode === 'spoken' ? { replyToTurnId: requestId, sourceItemId: `realtime-answer:${requestId}` }
+      : { requestMessageId: requestId });
+    const answers = await readBookingAnswers(world);
+    expect(answers).toHaveLength(recovered || fault === 'late commit' || fault === 'locked close' ? 1 : 0);
+    expect(posts()).toBe(2);
+    expect(world.foundry.requests.filter(r => r.kind !== 'warmup')).toHaveLength(1);
+    expect(voice.commentary()).toEqual([]);
+  }, 30_000,
+);
 
 for (const mode of ['spoken', 'typed'] as const) it.each(['end', 'hangup', 'revoke after End', 'close deadline', 'socket', 'replacement', 'revocation'] as const)(
   mode + ' held booking only retries within a deliberate close (%s)', async reason => {

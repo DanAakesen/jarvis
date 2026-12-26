@@ -623,8 +623,10 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         .input('sourceItemId', sql.NVarChar(128), input.sourceItemId ?? null)
         .input('allowEndedSession', sql.Bit, input.allowEndedSession ?? false)
         .input('metadata', sql.NVarChar(sql.MAX), messageMetadata(input));
-      if (input.role === 'jarvis' && input.sourceItemId?.startsWith('live-answer:')) {
-        if (!validReplyToTurnId(input.replyToTurnId) || input.model !== 'pi' || input.interrupted || !input.text.trim()) return null;
+      const realtime = input.sourceItemId?.startsWith('realtime-answer:');
+      if (input.role === 'jarvis' && (realtime || input.sourceItemId?.startsWith('live-answer:'))) {
+        if (!validReplyToTurnId(input.replyToTurnId) || input.interrupted || !input.text.trim()) return null;
+        if (realtime ? input.sourceItemId !== `realtime-answer:${input.replyToTurnId}` || !input.model : input.model !== 'pi') return null;
         request.input('requestId', sql.BigInt, BigInt(input.replyToTurnId));
         // A retry can race a late first commit. Lock the key range in the insert itself, then return only an exact match.
         // Never treat a row with a different role, request or payload as the acknowledgement of this write.
