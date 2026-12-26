@@ -1680,7 +1680,9 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
         (async () => {
           const answers = Object.fromEntries(
-            Object.entries(script.shift() ?? {}).map(([key, value]) => [key, choice(value, confidence)]));
+            Object.entries(script.shift() ?? {}).map(([key, value]) => [
+              key, ['win_app_single_action', 'win_app_explicit_save'].includes(key) ? noul(Number(value)) : choice(value, confidence),
+            ]));
           return new Response(JSON.stringify({ answers }), { status: 200, headers: { 'content-type': 'application/json' } });
         }) as typeof fetch,
       );
@@ -3081,7 +3083,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       },
     );
 
-    it('writes over the open Notepad tab only when replacing was asked for', async () => {
+    it('does not treat an unscoped whole-tab request as an exact match', async () => {
       const h = pcHarness({
         pcActPlanner: {
           decide: async ({ previousActions }) => previousActions.length
@@ -3095,11 +3097,11 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       });
       h.pc.switchTo('notepad');
 
-      await h.sendChat('Replace what my Notepad tab says with hej Dan');
+      const reply = await h.sendChat('Replace what my Notepad tab says with hej Dan');
 
       expect(h.pc.commands.filter(({ command }) => command === 'open_app')).toEqual([]);
-      expect(h.pc.commands.filter(({ command }) => command === 'uia_act').map(({ arguments: args }) => args))
-        .toMatchObject([{ action: 'type', text: 'hej Dan', confirmed: true, replace: true }]);
+      expect(h.pc.commands.filter(({ command }) => command === 'uia_act')).toHaveLength(0);
+      expect(reply.body).not.toContain('Replaced.');
     });
 
     const startDemo: PcActPlanner = {
@@ -3253,8 +3255,11 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       readonly vision?: PcActVisionModel; readonly movesOnAt?: string; readonly listed?: FakePc['listed'];
       readonly goal?: string; readonly words?: string; readonly planner?: PcActPlanner; readonly points?: PcPointModel;
       readonly capture?: FakePc['captureMode'];
+      readonly editor?: { text: string; selected: boolean };
+      readonly replaceText?: boolean;
     }) {
       const { goal = 'Click "Start demo"', words = 'Klik på Start demo' } = options;
+      const payload = { goal, ...(options.replaceText ? { replaceText: true } : {}) };
       const results: unknown[] = [];
       const h = pcHarness({
         onDecision: pcDecision('pc_app_act'),
@@ -3263,11 +3268,12 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         ...(options.points ? { pcPointModel: options.points } : {}),
         async *piStream(_input, { callTool }) {
           for (let call = 0; call < (options.calls ?? 1); call += 1) {
-            results.push((await callTool('pc_act', { goal })).body);
+            results.push((await callTool('pc_act', payload)).body);
           }
           yield 'Done.';
         },
       });
+      if (options.editor) h.pc.editor = options.editor;
       if (options.painted) h.pc.painted = options.painted;
       h.pc.captureMode = options.capture ?? 'current';
       h.pc.listed = options.listed;
@@ -3288,7 +3294,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
               async *stream(input) {
                 for (let call = 0; call < (options.calls ?? 1); call += 1) {
                   results.push((await pcTurn.run(input.pcTurn!, async () => h.app.inject({
-                    method: 'POST', url: '/tools/pc_act', payload: { goal },
+                    method: 'POST', url: '/tools/pc_act', payload,
                     headers: {
                       authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json',
                       'x-jarvis-pi': 'turn', 'x-jarvis-message-id': messageId, 'x-jarvis-pi-channel': 'voice',

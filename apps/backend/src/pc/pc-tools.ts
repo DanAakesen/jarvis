@@ -33,6 +33,7 @@ import {
   captureText,
   checkPcActGoal,
   describePcActStop,
+  hasMultipleValues,
   hasQuotedText,
   isObservedApplication,
   newDocumentWrite,
@@ -257,6 +258,7 @@ export type PcCommand =
       confirmed?: boolean;
       text?: string;
       replace?: true;
+      expectedValueHash?: string;
       }
 
       | {
@@ -1409,6 +1411,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           const ownerMessage = (await readAttachedOwnerMessage(request, signal).catch(() => undefined))?.text;
           let stoppedIn: string | undefined;
           const planner: PcActPlanner = {
+            ...(options.pcActPlanner!.verifyReplacement
+              ? { verifyReplacement: options.pcActPlanner!.verifyReplacement.bind(options.pcActPlanner) } : {}),
             decide: async (choice, commandSignal) => {
               step = { asked: choice };
               const bound = writing && !writing.text && !guarded.sent() && choice.step === 1
@@ -1457,7 +1461,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           // write would otherwise be refused a new tab takes it. A write that already has its place keeps going there,
           // and one Dan asked to replace text with goes where that text is.
           const replaces = isRecord(input) && input.replaceText === true;
-          const write = !newTab && !replaces && windowsTurn.getStore() && !inBlankDocument && !lacked && turnId &&
+          const write = !newTab && !replaces && !hasMultipleValues(ownerMessage ?? goal) && windowsTurn.getStore() && !inBlankDocument && !lacked && turnId &&
               pc.servesDesktop('open_app') && !documents.some((entry) => isSameApp(entry.app, noteEditor)) &&
               !(pcTurn.getStore()?.wrote && isSameApp(pcTurn.getStore()!.wrote!.app, noteEditor))
             ? writeRequest(goal) : undefined;
@@ -1503,7 +1507,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             error instanceof ToolRefusal && (targetStops.has(error.message) || error.message === heldMoved);
           try {
             // Clicking goes straight from pictures of the window. A document Jarvis made needs typing or keys.
-            if (options.pcPointModel && !inBlankDocument && !ownDocument &&
+            if (!replaces && options.pcPointModel && !inBlankDocument && !ownDocument &&
                 pc.servesDesktop('window_capture') && pc.servesDesktop('click_point')) {
               acted = await runVisionAct(input, request, signal, bridge, {
                 model: options.pcPointModel,

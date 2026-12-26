@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { prepareExactEdit } from '../core/windows-app-decision.js';
 import { refuseGmailComputerAccess } from '../core/gmail-access-policy.js';
 import type { FastifyRequest } from 'fastify';
 import { defaultSettings } from '../core/settings.js';
@@ -114,6 +116,8 @@ export interface PcActDecisionInput {
 }
 
 export interface PcActPlanner {
+  verifyReplacement?(owner: string, snapshot: PcActSnapshot, index: number, text: string,
+    signal: AbortSignal): Promise<string | undefined>;
   decide(input: PcActDecisionInput, signal: AbortSignal): Promise<PcActDecision | JevFailure | null>;
 }
 
@@ -150,6 +154,7 @@ export type PcActBridgeAction =
     readonly text?: string;
     /** Lets `type` set its value over text already there; `confirmed` never does. */
     readonly replace?: true;
+    readonly expectedValueHash?: string;
   }
   | {
     readonly snapshotId: string;
@@ -157,12 +162,10 @@ export type PcActBridgeAction =
     readonly keys: KeySequence;
     readonly confirmed: boolean;
     readonly closeIntent: boolean;
-    readonly replaceSelection?: true;
   }
   | {
     readonly snapshotId: string;
     readonly action: 'type_focused';
-    readonly replaceSelection?: true;
     readonly text: string;
   };
 
@@ -309,6 +312,7 @@ function quotedValues(goal: string, multiline = false): string[] {
 }
 
 /** Whether a new-document goal names text to write. */
+export const hasMultipleValues = (goal: string): boolean => quotedValues(goal).length > 1;
 export const hasQuotedText = (goal: string): boolean => quotedValues(goal, true).length > 0;
 
 const notSaving = /\b(?:(?:do not|don['’]t) save|without saving|uden at gemme|gem (?:(?:det|den|filen) )?ikke)(?: (?:it|anything|the (?:file|document)|filen|det|den|noget))?/giu;
@@ -987,15 +991,54 @@ export function createJevPcActPlanner(
   resolveTarget: DecisionTargetResolver,
   fetcher: typeof fetch = fetch,
 ): PcActPlanner {
+  const send = async (
+    { endpoint, token: apiKey }: DecisionTarget, body: string, signal: AbortSignal, requestSignal: AbortSignal,
+  ): Promise<{ answers: Record<string, unknown> } | JevFailure | null> => {
+    if (Buffer.byteLength(body) > 512 * 1024) return null;
+
+    let response: Response;
+    try {
+      response = await fetcher(endpoint, {
+        method: 'POST',
+        redirect: 'error',
+        headers: {
+          Authorization: ['Bearer', apiKey].join(' '),
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body,
+        signal: requestSignal,
+      });
+    } catch {
+      if (signal.aborted) return null;
+      return requestSignal.aborted ? { failure: 'timeout' } : { failure: 'network_error' };
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return jevFailureFromStatus(response.status);
+    }
+    if (!response.headers.get('content-type')?.toLowerCase().includes('application/json')) {
+      await response.body?.cancel().catch(() => {});
+      return { failure: 'invalid_answer' };
+    }
+    let payload: unknown;
+    try {
+      payload = await readBoundedJson(response);
+    } catch {
+      if (signal.aborted) return null;
+      return requestSignal.aborted ? { failure: 'timeout' } : { failure: 'invalid_answer' };
+    }
+    if (!isRecord(payload) || !isRecord(payload.answers)) return { failure: 'invalid_answer' };
+    return { answers: payload.answers };
+  };
+
   const decideWith = async (
     decision: DecisionTarget,
     input: PcActDecisionInput,
     signal: AbortSignal,
     requestSignal: AbortSignal,
   ): Promise<PcActDecision | JevFailure | null> => {
-    const endpoint = decision.endpoint;
     const model = decision.model;
-    const apiKey = decision.token;
     {
       const values = quotedValues(input.goal, input.newDocument).filter(value => !sensitiveText(value));
       // Typed keys would turn each line break into Enter, so several lines are only offered to `type`.
@@ -1094,41 +1137,8 @@ export function createJevPcActPlanner(
           },
         },
       });
-      if (Buffer.byteLength(body) > 512 * 1024) return null;
-
-      let response: Response;
-      try {
-        response = await fetcher(endpoint, {
-          method: 'POST',
-          redirect: 'error',
-          headers: {
-            Authorization: ['Bearer', apiKey].join(' '),
-            Accept: 'application/json',
-            'Content-Type': 'application/json',
-          },
-          body,
-          signal: requestSignal,
-        });
-      } catch {
-        if (signal.aborted) return null;
-        return requestSignal.aborted ? { failure: 'timeout' } : { failure: 'network_error' };
-      }
-      if (!response.ok) {
-        await response.body?.cancel().catch(() => {});
-        return jevFailureFromStatus(response.status);
-      }
-      if (!response.headers.get('content-type')?.toLowerCase().includes('application/json')) {
-        await response.body?.cancel().catch(() => {});
-        return { failure: 'invalid_answer' };
-      }
-      let payload: unknown;
-      try {
-        payload = await readBoundedJson(response);
-      } catch {
-        if (signal.aborted) return null;
-        return requestSignal.aborted ? { failure: 'timeout' } : { failure: 'invalid_answer' };
-      }
-      if (!isRecord(payload) || !isRecord(payload.answers)) return { failure: 'invalid_answer' };
+      const payload = await send(decision, body, signal, requestSignal);
+      if (!payload || isJevFailure(payload)) return payload;
       const answers = payload.answers;
       const operation = readChoice(answers.operation);
       const operations: readonly PcActOperation[] = input.snapshot.visual
@@ -1231,6 +1241,20 @@ export function createJevPcActPlanner(
   };
 
   return {
+    async verifyReplacement(owner, snapshot, index, text, signal) {
+      if (!owner.trim() || owner.length > maxGoalLength || sensitiveGoal(owner) || signal.aborted) return undefined;
+      // Use the existing Windows edit decision with Dan's message alone, without PI's flag or rewritten goal.
+      const edit = prepareExactEdit(owner, snapshot.application, snapshot.snapshotId, index);
+      if (!edit) return undefined;
+      const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
+      const decision = await withAbort(resolveTarget(requestSignal), requestSignal).catch(() => undefined);
+      if (!decision || requestSignal.aborted) return undefined;
+      const payload = await send(decision, JSON.stringify({
+        model: decision.model, state: edit.state, questions: edit.questions,
+      }), signal, requestSignal);
+      if (!payload || isJevFailure(payload)) return undefined;
+      return edit.match(payload.answers, text);
+    },
     async decide(input, signal) {
       if (!input.goal.trim() || input.goal.length > maxGoalLength || signal.aborted ||
           sensitiveGoal(input.goal)) return null;
@@ -1358,8 +1382,8 @@ export async function runPcAct(
     (async (_summary, action, actionSignal) => { actionSignal.throwIfAborted(); return action(); });
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(maxRunMs)]);
   const goal = input.goal.trim();
-  // Only this structured choice lets typed text replace what is there; no wording of the goal does.
-  const replaces = input.replaceText === true;
+  // PI proposes an edit. Replacement requires separate evidence from the owner message.
+  const proposedReplacement = input.replaceText === true;
   const ledger = options.ledger ?? new PcInputLedger();
   if (ledger.awaitingPoint(goal)) throw new ToolRefusal('Jarvis could not verify the requested click and did not try another input.');
   // Inputs of this turn already sent come first, so a later call moves on instead of repeating them.
@@ -1560,6 +1584,22 @@ export async function runPcAct(
       if (!ledger.sealed && ((listed && operation !== 'click') ||
           (firstNames && (operation !== 'click' || !target || !firstNames.has(planKey(target.name))))))
         throw new ToolRefusal('The proposed input does not match the original PC request. Jarvis stopped.');
+      // Direct Voice can propose setting an editor from two quoted values without a PI flag.
+      const replaces = proposedReplacement || (!options.newDocument && snapshot.application === 'notepad' &&
+        operation === 'type' && !!options.ownerMessage && hasMultipleValues(options.ownerMessage));
+      let expectedValueHash: string | undefined;
+      if (replaces) {
+        const owner = options.ownerMessage;
+        const match = owner && owner.length <= maxGoalLength && !sensitiveGoal(owner) &&
+          snapshot.application === 'notepad' && target?.role === 'edit' && operation === 'type' &&
+          effect?.kind === 'text' && saidByOwner(effect.text, owner) && !ledger.history().length
+          ? await options.planner.verifyReplacement?.(owner, snapshot, target.index, effect.text, deadline) : undefined;
+        if (!match || !owner || !saidByOwner(match, owner) || sensitiveText(match) || match === decision.text) {
+          ledger.stop();
+          throw new ToolRefusal('Jarvis could not verify the exact text to replace and left the document alone.');
+        }
+        expectedValueHash = createHash('sha256').update(match).digest('hex');
+      }
       if (effect?.kind === 'keys' && effect.app === 'notepad' && ledger.refusedInsertion(effect.app))
         throw new ToolRefusal('The retry changed how to enter text. Jarvis left the text alone.');
       if (effect && snapshot.application === 'notepad' && (effect.kind === 'keys' || effect.kind === 'text')) {
@@ -1625,14 +1665,12 @@ export async function runPcAct(
             keys: decision.keys!,
             confirmed,
             closeIntent: closeIntentFor(goal),
-            ...(replaces ? { replaceSelection: true as const } : {}),
           }, deadline)
           : operation === 'type_focused'
             ? bridge.act({
               snapshotId: snapshot.snapshotId,
               action: 'type_focused',
               text: decision.text!,
-              ...(replaces ? { replaceSelection: true as const } : {}),
             }, deadline)
             : bridge.act({
               snapshotId: snapshot.snapshotId,
@@ -1640,7 +1678,7 @@ export async function runPcAct(
               action: operation as 'click' | 'type' | 'scroll_up' | 'scroll_down',
               ...(operation === 'click' || operation === 'type' ? { confirmed } : {}),
               ...(operation === 'type' ? { text: decision.text } : {}),
-              ...(operation === 'type' && replaces ? { replace: true as const } : {}),
+              ...(expectedValueHash ? { replace: true as const, expectedValueHash } : {}),
             }, deadline));
         if (validActed(result, operation)) return;
         if (isRecord(result) && Object.keys(result).length === 3 &&
@@ -1660,7 +1698,7 @@ export async function runPcAct(
               needsApproval(operation, goal, target!, options.confirmOverwrites !== false, replaces)) {
             await runRequested(
               approvalSummary(operation, snapshot.application, target!),
-              // An approval confirms a risky control; for typing, only `replaceText` may also let it replace text.
+              // Confirming a control cannot substitute for the independently matched old value.
               () => action(operation === 'click' || replaces),
               deadline,
             );

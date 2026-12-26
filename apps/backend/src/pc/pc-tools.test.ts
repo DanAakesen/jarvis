@@ -1926,7 +1926,7 @@ describe('pc_act keeps the text in Notepad unless Dan asked to replace it', () =
   const done = { operation: 'done', confidence: 1 };
 
   /** Notepad on a PC app that sets `type` over what is there only when told to, as old (`confirmed`) and new ones do. */
-  async function notepad(text: string, steps: object[], input: unknown, confirm = false) {
+  async function notepad(text: string, steps: object[], input: unknown, confirm = false, replacement?: string) {
     const channel = new DesktopPcChannel();
     const session = randomUUID();
     const editor = { text };
@@ -1943,7 +1943,7 @@ describe('pc_act keeps the text in Notepad unless Dan asked to replace it', () =
         const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString('base64');
         result = { snapshotId: randomUUID(), application: 'notepad', width: 1, height: 1, png };
       } else if (command === 'uia_snapshot') {
-        const elements = [{ index: 0, role: 'control', name: 'Text editor' }];
+        const elements = [{ index: 0, role: 'edit', name: 'Text editor' }];
         result = { snapshotId: randomUUID(), application: 'notepad', elements };
       } else if (command === 'uia_act') {
         sent.push(args);
@@ -1962,11 +1962,14 @@ describe('pc_act keeps the text in Notepad unless Dan asked to replace it', () =
     channel.updateStatus('owner', session, { controlPaused: false, wakeWord: false, capabilities: ['windows'] });
     const { tools } = createPcModule({
       desktop: channel,
-      pcActPlanner: { decide: async () => steps.shift() } as never,
+      pcActPlanner: { decide: async () => steps.shift(), verifyReplacement: async () => 'Shopping list' } as never,
       runRequested: async (summary, action) => { approvals.push(summary); return action(); },
     });
+    const attached = replacement ? { ...request, jarvisConversationMessage: {
+      id: '301', role: 'dan', text: replacement,
+    } } as unknown as FastifyRequest : request;
     const act = (args: unknown) => withConfirmationTurn('301', () =>
-      tools.find((entry) => entry.name === 'pc_act')!.execute(args, request, live()) as Promise<unknown>)
+      tools.find((entry) => entry.name === 'pc_act')!.execute(args, attached, live()) as Promise<unknown>)
       .catch((error: unknown) => error);
     return { editor, sent, approvals, outcome: await act(input), act };
   }
@@ -1998,9 +2001,18 @@ describe('pc_act keeps the text in Notepad unless Dan asked to replace it', () =
   it.each([
     'Replace the text in my Notepad document with "hello"',
     'Erstat teksten i Notesblok med "hello"',
+  ])('does not infer whole-tab scope without an old value: %s', async (goal) => {
+    const { editor, sent } = await notepad('Shopping list', [set('hello'), done], { goal, replaceText: true }, false, goal);
+    expect(editor.text).toBe('Shopping list');
+    expect(sent).toHaveLength(0);
+  });
+
+  it.each([
+    'Replace "Shopping list" in my Notepad document with "hello"',
+    'Erstat "Shopping list" i Notesblok med "hello"',
   ])('sets new text over the old only when replacing is asked for: %s', async (goal) => {
     const { editor, sent, approvals, outcome } =
-      await notepad('Shopping list', [set('hello'), done], { goal, replaceText: true });
+      await notepad('Shopping list', [set('hello'), done], { goal, replaceText: true }, false, goal);
 
     expect(outcome).toMatchObject({ status: 'completed', textEntered: true });
     expect(editor.text).toBe('hello');

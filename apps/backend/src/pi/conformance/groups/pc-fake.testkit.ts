@@ -379,7 +379,10 @@ export class FakePc {
       if (action === 'keys' && (args.keys as string[]).includes('Ctrl+A')) this.editor.selected = true;
       if (action === 'type' || action === 'type_focused') {
         const whole = action === 'type';
-        if (this.editor.text && (whole ? !args.replace : this.editor.selected && !args.replaceSelection))
+        if (whole && args.replace && (this.editor.selected ||
+            args.expectedValueHash !== createHash('sha256').update(this.editor.text).digest('hex')))
+          throw new Refused('has_text');
+        if (this.editor.text && (whole ? !args.replace : this.editor.selected))
           throw new Refused('has_text');
         this.editor.text = (whole || this.editor.selected ? '' : this.editor.text) + asString(args.text);
         this.editor.selected = false;
