@@ -168,7 +168,7 @@ export interface SettingsStore {
   writeInternal?(key: string, value: string): Promise<void>;
   /**
    * Transactional compare-and-set on the stored raw value; `expected` undefined means the key must be absent. Every guard
-   * must also still match, in the same transaction.
+   * must also still match. Any guarded replacements commit in the same transaction.
    */
   compareAndWriteInternal?(key: string, expected: string | undefined, value: string,
     guards?: readonly InternalSettingGuard[]): Promise<InternalCompareResult>;
@@ -182,7 +182,12 @@ export interface ProfileHistoryEntry { readonly field: 'soul' | 'about_me'; read
 export class XWatchlistConflict extends Error {}
 
 /** Another stored value a compare-and-set also requires; `expected` undefined means the key must be absent. */
-export interface InternalSettingGuard { readonly key: string; readonly expected: string | undefined }
+export interface InternalSettingGuard {
+  readonly key: string;
+  readonly expected: string | undefined;
+  /** Omit for a read-only guard. */
+  readonly replaceWith?: string;
+}
 export type InternalCompareResult = { readonly ok: true } | { readonly ok: false; readonly current: string | undefined };
 /** With `expected` set (null: key must be absent) the write commits only if the stored raw value still matches. */
 export interface InternalSettingWrite { readonly key: string; readonly value: string; readonly expected?: string | null }

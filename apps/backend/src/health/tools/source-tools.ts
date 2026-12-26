@@ -15,6 +15,7 @@ import { resolveHealthOwner } from '../owner.js';
 import type { NutritionTargetsAccess } from '../nutrition/targets-store.js';
 import { parseTrainingTargetsPatch, presentTrainingTargets } from '../training/targets.js';
 import { parseSleepHours } from '../sleep-target.js';
+import { healthSummaryReadout, nutritionHistoryReadout } from './health-readouts.js';
 
 type Input = Record<string, unknown>;
 type CoachAccess = (request: FastifyRequest) => HealthCoachStore;
@@ -590,10 +591,15 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
     };
   };
   return [
-    grouped('health_summary',
-      'Read source-compatible health summary or historical health. Set operation to get_health_summary or get_health_history. The summary’s thisWeek (Monday to today) answers “this week”; rolling7 is only the last 7 days. For workouts in general use allSessions; workoutCount is only the gym and run goal sessions. Name them from thisWeek.sessions or rolling7.sessions, not the synced-only workouts lists. A metric with dailyTotal unknown has an unknown day total, not zero. Each history call reads one window of at most 93 dates/100 rows per category. For wider periods or more rows, replay coverage.continuation with the original explicit startDate/endDate until exhausted or the assistant tool/time budget is reached. Null category cursors mean exhausted, not restart. Fetch subsequent pages when the answer requires them; otherwise disclose actual loaded windows/records and remaining limits. A first page is not the full year/history; failed, interrupted or budget-limited traversal is partial. Source completeness stays unknown even after retained exhaustion.',
-      [{ operation: 'get_health_summary', tool: healthSummaryTool },
-        { operation: 'get_health_history', tool: healthHistoryTool }]),
+    {
+      ...grouped('health_summary',
+        'Read source-compatible health summary or historical health. Set operation to get_health_summary or get_health_history. The summary’s thisWeek (Monday to today) answers “this week”; rolling7 is only the last 7 days. For workouts in general use allSessions; workoutCount is only the gym and run goal sessions. Name them from thisWeek.sessions or rolling7.sessions, not the synced-only workouts lists. A metric with dailyTotal unknown has an unknown day total, not zero. Each history call reads one window of at most 93 dates/100 rows per category. For wider periods or more rows, replay coverage.continuation with the original explicit startDate/endDate until exhausted or the assistant tool/time budget is reached. Null category cursors mean exhausted, not restart. Fetch subsequent pages when the answer requires them; otherwise disclose actual loaded windows/records and remaining limits. A first page is not the full year/history; failed, interrupted or budget-limited traversal is partial. Source completeness stays unknown even after retained exhaustion.',
+        [{ operation: 'get_health_summary', tool: healthSummaryTool },
+          { operation: 'get_health_history', tool: healthHistoryTool }]),
+      // The summary holds much more than the week's sessions, so its readout is told as part of an answer, never all of it.
+      readout: healthSummaryReadout,
+      partialReadout: true,
+    },
     {
       ...grouped('health_nutrition_history',
         'Read canonical named-meal history, analyze nutrition totals/trends, calculate known calorie balance, or set one meal preference. Use operation get_nutrition_history, analyze_nutrition, get_calorie_balance, or set_meal_preference. History reads one bounded window/page per call; replay coverage.continuation with the original explicit startDate/endDate when the requested answer needs more. Never call a first page the full year/history. Disclose actual loaded windows/records and remaining limits; stop at the assistant tool/time budget and label failed, interrupted or budget-limited traversal partial. Retained exhaustion is not source completeness, which stays unknown. To edit or remove a logged meal, find the live row here, then pass its idempotency_key and revision to health_food_review correct or delete. Health nutrient observations are not named meals; unknown values remain null.',
@@ -601,6 +607,7 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
           { operation: 'analyze_nutrition', tool: nutritionAnalyzeTool },
           { operation: 'get_calorie_balance', tool: calorieBalanceTool },
           { operation: 'set_meal_preference', tool: mealPreferenceTool }]),
+      readout: nutritionHistoryReadout,
       wakeRefusal: (input) => (input?.operation === 'set_meal_preference'
         ? 'Meal preferences can only be changed when Dan asks directly in Chat. Nothing was changed.'
         : undefined),

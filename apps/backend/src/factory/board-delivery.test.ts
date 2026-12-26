@@ -1,8 +1,11 @@
 import { readFile } from 'node:fs/promises';
-import { expect, it } from 'vitest';
+import type { FastifyRequest } from 'fastify';
+import { expect, it, vi } from 'vitest';
 import { isFactoryBoard } from '@jarvis/contracts';
 import { createFactoryBoard, createGitHubFactoryBoardReader } from './board.js';
 import { evaluateDeployNeed } from './deploy-need.js';
+import { pullRequestTools } from './pull-request-tools.js';
+import { workStatusReadout } from './work-status-readout.js';
 
 const head = 'a'.repeat(40);
 function response(value: unknown): Response {
@@ -89,29 +92,125 @@ it('keeps required checks pending and reports rules, review, and live queue evid
   expect(pull.checkRuns).toContainEqual({ name: 'unit', state: 'pending', conclusion: null, url: null, runId: null });
 });
 
-it('preserves verified empty checks as pending and exposes PR age for the no-check grace', async () => {
-  const reader = createGitHubFactoryBoardReader(async (input) => {
+function checkFixture(conclusions: (string | null)[], extraChecks = 0, extraWorkflows = 0): typeof fetch {
+  return async (input) => {
     const url = String(input);
     if (url.endsWith('/pulls/9')) return response({
       number: 9, state: 'open', merged: false, merge_commit_sha: null,
-      html_url: 'https://github.com/acme/app/pull/9', title: 'No CI', body: null, draft: false,
+      html_url: 'https://github.com/acme/app/pull/9', title: 'Search', body: null, draft: conclusions.includes('skipped'), mergeable: true,
       created_at: '2026-01-01T00:00:00Z', head: { sha: head, ref: 'feature' }, base: { ref: 'main' },
       mergeable_state: 'clean',
     });
-    if (url.includes(`/commits/${head}/check-runs`)) return response({ total_count: 0, check_runs: [] });
+    if (url.includes(`/commits/${head}/check-runs`)) return response({
+      total_count: conclusions.length + extraChecks,
+      check_runs: conclusions.map((conclusion, i) => ({
+        id: 21 + i, name: 'UNTRUSTED', status: conclusion === 'running' ? 'in_progress' : 'completed',
+        conclusion: conclusion === 'running' ? null : conclusion, check_suite: { id: 42 },
+        details_url: 'https://github.com/acme/app/actions/runs/84/job/21',
+      })),
+    });
+    if (url.includes(`/actions/runs?head_sha=${head}`)) return response({
+      total_count: 1 + extraWorkflows,
+      workflow_runs: [{ id: 84, check_suite_id: 42, name: 'UNTRUSTED', status: 'completed', conclusion: 'success' }],
+    });
     if (url.endsWith(`/commits/${head}/status`)) return response({ total_count: 0, statuses: [], state: 'success' });
     if (url.endsWith('/rules/branches/main')) return response([]);
     if (url.endsWith('/graphql')) return response({ data: { repository: { pullRequest: {
       headRefOid: head, baseRefName: 'main', reviewDecision: null,
       baseRef: { branchProtectionRule: null },
+      closingIssuesReferences: { nodes: [], pageInfo: { hasNextPage: false } },
     } } } });
     throw new Error(`Unexpected GitHub request: ${url}`);
-  });
+  };
+}
+
+it('preserves verified empty checks as pending and exposes PR age for the no-check grace', async () => {
+  const reader = createGitHubFactoryBoardReader(checkFixture([]));
   const pull = await reader.readPullRequest!('acme/app', 'token', 9);
   expect(pull).toMatchObject({ checks: 'pending', checksRequired: false, rulesVerified: true,
     openedAt: '2026-01-01T00:00:00Z' });
   expect(pull.checksIncomplete).toBeUndefined();
   expect(pull.checksObserved).toBeUndefined();
+});
+
+async function readChecks(fetchImpl: typeof fetch) {
+  const stub = vi.spyOn(globalThis, 'fetch').mockImplementation(fetchImpl);
+  try {
+    const token = async () => 'token';
+    const request = { server: { githubAppTokenIssuer: {
+      issueForRepositoryRead: token, issueForActions: token, issueForChecks: token,
+    } } } as unknown as FastifyRequest;
+    const input = { number: 9 };
+    const read = async (name: string) => {
+      const tool = pullRequestTools.find((item) => item.name === name)!;
+      const result = await tool.execute(input, request, new AbortController().signal);
+      return { result, en: tool.readout!(result, input, 'en'), da: tool.readout!(result, input, 'da') };
+    };
+    const board = await createGitHubFactoryBoardReader(fetchImpl).readPullRequest!('acme/app', 'token', 9);
+    const status = { verdict: 'in_progress', partial: false, pullRequests: [board] };
+    const work = { en: workStatusReadout(status, {}, 'en'), da: workStatusReadout(status, {}, 'da') };
+    return { board, work, pull: await read('pr_get'), list: await read('checks_list') };
+  } finally { stub.mockRestore(); }
+}
+
+it.each(['cancelled', 'stale', 'failure', 'timed_out', 'startup_failure', 'action_required'])(
+  'keeps %s visible from the PR head to the no-model readouts and log lookup', async conclusion => {
+    const { board, work, pull, list } = await readChecks(checkFixture([conclusion]));
+    expect(board).toMatchObject({ checks: 'failed', checkRuns: [{ state: 'failed', conclusion, runId: 84 }] });
+    expect(pull.en).not.toContain('none failed');
+    expect(pull.da).not.toContain('ingen fejlede');
+    expect(pull.result).toMatchObject({ checks: { failing: 1, failures: [
+      { name: 'UNTRUSTED', conclusion, checkRunId: 21, runId: 84 },
+    ] } });
+    expect(list.result).toMatchObject({ checks: [{ name: 'UNTRUSTED', conclusion, id: 21, runId: 84 }] });
+    for (const readout of [pull, list, work]) {
+      expect(readout.en).toContain(conclusion === 'cancelled' || conclusion === 'stale' ? conclusion : 'failed');
+      expect(readout.da).toContain(conclusion === 'cancelled' ? 'annulleret' : conclusion === 'stale' ? 'forældet' : 'fejlede');
+      expect([readout.en, readout.da].join(' ')).not.toContain('UNTRUSTED');
+    }
+  },
+);
+
+it.each([
+  { runs: ['success'], state: 'passed', en: '1 passed', da: '1 bestået' },
+  { runs: ['neutral'], state: 'pending', en: '1 neutral', da: '1 neutralt resultat' },
+  { runs: ['skipped', 'skipped'], state: 'pending', en: '2 skipped', da: '2 sprunget over' },
+  { runs: ['running'], state: 'pending', en: '1 pending', da: '1 afventer' },
+  { runs: ['success', 'skipped'], state: 'passed', en: '1 skipped, 1 passed', da: '1 sprunget over, 1 bestået' },
+  { runs: ['success', 'cancelled', 'stale', 'running', 'skipped', 'failure'], state: 'failed',
+    en: '1 failed, 1 cancelled, 1 stale, 1 pending, 1 skipped, 1 passed',
+    da: '1 fejlede, 1 annulleret, 1 forældet, 1 afventer, 1 sprunget over, 1 bestået' },
+])('distinguishes actual successes on the board and in both readouts for $runs', async ({ runs, state, en, da }) => {
+  const { board, work, pull, list } = await readChecks(checkFixture(runs));
+  if (runs.includes('skipped')) {
+    expect(work.en).toContain('skipped');
+    expect(work.da).toContain('sprunget over');
+  }
+  const passed = runs.filter(value => value === 'success').length;
+  expect(board.checks).toBe(state);
+  expect(board.checkRuns?.filter(run => run.state === 'passed')).toHaveLength(passed);
+  expect(pull.result).toMatchObject({ checks: { total: runs.length, passed,
+    skipped: runs.filter(value => value === 'skipped').length, pending: runs.filter(value => value === 'running').length } });
+  for (const readout of [pull, list]) {
+    expect(readout.en).toContain(en);
+    expect(readout.da).toContain(da);
+    if (!passed) expect([readout.en, readout.da].join(' ')).not.toMatch(/passed|bestået/u);
+  }
+});
+
+it.each([
+  { runs: [null], extraChecks: 0, extraWorkflows: 0 },
+  { runs: ['success', 'unrecognized'], extraChecks: 0, extraWorkflows: 0 },
+  { runs: ['success'], extraChecks: 1, extraWorkflows: 0 },
+  { runs: ['success'], extraChecks: 0, extraWorkflows: 1 },
+])('keeps incomplete evidence uncertain for %o', async ({ runs, extraChecks, extraWorkflows }) => {
+  const { board, pull, list } = await readChecks(checkFixture(runs, extraChecks, extraWorkflows));
+  // Only the tools request the extra workflow list for log lookup.
+  if (!extraWorkflows) expect(board).toMatchObject({ checks: 'pending', checksIncomplete: true });
+  for (const readout of [pull, list]) {
+    expect(readout.en).toContain('overall status is unknown');
+    expect(readout.da).toContain('samlede status er ukendt');
+  }
 });
 
 it('does not claim a merged head when GraphQL evidence belongs to a different commit', async () => {

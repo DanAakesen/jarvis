@@ -9,6 +9,14 @@ For the owner or an authorised operator. Look up the intended resources in the i
 3. [Runner deploy](../.github/workflows/runner-deploy.yml) is separate and uses the configured successful infrastructure deployment. It shares production deployment concurrency; do not start a competing out-of-band release.
 4. Use [PLAN.md](../PLAN.md) for delivery state and the [TestFlight procedure](agent-context.md#testflight-build) for a signed build. Readiness, signed upload, Apple processing and device acceptance are separate. Live provider or notification probes require explicit approval.
 
+### First deployment of the interactive Google write ledger
+
+The previous backend has no durable Gmail or Calendar claims. Its post-call audit is redacted and can be missing after a crash. It cannot safely seed the new ledger. The existing owner and submission ID receipt stops redelivery of a Chat or typed Voice press before dispatch. It does not cover a fresh ID, a new spoken turn or direct replay of a tool call on another revision.
+
+1. Choose a quiet cutover. Let active Chat turns and Realtime and Live calls finish on the old revision. Keep their turn grants and pending writes on that worker. Do not copy, requeue or reconstruct them on a new worker.
+2. Verify the serving revision and that the old workers and connections have drained. A healthy new revision alone does not establish that the old turns ended. For a lost reply, look up the original submission. Reconcile any unresolved send or booking against Gmail Sent or Calendar before initiating a new request.
+3. Keep the internal Google settings rows through rollback. Use a revision that understands owner tokens, atomic claims and batch receipts. Otherwise roll forward with a compatible fix. Returning to a pre-ledger worker loses replay protection even if SQL still holds the rows. An older reader that strips claim tokens can also strand a pending write. Do not clear claims to force a retry.
+
 ## Triage
 
 Use [diagnostic sources](reference/logs.md) and a narrow UTC window. Investigate the specific symptomatic surface, not a fresh model call.

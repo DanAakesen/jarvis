@@ -8,6 +8,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { GitHubAppTokenIssuer } from '../github-app.js';
 import type { TaskRecord } from './task-store.js';
 import { boardReadError, FactoryBoardReadError, readBoardStage } from './board-errors.js';
+import { checkOutcome } from './check-outcomes.js';
 import { evaluateDeployNeed, type DeployNeed } from './deploy-need.js';
 
 const githubApi = 'https://api.github.com';
@@ -768,20 +769,16 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
         !(Array.isArray(status?.statuses) && status.statuses.some((item) => record(item)?.context === name)));
       const missingRequiredChecks = requiredChecks.filter((name) => !requiredCheckNames.has(name) &&
         !(Array.isArray(status?.statuses) && status.statuses.some((item) => record(item)?.context === name)));
+      const outcomes = runs.map(checkOutcome);
       const checksIncomplete = !checks || !Array.isArray(checks.check_runs) ||
         !Number.isSafeInteger(checks.total_count) || checks.total_count !== runs.length ||
-        runs.some((run) => !run || !['queued', 'in_progress', 'completed', 'waiting', 'pending', 'requested']
-          .includes(String(run.status)) ||
-          (run.status === 'completed' && !['success', 'neutral', 'skipped', 'failure', 'cancelled',
-            'timed_out', 'action_required', 'startup_failure', 'stale'].includes(String(run.conclusion)))) ||
+        outcomes.includes('unknown') || runs.some(run => typeof run?.name !== 'string' || !run.name) ||
         !status || !Array.isArray(status.statuses) || !Number.isSafeInteger(status.total_count) ||
         status.total_count !== status.statuses.length ||
         !['pending', 'success', 'failure', 'error'].includes(String(status.state)) ||
         !queueKnown || !classicProtectionKnown || !gqlHeadMatches || requiredChecksMissing;
-      const failedConclusions = ['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale'];
-      const failed = status?.state === 'failure' || status?.state === 'error' ||
-        runs.some((run) => failedConclusions.includes(String(run?.conclusion)));
-      const checkRuns: FactoryDeliveryCheck[] = runs.flatMap((run) => {
+      const failed = status?.state === 'failure' || status?.state === 'error' || outcomes.includes('failed');
+      const checkRuns: FactoryDeliveryCheck[] = runs.flatMap((run, index) => {
         if (!run || typeof run.name !== 'string') return [];
         const prefix = `https://github.com/${repository}/actions/runs/`;
         const details = typeof run.details_url === 'string' && run.details_url.startsWith(prefix)
@@ -790,11 +787,11 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
         const id = details ? Number(details[1]) : null;
         const runId = id !== null && Number.isSafeInteger(id) ? id : null;
         const conclusion = typeof run.conclusion === 'string' ? run.conclusion : null;
+        const outcome = outcomes[index];
         return [{
           name: run.name.slice(0, 160),
-          state: run.status !== 'completed' ? 'pending' :
-            failedConclusions.includes(conclusion ?? '') ? 'failed' :
-            ['success', 'neutral', 'skipped'].includes(conclusion ?? '') ? 'passed' : 'pending',
+          // The clients have three states. Only a success contributes to their passed count.
+          state: outcome === 'passed' || outcome === 'failed' ? outcome : 'pending',
           conclusion,
           url: runId === null ? null : `${prefix}${runId}`,
           runId,
@@ -803,9 +800,9 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
       checkRuns.push(...missingRequiredChecks.map((name) => ({
         name, state: 'pending' as const, conclusion: null, url: null, runId: null,
       })));
-      const passed = !checksIncomplete && (runs.length > 0 || (status?.total_count as number) > 0) &&
+      const passed = !checksIncomplete && (outcomes.includes('passed') || (status?.total_count as number) > 0) &&
         (status?.total_count === 0 || status?.state === 'success') &&
-        runs.every((run) => run?.status === 'completed' && ['success', 'neutral', 'skipped'].includes(String(run.conclusion)));
+        !outcomes.includes('pending');
       return { number, url: parsed.url, state: raw.merged ? 'merged' : raw.state,
         draft: parsed.draft, mergeSha: raw.merged ? raw.merge_commit_sha as string | null : null,
         linkedIssues: [...linkedIssueNumbers(parsed.body, repository)],
