@@ -50,6 +50,7 @@ export interface VerifiedCalendarEntry {
 }
 
 export interface CalendarFallbackOptions {
+  readonly incompleteReason?: string;
   readonly title: string;
   readonly sourceLabel?: string;
   readonly totalDisplayed?: number;
@@ -305,6 +306,7 @@ export function stageVerifiedCalendarEvents(
     fallback: calendarFallbackSpec(
       { title, sourceLabel, items: normalized.entries.map((entry) => entry.item) },
       normalized.entries.length,
+      options.incompleteReason,
     ),
   });
 }
@@ -889,6 +891,7 @@ export class NativeResultBuffer {
               items: remainingEntries.map((item) => item.item),
             },
             remainingEntries.length,
+            candidate.fallback?.incompleteReason,
           );
         }
         continue;

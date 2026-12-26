@@ -76,6 +76,11 @@ export class GoogleApiError extends Error {
   }
 }
 
+/** Positive evidence that the resource write never reached fetch. */
+export class GoogleWriteNotStarted extends GoogleApiError {
+  constructor() { super('unavailable'); }
+}
+
 export interface GoogleApiClientOptions {
   readonly tokens: GoogleTokenProvider;
   readonly fetch?: typeof fetch;
@@ -225,10 +230,17 @@ export function createGoogleApiClient({
       throw new GoogleApiError('rejected');
     }
     const signal = AbortSignal.any([options.signal, AbortSignal.timeout(maxResponseBytes > MAX_RESPONSE_BYTES ? TRANSFER_TIMEOUT_MS : REQUEST_TIMEOUT_MS)]);
-    signal.throwIfAborted();
-    const token = boundToken ?? await accessToken(signal);
     const method = options.method ?? 'GET';
     const write = method !== 'GET';
+    let token: string;
+    try {
+      signal.throwIfAborted();
+      token = boundToken ?? await accessToken(signal);
+      signal.throwIfAborted();
+    } catch (error) {
+      if (!write || (error instanceof GoogleApiError && error.kind === 'credentials-expired')) throw error;
+      throw new GoogleWriteNotStarted();
+    }
     let response: Response;
     try {
       response = await fetcher(url, {

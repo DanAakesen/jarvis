@@ -42,6 +42,8 @@ describe('receiptOutcome: a receipt needs a positive, tool-declared signal', () 
 
   it.each([
     ['partial', { status: 'partial', saved: true }],
+    ['a replayed partial result with item details redacted', { status: 'partial', replayed: true }],
+    ['a replayed batch with an unresolved item', { items: [{ status: 'unknown' }], replayed: true }],
     ['unknown', { status: 'Unknown' }],
     ['a batch with an unverified item', { items: [{ status: 'conflict' }, { status: 'unverified' }] }],
   ])('says honestly that a %s result may have happened and should be checked', (_label, result) => {

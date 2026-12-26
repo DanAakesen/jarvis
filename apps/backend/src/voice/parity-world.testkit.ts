@@ -112,7 +112,8 @@ export interface VoiceCall {
   /** Dan speaks: transcription deltas, completion, and (by default) an `ask_jarvis` tool call. */
   say(text: string, options?: { readonly id?: string; readonly delegate?: boolean; readonly preamble?: string }): { readonly replay: () => void };
   /** Dan types into an iPhone- or Windows-scoped call and GPT-Realtime 2.1 answers with an `ask_jarvis` tool call. */
-  type(text: string): void;
+  type(text: string, pressId?: string): void;
+  disconnect(): void;
   /** The tool call ids of the utterances Dan has spoken, in order. */
   delegations(): string[];
   /** When GPT-Realtime 2.1 last received tool output (epoch ms). */
@@ -127,6 +128,7 @@ export interface VoiceCall {
 
 /** One Live trial call as the phone sees it: Dan speaks, Foundry's provider hands the model's `ask_jarvis` call to the backend, the answer goes back to the model. */
 export interface LiveCall {
+  readonly device: ReturnType<typeof connectLiveDevice>;
   /** The Jarvis conversation the call opened. */
   readonly sessionId: string;
   /** Dan speaks: the provider's input transcript, the delegation it made for it and the model's `ask_jarvis` call. Returns the delegation id. */
@@ -204,7 +206,7 @@ export interface ParityWorld {
   };
   openVoice(options?: { readonly scope: 'iphone' | 'windows' }): Promise<VoiceCall>;
   /** Needs `live: true`. */
-  openLive(): Promise<LiveCall>;
+  openLive(resume?: string): Promise<LiveCall>;
   grantFacts(): GrantFacts[];
   piTurnLogs(): Array<Record<string, unknown>>;
   close(): Promise<void>;
@@ -808,12 +810,13 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
           },
         };
       },
-      type(text) {
+      disconnect() { browser.terminate(); },
+      type(text, pressId) {
         utterances += 1;
         const id = `u${utterances}`;
         delegationIds.push(`${id}-d`);
         typedCalls.set(text, id);
-        const clientMessageId = `5b0e7a11-3c2d-4f10-9a01-${String(utterances).padStart(12, '0')}`;
+        const clientMessageId = pressId ?? `5b0e7a11-3c2d-4f10-9a01-${String(utterances).padStart(12, '0')}`;
         browser.send(JSON.stringify({ type: 'jarvis.voice.input_text', clientMessageId, text }));
       },
       delegations: () => [...delegationIds],
@@ -832,7 +835,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
     };
   }
 
-  async function openLive(): Promise<LiveCall> {
+  async function openLive(resume?: string): Promise<LiveCall> {
     if (!liveService) throw new Error('openLive needs a world created with live: true');
     let typedIds = 0;
     const device = connectLiveDevice({
@@ -841,7 +844,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
     });
     cleanups.push(async () => { device.close(); });
     await until(() => device.state() === 'entry', 'the Live entry frame');
-    device.offer(liveOffer);
+    device.offer(liveOffer, resume ? { resume } : {});
     await until(() => device.state() === 'live', 'jarvis.live.ready');
     const providerSession = liveService.sessionIds().at(-1)!;
     await until(() => liveService.attached(providerSession), 'the Live sideband');
@@ -856,7 +859,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
     const delegationFrames = new Map<string, Array<Record<string, unknown>>>();
     const redeliver = (id: string) => { for (const frame of delegationFrames.get(id) ?? []) liveService.emit(providerSession, frame); };
     return {
-      sessionId: device.binding()!.jarvisSessionId,
+      device, sessionId: device.binding()!.jarvisSessionId,
       say(text) {
         const id = `live-d${delegationIds.length + 1}`;
         delegationIds.push(id);
