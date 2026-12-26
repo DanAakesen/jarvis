@@ -115,6 +115,8 @@ export interface Nutrition {
   readonly store: FakeNutrition;
   /** The operation of every `health_food_review` handler run; the tool audit redacts a sensitive tool's arguments. */
   readonly reviews: string[];
+  /** Every meal store write, counted before the store replays a repeated commit. */
+  readonly writes: string[];
   /** The text model that reads Dan's answer to a shown estimate (`healthTextModel` in production). A scenario sets it. */
   reader: ApprovalModelPort;
 }
@@ -123,7 +125,12 @@ function createNutrition(owner: string): { nutrition: Nutrition; tools: JarvisTo
   const context = { owner, down: new Set<string>() } as unknown as ConformanceContext;
   const meals = new FakeNutrition(context, createHealthChanges());
   const targets = new FakeNutritionTargets({ restingKcal: 2700, deficitKcal: 300, proteinGrams: 150 });
-  const nutrition: Nutrition = { store: meals, reviews: [], reader: async () => JSON.stringify({ status: 'unanswered' }) };
+  const nutrition: Nutrition = { store: meals, reviews: [], writes: [], reader: async () => JSON.stringify({ status: 'unanswered' }) };
+  const store = meals as unknown as Record<string, (...args: unknown[]) => unknown>;
+  for (const operation of ['resolveEstimate', 'log', 'correct', 'remove']) {
+    const write = store[operation]!.bind(meals);
+    store[operation] = (...args) => { nutrition.writes.push(operation); return write(...args); };
+  }
   const frida = new FridaLookupAdapter(fridaStubFetch(context));
   const review = healthFoodReviewTool(() => meals, Date.now, (input, _request, signal) => frida.lookup(input, signal), (prompt, signal) => nutrition.reader(prompt, signal));
   return {
