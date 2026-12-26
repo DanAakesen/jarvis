@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { BackendModule } from '../modules.js';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
+import { createToolCallStore } from '../database/tool-call-store.js';
+import { workItems } from './work-presentation.js';
 import { withWorkEvidence } from '../database/conversation-store.js';
 import { stageVerifiedCalendarEvents } from './native-results.js';
 import { type WorkEvidence } from './tool-calls.js';
@@ -18,6 +20,34 @@ afterEach(async () => {
 });
 
 describe('Jarvis tool activity events', () => {
+  it('only names returned items and keeps a bounded title valid across UTF-16 boundaries', () => {
+    const title = 'a'.repeat(99);
+    expect(workItems('mail_search', {
+      messages: [title + '\u{1f4ec}', '(No title)', undefined, 'Two', 'Three', 'Four'].map(subject => ({ subject })),
+    })).toEqual({ itemNames: [title, 'Two', 'Three'], incomplete: true });
+    expect(workItems('health_query', { source: 'metrics', items: [{ metric_name: 'Steps' }, { workout_type: 'Indoor walk' }] }))
+      .toEqual({ itemNames: ['Steps', 'Indoor walk'] });
+    expect(workItems('health_query', { source: 'metrics', items: [{}] })).toEqual({});
+  });
+
+  it('only a failed receipt insert fails the caller, even if the message cannot take the presentation', async () => {
+    const call = { messageId: '4', tool: 'calendar_create_event', arguments: {}, result: {}, outcome: 'ok' as const };
+    const queries: string[] = [];
+    const pool = { request: () => ({
+      input() { return this; },
+      async query(sql: string) {
+        queries.push(sql);
+        if (queries.length > 1) throw new Error('simulated storage failure');
+        return { recordset: [{ id: '39' }] };
+      },
+    }) };
+    const store = createToolCallStore(pool as unknown as Parameters<typeof createToolCallStore>[0]);
+    await expect(store.record(call, { activityId: 'a', startedAt: 1, endedAt: 2 })).resolves.toBeUndefined();
+    expect(queries).toHaveLength(2);
+    expect(queries[1]).toContain('64000');
+    await expect(store.record(call)).rejects.toThrow('simulated storage failure');
+  });
+
   it.each(['chat', 'voice'])('keeps %s item names on the precise receipt with no connected PC', async source => {
     const work: Record<string, WorkEvidence> = {};
     const audit: unknown[] = [];

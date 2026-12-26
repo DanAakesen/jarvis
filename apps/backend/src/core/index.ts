@@ -571,7 +571,7 @@ export const coreModule: BackendModule = {
           activity('tool-call-finished', outcome, {
             ...details,
             ...(work?.itemNames ? { itemNames: work.itemNames } : {}),
-            ...(work?.incomplete ? { incomplete: true } : {}),
+            ...(outcome === 'ok' && work?.incomplete ? { incomplete: true } : {}),
           });
         }
         const confirmation = confirmToolCall(tool.name, outcome, result, {

@@ -314,11 +314,11 @@ export function workItems(tool: string, result: unknown, calendar?: VoiceCalenda
   const value = object(result);
   const names = new Set<string>();
   const add = (title: unknown) => {
-    if (names.size >= 3 || typeof title !== 'string' || title.length > 1024 ||
+    if (names.size > 3 || typeof title !== 'string' || title.length > 1024 ||
         hasCredentialMarker(title) || redactWorkContent(title) !== title ||
         /https?:\/\/|\b(?:code|kode|pin)\b.*\d|\b\d{5,8}\b|\p{Cf}/iu.test(title)) return;
-    const name = title.replace(/[\s\p{Cc}]+/gu, ' ').trim().slice(0, 100).trimEnd();
-    if (name && !/^(?:\(no subject\)|untitled event|\d+ calendar events?)$/iu.test(name)) names.add(name);
+    const name = title.replace(/[\s\p{Cc}]+/gu, ' ').trim().slice(0, 100).replace(/\p{Cs}/gu, '').trimEnd();
+    if (name && !/^(?:\(no (?:subject|title)\)|untitled event|\d+ calendar events?)$/iu.test(name)) names.add(name);
   };
   const rows = (items: unknown, field: (row: Record<string, unknown>) => unknown) => {
     if (Array.isArray(items)) for (const item of items.slice(0, 50)) add(field(object(item)));
@@ -347,14 +347,14 @@ export function workItems(tool: string, result: unknown, calendar?: VoiceCalenda
     case 'repo_search': rows(value.results, entry => entry.path); break;
     case 'repo_issues': case 'search_web': rows(value.results, entry => entry.title); break;
     case 'weather': add(object(value.location).name); break;
-    case 'health_query': rows(value.items, item => item.metricName ?? item.name ?? item.title ?? item.workoutType);
-      if (!names.size && Array.isArray(value.items) && value.items.length) add(value.source);
+    case 'health_query':
+      rows(value.items, item => item.metric_name ?? item.workout_type ?? item.metricName ?? item.workoutType ?? item.name ?? item.title);
       break;
     default: return {};
   }
   return {
-    ...(names.size ? { itemNames: [...names] } : {}),
-    ...(value.partial === true || value.truncated === true || value.mayHaveMore === true ? { incomplete: true as const } : {}),
+    ...(names.size ? { itemNames: [...names].slice(0, 3) } : {}),
+    ...(names.size > 3 || value.partial === true || value.truncated === true || value.mayHaveMore === true ? { incomplete: true as const } : {}),
   };
 }
 
@@ -369,9 +369,10 @@ export function startWorkPresentation(
   surface: PresentationSurface,
 ) {
   const startedAt = Date.now();
+  let endedAt: number | undefined;
   const evidence = (result: unknown, calendar?: VoiceCalendarArchiveInput): WorkEvidence | undefined => {
     if (!/^[1-9]\d{0,18}$/u.test(turnId)) return undefined;
-    const timing = { activityId, startedAt, endedAt: Date.now() };
+    const timing = { activityId, startedAt, endedAt: endedAt ?? Date.now() };
     if (signal.aborted) return timing;
     try { return { ...timing, ...workItems(tool, result, calendar) }; }
     catch { return timing; }
@@ -381,7 +382,11 @@ export function startWorkPresentation(
     try { finish = beginWorkPresentation(tool, rawInput, request, activityId, turnId, signal, surface).finish; }
     catch { /* Work windows are independent of receipts. */ }
   }
-  return { finish, evidence };
+  const finishTool: FinishPresentation = (...args) => {
+    endedAt ??= Date.now();
+    return finish(...args);
+  };
+  return { finish: finishTool, evidence };
 }
 
 const calendarReadTools: ReadonlySet<string> = new Set(['calendar_today_agenda', 'calendar_list_events', 'calendar_next_event']);
