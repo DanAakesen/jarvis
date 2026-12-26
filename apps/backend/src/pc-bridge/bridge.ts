@@ -22,7 +22,7 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const idPattern = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu;
 const controlActions = new Set<PcCommand['name']>([
   'open_url', 'open_app', 'close_app', 'open_folder', 'focus_window', 'uia_act', 'browser_act', 'media',
-  'window_capture', 'click_point', 'scroll_point', 'open_file', 'clipboard_write',
+  'window_capture', 'window_text', 'click_point', 'scroll_point', 'open_file', 'clipboard_write',
 ]);
 // Voice session states that mean Dan is talking to Jarvis; `ended` and `failed` end the session.
 const activeVoiceStates = new Set<JarvisActivityEvent['type']>(['listening', 'thinking', 'speaking', 'reconnecting']);

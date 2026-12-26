@@ -81,6 +81,23 @@ const repoFiles = new Set(['jarvis\\README.md', 'jarvis\\apps\\backend\\package.
 /** A real 1x1 PNG: the capture validators check the PNG signature and the base64 round trip. */
 const onePixelPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 
+/** Text painted into one app's window that accessibility does not report: label, left, top. */
+export interface PaintedWindow {
+  readonly application: string;
+  readonly labels: readonly (readonly [text: string, x: number, y: number])[];
+  /** What the window shows after any click, or how that follows from what was clicked; unchanged when absent. */
+  readonly after?: PaintedWindow['labels'] | ((clicked: readonly string[]) => PaintedWindow['labels']);
+}
+
+const wordBoxes = (labels: PaintedWindow['labels']) => labels.flatMap(([label, x, y], line) => {
+  let left = x;
+  return label.split(' ').map((text) => {
+    const box = { text, line, x: left, y, width: text.length * 12, height: 20 };
+    left += box.width + 8;
+    return box;
+  });
+});
+
 /** A stable, valid UUID for a snapshot or window, so a case can name what a fresh call returns. */
 export function snapshotIdFor(kind: 'uia' | 'capture' | 'tab' | 'window', key: string): string {
   const hex = createHash('sha256').update(`${kind}:${key}`).digest('hex');
@@ -104,15 +121,31 @@ export class FakePc {
   clipboard = 'Meeting notes: call Anna at 10 about the invoice';
   readonly tabs: ChromeTab[] = initialTabs();
   readonly typed: string[] = [];
+  /** Text written into a new document arrives changed, so the PC app reads it back as not written. */
+  garblesDocuments = false;
   /** Ids of commands the backend told the PC to abandon. */
   readonly cancelled: string[] = [];
   /** How the PC app takes `newDocument`: an older one refuses the argument, `unproven` cannot confirm the new tab. */
   newDocuments: 'supported' | 'older' | 'unproven' = 'supported';
+  /** A PC app that reads window text answers for this window; without it `window_text` is refused, as by an older app. */
+  painted?: PaintedWindow;
+  /** Controls an app lists in place of its installed ones. */
+  listed?: Partial<Record<string, DesktopApp['controls']>>;
+  controlRefs?: readonly (string | undefined)[];
+  /** The painted label under each click, or '' for a click on no label. */
+  readonly clicked: string[] = [];
+  /** Dan has used the mouse or keyboard since the last picture, so the PC refuses to click in it. */
+  takenOver = false;
+  captureMode: 'current' | 'old' | 'unavailable' | 'lost' | 'changed' = 'current';
+  /** Simulate an existing Notepad tab only in cases that set it up. */
+  editor?: { text: string; selected: boolean };
   /** Empty documents made for Dan by id, each of which takes one write. */
   private readonly documents = new Map<string, { application: string; written: boolean }>();
   private observedId: unknown;
   private readonly windows: string[] = [...running];
   private foreground = 0;
+  /** Windows Dan has had in front, most recent first. */
+  private recent: string[] = [...running];
   private nextTab = 104;
   private close: (() => void) | undefined;
   private readonly owner: string;
@@ -151,6 +184,13 @@ export class FakePc {
     this.bringToFront(this.app(application).application);
   }
 
+  /** Dan closes a window behind the one in front, which stays in front. */
+  closeBehind(application: string): void {
+    const front = this.front.application;
+    this.windows.splice(this.windows.indexOf(application), 1);
+    this.foreground = this.windows.indexOf(front);
+  }
+
   /** Brings the fake in line with the dependency tokens a case asks to fail. Called before every tool runs. */
   sync(down: ReadonlySet<string>): void {
     if (down.has('pc')) { this.detach(); return; }
@@ -161,7 +201,7 @@ export class FakePc {
   }
 
   /** Called for every command frame the backend writes; the answer comes back as one receipt. */
-  private receive(session: string, message: { id: string; command: string; arguments: Args }): void {
+  private receive(session: string, message: { id: string; command: string; arguments: Args; controlIdentity?: boolean }): void {
     this.commands.push({ command: message.command, arguments: message.arguments });
     if (this.mode === 'silent') return;
     if (this.mode === 'drops') { setImmediate(() => this.detach()); return; }
@@ -170,14 +210,17 @@ export class FakePc {
     else if (this.mode === 'garbled') reply = { type: 'result', result: { unexpected: true } };
     else {
       try {
-        const result = this.execute(message.command, message.arguments);
+        const result = this.execute(message.command, message.arguments, message.controlIdentity);
         reply = { type: 'result', result: this.mode === 'inconsistent' ? this.skewed(message.command, result) : result };
       } catch (error) {
         if (!(error instanceof Refused)) throw error;
         reply = { type: 'error', error: error.code };
       }
     }
-    setImmediate(() => { this.channel.receipt(this.owner, session, message.id, reply); });
+    const capture = message.command === 'window_capture';
+    const counter = capture && this.captureMode === 'lost' ? {}
+      : { userInput: capture && this.captureMode === 'changed' ? 43 : 42 };
+    setImmediate(() => { this.channel.receipt(this.owner, session, message.id, { ...reply, ...counter }); });
   }
 
   /** An answer the reply check accepts but that is not what was asked: another tab's snapshot, another action's acknowledgement. */
@@ -189,8 +232,16 @@ export class FakePc {
 
   // ---- The desktop -------------------------------------------------------------------------------------------------------
 
-  private app(application: string): DesktopApp { return installed.find((entry) => entry.application === application)!; }
+  private app(application: string): DesktopApp {
+    const app = installed.find((entry) => entry.application === application)!;
+    const controls = this.listed?.[application];
+    return controls ? { ...app, controls } : app;
+  }
   private get front(): DesktopApp { return this.app(this.windows[this.foreground] ?? 'vscode'); }
+  /** As the PC app does: a switch asked from Jarvis is refused once that window is no longer in front. */
+  private stillAskingFrom(from: unknown): void {
+    if (this.front.application !== 'jarvis' || from !== snapshotIdFor('window', 'jarvis')) throw new Refused('taken');
+  }
   /** A read that names a window is refused once that window is no longer in front. */
   private observed(args: Args): DesktopApp {
     const front = this.front;
@@ -201,9 +252,10 @@ export class FakePc {
   private bringToFront(application: string): void {
     if (!this.windows.includes(application)) this.windows.push(application);
     this.foreground = this.windows.indexOf(application);
+    this.recent = [application, ...this.recent.filter((entry) => entry !== application)];
   }
 
-  private execute(command: string, args: Args): Result {
+  private execute(command: string, args: Args, controlIdentity = false): Result {
     if (command.startsWith('browser_')) return this.browser(command, args);
     switch (command) {
       case 'open_url': return this.openUrl(asString(args.url));
@@ -221,12 +273,21 @@ export class FakePc {
         return { opened: true, windowId: snapshotIdFor('window', 'vscode') };
       }
       case 'active_window': return { title: this.front.title, windowId: snapshotIdFor('window', this.front.application) };
+      case 'previous_window': {
+        this.stillAskingFrom(args.from);
+        // As the PC app does: the last one Dan had in front outside Jarvis, or none; never an older one instead.
+        const previous = this.recent.find((application) =>
+          application !== this.front.application && application !== 'jarvis');
+        if (!previous || !this.windows.includes(previous)) throw new Refused('not_found');
+        return { windowId: snapshotIdFor('window', previous), application: previous };
+      }
       case 'focus_window': {
         const document = this.documents.get(args.windowId as string);
         const match = this.windows.find((application) => args.windowId === undefined
           ? this.app(application).title === asString(args.title)
           : snapshotIdFor('window', application) === args.windowId || document?.application === application);
         if (!match) throw new Refused('not_found');
+        if (args.from !== undefined && match !== this.front.application) this.stillAskingFrom(args.from);
         this.bringToFront(match);
         return { activated: true, windowId: document ? args.windowId : snapshotIdFor('window', match) };
       }
@@ -235,15 +296,48 @@ export class FakePc {
         this.observedId = args.windowId;
         return {
           snapshotId: snapshotIdFor('uia', front.application), application: front.application,
-          elements: front.controls.map(([role, name], index) => ({ index, role, name })),
+          elements: front.controls.map(([role, name], index) => ({
+            index, role, name, ...(controlIdentity && this.controlRefs?.[index] ? { controlRef: this.controlRefs[index] } : {}),
+          })),
         };
       }
       case 'uia_act': return this.uiaAct(args);
       case 'window_capture': {
         const front = this.observed(args);
-        return { snapshotId: snapshotIdFor('capture', front.application), application: front.application, width: 1280, height: 720, png: onePixelPng };
+        // A painted window's picture changes when what it shows does.
+        const png = this.painted?.application === front.application
+          ? Buffer.concat([Buffer.from(onePixelPng, 'base64'), Buffer.from(JSON.stringify(this.painted.labels))]).toString('base64')
+          : onePixelPng;
+        if (args.withText && this.captureMode === 'old') throw new Refused('not_allowed');
+        const words = this.painted?.application === front.application && this.captureMode !== 'unavailable'
+          ? wordBoxes(this.painted.labels) : [];
+        const ocr = this.captureMode === 'unavailable' ? 'unavailable' : words.length > 100 ? 'truncated' : 'complete';
+        return { snapshotId: snapshotIdFor('capture', front.application), application: front.application, width: 1280, height: 720, png,
+          ...(args.withText ? { words: words.slice(0, 100), ocr } : {}) };
       }
-      case 'click_point': return { acted: true, action: 'click' };
+      case 'window_text': {
+        const front = this.observed(args);
+        if (this.painted?.application !== front.application) throw new Refused('not_allowed');
+        return { snapshotId: snapshotIdFor('capture', front.application), application: front.application, width: 1280,
+          height: 720, words: wordBoxes(this.painted.labels) };
+      }
+      case 'click_point': {
+        if (this.takenOver) throw new Refused('stale');
+        if (this.painted) {
+          const { x, y } = args as { x: number; y: number };
+          // One label is one button, so the space between its words is part of it.
+          const hit = this.painted.labels.find((label) => {
+            const boxes = wordBoxes([label]);
+            const last = boxes.at(-1)!;
+            return x >= boxes[0]!.x && x < last.x + last.width && y >= last.y && y < last.y + last.height;
+          });
+          if (args.expectedLabel !== undefined && args.expectedLabel !== (hit?.[0] ?? '')) throw new Refused('stale');
+          this.clicked.push(hit?.[0] ?? '');
+          const { after } = this.painted;
+          if (after) this.painted = { ...this.painted, labels: typeof after === 'function' ? after(this.clicked) : after };
+        }
+        return { acted: true, action: 'click' };
+      }
       case 'scroll_point': return { acted: true, action: args.direction === 'up' ? 'scroll_up' : 'scroll_down' };
       case 'clipboard_read': return { text: this.clipboard };
       case 'clipboard_write': { this.clipboard = asString(args.text); return { written: true }; }
@@ -284,6 +378,19 @@ export class FakePc {
     if (args.snapshotId !== snapshotIdFor('uia', front.application)) throw new Refused('stale');
     const action = asString(args.action);
     const document = this.documents.get(this.observedId as string);
+    if (this.editor && !document && front.application === 'notepad') {
+      if (action === 'keys' && (args.keys as string[]).includes('Ctrl+A')) this.editor.selected = true;
+      if (action === 'type' || action === 'type_focused') {
+        const whole = action === 'type';
+        if (whole && args.replace && (this.editor.selected ||
+            args.expectedValueHash !== createHash('sha256').update(this.editor.text).digest('hex')))
+          throw new Refused('has_text');
+        if (this.editor.text && (whole ? !args.replace : this.editor.selected))
+          throw new Refused('has_text');
+        this.editor.text = (whole || this.editor.selected ? '' : this.editor.text) + asString(args.text);
+        this.editor.selected = false;
+      }
+    }
     // As the PC app does: line breaks are only taken as one value set into a new document.
     if (/[\r\n]/u.test(String(args.text ?? '')) && !(document && action === 'type')) throw new Refused('not_allowed');
     // Saving and moving around change no text, so they are not the document's one write.
@@ -291,9 +398,12 @@ export class FakePc {
       if (document.written) throw new Refused('stale');
       document.written = true;
     }
+    const receipt = document && this.garblesDocuments && (action === 'type' || action === 'type_focused')
+      ? { acted: true, action, written: false }
+      : { acted: true, action };
     if (action === 'keys' || action === 'type_focused') {
       if (action === 'type_focused') this.typed.push(asString(args.text));
-      return { acted: true, action };
+      return receipt;
     }
     const index = args.elementIndex;
     if (typeof index !== 'number' || !front.controls[index]) throw new Refused('stale');
@@ -302,7 +412,7 @@ export class FakePc {
       return { confirmationRequired: true, actionKind: 'computer_use', summary: 'Activate a potentially destructive Windows control.' };
     }
     if (action === 'type') this.typed.push(asString(args.text));
-    return { acted: true, action };
+    return receipt;
   }
 
   // ---- Chrome and its extension --------------------------------------------------------------------------------------------
