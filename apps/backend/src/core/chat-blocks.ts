@@ -196,12 +196,17 @@ export async function archiveVoiceWindow(
   const sourceItemId = voiceWindowSourceItemId(turnId, viewId, view, artifactVersion);
   const data = savedWindowData(viewId, view);
   const savedView = 'view' in data ? data.view : undefined;
+  const partialCalendar = explicitPayload?.kind === 'calendar' && view.source.status === 'partial' && view.source.reason
+    ? { status: 'partial' as const, reason: view.source.reason } : {};
+  // The card title and source reason already report the batch outcome. The summary describes only the rows shown.
+  const summary = partialCalendar.status && view.renderer === 'list'
+    ? view.data.items.slice(0, 3).map(item => item.title).join(', ').slice(0, 1_000) : undefined;
   const pinned = artifactVersion !== undefined && savedView !== undefined && isHtmlAppView(savedView);
   const block: ChatBlock = {
     version: 1, type: 'voice-window',
     id: pinned ? htmlDeliveryId(app.ownerObjectId, turnId, viewId, savedView.data.artifactId, artifactVersion) : randomUUID(),
-    title, summary: title,
-    source: { label: 'Voice', issuedAt: new Date().toISOString() }, data,
+    title, summary: summary || title,
+    source: { label: 'Voice', issuedAt: new Date().toISOString(), ...partialCalendar }, data,
     ...(pinned ? { artifactVersion } : {}),
   };
   if (explicitPayload === null) {
