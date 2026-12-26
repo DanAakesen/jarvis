@@ -12,6 +12,7 @@ import {
   checkPcActGoal,
   irreversibleActionPattern,
   logStep,
+  maxGoalLength,
   validVisionElements,
   noPcInput,
   notActed,
@@ -99,7 +100,7 @@ function question(
   return `This is a screenshot of one application window, ${width} x ${height} pixels, origin at the top left.\n` +
     `The user says: ${JSON.stringify(goal)}\n` +
     (ownerMessage && ownerMessage !== goal
-      ? `Their own whole message, which the planned clicks follow: ${JSON.stringify(ownerMessage.slice(0, 1_000))}\n`
+      ? `Their own whole message, which the planned clicks follow: ${JSON.stringify(ownerMessage.slice(0, maxGoalLength))}\n`
       : '') +
     (clicked.length
       ? `Already clicked for this request, in order: ${clicked.map((target) => JSON.stringify(target)).join(', ')}.\n`

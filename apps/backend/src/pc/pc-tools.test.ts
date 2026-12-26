@@ -10,7 +10,9 @@ import { windowsTurn } from '../core/windows-origin.js';
 import { FakePc } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { pcToolRoutes } from './action-registry.js';
 import { createPcModule, PcDispatcher, pcTurn, pcUsedWindow, type LegacyPcHost, type PcTurn, type PcWindowUse } from './pc-tools.js';
-import { readPoint, type PcPoint, type PcPointModel } from './vision-act.js';
+import { createFoundryScreenVisionModel } from '../vision/foundry-model.js';
+import { maxGoalLength } from './pc-act.js';
+import { createPcPointModel, readPoint, type PcPoint, type PcPointModel } from './vision-act.js';
 
 const logger = { info: () => undefined };
 const live = () => new AbortController().signal;
@@ -2154,6 +2156,28 @@ describe('pc_act clicking from pictures of the window', () => {
       { ownerId: 'owner', clientId: client, surface: 'desktop' }, () => pcTurn.run(turn, run));
     return { act, fromJarvis, fromWindows, tool, front, pc, asked, listed, taken, sent, performed, of, decide, target, jarvis, decisions };
   }
+
+  it.each(['same', 'different'])('serializes the final owner correction once with a %s tool goal', async mode => {
+    const correction = 'Actually, do not click 3. Click "7" instead.';
+    const owner = 'Click 3.'.padEnd(maxGoalLength - correction.length, ' ') + correction;
+    const texts: string[] = [];
+    const model = createFoundryScreenVisionModel('https://test.services.ai.azure.com/api/projects/test',
+      async () => 'fake', async (_, init) => {
+        const body = JSON.parse(String(init?.body));
+        texts.push(body.messages[1].content[0].text);
+        return Response.json({
+          choices: [{ finish_reason: 'stop', message: { content: '{"done":true}' } }],
+          usage: { prompt_tokens: 1, completion_tokens: 1 },
+        });
+      });
+    const pcPointModel = createPcPointModel({ model, deployment: 'fake', recordUsage: async () => {} });
+    const h = start([], { pcPointModel }, owner);
+    await h.act(mode === 'same' ? owner : 'Click 3.');
+    expect(texts).toHaveLength(1);
+    expect(texts[0]!.split(JSON.stringify(owner))).toHaveLength(2);
+    expect(h.decide).not.toHaveBeenCalled();
+    expect(h.of('click_point')).toHaveLength(0);
+  });
 
   function labelled(label: string, points: PcPoint[], said?: string, extra: Partial<Parameters<typeof createPcModule>[0]> = {}) {
     const h = start(points, extra, said);
