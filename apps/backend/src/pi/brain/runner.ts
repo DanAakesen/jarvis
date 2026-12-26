@@ -35,12 +35,13 @@ import {
 } from '../../proactive/types.js';
 import { effectiveDailyXWatchChecksLimit, proactiveSettingsRevision } from '../../proactive/preferences.js';
 import {
-  directRequestBoundDkk, piUsageDetails, verifiedPiCostDkk, verifiedPiWakePreflightDkk, type PiUsage,
+  directRequestBoundDkk, PI_WAKE_PREFLIGHT_USAGE, piUsageDetails, verifiedPiCostDkk, verifiedPiWakePreflightDkk,
 } from '../pricing.js';
 import type { PiBrainRun } from '../turns.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
 import { clipGraphemes } from '../../core/tool-receipt.js';
 import { claimsUnbackedAction, unconfirmedActionNote } from '../claim-check.js';
+import { PiGatewayError } from '../errors.js';
 import { shouldRedact } from '../../vault/index.js';
 import { safeProactiveNotificationBody } from '../../push/reply-notifications.js';
 import { inspectWork, type WorkReference, type WakeWorkStore } from './work.js';
@@ -819,13 +820,20 @@ export function createBrain(options: BrainOptions) {
   }
 
   async function settleWake(events: readonly QueuedEvent[], outcome: PiBrainRunResult, runId: string, at: Date, succeeded = outcome.ok,
-    routeLost = false, direct = false, interrupted = false) {
+    routeLost = false, direct = false, interrupted = false, schedule?: ProactiveSchedule) {
     // A claim that ran out during the wake stays lost, and what PI left undecided under it is judged again.
     const verified = await holding(async () => {
       await queue.renew(now(), LEASE_MS);
       return true;
     }, AbortSignal.timeout(diagnosticReadMs))();
     const { run } = outcome;
+    // Replaying the same paid prefix cannot buy the missing continuation. Rest only the
+    // unchanged rows until the next regular look. Material changes get their own queue row.
+    let budgetRetry: Date | undefined;
+    if (direct && outcome.error?.code === 'pi_budget_exhausted' && outcome.error.detail === 'background_continuation_budget') {
+      const nextLook = new Date(Math.min(nextSlotAfter(at, schedule).at.getTime(), nextDigestAt(at, schedule).getTime()));
+      budgetRetry = monthKey(nextLook) === monthKey(at) ? nextLook : nextCopenhagenDayStart(at);
+    }
     const { quiet } = wakeDecisions(succeeded ? outcome.text : '');
     // A failed wake's closing statement counts only as an explicit per-event quiet judgement of an X post whose text this wake gave
     // PI (#2226): a later notice must never reverse it. Nothing else in a failed wake's text is trusted.
@@ -900,7 +908,10 @@ export function createBrain(options: BrainOptions) {
         else finish('unread:text_unavailable');
       } else if (direct && !succeeded && !(!missingRead && refusal && refusal.reason !== 'message_limit')) {
         // No judgement came back: the change stays queued and keeps its tries.
-        const retryAt = refusal ? nextCopenhagenDayStart(at) : directRetryAt(at);
+        const urgent = event.kind === 'action.resume' || isPromptXWatchEvent(event) || event.source === 'reminder' ||
+          event.source === 'alert' || event.signals?.importance === 'critical' || event.priority?.reasons.includes('time_critical') ||
+          (budgetRetry && event.signals?.subjectAt && event.signals.subjectAt > at && event.signals.subjectAt <= budgetRetry);
+        const retryAt = refusal ? nextCopenhagenDayStart(at) : budgetRetry && !urgent ? budgetRetry : directRetryAt(at);
         await queue.retryLater([id], retryAt, 'deferred', event.heldOutreach ?? ASSESSMENT_FAILED);
         wake(retryAt);
       } else if (event.kind === 'action.resume' &&
@@ -1125,8 +1136,8 @@ export function createBrain(options: BrainOptions) {
     input: ContinuationBudgetInput,
     settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
     pricingModel: string | null | undefined,
-  ) {
-    return async (observed: PiUsage & { capAccountedDkk?: number }, bound?: { inputTokens: number; outputTokens: number }): Promise<boolean> => {
+  ): NonNullable<BrainWakeInput['authorizeContinuation']> {
+    return async (observed, bound) => {
       const observedDkk = observed.capAccountedDkk ?? verifiedPiCostDkk(observed, pricingModel);
       const worstCaseDkk = bound && pricingModel
         ? directRequestBoundDkk(pricingModel, bound)
@@ -1135,14 +1146,28 @@ export function createBrain(options: BrainOptions) {
         log('info', { reason: 'unverified_model_pricing', continuation: true });
         return false;
       }
-      const topUp = await slots.reserve({
+      const reserve = (amount: number) => slots.reserve({
         ...input,
         policyRevision: proactiveSettingsRevision(settings),
-        worstCaseDkk,
+        worstCaseDkk: amount,
         continuationObservedDkk: observedDkk,
       });
+      let topUp = await reserve(worstCaseDkk);
+      // Only direct supplies a bound. Try the existing preflight output allowance under the same lock
+      // before abandoning a paid turn. Keep the entire input and the worst-case served-model price.
+      const outputTokens = PI_WAKE_PREFLIGHT_USAGE.outputTokens;
+      if (!topUp.allowed && topUp.reason === 'budget_exhausted' && observedDkk > 0 && pricingModel && bound && bound.outputTokens > outputTokens) {
+        topUp = await reserve(directRequestBoundDkk(pricingModel, { inputTokens: bound.inputTokens, outputTokens }));
+        if (topUp.allowed) {
+          log('info', { reason: 'response_budget_reduced', continuation: true });
+          return { outputTokens };
+        }
+      }
       if (!topUp.allowed) {
         log('info', { reason: topUp.reason ?? 'continuation_budget_exhausted', continuation: true });
+        if (bound && observedDkk > 0 && topUp.reason === 'budget_exhausted') {
+          throw new PiGatewayError('pi_budget_exhausted', 'allowance_used', { detail: 'background_continuation_budget' });
+        }
         return false;
       }
       return true;
@@ -1392,10 +1417,11 @@ export function createBrain(options: BrainOptions) {
     }
   }
 
-  async function feedbackForWake(signal: AbortSignal) {
+  async function feedbackForWake(signal: AbortSignal, events?: readonly QueuedEvent[]) {
     try {
       return await bounded(options.piStore.latestProactiveMessageFeedback(
         options.owner, AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)]),
+        events?.length ? [...new Set(events.flatMap(event => eventSourceSwitches(event)))] : undefined,
       ), diagnosticReadMs);
     } catch {
       log('warn', { reason: 'feedback_unavailable' });
@@ -1404,8 +1430,11 @@ export function createBrain(options: BrainOptions) {
   }
 
   /** One exact notice per month and state, as a chat message, so a stopped brain is never silent. */
-  async function notifyBudget(state: 'warn' | 'exhausted', spent: number, limit: number, signal: AbortSignal): Promise<void> {
-    const key = `${monthKey(now())}:${state}`;
+  async function notifyBudget(state: 'warn' | 'exhausted', spent: number, limit: number, signal: AbortSignal, pin: BrainRoutePin): Promise<void> {
+    const stamp = now();
+    const month = monthKey(stamp);
+    const key = `${month}:${state}`;
+    const runId = pin.route === 'direct' ? 'budget:' + key : 'budget';
     if (notified.has(key)) return;
     notified.add(key);
     const text = state === 'warn'
@@ -1416,18 +1445,21 @@ export function createBrain(options: BrainOptions) {
       notificationTitle: state === 'warn' ? 'Proactive budget nearing its limit' : 'Proactive budget used for this month',
       evidence: [{
         source: 'proactive-budget',
-        ref: `budget:${monthKey(now())}`,
-        identity: `proactive-budget:${monthKey(now())}`,
+        ref: `budget:${month}`,
+        identity: `proactive-budget:${month}`,
         label: 'Proactive budget ledger',
-        observedAt: now().toISOString(),
-        verifiedAt: now().toISOString(),
+        observedAt: stamp.toISOString(),
+        verifiedAt: stamp.toISOString(),
         origin: 'event',
       }],
       followUpIds: [],
-    }, { runId: 'budget', sent: [], wrote: [], looked: [] }, signal); } catch (error) {
+    }, { runId, sent: [], wrote: [], looked: [] }, signal); } catch (error) {
       // Kept only once Dan has it (or already had exactly this today); any other refusal or failure is tried again on a later tick.
-      if (!(error instanceof BrainCommsRefusal && error.reason === 'duplicate')) notified.delete(key);
-      log('warn', { reason: 'budget_notice_failed' });
+      if (error instanceof BrainCommsRefusal && error.reason === 'duplicate') {
+        if (pin.route === 'direct') return;
+      } else notified.delete(key);
+      log('warn', { reason: 'budget_notice_failed', ...(pin.route === 'direct' && error instanceof BrainCommsRefusal &&
+        error.reason === 'daily_limit' ? { holdCode: 'daily_limit' } : {}) });
     }
   }
 
@@ -1573,7 +1605,7 @@ export function createBrain(options: BrainOptions) {
     const spent = await proactive.spend.monthTotal(month);
     if (budgetLimit <= 0 || !canRunWithinBudget(budgetLimit, spent, wakePreflightDkk)) {
       wake(new Date(current.getTime() + HOUR_MS));
-      await notifyBudget('exhausted', spent, budgetLimit, signal);
+      await notifyBudget('exhausted', spent, budgetLimit, signal, pin);
       return result('budget_exhausted');
     }
     const xWatchPromptAllowed = canForceXWatchPromptWake(
@@ -1598,7 +1630,7 @@ export function createBrain(options: BrainOptions) {
     const budgetNote = budgetState(budgetLimit, spent) === 'warn'
       ? `The proactive budget is ${Math.round((spent / budgetLimit) * 100)} percent used or reserved this month (${spent.toFixed(0)} of ${budgetLimit.toFixed(0)} DKK). Be sparing: look at what matters, skip what can wait.`
       : undefined;
-    if (budgetNote) await notifyBudget('warn', spent, budgetLimit, signal);
+    if (budgetNote) await notifyBudget('warn', spent, budgetLimit, signal, pin);
 
     // The screened order is the claim order; an event another reader took in the meantime is simply left out.
     // A lease acquired after a switch proves nothing about the old route. Require a positive
@@ -1741,7 +1773,7 @@ export function createBrain(options: BrainOptions) {
     const briefingEvidence = options.briefing ? new BriefingEvidence() : undefined;
     const sections = await wakeSources(settings, current, signal, prepared, survivors, briefingEvidence, evidence => priorityEvidence.push(evidence));
     const reviewWatches = settings.sources.notes && reviewDue(survivors, extra);
-    const feedback = await feedbackForWake(signal);
+    const feedback = await feedbackForWake(signal, direct ? survivors : undefined);
     if (!await holdsLease()) return abandon(true);
     lastWakeAt = current.getTime();
     const freshInput = (events: readonly QueuedEvent[], excluded: ReadonlySet<string> = new Set()): BrainWakeInput => {
@@ -1790,7 +1822,7 @@ export function createBrain(options: BrainOptions) {
     if (!routeLost && await holdsLease()) await watches?.afterRun({ runId, costDkk: outcome.costDkk, events: survivors.length, run: outcome.run, due: extra.due }, signal)
       .catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
     countDirect(pin.route, outcome.ok);
-    await settleWake(survivors, outcome, runId, at, outcome.ok, routeLost, direct, interrupted);
+    await settleWake(survivors, outcome, runId, at, outcome.ok, routeLost, direct, interrupted, settings.schedule);
     const record: DecisionRecord = {
       runId, at, events: survivors, extra: [...extra.lines, ...priorityEvidence.map(evidence =>
         'Current priority revision supplied: ' + evidence.ref)], result: outcome, errorMessage: outcome.error?.code,
@@ -1894,7 +1926,7 @@ export function createBrain(options: BrainOptions) {
     }
     const spent = await options.proactive.spend.monthTotal(monthKey(current));
     if (budgetLimit <= 0 || !canRunWithinBudget(budgetLimit, spent, wakePreflightDkk)) {
-      await notifyBudget('exhausted', spent, budgetLimit, signal);
+      await notifyBudget('exhausted', spent, budgetLimit, signal, pin);
       await finishWithoutWake(claim, 'skipped', 'budget_exhausted');
       return;
     }
@@ -1970,7 +2002,7 @@ export function createBrain(options: BrainOptions) {
         : [`Recent morning check-ins (past messages, for deduplication only): ${JSON.stringify(recentMorning.filter(text => !hasCredentialMarker(text)))}`]
       : [];
     const reviewWatches = settings.sources.notes && (morningCheckIn || reviewDue(folded, extra));
-    const feedback = await feedbackForWake(signal);
+    const feedback = await feedbackForWake(signal, pin.route === 'direct' ? folded : undefined);
     if (!await holdsLease()) return abandon(true);
     // A restart may free a preparing slot only until this generation commits its intent to invoke the model.
     if (sweep && !await holding(() => proactive.runs.beginWake(claim.run.id, claim.generation, now()), signal)()) {
@@ -2171,7 +2203,7 @@ export function createBrain(options: BrainOptions) {
       (missingFinding ? 'finding_pending' : undefined) ??
       outcome.error?.code ?? (outcome.outcome === 'ok' ? 'failed' : outcome.outcome);
     countDirect(pin.route, outcome.ok);
-    if (folded.length) await settleWake(folded, outcome, claim.run.id, at, succeeded, routeLost, pin.route === 'direct', interrupted);
+    if (folded.length) await settleWake(folded, outcome, claim.run.id, at, succeeded, routeLost, pin.route === 'direct', interrupted, settings.schedule);
     // As on the tick path: a ledger write that fails is logged, it does not turn a wake that happened into a failed run.
     await options.proactive.spend.record({
       runId: claim.run.id,

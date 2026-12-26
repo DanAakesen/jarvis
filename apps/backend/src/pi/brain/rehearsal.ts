@@ -276,7 +276,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   // Rehearsal only reads from piStore: never expose write methods like recordTurnDelivery to createBrain.
   const piStore: BrainOptions['piStore'] = {
     readBrainSwitch: (owner, signal) => options.piStore.readBrainSwitch(owner, signal),
-    latestProactiveMessageFeedback: (owner, signal) => options.piStore.latestProactiveMessageFeedback(owner, signal),
+    latestProactiveMessageFeedback: (owner, signal, sources) => options.piStore.latestProactiveMessageFeedback(owner, signal, sources),
     ...(options.piStore.recentMorningCheckIns
       ? { recentMorningCheckIns: (owner, before, signal) => options.piStore.recentMorningCheckIns!(owner, before, signal) } : {}),
     ...(options.piStore.recentOutreach

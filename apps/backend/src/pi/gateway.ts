@@ -348,8 +348,9 @@ export interface BrainWakeInput {
   readonly activationSource?: string | null;
   readonly slotKey?: string | null;
   readonly evidence?: readonly PiProactiveEvidence[] | undefined;
-  /** Reprice the same reservation. Direct supplies the serialized request bound from round one. */
-  readonly authorizeContinuation?: (observed: PiUsage & { capAccountedDkk?: number }, bound?: { inputTokens: number; outputTokens: number }) => Promise<boolean>;
+  /** Direct supplies the serialized bound from round one. A smaller grant must also constrain the request on the wire. */
+  readonly authorizeContinuation?: (observed: PiUsage & { capAccountedDkk?: number }, bound?: { inputTokens: number; outputTokens: number }) =>
+    Promise<boolean | { readonly outputTokens: number }>;
   /** The route the wake was claimed under; `direct` never uses Chat's agent, conversation or model. */
   readonly route?: BrainRoute | undefined;
   /** PI's deployment as the caller priced a direct wake, so a save during the wake does not move it. */
@@ -1477,7 +1478,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     input: string,
     signal: AbortSignal,
     turn?: ResponseTurn,
-    authorizeContinuation?: (observed: PiUsage) => Promise<boolean>,
+    authorizeContinuation?: BrainWakeInput['authorizeContinuation'],
     /** Set when a request of this message reached Foundry and then failed, so the conversation may now hold the message unanswered. */
     sent?: { requestSent: boolean },
   ): AsyncGenerator<PiEvent> {
@@ -1487,7 +1488,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let total: PiUsage | undefined;
     type RoundResult = ReturnType<typeof respondRound> extends AsyncGenerator<unknown, infer Result> ? Result : never;
     for (let round = 1; ; round += 1) {
-      if (total && authorizeContinuation && !await authorizeContinuation({ ...total })) {
+      if (total && authorizeContinuation && await authorizeContinuation({ ...total }) !== true) {
         throw new PiGatewayError('pi_budget_exhausted', 'allowance_used', { detail: 'background_budget_reservation' });
       }
       // A correction rides in the follow-up request, under the turn's own reference, so it keeps the turn's grant and origin. It is

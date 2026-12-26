@@ -42,7 +42,7 @@ export function createPiPriorityScorer(options: PiPriorityScorerOptions): PiPrio
   };
   const prepare = ({ context, inputs }: ScoringRequest) => {
     const chosen = priced();
-    if (!chosen) return { amount: 0, score: async (): Promise<ScorerAnswer> => ({ scores: [], failure: 'unavailable' }) };
+    if (!chosen) return { amount: 0, score: async (): Promise<ScorerAnswer> => ({ scores: [], failure: 'unavailable', failureDetail: 'unpriced' }) };
     const limit = outputLimit(inputs.length, chosen.effort);
     const body = JSON.stringify({
       model: chosen.model,
@@ -59,6 +59,7 @@ export function createPiPriorityScorer(options: PiPriorityScorerOptions): PiPrio
     const score = async (signal: AbortSignal): Promise<ScorerAnswer> => {
       signal.throwIfAborted();
       let usage: ScorerUsage | undefined;
+      let failureDetail: NonNullable<ScorerAnswer['failureDetail']> = 'token_unavailable';
       const record = (tokens: PiUsage) => {
         usage = { model: chosen.underlying, ...piUsageDetails(tokens), inputTokens: tokens.inputTokens, outputTokens: tokens.outputTokens };
       };
@@ -71,6 +72,7 @@ export function createPiPriorityScorer(options: PiPriorityScorerOptions): PiPrio
           inputTokens: Math.ceil(Buffer.byteLength(body) / 3), cachedTokens: 0, estimatedInput: true,
           outputTokens: Math.min(limit, Math.max(scorerAnswerTokens(inputs.length), Math.ceil(replyCharacters / 3))),
         });
+        failureDetail = 'transport';
         record(estimate());
         let response: Response;
         try {
@@ -83,10 +85,12 @@ export function createPiPriorityScorer(options: PiPriorityScorerOptions): PiPrio
           throw error;
         }
         if (!response.ok || response.redirected) {
+          failureDetail = `http_${response.status}`;
           void response.body?.cancel().catch(() => undefined);
           if (response.status !== 408 && response.status < 500) usage = undefined;
           throw new Error('Model unavailable');
         }
+        failureDetail = 'malformed_response';
         const reply = await readFoundryObject(response, signal).catch(() => { throw new InvalidModelOutput(); });
         const output: readonly unknown[] = Array.isArray(reply.output) ? reply.output : [];
         record(responseUsage(reply.usage) ?? estimate(JSON.stringify(output).length));
@@ -94,7 +98,12 @@ export function createPiPriorityScorer(options: PiPriorityScorerOptions): PiPrio
         if (!served && (typeof reply.model === 'string' || reply.status === 'completed')) {
           usage = { ...usage!, model: servedModelName(reply.model, chosen.model), pricingUnverified: true };
         }
-        if (reply.status !== 'completed' || !served || refused(output)) throw new InvalidModelOutput();
+        if (reply.status !== 'completed' || !served || refused(output)) {
+          failureDetail = usage?.pricingUnverified ? 'served_model_mismatch'
+            : reply.status !== 'completed' ? 'incomplete_response' : 'refused';
+          throw new InvalidModelOutput();
+        }
+        failureDetail = 'invalid_scores';
         let decoded: unknown;
         try { decoded = JSON.parse(finalText(output)); } catch { throw new InvalidModelOutput(); }
         return { scores: parseScorerOutput(decoded), usage: usage! };
@@ -109,6 +118,7 @@ export function createPiPriorityScorer(options: PiPriorityScorerOptions): PiPrio
         failures += 1;
         return {
           scores: [], failure: error instanceof InvalidModelOutput ? 'invalid' : 'unavailable',
+          failureDetail: signal.aborted ? signal.reason?.name === 'TimeoutError' ? 'timeout' : 'aborted' : failureDetail,
           ...(usage ? { usage } : {}),
         };
       }

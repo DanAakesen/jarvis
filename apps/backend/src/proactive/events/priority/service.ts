@@ -273,7 +273,8 @@ export function createPriorityService(options: PriorityServiceOptions) {
     // A failed call, an empty answer and an answer with nothing usable in it all back off, so no retry loop can drain the cap.
     if (answer.failure || !answered.some(Boolean)) {
       blockedUntil.set(active, now.getTime() + SCORER_BACKOFF_MS);
-      log('warn', { event: 'pi.priority', reason: 'scorer_failed', failure: answer.failure ?? (answer.scores.length === 0 ? 'empty' : 'unusable') });
+      log('warn', { event: 'pi.priority', reason: 'scorer_failed',
+        failure: answer.failureDetail ?? answer.failure ?? (answer.scores.length === 0 ? 'empty' : 'unusable') });
       return fallbackAll('scorer_unavailable');
     }
     let model = 0;
