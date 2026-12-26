@@ -890,21 +890,30 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       sentOutcomes.forEach((value, index) => request.input(`sent${index}`, sql.NVarChar(400), value));
       quietOutcomes.forEach((value, index) => request.input(`quiet${index}`, sql.NVarChar(400), value));
       // The direct brain can send several messages per wake or deliver a receipt in a later run.
-      // Only event citations identify what the owner rated. Count a message once per class,
-      // even when it cites several changes, and count an event once even if cited twice.
+      // A message names the changes it was about: its event citations and, for actions it reports, each receipt's
+      // source event. The UNION counts a change once when both name it, and nothing else in the wake shares the vote.
       const { recordset } = await request.query<{
         source: string; kind: string; sent: number; quiet: number; useful: number; wrong: number;
-      }>(route === 'direct' ? `WITH votes AS (
-          SELECT receipt.message_id, feedback.rating, TRY_CONVERT(uniqueidentifier, evidence.ref) AS event_id
+      }>(route === 'direct' ? `WITH rated AS (
+          SELECT receipt.message_id, receipt.evidence_json, feedback.rating
           FROM dbo.pi_message AS receipt
           INNER JOIN dbo.messages AS message
             ON message.id = receipt.message_id AND message.jarvis_session_id = receipt.session_id
           ${messageVoteApplySql}
-          CROSS APPLY OPENJSON(CASE WHEN ISJSON(receipt.evidence_json) = 1 THEN receipt.evidence_json END)
-            WITH (origin varchar(16) '$.origin', ref nvarchar(64) '$.ref') AS evidence
           WHERE receipt.owner_object_id = @owner AND receipt.message_text IS NOT NULL
             AND feedback.rated_at IS NOT NULL AND feedback.rating IN (N'useful', N'wrong')
-            AND evidence.origin = 'event' AND DATALENGTH(evidence.ref) = 72
+        ), votes AS (
+          SELECT rated.message_id, rated.rating, TRY_CONVERT(uniqueidentifier, evidence.ref) AS event_id
+          FROM rated
+          CROSS APPLY OPENJSON(CASE WHEN ISJSON(rated.evidence_json) = 1 THEN rated.evidence_json END)
+            WITH (origin varchar(16) '$.origin', ref nvarchar(64) '$.ref') AS evidence
+          WHERE evidence.origin = 'event' AND DATALENGTH(evidence.ref) = 72
+          UNION
+          SELECT rated.message_id, rated.rating, action.source_event_id AS event_id
+          FROM rated
+          INNER JOIN dbo.pi_action_receipts AS action
+            ON action.owner_object_id = @owner AND action.message_id = rated.message_id
+          WHERE action.source_event_id IS NOT NULL
         )
         SELECT e.source, e.kind,
           COUNT(DISTINCT CASE WHEN e.outcome IN (${sent.join(', ')}) THEN e.id END) AS sent,

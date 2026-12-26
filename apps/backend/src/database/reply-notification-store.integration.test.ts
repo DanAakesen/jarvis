@@ -12,6 +12,7 @@ import { createPiActionReceiptStore } from './pi-action-receipts.js';
 import { sqlBriefingStore } from './home-briefing-store.js';
 import { sqlMailStore } from '../google/mail-store.js';
 import { createPiStore } from './pi-store.js';
+import { createProactiveEventStore } from './proactive-event-store.js';
 import { createProactiveOutreachStore } from './proactive-outreach-store.js';
 import { createProactiveStore } from './proactive-store.js';
 import { OutreachRatingConflictError } from '../proactive/events/outreach-store.js';
@@ -1359,4 +1360,67 @@ describe('linked proactive feedback on SQL Server', () => {
     expect(await outreach.rateByItem(visible.id, 'down')).toBe(true);
     expect(await feedbackOf(visible.id)).toBe('wrong');
   });
+});
+
+it('counts a direct vote only for the change its message cited or acted on in a mixed wake (#2255)', async () => {
+  const owner = randomUUID();
+  const queue = createProactiveEventStore(pool, owner);
+  const conversations = createConversationStore(pool);
+  const receipts = createPiActionReceiptStore(pool, owner);
+  const piStore = createPiStore(pool);
+  const signal = new AbortController().signal;
+  const at = new Date();
+  const runId = randomUUID();
+  const change = async (source: string, kind: string) => (await queue.enqueue(
+    { source, kind, dedupeKey: `${source}:${randomUUID()}`, summary: 'Synthetic change', occurredAt: at }, at)).id;
+  const mail = await change('mail', 'message.new');
+  const news = await change('news', 'observation.changed');
+  const unrelated = await change('memory', 'memory.updated');
+  await queue.settle([
+    { id: mail, outcome: 'background_outreach:sent', batchId: runId },
+    { id: news, outcome: 'report pending', batchId: runId },
+    { id: unrelated, outcome: 'background_outreach:sent', batchId: runId },
+  ], at);
+  const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+  const acted = async (source: string) => {
+    const id = randomUUID();
+    await receipts.record({ id, runId, tool: 'calendar_create_event', certainty: 'unconfirmed', confirmation: 'Synthetic action.' });
+    await receipts.settle(owner, id, { certainty: 'confirmed', confirmation: 'Synthetic action.', eventRef: source });
+    return id;
+  };
+  const send = async (text: string, cited: string[], actionIds: string[]) => {
+    const stored = await conversations.addProactiveMessage!({
+      sessionId: session.id, text, model: 'pi', language: 'en', ownerObjectId: owner, runId,
+      textHash: randomBytes(32).toString('hex'), followUpIds: [], at, dayStart: new Date(at.getTime() - 86_400_000), maxMessages: 100,
+      evidence: cited.map(ref => ({ source: 'mail', ref, identity: `event:${ref}`, label: 'Synthetic', observedAt: at.toISOString(),
+        verifiedAt: at.toISOString(), origin: 'event' as const })),
+      ...(actionIds.length ? { actionReceipts: { actionIds }, actionReceipt: true } : {}),
+    });
+    if (stored.status !== 'stored') throw new Error(stored.status);
+    return stored.message.id;
+  };
+  // The mail message cites and reports its change. The action report cites nothing and covers two receipts for one change.
+  const cited = await send('Synthetic mail update.', [mail, mail], [await acted(mail)]);
+  const report = await send('Synthetic action report.', [], [await acted(news), await acted(news)]);
+  const vote = (messageId: string, rating: 'useful' | 'wrong') =>
+    piStore.recordProactiveMessageFeedback(owner, messageId, rating, new Date(), signal);
+  expect(await vote(cited, 'useful')).toBe(true);
+  expect(await vote(report, 'wrong')).toBe(true);
+  const stats = async () => Object.fromEntries(await queue.outcomeStats(new Date(at.getTime() - 60_000), 'direct'));
+  expect(await stats()).toEqual({
+    'mail:message.new': { sent: 1, quiet: 0, useful: 1, wrong: 0 },
+    'news:observation.changed': { sent: 1, quiet: 0, useful: 0, wrong: 1 },
+    'memory:memory.updated': { sent: 1, quiet: 0, useful: 0, wrong: 0 },
+  });
+  expect(await vote(report, 'useful')).toBe(true);
+  expect((await stats())['news:observation.changed']).toEqual({ sent: 1, quiet: 0, useful: 1, wrong: 0 });
+
+  // The retry hold on an unchanged row survives a new store instance, so a restart keeps it.
+  const due = await change('followup', 'commitment.due');
+  const [claimed] = await queue.claim(at, 1, 60_000);
+  expect(claimed?.id).toBe(due);
+  await queue.retryLater([due], at, 'deferred', 'assessment failed after paid work', undefined,
+    new Map([[due, claimed!.claimId ?? null]]), at);
+  expect(await createProactiveEventStore(pool, owner).claim(new Date(at.getTime() + 1), 1, 60_000))
+    .toMatchObject([{ id: due, attempts: 1, heldOutreach: 'assessment failed after paid work' }]);
 });
