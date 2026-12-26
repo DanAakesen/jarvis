@@ -1,6 +1,8 @@
 import Fastify from 'fastify';
 import type sql from 'mssql';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createEventHub } from '../../core/event-hub.js';
+import type { NowFeedUpdate } from '../../core/now.js';
 import { createHealthProgress } from '../progress/service.js';
 import { SleepTargetStore } from '../sleep-target.js';
 import { progressRoutes } from './progress.js';
@@ -56,6 +58,7 @@ describe('health progress routes', () => {
 
   beforeAll(async () => {
     app.decorate('ownerObjectId', owner);
+    app.decorate('nowEventHub', createEventHub<NowFeedUpdate>());
     app.addHook('onRequest', async request => {
       if (request.headers.authorization === 'owner') Object.assign(request, { principal: { objectId: owner } });
       if (request.headers.authorization === 'agent') Object.assign(request, { agentPrincipal: { kind: 'jarvis-agent' } });

@@ -1451,12 +1451,61 @@ export interface LiveUsageCall {
   /** True when `providerSeconds` is the provider's final figure from `session.closed`; false is a mid-call snapshot or none. */
   providerSecondsFinal: boolean;
   closure: LiveUsageClosure;
+  /** Null when there are no provider seconds or the call began before the first known price (a 1970 row). Absent from older backends. */
+  estimate?: LiveUsageCallEstimate | null;
+}
+
+/**
+ * A list-price estimate of the session time, never a charge. `usd`/`dkk` price all of it as active (Jarvis configures no standby);
+ * `lowUsd`/`lowDkk` price all of it as standby. Neither includes video, if Azure bills it separately.
+ */
+export interface LiveUsageAmount {
+  usd: number;
+  dkk: number;
+  lowUsd: number;
+  lowDkk: number;
+}
+
+export interface LiveUsageCallEstimate extends LiveUsageAmount {
+  /** `providerSeconds`, raised to the minimum a new session is billed for. A non-final figure may still grow. */
+  billedSeconds: number;
+}
+
+/** The estimate over every call in the period that could be priced, not only the listed ones. */
+export interface LiveUsageEstimate extends LiveUsageAmount {
+  pricedCalls: number;
+  /** Calls left out: no provider seconds, or before the first known price. */
+  unpricedCalls: number;
+  /** Priced calls whose seconds are a mid-call reading, so their amount is a minimum so far. */
+  notFinalCalls: number;
+  rate: { effectiveFrom: string; activeUsdPerHour: number; standbyUsdPerHour: number; dkkPerUsd: number; minimumSeconds: number };
+}
+
+/**
+ * The GPT-Live 1.2 meters on the Azure bill, from the last stored cost reading for the same period. Azure's own dates and
+ * currency; the whole resource group, never per call. Posts about a day late.
+ */
+export interface LiveUsageAzureBill {
+  /** Resource group display name, never the subscription or resource ID. */
+  scope: string;
+  partial: boolean;
+  delayed: boolean;
+  from: string;
+  to: string;
+  billedThrough: string | null;
+  currency: string | null;
+  fetchedAt: string;
+  stale: boolean;
+  /** Null when the reading has no GPT-Live 1.2 line; never 0 for an absent one. */
+  total: number | null;
+  standby: number | null;
 }
 
 /**
  * GPT-Live 1.2 voice usage in the report's period (calls that started in it), kept apart from GPT-Realtime 2.1 and never part of
- * `entries`, `healthCostTotals` or `monthlyCostTotals`. Provider seconds are the provider's reported duration, not billed time, and
- * no amount is ever derived from them; the only evidence of an actual charge is the Azure bill (`GET /usage/azure`), shown separately.
+ * `entries`, `healthCostTotals` or `monthlyCostTotals`. Provider seconds are the provider's reported duration, not billed time.
+ * Amounts derived from them are only in `estimate`; the only evidence of an actual charge is the Azure bill (`azure`, and
+ * `GET /usage/azure`).
  * Absent when no Live call started in the period, and from backends that predate it; older clients ignore it.
  * When the Live read failed the report is still served without it and carries `liveUsageUnavailable: true` instead (see `UsageReport`).
  */
@@ -1469,8 +1518,12 @@ export interface LiveUsage {
   unreportedCalls: number;
   /** Sum of the calls' Jarvis-measured elapsed seconds, for comparison only; null when no call has one. */
   elapsedSeconds: number | null;
-  /** Always `unverified` with null amounts for now: seconds do not make a charge, and the Azure bill is not broken out per call, so it cannot be matched to these calls. Never 0 for unknown. */
+  /** The actual charge for these calls: always `unverified` with null amounts, because the Azure bill is not broken out per call. Never 0 for unknown. */
   cost: { status: UsageVerification; usd: number | null; dkk: number | null };
+  /** Null when no call could be priced. Absent from older backends. */
+  estimate?: LiveUsageEstimate | null;
+  /** Reconciled group bill for the UTC month, or null for unmatched periods including rolling windows. Omitted for non-owners and by older backends. */
+  azure?: LiveUsageAzureBill | null;
   /** Calls with no provider closure receipt. */
   unconfirmedCalls: number;
   /** True when `unconfirmedCalls` is above zero: Jarvis cannot rule out that a call is still open and charging. A possibility, not a charge. */
