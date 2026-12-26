@@ -2963,6 +2963,39 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(JSON.stringify(t.conversations.addMessageInputs.at(-1)?.replyNotification)).not.toContain(claim);
   });
 
+  it.each(['paraphrase', 'oversize'] as const)('counts only the calendar facts actually included in a mixed morning report (%s)', async mode => {
+    const facts = mode === 'oversize' ? ['A', 'B', 'C', 'D'].map(letter => letter.repeat(400)) : ['Dentist moved to 12:00'];
+    const t = setup({ start: '2026-11-16T06:00:00Z', decide: async ({ run }) => {
+      run.actions!.push(receiptFor(1, 1), receiptFor(2, 1, { certainty: 'unconfirmed', confirmation: 'Could not verify block 2.' }));
+      const eventIds = run.evidence!.map(entry => entry.ref!);
+      const quiet = Object.fromEntries(eventIds.map(id => [id, 'covered']));
+      return { text: JSON.stringify({ message: 'Both done. Your appointment is now at noon.', eventIds, quiet }) };
+    } });
+    await t.ready;
+    for (const [i, summary] of facts.entries()) await t.enqueue({ ...event(7800 + i, 'calendar', t.now().toISOString()), summary });
+    const changes = await t.queue.peekDue(t.now(), facts.length);
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now() }))!, signal());
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(sentToDan(t)).toHaveLength(1);
+    const [message] = t.gateway.wakes[0]!.run.sent;
+    expect(message!.text).toContain('Could not verify block 2.');
+    expect(message!.text).not.toContain('Both done');
+    expect(JSON.stringify(t.conversations.addMessageInputs[0]?.replyNotification)).not.toContain('Dentist');
+    if (mode === 'paraphrase') {
+      expect(message!.text).toContain(facts[0]);
+      expect(message!.eventRefs).toEqual([changes[0]!.id]);
+      expect(await t.proactive.runs.latest()).toMatchObject({ status: 'done' });
+    } else {
+      expect(message!.eventRefs).toHaveLength(3);
+      for (const change of changes) {
+        const included = message!.text.includes(change.summary);
+        expect(message!.eventRefs!.includes(change.id)).toBe(included);
+        if (!included) expect(await t.queue.explain({ eventId: change.id, limit: 1 })).toMatchObject([{ processedAt: null, attempts: 0 }]);
+      }
+      expect(await t.proactive.runs.latest()).toMatchObject({ status: 'failed', reason: 'finding_pending' });
+    }
+  });
+
   it('records post-wake deliveries in pi_turn so a 07:00 check-in or action receipt is not logged as silence', async () => {
     let mode: 'morning' | 'silent' | 'action' = 'morning';
     const ref: { piStore?: ReturnType<typeof createMemoryPiStore> } = {};

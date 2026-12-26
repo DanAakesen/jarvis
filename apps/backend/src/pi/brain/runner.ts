@@ -856,6 +856,15 @@ export function createBrain(options: BrainOptions) {
       const failedEarlier = returnedHold(event.heldOutreach);
       const keptFailure = failedEarlier?.code === 'delivery_failed' ? failedEarlier : undefined;
       const unsaved = keptFailure && (!refusal || isCorrectableHold(refusal.reason)) ? keptFailure : undefined;
+      if (run.pendingFindings?.has(id) && !run.sent.some(message => message.eventRefs?.includes(id))) {
+        if (interrupted || !verified || routeLost || !queue.held([event], now())) released.push(id);
+        else {
+          const retryAt = new Date(at.getTime() + MIN_WAKE_GAP_MS);
+          await queue.retryLater([id], retryAt, 'deferred', event.heldOutreach ?? 'review pending');
+          wake(retryAt);
+        }
+        continue;
+      }
       if (run.stoppedChanges?.has(id)) finish('watch stopped');
       else if (run.incomplete?.has(id) && event.kind !== 'action.resume') finish('follow-up queued');
       // Delivery belongs to the receipt outbox. Only its SQL transaction can upgrade this to sent.
@@ -2013,6 +2022,7 @@ export function createBrain(options: BrainOptions) {
         // What the look changed goes into the check-in, as message_dan does elsewhere: one message that covers the receipts. When
         // the two do not fit or cannot be sent together, the check-in goes alone and the receipts follow on their own.
         const rawActions = outcome.run.actions ?? [];
+        const partial = outcome.run.mixedActions || rawActions.some(action => action.certainty === 'failed' || action.certainty === 'unconfirmed');
         const prior = await priorDeliveredFor(rawActions);
         const { kept: actions, dropped } = reconcileWakeActions(rawActions, prior, at);
         if (dropped.length) {
@@ -2030,7 +2040,6 @@ export function createBrain(options: BrainOptions) {
         }
         const hasSucceededAction = actions.some(action => action.certainty === 'confirmed' || action.certainty === 'reported');
         const unbackedClaim = !hasSucceededAction && claimsUnbackedAction(message.text) && !(await hasRecentDeliveredSuccess(at));
-        const partial = rawActions.some(action => action.certainty === 'failed' || action.certainty === 'unconfirmed');
         let baseText = partial ? 'Good morning. Please check the action results below.' : message.text;
         if (unbackedClaim && !partial) {
           const trimmed = message.text.trim();
@@ -2050,10 +2059,14 @@ export function createBrain(options: BrainOptions) {
         const citedWatchEvidence = (extra.evidence ?? []).filter(entry =>
           entry.origin === 'event' && entry.ref !== null && named.has(entry.ref),
         );
-        const morningEvidence = [...activationEvidence(cited), ...citedWatchEvidence];
+        let morningEvidence = [...activationEvidence(cited), ...citedWatchEvidence];
         if (partial) {
-          const facts = citedFacts(message.text, morningEvidence, outcome.run.readChanges);
-          if (facts) baseText = 'Good morning.\n\n' + facts;
+          const greeting = 'Good morning.\n\n';
+          const receipts = actions.length ? '\n\n' + actionReceiptText(actions) : '';
+          const facts = citedFacts(outcome.run, morningEvidence,
+            MAX_BRAIN_MESSAGE_CHARACTERS - Array.from(greeting + receipts).length);
+          morningEvidence = facts.evidence;
+          if (facts.text) baseText = greeting + facts.text;
         }
         const reviewAfter = options.afterScheduledWake && claim.run.trigger !== 'manual' ? claim.run.trigger : undefined;
         if (reviewAfter) reviewDueAt = Math.min(reviewDueAt, now().getTime() + RETRY_MS);
@@ -2135,8 +2148,11 @@ export function createBrain(options: BrainOptions) {
     await notifyDurableActions(outcome);
     await recordTurnDelivery(outcome.run.runId, outcome.run.sent.length - sentBeforeDelivery);
     const routeLost = !await onRoute();
-    const succeeded = !routeLost && outcome.ok && morningFailure === undefined;
+    const missingFinding = folded.some(event => outcome.run.pendingFindings?.has(event.id) &&
+      !outcome.run.sent.some(message => message.eventRefs?.includes(event.id)));
+    const succeeded = !routeLost && outcome.ok && morningFailure === undefined && !missingFinding;
     const failedReason: BrainLogReason = signal.aborted ? 'aborted' : morningFailure ?? (routeLost ? 'route_changed' : undefined) ??
+      (missingFinding ? 'finding_pending' : undefined) ??
       outcome.error?.code ?? (outcome.outcome === 'ok' ? 'failed' : outcome.outcome);
     countDirect(pin.route, outcome.ok);
     if (folded.length) await settleWake(folded, outcome, claim.run.id, at, succeeded, routeLost, pin.route === 'direct', interrupted);

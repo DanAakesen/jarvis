@@ -47,7 +47,7 @@ export const brainLogReasons = [
   'unverified_model_pricing',
   'satisfied_by_active_activation', 'situation_sources_unavailable',
   'digest_reserved', 'inbox_review_failed', 'decision_log_pending', 'budget_notice_failed', 'watches_unavailable', 'spend_record_failed', 'turn_delivery_record_failed', 'watch_cost_not_recorded', 'watch_retry_failed', 'feedback_unavailable',
-  'morning_message_missing', 'morning_delivery_failed', 'priority_unavailable',
+  'morning_message_missing', 'morning_delivery_failed', 'finding_pending', 'priority_unavailable',
   'action_receipt_stored', 'action_receipt_delivery_failed', 'action_receipt_abandoned',
   'held_outreach_returned', 'held_notice_sent', 'held_notice_failed', 'x_unread_notice_sent', 'x_unread_notice_failed',
   'claim_lost', 'reservation_release_failed', 'route_blocked', 'route_unreadable', 'route_paused', 'route_unsupported', 'route_changed', 'aborted', 'legacy_effect_unresolved',

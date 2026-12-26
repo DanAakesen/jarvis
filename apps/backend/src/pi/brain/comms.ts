@@ -115,17 +115,30 @@ export function reconcileWakeActions<T extends { readonly tool: string; readonly
   return { kept, dropped };
 }
 
-// A free-form summary cannot prove which action succeeded. Retain independently
-// cited source facts and links verbatim, without passing through any status prose.
-export function citedFacts(text: string, evidence: readonly PiProactiveEvidence[], links?: ReadonlyMap<string, string>) {
+// Only complete facts from the authorized server tuples count as delivered. A
+// watch change requires its verified source link, not just the watch title.
+export function citedFacts(run: PiBrainRun, evidence: readonly PiProactiveEvidence[], space: number) {
+  const rendered: PiProactiveEvidence[] = [];
   const facts = new Set<string>();
   for (const entry of evidence) {
-    const link = entry.ref && links?.get(entry.ref);
-    if (link && text.includes(link)) facts.add(link);
-    const label = entry.label.trim();
-    if (label && text.includes(label)) facts.add(label);
+    const id = entry.origin === 'event' && entry.ref;
+    const link = id && run.readChanges?.get(id);
+    const watch = id && run.watchChanges?.some(event => event.id === id);
+    const fact = link || (!watch && entry.label?.trim());
+    if (!fact || shouldRedact(fact) || shouldRedact(JSON.stringify(entry))) continue;
+    if (!facts.has(fact)) {
+      const length = Array.from(fact).length + (facts.size ? 1 : 0);
+      if (length > space) continue;
+      space -= length;
+      facts.add(fact);
+    }
+    rendered.push(entry);
   }
-  return [...facts].join('\n');
+  const included = new Set(rendered.map(entry => entry.ref));
+  for (const entry of evidence) {
+    if (entry.origin === 'event' && entry.ref && !included.has(entry.ref)) (run.pendingFindings ??= new Set()).add(entry.ref);
+  }
+  return { text: [...facts].join('\n'), evidence: rendered };
 }
 
 type ActionReceiptLine = { readonly confirmation: string; readonly certainty: PiActionCertainty };

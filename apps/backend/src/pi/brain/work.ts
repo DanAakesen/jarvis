@@ -161,13 +161,16 @@ export async function wakeWork(store: WakeWorkStore, input: BrainWakeInput, gran
       if (refusedReplay && refs.has('slot') && !isMorningSlotKey(input.slotKey) && !brain.sent.length) {
         throw new Error('PI scheduled action still requires reconciliation');
       }
-      const { quiet } = wakeDecisions(text);
+      const { quiet, cited } = wakeDecisions(text);
       const sent = new Set(brain.sent.flatMap(message => message.eventRefs ?? []));
       const assessments: Record<string, Assessment> = {};
       for (const event of input.changes ?? []) {
         const { id } = event;
         const key = refs.get(id);
         if (!key || !keys.includes(key) || brain.incomplete?.has(id)) continue;
+        // The morning answer is rendered and committed after the gateway finishes.
+        if (isMorningSlotKey(input.slotKey) && cited.has(id)) continue;
+        if (brain.pendingFindings?.has(id) && !sent.has(id)) continue;
         if (brain.inboxEventIds?.includes(id)) assessments[key] = 'inbox';
         else if (brain.actions?.some(a => a.eventRef === id && a.certainty === 'confirmed')) assessments[key] = 'action';
         else if (!isWatchChange(event) || brain.readChanges?.has(id)) {

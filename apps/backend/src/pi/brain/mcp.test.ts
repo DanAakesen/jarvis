@@ -1021,27 +1021,70 @@ describe('background delivery after durable actions', () => {
     grant.brain!.evidence = [{
       source: 'factory', ref: 'event-action-1', identity: 'github:workflow_run:42', label: 'Deploy 42',
       observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
+    }, {
+      source: 'calendar', ref: 'appointment', identity: 'meeting-9', label: 'Dentist moved to 12:00',
+      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
     }];
     grant.brain!.actions = [
       { id: 'action-1', tool: 'create_issue', certainty: 'confirmed', confirmation: 'I created issue A.' },
       { id: 'action-2', tool: 'create_issue', certainty, confirmation: 'I could not confirm issue B.' },
     ];
     grant.discovered.add('message_dan');
-    const send = (text: string) => tool('call_tool', {
+    const send = (text: string, appointment = false) => tool('call_tool', {
       turn: grant.turn, name: 'message_dan', arguments: {
         text, title: text, category: 'status', suggestionScope: 'unknown',
-        evidenceSources: ['factory'], eventIds: ['event-action-1'],
+        evidenceSources: [appointment ? 'calendar' : 'factory'], eventIds: [appointment ? 'appointment' : 'event-action-1'],
       },
     });
-    expect((await send(claim + ' Deploy 42')).outcome).toBe('ok');
+    expect((await send(claim + ' The deployment finished.')).outcome).toBe('ok');
     const message = conversations.messages.at(-1)?.text;
     expect(message).toContain('I created issue A.');
     expect(message).toContain('I could not confirm issue B.');
     expect(message).toContain('Deploy 42');
     expect(message).not.toContain(claim);
     expect(JSON.stringify(conversations.addMessageInputs.at(-1)?.replyNotification)).not.toContain(claim);
-    expect((await send('The deploy finished.')).outcome).toBe('ok');
-    expect(conversations.messages.at(-1)?.text).toBe('The deploy finished.');
+    expect((await send('Begge sager er oprettet. The appointment is now at noon.', true)).outcome).toBe('ok');
+    expect(conversations.messages.at(-1)?.text).toBe('Dentist moved to 12:00');
+    expect(grant.brain!.sent[1]).toMatchObject({ eventRefs: ['appointment'] });
+    expect(grant.brain!.sent[1]).not.toHaveProperty('actionIds');
+    const notification = JSON.stringify(conversations.addMessageInputs.at(-1)?.replyNotification);
+    expect(notification).not.toContain('Begge');
+    expect(notification).not.toContain('Dentist');
+  });
+
+  it.each(['missing', 'oversize'] as const)('leaves a %s finding out of both the message and durable coverage', async mode => {
+    const { tool, wake, conversations } = setup();
+    const grant = wake();
+    const run = grant.brain!;
+    const delivery = vi.fn(async () => {});
+    run.work = {
+      delivery, observe: async (_tool, _args, _asked, execute) => execute(),
+      prepare: async () => {}, finish: async () => {}, together: () => false, recovered: new Map(),
+    };
+    const source = {
+      source: 'calendar', observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
+    } as const;
+    run.evidence = [
+      { ...source, ref: 'a', identity: 'calendar:1', label: 'Meeting moved' },
+      { ...source, ref: 'b', identity: 'calendar:2', label: mode === 'missing' ? '' : 'D'.repeat(1_500) },
+    ];
+    run.actions = [
+      { id: 'action-1', tool: 'create_issue', certainty: 'confirmed', confirmation: 'I created issue A.' },
+      { id: 'action-2', tool: 'create_issue', certainty: 'unconfirmed', confirmation: 'I could not confirm issue B.' },
+    ];
+    grant.discovered.add('message_dan');
+    const result = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: 'Both issues are open. Your appointments changed.', category: 'status', suggestionScope: 'unknown',
+        evidenceSources: ['calendar'], eventIds: ['a', 'b'],
+      },
+    });
+    expect(result.outcome).toBe('ok');
+    expect(run.sent).toMatchObject([{ eventRefs: ['a'], actionIds: ['action-1', 'action-2'] }]);
+    expect(delivery).toHaveBeenCalledExactlyOnceWith(run.runId, expect.any(String), ['a']);
+    expect(run.pendingFindings).toEqual(new Set(['b']));
+    expect(conversations.messages.at(-1)?.text).toContain('Meeting moved');
+    expect(conversations.messages.at(-1)?.text).not.toContain('DDD');
   });
 
   it('appends the changes after the policy checks, so they cannot change the category or cause a refusal, and keeps them off the lock screen', async () => {

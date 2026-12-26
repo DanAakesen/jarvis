@@ -45,6 +45,10 @@ export interface PiBrainRun {
   incomplete?: Set<string>;
   reported?: Set<string>;
   previouslyTold?: Set<string>;
+  /** A cited change omitted from a rebuilt message still needs assessment. */
+  pendingFindings?: Set<string>;
+  /** A delivered receipt no longer needs sending, but still constrains later reports. */
+  mixedActions?: boolean;
   work?: import('./brain/work.js').WakeProgress;
   markNotified?: import('./brain/work.js').WakeWorkStore['notified'];
   recovered?: Map<string, import('./brain/work.js').WorkReference[]>;
