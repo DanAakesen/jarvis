@@ -2042,7 +2042,10 @@ export interface PhoneCallHistoryEntry {
   outcome: PhoneCallOutcome;
 }
 export type ConversationSearchSource = 'chat' | 'voice' | 'phone';
+/** Speech without a verified link to an action. History text and search snippets already include the localized label. */
+export type ConversationProvenance = 'live_transcript';
 export interface ConversationSearchHit {
+  provenance?: ConversationProvenance;
   messageId: string;
   sessionId: string;
   source: ConversationSearchSource;

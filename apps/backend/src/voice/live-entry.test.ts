@@ -10143,10 +10143,26 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     fragment('output', 'It is blue.', 3600, 4500);
     if (late) fragment('input', 'What colour is my suitcase?', 2800, 3500);
     replies.end();
-    expect(said).toEqual(['Earlier answer.', 'It is blue.']);
+    expect(said).toEqual(['Earlier answer.', 'Misleading summary.', 'It is blue.']);
   });
 
-  it('limits a partial booking readback to its own handoff and preserves overlapping and later speech', () => {
+  it.each(['spoken', 'typed'])('retains the same ambiguous %s fragments whether the second refers to a booking or two files', mode => {
+    const said: string[] = [];
+    const replies = createLiveSpokenReplies({ clock: manualClock(), heard: async () => 'owner', emit: speech => {
+      expect(speech.voices).toBeUndefined();
+      said.push(speech.text);
+    } });
+    replies.observe({ type: 'session.delegation.created', delegation: { id: 'first' }, offset_ms: 1200 });
+    replies.answered('One confirmed, one unverified.', async () => true);
+    replies.bookingReadback(mode === 'typed' ? { eventId: 'append' } : { delegationId: 'first' });
+    if (mode === 'typed') replies.observe({ type: 'session.thinking.appended', client_event_id: 'append', start_ms: 2000 });
+    replies.observe({ type: 'session.output_transcript.delta', delta: 'I checked.', start_ms: 2100, end_ms: 3000 });
+    replies.observe({ type: 'session.output_transcript.delta', delta: 'Both are ready.', start_ms: 5200, end_ms: 6500 });
+    replies.end();
+    expect(said).toEqual(['I checked.', 'Both are ready.']);
+  });
+
+  it('keeps unbound speech on either side of a partial booking handoff, even after a pause', () => {
     const clock = manualClock();
     const said: string[] = [];
     const replies = createLiveSpokenReplies({ clock, emit: speech => said.push(speech.text), heard: async () => 'his' });
@@ -10178,7 +10194,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     clock.advance(LIVE_SPEECH_VOICING_MS + 1);
     fragment('output', 'After expiry.', 23_000);
     replies.end();
-    expect(said).toEqual(['Checking.', 'Next answer.', 'Different handoff.', 'Earlier speech.', 'Separate speech.', 'After expiry.']);
+    expect(said).toEqual(['Checking.', 'Both booked.', 'Next answer.', 'Different handoff.', 'Earlier speech.',
+      'Typed misstatement.', 'Separate speech.', 'After expiry.']);
   });
 
   it('takes speech after new words from Dan as a reply to him: after one word only three still repeat PI, after more none do', async () => {

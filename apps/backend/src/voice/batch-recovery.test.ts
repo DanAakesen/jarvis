@@ -1,8 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { GoogleApiError } from '../google/api-client.js';
+import { createOwnerGreetingContinuity } from '../pi/greeting-continuity.js';
 import { composeHealthModule } from '../pi/conformance/groups/health.testkit.js';
 import { closeParityWorlds, contextOver, createParityWorld, savePressReplies, until } from './parity-world.testkit.js';
 import { manualClock } from './live-foundry-fake.testkit.js';
+import { createMemoryConversationStore } from './parity-memory-store.testkit.js';
 import { PROPOSED_LIVE_BOUNDS } from './live-webrtc.js';
 import { liveTurn, voiceTurn } from './parity-turns.testkit.js';
 
@@ -239,7 +241,18 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
   expect(response.statusCode).toBe(200);
   const history = response.json<Awaited<ReturnType<typeof world.store.getHistory>>>();
   const windows = history.messages.filter(m => m.blocks?.some(b => b.type === 'voice-window'));
-  const messages = history.messages.filter(m => !windows.includes(m));
+  const transcripts = history.messages.filter(m => m.provenance === 'live_transcript');
+  const messages = history.messages.filter(m => !windows.includes(m) && !transcripts.includes(m));
+  if (scenario.readback && (mode === 'spoken' || mode === 'typed')) {
+    expect(transcripts).toHaveLength(1);
+    const [speech] = transcripts;
+    expect(speech).not.toHaveProperty('replyToTurnId');
+    expect(speech!.text).toBe((speech!.language === 'da' ? 'Talt svar (ubekræftet) · ' : 'Voice transcript (unverified) · ') + scenario.readback);
+    expect(world.store.messages.find(m => m.id === speech!.id)?.text).toBe(scenario.readback);
+    const search = await world.app.inject({ method: 'GET', url: '/conversation/search?q=Begge&source=voice',
+      headers: { authorization: 'Bearer a.b.c' } });
+    expect(search.json().results).toMatchObject([{ messageId: speech!.id, provenance: 'live_transcript', snippet: speech!.text }]);
+  } else expect(transcripts).toEqual([]);
   if (archive) {
     expect(windows).toHaveLength(fault === 'none' ? 0 : 1);
     if (fault !== 'none') {
@@ -396,6 +409,73 @@ for (const mode of ['voice', 'voice typed', 'spoken', 'typed'] as const) {
   it(mode + ' keeps both booking titles searchable after a misleading readback', () =>
     exercise(mode, 'uncertain', 'windows', undefined, { completion: 'Done.', readback: 'Begge aftaler er oprettet.' }), 90_000);
 }
+it.each(['spoken', 'typed'] as const)('keeps the %s Live receipt in Chat after more than a page of ambiguous speech', async mode => {
+  let posts = 0;
+  const world = await createParityWorld({
+    live: true, continuity: true, messageClock: () => new Date('2026-11-21T22:00:00Z'),
+    google: async (_api, _path, method) => {
+      if (method !== 'POST') return {};
+      if (++posts === 1) return { id: 'booked' };
+      throw new GoogleApiError('uncertain');
+    },
+  });
+  savePressReplies(world);
+  archiveWindows(world);
+  const live = await world.openLive(mode === 'spoken' ? 'windows' : 'iphone');
+  world.foundry.enqueue({ steps: [...batch, { say: 'Begge aftaler er oprettet.' }] });
+  if (mode === 'spoken') {
+    live.say(book);
+    await liveTurn(world, live, 1);
+  } else {
+    await live.device.waitFor(() => live.device.typed.view().ready, 'typing enabled');
+    live.device.sendTyped(book);
+    await until(() => live.sideband().some(frame => frame.type === 'session.thinking.append'), 'typed result');
+  }
+  live.transcript('Both are ready.');
+  await live.end();
+  await until(() => world.store.messages.some(m => m.text === 'Both are ready.'), 'raw speech stored');
+  const { store } = world;
+  // Old speech keys have no action metadata, and the request can be several pages back.
+  for (let i = 0; i < 10; ++i) await store.addMessage({
+    sessionId: live.sessionId, sourceItemId: 'live-speech:legacy' + i, role: 'jarvis', text: 'Suitcase ' + i, model: null,
+    allowEndedSession: true,
+  });
+  expect((await store.getHistory({ limit: 8 })).messages.map(m => m.provenance)).toEqual(Array(8).fill('live_transcript'));
+  const receipt = store.messages.find(m => m.text.includes('(Middag)'))!;
+  expect(receipt.replyToTurnId).toBe(store.messages[0]!.id);
+  expect(receipt.text).toContain('1 er uafklaret (Middag)');
+  const owner = createOwnerGreetingContinuity({ conversationStore: store, now: () => receipt.at });
+  const localState = await owner.readLocalState(new AbortController().signal);
+  const reloaded = owner.buildPiTurnNotes({ messageId: '9999', channel: 'chat', situation: null, localState }).notes.join(' ');
+  world.foundry.enqueue({ steps: [{ say: 'Kun den første er bekræftet.' }] });
+  expect((await world.chat.turn('Er begge aftaler bekræftet?')).status).toBe(200);
+  const actual = world.foundry.requests.filter(request => request.kind === 'turn').at(-1)!.text!;
+  for (const context of [actual, reloaded]) {
+    expect(context).toContain(book);
+    expect(context.split(receipt.text)).toHaveLength(2);
+    expect(context).not.toContain('Both are ready.');
+    expect(context).not.toContain('Suitcase');
+  }
+  expect(posts).toBe(2);
+}, 90_000);
+
+it('labels only Live speech with partial Calendar evidence, once and in the stored language', async () => {
+  const store = createMemoryConversationStore();
+  const { id: sessionId } = await store.createSession({ channel: 'voice', language: 'da' });
+  const ordinary = await store.addMessage({ sessionId, sourceItemId: 'live-speech:before', role: 'jarvis', model: null, text: 'Hej.' });
+  const request = await store.addMessage({ sessionId, role: 'dan', model: null, text: book });
+  store.toolCalls.push({ messageId: request!.id, tool: 'calendar_create_events', outcome: 'error', arguments: {},
+    result: { redacted: true, status: 'partial' } });
+  const text = 'Talt svar (ubekræftet) · Kufferten er blå.';
+  const legacy = await store.addMessage({ sessionId, sourceItemId: 'live-speech:old', role: 'jarvis', model: null, text });
+  const { messages } = await store.getHistory({ limit: 3 });
+  expect(messages[0]).toMatchObject({ id: ordinary!.id, text: 'Hej.' });
+  expect(messages[0]).not.toHaveProperty('provenance');
+  expect(messages[2]).toMatchObject({ text, provenance: 'live_transcript' });
+  const search = await store.searchMessages!({ query: 'Kufferten', limit: 1 }, new AbortController().signal);
+  expect(search.results).toMatchObject([{ messageId: legacy!.id, snippet: text, provenance: 'live_transcript' }]);
+});
+
 for (const mode of ['voice', 'voice typed'] as const) {
   it(mode + ' keeps the itemization after a misleading completion with no transcript', () =>
     exercise(mode, 'uncertain', 'iphone', undefined, { silent: true, completion: 'Everything is booked.' }), 90_000);

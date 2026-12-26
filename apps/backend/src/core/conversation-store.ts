@@ -1,5 +1,5 @@
 import type { RuntimeTest } from './runtime-session.js';
-import type { ChatBlock, NativeResult } from '@jarvis/contracts';
+import type { ChatBlock, ConversationProvenance, NativeResult } from '@jarvis/contracts';
 import type { VisualContext } from './visual-context.js';
 import type {
   SubmissionConflictReason, SubmissionEvidence, SubmissionKind, SubmissionReceipt, TypedAnswerRefusal, UndispatchedRefusal, VoiceJoinRefusal,
@@ -79,6 +79,7 @@ export interface ConversationAttachmentReference {
 }
 
 export interface ConversationHistoryMessage extends ConversationMessage {
+  readonly provenance?: ConversationProvenance;
   readonly channel: ConversationChannel;
   readonly language: ConversationLanguage;
   readonly interrupted: boolean;
@@ -112,6 +113,12 @@ export interface ConversationSteeringMessage {
 export interface ConversationHistoryPage {
   readonly messages: readonly ConversationHistoryMessage[];
   readonly nextCursor: string | null;
+}
+
+// Only decorate the read projection. Search continues to match the original words, even for an excerpt mid-sentence.
+export function liveTranscriptText(text: string, language: ConversationLanguage): string {
+  const label = language === 'da' ? 'Talt svar (ubekræftet) · ' : 'Voice transcript (unverified) · ';
+  return label + text.replace(/^(?:(?:Talt svar \(ubekræftet\)|Voice transcript \(unverified\)) · )+/u, '');
 }
 
 export interface ConversationSearchInput {
@@ -389,6 +396,8 @@ export interface ConversationStore {
     readonly before?: string;
     /** UI feed only; internal context/source reads retain global history. */
     readonly excludeRuntimeTests?: boolean;
+    /** Automatic continuity reads select their full window of turns before unverified speech can displace them. */
+    readonly excludeLiveTranscripts?: boolean;
     /** The owner's object ID. Only then are the owner's submission receipts attached to their messages; any other caller gets none. */
     readonly submissionOwner?: string;
   }): Promise<ConversationHistoryPage>;

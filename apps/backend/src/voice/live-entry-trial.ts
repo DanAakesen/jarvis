@@ -245,6 +245,9 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     },
   });
   const answerTo = (turnId: string) => `jarvis:${turnId}`;
+  // The provider gives speech no response identity. Carry the distinction across pauses and later questions,
+  // even when a tool audit or the answer write is unavailable. Never attach a request id to these words.
+  let hasPartialBooking = false;
   // Dan's verified words (spoken or typed) enter the history as his turn starts, and PI's own successful answer as the reply to it.
   // Whether Dan HEARD that answer is not known on Live, so a Jarvis line is what Jarvis answered.
   // A SPOKEN answer is also stored once in the conversation, below, as PI's own result.
@@ -313,6 +316,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
             replies.answered(epoch, answer, asked.typed ? () => Promise.resolve(true)
               : () => storeAnswer(asked, answer, settlement.itemizedBooking, run.replyStopped));
             if (settlement.itemizedBooking && epoch !== undefined && asked.delegationId) {
+              hasPartialBooking = true;
               replies.bookingReadback(epoch, { delegationId: asked.delegationId });
             }
           }
@@ -397,6 +401,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   const storeSpeech = (said: LiveSpeech): void => {
     speechMessages += 1;
     const sequence = speechMessages;
+    const source = hasPartialBooking ? 'live-speech:unverified:' : 'live-speech:';
     if (sequence > MAX_LIVE_SPEECH_MESSAGES) {
       if (sequence === MAX_LIVE_SPEECH_MESSAGES + 1) app.log.warn({ outcome: 'limit' }, 'voice.live_entry.speech_stored');
       return;
@@ -413,7 +418,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
           role: 'jarvis',
           text: said.text,
           model: speech.deployment,
-          sourceItemId: `live-speech:${createHash('sha256').update(`${context.grant.grantId}:${sequence}`).digest('hex')}`,
+          sourceItemId: source + createHash('sha256').update(`${context.grant.grantId}:${sequence}`).digest('hex'),
           allowEndedSession: true,
         });
         if (!message) throw new Error('live_trial_speech_not_stored');
@@ -538,7 +543,10 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     },
     typedAnswerHandedOff: (epoch, eventId, itemizedBooking) => {
       wordsIn(epoch).typedAnswerHandedOff(eventId);
-      if (itemizedBooking) replies.bookingReadback(epoch, { eventId });
+      if (itemizedBooking) {
+        hasPartialBooking = true;
+        replies.bookingReadback(epoch, { eventId });
+      }
     },
     resolveOwnerWords: async call => {
       const { delegationId } = call.identity;

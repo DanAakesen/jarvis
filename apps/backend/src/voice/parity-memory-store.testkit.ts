@@ -3,7 +3,7 @@ import type {
   ConversationSession, ConversationStore,
 } from '../core/conversation-store.js';
 import type { ToolCallRecord } from '../core/tool-calls.js';
-import { ConversationSubmissionConflictError, ConversationSubmissionReceivedError } from '../core/conversation-store.js';
+import { ConversationSubmissionConflictError, ConversationSubmissionReceivedError, liveTranscriptText } from '../core/conversation-store.js';
 import { decideSubmission, type SubmissionReceipt } from '../core/conversation-submissions.js';
 
 /** One stored message with the facts the parity report compares; `replyNotification` is the chat-only durable push. */
@@ -41,8 +41,17 @@ export function createMemoryConversationStore(messageClock?: () => Date): Memory
   let nextMessage = 100;
   const channelOf = (sessionId: string): ConversationChannel =>
     sessions.find(session => session.id === sessionId)?.channel ?? 'chat';
+  const transcript = (message: StoredMessage) => message.role === 'jarvis' && message.channel === 'voice' &&
+    message.sourceItemId?.startsWith('live-speech:') && (message.sourceItemId.startsWith('live-speech:unverified:') ||
+      toolCalls.some(call => {
+        const result = call.result as { activityStatus?: string; status?: string } | null;
+        return call.tool === 'calendar_create_events' && (result?.activityStatus ?? result?.status) === 'partial' &&
+          messages.some(owner => owner.id === call.messageId && owner.role === 'dan' && owner.sessionId === message.sessionId &&
+            BigInt(owner.id) < BigInt(message.id));
+      }));
   const history = (message: StoredMessage): ConversationHistoryMessage => ({
     id: message.id, sessionId: message.sessionId, role: message.role, text: message.text, model: message.model, at: message.at,
+    ...(transcript(message) ? { provenance: 'live_transcript' as const, text: liveTranscriptText(message.text, message.language) } : {}),
     ...(message.blocks ? { blocks: message.blocks } : {}),
     ...(message.nativeResults ? { nativeResults: message.nativeResults } : {}),
     ...(message.replyToTurnId ? { replyToTurnId: message.replyToTurnId } : {}),
@@ -138,8 +147,9 @@ export function createMemoryConversationStore(messageClock?: () => Date): Memory
       return messages.filter(message => message.role === 'dan' && channelOf(message.sessionId) === 'chat')
         .map(message => message.text).reverse().slice(0, limit);
     },
-    async getHistory({ limit, before, sessionId }) {
+    async getHistory({ limit, before, sessionId, excludeLiveTranscripts }) {
       const eligible = messages.filter(message =>
+        (!excludeLiveTranscripts || !transcript(message)) &&
         (before === undefined || BigInt(message.id) < BigInt(before)) && (sessionId === undefined || message.sessionId === sessionId));
       const page = eligible.slice(-limit).map(history);
       return { messages: page, nextCursor: eligible.length > limit ? page[0]?.id ?? null : null };
@@ -156,7 +166,10 @@ export function createMemoryConversationStore(messageClock?: () => Date): Memory
       return {
         results: found.slice(0, limit).map(message => ({
           messageId: message.id, sessionId: message.sessionId, source: message.channel as 'chat' | 'voice' | 'phone',
-          role: message.role, at: message.at.toISOString(), snippet: message.text,
+          role: message.role, at: message.at.toISOString(),
+          ...(transcript(message)
+            ? { provenance: 'live_transcript' as const, snippet: liveTranscriptText(message.text, message.language).slice(0, 240) }
+            : { snippet: message.text }),
         })),
         hasMore: found.length > limit,
       };

@@ -1103,7 +1103,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         : Promise.resolve(null),
       options.conversationStore
         ? settleWithinBudget(
-          () => options.conversationStore!.getHistory({ limit: 8, excludeRuntimeTests: true }),
+          () => options.conversationStore!.getHistory({ limit: 8, excludeRuntimeTests: true, excludeLiveTranscripts: true }),
           signal,
           timeoutMs,
           null,
@@ -1130,7 +1130,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
 
     // 1. Conversational continuity across Chat and Voice using true timestamp recency.
     const priorHistory = local.history.filter((message) => {
-      if (message.id === input.messageId) return false;
+      if (message.id === input.messageId || message.provenance === 'live_transcript') return false;
       return nowMs - message.at.getTime() <= CONTINUITY_WINDOW_MS;
     });
     const recentTurns = priorHistory.slice(-4);

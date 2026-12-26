@@ -23,9 +23,8 @@
  * something always does. Where the request's words begin cuts his open message only between two sentences (the transcriber ended
  * one and began the next): G1 may start them where Jarvis's speech ended, and speech over him must not split his sentence in History.
  *
- * Live transcript fragments have no response id. An itemized booking owns only the next speech segment in its handoff window,
- * before any new request. The stored result remains PI's, regardless of how the speaker describes it.
- * Otherwise a message counts as a PI answer said aloud only when all of it repeats the answer word for
+ * Live transcript fragments have no response id. Booking handoffs can separate speech segments but cannot identify which
+ * request owns the words. A message counts as a PI answer said aloud only when all of it repeats the answer word for
  * word, from three words on, or as the next words of a reading already under way. It may instead be the reply to something Dan has
  * said since: after one word from him (an "mm-hmm") only three words or more still count, and after two or more nothing does. A
  * paraphrase, or speech joined to something else, is handed over as ordinary speech: a second copy is visible, a dropped camera
@@ -107,7 +106,7 @@ export function createLiveSpokenReplies(options: {
   const heard: Array<{ readonly text: string; readonly said: readonly LiveFragment[]; claimed?: boolean; stored?: Promise<string | undefined> }> = [];
   // Where on the timeline Dan's latest handoffs to the backend were made and by which delegation, in order.
   const handoffs: Array<{ readonly at: number; readonly by: string }> = [];
-  let booking: { from: number; until: number; eventId?: string } | undefined;
+  let booking: { from: number; eventId?: string } | undefined;
   const reports = createLiveViewReports();
   // Messages that have ended, waiting until nothing that started before them is still being said.
   const held: Array<{ readonly start: number; readonly write: () => void }> = [];
@@ -226,12 +225,7 @@ export function createLiveSpokenReplies(options: {
       } else closeDan(alone);
     }
     const voices = repeatOf(text, start, since);
-    if (booking && start >= booking.from) {
-      const readback = since <= booking.until && !danBegan(booking.from, start + 1);
-      booking = undefined;
-      // Do not turn a paraphrase into another searchable answer or claim a verbatim match.
-      if (readback && !voices) return;
-    }
+    if (booking && start >= booking.from) booking = undefined;
     held.push({ start, write: () => { options.emit({ text, ...(voices ? { voices } : {}) }); } });
   };
 
@@ -268,7 +262,7 @@ export function createLiveSpokenReplies(options: {
       if ('delegationId' in handoff && latest?.by !== handoff.delegationId) return;
       close();
       const from = 'delegationId' in handoff ? latest!.at : Math.max(danStart + 1, jarvisSaid.at(-1)?.end ?? 0);
-      booking = { from, until: options.clock.now() + LIVE_SPEECH_VOICING_MS,
+      booking = { from,
         ...('eventId' in handoff ? { eventId: handoff.eventId } : {}) };
     },
     observe: event => {
