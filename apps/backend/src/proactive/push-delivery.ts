@@ -220,7 +220,7 @@ export function createSystemPushSender(dependencies: {
   store: PushStore;
   ownerObjectId: string;
   nativeSend?: (request: SystemPushRequest, signal: AbortSignal) => Promise<SystemPushOutcome | undefined>;
-  publicOrigin: string;
+  publicOrigin?: string;
   now?: () => Date;
   transport?: WebPushTransport;
   generateKeys?: () => VapidKeyPair;
@@ -253,6 +253,7 @@ export function createSystemPushSender(dependencies: {
 
     if (signal.aborted) return outcome('skipped', 'aborted');
     async function sendWeb(request: SystemPushRequest) {
+      if (!dependencies.publicOrigin) return outcome('skipped', 'no_subscription');
       const subscriptions = await dependencies.store.listSubscriptions(dependencies.ownerObjectId);
       if (subscriptions.length === 0) return outcome('skipped', 'no_subscription');
       if (signal.aborted) return outcome('skipped', 'aborted');
@@ -294,7 +295,7 @@ export function createSystemPushSender(dependencies: {
       if (!native) return await sendWeb(request);
       const perOccurrence = native.perOccurrence;
       const fallback = request.automaticOccurrences?.filter(o => perOccurrence?.[o.id]?.reason === 'no_subscription') ?? [];
-      if (perOccurrence && fallback.length) {
+      if (dependencies.publicOrigin && perOccurrence && fallback.length) {
         const web = await sendWeb(reminderBatch(request, fallback, now())).catch(() => outcome('failed', 'provider_unavailable'));
         for (const o of fallback) perOccurrence[o.id] = { status: web.status, reason: web.reason, statusCode: web.statusCode };
         const results = Object.values(perOccurrence);

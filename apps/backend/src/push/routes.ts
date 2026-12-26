@@ -1,22 +1,16 @@
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { FastifyBaseLogger, FastifyInstance, FastifyPluginAsync, FastifyTypeProviderDefault } from 'fastify';
-import type { PushStore, ProactiveItem, StoredPushSubscription } from '../database/push-store.js';
-import type { ProactiveItemsStore } from '../proactive/store.js';
+import type { PushStore, StoredPushSubscription } from '../database/push-store.js';
 import { generateVapidKeyPair, sendWebPush, type PushSendOrigin, type VapidKeyPair, type WebPushResult, type WebPushTransport } from './webpush.js';
 import { createVapidKeyLoader, deliverToSubscriptions } from '../proactive/push-delivery.js';
 import { validatePushEndpoint, validatePushSubscription } from './validation.js';
 
-const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
 const testIntervalMs = 10_000;
 const testDayMs = 24 * 60 * 60_000;
 const testDailyLimit = 30;
 
 export interface PushRouteDependencies {
   readonly store: PushStore;
-  readonly proactiveItems?: {
-    readonly ownerObjectId: string;
-    readonly store: Pick<ProactiveItemsStore, 'get'>;
-  };
   readonly publicOrigin: string;
   readonly now?: () => number;
   readonly transport?: WebPushTransport;
@@ -116,29 +110,6 @@ function createRoutes<Logger extends FastifyBaseLogger>(
           failed: deliveries.length - accepted,
         },
       });
-    });
-
-    app.post<{ Params: { id: string } }>('/proactive/items/:id/conversation', async (request, reply) => {
-      const owner = request.principal?.objectId;
-      if (!owner) return reply.code(401).send({ error: 'Unauthorized' });
-      if (!uuidPattern.test(request.params.id)) return reply.code(404).send({ error: 'not_found' });
-      if (!app.proactiveConversationContext) return reply.code(503).send({ error: 'context_unavailable' });
-      if (!await app.proactiveConversationContext.select(owner, request.params.id)) {
-        return reply.code(404).send({ error: 'not_found' });
-      }
-      return reply.code(204).send();
-    });
-
-    app.get<{ Params: { id: string } }>('/proactive/items/:id', async (request, reply) => {
-      const owner = request.principal?.objectId;
-      if (!owner) return reply.code(401).send({ error: 'Unauthorized' });
-      if (!uuidPattern.test(request.params.id)) return reply.code(404).send({ error: 'not_found' });
-      const item: ProactiveItem | undefined = dependencies.proactiveItems &&
-          owner.toLowerCase() === dependencies.proactiveItems.ownerObjectId.toLowerCase()
-        ? await dependencies.proactiveItems.store.get(request.params.id, true)
-        : await dependencies.store.readItem(owner, request.params.id);
-      if (!item) return reply.code(404).send({ error: 'not_found' });
-      return item;
     });
   };
 }
