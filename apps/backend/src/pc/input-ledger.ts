@@ -1,3 +1,5 @@
+import type { OwnerAction, ReadOwnerPlan } from './owner-plan.js';
+
 /**
  * Everything one request has sent to the PC, shared by every press loop and tool call in the same turn, so one
  * requested action has one effect even when its outcome cannot be verified. Only a definite refusal frees it.
@@ -155,6 +157,27 @@ export function ownerSpans(request: string, value: string): SourceSpan[] {
 export class PcActionPlan {
   private request?: string;
   private denied = false;
+  private owner?: string;
+  private sequence?: readonly OwnerAction[];
+
+  // runAction serializes proposals for the turn. No retry gets a new interpretation.
+  async prepare(request: string, read: ReadOwnerPlan, signal: AbortSignal): Promise<boolean> {
+    if (this.owner !== undefined) return !this.denied && this.owner === request;
+    this.owner = request;
+    const answer = await read(request, signal).catch(() => undefined);
+    if (!answer || answer.mode === 'none') this.refuse();
+    if (answer?.mode === 'actions') {
+      this.request = request;
+      this.sequence = answer.actions.flatMap(step => Array<OwnerAction>(step.count).fill(step));
+    }
+    return !this.denied;
+  }
+
+  get expected() { return this.sequence?.[this.steps.length]; }
+
+  completion(proposed?: boolean) {
+    return this.sequence && this.steps.length + 1 < this.sequence.length ? false : proposed;
+  }
 
   /** A rejected owner judgment belongs to this turn, even before a window or input is claimed. */
   refuse() { this.denied = true; }
@@ -238,7 +261,9 @@ export class PcActionPlan {
   distinctControl(name: string, identity: string): boolean {
     const next = this.order?.requested.find(ref => ref.start >= this.through);
     const previous = this.steps.filter(step => step.kind === 'click' && step.target === planKey(name));
-    return next?.operation === 'click' && next.value === textKey(name) && previous.length > 0 &&
+    const requested = this.sequence ? this.expected?.kind === 'click' && planKey(this.expected.target) === planKey(name)
+      : next?.operation === 'click' && next.value === textKey(name);
+    return requested && previous.length > 0 &&
       previous.every(step => step.identity !== undefined && step.identity !== identity && step.times === 1);
   }
 
@@ -256,6 +281,8 @@ export class PcActionPlan {
   get outstanding(): string | undefined {
     const last = this.steps.at(-1);
     if (!last) return undefined;
+    if (this.sequence) return this.expected || this.pending || last.completes === false
+      ? `Jarvis sent ${this.steps.length} input(s), but did not verify the rest of the request.` : undefined;
     const missingRepeat = this.steps.some(step => step.times > 1 && this.steps.filter(other =>
       other.kind === step.kind && other.target === step.target && other.identity === step.identity).length < step.times);
     const unresolved = this.order?.requested.some(span => span.start >= this.through) ||
@@ -267,7 +294,7 @@ export class PcActionPlan {
 
   /** A refused attempt can locate this same step again without getting a different edit or shortcut. */
   bind(kind: RequestedStep['kind'], target: string, times: number, completes?: boolean, identity?: string,
-    evidence?: 'description' | 'independent', intent?: OwnerIntent) {
+    evidence?: 'description' | 'independent', intent?: OwnerIntent, replace = false) {
     if (this.request === undefined) return true;
     const value = planKey(target);
     const previous = this.steps.at(-1);
@@ -289,13 +316,29 @@ export class PcActionPlan {
 
     const next = this.nextReference();
     const source = this.sourceOf(target);
+    if (this.pending && (this.pending.kind !== kind || this.pending.target !== value ||
+        this.pending.identity !== identity || this.pending.times !== times)) return false;
+    if (this.sequence) {
+      const expected = this.expected;
+      if (!expected || times !== expected.count) return false;
+      const matches = kind === 'text' ? expected.kind === (replace ? 'replace' : 'text') && expected.target === target
+        : kind === 'scroll' ? expected.kind === target
+        : kind === 'keys' ? expected.kind === 'keys' && expected.target === target
+        : expected.kind === 'description' ? intent.kind === 'description' && !!evidence
+        : expected.kind === 'click' && planKey(expected.target) === value;
+      if (!matches) return false;
+      const sameOccurrence = this.sequence[position - 1] === expected;
+      if (sameOccurrence && (previous?.identity !== identity || previous?.target !== value)) return false;
+      if (!sameOccurrence && identity && this.steps.some(step => step.target === value && step.identity === identity))
+        return false;
+      this.pending = { kind, target: value, source, times, completes: this.completion(completes), position, identity };
+      return true;
+    }
     const expected = this.order?.requested.find(ref => ref.start >= this.through);
     if (expected && !authorizedRepeat &&
         (source?.start !== expected.start || source.end !== expected.end || kind !== expected.operation)) return false;
     if (this.order?.excluded.some(ref => ref.value === value) && !source && !authorizedRepeat) return false;
     if (intent.kind === 'named' && !source && !authorizedRepeat) return false;
-    if (this.pending && (this.pending.kind !== kind || this.pending.target !== value ||
-        this.pending.identity !== identity || this.pending.times !== times)) return false;
     if (previous?.completes === true && !authorizedRepeat) return false;
     if (!authorizedRepeat && !source) {
       if (previous && !this.hasRemainingWords) return false;
@@ -442,7 +485,7 @@ export class PcInputLedger {
     if (made.length >= limit) return refuse('repeat');
     if (this.locked) return 'unverified';
     // Typing never ends a request, or a wrong answer would block the press that sends it.
-    const finishes = options.completes === true && input.kind !== 'text' &&
+    const finishes = this.actions.completion(options.completes) === true && input.kind !== 'text' &&
       (plan ? clicked.length + 1 >= plan.length : made.length + 1 >= limit);
     const record = {
       input, goal: asked, limit, listed: plan ? scope : undefined, closes: finishes ? scope : undefined,

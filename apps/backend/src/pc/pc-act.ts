@@ -39,7 +39,7 @@ import {
   type OwnerIntent,
 } from './input-ledger.js';
 
-const maxGoalLength = 4_000;
+export const maxGoalLength = 4_000;
 const maxSteps = 20;
 const maxRunMs = 30_000;
 export const recheckMs = 5_000;
@@ -120,6 +120,7 @@ export interface PcActDecisionInput {
 }
 
 export interface PcActPlanner {
+  readonly readOwner?: import('./owner-plan.js').ReadOwnerPlan;
   verifyReplacement?(owner: string, snapshot: PcActSnapshot, index: number, text: string,
     signal: AbortSignal): Promise<string | undefined>;
   decide(input: PcActDecisionInput, signal: AbortSignal): Promise<PcActDecision | JevFailure | null>;
@@ -1661,7 +1662,7 @@ export async function runPcAct(
       }
       if (ledger.actions.active && !ledger.sealed) {
         if (!ledger.actions.bind(kind, value, decision.times ?? 1, decision.completes, identity,
-          description ? 'description' : undefined, decision.intent)) {
+          description ? 'description' : undefined, decision.intent, replaces)) {
           claim?.release();
           if (pressed || textEntered || scrolled) {
             ledger.seal();

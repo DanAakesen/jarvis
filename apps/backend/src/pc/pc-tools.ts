@@ -37,6 +37,8 @@ import {
   hasQuotedText,
   isObservedApplication,
   newDocumentWrite,
+  maxGoalLength,
+  sensitiveGoal,
   notActed,
   readWindowText,
   runPcAct,
@@ -1418,6 +1420,12 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             },
           };
           const ownerMessage = (await readAttachedOwnerMessage(request, signal).catch(() => undefined))?.text;
+          const readOwner = options.pcActPlanner!.readOwner;
+          if (readOwner && (!ownerMessage?.trim() || ownerMessage.length > maxGoalLength || sensitiveGoal(ownerMessage) ||
+              !await ledger.actions.prepare(ownerMessage, readOwner, signal))) {
+            ledger.actions.refuse();
+            throw new ToolRefusal(refusedOwnerIntent);
+          }
           let stoppedIn: string | undefined;
           const planner: PcActPlanner = {
             ...(options.pcActPlanner!.verifyReplacement
@@ -1427,7 +1435,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               const bound = writing && !writing.text && !guarded.sent() && choice.step === 1
                 ? newDocumentWrite(choice.goal, ownerMessage, choice.snapshot)
                 : undefined;
-              const decision = bound ?? await options.pcActPlanner!.decide(choice, commandSignal);
+              const decision = bound && ledger.actions.expected ? { ...bound, intent: { kind: 'text' as const } }
+                : bound ?? await options.pcActPlanner!.decide(choice, commandSignal);
               step.decision = decision;
               // Nothing has been written, so a quoted text cannot already be there.
               if (writing && !writing.text && !guarded.sent() && decision && !isJevFailure(decision) &&
@@ -1485,6 +1494,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               (write.namesNotepad || (!jarvisOnly && !switched && isSameApp(application, noteEditor)));
             const text = needsTab ? write.text ?? await dictatedWords(request, signal) : undefined;
             if (text !== undefined) {
+              const expected = ledger.actions.expected;
+              if (expected && (expected.kind !== 'text' || expected.target !== text)) throw new ToolRefusal(refusedOwnerIntent);
               const retyped = { goal: `Type ${JSON.stringify(text)} into the text editor` };
               checkPcActGoal(retyped, request, true);
               // The new tab comes to the front, so not once Dan, or a later request, has moved on from what this run
