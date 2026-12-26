@@ -193,6 +193,7 @@ describe('PI rehearsal', () => {
 
   it('runs a dry wake through the real MCP door: reads run, writes, paid and on-screen tools are stubbed, message_dan is checked, nothing is delivered', async () => {
     const door = createDoor();
+    const owner = door.owner;
     const live = createMemoryEventQueueStore();
     const proactive = createMemoryProactiveStore(owner);
     const piStore = createMemoryPiStore(() => at);
