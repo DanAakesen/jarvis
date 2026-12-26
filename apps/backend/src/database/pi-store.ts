@@ -318,6 +318,17 @@ export function createPiStore(pool: sql.ConnectionPool, readSettings?: () => Pro
             SELECT 1 FROM OPENJSON(CASE WHEN ISJSON(receipt.evidence_json) = 1 THEN receipt.evidence_json END)
               WITH (source nvarchar(64) '$.source') AS evidence
             WHERE wanted.value = evidence.source
+          ) OR EXISTS (
+            -- An action report cites nothing. Match the switches of the events its own receipts acted on, as
+            -- eventSourceSwitches derives them.
+            SELECT 1 FROM dbo.pi_action_receipts AS action
+            INNER JOIN dbo.proactive_events AS change
+              ON change.owner_object_id = action.owner_object_id AND change.id = action.source_event_id
+            WHERE action.owner_object_id = @owner AND action.message_id = receipt.message_id
+              AND (change.source = wanted.value COLLATE Latin1_General_100_BIN2
+                OR (wanted.value = N'factory' AND change.source IN (N'github', N'worker'))
+                OR EXISTS (SELECT 1 FROM OPENJSON(change.detail_json, '$.evidenceSources') AS declared
+                  WHERE declared.value = wanted.value))
           )
         ) AS matches
         WHERE receipt.owner_object_id = @owner AND receipt.message_text IS NOT NULL

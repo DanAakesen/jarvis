@@ -1424,3 +1424,57 @@ it('counts a direct vote only for the change its message cited or acted on in a 
   expect(await createProactiveEventStore(pool, owner).claim(new Date(at.getTime() + 1), 1, 60_000))
     .toMatchObject([{ id: due, attempts: 1, heldOutreach: 'assessment failed after paid work' }]);
 });
+
+it('selects an action report vote for the source of the change it acted on, not the rest of its wake (#2255)', async () => {
+  const owner = randomUUID();
+  const queue = createProactiveEventStore(pool, owner);
+  const conversations = createConversationStore(pool);
+  const receipts = createPiActionReceiptStore(pool, owner);
+  const signal = new AbortController().signal;
+  const at = new Date();
+  const runId = randomUUID();
+  const change = async (source: string, kind: string, detail?: Record<string, unknown>) => (await queue.enqueue(
+    { source, kind, dedupeKey: `${source}:${randomUUID()}`, summary: 'Synthetic change', occurredAt: at, ...(detail ? { detail } : {}) },
+    at)).id;
+  const mail = await change('mail', 'message.new');
+  await change('calendar', 'event.updated'); // same wake, never acted on
+  const deploy = await change('github', 'workflow_run.failure');
+  const followUp = await change('followup', 'commitment.due', { evidenceSources: ['todos'] });
+  const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+  // Each report covers the receipts of the changes it acted on and cites nothing, or cites one unrelated source.
+  const send = async (text: string, acted: string[], cited?: string) => {
+    const actionIds: string[] = [];
+    for (const source of acted) {
+      const id = randomUUID();
+      await receipts.record({ id, runId, tool: 'calendar_create_event', certainty: 'unconfirmed', confirmation: 'Synthetic action.' });
+      await receipts.settle(owner, id, { certainty: 'confirmed', confirmation: 'Synthetic action.', eventRef: source });
+      actionIds.push(id);
+    }
+    const stored = await conversations.addProactiveMessage!({
+      sessionId: session.id, text, model: 'pi', language: 'en', ownerObjectId: owner, runId,
+      textHash: randomBytes(32).toString('hex'), followUpIds: [], at, dayStart: new Date(at.getTime() - 86_400_000), maxMessages: 100,
+      evidence: cited ? [{ source: cited, ref: 'synthetic', identity: 'synthetic', label: 'Synthetic', observedAt: null,
+        verifiedAt: at.toISOString() }] : [],
+      ...(actionIds.length ? { actionReceipts: { actionIds }, actionReceipt: true } : {}),
+    });
+    if (stored.status !== 'stored') throw new Error(stored.status);
+    return stored.message.id;
+  };
+  const mailReport = await send('Synthetic mail action.', [mail, mail]);
+  const factoryReport = await send('Synthetic factory action.', [deploy, followUp]);
+  const newsUpdate = await send('Synthetic news update.', [], 'news');
+  let minute = 0;
+  const vote = (messageId: string, rating: 'useful' | 'wrong') => createPiStore(pool)
+    .recordProactiveMessageFeedback(owner, messageId, rating, new Date(at.getTime() + ++minute * 60_000), signal);
+  expect(await vote(mailReport, 'wrong')).toBe(true);
+  expect(await vote(factoryReport, 'wrong')).toBe(true);
+  expect(await vote(newsUpdate, 'useful')).toBe(true);
+  // A new store instance reads the same votes, as after a restart.
+  const read = (sources: string[]) => createPiStore(pool).latestProactiveMessageFeedback(owner, signal, sources);
+  expect(await read(['mail', 'calendar'])).toMatchObject({ messageId: mailReport, rating: 'wrong', matchedSources: ['mail'] });
+  expect(await read(['calendar'])).toMatchObject({ messageId: newsUpdate, rating: 'useful', matchedSources: [] });
+  expect(await read(['factory'])).toMatchObject({ messageId: factoryReport, matchedSources: ['factory'] });
+  expect(await read(['todos'])).toMatchObject({ messageId: factoryReport, matchedSources: ['todos'] });
+  expect(await vote(mailReport, 'useful')).toBe(true);
+  expect(await read(['mail', 'calendar'])).toMatchObject({ messageId: mailReport, rating: 'useful', matchedSources: ['mail'] });
+});
