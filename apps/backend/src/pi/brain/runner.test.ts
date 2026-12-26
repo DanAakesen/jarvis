@@ -584,6 +584,7 @@ describe('a wake on the direct route, judged only by PI\'s own model', () => {
 
   it('keeps a relevant vote in view when a later vote was about an unrelated notice', async () => {
     const t = priced(setup({ route: direct() }));
+    const wake = vi.spyOn(t.gateway, 'runBrain');
     await t.ready;
     for (const [source, rating, messageId] of [['mail', 'wrong', '1'], ['proactive-budget', 'useful', '2']] as const) {
       const stamp = t.now().toISOString();
@@ -596,8 +597,14 @@ describe('a wake on the direct route, judged only by PI\'s own model', () => {
       t.advance(1000);
     }
     await t.enqueue({ ...event(1, 'mail'), kind: 'message.new' });
+    await t.enqueue({ ...event(2), signals: { importance: 'critical' } });
     expect((await t.tick()).outcome).toBe('done');
     expect(t.gateway.wakes[0]!.body).toContain('rated message 1 wrong');
+    const input = wake.mock.calls[0]![0];
+    expect(input.changes?.map(change => change.source).sort()).toEqual(['calendar', 'mail']);
+    expect(input).toMatchObject({ feedbackContext: 'wrong', feedbackSources: 'mail' });
+    const remaining = input.changes!.filter(change => change.source === 'calendar');
+    expect(input.freshInput!(remaining, new Set()).feedbackSources).toBe('');
     expect((await t.piStore.latestProactiveMessageFeedback(owner, signal()))?.messageId).toBe('2');
   });
 

@@ -303,21 +303,29 @@ export function createPiStore(pool: sql.ConnectionPool, readSettings?: () => Pro
       return result.recordset.map(row => ({ at: row.at, text: row.text }));
     },
     async latestProactiveMessageFeedback(owner, signal, sources) {
-      const result = await query<PiProactiveMessageFeedback>(databaseReadRequest(pool)
+      const result = await query<PiProactiveMessageFeedback & { matched: string | null }>(databaseReadRequest(pool)
         .input('sources', sql.NVarChar(sql.MAX), JSON.stringify(sources ?? []))
         .input('owner', sql.UniqueIdentifier, owner),
-      `SELECT TOP (1) CONVERT(varchar(19), receipt.message_id) AS messageId, receipt.message_text AS text, feedback.rating
+      `SELECT TOP (1) CONVERT(varchar(19), receipt.message_id) AS messageId, receipt.message_text AS text, feedback.rating,
+          matches.matched
         FROM dbo.pi_message AS receipt
         INNER JOIN dbo.messages AS message ON message.id = receipt.message_id AND message.jarvis_session_id = receipt.session_id
         ${messageVoteApplySql}
+        OUTER APPLY (
+          SELECT STRING_AGG(wanted.value, N',') AS matched
+          FROM OPENJSON(@sources) AS wanted
+          WHERE EXISTS (
+            SELECT 1 FROM OPENJSON(CASE WHEN ISJSON(receipt.evidence_json) = 1 THEN receipt.evidence_json END)
+              WITH (source nvarchar(64) '$.source') AS evidence
+            WHERE wanted.value = evidence.source
+          )
+        ) AS matches
         WHERE receipt.owner_object_id = @owner AND receipt.message_text IS NOT NULL
           AND feedback.rated_at IS NOT NULL AND feedback.rating IN (N'useful', N'wrong')
-        ORDER BY CASE WHEN EXISTS (
-          SELECT 1 FROM OPENJSON(CASE WHEN @sources <> N'[]' AND ISJSON(receipt.evidence_json) = 1 THEN receipt.evidence_json END)
-            WITH (source nvarchar(64) '$.source') AS evidence
-          INNER JOIN OPENJSON(@sources) AS wanted ON wanted.value = evidence.source
-        ) THEN 0 ELSE 1 END, feedback.rated_at DESC, receipt.id DESC;`, signal);
-      return result.recordset[0];
+        ORDER BY CASE WHEN matches.matched IS NULL THEN 1 ELSE 0 END, feedback.rated_at DESC, receipt.id DESC;`, signal);
+      if (!result.recordset[0]) return undefined;
+      const { matched, ...vote } = result.recordset[0];
+      return sources?.length ? { ...vote, matchedSources: matched?.split(',') ?? [] } : vote;
     },
     async recordLook(watch, runId, at, signal) {
       await query(pool.request().input('watch', sql.NVarChar(120), watch).input('run', sql.Char(36), runId).input('at', sql.DateTime2, at),

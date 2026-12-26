@@ -830,7 +830,8 @@ export function createBrain(options: BrainOptions) {
     // Replaying the same paid prefix cannot buy the missing continuation. Rest only the
     // unchanged rows until the next regular look. Material changes get their own queue row.
     let budgetRetry: Date | undefined;
-    if (direct && outcome.error?.code === 'pi_budget_exhausted' && outcome.error.detail === 'background_continuation_budget') {
+    if (direct && ((outcome.error?.code === 'pi_budget_exhausted' && outcome.error.detail === 'background_continuation_budget') ||
+        outcome.error?.detail === 'reduced_response_truncated')) {
       const nextLook = new Date(Math.min(nextSlotAfter(at, schedule).at.getTime(), nextDigestAt(at, schedule).getTime()));
       budgetRetry = monthKey(nextLook) === monthKey(at) ? nextLook : nextCopenhagenDayStart(at);
     }
@@ -908,7 +909,10 @@ export function createBrain(options: BrainOptions) {
         else finish('unread:text_unavailable');
       } else if (direct && !succeeded && !(!missingRead && refusal && refusal.reason !== 'message_limit')) {
         // No judgement came back: the change stays queued and keeps its tries.
+        // A follow-up only becomes claimable when due. It may already be past subjectAt
+        // or have no signal on the SQL path. Reuse the producer's owner class for CI and Deploy.
         const urgent = event.kind === 'action.resume' || isPromptXWatchEvent(event) || event.source === 'reminder' ||
+          event.source === 'followup' || (event.source === 'github' && isOwnerEvent(event)) ||
           event.source === 'alert' || event.signals?.importance === 'critical' || event.priority?.reasons.includes('time_critical') ||
           (budgetRetry && event.signals?.subjectAt && event.signals.subjectAt > at && event.signals.subjectAt <= budgetRetry);
         const retryAt = refusal ? nextCopenhagenDayStart(at) : budgetRetry && !urgent ? budgetRetry : directRetryAt(at);
@@ -1425,8 +1429,18 @@ export function createBrain(options: BrainOptions) {
       ), diagnosticReadMs);
     } catch {
       log('warn', { reason: 'feedback_unavailable' });
-      return undefined;
+      return null;
     }
+  }
+
+  function feedbackTrace(feedback: Awaited<ReturnType<typeof feedbackForWake>>, events: readonly QueuedEvent[]):
+    Pick<BrainWakeInput, 'feedbackContext' | 'feedbackSources'> {
+    // Recovery can remove a change after selection. Attribute the hint only to the sources still in the request.
+    const sources = new Set<string>(events.flatMap(event => eventSourceSwitches(event)));
+    return {
+      feedbackContext: feedback === null ? 'unavailable' : feedback?.rating ?? 'none',
+      feedbackSources: feedback?.matchedSources?.filter(source => sources.has(source)).join(',') ?? '',
+    };
   }
 
   /** One exact notice per month and state, as a chat message, so a stopped brain is never silent. */
@@ -1781,6 +1795,7 @@ export function createBrain(options: BrainOptions) {
       return {
         freshInput, excludedWatches: extra.excluded,
         route: pin.route, directSelection,
+        ...(direct ? feedbackTrace(feedback, events) : {}),
         briefing: options.briefing, briefingEvidence, dueWatch: extra.due.length > 0,
         changes: events, reviewWatches, mailContext: settings.sources.mail, startJob: jobQueue(queue, now),
         holdsLease,
@@ -1792,7 +1807,7 @@ export function createBrain(options: BrainOptions) {
           runId, activationType, activationSource, reviewWatches,
           now: current, timeZone: options.timeZone, events, sections: [...extra.sections, ...sections, ...(options.takeLiveSourceContext?.(events) ?? [])],
           brainInstructions: settings.brainInstructions,
-          policyNote: policyNote(settings), budgetNote, feedback,
+          policyNote: policyNote(settings), budgetNote, feedback: feedback ?? undefined,
         }),
         authorizeContinuation: authorizeContinuation({
           runId,
@@ -2013,6 +2028,7 @@ export function createBrain(options: BrainOptions) {
       return {
         freshInput, excludedWatches: extra.excluded,
         route: pin.route, directSelection,
+        ...(pin.route === 'direct' ? feedbackTrace(feedback, events) : {}),
         briefing: options.briefing, briefingEvidence, dueWatch: extra.due.length > 0,
         changes: events, reviewWatches, mailContext: settings.sources.mail, startJob: jobQueue(queue, now), holdsLease,
         runId: claim.run.id,
@@ -2032,7 +2048,7 @@ export function createBrain(options: BrainOptions) {
             ? [settings.brainInstructions ?? defaultBrainInstructions, morningRitualInstructionFor(settings.schedule)].join('\n')
             : settings.brainInstructions,
           policyNote: policyNote(settings),
-          feedback,
+          feedback: feedback ?? undefined,
           budgetNote,
           morningCheckIn, reviewWatches,
         }),
