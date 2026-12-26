@@ -1,4 +1,5 @@
-import {useEffect,useRef,useState,useSyncExternalStore} from "react";
+import {PageReadContext} from "./useWorkspaceRead";
+import {useContext,useEffect,useRef,useState,useSyncExternalStore} from "react";
 import {number} from "../chat/health-data";
 import {parseSleepGoal,readSleepGoal,saveSleepGoal,sleepGoalConflict} from "../health/health-math.mjs";
 import {useHomeRead} from "../home/useHomeRead";
@@ -35,20 +36,19 @@ const sleepReport=(value:SleepTarget)=>{
 /** The sleep goal Jarvis holds, so every device measures against the same one. */
 function useSavedSleepGoal(account:string|null){
   const read=useHomeRead<SleepTarget>(account,"sleepTarget",{},noServer,sleepReport);
-  const [written,setWritten]=useState<number>(),refresh=useRef(read.refresh);
+  const reads=useContext(PageReadContext);
+  const slot=reads.key(account,"sleepTarget","{}");
+  const current=useSyncExternalStore(reads.subscribeSleep,()=>reads.peek(slot,sleepReport))??read.data;
+  const refresh=useRef(read.refresh);
   refresh.current=read.refresh;
   useEffect(()=>{
-    // Show the saved value immediately. The page listener groups the save and its server echo into one check.
-    const saved=(e:Event)=>setWritten((e as CustomEvent<number>).detail);
     // Another device may have changed the goal, so it is read again on focus and on a page's Refresh.
     const again=()=>refresh.current();
-    window.addEventListener("sleep-goal",saved);
     window.addEventListener("sleep-goal-read",again);
     window.addEventListener("focus",again);
-    return ()=>{window.removeEventListener("sleep-goal",saved);window.removeEventListener("sleep-goal-read",again);window.removeEventListener("focus",again);};
+    return ()=>{window.removeEventListener("sleep-goal-read",again);window.removeEventListener("focus",again);};
   },[]);
-  useEffect(()=>setWritten(undefined),[read.data]);
-  return {value:written??read.data?.targets.sleepHours??null,unsaved:written===undefined&&read.data?.targets.sleepHours===null,failed:!!read.error&&!read.data};
+  return {value:current?.targets.sleepHours??null,unsaved:current?.targets.sleepHours===null,failed:!!read.error&&!current};
 }
 export const refreshSleepGoal=()=>window.dispatchEvent(new Event("sleep-goal-read"));
 /** The one sleep goal every chart and the Settings field use: Jarvis's, with no stand-in when it is unset or cannot be
@@ -109,7 +109,7 @@ function GoalField({goal}:{goal:Goal}){
 }
 function SleepField({account}:{account:string|null}){
   const {local,saved,value:current,unavailable}=useSleepSources(account);
-  const api=window.jarvisWindow;
+  const api=window.jarvisWindow,reads=useContext(PageReadContext);
   const seen=useRef<number|null>(null),warned=useRef<number|null>(null);
   const begin=()=>{seen.current=saved.value;warned.current=null;};
   async function write(value:number,enter:boolean){
@@ -119,18 +119,19 @@ function SleepField({account}:{account:string|null}){
     let shared:number|null;
     try{shared=await readSleepGoal(api);}
     catch{throw new Error("Not saved. Jarvis's sleep goal is unavailable right now; try again.");}
+    if(!reads.sleepSaved)return; // The signed-in account changed during the preflight read.
     // A goal set elsewhere in the meantime is replaced only after the owner has read about it and pressed Enter.
     if(sleepGoalConflict(seen.current,shared,value)&&!(enter&&warned.current===shared)){
       warned.current=shared;
-      window.dispatchEvent(new CustomEvent("sleep-goal",{detail:shared}));
+      reads.sleepSaved(shared);
       throw new Error("Jarvis now has "+shared+" h, set elsewhere. Press Enter to replace it.");
     }
     // Already stored, such as an unconfirmed save that did arrive: nothing to send.
     const {hours,message}=shared===value?{hours:value,message:undefined}:await saveSleepGoal(api,value);
-    if(hours!==undefined)window.dispatchEvent(new CustomEvent("sleep-goal",{detail:hours}));
+    if(hours!==undefined)reads.sleepSaved?.(hours);
     if(message)throw new Error(message);
+    // The owner service keeps the shared goal encrypted. Never offer it as a different account’s local draft.
     seen.current=hours!;
-    keep("Sleep",hours!);
   }
   const offered=!!api&&!!account&&saved.unsaved&&local!==null;
   const note=!api||!account?undefined:offered?"Not saved to Jarvis yet. Press Enter to save it.":saved.failed?"Could not read Jarvis's goal.":undefined;
@@ -141,7 +142,7 @@ function SleepField({account}:{account:string|null}){
 export function ChartGoals({metric,account}:{metric?:"sleep"|"nutrition";account:string|null}){
   return <section className="chart-goals">
     <p>The sleep goal is saved to Jarvis and shared with your devices; carbohydrate and fat goals save on this PC. Calories and protein follow your Nutrition targets.</p>
-    <div>{(Object.keys(spec) as Goal[]).filter(g=>!metric||(metric==="sleep")===(g==="Sleep")).map(g=>g==="Sleep"?<SleepField key={g} account={account}/>:<GoalField key={g} goal={g}/>)}</div>
+    <div>{(Object.keys(spec) as Goal[]).filter(g=>!metric||(metric==="sleep")===(g==="Sleep")).map(g=>g==="Sleep"?<SleepField key={account??g} account={account}/>:<GoalField key={g} goal={g}/>)}</div>
   </section>;
 }
 

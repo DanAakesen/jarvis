@@ -12,7 +12,7 @@ import { refreshDim, refreshLine } from "../design/Loading";
 import { tone } from "../chat/FactoryDelivery";
 import { sampleJobs, titleCase, validTasks, type Job, type Project } from "../chat/factory-data";
 import { FloorVisit, PageReadContext } from "../ui/useWorkspaceRead";
-import { advice, agentRunning, calm, fallbackStages, floorRows, onTheLine, previewDelivery, stageIds, stageNames, validStatus, type Delivery, type FloorRow } from "./delivery";
+import { advice, agentRunning, calm, fallbackStages, floorStatusError, floorRows, onTheLine, previewDelivery, stageIds, stageNames, validStatus, type Delivery, type FloorRow } from "./delivery";
 import { DeliveryPanel, useFactoryOverview } from "./DeliveryOverview";
 
 // Every state a task on the line can be in. A finished worker stays on the line until its pull request is merged or closed.
@@ -21,7 +21,7 @@ const lineStates = ["Running", "NeedsAttention", "Paused", "PauseRequested", "Re
 const reportRows = 24, reportAge = 120000;
 const signature = (task: Job) => [task.state, task.checks, task.checkConclusion, task.pullRequest?.number, task.pullRequest?.state, task.attemptCount, task.latestSessionEndReason].join("|");
 type Known = Record<string, { at: number; signature: string; value: Delivery | null }>;
-type Floor = { key: string; tasks?: Job[]; statuses: Record<string, Delivery | null>; capped: boolean; loading: boolean; error?: string; at?: number };
+type Floor = { key: string; tasks?: Job[]; statuses: Record<string, Delivery | null | undefined>; capped: boolean; loading: boolean; error?: string; at?: number };
 // What one project's line showed last, kept for the signed-in session so a return paints it at once. `run` lets only the newest read write it.
 type Kept = { floor?: Floor; reports: Known; run: number; revision?: number };
 const fresh = (): Kept => ({ reports: {}, run: 0 });
@@ -38,11 +38,12 @@ function useFloor(account: string | null, projectId: string) {
   // The selected task rechecks its delivery on every visit. Share that result with the line
   // and its retained snapshot, without issuing another request or renewing the task list.
   useEffect(() => reads.subscribeStatus(slot => {
-    const next = reads.statusSince(slot, validStatus, visit);
     const previous = kept.floor;
-    if (!next || previous?.key !== key || previous.statuses[next.taskId] === next) return;
-    const task = previous.tasks?.find(t => t.id === next.taskId && t.projectId === projectId);
-    if (!task || slot !== reads.key(account, "factoryTaskStatus", JSON.stringify({ id: task.id }))) return;
+    if (previous?.key !== key) return;
+    const task = previous.tasks?.find(t => t.projectId === projectId && slot === reads.key(account, "factoryTaskStatus", JSON.stringify({ id: t.id })));
+    if (!task) return;
+    const next = reads.settledStatus(slot, (v: Delivery) => validStatus(v) && v.taskId === task.id, visit);
+    if (next === undefined || previous.statuses[task.id] === next) return;
     kept.reports[task.id] = { at: Date.now(), signature: signature(task), value: next };
     kept.floor = { ...previous, statuses: { ...previous.statuses, [task.id]: next } };
     setFloor(kept.floor);
@@ -50,7 +51,8 @@ function useFloor(account: string | null, projectId: string) {
   useEffect(() => {
     const revision = reads.factoryRevision;
     const age = Date.now() - (kept.floor?.at ?? -Infinity);
-    if (!version && kept.revision === revision && kept.floor && !kept.floor.loading && !kept.floor.error && age >= 0 && age < 30_000) {
+    if (!version && kept.revision === revision && kept.floor && !kept.floor.loading && !kept.floor.error
+      && kept.floor.tasks?.slice(0, reportRows).every(task => kept.floor?.statuses[task.id]) && age >= 0 && age < 30_000) {
       setFloor(kept.floor);
       return;
     }
@@ -71,7 +73,7 @@ function useFloor(account: string | null, projectId: string) {
       const tasks = lists.flatMap(list => list.tasks).filter(onTheLine), capped = lists.some(list => list.tasks.length === 50);
       const reports = kept.reports;
       for (const id of Object.keys(reports)) if (!tasks.some(task => task.id === id)) delete reports[id];
-      const snapshot = () => Object.fromEntries(tasks.map(task => [task.id, reports[task.id]?.value ?? null]));
+      const snapshot = () => Object.fromEntries(tasks.map(task => [task.id, reports[task.id]?.value]));
       const now = Date.now();
       const outdated = (task: Job) => !!reports[task.id] && reports[task.id].signature !== signature(task);
       const wanted = tasks.slice(0, reportRows).filter(task => all || !reports[task.id]?.value || outdated(task) || now - reports[task.id].at > reportAge);
@@ -90,18 +92,18 @@ function useFloor(account: string | null, projectId: string) {
           if (validStatus(report) && report.taskId === task.id) value = report;
         } catch { /* The row falls back to what the task record says. */ }
         // A newer detail check may have finished while this row was waiting.
-        if (api) value = reads.statusSince(slot, valid, visit) ?? null;
-        if (latest()) reports[task.id] = { at: now, signature: signature(task), value };
+        const settled = api ? reads.settledStatus(slot, valid, visit) : value;
+        if (latest() && settled !== undefined) reports[task.id] = { at: now, signature: signature(task), value: settled };
       }));
       if (!latest()) return;
-      const error = wanted.some(task => !reports[task.id]?.value) ? "Some delivery checks failed. Showing task records for those rows." : undefined;
-      publish({ key, tasks, statuses: snapshot(), capped, loading: false, at: now, error });
+      publish({ key, tasks, statuses: snapshot(), capped, loading: false, at: now });
     }
     void load().catch(e => publish({ ...(kept.floor ?? blank), loading: false, error: e instanceof Error ? e.message : "Could not read the workspace." }));
     return () => { current = false; };
   }, [key, version, account, projectId, reads, kept, since]);
   const result = floor.key === key ? floor : blank;
-  return { ...result, visit, data: result.tasks, refresh: () => setVersion(n => n + 1) };
+  const error = result.error ?? floorStatusError(result.statuses);
+  return { ...result, error, visit, data: result.tasks, refresh: () => setVersion(n => n + 1) };
 }
 
 // Only an issue with a decision or a test open is Dan's, and only the overview knows that: a stopped or paused task is not.

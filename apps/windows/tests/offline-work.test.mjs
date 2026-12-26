@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {mkdtemp,rm} from "node:fs/promises";
+import {registerHooks} from "node:module";
+import {mkdtemp,rm,writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {offlineStore} from "../electron/offline-store.mjs";
@@ -34,4 +35,46 @@ test("Apple links preserve exact selected places and reject other origins",()=>{
   assert.equal(mapLink("search",link,""),link);
   assert.equal(mapLink("search","https://maps.apple.com.example.org/",""),null);
   assert.equal(new URL(mapLink("search","coffee","55,12")).searchParams.get("center"),"55,12");
+});
+
+test("a late sleep read cannot overwrite the saved goal used on the next offline visit",async()=>{
+  const dir=await mkdtemp(join(tmpdir(),"sleep-goal-"));
+  const ipc=globalThis.__sleepIpc={handlers:new Map(),online:true};
+  const hook=registerHooks({resolve(name,context,next){
+    if(name!=="electron")return next(name,context);
+    const source="const ipc=globalThis.__sleepIpc;export const ipcMain={handle:(n,f)=>ipc.handlers.set(n,f),on(){},removeHandler(){}};export const net={isOnline:()=>ipc.online};"
+      +"export const safeStorage={isEncryptionAvailable:()=>true,encryptString:s=>Buffer.from(s),decryptString:b=>Buffer.from(b).toString()};export const desktopCapturer={};export const dialog={};";
+    return {url:"data:text/javascript,"+encodeURIComponent(source),shortCircuit:true};
+  }});
+  const realFetch=globalThis.fetch;
+  try{
+    await writeFile(join(dir,"owner-session.dat"),JSON.stringify({name:"fixture",token:"test-owner"}));
+    const {registerOwnerService}=await import("../electron/owner-service.mjs");
+    registerOwnerService({owns:()=>true,userData:dir,send(){},artifacts:{clear(){}}});
+    const workspace=(op,input={})=>ipc.handlers.get("owner:workspace")({},op,input);
+    const goal=sleepHours=>({targets:{sleepHours}});
+    const started=Promise.withResolvers(),old=Promise.withResolvers();
+    globalThis.fetch=async(_,init)=>{
+      if(init.method==="PATCH")return Response.json(goal(9));
+      started.resolve();
+      return old.promise;
+    };
+    const focus=workspace("sleepTarget");
+    await started.promise;
+    assert.deepEqual(await workspace("saveSleepTarget",{sleepHours:9}),goal(9));
+    old.resolve(Response.json(goal(7)));
+    await focus;
+    ipc.online=false;
+    assert.deepEqual(await workspace("sleepTarget"),goal(9));
+    ipc.online=true;
+    globalThis.fetch=async()=>Response.json(goal(8));
+    await workspace("sleepTarget");
+    ipc.online=false;
+    assert.deepEqual(await workspace("sleepTarget"),goal(8));
+  }finally{
+    globalThis.fetch=realFetch;
+    hook.deregister();
+    delete globalThis.__sleepIpc;
+    await rm(dir,{recursive:true,force:true});
+  }
 });

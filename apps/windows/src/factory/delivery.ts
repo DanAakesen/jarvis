@@ -74,6 +74,11 @@ export function ballOf(task: Job, status: Delivery | null): Ball {
 /** A failed or blocked mark takes the decision colour only when it waits on Dan's decision; otherwise it is the Factory's to fix. */
 export const calm = (tone: string, decision = false) => tone !== "critical" ? tone : decision ? "decision" : "idle";
 
+/** Pending and unchecked rows are absent. Only a settled failure is null. */
+export function floorStatusError(statuses: Record<string, Delivery | null | undefined>) {
+  return Object.values(statuses).includes(null) ? "Some delivery checks failed. Showing task records for those rows." : undefined;
+}
+
 /** The floor: one row per task, furthest along first, oldest first within a step. A task waiting for Dan's test is that before anything else. */
 export function floorRows(tasks: Job[], statuses: Record<string, Delivery | null | undefined>, isTest: (task: Job) => boolean = () => false): FloorRow[] {
   return tasks.map(task => {

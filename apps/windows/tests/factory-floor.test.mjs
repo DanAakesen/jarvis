@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {ballOf,floorRows,onTheLine,pullAction,canConfirm} from "../src/factory/delivery.ts";
+import {ballOf,floorStatusError,floorRows,onTheLine,pullAction,canConfirm} from "../src/factory/delivery.ts";
 
 const task=(id,state,extra={})=>({id,projectId:"1",title:"Task "+id,request:"",state,agent:"codex",attemptCount:1,createdAt:"2026-01-0"+id+"T08:00:00Z",startedAt:"2026-01-01T09:00:00Z",...extra});
 const report=(taskId,flowStep,extra={})=>({taskId,flowStep,headline:"",explanation:null,checkedAt:"2026-01-01T10:00:00Z",pullRequest:null,canMerge:false,canRerun:false,...extra});
@@ -51,4 +51,16 @@ test("confirmation needs the same verified task, PR, head, permission and failed
   for(const run of [{state:"passed",runId:17},{state:"failed",runId:18}]){
     assert.equal(canConfirm(rerun,{...status,pullRequest:{...pull,checkRuns:[{name:"Build",...run}]}},"1"),false);
   }
+});
+
+test("Floor warnings follow current settled rows, preserving other failures until recovery",()=>{
+  const statuses={selected:undefined,other:undefined};
+  assert.equal(floorStatusError(statuses),undefined);
+  statuses.selected=null;
+  assert.match(floorStatusError(statuses),/checks failed/);
+  statuses.other=null;
+  statuses.selected=report("selected","review");
+  assert.match(floorStatusError(statuses),/checks failed/);
+  statuses.other=report("other","checks");
+  assert.equal(floorStatusError(statuses),undefined);
 });

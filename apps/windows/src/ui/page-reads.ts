@@ -14,7 +14,8 @@ const lasting=(operation:string)=>operation.startsWith("factory")||operation==="
 const operationOf=(key:string)=>key.slice(0,key.indexOf(":"));
 // Per-task reads come by the dozen, so they have their own share and cannot push other pages' copies out.
 const perTask=(key:string)=>key.startsWith("factoryTask:")||key.startsWith("factoryTaskStatus:");
-type Entry={started:number;data?:unknown;at:number;flight?:Promise<unknown>;joinable?:boolean;calls:number};
+const sleepKey="sleepTarget:{}";
+type Entry={started:number;failed?:boolean;data?:unknown;at:number;flight?:Promise<unknown>;joinable?:boolean;calls:number};
 export class PageReads {
   readonly health: HealthStore;
   factoryRevision=0;
@@ -66,13 +67,31 @@ export class PageReads {
       this.notifyStatus(key);
     }
   }
-  invalidateSleep(){
-    this.entries.delete("sleepTarget:{}");
+  sleepSaved?: (hours:number|null)=>void;
+  sleepRevision=0;
+  private sleepListeners=new Set<()=>void>();
+  subscribeSleep=(listener:()=>void)=>{
+    this.sleepListeners.add(listener);
+    return ()=>{this.sleepListeners.delete(listener);};
+  };
+  // Detach the old flight immediately. Keep the last confirmed value for a remount or
+  // a failed recheck, even when the server echo arrives after the save.
+  invalidateSleep(hours?:number|null){
+    this.sleepRevision++;
+    const data=hours===undefined?this.entries.get(sleepKey)?.data:{targets:{sleepHours:hours}};
+    if(data===undefined)this.entries.delete(sleepKey);
+    else this.entries.set(sleepKey,{started:this.sequence,data,at:-Infinity,calls:this.calls()});
+    for(const listener of this.sleepListeners)listener();
+  }
+  // Missing or superseded checks are pending, not failures. Only a settled failure is null.
+  settledStatus<T>(key:string,valid:(v:T)=>boolean,since:number){
+    const row=this.current(key);
+    if(!row||row.flight||row.started<=since)return;
+    return row.failed?null:this.peek(key,valid,30000);
   }
   // A selected task and its Floor row may share a status check started on this visit only.
   statusSince<T>(key:string,valid:(v:T)=>boolean,since:number){
-    const row=this.current(key);
-    if(row&&!row.flight&&row.started>since)return this.peek(key,valid,30000);
+    return this.settledStatus(key,valid,since)??undefined;
   }
   recent<T>(key:string,valid:(v:T)=>boolean){
     const row=this.current(key);
@@ -91,14 +110,17 @@ export class PageReads {
     const share=[...this.entries.keys()].filter(other=>perTask(other)===perTask(key));
     if(share.length>=48)this.entries.delete(share[0]);
     this.entries.set(key,row);
-    const forget=()=>{row.at=-Infinity;if(!lasting(operationOf(key)))row.data=undefined;};
+    const forget=()=>{row.failed=true;row.at=-Infinity;if(!lasting(operationOf(key)))row.data=undefined;};
     const flight=load().then(value=>{
       if(valid(value)){row.data=value;row.at=this.now();}
       else forget();
       return value;
     }).catch(error=>{forget();throw error;}).finally(()=>{
       row.flight=undefined;
-      if(this.entries.get(key)===row)this.notifyStatus(key);
+      if(this.entries.get(key)===row){
+        this.notifyStatus(key);
+        if(key===sleepKey)for(const listener of this.sleepListeners)listener();
+      }
     });
     row.flight=flight;
     this.notifyStatus(key);

@@ -193,3 +193,49 @@ test("a Floor subscriber gets the selected status without a second read, ignorin
   await reads.read(key,async()=>5,valid);
   assert.deepEqual(shown.filter(Boolean),[1,3]);
 });
+
+test("a confirmed sleep goal survives a pre-save read, the echo and a failed recheck in either order",async()=>{
+  for(const early of [true,false]){
+    const reads=new PageReads("owner"), key=reads.key("owner","sleepTarget","{}");
+    const goal=sleepHours=>({targets:{sleepHours}});
+    const ok=value=>typeof value?.targets?.sleepHours==="number";
+    await reads.read(key,async()=>goal(7),ok);
+    const stale=Promise.withResolvers(),focus=reads.read(key,()=>stale.promise,ok,true);
+    const before=reads.sleepRevision;
+    reads.invalidateSleep(9);
+    reads.invalidateSleep();
+    assert.notEqual(before,reads.sleepRevision);
+    const check=()=>assert.deepEqual(reads.peek(key,ok),goal(9));
+    const settle=async()=>{stale.resolve(goal(7));await focus;check();};
+    check();
+    if(early)await settle();
+    await assert.rejects(reads.read(key,async()=>{throw Error("offline")},ok,true));
+    if(!early)await settle();
+    check();
+    assert.equal(reads.recent(key,ok),undefined);
+    assert.equal(reads.peek(reads.key("other","sleepTarget","{}"),ok),undefined);
+    await reads.read(key,async()=>goal(8),ok,true);
+    assert.deepEqual(reads.peek(key,ok),goal(8));
+  }
+});
+
+test("only the current settled delivery can fail its Floor row, regardless of completion order",async()=>{
+  for(const early of [true,false]){
+    const reads=new PageReads("owner"),key=reads.key("owner","factoryTaskStatus","task");
+    const old=Promise.withResolvers(),fresh=Promise.withResolvers();
+    const first=reads.read(key,()=>old.promise,valid);
+    const second=reads.read(key,()=>fresh.promise,valid,true);
+    const status=()=>reads.settledStatus(key,valid,0);
+    if(early){old.resolve(1);await first;assert.equal(status(),undefined);}
+    fresh.resolve(2);await second;
+    if(!early){old.resolve(1);await first;}
+    assert.equal(status(),2);
+    await assert.rejects(reads.read(key,async()=>{throw Error("unavailable")},valid,true));
+    assert.equal(status(),null);
+    assert.equal(reads.statusSince(key,valid,0),undefined);
+    reads.invalidateFactory();
+    assert.equal(status(),undefined);
+    await reads.read(key,async()=>3,valid,true);
+    assert.equal(status(),3);
+  }
+});

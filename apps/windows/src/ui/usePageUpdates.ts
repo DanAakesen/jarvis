@@ -6,9 +6,9 @@ import type { PageReads } from "./page-reads";
 export function usePageUpdates(reads: PageReads) {
   useEffect(() => {
     let timer: number | undefined, disconnected = false;
-    const health = () => {
+    const health = (event?: Event) => {
       reads.health.invalidate();
-      reads.invalidateSleep();
+      reads.invalidateSleep(event?.type === "sleep-goal" ? (event as CustomEvent<number|null>).detail : undefined);
       clearTimeout(timer);
       timer = window.setTimeout(() => {
         if (document.hidden) return;
@@ -31,8 +31,11 @@ export function usePageUpdates(reads: PageReads) {
     window.addEventListener("jarvis-workspace-update", update);
     window.addEventListener("jarvis-factory-changed", factory);
     window.addEventListener("jarvis-health-changed", health);
+    // A field may close during the save. Deliver its result only while its account is active.
+    reads.sleepSaved = hours => window.dispatchEvent(new CustomEvent("sleep-goal", { detail: hours }));
     window.addEventListener("sleep-goal", health);
     return () => {
+      reads.sleepSaved = undefined;
       reads.health.discard();
       unsubscribe?.();
       clearTimeout(timer);

@@ -24,8 +24,9 @@ export function useWorkspaceRead<T>(
   useEffect(() => {
     if (!enabled) return;
     let current = true;
-    const revision = reads.factoryRevision;
-    const relevant = () => current && (!slot.startsWith("factory") || reads.factoryRevision === revision);
+    const revision = reads.factoryRevision, sleepRevision = reads.sleepRevision;
+    const relevant = () => current && (!slot.startsWith("factory") || reads.factoryRevision === revision)
+      && (operation !== "sleepTarget" || reads.sleepRevision === sleepRevision);
     const api = window.jarvisWindow;
     setStored(previous => ({key, loading:true, data:previous.key === key ? previous.data : reads.peek(slot,validate,maxAge)}));
     async function read() {
