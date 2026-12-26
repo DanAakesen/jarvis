@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { piMcpPath, type PiAuth } from '../auth/pi-credential.js';
 import { calendarDiscovery } from '../proactive/sources/calendar-reader.js';
 import { ChatTravel, chatTravel } from '../core/chat-travel.js';
+import { googleWriteTurn } from '../google/write-ledger.js';
 import { pcTurn } from '../pc/pc-tools.js';
 import { additiveTools, readOnlyTools } from '../core/tool-effects.js';
 import { movesOwnerScreen, toolCancel } from '../core/windows-origin.js';
@@ -1281,6 +1282,7 @@ export function createPiMcpRoutes(options: {
                 action: effect === 'action',
                 area: tool.moduleId,
                 ...told,
+                ...(tool.partialReadout && told.answer !== undefined ? { partialReadout: true } : {}),
                 ...(readout?.link && told.answer !== undefined ? { link: readout.link } : {}),
                 ...(outcome === 'ok' && parsed.visual === true ? { visual: true } : {}),
                 ...(tool.presentationOnly ? { presentationOnly: true } : {}),
@@ -1307,8 +1309,10 @@ export function createPiMcpRoutes(options: {
         return lost ?? alone(grant, declared ? grant.brain : undefined, tool.name, door.asked, dispatch);
       };
       // An action is run through the replay check; anything that reads, or whose effect is not classified, simply runs.
+      const interactiveGoogle = !grant.brain && !grant.smoke &&
+        (tool.name === 'mail_send' || tool.name === 'calendar_create_event' || tool.name === 'calendar_create_events');
       const { answer, duplicate, repeat } = effect === 'action'
-        ? await runAction(grant, door, run)
+        ? await runAction(grant, door, interactiveGoogle ? () => googleWriteTurn.run(grant, run) : run)
         : { answer: await run(), duplicate: false, repeat: false };
       if (rehearsal) {
         const note = answer.outcome === 'ok' ? undefined : rehearsalNote(answer.text);

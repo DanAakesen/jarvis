@@ -15,6 +15,7 @@ import { factoryTasksReadout } from './task-readout.js';
 import { workStatusReadout } from './work-status-readout.js';
 import { factoryReleasesReadout } from './release-readout.js';
 import { factoryProjectsReadout } from './project-readout.js';
+import { deploymentReadout, factoryTaskReadout } from './factory-readouts.js';
 import { projectFields, type Project, type UpdateProject } from './projects.js';
 import type { IssueWorkerChoice, TaskDetail, TaskListFilters, TaskRecord } from './task-store.js';
 import { readSettings, settingsOptions } from '../core/settings.js';
@@ -1297,6 +1298,7 @@ export const factoryTools: readonly JarvisTool[] = [
       additionalProperties: false,
     },
     reflexSafe: true,
+    readout: factoryTaskReadout,
     execute: async (input, request) => {
       const { taskId, eventLimit, eventOffset } = input as {
         taskId: string; eventLimit?: number; eventOffset?: number;
@@ -1367,6 +1369,7 @@ export const factoryTools: readonly JarvisTool[] = [
       additionalProperties: false,
     },
     reflexSafe: true,
+    readout: deploymentReadout,
     execute: async (input, request, signal) => {
       const project = await activeProject((input as { projectId: string }).projectId, request);
       const tokenIssuer = request.server.githubAppTokenIssuer;

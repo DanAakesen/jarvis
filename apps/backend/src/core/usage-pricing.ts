@@ -2,6 +2,12 @@ import type { FoundryTokenModalityBreakdown } from './usage.js';
 
 export const DKK_PER_USD = 6.5785;
 
+// Azure Retail Prices API, Sweden Central, meters "gpt-live-12 Gl Unit" and "gpt-live-12 standby Gl Unit", USD per
+// hour of session, checked 26 December 2026. A new price gets a new row; a call is priced by the row in force when it began.
+export const LIVE_VOICE_RATES = [{ effectiveFrom: '2026-12-01', activeUsdPerHour: 3, standbyUsdPerHour: 1.2 }] as const;
+// A new WebRTC session is billed for at least this long, and so is each reconnect.
+export const LIVE_VOICE_MINIMUM_SECONDS = 15;
+
 // MAI-Transcribe-2-Streaming introductory audio-hour pricing through end of 2026 ($0.54 USD / audio hour).
 export const MAI_TRANSCRIBE_USD_PER_AUDIO_HOUR = 0.54;
 const audioTranscriptionRatesUsdPerHour = new Map<string, number>([
@@ -56,7 +62,7 @@ const modalityRatesUsdPerMillionTokens = new Map<string, ModalityUsdRates>([
   }],
 ]);
 
-function roundCost(value: number): number {
+export function roundCost(value: number): number {
   return Number(value.toFixed(8));
 }
 

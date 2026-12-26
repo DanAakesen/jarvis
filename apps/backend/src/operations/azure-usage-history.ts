@@ -26,7 +26,7 @@ const schemas = {
   subscription: z.object({ ...range, partial: z.boolean(), delayed: z.boolean(), total: z.number() }),
   detail: z.object({ ...range, daily: pairs, categories: z.array(z.object({
     key: z.enum(['infrastructure', 'models', 'voice', 'factory', 'shared', 'unclassified']), cost: z.number(),
-  })).length(6) }),
+  })).length(6), liveMeters: z.object({ total: z.number(), standby: z.number() }).nullable().optional() }),
   previous: z.object({ from: date, to: date, currency: currency.nullable(), total: z.number(), costs: pairs }),
   budget: z.object({
     month: z.string(), currency, amount: z.number().positive(), spent: z.number(), billedThrough: date.nullable(),

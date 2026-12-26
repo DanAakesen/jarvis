@@ -78,6 +78,21 @@ describe('what Dan hears when the model wrote no answer', () => {
     expect(`${recoveryCopy.generic.en} ${recoveryCopy.generic.da}`).not.toMatch(/try again|retry|prøv igen/iu);
   });
 
+  it('keeps a partial summary with the answer without letting it replace a search or complete the turn', () => {
+    const summary = receipt({ answer: 'One run.', partialReadout: true });
+    const matches = receipt({ partial: 'Two matches.' });
+    expect(evidence([summary, matches]).spoken).toContain('One run. Two matches.');
+    const goal = receipt({ answer: 'Goal of three.' });
+    for (const pair of [[summary, goal], [goal, summary]]) {
+      const result = evidence([...pair, matches]);
+      expect(result.answered).toBe(false);
+      expect(result.spoken).toContain('One run.');
+      expect(result.spoken).toContain('Goal of three.');
+      expect(result.spoken).not.toContain('Two matches.');
+      expect(evidence(pair).answered).toBe(false);
+    }
+  });
+
   it('warns about a change only when something could have changed', () => {
     expect(evidence([], { effects: true }).words).toBe(recoveryCopy.unsure.en);
     expect(evidence([], { unverified: true, language: 'da' }).words).toBe(recoveryCopy.unsure.da);

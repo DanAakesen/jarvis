@@ -29,7 +29,7 @@ import { createProactiveConversationContext } from '../proactive/conversation-co
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import { sourceIds } from '../proactive/types.js';
 import { parsePiSituationState } from '../pi/situation.js';
-import { finalizeChatBlock } from '../core/chat-blocks.js';
+import { archiveVoiceWindow, finalizeChatBlock } from '../core/chat-blocks.js';
 import { htmlDeliveryId, voiceWindowSourceItemId } from '../core/html-delivery.js';
 import { createBrainComms } from '../pi/brain/comms.js';
 
@@ -342,6 +342,36 @@ describe('conversation blocks in the message store', () => {
     expect(history.messages.flatMap(message => message.blocks ?? [])).toEqual([{ ...result, id: progress.id }]);
     expect(history.messages.map(message => message.replyToTurnId)).toEqual([undefined, undefined]);
     expect((await store.getHistory({ sessionId: second.id, limit: 10 })).messages).toEqual([]);
+  });
+
+  it.each(['failed', 'unverified'])('reopens and searches one factual receipt beside its partial Calendar card (%s)', async status => {
+    const store = createConversationStore(pool);
+    const ownerObjectId = randomUUID();
+    const session = await store.createSession({ channel: 'voice', language: 'en', ownerObjectId });
+    const sessionId = session.id;
+    const turn = await store.addMessage({ sessionId, role: 'dan', text: 'Book both events', model: null });
+    const turnId = turn!.id;
+    const title = 'Confirmed events only';
+    const reason = 'One event ' + status + '.';
+    const source = { id: 'now', status: 'partial', reason, updatedAt: new Date().toISOString() } as const;
+    const app = { ownerObjectId, conversationStore: store, nowEventHub: { publish: () => {} } };
+    const event = { eventId: 'ev-a', calendarId: 'primary', readOnly: false };
+    await archiveVoiceWindow({ app: app as never, turnId }, 'google-' + turnId,
+      { version: 1, title, renderer: 'list', source, data: { items: [{ title: 'Training' }] } },
+      { kind: 'calendar', events: [event] });
+    const text = 'Training confirmed. Dinner ' + status + '.';
+    const answer = await store.addMessage({ sessionId, role: 'jarvis', text, model: 'pi', replyToTurnId: turnId });
+    await store.endSession(sessionId);
+    const reopened = createConversationStore(pool);
+    const history = await reopened.getHistory({ sessionId, limit: 10 });
+    expect(history.messages).toMatchObject([
+      { id: turnId },
+      { text: title, replyToTurnId: turnId, blocks: [{ type: 'voice-window', title, summary: 'Training',
+        source: { status: 'partial', reason }, data: { view: { source } } }], nativeResults: [{ kind: 'calendar', events: [event] }] },
+      { id: answer!.id, text, replyToTurnId: turnId },
+    ]);
+    const found = await reopened.searchMessages!({ source: 'voice', query: 'Dinner', limit: 50 }, new AbortController().signal);
+    expect(found.results.filter(hit => hit.sessionId === sessionId)).toMatchObject([{ messageId: answer!.id, snippet: text }]);
   });
 
   it('updates one archived window per call and keeps it in history after the next call starts', async () => {

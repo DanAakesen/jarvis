@@ -162,11 +162,13 @@ export function receiptOutcome(receipt: ToolReceipt, input: unknown, result: unk
   if (!isRecord(result)) return unchanged;
   const args = isRecord(input) ? input : {};
   const unconfirmed = (): ReceiptOutcome => unconfirmedOutcome(receipt, args);
-  if (hasNoChangeFlag(result)) {
-    return unchanged;
-  }
   const items = Array.isArray(result.items) && result.items.length > 0 && result.items.every(isRecord)
     ? result.items as Record<string, unknown>[] : undefined;
+  if (hasNoChangeFlag(result)) {
+    // A repeat of a write whose outcome is unknown is still unknown.
+    return result.replayed === true && (items?.some(item => isUnconfirmedStatus(item.status)) ||
+      isUnconfirmedStatus(result.status)) ? unconfirmed() : unchanged;
+  }
   if (items) {
     const completed = items.filter(item => normalizeResultStatus(item.status) === 'completed');
     if (completed.length === 0) {

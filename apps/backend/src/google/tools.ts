@@ -1,6 +1,6 @@
 import { selectedContent, sendSelected, staleMail } from './mail-selection.js';
 import { saveDraft } from './mail-drafts.js';
-import { byStart, calendarFailure, calendarPattern, ICloudCalendar } from '../icloud/calendar.js';
+import { byStart, calendarFailure, calendarPattern, ICloudCalendar, supportsSeries } from '../icloud/calendar.js';
 import { isCloud, isCloudEvent } from '../icloud/caldav.js';
 import { CalendarError } from '../icloud/credentials.js';
 import { calendarLocalTime, localDateTimeUtc, validDateParts } from '../calendar-time.js';
@@ -17,7 +17,7 @@ import {
   calendarNoVisualNote, calendarPartialVisualNote, calendarVisualAttachedNote, calendarVoiceVisualNote, presentInputSchema,
   readVerifiedCalendarIdentity,
   scheduleGapReason, stageDeletedCalendarEvent,
-  stageVerifiedCalendarEvents, stageVerifiedCalendarSchedule, wantsVisualPresentation,
+  stageVerifiedCalendarEvents, stageVerifiedCalendarSchedule, wantsVisualPresentation, type CalendarFallbackOptions,
   type CalendarFallbackItem, type VerifiedScheduleEntry,
 } from '../core/native-results.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
@@ -32,9 +32,10 @@ import {
 } from '../proactive/sources/calendar-reader.js';
 import { chatTravel } from '../core/chat-travel.js';
 import { calendarWakeWrites } from './calendar-wake-writes.js';
+import { googleWriteLedger, googleWriteTurn, GoogleWriteNotRecorded, type GoogleWriteOutcome } from './write-ledger.js';
 import type { SettingsStore } from '../core/settings.js';
 import type { BackendModule } from '../modules.js';
-import { GoogleApiError, type GoogleApiClient } from './api-client.js';
+import { GoogleApiError, GoogleWriteNotStarted, type GoogleApiClient } from './api-client.js';
 import { gmailMessageContent } from './message-content.js';
 import { registerCalendarEdits, eventExtras } from './calendar-edit-routes.js';
 import {
@@ -296,6 +297,30 @@ function recurrenceRules(value: unknown): string[] {
 }
 
 const wakeGuestRefusal = 'Background calendar changes cannot change guests or send invitations.';
+
+const eventWrite = (source: ConversationMessage, event: ReturnType<typeof createEvent>) => ({
+  messageId: source.id,
+  turn: googleWriteTurn.getStore() ?? source,
+  effect: `event:${event.window.start.toISOString()}`,
+  content: JSON.stringify({ body: event.body, workMirror: event.workMirror }),
+  subject: event.subject,
+});
+
+const eventCreated = 'The event was created in Google Calendar.';
+const mailAccepted = 'Gmail accepted the message for sending.';
+
+const unknownMail = {
+  status: 'unverified',
+  detail: 'This email may already have been sent, so it was not sent again. Check Gmail Sent before asking again.',
+};
+const unknownEvent = {
+  status: 'unverified',
+  detail: 'This event may already have been created, so it was not created again. Check Google Calendar before asking again.',
+};
+
+const eventConflict = ({ completed }: Extract<GoogleWriteOutcome, { kind: 'conflict' }>) => completed
+  ? 'An event was already added at this time for this request, so nothing more was created.'
+  : 'An event may already have been added at this time. Check Google Calendar before asking again.';
 
 /** What a background wake never does for Dan; each says so in plain words, before any Google call. */
 function refuseInWake(request: FastifyRequest, refusal: string): void {
@@ -775,12 +800,15 @@ function nativePrimaryCalendarWriteItem(
 function stageNativeCalendarEntries(
   entries: readonly StagedCalendarEntry[],
   title: string,
-  totalDisplayed = entries.length,
+  incompleteReason?: string,
 ): void {
   if (entries.length === 0) return;
+  const options: CalendarFallbackOptions & { readonly incompleteReason?: string } = {
+    title, totalDisplayed: entries.length, ...(incompleteReason ? { incompleteReason } : {}),
+  };
   stageVerifiedCalendarEvents(
     entries.map((entry) => ({ identity: entry.identity, item: entry.fallbackItem })),
-    { title, totalDisplayed },
+    options,
   );
 }
 
@@ -1188,6 +1216,7 @@ export function createGoogleModule(
   catch { throw new TypeError('Google Calendar time zone is invalid'); }
   const cloud = iCloud ?? new ICloudCalendar(undefined, timeZone, now);
   const wakeWrites = calendarWakeWrites(settingsStore);
+  const { once, beginBatch } = googleWriteLedger(settingsStore);
   const mirrorSettingsFor = (request: FastifyRequest) => readWorkMirrorSettingsSafe(
     settingsStore ?? request.server?.settingsStore,
     (error) => request.log?.warn?.(safeErrorFields(error), 'calendar.work_mirror_settings_read_failed'),
@@ -1508,31 +1537,42 @@ export function createGoogleModule(
                   throw new ToolRefusal('An event with this title is already on the calendar at that time. Nothing was created.');
                 }
               }
-              const created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
-                method: 'POST',
-                signal,
-                body,
-              });
-              const eventId = typeof created.id === 'string' && created.id.trim().length > 0 ? created.id : undefined;
-              if (!eventId) {
+              let created: Record<string, unknown> = {};
+              const post = async (): Promise<Record<string, unknown>> => {
+                created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
+                  method: 'POST',
+                  signal,
+                  body,
+                });
+                const eventId = typeof created.id === 'string' && created.id.trim().length > 0 ? created.id : undefined;
                 return {
-                  status: 'unverified',
-                  detail: 'Google Calendar accepted the request but did not return an event id. Check your calendar before retrying.',
+                  ...(eventId
+                    // The new event's id lets a later call in the same turn or wake refer to it, such as a travel block to it.
+                    ? { status: 'completed', detail: eventCreated, eventId }
+                    : { status: 'unverified', detail: 'Google Calendar accepted the request but did not return an event id. Check your calendar before retrying.' }),
                   ...(shouldMirror ? { workCalendarMirrored: true } : {}),
                   ...(optedOut ? { workCalendarOptedOut: true } : {}),
                 };
+              };
+              let saved: Record<string, unknown>;
+              // A wake has its own duplicate checks above.
+              if (wake) saved = await post();
+              else {
+                const write = await once(eventWrite(source, event), post, signal, request.log);
+                if (write.kind === 'conflict') {
+                  if (write.blockedBatch) throw new ToolRefusal('This event was not attempted because an earlier batch for this request stopped or is still running. Check Google Calendar before asking again.');
+                  if (!write.completed) return { ...unknownEvent, replayed: true };
+                  throw new ToolRefusal(eventConflict(write));
+                }
+                if (write.kind === 'earlier') return { detail: eventCreated, ...(write.result ?? unknownEvent), replayed: true };
+                saved = write.result;
               }
+              const eventId = saved.status === 'completed' ? saved.eventId as string : undefined;
+              if (!eventId) return saved;
               if (wake) await wakeWrites.record(eventId, created);
               const verified = nativePrimaryCalendarWriteItem(eventId, created, event.body, timeZone);
               if (verified) stageNativeCalendarEntries([verified], 'Calendar event created');
-              // The new event's id lets a later call in the same turn or wake refer to it, such as a travel block to it.
-              return {
-                status: 'completed',
-                detail: 'The event was created in Google Calendar.',
-                eventId,
-                ...(shouldMirror ? { workCalendarMirrored: true } : {}),
-                ...(optedOut ? { workCalendarOptedOut: true } : {}),
-              };
+              return saved;
             } catch (error) { googleFailure(error); }
           },
         });
@@ -1867,9 +1907,21 @@ export function createGoogleModule(
             }));
             let mirroredCount = 0;
             let optedOutCount = 0;
+            let written = 0;
+            let earlier = 0;
+            const writes = events.map(event => eventWrite(source, event));
+            const batch = await beginBatch(writes, request.log);
+            let claimError = false;
             const createdNativeEvents: StagedCalendarEntry[] = [];
             for (const [index, event] of events.entries()) {
               const item = items[index]!;
+              if (batch.replay) {
+                item.status = batch.replay[index]!;
+                if (item.status === 'completed') item.detail = 'This event was already added for this request.';
+                if (item.status === 'unverified') item.detail = unknownEvent.detail;
+                if (item.status === 'failed') item.detail = 'Google did not create this event.';
+                continue;
+              }
               if (signal.aborted) {
                 item.detail = 'Execution was cancelled before this event was attempted.';
                 break;
@@ -1891,26 +1943,58 @@ export function createGoogleModule(
                   }
                   : baseBody;
                 const sendUpdates = shouldMirror ? 'all' : isPiWake(request) ? 'none' : undefined;
-                const created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
-                  method: 'POST', signal, body: writeBody,
-                });
-                if (typeof created.id !== 'string' || !created.id.trim()) {
-                  item.status = 'unverified';
-                  item.detail = 'Google Calendar accepted the request but did not return an event id. Check your calendar before retrying.';
+                let created: Record<string, unknown> = {};
+                const write = await once({
+                  ...writes[index]!,
+                  batchToken: batch.token,
+                  together: writes.filter(other => other.effect === writes[index]!.effect).map(other => other.content),
+                }, async () => {
+                  created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
+                    method: 'POST', signal, body: writeBody,
+                  });
+                  const eventId = typeof created.id === 'string' && created.id.trim() ? created.id : undefined;
+                  return {
+                    ...(eventId
+                      ? { status: 'completed', detail: eventCreated, eventId }
+                      : { status: 'unverified', detail: 'Google Calendar accepted the request but did not return an event id. Check your calendar before retrying.' }),
+                    ...(shouldMirror ? { workCalendarMirrored: true } : {}),
+                    ...(optedOut ? { workCalendarOptedOut: true } : {}),
+                  };
+                }, signal, request.log);
+                if (write.kind === 'conflict') {
+                  item.status = write.completed ? 'not_attempted' : 'unverified';
+                  item.detail = eventConflict(write);
                   break;
                 }
-                if (shouldMirror) mirroredCount += 1;
-                if (optedOut) optedOutCount += 1;
-                const verified = nativePrimaryCalendarWriteItem(created.id, created, event.body, timeZone);
+                if (write.kind === 'earlier') earlier += 1;
+                else written += 1;
+                const saved: Record<string, unknown> = write.result ?? unknownEvent;
+                if (saved.status !== 'completed') {
+                  item.status = 'unverified';
+                  item.detail = String(saved.detail);
+                  break;
+                }
+                if (saved.workCalendarMirrored === true) mirroredCount += 1;
+                if (saved.workCalendarOptedOut === true) optedOutCount += 1;
+                const verified = write.kind === 'written'
+                  ? nativePrimaryCalendarWriteItem(String(saved.eventId), created, event.body, timeZone) : undefined;
                 if (verified) createdNativeEvents.push(verified);
                 item.status = 'completed';
-                item.detail = 'The event was created in Google Calendar.';
+                item.detail = write.kind === 'earlier'
+                  ? 'This event was already added for this request.'
+                  : 'The event was created in Google Calendar.';
               } catch (error) {
+                if (error instanceof GoogleWriteNotRecorded) {
+                  claimError = true;
+                  item.status = 'failed';
+                  item.detail = error.message;
+                  break;
+                }
                 if (!(error instanceof GoogleApiError) && !signal.aborted) {
                   request.log.error(safeErrorFields(error), 'google.calendar_batch_item_failed');
                 }
-                const uncertain = signal.aborted || !(error instanceof GoogleApiError) ||
-                  error.kind === 'uncertain' || error.kind === 'unavailable';
+                const uncertain = !(error instanceof GoogleApiError) || error.kind === 'uncertain' ||
+                  (error.kind === 'unavailable' && !(error instanceof GoogleWriteNotStarted));
                 item.status = uncertain ? 'unverified' : 'failed';
                 item.detail = uncertain
                   ? 'The result is unverified. Check the calendar before trying again.'
@@ -1919,14 +2003,25 @@ export function createGoogleModule(
                 break;
               }
             }
-            const completed = items.filter((item) => item.status === 'completed').length;
-            stageNativeCalendarEntries(createdNativeEvents, 'Calendar events created');
+            await batch.finish?.(items, claimError);
+            const completed = items.filter(item => item.status === 'completed').length;
+            const unknown = items.filter(item => item.status === 'unverified').length;
+            const skipped = items.filter(item => item.status === 'not_attempted').length;
+            const failed = items.length - completed - unknown - skipped;
+            const complete = completed === items.length;
+            const title = [`${completed} of ${items.length} calendar events confirmed.`, unknown && `${unknown} unverified.`,
+              failed && `${failed} failed.`, skipped && `${skipped} not attempted.`].filter(Boolean).join(' ');
+            const detail = complete ? `${completed} of ${items.length} calendar events were created. The requested events are complete.`
+              : unknown ? `${title} Check Google Calendar before retrying.` : title;
+            stageNativeCalendarEntries(createdNativeEvents, title, complete ? undefined : detail);
             return {
-              status: completed === events.length ? 'completed' : 'partial',
-              detail: `${completed} of ${events.length} calendar events were created. ${completed === events.length ? 'The requested events are complete.' : 'The batch stopped; no automatic retry will run. Verify unverified events before trying again.'}`,
+              status: complete ? 'completed' : 'partial',
+              detail,
+              ...(!complete ? { error: detail, ...(unknown ? { outcomeUnknown: true } : {}) } : {}),
               items,
-              ...(mirroredCount > 0 ? { workCalendarMirrored: true } : {}),
-              ...(optedOutCount > 0 ? { workCalendarOptedOut: true } : {}),
+              ...(batch.replay || (earlier > 0 && written === 0) ? { replayed: true } : {}),
+              ...(mirroredCount > 0 || batch.mirrored ? { workCalendarMirrored: true } : {}),
+              ...(optedOutCount > 0 || batch.optedOut ? { workCalendarOptedOut: true } : {}),
             };
           },
         });
@@ -3107,13 +3202,30 @@ export function createGoogleModule(
           sourceSessionId: source.sessionId,
           summary: `Send "${subject}" to ${recipients.join(', ')} with this exact text:\n${body}`,
           execute: async (signal) => {
+            const to = [...new Set(recipients.map((email: string) => email.toLowerCase()))].sort();
+            const mail = mimeMessage(recipients, subject, body);
             try {
-              await google.request('gmail', '/users/me/messages/send', {
-                method: 'POST',
-                signal,
-                body: { raw: mimeMessage(recipients, subject, body) },
-              });
-              return { status: 'completed', detail: 'Gmail accepted the message for sending.' };
+              const write = await once({
+                messageId: source.id,
+                effect: `mail:${JSON.stringify(to)}`,
+                content: JSON.stringify([to, subject, body]),
+                turn: googleWriteTurn.getStore() ?? source, subject,
+              }, async () => {
+                const sent = await google.request('gmail', '/users/me/messages/send', {
+                  method: 'POST',
+                  signal,
+                  body: { raw: mail },
+                });
+                return typeof sent.id === 'string' && sent.id.trim()
+                  ? { status: 'completed', detail: mailAccepted }
+                  : { status: 'unverified', detail: 'Gmail accepted the request but did not return a message id. Check Gmail Sent before asking again.' };
+              }, signal, request.log);
+              if (write.kind === 'conflict') {
+                if (!write.completed) return { ...unknownMail, replayed: true };
+                throw new ToolRefusal('An email to these recipients was already sent for this request, so nothing more was sent.');
+              }
+              if (write.kind === 'earlier') return { detail: mailAccepted, ...(write.result ?? unknownMail), replayed: true };
+              return write.result;
             } catch (error) { googleFailure(error); }
           },
         });
@@ -3233,7 +3345,9 @@ export function createGoogleModule(
           const needsPrimaryCheck = Boolean(mirror.email && ids.some((id) => id !== undefined && !isCloud(id) && id !== 'primary'));
           const [primaryCalendarId, results] = await Promise.all([
             needsPrimaryCheck ? primaryCalendar.resolve() : Promise.resolve(undefined),
-            Promise.allSettled(ids.map((id) => isCloud(id) ? cloud.range(id!, { from, to, query: request.query.q })
+            Promise.allSettled(ids.map((id) => isCloud(id) ? cloud.range(id!, {
+              from, to, query: request.query.q, seriesCapable: supportsSeries(request.headers),
+            })
               : pagedCalendarEvents(google, from, to, 200, controller.signal, request.query.q, id))),
           ]);
           if (results.every((result) => result.status === 'rejected')) throw results[0]!.reason;
@@ -3298,7 +3412,7 @@ export function createGoogleModule(
         try {
           if (isCloud(request.query.calendarId) || isCloudEvent(request.params.id)) {
             reply.header('Cache-Control', 'private, no-store');
-            try { return await cloud.detail(request.query.calendarId, request.params.id); }
+            try { return await cloud.detail(request.query.calendarId, request.params.id, undefined, supportsSeries(request.headers)); }
             catch (error) { return calendarFailure(error, reply); }
           }
           const mirror = await mirrorSettingsFor(request);
