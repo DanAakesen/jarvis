@@ -116,6 +116,8 @@ export interface VoiceToolRun {
   isCurrent(): boolean;
   /** Live can receive Stop for this exact call after its work settled, while its answer is still saving. */
   replyStopped?(): boolean;
+  /** Reuse the saved typed press's own writer if Live ends before the model returns its booking result. */
+  keepTypedBooking?(text: string): Promise<void>;
   /** Called exactly where an effect may first exist, so an interruption after it is reported as uncertain, never as "not started". */
   dispatched(): void;
   /** A control call is going on to PI, so the host may treat it as a lookup from here: stoppable and not cut by talking over Jarvis. */

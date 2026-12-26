@@ -675,7 +675,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
   // The answer goes into the conversation before it is voiced, so Chat has whatever Dan hears, and a failed store voices nothing. It
   // never rejects: a failure is recorded on the turn, so it can sit inside the ask lane as the lane's hold without breaking it (T15).
   const store = async (turn: Turn, text: string, itemizedBooking?: true, stopped?: () => boolean): Promise<void> => {
-    if (!answered) return;
+    if (!answered || turn.storing) return;
     turn.storing = true;
     let pending: Promise<LiveTypedStoreResult>;
     try {
@@ -1071,6 +1071,7 @@ export function createLiveTypedAnswer(options: {
       signal: options.signal,
       isCurrent: options.isCurrent,
       dispatched: onDispatched,
+      ...(keep ? { keepTypedBooking: (text: string) => keep(text, true) } : {}),
       ...(request.resolveVisual ? { resolveVisual: request.resolveVisual } : {}),
       ...(request.confirmVisual ? { confirmVisual: request.confirmVisual } : {}),
     }, keep && (async (held, stopped) => {

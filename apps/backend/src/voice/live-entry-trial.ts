@@ -259,6 +259,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   const savedWords = new Map<string, string>();
   // The provider session each spoken turn was asked in.
   const turnEpochs = new Map<string, number>();
+  const activeAsks = new Set<VoiceToolRun>();
   const executor: VoiceToolExecutor = {
     execute: async run => {
       const { request: asked } = run;
@@ -296,7 +297,9 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
         : run;
       // The PI turn is cancelled by this key, so a model's ask is keyed by its turn and not by the provider's delegation id alone.
       const rekeyed = isAsk && asked.delegationId !== undefined;
-      const settlement = await askExecutor.execute(rekeyed ? { ...forRun, request: { ...asked, delegationId: asked.turnId } } : forRun);
+      if (isAsk) activeAsks.add(run);
+      const settlement = await askExecutor.execute(rekeyed ? { ...forRun, request: { ...asked, delegationId: asked.turnId } } : forRun)
+        .finally(() => activeAsks.delete(run));
       if (late.status) return { kind: 'abandoned' };
       if (isAsk && settlement.kind === 'output' && !settlement.visualAnswer && (lookupEnd(settlement) === 'answered' || hasMixedReceipt(settlement))) {
         const { answer } = settlement.output;
@@ -340,10 +343,10 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   // The PI row belongs to the delegation. A lost acknowledgement must never turn the same answer into a speech row.
   // Only retry storage, under the same guarded key. Neither a receipt nor a transcript says what Dan heard.
   const answered = new Map<string, Promise<boolean>>();
-  const storeAnswer = (asked: VoiceToolRequest, text: string, itemizedBooking?: true, stopped?: () => boolean): Promise<boolean> => {
+  const storeAnswer = (asked: VoiceToolRequest, text: string, itemizedBooking?: true, stopped?: () => boolean, closing = false): Promise<boolean> => {
     const earlier = answered.get(asked.turnId);
     if (earlier) return earlier;
-    const write = writes.then(async () => {
+    const save = async () => {
       // A write that has not started when the grant ends never starts; one already started is never cancelled.
       if (context.signal.aborted || (itemizedBooking && stopped?.())) {
         app.log.warn({ outcome: 'grant_ended' }, 'voice.live_entry.answer_stored');
@@ -375,7 +378,9 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
         app.log.warn({ outcome: 'failed', failure: failureName(error) }, 'voice.live_entry.answer_stored');
         return false;
       }
-    });
+    };
+    // At End the request is already stored. Admit its exact answer synchronously into the bounded drain.
+    const write = closing ? save() : writes.then(save);
     answered.set(asked.turnId, write);
     writes = write;
     return write;
@@ -505,8 +510,18 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       piTurns.cancel(identity.delegationId === undefined ? identity.callId : liveTurnId(epoch, identity.delegationId));
     },
     observeProvider: (event, epoch) => { wordsIn(epoch).observe(event); cuesIn(epoch).observe(event); replies.observe(event, epoch); diagnostics.provider(event, epoch); },
-    // A typed message follows what was said before it.
+    captureBookingAnswers() {
+      for (const run of activeAsks) {
+        if (!run.isCurrent() || run.signal.aborted || run.replyStopped?.()) continue;
+        const asked = run.request;
+        const text = piTurns.bookingAtEnd(asked.messageId, asked.delegationId === undefined ? asked.callId : asked.turnId);
+        if (!text) continue;
+        if (asked.typed) void run.keepTypedBooking?.(text);
+        else void storeAnswer(asked, text, true, run.replyStopped, true);
+      }
+    },
     pendingAnswers: () => [...answered.values()],
+    // A typed message follows what was said before it.
     beforeTypedSave: () => { replies.flush(); return writes; },
     typedAnswerStored: (turnId, messageId) => { history.stored('jarvis', answerTo(turnId), messageId); },
     typedMessageSent: epoch => {

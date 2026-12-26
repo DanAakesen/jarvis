@@ -724,6 +724,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // spent there, before any await, so it belongs to that request only and a later write can never reuse it.
     let accepting: { readonly id: string; readonly view: RequestView } | undefined;
     let pendingAnswers: LiveEntryBindings['pendingAnswers'];
+    let captureBookingAnswers: LiveEntryBindings['captureBookingAnswers'];
     const typedWrites = new Set<Promise<unknown>>();
     // Set only while a deliberate End or hang-up drains writes already started by this grant.
     let answerDrain: { readonly deadline: number; readonly done: Promise<void> } | undefined;
@@ -931,6 +932,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
 
     function finish(reason: EndReason, close?: { readonly code: number; readonly reason: string }): void {
       if (finished) return;
+      // The broker takes the same snapshot inside a validated hang-up before cancelling the delegation.
+      if (reason === 'end') captureBookingAnswers?.();
       finished = true;
       // Register the drain before abort or close can synchronously re-enter socketClosed and drop revocation.
       // Only a lost socket can leave this conversation open for the owner's return.
@@ -1298,6 +1301,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         }
         const { observeProvider, onLifecycle: observeLifecycle, pendingAnswers: pendingSpoken, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, typedMessageSent, typedAnswerHandedOff, ...transportBindings } = bindings;
         pendingAnswers = pendingSpoken;
+        captureBookingAnswers = bindings.captureBookingAnswers;
         beforeTypedSave = saidFirst;
         typedAnswerStored = answerNamed;
         // Every provider event also reaches the typed input, which reads only transcript fragments, so a stored answer's reply-aloud append

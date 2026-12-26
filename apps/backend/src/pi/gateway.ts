@@ -302,6 +302,8 @@ interface PiTurnInput extends ConversationAgentInput {
   readonly continuation?: PiContinuation;
   /** Deliver the timeout sentence at the deadline, before the stream finishes its cancellation. */
   readonly onTurnDeadline?: (spokenMessage: string) => void;
+  /** Voice may read this turn's verified booking facts synchronously just before deliberate End. */
+  readonly onBookingRecovery?: (read: () => string | undefined) => void;
   /** Told when a tool call starts and ends; it must not throw or wait, and it never changes the turn. */
   readonly onToolActivity?: (activity: PiToolActivity) => void;
   /** Monotonic deadline when the channel has a shorter wait than the gateway. */
@@ -767,6 +769,14 @@ const recoveryKinds: ReadonlySet<FailureKind> = new Set<FailureKind>([
   'cut_off', 'cut_off_clean', 'no_reply', 'reply_too_long', 'took_too_long', 'took_too_long_clean', 'reply_not_written',
 ]);
 
+function recordedRecovery(turn: ResponseTurn, language: Language) {
+  const readsOnly = ledgerShowsReadsOnly(turn.grant);
+  const unverified = actionUnverified(turn, readsOnly);
+  const effects = effectsPossible(turn, readsOnly);
+  const recovery = recoveryWords({ receipts: turn.grant.receipts, language, unverified, effects });
+  return { unverified, effects, recovery };
+}
+
 /**
  * What Dan reads or hears when the turn ends without the model's answer, from the receipts the door recorded for every call: the one
  * default for every tool (`tool-telling.ts`). The kind keeps naming what happened for the log. A pure read whose stream item never
@@ -775,10 +785,7 @@ const recoveryKinds: ReadonlySet<FailureKind> = new Set<FailureKind>([
 function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefined, language: Language): PiGatewayError {
   if (!turn) return error;
   const { grant } = turn;
-  const readsOnly = ledgerShowsReadsOnly(grant);
-  const unverified = actionUnverified(turn, readsOnly);
-  const effects = effectsPossible(turn, readsOnly);
-  const recovery = recoveryWords({ receipts: grant.receipts, language, unverified, effects });
+  const { unverified, effects, recovery } = recordedRecovery(turn, language);
   const hasSuccessfulReceipt = grant.receipts.some(receipt => !receipt.failed);
   const uncertain = unverified || grant.receipts.some(receipt => receipt.unresolved) ||
     (error.kind === 'took_too_long' && !hasSuccessfulReceipt);
@@ -1942,6 +1949,11 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         };
       }
       turn = responseTurn(grant, deadlineAt, input.requestId);
+      input.onBookingRecovery?.(() => {
+        if (!turn || deadline.aborted || performance.now() >= deadlineAt) return;
+        const { recovery } = recordedRecovery(turn, ownerLanguage);
+        return recovery.itemizedBooking ? recovery.spoken : undefined;
+      });
       if (input.continuation) turn.continuation = input.continuation;
       // A revision is immutable. Recheck it and the origin after token acquisition, including first-round retries.
       if (selection) turn.beforeSend = async signal => { await selection.resolve(signal); };

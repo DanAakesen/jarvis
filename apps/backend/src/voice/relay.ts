@@ -3922,6 +3922,17 @@ function registerVoiceRoute(
       }
       if (event.type === 'jarvis.session.end') {
         if (termination.isEnding) return;
+        // A verified batch can be in the tool ledger before the model closes its stream. Use the same
+        // per-request writer as a finished booking, before cancelling the outstanding PI turns.
+        for (const batch of activeToolBatches) {
+          const owner = batch.owner;
+          if (!owner.persisted || bookingAnswers.has(owner) || !toolBatchIsCurrent(batch, batch.controller.signal)) continue;
+          for (const slot of batch.slots) {
+            if (!slot.dispatched || slot.settled) continue;
+            const facts = piTurns.bookingAtEnd(owner.persisted.id, slot.entry.callId);
+            if (facts) bookingAnswers.set(owner, { facts });
+          }
+        }
         requestGracefulEnd('Voice session ended');
         return;
       }

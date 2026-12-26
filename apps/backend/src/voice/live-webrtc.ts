@@ -625,6 +625,8 @@ export type LiveOrphanClose =
   | ({ readonly sessionId: string } & LiveOrphanOutcome);
 
 export interface LiveTransportOptions extends Pick<LiveDelegationAdapterOptions, 'continuation' | 'afterSupersede' | 'freeLaneOn'> {
+  /** Only on a validated deliberate End, before this grant's runs are cancelled. */
+  readonly captureBookingAnswers?: () => void;
   /** The adapter's `stopRunningWork`, with the epoch the lookup was made in: a later provider session may reuse its ids. */
   readonly stopRunningWork?: (identity: VoiceToolIdentity, tool: string, epoch: number) => void;
   readonly grant: LiveCallGrant;
@@ -1680,6 +1682,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     if (frame.epoch !== epoch.n) return rejected('stale_epoch');
     if (epoch.phase !== 'live' && epoch.phase !== 'degraded') return rejected('not_live');
     if (type === 'jarvis.live.hangup') {
+      options.captureBookingAnswers?.();
       end(epoch, 'hangup');
       stopAllRetained('session_ended');
       return { status: 'applied', stoppedCallIds: [] };

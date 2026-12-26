@@ -362,6 +362,43 @@ for (const mode of ['spoken', 'typed'] as const) it.each(['targeted', 'all', 'pl
   }, 90_000,
 );
 
+const heldBookings = [
+  ['voice', 'end'], ['voice typed', 'end'], ['typed', 'end'], ['spoken', 'end'], ['typed', 'hangup'], ['spoken', 'hangup'],
+] as const;
+it.each(heldBookings)('%s preserves a booking receipt on %s before the model replies', async (mode, close) => {
+  const { world, posts } = await pendingBookingWorld();
+  savePressReplies(world);
+  archiveWindows(world);
+  const realtime = mode === 'voice' || mode === 'voice typed';
+  const voice = realtime ? await world.openVoice({ scope: 'windows' }) : undefined;
+  const live = realtime ? undefined : await world.openLive(close === 'end' ? 'iphone' : 'windows');
+  world.foundry.enqueue({ steps: [...batch, { hold: 'before-final' }, { say: 'Begge aftaler er oprettet.' }] });
+  if (voice) {
+    if (mode === 'voice') voice.say(book);
+    else voice.type(book, press);
+  } else if (mode === 'spoken') live!.say(book);
+  else {
+    await live!.device.waitFor(() => live!.device.typed.view().ready, 'typing enabled');
+    live!.device.sendTyped(book);
+  }
+  try {
+    await world.foundry.reached('before-final');
+    expect(world.grants.at(-1)!.receipts).toContainEqual(expect.objectContaining({ action: true, partialChange: true }));
+    expect(await readBookingAnswers(world)).toEqual([]);
+    if (voice) await voice.end();
+    else if (close === 'hangup') live!.device.control('jarvis.live.hangup');
+    else await live!.end();
+    await until(() => !!world.store.sessions[0]?.endedAt, 'session ended with receipt');
+  } finally { world.foundry.release('before-final'); }
+  const answer = '1 af 2 aftaler er bekræftet (Træning). 1 er uafklaret (Middag). Tjek kalenderen, før du prøver igen.';
+  expect(await readBookingAnswers(world)).toMatchObject([{ text: answer, sessionId: world.store.sessions[0]!.id }]);
+  expect(world.store.messages.filter(m => m.role === 'dan')).toHaveLength(1);
+  expect(posts()).toBe(2);
+  expect(world.foundry.requests.filter(r => r.kind !== 'warmup')).toHaveLength(1);
+  expect(voice?.commentary() ?? live!.commentary()).toEqual([]);
+  expect(live?.sideband().filter(frame => frame.type === 'session.thinking.append') ?? []).toEqual([]);
+}, 90_000);
+
 async function pendingBookingWorld(liveClock?: ReturnType<typeof manualClock>) {
   let posts = 0;
   const world = await createParityWorld({
@@ -374,6 +411,60 @@ async function pendingBookingWorld(liveClock?: ReturnType<typeof manualClock>) {
   });
   return { world, posts: () => posts };
 }
+
+for (const mode of ['spoken', 'typed'] as const) it.each(['end', 'hangup', 'revoke after End', 'close deadline', 'socket', 'replacement', 'revocation'] as const)(
+  mode + ' held booking only retries within a deliberate close (%s)', async reason => {
+    const clock = manualClock();
+    const { world, posts } = await pendingBookingWorld(clock);
+    savePressReplies(world);
+    archiveWindows(world);
+    const gate = Promise.withResolvers<void>();
+    let attempts = 0;
+    const intercept = async <T>(insert: () => Promise<T>): Promise<T> => {
+      if (++attempts > 1) return insert();
+      await gate.promise;
+      throw Object.assign(new Error('insert rejected'), { number: 547 });
+    };
+    const save = world.store.addTypedAnswer!;
+    world.store.addTypedAnswer = input => intercept(() => save(input));
+    const add = world.store.addMessage.bind(world.store);
+    world.store.addMessage = input => input.sourceItemId?.startsWith('live-answer:') ? intercept(() => add(input)) : add(input);
+    const live = await world.openLive('iphone');
+    const { device } = live;
+    world.foundry.enqueue({ steps: [...batch, { hold: 'before-final' }] });
+    if (mode === 'spoken') live.say(book);
+    else {
+      await device.waitFor(() => device.typed.view().ready, 'typing enabled');
+      device.sendTyped(book);
+    }
+    const deliberate = reason !== 'socket' && reason !== 'replacement' && reason !== 'revocation';
+    try {
+      await world.foundry.reached('before-final');
+      if (reason === 'socket') device.close();
+      else if (reason === 'replacement') await (await world.openLive('windows')).end();
+      else if (reason === 'revocation') world.app.ownerSessionConnections!.closeSession('session-ios-1');
+      else {
+        if (reason === 'hangup') device.control('jarvis.live.hangup');
+        else await live.end();
+        await live.confirmClose();
+        expect(attempts).toBe(1);
+        expect(world.store.sessions[0]?.endedAt).toBeNull();
+        if (reason === 'revoke after End') world.app.ownerSessionConnections!.closeSession('session-ios-1');
+        if (reason === 'close deadline') clock.advance(PROPOSED_LIVE_BOUNDS.closeMs);
+      }
+      await until(() => world.logs.some(record => record.msg === 'voice.live_entry.ended'), 'original grant ended');
+      expect(await readBookingAnswers(world)).toEqual([]);
+    } finally {
+      world.foundry.release('before-final');
+      gate.resolve();
+    }
+    if (deliberate) await until(() => !!world.store.sessions[0]?.endedAt, 'answer drain ended');
+    const retry = reason === 'end' || reason === 'hangup';
+    expect(await readBookingAnswers(world)).toHaveLength(retry ? 1 : 0);
+    expect(attempts).toBe(retry ? 2 : deliberate ? 1 : 0);
+    expect(posts()).toBe(2);
+  }, 90_000,
+);
 
 for (const mode of ['spoken', 'typed'] as const) it.each(['socket', 'replacement', 'revocation', 'deadline', 'stop'] as const)(
   mode + ' booking with expired authority never starts another save (%s)', async reason => {

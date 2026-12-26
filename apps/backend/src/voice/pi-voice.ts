@@ -220,6 +220,8 @@ export interface PiVoiceTurns {
    * nothing and answers `failed` with no tool run, and a second turn of a message that already started one is still allowed.
    */
   run(turn: PiVoiceTurn): Promise<PiVoiceTurnResult>;
+  /** Snapshot only for the exact authorized job. No interaction with the model or the speaker. */
+  bookingAtEnd(messageId: string, delegationId: string): string | undefined;
   /** Stops the turn started for that delegation and says nothing more, or every turn in flight when none is named. */
   cancel(delegationId?: string): void;
   /**
@@ -359,7 +361,9 @@ type CorrectionLane = ReturnType<typeof createCorrectionLane>;
 export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
   const now = options.now ?? (() => performance.now());
   const deadlineMs = options.deadlineMs ?? PI_VOICE_TURN_DEADLINE_MS;
-  const inFlight = new Map<AbortController, { delegationId: string | undefined; speaks: boolean; lane: CorrectionLane }>();
+  const inFlight = new Map<AbortController, {
+    delegationId: string | undefined; speaks: boolean; lane: CorrectionLane; booking?: () => string | undefined;
+  }>();
   const identity = originIdentity(randomBytes(32));
   // Every admitted correction of this connection by its message id, so a resend gets the same answer after its turn is gone.
   const admitted = new Map<string, Correction>();
@@ -463,6 +467,12 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
             : {}),
           onVisualAnswer() { visualShown = true; },
           onEffects(possible) { effectsPossible = possible; },
+          ...(turn.delegationId !== undefined ? {
+            onBookingRecovery(read: () => string | undefined) {
+              const active = inFlight.get(controller);
+              if (active) active.booking = read;
+            },
+          } : {}),
           onTurnDeadline(text) {
             if (timeoutSpoken || options.signal.aborted || controller.signal.aborted) return;
             timeoutSpoken = true;
@@ -590,6 +600,14 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     },
     run(turn) {
       return launch(turn, false);
+    },
+    bookingAtEnd(messageId, delegationId) {
+      for (const [controller, active] of inFlight) {
+        if (!controller.signal.aborted && active.lane.messageId === messageId && active.delegationId === delegationId) {
+          return active.booking?.();
+        }
+      }
+      return undefined;
     },
     cancel(delegationId) {
       for (const [controller, entry] of [...inFlight]) {
