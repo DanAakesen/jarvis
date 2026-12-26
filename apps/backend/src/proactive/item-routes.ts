@@ -6,7 +6,7 @@ import type { Item } from './types.js';
 /** The same finding opens from native Inbox, a notification or the activity feed. */
 export function registerItemRoutes<Logger extends FastifyBaseLogger>(
   app: FastifyInstance<Server, IncomingMessage, ServerResponse, Logger>,
-  readItem: (owner: string, id: string) => Promise<Item | undefined>,
+  readItem?: (owner: string, id: string) => Promise<Item | undefined>,
 ): void {
   app.post<{ Params: { id: string } }>('/proactive/items/:id/conversation', async (request, reply) => {
     const owner = request.principal?.objectId;
@@ -19,6 +19,7 @@ export function registerItemRoutes<Logger extends FastifyBaseLogger>(
     return reply.code(204).send();
   });
 
+  if (!readItem) return;
   app.get<{ Params: { id: string } }>('/proactive/items/:id', async (request, reply) => {
     const owner = request.principal?.objectId;
     if (!owner) return reply.code(401).send({ error: 'Unauthorized' });
