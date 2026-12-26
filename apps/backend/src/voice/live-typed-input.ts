@@ -123,8 +123,8 @@ import { whenAborted } from './tool-policy.js';
  *     nothing here infers, fills in or redirects it, and a malformed one is `invalid` (or closes the socket while that id's save is
  *     pending). A retry of a known id is the same press unless its text differs or it names a join the first send did not carry
  *     (`conflict`, or a close while pending); one that names no join asserts nothing. A retry never saves or runs again. A joined press
- *     has no typed answer of its own, so its reply is stored as an ordinary message (`LiveTypedStoredReply.joins`). Until a consumer
- *     exists a typed correction is simply a new, independent QUEUED typed turn (T14), which is why the gate is off and not advertised.
+ *     has already reached its named lookup. Only that lookup owns the answer. Never run or speak the correction separately,
+ *     or mark it undispatched. Without the capability, ordinary typed messages remain independent turns (T14).
  *  T18 `persist` may refuse (`{ refused }`) a turn it did not store: a conflicting id, a correction the store will not join (an
  *     answered, unknown or foreign press), or storage that cannot take it. The receipt is `rejected` (`conflict` or `unavailable`), the
  *     id is forgotten so the same id without `joins` is an ordinary press, the call stays open and nothing runs. This is the relay's
@@ -804,16 +804,22 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
     const existing = owned || ran.has(messageId);
     turn.save = existing ? 'existing' : 'new';
     if (existing) turn.sent?.replayed();
+    // T17: only a consumer that already took the correction can resolve this join. Its root owns the answer.
+    // Claim the message before reporting acceptance, including when the socket closed while it was being taken.
+    if (!existing && turn.joins !== undefined) {
+      ran.add(messageId);
+      settle(turn);
+    }
     if (!socketOpen) {
       turn.receipt = 'withheld';
       unreceipted += 1;
       // Only the press's first writer can say nothing was dispatched, and only because the call ended before the turn was handed over.
-      if (!existing) reportUndispatched(turn, messageId);
+      if (!existing && turn.joins === undefined) reportUndispatched(turn, messageId);
       return;
     }
     turn.receipt = 'sent';
     send({ type: 'jarvis.voice.input_text.receipt', clientMessageId: turn.rawId, status: 'accepted', messageId }, turn.epoch, turn.grantId);
-    if (existing) return;
+    if (existing || turn.joins !== undefined) return;
     // Saved while no call was live: asked now it would run unlisted, where Stop cannot reach it, so it is not asked and Dan is told.
     if (answered && answered.epoch() === undefined) {
       turn.reply = 'abandoned';
@@ -1249,6 +1255,8 @@ export function createLiveTypedWorkspace(options: {
 
   return {
     persist: inner => turn => {
+      // A joined press never starts an independent Windows turn or Stop decision.
+      if (turn.joins !== undefined) return inner(turn);
       const origin = options.origin();
       const expectedMotion = origin && options.request ? scrollMotionAtCue(options.request, origin) : undefined;
       sends.set(turn.clientMessageId, { ...(origin ? { origin } : {}), ...(expectedMotion !== undefined ? { expectedMotion } : {}) });
