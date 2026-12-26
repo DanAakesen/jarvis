@@ -79,6 +79,11 @@ export interface ProactiveOutreachHistoryEntry {
 }
 
 export interface ConversationToolCall {
+  readonly activityId?: string;
+  readonly startedAt?: number;
+  readonly endedAt?: number;
+  readonly itemNames?: string[];
+  readonly incomplete?: true;
   readonly id: string;
   readonly tool: string;
   readonly outcome: 'ok' | 'refused' | 'error';

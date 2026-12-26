@@ -22,8 +22,17 @@ export interface HealthMcpAuditRecord {
   readonly outcome: ToolCallOutcome;
 }
 
+/** Kept on the owner's conversation, never in the tool audit or diagnostic logs. */
+export interface WorkEvidence {
+  readonly activityId: string;
+  readonly startedAt: number;
+  readonly endedAt: number;
+  readonly itemNames?: string[];
+  readonly incomplete?: true;
+}
+
 export interface ToolCallStore {
-  record(call: ToolCallRecord): Promise<void>;
+  record(call: ToolCallRecord, work?: WorkEvidence): Promise<void>;
   recordHealthMcp?(call: HealthMcpAuditRecord): Promise<void>;
 }
 

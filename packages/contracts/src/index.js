@@ -2537,7 +2537,11 @@ export function isJarvisActivityEvent(value) {
   return value.type === 'tool-call-started'
     ? Object.keys(value).every((key) => ['type', 'activityId', 'source', 'toolName', 'messageId'].includes(key))
     : Object.keys(value).every((key) =>
-      ['type', 'activityId', 'source', 'toolName', 'outcome', 'messageId', 'status', 'outcomeUnknown'].includes(key)) &&
+      ['type', 'activityId', 'source', 'toolName', 'outcome', 'messageId', 'status', 'outcomeUnknown', 'itemNames', 'incomplete'].includes(key)) &&
+      (value.incomplete === undefined || (value.incomplete === true && value.messageId !== undefined && value.outcome === 'ok')) &&
+      (value.itemNames === undefined || (value.messageId !== undefined && (value.outcome === 'ok' || value.status === 'partial') &&
+        Array.isArray(value.itemNames) && value.itemNames.length >= 1 && value.itemNames.length <= 3 &&
+        value.itemNames.every(name => boundedString(name, 100, 1) && name.trim() === name && !/\p{Cc}/u.test(name)))) &&
       (value.outcomeUnknown === undefined || (value.outcome !== 'refused' && value.outcomeUnknown === true &&
         (value.status === undefined || value.status === 'partial'))) &&
       ['ok', 'refused', 'error'].includes(value.outcome) &&
