@@ -1669,6 +1669,7 @@ function registerVoiceRoute(
         nextEventSequence: 0,
       };
       pendingBriefing = undefined;
+      if (!windowsOrigin) iphoneVision?.beginScreenTurn(group.id);
       currentInput = group;
       latestInput = group;
       if (providerItemId) inputByProviderItemId.set(providerItemId, group);
@@ -1678,9 +1679,11 @@ function registerVoiceRoute(
     const sendInputCompletion = (group: InputGroup) => {
       if (group.completedSent || !group.transcriptionFinalized || group.transcriptionFailed || !group.text.trim()) return;
       group.completedSent = true;
+      const shareId = iphoneVision?.screenShareForTurn(group.id);
       sendClient({
         type: 'jarvis.voice.input_transcript.completed',
         itemId: group.id,
+        ...(shareId ? { shareId } : {}),
         transcript: group.text,
       });
     };
@@ -3254,6 +3257,7 @@ function registerVoiceRoute(
           sendClient({
             type: 'jarvis.session.ready',
             windowsVision: true,
+            ...(iphoneVision && resolvedVoiceSettings.scope === 'iphone' && !optedIn ? { screenShareState: true } : {}),
             ...(optedIn ? { homeBriefingVersion: 1 } : { windowsVoiceContextUpdates: true, callSettingsReconnect: true }),
             ...(windowsControlTimingEnabled ? { timingVersion: WINDOWS_VOICE_CONTROL_TIMING_VERSION } : {}),
             sessionId,

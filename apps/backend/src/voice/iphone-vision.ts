@@ -169,6 +169,12 @@ interface PendingTurn {
   readonly finish: (outcome: PendingTurnOutcome) => void;
 }
 
+interface ScreenTurn {
+  readonly sessionId: string;
+  result?: VisualContext | 'unavailable';
+  wake?: () => void;
+}
+
 function validId(value: unknown): string | undefined {
   return typeof value === 'string' && VALID_ID_PATTERN.test(value) ? value : undefined;
 }
@@ -203,12 +209,99 @@ export class IphoneVoiceVision {
   private pendingTurn: PendingTurn | undefined;
   private readonly turnFrames = new Map<string, ParsedScreenContext>();
   private readonly unavailableTurns = new Set<string>();
+  private screenShareId: string | undefined;
+  // Only spoken turns begun under this broadcast can receive its result. A new broadcast
+  // cannot answer an older question, even if its transcript arrives after the switch.
+  private readonly screenTurns = new Map<string, ScreenTurn>();
 
   constructor(private readonly options: IphoneVoiceVisionOptions) {
     this.wallNow = options.wallNow ?? Date.now;
   }
 
+  beginScreenTurn(itemId: string): void {
+    const sessionId = this.options.getSessionId();
+    if (!sessionId || !this.screenShareId || this.closed || this.screenTurns.has(itemId)) return;
+    if (this.screenTurns.size >= MAX_BUFFERED_TURN_FRAMES) {
+      const oldest = this.screenTurns.keys().next().value;
+      if (oldest !== undefined) this.dropScreenTurn(oldest);
+    }
+    this.screenTurns.set(itemId, { sessionId });
+  }
+
+  screenShareForTurn(itemId: string): string | undefined {
+    const turn = this.screenTurns.get(itemId);
+    return turn && turn.sessionId === this.options.getSessionId() ? this.screenShareId : undefined;
+  }
+
+  private dropScreenTurn(itemId: string): void {
+    const turn = this.screenTurns.get(itemId);
+    this.screenTurns.delete(itemId);
+    turn?.wake?.();
+  }
+
+  /** Wait alongside preparation. A ready result stays revocable until the synchronous handoff to PI. */
+  prepareScreenTurn(itemId: string, signal: AbortSignal) {
+    const turn = this.screenTurns.get(itemId);
+    if (!turn || turn.wake) return undefined;
+    const cancel = () => {
+      if (this.screenTurns.get(itemId) === turn) this.dropScreenTurn(itemId);
+    };
+    if (signal.aborted || !this.screenShareForTurn(itemId)) {
+      cancel();
+      return undefined;
+    }
+    const ready = new Promise<void>(resolve => {
+      if (turn.result) return resolve();
+      const timer = this.options.clock.setTimeout(cancel, CAPTURE_TIMEOUT_MS);
+      signal.addEventListener('abort', cancel, { once: true });
+      turn.wake = () => {
+        delete turn.wake;
+        this.options.clock.clearTimeout(timer);
+        signal.removeEventListener('abort', cancel);
+        resolve();
+      };
+    });
+    const take = (): VisualContext | undefined => {
+      if (this.screenTurns.get(itemId) !== turn) return undefined;
+      cancel();
+      if (signal.aborted || turn.sessionId !== this.options.getSessionId()) return undefined;
+      if (turn.result === 'unavailable') return this.unavailableContext('screen');
+      if (turn.result) this.sendAccepted(itemId);
+      return turn.result;
+    };
+    return { ready, take, cancel };
+  }
+
   receive(event: Record<string, unknown>): boolean {
+    if (event.type === 'jarvis.screen.state') {
+      const shareId = validId(event.shareId);
+      if (shareId !== this.screenShareId) {
+        for (const id of this.screenTurns.keys()) this.dropScreenTurn(id);
+      }
+      this.screenShareId = this.closed ? undefined : shareId;
+      return true;
+    }
+    if ((event.type === 'jarvis.screen.context' && event.source === 'screen') ||
+        (event.type === 'jarvis.screen.context.unavailable' && event.shareId !== undefined)) {
+      const itemId = validId(event.itemId);
+      // Older phones sent a description without an item id. It is never a standalone photo.
+      if (!isTurnScopedItemId(itemId) || !event.shareId || event.shareId !== this.screenShareForTurn(itemId)) return true;
+      const turn = this.screenTurns.get(itemId);
+      if (!turn || turn.result) return true;
+      if (event.type === 'jarvis.screen.context.unavailable') {
+        turn.result = 'unavailable';
+      } else {
+        const frame = this.parseScreenContext(event, itemId);
+        if (!frame?.description || frame.frameId) {
+          this.sendUnavailable(itemId, 'vision_failed');
+          turn.result = 'unavailable';
+        } else {
+          turn.result = { source: 'screen', description: frame.description, capturedAt: frame.capturedAt };
+        }
+      }
+      turn.wake?.();
+      return true;
+    }
     if (event.type === 'jarvis.camera.state') {
       if (typeof event.on !== 'boolean') return false;
       this.cameraOn = event.on && !this.closed;
@@ -220,6 +313,7 @@ export class IphoneVoiceVision {
 
     if (event.type === 'jarvis.screen.context.unavailable') {
       const itemId = validId(event.itemId);
+      if (itemId && this.screenTurns.has(itemId) && !this.cameraOn) return true;
       if (itemId && this.pendingTurn?.itemId === itemId) {
         this.pendingTurn.finish({ kind: 'unavailable' });
       } else if (isTurnScopedItemId(itemId)) {
@@ -303,6 +397,8 @@ export class IphoneVoiceVision {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.screenShareId = undefined;
+    for (const id of this.screenTurns.keys()) this.dropScreenTurn(id);
     this.cameraOn = false;
     this.pendingPhoto?.controller?.abort();
     this.pendingPhoto = undefined;
