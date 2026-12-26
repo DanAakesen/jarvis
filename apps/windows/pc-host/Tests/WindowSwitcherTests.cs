@@ -2605,12 +2605,16 @@ public sealed partial class WindowSwitcherTests
         public bool DuplicateLabels { get; init; }
         public bool Dense { get; init; }
         public bool Selection { get; set; }
-        public bool HasSelection() => Selection;
+        // Where the written field sits, for the tests that run the real provider's Notepad rule.
+        internal FieldPlace? Field { get; set; }
+        public bool HasSelection() => Selection && Field?.IsFileNameBox != true;
         public string CurrentText { get; set; } = "";
         public bool HasExactValue(UiAutomationControl control, string expectedHash) =>
             !Selection && HashOf(CurrentText) == expectedHash;
         public bool ExistingText { get; set; }
-        public bool HoldsText(UiAutomationControl control) => ExistingText || Selection;
+        public bool HoldsText(UiAutomationControl control) => Field is { } field
+            ? WindowsUiAutomationProvider.HoldsPlainText(CurrentText, () => field)
+            : ExistingText || Selection;
         public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false)
         {
             using var picture = new Bitmap(400, 300);
@@ -2663,6 +2667,44 @@ public sealed partial class WindowSwitcherTests
 
     private static string HashOf(string value) => Convert.ToHexString(
         System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
+
+    // A file dialog preselects its name box. Dan's document in a plain Edit, another field of a dialog and a
+    // look-alike that no window of Notepad owns stay protected.
+    [Theory]
+    [InlineData("Untitled", "FileNameControlHost", "#32770", 70u, true)]
+    [InlineData("*.txt", "FileNameControlHost", "#32770", 70u, true)]
+    [InlineData("Dan's text", "", "Notepad", 0u, false)]
+    [InlineData("Dan's text", "", "#32770", 70u, false)]
+    [InlineData("*.txt", "FileNameControlHost", "#32770", 0u, false)]
+    [InlineData("*.txt", "FileNameControlHost", "#32770", 80u, false)]
+    public async Task Notepad_OnlyTheNameBoxOfAnOwnedFileDialogIsReplaced(
+        string value, string container, string windowClass, uint ownerProcess, bool allowed)
+    {
+        _desktop.Foreground = _desktop.Add(7, "Notes", "notepad", processId: 70);
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++)
+        {
+            Application = "notepad", CurrentText = value, Selection = true,
+            Field = new FieldPlace(container, windowClass, 70, ownerProcess),
+        };
+        var keyboard = new WindowsKeyboardProvider(() => _desktop.Foreground, h => _desktop.Describe(h)?.Identity,
+            () => false, events => { sent++; return (uint)events.Length; });
+        var executor = new WindowsCommandExecutor(new KeyboardExecutor(keyboard), null, _desktop, uiAutomation: input);
+        Task<object> Run(string command, object args) => executor.ExecuteAsync(
+            new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(args)), CancellationToken.None);
+        foreach (var action in new[] { "type", "type_focused" })
+        {
+            var snapshotId = JsonSerializer.SerializeToElement(await Run("uia_snapshot", new { }))
+                .GetProperty("SnapshotId").GetString();
+            object request = action == "type"
+                ? new { snapshotId, action, elementIndex = 0, text = "report.txt", confirmed = false }
+                : new { snapshotId, action, text = "report.txt" };
+            if (allowed) await Run("uia_act", request);
+            else Assert.Equal("has_text",
+                (await Assert.ThrowsAsync<UiAutomationRefusedException>(() => Run("uia_act", request))).Code);
+        }
+        Assert.Equal(allowed ? 2 : 0, sent);
+    }
 
     [Theory]
     [InlineData(true, false)]

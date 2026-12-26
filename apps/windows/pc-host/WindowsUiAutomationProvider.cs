@@ -1,10 +1,19 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows.Automation;
 using System.Windows.Automation.Text;
 using Jarvis.PcHost.Core;
 
 namespace Jarvis.PcHost;
+
+// Where an edit field sits, in identifiers Windows does not translate.
+internal sealed record FieldPlace(string ContainerId, string WindowClass, uint ProcessId, uint OwnerProcessId)
+{
+    // The name box of a file dialog the app owns. It is prefilled to be replaced and holds none of the user's text.
+    public bool IsFileNameBox => ContainerId == "FileNameControlHost" && WindowClass == "#32770" &&
+        ProcessId != 0 && OwnerProcessId == ProcessId;
+}
 
 public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
 {
@@ -240,7 +249,8 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         try
         {
             var focused = AutomationElement.FocusedElement;
-            return focused is null || !HasCaret(focused);
+            // A file dialog preselects its name box so that typing replaces it.
+            return focused is null || (!HasCaret(focused) && PlaceOf(focused)?.IsFileNameBox != true);
         }
         catch (Exception ex) when (ex is InvalidOperationException or ElementNotAvailableException or COMException)
         {
@@ -283,8 +293,33 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         // SetValue replaces the entire value of a plain Edit too. Its line breaks are real text.
         if (type == ControlType.Edit)
             return !element.TryGetCurrentPattern(ValuePattern.Pattern, out var value) ||
-                ((ValuePattern)value).Current.Value.Length != 0;
+                HoldsPlainText(((ValuePattern)value).Current.Value, () => PlaceOf(element));
         return type == ControlType.Document && !IsEmptyEditor(element);
+    }
+
+    internal static bool HoldsPlainText(string value, Func<FieldPlace?> place) =>
+        value.Length != 0 && place()?.IsFileNameBox != true;
+
+    // Null when the place cannot be read, which leaves the field protected.
+    private static FieldPlace? PlaceOf(AutomationElement element)
+    {
+        try
+        {
+            var current = element.Current;
+            if (current.ControlType != ControlType.Edit) return null;
+            var window = GetAncestor(current.NativeWindowHandle, 2 /* GA_ROOT */);
+            if (window == IntPtr.Zero || Walker.GetParent(element) is not { } container) return null;
+            var className = new StringBuilder(64);
+            _ = GetClassName(window, className, className.Capacity);
+            var owner = GetWindow(window, 4 /* GW_OWNER */);
+            return new FieldPlace(container.Current.AutomationId, className.ToString(),
+                WindowsCommandExecutor.Identify(window)?.ProcessId ?? 0,
+                WindowsCommandExecutor.Identify(owner)?.ProcessId ?? 0);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ElementNotAvailableException or COMException)
+        {
+            return null;
+        }
     }
 
     private static bool IsEmptyEditor(AutomationElement element)
@@ -388,4 +423,13 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr handle, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr handle, uint command);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr handle, StringBuilder name, int maxCount);
 }
