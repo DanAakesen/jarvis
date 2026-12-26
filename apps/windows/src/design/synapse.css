@@ -1,0 +1,945 @@
+/* Synapse: the full Chat's three columns. Sources on the left, the conversation around the orb in the middle, actions and
+   results on the right. ChatView sets the column widths and the orb's place as --syn-* variables; colours, radii and
+   motion otherwise come from the shared tokens. The source colours are the only values of its own. */
+
+.jv.jv-chat.is-synapse {
+  --syn-glass: color-mix(in srgb, var(--surface-raised) calc((1 - var(--jv-glass) * 0.62) * 100%), transparent);
+  --syn-frost: blur(calc(var(--jv-frost) * var(--blur-frost))) saturate(1.2);
+  --syn-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --syn-c-notes: #f29a3a;
+  --syn-c-calendar: #3f7df0;
+  --syn-c-mail: #78c7fd;
+  --syn-c-memory: #f1e9dc;
+  --syn-c-tasks: #66927a;
+  --syn-c-health: #8ef577;
+  --syn-c-code: #b74b21;
+}
+
+html[data-theme="light"] .jv.jv-chat.is-synapse {
+  --syn-c-notes: #d86916;
+  --syn-c-calendar: #112182;
+  --syn-c-mail: #028ef0;
+  --syn-c-memory: #141110;
+  --syn-c-tasks: #638779;
+  --syn-c-health: #0e6303;
+  --syn-c-code: #621107;
+}
+
+html[data-transparency="solid"] .jv.jv-chat.is-synapse {
+  --syn-glass: var(--surface-raised);
+  --syn-frost: none;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .jv.jv-chat.is-synapse {
+    --syn-glass: var(--surface-raised);
+    --syn-frost: none;
+  }
+}
+
+/* Header ---------------------------------------------------------------------------------------- */
+.jv.jv-chat.is-synapse > .jv-pagehead {
+  position: relative;
+  z-index: 6;
+  flex: none;
+  box-sizing: border-box;
+  height: 52px;
+  align-items: center;
+  gap: 10px;
+  padding: 0 108px 0 14px;
+}
+
+.jv.jv-chat.is-synapse > .jv-pagehead:has(.jv-ic-history__list) {
+  z-index: 9;
+}
+
+.jv.jv-chat.is-synapse > .jv-pagehead h1 {
+  font-size: 22px;
+  line-height: 28px;
+  font-weight: 560;
+  letter-spacing: -0.02em;
+}
+
+.jv.jv-chat.is-synapse > .jv-pagehead .jv-chatsearch {
+  flex: none;
+  width: clamp(150px, 18cqw, 240px);
+}
+
+.jv .jv-syn-tray {
+  display: flex;
+  flex: 0 1 auto;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  padding: 1px;
+  scrollbar-width: none;
+}
+
+.jv .jv-syn-chip {
+  appearance: none;
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 72px;
+  max-width: 200px;
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--jv-r-control);
+  background: var(--fill-control);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--ink-muted);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.jv .jv-syn-chip svg {
+  flex: none;
+}
+
+.jv .jv-syn-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.jv .jv-syn-chip:hover {
+  background: var(--fill-selected);
+  color: var(--ink);
+}
+
+.jv .jv-syn-chip:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.jv .jv-syn-toggle[aria-expanded="true"] {
+  background: var(--fill-selected);
+  color: var(--ink);
+}
+
+.jv.jv-chat.is-synapse > .voice-context {
+  position: absolute;
+  top: 52px;
+  left: var(--syn-lw, 0px);
+  right: var(--syn-rw, 0px);
+  z-index: 5;
+  justify-content: center;
+  padding: 0 16px;
+}
+
+/* Conversation: older turns fade under the orb and come back when the reader scrolls up ---------- */
+.jv.jv-chat.is-synapse .jv-chatscroll {
+  --syn-foot: 130px;
+  position: relative;
+  z-index: 2;
+  margin: 0 var(--syn-rw, 0px) 0 var(--syn-lw, 0px);
+  padding: 4px 16px 150px;
+  /* Chat holds its own position, following or reading back. Browser anchoring would move a follower as late text lands, which reads as scrolling away. */
+  overflow-anchor: none;
+  /* The scrollbar keeps its room on both sides and only its colour changes, so reading back never re-wraps the thread. */
+  scrollbar-width: thin;
+  scrollbar-gutter: stable both-edges;
+  scrollbar-color: transparent transparent;
+  -webkit-mask-image: linear-gradient(to bottom, transparent, rgb(0 0 0 / 0.1) var(--syn-fa, 30px), rgb(0 0 0 / 0.22) var(--syn-fb, 90px), rgb(0 0 0 / 0.44) var(--syn-fm, 160px), black var(--syn-fc, 220px), black calc(100% - var(--syn-foot)), transparent calc(100% - 48px));
+  mask-image: linear-gradient(to bottom, transparent, rgb(0 0 0 / 0.1) var(--syn-fa, 30px), rgb(0 0 0 / 0.22) var(--syn-fb, 90px), rgb(0 0 0 / 0.44) var(--syn-fm, 160px), black var(--syn-fc, 220px), black calc(100% - var(--syn-foot)), transparent calc(100% - 48px));
+}
+
+.jv.jv-chat.is-synapse[data-reading="true"] .jv-chatscroll {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, black 22px, black calc(100% - var(--syn-foot)), transparent calc(100% - 48px));
+  mask-image: linear-gradient(to bottom, transparent, black 22px, black calc(100% - var(--syn-foot)), transparent calc(100% - 48px));
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+.jv.jv-chat.is-synapse .jv-chatscroll[data-over-orb] {
+  cursor: pointer;
+}
+
+/* Room for the voice band above the composer; the second class outranks the shared voicing padding. */
+.jv.jv-chat.is-synapse.is-voicing .jv-chatscroll {
+  --syn-foot: 182px;
+  padding-bottom: 198px;
+}
+
+.jv.jv-chat.is-synapse .jv-thread {
+  width: 100%;
+  max-width: var(--syn-chat, 760px);
+  margin: 0 auto;
+  justify-content: flex-end;
+  gap: 12px;
+  font-size: 14px;
+  line-height: 22px;
+}
+
+.jv.jv-chat.is-synapse .jv-turn {
+  gap: 6px;
+}
+
+.jv.jv-chat.is-synapse .jv-turn.is-user {
+  margin-top: 8px;
+}
+
+.jv.jv-chat.is-synapse .jv-turn.is-user:first-child {
+  margin-top: 0;
+}
+
+.jv.jv-chat.is-synapse .jv-bubble {
+  max-width: 86%;
+  padding: 7px 11px;
+  border-radius: 12px;
+  background: var(--fill-selected);
+  color: var(--ink);
+  font-size: 13.5px;
+  line-height: 19px;
+  user-select: text;
+}
+
+.jv.jv-chat.is-synapse .jv-reply {
+  max-width: 100%;
+  gap: 6px;
+}
+
+.jv.jv-chat.is-synapse .jv-reply-head {
+  gap: 8px;
+  min-height: 22px;
+  font-size: 12.5px;
+}
+
+/* Time and Copy stay readable beside the name, inside the reading column. */
+.jv.jv-chat.is-synapse .jv-reply-head .jv-reply-meta {
+  opacity: 1;
+  margin-left: 0;
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+
+.jv.jv-chat.is-synapse .jv-reply .jarvis-markdown {
+  max-width: 100%;
+  font-size: 14px;
+  line-height: 22px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  text-shadow: 0 0 6px var(--page), 0 0 14px var(--page);
+  user-select: text;
+}
+
+.jv.jv-chat.is-synapse .jv-reply .jarvis-markdown :is(pre, table, .md-table, figure) {
+  text-shadow: none;
+}
+
+.jv.jv-chat.is-synapse .jv-reply .jarvis-markdown > p:first-child {
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.jv.jv-chat.is-synapse .jv-reply .jarvis-markdown > p {
+  margin: 0 0 0.65em;
+}
+
+.jv.jv-chat.is-synapse .jv-reply .jarvis-markdown > p.jv-lead {
+  margin-bottom: 0.45em;
+  font-size: 14px;
+  line-height: 22px;
+  font-weight: 560;
+  color: var(--ink);
+}
+
+.jv.jv-chat.is-synapse .jv-reply .jarvis-markdown > p.jv-lead .jv-lead__b,
+.jv.jv-chat.is-synapse .jv-reply .jarvis-markdown a {
+  color: var(--accent-ink);
+}
+
+.jv.jv-chat.is-synapse .jv-reply .jarvis-markdown a {
+  text-decoration-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  text-underline-offset: 0.2em;
+}
+
+.jv.jv-chat.is-synapse .jv-reply .jarvis-markdown :is(h1, h2, h3, h4) {
+  margin: 1em 0 0.35em;
+  color: var(--ink);
+  font-size: 1.08em;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.jv.jv-chat.is-synapse .jv-ic-insights {
+  max-width: 100%;
+  margin: 2px 0;
+}
+
+.jv .jv-syn-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Composer: centred in the middle column; the frost sits on a layer behind it so its menu can frost too. */
+.jv.jv-chat.is-synapse > .jv-dock {
+  --jv-r-surface: 26px;
+  left: calc(var(--syn-lw, 0px) + (100% - var(--syn-lw, 0px) - var(--syn-rw, 0px)) / 2);
+  width: min(760px, calc(100% - var(--syn-lw, 0px) - var(--syn-rw, 0px) - 32px));
+  min-width: min(340px, calc(100% - 32px));
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--line-strong));
+  border-radius: 26px;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  transition: border-color 0.2s ease, left 0.3s var(--syn-ease), width 0.3s var(--syn-ease), bottom var(--jv-slow, 0.3s) var(--jv-ease, ease);
+}
+
+.jv.jv-chat.is-synapse > .jv-dock::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  -webkit-backdrop-filter: var(--syn-frost);
+  backdrop-filter: var(--syn-frost);
+}
+
+.jv.jv-chat.is-synapse > .jv-dock.is-focus {
+  border-color: color-mix(in srgb, var(--accent) 58%, var(--line-strong));
+}
+
+/* The large orb stands in for the voice band's small one. */
+.jv.jv-chat.is-synapse .jv-dock > .jv-ic-voice:not(.is-browser) .jv-ic-voice__orb {
+  display: none;
+}
+
+.jv.jv-chat.is-synapse .jv-dock > .jv-ic-voice:not(.is-browser) .jv-ic-voice__words {
+  align-items: center;
+  text-align: center;
+}
+
+/* Orb ------------------------------------------------------------------------------------------- */
+.jv .jv-syn-orb {
+  --syn-scale: 1;
+  position: absolute;
+  z-index: 1;
+  top: var(--syn-cy, 36%);
+  left: calc(var(--syn-lw, 0px) + (100% - var(--syn-lw, 0px) - var(--syn-rw, 0px)) / 2);
+  width: var(--syn-orb, 280px);
+  height: var(--syn-orb, 280px);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  transition: opacity 0.3s, left 0.3s var(--syn-ease);
+}
+
+.jv .jv-syn-orb[data-activity="listening"] { --syn-scale: 1.1; }
+.jv .jv-syn-orb[data-activity="thinking"] { --syn-scale: 1.08; }
+.jv .jv-syn-orb[data-activity="tool"] { --syn-scale: 1.17; }
+.jv .jv-syn-orb[data-activity="speaking"] { --syn-scale: 1.08; }
+.jv .jv-syn-orb[data-voice="true"][data-activity="idle"] { --syn-scale: 1.05; }
+
+.jv .jv-syn-orb[data-reading="true"][data-activity] {
+  --syn-scale: 0.64;
+  opacity: 0.55;
+}
+
+.jv .jv-syn-orb__button {
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.jv .jv-syn-orb[data-reading="true"] .jv-syn-orb__button {
+  pointer-events: none;
+}
+
+.jv .jv-syn-orb__button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -12%;
+}
+
+.jv .jv-syn-orb__box {
+  display: block;
+  width: 100%;
+  height: 100%;
+  transform: scale(var(--syn-scale));
+  transition: transform 0.6s var(--syn-ease);
+}
+
+.jv .jv-syn-orb__box .orb-canvas,
+.jv .jv-syn-orb__box canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.jv .jv-syn-wires {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  color: var(--accent);
+  outline: 0 none var(--line-strong);
+}
+
+/* Sources --------------------------------------------------------------------------------------- */
+.jv .jv-syn-mods {
+  position: absolute;
+  top: 52px;
+  /* The share preview docks at the foot of this column and says how much room it takes. */
+  bottom: calc(10px + var(--syn-preview, 0px));
+  left: 10px;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  justify-content: safe center;
+  gap: 4px;
+  width: calc(var(--syn-lw, 0px) - 10px);
+  overflow: hidden auto;
+  scrollbar-width: none;
+}
+
+.jv .jv-syn-mod {
+  --mc: var(--accent);
+  flex: none;
+  margin-right: 8px;
+  padding: 0 10px;
+  border-radius: 9px;
+  background: var(--syn-glass);
+  -webkit-backdrop-filter: var(--syn-frost);
+  backdrop-filter: var(--syn-frost);
+  box-shadow: inset 0 0 0 1px var(--line);
+  /* Read by the wires; never drawn. */
+  outline: 0 none var(--mc);
+  transition: box-shadow 0.2s, background-color 0.2s, opacity 0.3s;
+}
+
+.jv .jv-syn-mod[data-source="calendar"] { --mc: var(--syn-c-calendar); }
+.jv .jv-syn-mod[data-source="mail"] { --mc: var(--syn-c-mail); }
+.jv .jv-syn-mod[data-source="notes"] { --mc: var(--syn-c-notes); }
+.jv .jv-syn-mod[data-source="memory"] { --mc: var(--syn-c-memory); }
+.jv .jv-syn-mod[data-source="tasks"] { --mc: var(--syn-c-tasks); }
+.jv .jv-syn-mod[data-source="health"] { --mc: var(--syn-c-health); }
+.jv .jv-syn-mod[data-source="github"] { --mc: var(--syn-c-code); }
+.jv .jv-syn-mod[data-source="web"] { --mc: var(--accent-2); }
+
+.jv .jv-syn-mod__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 29px;
+  color: var(--ink-muted);
+}
+
+.jv .jv-syn-mod__head svg {
+  flex: none;
+}
+
+.jv .jv-syn-mod__head b {
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.jv .jv-syn-mod__status {
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--ink-faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jv .jv-syn-mod__body {
+  padding: 0 0 7px;
+  animation: jv-syn-rise 0.35s var(--syn-ease) both;
+}
+
+.jv .jv-syn-mod__body p {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  font-size: 11.5px;
+  line-height: 15px;
+  overflow-wrap: anywhere;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.jv .jv-syn-mod__body p + p {
+  margin-top: 2px;
+  color: var(--ink-muted);
+}
+
+/* Named items read alike; only the status line under a picture is muted. */
+.jv .jv-syn-mod__body p.jv-syn-item {
+  color: var(--ink);
+  -webkit-line-clamp: 1;
+}
+
+.jv .jv-syn-mod__body code {
+  display: block;
+  overflow: hidden;
+  color: var(--ink-faint);
+  font: 10.5px/15px var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jv .jv-syn-mod[data-on="true"] {
+  background: color-mix(in srgb, var(--mc) 14%, var(--syn-glass));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mc) 60%, transparent);
+}
+
+.jv .jv-syn-mod[data-on="true"] .jv-syn-mod__head {
+  color: var(--ink);
+}
+
+.jv .jv-syn-mod[data-run="true"] {
+  box-shadow: inset 0 0 0 1.5px var(--mc);
+}
+
+.jv .jv-syn-mod[data-mini] .jv-syn-mod__body {
+  display: none;
+}
+
+/* Rows fade one by one: opacity on the column would switch the frost off. */
+.jv.jv-chat.is-synapse[data-reading="true"] .jv-syn-mod[data-on="false"] {
+  opacity: 0.55;
+}
+
+.jv.jv-chat.is-synapse[data-short] .jv-syn-mods {
+  gap: 3px;
+}
+
+.jv.jv-chat.is-synapse[data-short] .jv-syn-mod__head {
+  height: 26px;
+}
+
+.jv.jv-chat.is-synapse[data-short] .jv-syn-mod__body p {
+  -webkit-line-clamp: 1;
+}
+
+/* Actions and results --------------------------------------------------------------------------- */
+.jv .jv-syn-acts {
+  position: absolute;
+  top: 52px;
+  right: 12px;
+  bottom: 12px;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: calc(var(--syn-rw, 0px) - 20px);
+  overflow: hidden auto;
+  scrollbar-width: none;
+}
+
+.jv .jv-syn-acts h3 {
+  flex: none;
+  margin: 0;
+  color: var(--ink-muted);
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 600;
+}
+
+.jv .jv-syn-lines {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.jv .jv-syn-line {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 8px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  background: var(--syn-glass);
+  -webkit-backdrop-filter: var(--syn-frost);
+  backdrop-filter: var(--syn-frost);
+  box-shadow: inset 0 0 0 1px var(--line);
+  font-size: 12px;
+  line-height: 16px;
+  animation: jv-syn-rise 0.35s var(--syn-ease) both;
+}
+
+.jv .jv-syn-line__icon {
+  display: inline-flex;
+  color: var(--ink-muted);
+}
+
+.jv .jv-syn-line__icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.jv .jv-syn-line__label {
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jv .jv-syn-line__time {
+  color: var(--ink-faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.jv .jv-syn-line__note {
+  grid-column: 2 / 4;
+  overflow: hidden;
+  color: var(--ink-faint);
+  font-size: 11px;
+  line-height: 15px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A Live call's own work rows, with their stops, drawn like the other lines. */
+.jv .jv-syn-acts .jv-livework {
+  flex: none;
+  align-self: stretch;
+  max-width: none;
+}
+
+.jv .jv-syn-acts .jv-livework__row {
+  flex-wrap: wrap;
+  row-gap: 0;
+  padding: 2px 9px;
+  border-radius: 8px;
+  background: var(--syn-glass);
+  -webkit-backdrop-filter: var(--syn-frost);
+  backdrop-filter: var(--syn-frost);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.jv .jv-syn-line[data-state="error"] .jv-syn-line__note {
+  color: var(--critical);
+}
+
+.jv .jv-syn-line:is([data-state="refused"], [data-state="unverified"]) .jv-syn-line__note {
+  color: var(--caution);
+}
+
+.jv .jv-syn-line[data-state="running"] {
+  background: color-mix(in srgb, var(--accent) 14%, var(--syn-glass));
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.jv .jv-syn-line[data-state="running"] .jv-syn-line__icon {
+  color: var(--accent);
+}
+
+.jv .jv-syn-line[data-state="running"] .jv-syn-line__label {
+  background: linear-gradient(90deg, var(--ink-muted) 35%, var(--ink) 50%, var(--ink-muted) 65%) 100% 0 / 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: jv-syn-shimmer 1.6s linear infinite;
+}
+
+.jv .jv-syn-line[data-past] {
+  opacity: 0.55;
+}
+
+.jv .jv-syn-acts__none {
+  margin: 0;
+  color: var(--ink-faint);
+  font-size: 12px;
+}
+
+.jv .jv-syn-win {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: 10px;
+  background: var(--syn-glass);
+  -webkit-backdrop-filter: var(--syn-frost);
+  backdrop-filter: var(--syn-frost);
+  box-shadow: inset 0 0 0 1px var(--line);
+  animation: jv-syn-rise 0.35s var(--syn-ease) both;
+}
+
+.jv .jv-syn-win[data-front] {
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+
+.jv .jv-syn-win__head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 32px;
+  padding: 2px 4px;
+}
+
+.jv .jv-syn-win__title {
+  appearance: none;
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 28px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: var(--jv-r-control);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.jv .jv-syn-win__title:hover {
+  background: var(--fill-control);
+}
+
+.jv .jv-syn-win__title:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.jv .jv-syn-win__title svg {
+  flex: none;
+  color: var(--ink-muted);
+}
+
+.jv .jv-syn-win__head .jv-icon-btn {
+  width: 24px;
+  height: 24px;
+}
+
+.jv .jv-syn-win__head .jv-icon-btn[aria-pressed="true"] {
+  color: var(--accent-ink);
+}
+
+.jv .jv-syn-win__body {
+  min-width: 0;
+  padding: 0 10px 10px;
+  overflow: auto;
+  font-size: 12.5px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+/* The shared result renderers carry their own card; inside a result window the window is the card. */
+.jv .jv-syn-win__body .ws-document {
+  padding: 0;
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+
+.jv .jv-syn-win__body .ws-document .result-heading {
+  display: flex;
+  justify-content: flex-end;
+  margin: 0;
+}
+
+.jv .jv-syn-win__body .ws-document .result-heading h2 {
+  display: none;
+}
+
+.jv .jv-syn-win__body .ws-document :is(h2, h3, h4) {
+  font-size: 12.5px;
+}
+
+.jv .jv-syn-win__body .ws-document :is(ul, ol) {
+  margin: 4px 0;
+  padding-left: 16px;
+}
+
+.jv .jv-syn-win__body .ws-document table {
+  width: 100%;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.jv .jv-syn-win__body .ws-document :is(td, th) {
+  padding: 4px 6px;
+}
+
+.jv .jv-syn-win__body .ws-document :is(iframe, .artifact-viewport) {
+  height: clamp(220px, 40vh, 480px);
+  border-radius: 8px;
+}
+
+.jv .jv-syn-win__body .ws-document svg.result-chart {
+  height: 160px;
+}
+
+/* Back to now ----------------------------------------------------------------------------------- */
+.jv .jv-syn-now {
+  appearance: none;
+  position: absolute;
+  bottom: calc(var(--jv-dock-h, 64px) + 30px);
+  left: calc(var(--syn-lw, 0px) + (100% - var(--syn-lw, 0px) - var(--syn-rw, 0px)) / 2);
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 14px;
+  background: var(--surface-raised);
+  box-shadow: inset 0 0 0 1px var(--line-strong), 0 8px 20px -10px #000000b0;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  transform: translateX(-50%);
+  cursor: pointer;
+}
+
+.jv .jv-syn-now:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.jv.jv-chat.is-synapse.is-voicing .jv-syn-now {
+  bottom: calc(var(--jv-dock-h, 64px) + 106px);
+}
+
+/* Column dividers: invisible until the pointer is near ------------------------------------------ */
+.jv .jv-syn-divider {
+  --near: 0;
+  position: absolute;
+  top: 52px;
+  bottom: 0;
+  z-index: 7;
+  width: 13px;
+  margin-left: -6px;
+  outline: none;
+  touch-action: none;
+  cursor: col-resize;
+}
+
+.jv .jv-syn-divider::before {
+  content: "";
+  position: absolute;
+  top: 12px;
+  bottom: 12px;
+  left: 6px;
+  width: 1px;
+  background: var(--accent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 60%, transparent);
+  opacity: calc(var(--near) * 0.72);
+  transition: opacity 0.16s;
+}
+
+.jv .jv-syn-divider:hover::before {
+  opacity: 0.8;
+}
+
+.jv .jv-syn-divider:focus-visible::before,
+.jv .jv-syn-divider[data-dragging]::before {
+  width: 2px;
+  opacity: 1;
+}
+
+.jv.jv-chat:has(.jv-syn-divider[data-dragging]) {
+  cursor: col-resize;
+  user-select: none;
+}
+
+.jv.jv-chat.is-synapse:has(.jv-syn-divider[data-dragging]) :is(.jv-syn-mod, .jv-syn-win, .jv-syn-line, .jv-syn-orb, .jv-dock) {
+  transition: none;
+}
+
+/* Studio takes the right column while it is open. ------------------------------------------------ */
+.jv.jv-chat.is-synapse:has(.jv-ic-studio) .jv-stage,
+.jv.jv-chat.is-synapse:has(.jv-ic-studio) .jv-reading {
+  display: contents;
+}
+
+.jv.jv-chat.is-synapse .jv-ic-studio {
+  position: absolute;
+  top: 52px;
+  right: 14px;
+  bottom: 18px;
+  left: auto;
+  z-index: 4;
+  flex: none;
+  width: calc(var(--syn-rw, 0px) - 22px);
+  margin: 0;
+  animation: jv-syn-rise 0.3s var(--syn-ease) both;
+}
+
+.jv.jv-chat.is-synapse[data-narrow] .jv-ic-studio {
+  bottom: 96px;
+  left: 14px;
+  z-index: 8;
+  width: auto;
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+}
+
+/* Narrow: one column at a time opens over the conversation. -------------------------------------- */
+.jv .jv-syn-mods.jv-syn-drawer,
+.jv .jv-syn-acts.jv-syn-drawer {
+  bottom: 96px;
+  z-index: 8;
+  width: min(320px, calc(100% - 32px));
+  padding: 8px;
+  border-radius: 12px;
+  background: var(--surface-raised);
+  box-shadow: inset 0 0 0 1px var(--line), var(--shadow-float);
+}
+
+.jv .jv-syn-mods.jv-syn-drawer {
+  left: 10px;
+  justify-content: flex-start;
+}
+
+.jv .jv-syn-acts.jv-syn-drawer {
+  right: 10px;
+}
+
+@container conversation (max-width: 1100px) {
+  .jv.jv-chat.is-synapse .jv-ic-tools .jv-btn > span {
+    display: none;
+  }
+}
+
+/* Motion ---------------------------------------------------------------------------------------- */
+@keyframes jv-syn-rise {
+  from { opacity: 0; transform: translateY(8px); }
+}
+
+@keyframes jv-syn-shimmer {
+  from { background-position-x: 100%; }
+  to { background-position-x: 0%; }
+}
+
+html[data-motion="reduced"] .jv.jv-chat.is-synapse :is(.jv-syn-mod, .jv-syn-mod__body, .jv-syn-line, .jv-syn-line__label, .jv-syn-win, .jv-syn-orb, .jv-syn-orb__box, .jv-syn-divider::before, .jv-ic-studio) {
+  animation: none;
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .jv.jv-chat.is-synapse :is(.jv-syn-mod, .jv-syn-mod__body, .jv-syn-line, .jv-syn-line__label, .jv-syn-win, .jv-syn-orb, .jv-syn-orb__box, .jv-syn-divider::before, .jv-ic-studio) {
+    animation: none;
+    transition: none;
+  }
+}

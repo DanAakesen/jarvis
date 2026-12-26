@@ -20,6 +20,7 @@ const measure = (async () => {
     document.hasFocus = () => true;
 
     const { PageReadContext } = await import('/src/ui/useWorkspaceRead.ts');
+    const { usePageUpdates } = await import('/src/ui/usePageUpdates.ts');
     const { PageReads } = await import('/src/ui/page-reads.ts');
     const { PageView } = await import('/src/design/PageMemory.tsx');
     const { DesktopHealth } = await import('/src/chat/DesktopHealth.tsx');
@@ -77,6 +78,7 @@ const measure = (async () => {
     const account = 'fixture', history = new Map(), reads = new PageReads(account);
     let go;
     function Shell() {
+        usePageUpdates(reads);
         const [view, set] = R.useState({ page: 'away' });
         go = set;
         const content = view.page === 'health' ? R.createElement(DesktopHealth, { account, notes: [], open: () => { }, initial: view.initial })

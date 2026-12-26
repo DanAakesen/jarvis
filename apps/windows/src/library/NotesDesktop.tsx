@@ -4,8 +4,8 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowUpRight, Link, ArrowsInSimple, ArrowsOutSimple, CaretRight, Check, FileText, FolderOpen, FolderPlus, FolderSimple, ListNumbers, MagnifyingGlass, PencilSimple, Plus, PushPin, SlidersHorizontal, Stack, X } from "@phosphor-icons/react";
 import { DateTimeInput } from "../design/DateInput";
 import { resolveNoteLink } from "../../shared/markdown-links.mjs";
-import { MarkdownText } from "../ui/MarkdownText";
-import { noteKeys, NoteToolbar } from "./NoteToolbar";
+import { NoteEditor, selectIn, selectionOf, type NoteEditorApi } from "./NoteEditor";
+import { NoteToolbar } from "./NoteToolbar";
 import { DeleteRecord, ListState, MoveButtons, Seg, useChange, VaultFresh, type RecordPane } from "./DesktopParts";
 import { gymSession, liftError, readLifts, sessions, sessionTitle } from "./gym-note";
 import { wordCount } from "./task-week.mjs";
@@ -15,15 +15,11 @@ import { NoteContextMenu, useNoteMenu } from "./NoteMenu";
 import { FolderContextMenu, useFolderMenu } from "./FolderMenu";
 import { useControl, useControlPart, useVisibleKeys } from "../control/useWorkspaceControl";
 import { useGuidedNote, useNoteCommands } from "../control/useNoteCommands";
+import { isNoteDraftDirty } from "../control/note-commands.mjs";
 import { isRowVisibleInBox, isSelectedNoteRow, noteControlItems, noteControlState, noteListSignature } from "./notes-control.mjs";
 import "../design/library.css";
 
-type Mode = "edit" | "read";
 type View = "folder" | "root" | "pinned" | "unsaved";
-// A note opens for writing; reading is the view someone turns to, and the choice is kept.
-const modeKey = "jarvis.windows.notes.mode";
-/** The next note opened in Notes opens for writing, for an action that says Edit. */
-export function keepEditing() { try { localStorage.setItem(modeKey, "edit"); } catch { /* The note then opens in the view that was last used. */ } }
 // A long vault is drawn a page at a time, so opening Notes stays quick.
 const page = 200;
 
@@ -41,18 +37,12 @@ function excerpt(body: string) {
   return text.length > 240 ? text.slice(0, 240) + "…" : text;
 }
 
-/** Whether a note opens for writing or for reading. The choice is kept, and is the same wherever a note is shown. */
-export function useNoteMode() {
-  const [mode, setModeState] = useState<Mode>(() => { try { return localStorage.getItem(modeKey) === "read" ? "read" : "edit"; } catch { return "edit"; } });
-  function setMode(next: Mode) { setModeState(next); try { localStorage.setItem(modeKey, next); } catch { /* The choice then lasts for this visit only. */ } }
-  return [mode, setMode] as const;
-}
-
-export function NoteDetail({ library, note, existing, mode, setMode, pane, onFocusChange }: { library: Library; note: Note; existing: boolean; mode: Mode; setMode: (mode: Mode) => void; pane?: RecordPane; onFocusChange?: (focused: boolean) => void }) {
+/** A note is one page: it reads as formatted text and is written in place, so there is no second view to switch to. */
+export function NoteDetail({ library, note, existing, pane, onFocusChange }: { library: Library; note: Note; existing: boolean; pane?: RecordPane; onFocusChange?: (focused: boolean) => void }) {
   const { notes } = library;
   const { anchor } = notes;
   const title = useRef<HTMLInputElement>(null);
-  const body = useRef<HTMLTextAreaElement>(null);
+  const [editor, setEditor] = useState<NoteEditorApi | null>(null);
   const sheet = useRef<HTMLDivElement>(null);
   const [linksOpen, setLinksOpen] = useState(false);
   const links = useMemo(() => {
@@ -73,23 +63,20 @@ export function NoteDetail({ library, note, existing, mode, setMode, pane, onFoc
     onFocusChange?.(focused);
     return () => { onFocusChange?.(false); };
   }, [focused, onFocusChange]);
-  // A note that does not exist yet has nothing to read.
-  const shown: Mode = existing ? mode : "edit";
-  const write = (text: string) => notes.change({ ...note, body: text });
+  const write = (text: string) => { setLinkError(""); notes.change({ ...note, body: text }); };
   useLayoutEffect(() => { if (!existing) title.current?.focus({ preventScroll: true }); }, [existing, note.id]);
 
+  // Coming back from a linked note puts the cursor and the scroll where they were.
   useLayoutEffect(() => {
     const restore = library.returning.current;
-    if (!restore || restore.id !== note.id) return;
+    if (!restore || restore.id !== note.id || !editor) return;
     const pos = restore.position;
-    if (focused !== pos.focused) setFocused(pos.focused);
-    if (shown !== pos.mode) setMode(pos.mode);
-    if (focused !== pos.focused || shown !== pos.mode) return;
+    if (focused !== pos.focused) { setFocused(pos.focused); return; }
     library.returning.current = null;
-    body.current?.focus({ preventScroll: true });
-    body.current?.setSelectionRange(pos.start, pos.end);
+    editor.view.focus();
+    selectIn(editor, pos.start, pos.end);
     if (sheet.current) sheet.current.scrollTop = pos.scroll;
-  }, [note.id, shown, focused, library.returning, setMode]);
+  }, [note.id, editor, focused, library.returning]);
 
   const lifts = readLifts(note), session = gymSession(note);
   const problem = lifts.map(lift => liftError(lift.values)).find(Boolean);
@@ -101,20 +88,12 @@ export function NoteDetail({ library, note, existing, mode, setMode, pane, onFoc
     notes.change({ ...note, title: next, parts: { ...note.parts, head }, body });
   }
   const pinned = library.remote ? library.prefs.pinnedNotePaths.includes(note.id) : note.pinned;
-  const changed = existing && library.remote && (note.title !== anchor?.title || note.body !== anchor?.body || note.folder !== anchor?.folder);
+  const changed = existing && library.remote && isNoteDraftDirty(note, anchor);
   const unsaved = !existing || notes.edits.has(note.id);
+  // The list is the vault's own record of the tasks in this note. Ticking one here or in the text goes the same way, see tickInNote.
   const tasks = library.tasks.items.filter(task => task.noteId === note.id);
   const openTasks = tasks.filter(task => !task.done).length;
   const head = note.parts?.head.trim() ?? "";
-
-  // Ticking a task rewrites the note in the vault, so the open copy is read again once the library has caught up.
-  const ticked = useRef(false);
-  useEffect(() => {
-    if (!ticked.current) return;
-    ticked.current = false;
-    if (library.remote && existing && !notes.edits.has(note.id)) void notes.open(note.id);
-  }, [library.revision]);
-  const locked = library.remote && notes.edits.has(note.id);
 
   function submit() {
     if (!existing) {
@@ -127,8 +106,8 @@ export function NoteDetail({ library, note, existing, mode, setMode, pane, onFoc
     const path = resolveNoteLink(target, note.id, notes.items);
     if (path) {
       setLinkError(""); setLinksOpen(false);
-      library.openSource(path, { scroll: sheet.current?.scrollTop ?? 0, start: body.current?.selectionStart ?? 0,
-        end: body.current?.selectionEnd ?? 0, mode: shown, focused });
+      const at = editor ? selectionOf(editor) : { start: 0, end: 0 };
+      library.openSource(path, { scroll: sheet.current?.scrollTop ?? 0, start: at.start, end: at.end, focused });
     }
     else setLinkError("This link does not identify a unique note in your vault.");
   }
@@ -144,7 +123,7 @@ export function NoteDetail({ library, note, existing, mode, setMode, pane, onFoc
       }
       const save = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s";
       if (save || event.key === "Enter" && (event.ctrlKey || event.metaKey || event.target === title.current)) { event.preventDefault(); submit(); }
-      else if (existing && event.key === "Escape" && (event.target === title.current || event.target instanceof HTMLTextAreaElement)) {
+      else if (existing && event.key === "Escape" && (event.target === title.current || event.target instanceof Element && event.target.closest(".jv-note-editor"))) {
         event.preventDefault(); event.stopPropagation();
         if (changed) library.saveNote(); else { notes.finishTitle(titleBeforeTyping.current); close(); }
       }
@@ -159,7 +138,6 @@ export function NoteDetail({ library, note, existing, mode, setMode, pane, onFoc
       {!pane && <button type="button" className="jv-icon-btn jv-icon-btn--sm jv-note-focus" data-control-toggle="Focus on note" aria-pressed={focused}
         aria-label={focused ? "Show folders and notes" : "Focus on note"} title={focused ? "Show folders and notes (Esc)" : "Focus on note"}
         onClick={() => setFocused(!focused)}>{focused ? <ArrowsInSimple size={15} /> : <ArrowsOutSimple size={15} />}</button>}
-      {existing && <Seg label="Note view" value={shown} options={[["edit", "Edit"], ["read", "Read"]]} onChange={setMode} control />}
       {existing && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-pressed={pinned} title={pinned ? "Unpin note" : "Pin note"} aria-label={pinned ? "Unpin note" : "Pin note"}
         onClick={() => library.remote ? void library.preference({ op: pinned ? "unpinNote" : "pinNote", path: note.id }) : library.togglePreviewNotePin(note)}>
         <PushPin size={15} weight={pinned ? "fill" : "regular"} aria-hidden="true" /></button>}
@@ -174,11 +152,10 @@ export function NoteDetail({ library, note, existing, mode, setMode, pane, onFoc
       {library.noteConflict?.id === note.id && <div className="jv-lib-conflict" role="alert"><p>{library.noteConflict.message}</p>
         <details><summary>Current server copy</summary><pre>{library.noteConflict.content ?? "The note is unavailable."}</pre></details>
         <button type="button" className="jv-btn jv-btn--sm" onClick={library.stageConflictCopy}>Keep my edits as a new note</button></div>}
-      {shown === "edit" && <input ref={title} className="jv-titlein record-name" aria-label="Note title" value={note.title} required maxLength={180} placeholder="Note title"
+      <input ref={title} className="jv-titlein record-name" aria-label="Note title" value={note.title} required maxLength={180} placeholder="Note title"
         onChange={event => notes.change({ ...note, title: event.target.value })}
         onFocus={event => { titleBeforeTyping.current = event.currentTarget.value; }}
-        onBlur={() => notes.finishTitle(titleBeforeTyping.current)} />}
-      {shown === "read" && <h2 className="jv-lib-title">{note.title || "Untitled note"}</h2>}
+        onBlur={() => notes.finishTitle(titleBeforeTyping.current)} />
       {(lifts.length > 0 || session) && <div className="jv-lib-gym" role="group" aria-label="Gym log">
         {session && <div className="jv-form">
           <span className="jv-form__label">Session</span>
@@ -197,37 +174,28 @@ export function NoteDetail({ library, note, existing, mode, setMode, pane, onFoc
         </div>)}
         {problem && <small role="status">{problem}</small>}
       </div>}
-      {shown === "edit" ? <label className="body-field"><span className="jv-sr">Note body</span>
-        <textarea ref={body} className="jv-area" placeholder="Write a note…" value={note.body} onChange={event => { setLinkError(""); write(event.target.value); }}
-          onClick={event => {
-            if (!event.ctrlKey && !event.metaKey) return;
-            const at = event.currentTarget.selectionStart;
-            const link = links.find(item => at >= item.start && at < item.end);
-            if (link) openLink(link.target);
-          }}
-          onKeyDown={event => noteKeys(event, write)} /></label>
-        : <article className="jv-doc">
-          {note.body.trim() ? <MarkdownText notePath={library.remote?anchor?.id:undefined} source={note.body} onNote={openLink} />
-            : <p className="jv-faint">This note has no text yet. <button type="button" className="jv-link jv-lib-inline" onClick={() => setMode("edit")}>Write the note</button></p>}
-          {tasks.length > 0 && <section aria-label="Tasks in this note"><h3>Tasks</h3>
-            {tasks.map(task => <div className="jv-doc__task" key={task.id} data-done={task.done}>
-              <button type="button" className="jv-check" role="checkbox" aria-checked={task.done} disabled={locked} title={locked ? "Save or discard the note changes first" : undefined}
-                aria-label={(task.done ? "Reopen task: " : "Complete task: ") + task.title} onClick={() => { ticked.current = true; library.toggleTask(task.id); }}><Check weight="bold" aria-hidden="true" /></button>
-              <span>{task.title}</span><span className="jv-task__meta">{task.done ? "Done" : task.due ? formatDate(task.due) + (task.time ? " · " + task.time : "") : "No date"}</span></div>)}
-          </section>}
-        </article>}
+      <div className="body-field">
+        <NoteEditor value={note.body} notePath={library.remote ? anchor?.id : undefined} carry={library.noteCarry} onChange={write} onOpenNote={openLink} onProblem={setLinkError} onReady={setEditor}
+          onTask={tick => library.tickInNote(note.id, tick)} />
+      </div>
+      {tasks.length > 0 && <section className="jv-doc" aria-label="Tasks in this note"><h3>Tasks</h3>
+        {tasks.map(task => <div className="jv-doc__task" key={task.id} data-done={task.done}>
+          <button type="button" className="jv-check" role="checkbox" aria-checked={task.done}
+            aria-label={(task.done ? "Reopen task: " : "Complete task: ") + task.title} onClick={() => library.toggleTask(task.id)}><Check weight="bold" aria-hidden="true" /></button>
+          <span>{task.title}</span><span className="jv-task__meta">{task.done ? "Done" : task.due ? formatDate(task.due) + (task.time ? " · " + task.time : "") : "No date"}</span></div>)}
+      </section>}
       {properties && head && <pre className="jv-lib-props" aria-label="Properties">{head}</pre>}
     </div>
     {linkError && <p className="jv-lib-note" role="status">{linkError}</p>}
-    {shown === "edit" && linksOpen && links.length > 0 && <div className="jv-note-links jv-scroll" role="group" aria-label="Linked notes">
+    {linksOpen && links.length > 0 && <div className="jv-note-links jv-scroll" role="group" aria-label="Linked notes">
       {[...new Map(links.map(link => [link.target, link])).values()].map(link => <button type="button" className="jv-menu-row" key={link.target}
         title={link.target} onClick={() => openLink(link.target)}><FileText size={14} /><span className="jv-trunc">{link.title}</span></button>)}
     </div>}
-    {shown === "edit" && <NoteToolbar field={body} onChange={write} />}
+    <NoteToolbar editor={editor} />
     <footer className="jv-panel__foot">
       <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" data-control-toggle="Properties" aria-expanded={properties && !!head} disabled={!head} title={head ? undefined : "This note has no properties"} onClick={() => setProperties(!properties)}>
         <SlidersHorizontal size={13} aria-hidden="true" />Properties</button>
-      {shown === "edit" && links.length > 0 && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" title="Linked notes (Ctrl+click a link in the text to open it)" data-control-toggle="Links" aria-expanded={linksOpen} onClick={() => setLinksOpen(!linksOpen)}><Link size={14} />Links</button>}
+      {links.length > 0 && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" title="Linked notes (Ctrl+click a link in the text to open it)" data-control-toggle="Links" aria-expanded={linksOpen} onClick={() => setLinksOpen(!linksOpen)}><Link size={14} />Links</button>}
       <span className="jv-trunc">{plural(wordCount(note.body), "word")}{tasks.length ? " · " + plural(openTasks, "open task") : ""}</span>
       <span className="jv-grow" />
       {existing ? <>
@@ -255,8 +223,7 @@ export function NotesDesktop({ library }: { library: Library }) {
   const [limit, setLimit] = usePageState("limit", page);
   const [opening, setOpening] = useState("");
   const [detailFocused, setDetailFocused] = useState(false);
-  const [mode, setMode] = useNoteMode();
-  useNoteCommands(library,()=>setMode("edit"));
+  useNoteCommands(library);
   const change = useChange();
   const errorState = useRef({ last: "", tick: 0 });
   if (library.error !== errorState.current.last) {
@@ -496,7 +463,7 @@ export function NotesDesktop({ library }: { library: Library }) {
               </ListState>}
         </div>
       </section>
-      {draft ? <NoteDetail key={draft.id} library={library} note={draft} existing={!!anchor} mode={mode} setMode={setMode} onFocusChange={setDetailFocused} />
+      {draft ? <NoteDetail key={draft.id} library={library} note={draft} existing={!!anchor} onFocusChange={setDetailFocused} />
         : pickUp.length ? <section className="jv-panel jv-lib-detail jv-pickup" aria-label="Notes to pick up">
           <header className="jv-panel__head"><h3>{pinned.length ? "Pinned" : "Latest"}</h3><span className="jv-sub">pick up where you left off</span></header>
           <div className="jv-panel__body jv-scroll"><div className="jv-pickup__grid">{pickUp.map(note => { const text = excerpt(note.body); return <button type="button" className="jv-pickup__card" key={note.id} aria-label={"Open note: " + (note.title || "Untitled note")} onClick={() => open(note)}>
@@ -506,7 +473,7 @@ export function NotesDesktop({ library }: { library: Library }) {
         </section>
         : <section className="jv-panel jv-lib-detail" aria-label="Note detail"><div className="jv-empty"><FileText aria-hidden="true" /><strong>Select a note</strong><span>It opens here to read and edit.</span></div></section>}
     </div>
-    <NoteContextMenu menu={menu} library={library} onEdit={note => { setMode("edit"); open(note); }} onDeleted={note => { if (opening === note.id) setOpening(""); }} />
+    <NoteContextMenu menu={menu} library={library} onOpen={note => open(note)} onDeleted={note => { if (opening === note.id) setOpening(""); }} />
     <FolderContextMenu menu={folderMenu} library={library} notesIn={path => notes.items.filter(note => note.folder === path || note.folder.startsWith(path + "/")).length} />
   </div>;
 }

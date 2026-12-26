@@ -341,22 +341,19 @@ void app.whenReady().then(async () => {
           title: paint(".window-titlebar.jv"), rail: paint(".jv-rail"), card: paint(".jv-setlist") };
       });
       await click("Chat"); await sleep(700);
-      // The scene behind Chat fades out on the left, over the chosen colour and not over a layer of the page colour.
-      settings.sceneAlpha = await evaluate(() => {
-        const canvas = document.querySelector(".jv-ic-field__sky");
-        return canvas.getContext("2d").getImageData(2, canvas.height - 3, 1, 1).data[3];
-      });
+      // Nothing between Chat and the window paints over the chosen backdrop.
+      settings.chatPaint = await evaluate(() => [".jv-chat", ".jv-chatscroll", ".full-chat-main"].map(selector => getComputedStyle(document.querySelector(selector)).backgroundColor));
       return settings;
     };
     const opaque = colour => !/\/ 0\.\d+\)$|^rgba\(/.test(colour);
     const dots = await look({ theme: "dark", backdrop: "dots" });
     assert.ok(!dots.frame && dots.layers === 1, "The dotted page must stay behind the pages only");
-    assert.ok(opaque(dots.title) && opaque(dots.rail) && dots.sceneAlpha === 255, "Dots changed the designed frame: " + JSON.stringify(dots));
+    assert.ok(opaque(dots.title) && opaque(dots.rail), "Dots changed the designed frame: " + JSON.stringify(dots));
     const colour = await look({ theme: "dark", backdrop: "color", "backdrop-color": "#3D1C17" });
     assert.ok(colour.frame && colour.covers && colour.layers === 1, "One backdrop must cover the whole window: " + JSON.stringify(colour));
     assert.ok(!opaque(colour.title) && !opaque(colour.rail), "The title bar and navigation must let the backdrop through: " + JSON.stringify(colour));
     assert.notEqual(colour.card, dots.card, "Cards must take their shade from the backdrop");
-    assert.ok(colour.sceneAlpha < 64, "The scene behind Chat covers the backdrop: alpha " + colour.sceneAlpha);
+    assert.ok(colour.chatPaint.every(paint => paint === "rgba(0, 0, 0, 0)"), "Chat covers the backdrop: " + colour.chatPaint);
     const solid = await evaluate(() => {
       const root = document.documentElement, was = root.dataset.transparency;
       root.dataset.transparency = "solid";

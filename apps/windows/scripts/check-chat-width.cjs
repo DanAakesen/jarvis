@@ -35,7 +35,6 @@ void app.whenReady().then(async()=>{
  }
 
  await click("Open Chat");await click("Expand to full app");await delay(750);
- await click("Manual");await delay(240);
 
  for(let i=0;i<40&&!await run(()=>!!document.querySelector('[aria-label="Copy table"]'));i++)await delay(100);
  assert(await run(()=>{
@@ -64,35 +63,41 @@ void app.whenReady().then(async()=>{
  assert.equal(await run(()=>document.querySelector('[data-message="11"] [aria-label="Copy reply"]').title),"Copied");
  if(process.env.JARVIS_COPY_PREVIEW)require("node:fs").writeFileSync(process.env.JARVIS_COPY_PREVIEW,(await wc.capturePage()).toPNG());
  const measure=()=>run(()=>{
-   const rect=s=>document.querySelector(s).getBoundingClientRect();
-   const feed=document.querySelector('.jv-chatscroll'),form=rect('.jv-dock'),page=rect('.full-chat-main'),log=rect('.jv-chatscroll');
-   return {rows:feed.querySelectorAll('[data-message]').length,scroll:feed.scrollHeight>feed.clientHeight,page:Math.round(page.width),form:Math.round(form.width),gap:Math.round(page.right-log.right),overflow:feed.scrollWidth-feed.clientWidth,thread:Math.round(rect('.jv-thread').width),centre:Math.round(Math.abs((form.left+form.right)/2-(page.left+page.right)/2))};
+   const rect=s=>document.querySelector(s)?.getBoundingClientRect();
+   const feed=document.querySelector('.jv-chatscroll'),form=rect('.jv-dock'),page=rect('.full-chat-main'),log=rect('.jv-chatscroll'),sources=rect('.jv-syn-mods'),actions=rect('.jv-syn-acts');
+   return {rows:feed.querySelectorAll('[data-message]').length,scroll:feed.scrollHeight>feed.clientHeight,page:Math.round(page.width),column:Math.round(log.width),form:Math.round(form.width),columns:!!sources&&!!actions,clear:(!sources||sources.right<=log.left+1)&&(!actions||actions.left>=log.right-1),overflow:feed.scrollWidth-feed.clientWidth,thread:Math.round(rect('.jv-thread').width),centre:Math.round(Math.abs((form.left+form.right)/2-(log.left+log.right)/2))};
  });
+ // The conversation and the composer share the middle column, clear of the sources and actions on either side.
+ const readable=dims=>dims.clear&&dims.form<=760&&dims.form>=Math.min(760,dims.column-32)-1&&dims.thread<=760&&dims.centre<=1&&dims.overflow<=1;
  // The opening reveal scales the whole window. Measure the settled controls at each width.
  for(let i=0;i<100&&await run(()=>!!document.querySelector(".jv-opening"));i++)await delay(60);
  assert(await run(()=>!document.querySelector(".jv-opening")),"Opening screen did not finish");
  for(const width of [900,1600,1920]){
    win.setContentSize(width,920);await delay(600);
    const dims=await measure();console.log(width,dims);
-   // The thread is one readable column and the dock floats at the bottom centre of the page; Manual keeps both to the 760 px field column.
-   assert(dims.scroll&&dims.rows===14&&dims.form<=760&&dims.form>=Math.min(760,dims.page-120)-1&&dims.thread<=760&&dims.centre<=1&&dims.gap<=1&&dims.overflow<=1);
+   assert(dims.scroll&&dims.rows===14&&dims.columns===(width>900)&&readable(dims));
    if(width===1600&&process.env.JARVIS_CHAT_PREVIEW){
      await run(()=>{const feed=document.querySelector('.jv-chatscroll');feed.scrollTop=feed.scrollHeight-feed.clientHeight-18;});
      await delay(180);
      require("node:fs").writeFileSync(process.env.JARVIS_CHAT_PREVIEW,(await wc.capturePage(await run(()=>{const {x,y,width,height}=document.querySelector('.full-chat-app').getBoundingClientRect();return {x:Math.round(x),y:Math.round(y),width:Math.round(width),height:Math.round(height)};}))).resize({width:1280}).toPNG());
    }
  }
- // The thread has no scrollbar; it scrolls behind the dock.
- assert.equal(await run(()=>getComputedStyle(document.querySelector(".jv-chatscroll")).scrollbarWidth),"none");
+ // As drawn, a thin scrollbar shows only while reading back. Its room is kept, so the thread is the same width either way.
+ const bar=()=>run(()=>{const feed=document.querySelector(".jv-chatscroll");return {shown:getComputedStyle(feed).scrollbarColor!=="rgba(0, 0, 0, 0) rgba(0, 0, 0, 0)",width:feed.clientWidth};});
+ const readingBar=await bar();assert(readingBar.shown);
+ await run(()=>{const feed=document.querySelector(".jv-chatscroll");feed.scrollTop=feed.scrollHeight;});
+ await delay(250);
+ const followingBar=await bar();assert(!followingBar.shown);
+ assert.equal(followingBar.width,readingBar.width);
  assert(await run(()=>!document.querySelector(".jv-thread .orb-canvas")));
  const reply='[data-message="11"] ';
  assert(await run(s=>{
-   const act=document.querySelector(s+".jv-activity"), toggle=act&&act.querySelector(".jv-activity__toggle");
-   if(!toggle||toggle.ariaExpanded!=="false"||!toggle.textContent.includes("2 updates")||act.querySelector(".jv-activity__warn")||document.querySelector(s+".jv-toolsum"))return false;
-   toggle.click();return true;
+   const act=document.querySelector(s+".jv-ic-insights"), toggle=act&&act.querySelector(".jv-ic-insights__toggle");
+   if(!toggle||!toggle.textContent.includes("2 updates")||act.querySelector(".jv-ic-insights__warn"))return false;
+   if(toggle.ariaExpanded!=="true")toggle.click();return true;
  },reply));
  await delay(120);
- assert(await run(s=>document.querySelector(s+".jv-activity__list .is-unverified").textContent.includes("unverified"),reply));
+ assert(await run(s=>document.querySelector(s+".jv-ic-beat.is-unverified").textContent.includes("unverified"),reply));
  for(const expected of ["Calendar","Notes","Calendar"]){
    await run(s=>document.querySelector(s+'[aria-label="Sort by Area"]').click(),reply);
    await delay(100);
@@ -102,13 +107,12 @@ void app.whenReady().then(async()=>{
  assert(await run(()=>[...document.querySelectorAll(".jv-chat textarea")].some(t=>t.value.includes("Compare these sources"))));
  await run(s=>document.querySelector(s+'[aria-label="Open comparison in panel"]').click(),reply);
  await delay(500);
- assert(await run(()=>document.querySelector("#chat-side-panel")?.textContent.includes("Drag to reschedule")));
- await click("Close side panel");
- for(let i=0;i<60&&await run(()=>!!document.querySelector("#chat-side-panel"));i++)await delay(50);
- await click("Show side panel");
- for(let i=0;i<60&&(await measure()).page>1400;i++)await delay(50);
- await delay(400);
- const dims=await measure();console.log("split",dims);
- assert(dims.page<1400&&dims.form<=760&&dims.centre<=1&&dims.overflow<=1&&dims.gap<=1);
+ assert(await run(()=>document.querySelector(".jv-syn-acts .jv-syn-win")?.textContent.includes("Drag to reschedule")),"the comparison opens in the actions column");
+ assert(readable(await measure()));
+ await run(()=>[...document.querySelectorAll(".jv-syn-win__head button")].find(b=>b.ariaLabel?.startsWith("Close ")).click());
+ for(let i=0;i<60&&await run(()=>!!document.querySelector(".jv-syn-win"));i++)await delay(50);
+ assert(await run(()=>!document.querySelector(".jv-syn-win")&&!!document.querySelector(".jv-syn-acts")));
+ const dims=await measure();console.log("closed",dims);
+ assert(readable(dims));
  clearTimeout(deadline);win.destroy();app.exit(0);
 }).catch(error=>{console.error(error);app.exit(1)});

@@ -1,6 +1,6 @@
 // Pure guided-view state machine, calendar-month bounds, muscle matching, and coverage checks for Health.
 // No language parsing, no invented records, and no silent substitution of rolling 30 days for calendar last month.
-import { addDays, dayKey, daysBetween, loggedKind, trainingDay, weekStart } from "../home/home-data.mjs";
+import { addDays, daysBetween, loggedKind, periodStart, trainingDay, weekStart } from "../home/home-data.mjs";
 import { rolling } from "./health-math.mjs";
 
 /** Canonical muscle group choices (mirrors apps/windows/src/chat/health-data.ts). */
@@ -43,37 +43,34 @@ export function calendarLastMonth(today) {
   return { from: `${ym}-01`, to: `${ym}-${pad(lastDay)}`, month: ym, days: lastDay };
 }
 
-/** Daily window inside the loaded 365-day array for a rolling span, a selected day, this calendar week or month, or true
- * calendar `last_month`.
- * @param {string} today YYYY-MM-DD
- * @param {"day"|"week"|"month"|7|30|90|365|"last_month"} span
- * @param {string} [selected] the day shown by "day" */
-export function windowBounds(today, span, selected) {
-  const year = daysBetween(addDays(today, -364), today);
-  if (span === "day" || span === "week" || span === "month") {
-    const from = span === "day" ? (selected && year.includes(selected) ? selected : today) : span === "week" ? weekStart(today) : today.slice(0, 8) + "01";
-    const to = span === "day" ? from : today;
-    const first = year.indexOf(from), last = year.indexOf(to);
-    return { year, days: year.slice(first, last + 1), first, last, end: last + 1, from, to, month: span === "month" ? today.slice(0, 7) : null, bounded: true, coveredByYear: true };
-  }
-  if (span === "last_month") {
-    const { from, to, month } = calendarLastMonth(today);
-    const first = year.indexOf(from);
-    const last = year.indexOf(to);
-    if (first < 0 || last < first) {
-      return { year, days: [], first: -1, last: -1, end: 0, from, to, month, bounded: true, coveredByYear: false };
-    }
-    return {
-      year, days: year.slice(first, last + 1), first, last, end: last + 1,
-      from, to, month, bounded: true, coveredByYear: true,
-    };
-  }
-  const days = year.slice(-span);
-  const first = year.length - days.length;
-  return {
-    year, days, first, last: year.length - 1, end: year.length,
-    from: days[0], to: days[days.length - 1], month: null, bounded: false, coveredByYear: true,
-  };
+/** Keep the comparison history, extending it by a day when January 1 would fall off a leap year. */
+export function historyStart(today) {
+  const january = today.slice(0, 4) + "-01-01", rolling = addDays(today, -364);
+  return january < rolling ? january : rolling;
+}
+
+/** A guided link can also ask for the previous calendar month.
+ * @param {string} today @param {"day"|"week"|"month"|"year"|"last_month"} span @param {string} [selected] */
+export function windowBounds(today, span, selected = "") {
+  const year = daysBetween(historyStart(today), today);
+  const prior = span === "last_month" ? calendarLastMonth(today) : null;
+  const from = prior ? prior.from : span === "day" ? (year.includes(selected) ? selected : today)
+    : span === "year" ? today.slice(0, 4) + "-01-01" : periodStart(span === "week" ? "Week" : "Month", today);
+  const to = prior ? prior.to : span === "day" ? from : today;
+  const first = year.indexOf(from), last = year.indexOf(to);
+  return { year, days: year.slice(first, last + 1), first, last, end: last + 1, from, to,
+    month: prior?.month ?? (span === "month" ? today.slice(0, 7) : null), bounded: true, coveredByYear: first >= 0 && last >= first };
+}
+
+/** Daily indices in the loaded history, split at Mondays and clipped to the selected days. */
+export function columnGroups({ days, first }, weekly) {
+  /** @type {number[][]} */
+  const groups = [];
+  days.forEach((day, i) => {
+    if (!weekly || !i || weekStart(day) === day) groups.push([]);
+    groups[groups.length - 1].push(first + i);
+  });
+  return groups;
 }
 
 /** Exact case-insensitive match against the app's real muscle choices (no synonym guessing or language parsing).
@@ -91,8 +88,7 @@ export function matchMuscleGroup(raw, choices = DEFAULT_MUSCLE_GROUPS) {
 
 /** Local YYYY-MM-DD of an ISO timestamp, or "" when invalid. @param {unknown} iso */
 export function localDayOfIso(iso) {
-  const at = new Date(String(iso ?? ""));
-  return Number.isNaN(at.getTime()) ? "" : dayKey(at);
+  return trainingDay(String(iso ?? ""));
 }
 
 /** Whether a paginated `healthQuery` result completely covers `from..to`.
@@ -157,7 +153,7 @@ function dailyValues(rows, dateField, days, valueOf) {
 }
 
 /** Count synced sleep nights and rendered 7-night rolling-average points inside the target period.
- * @param {Record<string, unknown>[]} items @param {string} today @param {7|30|90|365|"last_month"} span */
+ * @param {Record<string, unknown>[]} items @param {string} today @param {"day"|"week"|"month"|"last_month"} span */
 export function hasSleepTrendData(items, today, span) {
   const bounds = windowBounds(today, span);
   if (!bounds.coveredByYear || !bounds.days.length) return { nights: 0, trendPoints: 0 };
@@ -169,7 +165,7 @@ export function hasSleepTrendData(items, today, span) {
 
 /** Check whether actual synced step readings exist for the requested period.
  * For `today`, requires a non-null reading on `today` itself rather than any earlier day in the week.
- * @param {Record<string, unknown>[]} items @param {string} today @param {"today"|"week"|"month"|"last_month"} period @param {7|30|90|365|"last_month"} span */
+ * @param {Record<string, unknown>[]} items @param {string} today @param {"today"|"week"|"month"|"last_month"} period @param {"day"|"week"|"month"|"last_month"} span */
 export function stepsValueForPeriod(items, today, period, span) {
   const bounds = windowBounds(today, span);
   if (!bounds.coveredByYear || !bounds.days.length) return { hasData: false, todaySteps: null };
@@ -181,9 +177,8 @@ export function stepsValueForPeriod(items, today, period, span) {
   return { hasData: values.some(v => v !== null), todaySteps };
 }
 
-const TRAINING_PERIODS = Object.freeze({ week: 7, month: 30, last_month: "last_month" });
-const SLEEP_PERIODS = Object.freeze({ week: 7, month: 30, last_month: "last_month" });
-const STEPS_PERIODS = Object.freeze({ today: 7, week: 7, month: 30, last_month: "last_month" });
+const GUIDED_PERIODS = Object.freeze({ week: "week", month: "month", last_month: "last_month" });
+const STEPS_PERIODS = Object.freeze({ today: "day", ...GUIDED_PERIODS });
 
 /**
  * Pure idempotent resolver invoked on each ~80ms guided-view poll.
@@ -195,15 +190,16 @@ const STEPS_PERIODS = Object.freeze({ today: 7, week: 7, month: 30, last_month: 
  * @param {{ topic?: string, period?: string, muscle?: string }} request
  * @param {{
  *   today: string,
+ *   day?: string,
  *   tab: string,
- *   span: "day"|"week"|"month"|7|30|90|365|"last_month",
+ *   span: "day"|"week"|"month"|"year"|"last_month",
  *   muscle: string,
  *   sessionFilter: "all"|"gym"|"run"|"other",
  *   busy: boolean,
  *   hiddenPanels: readonly string[],
  *   muscleChoices?: readonly string[],
  *   setTab: (tab: "overview"|"training"|"steps"|"sleep"|"nutrition"|"body") => void,
- *   setSpan: (span: 7|30|90|365|"last_month") => void,
+ *   setSpan: (span: "day"|"week"|"month"|"last_month") => void,
  *   setMuscle: (muscle: string) => void,
  *   setSessionFilter: (filter: "all"|"gym"|"run"|"other") => void,
  *   readWorkouts: () => { loading: boolean, error?: string, data?: any },
@@ -219,10 +215,10 @@ export function resolveHealthGuide(topic, request, ctx) {
 
   if (topic === "training") {
     const period = request?.period ?? "month";
-    if (!Object.prototype.hasOwnProperty.call(TRAINING_PERIODS, period)) {
+    if (!Object.prototype.hasOwnProperty.call(GUIDED_PERIODS, period)) {
       throw new Error(GUIDE_ERRORS.INVALID_PERIOD);
     }
-    const targetSpan = TRAINING_PERIODS[period];
+    const targetSpan = GUIDED_PERIODS[period];
     const muscleMatch = matchMuscleGroup(request?.muscle, ctx.muscleChoices ?? DEFAULT_MUSCLE_GROUPS);
     if (!muscleMatch.ok) throw new Error(GUIDE_ERRORS.INVALID_MUSCLE);
     const targetMuscle = muscleMatch.muscle;
@@ -264,10 +260,10 @@ export function resolveHealthGuide(topic, request, ctx) {
       throw new Error(GUIDE_ERRORS.INVALID_FILTER);
     }
     const period = request?.period ?? "month";
-    if (!Object.prototype.hasOwnProperty.call(SLEEP_PERIODS, period)) {
+    if (!Object.prototype.hasOwnProperty.call(GUIDED_PERIODS, period)) {
       throw new Error(GUIDE_ERRORS.INVALID_PERIOD);
     }
-    const targetSpan = SLEEP_PERIODS[period];
+    const targetSpan = GUIDED_PERIODS[period];
     const bounds = windowBounds(ctx.today, targetSpan);
     if (!bounds.coveredByYear) throw new Error(GUIDE_ERRORS.INCOMPLETE_COVERAGE);
 
@@ -304,7 +300,10 @@ export function resolveHealthGuide(topic, request, ctx) {
 
     let changed = false;
     if (ctx.tab !== "steps") { ctx.setTab("steps"); changed = true; }
-    if (ctx.span !== targetSpan) { ctx.setSpan(targetSpan); changed = true; }
+    if (ctx.span !== targetSpan || (targetSpan === "day" && ctx.day && ctx.day !== ctx.today)) {
+      ctx.setSpan(targetSpan);
+      changed = true;
+    }
     if (changed) return null;
 
     if (ctx.hiddenPanels.includes("Every day")) throw new Error(GUIDE_ERRORS.PANEL_HIDDEN);

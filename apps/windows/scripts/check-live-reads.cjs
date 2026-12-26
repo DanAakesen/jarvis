@@ -20,7 +20,7 @@ function readBridge(){
     const shown=[...document.querySelectorAll("[data-message]")].map(e=>e.dataset.message);
     return hidden.length===2&&hidden.every(id=>!shown.includes(id));
   });
-  contextBridge.exposeInMainWorld("verified",key=>{
+  contextBridge.exposeInMainWorld("verified",(key,shownNote)=>{
     const root=document.documentElement,find=s=>document.querySelector(s);
     const p=results.appearance;
     switch(key){
@@ -38,7 +38,7 @@ function readBridge(){
         (!results.calendar.length||[...document.querySelectorAll(".calendar-day span")].some(e=>results.calendar.includes(e.textContent)));
       case "treeNote":
       case "note":{
-        const body=find(key==="treeNote"?'.jv-notes-page .body-field textarea':'.search-panel[data-origin="Health"] textarea')?.value;
+        const body=shownNote?.replaceAll("\r\n","\n");
         return !!body&&!!results.note?.sha&&results.note.content.replaceAll("\r\n","\n").endsWith(body);
       }
       case "trainingTargets":
@@ -119,7 +119,9 @@ async function inspect(collapsed){
     b().click();await pause();
   }
   if(!await window.jarvisWindow.account())return {account:"signed out"};
-  const check=key=>wait(()=>window.verified(key));
+  // The editor's Markdown is a page property, which the preload's isolated world cannot see, so it is read here.
+  const noteEditor={treeNote:'.jv-notes-page .jv-note-editor',note:'.search-panel[data-origin="Health"] .jv-note-editor'};
+  const check=key=>wait(()=>window.verified(key,noteEditor[key]&&document.querySelector(noteEditor[key])?.noteMarkdown));
   await press("Open Chat");
   const [appearance,widgetChat,draft]=await Promise.all(["appearance","chat","draft"].map(check));
   if(collapsed){

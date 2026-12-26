@@ -11,8 +11,9 @@ import type { JarvisOrbState } from "../orb/orb-state";
 import { localDate, type Task } from "../library/useLibrary";
 
 import { mergeActivity, type ToolCall } from "./ToolActivity";
+import { observeLiveRows, observeStep, rememberItem, settleSteps, type Step, type StepData } from "./synapse-model";
 import { mailToolFinished, mailTurnSubmitted } from "../mail/useMailBackground";
-import { getMailSelection } from "../mail/assist";
+import { getMailDraft, getMailSelection, type DraftTarget, type MailAsk } from "../mail/assist";
 import { followUpRef, followUpSelection, forgetFollowUp, forgetFollowUpOf } from "../home/briefing-store.mjs";
 import { briefingStreamRefusal, isBriefingCallLoss, isBriefingChatRefusal } from "../../shared/home-briefing-wire.mjs";
 import {
@@ -41,7 +42,7 @@ type VisualFrame={source:"screen"|"camera";frame:string};
  *  the press named (0: none). A press is minted new for every ordinary Send and Steer, also for identical words. `ticket` names this press to the
  *  draft hook (which tracks one message at a time and knows no ids); `box` and `edits` count how often the box changed and how often Dan typed into it
  *  when the press was made (its composer claim, never its words); `revision` is the draft revision it consumes, if any. */
-type Press={kind:"turn"|"steer";id:string;text:string;raw:string;ids:string[];keys:string[];names?:string[];selection:number;ticket:number;box:number;edits:number;revision?:number;brief?:{id:string;revision:string};mail?:MailSelection;visual?:VisualFrame;target?:string;apart?:boolean};
+type Press={kind:"turn"|"steer";id:string;text:string;raw:string;ids:string[];keys:string[];names?:string[];selection:number;ticket:number;box:number;edits:number;revision?:number;brief?:{id:string;revision:string};mail?:MailSelection;mailDraft?:DraftTarget|null;visual?:VisualFrame;target?:string;apart?:boolean};
 // `apart`: the server refused this text as a composite whose earlier revisions were sent across more than one revision (draft_already_sent, superseded_composite). Nothing was stored for it and it is
 // never sent again or looked for by id, but which of its words the earlier message holds is not known, so it is kept in the list apart from the draft rather than assumed sent or unsent.
 /** One unconfirmed Send or Steer as the composer lists it, oldest first: enough to tell it apart from the others (its words, its files, the Home or Mail message it named), and whether it can be sent again right now or why not. */
@@ -115,6 +116,12 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   const sending=useRef(false),pending=useRef<string|null>(null),acceptedTurn=useRef<{id:string;text:string}|null>(null);
   const [activity,setActivity]=useState<string>("");
   const [tools,setTools]=useState<ToolCall[]>([]);
+  // Every tool step seen on this device, timed as it arrived, for the full Chat's sources and actions.
+  const [steps,setSteps]=useState<readonly Step[]>([]);
+  // What a spoken step is reading, as the backend named it. Kept in memory only.
+  const [items,setItems]=useState<ReadonlyMap<string,string>>(()=>new Map());
+  // Account activity whose message is not loaded yet; it is taken when that message arrives.
+  const earlySteps=useRef<StepData[]>([]);
   const [insights,setInsights]=useState<InsightsStore>(emptyInsightsStore);
   const [insightPulse,setInsightPulse]=useState(0);
   const agenda = useRef(tasks);
@@ -182,6 +189,22 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   const checkpoint=useRef<string|null>(null);
   const conversation=useRef(state);
   conversation.current=state;
+  // The account's activity feed also carries other chats and devices, so only work of this call or of a loaded message is kept.
+  const takeStep=(data:StepData)=>{
+    const current=conversation.current;
+    const known=typeof data.messageId==="string"&&current.messages.some((m:{id:string})=>m.id===data.messageId);
+    if(known||data.source==="voice"&&current.voice)setSteps(prev=>observeStep(prev,data,"feed",Date.now()));
+    else if(typeof data.messageId==="string")earlySteps.current=[...earlySteps.current,data].slice(-20);
+  };
+  useEffect(()=>{
+    if(!earlySteps.current.length)return;
+    const ids=new Set<unknown>(state.messages.map((m:{id:string})=>m.id));
+    const ready=earlySteps.current.filter(data=>ids.has(data.messageId));
+    if(!ready.length)return;
+    earlySteps.current=earlySteps.current.filter(data=>!ready.includes(data));
+    setSteps(prev=>ready.reduce((next,data)=>observeStep(next,data,"feed",Date.now()),prev));
+  },[state.messages]);
+  useEffect(()=>{setSteps(prev=>observeLiveRows(prev,state.liveWork,Date.now()));},[state.liveWork]);
   async function history(before?:string){
     if(!api||!owner)return;
     const generation=owner;
@@ -222,7 +245,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     if(!api)return;
     again.current=loaded.current=reading.current=false;turn.current=null;markActive(null);checkpoint.current=null;
     queued.current=null;lastPress.current="";
-    reduce({type:"native-reset",owner});forgetFollowUp();acceptedTurn.current=null;presses.clear();askedAt.current.clear();unsent.current=null;live.current=null;held.current=[];record.current=0;latest.current=0;setHeldCount(0);setStopping(false);voiceSending.current=false;setTools([]);setInsights(emptyInsightsStore());setActivity("");setError("");setHistoryError("");setNext(null);pending.current=null;setRecovery("");
+    reduce({type:"native-reset",owner});forgetFollowUp();acceptedTurn.current=null;presses.clear();askedAt.current.clear();unsent.current=null;live.current=null;held.current=[];record.current=0;latest.current=0;setHeldCount(0);setStopping(false);voiceSending.current=false;setTools([]);setSteps([]);setItems(new Map());earlySteps.current=[];setInsights(emptyInsightsStore());setActivity("");setError("");setHistoryError("");setNext(null);pending.current=null;setRecovery("");
     if(!owner)return;
     let active=true;
     let lost=false, retryTimer=0, attempts=0, recovering=false;
@@ -304,6 +327,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       }else if(name==="delta" && typeof data?.text==="string"){reduce({type:"native-delta",text:data.text,at:new Date().toISOString()});}
       else if(name==="tool_activity" && data){
         setTools(prev=>mergeActivity(prev,data));
+        setSteps(prev=>observeStep(prev,data,"stream",Date.now()));
         mailToolFinished(data);
         setInsights(prev=>recordToolInsight(prev,data));
         setInsightPulse(n=>n+1);
@@ -348,6 +372,8 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       },180);
     };
     const off=api.onWorkspaceEvent(event=>{
+      if(event.type==="tool_step"){takeStep({...event,type:event.step});return;}
+      if(event.type==="work_item"){const {activityId,label}=event;if(activityId&&label)setItems(prev=>rememberItem(prev,activityId,label));return;}
       if(event.type==="conversation"||event.type==="ready"||event.type==="now"){
         attach ||= !!event.started || event.type==="ready";
         sync();
@@ -505,7 +531,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   }
   // Typing in a live call is a message to that call, over its own session. It is never a Chat turn and never a steer, and
   // nothing falls back to Chat: a call that cannot take it leaves the draft where it is and says why.
-  const sendVoice=async(text:string,look?:Look)=>{
+  const sendVoice=async(text:string,look?:Look,mail?:MailSelection)=>{
     if(!api||!owner||voiceSending.current)return;
     const generation=owner;
     if(!text.trim()||text.length>maxText){setError(refusals.invalid);return;}
@@ -514,14 +540,16 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     // An untouched retry (the box not typed into since, the same words) reuses its press's id, so the server can answer with the original receipt and never acts twice. A Live press keeps that id
     // across calls and main repeats it as first sent; a Realtime one only in the same conversation on a connection that still holds it. Anything else, also identical words typed again, is a
     // new press with its own id.
-    const {id,retry}=presses.claim({owner:generation,text,edits:typedEdits.current,session:voice.session()});
-    const mine:VoicePress={id,text,owner:generation,edits:typedEdits.current,box:boxChanges.current,chat:chatSends.current,...(state.liveCall?{live:true}:{})};
+    // A Mail button has its own identity and never owns or empties the typing box.
+    const edits=mail ? -1 : typedEdits.current;
+    const {id,retry}=mail?{id:crypto.randomUUID(),retry:false}:presses.claim({owner:generation,text,edits,session:voice.session()});
+    const mine:VoicePress={id,text,owner:generation,edits,box:boxChanges.current,chat:chatSends.current,...(state.liveCall?{live:true}:{})};
     voiceSending.current=true;setError("");
     voiceState(true);
     try{
       mailTurnSubmitted("voice");
       // A retry keeps the view its first send carried; only a new press reads the preview.
-      const result=await voice.sendText(id,text,retry?undefined:look);
+      const result=await (mail?realtimeVoice.sendText(id,text,mail):voice.sendText(id,text,retry?undefined:look));
       if(activeOwner.current!==generation)return;
       voiceSending.current=false;
       if(result.stale&&result.status!=="accepted"&&result.status!=="rejected"){
@@ -633,6 +661,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   const sendLive=async(text:string,steer=false,visual?:VisualFrame,mailSelection?:MailSelection,explicitTarget?:string,replay?:Press)=>{
     if(!api||!owner||sending.current)return;
     const generation=owner;
+    const mailDraft=mailSelection?getMailDraft():null;
     if(recovery){reconnect.current();return;}
     sending.current=true;setError("");chatSends.current++;let selected=0,posted=false,mine:Press|null=null;
     if(!replay)lastPress.current=text;
@@ -683,10 +712,11 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
         pending.current=words;reduce({type:"native-patch",patch:{phase:"thinking"}});
         // A Home follow-up rides on this one turn, without any Mail selection; the Home message is released at this press's own echo.
         const brief=replay?replay.brief??null:followUpRef(owner);selected=replay?replay.selection:followUpSelection();
-        mine=live.current=replay??mint("turn",text,batch!.map(item=>item.id),keys,brief?selected:0,{brief:brief??undefined,mail:brief?undefined:mailSelection,visual,ticket,...stamp,revision});
+        mine=live.current=replay??mint("turn",text,batch!.map(item=>item.id),keys,brief?selected:0,{brief:brief??undefined,mail:brief?undefined:mailSelection,mailDraft,visual,ticket,...stamp,revision});
         if(!replay)latest.current=ticket;
         posted=true;
-        mailTurnSubmitted("chat");const sent=await api.sendChat(mine.raw,revision,mine.ids,mine.visual,mine.brief?undefined:mine.mail,mine.brief,mine.id);
+        if(mine.mail)mailTurnSubmitted("chat",mine.mailDraft);
+        const sent=await api.sendChat(mine.raw,revision,mine.ids,mine.visual,mine.brief?undefined:mine.mail,mine.brief,mine.id);
         if(activeOwner.current!==generation)return;
         const clearPending=()=>{pending.current=null;live.current=null;queued.current=null;attachmentBatch.current=[];reduce({type:"native-patch",patch:{phase:"idle"}});};
         if(sent&&"draftAlreadySent" in sent){clearPending();alreadySent(sent.draftAlreadySent,ticket,generation,words,keys);return;}
@@ -793,6 +823,22 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     }
     reduce(event);
   };
+  // Mail buttons submit a complete press. They never steer, flush the shared box,
+  // pick up files or wait in the queue whose lifetime depends on the box's text.
+  const sendMail:MailAsk=(text,mail)=>{
+    if(isBusy(state.phase)||sending.current||pending.current!==null||runningRef.current||
+       voiceSending.current||followUpRef(owner)||recovery||state.liveCall)return false;
+    if(!api){dispatch({type:"send",text,mailSelection:mail});return true;}
+    if(!owner||owner!==activeOwner.current)return false;
+    if(state.voice){
+      if(state.voiceText!=="ready"||isBusy(state.voicePhase)||attachments.items.length)return false;
+      void sendVoice(text,undefined,mail);
+    }else{
+      const press=mint("turn",text,[],[],0,{mail,mailDraft:getMailDraft(),ticket:++tickets.current,box:boxChanges.current,edits:typedEdits.current});
+      void sendLive(text,false,undefined,undefined,undefined,press);
+    }
+    return true;
+  };
   // The one way to post an unconfirmed Send or Steer again: the held press the owner chose, same id, exactly as it was made. It is never the result of
   // Send or Enter, which always make a new message, so identical words sent on purpose stay a second message. A held Send waits for the running
   // reply to finish, a held Steer only goes to the reply it was meant for, and a press that was posted in another conversation is refused by the
@@ -875,6 +921,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   const voicePhase = api ? state.voicePhase : state.phase;
   const voiceBusy = state.voice && isBusy(voicePhase);
   const busy = turnBusy || voiceBusy;
+  useEffect(()=>{setSteps(prev=>settleSteps(prev,{busy:turnBusy,inCall:state.voice},Date.now()));},[turnBusy,state.voice,steps]);
   const orbState: JarvisOrbState =
     state.messages.at(-1)?.id==="streaming" && !state.voice ? "speaking" : state.voice && voicePhase==="speaking" ? "speaking" : state.voice && voicePhase==="thinking" ? "thinking" : state.input !== "typing" && !state.muted
       ? "listening"
@@ -930,6 +977,6 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       :!files?"Its files are no longer attached here.":"";
     return {id:mine.id,kind:mine.kind,text:keptExcerpt(mine.raw),files:mine.names??[],context:mine.brief?"Home message":mine.mail?"Mail message":null,canRetry:!!api&&!why,why};
   }):[];
-  return { state, dispatch, voiceStarting:voice.starting, voiceSince, dictationText:dictatedText(state.draft,state.transcript,selection.current).text,dictationResult, attachments, busy, turnBusy, foreignTurn:turnBusy&&running&&!running.own?running.id:null, runningTurn:turnBusy?running:null, stopping, steerReply, retryHeld, dismissHeld, kept, held:heldCount, voiceWork, retrySync, levels:voice.levels, sharedTab:voice.sharedTab, stopSharing:voice.stopSharing, lookups:voice.lookups, stopLookup:voice.stopLookup, liveControls:state.liveCall?voice.controls:null, orbState, status:activity || status, error:recovery||statusError, conflict:shared.conflict, chooseDraft:shared.choose, tools, insights, insightPulse, live:!!api, more:next&&!cursorBusy?()=>void history(next):null };
+  return { state, dispatch, sendMail, voiceStarting:voice.starting, voiceSince, dictationText:dictatedText(state.draft,state.transcript,selection.current).text,dictationResult, attachments, busy, turnBusy, foreignTurn:turnBusy&&running&&!running.own?running.id:null, runningTurn:turnBusy?running:null, stopping, steerReply, retryHeld, dismissHeld, kept, held:heldCount, voiceWork, retrySync, levels:voice.levels, sharedTab:voice.sharedTab, stopSharing:voice.stopSharing, lookups:voice.lookups, stopLookup:voice.stopLookup, liveControls:state.liveCall?voice.controls:null, orbState, status:activity || status, error:recovery||statusError, conflict:shared.conflict, chooseDraft:shared.choose, tools, steps, items, insights, insightPulse, live:!!api, more:next&&!cursorBusy?()=>void history(next):null };
 }
 export type PreviewChat = ReturnType<typeof usePreviewChat>;

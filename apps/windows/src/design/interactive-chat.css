@@ -1,67 +1,5 @@
-/* Interactive Chat mode styles — built strictly on Jarvis design tokens (dark & light, all 5 themes).
-   Manual mode preserves the existing chat.css and chat-side-panel.css layout unchanged. */
-
-/* Segmented Manual | Interactive header switch */
-.jv .jv-mode-switch {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border-radius: var(--radius-pill);
-  background: var(--fill-control);
-  border: 1px solid var(--line);
-  flex: none;
-}
-
-.jv .jv-mode-switch button {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  color: var(--ink-muted);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1;
-  padding: 5px 10px;
-  border-radius: var(--radius-pill);
-  cursor: pointer;
-  transition: color 140ms ease, background-color 140ms ease;
-}
-
-.jv .jv-mode-switch button:hover {
-  color: var(--ink);
-}
-
-.jv .jv-mode-switch button[aria-pressed="true"] {
-  background: var(--surface-raised);
-  color: var(--ink);
-  box-shadow: var(--shadow-card);
-}
-
-.jv .jv-mode-switch button:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 1px;
-}
-
-/* Shared continuous ambient field canvas behind both Manual and Interactive Chat */
-.jv.jv-chat.has-ic-field {
-  position: relative;
-  isolation: isolate;
-}
-
-.jv .jv-ic-field {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  z-index: 0;
-}
-
-.jv.jv-chat.has-ic-field > :not(.jv-ic-field) {
-  position: relative;
-  z-index: 1;
-}
+/* Full Chat parts: the reply orb mark, insights, activity, the voice band and the browser beside the conversation.
+   Beside another page and in the widget keep the chat.css and chat-side-panel.css layout. */
 
 /* Real filament orb mark beside Jarvis & active live commentary (rendered at 84px, scaled cleanly to preserve fine filaments) */
 .jv .jv-ic-mini-orb {
@@ -538,6 +476,34 @@
 .jv .jv-ic-browser__tabs {
   flex: 1 1 auto;
   min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+/* Tabs shrink first, then the strip scrolls so the selected one stays reachable. */
+.jv .jv-ic-browser__tabs > span {
+  display: flex;
+  align-items: center;
+  flex: 0 1 152px;
+  min-width: 96px;
+}
+
+.jv .jv-ic-browser__tabs [role="tab"] {
+  flex: 1;
+  min-width: 0;
+}
+
+.jv .jv-ic-browser__tabs [role="tab"] > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.jv .jv-ic-browser__tabs [role="tab"]:focus-visible {
+  outline-offset: -2px;
+}
+
+.jv .jv-ic-browser__tabs [role="tab"][aria-selected="true"]::after {
+  bottom: 0;
 }
 
 .jv .jv-ic-browser__compare {
@@ -628,9 +594,8 @@
   gap: 12px;
 }
 
-/* The thread and the compact browser row keep clear of the floating composer and the Voice band above it. The second selector outranks the Horizon thread's own bottom padding, which otherwise wins and leaves the last lines under the band. */
-.jv.jv-chat.is-voicing .jv-chatscroll,
-.jv.jv-chat.has-ic-field.is-voicing .jv-chatscroll {
+/* The thread and the compact browser row keep clear of the floating composer and the Voice band above it. */
+.jv.jv-chat.is-voicing .jv-chatscroll {
   padding-bottom: 214px;
 }
 
@@ -928,7 +893,6 @@ html[data-motion="reduced"] .jv .jv-ic-voice__dot {
 
 html[data-motion="reduced"] .jv .jv-activity__caret,
 html[data-motion="reduced"] .jv .jv-ic-insights__caret,
-html[data-motion="reduced"] .jv .jv-mode-switch button,
 html[data-motion="reduced"] .jv .jv-ic-beat {
   transition: none;
 }
@@ -940,7 +904,6 @@ html[data-motion="reduced"] .jv .jv-ic-beat {
 
   .jv .jv-activity__caret,
   .jv .jv-ic-insights__caret,
-  .jv .jv-mode-switch button,
   .jv .jv-ic-beat {
     transition: none;
   }

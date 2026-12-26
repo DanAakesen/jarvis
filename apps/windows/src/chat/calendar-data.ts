@@ -22,6 +22,10 @@ export type CalendarEntry = {
   workMirror?: boolean;
   /** Repeat rules sent with a save; the calendar read does not return them. */
   recurrence?: string[];
+  /** The scopes a repeating iCloud event can be saved with. A repeating iCloud event without them is read-only. */
+  editScopes?: ("this" | "following" | "series")[];
+  /** False when the event can be edited but not deleted here. */
+  canDelete?: boolean;
 };
 
 let sample: CalendarEntry[] | undefined;

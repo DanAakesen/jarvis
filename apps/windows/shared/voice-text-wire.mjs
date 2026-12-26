@@ -120,6 +120,7 @@ export const refusals = Object.freeze({
   movedRetry: "You're on a different page from when you first sent this. Go back to it and send again, or check History.",
   attachments: "Attachments cannot go into a call. Remove them or end the call to send them in Chat.",
   followup: "A Home follow-up cannot go into a call. Clear it or end the call to send it in Chat.",
+  mail: "Voice has not received the selected email yet. Your message is still here. Send again.",
   changed: "The signed-in account changed. Your message was not sent.",
   unknown: "Jarvis may already have that message, because the call dropped before it confirmed. Check the conversation, then send it as a new message if it is not there.",
 });

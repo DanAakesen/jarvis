@@ -1,4 +1,4 @@
-// Offline: a verified calendar answer is drawn as a real week layout in Chat, in Manual and in Interactive. Over the real preload, the
+// Offline: a verified calendar answer is drawn as a real week layout in Chat. Over the real preload, the
 // real chat transport and synthetic history, with each event read through the real workspace bridge (calendarEvent) from fixtures.
 // Proves: the reply's list box and the numbered "Open event N" buttons are replaced by one layout, all-day events are bars that span
 // their days with an exclusive end, a timed event that ends at local midnight stays on its own day, an overnight event shows on both
@@ -49,7 +49,6 @@ run({name:"calendar-result",seed,shots:process.env.CHAT_SHOTS,timeout:420000,
   const {p,expect,press,sleep,wc,calls}=h;
   const ev=js=>wc.executeJavaScript(js);
   const shot=name=>h.shot(name);
-  const mode=name=>press(name==="manual"?"Manual":"Interactive",".jv-mode-switch");
   const calendar=()=>ev(`(()=>{
     const d=document.querySelector(".jv-chatscroll .cal-disclosure[aria-expanded=false]");if(d)d.click();
     const a=document.querySelector(".jv-chatscroll .inline-calendar");if(!a)return null;
@@ -59,9 +58,9 @@ run({name:"calendar-result",seed,shots:process.env.CHAT_SHOTS,timeout:420000,
       list:document.querySelectorAll(".jv-chatscroll .inline-results .ws-document").length,numbered:[...document.querySelectorAll(".jv-chatscroll button")].filter(b=>/^(Open|View) event/.test(b.textContent.trim())).length,
       buttons:a.querySelectorAll("button.cal-ev").length,text:document.querySelector(".jv-chatscroll").textContent.split("Standup").length-1}})()`);
 
-  await h.openChat("manual");
+  await h.openChat();
   await h.stubMicrophone();
-  const manual=await expect("Manual shows one calendar layout instead of the list box and numbered buttons",calendar,s=>s&&s.list===0&&s.numbered===0&&s.title==="Next week");
+  const manual=await expect("Chat shows one calendar layout instead of the list box and numbered buttons",calendar,s=>s&&s.list===0&&s.numbered===0&&s.title==="Next week");
   await expect("the layout names its time zone",async()=>manual?.zone,t=>/Time zone/.test(t)&&t.includes(zone));
   await expect("the week has six day columns from Monday to Saturday in order",async()=>manual?.cells.map(c=>c.day.split(/[ ,]/)[0]).join(),v=>v==="Monday,Tuesday,Wednesday,Thursday,Friday,Saturday");
   await expect("all-day Offsite is one bar spanning Tuesday to Thursday (exclusive end)",async()=>manual?.bars,b=>b.length===1&&b[0].name==="Offsite"&&/^2 \/ span 3$/.test(b[0].area));
@@ -70,19 +69,17 @@ run({name:"calendar-result",seed,shots:process.env.CHAT_SHOTS,timeout:420000,
   await expect("an overnight event is shown from and until",async()=>manual?.cells[2].times.concat(manual?.cells[3].times).join("|"),v=>/→/.test(v));
   await expect("the chat text stays once in the conversation",()=>ev(`document.querySelector(".jv-chatscroll").textContent.split("Here is next week:").length-1`),n=>n===1);
   await expect("the read-only event says so",()=>ev(`[...document.querySelectorAll(".cal-ev")].find(b=>b.textContent.includes("Holiday call")).getAttribute("aria-label")`),t=>/read-only/.test(t));
-  await shot("01-calendar-manual-wide-dark");
+  await shot("01-calendar-wide-dark");
 
-  await mode("interactive");
-  await expect("Interactive draws the same layout once",async()=>({...await calendar(),n:await ev(`document.querySelectorAll(".jv-chatscroll .inline-calendar").length`)}),s=>s&&s.n===1&&s.list===0&&s.numbered===0);
-  await shot("02-calendar-interactive-wide-dark");
+  await expect("it is drawn once",()=>ev(`document.querySelectorAll(".jv-chatscroll .inline-calendar").length`),n=>n===1);
   await h.resize(760,900);
   await expect("narrow: the same events stack by day with nothing missing",()=>ev(`(()=>{const a=document.querySelector(".inline-calendar");return {buttons:a.querySelectorAll("button.cal-ev").length,wide:a.querySelector(".cal-cells").getBoundingClientRect().width,over:a.scrollWidth>a.clientWidth+1}})()`),s=>s.buttons>=5&&!s.over);
-  await shot("03-calendar-interactive-narrow-dark");
+  await shot("03-calendar-narrow-dark");
   await h.resize(1360,940);
   await p("theme","light");await sleep(500);
-  await shot("04-calendar-interactive-wide-light");
+  await shot("04-calendar-wide-light");
   await h.resize(760,900);await sleep(300);
-  await shot("05-calendar-interactive-narrow-light");
+  await shot("05-calendar-narrow-light");
   await h.resize(1360,940);await p("theme","dark");await sleep(300);
 
   // An event name opens that event after a fresh read.
@@ -93,7 +90,7 @@ run({name:"calendar-result",seed,shots:process.env.CHAT_SHOTS,timeout:420000,
   // A failed read restores the list and the numbered buttons with nothing lost, and can be retried.
   failing=true;
   await h.reload();
-  if(!await ev(`!!document.querySelector(".jv-dock textarea")`))await h.openChat("interactive");
+  if(!await ev(`!!document.querySelector(".jv-dock textarea")`))await h.openChat();
   await expect("when an event cannot be read the list and numbered buttons come back, not a half layout",()=>ev(`(()=>{const d=document.querySelector(".jv-chatscroll .cal-disclosure[aria-expanded=false]");if(d)d.click();return ({layout:!!document.querySelector(".inline-calendar .cal-week"),numbered:[...document.querySelectorAll("button")].filter(b=>/^(Open|View) event \\d$/.test(b.textContent.trim())).length,list:document.querySelectorAll(".jv-chatscroll .inline-results .ws-document").length,note:/could not be built/.test(document.querySelector(".jv-chatscroll").textContent)})})()`),
     s=>!s.layout&&s.numbered===5&&s.list===1&&s.note);
   await shot("06-calendar-fallback-dark");

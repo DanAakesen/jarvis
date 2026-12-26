@@ -3,7 +3,7 @@ import { Archive, ArrowBendDoubleUpLeft, ArrowBendUpLeft, ArrowBendUpRight, Arro
 import { Button, IconButton } from "../design/Buttons";
 import { still } from "../design/motion";
 import { Failed, Loading } from "../design/Widget";
-import { chosenMessage } from "./assist.ts";
+import { chosenMessage, isUnsent } from "./assist.ts";
 import { bodyOf, readsBody } from "./body.ts";
 import { adrift, remember, restore, reveal, type Spot } from "./focus.ts";
 import { fullAddresses, hasName, isKnown, longDate, nameOf, plain, sameRecipients, sameSender, saysSender, senderFull, senderName, size, UNKNOWN_SENDER, unknownName } from "./format.ts";
@@ -54,19 +54,22 @@ export function Body({ message, open }: { message: Message; open: (url: string) 
   </>;
 }
 
-export function Card({ message, expanded, active, peer, says, toggle, pick, download, openLink }: {
+export function Card({ message, expanded, active, peer, says, toggle, pick, edit, download, openLink }: {
   message: Message; expanded: boolean; active: boolean;
   /** The message the bar above names, when this is not it: what it already says is not said again here. */
   peer?: Message;
   /** Whether this message's own head names its sender. A run of messages from one sender names it once; the bar names it for the rest. */
   says: boolean;
   toggle: () => void; pick: () => void;
+  /** Opens this unsent draft in the editor. Absent while an editor is already open here, or drafts cannot be changed. */
+  edit?: () => void;
   download: (message: Message, file: Attachment) => void; openLink: (url: string) => void;
 }) {
   // The message the bar above names has no second header: its sender, recipients and time are already there. Any other message
   // is one quiet line when closed and, when open, says only what differs from the message the bar names: who sent it, and to whom.
   const own = expanded && active;
   const body = bodyOf(message);
+  const unsent = isUnsent(message);
   const sender = senderName(message.from);
   const known = isKnown(message.from);
   const showAddr = known && expanded && (!peer || !sameSender(message.from, peer.from));
@@ -78,11 +81,13 @@ export function Card({ message, expanded, active, peer, says, toggle, pick, down
     {!own && <button type="button" className="jv-mail-msghead" aria-expanded={expanded} onClick={toggle}>
       {showName ? <strong>{sender}</strong> : <span className="jv-sr">{sender}, </span>}
       {isKnown(from) ? showAddr && <Addr email={from.email} /> : <UnknownName from={from} />}
-      {expanded ? <span className="jv-grow" /> : <span className="jv-mail-gist">{body.show ? plain(message.text).slice(0, 160) : body.note}</span>}
+      {expanded ? <span className="jv-grow" /> : <span className="jv-mail-gist">{(unsent ? "Draft, not sent. " : "") + (body.show ? plain(message.text).slice(0, 160) : body.note)}</span>}
       <time className="jv-mail-when" dateTime={message.at}>{longDate(message.at)}</time>
     </button>}
     {!own && showTo && <p className="jv-mail-recips" title={parties(message)}>{[message.to.length ? "To " + fullAddresses(message.to) : "", message.cc.length ? "Cc " + fullAddresses(message.cc) : ""].filter(Boolean).join(" · ")}</p>}
     {expanded && <>
+      {unsent && <p className="jv-mail-note" data-draft="">Draft, not sent.{edit && <>{" "}
+        <button type="button" className="jv-link" onClick={event => { event.stopPropagation(); edit(); }}>Edit draft</button></>}</p>}
       <Body message={message} open={openLink} />
       {!!message.attachments.length && <div className="jv-mail-files" aria-label="Attachments">
         {message.attachments.map(file => <button type="button" key={file.id} className="jv-mail-file" onClick={event => { event.stopPropagation(); download(message, file); }} title={"Save " + file.name}>
@@ -126,12 +131,13 @@ function Grip({ height }: { height: ReaderHeight }) {
  * resizes it. A reply opens as a second column beside the letter (one Original/Reply switch when narrow).
  * `compose` is the reply's editor, passed in so the same one stays mounted while the column slides in and out.
  */
-export function MailReader({ state, place, status, active, setActive, aim, height, act, label, reply, suggest, ask, download, openLink, retry, recover, compose, replyOpen, onReplyGone, resume, replyMode, replyOrigin, replyAsked, frozen }: {
+export function MailReader({ state, place, status, active, setActive, aim, height, act, label, reply, suggest, ask, editDraft, download, openLink, retry, recover, compose, replyOpen, onReplyGone, resume, replyMode, replyOrigin, replyAsked, frozen }: {
   state: Pick<MailState, "detail" | "detailState" | "detailError" | "detailRetryAt" | "detailContent" | "recovery" | "recoverAt">; place: Place; status: Status | null; active: string; setActive: (id: string) => void;
   /** The message Home pointed at: opened and focused once when it arrives. */
   aim?: { id: string; n: number } | null;
   height: ReaderHeight; act: (action: ActionKind) => void; label: (anchor: HTMLElement) => void;
   reply: (mode: DraftMode, message: Message) => void; suggest: (message: Message) => void; ask: (text: string) => void;
+  editDraft?: (message: Message) => void;
   download: (message: Message, file: Attachment) => void; openLink: (url: string) => void; retry: () => void;
   /** Dan's explicit request to read a truncated message again. Nothing else calls it. */
   recover: () => void;
@@ -163,7 +169,7 @@ export function MailReader({ state, place, status, active, setActive, aim, heigh
   const missing = !!detail && !!active && !current;
   const note = detail && !frozen ? recoverNote(detail, state.recovery, state.recoverAt !== null) : null;
   const assist = !!status?.capabilities.assist;
-  const canReply = !!status?.capabilities.drafts && !!status.capabilities.send && !!current;
+  const canReply = !!status?.capabilities.drafts && !!status.capabilities.send && !!current && !isUnsent(current);
   const mounted = !!compose;
   const showing = !!replyOpen;
   const resumable = resume ?? [];
@@ -282,7 +288,9 @@ export function MailReader({ state, place, status, active, setActive, aim, heigh
   if (!detail || !thread) return <div className="jv-mail-inline" ref={root}><Loading shape="text" rows={5} /></div>;
 
   const recipient = current?.to.length ? "to " + nameOf(current.to[0]!) + (current.to.length > 1 ? " +" + (current.to.length - 1) : "") : "";
-  const earlier = detail.messages.slice(0, -1);
+  // Saved drafts after the newest mail are part of what is in view, not earlier messages.
+  const newest = detail.messages.indexOf(chosenMessage(detail, "")!);
+  const earlier = detail.messages.slice(0, newest);
   const allEarlier = earlier.length > 0 && earlier.every(m => collapsed[m.messageId] === false);
   const says = saysSender(detail.messages);
   const answered = replyOrigin && current && replyOrigin !== current.messageId ? detail.messages.find(m => m.messageId === replyOrigin) : undefined;
@@ -332,11 +340,11 @@ export function MailReader({ state, place, status, active, setActive, aim, heigh
             {note && <p className="jv-mail-note" role="status" data-recover={note.phase}>{note.text}{note.ask && <>{" "}
               <button type="button" className="jv-link" disabled={!note.enabled} onClick={recover}>Read again</button></>}</p>}
             {detail.messages.map((message, index) => {
-              const last = index === detail.messages.length - 1;
-              const expanded = collapsed[message.messageId] ?? (last || (index === 0 && detail.messages.length === 1));
+              const expanded = collapsed[message.messageId] ?? (index >= newest || (index === 0 && detail.messages.length === 1));
               const here = message.messageId === current?.messageId;
               return <Card key={message.messageId} message={message} expanded={expanded} active={here} peer={here ? undefined : current} says={says[index]!}
-                toggle={() => setCollapsed(c => ({ ...c, [message.messageId]: !expanded }))} pick={() => setActive(message.messageId)} download={download} openLink={openLink} />;
+                toggle={() => setCollapsed(c => ({ ...c, [message.messageId]: !expanded }))} pick={() => setActive(message.messageId)} download={download} openLink={openLink}
+                edit={editDraft && !mounted && isUnsent(message) ? () => editDraft(message) : undefined} />;
             })}
           </div>
           <OverflowBar className="jv-mail-acts" label="Conversation actions" items={[

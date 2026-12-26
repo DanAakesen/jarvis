@@ -12,6 +12,8 @@ import type { PreviewChat } from "./usePreviewChat";
 const whyOff = (voiceText: string | null) => (voiceText === "connecting" ? "connecting to Jarvis" : voiceText === "reconnecting" ? "reconnecting to Jarvis" : "");
 
 const rowsOf = (chat: PreviewChat): LiveWorkRow[] => chat.state.liveWork;
+/** The calls this list shows, so another list can leave them to it. */
+export const liveWorkKeys = (chat: PreviewChat) => new Set(rowsOf(chat).map(row => row.key));
 
 const runningCount = (chat: PreviewChat) => rowsOf(chat).filter(row => row.phase === "running").length;
 
@@ -80,7 +82,7 @@ export function LiveWork({ chat, full = true }: { chat: PreviewChat; full?: bool
       {rows.map(row => {
         const name = row.tool || "work";
         const why = off ? `Stop ${name} is unavailable while ${off}` : !row.stoppable ? `Stop ${name} is unavailable: another item shares its name. Use Stop all work.` : `Stop ${name}`;
-        return <li key={row.key} className="jv-livework__row" data-phase={row.phase}>
+        return <li key={row.key} className="jv-livework__row" data-phase={row.phase} data-syn-line={row.phase === "running" ? "live:" + row.key : undefined}>
           <span className="jv-livework__tool jv-mono jv-trunc" title={name}>{name}</span>
           <span className="jv-livework__kind">{row.executor === "lookup" ? "Lookup" : "Work"}</span>
           <span className={"jv-livework__state" + (row.phase === "unknown" ? " is-unknown" : "")} title={row.phase === "unknown" ? "Jarvis no longer lists this lookup as running. Whether it finished is not known." : undefined}>{liveWorkWords[row.phase]}</span>

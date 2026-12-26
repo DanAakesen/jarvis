@@ -48,7 +48,7 @@ One row per card. The description is `project/components/<Card>/README.md`, the 
 | `ScreenCalendarDesktop` | Calendar, desktop | `pictures/ScreenCalendarDesktop.jpg` |  |
 | `ScreenCalendarEventDesktop` | Calendar event editor, desktop | `pictures/ScreenCalendarEventDesktop.jpg` |  |
 | `ScreenCalendarMonthDesktop` | Calendar month, desktop | `pictures/ScreenCalendarMonthDesktop.jpg` |  |
-| `ScreenChatDesktop` | Chat, desktop | `pictures/ScreenChatDesktop.jpg` | picture out of date (10 Dec): composer lights, ring button, live icons; the preview is current |
+| `ScreenChatDesktop` | Chat, desktop | `pictures/ScreenChatDesktop.jpg` | superseded on Windows by the Synapse three-column Chat Dan approved (`apps/windows/src/chat/`); Synapse is not in this folder |
 | `ScreenChatVoiceDesktop` | Chat: voice mode, desktop | none |  |
 | `ScreenChatVoiceStatesDesktop` | The orb in every state | `pictures/ScreenChatVoiceStatesDesktop.jpg` |  |
 | `ScreenFactoryBoardDesktop` | Factory board, desktop | `pictures/ScreenFactoryBoardDesktop.jpg` |  |

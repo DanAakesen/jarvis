@@ -48,7 +48,7 @@ interface Window {
     onPcWake:(callback:(at:string)=>void)=>()=>void;
     stopVoice:()=>Promise<void>;
     voiceFrame:(frame:Record<string,unknown>)=>void;
-    sendVoiceText:(clientMessageId:string,text:string,signal?:{microphoneSuspended:true})=>Promise<{status:"accepted";messageId:string}|{status:"rejected";reason:"invalid"|"not_ready"|"busy"|"unavailable"|"conflict"}|{status:"unconfirmed"}>;
+    sendVoiceText:(clientMessageId:string,text:string,signal?:{microphoneSuspended?:true;expectedMail?:import("./mail/mail-types").Selection})=>Promise<{status:"accepted";messageId:string}|{status:"rejected";reason:"invalid"|"not_ready"|"busy"|"unavailable"|"conflict"}|{status:"unconfirmed"}>;
     onVoiceEvent:(callback:(event:Record<string,unknown>)=>void)=>()=>void;
     stopVoiceWork:(callId:string,responseId:string)=>Promise<{status:"stopped"|"not_running"|"unconfirmed"}|{status:"rejected";reason:"not_ready"|"invalid"}>;
     readBrowserBookmarks:()=>Promise<import("./chat/BrowserBookmarks").BookmarkSnapshot>;
@@ -77,7 +77,7 @@ interface Window {
     acknowledgeUiNavigation:(lease:string,id:string,outcome:"applied"|"unsupported"|"unverified"|"stale"|"cancelled",route?:string,reason?:string)=>Promise<void>;
     onConnectivity?:(cb:(online:boolean)=>void)=>()=>void;
     onOfflineError?:(cb:()=>void)=>()=>void;
-    onWorkspaceEvent:(cb:(event:{type:"ready"|"disconnected"|"command"|"cancel"|"ui-ready"|"ui-command"|"ui-cancel"|"map"|"board"|"now"|"settings_changed"|"job"|"conversation"|"mail_send_receipt"|"mail_tool_finished";started?:boolean;source?:"chat"|"voice";activityId?:string;outcome?:"ok"|"error";command?:import("@jarvis/contracts").WorkspaceCommand;navigation?:{commandId:string;route:string};id?:string;expiresAt?:number;delivery?:{id:string;artifactVersion:number};htmlDelivery?:boolean;trustedBlobHost?:string;accountId?:string;receipt?:{sendId:string;status:"queued"|"cancelled"|"sending"|"sent"|"failed"|"uncertain";cancelUntil:string;messageId?:string}})=>void)=>()=>void;
+    onWorkspaceEvent:(cb:(event:{type:"ready"|"disconnected"|"command"|"cancel"|"ui-ready"|"ui-command"|"ui-cancel"|"map"|"board"|"now"|"settings_changed"|"job"|"conversation"|"mail_send_receipt"|"mail_tool_finished"|"tool_step"|"work_item";label?:string;step?:"tool-call-started"|"tool-call-finished"|"failed";toolName?:string;messageId?:string;status?:"opened_unverified";started?:boolean;source?:"chat"|"voice";activityId?:string;outcome?:"ok"|"refused"|"error";command?:import("@jarvis/contracts").WorkspaceCommand;navigation?:{commandId:string;route:string};id?:string;expiresAt?:number;delivery?:{id:string;artifactVersion:number};htmlDelivery?:boolean;trustedBlobHost?:string;accountId?:string;receipt?:{sendId:string;status:"queued"|"cancelled"|"sending"|"sent"|"failed"|"uncertain";cancelUntil:string;messageId?:string}})=>void)=>()=>void;
     loadLibraryDrafts:()=>Promise<{lease:string;data:import("./library/useRecovery").Drafts}>;
     storeLibraryDrafts:(lease:string,data:import("./library/useRecovery").Drafts)=>Promise<void>;
     workspace: <T>(operation:string,input?:Record<string,unknown>)=>Promise<T>;

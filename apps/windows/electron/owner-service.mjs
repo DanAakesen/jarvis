@@ -1,3 +1,4 @@
+import { calendarRecovery } from "./calendar-recovery.mjs";
 import { prepareHtmlArtifact } from "./html-artifact.mjs";
 import { backdropImageLimits, isBackdropRevision } from "@jarvis/contracts";
 import { workspaceFeed } from "./workspace-feed.mjs";
@@ -23,6 +24,7 @@ const tenant = "802efa29-17f2-4a79-8f5f-38f087aed96a";
 const clientId = "36dc1d0c-5c0d-43bc-825d-5a14a610a386";
 const scope = "api://9f751b64-ea0f-484f-bf09-f08276a69e2f/access_as_user";
 import {createHash} from "node:crypto";
+import {validGoalReport,confirmsTargets} from "../shared/goal-reports.mjs";
 import {offlineStore,cachedReads} from "./offline-store.mjs";
 import {mailboxStore} from "./mailbox-blobs.mjs";
 import {readQueue} from "./read-queue.mjs";
@@ -39,6 +41,7 @@ const liveAccount = session => typeof session.ownerKey === "string" && session.o
 export function registerOwnerService({ owns, userData, send, artifacts, closeDocuments, resetPanel, panelDecision, panelPassage, sharedTab, revokeShare, pcHost, liveTrial, jarvisSource, monitors }) {
   const file = join(userData, "owner-session.dat");
   let session;
+  const splitRecovery = calendarRecovery(() => session, request);
   let connected=true;
   function connectivity(value){
     if(connected!==value){connected=value;send("owner:connectivity",value);}
@@ -46,6 +49,12 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
   // Six reads at a time: a page that asks for twenty at once is served in turn instead of timing out.
   const reads=readQueue({limit:6});
   const cache=offlineStore(userData,safeStorage,()=>session);
+  const goalOrder=kind=>({kind,read:0,write:0,savedRead:0,savedWrite:0});
+  const targets=new Map([
+    ["/health/sleep-target",goalOrder("sleep")],
+    ["/health/training-targets",goalOrder("training")],
+    ["/health/nutrition-targets",goalOrder("nutrition")]
+  ]);
   const mailbox=mailboxStore(userData,safeStorage,()=>session);
   let transition;
   let micUntil=0, cameraUntil=0;
@@ -100,16 +109,19 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
         throw Error("A precise iPhone location is unavailable.");
       }
       if (response.status === 401 && session?.token === token) {
+        splitRecovery.clear();
         session = null;
         // An expired Jarvis session is not a sign-out: the browser keeps its sign-ins for when the owner is back.
         clearDevices(true);
         await rm(file,{force:true});
       }
       // The server says in a sentence why it refused a request; that is worth more to the owner than the status code.
-      // 404 and 409 keep the plain wording, which the notes and the activity list look for.
+      // 404 and 409 keep the plain wording, which the notes and the activity list look for. A 503 is only quoted when
+      // the server marks that part of the change was saved.
       let reason = "";
-      if (response.status >= 400 && response.status < 500 && (![401, 404, 409].includes(response.status) || (response.status === 409 && path.split("/")[1] === "models" && path.split("/")[2] === "deployments"))) {
-        try { const said = await response.clone().json(); reason = [said?.error, said?.message].find(text => typeof text === "string" && text.length > 3 && text !== "Bad Request")?.slice(0, 300) ?? ""; } catch { /* No sentence in the answer. */ }
+      const refusal = response.status >= 400 && response.status < 500 && (![401, 404, 409].includes(response.status) || (response.status === 409 && path.split("/")[1] === "models" && path.split("/")[2] === "deployments"));
+      if (refusal || response.status === 503) {
+        try { const said = await response.clone().json(); if (refusal || said?.code === "series_partly_changed") reason = [said?.error, said?.message].find(text => typeof text === "string" && text.length > 3 && text !== "Bad Request")?.slice(0, 300) ?? ""; } catch { /* No sentence in the answer. */ }
       }
       throw new Error(response.status === 401 ? "Your session has expired. Sign in again." : reason || "Jarvis returned HTTP " + response.status + ".");
     }
@@ -250,7 +262,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
   });
   handle("voice-stop",voice.stop);
   ipcMain.on("owner:voice-frame",(event,frame)=>{if(owns(event))voice.send(frame);});
-  handle("voice-text",(clientMessageId,text,signal)=>voice.sendText(clientMessageId,text,signal?.microphoneSuspended===true?{microphoneSuspended:true}:undefined));
+  handle("voice-text",(clientMessageId,text,signal)=>voice.sendText(clientMessageId,text,signal));
   // Stops one lookup the running call announced, by the exact pair. It sends nothing else and nothing again; the transport throws when this connection did not advertise it.
   handle("voice-work-stop",(callId,responseId)=>voice.stopWork(callId,responseId));
   // One owner-scoped, read-only lookup of one typed Voice press by its own id, over the conversation that call confirmed (never the Chat that may have taken over). It sends no words and
@@ -364,6 +376,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
   handle("sign-out", all => serialized(async () => {
     await ownerRequest("DELETE", all===true?"/auth/sessions":"/auth/session");
     clearDevices();
+    splitRecovery.clear();
     session = null;
     await Promise.all([rm(file,{force:true}),recovery.clear(),cache.clear(),mailbox.clear()]);
   }));
@@ -424,10 +437,14 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     if(!owner)throw Error("Sign in to load your data.");
     if(operation==="locationOnce")return locateDevice();
     if(operation==="loadLocal"||operation==="saveLocal"){
-      if(owner.name!==input?.owner||!(["calendar-edit","chat-edit"].includes(input?.key)||/^health:[\w.-]{1,96}$/.test(input?.key)))throw Error("Local account mismatch.");
+      if(owner.name!==input?.owner||!(["calendar-edit","calendar-visibility","chat-edit"].includes(input?.key)||/^health:[\w.-]{1,96}$/.test(input?.key)))throw Error("Local account mismatch.");
       return operation==="loadLocal"?cache.load(owner.token,input.key):cache.save(owner.token,input.key,input.value);
     }
+    if(operation==="keepOriginalEvent")return splitRecovery.keep(owner,input?.offer);
     const {method, path, body, headers}=workspaceRequest(operation,input);
+    if(operation==="saveEvent" && body.scope==="following" && headers["X-Jarvis-iCloud-Series"]==="1"){
+      return splitRecovery.save(owner,{method,path,body,headers});
+    }
     const expectedConflict = ["writeDraft","factoryControl","writePreferences","createNote","saveNote","savePiSettings","savePiBackgroundSettings","saveVoiceSettings"].includes(operation);
     // A refused folder change says why (too large, a fixed folder, a count that changed); the page shows that reason as it is.
     const folderChange = operation==="renameFolder"||operation==="deleteFolder";
@@ -446,6 +463,11 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
       : operation==="cancelReminder" ? [400,404,409,503] : operation==="saveXAllowance" ? [400,404,409,422,503] : operation==="saveProactive" ? [400,404,409,422,503]
       // Only a 503 that says the linked write failed or a 409 that carries the linked message is an answer; anything else stays the generic failure below.
       : linkedFeedbackOperations.has(operation) ? [409,503] : operation==="runProactive" ? [409,503] : null;
+    const goal=targets.get(path);
+    const goalWrite=goal&&method==="PATCH";
+    // A verification GET belongs to the most recently issued PATCH for this target.
+    const write=goal&&(goalWrite?++goal.write:goal.write);
+    const read=goal&&!goalWrite?++goal.read:0;
     const remember=method==="GET"&&cachedReads.has(operation)&&!input?.fresh&&!input?.query&&!input?.before&&!(operation==="history"&&input?.limit===1);
     let response;
     try{
@@ -489,8 +511,21 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
       return {url:artifacts.image(bytes,type)};
     }
     const value=response.status===204?null:await response.json();
-    // A saved sleep goal is also the offline copy, so an offline read cannot bring the replaced one back.
-    if(remember||operation==="saveSleepTarget")void cache.save(owner.token,path,value).catch(()=>send("owner:offline-error",null));
+    // A fresh verification bypasses offline fallback, but its validated response is
+    // authoritative for the next offline visit. Fence older reads and out-of-order saves.
+    const saveCopy=()=>cache.save(owner.token,path,value).catch(()=>send("owner:offline-error",null));
+    if(goal){
+      if(session?.token!==owner.token)throw Error("The signed-in account changed.");
+      if(!validGoalReport(goal.kind,value))throw Error("Jarvis returned an incomplete goal report.");
+      // Only a validated result advances the order. A PATCH fences concurrent
+      // reads of its own save, never a later save's verification.
+      const newerRead=write>goal.savedWrite||read>goal.savedRead;
+      if(write>=goal.savedWrite && (goalWrite ? confirmsTargets(value,input) : newerRead)){
+        goal.savedWrite=write;
+        goal.savedRead=goalWrite?goal.read:read;
+        await saveCopy();
+      }
+    }else if(remember)void saveCopy();
     return value;
   });
   // The sealed Backdrop picture is kept only while it is the picture saved to the account. It is deleted when the account no longer
