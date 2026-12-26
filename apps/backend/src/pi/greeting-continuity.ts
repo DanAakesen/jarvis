@@ -1247,11 +1247,12 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
       // turn makes speech eligible for context, never a reply to it. Keep it out of all turn and greeting decisions.
       for (const quote of local.liveTranscriptQuotes?.slice(-2) ?? []) {
         if (quotedIds.has(quote.id) || nowMs - quote.at.getTime() > CONTINUITY_WINDOW_MS) continue;
-        const owner = [...priorHistory].reverse().find(m => m.sessionId === quote.sessionId && partialBooking(m));
+        const owner = priorHistory.find(m => m.id === quote.bookingRequestId && m.sessionId === quote.sessionId && partialBooking(m));
         if (!owner) continue;
-        const receipt = dialogue.find(m => included.has(m.id) && m.liveAnswer &&
-          m.sessionId === quote.sessionId && m.replyToTurnId === owner.id);
-        if (!receipt || !dialogue.some(m => included.has(m.id) && m.role === 'dan' && m.sessionId === quote.sessionId &&
+        const receipts = priorHistory.filter(m => m.liveAnswer && m.sessionId === quote.sessionId && m.replyToTurnId === owner.id);
+        const receipt = receipts[0];
+        if (!receipt || receipts.length !== 1 || !included.has(receipt.id) ||
+          !dialogue.some(m => included.has(m.id) && m.role === 'dan' && m.sessionId === quote.sessionId &&
           BigInt(m.id) > BigInt(receipt.id) && BigInt(m.id) < BigInt(quote.id))) continue;
         const clean = sanitizePlainText(quote.text);
         if (!clean || hasCredentialMarker(clean) || CREDENTIAL_ALOUD_PATTERN.test(clean)) continue;

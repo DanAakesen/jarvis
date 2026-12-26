@@ -703,6 +703,77 @@ for (const mode of ['typed', 'spoken'] as const) it.each(['rejected', 'uncertain
   }, 90_000,
 );
 
+it.each(['typed', 'spoken'] as const)('never uses an older receipt for a stopped %s Live booking', async mode => {
+  const release = Promise.withResolvers<void>();
+  let posts = 0;
+  const client = createGoogleApiClient({
+    tokens: { getToken: async () => 'fixture' },
+    fetch: async (_url, init) => {
+      if (init?.method !== 'POST') return Response.json({});
+      posts++;
+      if (posts === 2) return Response.json({}, { status: 503 });
+      if (posts === 3) await release.promise;
+      return Response.json({ id: 'confirmed' + posts });
+    },
+  });
+  const world = await createParityWorld({
+    live: true, continuity: true, googleFake: { client, now: () => new Date('2026-11-21T22:00:00Z') },
+  });
+  savePressReplies(world);
+  archiveWindows(world);
+  const audit = world.app.toolCallStore!;
+  const record = audit.record.bind(audit);
+  audit.record = call => {
+    if (mode === 'spoken' && posts === 3 && call.tool === 'calendar_create_events') throw new Error('audit unavailable');
+    return record(call);
+  };
+  const live = await world.openLive(mode === 'typed' ? 'iphone' : 'windows');
+  const { device } = live;
+  const earlier = structuredClone(batch);
+  earlier[1]!.mcp.args.arguments!.events.forEach((event, i) => { event.subject = i ? 'PhotoClass' : 'PianoLesson'; });
+  world.foundry.enqueue({ steps: [...earlier, { say: 'Let me check.' }] });
+  world.foundry.enqueue({ steps: [...batch, { say: 'Done.' }] });
+  live.say('Book PianoLesson at three and PhotoClass at six on Tuesday.');
+  await until(() => live.outputs().length > 0, 'first receipt');
+  const claim = 'Both new appointments are confirmed.';
+  const verify = async () => {
+    world.foundry.enqueue({ steps: [{ say: 'Checking.' }] });
+    expect((await world.chat.turn('Are both new appointments really created?')).status).toBe(200);
+    const text = world.foundry.requests.filter(r => r.kind === 'turn').at(-1)!.text!;
+    expect(text).not.toContain(claim);
+    const history = await world.store.getHistory({ limit: 20 });
+    const speech = history.messages.find(m => m.text.includes(claim))!;
+    expect(speech.provenance).toBe('live_transcript');
+    expect(speech).not.toHaveProperty('replyToTurnId');
+    const request = history.messages.find(m => m.text === book)!;
+    const page = await world.store.getHistory({ limit: 20, excludeLiveTranscripts: true });
+    expect(page.liveTranscriptQuotes).toMatchObject([{ id: speech.id, bookingRequestId: request.id }]);
+    expect(history.messages.filter(m => m.replyToTurnId === request.id && !m.blocks?.length)).toEqual([]);
+    expect(posts).toBe(3);
+  };
+  try {
+    if (mode === 'typed') device.sendTyped(book);
+    else live.say(book);
+    await until(() => posts === 3, 'second booking dispatched');
+    const { callId, delegationId, epoch } = device.of('jarvis.live.work.started').at(-1)!;
+    const target = mode === 'spoken' ? { kind: 'work', delegationId } : { kind: 'retained_work', callId, epoch };
+    const id = device.control('jarvis.live.stop', { target });
+    await device.waitFor(() => device.results.has(id), 'Stop acknowledged');
+    expect(device.results.get(id)?.result).toMatchObject({ status: 'applied' });
+    live.hear('What colour is the suitcase?');
+    live.transcript(claim);
+    live.hear('Could you describe it?');
+    await until(() => world.store.messages.some(m => m.text === claim), 'speech stored');
+    await live.end();
+    await until(() => !!world.store.sessions[0]?.endedAt, 'Live ended');
+    await verify();
+  } finally { release.resolve(); }
+  await until(() => world.store.messages.some(m => m.nativeResults?.some(result =>
+    result.kind === 'calendar' && result.events.some(e => e.eventId === 'confirmed3'))), 'second card saved');
+  await verify();
+  expect(world.foundry.mcp.filter(c => c.tool === 'call_tool')).toHaveLength(2);
+}, 90_000);
+
 it('keeps Live speech unverified when Dan speaks before typed handoff and the audit is missing', async () => {
   const { world, posts } = await pendingBookingWorld();
   savePressReplies(world);
@@ -739,15 +810,19 @@ it.each(['typed', 'spoken'] as const)('reloads %s Live speech as quotes without 
     model: mode === 'typed' ? null : 'pi', sourceItemId: mode === 'typed' ? 'typed-answer:' + request!.id : 'live-answer:' + 'a'.repeat(64),
   });
   await store.addMessage({ sessionId, role: 'dan', model: null, text: 'Hvilken farve har kufferten?' });
-  const speech = await store.addMessage({ sessionId, role: 'jarvis', model: null, text: 'Petrolblå.', sourceItemId: 'live-speech:old' });
+  const legacy = await store.addMessage({ sessionId, role: 'jarvis', model: null, text: 'Both are booked.', sourceItemId: 'live-speech:old' });
+  const speech = await store.addMessage({ sessionId, role: 'jarvis', model: null, text: 'Petrolblå.',
+    sourceItemId: `live-speech:unverified:${request!.id}:${'b'.repeat(64)}` });
   const owner = createOwnerGreetingContinuity({ conversationStore: store, now: () => speech!.at });
   const localState = await owner.readLocalState(new AbortController().signal);
   const notes = owner.buildPiTurnNotes({ messageId: '9999', channel: 'chat', situation: null, localState }).notes.join('\n');
   expect(notes).toContain(receipt!.text);
   expect(notes).toContain('- Unverified Live transcript: "Petrolblå."');
+  expect(notes).not.toContain(legacy!.text);
   expect(localState.history.map(m => m.id)).not.toContain(speech!.id);
   const page = await store.getHistory({ limit: 10 });
   expect(page).not.toHaveProperty('liveTranscriptQuotes');
+  expect(page.messages.at(-2)?.text).toBe('Talt svar (ubekræftet) · Both are booked.');
   expect(page.messages.at(-1)).not.toHaveProperty('replyToTurnId');
   expect(page.messages.at(-1)?.text).toBe('Talt svar (ubekræftet) · Petrolblå.');
 });

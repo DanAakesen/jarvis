@@ -203,7 +203,7 @@ describe('owner shared greeting and continuity', () => {
     const receipt = makeHistoryMessage({ ...voice, id: '2', role: 'jarvis', text: 'Only Aurora confirmed. Harbor unverified.', replyToTurnId: '1', liveAnswer: true });
     const question = makeHistoryMessage({ ...voice, id: '4', role: 'dan', text: 'What colour is my suitcase?' });
     const history = [request, receipt, question];
-    const detail = { id: '5', sessionId: '7', at: NOW, text: 'Petrol blue.' };
+    const detail = { id: '5', sessionId: '7', at: NOW, text: 'Petrol blue.', bookingRequestId: request.id };
     const delayed = { ...detail, id: '6', text: 'Both events booked.' };
     const build = (quotes = [detail, delayed], turns = history, messageIds: string[] = []) =>
       continuity.buildPiTurnNotes({ messageId: '99', channel: 'chat', situation: null, includeRecentDialogue: true,
@@ -224,7 +224,16 @@ describe('owner shared greeting and continuity', () => {
     expect(separate).toContain(receipt.text);
     expect(separate).not.toContain('Unverified Live transcript');
     expect(build([detail, detail]).notes.join('\n').split(detail.text)).toHaveLength(2);
+    const next = { ...request, id: '3', text: 'Book two other appointments.' };
+    const stopped = { ...delayed, bookingRequestId: next.id };
+    // Neither an earlier receipt nor an audit arriving after the fact can stand in for the stopped turn.
+    for (const later of [next, { ...next, toolCalls: [] }]) {
+      const mixed = build([detail, stopped], [request, receipt, later, question]).notes.join('\n');
+      expect(mixed).toContain(detail.text);
+      expect(mixed).not.toContain(stopped.text);
+    }
     for (const result of [
+      build([detail], [request, receipt, { ...receipt, id: '3' }, question]),
       build([detail], history, [detail.id]), build([detail], history, [receipt.id]), build([detail], [request, question]),
       build([detail], [request, { ...receipt, text: 'x'.repeat(261) }, question]),
       build([detail], [request, receipt, { ...question, sessionId: '8' }]),

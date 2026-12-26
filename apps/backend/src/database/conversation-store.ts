@@ -14,7 +14,7 @@ import type {
   ConversationChannel,
   ConversationHistoryMessage,
   ConversationHistoryPage,
-  LiveTranscriptQuote,
+  LiveSpeechRow,
   ConversationSearchInput,
   ConversationLanguage,
   ConversationMessage,
@@ -28,7 +28,7 @@ import type {
   TypedAnswerResult,
   UndispatchedResult,
 } from '../core/conversation-store.js';
-import { InvalidConversationAttachmentsError, isRealtimeBookingAnswer, isStoredVoiceAnswer, liveTranscriptText } from '../core/conversation-store.js';
+import { InvalidConversationAttachmentsError, isRealtimeBookingAnswer, isStoredVoiceAnswer, liveTranscriptQuote, liveTranscriptText } from '../core/conversation-store.js';
 import {
   chatBlockLimits, filterNativeResultsForBlocks, isChatBlock, isNativeResults,
   type ChatBlock, type NativeResult,
@@ -1223,11 +1223,11 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           -- Automatic continuity only. Keep the same indexed session scope and round trip as the authoritative page.
           IF @excludeLiveTranscripts = 1
             SELECT TOP (2) CONVERT(varchar(20), speech.id) AS id,
-              CONVERT(varchar(20), owners.session_id) AS sessionId, speech.at, speech.text
+              CONVERT(varchar(20), owners.session_id) AS sessionId, speech.at, speech.text, speech.source_item_id AS sourceItemId
             FROM (SELECT session_id, id, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY id) AS ordinal
               FROM @history WHERE channel = N'voice' AND role = N'dan') AS owners
             CROSS APPLY (
-              SELECT TOP (2) m.id, m.at, m.text FROM dbo.messages AS m
+              SELECT TOP (2) m.id, m.at, m.text, m.source_item_id FROM dbo.messages AS m
               WHERE m.jarvis_session_id = owners.session_id AND m.id > owners.id
                 AND (@beforeId IS NULL OR m.id < @beforeId)
                 AND m.role = N'jarvis' AND m.source_item_id LIKE N'live-speech:%'
@@ -1244,7 +1244,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         message_id: string; submission_id: string; kind: SubmissionKind; turn_id: string; undispatched: boolean;
       }>;
       const receiptsByMessage = new Map(receiptRows.map((receipt) => [receipt.message_id, receipt]));
-      const quotes = (result.recordsets[5] ?? []) as LiveTranscriptQuote[];
+      const quotes = ((result.recordsets[5] ?? []) as LiveSpeechRow[]).flatMap(liveTranscriptQuote);
       const hasMore = messageRows.length > limit;
       const pageRows = hasMore ? messageRows.slice(1) : messageRows;
       const callsByMessage = new Map<string, ConversationToolCall[]>();

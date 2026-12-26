@@ -115,7 +115,17 @@ export interface ConversationSteeringMessage {
 }
 
 /** Internal continuity data only. Speech has no known speaker turn, tool outcome or reply owner. */
-export type LiveTranscriptQuote = Pick<ConversationMessage, 'id' | 'sessionId' | 'at' | 'text'>;
+export type LiveTranscriptQuote = Pick<ConversationMessage, 'id' | 'sessionId' | 'at' | 'text'> & {
+  readonly bookingRequestId: string;
+};
+
+export type LiveSpeechRow = Pick<ConversationMessage, 'id' | 'sessionId' | 'at' | 'text'> & { sourceItemId: string | null };
+
+/** Legacy keys still carry a warning in History, but cannot identify which receipt would qualify a quote. */
+export function liveTranscriptQuote({ id, sessionId, at, text, sourceItemId }: LiveSpeechRow): LiveTranscriptQuote[] {
+  const bookingRequestId = /^live-speech:unverified:([1-9]\d{0,18}):[a-f0-9]{64}$/u.exec(sourceItemId ?? '')?.[1];
+  return bookingRequestId ? [{ id, sessionId, at, text, bookingRequestId }] : [];
+}
 
 export function isStoredVoiceAnswer(message: ConversationMessage, source: string | null): boolean {
   return message.role === 'jarvis' && !!message.replyToTurnId && !message.blocks?.length &&

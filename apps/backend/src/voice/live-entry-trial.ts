@@ -201,12 +201,15 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   const piAgent = app.piAgent as PiVoiceAgent | null;
   // Neither is ever missing on the real route; without them there is no owner session to act for, so the call fails before it starts.
   if (!request || !piAgent) throw new Error('live_trial_work_unavailable');
-  // This bit belongs to the whole Live call, across provider epochs. Stop can withhold an
-  // answer but cannot make unbound speech into evidence that appointments were created.
-  let hasItemizedBooking = false;
+  // Keep the request that made speech risky across provider epochs. An older request
+  // settling late must not replace a newer Stop with its own, unrelated receipt.
+  let bookingRequestId: string | undefined;
+  const markBooking = (messageId: string) => {
+    if (!bookingRequestId || BigInt(messageId) > BigInt(bookingRequestId)) bookingRequestId = messageId;
+  };
   const piTurns = createPiVoiceTurns({
     agent: piAgent,
-    onIncompleteCalendarBatch: () => { hasItemizedBooking = true; },
+    onIncompleteCalendarBatch: markBooking,
     now: () => performance.now(),
     signal: context.signal,
     speak: () => undefined,
@@ -313,7 +316,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
           // Dan's: one he stopped, one a newer turn replaced and one whose grant ended (the signal covers all three) has no answer to keep.
           if (answer.trim() && run.isCurrent() && !run.signal.aborted) {
             // A replay can supply a prior receipt without dispatching a new insert.
-            if (settlement.itemizedBooking) hasItemizedBooking = true;
+            if (settlement.itemizedBooking) markBooking(asked.messageId);
             // A typed answer reaches the model only once the host has stored it.
             const epoch = turnEpochs.get(asked.turnId);
             replies.answered(epoch, answer, asked.typed ? () => Promise.resolve(true)
@@ -403,7 +406,8 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   const storeSpeech = (said: LiveSpeech): void => {
     speechMessages += 1;
     const sequence = speechMessages;
-    const source = hasItemizedBooking ? 'live-speech:unverified:' : 'live-speech:';
+    // Snapshot before queued writes. The key constrains quotation, never reply ownership.
+    const source = bookingRequestId ? `live-speech:unverified:${bookingRequestId}:` : 'live-speech:';
     if (sequence > MAX_LIVE_SPEECH_MESSAGES) {
       if (sequence === MAX_LIVE_SPEECH_MESSAGES + 1) app.log.warn({ outcome: 'limit' }, 'voice.live_entry.speech_stored');
       return;

@@ -3,7 +3,7 @@ import type {
   ConversationSession, ConversationStore,
 } from '../core/conversation-store.js';
 import type { ToolCallRecord } from '../core/tool-calls.js';
-import { ConversationSubmissionConflictError, ConversationSubmissionReceivedError, isRealtimeBookingAnswer, isStoredVoiceAnswer, liveTranscriptText } from '../core/conversation-store.js';
+import { ConversationSubmissionConflictError, ConversationSubmissionReceivedError, isRealtimeBookingAnswer, isStoredVoiceAnswer, liveTranscriptQuote, liveTranscriptText } from '../core/conversation-store.js';
 import { decideSubmission, type SubmissionReceipt } from '../core/conversation-submissions.js';
 
 /** One stored message with the facts the parity report compares; `replyNotification` is the chat-only durable push. */
@@ -161,7 +161,7 @@ export function createMemoryConversationStore(messageClock?: () => Date): Memory
       const quotes = excludeLiveTranscripts ? messages.filter(m => !m.replyToTurnId && transcript(m) &&
         (before === undefined || BigInt(m.id) < BigInt(before)) &&
         page.filter(owner => owner.sessionId === m.sessionId && owner.role === 'dan' && BigInt(owner.id) < BigInt(m.id)).length >= 2)
-        .slice(-2).map(({ id, sessionId, at, text }) => ({ id, sessionId, at, text })) : [];
+        .slice(-2).flatMap(liveTranscriptQuote) : [];
       return { messages: page, nextCursor: eligible.length > limit ? page[0]?.id ?? null : null,
         ...(quotes.length ? { liveTranscriptQuotes: quotes } : {}) };
     },
