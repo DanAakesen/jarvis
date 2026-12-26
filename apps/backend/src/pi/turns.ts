@@ -192,6 +192,8 @@ export interface PiTurnGrant {
     readonly answer?: string;
     /** Verified words that are true but not the answer, such as "Found 5 notes." A reply that only has these still needs its closing text. */
     readonly partial?: string;
+    /** Keep this readout beside other answers even though it describes only part of its result. */
+    readonly partialReadout?: boolean;
     /** A sentence holding a link that makes `answer` actionable (`JarvisTool.readoutLink`). Chat shows it after the answer; Voice never speaks it. */
     readonly link?: string;
     /** An action that may have changed something the server could not confirm. `intent` completes "I tried to …" when the tool declares one. */
