@@ -258,6 +258,13 @@ void app.whenReady().then(async()=>{
    if(!host.textContent.includes("PI is primary."))throw Error("Page note not restored after rollback");
    if(Object.keys(controller.drafts.piBackground.get()).length!==0)throw Error("Rollback left a stale PI draft");
 
+   // An unreadable background assignment cannot prove that Chat runs proactive checks.
+   backgroundState={};
+   await remount(5);
+   await press("Models");
+   await wait(()=>find('[data-pi-background="unavailable"]')&&find('[data-pi-settings="ready"]'));
+   if(find('[data-pi-settings="ready"]').textContent.includes("proactive checks")||host.textContent.includes("PI is primary."))throw Error("Read failure presented as shared");
+
    window.closeFixture=()=>root.unmount();
  })()`);
  await wc.executeJavaScript("window.closeFixture()");

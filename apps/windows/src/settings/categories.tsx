@@ -46,7 +46,7 @@ export const sections: Record<string, { title?: string; note?: string; paths: st
   Limits: [
     { title: "Work", paths: ["global.maxParallelTasks", "global.maxCheckAttempts"] },
     { title: "Vision and summaries", paths: ["global.screenShareDailyFrameCap", "global.visionDailyBudgetUsd", "global.conversationSummaryDailyLimit"] },
-    { title: "Timeouts", paths: ["timeouts.toolTimeoutSeconds", "timeouts.longToolTimeoutSeconds", "timeouts.backendHttpTimeoutSeconds"] },
+    { title: "Legacy Chat timeouts", note: "Only the legacy agent uses these limits. They do not affect ordinary Chat, Voice or proactive checks.", paths: ["timeouts.toolTimeoutSeconds", "timeouts.longToolTimeoutSeconds", "timeouts.backendHttpTimeoutSeconds"] },
   ],
   "Project defaults": [
     { title: "Repository", paths: ["newProjects.owner", "newProjects.templatesRepository", "newProjects.defaultBranch", "newProjects.visibility"] },

@@ -71,7 +71,7 @@ export function PiModelSettings({
   draft,
   refreshToken,
   background = false,
-  split = false,
+  split,
   chatRead = false,
   onRead,
 }: {
@@ -84,13 +84,15 @@ export function PiModelSettings({
   split?: boolean;
   /** Chat's selection loaded, so an unreadable PI model is worth saying. */
   chatRead?: boolean;
-  onRead?: (present: boolean) => void;
+  onRead?: (present: boolean | undefined) => void;
 }) {
   const role = background ? BACKGROUND_ROLE : AGENT_ROLE;
-  const name = split && !background ? "Chat" : "PI";
-  const note = background ? BACKGROUND_NOTE : split ? CHAT_NOTE : PI_NOTE;
+  const name = split !== false && !background ? "Chat" : "PI";
   const staged = useSyncExternalStore(draft.subscribe, draft.get);
   const [state, setState] = useState<PiSettingsState | null>(null);
+  const note = background
+    ? state ? BACKGROUND_NOTE : "Could not verify which model runs proactive checks."
+    : split === false ? PI_NOTE : CHAT_NOTE;
   const [initialLoading, setInitialLoading] = useState<boolean>(() => !!window.jarvisWindow && !!account);
   const [loadError, setLoadError] = useState("");
   const [busy, setBusy] = useState<"saving" | "verifying" | "refreshing" | null>(null);
@@ -161,10 +163,7 @@ export function PiModelSettings({
         }
       } catch (err) {
         if (run !== sequence.current) return;
-        if (background && isHttp404Error(err)) {
-          drop();
-          return;
-        }
+        onReadRef.current?.(undefined);
         const message = friendlyPiError(err, `Could not load ${nameRef.current} model settings.`, nameRef.current);
         if (!hasStateRef.current) setLoadError(message);
         else setError(message);
@@ -179,6 +178,8 @@ export function PiModelSettings({
   );
 
   useEffect(() => {
+    onReadRef.current?.(undefined);
+    setBusy(null);
     hasStateRef.current = false;
     setState(null);
     setError("");
@@ -187,6 +188,7 @@ export function PiModelSettings({
     setNotice("");
     setLoadError("");
     void loadPi(false);
+    return () => { sequence.current++; };
   }, [account, loadPi]);
 
   const previousRefreshToken = useRef(refreshToken);
@@ -290,13 +292,16 @@ export function PiModelSettings({
   async function refreshAfterConflict(attempted: PiSavePayload) {
     const api = window.jarvisWindow;
     if (!api) return;
+    const run = sequence.current;
     setBusy("verifying");
     try {
       const latest = role.parse(await api.workspace<unknown>(role.read, { fresh: true }));
+      if (run !== sequence.current) return;
       if (!latest) {
         drop();
         return;
       }
+      onReadRef.current?.(true);
       setState(latest);
       hasStateRef.current = true;
       draft.set({});
@@ -305,11 +310,9 @@ export function PiModelSettings({
         attemptedEffort: attempted.reasoningEffort,
         refreshed: latest,
       });
-    } catch (err) {
-      if (background && isHttp404Error(err)) {
-        drop();
-        return;
-      }
+    } catch {
+      if (run !== sequence.current) return;
+      onReadRef.current?.(undefined);
       setError(`${name} settings changed elsewhere, and Jarvis could not refresh the latest values. Refresh before trying again.`);
     }
   }
@@ -322,13 +325,16 @@ export function PiModelSettings({
   ) {
     const api = window.jarvisWindow;
     if (!api) return;
+    const run = sequence.current;
     setBusy("verifying");
     try {
       const latest = role.parse(await api.workspace<unknown>(role.read, { fresh: true }));
+      if (run !== sequence.current) return;
       if (!latest) {
         drop();
         return;
       }
+      onReadRef.current?.(true);
       setState(latest);
       hasStateRef.current = true;
       const outcome = reconcilePiReadback(previous, attempted, latest, originalMessage, name);
@@ -336,9 +342,9 @@ export function PiModelSettings({
       setStatus(outcome.status);
       setError(outcome.error);
     } catch (readbackError) {
-      if (background && isHttp404Error(readbackError)) {
-        drop();
-      } else if (isHttp404Error(originalError) || isHttp404Error(readbackError)) {
+      if (run !== sequence.current) return;
+      onReadRef.current?.(undefined);
+      if (isHttp404Error(originalError)) {
         setError(`${name} model settings are not available on this server yet. No ${name} changes were saved.`);
       } else {
         const readbackReason =
@@ -359,6 +365,7 @@ export function PiModelSettings({
       setError(checked.reason ?? `Choose a valid ${name} model and reasoning effort before saving.`);
       return;
     }
+    const run = ++sequence.current;
     const previous = state;
     const submittedDraft = staged;
     const payload = checked.payload;
@@ -368,13 +375,17 @@ export function PiModelSettings({
     setConflict(null);
     try {
       const response = await api.workspace<unknown>(role.save, payload);
+      if (run !== sequence.current) return;
       if (isPiConflict(response)) {
         await refreshAfterConflict(payload);
         return;
       }
       if (saveReceiptMatches(response, payload)) {
         // A background receipt carries availability and health, so it is read like any other answer.
-        setState(role.parse(response));
+        const verified = role.parse(response);
+        if (!verified) throw new Error("The save response could not be confirmed.");
+        onReadRef.current?.(true);
+        setState(verified);
         hasStateRef.current = true;
         draft.saved(submittedDraft);
         setStatus(`${name} settings saved.`);
@@ -387,6 +398,7 @@ export function PiModelSettings({
         "The save response could not be confirmed."
       );
     } catch (err) {
+      if (run !== sequence.current) return;
       if (isHttp409Error(err)) {
         await refreshAfterConflict(payload);
       } else {
@@ -394,7 +406,7 @@ export function PiModelSettings({
         await readbackAfterUncertain(previous, payload, err, message);
       }
     } finally {
-      setBusy(null);
+      if (run === sequence.current) setBusy(null);
     }
   }
 
