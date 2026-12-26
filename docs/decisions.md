@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-26 · Report cancelled and stale checks consistently ([#2837](https://github.com/DanAakesen/jarvis/pull/2837))
+
+Factory, `pr_get` and `checks_list` share one classification. Count cancelled and stale checks as failures. Preserve skipped and neutral conclusions without counting either as passed. Report uncertainty for incomplete evidence. Leave untrusted names out of spoken and text summaries and retain structured names and IDs for log lookup.
+
 ### 2026-12-26 · Recover interrupted iCloud series edits ([#2833](https://github.com/DanAakesen/jarvis/pull/2833))
 
 Use the original occurrence and strong revision to protect edits. Coordinate ordinary edits and splits through shared SQL claims for the original and replacement resources. Preserve interrupted splits for identical retries. Verify both CalDAV resources before reporting completion. Do not automatically delete a replacement or change PI write permissions.
