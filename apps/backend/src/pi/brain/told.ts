@@ -26,7 +26,10 @@ export function toldCheck(input: {
 }): ProactiveToldCheck | undefined {
   const own = input.evidence.filter(entry => (entry.origin ?? 'event') === 'event' && entry.ref !== null &&
     (input.claimed.has(entry.ref) || entry.ref.startsWith('watch:')));
-  const claimed = [...new Set(own.map(toldKey))];
+  // The tool has resolved these citations to server-owned tuples. Labels, verification times and
+  // extra context without a material version cannot turn a repeated finding into a new one.
+  const material = input.evidence.filter(entry => entry.origin === 'situation' && entry.materialHash && entry.identity);
+  const claimed = own.length ? [...new Set([...own, ...material].map(toldKey))] : [];
   const cited = input.scheduledRunId === undefined ? [] : [...new Set(input.evidence.map(toldKey))];
   if (!claimed.length && !cited.length) return undefined;
   const separate = new Set(input.separateFrom);

@@ -841,6 +841,29 @@ describe('a background message about a change already told', () => {
     return { ...state, claim, say, stored };
   }
 
+  it.each(['new', 'repeat', 'unversioned', 'failed'])('checks the material evidence behind the same trigger (%s)', async kind => {
+    const { claim, say, stored, setSituationRefs, conversations } = told();
+    await say(claim(), 'Deploy 42 failed.');
+    const entry = change('cause-92', 'a'.repeat(64), 'github:issue:92');
+    setSituationRefs([{ ...entry, id: entry.ref, label: 'Issue 92', materialHash: kind === 'unversioned' ? null : entry.materialHash }]);
+    const { source, ref, identity, observedAt, verifiedAt } = entry;
+    const details = { evidence: [{ source, ref, identity, observedAt, verifiedAt, label: 'Issue 92' }] };
+    const current = claim();
+    if (kind === 'failed') vi.spyOn(conversations.store, 'addProactiveMessage').mockRejectedValueOnce(new Error('down'));
+    const answer = await say(current, 'Issue 92 identifies a data loss risk in Deploy 42.', details);
+    if (kind === 'failed') {
+      expect(current.brain!.previouslyTold?.size ?? 0).toBe(0);
+      expect(current.brain!.heldEvents).toEqual({ 'event-1': 'delivery_failed' });
+    } else if (kind === 'unversioned') {
+      expect(answer.outcome).toBe('refused');
+      expect(stored()).toHaveLength(1);
+    } else {
+      expect(answer.outcome).toBe('ok');
+      if (kind === 'repeat') expect((await say(claim(), 'Deploy 42 could lose data.', details)).outcome).toBe('refused');
+      expect(stored()).toHaveLength(2);
+    }
+  });
+
   it('keeps one message about a claimed change, however the retried wake words it', async () => {
     const { claim, say, stored, pushes } = told();
     expect((await say(claim(), 'The deploy failed.')).outcome).toBe('ok');

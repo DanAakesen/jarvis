@@ -405,7 +405,7 @@ interface Reservation {
   readonly id: string;
   /** The receipts of this wake, which are no earlier attempt. */
   readonly except: () => string[];
-  readonly running: (asked: string | undefined, id: string) => boolean;
+  readonly earlier: readonly string[];
   readonly release: () => void;
 }
 
@@ -528,19 +528,22 @@ export function createPiMcpRoutes(options: {
 }): FastifyPluginAsync {
   const { registry, auth } = options;
   const bridges = options.bridges ?? [];
-  const inFlight = new WeakMap<PiBrainRun, Map<string, string>>();
+  type PendingCall = { tool: string; id: string };
+  const inFlight = new WeakMap<PiBrainRun, Map<string, PendingCall>>();
 
   /** Undefined while an identical call of this wake runs: the check and the claim are one step, so two cannot both start. */
-  const reserve = (brain: PiBrainRun, asked: string): Reservation | undefined => {
-    const calls = inFlight.get(brain) ?? new Map<string, string>();
+  const reserve = (brain: PiBrainRun, tool: string, asked: string): Reservation | undefined => {
+    const calls = inFlight.get(brain) ?? new Map<string, PendingCall>();
     inFlight.set(brain, calls);
     if (calls.has(asked)) return undefined;
     const id = randomUUID();
-    calls.set(asked, id);
+    // Snapshot predecessors synchronously. Two simultaneous reservations cannot both pass or both block each other.
+    const earlier = [...calls.values()].filter(call => call.tool === tool).map(call => call.id);
+    calls.set(asked, { tool, id });
     return {
       id,
-      except: () => [...(brain.actions ?? []).map(action => action.id), ...calls.values()],
-      running: (other, otherId) => other !== undefined && calls.get(other) === otherId,
+      except: () => [...(brain.actions ?? []).map(action => action.id), ...[...calls.values()].map(call => call.id)],
+      earlier,
       release: () => { calls.delete(asked); },
     };
   };
@@ -730,8 +733,8 @@ export function createPiMcpRoutes(options: {
   };
 
   /**
-   * What this wake already did stands in the way of a new effect: an exact repeat, and another change of the same kind while the
-   * outcome of an earlier one is unknown, unless the model says it is a different action.
+   * What this wake already did stands in the way of a new effect: an exact repeat, and another additive change of the same kind
+   * unless the model explicitly distinguishes it from earlier reservations and receipts.
    */
   const repeatedInWake = (grant: PiTurnGrant, tool: string, asked: string, separateFrom: readonly string[],
     reservation: Reservation): PiToolAnswer | undefined => {
@@ -743,10 +746,12 @@ export function createPiMcpRoutes(options: {
         : `This wake already did this (${same.confirmation}) Nothing was done again.`);
     }
     const declaredOther = new Set(separateFrom.map(id => id.toLowerCase()));
-    const unsure = made.filter(action => action.certainty === 'unconfirmed' && !declaredOther.has(action.id) &&
-      !reservation.running(action.asked, action.id));
-    return unsure.length === 0 ? undefined : refused(grant, tool,
-      `An earlier call of this wake may already have made a change of this kind: ${listed(unsure)} Nothing was done. ` +
+    const overlapping = made.filter(action => !declaredOther.has(action.id));
+    const pending = reservation.earlier.filter(id => !declaredOther.has(id) && !made.some(action => action.id === id));
+    if (!overlapping.length && !pending.length) return undefined;
+    const actions = [...overlapping, ...pending.map(id => ({ id, confirmation: 'In progress' }))];
+    return refused(grant, tool,
+      `An earlier call of this wake may already have made a change of this kind: ${listed(actions)} Nothing was done. ` +
       `Check with a read. ${distinctOnly}`);
   };
 
@@ -777,7 +782,7 @@ export function createPiMcpRoutes(options: {
   const alone = async (grant: PiTurnGrant, brain: PiBrainRun | undefined, tool: string, asked: string,
     work: (reservation: Reservation | undefined) => Promise<PiToolAnswer>): Promise<PiToolAnswer> => {
     if (!brain) return work(undefined);
-    const reservation = reserve(brain, asked);
+    const reservation = reserve(brain, tool, asked);
     if (!reservation) return refused(grant, tool, stillRunning);
     try { return await work(reservation); }
     finally { reservation.release(); }
@@ -810,7 +815,7 @@ export function createPiMcpRoutes(options: {
     };
     const send = async (reservation: Reservation | undefined): Promise<PiToolAnswer> => {
       // What a remote server does with a repeat is unknown, so every write there counts as a new thing.
-      const check = (): PiActionCheck | undefined => reservation && { additive: true, separateFrom, except: reservation.except() };
+      const check = (): PiActionCheck | undefined => reservation && { additive: true, separateFrom, except: [] };
       const tried = reservation ? await alreadyTried(grant, name, door.asked, check()!, reservation) : undefined;
       if (tried) return tried;
       const written = grant.brain && remoteEffect !== 'read'
@@ -1149,7 +1154,7 @@ export function createPiMcpRoutes(options: {
         const judged = job || tool.wakeRepeatable ? undefined : reservation;
         const additive = additiveTools.has(tool.name);
         const separateFrom = input.separateFrom ?? [];
-        const check = (): PiActionCheck | undefined => judged && { additive, separateFrom, except: judged.except() };
+        const check = (): PiActionCheck | undefined => judged && { additive, separateFrom, except: additive ? [] : judged.except() };
         const tried = judged ? await alreadyTried(grant, tool.name, door.asked, check()!, judged) : undefined;
         if (tried) return tried;
         let actionReceiptId: string | undefined;

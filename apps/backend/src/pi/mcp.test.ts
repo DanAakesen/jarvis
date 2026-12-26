@@ -2492,11 +2492,28 @@ describe('one effect per intended wake action', () => {
     expect(write.runs.count).toBe(2);
   }, 15_000);
 
-  it('runs distinct creates of one wake at once', async () => {
+  it('requires a separate intent for a reworded create even in one wake, and rejects an exact bypass', async () => {
+    const { write, wake, create } = door();
+    const grant = wake(['event-1']);
+    await create(grant, 'Fix login for case #73', 'a');
+    const earlier = grant.brain!.actions![0]!.id;
+    const other = { separateFrom: [earlier] };
+    expect((await create(grant, 'Repair sign-in for case #73', 'b')).body?.outcome).toBe('refused');
+    expect((await create(grant, 'Fix login for case #73', 'c', other)).body?.outcome).toBe('refused');
+    expect(write.runs.count).toBe(1);
+    expect((await create(grant, 'Rotate the key', 'd', other)).body?.outcome).toBe('ok');
+    expect(write.runs.count).toBe(2);
+  }, 15_000);
+
+  it('lets a distinct concurrent create proceed after naming the first reservation', async () => {
     const { gate, state } = busy();
     const grant = state.wake(['event-1']);
     const outcomes = await atOnce(state, gate, [() => state.create(grant, 'Fix login', 'a'), () => state.create(grant, 'Rotate the key', 'b')]);
-    expect(outcomes).toEqual(['ok', 'ok']);
+    expect(outcomes).toEqual(['ok', 'refused']);
+    expect(state.write.runs.count).toBe(1);
+    const earlier = grant.brain!.actions![0]!.id;
+    const other = grant.brain!.actions![0]!.confirmation.includes('Fix login') ? 'Rotate the key' : 'Fix login';
+    expect((await state.create(grant, other, 'c', { separateFrom: [earlier] })).body?.outcome).toBe('ok');
     expect(state.write.runs.count).toBe(2);
   }, 15_000);
 
