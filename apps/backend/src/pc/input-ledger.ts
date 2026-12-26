@@ -375,17 +375,22 @@ export class PcInputLedger {
   private readonly pendingPoints = new Set<string>();
   private readonly edits = new Map<string, boolean>();
   readonly actions = new PcActionPlan();
-  private actionTail: Promise<void> = Promise.resolve();
+  private actionTail?: Promise<void>;
 
   /** Resolve concurrent proposals in arrival order. Only the original request's pc_act calls queue here. */
   async runAction<T>(run: () => Promise<T>): Promise<T> {
     const earlier = this.actionTail;
     let release!: () => void;
-    this.actionTail = new Promise<void>(resolve => { release = resolve; });
+    const current = new Promise<void>(resolve => { release = resolve; });
+    this.actionTail = current;
     try {
-      await earlier;
+      // The first call must record its held window synchronously, before any later tool takes over.
+      if (earlier) await earlier;
       return await run();
-    } finally { release(); }
+    } finally {
+      if (this.actionTail === current) delete this.actionTail;
+      release();
+    }
   }
 
   /** Even a successful subgoal can leave the original request unfinished. */
