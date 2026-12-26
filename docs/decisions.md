@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-26 · Move background PI to direct inference ([#2839](https://github.com/DanAakesen/jarvis/pull/2839))
+
+Use one worker across all background work, including reflection and Inbox. Pause new claims and drain existing work before changing routes. Retain the action receipts, versioned event assessments and spend ledger across recovery. The legacy route stays available for rollback on the compatible image. Never restart a pre-migration worker.
+
+The release owner drained the old revision before migrations 0161–0173, confirmed the compatible worker on legacy first and verified direct epoch 1 with GPT-6 Luna Medium. Chat and Voice keep their existing settings. Route activation alone does not establish successful briefings, device delivery or savings.
+
 ### 2026-12-26 · Keep native reminders independent of the website ([#2853](https://github.com/DanAakesen/jarvis/pull/2853))
 
 The backend can start, schedule reminders, send Apple notifications and reopen a finding in Chat without a website origin. A configured website retains browser support. When push is off, the proactive route serves finding details and preserves the outreach revision. Website removal and native device acceptance remain separate.
