@@ -306,6 +306,8 @@ interface PiTurnInput extends ConversationAgentInput {
   readonly onBookingRecovery?: (read: () => string | undefined) => void;
   /** The provider finished with an incomplete Calendar batch, possibly with zero confirmed appointments. */
   readonly onBookingAnswer?: (kind: BookingResult) => void;
+  /** Calendar can establish a risk for unbound Live speech before the tool returns to PI. */
+  readonly onIncompleteCalendarBatch?: () => void;
   /** Told when a tool call starts and ends; it must not throw or wait, and it never changes the turn. */
   readonly onToolActivity?: (activity: PiToolActivity) => void;
   /** Monotonic deadline when the channel has a shorter wait than the gateway. */
@@ -1944,6 +1946,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       grant.language = ownerLanguage;
       if (input.pcTurn) grant.pcTurn = input.pcTurn;
       if (input.onToolActivity) grant.onToolRun = toolRun;
+      if (channel === 'voice' && input.onIncompleteCalendarBatch) grant.onIncompleteCalendarBatch = input.onIncompleteCalendarBatch;
       if (input.onWriteReceipts) {
         const notifyWriteReceipts = input.onWriteReceipts;
         grant.onWriteOutcome = () => {

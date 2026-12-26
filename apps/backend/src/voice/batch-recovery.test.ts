@@ -488,6 +488,134 @@ it.each(['spoken', 'typed'] as const)('keeps the %s Live receipt in Chat after m
   expect(posts).toBe(2);
 }, 90_000);
 
+for (const mode of ['typed', 'spoken'] as const) it.each(['rejected', 'uncertain', 'partial', 'Stop', 'End', 'complete'] as const)(
+  mode + ' Live classifies speech before the Calendar audit settles (%s)', async scenario => {
+    const clock = manualClock();
+    let posts = 0;
+    const complete = scenario === 'complete';
+    const firstFails = !complete && scenario !== 'partial';
+    const world = await createParityWorld({
+      live: true, liveClock: clock, continuity: true,
+      google: async (_api, _path, method) => {
+        if (method !== 'POST') return {};
+        posts++;
+        if (complete || (!firstFails && posts === 1)) return { id: 'booked-' + posts };
+        throw scenario === 'rejected' ? new GoogleApiError('rejected', 400) : new GoogleApiError('uncertain', 503);
+      },
+    });
+    savePressReplies(world);
+    const audit = Promise.withResolvers<void>();
+    let waiting = false;
+    const store = world.app.toolCallStore!;
+    const record = store.record.bind(store);
+    store.record = async call => {
+      if (call.tool !== 'calendar_create_events') return record(call);
+      waiting = true;
+      await audit.promise;
+      if (scenario === 'partial') throw new Error('audit unavailable');
+      return record(call);
+    };
+    const live = await world.openLive(mode === 'spoken' ? 'windows' : 'iphone');
+    const { device } = live;
+    const claim = 'Both appointments are confirmed.';
+    const detail = 'The suitcase has a chrome clasp.';
+    const history = async () => (await world.store.getHistory({ limit: 30 })).messages;
+    const input = JSON.stringify({ type: 'jarvis.voice.input_text', clientMessageId: press, text: book });
+    world.foundry.enqueue({ steps: [...batch, { say: 'Begge aftaler er oprettet.' }] });
+    await device.waitFor(() => device.typed.view().ready, 'typing enabled');
+    const id = mode === 'spoken' ? live.say(book) : undefined;
+    if (!id) device.sendRaw(input);
+    try {
+      await until(() => waiting, 'Calendar audit waiting');
+      expect(world.grants.at(-1)!.receipts).toHaveLength(0);
+      if (scenario === 'Stop') {
+        const { callId, delegationId, epoch } = device.of('jarvis.live.work.started')[0]!;
+        const target = id ? { kind: 'work', delegationId } : { kind: 'retained_work', callId, epoch };
+        const stop = device.control('jarvis.live.stop', { target });
+        await device.waitFor(() => device.results.has(stop), 'Stop acknowledged');
+        expect(device.results.get(stop)?.result).toMatchObject({ status: 'applied' });
+        expect(world.grants.at(-1)!.signal.aborted).toBe(true);
+      }
+      live.hear('What does the suitcase look like?');
+      live.transcript(claim);
+      if (mode === 'typed') live.hear('Can you describe it?');
+      await until(() => {
+        if (mode === 'spoken') clock.advance(100);
+        return world.store.messages.some(m => m.text === claim);
+      }, 'speech flushed before audit', 6_000);
+      const speech = (await history()).find(m => m.text.includes(claim))!;
+      expect(speech).not.toHaveProperty('replyToTurnId');
+      expect(speech.provenance).toBe(complete ? undefined : 'live_transcript');
+      expect(speech.text).toBe(complete ? claim : 'Voice transcript (unverified) · ' + claim);
+      expect(world.store.toolCalls).toHaveLength(0);
+      live.transcript(detail);
+      if (scenario === 'End') await live.end();
+    } finally { audit.resolve(); }
+    await until(() => world.foundry.mcp.some(c => c.tool === 'call_tool'), 'Calendar returned');
+    const cancelled = scenario === 'Stop' || scenario === 'End';
+    if (!cancelled) {
+      await until(() => world.store.messages.some(m => m.replyToTurnId), 'original answer');
+      if (id) live.redeliver(id);
+      else device.sendRaw(input);
+    }
+    await until(() => {
+      clock.advance(100);
+      return world.store.messages.some(m => m.text === detail);
+    }, 'buffered detail');
+    const rows = await history();
+    const linked = rows.filter(m => m.replyToTurnId);
+    expect(linked).toHaveLength(cancelled ? 0 : 1);
+    for (const query of ['Træning', 'Middag']) {
+      const { results } = await world.store.searchMessages!({ query, limit: 10 }, new AbortController().signal);
+      expect(results.filter(hit => hit.role === 'jarvis').map(hit => hit.messageId))
+        .toEqual(complete || cancelled ? [] : [linked[0]!.id]);
+    }
+    if (!cancelled) {
+      expect(linked[0]!.replyToTurnId).toBe(rows.find(m => m.text === book)!.id);
+      if (!complete) {
+        expect(linked[0]!.text).toContain('(Træning)');
+        expect(linked[0]!.text).toContain('(Middag)');
+        expect(linked[0]!.text).toContain(firstFails ? '0 af 2' : '1 af 2');
+      }
+    }
+    for (const [text, query] of [[claim, 'appointments'], [detail, 'chrome']] as const) {
+      const speech = rows.find(m => m.text.includes(text))!;
+      expect(speech).not.toHaveProperty('replyToTurnId');
+      expect(speech.provenance).toBe(complete ? undefined : 'live_transcript');
+      const hits = await world.store.searchMessages!({ query, limit: 10 }, new AbortController().signal);
+      expect(hits.results).toMatchObject([{ messageId: speech.id, snippet: speech.text, ...(complete ? {} : { provenance: 'live_transcript' }) }]);
+    }
+    if (!complete) {
+      world.foundry.enqueue({ steps: [{ say: 'Jeg tjekker.' }] });
+      await world.chat.turn('Hvilke aftaler blev oprettet?');
+      const next = world.foundry.requests.filter(r => r.kind === 'turn').at(-1)!.text!;
+      expect(next).not.toContain(claim);
+      if (!cancelled) expect(next).toContain(linked[0]!.text);
+      if (scenario === 'Stop' || scenario === 'partial') {
+        world.foundry.enqueue({ steps: [{ say: 'I will check.' }] });
+        const question = 'Which appointment was confirmed?';
+        device.sendTyped(question);
+        await until(() => world.store.messages.some(m => m.text === 'I will check.'), 'same-call follow-up', 6_000);
+        const followUp = world.foundry.requests.filter(r => r.kind === 'turn').at(-1)!.text!;
+        expect(followUp).toContain(question);
+        expect(followUp).not.toContain(claim);
+      }
+    }
+    if (scenario !== 'End') await live.end();
+    if (scenario === 'Stop') {
+      const fresh = await world.openLive('iphone');
+      fresh.transcript('A new conversation.');
+      await fresh.end();
+      await until(() => world.store.messages.some(m => m.text === 'A new conversation.'), 'fresh speech stored');
+      const ordinary = (await history()).find(m => m.text === 'A new conversation.');
+      expect(ordinary).toMatchObject({ sessionId: fresh.sessionId });
+      expect(ordinary).not.toHaveProperty('provenance');
+    }
+    expect(posts).toBe(firstFails ? 1 : 2);
+    expect(world.foundry.mcp.filter(c => c.tool === 'call_tool')).toHaveLength(1);
+  }, 90_000,
+);
+
 it('keeps Live speech unverified when Dan speaks before typed handoff and the audit is missing', async () => {
   const { world, posts } = await pendingBookingWorld();
   savePressReplies(world);

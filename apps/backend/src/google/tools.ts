@@ -1916,6 +1916,14 @@ export function createGoogleModule(
             let written = 0;
             let earlier = 0;
             const writes = events.map(event => eventWrite(source, event));
+            // PI carries the original interactive grant through dispatch. Notify only this
+            // call, synchronously, before the write ledger or tool audit can block.
+            let notify = googleWriteTurn.getStore()?.onIncompleteCalendarBatch;
+            const incomplete = () => {
+              const observe = notify;
+              notify = undefined;
+              try { observe?.(); } catch { /* Speech provenance cannot change a Calendar write. */ }
+            };
             const dispatchSignal = calendarDispatchSignal(signal);
             const batch = await beginBatch(writes, request.log);
             let claimError = false;
@@ -1956,10 +1964,16 @@ export function createGoogleModule(
                   batchToken: batch.token,
                   together: writes.filter(other => other.effect === writes[index]!.effect).map(other => other.content),
                 }, async () => {
-                  created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
-                    method: 'POST', signal, dispatchSignal, body: writeBody,
-                  });
+                  try {
+                    created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
+                      method: 'POST', signal, dispatchSignal, body: writeBody,
+                    });
+                  } catch (error) {
+                    if (!(error instanceof GoogleWriteNotStarted && dispatchSignal.aborted)) incomplete();
+                    throw error;
+                  }
                   const eventId = typeof created.id === 'string' && created.id.trim() ? created.id : undefined;
+                  if (!eventId) incomplete();
                   return {
                     ...(eventId
                       ? { status: 'completed', detail: eventCreated, eventId }
@@ -2014,6 +2028,9 @@ export function createGoogleModule(
                 break;
               }
             }
+            // Include prior results, conflicts and cancellation after a confirmed insert.
+            // A wholly skipped request supplies no booking evidence.
+            if (items.some(item => item.status !== 'completed') && items.some(item => item.status !== 'not_attempted')) incomplete();
             await batch.finish?.(items, claimError);
             const completed = items.filter(item => item.status === 'completed').length;
             const unknown = items.filter(item => item.status === 'unverified').length;

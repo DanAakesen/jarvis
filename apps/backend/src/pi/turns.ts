@@ -253,6 +253,8 @@ export interface PiTurnGrant {
    * that asked; it must not throw or wait.
    */
   onToolRun?: (state: 'started' | 'finished', id: string) => void;
+  /** Live speech provenance only. Independent of audit storage, reply delivery and cancellation. */
+  onIncompleteCalendarBatch?: () => void;
   /** Told whenever the MCP server records a structured tool outcome on this turn. Must not throw or wait. */
   onWriteOutcome?: (outcome: PiTurnWriteOutcome) => void;
   /** The language of the owner's words this turn, for the fixed words of a read's readout. Unset means English. Set by the gateway. */

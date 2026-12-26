@@ -201,8 +201,12 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   const piAgent = app.piAgent as PiVoiceAgent | null;
   // Neither is ever missing on the real route; without them there is no owner session to act for, so the call fails before it starts.
   if (!request || !piAgent) throw new Error('live_trial_work_unavailable');
+  // This bit belongs to the whole Live call, across provider epochs. Stop can withhold an
+  // answer but cannot make unbound speech into evidence that appointments were created.
+  let hasItemizedBooking = false;
   const piTurns = createPiVoiceTurns({
     agent: piAgent,
+    onIncompleteCalendarBatch: () => { hasItemizedBooking = true; },
     now: () => performance.now(),
     signal: context.signal,
     speak: () => undefined,
@@ -245,9 +249,6 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     },
   });
   const answerTo = (turnId: string) => `jarvis:${turnId}`;
-  // The provider gives speech no response identity. Carry the distinction across pauses and later questions,
-  // even when a tool audit or the answer write is unavailable. Never attach a request id to these words.
-  let hasItemizedBooking = false;
   // Dan's verified words (spoken or typed) enter the history as his turn starts, and PI's own successful answer as the reply to it.
   // Whether Dan HEARD that answer is not known on Live, so a Jarvis line is what Jarvis answered.
   // A SPOKEN answer is also stored once in the conversation, below, as PI's own result.
@@ -311,8 +312,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
           // A typed press stores its own answer (the host's `saveTypedAnswer`). A spoken answer is stored only while the job is still
           // Dan's: one he stopped, one a newer turn replaced and one whose grant ended (the signal covers all three) has no answer to keep.
           if (answer.trim() && run.isCurrent() && !run.signal.aborted) {
-            // Typed handoff may skip a readback boundary when Dan has already spoken again.
-            // The result still establishes session provenance, independently of the audit write.
+            // A replay can supply a prior receipt without dispatching a new insert.
             if (settlement.itemizedBooking) hasItemizedBooking = true;
             // A typed answer reaches the model only once the host has stored it.
             const epoch = turnEpochs.get(asked.turnId);

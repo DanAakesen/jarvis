@@ -32,6 +32,7 @@ import {
 import { matchesReplacement } from './calendar-series.js';
 import { createGoogleModule, travelLegIds } from './tools.js';
 import { PendingGoogleActions } from './pending-actions.js';
+import { googleWriteTurn } from './write-ledger.js';
 import type { InternalSettingGuard, SettingsStore } from '../core/settings.js';
 
 type Json = Record<string, unknown>;
@@ -1006,6 +1007,37 @@ describe('repeating a write', () => {
       },
     } as unknown as SettingsStore;
   };
+  it.each(['rejected', 'uncertain', 'missing id', 'complete'] as const)(
+    'reports an incomplete Calendar batch before saving its first result (%s)', async outcome => {
+      const order: string[] = [];
+      const shared = sqlStore();
+      const { call, calls } = tools({
+        onRequest(request) { if (request.method === 'POST') order.push('sent'); },
+        fail: () => outcome === 'rejected' ? new GoogleApiError('rejected', 400)
+          : outcome === 'uncertain' ? new GoogleApiError('uncertain', 503) : undefined,
+        ...(outcome === 'missing id' ? { normalizeCalendarWrite: () => ({}) } : {}),
+      }, {
+        ...shared,
+        async compareAndWriteInternal(key, expected, value, guards) {
+          if (order.length && (key.startsWith('google.write.') || key.startsWith('google.batch.'))) order.push('store');
+          return shared.compareAndWriteInternal!(key, expected, value, guards);
+        },
+      });
+      const observe = vi.fn(() => {
+        order.push('observed');
+        throw new Error('an observer cannot change the result');
+      });
+      const answer = await googleWriteTurn.run({ onIncompleteCalendarBatch: observe }, () => call('calendar_create_events', batch));
+      const complete = outcome === 'complete';
+      expect(observe.mock.calls).toEqual(complete ? [] : [[]]);
+      expect(order.slice(0, complete ? 2 : 3)).toEqual(complete ? ['sent', 'store'] : ['sent', 'observed', 'store']);
+      expect(answer.result).toMatchObject({ status: complete ? 'completed' : 'partial', items: [
+        { status: complete ? 'completed' : outcome === 'rejected' ? 'failed' : 'unverified' },
+        { status: complete ? 'completed' : 'not_attempted' },
+      ] });
+      expect(writes(calls)).toHaveLength(complete ? 2 : 1);
+    },
+  );
   const lunch = { to: ['maria.jensen@example.com'], subject: 'Lunch', body: 'See you at one.' };
   const effects = [
     { name: 'mail_send', input: lunch, reworded: { ...lunch, body: 'See you at 13:00.' }, place: 'Check Gmail Sent' },

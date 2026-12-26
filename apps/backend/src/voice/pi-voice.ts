@@ -117,6 +117,7 @@ export interface PiVoiceTurnsOptions {
    * the turn is cancelled, superseded, times out or ends. Called synchronously; it must not wait.
    */
   readonly tool?: (activity: PiVoiceToolActivity) => void;
+  readonly onIncompleteCalendarBatch?: () => void;
   readonly deadlineMs?: number;
   readonly now?: () => number;
 }
@@ -467,6 +468,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
             : {}),
           onVisualAnswer() { visualShown = true; },
           onEffects(possible) { effectsPossible = possible; },
+          ...(options.onIncompleteCalendarBatch ? { onIncompleteCalendarBatch: options.onIncompleteCalendarBatch } : {}),
           ...(turn.delegationId !== undefined ? {
             onBookingRecovery(read: () => string | undefined) {
               const active = inFlight.get(controller);
