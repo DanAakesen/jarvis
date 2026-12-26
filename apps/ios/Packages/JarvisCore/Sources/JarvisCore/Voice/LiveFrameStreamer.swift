@@ -93,7 +93,7 @@ public struct LiveFrameStreamer: Sendable {
         var failures = 0
         var previous: Data?
         while !Task.isCancelled {
-            if let frame = await capture(), source == .camera || frame != previous {
+            if let frame = await capture(), !Task.isCancelled, source == .camera || frame != previous {
                 do {
                     switch try await post(frame) {
                     case .accepted:

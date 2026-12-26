@@ -977,7 +977,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             for chunk in WatchLimits.voiceTextChunks(text) {
                 emit(.init(.voiceUserTranscriptDelta, requestID: id, text: chunk, responseID: itemID))
             }
-        case .transcriptionCompleted(let text, let itemID):
+        case .transcriptionCompleted(let text, let itemID, _):
             let final = WatchEvent(.voiceUserTranscript, requestID: id, text: text,
                                    responseID: itemID)
             if text.utf8.count <= 16_000, (try? encode(WatchWire.event(final))) != nil {
@@ -1036,6 +1036,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         var result = WatchHealthSnapshot(now: now, calendar: calendar)
         if let tasks = try? await todayTasks(client: client, now: now, calendar: calendar) { result.tasksToday = tasks.count }
         if let targets = try? await JarvisHealthClient(client: client).trainingTargets().targets {
+            result.trainingTargetsRead = true
             result.stepGoal = positiveTarget(targets.dailySteps)
             result.gymGoal = positiveTarget(targets.gymSessionsPerWeek)
             result.runGoal = positiveTarget(targets.runSessionsPerWeek)

@@ -16,8 +16,6 @@ enum VoiceScreenMetrics {
     static let voiceVideoEntranceScale: CGFloat = 0.92
     static let voiceMinimizeSpringResponse: CGFloat = 0.38
     static let voiceMinimizeSpringDamping: CGFloat = 0.9
-    /// The stage's own coordinate space, so the footer's top edge is measured where the stage ends.
-    static let stageSpace = "voice.stage"
 }
 
 /// Keeps a layer mounted, with its state, while it is not shown: the windows during typing with the keyboard up.
@@ -46,118 +44,67 @@ struct VoiceScreenView: View {
     /// Opens the Usage page on its Live check, for a Live call that ended without Dan ending it.
     var onOpenLiveUsage: () -> Void = {}
 
+    var work = SynapseTurn()
+    var onAttach: ((JarvisComposerPlusAction) -> Void)?
+
     @State private var showsCameraScreen = false
     @State private var videoExpanded = false
-    @State private var previewPosition = VoiceVideoPreviewPosition.topRight
-    @State private var previewAspect: Double?
+    @State private var previewPosition: VoiceVideoPreviewPosition?
+    @State private var previewHidden = false
+    @State private var showsLookups = false
     @State private var screenSharePickerToken = 0
     @State private var screenShareProblem: String?
     @State private var expandedWindow = false
     @State private var windowPresent = false
     @State private var showsPlus = false
     @State private var hasEntered = false
-    /// The control row's measured block (its gap above, the row and its margin to the bottom safe area), so the
-    /// stage, captions included, ends above it at any text size (#2436).
-    @State private var controlsBlock: CGFloat?
-    /// The height a short window needs, so the stage closes up around it; nil while a window fills its slot.
     @State private var windowContentHeight: CGFloat?
-    /// The state line as laid out, taller at large text, so the window under it never overlaps it.
-    @State private var stateLineHeight: CGFloat?
     @State private var typedFocused = false
-    /// Where the keyboard's top edge is on the screen while it is up; nil while it is down. The stage packs into the
-    /// room above the typed composer only then.
-    @State private var keyboardTop: CGFloat?
-    /// The footer's bottom edge on the screen and its top edge in the stage, after any lift, so the stage and the
-    /// lift both follow where the footer really is.
-    @State private var footerBottom: CGFloat = 0
-    @State private var footerTop: CGFloat?
     /// The caption words already dropped in under the camera, kept while the preview changes size.
     @State private var captionCascade = VoiceCaptionCascadeStore()
     @ScaledMetric(relativeTo: .body) private var scaledCaptionOlderSize = JarvisFont.readable(VoiceDesign.captionOlderSize)
     @ScaledMetric(relativeTo: .body) private var scaledCaptionCurrentSize = JarvisFont.readable(VoiceDesign.captionCurrentSize)
 
     var body: some View {
-        GeometryReader { geometry in
-            let insets = geometry.safeAreaInsets
-            let size = geometry.size
-            let fitted = stageLayout(size: size, insets: insets)
-            let packed = keyboardTop != nil
-            let layout = packed ? keyboardStageLayout(size: size, insets: insets) : fitted
-            let lift = CGFloat(VoiceKeyboardLayout.footerLift(
-                footerBottom: Double(footerBottom), keyboardTop: keyboardTop.map(Double.init)
-            ))
-            ZStack(alignment: .top) {
-                // The control row is the stage's floating footer (`jarvisPageFooter`, the bottom inset pages use
-                // for floating controls): the orb, captions and windows lay out in the height above it. The stage
-                // is an overlay on a base that takes the room the footer leaves, so a stage taller than that room
-                // runs on under the footer instead of pushing the footer, the typed composer and Send down.
-                Color.clear.overlay(alignment: .top) {
-                    stage(layout: layout, fitted: fitted, hidesWindows: packed && !expandedWindow, size: size, insets: insets)
-                }
-                .jarvisPageFooter {
-                    // Its own view (see `VoiceFooter`): built inline, the footer's builders ran inside this body.
-                    VoiceFooter(
-                        model: model,
-                        language: language,
-                        fixtureMode: fixtureMode,
-                        allowsCaptionsToggle: allowsFixtureCaptionsToggle,
-                        bottomInset: insets.bottom,
-                        hasEntered: hasEntered,
-                        isTypedFocused: $typedFocused,
-                        showsPlus: $showsPlus,
-                        expandedWindow: $expandedWindow,
-                        onEnd: endVoice,
-                        isOnPicture: showsFullScreenVideo,
-                        isCompact: isCameraLayout
-                    )
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controlsBlock = $0 }
-                    // Whatever of the footer the keyboard covers, so Send and the field are never under it.
-                    .padding(.bottom, lift)
-                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { footerBottom = $0 }
-                    .onGeometryChange(for: CGFloat.self) {
-                        $0.frame(in: .named(VoiceScreenMetrics.stageSpace)).minY
-                    } action: { footerTop = $0 }
-                }
-                if videoMode == .small {
-                    VoiceVideoTile(
-                        session: model.camera?.session,
-                        feed: model.liveCameraPreviewFeed,
-                        isPaused: model.isCameraInterrupted,
-                        canSwitch: canSwitchVideo,
-                        area: size,
-                        bottomClearance: controlsTopClearance(insets: insets, size: size),
-                        position: $previewPosition,
-                        pictureAspect: $previewAspect,
-                        onExpand: {
-                            typedFocused = false
-                            videoExpanded = true
-                        },
-                        onStop: stopVideo,
-                        onSwitch: switchVideo,
-                        onHidePreview: hideVideoPreview
-                    )
-                    .transition(videoTransition)
-                }
-                if showsFullScreenVideo {
-                    fullScreenVideoControls
-                        .frame(
-                            height: max(0, size.height - controlsTopClearance(insets: insets, size: size)),
-                            alignment: .bottom
+        VStack(spacing: 0) {
+            if !showsFullScreenVideo {
+                TimelineView(.periodic(from: .now, by: 1)) { tick in
+                    HStack(spacing: 0) {
+                        JarvisChatHeader(
+                            title: JarvisDestination.chat.localizedTitle(language: language), language: language,
+                            state: callTitle(at: tick.date), active: model.isSessionActive
                         )
-                        .transition(.opacity)
-                }
-                // Above the preview, which can be dragged over the sheet's place.
-                if showsPlus && model.callModel != .live {
-                    plusLayer
-                        .transition(plusTransition)
+                        .environment(\.jarvisHeaderSlot, .top)
+                        if !model.workRows.isEmpty {
+                            JarvisLabelledButton(title: "Stop", systemImage: "stop.circle",
+                                                 identifier: "voice.lookups", isCompact: true) { showsLookups = true }
+                                .jarvisPadding(.trailing, .medium)
+                        }
+                    }
                 }
             }
-            .frame(width: size.width, height: size.height)
-            .coordinateSpace(name: VoiceScreenMetrics.stageSpace)
-            .jarvisAnimation(VoiceDesign.fadeAnimation, value: showsPlus)
-            .jarvisAnimation(VoiceDesign.fadeAnimation, value: packed)
-            .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: videoMode)
-            .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: model.sharedPhoto != nil)
+            GeometryReader { geometry in
+                ZStack(alignment: .top) {
+                    synapseColumn(size: geometry.size)
+                        .modifier(VoiceStageHidden(isHidden: showsFullScreenVideo))
+                    if showsFullScreenVideo {
+                        fullScreenVideoControls.frame(height: geometry.size.height, alignment: .bottom)
+                    }
+                    if showsPlus && model.callModel != .live {
+                        plusLayer.transition(plusTransition)
+                    }
+                }
+                .frame(width: geometry.size.width, height: geometry.size.height)
+                .jarvisAnimation(VoiceDesign.fadeAnimation, value: showsPlus)
+                .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: videoMode)
+                .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: model.sharedPhoto != nil)
+            }
+            VoiceFooter(
+                model: model, language: language, fixtureMode: fixtureMode,
+                allowsCaptionsToggle: allowsFixtureCaptionsToggle, hasEntered: hasEntered,
+                isTypedFocused: $typedFocused, showsPlus: $showsPlus, expandedWindow: $expandedWindow,
+                onEnd: endVoice, onAttach: onAttach, isOnPicture: showsFullScreenVideo, isCompact: isCameraLayout
+            )
         }
         // Resolve the stage separately from the call lifecycle and presentation modifiers on the phone stack.
         .jarvisTypeBoundary()
@@ -176,11 +123,9 @@ struct VoiceScreenView: View {
             .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: videoMode)
         }
         .toolbar(.hidden, for: .navigationBar)
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
-            keyboardTop = Self.keyboardTop(from: note)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-            keyboardTop = nil
+        .sheet(isPresented: $showsLookups) {
+            ScrollView { VoiceWorkRows(model: model, language: language) }
+                .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         }
         .onAppear {
             showsPlus = model.screenshotOpensPlus
@@ -213,7 +158,17 @@ struct VoiceScreenView: View {
             }
         }
         .onChange(of: model.isCameraEnabled) { _, enabled in
-            if !enabled { videoExpanded = false }
+            if !enabled {
+                videoExpanded = false
+                previewHidden = false
+                previewPosition = nil
+            }
+        }
+        .onChange(of: model.liveShareIsBusy(.camera)) { _, active in
+            if !active { previewPosition = nil }
+        }
+        .onChange(of: model.workRows.isEmpty) { _, empty in
+            if empty { showsLookups = false }
         }
         .onChange(of: model.offersTyping) { _, offered in
             if !offered { typedFocused = false }
@@ -290,114 +245,117 @@ struct VoiceScreenView: View {
         )
     }
 
-    /// The stage uses the height down to the controls, so a tall phone shows no empty band above them, and closes up
-    /// around a short window instead of leaving a gap under it. The camera and photo windows fill their slot, and the
-    /// small camera preview at the top keeps the orb under it.
-    private func stageLayout(size: CGSize, insets: EdgeInsets) -> VoiceStageLayout {
-        if let previewBottom = topPreviewBottom(size: size, insets: insets) {
-            return .underPreview(
-                previewBottom: previewBottom,
-                availableHeight: Double(
-                    size.height - controlsTopClearance(insets: insets, size: size) - VoiceDesign.columnTopInset
-                ),
-                maximumOrbDiameter: Double(size.width - 2 * VoiceDesign.columnSideInset),
-                stateLineHeight: stateLineHeight.map(Double.init) ?? VoiceStageLayout.stateHeight,
-                compactCaptionsMinimumHeight: compactCaptionsMinimumHeight
-            )
-        }
-        let fillsSlot = showsVideoWindow || photoWindowData != nil
-        return .fitting(
-            hasWindow: windowPresent || fillsSlot,
-            captionsVisible: model.isCaptionsEnabled,
-            availableHeight: Double(
-                size.height - controlsTopClearance(insets: insets, size: size) - VoiceDesign.columnTopInset
-            ),
-            maximumOrbDiameter: Double(size.width - 2 * VoiceDesign.columnSideInset),
-            windowContentHeight: windowPresent && !fillsSlot ? windowContentHeight.map(Double.init) : nil,
-            stateLineHeight: stateLineHeight.map(Double.init) ?? VoiceStageLayout.stateHeight,
-            compactCaptionsMinimumHeight: compactCaptionsMinimumHeight
-        )
+    private func callTitle(at date: Date) -> String {
+        guard model.isAudioReady, !isError, !isReconnecting, let start = model.sessionStartedAt else { return stateText }
+        return "On call · \(VoiceMiniBar.clock(from: start, to: date))"
     }
 
-    /// Where the small preview ends while it sits at the top of the stage and no window or keyboard takes the room.
-    private func topPreviewBottom(size: CGSize, insets: EdgeInsets) -> Double? {
-        guard videoMode == .small, keyboardTop == nil, !windowPresent, photoWindowData == nil,
-              previewPosition.y < VoiceDesign.cameraPreviewTopBand else { return nil }
-        let preview = VoiceVideoPreviewLayout(
-            areaWidth: Double(size.width), areaHeight: Double(size.height),
-            bottomClearance: Double(controlsTopClearance(insets: insets, size: size)),
-            pictureAspect: model.liveCameraPreviewFeed == nil ? nil : previewAspect
-        )
-        return preview.center(at: previewPosition).y + preview.height / 2
+    private var actions: [SynapseAction] {
+        let live = model.callModel == .live
+        let camera = live ? model.liveShowsCamera : model.isCameraEnabled
+        let screen = live ? model.liveShowsScreen : model.isScreenSharing
+        let cameraBusy = live ? model.liveShareIsBusy(.camera) : model.isCameraStarting
+        let screenBusy = live && model.liveShareIsBusy(.screen)
+        let available = model.canUseControls && !model.visualInputUnavailable
+        let canCamera = live ? model.liveCanStartShare(.camera) : available && !cameraBusy
+        let canScreen = live ? model.liveCanStartShare(.screen) : available && VoiceBroadcastExtension.isInstalled
+        let pc = work.steps.contains { $0.status == .running && $0.tool.hasPrefix("pc_") }
+        return [
+            SynapseAction(id: "Camera", symbol: "video", status: camera ? "Live" : cameraBusy ? "Starting" : canCamera ? "Off" : "Unavailable",
+                          active: camera, action: camera || canCamera || (live && cameraBusy) ? toggleCamera : nil),
+            SynapseAction(id: "Screen", symbol: "rectangle.on.rectangle", status: screen ? "Live" : screenBusy ? "Starting" : canScreen ? "Off" : "Unavailable",
+                          active: screen, action: screen || canScreen || screenBusy ? toggleScreen : nil),
+            SynapseAction(id: "PC", symbol: "desktopcomputer", status: pc ? "Working" : "Unavailable",
+                          active: pc, action: nil)
+        ]
     }
 
-    /// While the keyboard is up the orb, state line and captions pack into the room above the typed composer, so the
-    /// field and Send keep it. The windows give way until the keyboard is put away.
-    private func keyboardStageLayout(size: CGSize, insets: EdgeInsets) -> VoiceStageLayout {
-        .compact(
-            captionsVisible: model.isCaptionsEnabled && !isError,
-            availableHeight: Double(
-                size.height - controlsTopClearance(insets: insets, size: size) - VoiceDesign.columnTopInset
-            ),
-            maximumOrbDiameter: Double(size.width - 2 * VoiceDesign.columnSideInset),
-            stateLineHeight: stateLineHeight.map(Double.init) ?? VoiceStageLayout.stateHeight,
-            compactCaptionsMinimumHeight: compactCaptionsMinimumHeight
-        )
-    }
-
-    /// The keyboard's top edge in screen points from a frame-change notification, nil once it is down.
-    private static func keyboardTop(from note: Notification) -> CGFloat? {
-        guard let frame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue else {
-            return nil
-        }
-        let screen = note.object as? UIScreen
-        let screenHeight = screen?.bounds.height ?? UIApplication.shared.connectedScenes
-            .compactMap { ($0 as? UIWindowScene)?.screen.bounds.height }.first
-        guard let screenHeight else { return nil }
-        return VoiceKeyboardLayout.keyboardTop(
-            endFrameMinY: Double(frame.minY), screenHeight: Double(screenHeight)
-        ).map { CGFloat($0) }
-    }
-
-    /// The orb, captions and windows. With the keyboard up the windows are kept (their state survives) but not shown,
-    /// and a tap or a swipe down on the stage puts the keyboard away instead of minimising the call.
-    private func stage(
-        layout: VoiceStageLayout, fitted: VoiceStageLayout, hidesWindows: Bool, size: CGSize, insets: EdgeInsets
-    ) -> some View {
-        ZStack(alignment: .top) {
-            column(layout: layout, size: size)
-                .modifier(VoiceStageHidden(isHidden: showsFullScreenVideo))
-            keyboardDismissLayer
-            windowLayer(layout: fitted, size: size, insets: insets)
-                .modifier(VoiceStageHidden(isHidden: hidesWindows || showsFullScreenVideo))
-            videoWindowLayer(layout: fitted)
-                .modifier(VoiceStageHidden(isHidden: hidesWindows || showsFullScreenVideo))
+    private func toggleCamera() {
+        if model.isCameraEnabled || model.liveShareIsBusy(.camera) {
+            stopVideo()
+        } else {
+            Task { await model.startCamera() }
         }
     }
 
-    /// Over the stage while the field has the keyboard: any tap, and a swipe down, only puts the keyboard away. The
-    /// draft stays, nothing is sent and the call goes on; the stage's own gestures wait until the keyboard is down.
-    @ViewBuilder
-    private var keyboardDismissLayer: some View {
-        if typedFocused {
-            Color.clear
-                .contentShape(Rectangle())
-                .onTapGesture { typedFocused = false }
-                .gesture(
-                    DragGesture(minimumDistance: VoiceScreenMetrics.voiceVerticalSwipeDistance)
-                        .onEnded { value in
-                            let direction = VoiceVerticalSwipe(
-                                translation: value.translation,
-                                minimumDistance: VoiceScreenMetrics.voiceVerticalSwipeDistance
+    private func toggleScreen() {
+        if model.callModel == .live {
+            if model.liveShareIsBusy(.screen) { model.stopLiveShare(.screen) }
+            else { model.startLiveShare(.screen) }
+        } else if model.isScreenSharing {
+            model.requestStopScreenSharing()
+        } else if VoiceBroadcastExtension.isInstalled {
+            screenSharePickerToken += 1
+        } else {
+            screenShareProblem = voice(.screenShareUnavailable)
+        }
+    }
+
+    /// The footer is outside the scrolling content. Even with large text or a keyboard, End stays reachable.
+    private func synapseColumn(size: CGSize) -> some View {
+        let tall = !model.isCaptionsEnabled && !isCameraLayout && !windowPresent && !isError &&
+            !showsVideoWindow && photoWindowData == nil && !previewHidden && !model.isLivePreviewHidden
+        let target = model.isCaptionsEnabled ? SynapseDesign.preview : SynapseDesign.largePreview
+        let below = SynapseDesign.callHeight + SynapseDesign.cameraGap
+        let picture = videoMode == .small && !typedFocused && !expandedWindow
+        let previewBottom = below + target * 4 / 3
+        let reserved = picture ? previewBottom : (typedFocused ? 0 : SynapseDesign.callHeight)
+        return ScrollView {
+            VStack(spacing: 0) {
+                if !expandedWindow && !typedFocused {
+                    JarvisSynapseStage(turn: work, busy: work.current != nil, call: model, actions: actions,
+                                       tall: tall, paused: orbIsPaused)
+                        .simultaneousGesture(minimizeGesture)
+                        .modifier(VoiceMinimizeAction(
+                            isEnabled: model.isSessionActive && !model.showsConnectionRecovery, action: minimizeVoice
+                        ))
+                        .opacity(showsPlus && model.callModel != .live ? VoiceDesign.sheetDimmedOpacity : 1)
+                    if picture {
+                        Color.clear.frame(height: previewBottom - SynapseDesign.callHeight)
+                    }
+                    videoWindowLayer
+                }
+                windowLayer(size: size)
+                if !expandedWindow && !showsFullScreenVideo {
+                    VStack(spacing: theme.spacing.small) {
+                        message
+                        if showsCaptionsArea {
+                            VoiceCaptionsView(
+                                model: model, isCompactForWindow: windowPresent || typedFocused || picture,
+                                compactMinHeight: picture ? 0 : CGFloat(compactCaptionsMinimumHeight),
+                                isCameraPreview: picture
                             )
-                            if direction == .down { typedFocused = false }
+                            .frame(height: max(picture ? SynapseDesign.cameraCaptionHeight : SynapseDesign.captionHeight,
+                                               size.height - reserved - (windowContentHeight ?? 0) - theme.spacing.small))
+                            .opacity(isReconnecting ? VoiceDesign.captionsReconnectingOpacity : 1)
                         }
-                )
-                .accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, VoiceDesign.columnSideInset)
+                    .padding(.top, theme.spacing.small)
+                    .transition(.opacity)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: size.height, alignment: .top)
+            .overlay(alignment: .topLeading) {
+                if picture {
+                    VoiceVideoTile(
+                        session: model.camera?.session, feed: model.liveCameraPreviewFeed,
+                        isPaused: model.isCameraInterrupted, canSwitch: canSwitchVideo,
+                        area: CGSize(width: size.width, height: max(size.height, previewBottom)),
+                        bottomClearance: 0, position: $previewPosition, belowActions: below, targetWidth: target,
+                        onExpand: { videoExpanded = true }, onStop: stopVideo,
+                        onSwitch: switchVideo, onHidePreview: hideVideoPreview
+                    )
+                    .transition(videoTransition)
+                }
+            }
+            .jarvisAnimation(VoiceDesign.fadeAnimation, value: showsCaptionsArea)
+            .jarvisAnimation(SynapseDesign.motion, value: target)
         }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollDismissesKeyboard(.interactively)
+        .jarvisTypeBoundary()
     }
-
-    // MARK: Video
 
     private var videoMode: VoiceVideoMode {
         if model.showsConnectionRecovery { return .none }
@@ -411,7 +369,7 @@ struct VoiceScreenView: View {
         if model.isCameraStarting { return .starting }
         if model.cameraPermissionDenied { return .refused }
         if model.cameraUnavailable { return .unavailable }
-        if model.isCameraEnabled { return running }
+        if model.isCameraEnabled && !previewHidden { return running }
         return .none
     }
 
@@ -508,10 +466,12 @@ struct VoiceScreenView: View {
         }
     }
 
-    /// Only a Live call can put its preview away while the camera goes on.
     private var hideVideoPreview: (() -> Void)? {
-        guard model.callModel == .live else { return nil }
-        return { model.hideLivePreview() }
+        {
+            videoExpanded = false
+            if model.callModel == .live { model.hideLivePreview() }
+            else { previewHidden = true }
+        }
     }
 
     /// The starting, refused and unavailable camera messages stand in the window slot.
@@ -532,7 +492,7 @@ struct VoiceScreenView: View {
     }
 
     @ViewBuilder
-    private func videoWindowLayer(layout: VoiceStageLayout) -> some View {
+    private var videoWindowLayer: some View {
         if showsVideoWindow || photoWindowData != nil {
             Group {
                 switch videoMode {
@@ -552,10 +512,8 @@ struct VoiceScreenView: View {
                     }
                 }
             }
-            .frame(height: CGFloat(layout.windowHeight))
+            .frame(height: SynapseDesign.preview)
             .padding(.horizontal, VoiceScreenMetrics.voiceVideoFrameInset)
-            .padding(.top, CGFloat(layout.windowTop))
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .transition(videoTransition)
         }
     }
@@ -636,7 +594,6 @@ struct VoiceScreenView: View {
 
     // MARK: Entrance
 
-    /// The orb grows out of the Voice button; the controls come up last. Reduce Motion and fixtures skip it.
     private func enter() {
         guard !hasEntered else { return }
         if fixtureMode || reduceMotion {
@@ -645,86 +602,6 @@ struct VoiceScreenView: View {
             JarvisMotion.animate(VoiceDesign.entranceAnimation, profileScale: theme.motion.scale,
                                  reduceMotion: reduceMotion) { hasEntered = true }
         }
-    }
-
-    private func entranceOffset(orbCenterY: CGFloat, size: CGSize) -> CGSize {
-        guard !hasEntered else { return .zero }
-        return CGSize(
-            width: size.width / 2 - VoiceDesign.entranceButtonInset,
-            height: size.height - VoiceDesign.entranceButtonBottom - orbCenterY
-        )
-    }
-
-    // MARK: Layers
-
-    private func column(layout: VoiceStageLayout, size: CGSize) -> some View {
-        let orbCenterY = VoiceDesign.columnTopInset + CGFloat(layout.orbTopMargin) + CGFloat(layout.orbDiameter) / 2
-        let dimmed = showsPlus && model.callModel != .live
-        return VStack(spacing: VoiceDesign.columnGap) {
-            VoiceOrbView(model: model, diameter: CGFloat(layout.orbDiameter), isPaused: orbIsPaused)
-                .opacity(dimmed ? VoiceDesign.sheetDimmedOpacity : layout.orbOpacity)
-                .blur(radius: CGFloat(layout.orbBlur))
-                .padding(.top, CGFloat(layout.orbTopMargin))
-                .padding(.bottom, CGFloat(layout.orbBottomMargin))
-                .scaleEffect(hasEntered ? 1 : VoiceDesign.entranceScale)
-                .offset(entranceOffset(orbCenterY: orbCenterY, size: size))
-                .gesture(minimizeGesture)
-                .accessibilityElement()
-                .accessibilityLabel(voice(.orb))
-                .jarvisAnimation(VoiceDesign.stageAnimation, value: layout)
-                .jarvisAnimation(VoiceDesign.entranceAnimation, value: hasEntered)
-
-            // The state line, captions and any message keep the standard gap, so a large caption never touches the
-            // state line (#2449).
-            VStack(spacing: theme.spacing.medium) {
-                stateLine(cameraNote: columnCameraNote, style: isCameraLayout ? .plain : .detailed)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { stateLineHeight = $0 }
-                .opacity(dimmed ? VoiceDesign.sheetDimmedOpacity : 1)
-                .contentShape(Rectangle())
-                .gesture(minimizeGesture)
-                .modifier(VoiceMinimizeAction(
-                    isEnabled: model.isSessionActive && !model.showsConnectionRecovery,
-                    action: minimizeVoice
-                ))
-
-                // Over the full screen video the captions and messages are drawn there, never twice.
-                if showsCaptionsArea && layout.showsCaptions && !showsFullScreenVideo {
-                    Group {
-                        if isCameraLayout {
-                            VoiceCameraCaptions(model: model, cascade: captionCascade)
-                                .frame(minHeight: CGFloat(compactCaptionsMinimumHeight), maxHeight: .infinity)
-                        } else {
-                            VoiceCaptionsView(
-                                model: model,
-                                isCompactForWindow: windowPresent || keyboardTop != nil,
-                                compactMinHeight: CGFloat(compactCaptionsMinimumHeight)
-                            )
-                        }
-                    }
-                    .opacity(isReconnecting ? VoiceDesign.captionsReconnectingOpacity : 1)
-                    .transition(.opacity)
-                }
-
-                if !showsFullScreenVideo { message }
-            }
-        }
-        .padding(.top, VoiceDesign.columnTopInset)
-        .padding(.horizontal, VoiceDesign.columnSideInset)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .opacity(expandedWindow ? 0 : 1)
-        .allowsHitTesting(!expandedWindow)
-        .accessibilityHidden(expandedWindow)
-        .jarvisAnimation(VoiceDesign.fadeAnimation, value: expandedWindow)
-        .jarvisAnimation(VoiceDesign.fadeAnimation, value: showsCaptionsArea)
-        .jarvisAnimation(VoiceDesign.fadeAnimation, value: layout.showsCaptions)
-    }
-
-    /// The video is on screen, so the camera layout only says when it is paused. A Live preview put away still says
-    /// that the camera is on.
-    private var columnCameraNote: String? {
-        if isCameraLayout { return model.isCameraInterrupted ? voice(.videoPaused) : nil }
-        guard model.isCameraEnabled || model.isCameraStarting || model.liveShowsCamera else { return nil }
-        return voice(model.isCameraInterrupted ? .videoPaused : .videoOn)
     }
 
     @ViewBuilder
@@ -740,11 +617,11 @@ struct VoiceScreenView: View {
                 action: { model.dismissLiveBriefingNotice() }
             )
         }
-        if model.liveCameraPreviewFeed != nil && model.isLivePreviewHidden {
+        if (model.liveCameraPreviewFeed != nil && model.isLivePreviewHidden) || previewHidden {
             JarvisLabelledButton(
                 title: LiveVoiceCopy.showPreview, systemImage: "video", identifier: "voice.video.show", isCompact: true
             ) {
-                model.showLivePreview()
+                if model.callModel == .live { model.showLivePreview() } else { previewHidden = false }
             }
         }
         if isError {
@@ -833,37 +710,18 @@ struct VoiceScreenView: View {
     }
 
     @ViewBuilder
-    private func windowLayer(layout: VoiceStageLayout, size: CGSize, insets: EdgeInsets) -> some View {
+    private func windowLayer(size: CGSize) -> some View {
         if let workspaceRuntime {
-            let controlsBlock = controlsTopClearance(insets: insets, size: size)
-            let maximum = expandedWindow
-                ? max(0, size.height - controlsBlock) : CGFloat(layout.windowHeight)
-            VStack(spacing: 0) {
-                VoiceContentSlot(
-                    runtime: workspaceRuntime,
-                    language: language,
-                    maximumHeight: maximum,
-                    allowsPreviousResult: !isError && model.hasActiveToolWork,
-                    isPresent: $windowPresent,
-                    isExpanded: $expandedWindow,
-                    contentHeight: $windowContentHeight
-                )
-                Spacer(minLength: 0)
-            }
-            .padding(.top, expandedWindow ? 0 : CGFloat(layout.windowTop))
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            VoiceContentSlot(
+                runtime: workspaceRuntime, language: language,
+                maximumHeight: expandedWindow ? size.height : max(SynapseDesign.preview, size.height - SynapseDesign.callHeight),
+                allowsPreviousResult: !isError && model.hasActiveToolWork,
+                isPresent: $windowPresent, isExpanded: $expandedWindow, contentHeight: $windowContentHeight
+            )
+            .modifier(VoiceStageHidden(isHidden: typedFocused && !expandedWindow))
+            .frame(height: typedFocused && !expandedWindow ? 0 : nil)
             .jarvisAnimation(VoiceScreenMetrics.panelMotion, value: expandedWindow)
-            .jarvisAnimation(VoiceDesign.stageAnimation, value: layout)
         }
-    }
-
-    /// From the bottom of the stage to the top of the control row, plus the gap above it: the measured footer once it
-    /// is laid out, its drawn size before. While the keyboard is up it is the footer's measured top instead, which
-    /// follows the footer wherever the keyboard leaves it.
-    private func controlsTopClearance(insets: EdgeInsets, size: CGSize) -> CGFloat {
-        if keyboardTop != nil, let footerTop { return max(0, size.height - footerTop) }
-        return controlsBlock
-            ?? max(0, VoiceDesign.controlBottom - insets.bottom) + VoiceDesign.controlSize + VoiceDesign.controlGap
     }
 
     /// Allows local CC toggling only in the synthetic Simulator Voice weather fixture while keeping mic, add, and End
@@ -911,37 +769,33 @@ struct VoiceScreenView: View {
 
     private var plusRows: [VoicePlusRow] {
         var rows: [VoicePlusRow] = []
+        if !model.workRows.isEmpty {
+            rows.append(VoicePlusRow(id: "lookups", title: "Stop a lookup", systemImage: "stop.circle") {
+                showsLookups = true
+            })
+        }
+        if model.offersTyping {
+            rows.append(VoicePlusRow(id: "type", title: "Type in call", systemImage: "keyboard") { typedFocused = true })
+        }
+        if let onAttach {
+            rows.append(VoicePlusRow(id: "files", title: "Attach files", systemImage: "paperclip") { onAttach(.files) })
+            rows.append(VoicePlusRow(id: "photos", title: "Attach photos", systemImage: "photo") { onAttach(.photos) })
+        }
         rows.append(VoicePlusRow(
             id: "photo", title: voice(.camera), systemImage: "camera", isDisabled: model.visualInputUnavailable
         ) {
             showsCameraScreen = true
         })
-        if model.isScreenSharing {
-            rows.append(VoicePlusRow(id: "share", title: voice(.stopSharing), systemImage: "stop.circle") {
-                model.requestStopScreenSharing()
-            })
-        } else {
-            rows.append(VoicePlusRow(
-                id: "share", title: voice(.shareScreen), systemImage: "rectangle.on.rectangle",
-                isDisabled: model.visualInputUnavailable
-            ) {
-                if VoiceBroadcastExtension.isInstalled {
-                    screenSharePickerToken += 1
-                } else {
-                    screenShareProblem = voice(.screenShareUnavailable)
-                }
-            })
-        }
         rows.append(VoicePlusRow(
-            id: "video",
-            title: voice(model.isCameraEnabled ? .disableVideo : .enableVideo),
+            id: "share", title: voice(model.isScreenSharing ? .stopSharing : .shareScreen),
+            systemImage: model.isScreenSharing ? "stop.circle" : "rectangle.on.rectangle",
+            isDisabled: !model.isScreenSharing && model.visualInputUnavailable, action: toggleScreen
+        ))
+        rows.append(VoicePlusRow(
+            id: "video", title: voice(model.isCameraEnabled ? .disableVideo : .enableVideo),
             systemImage: model.isCameraEnabled ? "video.slash" : "video",
-            isDisabled: model.visualInputUnavailable
-        ) {
-            Task {
-                if model.isCameraEnabled { await model.stopCamera() } else { await model.startCamera() }
-            }
-        })
+            isDisabled: !model.isCameraEnabled && model.visualInputUnavailable, action: toggleCamera
+        ))
         if model.isCameraEnabled, model.canSwitchCamera {
             rows.append(VoicePlusRow(id: "switchCamera", title: voice(.cameraSwitch), systemImage: "arrow.triangle.2.circlepath.camera") {
                 model.switchCamera()

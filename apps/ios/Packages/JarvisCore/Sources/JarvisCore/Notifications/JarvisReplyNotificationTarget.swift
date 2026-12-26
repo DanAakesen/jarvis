@@ -12,6 +12,10 @@ public struct JarvisReplyNotificationTarget: Codable, Equatable, Sendable {
     public let sessionID: String
     public let messageID: String
 
+    /// Only a live, explicitly tapped PI notification selects conversation context.
+    /// Legacy storage and ordinary reply targets never replay that intent.
+    public private(set) var isProactive = false
+
     public init?(sessionID: String, messageID: String) {
         guard Self.validID(sessionID), Self.validID(messageID) else { return nil }
         self.sessionID = sessionID
@@ -30,6 +34,7 @@ public struct JarvisReplyNotificationTarget: Codable, Equatable, Sendable {
             return nil
         }
         self.init(sessionID: sessionID, messageID: messageID)
+        isProactive = userInfo["proactive"] as? Bool == true
     }
 
     public init(from decoder: Decoder) throws {
@@ -78,7 +83,7 @@ public struct JarvisReplyNotificationTarget: Codable, Equatable, Sendable {
         defaults.removeObject(forKey: Self.activeDefaultsKey)
     }
 
-    private static func validID(_ value: String) -> Bool {
+    static func validID(_ value: String) -> Bool {
         guard value.range(of: #"^[1-9][0-9]{0,18}$"#, options: .regularExpression) != nil,
               let number = Int64(value) else {
             return false

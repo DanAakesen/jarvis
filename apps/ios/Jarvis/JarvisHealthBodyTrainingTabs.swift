@@ -209,7 +209,7 @@ struct JarvisHealthTrainingTab: View {
         let noun = state.filter == .activities ? "activities" : "workouts"
         return JarvisPanel(title: "Workouts", accessory: { periodCaption(span.periodTitle) }) {
             if !read.items.isEmpty || read.state == .empty || read.state == .available { workoutStats }
-            if let from = snapshot.savedWorkoutsFrom {
+            if let from = snapshot.savedWorkoutsFrom, let window = derived.window(span), window.start < from {
                 JarvisHealthNote(text: "Not all older saved entries are shown. Muscles, editing and the muscle filter cover days since \(format.day(from)) only.")
                     .accessibilityIdentifier("health.sessions.coverage")
             }
@@ -375,7 +375,7 @@ struct JarvisHealthTrainingTab: View {
                 }
                 if selected == nil {
                     muscleLogList(logs)
-                    if let from = snapshot.savedWorkoutsFrom {
+                    if let from = snapshot.savedWorkoutsFrom, let window = derived.window(span), window.start < from {
                         JarvisHealthNote(text: "Covers muscle logs since \(format.day(from)).")
                     }
                 }

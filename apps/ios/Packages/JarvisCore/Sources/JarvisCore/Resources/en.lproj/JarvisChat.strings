@@ -211,6 +211,9 @@
 "chat.turn.toolRunning" = "Running";
 "chat.turn.toolOK" = "Done";
 "chat.turn.toolRefused" = "Not done";
+"chat.turn.toolPartial" = "Partially completed";
+"chat.turn.toolPartialUnknown" = "Partially completed · Some unconfirmed";
+"chat.turn.toolUnconfirmed" = "Outcome unconfirmed";
 "chat.turn.toolError" = "Didn't work";
 
 "chat.turn.workingFor" = "Working for";

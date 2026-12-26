@@ -14,6 +14,21 @@ final class ReplyNotificationTargetTests: XCTestCase {
         XCTAssertEqual(target.messageID, "42")
     }
 
+    func testOnlyTappedPIReplyCarriesSelectionIntent() throws {
+        let newer = try XCTUnwrap(JarvisReplyNotificationTarget(userInfo: [
+            "sessionID": "44", "messageID": "32", "proactive": true,
+        ]))
+        let older = try XCTUnwrap(JarvisReplyNotificationTarget(userInfo: [
+            "sessionID": "44", "messageID": "31", "proactive": true,
+        ]))
+        XCTAssertTrue(older.isProactive)
+        XCTAssertNotEqual(older, newer)
+        XCTAssertEqual(older.messageID, "31")
+        XCTAssertFalse(try XCTUnwrap(JarvisReplyNotificationTarget(sessionID: "44", messageID: "31")).isProactive)
+        let stored = try JSONEncoder().encode(older)
+        XCTAssertFalse(try JSONDecoder().decode(JarvisReplyNotificationTarget.self, from: stored).isProactive)
+    }
+
     func testRejectsMalformedOrMissingIdentity() {
         XCTAssertNil(JarvisReplyNotificationTarget(userInfo: [
             "sessionID": "41",

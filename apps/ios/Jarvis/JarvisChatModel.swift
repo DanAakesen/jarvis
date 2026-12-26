@@ -11,6 +11,8 @@ struct JarvisChatRow: Identifiable, Equatable {
     var text: String
     let at: String
     let order: ChatTranscript.Order
+    var sourceTurnID: String?
+    var replyToTurnID: String?
     var interrupted: Bool
     var toolCalls: [ChatHistoryToolCall]
     let attachments: [ChatHistoryAttachment]
@@ -28,6 +30,8 @@ struct JarvisChatRow: Identifiable, Equatable {
         text = message.text
         at = message.at
         order = .init(id: message.id, at: message.at)
+        sourceTurnID = message.sourceTurnId
+        replyToTurnID = message.replyToTurnId
         interrupted = message.interrupted
         toolCalls = message.toolCalls
         attachments = message.attachments.filter { !Self.isLiveFrame($0) }
@@ -64,6 +68,8 @@ struct JarvisChatRow: Identifiable, Equatable {
         text = message.text
         at = message.at
         order = .init(id: message.id, at: message.at)
+        sourceTurnID = message.sourceTurnId
+        replyToTurnID = message.replyToTurnId
         interrupted = false
         toolCalls = []
         self.attachments = attachments
@@ -317,9 +323,44 @@ final class JarvisChatModel: ObservableObject {
     @Published private(set) var isReconnecting = false
     @Published private var toolActivities: [ChatToolActivity] = []
     private var turnMessageIDs = Set<String>()
+    private var toolStarts: [String: Date] = [:]
+    private var toolEnds: [String: Date] = [:]
+
+    private func liveStep(_ tool: ChatToolActivity) -> SynapseStep {
+        SynapseStep(live: tool, started: toolStarts[tool.id], finished: toolEnds[tool.id])
+    }
+
+    var chatWork: SynapseTurn {
+        guard isSending else { return SynapseTurn() }
+        return SynapseTurn(steps: liveTools.map { liveStep($0) }, started: turnStartedAt)
+    }
+
+    /// The account feed can include other calls. Only a stored question from this call binds its work.
+    /// Keep a quick finish while history catches up, and let the next question clear those sources.
+    func voiceWork(sessionID: String?) -> SynapseTurn {
+        guard let sessionID,
+              let latest = messages.last(where: { $0.role == .dan && $0.channel == .voice && $0.sessionID == sessionID })
+        else { return SynapseTurn() }
+        let root = latest.sourceTurnID ?? latest.id
+        let questions = messages.filter {
+            $0.role == .dan && $0.channel == .voice && $0.sessionID == sessionID && ($0.sourceTurnID ?? $0.id) == root
+        }
+        let ids = Set(questions.map(\.id))
+        let stored = questions.flatMap(\.toolCalls).map { SynapseStep(saved: $0) }
+        let recorded = Set(stored.map(\.id))
+        let live = toolActivities.filter {
+            $0.source == "voice" && ids.contains($0.messageId) && !recorded.contains($0.id)
+        }.map { liveStep($0) }
+        return SynapseTurn(steps: stored + live)
+    }
+
+    func returnedFromCall() async {
+        _ = await refreshHistory(.liveUpdate)
+    }
+
     private var observedMemoryWriteIDs = Set<String>()
 
-    var liveTools: [ChatToolActivity] { toolActivities.filter { turnMessageIDs.contains($0.messageId) } }
+    var liveTools: [ChatToolActivity] { toolActivities.filter { $0.source == "chat" && turnMessageIDs.contains($0.messageId) } }
     @Published var nowFeed: JarvisNowFeed?
     @Published private(set) var backgroundTasks: [BackgroundTaskRecord] = []
     @Published var activityError: String?
@@ -453,9 +494,7 @@ final class JarvisChatModel: ObservableObject {
     var hasOlderMessages: Bool { historyPaging.nextCursor != nil }
 
     var shouldShowNowBar: Bool {
-        !backgroundPresentation.isEmpty || nowFeed.map {
-            !$0.running.isEmpty || !$0.items.isEmpty
-        } == true
+        needsYouCount > 0 || !backgroundPresentation.quiet.isEmpty || nowFeed?.items.isEmpty == false || activityError != nil
     }
 
     var backgroundPresentation: BackgroundTaskPresentation {
@@ -472,13 +511,11 @@ final class JarvisChatModel: ObservableObject {
     }
 
     var nowTitle: String {
-        if let task = nowFeed?.running.first {
-            return task.activity.isEmpty ? task.title : task.activity
-        }
-        if let task = backgroundTasks.first(where: { $0.status == .running }) {
-            return task.detail ?? task.title
-        }
-        return nowFeed?.items.first?.title ?? "Background activity"
+        guard shouldShowNowBar else { return "Nothing needs you" }
+        if needsYouCount > 0 { return "Needs you · \(needsYouCount)" }
+        if let item = nowFeed?.items.first { return item.title }
+        if !backgroundPresentation.quiet.isEmpty { return "Today’s updates" }
+        return "Now unavailable · Retry"
     }
 
     @discardableResult
@@ -1849,7 +1886,7 @@ final class JarvisChatModel: ObservableObject {
         streamingText = ""
         acknowledgment = nil
         isReconnecting = false
-        toolActivities = []
+        resetTurnActivities()
         turnMessageIDs = []
         sentTurnAttachments = []
         let submittedIDs = Set(attachments.map(\.id))
@@ -2971,7 +3008,13 @@ final class JarvisChatModel: ObservableObject {
                 switch event {
                 case .chatToolActivity(let tool):
                     observePersonalMemoryWrite(tool)
-                    guard isSending, tool.source == "chat" else { continue }
+                    if tool.source == "chat", !isSending, tool.outcome == nil,
+                       let sessionID, !hasPendingDispatchedSubmission, !hasActiveSharedPreAckSubmission {
+                        // A Windows question may start after Chat opened. Reattach through the existing
+                        // session-scoped, read-only replay. A feed event alone cannot select a turn.
+                        _ = await reattachActiveTurnIfNeeded(preferredSessionID: sessionID)
+                    }
+                    guard tool.source == "voice" || (isSending && turnMessageIDs.contains(tool.messageId)) else { continue }
                     recordToolActivity(tool)
                 case .pendingConfirmationsChanged, .activityChanged, .factoryBoardChanged:
                     refresh.yield(())
@@ -4051,7 +4094,7 @@ final class JarvisChatModel: ObservableObject {
             turnRecovery?.remember(turn, epoch: sessionEpoch)
             sessionID = turn.sessionId
             turnMessageIDs = [turn.messageId]
-            toolActivities = []
+            resetTurnActivities()
             turnStartedAt = nil
             streamingText = ""
             acknowledgment = nil
@@ -4082,12 +4125,28 @@ final class JarvisChatModel: ObservableObject {
         }
     }
 
+    private func resetTurnActivities() {
+        toolActivities.removeAll { $0.source == "chat" }
+        let kept = Set(toolActivities.map(\.id))
+        toolStarts = toolStarts.filter { kept.contains($0.key) }
+        toolEnds = toolEnds.filter { kept.contains($0.key) }
+    }
+
     private func recordToolActivity(_ tool: ChatToolActivity) {
         if let index = toolActivities.firstIndex(where: { $0.id == tool.id }) {
-            if toolActivities[index].outcome == nil || tool.outcome != nil { toolActivities[index] = tool }
+            let previous = toolActivities[index]
+            let merged = previous.merging(tool)
+            guard previous != merged else { return }
+            if previous.outcome == nil && merged.outcome != nil { toolEnds[tool.id] = Date() }
+            toolActivities[index] = merged
         } else {
+            if tool.outcome == nil { toolStarts[tool.id] = Date() } else { toolEnds[tool.id] = Date() }
             toolActivities.append(tool)
-            if toolActivities.count > 128 { toolActivities.removeFirst() }
+            if toolActivities.count > 128 {
+                let removed = toolActivities.removeFirst()
+                toolStarts[removed.id] = nil
+                toolEnds[removed.id] = nil
+            }
         }
     }
 
@@ -4339,10 +4398,18 @@ final class JarvisChatModel: ObservableObject {
         if remaining.count != messages.count { setMessages(remaining) }
     }
 
-    private func setMessages(_ values: [JarvisChatRow], latestChanged: Bool = true) {
+    private func setMessages(_ rows: [JarvisChatRow], latestChanged: Bool = true) {
+        let previous = Dictionary(messages.map { ($0.id, $0.toolCalls) }, uniquingKeysWith: +)
+        let live = Dictionary(grouping: toolActivities, by: \.messageId)
+        let values = rows.map { row in
+            var value = row
+            value.toolCalls = ChatToolPlacement.reconciled(row.toolCalls, previous: previous[row.id] ?? [], live: (live[row.id] ?? []).filter { $0.source == row.channel.rawValue })
+            return value
+        }
         let placement = ChatToolPlacement(messages: values.map {
             .init(id: $0.id, sessionID: $0.sessionID, channel: $0.channel, role: $0.role,
-                  tools: $0.toolCalls, interrupted: $0.interrupted)
+                  tools: $0.toolCalls, interrupted: $0.interrupted,
+                  sourceTurnID: $0.sourceTurnID, replyToTurnID: $0.replyToTurnID)
         })
         renderedRows = values.map { message in
             RenderedChatRow(message: message, replyTools: placement.replies[message.id] ?? [],

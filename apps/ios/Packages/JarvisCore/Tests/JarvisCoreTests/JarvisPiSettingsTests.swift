@@ -258,6 +258,21 @@ final class JarvisPiSettingsTests: XCTestCase {
     }
 
     @MainActor
+    func testDifferentPairInSaveResponseRequiresReadback() async {
+        let initial = sampleResponse(model: "m", effort: "low", version: "v1",
+                                     models: ["m"], efforts: ["m": ["low", "high"]])
+        let recorder = PiTestRecorder(loads: [.success(initial), .success(initial)], saves: [.success(initial)])
+        let model = JarvisPiSettingsModel(loader: { try await recorder.nextLoad() },
+                                          saver: { try await recorder.nextSave($0) })
+        await model.load()
+        model.selectReasoningEffort("high")
+        await model.save()
+        XCTAssertEqual(model.saveOutcome, .notAppliedAfterUnknownEffect)
+        XCTAssertEqual(model.saved, initial)
+        XCTAssertTrue(model.hasStagedChanges)
+    }
+
+    @MainActor
     func testMissingOrOlderBackendEntersUnsupportedWithoutFalseSuccess() async {
         let unsupportedErrors: [JarvisSettingsClientError] = [
             .notFound,
@@ -610,8 +625,10 @@ final class JarvisPiSettingsTests: XCTestCase {
         XCTAssertEqual(model.loadState, .unsupported)
         XCTAssertNil(model.saved)
         XCTAssertTrue(model.droppedStagedChange)
+        XCTAssertTrue(model.sharesChatAssignment)
 
         await model.load(force: true)
+        XCTAssertFalse(model.sharesChatAssignment)
         XCTAssertEqual(model.saved?.model, "m1")
         XCTAssertFalse(model.droppedStagedChange)
         XCTAssertFalse(model.hasStagedChanges)

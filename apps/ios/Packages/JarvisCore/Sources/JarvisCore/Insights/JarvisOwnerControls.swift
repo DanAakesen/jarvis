@@ -459,6 +459,7 @@ public struct JarvisOutreachRecord: Decodable, Equatable, Sendable, Identifiable
     public let ratedAt: String?
     /// The Proactive finding this message came from; the server keeps its rating and the finding's in step.
     public let itemId: String?
+    public let messageId: String?
     public let delivery: [Delivery]
     /// The server's version of this vote (its rating and note), when it supplies one. Sent back as `expectedRevision` so a
     /// write never replaces a vote or note it has not seen; nil from an older server, which keeps last-writer-wins.
@@ -469,7 +470,7 @@ public struct JarvisOutreachRecord: Decodable, Equatable, Sendable, Identifiable
     public static let listLimit = 50
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, body, why, category, tier, pushedAt, createdAt, rating, ratingNote, ratedAt, itemId, delivery, revision
+        case id, title, body, why, category, tier, pushedAt, createdAt, rating, ratingNote, ratedAt, itemId, messageId, delivery, revision
     }
 
     public init(from decoder: Decoder) throws {
@@ -486,6 +487,7 @@ public struct JarvisOutreachRecord: Decodable, Equatable, Sendable, Identifiable
         ratingNote = (try? c.decodeIfPresent(String.self, forKey: .ratingNote)) ?? nil
         ratedAt = (try? c.decodeIfPresent(String.self, forKey: .ratedAt)) ?? nil
         itemId = (try? c.decodeIfPresent(String.self, forKey: .itemId)) ?? nil
+        messageId = try c.decodeIfPresent(String.self, forKey: .messageId)
         delivery = (try? c.decodeIfPresent(JarvisLossyArray<Delivery>.self, forKey: .delivery))?.elements ?? []
         revision = (try? c.decodeIfPresent(String.self, forKey: .revision)).flatMap { $0?.isEmpty == false ? $0 : nil }
     }
@@ -493,11 +495,11 @@ public struct JarvisOutreachRecord: Decodable, Equatable, Sendable, Identifiable
     public init(
         id: String, title: String, body: String? = nil, why: String? = nil, category: String? = nil, tier: String? = nil,
         pushedAt: String? = nil, createdAt: String, rating: String? = nil, ratingNote: String? = nil,
-        ratedAt: String? = nil, itemId: String? = nil, delivery: [Delivery] = [], revision: String? = nil
+        ratedAt: String? = nil, itemId: String? = nil, messageId: String? = nil, delivery: [Delivery] = [], revision: String? = nil
     ) {
         self.id = id; self.title = title; self.body = body; self.why = why; self.category = category; self.tier = tier
         self.pushedAt = pushedAt; self.createdAt = createdAt; self.rating = rating; self.ratingNote = ratingNote
-        self.ratedAt = ratedAt; self.itemId = itemId; self.delivery = delivery; self.revision = revision
+        self.ratedAt = ratedAt; self.itemId = itemId; self.messageId = messageId; self.delivery = delivery; self.revision = revision
     }
 
     public var isRated: Bool { rating == "up" || rating == "down" }
@@ -508,7 +510,7 @@ public struct JarvisOutreachRecord: Decodable, Equatable, Sendable, Identifiable
         JarvisOutreachRecord(
             id: id, title: title, body: body, why: why, category: category, tier: tier, pushedAt: pushedAt,
             createdAt: createdAt, rating: up ? "up" : "down", ratingNote: note, ratedAt: nil, itemId: itemId,
-            delivery: delivery
+            messageId: messageId, delivery: delivery
         )
     }
 

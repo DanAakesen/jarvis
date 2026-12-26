@@ -261,6 +261,8 @@ public actor VoiceSessionClient {
     private var isConnected = false {
         didSet {
             if !isConnected {
+                screenSessionID = nil
+                screenShareID = nil
                 microphoneReady = false
                 typedInputReady = false
                 typedAcceptsMicrophoneSuspended = false
@@ -279,6 +281,9 @@ public actor VoiceSessionClient {
     private var typedAcceptsMicrophoneSuspended = false
     private var isMuted = false
     private var cameraState: Bool?
+    private var screenSessionID: String?
+    private var screenShareID: String?
+    private var supportsScreenState = false
     private var endTask: Task<Void, Error>?
     private var endWaiter: CheckedContinuation<EndAcknowledgementResult, Never>?
     private var pendingEndResult: EndAcknowledgementResult?
@@ -364,6 +369,22 @@ public actor VoiceSessionClient {
         cameraState = on
         if isConnected {
             try await send(.cameraState(on: on))
+        }
+    }
+
+    public func setScreenShare(_ shareID: String?, sessionID: String) async throws {
+        guard supportsScreenState, screenSessionID == sessionID, screenShareID != shareID else { return }
+        screenShareID = shareID
+        try await send(.screenState(shareID: shareID))
+    }
+
+    public func sendScreenReply(_ message: VoiceClientMessage, sessionID: String) async throws {
+        guard supportsScreenState, screenSessionID == sessionID, let screenShareID else { return }
+        switch message {
+        case .screenContext(_, let id), .screenContextUnavailable(_, _, let id):
+            guard id == screenShareID else { return }
+            try await send(message)
+        default: throw VoiceProtocolError.invalidScreenContext
         }
     }
 
@@ -560,6 +581,11 @@ public actor VoiceSessionClient {
             await transport.close(code: 1000)
             clearCredentials()
             return
+        }
+        if case .sessionReady(let id, let settings) = message {
+            screenSessionID = String(id)
+            screenShareID = nil
+            supportsScreenState = settings?.screenShareState == true
         }
         onMessage(message)
         switch message {

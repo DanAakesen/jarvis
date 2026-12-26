@@ -23,6 +23,7 @@ struct JarvisProactiveArea: View {
     /// Turns a finding into a task through the Notes client; the backend has no proactive route for it.
     let addTask: (JarvisProactiveItem) async throws -> Void
     var onOpenChat: () -> Void = {}
+    var onDiscussOutreach: (JarvisOutreachRecord) -> Void = { _ in }
     /// Opens a vault note in Notes by its path.
     var onOpenNote: (String) -> Void = { _ in }
     @Binding var selectedTab: JarvisProactiveTab
@@ -415,7 +416,7 @@ struct JarvisProactiveArea: View {
                     .jarvisTypeBoundary()
                     .jarvisStale(isStale)
             case .outreach:
-                JarvisProactiveOutreachSection(reloadToken: wakesToken, language: language)
+                JarvisProactiveOutreachSection(reloadToken: wakesToken, language: language, discuss: onDiscussOutreach)
                     .jarvisTypeBoundary()
             case .inbox:
                 JarvisProactiveInboxFollowupsSection(reloadToken: inboxRefreshToken, language: language)
