@@ -11,6 +11,7 @@ import type { foundryProjectFixture } from '../core/foundry-agents.testkit.js';
 import { createOwnerInteractionService } from '../core/owner-interactions.js';
 import type { ConfirmationStore } from '../database/confirmation-store.js';
 import { createFakeDrive, driveIds, mailIds as driveMailIds } from '../google/drive-fake.testkit.js';
+import { GoogleApiError } from '../google/api-client.js';
 import { createGoogleDriveModule } from '../google/drive-tools.js';
 import { travelLegIds } from '../google/tools.js';
 import { createPcModule } from '../pc/pc-tools.js';
@@ -47,12 +48,10 @@ import { composeHealthModule } from '../pi/conformance/groups/health.testkit.js'
 import { seededIds } from '../pi/conformance/groups/health-data.testkit.js';
 import { hours, taskIdentity } from '../pi/conformance/groups/notes-cases.testkit.js';
 import { createNotesFixtures, inboxIds, personalTasks, calendarDay, type NotesFixtures } from '../pi/conformance/groups/notes-fixtures.testkit.js';
-import type { ConformanceContext } from '../pi/conformance/types.testkit.js';
-import type { MemoryConversationStore } from './parity-memory-store.testkit.js';
 import type { McpRecord } from './parity-foundry.testkit.js';
 import { liveTurn, voiceTurn } from './parity-turns.testkit.js';
 import {
-  closeParityWorlds, createParityWorld, parityOwner, sleep, type LiveCall, type ParityWorld, type VoiceCall, type WorldOptions,
+  closeParityWorlds, contextOver, createParityWorld, parityOwner, savePressReplies, sleep, until, type LiveCall, type ParityWorld, type VoiceCall, type WorldOptions,
 } from './parity-world.testkit.js';
 
 /**
@@ -117,17 +116,6 @@ interface Domain {
 }
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
-
-/** The conformance context the fakes expect, answered from this world's stored messages. */
-function contextOver(store: MemoryConversationStore): ConformanceContext {
-  return {
-    config, owner: parityOwner, down: new Set<string>(),
-    get ownerMessage() {
-      const message = store.messages.filter(candidate => candidate.role === 'dan').at(-1);
-      return { id: message?.id ?? '0', text: message?.text ?? '', sessionId: message?.sessionId ?? '0' };
-    },
-  };
-}
 
 function google(actions: (fake: ReturnType<typeof createFakeGoogle>) => readonly Action[], seed = googleSeed()): Domain {
   const fake = createFakeGoogle({ seed, down: new Set<string>(), now: () => NOW, timeZone: TIME_ZONE, owner: OWNER });
@@ -1962,7 +1950,235 @@ describe('browser_do asked from the iPhone, by the state of that phone\'s screen
   });
 });
 
+describe('action receipts in History', () => {
+  async function history(world: ParityWorld) {
+    const response = await world.app.inject({ method: 'GET', url: '/conversation/history', headers: { authorization: 'Bearer a.b.c' } });
+    expect(response.statusCode).toBe(200);
+    return response.json<{ messages: Array<{ id: string; text: string; role: string; replyToTurnId?: string; toolCalls: unknown[] }> }>().messages;
+  }
+
+  it.each(surfaces)('keeps an unconfirmed %s send private and distinct from a definite failure through replay', async surface => {
+    const action = mail().actions[0]!;
+    const world = await createParityWorld({
+      live: surface === 'live', iphoneVoice: surface === 'voice',
+      google: async () => { throw new GoogleApiError('uncertain'); },
+    });
+    try {
+      world.foundry.enqueue(script(action, () => {}));
+      const client = await speaker(surface, world);
+      const replay = await client.say(action.said, 1);
+      const saved = await history(world);
+      expect(saved[0]?.toolCalls).toEqual([{
+        id: expect.any(String), tool: action.tool, outcome: 'error', taskId: null, outcomeUnknown: true,
+      }]);
+      await replay();
+      await client.end();
+      expect(await history(world)).toEqual(saved);
+      expect(world.googleCalls).toHaveLength(1);
+      expect(world.store.toolCalls.map(call => call.result)).toEqual([{ redacted: true, outcomeUnknown: true }]);
+    } finally { await world.close(); }
+  });
+
+  it.each(['spoken', 'typed', 'cancelled'] as const)('keeps a confirmed %s send without a transcript on its own request', async mode => {
+    const domain = mail();
+    const world = await createParityWorld({
+      ...domain.options, iphoneVoice: true, firstReplyWithoutTranscript: mode === 'cancelled' ? 'cancelled' : 'completed',
+    });
+    try {
+      const action = domain.actions[0]!;
+      world.foundry.enqueue(script(action, () => {}), { steps: [{ say: 'Four.' }] });
+      const voice = await world.openVoice({ scope: 'iphone' });
+      if (mode === 'typed') voice.type(action.said);
+      else voice.say(action.said);
+      await until(() => voice.commentary().length > 0, 'the confirmed result to reach Realtime');
+      await voice.settle();
+      const stopped = await history(world);
+      expect(stopped).toMatchObject([{ role: 'dan', toolCalls: [{ tool: 'mail_send', outcome: 'ok' }] }]);
+      voice.say('What is two plus two?');
+      await until(() => world.store.messages.some(row => row.text === 'Four.'), 'the next spoken answer');
+      await voice.end();
+      const saved = await history(world);
+      expect(saved).toEqual([
+        stopped[0], expect.objectContaining({ role: 'dan', toolCalls: [] }),
+        expect.objectContaining({ role: 'jarvis', text: 'Four.', replyToTurnId: saved[1]!.id, toolCalls: [] }),
+      ]);
+      expect(domain.writes()).toHaveLength(1);
+    } finally { await world.close(); }
+  });
+
+  it('links only the completed spoken answer to its persisted input, never a preamble', async () => {
+    const domain = mail();
+    const world = await createParityWorld({ ...domain.options, iphoneVoice: true });
+    try {
+      const action = domain.actions[0]!;
+      world.foundry.enqueue(script(action, () => {}));
+      const voice = await world.openVoice({ scope: 'iphone' });
+      voice.say(action.said, { preamble: 'Checking.' });
+      await voiceTurn(world, voice, 1);
+      await voice.end();
+      const saved = await history(world);
+      expect(saved).toMatchObject([
+        { role: 'dan', toolCalls: [{ tool: 'mail_send', outcome: 'ok' }] },
+        { role: 'jarvis', text: 'Checking.' },
+        { role: 'jarvis', replyToTurnId: saved[0]!.id },
+      ]);
+      expect(saved[1]?.replyToTurnId).toBeUndefined();
+      expect(domain.writes()).toHaveLength(1);
+    } finally { await world.close(); }
+  });
+
+  it.each(surfaces)('keeps a lost %s Calendar batch acknowledgement unconfirmed after replay', async surface => {
+    const action = calendar().actions.find(action => action.tool === 'calendar_create_events')!;
+    let effects = 0;
+    const world = await createParityWorld({
+      live: surface === 'live', iphoneVoice: surface === 'voice',
+      google: async (_api, _path, method) => {
+        if (method === 'GET') return { items: [] };
+        effects++;
+        throw new GoogleApiError('uncertain');
+      },
+    });
+    try {
+      world.foundry.enqueue(script(action, () => {}));
+      const client = await speaker(surface, world);
+      const replay = await client.say(action.said, 1);
+      await replay();
+      await client.end();
+      const outcome = world.foundry.mcp.find(record => record.tool === 'call_tool')?.outcome.body?.outcome;
+      expect((await history(world))[0]?.toolCalls).toEqual([{
+        id: expect.any(String), tool: action.tool, outcome, taskId: null, outcomeUnknown: true,
+      }]);
+      expect(effects).toBe(1);
+    } finally { await world.close(); }
+  });
+
+  it.each(['single', 'mixed', 'complete', 'rejected', 'known-partial', 'lost-first', 'lost-second'] as const)('reports the %s Calendar result without exposing event details', async scenario => {
+    const batch = calendar().actions.find(action => action.tool === 'calendar_create_events')!;
+    const first = (batch.args as { events: Record<string, unknown>[] }).events[0]!;
+    const action = scenario === 'single' ? { ...batch, tool: 'calendar_create_event', said: 'Book my meeting with Mette tomorrow', args: first } : batch;
+    let writes = 0;
+    const world = await createParityWorld({
+      google: async (_api, _path, method) => {
+        if (method === 'GET') return { items: [] };
+        writes++;
+        if (scenario === 'lost-first' || (scenario === 'lost-second' && writes === 2)) throw new GoogleApiError('uncertain');
+        if (scenario === 'rejected' || (scenario === 'known-partial' && writes === 2)) throw new GoogleApiError('forbidden');
+        return scenario === 'single' || (scenario === 'mixed' && writes === 2) ? {} : { id: 'event-' + writes };
+      },
+    });
+    try {
+      const { steps } = script(action, () => {});
+      world.foundry.enqueue({ steps: [...steps.slice(0, 2), ...steps] });
+      await world.chat.turn(action.said);
+      const saved = await history(world);
+      const details = scenario === 'mixed' || scenario === 'lost-second' ? { status: 'partial', outcomeUnknown: true }
+        : scenario === 'known-partial' ? { status: 'partial' }
+        : scenario === 'single' || scenario === 'lost-first' ? { outcomeUnknown: true } : scenario === 'rejected' ? { status: 'not_completed' } : {};
+      const outcome = scenario === 'complete' ? 'ok' : 'error';
+      const calls = world.foundry.mcp.filter(record => record.tool === 'call_tool');
+      expect(calls.map(call => call.outcome.body?.outcome)).toEqual([outcome, outcome]);
+      // A known rejection before any effect releases the ledger claim. Only a
+      // second explicit tool invocation can try it again, and it fails again here.
+      if (scenario === 'rejected') expect(calls[1]?.outcome.body?.result).not.toHaveProperty('replayed');
+      else expect(calls[1]?.outcome.body?.result).toMatchObject({ replayed: true });
+      const receipt = { id: expect.any(String), tool: action.tool, outcome, taskId: null, ...details };
+      expect(saved[0]?.toolCalls).toEqual([receipt, receipt]);
+      expect(world.store.toolCalls.map(call => call.result)).toEqual([0, 1].map(() => ({ redacted: true, ...details })));
+      const finished = world.activity.filter(event => event.type === 'tool-call-finished');
+      expect(finished).toHaveLength(2);
+      for (const event of finished) {
+        expect(event).toMatchObject({ toolName: action.tool, outcome, ...details });
+        expect(event.outcomeUnknown).toBe('outcomeUnknown' in details ? true : undefined);
+        expect(event.status).toBe('status' in details ? details.status : undefined);
+      }
+      expect(writes).toBe(['single', 'lost-first'].includes(scenario) ? 1 : 2);
+    } finally { await world.close(); }
+  });
+
+  it('keeps a confirmed send on the stopped request when the next question gets its own answer', async () => {
+    const domain = mail();
+    const action = domain.actions[0]!;
+    const world = await createParityWorld(domain.options);
+    try {
+      world.foundry.enqueue({ steps: [...script(action, () => {}).steps.slice(0, 2), { hold: 'after-send' }] });
+      const turn = await world.chat.start(action.said);
+      await world.foundry.reached('after-send');
+      const id = latestDan(world).id;
+      expect(await world.chat.cancel(turn.sessionId, id)).toBe(200);
+      await turn.ended;
+      await world.chat.reattach(turn.sessionId, id);
+      const stopped = await history(world);
+      expect(stopped).toMatchObject([{ id, role: 'dan', toolCalls: [{ tool: action.tool, outcome: 'ok' }] }]);
+      world.foundry.enqueue({ steps: [{ say: 'Four.' }] });
+      await world.chat.turn('What is two plus two?');
+      expect(await history(world)).toEqual([
+        stopped[0], expect.objectContaining({ role: 'dan', toolCalls: [] }),
+        expect.objectContaining({ role: 'jarvis', text: 'Four.', replyToTurnId: latestDan(world).id, toolCalls: [] }),
+      ]);
+      expect(domain.writes()).toHaveLength(1);
+    } finally { await world.close(); }
+  });
+});
+
 describe('week against goal when the model gives no answer', () => {
+  const summary = { name: 'health_summary', arguments: { operation: 'get_health_summary' } };
+  const goal = { name: 'health_query', arguments: { source: 'daily.health.training-targets' } };
+  const question = 'How many workouts have I logged this week compared with my training goals?';
+  const runTools = (order: (typeof summary | typeof goal)[]) => order.flatMap(args => [
+    { mcp: { tool: 'find_tools' as const, args: { query: args.name } } },
+    { mcp: { tool: 'call_tool' as const, args } },
+  ]);
+  const checkSummary = (world: ParityWorld, text: string) => {
+    const week = (world.foundry.mcp.find(m => m.args.name === 'health_summary')!.outcome.body!.result as Result).thisWeek;
+    expect(text).toContain(week.allSessions ? `I found ${week.allSessions} training session` : 'I found no training sessions');
+    expect(text).toContain(`Towards your weekly goals: ${week.gymSessions} gym session`);
+    expect(text).toContain(`and ${week.runs} run`);
+    expect(text).toContain('3 gym sessions a week, 2 runs a week');
+    expect(text).toContain("I couldn't finish writing the reply.");
+  };
+
+  for (const scope of ['windows', 'iphone'] as const) {
+    for (const mode of ['spoken', 'typed'] as const) {
+      it.each([false, true])(`Live ${scope} ${mode} keeps an incomplete reply with failed provider outcome (goal first %s)`, async reverse => {
+        const runs: string[] = [];
+        const world = await createParityWorld({
+          live: true, modules: store => [composeHealthModule(contextOver(store)).module],
+          onToolRun: name => { runs.push(name); },
+        });
+        try {
+          savePressReplies(world);
+          const live = await world.openLive(scope);
+          const { device } = live;
+          const order = reverse ? [goal, summary] : [summary, goal];
+          world.foundry.enqueue({ steps: runTools(order) });
+          if (mode === 'spoken') {
+            const delegation = live.say(question);
+            await liveTurn(world, live, 1);
+            live.redeliver(delegation);
+          } else {
+            await device.waitFor(() => device.typed.view().ready, 'typing enabled');
+            device.sendTyped(question);
+          }
+          await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'lookup ended');
+          await live.end();
+          expect(runs).toEqual(order.map(t => t.name));
+          const { messages } = await world.store.getHistory({ limit: 10 });
+          expect(messages).toHaveLength(2);
+          expect(messages[0]).toMatchObject({ role: 'dan', text: question });
+          expect(messages[1]).toMatchObject({ role: 'jarvis', replyToTurnId: messages[0]!.id, sessionId: live.sessionId });
+          checkSummary(world, messages[1]!.text);
+          expect(world.piStore.turns.filter(t => t.kind === 'chat')).toEqual([expect.objectContaining({ outcome: 'failed' })]);
+          expect(device.of('jarvis.live.work.finished').map(event => event.outcome)).toEqual(['answered']);
+          expect(device.of('jarvis.voice.reply.unavailable')).toEqual([]);
+          if (mode === 'spoken') {
+            expect(live.outputs()[0]!.output).toMatchObject({ ok: false, outcome: 'failed', answer: messages[1]!.text });
+            expect(live.outputs()[0]!.output).not.toHaveProperty('retainedResult');
+          }
+        } finally { await world.close(); }
+      }, 90_000);
+    }
+  }
+
   it.each(['chat', 'voice'] as const)('keeps sessions and targets in either order on %s, once', async surface => {
     const runs: string[] = [];
     const world = await createParityWorld({
@@ -1971,33 +2187,21 @@ describe('week against goal when the model gives no answer', () => {
     });
     try {
       const device = await speaker(surface, world);
-      const summary = { name: 'health_summary', arguments: { operation: 'get_health_summary' } };
-      const goal = { name: 'health_query', arguments: { source: 'daily.health.training-targets' } };
       const orders = [[summary, goal], [goal, summary], [summary, goal]];
       for (const [i, order] of orders.entries()) {
         const normal = 'Your training comparison is ready.';
         world.foundry.enqueue({ steps: [
-          ...order.flatMap(args => [
-            { mcp: { tool: 'find_tools' as const, args: { query: args.name } } },
-            { mcp: { tool: 'call_tool' as const, args } },
-          ]),
+          ...runTools(order),
           ...(i === 2 ? [{ say: normal }] : []),
         ] });
-        const replay = await device.say('How many workouts have I logged this week compared with my training goals?', i + 1);
+        const replay = await device.say(question, i + 1);
         await replay();
         expect(runs).toEqual(orders.slice(0, i + 1).flat().map(t => t.name));
         const answers = world.store.messages.filter(m => m.role === 'jarvis');
         expect(answers).toHaveLength(i + 1);
         const text = answers[i]!.text;
         if (i === 2) expect(text).toBe(normal);
-        else {
-          const week = (world.foundry.mcp.find(m => m.args.name === 'health_summary')!.outcome.body!.result as Result).thisWeek;
-          expect(text).toContain(week.allSessions ? `I found ${week.allSessions} training session` : 'I found no training sessions');
-          expect(text).toContain(`Towards your weekly goals: ${week.gymSessions} gym session`);
-          expect(text).toContain(`and ${week.runs} run`);
-          expect(text).toContain('3 gym sessions a week, 2 runs a week');
-          expect(text).toContain("I couldn't finish writing the reply.");
-        }
+        else checkSummary(world, text);
       }
       await device.end();
     } finally { await world.close(); }

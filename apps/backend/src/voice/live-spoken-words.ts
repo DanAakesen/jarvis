@@ -76,6 +76,8 @@ export type LiveSpokenWordsRead =
   | { readonly status: 'no_transcript' };
 
 export interface LiveTypedSend {
+  /** The owner spoke after this press and before its answer was handed to the speaker. */
+  hasLaterSpeech?(): boolean;
   /** How far the reflected audio had run past the latest transcript at Send; absent when the sideband reflected no audio. */
   readonly audioLagMs?: number;
   /** The press was one already saved, sent again: it starts no newer turn. */
@@ -351,6 +353,7 @@ export function createLiveSpokenWords(): LiveSpokenWords {
       const send = { seen: latest, audio: audioMs !== undefined && audioMs > latest ? audioMs : undefined, fragments: input.length };
       sends.add(send);
       return {
+        hasLaterSpeech: () => input.slice(send.fragments).some(part => part.start >= send.seen && !!part.text.trim()),
         ...(audioMs === undefined ? {} : { audioLagMs: audioMs - send.seen }),
         replayed: () => { sends.delete(send); },
         unanswered: () => { typed.push({ eventId: undefined, seen: send.seen, at: send.seen, audio: send.audio }); },

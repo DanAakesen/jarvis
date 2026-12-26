@@ -1,5 +1,6 @@
 import { listReadout, readoutText, spokenInstantDay, type ReadoutLanguage } from '../core/list-readout.js';
 import type { JarvisTool } from '../core/tool-registry.js';
+import { summarizeChecks } from './check-outcomes.js';
 import { taskStateWords } from './task-readout.js';
 
 type Words = Readonly<Record<string, Readonly<Record<ReadoutLanguage, string>>>>;
@@ -22,24 +23,6 @@ const fileStatuses: Words = {
   copied: { en: 'copied', da: 'kopieret' },
   changed: { en: 'changed', da: 'ændret' },
 };
-const checkOutcomes: Words = {
-  success: { en: 'passed', da: 'bestået' },
-  failure: { en: 'failed', da: 'fejlede' },
-  neutral: { en: 'neutral', da: 'neutral' },
-  cancelled: { en: 'cancelled', da: 'annulleret' },
-  skipped: { en: 'skipped', da: 'sprunget over' },
-  timed_out: { en: 'timed out', da: 'fik timeout' },
-  action_required: { en: 'needs action', da: 'kræver handling' },
-  startup_failure: { en: 'failed to start', da: 'kunne ikke starte' },
-  stale: { en: 'stale', da: 'forældet' },
-};
-const checkProgress: Words = {
-  queued: { en: 'queued', da: 'i kø' },
-  in_progress: { en: 'running', da: 'kører' },
-  waiting: { en: 'waiting', da: 'venter' },
-  pending: { en: 'waiting', da: 'venter' },
-};
-const passing = new Set(['success', 'neutral', 'skipped']);
 
 const word = (words: Words, key: unknown, language: ReadoutLanguage) =>
   typeof key === 'string' ? Object.hasOwn(words, key) ? words[key]![language] : undefined : undefined;
@@ -91,23 +74,10 @@ export const prReviewsReadout = listReadout({
   ],
 });
 
-const checksList = listReadout({
-  items: 'checks',
-  noun: { en: { one: 'check', many: 'checks' }, da: { one: 'check', many: 'checks' } },
-  describe: (item, language) => [
-    item.name,
-    word(checkOutcomes, item.conclusion, language) ?? word(checkProgress, item.status, language),
-  ],
-});
-
-/** A check that did not pass is named first, so a failure is never the one that falls outside the first few. */
-export const checksListReadout: NonNullable<JarvisTool['readout']> = (result, input, language) => {
-  if (!isRecord(result) || !Array.isArray(result.checks)) return undefined;
-  const rank = (check: unknown) => isRecord(check) && typeof check.conclusion === 'string' && passing.has(check.conclusion) ? 1 : 0;
-  const checks = result.checks.map((check, index) => ({ check, index }))
-    .sort((left, right) => rank(left.check) - rank(right.check) || left.index - right.index)
-    .map(({ check }) => check);
-  return checksList({ ...result, checks }, input, language);
+/** Keep untrusted job names in the tool details only. Include every outcome, even beyond the first few rows. */
+export const checksListReadout: NonNullable<JarvisTool['readout']> = (result, _input, language) => {
+  if (!isRecord(result) || !Array.isArray(result.checks) || !result.checks.every(isRecord)) return undefined;
+  return checksSentence({ ...summarizeChecks(result.checks), truncated: result.truncated }, language === 'da');
 };
 
 const taskChecks: Words = {
@@ -159,14 +129,28 @@ const count = (value: unknown): value is number => typeof value === 'number' && 
 
 function checksSentence(checks: unknown, da: boolean): string | undefined {
   if (!isRecord(checks) || !count(checks.total) || !count(checks.failing) || !count(checks.pending)) return undefined;
-  const { total, failing, pending } = checks;
-  if (checks.truncated === true) return da
-    ? `Jeg så ${total} checks, ${failing} med fejl og ${pending} uafsluttede. Listen over checks eller workflows var ufuldstændig, så den samlede status er ukendt.`
-    : `I saw ${total} checks, ${failing} failing and ${pending} pending. The checks or workflow list was incomplete, so the overall status is unknown.`;
-  return failing > 0 ? (da ? `${failing} af ${total} checks fejler.` : `${failing} of ${total} checks are failing.`)
-    : pending > 0 ? (da ? `${pending} af ${total} checks kører stadig.` : `${pending} of ${total} checks are still running.`)
-      : total === 0 ? (da ? 'Ingen checks er kørt.' : 'No checks have run.')
-        : da ? `Alle ${total} checks er færdige, og ingen fejlede.` : `All ${total} checks are done and none failed.`;
+  const { total, failing, pending, cancelled, stale, passed, skipped, neutral, unknown } = checks;
+  const seen = da ? `Jeg så ${total} ${total === 1 ? 'check' : 'checks'}.` : `I saw ${total} ${total === 1 ? 'check' : 'checks'}.`;
+  const uncertain = da ? 'Den samlede status er ukendt.' : 'The overall status is unknown.';
+  if (!count(cancelled) || !count(stale) || !count(passed) || !count(skipped) || !count(neutral) || !count(unknown)
+    || cancelled + stale > failing || failing + pending + passed + skipped + neutral + unknown !== total) {
+    return `${seen} ${uncertain}`;
+  }
+  if (total === 0 && checks.truncated === false) return da ? 'Ingen checks er kørt.' : 'No checks have run.';
+  const failed = failing - cancelled - stale;
+  const results = [
+    failed && `${failed} ${da ? 'fejlede' : 'failed'}`,
+    cancelled && `${cancelled} ${da ? 'annulleret' : 'cancelled'}`,
+    stale && `${stale} ${da ? (stale === 1 ? 'forældet' : 'forældede') : 'stale'}`,
+    pending && `${pending} ${da ? 'afventer' : 'pending'}`,
+    unknown && `${unknown} ${da ? 'med ukendt resultat' : 'unknown'}`,
+    skipped && `${skipped} ${da ? 'sprunget over' : 'skipped'}`,
+    neutral && `${neutral} ${da ? (neutral === 1 ? 'neutralt resultat' : 'neutrale resultater') : 'neutral'}`,
+    passed && `${passed} ${da ? 'bestået' : 'passed'}`,
+  ].filter(Boolean).join(', ');
+  const summary = results ? `${seen} ${results}.` : seen;
+  if (checks.truncated !== false) return `${summary} ${da ? 'Listen over checks eller workflows er ufuldstændig.' : 'The checks or workflow list is incomplete.'} ${uncertain}`;
+  return unknown ? `${summary} ${uncertain}` : summary;
 }
 
 /** Where one pull request stands, by title. Its description and the names of its checks stay out. */

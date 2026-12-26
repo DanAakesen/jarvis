@@ -10,7 +10,7 @@ import {
 import { PI_MCP_SERVER_LABEL, PI_MODEL, PI_PREVIEW_HEADER, PI_REASONING_EFFORT } from './definition.js';
 import { answerClientTool, argumentKeyNames, type ClientToolOutcome } from './client-tools.js';
 import { PiGatewayError } from './errors.js';
-import { failureWords, recoveryWords } from './tool-telling.js';
+import { failureWords, hasItemizedBooking, recoveryWords, type BookingResult } from './tool-telling.js';
 import { detectLanguage } from '../proactive/language.js';
 import { isBrainFailureDetail, type BrainGatewayStage } from './brain/outcomes.js';
 import type { BrainRoute } from './brain/route.js';
@@ -302,6 +302,14 @@ interface PiTurnInput extends ConversationAgentInput {
   readonly continuation?: PiContinuation;
   /** Deliver the timeout sentence at the deadline, before the stream finishes its cancellation. */
   readonly onTurnDeadline?: (spokenMessage: string) => void;
+  /** Voice may read this turn's verified booking facts synchronously just before deliberate End. */
+  readonly onBookingRecovery?: (read: () => string | undefined) => void;
+  /** The provider finished with an incomplete Calendar batch, possibly with zero confirmed appointments. */
+  readonly onBookingAnswer?: (kind: BookingResult) => void;
+  /** Calendar can establish a risk for unbound Live speech before the tool returns to PI. */
+  readonly onIncompleteCalendarBatch?: () => void;
+  /** Called once per dispatched batch. The returned observer ends the pending interval at the provider outcome. */
+  readonly onCalendarBatchDispatch?: () => (confirmed: boolean) => void;
   /** Told when a tool call starts and ends; it must not throw or wait, and it never changes the turn. */
   readonly onToolActivity?: (activity: PiToolActivity) => void;
   /** Monotonic deadline when the channel has a shorter wait than the gateway. */
@@ -767,6 +775,14 @@ const recoveryKinds: ReadonlySet<FailureKind> = new Set<FailureKind>([
   'cut_off', 'cut_off_clean', 'no_reply', 'reply_too_long', 'took_too_long', 'took_too_long_clean', 'reply_not_written',
 ]);
 
+function recordedRecovery(turn: ResponseTurn, language: Language, completedBooking = false) {
+  const readsOnly = ledgerShowsReadsOnly(turn.grant);
+  const unverified = actionUnverified(turn, readsOnly);
+  const effects = effectsPossible(turn, readsOnly);
+  const recovery = recoveryWords({ receipts: turn.grant.receipts, language, unverified, effects, completedBooking });
+  return { unverified, effects, recovery };
+}
+
 /**
  * What Dan reads or hears when the turn ends without the model's answer, from the receipts the door recorded for every call: the one
  * default for every tool (`tool-telling.ts`). The kind keeps naming what happened for the log. A pure read whose stream item never
@@ -775,10 +791,7 @@ const recoveryKinds: ReadonlySet<FailureKind> = new Set<FailureKind>([
 function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefined, language: Language): PiGatewayError {
   if (!turn) return error;
   const { grant } = turn;
-  const readsOnly = ledgerShowsReadsOnly(grant);
-  const unverified = actionUnverified(turn, readsOnly);
-  const effects = effectsPossible(turn, readsOnly);
-  const recovery = recoveryWords({ receipts: grant.receipts, language, unverified, effects });
+  const { unverified, effects, recovery } = recordedRecovery(turn, language);
   const hasSuccessfulReceipt = grant.receipts.some(receipt => !receipt.failed);
   const uncertain = unverified || grant.receipts.some(receipt => receipt.unresolved) ||
     (error.kind === 'took_too_long' && !hasSuccessfulReceipt);
@@ -795,6 +808,8 @@ function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefin
   const keepsVisual = grant.receipts.some(receipt => receipt.visual === true && !receipt.failed);
   return new PiGatewayError(error.code, kind, {
     cause: error, detail: error.detail, words: recovery.words,
+    ...(recovery.itemizedBooking ? { itemizedBooking: true } : {}),
+    ...(recovery.retainedResult ? { retainedResult: recovery.retainedResult } : {}),
     ...(recovery.told || keepsVisual ? { receipt: recovery.spoken } : {}), ...(recovery.answered ? { answered: true } : {}),
   });
 }
@@ -1933,6 +1948,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       grant.language = ownerLanguage;
       if (input.pcTurn) grant.pcTurn = input.pcTurn;
       if (input.onToolActivity) grant.onToolRun = toolRun;
+      if (channel === 'voice' && input.onIncompleteCalendarBatch) grant.onIncompleteCalendarBatch = input.onIncompleteCalendarBatch;
+      if (channel === 'voice' && input.onCalendarBatchDispatch) grant.onCalendarBatchDispatch = input.onCalendarBatchDispatch;
       if (input.onWriteReceipts) {
         const notifyWriteReceipts = input.onWriteReceipts;
         grant.onWriteOutcome = () => {
@@ -1940,6 +1957,11 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         };
       }
       turn = responseTurn(grant, deadlineAt, input.requestId);
+      input.onBookingRecovery?.(() => {
+        if (!turn || deadline.aborted || performance.now() >= deadlineAt) return;
+        const { recovery } = recordedRecovery(turn, ownerLanguage);
+        return recovery.itemizedBooking ? recovery.spoken : undefined;
+      });
       if (input.continuation) turn.continuation = input.continuation;
       // A revision is immutable. Recheck it and the origin after token acquisition, including first-round retries.
       if (selection) turn.beforeSend = async signal => { await selection.resolve(signal); };
@@ -1957,6 +1979,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         ...(attachedContext === undefined ? {} : { context: attachedContext }), turn: grant.turn, now: now(), timeZone: options.timeZone, text: input.text, notes,
       });
       let boundaries = 0;
+      let bookingReply = false;
       for await (const event of respond(conversationId, text, deadline, turn)) {
         spend.note(event);
         // The model has the message once the provider answers, so the overview is not sent again on the next turn.
@@ -1966,6 +1989,12 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         if (event.kind === 'delta') {
           firstTextMs ??= Math.round(performance.now() - started);
           sawText = true;
+          // A model summary cannot override per-event outcomes. Withhold its deltas before
+          // Chat or Voice can see them and include any subsequent tools in the same answer.
+          if (bookingReply || hasItemizedBooking(grant.receipts)) {
+            bookingReply ||= !!event.text.trim();
+            continue;
+          }
           segment += event.text;
           yield event.text;
         } else if (event.kind === 'tools_listed') {
@@ -1981,6 +2010,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
           });
         } else if (event.kind === 'tool') {
           sawTool = true;
+          bookingReply = false;
           // A Jarvis call is shown while this server runs it (toolRun), so its stream item would count the same work twice.
           if (input.onToolActivity && event.server !== PI_MCP_SERVER_LABEL) {
             const id = event.id === undefined ? `call:${unnamedTools += 1}` : `item:${event.id}`;
@@ -2009,9 +2039,20 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
           finalShape = event.final;
         }
       }
+      if (bookingReply) {
+        deadline.throwIfAborted();
+        const { recovery } = recordedRecovery(turn, ownerLanguage, true);
+        segment = channel === 'voice' ? recovery.spoken : recovery.words;
+        const kind = recovery.retainedResult;
+        if (kind === 'mixed_change' || kind === 'partial_change' || kind === 'failed_booking' || kind === 'unverified_booking') {
+          input.onBookingAnswer?.(kind);
+        }
+        yield segment;
+      }
       // A completed HTTP response can contain just a tool call and its progress note. Its
       // recorded receipt still belongs to Dan even when the model never writes the answer.
-      if (grant.receipts.length && !retainedReply && !segment.trim()) {
+      // Even long pre-tool text retained in the stream cannot answer a later incomplete booking.
+      if (grant.receipts.length && !segment.trim() && (!retainedReply || hasItemizedBooking(grant.receipts))) {
         if (!visualIsTheAnswer(grant)) throw new PiGatewayError('pi_failed', 'no_reply', { detail: 'no_final_reply' });
         try { input.onVisualAnswer?.(); } catch { /* Observing the turn never changes it. */ }
       }

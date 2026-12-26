@@ -345,12 +345,12 @@ describe('the list readouts the real tools declare', () => {
     expect(vaultSearchIsEvidence(tasks, { kind: 'tasks' })).toBe(false);
   });
 
-  it('tells Factory checks with a failure first, so it is never the one that falls outside the first few', () => {
+  it('counts failures beyond the first few checks without reading out job names', () => {
     const check = (name: string, conclusion: string | null, status = 'completed') => ({ id: 1, name, status, conclusion, runId: 9 });
     const checks = [...['a', 'b', 'c', 'd', 'e', 'f', 'g'].map(name => check(name, 'success')), check('deploy', 'failure'), check('lint', null, 'in_progress')];
     const said = checksListReadout({ warning: 'WARNING-SECRET', checks, truncated: false }, {}, 'en')!;
-    expect(said).toBe('I found 9 checks. deploy, failed. lint, running. a, passed. b, passed. c, passed. d, passed. That is only the first 6; 3 more are not listed.');
-    expect(checksListReadout({ checks: [check('deploy', 'failure')] }, {}, 'da')).toBe('Jeg fandt 1 check. deploy, fejlede.');
+    expect(said).toBe('I saw 9 checks. 1 failed, 1 pending, 7 passed.');
+    expect(checksListReadout({ checks: [check('deploy', 'failure')], truncated: false }, {}, 'da')).toBe('Jeg så 1 check. 1 fejlede.');
     expect(said).not.toMatch(/SECRET/u);
     expect(checksListReadout({ checks: 'none' }, {}, 'en')).toBeUndefined();
   });
@@ -496,13 +496,15 @@ describe('the list readouts the real tools declare', () => {
     expect(deploymentReadout({ project, deployment: null }, {}, 'da')).toBe('Jeg fandt ingen deploy-kørsel for Jarvis.');
     const pull = {
       title: 'Add search', state: 'open', merged: false, mergeable: false, body: 'BODY-SECRET',
-      checks: { total: 3, failing: 1, pending: 0, names: ['CHECK-SECRET'], truncated: true },
+      checks: { total: 3, failing: 1, pending: 0, passed: 2, skipped: 0, neutral: 0, cancelled: 0, stale: 0, unknown: 0,
+        names: ['CHECK-SECRET'], truncated: true },
     };
     expect(pullRequestReadout(pull, {}, 'en')).toBe(
-      'The pull request “Add search” is open. I saw 3 checks, 1 failing and 0 pending. The checks or workflow list was incomplete, so the overall status is unknown. It has merge conflicts.',
+      'The pull request “Add search” is open. I saw 3 checks. 1 failed, 2 passed. The checks or workflow list is incomplete. The overall status is unknown. It has merge conflicts.',
     );
-    expect(pullRequestReadout({ ...pull, state: 'closed', merged: true, checks: { total: 3, failing: 0, pending: 0 } }, {}, 'en'))
-      .toBe('The pull request “Add search” is merged. All 3 checks are done and none failed.');
+    expect(pullRequestReadout({ ...pull, state: 'closed', merged: true, checks: { ...pull.checks, failing: 0, passed: 3, truncated: false } }, {}, 'en'))
+      .toBe('The pull request “Add search” is merged. I saw 3 checks. 3 passed.');
+    expect(pullRequestReadout({ ...pull, checks: { total: 3, failing: 0, pending: 0 } }, {}, 'en')).toContain('overall status is unknown');
     expect(pullRequestReadout({ ...pull, checks: {} }, {}, 'en')).toBeUndefined();
   });
 
