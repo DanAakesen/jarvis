@@ -79,17 +79,14 @@ async function setup(options: {
     };
   });
   const updateItemDelivery = vi.fn(async () => {});
+  const hasRecipients = vi.fn(async () => options.recipients !== false);
   const ticker = createReminderTicker({
     store: proactive,
     reminders,
     ownerReminders,
     vault: vault as never,
-    pushStore: {
-      listSubscriptions: async () => [],
-      updateItemDelivery,
-    },
-    hasNativeRecipients: async () => options.recipients !== false,
-    ownerObjectId: owner,
+    updateItemDelivery,
+    hasRecipients,
     send,
     ...(options.events ? { events: options.events } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
@@ -102,6 +99,7 @@ async function setup(options: {
     ownerReminders,
     schedule,
     pushes,
+    hasRecipients,
     send,
     updateItemDelivery,
     advance: (milliseconds: number) => { clock.at = new Date(clock.at.getTime() + milliseconds); },
@@ -179,9 +177,9 @@ describe('reminder answers', () => {
     const send = vi.fn<(request: SystemPushRequest) => Promise<SystemPushOutcome>>(async () =>
       ({ status: 'sent' as const, reason: null, attempted: 1, accepted: 1, statusCode: 200 }));
     const ticker = createReminderTicker({
-      ownerObjectId: owner, now, store, reminders, vault: options.vault, send,
-      pushStore: { listSubscriptions: async () => [], updateItemDelivery: async () => {} },
-      hasNativeRecipients: async () => true, ledger: { get: async () => undefined },
+      now, store, reminders, vault: options.vault, send,
+      updateItemDelivery: async () => {},
+      hasRecipients: async () => true, ledger: { get: async () => undefined },
     });
     try {
       await ticker.start();
@@ -293,6 +291,16 @@ describe('owner reminder ticker delivery boundary', () => {
         lastProviderStatusCode: 503,
       });
       expect(fixture.ticker.nextWakeAt).toEqual(retryAt);
+      fixture.hasRecipients.mockRejectedValue(new Error('browser unavailable after phone unregistered'));
+      fixture.send.mockResolvedValueOnce({
+        status: 'sent', reason: null, attempted: 0, accepted: 1, statusCode: 200, deliveryEvidence: acceptedEvidence,
+      });
+      fixture.advance(retryAt.getTime() - fireAt.getTime());
+      await fixture.ticker.tick();
+      expect(fixture.hasRecipients).toHaveBeenCalledTimes(1);
+      expect(await fixture.ownerReminders.get(fixture.schedule.id)).toMatchObject({
+        state: 'completed', lastDelivery: 'provider_accepted', itemId: fixture.pushes[0]!.itemId,
+      });
     } finally {
       await fixture.ticker.stop();
     }
@@ -528,9 +536,8 @@ describe('calendar event alerts (#2413)', () => {
       reminders: createMemoryProactiveReminderStore(owner),
       ownerReminders: store,
       vault: taskVault() as never,
-      pushStore: { listSubscriptions: async () => [], updateItemDelivery: vi.fn(async () => {}) },
-      hasNativeRecipients: async () => true,
-      ownerObjectId: owner,
+      updateItemDelivery: vi.fn(async () => {}),
+      hasRecipients: async () => true,
       send: vi.fn(async (pushed: SystemPushRequest) => {
         pushes.push(pushed);
         return { status: 'sent' as const, reason: null, attempted: 1, accepted: 1, statusCode: 200,

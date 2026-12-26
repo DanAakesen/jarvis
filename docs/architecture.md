@@ -465,7 +465,7 @@ To roll back, switch to `legacy` on the compatible image. Retain the schema, wor
 
 ## Reply push and reminders
 
-Finding details and conversation selection are backend routes independent of browser push. The backend can start, schedule reminders and deliver through APNs without `STATIC_WEB_APP_ORIGIN`. When set, the HTTPS site origin also enables browser access and Web Push with the push switch on. Without it, saved browser subscriptions do not count as recipients.
+Finding details and conversation selection are backend routes independent of browser push. The backend can start, schedule reminders and deliver through APNs without `STATIC_WEB_APP_ORIGIN`. When set, the HTTPS site origin also enables browser access and Web Push with the push switch on. Without it, the backend creates no browser push store and ignores saved browser subscriptions. Alerts and reminders check native recipients first. A registered phone needs no browser subscription lookup or Web Push signing key. Only occurrences without a native recipient or outstanding native delivery evidence can fall back to Web Push.
 
 The delivery ticker saves each due task reminder and its everyday Chat message in one SQL transaction. The finding ID identifies the occurrence across retries and links the message to its task details. A committed message wakes connected chat clients. APNs and web push retain their existing delivery receipts.
 

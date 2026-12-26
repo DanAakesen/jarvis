@@ -1,5 +1,5 @@
 import { generateVapidKeyPair, sendWebPush, type PushSendOrigin, type VapidKeyPair, type WebPushResult, type WebPushTransport } from '../push/webpush.js';
-import type { PushStore, StoredPushSubscription } from '../database/push-store.js';
+import type { ItemDeliveryStore, PushStore, StoredPushSubscription } from '../database/push-store.js';
 import type {
   OwnerReminderDeliverySummary,
   OwnerReminderProvider,
@@ -216,30 +216,42 @@ export async function deliverToSubscriptions(input: {
   }));
 }
 
-export function createSystemPushSender(dependencies: {
-  store: PushStore;
-  ownerObjectId: string;
-  nativeSend?: (request: SystemPushRequest, signal: AbortSignal) => Promise<SystemPushOutcome | undefined>;
-  publicOrigin?: string;
-  now?: () => Date;
-  transport?: WebPushTransport;
-  generateKeys?: () => VapidKeyPair;
-  send?: PushSend;
-  logger?: SystemPushLogger;
-}): (request: SystemPushRequest, signal: AbortSignal) => Promise<SystemPushOutcome> {
-  const now = dependencies.now ?? (() => new Date());
-  const transport = dependencies.transport ?? {
-    fetch,
-    now: () => now().getTime(),
-    sleep: (milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)),
+export interface SystemPushDelivery {
+  hasRecipients(): Promise<boolean>;
+  send(request: SystemPushRequest, signal: AbortSignal): Promise<SystemPushOutcome>;
+}
+
+export type ProactivePush = SystemPushDelivery & Pick<ItemDeliveryStore, 'updateItemDelivery'>;
+
+export function createSystemPushDelivery(dependencies: {
+  native?: {
+    hasRecipients(): Promise<boolean>;
+    send(request: SystemPushRequest, signal: AbortSignal): Promise<SystemPushOutcome | undefined>;
   };
-  const send = dependencies.send ?? sendWebPush;
-  const getKeys = createVapidKeyLoader(dependencies.store, dependencies.generateKeys);
+  web?: {
+    store: PushDeliveryStore & Pick<PushStore, 'listSubscriptions'>;
+    ownerObjectId: string;
+    publicOrigin: string;
+    transport?: WebPushTransport;
+    generateKeys?: () => VapidKeyPair;
+    send?: PushSend;
+  };
+  now?: () => Date;
+  logger?: SystemPushLogger;
+}): SystemPushDelivery {
+  const now = dependencies.now ?? (() => new Date());
+  const { native, web } = dependencies;
+  const getKeys = web && createVapidKeyLoader(web.store, web.generateKeys);
+  async function hasRecipients() {
+    // A browser subscription lookup must never block a registered phone.
+    if (await native?.hasRecipients()) return true;
+    return !!web && (await web.store.listSubscriptions(web.ownerObjectId)).length > 0;
+  }
   const log = (level: 'info' | 'warn', data: Record<string, string | number>) => {
     try { dependencies.logger?.[level]?.(data, 'push.system'); } catch { /* Logging cannot change delivery. */ }
   };
 
-  return async (request, signal) => {
+  async function send(request: SystemPushRequest, signal: AbortSignal): Promise<SystemPushOutcome> {
     const startedAt = now().getTime();
     const outcome = (status: SystemPushOutcome['status'], reason: string | null,
       attempted = 0, accepted = 0, statusCode: number | null = null,
@@ -253,21 +265,25 @@ export function createSystemPushSender(dependencies: {
 
     if (signal.aborted) return outcome('skipped', 'aborted');
     async function sendWeb(request: SystemPushRequest) {
-      if (!dependencies.publicOrigin) return outcome('skipped', 'no_subscription');
-      const subscriptions = await dependencies.store.listSubscriptions(dependencies.ownerObjectId);
+      if (!web || !getKeys) return outcome('skipped', 'no_subscription');
+      const subscriptions = await web.store.listSubscriptions(web.ownerObjectId);
       if (subscriptions.length === 0) return outcome('skipped', 'no_subscription');
       if (signal.aborted) return outcome('skipped', 'aborted');
       const keys = await getKeys();
       if (signal.aborted) return outcome('skipped', 'aborted');
       const deliveries = await deliverToSubscriptions({
-        store: dependencies.store,
+        store: web.store,
         subscriptions,
         payload: buildPushPayload(request, now()),
         keys,
-        publicOrigin: dependencies.publicOrigin,
+        publicOrigin: web.publicOrigin,
         origin: request.origin,
-        transport,
-        send,
+        transport: web.transport ?? {
+          fetch,
+          now: () => now().getTime(),
+          sleep: (milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)),
+        },
+        send: web.send ?? sendWebPush,
         signal,
       });
       const accepted = deliveries.filter(({ accepted: didAccept }) => didAccept).length;
@@ -291,28 +307,29 @@ export function createSystemPushSender(dependencies: {
       );
     }
     try {
-      const native = await dependencies.nativeSend?.(request, signal);
-      if (!native) return await sendWeb(request);
-      const perOccurrence = native.perOccurrence;
+      const result = await native?.send(request, signal);
+      if (!result) return await sendWeb(request);
+      const perOccurrence = result.perOccurrence;
       const fallback = request.automaticOccurrences?.filter(o => perOccurrence?.[o.id]?.reason === 'no_subscription') ?? [];
-      if (dependencies.publicOrigin && perOccurrence && fallback.length) {
-        const web = await sendWeb(reminderBatch(request, fallback, now())).catch(() => outcome('failed', 'provider_unavailable'));
-        for (const o of fallback) perOccurrence[o.id] = { status: web.status, reason: web.reason, statusCode: web.statusCode };
+      if (web && perOccurrence && fallback.length) {
+        const webResult = await sendWeb(reminderBatch(request, fallback, now())).catch(() => outcome('failed', 'provider_unavailable'));
+        for (const o of fallback) perOccurrence[o.id] = { status: webResult.status, reason: webResult.reason, statusCode: webResult.statusCode };
         const results = Object.values(perOccurrence);
         const summary = results.find(r => r.status === 'failed') ?? results.find(r => r.status === 'skipped') ?? results[0]!;
-        return outcome(summary.status, summary.reason, native.attempted + web.attempted, native.accepted + web.accepted,
+        return outcome(summary.status, summary.reason, result.attempted + webResult.attempted, result.accepted + webResult.accepted,
           summary.statusCode, { perOccurrence });
       }
-      return outcome(native.status, native.reason, native.attempted, native.accepted, native.statusCode, {
+      return outcome(result.status, result.reason, result.attempted, result.accepted, result.statusCode, {
         ...(perOccurrence ? { perOccurrence } : {}),
-        ...(native.deliveryEvidence ? { deliveryEvidence: native.deliveryEvidence } : {}),
-        ...(native.providerOutcome ? { providerOutcome: native.providerOutcome } : {}),
-        ...(native.provider ? { provider: native.provider } : {}),
+        ...(result.deliveryEvidence ? { deliveryEvidence: result.deliveryEvidence } : {}),
+        ...(result.providerOutcome ? { providerOutcome: result.providerOutcome } : {}),
+        ...(result.provider ? { provider: result.provider } : {}),
       });
     } catch {
       return request.ownerReminderDelivery
         ? outcome('skipped', 'delivery_evidence_unavailable')
         : outcome('failed', 'provider_unavailable');
     }
-  };
+  }
+  return { hasRecipients, send };
 }

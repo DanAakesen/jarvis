@@ -11,7 +11,7 @@ import { createAutomaticReminderReceipts } from './automatic-reminder-receipts.j
 import { createProactiveReminderStore } from './proactive-reminder-store.js';
 import { createNativeProactiveDelivery } from '../proactive/native-delivery.js';
 import { createApprovalNotificationSender, type ApprovalNotificationSender } from '../push/approval-notifications.js';
-import { createSystemPushSender, type AutomaticReminderOccurrence } from '../proactive/push-delivery.js';
+import { createSystemPushDelivery, type AutomaticReminderOccurrence } from '../proactive/push-delivery.js';
 import { createPushStore } from './push-store.js';
 import { createReminderActions } from './reminder-actions.js';
 import { createOwnerReminderStore } from './owner-reminder-store.js';
@@ -233,12 +233,17 @@ describe('durable owner reminder outbox', () => {
     const send = (rows: AutomaticReminderOccurrence[]) => {
       const native = createNativeProactiveDelivery(owner, { store: registrations, sender }, () => now, undefined,
         createAutomaticReminderReceipts(pool, owner));
-      const system = createSystemPushSender({ store, ownerObjectId: owner, publicOrigin: 'https://jarvis.example.test',
-        now: () => now, nativeSend: native.send, send: async (_subscription, payload) => {
-          webBodies.push(JSON.parse(payload.toString()).body);
-          return { accepted: true, attempted: 1, statusCode: 201, removed: false };
-        } });
-      return system({ kind: 'overdue', count: rows.length, itemId: rows[0]!.itemId, origin: 'proactive_reminder',
+      const system = createSystemPushDelivery({
+        native, now: () => now,
+        web: {
+          store, ownerObjectId: owner, publicOrigin: 'https://jarvis.example.test',
+          send: async (_subscription, payload) => {
+            webBodies.push(JSON.parse(payload.toString()).body);
+            return { accepted: true, attempted: 1, statusCode: 201, removed: false };
+          },
+        },
+      });
+      return system.send({ kind: 'overdue', count: rows.length, itemId: rows[0]!.itemId, origin: 'proactive_reminder',
         automaticOccurrences: rows }, AbortSignal.timeout(5000));
     };
     expect((await send([old!])).status).toBe('failed');
