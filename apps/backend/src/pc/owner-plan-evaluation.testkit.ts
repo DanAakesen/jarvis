@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
-import type { OwnerResponse } from './owner-plan.js';
+import type { FoundryJsonCompletionFailureReason } from '../core/approval-interpreter-foundry.js';
+import { decodeOwnerResponse, type OwnerResponse } from './owner-plan.js';
 
 // Only the original request is passed to the reader. These references are for evaluation
 // after decoding, never choices in the request or inputs to the simulated provider.
@@ -36,18 +37,26 @@ function compareOwner(expected: Expected, response: OwnerResponse | undefined) {
     isDeepStrictEqual(response.excluded.map(ref => ref.source), expected.excluded ?? []) ? 'match' : 'mismatch';
 }
 
-// Scoring consumes only a decoded reply and its measurements. This module has no
-// model client, dispatch layer, persistence or dependency on the Vitest runner.
-type Observation = { interpretation: OwnerResponse | undefined } & (
+// Only for the fixed synthetic cases. Keep the original reply even when decoding fails.
+// Transport failures must never be scored from a partial or otherwise unusable reply.
+type Observation = { rawReply: string | null; failure: FoundryJsonCompletionFailureReason | null } & (
   | { source: 'simulated'; fixtureFinish: 'stop' | 'length' }
-  | { source: 'provider'; truncated: boolean | null; latencyMs: number;
+  | { source: 'provider'; finish: string | null; truncated: boolean | null; latencyMs: number;
       usage: { inputTokens: number; outputTokens: number } | null }
 );
 
-export function reportOwnerCase([id, request, expected]: typeof ownerCases[number], observation: Observation) {
-  const { interpretation, ...metadata } = observation;
+export function reportOwnerCase(id: CaseId, observation: Observation) {
+  const [, request, expected] = ownerCases.find(([key]) => key === id)!;
+  const { rawReply, failure } = observation;
+  const finish = observation.source === 'simulated' ? observation.fixtureFinish : observation.finish;
+  const incomplete = finish !== 'stop' || (observation.source === 'provider' && observation.truncated);
+  const { interpretation, rejection } = failure || incomplete || rawReply === null
+    ? { interpretation: undefined, rejection: {
+      stage: 'transport', reason: failure ?? (incomplete ? 'unfinished' : 'missing_reply'),
+    } }
+    : decodeOwnerResponse(request, rawReply);
   return {
-    id, request, ...metadata,
+    id, request, ...observation, rejection,
     interpretation: interpretation ?? null, comparison: compareOwner(expected, interpretation),
     // A fake finish reason exercises the transport. Local timing and token counters are not measurements.
     ...(observation.source === 'simulated' ? { truncated: null, latencyMs: null, usage: null } : {}),

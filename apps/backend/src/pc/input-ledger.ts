@@ -139,8 +139,11 @@ type RequestedStep = {
 
 /** Locate literal references without deciding what the words around them mean. */
 export function ownerSpans(request: string, value: string): SourceSpan[] {
-  const text = textKey(request);
-  const target = textKey(value);
+  return literalOwnerSpans(textKey(request), textKey(value));
+}
+
+// The verbatim reader needs offsets in the original message, before case or whitespace folding.
+export function literalOwnerSpans(text: string, target: string): SourceSpan[] {
   const spans: SourceSpan[] = [];
   if (!target) return spans;
   const boundary = (index: number) => !/[\p{L}\p{N}]/u.test(text[index] ?? '');

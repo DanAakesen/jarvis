@@ -1,5 +1,5 @@
 import { expect, vi } from 'vitest';
-import { createFoundryJsonCompletion } from '../core/approval-interpreter-foundry.js';
+import { createFoundryJsonCompletion, type FoundryJsonCompletionFailureReason } from '../core/approval-interpreter-foundry.js';
 import { routineModel } from '../core/model-catalog.js';
 import { ownerResponseSchema, readOwnerResponse, type OwnerAction, type OwnerResponse } from './owner-plan.js';
 
@@ -12,21 +12,29 @@ export const requested = (actions: OwnerAction[], excluded: string[] = []): Owne
 // Offline only. Keep the answer independent of both the submitted request and the controls on screen.
 export function offlineOwner(answer: unknown, finish = 'stop') {
   const bodies: unknown[] = [];
+  const rawReply = typeof answer === 'string' ? answer : JSON.stringify(answer);
+  let failure: FoundryJsonCompletionFailureReason | null = null;
   const completion = createFoundryJsonCompletion({
     endpoint: new URL('https://owner.invalid'), scope: 'test',
     getToken: async () => 'test', responseSchema: ownerResponseSchema,
     selectModel: async () => ({ model: routineModel, reasoningEffort: 'none', maxCompletionTokens: 3072 }),
     maxContentBytes: 16 * 1024, recordUsage: async () => {},
+    onFailure: event => { failure = event.reason; },
     fetcher: async (_, init) => {
       bodies.push(JSON.parse(String(init?.body)));
       return Response.json({
-        choices: [{ finish_reason: finish, message: { content: JSON.stringify(answer) } }],
+        choices: [{ finish_reason: finish, message: { content: rawReply } }],
         usage: { prompt_tokens: 100, completion_tokens: 50 },
       });
     },
   });
+  const complete = async (user: string, signal: AbortSignal) => {
+    failure = null;
+    const content = await completion({ system: 'Classify the requested intent.', user }, signal);
+    return { content, failure, rawReply };
+  };
   const readOwner = vi.fn(async (user: string, signal: AbortSignal) =>
-    readOwnerResponse(user, await completion({ system: 'Classify the requested intent.', user }, signal)));
+    readOwnerResponse(user, (await complete(user, signal)).content));
   const check = (user: string) => {
     expect(bodies).toEqual([{
       model: routineModel, reasoning_effort: 'none', max_completion_tokens: 3072,
@@ -34,5 +42,5 @@ export function offlineOwner(answer: unknown, finish = 'stop') {
       messages: [{ role: 'system', content: 'Classify the requested intent.' }, { role: 'user', content: user }],
     }]);
   };
-  return { readOwner, check };
+  return { readOwner, complete, check };
 }
