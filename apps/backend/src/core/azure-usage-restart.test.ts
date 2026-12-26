@@ -5,6 +5,7 @@ import type { AzureUsageStore } from '../operations/azure-usage-history.js';
 import { createArmBudgetReader } from '../operations/budget-alert.js';
 import type { GitHubBillingReader } from '../operations/github-billing.js';
 import { createUsageBilling, registerUsageBillingRoutes, type AzureUsageResponse } from './usage-billing.js';
+import { registerUsageRoutes } from './usage.js';
 
 const start = '2026-12-19T10:00:00.000Z';
 const scope = '/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-example';
@@ -95,7 +96,7 @@ function server(store: AzureUsageStore, settings: Settings = {}) {
   };
   const monitor = createArmBudgetReader({ resourceId: settings.resource ?? resource, quotaFetch,
     getToken: async () => 'fake', onAccessDenied: usage.revokeAzureAccess });
-  return { calls, failures, read, stop, usage, monitor };
+  return { app, calls, failures, read, stop, usage, monitor };
 }
 
 beforeEach(() => {
@@ -118,16 +119,110 @@ describe('Azure Usage across revisions', () => {
     expect([...a.calls, ...b.calls].sort()).toEqual(['bill', 'budget', 'detail', 'forecast', 'previous', 'subscription']);
   });
 
-  it('restores the GPT-Live bill lines on a replaced instance without asking Azure again', async () => {
+  const liveDetail = (date: number, amount = 20, currency = 'DKK') => Response.json({ properties: {
+    columns: ['PreTaxCost', 'UsageDate', 'ResourceId', 'Meter', 'Currency'].map(name => ({ name })),
+    rows: [[amount, date, scope + '/providers/Microsoft.CognitiveServices/accounts/example', 'gpt-live-12 Gl Unit', currency]],
+  } });
+
+  it('does not attach January billing days to December calls at the Copenhagen month boundary', async () => {
+    vi.setSystemTime('2027-01-31T23:30:00Z');
+    const { app, calls, read } = server(memory(), { respond: step => step === 'detail' ? liveDetail(20270101) : undefined });
+    app.decorate('usageStore', { list: async () => ({ entries: [], totalEntries: '0', liveUsage: { calls: 1 } }) });
+    await registerUsageRoutes(app);
+    expect(await read('?period=last_month')).toMatchObject({
+      bill: { from: '2027-01-01', to: '2027-01-31', breakdown: { status: 'ok' } },
+    });
+    calls.length = 0;
+    const report = () => app.inject({ url: '/usage?period=last_month' });
+    const december = await report();
+    expect(december.json()).toMatchObject({ from: '2026-12-01T00:00:00.000Z', liveUsage: { calls: 1, azure: null } });
+    expect(december.headers['cache-control']).toBe('private, no-store');
+    vi.setSystemTime('2027-02-01T00:01:00Z');
+    expect((await report()).json()).toMatchObject({ from: '2027-01-01T00:00:00.000Z',
+      liveUsage: { azure: { total: 20, scope: 'rg-example', delayed: true, partial: true } } });
+    expect(calls).toEqual([]);
+  });
+
+  it.each([
+    ['currency and total', 20261201, 10, 'EUR'],
+    ['currency', 20261201, 20, 'EUR'],
+    ['total', 20261201, 10, 'DKK'],
+    ['coverage', 20261202, 20, 'DKK'],
+  ] as const)('withholds Live detail when %s disagrees with the bill', async (_, date, amount, currency) => {
+    const instance = server(memory(), { respond: step => step === 'detail' ? liveDetail(date, amount, currency) : undefined });
+    expect(await instance.read()).toMatchObject({ bill: { total: 20, currency: 'DKK', breakdown: { status: 'unavailable' } } });
+    instance.calls.length = 0;
+    expect(await instance.usage.liveMeters!('current_month')).toBeNull();
+    expect(instance.calls).toEqual([]);
+  });
+
+  it('restores reconciled Live lines after an empty read or restart without asking Azure again', async () => {
     const store = memory();
-    const account = scope + '/providers/Microsoft.CognitiveServices/accounts/example';
-    await server(store, { respond: step => step === 'detail' ? Response.json({ properties: {
-      columns: ['PreTaxCost', 'UsageDate', 'ResourceId', 'Meter', 'Currency'].map(name => ({ name })),
-      rows: [[20, 20261219, account, 'gpt-live-12 Gl Unit', 'DKK']],
-    } }) : undefined }).read();
+    const follower = server(store);
+    expect(await follower.usage.liveMeters!('current_month')).toBeNull();
+    await server(store, { respond: step => step === 'detail' ? liveDetail(20261201) : undefined }).read();
     const replaced = server(store);
     expect(await replaced.usage.liveMeters!('current_month')).toMatchObject({ total: 20, standby: 0, currency: 'DKK', stale: false });
     expect(replaced.calls).toEqual([]);
+    expect(await follower.usage.liveMeters!('current_month')).toMatchObject({ total: 20, currency: 'DKK' });
+    await replaced.usage.revokeAzureAccess('group', scope);
+    expect(await follower.usage.liveMeters!('current_month')).toBeNull();
+    expect(follower.calls).toEqual([]);
+  });
+
+  it('keeps the last verified Live split marked stale when a conflicting refresh arrives', async () => {
+    const store = memory();
+    let currency = 'DKK';
+    const instance = server(store, { respond: step => step === 'detail' ? liveDetail(20261201, 20, currency) : undefined });
+    await instance.read();
+    advance(61);
+    currency = 'EUR';
+    expect(await instance.read()).toMatchObject({
+      bill: { currency: 'DKK', stale: false, breakdown: { status: 'ok', stale: true, fetchedAt: start } },
+    });
+    for (const reader of [instance, server(store)]) {
+      reader.calls.length = 0;
+      expect(await reader.usage.liveMeters!('current_month')).toMatchObject({
+        currency: 'DKK', stale: true, fetchedAt: start, total: 20,
+      });
+      expect(reader.calls).toEqual([]);
+    }
+  });
+
+  it.each([0, 1])('withholds Live when another grouping %i minutes later disagrees', async minutes => {
+    let updated = false;
+    const instance = server(memory(), { respond: step => {
+      if (step === 'detail') return liveDetail(20261201);
+      if (updated && step === 'bill') return Response.json({ properties: {
+        columns: ['PreTaxCost', 'UsageDate', minutes ? 'ServiceName' : 'Meter', 'Currency'].map(name => ({ name })),
+        rows: [[25, 20261201, 'AI', 'DKK']],
+      } });
+      return undefined;
+    } });
+    await instance.read(minutes ? '?groupBy=meter' : '');
+    expect(await instance.usage.liveMeters!('current_month')).toMatchObject({ total: 20 });
+    advance(minutes);
+    updated = true;
+    expect(await instance.read(minutes ? '' : '?groupBy=meter')).toMatchObject({
+      bill: { total: 25, breakdown: { status: 'unavailable' } },
+    });
+    expect(await instance.usage.liveMeters!('current_month')).toBeNull();
+    expect(instance.calls.filter(step => step === 'detail')).toHaveLength(1);
+  });
+
+  it('rechecks stored daily amounts even when currency, total and billed-through date still match', async () => {
+    const store = memory();
+    await server(store, { respond: step => step === 'detail' ? liveDetail(20261201) : undefined }).read();
+    const reader = server({ ...store, async read(group, slot, signal) {
+      const row = await store.read(group, slot, signal);
+      if (!row?.payload || slot !== 'detail:current_month') return row;
+      const saved = JSON.parse(row.payload);
+      saved.value.daily = [['2026-12-01', 15_000_000], ['2026-12-02', 5_000_000]];
+      return { ...row, payload: JSON.stringify(saved) };
+    } });
+    expect(await reader.usage.liveMeters!('current_month')).toBeNull();
+    expect(await reader.read()).toMatchObject({ bill: { total: 20, breakdown: { status: 'unavailable' } } });
+    expect(reader.calls).toEqual([]);
   });
 
   it('stops waiting for a slow replica without racing its optional calls', async () => {

@@ -13,7 +13,6 @@ import type { JarvisTool } from './tool-registry.js';
 import { ToolFailure } from './tool-registry.js';
 import type { LiveCallObservation } from './live-usage.js';
 import { isBillingOwner } from './usage-billing.js';
-import { azureUsagePeriods } from '../operations/azure-cost.js';
 import { validImageItemId, validSessionId } from '../vision/screen.js';
 
 export type {
@@ -211,29 +210,35 @@ export async function registerUsageRoutes(app: FastifyInstance) {
       },
     },
   }, async (request, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
     if (!app.usageStore) return reply.code(503).send({ error: 'Usage service unavailable' });
     const period = request.query.period ?? '30d';
     const now = new Date();
     const { from, to } = usageRange(period, now);
+    // SQL excludes the next month's midnight. Show the final included day in calendar reports.
+    const through = (period === 'last_month' ? new Date(to.getTime() - 1) : to).toISOString();
     const report = await app.usageStore.list(from, to, period === 'all' ? 'month' : 'day', now);
     const { healthToolCounts = [], ...usageReport } = report;
     // The bill's Live lines are read from stored Azure readings only; a billing problem never hides the usage itself.
     const billing = app.usageBilling;
-    const azurePeriod = azureUsagePeriods.find(value => value === period);
-    if (usageReport.liveUsage && billing?.liveMeters && request.principal && isBillingOwner(app, request.principal.objectId)) {
-      const azure = azurePeriod
-        ? await billing.liveMeters(azurePeriod).catch(error => {
+    if (usageReport.liveUsage && billing?.liveMeters && app.ownerObjectId && request.principal && isBillingOwner(app, request.principal.objectId)) {
+      // Rolling N x 24 hours starts partway through a different day than Azure's N calendar days.
+      // Keep that bill on the Azure tab. Even calendar months can disagree at local midnight.
+      const reading = period === 'current_month' || period === 'last_month'
+        ? await billing.liveMeters(period, now).catch(error => {
           request.log.warn({ error: error instanceof Error ? error.name : 'unknown' }, 'usage.live_azure_unavailable');
           return null;
         })
         : null;
+      const endDay = through.slice(0, 10);
+      const azure = reading && reading.from === from?.toISOString().slice(0, 10) &&
+        (reading.to === endDay || (period === 'current_month' && reading.partial && reading.to < endDay)) ? reading : null;
       usageReport.liveUsage = { ...usageReport.liveUsage, azure };
     }
     const result = {
       period,
       from: from?.toISOString() ?? null,
-      // SQL excludes the next month's midnight. Show the final included day in calendar reports.
-      to: (period === 'last_month' ? new Date(to.getTime() - 1) : to).toISOString(),
+      to: through,
       ...usageReport,
       pricing: { basis: 'estimate', historicalEstimates: 'may_include_full_rate_cached_input', unverifiedCosts: 'excluded' },
       healthToolUsage: {

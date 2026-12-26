@@ -299,7 +299,7 @@ describe('Azure scope reconciliation', () => {
       });
       expect(await usage.liveMeters!('current_month')).toEqual({
         from: '2026-12-01', to: '2026-12-18', currency: 'DKK', billedThrough: '2026-12-17', fetchedAt: now().toISOString(), stale: false,
-        total: 7.5, standby: 1.5,
+        total: 7.5, standby: 1.5, scope: 'rg-jarvis', partial: true, delayed: false,
       });
       expect(await usage.liveMeters!('30d')).toBeNull();
       expect(fetcher).toHaveBeenCalledTimes(4);

@@ -23,16 +23,19 @@ function estimateNote(live: LiveUsage, currency: "dkk" | "usd") {
 /** The Azure bill line for Live: an actual charge for the period, never split per call. */
 function azureNote(azure: LiveUsage["azure"]) {
   if (azure === undefined) return "Only the Azure bill shows it, about a day late";
-  if (azure === null) return "No stored Azure bill reading for this period";
-  const bill = "rg-jarvis Azure bill" + (azure.billedThrough ? " to " + azure.billedThrough : "");
-  return (azure.total === null ? "No Live line on the " + bill : bill) + ", about a day late"
-    + (azure.total !== null && azure.standby ? ", of which standby " + fixed.format(azure.standby) + " " + azure.currency : "")
+  if (azure === null) return "No matching bill. Check This month or Last month on Azure.";
+  const bill = (azure.scope || "Resource group") + " Azure bill" + (azure.billedThrough ? " to " + azure.billedThrough : "");
+  return (azure.total === null ? "No Live line on the " + bill : bill)
+    + (azure.delayed ? " · posting delayed" : azure.partial ? " · partial, about a day late" : ", about a day late")
+    + (azure.total !== null && azure.standby && azure.currency ? ", of which standby " + fixed.format(azure.standby) + " " + azure.currency : "")
     + (azure.stale ? " · old reading" : "");
 }
 
 function Tiles({ live, currency, showAzure }: { live: LiveUsage; currency: "dkk" | "usd"; showAzure: () => void }) {
-  const provider = providerFigure(live), charge = chargeAmount(live.cost, currency), confirmed = live.calls - live.unconfirmedCalls;
+  const provider = providerFigure(live), legacy = chargeAmount(live.cost, currency), confirmed = live.calls - live.unconfirmedCalls;
   const estimate = live.estimate, azure = live.azure, azureTotal = azure?.total ?? null;
+  const estimated = estimate ? { value: estimate[currency], unit: currency.toUpperCase() } : legacy?.estimated ? legacy : null;
+  const measured = !azure && legacy && !legacy.estimated ? legacy : null;
   // The server adds up only the calls that have an elapsed time, so one listed without it makes the total a lower bound.
   const partlyTimed = live.elapsedSeconds !== null && live.recent.some(call => call.elapsedSeconds === null);
   return <div className="jv-usage-kpis">
@@ -50,12 +53,12 @@ function Tiles({ live, currency, showAzure }: { live: LiveUsage; currency: "dkk"
         ? <span className="jv-status jv-status--caution"><WarningCircle weight="fill" aria-hidden="true" />{live.unconfirmedCalls > 0 ? live.unconfirmedCalls + " without a provider receipt" : "A call may still be open"}</span>
         : <span className="jv-status jv-status--positive"><CheckCircle weight="fill" aria-hidden="true" />Provider confirmed every call</span>}</div></div>
     <div className="jv-kpi"><div className="jv-kpi__label">Estimated cost</div>
-      <div className="jv-kpi__value">{estimate ? <><span className="num-lg">{fixed.format(estimate[currency])}</span><span className="jv-unit">{currency.toUpperCase()} est.</span></> : <span className="num-lg">–</span>}</div>
-      <div className="jv-kpi__foot"><span>{estimateNote(live, currency)}</span></div></div>
+      <div className="jv-kpi__value">{estimated ? <><span className="num-lg">{fixed.format(estimated.value)}</span><span className="jv-unit">{estimated.unit} est.</span></> : <span className="num-lg">–</span>}</div>
+      <div className="jv-kpi__foot"><span>{!estimate && estimated ? "Jarvis estimate" : estimateNote(live, currency)}</span></div></div>
     <div className="jv-kpi"><div className="jv-kpi__label">Actual charge</div>
-      <div className="jv-kpi__value">{charge ? <><span className="num-lg">{fixed.format(charge.value)}</span><span className="jv-unit">{charge.unit}{charge.estimated ? " est." : ""}</span></>
-        : azureTotal !== null ? <><span className="num-lg">{fixed.format(azureTotal)}</span><span className="jv-unit">{azure?.currency}</span></> : <span className="num-lg">Not known</span>}</div>
-      <div className="jv-kpi__foot"><span>{charge ? "Reported by Jarvis" : azureNote(azure)}</span>
+      <div className="jv-kpi__value">{measured ? <><span className="num-lg">{fixed.format(measured.value)}</span><span className="jv-unit">{measured.unit}</span></>
+        : azureTotal !== null && azure?.currency ? <><span className="num-lg">{fixed.format(azureTotal)}</span><span className="jv-unit">{azure.currency}</span></> : <span className="num-lg">Not known</span>}</div>
+      <div className="jv-kpi__foot"><span>{measured ? "Reported by Jarvis" : azureNote(azure)}</span>
         <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={showAzure}>Azure bill<ArrowRight size={13} aria-hidden="true" /></button></div></div>
   </div>;
 }

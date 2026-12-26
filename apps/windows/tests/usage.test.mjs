@@ -509,11 +509,21 @@ test("the Live panel says a missing report leaves usage unknown, keeps a reporte
    for(const kept of [/1 min 1 s/,/3 min 50 s/,/46 s not final/,/Actual charge Not known/,/Estimated cost – No call has priced provider seconds/,/possibility, not a charge/])assert.match(panel,kept);
    const priced=shown(parseLiveUsage(liveFixture.estimated.liveUsage),false),amount=value=>new Intl.NumberFormat(undefined,{minimumFractionDigits:2,maximumFractionDigits:2}).format(value);
    assert(priced.includes("Estimated cost "+amount(1.26636125)+" DKK est. USD "+amount(0.1925)+" · DKK "+amount(0.5065445)+" if all standby · so far · 2 of 3 calls priced"),priced);
-   assert(priced.includes("Actual charge "+amount(1.19)+" DKK rg-jarvis Azure bill to 2026-12-25, about a day late"),priced);
+   assert(priced.includes("Actual charge "+amount(1.19)+" DKK rg-example Azure bill to 2026-12-25 · partial, about a day late"),priced);
    assert.match(priced,/USD 3\.00 per active hour \(1\.20 standby\), 15 s minimum per session, DKK at 6\.5785 per USD/);
    const billed=changes=>shown(parseLiveUsage({...liveFixture.estimated.liveUsage,azure:{...liveFixture.estimated.liveUsage.azure,...changes}}),false);
-   assert.match(billed({total:null}),/Actual charge Not known No Live line on the rg-jarvis Azure bill to 2026-12-25, about a day late/);
+   assert.match(billed({total:null}),/Actual charge Not known No Live line on the rg-example Azure bill to 2026-12-25 · partial, about a day late/);
+   assert.match(billed({scope:undefined,partial:undefined,delayed:undefined}),/Resource group Azure bill to 2026-12-25/);
+   assert.match(billed({currency:null}),/Actual charge Not known/);
+   assert(billed({total:-1.19,delayed:true,stale:true}).includes("Actual charge "+amount(-1.19)+" DKK rg-example Azure bill to 2026-12-25 · posting delayed · old reading"));
    assert(billed({standby:0.25}).includes("of which standby "+amount(0.25)+" DKK"),"standby keeps the bill's currency");
+   const legacy={status:"estimated",usd:2,dkk:14.5};
+   const old=shown(parseLiveUsage({...good,cost:legacy}),false);
+   assert.match(old,/Actual charge Not known/);
+   assert(old.includes("Estimated cost "+amount(14.5)+" DKK est."),old);
+   const mixed=shown(parseLiveUsage({...liveFixture.estimated.liveUsage,cost:legacy}),false);
+   assert(mixed.includes("Actual charge "+amount(1.19)+" DKK"),mixed);
+   assert(mixed.includes("Estimated cost "+amount(1.26636125)+" DKK est."),mixed);
  }finally{await vite.close();}
 });
 test("Live provider time is no figure, a lower bound or exact, and says whether it is final, never billed",()=>{

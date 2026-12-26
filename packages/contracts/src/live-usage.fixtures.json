@@ -251,6 +251,7 @@
           "rate": { "effectiveFrom": "2026-12-01", "activeUsdPerHour": 3, "standbyUsdPerHour": 1.2, "dkkPerUsd": 6.5785, "minimumSeconds": 15 }
         },
         "azure": {
+          "scope": "rg-example", "partial": true, "delayed": false,
           "from": "2026-12-01", "to": "2026-12-26", "billedThrough": "2026-12-25", "currency": "DKK",
           "fetchedAt": "2026-12-26T11:00:00.000Z", "stale": false, "total": 1.19, "standby": 0
         },

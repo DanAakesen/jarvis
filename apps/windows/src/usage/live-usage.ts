@@ -9,7 +9,10 @@ export type LiveEstimate = LiveAmount & {
   rate: { activeUsdPerHour: number; standbyUsdPerHour: number; dkkPerUsd: number; minimumSeconds: number };
 };
 /** The GPT-Live 1.2 lines of the last stored Azure cost reading, in Azure's currency and billing days. */
-export type LiveAzureBill = { from: string; to: string; billedThrough: string | null; currency: string | null; stale: boolean; total: number | null; standby: number | null };
+export type LiveAzureBill = {
+  from: string; to: string; billedThrough: string | null; currency: string | null; stale: boolean; total: number | null; standby: number | null;
+  scope?: string; partial?: boolean; delayed?: boolean;
+};
 export type LiveCall = {
   jarvisSessionId: string; epoch: number | null; startedAt: string; endedAt: string | null;
   elapsedSeconds: number | null; providerSeconds: number | null; providerSecondsFinal: boolean; closure: LiveClosure;
@@ -65,9 +68,10 @@ function readEstimate(v: Record<string, unknown>): LiveEstimate | null {
 }
 
 function readAzure(v: Record<string, unknown>): LiveAzureBill | null {
-  const { from, to, billedThrough, currency, stale, total, standby } = v;
+  const { from, to, billedThrough, currency, stale, total, standby, scope, partial, delayed } = v;
   if (typeof from !== "string" || typeof to !== "string" || !nullableText(billedThrough) || !nullableText(currency) || typeof stale !== "boolean" || !billed(total) || !billed(standby)) return null;
-  return { from, to, billedThrough, currency, stale, total, standby };
+  if ((scope !== undefined && typeof scope !== "string") || (partial !== undefined && typeof partial !== "boolean") || (delayed !== undefined && typeof delayed !== "boolean")) return null;
+  return { from, to, billedThrough, currency, stale, total, standby, scope, partial, delayed };
 }
 
 function readCall(raw: unknown): LiveCall | null {

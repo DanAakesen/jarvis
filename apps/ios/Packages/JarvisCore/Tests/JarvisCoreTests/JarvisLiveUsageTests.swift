@@ -42,7 +42,7 @@ final class JarvisLiveUsageTests: XCTestCase {
     {"model":"gpt-live-1.2","calls":3,"providerSeconds":225,"unreportedCalls":1,"elapsedSeconds":242.4,
     "cost":{"status":"unverified","usd":null,"dkk":null},
     "estimate":{"usd":0.1925,"dkk":1.26636125,"lowUsd":0.077,"lowDkk":0.5065445,"pricedCalls":2,"unpricedCalls":1,"notFinalCalls":1,"rate":{"effectiveFrom":"2026-12-01","activeUsdPerHour":3,"standbyUsdPerHour":1.2,"dkkPerUsd":6.5785,"minimumSeconds":15}},
-    "azure":{"from":"2026-12-01","to":"2026-12-26","billedThrough":"2026-12-25","currency":"DKK","fetchedAt":"2026-12-26T11:00:00.000Z","stale":false,"total":1.19,"standby":0},
+    "azure":{"scope":"rg-example","partial":true,"delayed":false,"from":"2026-12-01","to":"2026-12-26","billedThrough":"2026-12-25","currency":"DKK","fetchedAt":"2026-12-26T11:00:00.000Z","stale":false,"total":1.19,"standby":0},
     "unconfirmedCalls":2,"mayStillBeCharging":true,
     "recent":[
     {"jarvisSessionId":"a1b2c3d4-0000-4000-8000-000000000003","epoch":1,"startedAt":"2026-12-20T09:10:00.000Z","endedAt":null,"elapsedSeconds":null,"providerSeconds":null,"providerSecondsFinal":false,"closure":"unconfirmed","estimate":null},
@@ -274,6 +274,22 @@ final class JarvisLiveUsageTests: XCTestCase {
         }
     }
 
+    func testLegacyEstimatesNeverReplaceActualCharges() throws {
+        let money: (Double, String?) -> String = { "\($1 ?? "") \(String(format: "%.2f", $0))" }
+        func legacy(_ live: String) throws -> JarvisLiveUsageModel {
+            try model(live.replacingOccurrences(
+                of: #""cost":{"status":"unverified","usd":null,"dkk":null}"#,
+                with: #""cost":{"status":"estimated","usd":2,"dkk":14.5}"#
+            ))
+        }
+        let older = try legacy(endedUnconfirmed)
+        XCTAssertEqual(older.actualValue(money: money), "Not known")
+        XCTAssertEqual(older.estimateValue(money: money), "DKK 14.50 est.")
+        let mixed = try legacy(estimated)
+        XCTAssertEqual(mixed.actualValue(money: money), "DKK 1.19")
+        XCTAssertEqual(mixed.estimateValue(money: money), "DKK 1.27 est.")
+    }
+
     func testTheEstimateIsMarkedPerCallAndPeriodAndTheActualChargeIsOnlyTheAzureLine() throws {
         let money: (Double, String?) -> String = { "\($1 ?? "") \(String(format: "%.2f", $0))" }
         let read = try model(estimated)
@@ -288,7 +304,15 @@ final class JarvisLiveUsageTests: XCTestCase {
                 + "DKK at 6.5785 per USD, all time as active. Excludes video surcharge and delegated model or tool cost."
         )
         XCTAssertEqual(read.actualValue(money: money), "DKK 1.19")
-        XCTAssertEqual(read.actualNote(money: money), "rg-jarvis Azure bill to 2026-12-25 for this period")
+        XCTAssertEqual(read.actualNote(money: money), "rg-example Azure bill to 2026-12-25 · partial")
+        let prior = try model(estimated.replacingOccurrences(of: #""scope":"rg-example","partial":true,"delayed":false,"#, with: ""))
+        XCTAssertEqual(prior.actualNote(money: money), "Resource group Azure bill to 2026-12-25")
+        let credit = try model(estimated.replacingOccurrences(of: #""delayed":false"#, with: #""delayed":true"#)
+            .replacingOccurrences(of: #""total":1.19"#, with: #""total":-1.19"#))
+        XCTAssertEqual(credit.actualValue(money: money), "DKK -1.19")
+        XCTAssertEqual(credit.actualNote(money: money), "rg-example Azure bill to 2026-12-25 · posting delayed")
+        let unknownCurrency = try model(estimated.replacingOccurrences(of: #""currency":"DKK""#, with: #""currency":null"#))
+        XCTAssertEqual(unknownCurrency.actualValue(money: money), "Not known")
         XCTAssertEqual(read.rows.map { $0.estimatedNote(money: money) }, [
             "No end seen: open or lost",
             "DKK 0.08 · USD 0.01 so far · Ended in Jarvis, provider has not confirmed · Jarvis time 12 s",
@@ -300,7 +324,7 @@ final class JarvisLiveUsageTests: XCTestCase {
             of: #""stale":false,"total":1.19,"standby":0"#, with: #""stale":true,"total":null,"standby":null"#
         ))
         XCTAssertEqual(noLine.actualValue(money: money), "Not known")
-        XCTAssertEqual(noLine.actualNote(money: money), "No Live line on the rg-jarvis Azure bill to 2026-12-25 · old reading")
+        XCTAssertEqual(noLine.actualNote(money: money), "No Live line on the rg-example Azure bill to 2026-12-25 · partial · old reading")
 
         // A server that does not estimate: nothing is priced here, and nothing reads as zero.
         let older = try model(endedUnconfirmed)

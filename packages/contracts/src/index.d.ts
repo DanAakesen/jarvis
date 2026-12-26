@@ -1486,6 +1486,10 @@ export interface LiveUsageEstimate extends LiveUsageAmount {
  * currency; the whole resource group, never per call. Posts about a day late.
  */
 export interface LiveUsageAzureBill {
+  /** Resource group display name, never the subscription or resource ID. */
+  scope: string;
+  partial: boolean;
+  delayed: boolean;
   from: string;
   to: string;
   billedThrough: string | null;
@@ -1518,7 +1522,7 @@ export interface LiveUsage {
   cost: { status: UsageVerification; usd: number | null; dkk: number | null };
   /** Null when no call could be priced. Absent from older backends. */
   estimate?: LiveUsageEstimate | null;
-  /** Null when no stored Azure cost reading covers the period (none for `today` or `all`). Absent from older backends. */
+  /** Reconciled group bill for the UTC month, or null for unmatched periods including rolling windows. Omitted for non-owners and by older backends. */
   azure?: LiveUsageAzureBill | null;
   /** Calls with no provider closure receipt. */
   unconfirmedCalls: number;

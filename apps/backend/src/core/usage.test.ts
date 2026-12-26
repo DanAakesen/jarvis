@@ -101,10 +101,12 @@ describe('GET /usage GPT-Live bill lines', () => {
   const { liveUsage } = liveCases.endedUnconfirmed;
   const bill = {
     from: '2026-12-01', to: '2026-12-26', currency: 'DKK', billedThrough: '2026-12-25', fetchedAt: '2026-12-26T09:00:00.000Z', stale: false,
-    total: 1.19, standby: 0,
+    total: 1.19, standby: 0, scope: 'rg-example', partial: true, delayed: false,
   };
 
   it('adds the stored Azure lines for the owner and an Azure period only, and keeps the usage when the billing read fails', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime('2026-12-26T10:00:00Z');
     const liveMeters = vi.fn(async () => bill);
     const app = Fastify();
     app.decorate('ownerObjectId', 'owner');
@@ -119,14 +121,23 @@ describe('GET /usage GPT-Live bill lines', () => {
       const read = async (period: string, caller = 'owner') =>
         (await app.inject({ url: '/usage', query: { period }, headers: { 'x-caller': caller } })).json().liveUsage;
       expect(await read('current_month')).toEqual({ ...liveUsage, azure: bill });
-      expect(liveMeters).toHaveBeenCalledExactlyOnceWith('current_month');
+      expect(liveMeters).toHaveBeenCalledExactlyOnceWith('current_month', new Date());
       expect(await read('current_month', 'someone-else')).toEqual(liveUsage);
-      // Azure has no reading for a period such as "all", which is said rather than guessed.
-      expect(await read('all')).toEqual({ ...liveUsage, azure: null });
+      for (const period of ['today', 'all', '7d', '30d', '90d']) {
+        expect(await read(period)).toEqual({ ...liveUsage, azure: null });
+      }
       expect(liveMeters).toHaveBeenCalledOnce();
+      liveMeters.mockResolvedValueOnce({ ...bill, to: '2026-12-27' });
+      expect(await read('current_month')).toEqual({ ...liveUsage, azure: null });
+      const earlier = { ...bill, to: '2026-12-25', stale: true };
+      liveMeters.mockResolvedValueOnce(earlier);
+      expect(await read('current_month')).toEqual({ ...liveUsage, azure: earlier });
       liveMeters.mockRejectedValueOnce(new Error('billing down'));
       expect(await read('current_month')).toEqual({ ...liveUsage, azure: null });
+      app.ownerObjectId = '';
+      expect(await read('current_month')).toEqual(liveUsage);
     } finally {
+      vi.useRealTimers();
       await app.close();
     }
   });

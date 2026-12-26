@@ -67,6 +67,9 @@ public struct JarvisLiveUsage: Codable, Equatable, Sendable {
 
     /// The Live lines of the last stored Azure cost reading for the period, in Azure's currency. Never per call.
     public struct AzureBill: Codable, Equatable, Sendable {
+        public let scope: String?
+        public let partial: Bool?
+        public let delayed: Bool?
         public let billedThrough: String?
         public let currency: String?
         public let stale: Bool
@@ -454,12 +457,17 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
     }
 
     public func estimateValue(money: (Double, String?) -> String) -> String {
-        estimate.map { "\(money($0.dkk, "DKK")) est." } ?? Self.noFigure
+        if let estimate { return "\(money(estimate.dkk, "DKK")) est." }
+        if case .amount(let value, let currency, true) = cost { return "\(money(value, currency)) est." }
+        return Self.noFigure
     }
 
     /// The same estimate in USD, its all-standby floor, and what it leaves out or may still add.
     public func estimateNote(money: (Double, String?) -> String) -> String {
-        guard let estimate else { return Self.noEstimateNote }
+        guard let estimate else {
+            if case .amount(_, _, true) = cost { return "Jarvis estimate" }
+            return Self.noEstimateNote
+        }
         var parts = [money(estimate.usd, "USD"), "\(money(estimate.lowDkk, "DKK")) if all standby"]
         if estimate.notFinalCalls > 0 { parts.append("so far") }
         if estimate.unpricedCalls > 0 { parts.append("\(estimate.pricedCalls) of \(calls) calls priced") }
@@ -475,22 +483,26 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
     }
 
     public func actualValue(money: (Double, String?) -> String) -> String {
-        if case .amount(let value, let currencyCode, let isEstimate) = cost {
-            return isEstimate ? "\(money(value, currencyCode)) est." : money(value, currencyCode)
+        if let azure {
+            guard let total = azure.total, let currency = azure.currency, !currency.isEmpty else { return Self.unverifiedCost }
+            return money(total, currency)
         }
-        guard let azure, let total = azure.total else { return Self.unverifiedCost }
-        return money(total, azure.currency)
+        if case .amount(let value, let currency, false) = cost { return money(value, currency) }
+        return Self.unverifiedCost
     }
 
     public func actualNote(money: (Double, String?) -> String) -> String {
-        if case .amount = cost { return Self.amountCostNote }
-        guard let azure else { return Self.unverifiedCostNote }
+        guard let azure else {
+            if case .amount(_, _, false) = cost { return Self.amountCostNote }
+            return Self.unverifiedCostNote
+        }
         let through = azure.billedThrough.map { " to \($0)" } ?? ""
-        var note = azure.total == nil
-            ? "No Live line on the rg-jarvis Azure bill\(through)"
-            : "rg-jarvis Azure bill\(through) for this period"
-        if azure.total != nil, let standby = azure.standby, standby != 0 {
-            note += ", of which standby \(money(standby, azure.currency))"
+        let bill = "\(azure.scope ?? "Resource group") Azure bill\(through)"
+        var note = azure.total == nil ? "No Live line on the \(bill)" : bill
+        if azure.delayed == true { note += " · posting delayed" }
+        else if azure.partial == true { note += " · partial" }
+        if azure.total != nil, let standby = azure.standby, standby != 0, let currency = azure.currency, !currency.isEmpty {
+            note += ", of which standby \(money(standby, currency))"
         }
         return azure.stale ? "\(note) · old reading" : note
     }
