@@ -1,5 +1,5 @@
 // Offline, rendered: the Live call's controls as Dan sees and uses them. The real Electron window (hidden from creation, never shown or focused),
-// the real Windows page (src/chat: Interactive thread, compact browser summary, Manual voice screen and Chat's composer on another page), the real Live host preload
+// the real Windows page (src/chat: Chat's thread, compact browser summary and Chat's composer on another page), the real Live host preload
 // (window.jarvisLive) and the real Live controller (shared/live-voice.mjs) around a SYNTHETIC main process: the owner:live-* channels answer what this script says,
 // no host, no relay, no account, no network and no device. Until the mic-only step there is no RTCPeerConnection (the peer's offer is never asked for). The microphone is an oscillator stream that is
 // never played. Keyboard presses go through Chromium's in-process input pipeline of the hidden page with renderer focus emulation (the debugger protocol), never the
@@ -8,7 +8,7 @@
 // row), the exact stop each button sends and the one note it leaves (and the device's own report as its own word); the stops disabled and explained while reconnecting;
 // the uncertainty notice (an ambiguous reply stays until the verified answer's row of the SAME conversation is in History; another conversation's row and a timeout never
 // clear it); keyboard use (Tab order, Enter and Space, focus kept, a visible focus ring, disabled stops skipped, Mute by key); the fixed Voice band and the composer
-// holding every control, with nothing clipped, covered or off screen, in the Interactive thread, the compact browser summary, Manual and another page, at two window
+// holding every control, with nothing clipped, covered or off screen, in Chat's thread, the compact browser summary and another page, at two window
 // sizes; text contrast of the state words; and that the conversation and an unrelated draft are still there after End; that, with the device's Voice model set to Live, the one Voice button is an explicit press that starts
 // nothing by itself and can start another call after End (there is no standalone Live button), and that the same button is the Realtime path once the device is set back to Realtime 2.1.
 // Its last two steps run on one more Live call and then on Usage. The call gets a SYNTHETIC peer connection (an offer with a documentation-range candidate, no network) and a synthetic remote track
@@ -302,7 +302,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
   await step("setup",async()=>{
     await wc.executeJavaScript("("+pageProbe.toString()+")()");
     rows.push(make("dan","What is on my calendar tomorrow?"),make("jarvis","You have two meetings: planning at 10:00 and a review at 14:30."));
-    await h.openChat("interactive");
+    await h.openChat();
     await h.stubMicrophone();
   });
 
@@ -453,14 +453,16 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
   const thread=async tag=>{
     await renewNote();
     await lv("scrollBottom");await sleep(250);
-    const m={vp:await lv("viewport"),band:await lv("fit",".jv-dock > .jv-ic-voice"),dock:await lv("fit",".jv-dock",".jv-ic-voice"),work:await lv("fit",".jv-livework"),block:await lv("box",".jv-ic-voice-work"),
+    const m={vp:await lv("viewport"),band:await lv("fit",".jv-dock > .jv-ic-voice"),dock:await lv("fit",".jv-dock",".jv-ic-voice"),work:await lv("fit",".jv-livework"),block:await lv("box",".jv-ic-voice-work"),acts:await lv("box",".jv-syn-acts"),
       textarea:await lv("box",".jv-dock textarea"),dockBox:await lv("box",".jv-dock"),sizes:await lv("sizes",dockControls+" button, .jv-livework__stop"),
       hits:await lv("hit",dockControls+" button:not(:disabled), .jv-livework__stop:not(:disabled)"),tool:await lv("trunc",".jv-livework__row:last-child .jv-livework__tool"),words:await wordsOf()};
     measured[tag]=m;
     await is(tag+": the fixed Voice band keeps its height and nothing in it is clipped",{h:m.band?.root.h,n:m.band?.n,out:m.band?.outside,sh:m.band?.sh,ch:m.band?.ch},s=>s.h===82&&s.n===0&&s.sh<=s.ch+1);
     await is(tag+": the composer holds every control, inside the window, with a usable text field",{dock:m.dock?.n,out:m.dock?.outside,r:m.dockBox?.r,l:m.dockBox?.l,vw:m.vp.w,field:m.textarea?.w},s=>s.dock===0&&s.l>=0&&s.r<=s.vw&&s.field>=200);
     await is(tag+": every control is at least 24 by 24 and is the element a click reaches (nothing covers it)",{min:[m.sizes.minW,m.sizes.minH],bad:m.hits.filter(x=>!x.ok)},s=>s.min[0]>=24&&s.min[1]>=24&&s.bad.length===0&&m.hits.length>=6);
-    await is(tag+": the work list fits its own width, and the thread's work block ends above the band",{n:m.work?.n,out:m.work?.outside,block:m.block?.b,band:m.band?.root.t},s=>s.n===0&&s.block<=s.band+1);
+    // Wide windows list running work in the Actions column; narrow ones keep it in the thread.
+    await is(tag+": the work list fits its own width, sits in Actions when that column is shown, and is not under the band",{n:m.work?.n,out:m.work?.outside,work:m.work?.root,acts:m.acts,block:m.block,band:m.band?.root},
+      s=>s.n===0&&(s.acts?s.work.l>=s.acts.l-1&&s.work.r<=s.acts.r+1&&(s.work.b<=s.band.t+1||s.work.l>=s.band.r-1):s.block.b<=s.band.t+1));
     await is(tag+": a long lookup name is cut to its row and its full name stays in the title",{title:m.tool?.title},s=>s.title===longName);
   };
   const compact=async tag=>{
@@ -474,15 +476,6 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     await is(tag+": the composer's controls are all reachable",{n:m.hits.length,bad:m.hits.filter(x=>!x.ok),min:[m.sizes.minW,m.sizes.minH]},s=>s.n>=4&&s.bad.length===0&&s.min[0]>=24&&s.min[1]>=24);
     await is(tag+": the summary shows the notice and the note without scrolling",{notice:m.seen.filter(x=>/unanswered/.test(x.el)),note:m.seen.filter(x=>/note/.test(x.el))},s=>s.notice.length===1&&s.notice.every(x=>x.in)&&s.note.length===1&&s.note.every(x=>x.in));
     await is(tag+": every work line and its Stop is visible without scrolling the summary",{rows:m.seen.filter(x=>/livework__row/.test(x.el)).length,hidden:m.seen.filter(x=>!x.in),scroll:m.scroll},s=>s.rows===5&&s.hidden.length===0);
-  };
-  const manual=async tag=>{
-    await renewNote();
-    const m={vp:await lv("viewport"),view:await lv("fit",".voice-view"),controls:await lv("fit",".voice-controls"),
-      seen:await lv("inView",".voice-view .jv-livework__row, .voice-view .jv-livework__note, .voice-controls button",".voice-view"),hits:await lv("hit",".voice-controls button:not(:disabled), .voice-view .jv-livework__stop:not(:disabled)"),
-      sizes:await lv("sizes",".voice-controls button, .voice-view .jv-livework__stop"),words:await lv("work")};
-    measured[tag]=m;
-    await is(tag+": the Manual voice screen shows the work list and the stops",{rows:m.words.length,hits:m.hits.length},s=>s.rows===5&&s.hits>=5);
-    await is(tag+": the controls and work are inside the screen, uncovered and at least 24 by 24",{seen:m.seen.filter(x=>!x.in),bad:m.hits.filter(x=>!x.ok),min:[m.sizes.minW,m.sizes.minH]},s=>s.seen.length===0&&s.bad.length===0&&s.min[0]>=24&&s.min[1]>=24);
   };
   const away=async tag=>{
     await renewNote();
@@ -505,7 +498,6 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     await press("Close browser");
     await until(()=>wc.executeJavaScript("!!document.querySelector('.jv-chatscroll')"),"the thread is back");
   });
-  await step("Manual voice screen at the full size",async()=>{await press("Manual",".jv-mode-switch");await until(()=>wc.executeJavaScript("!!document.querySelector('.voice-view')"),"Manual voice view");await sleep(300);await manual("manual-1360");});
   await step("composer on another page at the full size",async()=>{
     await press("Notes",".jv-rail");
     await until(()=>wc.executeJavaScript("!!document.querySelector('.desktop-call .jv-dock')"),"the composer on Notes");
@@ -518,14 +510,8 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
       o=>/^Stop all work/.test(o[0]??"")&&o[1]==="End voice and return to typing");
   });
   await step("composer on another page at the narrow size",async()=>{await h.resize(760,680);await away("away-760");});
-  await step("Manual voice screen at the narrow size",async()=>{
-    await press("Chat",".jv-rail");
-    await until(()=>wc.executeJavaScript("!!document.querySelector('.voice-view')"),"Manual voice view");
-    await sleep(300);
-    await manual("manual-760");
-  });
   await step("Interactive thread at the narrow size",async()=>{
-    await press("Interactive",".jv-mode-switch");
+    await press("Chat",".jv-rail");
     await until(()=>wc.executeJavaScript("!!document.querySelector('.jv-chatscroll')&&!!document.querySelector('.jv-ic-voice')"),"Interactive thread");
     await sleep(300);
     await thread("thread-760");
@@ -843,7 +829,6 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     const starts=live.starts;
     await press("Chat",".jv-rail");
     await until(()=>wc.executeJavaScript("!!document.querySelector('.jv-dock textarea')"),"the composer");
-    await p("click","Interactive",".jv-mode-switch");
     await pressVoice();
     await until(async()=>live.starts===starts+1&&await wc.executeJavaScript("!!document.querySelector('.jv-ic-voice-controls')"),"the Live call");
   };
@@ -922,7 +907,6 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
       const base={realtime:calls.start,stops:calls.stop,live:live.starts,liveStops:live.stops};
       await press("Chat",".jv-rail");
       await until(()=>wc.executeJavaScript("!!document.querySelector('.jv-dock textarea')"),"the composer");
-      await p("click","Interactive",".jv-mode-switch");
       await pressVoice();
       await until(()=>calls.start===base.realtime+1,"the Realtime call");
       voiceEvent("jarvis.session.ready",{});

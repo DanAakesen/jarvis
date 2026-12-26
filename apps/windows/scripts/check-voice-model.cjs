@@ -61,7 +61,7 @@ run({name:"voice-model",native:true,live:true,timeout:300000,workspace:(op,input
   const step=async(name,fn)=>{try{await fn();}catch(error){failures.push(name+" threw: "+(error?.message||error));}};
   const openFresh=async()=>{
     await h.reload();
-    if(!await wc.executeJavaScript("!!document.querySelector('.jv-dock textarea')"))await h.openChat("interactive");
+    if(!await wc.executeJavaScript("!!document.querySelector('.jv-dock textarea')"))await h.openChat();
     await h.stubMicrophone();
     await until(async()=>(await dock()).voice,"the Voice button");
   };
@@ -69,7 +69,7 @@ run({name:"voice-model",native:true,live:true,timeout:300000,workspace:(op,input
 
   await step("older server",async()=>{
     server.mode="legacy";
-    await h.openChat("interactive");
+    await h.openChat();
     await h.stubMicrophone();
     await until(async()=>(await dock()).voice,"the Voice button");
     await expect("a server with no Voice model choice shows the one Voice button and no standalone Live button",dock,d=>d.entry===0&&d.voice);

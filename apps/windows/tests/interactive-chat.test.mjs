@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { CHAT_MODE_STORAGE_KEY, readChatMode, writeChatMode } from "../src/chat/chat-mode.ts";
 import { markLeadParagraph, markMoments } from "../src/ui/lead-paragraph.ts";
 import { exchangeAtLine, exchangeScrollTop, groupExchanges } from "../src/chat/chat-exchanges.ts";
 import {
@@ -16,14 +15,6 @@ import {
   voiceWorkInsights,
 } from "../src/chat/chat-insights.ts";
 
-function memoryStorage(initial = {}) {
-  const map = new Map(Object.entries(initial));
-  return {
-    getItem: (key) => (map.has(key) ? map.get(key) : null),
-    setItem: (key, value) => { map.set(key, String(value)); },
-  };
-}
-
 test("voice progress is one aggregate row built only from counts: no ids, names, outcomes or success", () => {
   assert.deepEqual(voiceWorkInsights(null), { items: [], active: false });
   assert.deepEqual(voiceWorkInsights({ running: 0, total: 0 }), { items: [], active: false });
@@ -36,27 +27,6 @@ test("voice progress is one aggregate row built only from counts: no ids, names,
   assert.equal(ended.active, false);
   assert.equal(ended.items[0].text, "3 steps ended");
   assert.equal(ended.items[0].status, "info");
-});
-
-test("chat mode defaults to interactive when unset or invalid and persists manual/interactive", () => {
-  const empty = memoryStorage();
-  assert.equal(readChatMode(empty), "interactive");
-
-  writeChatMode("manual", empty);
-  assert.equal(empty.getItem(CHAT_MODE_STORAGE_KEY), "manual");
-  assert.equal(readChatMode(empty), "manual");
-
-  writeChatMode("interactive", empty);
-  assert.equal(readChatMode(empty), "interactive");
-
-  assert.equal(readChatMode(memoryStorage({ [CHAT_MODE_STORAGE_KEY]: "unexpected" })), "interactive");
-
-  const broken = {
-    getItem() { throw new Error("blocked"); },
-    setItem() { throw new Error("blocked"); },
-  };
-  assert.equal(readChatMode(broken), "interactive");
-  assert.doesNotThrow(() => writeChatMode("manual", broken));
 });
 
 test("insights capture real public commentary/progress and update tool_activity in place with accurate status", () => {
@@ -316,25 +286,27 @@ test("exchange scroll anchors rest above their start, stay inside the content an
   assert.equal(exchangeAtLine([0, 500, 1990], 2000, 64, 600, 2000), 2, "a last exchange that starts in view counts as read at the end");
 });
 
-test("Interactive Chat is one stable transcript: every loaded turn uses the full message components and nothing is previewed in it", () => {
+test("Chat is one stable transcript: every loaded turn uses the full message components and nothing is previewed in it", () => {
   const chatView = readFileSync(new URL("../src/chat/ChatView.tsx", import.meta.url), "utf8");
   const horizon = readFileSync(new URL("../src/design/horizon-chat.css", import.meta.url), "utf8");
   const chat = readFileSync(new URL("../src/design/chat.css", import.meta.url), "utf8");
+  const synapse = readFileSync(new URL("../src/design/synapse.css", import.meta.url), "utf8");
   assert.doesNotMatch(chatView, /jv-ic-earlier|jv-ic-cue|Open exchange|Show more|data-prior-exchange|isActiveExchange|is-active-exchange/);
   assert.doesNotMatch(horizon + chat, /jv-ic-earlier|jv-ic-cue|is-active-exchange/);
-  assert.match(chatView, /const start=interactive\|\|firstId==="all"\?0:/, "Interactive never hides a loaded turn");
-  assert.match(chatView, /data-exchange-start=\{interactive&&!interactiveBrowserOpen&&exchangeStarts\.has\(message\.id\)\?message\.id:undefined\}/);
+  assert.match(chatView, /const start=synapse\|\|firstId==="all"\?0:/, "full Chat never hides a loaded turn");
+  assert.match(chatView, /data-exchange-start=\{synapse&&!browserOpen&&exchangeStarts\.has\(message\.id\)\?message\.id:undefined\}/);
   assert.match(chatView, /goTo=\(index:number\)=>\{[\s\S]*?el\.scrollTo\(/, "navigation scrolls the transcript");
   assert.doesNotMatch(chatView, /setFocusId|focusKey/, "navigation no longer swaps the exchange on screen");
   // A reply keeps one lead and one width for good, so a new reply never restyles the ones above it.
-  assert.doesNotMatch(horizon, /\.jv-lead[^{]*\{[^}]*clamp\((?:3\d|4\d|5\d|6\d|7\d)px/, "no poster-size lead");
-  assert.doesNotMatch(horizon, /is-interactive[^{]*\.jv-turn[^{]*\{[^}]*(?:opacity|filter)\s*:\s*0?\.\d/, "no turn is faded");
+  assert.doesNotMatch(horizon + synapse, /\.jv-lead[^{]*\{[^}]*clamp\((?:3\d|4\d|5\d|6\d|7\d)px/, "no poster-size lead");
+  assert.doesNotMatch(horizon + synapse, /is-synapse[^{]*\.jv-turn[^{]*\{[^}]*(?:opacity|filter)\s*:\s*0?\.\d/, "no turn is faded");
   // A jump moves the transcript only: scrollIntoView would also move the page and take the header away.
   assert.doesNotMatch(chatView, /row\.scrollIntoView/);
-  assert.doesNotMatch(horizon, /\.jv-chatscroll\s*\{[^}]*mask-image:\s*linear-gradient\(to bottom,\s*transparent/, "the top edge does not fade readable lines");
+  // Older lines fade under the orb only while following the newest turn; reading back lifts the fade.
+  assert.match(synapse, /\.is-synapse\[data-reading="true"\] \.jv-chatscroll\s*\{[^}]*mask-image:\s*linear-gradient\(to bottom, transparent, black 22px,/);
 });
 
-test("Interactive Chat wiring enforces Voice safety, zero duplicate hosts/insights, and Decision API contract", () => {
+test("Chat wiring enforces Voice safety, zero duplicate hosts/insights, and Decision API contract", () => {
   const chatView = readFileSync(new URL("../src/chat/ChatView.tsx", import.meta.url), "utf8");
   const fullApp = readFileSync(new URL("../src/chat/FullChatApp.tsx", import.meta.url), "utf8");
   const interactiveBrowser = readFileSync(new URL("../src/chat/InteractiveBrowser.tsx", import.meta.url), "utf8");
@@ -342,16 +314,11 @@ test("Interactive Chat wiring enforces Voice safety, zero duplicate hosts/insigh
   const css = readFileSync(new URL("../src/design/interactive-chat.css", import.meta.url), "utf8");
   const horizon = readFileSync(new URL("../src/design/horizon-chat.css", import.meta.url), "utf8");
 
-  // Mode switch never calls startVoice or audio/mic APIs.
-  const modeSwitchMatch = chatView.match(/className="jv-mode-switch"[\s\S]*?<\/div>/);
-  assert.ok(modeSwitchMatch, "Mode switch should be rendered in ChatView");
-  assert.doesNotMatch(modeSwitchMatch[0], /startVoice|getUserMedia|voice/);
+  // One layout: there is no mode to switch, and the browser lives inside ChatView only, never a second panel beside it.
+  assert.doesNotMatch(chatView + fullApp, /jv-mode-switch|chatMode|ChatSidePanel/);
 
-  // Neither mode draws the old "N steps" tool group, so tool activity never duplicates the timeline or Manual Activity.
+  // Neither Chat draws the old "N steps" tool group, so tool activity never duplicates the actions column or Manual Activity.
   assert.doesNotMatch(chatView, /<ReplyHeading[^>]*group=/);
-
-  // FullChatApp only mounts ChatSidePanel in manual mode; InteractiveBrowser lives inside ChatView when interactive.
-  assert.match(fullApp, /chatMode==="manual"&&<Suspense fallback=\{null\}><AnimatePresence>\s*\{workspace\.display\.panelOpen&&<ChatSidePanel/);
 
   // InteractiveBrowser preserves Decision API selectors and hides native HWNDs under intersecting overlays.
   assert.match(interactiveBrowser, /id="chat-side-panel"/);
@@ -361,16 +328,16 @@ test("Interactive Chat wiring enforces Voice safety, zero duplicate hosts/insigh
   assert.match(browserPane, /const showHost\s*=\s*present\s*&&\s*!obscured\s*&&\s*!!tab\.url\s*&&\s*!tab\.error;/);
 
   // Dan's Design.md refinements:
-  // 1) Shared continuous ambient field mounted across both Manual and Interactive full Chat (never unmounted on toggle).
-  assert.match(chatView, /\{fullChat&&<HorizonField\b/);
-  // 2) Inline Voice directly above composer in Interactive Chat — never VoiceDock, no duplicate scrollback caption,
+  // 1) The Synapse orb and its sources are part of the one Chat layout.
+  assert.match(chatView, /\{columnsShown&&<SynapseOrb\b/);
+  // 2) Inline Voice directly above composer in full Chat — never VoiceDock, no duplicate scrollback caption,
   //    no share control of its own (the composer's "+" owns sharing), fixed-height browser Voice row.
-  assert.match(chatView, /const voiceInline = interactive && state\.voice;/);
-  assert.match(chatView, /const voiceDocked = full && !interactive && state\.voice;/);
-  assert.match(chatView, /\{!interactive&&<VoiceDock\b/);
+  assert.match(chatView, /const voiceInline = synapse && state\.voice;/);
+  assert.match(chatView, /const voiceDocked = full && !synapse && state\.voice;/);
+  assert.match(chatView, /\{!synapse&&<VoiceDock\b/);
   assert.match(chatView, /\{voiceDocked&&dock\.mode!=="expanded"&&captions&&state\.transcript&&<div className="voice-live-caption">/);
   assert.doesNotMatch(chatView, /VoiceSharing|shareSlot|previewSlot|useVisualFeed/);
-  assert.match(chatView, /<CallBand chat=\{chat\} still=\{[^}]*\} browser=\{interactiveBrowserOpen\}\/>/);
+  assert.match(chatView, /<CallBand chat=\{chat\} still=\{[^}]*\} browser=\{browserOpen\}\/>/);
   const callComposer = readFileSync(new URL("../src/chat/CallComposer.tsx", import.meta.url), "utf8");
   assert.match(callComposer, /className=\{"jv-ic-voice" \+ \(browser \? " is-browser" : ""\)\}/);
   assert.doesNotMatch(callComposer, /VoiceSharing|shareSlot|previewSlot|useVisualFeed/);
@@ -378,9 +345,8 @@ test("Interactive Chat wiring enforces Voice safety, zero duplicate hosts/insigh
   assert.match(fullApp, /\{call&&<CallComposer\b/);
   assert.match(callComposer, /<ChatComposer\b/);
   assert.match(css, /\.jv \.jv-dock > \.jv-ic-voice\.is-browser\s*\{[^}]*height:\s*58px;/);
-  // 3) Real filament orb mark beside Jarvis headings and active live commentary beat.
   const replyContent = readFileSync(new URL("../src/chat/ReplyContent.tsx", import.meta.url), "utf8");
-  // 4) Manual keeps a compact expandable Activity; the active reply never borrows an earlier turn's answer in the compact browser;
+  // 3) Beside and widget Chat keep a compact expandable Activity; the active reply never borrows an earlier turn's answer in the compact browser;
   //    contextual browser actions reuse the real tabs; lead styling rides on the marked paragraph only.
   assert.match(chatView, /<ManualActivity\b/);
   assert.match(chatView, /const summaryGroup=follow\?exchanges\.at\(-1\):exchanges\[currentIndex\];\s*const lastUserRow=summaryGroup\?\.question;\s*const latestCompactReply=summaryGroup\?\.replies\.at\(-1\);/);
@@ -388,10 +354,10 @@ test("Interactive Chat wiring enforces Voice safety, zero duplicate hosts/insigh
   assert.match(replyContent, /Read together/);
   assert.match(replyContent, /Compare tabs/);
   assert.doesNotMatch(css, /first-child:not\(:only-child\)/);
-  assert.match(horizon, /\.jarvis-markdown > p\.jv-lead\s*\{/);
+  const synapse = readFileSync(new URL("../src/design/synapse.css", import.meta.url), "utf8");
+  assert.match(synapse, /\.jarvis-markdown > p\.jv-lead\s*\{/);
   assert.doesNotMatch(horizon, /#(?:[0-9a-f]{3}){1,2}\b/i);
   const insightsTimeline = readFileSync(new URL("../src/chat/InsightsTimeline.tsx", import.meta.url), "utf8");
-  assert.match(replyContent, /<JarvisOrb\b/);
   assert.match(insightsTimeline, /isLiveRow && item\.kind === "commentary"/);
   assert.match(insightsTimeline, /<JarvisOrb\b/);
 
@@ -403,7 +369,9 @@ test("Interactive Chat wiring enforces Voice safety, zero duplicate hosts/insigh
   assert.match(insightsTimeline, /failedCount\(items\)/);
   assert.match(manualActivity, /failedCount\(items\)/);
 
-  // Design guard: no hardcoded purple/cyan hex values or lone colored edge stripes in interactive-chat.css.
+  // Design guard: no hardcoded purple/cyan hex values or lone colored edge stripes. Synapse's only hex values are the
+  // approved source colours, each a named token.
   assert.doesNotMatch(css, /#(?:[0-9a-f]{3}){1,2}/i);
-  assert.doesNotMatch(css, /border-(?:left|right|top|bottom):\s*[2-9]px\s+solid\s+var\(--accent/i);
+  assert.doesNotMatch(synapse.replace(/--syn-c-[a-z]+:\s*#[0-9a-f]{6};/gi, ""), /#(?:[0-9a-f]{3}){1,2}\b/i);
+  assert.doesNotMatch(css + synapse, /border-(?:left|right|top|bottom):\s*[2-9]px\s+solid\s+var\(--accent/i);
 });

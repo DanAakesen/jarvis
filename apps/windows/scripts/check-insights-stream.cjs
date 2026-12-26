@@ -1,6 +1,6 @@
 // Offline: the real preload, the real chat transport and the backend's real SSE framing (conversation.ts streamEvent,
 // hub events from isJarvisActivityEvent) around a synthetic server. Nothing leaves this PC and no account is used.
-// Proves what Insights renders for a streamed turn in Interactive, Manual and the compact browser.
+// Proves what a streamed turn renders in Chat: the narrow thread's Insights, the wide Actions column, the compact browser and the widget's Activity.
 // Build first (vite build) and run with Electron: npx electron scripts/check-insights-stream.cjs
 const {app,BrowserWindow,ipcMain}=require("electron");
 const {join}=require("node:path");
@@ -92,6 +92,8 @@ const probe=`window.__probe={
     return el?{live:el.dataset.activityLive==="true",open:el.classList.contains("is-open"),count:el.querySelector(".jv-activity__count")?.textContent??"",
       latest:el.querySelector(".jv-activity__latest")?.textContent??""}:null;
   },
+  lines:()=>[...document.querySelectorAll(".jv-syn-line:not([data-past])")].map(e=>({state:e.dataset.state,
+    text:e.querySelector(".jv-syn-line__label")?.textContent??""})),
   messages:()=>[...document.querySelectorAll("[data-message]")].map(e=>e.dataset.message),
   compact:()=>{
     const el=document.querySelector(".jv-ic-compact");
@@ -156,7 +158,8 @@ app.whenReady().then(async()=>{
   const page=(expression,...args)=>wc.executeJavaScript("("+expression+")("+args.map(a=>JSON.stringify(a)).join(",")+")");
   const failures=[],passed=[];
   const h={
-    page,sleep,failures,passed,rows,
+    page,sleep,failures,passed,rows,wc,
+    size:(width,height)=>w.setContentSize(width,height),
     probe:(name,...args)=>wc.executeJavaScript("window.__probe."+name+"("+args.map(a=>JSON.stringify(a??null)).join(",")+")"),
     send:(name,data)=>queue.push(name,data),
     close:()=>queue.close(),
@@ -215,7 +218,8 @@ async function scenario(h){
   await press("Expand to full app");
   await press("Chat");
   await until(()=>h.page("()=>!!document.querySelector('textarea')"),"composer");
-  await press("Interactive");
+  // A narrow window has no Actions column, so the thread keeps every tool row.
+  h.size(900,940);await sleep(400);
 
   // Interactive: live tool rows through the normal stream.
   let id=await ask("What is on my calendar tomorrow?");
@@ -274,25 +278,44 @@ async function scenario(h){
   settle(steerId,"Lunch with Sam is added.",[["calendar_search"]]);
   await expect("Steering: the turn finishes without a stuck running row",()=>probe("panel"),p=>p&&!p.live);
 
-  // Manual: the same stream shows an Activity summary that opens to real rows.
-  await press("Manual");
-  id=await ask("Any mail from Sam?");
+  // The widget: the same stream shows an Activity summary that opens to real rows.
+  async function widgetScenarios(){
+  h.wc.send("app:return-to-widget");h.size(580,620);await sleep(600);
+  await until(()=>h.page("()=>!!document.querySelector('.jv-chat--widget textarea')"),"widget composer");
+  let id=await ask("Any mail from Sam?");
   say("commentary","Looking at the inbox.");
   tool(started(11,"mail_search",id));
-  await expect("Manual: Activity is live and names the running tool",()=>probe("activity"),a=>a&&a.live&&a.latest.includes("Mail search"));
+  await expect("Widget: Activity is live and names the running tool",()=>probe("activity"),a=>a&&a.live&&a.latest.includes("Mail search"));
   await until(()=>probe("tap",".jv-activity__toggle"),"Activity toggle");await sleep(200);
-  await expect("Manual: opening Activity lists the running tool row",()=>probe("manual"),m=>m.some(r=>r.status==="running"&&r.text==="Mail search"&&r.meta.length>=0)&&m.length===2);
+  await expect("Widget: opening Activity lists the running tool row",()=>probe("manual"),m=>m.some(r=>r.status==="running"&&r.text==="Mail search"&&r.meta.length>=0)&&m.length===2);
   tool(finished(11,"mail_search",id));
-  await expect("Manual: finish updates that row in place",()=>probe("manual"),m=>m.length===2&&m.find(r=>r.text==="Mail search")?.status==="ok"&&m.find(r=>r.text==="Mail search")?.meta.includes("Done"));
+  await expect("Widget: finish updates that row in place",()=>probe("manual"),m=>m.length===2&&m.find(r=>r.text==="Mail search")?.status==="ok"&&m.find(r=>r.text==="Mail search")?.meta.includes("Done"));
   settle(id,"Nothing new from Sam.",[["mail_search"]]);
-  await expect("Manual: the finished turn keeps one row per tool",()=>probe("activity"),a=>a&&!a.live&&a.count==="2 updates");
+  await expect("Widget: the finished turn keeps one row per tool",()=>probe("activity"),a=>a&&!a.live&&a.count==="2 updates");
+  await mixedTurn(41,"Check my mail, run the cleanup and read the calendar.");
+  await expect("Widget failure: one failed step and the turn's error read 1 failed, not 2",()=>probe("warn"),w=>w.activity==="1 failed");
+  await expect("Widget failure: the server's own text shows once as a notice and never as a second alert",()=>probe("notices",serverError),n=>n.composer===0&&n.alerts===1);
+  await until(()=>probe("tap",".jv-activity__toggle"),"Activity toggle");await sleep(200);
+  await expect("Widget failure: Activity keeps each step with its own outcome and states the error once",()=>probe("manual"),
+    m=>m.map(r=>r.status).join()==="ok,error,ok,error"&&m[1].meta.includes("Failed")&&m[0].meta.includes("Done")&&m.filter(r=>r.text===serverError).length===1);
+  }
 
-  // Failures: one turn with a good, a failed and a good step that ends in the server's own error text, in Manual and then in
-  // Interactive. The failed step counts once (the turn's error adds no second failure) and the notice shows once.
-  // It runs last because these turns end without a reply, and the compact browser above shows the last reply.
-  async function failureScenarios(){
+  // A wide window: each tool call is one line in the Actions column, updated in place.
+  async function columnScenarios(){
+  h.size(1360,940);await sleep(600);
+  const turn=await ask("Find the cabin mail.");
+  tool(started(71,"mail_search",turn));
+  await expect("Actions: a running call is one running line",()=>probe("lines"),l=>l.length===1&&l[0].state==="running"&&l[0].text.startsWith("Mail search"));
+  tool(finished(71,"mail_search",turn));tool(finished(71,"mail_search",turn));
+  await expect("Actions: finishing updates that line, and a repeated event adds none",()=>probe("lines"),l=>l.length===1&&l[0].state==="ok"&&l[0].text==="Mail search");
+  tool(started(72,"calendar_search",turn));tool(finished(72,"calendar_search",turn,"error"));
+  await expect("Actions: a failed call is its own failed line",()=>probe("lines"),l=>l.map(r=>r.state).join()==="ok,error");
+  await expect("Actions: the thread beside the column does not repeat the calls",()=>probe("last"),b=>!b.some(r=>r.id==="tool:"+uuid(71)||r.id==="tool:"+uuid(72)));
+  settle(turn,"Anna wrote about the cabin.",[["mail_search"],["calendar_search","error"]]);
+  await expect("Actions: the finished turn keeps one line per call",()=>probe("lines"),l=>l.map(r=>r.state).join()==="ok,error");
+  }
+
   const serverError="The model could not finish this turn.";
-  await press("Manual");
   async function mixedTurn(base,question){
     const turn=await ask(question);
     tool(started(base,"mail_search",turn));tool(finished(base,"mail_search",turn));
@@ -301,14 +324,11 @@ async function scenario(h){
     send("error",{error:serverError});h.close();
     return turn;
   }
-  await mixedTurn(41,"Check my mail, run the cleanup and read the calendar.");
-  await expect("Manual failure: one failed step and the turn's error read 1 failed, not 2",()=>probe("warn"),w=>w.activity==="1 failed");
-  await expect("Manual failure: the server's own text shows once as a notice and never as a second alert",()=>probe("notices",serverError),n=>n.composer===0&&n.alerts===1);
-  await until(()=>probe("tap",".jv-activity__toggle"),"Activity toggle");await sleep(200);
-  await expect("Manual failure: Activity keeps each step with its own outcome and states the error once",()=>probe("manual"),
-    m=>m.map(r=>r.status).join()==="ok,error,ok,error"&&m[1].meta.includes("Failed")&&m[0].meta.includes("Done")&&m.filter(r=>r.text===serverError).length===1);
 
-  await press("Interactive");
+  // Failures: one turn with a good, a failed and a good step that ends in the server's own error text. The failed step
+  // counts once (the turn's error adds no second failure) and the notice shows once.
+  // It runs after the compact browser, because these turns end without a reply and the browser shows the last reply.
+  async function failureScenarios(){
   await mixedTurn(51,"Do the same again.");
   await expect("Interactive failure: one failed step and the turn's error read 1 failed, not 2",()=>probe("warn"),w=>w.insights==="1 failed");
   await expect("Interactive failure: the server's own text shows once as a notice and never as a second alert",()=>probe("notices",serverError),n=>n.composer===0&&n.alerts===1);
@@ -335,18 +355,19 @@ async function scenario(h){
   }
 
   // The compact browser shows only the current turn.
-  await press("Interactive");
   await press("Show browser");
   await until(()=>h.page("()=>!!document.querySelector('.jv-ic-compact')"),"compact browser");
-  await expect("Compact browser: the last turn's reply is shown before a new turn",()=>probe("compact"),c=>c&&c.reply.includes("Nothing new from Sam."));
+  await expect("Compact browser: the last turn's reply is shown before a new turn",()=>probe("compact"),c=>c&&c.reply.includes("Lunch with Sam is added."));
   id=await ask("And tomorrow's tasks?");
-  await expect("Compact browser: a new turn does not show the previous reply",()=>probe("compact"),c=>c&&!c.text.includes("Nothing new from Sam."));
+  await expect("Compact browser: a new turn does not show the previous reply",()=>probe("compact"),c=>c&&!c.text.includes("Lunch with Sam is added."));
   tool(started(21,"list_tasks",id));
   await expect("Compact browser: live tool rows show for the new turn",()=>probe("beats",".jv-ic-compact"),b=>b.some(r=>r.id==="tool:"+uuid(21)&&r.status==="running"));
   tool(finished(21,"list_tasks",id));
   await expect("Compact browser: finished updates in place",()=>probe("beats",".jv-ic-compact"),b=>b.length===1&&b[0].status==="ok");
   settle(id,"Two tasks are due.",[["list_tasks"]]);
-  await expect("Compact browser: the new reply replaces the old one",()=>probe("compact"),c=>c&&c.reply.includes("Two tasks are due.")&&!c.text.includes("Nothing new from Sam."));
+  await expect("Compact browser: the new reply replaces the old one",()=>probe("compact"),c=>c&&c.reply.includes("Two tasks are due.")&&!c.text.includes("Lunch with Sam is added."));
   await press("Close browser");
   await failureScenarios();
+  await columnScenarios();
+  await widgetScenarios();
 }

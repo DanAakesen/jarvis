@@ -5,16 +5,12 @@ import { OpenPanelLink } from "../ui/OpenPanelLink";
 import type { ShowTable } from "../ui/ComparisonTable";
 import { CopyAction } from "../ui/CopyAction";
 import { LiveIcon, liveKind } from "../design/LiveIcon";
-import { JarvisOrb } from "../orb/JarvisOrb";
-import type { JarvisOrbState } from "../orb/orb-state";
 
-export function ReplyHeading({ status, time, copy, orb }: {
+export function ReplyHeading({ status, time, copy }: {
   status?: string; time?: string; copy?: string;
-  orb?: { activity: JarvisOrbState; reduced: boolean };
 }) {
   const kind = liveKind(status ?? "");
   return <div className="jv-reply-head">
-    {orb && <span className="jv-ic-mini-orb" aria-hidden="true"><span className="jv-ic-mini-orb__canvas"><JarvisOrb reduced={orb.reduced} activity={orb.activity}/></span></span>}
     <b>Jarvis</b>
     {status && <span className="jv-thinking" role="status"><LiveIcon kind={kind} size={14}/><span className="jv-wait">{status}</span></span>}
     {(time || copy) && <span className="jv-reply-meta">{time && <time>{time}</time>}
@@ -42,9 +38,9 @@ export function ReplyContent({ source, latest, failed, openTable, append, lead, 
   append: (prompt: string) => string; children: ReactNode;
   /** Emphasise a short, clean opening paragraph of this reply. */
   lead?: boolean;
-  /** Interactive Chat only: tint the clock times that the reply itself mentions. */
+  /** Full Chat only: tint the clock times that the reply itself mentions. */
   moments?: boolean;
-  /** Interactive Chat only: the real tabs the owner already has open, reachable from this answer. */
+  /** Full Chat only: the real tabs the owner already has open, reachable from this answer. */
   browser?: { tabs: number; read: (url?: string) => boolean; compare: () => boolean };
 }) {
   const [links, setLinks] = useState<ReplyLink[]>([]);

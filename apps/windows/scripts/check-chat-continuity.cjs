@@ -1,13 +1,13 @@
-// Offline: Interactive Chat is one continuous transcript. Every loaded turn keeps the full message components, one size and one
+// Offline: Chat is one continuous transcript. Every loaded turn keeps the full message components, one size and one
 // width, and a new reply never shrinks, fades, remounts or restyles the turns above it. History and search only scroll to anchors
 // in that transcript; History alone lists compact previews.
 // Same real preload, real chat transport and synthetic history/SSE as check-chat-modes, with paged history.
 // Proves, in the real Electron window: no earlier-turn previews, no Open exchange, no faded turn; no exchange bar or message
-// count; long and short prior replies, several proactive replies and a heading/list/code/table reply read in full; Interactive
-// prints the words Manual prints; a new reply leaves the earlier DOM nodes and their style untouched; a reader who scrolled back
-// is not moved by streaming; History scrolls and marks the exchange being read and still loads older turns; a mode switch and
-// older-history pagination keep the reading line; Studio keeps its exchange; narrow, wide, dark and light; Voice, the microphone
-// and live calls are never used.
+// count; long and short prior replies, several proactive replies and a heading/list/code/table reply read in full; the stored
+// words are printed; a new reply leaves the earlier DOM nodes and their style untouched; a reader who scrolled back is not moved
+// by streaming and is offered Back to now; History scrolls and marks the exchange being read and still loads older turns;
+// older-history pagination keeps the reading line; Studio keeps its exchange; narrow, wide, dark and light; Voice, the
+// microphone and live calls are never used.
 // Screenshots: CHAT_SHOTS or ./chat-shots. Build first, then: npx electron scripts/check-chat-continuity.cjs
 const {run}=require("./chat-harness.cjs");
 
@@ -74,7 +74,7 @@ run({name:"chat-continuity",seed,firstId:1000,shots:process.env.CHAT_SHOTS,timeo
   live=h.rows;
   const ev=js=>wc.executeJavaScript(js);
   const shot=name=>h.shot(name);
-  const mode=name=>press(name==="manual"?"Manual":"Interactive",".jv-mode-switch");
+  const backOffered=()=>ev(`!!document.querySelector(".jv-syn-now")`);
   const reading=()=>h.reading(), pick=n=>h.pickExchange(n);
   const barGone=()=>ev(`(()=>{const c=document.querySelector(".jv-chat");return !c.querySelector(".jv-ic-nav")&&!/messages loaded|Previous exchange|Next exchange|Latest exchange/.test(c.querySelector(":scope > .jv-pagehead").textContent)&&!!c.querySelector('.jv-pagehead .jv-ic-tools [aria-label="History"]')})()`);
   const ids=()=>ev(`[...document.querySelectorAll(".jv-chatscroll [data-message]")].map(e=>e.dataset.message)`);
@@ -98,24 +98,20 @@ run({name:"chat-continuity",seed,firstId:1000,shots:process.env.CHAT_SHOTS,timeo
   // Scrolls only the transcript, as a wheel would; scrollIntoView would also move the page around it.
   const toMark=id=>ev(`(()=>{const s=document.querySelector(".jv-chatscroll"),m=s.querySelector('[data-exchange-start="${id}"]');s.style.scrollBehavior="auto";s.scrollTop+=m.getBoundingClientRect().top-s.getBoundingClientRect().top-24;})()`);
 
-  await h.openChat("manual");
+  await h.openChat();
   await h.stubMicrophone();
-  await expect("Manual loads the newest page and offers Earlier messages",async()=>({n:(await ids()).length,more:await ev(`[...document.querySelectorAll(".jv-chatscroll button")].some(b=>/Earlier messages/.test(b.textContent))`)}),s=>s.n>=2&&s.n<PAGE&&s.more);
 
-  // Interactive: one transcript with every loaded turn, never a preview.
-  await mode("interactive");
-  await expect("Interactive mounts every loaded turn as a full message",async()=>(await ids()).length,n=>n===PAGE);
+  // One transcript with every loaded turn, never a preview.
+  await expect("Chat mounts every loaded turn as a full message",async()=>(await ids()).length,n=>n===PAGE);
   await expect("there are no earlier-turn previews, no Open exchange, no Show more and no cue",()=>ev(`({previews:document.querySelectorAll("[class*='jv-ic-earlier'],[data-prior-exchange],.jv-ic-cue").length,open:/Open exchange|Show more/.test(document.querySelector(".jv-chatscroll").textContent)})`),s=>s.previews===0&&!s.open);
-  await expect("the newest exchange rests at the top of the reading area",async()=>(await marks()).at(-1).top,t=>t>=0&&t<=40);
+  // As drawn, the conversation is anchored at the newest words, just above the composer.
+  const atEnd=async()=>{const s=await pos();return s.max-s.top<=1;};
+  await expect("the newest exchange rests at the end, above the composer",async()=>({end:await atEnd(),clear:await ev(`document.querySelector(".jv-thread").lastElementChild.getBoundingClientRect().bottom<=document.querySelector(".jv-chat .jv-dock").getBoundingClientRect().top`)}),s=>s.end&&s.clear);
   await shot("01-interactive-wide-dark-rest");
 
-  // Full prose, identical to Manual, with the Markdown hierarchy kept.
-  const interactiveLayout=await layout();
-  await mode("manual");await sleep(500);
-  const manualLayout=await layout();
-  await mode("interactive");await sleep(500);
+  // Full prose, with the Markdown hierarchy kept.
   const squash=t=>t.replace(/\s+/g,"");
-  await expect("Interactive prints exactly the words Manual prints for every loaded message",async()=>Object.keys(manualLayout).every(id=>interactiveLayout[id]&&squash(interactiveLayout[id].text)===squash(manualLayout[id].text)),v=>v===true);
+  await expect("plain messages print exactly the stored words",async()=>{const l=await layout();return seed.filter(r=>l[r.id]&&!/[#`\[\]]|\n- /.test(r.text)&&!r.blocks).filter(r=>squash(l[r.id].text).replace(/^You:/,"")!==squash(r.text)).map(r=>r.id);},wrong=>wrong.length===0);
   await expect("every loaded turn is fully readable: none is faded and every reply has one size and one width",async()=>{
     const l=Object.values(await layout()),replies=l.filter(x=>!x.user);
     return {faded:l.filter(x=>x.alpha<0.99).length,sizes:new Set(replies.map(x=>x.font)).size,widths:new Set(replies.map(x=>x.width)).size};
@@ -138,7 +134,7 @@ run({name:"chat-continuity",seed,firstId:1000,shots:process.env.CHAT_SHOTS,timeo
   await pick(3);
   await expect("History reaches the agenda exchange, still the same transcript",async()=>({c:await reading(),ids:(await ids()).length,stamped:(await stamped()).length}),s=>s.c===(total-3)+" of "+total&&s.ids===PAGE&&s.stamped===PAGE,8000);
   await pick(0);
-  await expect("the newest History entry returns to the newest reply",async()=>({c:await reading(),rest:(await marks()).at(-1).top}),s=>s.c===total+" of "+total&&s.rest<=40,8000);
+  await expect("the newest History entry returns to the newest reply",async()=>({c:await reading(),end:await atEnd()}),s=>s.c===total+" of "+total&&s.end,8000);
 
   // History: the only compact previews. A jump scrolls, and nothing in the transcript changes.
   await press("History",".jv-ic-tools");
@@ -198,21 +194,14 @@ run({name:"chat-continuity",seed,firstId:1000,shots:process.env.CHAT_SHOTS,timeo
   const reply2=h.make("jarvis","Only that the ferry desk closes at 20:00.");
   h.rows.push(reply2);h.send("done",reply2);h.close();
   await sleep(600);
-  await expect("after the reply arrives the line is where it was and Jump to latest is offered",async()=>({line:await lineOf(readingId),jump:await ev(`!!document.querySelector(".jv-chat__jump")`)}),s=>near(s.line,lineBefore,3)&&s.jump);
-  await ev(`document.querySelector(".jv-chat__jump").click()`);
-  await expect("Jump to latest returns to the newest exchange",async()=>({c:await reading(),total,m:(await marks()).at(-1).top,h:(await pos()).h}),s=>{const [a,b]=s.c.split(" of ").map(Number);return a===b&&b>=s.total+2&&s.m>=0&&s.m<s.h;},8000);
+  await expect("after the reply arrives the line is where it was and Back to now is offered",async()=>({line:await lineOf(readingId),back:await backOffered()}),s=>near(s.line,lineBefore,3)&&s.back);
+  await ev(`document.querySelector(".jv-syn-now").click()`);
+  await expect("Back to now returns to the newest exchange",async()=>({c:await reading(),total,m:(await marks()).at(-1).top,h:(await pos()).h}),s=>{const [a,b]=s.c.split(" of ").map(Number);return a===b&&b>=s.total+2&&s.m>=0&&s.m<s.h;},8000);
 
-  // Mode switch from a scrolled position keeps the reading line, both ways.
   await toMark("210");await sleep(600);
-  const anchorId=await firstSeen();
-  const lineA=await lineOf(anchorId);
-  await mode("manual");await sleep(700);
-  await expect("Manual keeps the reading line",async()=>({line:await lineOf(anchorId),was:lineA}),s=>near(s.line,s.was,6));
-  await mode("interactive");await sleep(700);
-  await expect("Interactive returns to the same reading line",async()=>({line:await lineOf(anchorId),was:lineA}),s=>near(s.line,s.was,6));
   await expect("History marks the exchange being read, not the newest",reading,c=>/^\d+ of /.test(c)&&c!==(total+2)+" of "+(total+2));
 
-  // Search jumps scroll the transcript and nothing around it: the page header stays, the match is in view and the line survives a mode switch.
+  // Search jumps scroll the transcript and nothing around it: the page header stays and the match is in view.
   const chrome=()=>ev(`(()=>{const s=document.querySelector(".jv-chatscroll"),h=document.querySelector(".jv-chat > .jv-pagehead").getBoundingClientRect();let up=0;for(let n=s.parentElement;n;n=n.parentElement)up+=n.scrollTop;return {head:h.top>=0&&h.bottom>0,up,page:document.scrollingElement.scrollTop}})()`);
   const search=async(needle,label)=>{
     await ev(`(()=>{const f=document.querySelector(".jv-chatsearch input");f.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(f,${JSON.stringify(needle)});f.dispatchEvent(new Event("input",{bubbles:true}))})()`);
@@ -223,28 +212,26 @@ run({name:"chat-continuity",seed,firstId:1000,shots:process.env.CHAT_SHOTS,timeo
   };
   const inScroller=id=>ev(`(()=>{const s=document.querySelector(".jv-chatscroll"),e=s.querySelector('[data-message="${id}"]');if(!e)return null;const r=e.getBoundingClientRect(),t=s.getBoundingClientRect();return {top:Math.round(r.top-t.top),bottom:Math.round(r.bottom-t.top),h:s.clientHeight}})()`);
   await pick(0);await sleep(600);
-  await search("dentist","Interactive");
-  await expect("a search jump in Interactive keeps the page header and shows the match inside the transcript",async()=>({c:await chrome(),at:await inScroller("211")}),s=>s.c.head&&s.c.up===0&&s.c.page===0&&s.at&&s.at.top>=0&&s.at.top<s.at.h-40,8000);
+  await search("dentist","Chat");
+  await expect("a search jump keeps the page header and shows the match inside the transcript",async()=>({c:await chrome(),at:await inScroller("211")}),s=>s.c.head&&s.c.up===0&&s.c.page===0&&s.at&&s.at.top>=0&&s.at.top<s.at.h-40,8000);
   await expect("History marks the exchange the match belongs to",async()=>({c:await reading(),want:(await marks()).findIndex(m=>m.id==="210")+1}),s=>/^(\d+) of /.test(s.c)&&Number(s.c.split(" of ")[0])===s.want);
   await shot("15-interactive-wide-dark-search-jump");
-  await mode("manual");await sleep(700);
-  await expect("the match stays in view when Manual takes over",async()=>({at:await inScroller("211"),c:await chrome()}),s=>s.at&&s.at.top>=0&&s.at.top<s.at.h-40&&s.c.head&&s.c.up===0);
-  await mode("interactive");await sleep(700);
-  await expect("and again when Interactive returns",async()=>({at:await inScroller("211"),c:await chrome()}),s=>s.at&&s.at.top>=0&&s.at.top<s.at.h-40&&s.c.head&&s.c.up===0);
-  // Manual-origin reading position: scrolled somewhere unaligned in Manual, carried to Interactive and back.
-  await mode("manual");await sleep(700);
-  const manualMax=(await pos()).max;
-  await scroll(Math.round(manualMax*0.45));await sleep(700);
-  const manualId=await firstSeen(), manualLine=await lineOf(manualId);
-  await expect("Manual is mid-thread, not following",()=>ev(`!!document.querySelector(".jv-chat__jump")`),v=>v===true);
-  await mode("interactive");await sleep(900);
-  await expect("Interactive lands on the line Manual was reading and is not at the newest exchange",async()=>({line:await lineOf(manualId),c:await reading(),jump:await ev(`!!document.querySelector(".jv-chat__jump")`)}),s=>near(s.line,manualLine,6)&&s.jump&&Number(s.c.split(" of ")[0])<Number(s.c.split(" of ")[1]),8000);
-  await mode("manual");await sleep(900);
-  await expect("Manual returns to that line",async()=>({line:await lineOf(manualId)}),s=>near(s.line,manualLine,6));
-  await search("Thanks","Manual");
-  await expect("Manual search jump also scrolls only the transcript",async()=>({c:await chrome(),at:await inScroller("230")}),s=>s.c.head&&s.c.up===0&&s.c.page===0&&s.at&&s.at.top>=0&&s.at.top<s.at.h-20,10000);
-  await mode("interactive");await sleep(700);
-  await pick(0);await sleep(500);
+  // A reading position scrolled somewhere unaligned is not following and offers the way back.
+  const width=()=>ev(`document.querySelector(".jv-chatscroll").clientWidth`);
+  await pick(0);
+  await expect("a jump to the newest turn follows again",backOffered,back=>!back,8000);
+  const followingWidth=await width();
+  await scroll(Math.round((await pos()).max*0.45));await sleep(700);
+  await expect("mid-thread offers Back to now and is not at the newest exchange",async()=>({back:await backOffered(),c:await reading(),p:await pos()}),s=>s.back&&Number(s.c.split(" of ")[0])<Number(s.c.split(" of ")[1]),8000);
+  await expect("reading back does not re-wrap the transcript",width,w=>w===followingWidth,2000);
+  await search("Thanks","Mid-thread");
+  await expect("a search jump from mid-thread also scrolls only the transcript",async()=>({c:await chrome(),at:await inScroller("230")}),s=>s.c.head&&s.c.up===0&&s.c.page===0&&s.at&&s.at.top>=0&&s.at.top<s.at.h-20,10000);
+  // A History jump released before the layout observer has measured a new width still lands.
+  await ev(`(async()=>{document.querySelector('.jv-ic-tools [aria-label="History"]').click();await new Promise(r=>setTimeout(r,60));
+    const s=document.querySelector(".jv-chatscroll");document.querySelector(".jv-ic-history__list button").click();
+    s.style.marginRight="240px";s.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true}));})()`);
+  await expect("a History jump survives a width change it has not measured yet",async()=>({back:await backOffered(),p:await pos()}),s=>!s.back&&s.p.max-s.p.top<4,8000);
+  await ev(`document.querySelector(".jv-chatscroll").style.marginRight=""`);await sleep(500);
 
   // Older history joins the transcript above the reader without moving them, from History and by scrolling up.
   const beforeMore=(await ids()).length;
@@ -271,9 +258,9 @@ run({name:"chat-continuity",seed,firstId:1000,shots:process.env.CHAT_SHOTS,timeo
   },s=>s.inView>=3&&s.faded===0,8000);
   await shot("16-interactive-wide-dark-several-exchanges");
   await h.resize(1360,940);await sleep(500);
-  await pick(0);await sleep(500);
 
-  // Narrow and light, same transcript.
+  // Narrow and light, same transcript. The resize lands while the History jump is still settling.
+  await pick(0);
   await h.resize(760,900);
   await expect("narrow: nothing overflows and the newest exchange is in view",async()=>({m:(await marks()).at(-1).top,h:(await pos()).h,overflow:await ev(`document.querySelector(".jv-chatscroll").scrollWidth>document.querySelector(".jv-chatscroll").clientWidth+1`)}),s=>s.m>=0&&s.m<s.h&&!s.overflow,8000);
   await shot("08-interactive-narrow-dark");
@@ -284,18 +271,14 @@ run({name:"chat-continuity",seed,firstId:1000,shots:process.env.CHAT_SHOTS,timeo
   await shot("09-interactive-narrow-dark-previous");
   await h.resize(1360,940);
   await p("theme","light");await sleep(600);
-  await ev(`document.querySelector(".jv-chat__jump")?.click()`);await sleep(500);
+  await ev(`document.querySelector(".jv-syn-now")?.click()`);await sleep(500);
   await shot("10-interactive-wide-light");
   await toMark("240");await sleep(700);
   await shot("11-interactive-wide-light-report");
   await h.resize(760,900);await sleep(300);
   await shot("12-interactive-narrow-light");
-  await mode("manual");await sleep(500);
-  await shot("13-manual-narrow-light");
   await h.resize(1360,940);
-  await shot("14-manual-wide-light");
   await p("theme","dark");
-  await mode("interactive");
 
   await expect("Voice, the microphone and live calls were never used",async()=>({mic:await p("mic"),start:calls.start,voice:await p("voice")}),s=>s.mic===0&&s.start===0&&!s.voice);
 });

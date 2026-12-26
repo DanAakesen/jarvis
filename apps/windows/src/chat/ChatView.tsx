@@ -5,7 +5,7 @@ import { ReplyHeading, ReplyContent } from "./ReplyContent";
 import { MarkdownText } from "../ui/MarkdownText";
 import { ChatReading, ChatResultSlot, type Reading } from "./ChatResultSlot";
 import { openedUnverified, placeTools, type ActivityMessage } from "./ToolActivity";
-import { lazy, Suspense, type UIEvent, useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type UIEvent, useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowUp, ArrowDown, ClosedCaptioning,
@@ -16,7 +16,7 @@ import {
   ArrowsOutSimple,
   X,
   ArrowCounterClockwise, ChatCircle, CalendarCheck, Lightbulb, ListChecks, ClockCounterClockwise, Quotes,
-  Sparkle, SquaresFour, Info,
+  SquaresFour, Info,
 } from "@phosphor-icons/react";
 import { ChatOrbStage } from "../orb/ChatOrbStage";
 import { JarvisOrb } from "../orb/JarvisOrb";
@@ -24,20 +24,23 @@ import { replyNotice } from "../../shared/chat.mjs";
 import type { PreviewChat } from "./usePreviewChat";
 import { ChatComposer } from "./ChatComposer";
 import { CallBand, CallControls } from "./CallComposer";
-import { LiveStopButtons, LiveWork } from "./LiveControls";
+import { LiveStopButtons, LiveWork, liveWorkKeys } from "./LiveControls";
 import { Button, IconButton } from "../design/Buttons";
 import { ChatSearch } from "./ChatSearch";
-import { HorizonField } from "./HorizonField";
 import { exchangeAtLine, exchangeScrollTop, groupExchanges } from "./chat-exchanges";
 import { InsightsTimeline } from "./InsightsTimeline";
 import { resolveTurnInsights, type InsightEntry } from "./chat-insights";
 import { ManualActivity } from "./ManualActivity";
-import type { ChatMode } from "./chat-mode";
 import type { PanelTabs } from "./usePanelTabs";
 import type { WorkspaceDisplay } from "./useWorkspaceDisplay";
+import { SynapseDivider, SynapseOrb, SynapseSources, useSynapseLayout } from "./Synapse";
+import { ResultIcon, SynapseActions, useResultOpen } from "./SynapseActions";
+import { SynapseWires } from "./SynapseWires";
+import { leavingResults, synapseFrame, turnOf, turnSteps } from "./synapse-model";
 import "../design/chat.css";
 import "../design/interactive-chat.css";
 import "../design/horizon-chat.css";
+import "../design/synapse.css";
 import { setVoiceCaptions, useVoiceCaptions } from "../ui/device-preferences";
 import { LiveIcon, liveKind } from "../design/LiveIcon";
 import type { GeneratedView } from "@jarvis/contracts";
@@ -51,10 +54,12 @@ const starters=[
   [ClockCounterClockwise,"Catch me up","Catch me up on what changed since yesterday"],
 ] as const;
 const greeting=()=>{const hour=new Date().getHours();return hour<5?"Still up?":hour<12?"Good morning":hour<18?"Good afternoon":"Good evening";};
-/** Room kept above an exchange when Interactive Chat scrolls to it, and how far below the top edge the reading line sits. */
+/** Room kept above an exchange when the conversation scrolls to it, and how far below the top edge the reading line sits. */
 const READING_LEAD=24, READING_LINE=READING_LEAD+40;
-/** How near the resting place or the end counts as still following the newest turn. */
+/** How near the end counts as still following the newest turn. */
 const FOLLOW_SLACK=60;
+/** How long a result counts as just drawn, when a spoken question is saved after it. */
+const SPOKEN_RESULT_MS=4000;
 /** Where a node starts inside the scrolled content. */
 const offsetIn=(scroller:HTMLElement,node:HTMLElement)=>node.getBoundingClientRect().top-scroller.getBoundingClientRect().top+scroller.scrollTop;
 
@@ -97,7 +102,7 @@ export function ChatView({
   reduced,
   full = false,
   beside, backgroundMotion, openResult, onNote, account, replyTarget, clearTarget, openReminder, jump, onExpand,
-  chatMode = "manual", setChatMode, panelTabs, workspace,
+  panelTabs, workspace,
 }: {
   beside?: { context: string; expand: () => void; close: () => void };
   /** The widget only: carries the voice session over to the full window. */
@@ -113,18 +118,38 @@ export function ChatView({
   openResult:(id:string,view:GeneratedView,trusted?:boolean,version?:number)=>void;
   onNote:(path:string,directory:string)=>void;
   account:string|null;
-  chatMode?: ChatMode;
-  setChatMode?: (mode: ChatMode) => void;
   panelTabs?: PanelTabs;
   workspace?: WorkspaceDisplay;
 }) {
   const { state, dispatch, busy, turnBusy } = chat;
-  const fullChat = full && !beside;
-  const interactive = fullChat && chatMode === "interactive";
-  const interactiveBrowserOpen = interactive && !!workspace?.display.panelOpen && !!panelTabs;
-  // The live result panels on screen: the tabs the open panel shows, and only the result ones. Nothing is guessed from titles or dates.
-  const shownPanel = !!workspace?.display.panelOpen && panelTabs ? [panelTabs.first, panelTabs.second].filter((id): id is string => !!id && id.startsWith("result:")) : [];
-  const visibleResults = useMemo(() => new Map(shownPanel.map(id => [id.slice("result:".length), {}] as const)), [shownPanel.join("\n")]);
+  // Chat in the full window is one layout: the sources, the conversation around the orb and the actions. Beside a page
+  // and in the widget it is the conversation alone.
+  const synapse = full && !beside;
+  const browserOpen = synapse && !!workspace?.display.panelOpen && !!panelTabs;
+  const columnsShown = synapse && !browserOpen;
+  const frame = useRef<HTMLDivElement>(null);
+  const layout = useSynapseLayout(frame, synapse);
+  const narrow = columnsShown && layout.columns.narrow;
+  const [drawer,setDrawer]=useState<"sources"|"actions"|null>(null);
+  useEffect(()=>{if(!narrow)setDrawer(null);},[narrow]);
+  // Studio keeps the exchange it was opened on, so reading on never changes which results leave the transcript.
+  const [studioId,setStudioId]=useState<string|null>(null);
+  // Commit interactive controls first. React can yield while preparing the history without delaying the opening gesture.
+  const ready=useDeferredValue(true,false);
+  const threadMessages: typeof state.messages = useMemo(()=>conversationRows(state.messages),[state.messages]);
+  // The conversation is one scrolling transcript of every loaded turn. Exchanges only give it scroll anchors for navigation.
+  const exchanges=useMemo(()=>groupExchanges<(typeof threadMessages)[number]>(threadMessages),[threadMessages]);
+  // Visual results that Studio can show in place of the actions. A card that is the whole reply stays in the reply.
+  const withResults=(group?:(typeof exchanges)[number])=>group?group.replies.filter(m=>Array.isArray(m.blocks)&&m.blocks.length>0&&!repeatsCardTitle(m)):[];
+  const studioReplies=synapse?withResults(exchanges.find(group=>group.id===studioId)):[];
+  const studio=studioReplies.length>0&&!browserOpen;
+  const actionsShown = columnsShown && !studio && (!narrow || drawer === "actions");
+  const resultOpen = useResultOpen(workspace?.display.front ?? null, workspace?.display.focusRevision);
+  // The live result panels on screen: the ones open in the actions column, or the tabs the open browser shows. Nothing is guessed from titles or dates.
+  const shownPanel = columnsShown
+    ? actionsShown ? (workspace?.display.windows ?? []).filter(window => !window.minimised && resultOpen.isOpen(window.id)).map(window => window.id) : []
+    : !!workspace?.display.panelOpen && panelTabs ? [panelTabs.first, panelTabs.second].filter((id): id is string => !!id && id.startsWith("result:")).map(id => id.slice("result:".length)) : [];
+  const visibleResults = useMemo(() => new Map(shownPanel.map(id => [id, {}] as const)), [shownPanel.join("\n")]);
   // An archived Voice document is hidden only while its live view is drawn and confirmed in this account's panel, by delivery id, artifact and revision.
   const deliveredResults = useMemo(() => {
     const claims = new Map<string, { artifactId: string; version: number }>();
@@ -136,27 +161,58 @@ export function ChatView({
     }
     return claims;
   }, [workspace?.display.windows, workspace?.shown, account]);
-  const voiceInline = interactive && state.voice;
-  const voiceDocked = full && !interactive && state.voice;
+  const voiceInline = synapse && state.voice;
+  const voiceDocked = full && !synapse && state.voice;
+  // What the actions column holds follows the conversation: a result brought forward takes Studio's place.
+  const focused = useRef(workspace?.display.focusRevision);
+  useEffect(() => {
+    const revision = workspace?.display.focusRevision;
+    if (focused.current === revision) return;
+    focused.current = revision;
+    setStudioId(null);
+    if (narrow) setDrawer("actions");
+  }, [workspace?.display.focusRevision]);
+  // When each result was first drawn here, so a new question can tell the earlier turn's from its own.
+  const drawn = useRef(new Map<string,{view:unknown;at:number}>());
+  useLayoutEffect(() => {
+    const now = Date.now();
+    for (const result of workspace?.display.windows ?? []) {
+      const known = drawn.current.get(result.id);
+      if (!known || known.view !== result.view) drawn.current.set(result.id, { view: result.view, at: now });
+    }
+  }, [workspace?.display.windows]);
+  // A new question moves the earlier results into the header chips and starts collecting the new turn's own.
+  let latestUser: (typeof state.messages)[number] | undefined;
+  for (let at = state.messages.length - 1; at >= 0 && !latestUser; at--) if (state.messages[at].role === "user") latestUser = state.messages[at];
+  const seenUser = useRef(latestUser?.id);
+  const turned = useRef(false);
+  const [turnResults,setTurnResults]=useState<ReadonlySet<string>>(()=>new Set());
+  useEffect(() => {
+    if (!state.messages.length) { seenUser.current = undefined; return; }
+    const id = latestUser?.id, previous = seenUser.current;
+    if (!id || id === previous) return;
+    seenUser.current = id;
+    if (previous === undefined && latestUser?.historical) return;
+    const now = Date.now();
+    turned.current = true;
+    if (!synapse || !workspace) return;
+    const times = new Map(Array.from(drawn.current, ([key, value]) => [key, value.at]));
+    leavingResults(workspace.display.windows, times, { spoken: state.voice, now }).forEach(result => workspace.minimise(result));
+    setTurnResults(new Set(state.voice ? workspace.display.windows.filter(result => now - (times.get(result.id) ?? 0) < SPOKEN_RESULT_MS).map(result => result.id) : []));
+  }, [latestUser?.id, state.messages.length]);
+  useEffect(() => {
+    const fresh = (workspace?.display.windows ?? []).filter(result => turned.current && (drawn.current.get(result.id)?.at ?? 0) >= Date.now() - 500);
+    if (fresh.length) setTurnResults(current => fresh.every(result => current.has(result.id)) ? current : new Set([...current, ...fresh.map(result => result.id)]));
+  }, [workspace?.display.windows]);
   const [quoteSelection, setQuoteSelection] = useState<{ text: string; top: number; left: number } | null>(null);
-  const threadMessages: typeof state.messages = useMemo(()=>conversationRows(state.messages),[state.messages]);
-  // Interactive Chat is one scrolling transcript of every loaded turn. Exchanges only give it scroll anchors for navigation.
-  const exchanges=useMemo(()=>groupExchanges<(typeof threadMessages)[number]>(threadMessages),[threadMessages]);
   // The exchange being read, measured from the scroll position. -1 until the first measurement means the newest.
   const [readIndex,setReadIndex]=useState(-1);
   const currentIndex=exchanges.length?Math.min(readIndex<0?exchanges.length-1:readIndex,exchanges.length-1):-1;
-  // Studio keeps the exchange it was opened on, so reading on never changes which results leave the transcript.
-  const [studioId,setStudioId]=useState<string|null>(null);
   const [historyOpen,setHistoryOpen]=useState(false);
   // A navigation scroll owns the position until it ends, the reader takes over or the timer runs out.
-  const navLock=useRef<{timer:number}|null>(null);
-  // Where a following reader rests: the start of the newest exchange (Interactive) or the end of the thread.
-  const pin=useRef<"rest"|"bottom">("rest");
+  const navLock=useRef<{timer:number;returning?:boolean;resized?:boolean;again?:()=>void}|null>(null);
   const dock=useVoiceDock(voiceDocked);
   const results=useContext(ChatResultSlot);
-  // Commit interactive controls first. React can yield while preparing
-  // the history and ambient canvas without delaying the opening gesture.
-  const ready=useDeferredValue(true,false);
   // The widget opens on the last two turns and adds the rest of the recent tail once its opening has settled.
   const [settled,setSettled]=useState(!!full||reduced);
   useEffect(()=>{
@@ -207,61 +263,47 @@ export function ChatView({
   const indexOf=(id:string|null|undefined)=>id?threadMessages.findIndex((m:ActivityMessage)=>m.id===id):-1;
   const first=indexOf(firstId), target=indexOf(replyTarget), readingRow=indexOf(reading.id);
   // Open on eight recent turns plus any live conversation. Prepend older history as the reader scrolls up.
-  // Interactive Chat mounts every loaded turn, and the row it was reading stays mounted when Manual takes over.
   const liveStart=full?threadMessages.findIndex((m:ActivityMessage)=>!m.historical):-1;
   const recent=threadMessages.length-(settled||full||reduced?8:2);
-  const start=interactive||firstId==="all"?0:Math.max(0,Math.min(
+  // The full Chat mounts every loaded turn: they fade under the orb and come back on the way up.
+  const start=synapse||firstId==="all"?0:Math.max(0,Math.min(
     first>=0?first:recent,liveStart>=0?liveStart:Infinity,target>=0?target-2:Infinity,readingRow>=0?readingRow-2:Infinity));
   function earlier(){
     const row=messages.current?.querySelector("[data-message]");
     if(row)anchor.current={row,top:row.getBoundingClientRect().top};
     setFollow(false);
     if(start>0)setFirstId(threadMessages[Math.max(0,start-10)].id);
-    else {if(!interactive)setFirstId("all");void chat.more?.();}
+    else {if(!synapse)setFirstId("all");void chat.more?.();}
   }
   const maxTop=(el:HTMLElement)=>Math.max(0,el.scrollHeight-el.clientHeight);
-  // Interactive Chat rests a following reader on the start of the newest exchange, never past the end of the thread.
-  const restTop=(el:HTMLElement)=>{
-    if(!interactive)return maxTop(el);
-    const marks=el.querySelectorAll<HTMLElement>("[data-exchange-start]");
-    const mark=marks[marks.length-1];
-    return mark?exchangeScrollTop(maxTop(el),offsetIn(el,mark),READING_LEAD):maxTop(el);
-  };
-  const followTop=(el:HTMLElement)=>pin.current==="bottom"?maxTop(el):restTop(el);
-  // A scroll event that moved nothing (the layout changed under the reader) or follows a mode switch is not the reader leaving. The layout observer re-places the view.
-  const settling=useRef(false);
+  // A scroll event that moved nothing (the layout changed under the reader) is not the reader leaving. The layout observer re-places the view.
   const lastTop=useRef<number|null>(null);
-  const place=(el:HTMLElement)=>{el.scrollTop=followTop(el);lastTop.current=el.scrollTop;};
+  const place=(el:HTMLElement)=>{el.scrollTop=maxTop(el);lastTop.current=el.scrollTop;};
   const syncRead=(el:HTMLElement)=>{
-    if(!interactive||navLock.current)return;
+    if(!synapse||navLock.current)return;
     const marks=el.querySelectorAll<HTMLElement>("[data-exchange-start]");
     if(!marks.length)return;
     const at=exchangeAtLine(Array.from(marks,mark=>offsetIn(el,mark)),el.scrollTop,READING_LINE,el.clientHeight,maxTop(el));
     setReadIndex(current=>current===at?current:at);
   };
   const releaseNav=()=>{
-    if(!navLock.current)return;
-    clearTimeout(navLock.current.timer);
+    const lock=navLock.current;
+    if(!lock)return;
+    clearTimeout(lock.timer);
     navLock.current=null;
     const el=messages.current;
     if(!el)return;
+    // A width change drops the jump part way, so it is applied again, even if the layout observer has not seen it yet.
+    const resized=lock.resized||(!!measured.current&&measured.current!==el.clientWidth);
+    measured.current=el.clientWidth;
+    if(resized)lock.again?lock.again():place(el);
+    // Content that arrived while returning to the newest turn is still followed.
+    else if(lock.returning&&maxTop(el)-el.scrollTop<FOLLOW_SLACK)place(el);
     syncRead(el);
     if(el.scrollTop<90&&(start>0||chat.more)&&!anchor.current&&!follow)earlier();
   };
   const releaseNavLater=useRef(releaseNav);
   releaseNavLater.current=releaseNav;
-  // A reader leaving Interactive Chat from the start of the newest exchange stays where they are instead of jumping to the end.
-  const wasInteractive=useRef(interactive);
-  const releaseRest=useRef(false);
-  useLayoutEffect(()=>{
-    if(wasInteractive.current&&!interactive&&follow&&pin.current==="rest"&&reading.id)releaseRest.current=true;
-    else if(!wasInteractive.current&&interactive&&follow)pin.current="rest";
-    wasInteractive.current=interactive;
-    settling.current=true;
-    let frames=0;
-    let frame=requestAnimationFrame(function tick(){frame=requestAnimationFrame(frames++<3?tick:()=>{settling.current=false;});});
-    return ()=>cancelAnimationFrame(frame);
-  },[interactive]);
   useEffect(()=>()=>{if(navLock.current)clearTimeout(navLock.current.timer);},[]);
   useLayoutEffect(()=>{
     const element=messages.current;
@@ -270,17 +312,17 @@ export function ChatView({
     if(saved && saved.row!==element.querySelector("[data-message]")){
       element.scrollTop+=saved.row.getBoundingClientRect().top-saved.top;
       anchor.current=null;
-    }else if(follow&&!navLock.current&&!releaseRest.current){
+    }else if(follow&&!navLock.current){
       const frame=requestAnimationFrame(()=>{place(element);syncRead(element);});
       return ()=>cancelAnimationFrame(frame);
     }
-  },[threadMessages,state.phase,state.voice,full&&dock.mode!=="expanded"&&state.transcript,chat.tools,chat.voiceWork,follow,start,ready,interactive,interactiveBrowserOpen]);
+  },[threadMessages,state.phase,state.voice,full&&dock.mode!=="expanded"&&state.transcript,chat.tools,chat.voiceWork,follow,start,ready,synapse,browserOpen]);
   useLayoutEffect(()=>{
     const element=messages.current;
     if(!element||!replyTarget||(!full&&state.voice))return;
     const row=element.querySelector<HTMLElement>('[data-message="'+CSS.escape(replyTarget)+'"]');
     if(!row)return;
-    if(!interactive)setFirstId(threadMessages[start]?.id??null);
+    if(!synapse)setFirstId(threadMessages[start]?.id??null);
     setFollow(false);
     row.focus({preventScroll:true});
     // Scroll the transcript itself: scrollIntoView would also move the page and take the header away.
@@ -288,7 +330,7 @@ export function ChatView({
     element.scrollTop=Math.max(0,Math.min(maxTop(element),rowTop-READING_LEAD));
     lastTop.current=element.scrollTop;
     rememberLine(element);
-    if(!interactive)reading.first=threadMessages[start]?.id;
+    if(!synapse)reading.first=threadMessages[start]?.id;
     syncRead(element);
     if(!reduced)row.animate([{opacity:0.5},{opacity:1}],{duration:350});
     clearTarget(null);
@@ -297,11 +339,10 @@ export function ChatView({
     const element=messages.current;
     if(!element||(!full&&state.voice)||replyTarget||!ready)return;
     const position=()=>{
+      const resized=!!measured.current&&measured.current!==element.clientWidth;
       measured.current=element.clientWidth;
-      if(navLock.current)return;
-      if(releaseRest.current){releaseRest.current=false;setFollow(false);}
-      else if(follow){
-        if(!interactive)pin.current="bottom";
+      if(navLock.current){if(resized)navLock.current.resized=true;return;}
+      if(follow){
         place(element);
         syncRead(element);
         return;
@@ -318,15 +359,21 @@ export function ChatView({
     const thread=element.querySelector(".jv-thread");
     if(thread)resize.observe(thread);
     return ()=>resize.disconnect();
-  },[follow,state.voice,replyTarget,threadMessages.at(-1)?.id,ready,interactive,interactiveBrowserOpen]);
+  },[follow,state.voice,replyTarget,threadMessages.at(-1)?.id,ready,synapse,browserOpen]);
   const latest=(scroll=true)=>{
     anchor.current=null;
     reading.id=undefined;
     reading.first=undefined;
-    pin.current=interactive?"rest":"bottom";
     if(navLock.current){clearTimeout(navLock.current.timer);navLock.current=null;}
     setFollow(true);
     if(scroll&&messages.current)place(messages.current);
+  };
+  const backToNow=()=>{
+    const el=messages.current;
+    if(!el||reduced||maxTop(el)-el.scrollTop>el.clientHeight*3){latest();return;}
+    latest(false);
+    navLock.current={timer:window.setTimeout(()=>releaseNavLater.current(),1600),returning:true};
+    el.scrollTo({top:maxTop(el),behavior:"smooth"});
   };
   useEffect(() => {
     if (!replyTarget && !state.voice && state.input === "typing")
@@ -336,30 +383,49 @@ export function ChatView({
     dispatch({ type: "voice", active: true });
     if (!busy) dispatch({ type: "capture", input: "voice" });
   };
+  // The orb sits behind the conversation, so a click on the empty space over it reaches it through the scroller.
+  const overOrb=(event:ReactMouseEvent|ReactPointerEvent)=>{
+    const target=event.target as HTMLElement;
+    if(!columnsShown||!follow||!target.matches(".jv-chatscroll, .jv-thread, .jv-turn, .jv-reply"))return false;
+    const box=frame.current?.querySelector(".jv-syn-orb__box")?.getBoundingClientRect();
+    return !!box&&Math.hypot(event.clientX-box.left-box.width/2,event.clientY-box.top-box.height/2)<box.width*.42;
+  };
+  const toggleCall=()=>{
+    if(chat.voiceStarting)return;
+    if(state.voice)dispatch({type:"voice",active:false});
+    else startVoice();
+  };
+  const pointOrb=(event:ReactPointerEvent<HTMLDivElement>)=>{
+    const element=event.currentTarget, over=overOrb(event);
+    if(element.hasAttribute("data-over-orb")===over)return;
+    element.toggleAttribute("data-over-orb",over);
+    element.title=over?state.voice?"End the call":"Call Jarvis":"";
+  };
   const scrolled=(event:UIEvent<HTMLDivElement>)=>{
     const el=event.currentTarget;
     if(!el.hasAttribute("data-scrolling"))el.setAttribute("data-scrolling","");
     clearTimeout(scrollFade.current);
     scrollFade.current=window.setTimeout(()=>el.removeAttribute("data-scrolling"),650);
-    if(navLock.current){clearTimeout(navLock.current.timer);navLock.current.timer=window.setTimeout(()=>releaseNavLater.current(),140);}
+    if(navLock.current){
+      clearTimeout(navLock.current.timer);
+      navLock.current.timer=window.setTimeout(()=>releaseNavLater.current(),140);
+      if(navLock.current.returning)return;
+    }
     if(measured.current && measured.current!==el.clientWidth)return;
     const moved=lastTop.current===null||Math.abs(el.scrollTop-lastTop.current)>=1;
     lastTop.current=el.scrollTop;
-    if(follow&&(settling.current||!moved)){syncRead(el);return;}
+    if(follow&&!moved){syncRead(el);return;}
     const bottom=maxTop(el)-el.scrollTop<FOLLOW_SLACK;
-    const rest=interactive&&Math.abs(el.scrollTop-restTop(el))<=FOLLOW_SLACK;
-    // Reading in either mode keeps one position, so switching mode or loading older turns lands on the same line.
+    // The line being read is remembered, so loading older turns or changing width lands on the same place.
     if(bottom){reading.id=undefined;reading.first=undefined;}
     else if(!anchor.current){
       rememberLine(el);
-      if(!interactive){
+      if(!synapse){
         reading.first=threadMessages[start]?.id;
         if(!firstId)setFirstId(reading.first??null);
       }
     }
-    if(rest)pin.current="rest";
-    else if(bottom)pin.current="bottom";
-    setFollow(bottom||rest);
+    setFollow(bottom);
     syncRead(el);
     if(!bottom&&!navLock.current&&el.scrollTop<90&&(start>0||chat.more)&&!anchor.current)earlier();
   };
@@ -384,9 +450,9 @@ export function ChatView({
     composer.current?.focus({preventScroll:true});
     return "";
   }
-  // Selection-to-quote in Interactive Chat: selecting text in a message offers a lightweight quote pill for the composer.
+  // Selection-to-quote: selecting text in a message offers a lightweight quote pill for the composer.
   useEffect(()=>{
-    if(!interactive||interactiveBrowserOpen){setQuoteSelection(null);return;}
+    if(!synapse||browserOpen){setQuoteSelection(null);return;}
     const readSelection=()=>{
       const sel=window.getSelection();
       const container=messages.current;
@@ -412,7 +478,7 @@ export function ChatView({
       document.removeEventListener("keyup",clearIfAway);
       document.removeEventListener("selectionchange",readSelection);
     };
-  },[interactive,interactiveBrowserOpen]);
+  },[synapse,browserOpen]);
   function quoteInComposer(excerpt:string){
     if((state.voice&&!full)||state.input==="dictation")return;
     const quoted="> "+excerpt.replace(/\n+/g,"\n> ");
@@ -433,31 +499,30 @@ export function ChatView({
   const lastUserRow=summaryGroup?.question;
   const latestCompactReply=summaryGroup?.replies.at(-1);
   const latestCompactGroup=latestCompactReply?placement.get(latestCompactReply.id)??(lastUserRow?placement.get(lastUserRow.id):undefined):lastUserRow?placement.get(lastUserRow.id):undefined;
-  // Visual results that Studio can show beside the reading column. A card that is the whole reply stays in the reply.
-  const withResults=(group?:(typeof exchanges)[number])=>group?group.replies.filter(m=>Array.isArray(m.blocks)&&m.blocks.length>0&&!repeatsCardTitle(m)):[];
-  const readReplies=interactive?withResults(exchanges[currentIndex]):[];
-  const studioReplies=interactive?withResults(exchanges.find(group=>group.id===studioId)):[];
-  const studio=studioReplies.length>0&&!interactiveBrowserOpen;
+  const readReplies=synapse?withResults(exchanges[currentIndex]):[];
   const latestCompactInsights=useMemo(
-    ()=>interactiveBrowserOpen?resolveTurnInsights(chat.insights,{userMessageId:lastUserRow?.id,replyMessageId:latestCompactReply?.id,group:latestCompactGroup,busy:turnBusy}):{items:[],active:false},
-    [interactiveBrowserOpen,chat.insights,lastUserRow?.id,latestCompactReply?.id,latestCompactGroup,turnBusy],
+    ()=>browserOpen?resolveTurnInsights(chat.insights,{userMessageId:lastUserRow?.id,replyMessageId:latestCompactReply?.id,group:latestCompactGroup,busy:turnBusy}):{items:[],active:false},
+    [browserOpen,chat.insights,lastUserRow?.id,latestCompactReply?.id,latestCompactGroup,turnBusy],
   );
+  // What the newest exchange did: seen here live, or recorded on its saved replies.
+  const current=columnsShown?turnSteps(chat.steps,exchanges.at(-1)?.messages.flatMap(message=>placement.get(message.id)?.calls??[])??[],turnOf(state.messages)):[];
+  const currentIds=new Set(current.map(step=>step.id));
   // The thread and composer of the Jarvis design system, in the full window and in the widget. The page header belongs to
   // the full window. Desktop Voice shares this thread.
-  // The empty conversation keeps a slot as tall as the composer, so the composer can rest in it whatever it holds.
-  const frame=useRef<HTMLDivElement>(null), hello=full&&ready&&!all.length&&!state.voice&&!interactiveBrowserOpen;
+  // The empty conversation beside a page keeps a slot as tall as the composer, so the composer can rest in it whatever it holds.
+  const hello=full&&!synapse&&ready&&!all.length&&!state.voice;
   useEffect(()=>{
     const root=frame.current, dock=root?.querySelector<HTMLElement>(":scope > .jv-dock");
-    if(!hello||!root||!dock)return;
+    if(!(hello||synapse)||!root||!dock)return;
     const fit=new ResizeObserver(()=>root.style.setProperty("--jv-dock-h",dock.offsetHeight+"px"));
     fit.observe(dock);
     return ()=>fit.disconnect();
-  },[hello]);
+  },[hello,synapse]);
   const contextLine=beside ? "["+beside.context.replace(/\s+/g," ").slice(0,320)+"]" : "";
   const withContext=state.draft ? state.draft+"\n\n"+contextLine : contextLine+"\n";
   const included=state.draft.split("\n").includes(contextLine);
   const jumpMessage=(id:string)=>{
-    if(interactiveBrowserOpen)workspace?.setPanel(false);
+    if(browserOpen)workspace?.setPanel(false);
     jump(id);
   };
   const exchangeLabel=(group:{question?:Row;replies:Row[]})=>(group.question?.text??group.replies[0]?.text??"").replace(/\s+/g," ").trim().slice(0,90)||"Message";
@@ -466,11 +531,12 @@ export function ChatView({
     const el=messages.current, group=exchanges[index];
     const mark=el&&group?el.querySelector<HTMLElement>('[data-exchange-start="'+CSS.escape(group.id)+'"]'):null;
     if(!el||!mark)return;
-    const top=index===exchanges.length-1?restTop(el):exchangeScrollTop(maxTop(el),offsetIn(el,mark),READING_LEAD);
+    const target=()=>index===exchanges.length-1?maxTop(el):exchangeScrollTop(maxTop(el),offsetIn(el,mark),READING_LEAD);
+    const top=target();
     const smooth=!reduced&&Math.abs(top-el.scrollTop)<el.clientHeight*3;
     anchor.current=null;
     if(navLock.current)clearTimeout(navLock.current.timer);
-    navLock.current={timer:window.setTimeout(()=>releaseNavLater.current(),smooth?1600:200)};
+    navLock.current={timer:window.setTimeout(()=>releaseNavLater.current(),smooth?1600:200),again:()=>{if(mark.isConnected)el.scrollTop=target();}};
     setReadIndex(index);
     el.scrollTo({top,behavior:smooth?"smooth":"auto"});
   };
@@ -482,7 +548,7 @@ export function ChatView({
     return ()=>document.removeEventListener("pointerdown",close);
   },[historyOpen]);
   // History and Studio sit in the page header so they take no height from the conversation.
-  const exchangeTools=interactive&&!interactiveBrowserOpen&&ready&&(exchanges.length>1||!!chat.more||readReplies.length>0||studio)?<div className="jv-ic-tools">
+  const exchangeTools=columnsShown&&ready&&(exchanges.length>1||!!chat.more||readReplies.length>0||studio)?<div className="jv-ic-tools">
     <div className="jv-ic-history" ref={historyRef} onKeyDown={event=>{if(event.key==="Escape"&&historyOpen){event.preventDefault();event.stopPropagation();setHistoryOpen(false);}}}>
       <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" aria-label="History" title="History" aria-expanded={historyOpen} aria-haspopup="dialog" onClick={()=>setHistoryOpen(open=>!open)}><ClockCounterClockwise size={14} aria-hidden="true"/><span>History</span></button>
       {historyOpen&&<div className="jv-ic-history__list" role="dialog" aria-label="Conversation history">
@@ -508,18 +574,26 @@ export function ChatView({
       <InlineResults nativeResults={account&&chat.live?message.nativeResults:undefined} visible={visibleResults} delivered={deliveredResults} blocks={message.blocks!} open={openResult} onNote={onNote} account={account}/>
     </Suspense>)}</div>
   </aside>:null;
+  // Tool rows the actions column shows are not repeated in the conversation beside it.
+  const actionsColumn=columnsShown&&!narrow&&!studio;
+  const threadItems=(items:InsightEntry[])=>actionsColumn?items.filter(item=>item.kind!=="tool"||!item.toolId||!currentIds.has(item.toolId)):items;
+  const minimised=columnsShown?(workspace?.display.windows??[]).filter(result=>result.minimised):[];
+  // Results drawn for the newest question stay reachable from its reply. Those opened from the transcript already sit in it.
+  const chips=synapse?(workspace?.display.windows??[]).filter(result=>turnResults.has(result.id)&&!result.id.startsWith("history_")):[];
+  const still=reduced||!backgroundMotion;
+  const toggleDrawer=(name:"sources"|"actions")=><button type="button" className="jv-btn jv-btn--sm jv-btn--ghost jv-syn-toggle" aria-expanded={drawer===name} onClick={()=>setDrawer(open=>open===name?null:name)}>{name==="sources"?"Sources":"Actions"}</button>;
   let renderedActiveInsights=false;
-  const thread=<div ref={frame} className={"jv jv-chat"+(full?"":" jv-chat--widget")+(fullChat?" has-ic-field":"")+(interactive?" is-interactive":"")+(studio||interactiveBrowserOpen?" is-studio":"")+(voiceInline?" is-voicing":"")} data-chat-mode={fullChat?chatMode:undefined} inert={!full&&state.voice} aria-hidden={!full&&state.voice}>
-    {fullChat&&<HorizonField active={busy||state.voice} reduced={reduced} backgroundMotion={backgroundMotion} dimmed={studio||interactiveBrowserOpen}/>}
+  const thread=<div ref={frame} className={"jv jv-chat"+(full?"":" jv-chat--widget")+(synapse?" is-synapse":"")+(studio||browserOpen?" is-studio":"")+(voiceInline?" is-voicing":"")}
+    data-chat-mode={synapse?"synapse":undefined} data-columns={columnsShown?"true":undefined} data-narrow={narrow?"true":undefined}
+    data-short={columnsShown&&layout.height<700?"true":undefined} data-reading={synapse&&!follow?"true":undefined}
+    style={columnsShown?synapseFrame(layout.width,layout.height,layout.columns,studio) as CSSProperties:undefined} inert={!full&&state.voice} aria-hidden={!full&&state.voice}>
     {full&&<header className="jv-pagehead">
       <h1>Chat</h1>
-      {!beside&&setChatMode&&<div className="jv-mode-switch" role="group" aria-label="Chat mode">
-        <button type="button" aria-pressed={chatMode==="manual"} onClick={()=>setChatMode("manual")}>Manual</button>
-        <button type="button" aria-pressed={chatMode==="interactive"} onClick={()=>setChatMode("interactive")}><Sparkle size={12} weight="fill" aria-hidden="true"/>Interactive</button>
-      </div>}
       {!beside&&!state.voice&&!chat.live&&<span className="jv-sub">Sample conversation</span>}
       {chat.live?<span className={"jv-fresh"+(chat.error?" is-failed":"")} title={chat.error||undefined}>{chat.error?"Connection problem":"Connected"}</span>:<span className="jv-fresh is-stale">Preview</span>}
       <span className="jv-grow"/>
+      {narrow&&<>{toggleDrawer("sources")}{toggleDrawer("actions")}</>}
+      {minimised.length>0&&<div className="jv-syn-tray" role="group" aria-label="Minimised results">{minimised.map(result=><button type="button" key={result.id} className="jv-syn-chip" title={result.view.title} onClick={()=>workspace!.focus(result.id)}><ResultIcon renderer={result.view.renderer} size={13}/><span>{result.view.title}</span></button>)}</div>}
       <ChatSearch chat={chat} account={account} jump={jumpMessage}/>
       {exchangeTools}
       {beside&&<>
@@ -537,8 +611,11 @@ export function ChatView({
           composer.current?.focus({preventScroll:true});
         }}>{included?"In draft":"Add to draft"}</button>
     </div>}
+    {columnsShown&&(!narrow||drawer==="sources")&&<SynapseSources chat={chat} steps={current} drawer={narrow}/>}
+    {columnsShown&&!narrow&&<SynapseDivider side="left" layout={layout}/>}
+    {columnsShown&&<SynapseOrb chat={chat} still={still} reading={!follow} onToggle={toggleCall}/>}
     <div className="jv-stage"><div className="jv-reading">
-    {interactiveBrowserOpen&&panelTabs&&workspace?<div className="jv-ic-workspace">
+    {browserOpen&&panelTabs&&workspace?<div className="jv-ic-workspace">
       <Suspense fallback={null}><InteractiveBrowser tabs={panelTabs} workspace={workspace} account={account} onNote={onNote}/></Suspense>
       <div className={"jv-ic-compact"+(voiceInline?" is-voicing":"")} aria-label="Conversation summary">
         <div className="jv-ic-compact__row">
@@ -557,11 +634,12 @@ export function ChatView({
         {lastUserRow&&<ReplyUnavailable id={lastUserRow.id} state={state}/>}
         {results}
       </div>
-    </div>:<div className="jv-chatscroll" ref={messages} onScroll={event=>{if(quoteSelection)setQuoteSelection(null);scrolled(event);}} onWheel={releaseNav} onPointerDown={releaseNav} onKeyDown={releaseNav} role="log" aria-label="Conversation" aria-live="polite" aria-relevant="additions">
+    </div>:<div className="jv-chatscroll" ref={messages} onScroll={event=>{if(quoteSelection)setQuoteSelection(null);scrolled(event);}} onWheel={releaseNav} onPointerDown={releaseNav} onKeyDown={releaseNav}
+      onClick={event=>{if(overOrb(event)&&!window.getSelection()?.toString())toggleCall();}} onPointerMove={pointOrb} role="log" aria-label="Conversation" aria-live="polite" aria-relevant="additions">
       <div className="jv-thread">
         {ready&&(start>0||chat.more)&&<button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={earlier}><ArrowUp size={14} aria-hidden="true"/>Earlier messages</button>}
-        {/* An empty conversation in the full window greets, holds the composer in the middle of the page (the slot is where it rests) and offers a few ways to start. */}
-        {ready&&!all.length&&!state.voice&&(full?<div className="jv-empty jv-hello"><h2>{greeting()}</h2><span>What’s on your mind? A thought, a plan, a little clarity.</span>
+        {/* The widget and Chat beside a page greet an empty conversation. The full Chat leaves the orb and the composer alone. */}
+        {ready&&!all.length&&!state.voice&&!synapse&&(full?<div className="jv-empty jv-hello"><h2>{greeting()}</h2><span>What’s on your mind? A thought, a plan, a little clarity.</span>
           <div className="jv-hello__slot" aria-hidden="true"/>
           <div className="jv-hello__starts">{starters.map(([Icon,name,text])=><button type="button" key={name} className="jv-hello__start" onClick={()=>{dispatch({type:"draft",text});composer.current?.focus();}}><Icon aria-hidden="true"/><b>{name}</b><span>{text}</span></button>)}</div></div>
         :<div className="jv-empty"><ChatCircle aria-hidden="true"/><h2>What’s on your mind?</h2><span>A thought, a plan, a little clarity. Start wherever you are.</span>
@@ -581,10 +659,13 @@ export function ChatView({
             ? resolveTurnInsights(chat.insights,{userMessageId:ownerUser?.id,replyMessageId:message.id,group:interactiveGroup,busy:turnBusy})
             : null;
           if(userInsights?.active||replyInsights?.active)renderedActiveInsights=true;
-          const timeline=(turn:{items:InsightEntry[];active:boolean},hasReply:boolean)=>turn.items.length>0&&(interactive
-            ? <InsightsTimeline items={turn.items} active={turn.active} hasReply={hasReply} reduced={reduced}/>
-            : <ManualActivity items={turn.items} active={turn.active}/>);
-          const readTogether=interactive&&!interactiveBrowserOpen&&panelTabs&&workspace&&message===last&&!turnBusy&&!user
+          const timeline=(turn:{items:InsightEntry[];active:boolean},hasReply:boolean)=>{
+            const items=threadItems(turn.items);
+            return items.length>0&&(synapse
+              ? <InsightsTimeline items={items} active={turn.active} hasReply={hasReply} reduced={reduced}/>
+              : <ManualActivity items={items} active={turn.active}/>);
+          };
+          const readTogether=synapse&&!browserOpen&&panelTabs&&workspace&&message===last&&!turnBusy&&!user
             ? {
               tabs:panelTabs.items.length,
               read:(url?:string)=>{
@@ -599,7 +680,7 @@ export function ChatView({
               },
             }
             : undefined;
-          return <div className={"jv-turn "+(user?"is-user":"is-reply")+exchangeClass} tabIndex={-1} data-message={message.id} data-exchange-start={interactive&&!interactiveBrowserOpen&&exchangeStarts.has(message.id)?message.id:undefined} key={message.id}>
+          return <div className={"jv-turn "+(user?"is-user":"is-reply")+exchangeClass} tabIndex={-1} data-message={message.id} data-exchange-start={synapse&&!browserOpen&&exchangeStarts.has(message.id)?message.id:undefined} key={message.id}>
             {label&&message.id!=="streaming"&&<div className="jv-divider"><span>{label}</span></div>}
             {user?<>
               <motion.div className="jv-bubble" initial={message.historical||existing.has(message.id)?false:{opacity:0,y:reduced?0:28}} animate={{opacity:1,y:0}} transition={{duration:reduced?0:.32,ease:[.2,.8,.2,1]}}>
@@ -608,15 +689,14 @@ export function ChatView({
                 {message.text}
               </motion.div>
               <ReplyUnavailable id={message.id} state={state}/>
-              {userInsights&&userInsights.items.length>0&&<div className="jv-reply"><ReplyHeading orb={interactive?{activity:userInsights.active?"thinking":"idle",reduced}:undefined} status={userInsights.active?chat.status:undefined}/>{timeline(userInsights,false)}</div>}
+              {userInsights&&(userInsights.active?userInsights.items.length>0:threadItems(userInsights.items).length>0)&&<div className="jv-reply"><ReplyHeading status={userInsights.active?chat.status:undefined}/>{timeline(userInsights,false)}</div>}
             </>:<div className="jv-reply">
               {!chat.live&&<span className="jv-sr">Sample reply</span>}
-              <ReplyHeading orb={interactive?{activity:message===last?(live?"speaking":turnBusy?"thinking":"idle"):"idle",reduced:reduced||message!==last}:undefined} status={live?"Replying":undefined}
-                time={clock(message.at)} copy={live?undefined:message.text}/>
+              <ReplyHeading status={live?"Replying":undefined} time={clock(message.at)} copy={live?undefined:message.text}/>
               {replyInsights&&timeline(replyInsights,Boolean(message.text?.trim()))}
               {!!message.attachments?.length&&<div className="sent-files">{message.attachments.map(f=><SentAttachment file={f} key={f.id}/>)}</div>}
               {!live&&repeatsCardTitle(message)?blocks:full&&!live?<ReplyContent source={message.text} latest={message===last&&!turnBusy} openTable={openResult} append={followUp}
-                lead moments={interactive} browser={readTogether}
+                lead moments={synapse} browser={readTogether}
                 failed={!!interactiveGroup?.calls.some(c=>c.outcome==="error"&&!openedUnverified(c))}>{blocks}</ReplyContent>
                 :<><MarkdownText source={message.text}/>{blocks}</>}
               {message.reminderItemId&&<div className="jv-msgmeta"><button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={()=>openReminder(message.reminderItemId!)}>View reminder</button></div>}
@@ -624,34 +704,38 @@ export function ChatView({
             {user&&message.reminderItemId&&<div className="jv-msgmeta"><button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={()=>openReminder(message.reminderItemId!)}>View reminder</button></div>}
           </div>;
         })}
-        {results}
+        {chips.length>0&&<div className="jv-syn-chips" role="group" aria-label="Results for this request">{chips.map(result=><button type="button" key={result.id} className="jv-syn-chip" title={result.view.title} onClick={()=>workspace!.focus(result.id)}><ResultIcon renderer={result.view.renderer} size={13}/><span>{result.view.title}</span></button>)}</div>}
+        {!columnsShown&&results}
         {voiceDocked&&dock.mode!=="expanded"&&captions&&state.transcript&&<div className="voice-live-caption">{state.transcript}</div>}
         {turnBusy&&!streaming&&!renderedActiveInsights&&(()=>{
           const loose=resolveTurnInsights(chat.insights,{busy:turnBusy});
-          if(loose.items.length>0){
-            return <div className="jv-reply" role="status"><ReplyHeading orb={interactive?{activity:"thinking",reduced}:undefined} status={chat.status}/>{interactive?<InsightsTimeline items={loose.items} active={true} hasReply={false} reduced={reduced}/>:<ManualActivity items={loose.items} active={true}/>}</div>;
-          }
-          return <div className="jv-reply" role="status"><ReplyHeading orb={interactive?{activity:"thinking",reduced}:undefined} status={chat.status}/></div>;
+          const items=threadItems(loose.items);
+          return <div className="jv-reply" role="status"><ReplyHeading status={chat.status}/>{items.length>0&&(synapse?<InsightsTimeline items={items} active={true} hasReply={false} reduced={reduced}/>:<ManualActivity items={items} active={true}/>)}</div>;
         })()}
-        {voiceInline&&!interactiveBrowserOpen&&chat.voiceWork.items.length>0&&<div className="jv-reply jv-ic-voice-work"><InsightsTimeline items={chat.voiceWork.items} active={chat.voiceWork.active} hasReply={false} reduced={reduced}/></div>}
-        {voiceInline&&!interactiveBrowserOpen&&chat.liveControls&&<div className="jv-reply jv-ic-voice-work"><LiveWork chat={chat}/></div>}
+        {voiceInline&&!browserOpen&&chat.voiceWork.items.length>0&&!(actionsColumn&&current.some(step=>step.spoken))&&<div className="jv-reply jv-ic-voice-work"><InsightsTimeline items={chat.voiceWork.items} active={chat.voiceWork.active} hasReply={false} reduced={reduced}/></div>}
+        {voiceInline&&!browserOpen&&!actionsColumn&&chat.liveControls&&<div className="jv-reply jv-ic-voice-work"><LiveWork chat={chat}/></div>}
         {state.phase==="stopped"&&<div className="jv-msgmeta"><span>Reply stopped.</span><button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={()=>dispatch({type:"retry"})}><ArrowCounterClockwise size={14} aria-hidden="true"/>Try again</button></div>}
       </div>
     </div>}
     </div>
     {studioPane}
     </div>
-    {interactive&&!interactiveBrowserOpen&&quoteSelection&&<button
+    {actionsShown&&<SynapseActions steps={chat.steps} current={current} workspace={workspace!} results={resultOpen} account={account} onNote={onNote} drawer={narrow}
+      live={actionsColumn&&voiceInline&&chat.liveControls?{node:<LiveWork chat={chat}/>,keys:liveWorkKeys(chat)}:undefined}/>}
+    {columnsShown&&!narrow&&!studio&&<SynapseDivider side="right" layout={layout}/>}
+    {columnsShown&&<SynapseWires root={frame} still={still}/>}
+    {synapse&&!browserOpen&&quoteSelection&&<button
       type="button"
       className="jv-quote-pill"
       style={{top:quoteSelection.top,left:quoteSelection.left}}
       onMouseDown={event=>{event.preventDefault();quoteInComposer(quoteSelection.text);}}
       onClick={()=>quoteInComposer(quoteSelection.text)}
     ><Quotes size={13} aria-hidden="true"/>Quote in reply</button>}
-    {!follow&&<button type="button" className="jv-icon-btn jv-chat__jump" aria-label="Jump to latest message" title="Jump to latest message" onClick={()=>latest()}><ArrowDown size={16} aria-hidden="true"/></button>}
-    {(!state.voice||full)&&<ChatComposer typeDuringCall={full} onSend={()=>latest(!interactive)} chat={chat} reduced={reduced} full={full} composer={composer} onVoice={startVoice}
+    {synapse?!follow&&!browserOpen&&<button type="button" className="jv-syn-now" onClick={backToNow}><ArrowDown size={13} aria-hidden="true"/>Back to now</button>
+      :!follow&&<button type="button" className="jv-icon-btn jv-chat__jump" aria-label="Jump to latest message" title="Jump to latest message" onClick={()=>latest()}><ArrowDown size={16} aria-hidden="true"/></button>}
+    {(!state.voice||full)&&<ChatComposer typeDuringCall={full} onSend={()=>latest()} chat={chat} reduced={reduced} full={full} composer={composer} onVoice={startVoice}
       inlineVoice={voiceInline?<CallControls chat={chat}/>:undefined}
-      voiceBand={voiceInline?<CallBand chat={chat} still={reduced||!backgroundMotion} browser={interactiveBrowserOpen}/>:undefined}/>}
+      voiceBand={voiceInline?<CallBand chat={chat} still={still} browser={browserOpen}/>:undefined}/>}
   </div>;
   return (
     <div
@@ -660,6 +744,7 @@ export function ChatView({
       data-motion={reduced ? "still" : "live"}
       onKeyDown={(event) => {
         if (event.key !== "Escape" || event.defaultPrevented) return;
+        if(drawer){event.stopPropagation();event.preventDefault();setDrawer(null);return;}
         if(voiceDocked){event.stopPropagation();event.preventDefault();dock.hide();return;}
         if(voiceInline)return;
         if (state.input === "dictation" || state.voice) {
@@ -673,7 +758,7 @@ export function ChatView({
         }
       }}
     >
-      {!interactive&&<VoiceDock dock={dock} chat={chat} full={full}>
+      {!synapse&&<VoiceDock dock={dock} chat={chat} full={full}>
       {state.voice&&<ChatOrbStage activity={chat.orbState} still={reduced || !backgroundMotion} levels={chat.levels}/>}
       <AnimatePresence initial={false}>
         {state.voice && (

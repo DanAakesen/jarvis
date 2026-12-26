@@ -67,15 +67,13 @@ app.whenReady().then(async()=>{
    // The widget and the full app share the floating dock, which is one line high and grows to 132px.
    const [most,least]=[132,36];
    if(tall!==most||small!==least)throw Error("Composer height "+[tall,small]);
-   // The full app in Interactive mounts the whole loaded thread once its opening has yielded, so count after that.
+   // The full app mounts the whole loaded thread once its opening has yielded, so count after that.
    const expected=label==="Expand to full app"?100:8;
    for(let i=0;i<100&&document.querySelectorAll(selector+' [data-message]').length!==expected;i++)await delay(50);
    runs.push({label,first,move,content,orbPainted,max:Math.max(...frames),over50:frames.filter(t=>t>50).length,rows:document.querySelectorAll(selector+' [data-message]').length});
   }
   {
-    // Manual takes over from Interactive; every older message must stay reachable by scrolling up.
-    const manual=[...document.querySelectorAll(".full-chat-app .jv-mode-switch button")].find(b=>b.textContent.trim()==="Manual");
-    manual?.click();await delay(300);
+    // Every older message must stay reachable by scrolling up.
     const el=document.querySelector(".full-chat-app .jv-chatscroll");
     for(let i=0;i<12&&el.querySelectorAll("[data-message]").length<100;i++){
       el.scrollTop=0;await delay(160);
@@ -104,7 +102,7 @@ app.whenReady().then(async()=>{
    fs.writeFileSync(process.env.BENCH_TRACE,JSON.stringify({traceEvents:collected}));
  }
  console.log(JSON.stringify(result));
- // The widget lists the last eight messages; the full app in Interactive mounts the whole loaded thread (100 messages).
+ // The widget lists the last eight messages; the full app mounts the whole loaded thread (100 messages).
  if(!process.env.BENCH_DIST&&result.some(run=>run.rows!==(run.label==="Expand to full app"?100:8)||!run.first||!run.content||(run.label==="Open Chat"&&!run.move)))throw Error("Unexpected initial chat window");
  win.destroy();fs.rmSync(dist,{recursive:true,force:true});app.exit(0);
 }).catch(e=>{console.error(e);app.exit(1)});

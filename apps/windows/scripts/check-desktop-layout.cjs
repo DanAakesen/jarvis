@@ -231,22 +231,28 @@ void app.whenReady().then(async()=>{
  const result=await run(()=>{
  const form=document.querySelector('.jv-chat .jv-dock'), feed=document.querySelector('.jv-chatscroll');
  const rect=e=>e.getBoundingClientRect();
- return {below:rect(feed).bottom>rect(form).bottom,clear:rect(feed.querySelector('.jv-thread').lastElementChild).bottom<=rect(form).top,frost:getComputedStyle(form).backdropFilter,
+ // The frost sits on a layer behind the composer, so the composer's + menu can frost too.
+ return {below:rect(feed).bottom>rect(form).bottom,clear:rect(feed.querySelector('.jv-thread').lastElementChild).bottom<=rect(form).top,frost:getComputedStyle(form,'::before').backdropFilter,
    centre:Math.abs((rect(form).left+rect(form).right)/2-(rect(feed).left+rect(feed).right)/2)};
  });
  console.log(result);assert(result.below&&result.clear&&result.frost.includes('blur')&&result.centre<=1);
- // Interactive Chat is default when unset; verify Interactive workspace + shared ambient field, then switch to Manual for side-panel reading position checks.
- assert(await run(()=>document.querySelector('.jv-chat')?.dataset.chatMode==='interactive' && !!document.querySelector('.jv-chat .jv-ic-field')),"Chat defaults to Interactive with shared ambient field");
+ // Chat is one layout: sources and actions beside the conversation. Check the browser takes the width, then reading position on a column resize.
+ assert(await run(()=>document.querySelector('.jv-chat')?.dataset.chatMode==='synapse' && !!document.querySelector('.jv-syn-mods') && !!document.querySelector('.jv-syn-acts')),"Chat is one layout with sources and actions");
  await click("Show browser");
  // The browser surface is a lazy chunk; wait for it to load before asserting its layout.
  for(let i=0;i<100&&!await run(()=>!!document.querySelector('.jv-ic-workspace #chat-side-panel'));i++)await delay(50);
- assert(await run(()=>!!document.querySelector('.jv-ic-workspace #chat-side-panel') && !!document.querySelector('.jv-ic-compact')),"Interactive Show browser opens Read together above compact summary");
+ assert(await run(()=>!!document.querySelector('.jv-ic-workspace #chat-side-panel') && !!document.querySelector('.jv-ic-compact') && !document.querySelector('.jv-syn-mods')),"Show browser opens Read together above compact summary");
  await click("Back to Chat");await delay(300);
- assert(await run(()=>!document.querySelector('.jv-ic-workspace') && !!document.querySelector('.jv-chatscroll')),"Back to Chat restores full thread");
- const fieldTag=await run(()=>{const c=document.querySelector('.jv-chat .jv-ic-field');c.dataset.sharedCheck='kept';return c.dataset.sharedCheck;});
- assert.equal(fieldTag,'kept');
- await click("Manual");await delay(240);
- assert(await run(()=>document.querySelector('.jv-chat')?.dataset.chatMode==='manual' && document.querySelector('.jv-chat .jv-ic-field')?.dataset.sharedCheck==='kept'),"Switching to Manual preserves the same continuous ambient field canvas");
+ assert(await run(()=>!document.querySelector('.jv-ic-workspace') && !!document.querySelector('.jv-chatscroll') && !!document.querySelector('.jv-syn-mods')),"Back to Chat restores full thread");
+ await run(()=>{
+   const thread=document.querySelector('.jv-thread');
+   for(let i=0;i<30;i++){
+     const item=document.createElement('p'); item.dataset.message="resize-"+i; item.style.cssText='margin:20px 4px';
+     item.innerText=i%2?'The updated plan is ready for review. You have two tasks due today.':'Would you like to open the release notes or look at your calendar first?';
+     thread.appendChild(item);
+   }
+ });
+ await delay(240);
  // Let earlier lines rewrap while reading. Compare the first visible message, not the scroll percentage.
  const reading=()=>run(()=>{
    const feed=document.querySelector(".jv-chatscroll"),top=feed.getBoundingClientRect().top;
@@ -256,10 +262,11 @@ void app.whenReady().then(async()=>{
  await run(()=>{const el=document.querySelector(".jv-chatscroll");el.scrollTop=(el.scrollHeight-el.clientHeight)/2;});
  await delay(240);
  const [message,offset]=await reading();
- for(const action of ["Show side panel","Close side panel"]){
-   await click(action);await delay(500);
+ for(const key of ["End","Enter"]){
+   await run(k=>document.querySelector('.jv-syn-divider[data-side=left]').dispatchEvent(new KeyboardEvent('keydown',{key:k,bubbles:true})),key);
+   await delay(500);
    const [id,top]=await reading();
-   assert(id===message&&Math.abs(top-offset)<=2,"Keep the reading position on "+action);
+   assert(id===message&&Math.abs(top-offset)<=2,"Keep the reading position on divider "+key);
  }
  for(const name of ['Notes','Tasks','Calendar','Proactive','Factory','Health','Usage','Service status','Settings','Appearance']){
    await click(name);await delay(420);
@@ -522,7 +529,9 @@ void app.whenReady().then(async()=>{
    field.dispatchEvent(new Event("input",{bubbles:true}));
  },original);
  console.log("Back, Forward, scroll, opt-in context and one Chat draft passed.");
- await click("Show side panel");await click("New browser tab");await delay(400);
+ await click("Show browser");
+ for(let i=0;i<100&&!await run(()=>!!document.querySelector('#chat-side-panel'));i++)await delay(50);
+ await click("New browser tab");await delay(400);
  async function enterAddress(value){
    assert(await run(text=>{
      const field=document.querySelector('[aria-label="Website address"]');
@@ -534,25 +543,20 @@ void app.whenReady().then(async()=>{
  await enterAddress("example.invalid/first");
  await click("New browser tab");await delay(260);
  await enterAddress("example.invalid/second");
- await click("New tab");await click("Split panel");await delay(380);
+ await click("New tab");await click("Compare");await delay(550);
  const arrangement=()=>run(()=>document.querySelector(".context-tiles").dataset.layout);
- assert.equal(await arrangement(),"stack");
- await click("Arrange side by side");await delay(550);
  assert.equal(await arrangement(),"columns");
  assert.deepEqual(await run(()=>[...document.querySelectorAll('[aria-label="Website address"]')].map(e=>e.value)),["example.invalid/first","example.invalid/second"]);
- const tabWidth=()=>run(()=>document.querySelector('.jv-ctx__head [role=tab]').getBoundingClientRect().width);
- const wide=await tabWidth();
  for(let i=0;i<10;i++)await click("New browser tab");
  await delay(240);
- assert((await tabWidth())<wide,"Tabs shrink as the strip fills");
  assert(await run(()=>{
-   const tabs=document.querySelector('[aria-label="Panel tabs"]');
+   const tabs=document.querySelector('[aria-label="Browser tabs"]');
    const active=tabs.querySelector('[aria-selected=true]');
-   if(tabs.children.length!==12||active.getBoundingClientRect().right>tabs.getBoundingClientRect().right+1)return false;
+   if(tabs.querySelectorAll('[role=tab]').length!==12||active.getBoundingClientRect().right>tabs.getBoundingClientRect().right+1)return false;
    active.dispatchEvent(new KeyboardEvent("keydown",{key:"Home",bubbles:true}));
    return document.activeElement===tabs.querySelector("[role=tab]");
  }),"The selected tab stays visible and the first tab is keyboard accessible");
- await click("Close side panel");await delay(420);
+ await click("Back to Chat");await delay(420);
  assert(await run(()=>!document.querySelector("#chat-side-panel")));
  await click("Tasks");await delay(420);
  // Calendar or Home may leave a task selected. Start from the queue.

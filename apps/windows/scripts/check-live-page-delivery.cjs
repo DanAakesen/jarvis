@@ -109,7 +109,7 @@ run({
   await provider.loadURL("data:text/html;base64," + Buffer.from(PROVIDER).toString("base64"));
   w.showInactive();
 
-  await h.openChat("interactive");
+  await h.openChat();
   await h.stubMicrophone();
   await wc.executeJavaScript("document.querySelector('.jv-dock [data-slot=voice]').click()");
   await until(() => wc.executeJavaScript("!!document.querySelector('.jv-ic-voice')&&!!document.querySelector('.jv-ic-voice-controls')"), "the Live call");

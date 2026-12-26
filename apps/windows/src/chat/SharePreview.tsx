@@ -18,6 +18,7 @@ export function SharePreview({ feed, bind, state, problem, onStop }: {
   const panel = useRef<HTMLDivElement>(null);
   const drag = useRef<{ pointer: number; dx: number; dy: number }>(undefined);
   const moved = useRef<Point | null>(null);
+  const reserved = useRef<HTMLElement | null>(null);
   const [at, setAt] = useState<Point | null>(null);
   const [wide, setWide] = useState(false);
   const [hidden, setHidden] = useState(false);
@@ -41,13 +42,43 @@ export function SharePreview({ feed, bind, state, problem, onStop }: {
     }
     return fit({ x, y });
   }
+  // The Synapse chat keeps results on the right, so a preview nobody moved docks at the foot of its sources column, which makes room for it.
+  function dock(): Point | null {
+    const el = panel.current!;
+    const found = moved.current ? null : document.querySelector<HTMLElement>(".jv-syn-mods:not(.jv-syn-drawer)");
+    const column = found && !found.closest("[inert]") && found.getBoundingClientRect().width ? found : null;
+    const frame = column?.offsetParent?.getBoundingClientRect();
+    if (!column || !frame) {
+      resize(null);
+      reserve(null);
+      return null;
+    }
+    const box = column.getBoundingClientRect();
+    resize(wide || hidden ? null : Math.max(220, Math.round(box.width)));
+    reserve(wide ? null : column, el.offsetHeight + MARGIN);
+    return { x: box.left, y: frame.bottom - 10 - el.offsetHeight };
+  }
+  // Set without the enlarge transition, so the position is worked out from the final width.
+  function resize(width: number | null) {
+    const el = panel.current!, next = width ? width + "px" : "";
+    if (el.style.width === next) return;
+    el.style.transition = "none";
+    el.style.width = next;
+    void el.offsetWidth;
+    el.style.transition = "";
+  }
+  function reserve(column: HTMLElement | null, height = 0) {
+    if (reserved.current !== column) reserved.current?.style.removeProperty("--syn-preview");
+    reserved.current = column;
+    column?.style.setProperty("--syn-preview", height + "px");
+  }
   function place() {
     const el = panel.current;
     if (!el) return;
-    const next = clear(fit(moved.current ?? { x: window.innerWidth - el.offsetWidth - 16, y: 104 }));
+    const next = clear(fit(moved.current ?? dock() ?? { x: window.innerWidth - el.offsetWidth - 16, y: 104 }));
     setAt(old => old?.x === next.x && old.y === next.y ? old : next);
   }
-  const moveTo = (point: Point) => { moved.current = fit(point); place(); };
+  const moveTo = (point: Point) => { moved.current = fit(point); reserve(null); resize(null); place(); };
   useLayoutEffect(() => {
     const el = panel.current;
     if (!el) return;
@@ -57,8 +88,8 @@ export function SharePreview({ feed, bind, state, problem, onStop }: {
     window.addEventListener("resize", place);
     // The widget docks, folds and returns from the full app without resizing anything observed here.
     const timer = window.setInterval(place, 300);
-    return () => { observer.disconnect(); window.removeEventListener("resize", place); window.clearInterval(timer); };
-  }, [feed]);
+    return () => { observer.disconnect(); window.removeEventListener("resize", place); window.clearInterval(timer); reserve(null); };
+  }, [feed, wide, hidden]);
 
   // The widget window is click-through outside [data-interactive], so a drag clamped at an edge would lose its release.
   const hold = (held: boolean) => document.documentElement.toggleAttribute("data-interactive", held);

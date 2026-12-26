@@ -1,4 +1,4 @@
-// Offline: Ask Jarvis dictation on Home and in Chat, in Manual and Interactive. While dictating, the Dock's trailing button is Send
+// Offline: Ask Jarvis dictation on Home and in Chat. While dictating, the Dock's trailing button is Send
 // (not Voice): Send and Enter finish the dictation and submit the final transcript once through the normal send path; Stop alone only
 // finishes for review; Cancel drops it. A real Electron window created hidden and offscreen (see chat-harness.cjs), the real preload and the
 // real chat transport, a synthetic chat server and SYNTHETIC dictation events (the main process never starts Windows dictation or a
@@ -47,7 +47,7 @@ run({name:"dictation-send",seed,shots:process.env.CHAT_SHOTS,timeout:420000,
     emit(id,"partial","plan the wee");
     await expect(tag+"interim shows and the trailing button is Send, not Voice",async()=>({f:await field(),b:await buttons()}),
       s=>s.f.value.includes("plan the wee")&&s.b.some(b=>b.slot==="send"&&b.label==="Send message"&&!b.off)&&!s.b.some(b=>b.slot==="voice"&&!b.off)&&s.b.some(b=>b.label==="Cancel dictation")&&s.b.some(b=>b.label==="Use dictation text"));
-    if(mode==="interactive")await h.shot("17-dictation-send-chat-interactive");else await h.shot("18-dictation-send-chat-manual");
+    await h.shot("17-dictation-send-chat");
     const stopsBefore=stops.length;
     await press("Send message",".jv-dock");await press("Send message",".jv-dock");await enter();
     await expect(tag+"three presses ask the main process to finish once, and nothing is sent from the interim",async()=>({stops:stops.slice(stopsBefore),send:calls.send}),
@@ -124,10 +124,8 @@ run({name:"dictation-send",seed,shots:process.env.CHAT_SHOTS,timeout:420000,
     await until(()=>p("type",""),"clear");await sleep(300);
   }
 
-  await h.openChat("interactive");
-  await chatScenarios("interactive");
-  await press("Manual",".jv-mode-switch");await sleep(400);
-  await chatScenarios("manual");
+  await h.openChat();
+  await chatScenarios("chat");
 
   // Home: Send transitions to Chat only after a successful submission; Stop and failures stay on Home with the draft intact.
   await press("Home",".jv-rail");

@@ -60,34 +60,9 @@ void app.whenReady().then(async()=>{
  const chatControls=await controls();
  assert(chatControls.includes("Mute microphone")&&chatControls.includes("End voice and return to typing"),"Chat's call controls: "+chatControls.join(", "));
  await type("Typed during the call");
- await delay(1100);await picture('chat-interactive');
- await click("Manual");
- await until(()=>!!document.querySelector('.voice-view'),'Manual voice dock');
- assert(await run(()=>!!document.querySelector('.voice-view')),"switching to Manual mid-call keeps voice active in VoiceDock");
- assert.equal(await calls(),0,"Chat shows the voice screen and its own composer");
- await until(()=>!!document.querySelector('[data-dock=expanded] .jv-chat:not([inert])'),"active thread");
  await delay(1100);await picture('chat-voice');
- await run(()=>document.querySelector('.voice-resize').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true})));
- await delay(120);
- const width=await run(()=>document.querySelector('.voice-dock').offsetWidth);
- assert.equal(width,312);
- await click("Compact Voice");await delay(100);
- assert(await run(()=>!!document.querySelector('[data-dock=compact]')));
- await delay(500);await picture("compact");
- await click("Mute microphone",".voice-dock");
- await click("Show side panel");await delay(450);
- await click("Open sample report");await until(()=>!!document.querySelector('.context-tile iframe'),"result beside Voice");
- await until(()=>document.querySelector('.context-tile section[data-render-status]')?.dataset.renderStatus==='ready','report ready');
- await click("Hide Voice panel");await delay(200);
- assert(await run(()=>!!document.querySelector('.voice-pill [aria-label="Unmute microphone"]')&&!!document.querySelector('.context-tile iframe')));
- await picture('hidden-call');
- await click("Restore Voice panel");
- await click("Hide side panel");await delay(500);
- assert.equal(await run(()=>document.querySelector('.voice-dock').offsetWidth),width);
- await click("Unmute microphone",".voice-dock");
- assert.equal(await draft(),"Typed during the call","Manual Chat keeps the draft");
+ assert(await run(()=>!!document.querySelector('.jv-syn-orb__box')&&!!document.querySelector('.jv-syn-mods')),"the call runs around the orb, with the sources beside it");
 
- const manual=await run(()=>!!document.querySelector('.voice-view'));
  for(const page of ["Home","Notes","Tasks","Calendar","Search","Health","Settings"]){
    await go(page);
    await until(()=>!!document.querySelector('.desktop-call .jv-dock'),page+' call composer');
@@ -117,7 +92,7 @@ void app.whenReady().then(async()=>{
  await go("Chat");
  assert.equal(await calls(),0,"Chat draws its own composer");
  assert.equal(await docks(),1);
- assert.equal(await run(()=>!!document.querySelector('.voice-view')),manual,"Chat returns to the same call");
+ assert(await run(()=>!!document.querySelector('.jv-ic-voice')&&!document.querySelector('.voice-view')),"Chat returns to the same call");
  assert.equal(await draft(),"Typed during the call, edited in Settings","Chat has the draft typed in Settings");
  await go("Settings");
  assert.equal(await draft(),"Typed during the call, edited in Settings");

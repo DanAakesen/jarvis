@@ -44,10 +44,12 @@ function routeFor(command:Extract<WorkspaceCommand,{operation:"navigate"}>):Dest
 function snapshot(display:Display,page:Surface,panel:PanelController|null,controlContext:WorkspaceSnapshot["controlContext"]):WorkspaceSnapshot {
   // A page the contract cannot name sends no view, never a wrong one; controlContext still names the surface.
   const name=workspacePage(page) as NonNullable<WorkspaceSnapshot["view"]>["page"]|undefined;
+  // With the centre panel closed, the front result is the one shown beside the conversation, so "close that" means it.
+  const focused=page!=="chat"?null:display.panelOpen?panel?.active??null:display.windows.find(w=>w.id===display.front&&!w.minimised)?.id??null;
   return {device:{kind:"desktop",label:"Jarvis Windows"},contextPanelOpen:page==="chat"&&display.panelOpen,
-    ...(name?{view:{page:name,...(page==="factory"?factoryLocation():{}),...(page==="appearance"?{section:"appearance" as const}:page==="settings"?{section:settingsSection()}:{}),...(page==="chat"&&display.panelOpen&&panel?.active?{focusedViewId:panel.active}:{})}}:{}),
+    ...(name?{view:{page:name,...(page==="factory"?factoryLocation():{}),...(page==="appearance"?{section:"appearance" as const}:page==="settings"?{section:settingsSection()}:{}),...(focused?{focusedViewId:focused}:{})}}:{}),
     windows:panelSnapshot(display.windows.map(w=>({viewId:w.id,title:w.view.title,state:w.minimised?"minimised" as const:"open" as const,placement:"auto" as const,pinned:w.pinned})),
-      panel?.windows??[],page==="chat"&&display.panelOpen?panel?.active??null:null,panel?.preferredWebId??null),
+      panel?.windows??[],focused,panel?.preferredWebId??null),
     ...(controlContext?{controlContext}:{})};
 }
 export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Route,voice=false,dirty=()=>false,reduced=false) {
@@ -81,12 +83,14 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
     // An update without an identity never keeps the old one: the window then holds a revision nobody has named.
     const next={id,view,minimised:false,pinned:previous?.pinned??false,trusted,shown:calendarSequence(),revision:(previous?.revision??0)+(redraw?1:0),...(trusted?{}:{version:exactVersion(version)}),...(trusted&&view.renderer==="html-app"&&delivery?{delivery}:{})};
     const windows=previous?values.map(v=>v.id===id?next:v):[...values,next];
-    change({focusRevision:(current.current.focusRevision??0)+1,panelOpen:true,windows,front:id});
+    change({focusRevision:(current.current.focusRevision??0)+1,panelOpen:current.current.panelOpen,windows,front:id});
     if(latest.current.page!=="chat") latest.current.navigate("chat");
   },[change]);
   function focus(id:string){const values=current.current.windows;if(!values.some(v=>v.id===id))return false;
-    change({focusRevision:(current.current.focusRevision??0)+1,panelOpen:true,windows:values.map(v=>v.id===id?{...v,minimised:false}:v),front:id});if(latest.current.page!=="chat") latest.current.navigate("chat");return true;}
+    change({focusRevision:(current.current.focusRevision??0)+1,panelOpen:current.current.panelOpen,windows:values.map(v=>v.id===id?{...v,minimised:false}:v),front:id});if(latest.current.page!=="chat") latest.current.navigate("chat");return true;}
   function close(id:string){const values=current.current.windows.filter(v=>v.id!==id);change({...current.current,windows:values,front:current.current.front===id?values .slice().reverse().find(v=>!v.minimised)?.id??null:current.current.front});}
+  function minimise(id:string){const values=current.current.windows.map(v=>v.id===id?{...v,minimised:true}:v);change({...current.current,windows:values,front:current.current.front===id?values .slice().reverse().find(v=>!v.minimised)?.id??null:current.current.front});}
+  function pin(id:string,pinned:boolean){change({...current.current,windows:current.current.windows.map(v=>v.id===id?{...v,pinned}:v)});}
   useEffect(()=>{
     const api=window.jarvisWindow;change(empty());setStatus(api?"connecting":"connected");
     if(!api||!account)return;
@@ -148,10 +152,10 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
             expectedView=cmd.viewId;break;
           case "close":case "minimise":case "pin":case "unpin":{
             if(!values.some(v=>v.id===cmd.viewId))throw Error("The requested view is closed.");
-            if(cmd.operation==="close"){close(cmd.viewId);break;}
-            const minimise=cmd.operation==="minimise";
-            const next=values.map(v=>v.id===cmd.viewId?{...v,...(minimise?{minimised:true}:{pinned:cmd.operation==="pin"})}:v);
-            change({...current.current,windows:next,front:minimise&&current.current.front===cmd.viewId?next .slice().reverse().find(v=>!v.minimised)?.id??null:current.current.front});break;
+            if(cmd.operation==="close")close(cmd.viewId);
+            else if(cmd.operation==="minimise")minimise(cmd.viewId);
+            else pin(cmd.viewId,cmd.operation==="pin");
+            break;
           }
           case "close-all":{
             for (const tab of panel.current?.windows ?? []) panel.current?.close(tab.viewId);
@@ -174,6 +178,7 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
             if(open && cmd.action==="open" && cmd.view){
               expectedView="context-"+cmd.commandId;
               openView(expectedView,cmd.view);
+              change({...current.current,panelOpen:true});
             }else{
               change({...current.current,panelOpen:open});
               if(open && latest.current.page!=="chat") latest.current.navigate("chat");
@@ -287,6 +292,6 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
       window.removeEventListener("jarvis-factory-visible",report);
     };
   },[]);
-  return {control,display,status,dirty:editing,lease:()=>channel.current?.lease,shown,reportShown,openView,focus,close,panel,showBrowser:()=>{change({...current.current,panelOpen:true});latest.current.navigate("chat");},publishPanel:()=>channel.current?.publish(),setPanel:(open:boolean)=>change({...current.current,panelOpen:open})};
+  return {control,display,status,dirty:editing,lease:()=>channel.current?.lease,shown,reportShown,openView,focus,close,minimise,pin,panel,showBrowser:()=>{change({...current.current,panelOpen:true});latest.current.navigate("chat");},publishPanel:()=>channel.current?.publish(),setPanel:(open:boolean)=>change({...current.current,panelOpen:open})};
 }
 export type WorkspaceDisplay=ReturnType<typeof useWorkspaceDisplay>;
