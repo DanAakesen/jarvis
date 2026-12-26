@@ -682,9 +682,8 @@ export function documentNotesEnv(/** @type {Document} */ doc) {
       const sheets = querySheets();
       if (sheets.length !== 1) return false;
       const sheet = sheets[0];
-      const textarea = /** @type {HTMLTextAreaElement|null} */ (sheet.querySelector("textarea.jv-area"));
-      if (textarea) return textarea.value === expectedBody;
-      return Boolean(sheet.querySelector("article.jv-doc"));
+      const editor = /** @type {{noteMarkdown?: string}|null} */ (sheet.querySelector(".jv-note-editor"));
+      return Boolean(editor) && editor?.noteMarkdown === expectedBody;
     },
     findRenderedNoteSheet: (/** @type {NoteLike} */ draft) => {
       const sheets = querySheets();

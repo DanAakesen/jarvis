@@ -1,10 +1,10 @@
 // Presentation of the server's Health progress: which period to ask for, and how its comparisons and weekly facts read.
 // Every unknown stays null. A day without a reading is never counted as zero.
 import { addDays, daysBetween } from "../home/home-data.mjs";
-import { calendarLastMonth } from "./guided-health.mjs";
+import { calendarLastMonth, historyStart } from "./guided-health.mjs";
 
 /** The period a selected period is compared with; null when the loaded year does not cover all of it.
- * @param {string} today @param {"day"|"week"|"month"|7|30|90|365|"last_month"} span @param {string} from first day of the selected period */
+ * @param {string} today @param {"day"|"week"|"month"|"year"|"last_month"} span @param {string} from first day of the selected period */
 export function previousBounds(today, span, from) {
   let start, end, name;
   if (span === "day") { start = end = addDays(from, -1); name = "The day before"; }
@@ -17,9 +17,8 @@ export function previousBounds(today, span, from) {
     if (span === "last_month") end = addDays(start, Number(addDays(today.slice(0, 8) + "01", -1).slice(8)) - 1);
     if (end > month.to) end = month.to;
     name = span === "month" ? "Last month" : "The month before";
-  } else if (span === 365) return null;
-  else { start = addDays(today, -2 * span + 1); end = addDays(today, -span); name = "The " + span + " days before"; }
-  return start < addDays(today, -364) ? null : { from: start, to: end, name };
+  } else return null;
+  return start < historyStart(today) ? null : { from: start, to: end, name };
 }
 
 /** The values of a year (one per day of `year`) between two days, one per day; null where nothing is known. */
@@ -28,13 +27,12 @@ export function between(year, values, from, to) {
   return daysBetween(from, to).map(day => at.get(day) ?? null);
 }
 
-/** The request for the selected period; null for periods Health progress does not cover (90 days and a year).
- * @param {"day"|"week"|"month"|7|30|90|365|"last_month"} span @param {string} today @param {string} [selected] the day "Day" shows
+/** The request for the selected period; null for periods Health progress does not cover (Year).
+ * @param {"day"|"week"|"month"|"year"|"last_month"} span @param {string} today @param {string} [selected] the day "Day" shows
  * @returns {{period:"day"|"week"|"month"|"7d"|"30d",date?:string}|null} */
 export function progressQuery(span, today, selected) {
   if (span === "day") return selected && selected < today ? { period: "day", date: selected } : { period: "day" };
   if (span === "week" || span === "month") return { period: span };
-  if (span === 7 || span === 30) return { period: span === 7 ? "7d" : "30d" };
   // The month of the last day before this one, which the server cuts at that month's end.
   if (span === "last_month") return { period: "month", date: addDays(today.slice(0, 7) + "-01", -1) };
   return null;

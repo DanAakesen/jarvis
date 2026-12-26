@@ -18,7 +18,7 @@ import {
   Wrench,
 } from "@phosphor-icons/react";
 import { JarvisOrb } from "../orb/JarvisOrb";
-import { failedCount, type InsightEntry, type InsightIcon } from "./chat-insights";
+import { failedCount, unsettledReceipt, type InsightEntry, type InsightIcon } from "./chat-insights";
 
 export function BeatIcon({ icon }: { icon: InsightIcon }) {
   const props = { size: 13, weight: "regular" as const, "aria-hidden": true as const };
@@ -68,6 +68,9 @@ export function statusMeta(item: InsightEntry): { label: string; kind: string } 
   if (item.status === "ok" && item.kind === "tool") {
     return { label: "Done", kind: "ok" };
   }
+  if (item.status === "partialUnknown") return { label: "Partially completed · Some unconfirmed", kind: "unverified" };
+  if (item.status === "partial") return { label: "Partially completed", kind: "unverified" };
+  if (item.status === "unconfirmed") return { label: "Outcome unconfirmed", kind: "unverified" };
   if (item.status === "unverified") {
     return { label: "Opened · unverified", kind: "unverified" };
   }
@@ -195,6 +198,7 @@ export function InsightsTimeline({
   };
 
   const failed = failedCount(items);
+  const unsettled = unsettledReceipt(items);
   const countLabel = items.length === 1 ? "1 update" : `${items.length} updates`;
 
   return (
@@ -226,6 +230,7 @@ export function InsightsTimeline({
               {failed} failed
             </span>
           )}
+          {!open && unsettled && <span className="jv-ic-insights__unsure">{statusMeta(unsettled)?.label}</span>}
         </button>
 
         {open && scrollBounds.scrollable && (
@@ -288,7 +293,7 @@ export function InsightsTimeline({
                     (isLiveRow ? " is-live" : "") +
                     (isReceded ? " is-receded" : "") +
                     (isError ? " is-error" : "") +
-                    (item.status === "unverified" ? " is-unverified" : "")
+                    (item.status === "unverified" || item.status === "unconfirmed" || item.status === "partial" || item.status === "partialUnknown" ? " is-unverified" : "")
                   }
                   data-insight-id={item.id}
                   data-insight-status={item.status}

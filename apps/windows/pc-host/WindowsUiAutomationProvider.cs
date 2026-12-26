@@ -1,9 +1,19 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows.Automation;
+using System.Windows.Automation.Text;
 using Jarvis.PcHost.Core;
 
 namespace Jarvis.PcHost;
+
+// Where an edit field sits, in identifiers Windows does not translate.
+internal sealed record FieldPlace(string ContainerId, string WindowClass, uint ProcessId, uint OwnerProcessId)
+{
+    // The name box of a file dialog the app owns. It is prefilled to be replaced and holds none of the user's text.
+    public bool IsFileNameBox => ContainerId == "FileNameControlHost" && WindowClass == "#32770" &&
+        ProcessId != 0 && OwnerProcessId == ProcessId;
+}
 
 public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
 {
@@ -78,16 +88,26 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         public void Press(AutomationElement element) =>
             ((InvokePattern)element.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
 
-        public bool IsEmpty(AutomationElement element)
-        {
-            // An empty rich text editor still reports its last paragraph mark.
-            if (element.TryGetCurrentPattern(TextPattern.Pattern, out var text))
-                return ((TextPattern)text).DocumentRange.GetText(3) is "" or "\r" or "\n" or "\r\n";
-            return element.TryGetCurrentPattern(ValuePattern.Pattern, out var value) &&
-                ((ValuePattern)value).Current.Value.Length == 0;
-        }
+        public bool IsEmpty(AutomationElement element) => IsEmptyEditor(element);
 
         public bool HasFocus(AutomationElement element) => element.Current.HasKeyboardFocus;
+
+        public string? Text(AutomationElement element)
+        {
+            if (element.TryGetCurrentPattern(TextPattern.Pattern, out var text))
+                return ((TextPattern)text).DocumentRange.GetText(-1);
+            return element.TryGetCurrentPattern(ValuePattern.Pattern, out var value)
+                ? ((ValuePattern)value).Current.Value
+                : null;
+        }
+
+        public void CaretToEnd(AutomationElement element)
+        {
+            if (!element.TryGetCurrentPattern(TextPattern.Pattern, out var text)) return;
+            var end = ((TextPattern)text).DocumentRange.Clone();
+            end.MoveEndpointByRange(TextPatternRangeEndpoint.Start, end, TextPatternRangeEndpoint.End);
+            end.Select();
+        }
 
         public string ControlId(AutomationElement element) => ControlIdOf(element);
 
@@ -215,6 +235,102 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
             stillTargeted);
     }
 
+    // Do not read out the selected text. Only a collapsed range proves there is a caret.
+    private static bool HasCaret(AutomationElement element)
+    {
+        if (!element.TryGetCurrentPattern(TextPattern.Pattern, out var pattern)) return false;
+        var ranges = ((TextPattern)pattern).GetSelection();
+        return ranges.Length == 1 && ranges[0].CompareEndpoints(TextPatternRangeEndpoint.Start,
+            ranges[0], TextPatternRangeEndpoint.End) == 0;
+    }
+
+    public bool HasSelection()
+    {
+        try
+        {
+            var focused = AutomationElement.FocusedElement;
+            // A file dialog preselects its name box so that typing replaces it.
+            return focused is null || (!HasCaret(focused) && PlaceOf(focused)?.IsFileNameBox != true);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ElementNotAvailableException or COMException)
+        {
+            throw new UiAutomationRefusedException("stale");
+        }
+    }
+
+    internal static bool MatchesEditor(string expectedHash, Func<bool> focused, Func<bool> caret, Func<string> read)
+    {
+        if (!focused() || !caret()) return false;
+        var text = read();
+        if (text.Length is 0 or > 4096) return false;
+        var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text));
+        return string.Equals(Convert.ToHexString(hash), expectedHash, StringComparison.OrdinalIgnoreCase) &&
+            caret() && focused();
+    }
+
+    // Compare the exact value SetValue would replace. Neither the value nor its digest leaves this process.
+    public bool HasExactValue(UiAutomationControl control, string expectedHash)
+    {
+        try
+        {
+            if (control.NativeElement is not AutomationElement element ||
+                element.Current.ControlType != ControlType.Document ||
+                !element.TryGetCurrentPattern(ValuePattern.Pattern, out var value) ||
+                ((ValuePattern)value).Current.IsReadOnly) return false;
+            return MatchesEditor(expectedHash, () => element.Current.HasKeyboardFocus,
+                () => HasCaret(element), () => ((ValuePattern)value).Current.Value);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ElementNotAvailableException or COMException)
+        {
+            return false;
+        }
+    }
+
+    public bool HoldsText(UiAutomationControl control)
+    {
+        if (control.NativeElement is not AutomationElement element) return true;
+        var type = element.Current.ControlType;
+        // SetValue replaces the entire value of a plain Edit too. Its line breaks are real text.
+        if (type == ControlType.Edit)
+            return !element.TryGetCurrentPattern(ValuePattern.Pattern, out var value) ||
+                HoldsPlainText(((ValuePattern)value).Current.Value, () => PlaceOf(element));
+        return type == ControlType.Document && !IsEmptyEditor(element);
+    }
+
+    internal static bool HoldsPlainText(string value, Func<FieldPlace?> place) =>
+        value.Length != 0 && place()?.IsFileNameBox != true;
+
+    // Null when the place cannot be read, which leaves the field protected.
+    private static FieldPlace? PlaceOf(AutomationElement element)
+    {
+        try
+        {
+            var current = element.Current;
+            if (current.ControlType != ControlType.Edit) return null;
+            var window = GetAncestor(current.NativeWindowHandle, 2 /* GA_ROOT */);
+            if (window == IntPtr.Zero || Walker.GetParent(element) is not { } container) return null;
+            var className = new StringBuilder(64);
+            _ = GetClassName(window, className, className.Capacity);
+            var owner = GetWindow(window, 4 /* GW_OWNER */);
+            return new FieldPlace(container.Current.AutomationId, className.ToString(),
+                WindowsCommandExecutor.Identify(window)?.ProcessId ?? 0,
+                WindowsCommandExecutor.Identify(owner)?.ProcessId ?? 0);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ElementNotAvailableException or COMException)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsEmptyEditor(AutomationElement element)
+    {
+        // An empty rich text editor still reports its last paragraph mark.
+        if (element.TryGetCurrentPattern(TextPattern.Pattern, out var text))
+            return ((TextPattern)text).DocumentRange.GetText(3) is "" or "\r" or "\n" or "\r\n";
+        return element.TryGetCurrentPattern(ValuePattern.Pattern, out var value) &&
+            ((ValuePattern)value).Current.Value.Length == 0;
+    }
+
     private void AddControl(AutomationElement element, ICollection<UiAutomationControl> controls)
     {
         try
@@ -236,7 +352,7 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
 
             controls.Add(new UiAutomationControl(
                 ControlIdOf(element),
-                Role(current.ControlType),
+                canType && current.ControlType == ControlType.Document ? "edit" : Role(current.ControlType),
                 name,
                 current.IsEnabled,
                 current.IsOffscreen,
@@ -307,4 +423,13 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr handle, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr handle, uint command);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr handle, StringBuilder name, int maxCount);
 }

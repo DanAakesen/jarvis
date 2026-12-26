@@ -23,6 +23,7 @@
 import { createLiveTransport } from "./live-transport.mjs";
 import { createLiveTrial } from "./live-trial.mjs";
 import { stopTargets, historyMessages } from "../shared/live-wire.mjs";
+import { validMailSelection } from "../shared/mail-routes.mjs";
 import { validRef } from "../shared/home-briefing-wire.mjs";
 import { validClientMessageId } from "../shared/voice-text-wire.mjs";
 import { voiceExpectation, lookupSubmission } from "../shared/submission-lookup.mjs";
@@ -141,9 +142,10 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
     }
   });
   handle("stop", () => { if (entering) stopRequested = true; return trial.stop(); });
-  handle("text", (id, text, view) => {
+  handle("text", (id, text, view, expectedMail) => {
+    if (expectedMail !== undefined && !validMailSelection(expectedMail)) throw new Error(trialRefusals.control);
     if (!validClientMessageId(id) || typeof text !== "string" || (view !== undefined && typeof view?.frame !== "string")) throw new Error(trialRefusals.control);
-    return trial.sendText(id, text, view);
+    return trial.sendText(id, text, view, expectedMail);
   });
   handle("control", request => {
     const kind = request && typeof request === "object" ? request.kind : undefined;
@@ -213,6 +215,7 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
   });
 
   return {
+    selectMail: value => transport.selectMail(value),
     mode: () => trial.mode(),
     /** The call ends and the device stops; what is in doubt stays (a sleep, a lock or a lost window is not a sign-out). */
     end: () => { void trial.stop().catch(() => undefined); },

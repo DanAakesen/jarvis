@@ -43,7 +43,7 @@ function readScreenModal(control: ReturnType<typeof useControl>): boolean {
  * Publishes `noteCommands` (`append`, `replace`, and explicit `save` when dirty) for the active visible existing
  * note draft on Notes desktop only, with no modal open. Mount inside `ControlScope.Provider`.
  */
-export function useNoteCommands(library: Library, edit:()=>void) {
+export function useNoteCommands(library: Library) {
   const pending = useRef<{id:string;body:string;start:number;length:number}|null>(null);
   const control = useControl();
   const trackerRef = useRef<ReturnType<typeof createNoteCommandTracker> | null>(null);
@@ -117,7 +117,6 @@ export function useNoteCommands(library: Library, edit:()=>void) {
     actions: {
       change: (next,start,length) => {
         pending.current={id:next.id,body:next.body,start,length};
-        edit();
         library.notes.change(next as NonNullable<Library["notes"]["draft"]>);
       },
       save: () => { library.saveNote(); },
@@ -173,30 +172,12 @@ export function useNoteCommands(library: Library, edit:()=>void) {
     committedRef.current = built.committed;
   });
 
+  // The editor shows the changed lines in a band for a few seconds; it owns the band, because it knows where they sit on screen.
   useEffect(()=>{
     const change=pending.current;
     pending.current=null;
     if(!change||draft?.id!==change.id||draft.body!==change.body)return;
-    const area=document.querySelector<HTMLTextAreaElement>(".jv-notes-page textarea.jv-area");
-    if(!area||!area.parentElement)return;
-    // Measure wrapped lines in the editor's own font without selecting text or taking keyboard focus.
-    const mirror=document.createElement("div"), style=getComputedStyle(area);
-    Object.assign(mirror.style,{position:"absolute",visibility:"hidden",whiteSpace:"pre-wrap",overflowWrap:"break-word",
-      width:area.clientWidth+"px",font:style.font,lineHeight:style.lineHeight,tabSize:style.tabSize,letterSpacing:style.letterSpacing});
-    const changed=document.createElement("span");
-    changed.textContent=change.body.slice(change.start,change.start+change.length);
-    mirror.append(change.body.slice(0,change.start),changed,change.body.slice(change.start+change.length));
-    area.parentElement.append(mirror);
-    const bounds=changed.getBoundingClientRect(), offset=bounds.top-mirror.getBoundingClientRect().top;
-    mirror.remove();
-    const band=document.createElement("span");
-    band.className="jv-note-change";
-    band.setAttribute("aria-hidden","true");
-    Object.assign(band.style,{top:(area.offsetTop+offset-2)+"px",height:(bounds.height+4)+"px"});
-    area.parentElement.append(band);
-    band.scrollIntoView({block:"nearest",behavior:"instant"});
-    const timer=setTimeout(()=>band.remove(),4000);
-    return ()=>{clearTimeout(timer);band.remove();};
+    document.querySelector(".jv-notes-page .jv-note-editor")?.dispatchEvent(new CustomEvent("jarvis-note-reveal",{detail:{start:change.start,length:change.length}}));
   },[draft?.id,draft?.body]);
   useControlPart(control, "noteCommands", built.items, built.state);
 }

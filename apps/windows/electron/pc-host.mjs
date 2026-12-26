@@ -8,8 +8,8 @@ import { dirname, join } from "node:path";
 const executable = fileURLToPath(new URL("../dist/native/pc-host/Jarvis.PcHost.exe", import.meta.url)).replace(/\.asar([\\/])/, ".asar.unpacked$1");
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const commands = new Set(["open_url", "open_app", "close_app", "open_folder", "open_file", "focus_window", "media", "clipboard_read", "clipboard_write",
-  "active_window", "uia_snapshot", "uia_act", "window_capture", "click_point", "scroll_point", "browser_tabs", "browser_snapshot", "browser_act"]);
-const errors = new Set(["not_allowed", "not_found", "paused", "browser_off", "blocked", "stale", "covered", "too_large", "failed"]);
+  "active_window", "previous_window", "uia_snapshot", "uia_act", "window_capture", "window_text", "click_point", "scroll_point", "browser_tabs", "browser_snapshot", "browser_act"]);
+const errors = new Set(["not_allowed", "not_found", "paused", "browser_off", "blocked", "stale", "covered", "too_large", "taken", "has_text", "user_input", "failed"]);
 /** The Chrome extension's native-messaging host. The name is new, so the old bridge's extension keeps its own. */
 export const chromeHost = "com.jarvis.desktop", chromeExtension = "emeeijaopandgohikamdpjajpmkkdlbg";
 
@@ -58,9 +58,11 @@ export function createPcHost({ userData, appVersion, emit = () => {}, onWake = (
     if (!entry) return;
     pending.delete(message.id); clearTimeout(entry.timer);
     if (link !== entry.link) return;
-    const body = message.type === "result" && message.result && typeof message.result === "object"
-      ? { sessionId: entry.link.sessionId, type: "result", result: message.result }
-      : { sessionId: entry.link.sessionId, type: "error", error: errors.has(message.error) ? message.error : "failed" };
+    const body = { sessionId: entry.link.sessionId, ...(message.type === "result" && message.result && typeof message.result === "object"
+      ? { type: "result", result: message.result }
+      : { type: "error", error: errors.has(message.error) ? message.error : "failed" }),
+      // The helper's count of Dan's own input, which lets the backend notice that he took over.
+      ...(Number.isSafeInteger(message.userInput) ? { userInput: message.userInput } : {}) };
     try { await entry.link.post("/now/windows/pc/" + message.id + "/receipt", body); } catch { /* The backend times the command out. */ }
   }
 
@@ -118,7 +120,10 @@ export function createPcHost({ userData, appVersion, emit = () => {}, onWake = (
       pending.set(frame.id, { link: current, timer });
       write({ type: "command", id: frame.id, command: frame.command, arguments: frame.arguments,
         ...(frame.windowIdentity === true ? { windowIdentity: true } : {}),
-        ...(frame.tabIdentity === true ? { tabIdentity: true } : {}) });
+        ...(frame.tabIdentity === true ? { tabIdentity: true } : {}),
+        ...(frame.command === "uia_snapshot" && frame.controlIdentity === true ? { controlIdentity: true } : {}),
+        ...(frame.userInput === true ? { userInput: true } : {}),
+        ...(Number.isSafeInteger(frame.inputSince) ? { inputSince: frame.inputSince } : {}) });
     },
     cancel(id) {
       const entry = pending.get(id);

@@ -45,13 +45,35 @@ function dayGroups(rows:Outreach[]){
   return groups;
 }
 
-export function OutreachLog({account}:{account:string|null}){
+type OutreachProps={account:string|null;discuss:(messageId?:string)=>void};
+export function OutreachLog({account,discuss}:OutreachProps){
   // A new owner starts with a clean panel: no rows, drafts or answers from the last one.
-  return <Panel key={account??""} account={account}/>;
+  return <Panel key={account??""} account={account} discuss={discuss}/>;
 }
 
-function Panel({account}:{account:string|null}){
+function Panel({account,discuss}:OutreachProps){
   const read=useWorkspaceRead(account,"proactiveOutreach",{},noOutreach,validOutreach);
+  const selection=useRef(0);
+  const [selectionError,setSelectionError]=useState<string|null>(null);
+  const [selecting,setSelecting]=useState<string|null>(null);
+  async function select(row:Outreach){
+    const token=++selection.current;
+    setSelecting(row.id);setSelectionError(null);
+    try{
+      const api=window.jarvisWindow;
+      if(!account||!api)throw Error("Unavailable");
+      if(row.messageId){
+        const result=await api.workspace<{messageId:string;sessionId:string}>("discussOutreach",{id:row.id,messageId:row.messageId});
+        if(result?.messageId!==row.messageId||typeof result.sessionId!=="string"||!/^[1-9][0-9]{0,18}$/.test(result.sessionId))throw Error("Changed");
+      }else if(row.itemId)await api.workspace("discussFinding",{id:row.itemId});
+      else throw Error("Unavailable");
+      if(alive.current&&token===selection.current)discuss(row.messageId??undefined);
+    }catch{
+      if(alive.current&&token===selection.current)setSelectionError(row.id);
+    }finally{
+      if(alive.current&&token===selection.current)setSelecting(null);
+    }
+  }
   const [rows,setRows]=useState<Outreach[]|null>(null);
   const [view,setView]=useState<Review>("review");
   const [open,setOpen]=useState<ReadonlySet<string>>(new Set());
@@ -387,6 +409,7 @@ function Panel({account}:{account:string|null}){
         <h3 className="pa-dayhead">{group.label&&<b>{group.label}</b>}<span>{group.date}</span></h3>
         {group.rows.map(row=><Item key={row.id} row={row} view={view} expanded={open.has(row.id)} noteOpen={notes.has(row.id)}
           draft={viewOf(row)} busy={busy.has(row.id)} failure={failures[row.id]} syncPending={syncPending(row)}
+          onDiscuss={()=>void select(row)} selecting={selecting===row.id} selectFailed={selectionError===row.id}
           onOpen={()=>setOpen(previous=>toggle(previous,row.id))}
           onNote={()=>setNotes(previous=>toggle(previous,row.id))}
           onDraft={value=>{setDraft(row,value);setFailures(previous=>previous[row.id]?.kind?previous:(({[row.id]:_,...rest})=>rest)(previous));}}
@@ -408,9 +431,10 @@ function Empty({view,total,onSwitch}:{view:Review;total:{review:number;reviewed:
 }
 
 type ItemProps={row:Outreach;view:Review;expanded:boolean;noteOpen:boolean;draft:ReturnType<typeof noteView>;busy:boolean;failure?:Failure;syncPending:boolean;
+  onDiscuss:()=>void;selecting:boolean;selectFailed:boolean;
   onOpen:()=>void;onNote:()=>void;onDraft:(value:string)=>void;onUseLatest:()=>void;onRate:(rating:Rating,saveNote?:boolean)=>void;
   onFinish:()=>void;onKeepLatest:()=>void;onApplyMine:()=>void;onRetry:()=>void;onRecheck:()=>void};
-function Item({row,view,expanded,noteOpen,draft:note,busy,failure,syncPending,onOpen,onNote,onDraft,onUseLatest,onRate,onFinish,onKeepLatest,onApplyMine,onRetry,onRecheck}:ItemProps){
+function Item({row,view,onDiscuss,selecting,selectFailed,expanded,noteOpen,draft:note,busy,failure,syncPending,onOpen,onNote,onDraft,onUseLatest,onRate,onFinish,onKeepLatest,onApplyMine,onRetry,onRecheck}:ItemProps){
   const draft=note.text;
   const id="pa-o-"+row.id.replace(/[^a-z0-9_-]/gi,"");
   const at=new Date(row.createdAt);
@@ -435,6 +459,10 @@ function Item({row,view,expanded,noteOpen,draft:note,busy,failure,syncPending,on
       {row.body&&<p className="pa-body"><LinkedText text={row.body}/></p>}
       {reason&&<p className="pa-why">{reason}</p>}
       <p className="pa-delivery" data-state={delivery.state}>{delivery.state==="sent"?<Check aria-hidden="true"/>:delivery.state==="failed"?<WarningCircle aria-hidden="true"/>:null}<span>{delivery.text}</span></p>
+      {row.messageId||row.itemId?<button type="button" className="jv-btn jv-btn--sm" disabled={selecting} onClick={onDiscuss}>
+        {selecting?"Opening…":"Discuss in Chat"}
+      </button>:<p className="pa-state">Original message unavailable.</p>}
+      {selectFailed&&<p className="pa-error" role="alert">This alert changed or is unavailable. Refresh Outreach and try again.</p>}
       {reviewed&&rated&&<p className="pa-delivery">Rated {row.rating==="up"?"useful":"not useful"} · {rated}</p>}
     </div>}
     <div className="pa-foot-row">

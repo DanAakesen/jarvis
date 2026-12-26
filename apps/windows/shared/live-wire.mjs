@@ -95,11 +95,11 @@ export const lookupEnded = callId => ({ type: "live.work", phase: "ended", callI
  */
 export function validEntry(frame) {
   if (frame?.type !== liveTypes.entry || frame.experimental !== true || frame.scope !== liveScope) return null;
-  for (const flag of [frame.windowsContext, frame.windowsUnshare, frame.windowsContextUpdates, frame.reserveVideo]) if (flag !== undefined && typeof flag !== "boolean") return null;
+  for (const flag of [frame.windowsContext, frame.windowsUnshare, frame.windowsContextUpdates, frame.windowsMail, frame.reserveVideo]) if (flag !== undefined && typeof flag !== "boolean") return null;
   const shares = sharesOf(frame.shares);
   if (shares === null) return null;
   return Number.isInteger(frame.maxSdpChars) && frame.maxSdpChars > 0
-    ? { maxSdpChars: frame.maxSdpChars, windowsContext: frame.windowsContext === true, windowsUnshare: frame.windowsUnshare === true, ...(frame.windowsContextUpdates === true && frame.windowsContext === true ? { windowsContextUpdates: true } : {}), ...(shares ? { shares } : {}), ...(frame.reserveVideo === true && shares?.length ? { reserveVideo: true } : {}), ...(frame.homeBriefingVersion === 1 ? { homeBriefingVersion: 1 } : {}) }
+    ? { maxSdpChars: frame.maxSdpChars, windowsContext: frame.windowsContext === true, windowsUnshare: frame.windowsUnshare === true, ...(frame.windowsContextUpdates === true && frame.windowsContext === true ? { windowsContextUpdates: true, ...(frame.windowsMail === true ? { windowsMail: true } : {}) } : {}), ...(shares ? { shares } : {}), ...(frame.reserveVideo === true && shares?.length ? { reserveVideo: true } : {}), ...(frame.homeBriefingVersion === 1 ? { homeBriefingVersion: 1 } : {}) }
     : null;
 }
 
