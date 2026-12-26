@@ -2238,6 +2238,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       if (!run.recovered || isMorningSlotKey(input.slotKey)) {
         if (progress) run.work = progress;
         if (!direct) conversationId = await createConversation(deadline, input.runId);
+        deadline.throwIfAborted();
         trace.stage = 'prepare';
         if (!rehearsal && input.briefing) {
           const briefing = input.briefing;
