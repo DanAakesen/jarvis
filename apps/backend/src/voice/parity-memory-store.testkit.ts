@@ -42,7 +42,8 @@ export function createMemoryConversationStore(messageClock?: () => Date): Memory
   const channelOf = (sessionId: string): ConversationChannel =>
     sessions.find(session => session.id === sessionId)?.channel ?? 'chat';
   const transcript = (message: StoredMessage) => message.role === 'jarvis' && message.channel === 'voice' &&
-    message.sourceItemId?.startsWith('live-speech:') && (message.sourceItemId.startsWith('live-speech:unverified:') ||
+    message.sourceItemId?.startsWith('live-speech:') && !message.sourceItemId.startsWith('live-speech:ordinary:') &&
+    (message.sourceItemId.startsWith('live-speech:unverified:') ||
       toolCalls.some(call => {
         const result = call.result as { activityStatus?: string; status?: string } | null;
         return call.tool === 'calendar_create_events' && (result?.activityStatus ?? result?.status) === 'partial' &&

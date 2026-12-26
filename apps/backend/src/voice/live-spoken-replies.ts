@@ -34,6 +34,7 @@ import {
   BEGINS_SENTENCE, ENDS_SENTENCE, createLiveViewReports, liveSentenceStart, readLiveFragment, type LiveFragment,
 } from './live-spoken-words.js';
 import type { LiveClock, LiveLifecycleEvent } from './live-webrtc.js';
+import { liveSpeechSource, type LiveBookingState } from './live-booking-speech.js';
 
 export const LIVE_SPEECH_QUIET_MS = 3_000;
 export const LIVE_SPEECH_GAP_MS = 2_000;
@@ -51,8 +52,11 @@ const HEARD_KEPT = 8;
 // Lower case words between single spaces, with a space at each end so a match starts and ends on a whole word.
 const wordsOf = (text: string) => ` ${text.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()} `;
 
+type SpeechPart = LiveFragment & { readonly booking?: LiveBookingState };
+
 export interface LiveSpeech {
   readonly text: string;
+  readonly source: string;
   /** Present when this repeats a PI answer: resolves true when that answer is itself in History. */
   readonly voices?: Promise<boolean>;
 }
@@ -85,10 +89,11 @@ export interface LiveSpokenReplies {
 export function createLiveSpokenReplies(options: {
   readonly clock: LiveClock;
   readonly emit: (speech: LiveSpeech) => void;
+  readonly bookingState?: () => LiveBookingState | undefined;
   /** Stores a message of Dan's and resolves with its id. */
   readonly heard: (text: string) => Promise<string | undefined>;
 }): LiveSpokenReplies {
-  let open: { start: number; end: number; readonly since: number; readonly parts: LiveFragment[] } | undefined;
+  let open: { start: number; end: number; readonly since: number; readonly parts: SpeechPart[] } | undefined;
   // Where on the timeline Jarvis has spoken, whichever of its messages that speech is in.
   const jarvisSaid: LiveFragment[] = [];
   let cancelQuiet: (() => void) | undefined;
@@ -212,7 +217,7 @@ export function createLiveSpokenReplies(options: {
   };
 
   // Hands over one of Jarvis's messages, with what Dan said before speech of Jarvis's alone, which is cut off first.
-  const finish = (parts: readonly LiveFragment[], since: number): void => {
+  const finish = (parts: readonly SpeechPart[], since: number): void => {
     const text = parts.map(part => part.text).join('').trim();
     if (!text) return;
     const start = parts[0]!.start;
@@ -226,7 +231,8 @@ export function createLiveSpokenReplies(options: {
     }
     const voices = repeatOf(text, start, since);
     if (booking && start >= booking.from) booking = undefined;
-    held.push({ start, write: () => { options.emit({ text, ...(voices ? { voices } : {}) }); } });
+    const source = liveSpeechSource(parts);
+    held.push({ start, write: () => { options.emit({ text, source, ...(voices ? { voices } : {}) }); } });
   };
 
   const close = (): void => {
@@ -340,7 +346,9 @@ export function createLiveSpokenReplies(options: {
         if (!fragment.text.trim()) return;
         open = { start: fragment.start, end: fragment.end, since: options.clock.now(), parts: [] };
       }
-      open.parts.push(fragment);
+      // Quiet timers, later splits and delayed SQL writes must preserve the state at arrival.
+      const state = options.bookingState?.();
+      open.parts.push(state ? { ...fragment, booking: state } : fragment);
       open.end = Math.max(open.end, fragment.end);
       jarvisSaid.push(fragment);
       if (jarvisSaid.length > JARVIS_FRAGMENTS_KEPT) jarvisSaid.shift();

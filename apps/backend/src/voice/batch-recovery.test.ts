@@ -703,8 +703,10 @@ for (const mode of ['typed', 'spoken'] as const) it.each(['rejected', 'uncertain
   }, 90_000,
 );
 
-it.each(['typed', 'spoken'] as const)('never uses an older receipt for a stopped %s Live booking', async mode => {
+for (const mode of ['typed', 'spoken'] as const) it.each(['Stop first', 'speech first', 'second POST'] as const)(
+  mode + ' never uses an older receipt for a stopped Live booking (%s)', async order => {
   const release = Promise.withResolvers<void>();
+  const heldPost = order === 'second POST' ? 4 : 3;
   let posts = 0;
   const client = createGoogleApiClient({
     tokens: { getToken: async () => 'fixture' },
@@ -712,7 +714,8 @@ it.each(['typed', 'spoken'] as const)('never uses an older receipt for a stopped
       if (init?.method !== 'POST') return Response.json({});
       posts++;
       if (posts === 2) return Response.json({}, { status: 503 });
-      if (posts === 3) await release.promise;
+      if (posts === heldPost) await release.promise;
+      if (posts === 4) return Response.json({}, { status: 503 });
       return Response.json({ id: 'confirmed' + posts });
     },
   });
@@ -724,7 +727,7 @@ it.each(['typed', 'spoken'] as const)('never uses an older receipt for a stopped
   const audit = world.app.toolCallStore!;
   const record = audit.record.bind(audit);
   audit.record = call => {
-    if (mode === 'spoken' && posts === 3 && call.tool === 'calendar_create_events') throw new Error('audit unavailable');
+    if (mode === 'spoken' && posts === heldPost && call.tool === 'calendar_create_events') throw new Error('audit unavailable');
     return record(call);
   };
   const live = await world.openLive(mode === 'typed' ? 'iphone' : 'windows');
@@ -747,23 +750,34 @@ it.each(['typed', 'spoken'] as const)('never uses an older receipt for a stopped
     expect(speech).not.toHaveProperty('replyToTurnId');
     const request = history.messages.find(m => m.text === book)!;
     const page = await world.store.getHistory({ limit: 20, excludeLiveTranscripts: true });
-    expect(page.liveTranscriptQuotes).toMatchObject([{ id: speech.id, bookingRequestId: request.id }]);
+    if (order === 'Stop first') expect(page.liveTranscriptQuotes).toMatchObject([{ id: speech.id, bookingRequestId: request.id }]);
+    else {
+      expect(page.liveTranscriptQuotes).toBeUndefined();
+      expect(world.store.messages.find(m => m.id === speech.id)?.sourceItemId)
+        .toContain(`live-speech:unverified:${request.id}:pending:`);
+    }
+    const hits = await world.store.searchMessages!({ query: 'Both new', source: 'voice', limit: 10 }, new AbortController().signal);
+    expect(hits.results).toMatchObject([{ messageId: speech.id, snippet: speech.text, at: speech.at.toISOString(), provenance: 'live_transcript' }]);
     expect(history.messages.filter(m => m.replyToTurnId === request.id && !m.blocks?.length)).toEqual([]);
-    expect(posts).toBe(3);
+    expect(posts).toBe(heldPost);
+  };
+  const speak = async () => {
+    live.hear('What colour is the suitcase?');
+    live.transcript(claim);
+    live.hear('Could you describe it?');
+    await until(() => world.store.messages.some(m => m.text === claim), 'speech stored');
   };
   try {
     if (mode === 'typed') device.sendTyped(book);
     else live.say(book);
-    await until(() => posts === 3, 'second booking dispatched');
+    await until(() => posts === heldPost, 'second booking dispatched');
+    if (order !== 'Stop first') await speak();
     const { callId, delegationId, epoch } = device.of('jarvis.live.work.started').at(-1)!;
     const target = mode === 'spoken' ? { kind: 'work', delegationId } : { kind: 'retained_work', callId, epoch };
     const id = device.control('jarvis.live.stop', { target });
     await device.waitFor(() => device.results.has(id), 'Stop acknowledged');
     expect(device.results.get(id)?.result).toMatchObject({ status: 'applied' });
-    live.hear('What colour is the suitcase?');
-    live.transcript(claim);
-    live.hear('Could you describe it?');
-    await until(() => world.store.messages.some(m => m.text === claim), 'speech stored');
+    if (order === 'Stop first') await speak();
     await live.end();
     await until(() => !!world.store.sessions[0]?.endedAt, 'Live ended');
     await verify();

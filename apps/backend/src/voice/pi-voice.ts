@@ -118,6 +118,8 @@ export interface PiVoiceTurnsOptions {
    */
   readonly tool?: (activity: PiVoiceToolActivity) => void;
   readonly onIncompleteCalendarBatch?: (messageId: string) => void;
+  /** Called once per dispatched batch. The returned observer ends the pending interval at the provider outcome. */
+  readonly onCalendarBatchDispatch?: (messageId: string) => (confirmed: boolean) => void;
   readonly deadlineMs?: number;
   readonly now?: () => number;
 }
@@ -469,6 +471,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
           onVisualAnswer() { visualShown = true; },
           onEffects(possible) { effectsPossible = possible; },
           ...(options.onIncompleteCalendarBatch ? { onIncompleteCalendarBatch: () => options.onIncompleteCalendarBatch?.(turn.messageId) } : {}),
+          ...(options.onCalendarBatchDispatch ? { onCalendarBatchDispatch: () => options.onCalendarBatchDispatch!(turn.messageId) } : {}),
           ...(turn.delegationId !== undefined ? {
             onBookingRecovery(read: () => string | undefined) {
               const active = inFlight.get(controller);

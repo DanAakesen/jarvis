@@ -12,6 +12,7 @@ import { createLiveSpeechCues } from './live-motion-cues.js';
 import { createLiveShareDiagnostics } from './live-share-diagnostics.js';
 import { createLiveSharedView, LIVE_SHARED_VIEW_TOOLS } from './live-shared-view.js';
 import { createLiveSpokenHistory, type LiveSpeech } from './live-spoken-replies.js';
+import { createLiveBookingSpeech } from './live-booking-speech.js';
 import { createLiveSpokenWords, type LiveSpokenWords } from './live-spoken-words.js';
 import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live-trial-config.js';
 import { hasMixedReceipt, lookupEnd, type LiveBounds, type LiveClock } from './live-webrtc.js';
@@ -201,15 +202,11 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   const piAgent = app.piAgent as PiVoiceAgent | null;
   // Neither is ever missing on the real route; without them there is no owner session to act for, so the call fails before it starts.
   if (!request || !piAgent) throw new Error('live_trial_work_unavailable');
-  // Keep the request that made speech risky across provider epochs. An older request
-  // settling late must not replace a newer Stop with its own, unrelated receipt.
-  let bookingRequestId: string | undefined;
-  const markBooking = (messageId: string) => {
-    if (!bookingRequestId || BigInt(messageId) > BigInt(bookingRequestId)) bookingRequestId = messageId;
-  };
+  const bookings = createLiveBookingSpeech();
   const piTurns = createPiVoiceTurns({
     agent: piAgent,
-    onIncompleteCalendarBatch: markBooking,
+    onCalendarBatchDispatch: bookings.dispatch,
+    onIncompleteCalendarBatch: bookings.incomplete,
     now: () => performance.now(),
     signal: context.signal,
     speak: () => undefined,
@@ -316,7 +313,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
           // Dan's: one he stopped, one a newer turn replaced and one whose grant ended (the signal covers all three) has no answer to keep.
           if (answer.trim() && run.isCurrent() && !run.signal.aborted) {
             // A replay can supply a prior receipt without dispatching a new insert.
-            if (settlement.itemizedBooking) markBooking(asked.messageId);
+            if (settlement.itemizedBooking) bookings.incomplete(asked.messageId);
             // A typed answer reaches the model only once the host has stored it.
             const epoch = turnEpochs.get(asked.turnId);
             replies.answered(epoch, answer, asked.typed ? () => Promise.resolve(true)
@@ -406,8 +403,6 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   const storeSpeech = (said: LiveSpeech): void => {
     speechMessages += 1;
     const sequence = speechMessages;
-    // Snapshot before queued writes. The key constrains quotation, never reply ownership.
-    const source = bookingRequestId ? `live-speech:unverified:${bookingRequestId}:` : 'live-speech:';
     if (sequence > MAX_LIVE_SPEECH_MESSAGES) {
       if (sequence === MAX_LIVE_SPEECH_MESSAGES + 1) app.log.warn({ outcome: 'limit' }, 'voice.live_entry.speech_stored');
       return;
@@ -424,7 +419,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
           role: 'jarvis',
           text: said.text,
           model: speech.deployment,
-          sourceItemId: source + createHash('sha256').update(`${context.grant.grantId}:${sequence}`).digest('hex'),
+          sourceItemId: said.source + createHash('sha256').update(`${context.grant.grantId}:${sequence}`).digest('hex'),
           allowEndedSession: true,
         });
         if (!message) throw new Error('live_trial_speech_not_stored');
@@ -467,7 +462,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     writes = write;
     return write;
   };
-  const replies = createLiveSpokenHistory({ clock: speech.clock, emit: storeSpeech, heard: storeHeard });
+  const replies = createLiveSpokenHistory({ clock: speech.clock, emit: storeSpeech, heard: storeHeard, bookingState: bookings.snapshot });
   context.signal.addEventListener('abort', () => { replies.end(); }, { once: true });
   if (context.signal.aborted) replies.end();
   // One stored message per delegation: a second call of the same utterance, or a concurrent one, shares the first write.

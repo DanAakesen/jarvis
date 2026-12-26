@@ -1918,7 +1918,14 @@ export function createGoogleModule(
             const writes = events.map(event => eventWrite(source, event));
             // PI carries the original interactive grant through dispatch. Notify only this
             // call, synchronously, before the write ledger or tool audit can block.
-            let notify = googleWriteTurn.getStore()?.onIncompleteCalendarBatch;
+            const turn = googleWriteTurn.getStore();
+            let notify = turn?.onIncompleteCalendarBatch;
+            let settled: ((confirmed: boolean) => void) | undefined;
+            const settle = (complete: boolean) => {
+              const observe = settled;
+              settled = undefined;
+              try { observe?.(complete); } catch { /* Observation cannot change a write. */ }
+            };
             const incomplete = () => {
               const observe = notify;
               notify = undefined;
@@ -1931,6 +1938,10 @@ export function createGoogleModule(
             // completion before the ledger settles, as does a durable earlier result.
             let dispatched = false;
             let confirmed = 0;
+            const confirm = () => {
+              confirmed += 1;
+              if (confirmed === events.length) settle(true);
+            };
             const stopped = () => {
               if ((dispatched || confirmed > 0) && confirmed < events.length) incomplete();
             };
@@ -1976,14 +1987,18 @@ export function createGoogleModule(
                   try {
                     created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
                       method: 'POST', signal, dispatchSignal, body: writeBody,
-                      onDispatch: () => { dispatched = true; },
+                      onDispatch: () => {
+                        if (dispatched) return;
+                        dispatched = true;
+                        settled = turn?.onCalendarBatchDispatch?.();
+                      },
                     });
                   } catch (error) {
                     if (!(error instanceof GoogleWriteNotStarted && dispatchSignal.aborted)) incomplete();
                     throw error;
                   }
                   const eventId = typeof created.id === 'string' && created.id.trim() ? created.id : undefined;
-                  if (eventId) confirmed += 1;
+                  if (eventId) confirm();
                   else incomplete();
                   return {
                     ...(eventId
@@ -2006,7 +2021,7 @@ export function createGoogleModule(
                   item.detail = String(saved.detail);
                   break;
                 }
-                if (write.kind === 'earlier') confirmed += 1;
+                if (write.kind === 'earlier') confirm();
                 if (saved.workCalendarMirrored === true) mirroredCount += 1;
                 if (saved.workCalendarOptedOut === true) optedOutCount += 1;
                 const verified = write.kind === 'written'
@@ -2045,6 +2060,7 @@ export function createGoogleModule(
             // Include prior results, conflicts and cancellation after a confirmed insert.
             // A wholly skipped request supplies no booking evidence.
             if (items.some(item => item.status !== 'completed') && items.some(item => item.status !== 'not_attempted')) incomplete();
+            settle(false);
             await batch.finish?.(items, claimError);
             const completed = items.filter(item => item.status === 'completed').length;
             const unknown = items.filter(item => item.status === 'unverified').length;

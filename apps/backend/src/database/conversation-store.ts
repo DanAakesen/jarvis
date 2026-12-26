@@ -95,7 +95,7 @@ interface HistoryRow extends MessageRow {
 // Older Live rows have only the server's speech key. Look up the partial action in the same session,
 // independently of the page or search terms. It establishes risk, never ownership of these words.
 const transcriptProjection = `CAST(CASE WHEN s.channel = N'voice' AND m.role = N'jarvis'
-  AND m.source_item_id LIKE N'live-speech:%' AND (
+  AND m.source_item_id LIKE N'live-speech:%' AND m.source_item_id NOT LIKE N'live-speech:ordinary:%' AND (
     m.source_item_id LIKE N'live-speech:unverified:%' OR EXISTS (
       SELECT 1 FROM dbo.messages AS owner_message
       JOIN dbo.tool_calls AS tc ON tc.message_id = owner_message.id

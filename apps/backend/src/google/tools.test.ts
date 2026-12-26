@@ -1056,6 +1056,9 @@ describe('repeating a write', () => {
     }
     const stop = new AbortController();
     const observe = vi.fn();
+    const settled = vi.fn();
+    const dispatch = vi.fn(() => settled);
+    const handoffs: number[][] = [];
     let atStop: number | undefined;
     const stopNow = () => {
       stop.abort();
@@ -1072,6 +1075,7 @@ describe('repeating a write', () => {
       } },
       fetch: async (_url, init) => {
         posts++;
+        handoffs.push([dispatch.mock.calls.length, settled.mock.calls.length]);
         signals.push(init!.signal!);
         if (when.startsWith('send' + posts)) stopNow();
         if (posts === 2 && when === 'send2 rejected') return Response.json({}, { status: 400 });
@@ -1083,7 +1087,7 @@ describe('repeating a write', () => {
       if (key.startsWith('google.write.') && value.includes('"result"') && when === 'ledger' + posts) stopNow();
       return shared.compareAndWriteInternal!(key, expected, value, guards);
     } }, undefined, provider);
-    const { result } = await googleWriteTurn.run({ onIncompleteCalendarBatch: observe }, () =>
+    const { result } = await googleWriteTurn.run({ onIncompleteCalendarBatch: observe, onCalendarBatchDispatch: dispatch }, () =>
       toolCancel.run(stop.signal, () => worker.call('calendar_create_events', batch)));
     const risky = when !== 'token1' && when !== 'ledger2';
     expect(atStop).toBe(risky ? 1 : 0);
@@ -1092,6 +1096,9 @@ describe('repeating a write', () => {
     expect(signals.every(signal => !signal.aborted)).toBe(true);
     const second = posts < 2 ? 'not_attempted' : when === 'send2 rejected' ? 'failed' :
       when === 'send2 uncertain' ? 'unverified' : 'completed';
+    expect(handoffs).toEqual(Array(posts).fill([1, 0]));
+    expect(dispatch).toHaveBeenCalledTimes(posts ? 1 : 0);
+    expect(settled.mock.calls).toEqual(posts ? [[second === 'completed']] : []);
     expect(result).toMatchObject({ items: [
       { status: when === 'token1' ? 'not_attempted' : 'completed' }, { status: second },
     ] });

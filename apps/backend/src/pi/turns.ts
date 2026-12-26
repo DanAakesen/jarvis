@@ -255,6 +255,8 @@ export interface PiTurnGrant {
   onToolRun?: (state: 'started' | 'finished', id: string) => void;
   /** Live speech provenance only. Independent of audit storage, reply delivery and cancellation. */
   onIncompleteCalendarBatch?: () => void;
+  /** Called once per dispatched batch. The returned observer ends the pending interval at the provider outcome. */
+  onCalendarBatchDispatch?: () => (confirmed: boolean) => void;
   /** Told whenever the MCP server records a structured tool outcome on this turn. Must not throw or wait. */
   onWriteOutcome?: (outcome: PiTurnWriteOutcome) => void;
   /** The language of the owner's words this turn, for the fixed words of a read's readout. Unset means English. Set by the gateway. */
