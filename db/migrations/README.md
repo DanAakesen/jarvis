@@ -266,3 +266,5 @@ The follow-up [0143_reminder_actions.sql](0143_reminder_actions.sql) extends bot
 `0162_event_claim_identity.sql` adds nullable `proactive_events.claim_id`. New acquisitions write a fresh UUID. Renewal, retry and settlement use this ID across lost replies. Drain prior workers before handover. Older rows with no ID expire normally. Keep the column during route rollback.
 
 `0163_pi_worker.sql` gives each owner one renewable PI worker token across processes and routes. A crash leaves at most a ten-minute lease. Stop and drain all workers before removing the table.
+
+`0164_event_claim_deadline.sql` mirrors the lease deadline. The check rejects an older binary's claim or renewal without the matching deadline, including an expired row retaining a UUID. First drain and stop every old worker. Keep the compatible binary and schema on route rollback. Foreign closures invalidate claim identity, including cancellation, replacement and receipt delivery.

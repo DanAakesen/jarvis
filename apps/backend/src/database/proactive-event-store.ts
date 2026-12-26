@@ -226,7 +226,7 @@ async function enqueueInTransaction(
         .input('active', sql.UniqueIdentifier, active.id)
         .input('now', sql.DateTime2, now)
         .query(`UPDATE dbo.proactive_events
-          SET processed_at = @now, claimed_until = NULL, reopenable = 1,
+          SET processed_at = @now, claim_id = NULL, claimed_until = NULL, claim_deadline = NULL, reopenable = 1,
             outcome = N'superseded by material change'
           WHERE owner_object_id = @owner AND id = @active AND processed_at IS NULL;`);
     }
@@ -250,7 +250,7 @@ async function enqueueInTransaction(
       .input('active', sql.UniqueIdentifier, active.id)
       .input('now', sql.DateTime2, now)
       .query(`UPDATE dbo.proactive_events
-        SET processed_at = @now, claimed_until = NULL, reopenable = 1,
+        SET processed_at = @now, claim_id = NULL, claimed_until = NULL, claim_deadline = NULL, reopenable = 1,
           outcome = N'superseded by material change'
         WHERE owner_object_id = @owner AND id = @active AND processed_at IS NULL;`);
   }
@@ -303,7 +303,7 @@ async function cancelInTransaction(
     .input('now', sql.DateTime2, now)
     .input('outcome', sql.NVarChar(400), reason.slice(0, 400))
     .query(`UPDATE dbo.proactive_events
-      SET processed_at = @now, claimed_until = NULL, outcome = @outcome, reopenable = 1
+      SET processed_at = @now, claim_id = NULL, claimed_until = NULL, claim_deadline = NULL, outcome = @outcome, reopenable = 1
       WHERE owner_object_id = @owner AND identity_key = @identity AND processed_at IS NULL;`);
   return (rowsAffected[0] ?? 0) > 0;
 }
@@ -643,7 +643,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         .input('source', sql.NVarChar(64), source)
         .input('now', sql.DateTime2, now)
         .input('outcome', sql.NVarChar(400), outcome.slice(0, 400))
-        .query(`UPDATE dbo.proactive_events SET processed_at = @now, claimed_until = NULL,
+        .query(`UPDATE dbo.proactive_events SET processed_at = @now, claim_id = NULL, claimed_until = NULL, claim_deadline = NULL,
             outcome = @outcome, reopenable = 0
           WHERE owner_object_id = @owner AND source = @source AND processed_at IS NULL;`);
       return rowsAffected[0] ?? 0;
@@ -714,7 +714,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               SELECT TOP (@limit) * FROM dbo.proactive_events WITH (UPDLOCK, READPAST, ROWLOCK)
               WHERE owner_object_id = @owner AND ${eligible}
               ORDER BY ${EVENT_CLAIM_ORDER_SQL})
-            UPDATE due SET claim_id = NEWID(), claimed_until = @until, attempts = attempts + 1
+            UPDATE due SET claim_id = NEWID(), claimed_until = @until, claim_deadline = @until, attempts = attempts + 1
             OUTPUT inserted.id, inserted.source, inserted.kind, inserted.dedupe_key, inserted.summary,
               inserted.detail_json, inserted.occurred_at, inserted.received_at, inserted.attempts,
               inserted.identity_key, inserted.material_hash, inserted.not_before_at, inserted.outcome, inserted.claimed_until, inserted.claim_id;`);
@@ -738,7 +738,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('reopenable', sql.Bit, reopenable === true)
           .input('collapsedInto', sql.UniqueIdentifier, collapsedInto ?? null)
           .input('lease', sql.UniqueIdentifier, leases?.get(id) ?? null)
-          .query(`UPDATE dbo.proactive_events SET processed_at = @now, claimed_until = NULL,
+          .query(`UPDATE dbo.proactive_events SET processed_at = @now, claim_id = CASE WHEN claimed_until > @now THEN @lease END, claimed_until = NULL, claim_deadline = NULL,
               outcome = @outcome, batch_id = @batch, reopenable = @reopenable, collapsed_into = @collapsedInto,
               notice_wake_id = COALESCE(@noticeWake, notice_wake_id)
             WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL
@@ -867,7 +867,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               SELECT * FROM dbo.proactive_events WITH (UPDLOCK, READPAST, ROWLOCK)
               WHERE owner_object_id = @owner AND ${dueClause}
                 AND id IN (SELECT TRY_CONVERT(uniqueidentifier, value) FROM OPENJSON(@ids)))
-            UPDATE due SET claim_id = NEWID(), claimed_until = @until, attempts = attempts + 1
+            UPDATE due SET claim_id = NEWID(), claimed_until = @until, claim_deadline = @until, attempts = attempts + 1
             OUTPUT ${PRIORITY_OUTPUT_COLUMNS}, inserted.claimed_until, inserted.claim_id;`);
         await transaction.commit();
         const position = new Map(ids.map((id, index) => [id.toLowerCase(), index]));
@@ -951,7 +951,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('lease', sql.UniqueIdentifier, leases?.get(id) ?? null)
           .input('now', sql.DateTime2, now ?? null)
           .query(`UPDATE dbo.proactive_events SET attempts = CASE WHEN @deferred=1 AND claimed_until IS NOT NULL AND attempts>0 THEN attempts-1 ELSE attempts END,
-            claim_id = NULL, claimed_until = NULL, retry_at = @retryAt, outcome = COALESCE(@held, outcome), notice_wake_id = COALESCE(@noticeWake, notice_wake_id)
+            claim_id = NULL, claimed_until = NULL, claim_deadline = NULL, retry_at = @retryAt, outcome = COALESCE(@held, outcome), notice_wake_id = COALESCE(@noticeWake, notice_wake_id)
             WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL
               AND ((claim_id = @lease AND claimed_until IS NOT NULL) OR (@lease IS NULL AND (claimed_until IS NULL OR claimed_until <= @now)));`);
       }
@@ -967,7 +967,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('now', sql.DateTime2, now)
           .input('until', sql.DateTime2, until)
           .input('lease', sql.UniqueIdentifier, token)
-          .query<{ renewed: number; processed: number }>(`UPDATE dbo.proactive_events SET claimed_until = @until
+          .query<{ renewed: number; processed: number }>(`UPDATE dbo.proactive_events SET claimed_until = @until, claim_deadline = @until
               WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL
                 AND claim_id = @lease AND claimed_until > @now;
             DECLARE @renewed int = @@ROWCOUNT;

@@ -337,6 +337,42 @@ describe('queue', () => {
     await b.settle([{ id, outcome: 'successor' }], next);
     expect(await queue.explain({ eventId: id, limit: 1 })).toMatchObject([{ outcome: 'successor' }]);
   });
+  it.each(['cancel', 'replace', 'foreign', 'source', 'own'] as const)('checks who closed a claim and when (%s)', async kind => {
+    const queue = createMemoryEventQueueStore();
+    const input = event();
+    const { id } = await queue.enqueue(input, at);
+    const claims = holdingClaims(queue);
+    const taken = await claims.claim(at, 1, 60_000);
+    const later = new Date(at.getTime() + 60_050);
+    if (kind === 'cancel') await queue.cancel(input.dedupeKey, at, 'cancelled');
+    if (kind === 'replace') await queue.enqueue({ ...input, summary: 'Changed material' }, at);
+    if (kind === 'source') await queue.closePending(input.source, at, 'disabled');
+    if (kind === 'foreign') await queue.settle([{ id, outcome: 'closed' }], later);
+    if (kind === 'own') await claims.settle([{ id, outcome: 'done' }], at);
+    await claims.renew(kind === 'foreign' ? later : at, 60_000);
+    expect(claims.held(taken, at)).toBe(kind === 'own');
+    expect(claims.held(taken, later)).toBe(false);
+  });
+  it('a stale peek cannot change a renewed claim, and reacquisition cannot revive a previous caller', async () => {
+    const queue = createMemoryEventQueueStore();
+    const { id } = await queue.enqueue(event(), at);
+    const holder = holdingClaims(queue);
+    const first = await holder.claim(at, 1, 60_000);
+    const reader = holdingClaims(queue);
+    const later = new Date(at.getTime() + 60_001);
+    await reader.peekDue(later, 1);
+    await holder.renew(new Date(at.getTime() + 59_999), 60_000);
+    await reader.retryLater([id], later);
+    await reader.settle([{ id, outcome: 'stale' }], later);
+    await holder.renew(later, 60_000);
+    expect(holder.held(first, later)).toBe(true);
+    const expired = new Date(later.getTime() + 60_001);
+    await holder.renew(expired, 60_000);
+    const second = await holder.claimIds(expired, [id], 60_000);
+    expect(second).toHaveLength(1);
+    expect(holder.held(first, expired)).toBe(false);
+    expect(holder.held(second, expired)).toBe(true);
+  });
   it('recovers a committed renewal after the old deadline without guessing the new one', async () => {
     const queue = createMemoryEventQueueStore();
     const { id } = await queue.enqueue(event(), at);

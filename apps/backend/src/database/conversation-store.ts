@@ -711,7 +711,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           WHERE receipt.owner_object_id = @owner AND receipt.run_id = @run AND receipt.message_id IS NULL
             AND (@claim IS NULL OR receipt.lease_owner = @claim);
           -- No credit for an intent, a partial journey, a different change in this wake or a rolled-back message.
-          UPDATE e SET processed_at = SYSUTCDATETIME(), claimed_until = NULL, batch_id = TRY_CONVERT(uniqueidentifier, @run),
+          UPDATE e SET processed_at = SYSUTCDATETIME(), claim_id = NULL, claimed_until = NULL, claim_deadline = NULL, batch_id = TRY_CONVERT(uniqueidentifier, @run),
             outcome = CASE WHEN JSON_VALUE(CASE WHEN ISJSON(e.detail_json) = 1 THEN e.detail_json ELSE N'{}' END, '$.digest') = N'true'
               THEN N'digest sent outreach' ELSE N'background_outreach:sent' END
           FROM dbo.pi_action_receipts AS receipt

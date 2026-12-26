@@ -549,6 +549,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       if (reopensPrevious) {
         if (active) {
           active.processedAt = now;
+          active.claimId = undefined;
           active.claimedUntil = null;
           active.outcome = 'superseded by material change';
           active.reopenable = true;
@@ -563,6 +564,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       }
       if (active) {
         active.processedAt = now;
+        active.claimId = undefined;
         active.claimedUntil = null;
         active.outcome = 'superseded by material change';
         active.reopenable = true;
@@ -587,6 +589,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       for (const row of rows.values()) {
         if (row.identity !== identity || row.processedAt !== null) continue;
         row.processedAt = now;
+        row.claimId = undefined;
         row.claimedUntil = null;
         row.outcome = reason.slice(0, 400);
         row.reopenable = true;
@@ -599,6 +602,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       for (const row of rows.values()) {
         if (row.source !== source || row.processedAt !== null) continue;
         row.processedAt = now;
+        row.claimId = undefined;
         row.claimedUntil = null;
         row.outcome = outcome.slice(0, 400);
         row.reopenable = false;
@@ -711,6 +715,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
           row.collapsedInto = collapsedInto;
         }
         row.processedAt = now;
+        row.claimId = row.claimedUntil && row.claimedUntil > now ? leases?.get(id) ?? undefined : undefined;
         row.claimedUntil = null;
         row.outcome = outcome.slice(0, 400);
         row.batchId = batchId ?? null;

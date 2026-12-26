@@ -61,6 +61,7 @@ beforeAll(async () => {
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0139_priority_context.sql', import.meta.url), 'utf8'));
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0162_event_claim_identity.sql', import.meta.url), 'utf8'));
+  await pool.request().batch(await readFile(new URL('../../../../db/migrations/0164_event_claim_deadline.sql', import.meta.url), 'utf8'));
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0147_outreach_message_link.sql', import.meta.url), 'utf8'));
 });
 it('admits one forecast per owner and local day across independent concurrent claimants', async () => {
@@ -289,6 +290,19 @@ describe('proactive event queue on SQL Server', () => {
     await reader.peekDue(expired, 10);
     await reader.retryLater([byId.id], new Date(expired.getTime() + 300_000));
     expect(await row(byId.id)).toEqual({ processed_at: null, claimed_until: null });
+  });
+
+  it('rejects a deadline-only reclaim and invalidates a claim on foreign closure', async () => {
+    const { id } = await queue.enqueue(event('mixed-worker'), now);
+    const held = holdingClaims(queue);
+    const taken = await held.claimIds(now, [id], 60_000);
+    const after = new Date(now.getTime() + 60_050);
+    await expect(pool.request().input('id', sql.UniqueIdentifier, id).input('now', sql.DateTime2, after)
+      .query(`UPDATE dbo.proactive_events SET claimed_until = DATEADD(minute, 1, @now), attempts = attempts + 1
+        WHERE id = @id AND claimed_until <= @now`)).rejects.toThrow('CK_proactive_events_claim_format');
+    await queue.settle([{ id, outcome: 'closed' }], after);
+    await held.renew(after, 60_000);
+    expect(held.held(taken, after)).toBe(false);
   });
 
   it.each([0, 1])('fences a stale claim when the successor starts %i ms after the unanswered renewal', async offset => {

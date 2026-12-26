@@ -16,11 +16,12 @@ export interface HeldClaims extends EventQueueStore {
 }
 
 /**
- * Names, on every settle and retry, the claim this worker saw on the row: the one it took, or the run-out one it read. The
+ * Names, on every settle and retry, the claim this worker saw on the row: only a claim it took. The
  * store changes a claimed row only for that name, so a worker whose claim was taken again changes nothing of its successor's.
  * Use one per run: a call that lands after its run ended must not learn a later run's claims.
  */
 export function holdingClaims(queue: EventQueueStore): HeldClaims {
+  const peeked = new Map<string, Date>();
   const owners = new Map<string, string>();
   const deadlines = new Map<string, Date>();
   const closed = new Set<string>();
@@ -28,6 +29,9 @@ export function holdingClaims(queue: EventQueueStore): HeldClaims {
   const claimed = (events: QueuedEvent[]) => {
     for (const event of events) {
       if (!event.claimId || !event.leaseToken) throw new Error('Missing event claim identity');
+      closed.delete(event.id);
+      lost.delete(event.id);
+      peeked.delete(event.id);
       owners.set(event.id, event.claimId);
       deadlines.set(event.id, event.leaseToken);
     }
@@ -44,14 +48,17 @@ export function holdingClaims(queue: EventQueueStore): HeldClaims {
   const guarded: Pick<HeldClaims, Guarded> = {
     peekDue: async (...args) => {
       const events = await queue.peekDue(...args);
-      for (const event of events) if (event.claimId && !owners.has(event.id)) owners.set(event.id, event.claimId);
-      return events;
+      // Seeing an expired claim grants no authority over a concurrent renewal.
+      for (const event of events) peeked.set(event.id, args[0]);
+      return events.map(({ claimId: _claim, ...event }) => event);
     },
     claim: async (...args) => claimed(await queue.claim(...args)),
     claimIds: async (...args) => claimed(await queue.claimIds(...args)),
     settle: (settlements, now, given) => inTurn(() => queue.settle(settlements, now, given ?? owners)),
     retryLater: (ids, retryAt, reason, receipt, noticeWakeId, given, now) => inTurn(() =>
-      queue.retryLater(ids, retryAt, reason, receipt, noticeWakeId, given ?? owners, now)),
+      queue.retryLater(ids, retryAt, reason, receipt, noticeWakeId, given ?? owners,
+        now ?? (ids.length && ids.every(id => peeked.has(id))
+          ? new Date(Math.min(...ids.map(id => peeked.get(id)!.getTime()))) : undefined))),
     renew: (now, leaseMs) => inTurn(async () => {
       const asked = new Map([...deadlines.keys()].filter(id => !closed.has(id) && !lost.has(id)).map(id => [id, owners.get(id)!]));
       if (!asked.size) return;
@@ -64,8 +71,8 @@ export function holdingClaims(queue: EventQueueStore): HeldClaims {
         else deadlines.set(id, next);
       }
     }),
-    held: (events, now) => events.every(event => !lost.has(event.id) && (closed.has(event.id) ||
-      claimsHeld([{ leaseToken: deadlines.get(event.id) ?? event.leaseToken }], now))),
+    held: (events, now) => events.every(event => !!event.claimId && owners.get(event.id) === event.claimId &&
+      !lost.has(event.id) && (closed.has(event.id) ? deadlines.get(event.id)! > now : claimsHeld([{ leaseToken: deadlines.get(event.id) }], now))),
   };
   // Every other method stays the store's own.
   return Object.assign(Object.create(queue) as EventQueueStore, guarded) as HeldClaims;
