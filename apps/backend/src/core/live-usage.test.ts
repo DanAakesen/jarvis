@@ -63,7 +63,7 @@ function fakeDatabase() {
 
 afterEach(() => vi.restoreAllMocks());
 
-type CaseName = 'olderBackend' | 'unavailable' | 'endedUnconfirmed' | 'providerConfirmed' | 'partlyReported' | 'neverReported' | 'orphanUnconfirmed';
+type CaseName = 'olderBackend' | 'unavailable' | 'endedUnconfirmed' | 'providerConfirmed' | 'partlyReported' | 'neverReported' | 'orphanUnconfirmed' | 'estimated';
 interface FixtureCase { entries: { agent: string; source: string; metric: string }[]; liveUsage?: LiveUsage; [key: string]: unknown }
 const fixture = JSON.parse(readFileSync(new URL('../../../../packages/contracts/src/live-usage.fixtures.json', import.meta.url), 'utf8')) as {
   cases: Record<CaseName, FixtureCase>;
@@ -197,8 +197,9 @@ describe('GPT-Live usage ledger', () => {
   });
 
   it('keeps the shared fixture honest: calls with no provider figure, a lower bound, and older clients seeing the report without the Live section', () => {
-    for (const name of ['partlyReported', 'neverReported', 'orphanUnconfirmed'] as const) {
-      const expected = fixture.cases[name].liveUsage!;
+    for (const name of ['partlyReported', 'neverReported', 'orphanUnconfirmed', 'estimated'] as const) {
+      // The bill's lines come from the billing reader, not from the call rows.
+      const expected = { ...fixture.cases[name].liveUsage!, azure: undefined };
       const rows = expected.recent.map(item => {
         const call = {
           providerSessionId: `sess_${item.jarvisSessionId}`, jarvisSessionId: item.jarvisSessionId,
@@ -327,5 +328,50 @@ describe('GPT-Live usage ledger', () => {
     expect(summary.recent).toHaveLength(20);
     expect(summary.recent[0]!.jarvisSessionId).toBe('call-24');
     expect(summarizeLiveUsage([])).toBeUndefined();
+  });
+});
+
+describe('GPT-Live list-price estimate', () => {
+  const december = new Date('2026-12-26T09:00:00.000Z');
+  const row = (over: Partial<LiveCallRow> = {}): LiveCallRow => ({
+    providerSessionId: 'sess_1', jarvisSessionId: 'call-1', epoch: 1, startedAt: december, endedAt: december,
+    elapsedSeconds: 230, providerSeconds: 216, providerSecondsFinal: true, closure: 'confirmed', ...over,
+  });
+  const amount = (usd: number, lowUsd: number) => ({ usd, dkk: Number((usd * 6.5785).toFixed(8)), lowUsd, lowDkk: Number((lowUsd * 6.5785).toFixed(8)) });
+
+  it('prices provider seconds at the active rate, bounds them by standby and applies the 15 second minimum per session', () => {
+    const [full, short, zero] = summarizeLiveUsage([
+      row(),
+      row({ providerSessionId: 'sess_2', providerSeconds: 9, startedAt: new Date(december.getTime() - 1000) }),
+      row({ providerSessionId: 'sess_3', providerSeconds: 0, startedAt: new Date(december.getTime() - 2000) }),
+    ])!.recent.map(call => call.estimate);
+    expect(full).toEqual({ ...amount(0.18, 0.072), billedSeconds: 216 });
+    expect(short).toEqual({ ...amount(0.0125, 0.005), billedSeconds: 15 });
+    expect(zero).toEqual(short);
+  });
+
+  it('counts each reconnect session once, flags figures that are not final and never adds a replayed snapshot', () => {
+    const call = { providerSessionId: 'sess_1', jarvisSessionId: 'call-1', epoch: 1, at: december };
+    let first = applyLiveObservation(undefined, { ...call, providerSeconds: 216 });
+    for (const providerSeconds of [216, 140, 216]) first = applyLiveObservation(first, { ...call, providerSeconds });
+    const reconnect = applyLiveObservation(undefined, { ...call, providerSessionId: 'sess_2', epoch: 2, providerSeconds: 36 });
+    expect(summarizeLiveUsage([first, reconnect])!.estimate).toMatchObject({
+      ...amount(0.21, 0.084), pricedCalls: 2, unpricedCalls: 0, notFinalCalls: 2,
+    });
+  });
+
+  it('leaves a call with no provider seconds unpriced instead of zero, never using elapsed time', () => {
+    const silent = row({ providerSeconds: null, elapsedSeconds: 3600, providerSecondsFinal: false });
+    expect(summarizeLiveUsage([silent])).toMatchObject({ estimate: null, recent: [{ estimate: null }] });
+    expect(summarizeLiveUsage([silent, row({ providerSessionId: 'sess_2' })])!.estimate).toMatchObject({
+      ...amount(0.18, 0.072), pricedCalls: 1, unpricedCalls: 1, notFinalCalls: 0,
+    });
+  });
+
+  it('prices nothing that began before the first published rate, including a row with no known start', () => {
+    for (const startedAt of [new Date('2026-11-30T23:59:59.999Z'), new Date(0)]) {
+      expect(summarizeLiveUsage([row({ startedAt })])).toMatchObject({ estimate: null, recent: [{ estimate: null }] });
+    }
+    expect(summarizeLiveUsage([row({ startedAt: new Date('2026-12-01T00:00:00.000Z') })])!.estimate).toMatchObject({ pricedCalls: 1 });
   });
 });

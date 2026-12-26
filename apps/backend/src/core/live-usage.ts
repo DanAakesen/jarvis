@@ -1,13 +1,13 @@
-import type { LiveUsage, LiveUsageCall, LiveUsageClosure } from '@jarvis/contracts';
+import type { LiveUsage, LiveUsageAmount, LiveUsageCall, LiveUsageCallEstimate, LiveUsageClosure, LiveUsageEstimate } from '@jarvis/contracts';
+import { DKK_PER_USD, LIVE_VOICE_MINIMUM_SECONDS, LIVE_VOICE_RATES, roundCost } from './usage-pricing.js';
 
 /**
  * GPT-Live 1.2 usage, kept apart from the dollar ledger and from GPT-Realtime 2.1. One row per provider (Foundry) session, however
  * Jarvis hears about it: the sideband's `session.closed`, the host's own close of an orphan, or a plain end. The provider's seconds are
  * cumulative, so the row holds the latest figure and a replay, a duplicate or an out-of-order snapshot can never add time twice.
- * Those seconds are the provider's reported duration (`usage.seconds`), not billed time: nothing here turns them into an amount.
- * No Live rate is verified, and the only evidence of an actual charge is the Azure bill, which posts with a delay. The Realtime
- * hook `endSession({providerVoiceSeconds})` is deliberately not used: it takes seconds but writes `voice/minutes` rows that the report
- * prices as GPT-Realtime.
+ * The report estimates a list-price amount from those seconds when it is read; no amount is stored or added to the ledger, and the
+ * only evidence of an actual charge is the Azure bill, which posts with a delay. The Realtime hook `endSession({providerVoiceSeconds})`
+ * is deliberately not used: it takes seconds but writes `voice/minutes` rows that the report prices as GPT-Realtime.
  */
 
 /** The same bound `endSession` puts on `providerVoiceSeconds`: a longer figure is not believed and counts as no figure. */
@@ -90,16 +90,54 @@ export function applyLiveObservation(previous: LiveCallRow | undefined, observat
   };
 }
 
-const callOf = (row: LiveCallRow): LiveUsageCall => ({
-  jarvisSessionId: row.jarvisSessionId,
-  epoch: row.epoch,
-  startedAt: row.startedAt.toISOString(),
-  endedAt: row.endedAt?.toISOString() ?? null,
-  elapsedSeconds: row.elapsedSeconds,
-  providerSeconds: row.providerSeconds,
-  providerSecondsFinal: row.providerSecondsFinal,
-  closure: row.closure,
-});
+/** The rate in force when the call began; undefined before the first known price, such as a row dated 1970. */
+const rateFor = (startedAt: Date) =>
+  LIVE_VOICE_RATES.filter(rate => startedAt.getTime() >= Date.parse(rate.effectiveFrom + 'T00:00:00Z')).at(-1);
+
+/** The session is priced as active throughout (Jarvis never configures standby); `low` prices all of it as standby instead. */
+function priced(row: LiveCallRow): LiveUsageCallEstimate | null {
+  const rate = rateFor(row.startedAt);
+  if (row.providerSeconds === null || !rate) return null;
+  const billedSeconds = Math.max(row.providerSeconds, LIVE_VOICE_MINIMUM_SECONDS);
+  const usd = billedSeconds / 3600 * rate.activeUsdPerHour;
+  const lowUsd = billedSeconds / 3600 * rate.standbyUsdPerHour;
+  return { usd, dkk: usd * DKK_PER_USD, lowUsd, lowDkk: lowUsd * DKK_PER_USD, billedSeconds };
+}
+
+const rounded = ({ usd, dkk, lowUsd, lowDkk }: LiveUsageAmount): LiveUsageAmount =>
+  ({ usd: roundCost(usd), dkk: roundCost(dkk), lowUsd: roundCost(lowUsd), lowDkk: roundCost(lowDkk) });
+
+/** The period's estimate over every call that could be priced; null when none could, never zero. */
+function estimateOf(rows: readonly LiveCallRow[]): LiveUsageEstimate | null {
+  const known = rows.flatMap(row => { const value = priced(row); return value ? [{ row, value }] : []; });
+  if (known.length === 0) return null;
+  const total = known.reduce<LiveUsageAmount>((sum, { value }) => ({
+    usd: sum.usd + value.usd, dkk: sum.dkk + value.dkk, lowUsd: sum.lowUsd + value.lowUsd, lowDkk: sum.lowDkk + value.lowDkk,
+  }), { usd: 0, dkk: 0, lowUsd: 0, lowDkk: 0 });
+  const current = LIVE_VOICE_RATES[LIVE_VOICE_RATES.length - 1]!;
+  return {
+    ...rounded(total),
+    pricedCalls: known.length,
+    unpricedCalls: rows.length - known.length,
+    notFinalCalls: known.filter(({ row }) => !row.providerSecondsFinal).length,
+    rate: { ...current, dkkPerUsd: DKK_PER_USD, minimumSeconds: LIVE_VOICE_MINIMUM_SECONDS },
+  };
+}
+
+const callOf = (row: LiveCallRow): LiveUsageCall => {
+  const estimate = priced(row);
+  return {
+    jarvisSessionId: row.jarvisSessionId,
+    epoch: row.epoch,
+    startedAt: row.startedAt.toISOString(),
+    endedAt: row.endedAt?.toISOString() ?? null,
+    elapsedSeconds: row.elapsedSeconds,
+    providerSeconds: row.providerSeconds,
+    providerSecondsFinal: row.providerSecondsFinal,
+    closure: row.closure,
+    estimate: estimate && { ...rounded(estimate), billedSeconds: estimate.billedSeconds },
+  };
+};
 
 /** A total of the figures that exist; null when none do, so "nothing known" is never shown as zero. */
 const totalOf = (values: readonly (number | null)[]): number | null => {
@@ -120,7 +158,9 @@ export function summarizeLiveUsage(rows: readonly LiveCallRow[]): LiveUsage | un
     providerSeconds: totalOf(rows.map(row => row.providerSeconds)),
     unreportedCalls: rows.filter(row => row.providerSeconds === null).length,
     elapsedSeconds: totalOf(rows.map(row => row.elapsedSeconds)),
+    // Never an actual charge per call: older clients show this as the Azure charge, so estimates live in `estimate`.
     cost: { status: 'unverified', usd: null, dkk: null },
+    estimate: estimateOf(rows),
     unconfirmedCalls,
     mayStillBeCharging: unconfirmedCalls > 0,
     recent: newestFirst.slice(0, LIVE_USAGE_RECENT_CALLS).map(callOf),
