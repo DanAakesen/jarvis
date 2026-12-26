@@ -4,6 +4,8 @@
 
 ### Current focus
 
+**PI alerts and Voice.** [Deploy 1293](https://github.com/DanAakesen/jarvis/actions/runs/52023099669) shipped the [shared backend](https://github.com/DanAakesen/jarvis/pull/2863) at 381cba058. Startup migrations and readiness passed. Healthy revision 0001109 served the matching image at 100% traffic with PI enabled. No older replicas remained. Verify that opening a PI alert keeps it selected after a newer report arrives. For iPhone screen answers, update the app and start a fresh Realtime call. Check that a late answer from the first broadcast cannot appear under a question about the next one.
+
 [Project priorities](p0.md) guide delivery. Current work includes [Windows vision-first control](https://github.com/DanAakesen/jarvis/pull/2819), [PI migration](https://github.com/DanAakesen/jarvis/issues/2821), [proactive outreach](https://github.com/DanAakesen/jarvis/issues/2182), [Synapse Chat](https://github.com/DanAakesen/jarvis/issues/2822) and [daily tool parity](https://github.com/DanAakesen/jarvis/issues/2661) across Chat and Voice.
 
 **PI feedback.** [Deploy 1292](https://github.com/DanAakesen/jarvis/actions/runs/52017341868) shipped the [feedback and retry changes](https://github.com/DanAakesen/jarvis/pull/2862) at c4f015a1d. Healthy revision 0001108 served the matching image at 100% traffic with PI enabled. In a synthetic SQL check, a Mail vote took precedence over a newer unrelated vote when PI reviewed Mail and Calendar. The next model input reflected the Mail vote. Check real notification relevance separately. Track short deadlines and reports without a source in [PI follow-up](https://github.com/DanAakesen/jarvis/issues/2255).

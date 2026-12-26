@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-27 · Preserve the selected PI alert and Voice context ([#2863](https://github.com/DanAakesen/jarvis/pull/2863))
+
+Keep the opened finding or message primary. Include the latest delivery and earlier pending work beside a valid finding, with their action receipts. Compare newer deliveries with the selected message's send time. Reading unchanged evidence again preserves the selection. Report changed or unavailable selections explicitly. Optional receipts can be missing when lookups fail or exceed their limits.
+
+Bind iPhone screen answers to the broadcast and spoken question. Keep Live open when typed Mail access expires and fail only that turn. Enable Windows Home controls after the backend verifies the briefing. Drain older readers and writers before clients select messages under [migration 0174](runbook.md#backend-container-apps-revision).
+
 ### 2026-12-26 · Use feedback from the relevant PI action ([#2862](https://github.com/DanAakesen/jarvis/pull/2862))
 
 Bind a vote to the owner's action report and prefer a matching source over a newer unrelated vote. A changed vote replaces only the vote on that report. Keep a retry opportunity before a time-sensitive deadline, subject to the existing wake interval and budget. Keep native notification delivery independent of the website.
