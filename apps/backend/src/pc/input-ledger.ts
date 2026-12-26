@@ -118,6 +118,124 @@ export function blockedMessage(input: PcInput, reason: PcInputBlock): string {
   return `Jarvis already clicked "${nameOf(input)}" for this request and did not click again.`;
 }
 
+type SourceSpan = { start: number; end: number; value: string };
+type RequestedStep = {
+  kind: 'click' | 'keys' | 'text' | 'scroll';
+  target: string;
+  source?: SourceSpan | undefined;
+  times: number;
+  completes: boolean | undefined;
+  position: number;
+  identity?: string | undefined;
+};
+
+/** Locate literal references without deciding what the words around them mean. */
+export function ownerSpans(request: string, value: string): SourceSpan[] {
+  const text = textKey(request);
+  const target = textKey(value);
+  const spans: SourceSpan[] = [];
+  if (!target) return spans;
+  const boundary = (index: number) => !/[\p{L}\p{N}]/u.test(text[index] ?? '');
+  for (let at = text.indexOf(target); at >= 0; at = text.indexOf(target, at + target.length)) {
+    if (boundary(at - 1) && boundary(at + target.length))
+      spans.push({ start: at, end: at + target.length, value: target });
+  }
+  return spans;
+}
+
+/** One owner message, with the original references retained across changes of screen and tool goal.
+ * Decision selects the operation. Only owner references and observations bind it to a specific step.
+ */
+export class PcActionPlan {
+  private request?: string;
+  private readonly references = new Map<number, SourceSpan>();
+  private readonly steps: RequestedStep[] = [];
+  private readonly shortcuts = new Set<string>();
+  private pending?: RequestedStep | undefined;
+  private through = 0;
+
+  observe(request: string, labels: readonly string[], shortcuts: readonly (readonly string[])[] = []): void {
+    this.request ??= request;
+    for (const sequence of shortcuts) this.shortcuts.add(textKey(sequence.join(' ')));
+    for (const name of [...labels, ...shortcuts.flat()]) {
+      for (const span of ownerSpans(this.request, name)) {
+        if ((this.references.get(span.start)?.end ?? -1) < span.end) this.references.set(span.start, span);
+      }
+    }
+  }
+
+  get active() { return this.request !== undefined; }
+
+  get completedRequest() {
+    return this.steps.at(-1)?.completes === true && !this.outstanding;
+  }
+
+  private nextReference() {
+    return [...this.references.values()].filter(ref => ref.start >= this.through)
+      .sort((a, b) => a.start - b.start)[0];
+  }
+
+  shortcutAfter(control: string): boolean {
+    if (!this.request) return false;
+    const source = ownerSpans(this.request, control).find(span => span.start >= this.through);
+    return !!source && [...this.references.values()].some(ref => ref.start >= source.end && this.shortcuts.has(ref.value));
+  }
+
+  get expectsShortcut(): boolean {
+    const next = this.nextReference();
+    return this.steps.at(-1)?.completes === false && !!next && this.shortcuts.has(next.value);
+  }
+
+  /** A shortcut inferred from purpose, or text also naming a visible control, needs its own
+   * owner-only choice. The location model's "other" says nothing about either effect. */
+  needsOwnerChoice(kind: 'keys' | 'text', target: string): boolean {
+    if (!this.request) return false;
+    const source = ownerSpans(this.request, target).find(span => span.start >= this.through);
+    return kind === 'keys' ? !source && !!this.nextReference() : !!source && this.references.has(source.start);
+  }
+
+  get outstanding(): string | undefined {
+    const last = this.steps.at(-1);
+    if (!last) return undefined;
+    const missingRepeat = this.steps.some(step => step.times > 1 && this.steps.filter(other =>
+      other.kind === step.kind && other.target === step.target && other.identity === step.identity).length < step.times);
+    if (last.completes === false || this.pending || missingRepeat)
+      return `Jarvis sent ${this.steps.length} input(s), but did not verify the rest of the request.`;
+    return undefined;
+  }
+
+  /** A refused attempt can locate this same step again without getting a different edit or shortcut. */
+  bind(kind: RequestedStep['kind'], target: string, times: number, completes?: boolean, identity?: string,
+    ownerChoice = false) {
+    if (this.request === undefined) return true;
+    const value = planKey(target);
+    const previous = this.steps.at(-1);
+    const position = this.steps.length;
+    const next = this.nextReference();
+    const source = ownerSpans(this.request, target).find(span => span.start >= this.through);
+    const repeat = this.steps.filter(step => step.kind === kind && step.target === value &&
+      step.identity === identity).length;
+    const authorizedRepeat = repeat > 0 && repeat < times;
+    if (this.pending && (this.pending.kind !== kind || this.pending.target !== value ||
+        this.pending.identity !== identity || this.pending.times !== times)) return false;
+    if (previous?.completes === true && !authorizedRepeat) return false;
+    if (kind === 'keys' && !source && next && (!ownerChoice || this.expectsShortcut)) return false;
+    if (kind === 'click' && next && (!source || next.start < source.start) &&
+        !authorizedRepeat && !ownerChoice) return false;
+    if (kind === 'text' && !source) return false;
+    if (kind === 'keys' && source && next && next.start < source.start) return false;
+    this.pending = { kind, target: value, source, times, completes, position, identity };
+    return true;
+  }
+
+  sent(): void {
+    if (!this.pending) return;
+    this.steps.push(this.pending);
+    if (this.pending.source) this.through = this.pending.source.end;
+    this.pending = undefined;
+  }
+}
+
 export class PcInputLedger {
   private records: {
     input: PcInput; goal: string; limit: number;
@@ -130,8 +248,17 @@ export class PcInputLedger {
   private readonly intentions = new Map<string, Promise<PcClickIntent>>();
   private readonly pendingPoints = new Set<string>();
   private readonly edits = new Map<string, boolean>();
-  /** Visible names in the owner's request, retained if the point model delegates to control input. */
-  namedControls: ReadonlySet<string> | undefined;
+  readonly actions = new PcActionPlan();
+
+  /** Even a successful subgoal can leave the original request unfinished. */
+  get outstanding(): string | undefined {
+    for (const [scope, targets] of this.plans) {
+      const made = this.clicks(scope).length;
+      if (made > 0 && made < targets.length)
+        return `Jarvis made ${made} of ${targets.length} requested clicks. The remaining clicks are not verified.`;
+    }
+    return this.actions.outstanding;
+  }
 
   selectedAll(app: string): boolean {
     const last = this.records.at(-1)?.input;

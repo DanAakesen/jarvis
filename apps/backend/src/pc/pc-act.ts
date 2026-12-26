@@ -32,7 +32,6 @@ import {
   labelKey,
   maxPcRepeats,
   nameEdges,
-  planKey,
   PcInputLedger,
   type PcInput,
   type PcInputClaim,
@@ -565,7 +564,7 @@ export function captureText(value: Record<string, unknown>): PcActText | undefin
     ? readWindowText({ snapshotId, application, width, height, words }) : undefined;
 }
 
-function validVisionElements(value: unknown): value is readonly PcActElement[] {
+export function validVisionElements(value: unknown): value is readonly PcActElement[] {
   return Array.isArray(value) && value.length <= maxVisionElements &&
     value.every((element, index) => isRecord(element) && Object.keys(element).length === 4 &&
       element.index === index &&
@@ -664,29 +663,18 @@ function quotedClickName(goal: string): string | undefined {
     ? name : undefined;
 }
 
-/** Preserve the original named control when localization returns "other" or the tool goal is rewritten. */
-export function namedControls(request: string, text: PcActText, snapshot: PcActSnapshot): ReadonlySet<string> | undefined {
-  if (!asksToClick(request)) return undefined;
-  const names = new Set(writtenNames(request).map(planKey));
-  const visible = new Set([...screenLabels(text), ...snapshot.elements].map(item => planKey(item.name))
-    .filter(name => names.has(name)));
-  return visible.size ? visible : undefined;
-}
-
 /** What a click goal may call the control, for Decision to choose from: quoted names kept whole, or runs of its words. */
 function writtenNames(goal: string): string[] {
   const quoted = quotedValues(goal);
-  const unquoted = quoted.length ? goal.slice(0, goal.search(quotedToken)) : goal;
-  const words = unquoted.split(/\s+/u).filter(Boolean);
-  const verb = words.findIndex((word) => goalWords(word).some((part) => pointerVerbs.has(part)));
-  const after = verb < 0 ? [] : words.slice(verb + 1, verb + 11);
-  const runs = after.flatMap((_, start) => after.slice(start, start + 6).map((_, length) =>
-    after.slice(start, start + length + 1).join(' ').replace(nameEdges, '')));
-  return [...new Set([...quoted, ...runs.filter((run) =>
-    goalWords(run).some((word) => !smallWords.has(word) && !controlWords.has(word)))])];
+  if (quoted.length) return quoted;
+  const words = goal.split(/\s+/u).filter(Boolean);
+  // Offer original spans in any language, without requiring the first word to be a known verb.
+  const ends = words.flatMap((_, i) => words.slice(i, i + 6).map((_, j) =>
+    words.slice(i, i + j + 1).join(' ').replace(nameEdges, '')));
+  return [...new Set([words.slice(-2).join(' ').replace(nameEdges, ''), ...words.slice(-1), ...ends])]
+    .filter(Boolean).slice(0, 100);
 }
 
-/** Each line's words split where the gap is wider than a space, giving one button or link label per segment. */
 export function screenLabels(text: PcActText) {
   const lines = new Map<number, PcActWord[]>();
   for (const word of text.words) lines.set(word.line, [...lines.get(word.line) ?? [], word]);
@@ -1045,7 +1033,7 @@ export function createJevPcActPlanner(
       const severalLines = values.some(value => value.includes('\n'));
       const keyboardOptions = keySequencesFor(input.snapshot.application, input.goal, input.newDocument);
       const closeIntent = closeIntentFor(input.goal);
-      const names = asksToClick(input.goal) ? writtenNames(input.goal) : [];
+      const names = writtenNames(input.goal);
       const dans = input.ownerMessage && !sensitiveGoal(input.ownerMessage)
         ? input.ownerMessage.slice(0, maxGoalLength) : undefined;
       const body = JSON.stringify({
@@ -1474,7 +1462,7 @@ export async function runPcAct(
       const decide = async (from: PcActSnapshot): Promise<PcActDecision | null> => {
         const startedAt = performance.now();
         const result = await options.planner.decide({
-          goal: ledger.namedControls && options.ownerMessage ? options.ownerMessage : goal,
+          goal: ledger.actions.active && options.ownerMessage && !hasQuotedText(goal) ? options.ownerMessage : goal,
           step, previousActions, snapshot: from, ...asked, ...(options.newDocument ? { newDocument: true } : {}),
         }, deadline);
         if (isJevFailure(result)) {
@@ -1535,6 +1523,8 @@ export async function runPcAct(
       if (operation === 'done') {
         logStep(options.onStep, step, operation, 'completed');
         if (!pressed && !textEntered && !scrolled) return noPcInput(ledger, step);
+        if (ledger.outstanding)
+          return { status: 'unverified', steps: step, textEntered, submission: 'unverified', result: ledger.outstanding };
         return settle(pcActResult(step, textEntered, maySend, pressedSinceTyping));
       }
       if (operation === 'wait') {
@@ -1578,12 +1568,6 @@ export async function runPcAct(
       }
       // One requested input has one effect, so it is claimed before it can leave.
       const effect = pcInput(operation, snapshot, target, decision, typed);
-      // Localization cannot turn a requested click into a keyboard shortcut.
-      const listed = ledger.planned(goal, options.ownerMessage !== undefined);
-      const firstNames = !ledger.hasClicks && ledger.namedControls;
-      if (!ledger.sealed && ((listed && operation !== 'click') ||
-          (firstNames && (operation !== 'click' || !target || !firstNames.has(planKey(target.name))))))
-        throw new ToolRefusal('The proposed input does not match the original PC request. Jarvis stopped.');
       // Direct Voice can propose setting an editor from two quoted values without a PI flag.
       const replaces = proposedReplacement || (!options.newDocument && snapshot.application === 'notepad' &&
         operation === 'type' && !!options.ownerMessage && hasMultipleValues(options.ownerMessage));
@@ -1608,6 +1592,28 @@ export async function runPcAct(
           throw new ToolRefusal('Jarvis left the existing text alone. Replacing it was not requested.');
       } else if (effect?.kind === 'text' && !ledger.sameEdit(effect.app, replaces))
         throw new ToolRefusal('The retry changed whether to replace existing text. Jarvis left the text alone.');
+      const owner = options.ownerMessage ?? goal;
+      if ((ledger.actions.active || (options.ownerMessage && !options.newDocument && !options.stopAfterSave)) && !ledger.sealed)
+        ledger.actions.observe(owner, snapshot.elements.map(item => item.name), keySequencesFor(snapshot.application, owner));
+      // A quote can describe a neighbouring control or dialog. A first, explicitly selected UIA
+      // control may use that description without treating it as a prior action in the sequence.
+      let ownerChoice = effect?.kind === 'control' && !previousActions.length && named === undefined &&
+        hasQuotedText(owner) && (decision.label === undefined || labelKey(decision.label) === labelKey(effect.name));
+      if (!replaces && (effect?.kind === 'keys' || effect?.kind === 'text') &&
+          ledger.actions.needsOwnerChoice(effect.kind, effect.kind === 'keys' ? effect.keys : effect.text)) {
+        if (decision.completes === undefined)
+          throw new ToolRefusal('Jarvis could not verify the requested input and stopped.');
+        const independent = await options.planner.decide({
+          goal: owner, ownerMessage: owner, step, previousActions,
+          snapshot: { application: snapshot.application, snapshotId: snapshot.snapshotId, elements: [] },
+        }, deadline);
+        if (!independent || isJevFailure(independent) || !(independent.confidence >= jevChoiceConfidenceThreshold) ||
+            independent.operation !== operation || independent.completes !== decision.completes ||
+            (independent.times ?? 1) !== (decision.times ?? 1) ||
+            (effect.kind === 'keys' ? independent.keys?.join(' ') !== effect.keys : independent.text !== effect.text))
+          throw new ToolRefusal('Jarvis could not verify the requested input and stopped.');
+        ownerChoice = true;
+      }
       let claim: PcInputClaim | undefined;
       if (effect) {
         const claimed = ledger.claim(effect, goal, {
@@ -1626,6 +1632,23 @@ export async function runPcAct(
           };
         }
         claim = claimed;
+      }
+      if (ledger.actions.active && !ledger.sealed) {
+        const kind = operation === 'keys' ? 'keys' : operation === 'click' ? 'click'
+          : operation === 'type' || operation === 'type_focused' ? 'text' : 'scroll';
+        const value = kind === 'keys' ? decision.keys!.join(' ') : kind === 'text' ? decision.text!
+          : kind === 'click' ? target!.name : operation;
+        const identity = kind === 'click' && snapshot.elements.filter(item =>
+          labelKey(item.name) === labelKey(value)).length > 1 ? String(target!.index) : undefined;
+        if (!ledger.actions.bind(kind, value, decision.times ?? 1, decision.completes, identity, ownerChoice)) {
+          claim?.release();
+          if (pressed || textEntered || scrolled) {
+            ledger.seal();
+            return { status: 'unverified', steps: step, textEntered, submission: 'unverified',
+              result: ledger.outstanding ?? 'Jarvis stopped before an input that did not match the request.' };
+          }
+          throw new ToolRefusal('The proposed input does not match the original PC request. Jarvis stopped.');
+        }
       }
 
       let sent = false;
@@ -1739,6 +1762,7 @@ export async function runPcAct(
         throw new UnconfirmedInput(`${error.message.slice(0, 440)} Jarvis did not send it again.`);
       }
 
+      ledger.actions.sent();
       if (operation === 'scroll_up' || operation === 'scroll_down') scrolled = true;
       if (operation === 'type' || operation === 'type_focused') {
         textEntered = true;

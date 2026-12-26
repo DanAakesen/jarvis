@@ -669,7 +669,10 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       // Start synchronously so turn.used belongs to the last call started, even with concurrent tools.
       const invoke = async () => execute();
       return invoke().then(result => {
-        if (isRecord(result) && result.status === 'completed' && !ledger.sealed) {
+        if (ledger.outstanding && !ledger.sealed) {
+          turn.unconfirmed = true;
+          turn.unverifiedResult = ledger.outstanding;
+        } else if (isRecord(result) && result.status === 'completed' && !ledger.sealed) {
           delete turn.refusal;
           if (!turn.acted || !turn.unverifiedResult || ledger.hasClicks || result.textEntered === true) {
             delete turn.unconfirmed;
@@ -680,9 +683,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       }, (error: unknown) => {
         const reason = error instanceof ToolRefusal || error instanceof ToolFailure
           ? error.message : 'Jarvis could not complete the PC request.';
-        if (ledger.sealed || (error instanceof ToolFailure && error.outcomeUnknown)) {
+        if (ledger.outstanding || ledger.sealed || (error instanceof ToolFailure && error.outcomeUnknown)) {
           turn.unconfirmed = true;
-          turn.unverifiedResult ??= reason;
+          turn.unverifiedResult ??= ledger.outstanding ?? reason;
         } else if (!turn.acted || !ledger.history().length) {
           // A successful open is not evidence that the action inside that window happened.
           turn.refusal = reason;
@@ -1511,6 +1514,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
                 pc.servesDesktop('window_capture') && pc.servesDesktop('click_point')) {
               acted = await runVisionAct(input, request, signal, bridge, {
                 model: options.pcPointModel,
+                ...(options.pcActVisionModel ? { visionModel: options.pcActVisionModel,
+                  visionDeployment: settings.roles.vision.model } : {}),
                 planner: options.pcActPlanner!,
                 beforeCapture: (app) => {
                   // Chrome's controls are read from the page, and a window Dan switched to is left to the planner.
@@ -1564,11 +1569,13 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           if (!acted.textEntered && (writing ? !writing.text : !guarded.sent())) reportStop();
           noteActed();
           const turn = pcTurn.getStore();
-          if (turn && acted.status === 'unverified') {
+          // A duplicate call that sent nothing cannot undo the original completed receipt.
+          const duplicate = !guarded.sent() && !ledger.sealed && !ledger.outstanding && ledger.actions.completedRequest;
+          if (turn && acted.status === 'unverified' && !duplicate) {
             turn.unconfirmed = true;
             turn.unverifiedResult ??= acted.result;
           }
-          ledger.runWindow = undefined;
+          if (!ledger.outstanding) ledger.runWindow = undefined;
           if (switched) {
             recordKept();
             return acted;

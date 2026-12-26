@@ -4,13 +4,14 @@ import { isJevFailure, jevChoiceConfidenceThreshold } from '../core/jev.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import type { FoundryModelUsage } from '../core/usage.js';
 import type { ImageJsonModel } from '../vision/foundry-model.js';
-import { blockedMessage, interruptedInput, PcInputLedger, planKey, textKey, type PcClickIntent, type PcInput } from './input-ledger.js';
+import { keySequencesFor } from '../core/keyboard-actions.js';
+import { blockedMessage, interruptedInput, ownerSpans, PcInputLedger, planKey, textKey, type PcClickIntent, type PcInput } from './input-ledger.js';
 import {
   afterInput,
   checkPcActGoal,
   irreversibleActionPattern,
   logStep,
-  namedControls,
+  validVisionElements,
   noPcInput,
   notActed,
   observeForInput,
@@ -171,7 +172,7 @@ export function createPcPointModel(options: {
   };
 }
 
-export interface VisionActOptions {
+export interface VisionActOptions extends Pick<PcActOptions, 'visionModel' | 'visionDeployment'> {
   readonly model: PcPointModel;
   readonly planner: PcActPlanner;
   /** False leaves this window to the ordinary planner; throws where this request may not click. */
@@ -209,11 +210,15 @@ async function decideClick(planner: PcActPlanner, request: string, snapshot: PcA
 }
 
 /** A list constrains the order. Only Decision can authorize the next distinct control and its count. */
-function checkIntent(intent: PcClickIntent, target: string, list: readonly string[], at: number) {
+function checkIntent(intent: PcClickIntent, target: string, list: readonly string[], at: number, shortcutFollows: boolean) {
   const matches = (item: string) => planKey(item) === planKey(target);
-  if ((intent.name && !matches(intent.name)) || list.filter(matches).length !== intent.times ||
+  const occurrences = list.filter(matches).length;
+  const separate = intent.bounds && intent.times === 1 && occurrences > 1;
+  if ((intent.name && !matches(intent.name)) ||
+      (!separate && occurrences !== intent.times) ||
+      (separate && at + 1 < list.length && intent.completes !== false) ||
       (list.slice(at + 1).some(item => !matches(item)) && intent.completes !== false) ||
-      (list.length === intent.times && intent.completes === false)) throw new ToolRefusal(disagreed);
+      (list.length === intent.times && intent.completes === false && !shortcutFollows)) throw new ToolRefusal(disagreed);
 }
 
 /** All labels refer to the bitmap the point came from. A truncated preview requires a host check as well. */
@@ -331,6 +336,9 @@ export async function runVisionAct(
       const digest = digestOf(frame);
       const unchanged = digest === pressedOn;
       const { snapshotId, text } = frame;
+      const requestText = ownerMessage ?? goal;
+      ledger.actions.observe(requestText, [...screenLabels(text), ...frame.snapshot.elements].map(item => item.name),
+        keySequencesFor(application, requestText));
       const point = await nextPoint(frame, deadline).catch((error: unknown) => {
         if (deadline.aborted || error instanceof ToolFailure) throw error;
         throw new ToolFailure('The vision model could not read the window, so nothing more was clicked.');
@@ -355,18 +363,22 @@ export async function runVisionAct(
           };
         }
         if (!clicks.length) return noPcInput(ledger, step);
+        if (coversAll && ledger.actions.expectsShortcut)
+          return unverified(step, 'The requested keyboard input has not been sent.');
         const judged = short ? `this part done ${short}` : 'the request done';
         return settlePcAct(ledger, clicked(step, `From the window it judged ${judged}.`, 'completed'));
       }
       if (point.kind !== 'click') {
         if (clicks.length) {
+          const list = ledger.planned(goal, wholeRequest);
+          if (point.kind === 'other' && !unchanged && list && list.made === list.targets.length &&
+              ledger.actions.expectsShortcut) return undefined;
           return unverified(step, point.kind === 'other'
             ? 'The rest needs typing, keys or scrolling, which it did not do.'
             : 'It found nothing more to click safely, so it stopped.');
         }
         if (point.kind === 'other') {
           if (ledger.awaitingPoint(goal)) throw new ToolRefusal(disagreed);
-          ledger.namedControls ??= namedControls(ownerMessage ?? goal, text, frame.snapshot);
           return undefined;
         }
         throw new ToolRefusal('Jarvis could not find what to click for this in the window, so it clicked nothing. ' +
@@ -387,13 +399,31 @@ export async function runVisionAct(
         made < list.length && planKey(list[made]!) === planKey(point.target) && (point.step ?? 1) === made + 1;
       const decide = () => decideClick(options.planner, ownerMessage ?? goal,
         text.words.length ? visibleChoices(text) : frame!.snapshot, ledger.history(), deadline);
-      const selected = requested ? await ledger.clickIntent(goal, wholeRequest, first, decide) : undefined;
+      let selected = requested ? await ledger.clickIntent(goal, wholeRequest, first, decide) : undefined;
       if (selected) {
-        checkIntent(selected, point.target, list, first);
-        if (checkOrder) {
+        const separate = selected.bounds && selected.times === 1 && list.filter(item =>
+          planKey(item) === planKey(point.target)).length > 1;
+        if (separate && ownerSpans(requestText, point.target).length < 2) throw new ToolRefusal(disagreed);
+        if (made > first && (checkOrder || separate)) {
           const next = await ledger.clickIntent(goal, wholeRequest, made, decide);
-          checkIntent(next, point.target, list, made);
-          checkLocation(point, text, next, frame.ocr);
+          checkIntent(next, point.target, list, made, ledger.actions.shortcutAfter(point.target));
+          if (!separate && selected.times > 1) checkLocation(point, text, selected, frame.ocr);
+          if (separate && (!next.bounds || JSON.stringify(next.bounds) === JSON.stringify(selected.bounds)))
+            throw new ToolRefusal(disagreed);
+          selected = next;
+        } else checkIntent(selected, point.target, list, first, ledger.actions.shortcutAfter(point.target));
+
+        // A missing OCR or UIA match cannot identify an icon. Require a second
+        // independently located, uniquely named control in this very bitmap before sending it.
+        if (!selected.name) {
+          const candidates = await options.visionModel?.locateElements({
+            image: frame.image, model: options.visionDeployment!, signal: deadline,
+          });
+          if (!validVisionElements(candidates)) throw new ToolRefusal(disagreed);
+          const found = candidates.filter(item => planKey(item.name) === planKey(point.target) &&
+            ownerSpans(requestText, item.name).length > 0);
+          if (found.length !== 1 || !found[0]?.bounds) throw new ToolRefusal(disagreed);
+          selected = { ...selected, bounds: found[0].bounds };
         }
       }
       if (clicks.length >= maxClicks) return unverified(step, `It stopped after ${maxClicks} clicks.`);
@@ -410,7 +440,8 @@ export async function runVisionAct(
       }
       const effect: PcInput = { kind: 'point', app: application, label: target, x, y };
       const claim = ledger.claim(effect, goal, {
-        completes, wholeRequest, planned: { plan: point.plan, step: point.step },
+        completes: selected?.completes === false ? false : completes,
+        wholeRequest, planned: { plan: point.plan, step: point.step },
       });
       if (typeof claim === 'string') {
         if (clicks.length) {
@@ -430,6 +461,11 @@ export async function runVisionAct(
       const press = async (): Promise<void> => {
         if (!selected) throw new ToolRefusal(disagreed);
         checkLocation(point, text, selected, frame!.ocr);
+        // A cached first occurrence's "more follows" does not describe the final repeat (5 + 5).
+        const lastRepeat = made > first && made + 1 === list.length && selected.times > 1 && completes === true;
+        if (!ledger.actions.bind('click', target, selected.times, lastRepeat ? undefined : selected.completes,
+          JSON.stringify(selected.bounds)))
+          throw new ToolRefusal(disagreed);
         deadline.throwIfAborted();
         sent = true;
         const result = await bridge.actPoint!(
@@ -440,6 +476,7 @@ export async function runVisionAct(
           throw error;
         });
         if (!validActed(result, 'click')) throw new ToolFailure('The Windows click did not complete.');
+        ledger.actions.sent();
         remember();
       };
       try {
@@ -472,7 +509,9 @@ export async function runVisionAct(
         return unverified(step, stale
           ? 'Then the window changed, or the mouse or keyboard was used, so it stopped.'
           : deadline.aborted ? 'Then it reached its time limit, so it stopped.'
-            : error instanceof ToolRefusal ? error.message
+            : error instanceof ToolRefusal && error.message === disagreed
+              ? 'The next control did not match the request, so Jarvis stopped.'
+              : error instanceof ToolRefusal ? error.message
               : 'Then it could not safely read or click the window, so it stopped.');
       }
       if (error instanceof UnconfirmedInput && !deadline.aborted) {
