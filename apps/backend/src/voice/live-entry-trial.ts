@@ -351,8 +351,10 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     const earlier = answered.get(asked.turnId);
     if (earlier) return earlier;
     const save = async () => {
-      // A write that has not started when the grant ends never starts; one already started is never cancelled.
-      if (context.signal.aborted || (itemizedBooking && stopped?.())) {
+      // This exact PI answer can already be in the deliberate close drain while an
+      // earlier transcript is writing. Recheck its authority when it reaches the queue head.
+      if (asked.sessionId !== context.grant.jarvisSessionId ||
+          (itemizedBooking ? !context.canRetryBookingAnswer(stopped) : context.signal.aborted)) {
         app.log.warn({ outcome: 'grant_ended' }, 'voice.live_entry.answer_stored');
         return false;
       }

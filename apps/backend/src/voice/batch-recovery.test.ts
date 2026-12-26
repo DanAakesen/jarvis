@@ -603,6 +603,67 @@ for (const mode of ['spoken', 'typed'] as const) it.each(realtimeSaves)(
   }, 30_000,
 );
 
+it.each(['end', 'hangup', 'lost ack', 'deadline', 'revoke after End', 'stop', 'socket', 'replacement'] as const)(
+  'checks a booking queued behind a transcript before its first insert (%s)', async reason => {
+    const clock = manualClock();
+    const { world, posts } = await pendingBookingWorld(clock);
+    const gate = Promise.withResolvers<void>();
+    let blocked = false;
+    const attempts: string[] = [];
+    const add = world.store.addMessage.bind(world.store);
+    world.store.addMessage = async input => {
+      if (input.sourceItemId?.startsWith('live-speech:')) {
+        blocked = true;
+        await gate.promise;
+      }
+      if (input.sourceItemId?.startsWith('live-answer:')) {
+        attempts.push(input.sourceItemId);
+        if (reason === 'lost ack' && attempts.length === 1) {
+          await add(input);
+          throw new Error('lost acknowledgement');
+        }
+      }
+      return add(input);
+    };
+    const live = await world.openLive('iphone');
+    const { device } = live;
+    world.foundry.enqueue({ steps: [...batch, { hold: 'before-reply' }, { say: 'Done.' }] });
+    const delegationId = live.say(book);
+    try {
+      await world.foundry.reached('before-reply');
+      live.transcript('Jeg undersøger det.');
+      await until(() => { clock.advance(100); return blocked; }, 'speech insert waiting');
+      world.foundry.release('before-reply');
+      await until(() => blocked && live.outputs().length === 1, 'accepted answer queued behind speech');
+      if (reason === 'stop') {
+        const id = device.control('jarvis.live.stop', { target: { kind: 'work', delegationId } });
+        await device.waitFor(() => device.results.has(id), 'Stop acknowledged');
+      }
+      if (reason === 'replacement') await (await world.openLive('windows')).end();
+      else if (reason === 'socket') device.close();
+      else if (reason === 'hangup') device.control('jarvis.live.hangup');
+      else await live.end();
+      await until(() => world.logs.some(record => record.msg === 'voice.live_entry.ended'), 'original grant ended');
+      if (reason === 'deadline') {
+        await live.confirmClose();
+        clock.advance(PROPOSED_LIVE_BOUNDS.closeMs);
+      }
+      if (reason === 'revoke after End') world.app.ownerSessionConnections!.closeSession('session-ios-1');
+      expect(attempts).toEqual([]);
+    } finally { gate.resolve(); world.foundry.release('before-reply'); }
+    await until(() => world.logs.some(record => record.msg === 'voice.live_entry.answer_stored'), 'queued answer settled');
+    const allowed = reason === 'end' || reason === 'hangup' || reason === 'lost ack';
+    expect(attempts).toHaveLength(reason === 'lost ack' ? 2 : allowed ? 1 : 0);
+    expect(new Set(attempts).size).toBe(allowed ? 1 : 0);
+    const { messages } = await world.store.getHistory({ limit: 10 });
+    const answers = messages.filter(message => message.role === 'jarvis' && message.text.includes('(Middag)'));
+    expect(answers).toHaveLength(allowed ? 1 : 0);
+    if (allowed) expect(answers[0]).toMatchObject({ model: 'pi', replyToTurnId: messages[0]!.id });
+    expect(posts()).toBe(2);
+    expect(world.foundry.requests.filter(request => request.kind !== 'warmup')).toHaveLength(1);
+  }, 30_000,
+);
+
 for (const mode of ['spoken', 'typed'] as const) it.each(['end', 'hangup', 'revoke after End', 'close deadline', 'socket', 'replacement', 'revocation'] as const)(
   mode + ' held booking only retries within a deliberate close (%s)', async reason => {
     const clock = manualClock();

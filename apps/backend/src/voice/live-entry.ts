@@ -317,7 +317,7 @@ export interface LiveEntryBindContext {
   readonly grant: LiveCallGrant;
   /** Aborts when the entry ends, for any reason. */
   readonly signal: AbortSignal;
-  /** Storage only, after the first authorized itemized booking insert failed. */
+  /** Storage only, for an accepted itemized answer reaching the queue head or retrying once. */
   readonly canRetryBookingAnswer: (stopped?: () => boolean) => boolean;
   /**
    * The hooks for a spoken owner message. Call `acceptRequest()` when the request is accepted, before any await of its own storage,
@@ -726,7 +726,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     let pendingAnswers: LiveEntryBindings['pendingAnswers'];
     let captureBookingAnswers: LiveEntryBindings['captureBookingAnswers'];
     const typedWrites = new Set<Promise<unknown>>();
-    // Set only while a deliberate End or hang-up drains writes already started by this grant.
+    // Set only while a deliberate End or hang-up drains writes already accepted by this grant.
     let answerDrain: { readonly deadline: number; readonly done: Promise<void> } | undefined;
     const canRetryBookingAnswer = (stopped?: () => boolean) =>
       !stopped?.() && (!finished || (answerDrain !== undefined && clock.now() < answerDrain.deadline));
