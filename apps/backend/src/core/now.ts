@@ -269,8 +269,8 @@ export function registerNowRoutes(app: FastifyInstance) {
       if (closed) return;
       // The legacy browser accepts only the original finish fields. Chat's own
       // tool_activity stream and native History retain the detailed receipt.
-      if (request.query.client === 'browser' && event.type === 'tool-call-finished' &&
-          (event.outcomeUnknown || event.status === 'partial' || event.status === 'not_completed')) {
+      if (browser && event.type === 'tool-call-finished' &&
+          (event.itemNames || event.incomplete || event.outcomeUnknown || event.status === 'partial' || event.status === 'not_completed')) {
         const { type, activityId, source, toolName, messageId, outcome } = event;
         if (!writeSseEvent(response, { event: 'jarvis-activity', data: {
           type, activityId, source, toolName, outcome, ...(messageId ? { messageId } : {}),

@@ -3064,7 +3064,7 @@ export async function executeReflexAction(
   let outcome: ToolCallOutcome = 'ok';
   let result: unknown;
   const presentation = startWorkPresentation(
-    target.tool.name, target.arguments, request, randomUUID(), messageId, signal,
+    target.tool.name, target.arguments, request, activityId, messageId, signal,
     request.routeOptions.url?.includes('/voice') ? 'voice' : 'chat',
   );
   try {
@@ -3111,6 +3111,7 @@ export async function executeReflexAction(
       isOpenedUnverifiedBrowserResult(result)) || isOpenedUnverifiedPcResult(target.tool.name, result))
     ? 'opened_unverified'
     : undefined;
+  const work = presentation.evidence(outcome === 'ok' ? result : undefined);
   try {
     await request.server.toolCallStore!.record({
       messageId,
@@ -3120,7 +3121,7 @@ export async function executeReflexAction(
         ? (toolCallStatus ? { redacted: true, status: toolCallStatus } : { redacted: true })
         : result,
       outcome,
-    });
+    }, work);
   } catch {
     request.server.jarvisActivityHub.publish({
       type: 'failed',
@@ -3143,6 +3144,8 @@ export async function executeReflexAction(
     type: 'tool-call-finished', activityId,
     source: request.routeOptions.url?.includes('/voice') ? 'voice' : 'chat',
     toolName: target.tool.name, outcome, ...activityMessage,
+    ...(work?.itemNames ? { itemNames: work.itemNames } : {}),
+    ...(work?.incomplete ? { incomplete: true } : {}),
     ...(toolCallStatus === undefined ? {} : { status: toolCallStatus }),
   });
   const confirmation = confirmToolCall(target.tool.name, outcome, result, {

@@ -109,6 +109,30 @@ const transcriptProjection = `CAST(CASE WHEN s.channel = N'voice' AND m.role = N
     )
   ) THEN 1 ELSE 0 END AS bit) AS live_transcript`;
 
+// Only the owner history route opts into these private presentation fields. A malformed entry loses
+// only its decoration. SQL receipt identity, tool name and outcome remain authoritative.
+export function withWorkEvidence(calls: ConversationToolCall[], metadata: string | null): ConversationToolCall[] {
+  if (!metadata || !calls.length) return calls;
+  try {
+    const values = JSON.parse(metadata) as Record<string, unknown>;
+    return calls.map(call => {
+      const row = values?.['work_' + call.id];
+      if (!row || typeof row !== 'object') return call;
+      const { activityId, startedAt, endedAt, itemNames, incomplete } = row as Record<string, unknown>;
+      if (typeof activityId !== 'string' || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu.test(activityId) ||
+          typeof startedAt !== 'number' || typeof endedAt !== 'number' || !Number.isSafeInteger(startedAt) ||
+          !Number.isSafeInteger(endedAt) || startedAt <= 0 || endedAt < startedAt) return call;
+      return {
+        ...call, activityId, startedAt, endedAt,
+        ...(incomplete === true && call.outcome === 'ok' ? { incomplete: true as const } : {}),
+        ...((call.outcome === 'ok' || call.status === 'partial') && Array.isArray(itemNames) && itemNames.length > 0 &&
+          itemNames.length <= 3 && itemNames.every(name => typeof name === 'string' && name.trim() && name.length <= 100 &&
+            !/\p{Cc}/u.test(name)) ? { itemNames } : {}),
+      };
+    });
+  } catch { return calls; }
+}
+
 interface ToolCallRow {
   id: string;
   message_id: string;
@@ -1086,7 +1110,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         .input('sessionId', sql.BigInt, BigInt(sessionId))
         .input('messageId', sql.BigInt, BigInt(messageId))
         .input('metadata', sql.NVarChar(sql.MAX), metadata)
-        .query(`UPDATE dbo.messages SET metadata = @metadata
+        .query(`UPDATE dbo.messages SET metadata = JSON_MODIFY(COALESCE(metadata, N'{}'), '$.visualContext',
+            JSON_QUERY(@metadata, '$.visualContext'))
           WHERE id = @messageId AND jarvis_session_id = @sessionId AND role = N'dan';`);
       return result.rowsAffected[0] === 1;
     },
@@ -1345,7 +1370,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           language: row.language,
           interrupted: row.interrupted,
           voiceMinutes: row.voice_minutes,
-          toolCalls: callsByMessage.get(row.id) ?? [],
+          toolCalls: withWorkEvidence(callsByMessage.get(row.id) ?? [],
+            submissionOwner && row.role === 'dan' ? row.metadata ?? null : null),
           attachments: attachmentRows.filter((attachment) => attachment.message_id === row.id)
             .map(({ id, name, contentType, size }) => ({ id, name, contentType, size })),
           ...(abandonedPushIds.has(row.id) ? { pushDelivery: 'abandoned' as const } : {}),
