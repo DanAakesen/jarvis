@@ -7,7 +7,7 @@ import type { InboxStore } from '../../inbox/store.js';
 import { PiAreaError, type PiAreaStore } from '../area.js';
 import { messageNeeds, type MessageNeed, type PiBrainRun, type PiTurnGrant, type PiTurnRegistry } from '../turns.js';
 import {
-  BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, RECENT_ACTION_WINDOW_MS, actionReceiptText, reconcileWakeActions,
+  BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, RECENT_ACTION_WINDOW_MS, actionReceiptText, citedFacts, reconcileWakeActions,
   type BrainComms, type BrainPushState,
 } from './comms.js';
 import type { PiActionReceiptStore } from '../../database/pi-action-receipts.js';
@@ -487,6 +487,7 @@ export function createBrainTools(options: {
         const watches = canonicalEvidence.filter(entry => entry.xDelivery === 'inbox' || entry.xDelivery === 'push');
         let deliveryRun = brain;
         let body = text;
+        let receiptSummary = false;
         let deliveryTitle = notificationTitle;
         let notificationBody: string | undefined;
         // Receipts are matched by their own identity: every action not yet told is a candidate, whatever the model wrote.
@@ -568,10 +569,13 @@ export function createBrainTools(options: {
           }
           body = baseText;
           const partial = pendingActions.some(action => action.certainty === 'failed' || action.certainty === 'unconfirmed');
-          if (partial && (claimsUnbackedAction(trimmed) || claimsUnbackedAction(notificationTitle ?? ''))) {
+          if (partial && (needs !== 'unsure' || pendingActions.length > 1)) {
             // A successful sibling cannot vouch for a mixed outcome, even on the lock screen.
             coveredActions = activePending.length ? activePending : pendingActions;
             body = actionReceiptText(coveredActions);
+            const facts = citedFacts(trimmed, canonicalEvidence, brain.readChanges);
+            if (facts && Array.from(facts + '\n\n' + body).length <= MAX_BRAIN_MESSAGE_CHARACTERS) body = facts + '\n\n' + body;
+            receiptSummary = true;
             deliveryTitle = 'Action update';
             notificationBody = 'Open Chat for details.';
           } else if (activePending.length && baseText) {
@@ -616,6 +620,7 @@ export function createBrainTools(options: {
         });
         const sent = await comms.send({
           text: body,
+          ...(receiptSummary ? { receiptSummary: true } : {}),
           ...(coveredActions.length ? { actionIds: coveredActions.map(action => action.id) } : {}),
           ...(deliveryTitle === undefined ? {} : { notificationTitle: deliveryTitle }),
           ...(notificationBody === undefined ? {} : { notificationBody }),

@@ -303,6 +303,17 @@ describe('the brain\'s chat message', () => {
     expect(conversations.messages.filter(({ role }) => role === 'jarvis')).toHaveLength(0);
   });
 
+  it('keys a mixed summary by its exact action set without exempting it from the daily limit', async () => {
+    const { comms, pushes } = setup();
+    const r = run();
+    const send = (actionIds: string[]) => comms.send({ receiptSummary: true, text: 'One result is uncertain.', actionIds }, r, signal);
+    const first = await send(['a', 'b']);
+    expect(await send(['b', 'a'])).toMatchObject({ delivery: 'existing', messageId: first.messageId });
+    for (let i = 1; i < MAX_BRAIN_MESSAGES_PER_DAY; i++) await send(['c' + i, 'd' + i]);
+    await expect(send(['e', 'f'])).rejects.toMatchObject({ reason: 'daily_limit' });
+    expect(pushes).toHaveLength(MAX_BRAIN_MESSAGES_PER_DAY);
+  });
+
   it('stores an X watch finding under a run id that fits the 36-character receipt column, once per finding', async () => {
     const { comms, conversations, pushes } = setup();
     const finding = run('x-watch-finding:' + '0123456789abcdef'.repeat(2));

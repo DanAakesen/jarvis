@@ -1,6 +1,6 @@
 import { effectOf } from '../../core/tool-registry.js';
 import { azureToolPrefix, githubToolPrefix } from '../remote-mcp.js';
-import { canonicalBriefingSlotIdentity } from '../../proactive/time.js';
+import { canonicalBriefingSlotIdentity, isMorningSlotKey } from '../../proactive/time.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { additiveTools } from '../../core/tool-effects.js';
@@ -118,6 +118,7 @@ export async function wakeWork(store: WakeWorkStore, input: BrainWakeInput, gran
     for (const op of fresh) recorded.add(op);
   };
   let round = new Set<string>();
+  let refusedReplay = false;
   return {
     recovered,
     async prepare(calls: readonly ResponseCall[]) {
@@ -139,7 +140,10 @@ export async function wakeWork(store: WakeWorkStore, input: BrainWakeInput, gran
     async observe<T>(tool: string, question: unknown, asked: string, execute: () => Promise<T>) {
       if (!tracked(grant, tool, question)) return execute();
       if (tool === 'message_dan') messages.add(asked);
-      else if (previous.some(row => !row.isMessage)) throw new Error('PI prior action requires reconciliation');
+      else if (previous.some(row => !row.isMessage)) {
+        refusedReplay = true;
+        throw new Error('PI prior action requires reconciliation');
+      }
       await plan([asked]); // Hosted calls are observed individually.
       await check();
       return current.run(asked, execute);
@@ -152,6 +156,11 @@ export async function wakeWork(store: WakeWorkStore, input: BrainWakeInput, gran
     async finish(text: string) {
       const brain = grant.brain;
       if (!brain || !keys.length) return;
+      // A late guard discovered by the gateway must not advance a scheduled cutoff as
+      // quiet. Morning has a separate required final delivery, verified by the runner.
+      if (refusedReplay && refs.has('slot') && !isMorningSlotKey(input.slotKey) && !brain.sent.length) {
+        throw new Error('PI scheduled action still requires reconciliation');
+      }
       const { quiet } = wakeDecisions(text);
       const sent = new Set(brain.sent.flatMap(message => message.eventRefs ?? []));
       const assessments: Record<string, Assessment> = {};
@@ -163,7 +172,8 @@ export async function wakeWork(store: WakeWorkStore, input: BrainWakeInput, gran
         else if (brain.actions?.some(a => a.eventRef === id && a.certainty === 'confirmed')) assessments[key] = 'action';
         else if (!isWatchChange(event) || brain.readChanges?.has(id)) {
           if (sent.has(id)) assessments[key] = 'sent';
-          else if (quiet.has(id) && event.kind !== 'action.resume' && !event.heldOutreach &&
+          else if (quiet.has(id) && event.kind !== 'action.resume' &&
+            (!event.heldOutreach || event.heldOutreach === 'review pending') &&
             !brain.heldEvents?.[id] && !brain.heldEventIds?.includes(id)) assessments[key] = 'quiet';
         }
       }

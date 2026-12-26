@@ -218,6 +218,21 @@ describe('durable wake identity', () => {
     expect(t.ran).toHaveLength(3);
   }, 20_000);
 
+  it('cannot close a scheduled replay refusal as quiet even if the model returns a final log', async () => {
+    const { rows, work } = journal();
+    const slot = { slotKey: '2026-11-16T18:00', activationType: 'scheduled' as const };
+    const t = await setup([find, () => answered([issue('Original')]), () => { throw new Error('interrupted'); }],
+      { work, actionReceipts: memoryActionReceipts(owner) });
+    expect((await t.wake(slot)).ok).toBe(false);
+    expect(t.ran).toHaveLength(1);
+    rows[0]!.notified = true;
+    const restart = await setup([find, () => answered([issue('Rephrased')]), () => answered([say('quiet')])], { work });
+    expect((await restart.wake(slot)).ok).toBe(false);
+    expect(restart.sent).toHaveLength(3);
+    expect(restart.ran).toHaveLength(0);
+    expect(rows).toMatchObject([{ finished: false }]);
+  }, 20_000);
+
   it('keeps an errored operation unresolved after dispatch and before final judgment across slot aliases', async () => {
     const { rows, work } = journal();
     const t = await setup([find, () => answered([issue('One')]), () => { throw new Error('interrupted'); }],

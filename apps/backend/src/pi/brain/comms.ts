@@ -115,6 +115,19 @@ export function reconcileWakeActions<T extends { readonly tool: string; readonly
   return { kept, dropped };
 }
 
+// A free-form summary cannot prove which action succeeded. Retain independently
+// cited source facts and links verbatim, without passing through any status prose.
+export function citedFacts(text: string, evidence: readonly PiProactiveEvidence[], links?: ReadonlyMap<string, string>) {
+  const facts = new Set<string>();
+  for (const entry of evidence) {
+    const link = entry.ref && links?.get(entry.ref);
+    if (link && text.includes(link)) facts.add(link);
+    const label = entry.label.trim();
+    if (label && text.includes(label)) facts.add(label);
+  }
+  return [...facts].join('\n');
+}
+
 type ActionReceiptLine = { readonly confirmation: string; readonly certainty: PiActionCertainty };
 
 const succeededCertainty = (certainty: PiActionCertainty) => certainty === 'confirmed' || certainty === 'reported';
@@ -170,6 +183,8 @@ export interface BrainCommsSend {
   readonly actionClaimToken?: string;
   /** A durable-action receipt is mandatory and idempotent per wake, so it is not blocked by the digest quota or counted in it. */
   readonly actionReceipt?: boolean;
+  /** A receipt-based replacement for a mixed report uses the action key but keeps ordinary outreach limits. */
+  readonly receiptSummary?: boolean;
   /** A server notice keyed by the resume event. It still counts toward the daily limit. */
   readonly unfinishedAction?: boolean;
   /** The message is always stored. `push: false` sends no push; otherwise the push is queued at once, at any hour. */
@@ -211,7 +226,7 @@ export function createBrainComms(options: BrainCommsOptions) {
     const watchFinding = /^x-watch-finding:[0-9a-f]{32}$/u.test(run.runId);
     // A receipt message is identified by its run and exact action set: a retry reuses it, a later group of the same run is a new message.
     const actionSet = [...new Set((input.actionIds ?? []).map(id => id.toLowerCase()))].sort().join(',');
-    const messageHash = hash(input.actionReceipt ? `autonomous-actions:${run.runId}:${actionSet}` : subscription || watchFinding ? run.runId : input.checkInText?.trim() ?? text);
+    const messageHash = hash(input.actionReceipt || (input.receiptSummary && actionSet) ? `autonomous-actions:${run.runId}:${actionSet}` : subscription || watchFinding ? run.runId : input.checkInText?.trim() ?? text);
     const evidence = (Array.isArray(input.evidence) ? input.evidence : []).map((entry) => ({
       ...entry,
       origin: entry.origin ?? 'event',

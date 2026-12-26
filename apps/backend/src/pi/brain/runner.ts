@@ -48,7 +48,7 @@ import { inspectWork, type WorkReference, type WakeWorkStore } from './work.js';
 import type { BrainWakeInput, PiBrainRunResult, PiGateway } from '../gateway.js';
 import type { PiProactiveEvidence, PiStore } from '../store.js';
 import {
-  BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, RECENT_ACTION_WINDOW_MS, actionReceiptText, reconcileWakeActions,
+  BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, RECENT_ACTION_WINDOW_MS, actionReceiptText, citedFacts, reconcileWakeActions,
   type BrainComms, type BrainCommsSend, type BrainCommsSent, type DeliveredActionSnapshot,
 } from './comms.js';
 import type { PiActionCertainty, PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
@@ -315,6 +315,7 @@ export interface BrainOptions {
     /** When something besides the queue is due, so the wake is not missed. */
     nextDueAt(signal: AbortSignal): Promise<Date | null>;
     sections(now: Date, signal: AbortSignal): Promise<WatchContext>;
+    retryLook?(name: string, occurrence: PiProactiveEvidence, signal: AbortSignal): Promise<void>;
     /** After a wake: what it cost, and what woke it, so each watch looked at can be given its share. */
     afterRun(input: { runId: string; costDkk: number; events: number; run: PiBrainRun; due: readonly string[] }, signal: AbortSignal): Promise<void>;
   } | undefined;
@@ -741,34 +742,60 @@ export function createBrain(options: BrainOptions) {
     return { ...visible, ...(extra.excluding ? { excluding: extra.excluding } : {}), excluded };
   }
 
+  let lastMixedWasGuarded = false;
   async function partition(events: QueuedEvent[], runId: string, extra: WatchContext,
-    hold: (events: QueuedEvent[]) => Promise<boolean>) {
+    hold: (events: QueuedEvent[]) => Promise<boolean>, signal: AbortSignal, scheduled = false, urgentId?: string) {
     const store = options.gateway.wakeWorkStore;
     if (!store || (!events.length && !extra.due.length)) return extra;
     const { recovered, refs, prior } = await inspectWork(store, { runId, changes: events, dueWatch: !!extra.due.length, evidence: extra.evidence });
     // Re-assess unbound action sources on their own. Their replay guard must never
     // prevent an unrelated fresh source from using the same tool.
     const guarded = (id: string) => prior.some(row => row.key === refs.get(id) && !row.isMessage);
-    const mixed = [...refs.keys()].some(id => !guarded(id) && !recovered.has(id));
+    const available = [...refs.keys()].filter(id => !recovered.has(id));
+    const mixed = (scheduled || available.some(id => !guarded(id))) && available.some(guarded);
+    // A new slot always has work of its own. Alternate mixed event turns, and let
+    // a deferred fresh batch go first even across restart. Keep real holds intact.
+    const waitingFresh = events.some(e => !guarded(e.id) && !recovered.has(e.id) && e.heldOutreach === 'fresh review pending');
+    const guardTurn = mixed && !scheduled && (urgentId && available.includes(urgentId)
+      ? guarded(urgentId) : !lastMixedWasGuarded && !waitingFresh);
+    if (mixed && !scheduled) lastMixedWasGuarded = guardTurn;
+    const defer = (id: string) => mixed && guarded(id) !== guardTurn;
     for (const event of [...events]) {
       const rows = recovered.get(event.id);
-      if (!rows && mixed && guarded(event.id)) {
+      if (!rows && defer(event.id)) {
         events.splice(events.indexOf(event), 1);
         const retryAt = new Date(now().getTime() + MIN_WAKE_GAP_MS);
-        await queue.retryLater([event.id], retryAt, 'deferred', event.heldOutreach ?? 'review pending');
+        await queue.retryLater([event.id], retryAt, 'deferred', event.heldOutreach ?? (guardTurn ? 'fresh review pending' : 'review pending'));
         wake(retryAt);
         continue;
       }
-      if (!rows) continue;
+      if (!rows) {
+        // This priority marker buys one admission, never an indefinite hold.
+        if (event.heldOutreach === 'fresh review pending') {
+          const { heldOutreach, ...admitted } = event;
+          void heldOutreach;
+          events[events.indexOf(event)] = admitted;
+        }
+        continue;
+      }
       events.splice(events.indexOf(event), 1);
       await recoverEvent(event, rows, runId, () => hold([event]), store.notified);
     }
     const blocked = new Set<string>();
     for (const name of extra.due) {
       const rows = recovered.get('watch:' + name);
-      if (!rows && mixed && guarded('watch:' + name)) blocked.add(name);
+      if (!rows && defer('watch:' + name)) blocked.add(name);
       if (!rows) continue;
       blocked.add(name);
+      if (rows.some(row => row.assessment === 'sent') && options.extras?.retryLook) {
+        const occurrence = extra.evidence?.find(entry => entry.ref === 'watch:' + name);
+        if (occurrence && await hold(events)) {
+          await options.extras.retryLook(name, occurrence, signal).catch(() => {
+            log('warn', { reason: 'watch_retry_failed' });
+            wake(new Date(now().getTime() + RETRY_MS));
+          });
+        }
+      }
       const pending = rows.filter(row => !row.isMessage && !row.notified && !row.assessment);
       for (const original of new Set(pending.map(row => row.run))) {
         const group = pending.filter(row => row.run === original);
@@ -1599,7 +1626,7 @@ export function createBrain(options: BrainOptions) {
       }
     }
     const runId = (options.newRunId ?? randomUUID)();
-    extra = await partition(survivors, runId, extra, events => dispatch(events)());
+    extra = await partition(survivors, runId, extra, events => dispatch(events)(), signal, false, preClaimUrgentBypass?.eventId);
     if (extra.excluded?.size) extraNow = extra.due.length > 0;
     if (!survivors.length && !extraNow) return result('filtered', claimed.length);
     const sourceNames = [...new Set(survivors.map(({ source }) => source))];
@@ -1871,7 +1898,7 @@ export function createBrain(options: BrainOptions) {
     const morningCheckIn = isMorningSlotKey(claim.run.slot);
     const folded = sweep ? await claimSweepDigest(current, settings, screened, pin.route === 'direct') : [];
     // Each effect also renews this look's run and claims; once either is gone, this one starts nothing more.
-    extra = await partition(folded, claim.run.id, extra, events => dispatch(events, hold)());
+    extra = await partition(folded, claim.run.id, extra, events => dispatch(events, hold)(), signal, true);
     const lease = dispatch(folded, hold);
     let interrupted = false;
     const holdsLease = async () => {
@@ -2005,9 +2032,8 @@ export function createBrain(options: BrainOptions) {
         const hasSucceededAction = actions.some(action => action.certainty === 'confirmed' || action.certainty === 'reported');
         const unbackedClaim = !hasSucceededAction && claimsUnbackedAction(message.text) && !(await hasRecentDeliveredSuccess(at));
         const partial = rawActions.some(action => action.certainty === 'failed' || action.certainty === 'unconfirmed');
-        const unsafeClaim = partial && (claimsUnbackedAction(message.text) || claimsUnbackedAction(message.notificationTitle ?? ''));
-        let baseText = unsafeClaim ? 'Good morning. Please check the action results below.' : message.text;
-        if (unbackedClaim && !unsafeClaim) {
+        let baseText = partial ? 'Good morning. Please check the action results below.' : message.text;
+        if (unbackedClaim && !partial) {
           const trimmed = message.text.trim();
           const note = unconfirmedActionNote(trimmed);
           const flagged = `${trimmed}\n\n${note}`;
@@ -2020,20 +2046,24 @@ export function createBrain(options: BrainOptions) {
         const cited = folded.filter(e => {
           if (!isWatchChange(e)) return named.has(e.id) && e.source !== 'x';
           const link = outcome.run.readChanges?.get(e.id);
-          return link && baseText.includes(link);
+          return link && message.text.includes(link);
         });
         const citedWatchEvidence = (extra.evidence ?? []).filter(entry =>
           entry.origin === 'event' && entry.ref !== null && named.has(entry.ref),
         );
         const morningEvidence = [...activationEvidence(cited), ...citedWatchEvidence];
+        if (partial) {
+          const facts = citedFacts(message.text, morningEvidence, outcome.run.readChanges);
+          if (facts) baseText = 'Good morning.\n\n' + facts;
+        }
         const reviewAfter = options.afterScheduledWake && claim.run.trigger !== 'manual' ? claim.run.trigger : undefined;
         if (reviewAfter) reviewDueAt = Math.min(reviewDueAt, now().getTime() + RETRY_MS);
-        const baseMessage = { ...message, ...(unsafeClaim ? { notificationTitle: 'Morning check-in' } : {}), ...(reviewAfter ? { reviewAfter } : {}), text: baseText, ...(morningEvidence.length ? { evidence: morningEvidence } : {}) };
+        const baseMessage = { ...message, ...(partial ? { notificationTitle: 'Morning check-in', notificationBody: 'Open Chat for details.' } : {}), ...(reviewAfter ? { reviewAfter } : {}), text: baseText, ...(morningEvidence.length ? { evidence: morningEvidence } : {}) };
         const told = actions.length ? `${baseText}\n\n${actionReceiptText(actions)}` : '';
         const withActions = told && Array.from(told).length <= MAX_BRAIN_MESSAGE_CHARACTERS
           // The lock screen keeps the check-in's own words; what was changed stays in Chat (as with message_dan).
           ? { ...baseMessage, text: told, checkInText: baseText, actionIds: actions.map(action => action.id),
-            notificationBody: safeProactiveNotificationBody(baseText) ?? 'Open Chat for details.' } : undefined;
+            notificationBody: partial ? 'Open Chat for details.' : safeProactiveNotificationBody(baseText) ?? 'Open Chat for details.' } : undefined;
         try {
           if (cited.length || citedWatchEvidence.length) {
             const [latest, sourceStatuses] = await Promise.all([

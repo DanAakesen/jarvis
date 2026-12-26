@@ -1011,7 +1011,11 @@ describe('background delivery after durable actions', () => {
     expect(lines).toEqual([`• ${generic}`, `• ${generic}`, `• ${generic}`]);
   }, 15_000);
 
-  it.each(['unconfirmed', 'failed'] as const)('reports mixed action outcomes without claiming both succeeded (%s)', async certainty => {
+  it.each([
+    ['unconfirmed', 'I created both issues.'],
+    ['failed', 'Both issues have been created.'],
+    ['unconfirmed', 'Begge sager er oprettet.'],
+  ] as const)('reports mixed action outcomes from receipts (%s, %s)', async (certainty, claim) => {
     const { tool, wake, conversations } = setup();
     const grant = wake();
     grant.brain!.evidence = [{
@@ -1029,12 +1033,13 @@ describe('background delivery after durable actions', () => {
         evidenceSources: ['factory'], eventIds: ['event-action-1'],
       },
     });
-    expect((await send('I created both issues.')).outcome).toBe('ok');
+    expect((await send(claim + ' Deploy 42')).outcome).toBe('ok');
     const message = conversations.messages.at(-1)?.text;
     expect(message).toContain('I created issue A.');
     expect(message).toContain('I could not confirm issue B.');
-    expect(message).not.toContain('both');
-    expect(JSON.stringify(conversations.addMessageInputs.at(-1)?.replyNotification)).not.toContain('both');
+    expect(message).toContain('Deploy 42');
+    expect(message).not.toContain(claim);
+    expect(JSON.stringify(conversations.addMessageInputs.at(-1)?.replyNotification)).not.toContain(claim);
     expect((await send('The deploy finished.')).outcome).toBe('ok');
     expect(conversations.messages.at(-1)?.text).toBe('The deploy finished.');
   });

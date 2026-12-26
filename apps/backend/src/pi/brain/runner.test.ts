@@ -1113,6 +1113,64 @@ describe('autonomous durable action receipts', () => {
     expect((await watches.list(signal())).find(w => w.name === 'BlockedOne')?.nextLook).toBe(due.toISOString());
   });
 
+  it('reschedules an interrupted watch after delivery without advancing an edited successor or claiming a look', async () => {
+    const current = new Date('2026-11-16T09:00:00Z');
+    const due = new Date(current.getTime() + 3_600_000);
+    const vault = memoryVault();
+    const watches = createWatches({ area: createPiArea({ vault }), store: createMemoryPiStore(() => current), now: () => current });
+    await watches.create({ title: 'Release', text: 'Follow this release', nextLook: due }, signal());
+    current.setTime(due.getTime());
+    const snapshot = await watches.sections(due, signal());
+    const key = workKeys({ runId: uuid(51), dueWatch: true, evidence: snapshot.evidence }).get('watch:Release');
+    const t = setup({ start: due.toISOString(), extras: watches });
+    Object.assign(t.gateway, { wakeWorkStore: { read: async () => [{ key, isMessage: true, assessment: 'sent' }] } });
+    t.brain.wake();
+    await t.tick();
+    expect(t.gateway.wakes).toHaveLength(0);
+    expect(sentToDan(t)).toHaveLength(0);
+    expect((await watches.list(signal()))[0]?.nextLook).toBe('2026-11-16T11:00:00.000Z');
+    expect([...vault.files.values()].join('')).toContain('no look was recorded');
+    const successor = new Date('2026-11-16T10:15:00Z');
+    await watches.update({ name: 'Release', nextLook: successor, change: 'Earlier please' }, signal());
+    current.setTime(successor.getTime());
+    await watches.retryLook('Release', snapshot.evidence[0]!, signal());
+    expect((await watches.list(signal()))[0]?.nextLook).toBe(successor.toISOString());
+  });
+
+  it.each(['07:00', '18:00'])('keeps an unrelated replay guard out of a fresh %s grant', async slot => {
+    const t = setup();
+    await t.ready;
+    await t.enqueue(event(904));
+    const [old] = await t.queue.peekDue(t.now(), 1);
+    const key = workKeys({ changes: [old!], runId: uuid(51) }).get(old!.id);
+    Object.assign(t.gateway, { wakeWorkStore: { read: async () => [{ key, notified: true, isMessage: false }] } });
+    const claim = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T' + slot, now: t.now() });
+    await t.brain.runScheduled(claim!, signal());
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(t.gateway.wakes[0]!.body).not.toContain(old!.id);
+    expect((await t.queue.explain({ limit: 1 }))[0]).toMatchObject({ processedAt: null, attempts: 0 });
+    if (slot === '07:00') expect(sentToDan(t)).toHaveLength(1);
+  });
+
+  it('gives guarded reviews and fresh arrivals separate turns even if the guard remains undecided', async () => {
+    const t = setup({ decide: async () => ({ text: '{}' }) });
+    await t.ready;
+    await t.enqueue(event(905));
+    const [old] = await t.queue.peekDue(t.now(), 1);
+    const key = workKeys({ changes: [old!], runId: uuid(51) }).get(old!.id);
+    Object.assign(t.gateway, { wakeWorkStore: { read: async () => [{ key, notified: true, isMessage: false }] } });
+    for (let i = 0; i < 3; i++) {
+      await t.enqueue(event(906 + i, 'calendar', t.now().toISOString()));
+      await t.tick();
+      t.advance(61 * 60_000); // A successful wake with an unanswered event defers that event for an hour.
+    }
+    const turns = t.gateway.wakes.map(({ run }) => run.evidence!.map(e => e.ref));
+    expect(turns[0]).toEqual([old!.id]);
+    expect(turns[1]).toHaveLength(2);
+    expect(turns[1]).not.toContain(old!.id);
+    expect(turns[2]).toEqual([old!.id]);
+  });
+
   it.each([false, true])('admits only fresh work while six action notices are blocked, scheduled=%s', async scheduled => {
     const t = setup();
     await t.ready;
@@ -2888,6 +2946,21 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     // The lock screen shows the check-in's own words, not what was added.
     expect(t.conversations.addMessageInputs[0]?.replyNotification?.evidence).toMatchObject({ notificationBody: 'Good morning, Dan.' });
     expect((await t.proactive.runs.latest())?.status).toBe('done');
+  });
+
+  it('keeps the morning message and notification accurate for mixed action receipts', async () => {
+    const claim = 'Begge sager er oprettet.';
+    const t = setup({ decide: async ({ run }) => {
+      run.actions!.push(receiptFor(1, 1), receiptFor(2, 1, { certainty: 'unconfirmed', confirmation: 'Could not verify block 2.' }));
+      return { text: JSON.stringify({ title: claim, message: claim }) };
+    } });
+    await t.ready;
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now() }))!, signal());
+    expect(sentToDan(t)).toHaveLength(1);
+    expect(sentToDan(t)[0]!.text).toContain('Could not verify block 2.');
+    expect(sentToDan(t)[0]!.text).toContain('Added travel block 1.');
+    expect(sentToDan(t)[0]!.text).not.toContain(claim);
+    expect(JSON.stringify(t.conversations.addMessageInputs.at(-1)?.replyNotification)).not.toContain(claim);
   });
 
   it('records post-wake deliveries in pi_turn so a 07:00 check-in or action receipt is not logged as silence', async () => {

@@ -428,6 +428,21 @@ export function createWatches(options: {
       return { ...render(new Set()), excluding: render };
     },
 
+    // A committed delivery survives a crash independently of watch_look. Never overwrite
+    // a look or an owner edit that moved the occurrence since the wake read the note.
+    async retryLook(name: string, occurrence: PiProactiveEvidence, signal: AbortSignal) {
+      const due = occurrence.observedAt;
+      if (!due || Date.parse(due) > now().getTime()) return;
+      const retryAt = new Date(now().getTime() + 3_600_000);
+      if (occurrence.identity === picturePath) return options.picture?.retryLook(name, due, retryAt, signal);
+      if (occurrence.identity !== watchPath(name)) return;
+      await transform(name, signal, current => {
+        const latest = parseWatch(watchPath(name), current);
+        if (latest.nextLook?.toISOString() !== due) return null;
+        return withNextLook(appendTrailLine(current, 'no look was recorded when it came due; trying again in an hour', now()), retryAt);
+      });
+    },
+
     /**
      * After a wake: each look gets its share of the cost, split evenly over what woke it. A watch that was due and got no look
      * (the wake failed, or the model skipped it) is moved an hour ahead with a trail line, so one stuck watch cannot wake the
