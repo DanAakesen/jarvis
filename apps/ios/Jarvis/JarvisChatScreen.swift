@@ -103,6 +103,7 @@ struct JarvisChatScreen: View {
     @State private var previewedMerge: SharedChatDraftMerge?
     private let initialActivitySheet: ActivitySheetKind?
     private let notificationContextError: String?
+    private let onDismissNotificationContextError: () -> Void
     private let replyTarget: JarvisReplyNotificationTarget?
     private let replyOpenRevision: Int
     private let proactiveOpenRevision: Int
@@ -140,6 +141,7 @@ struct JarvisChatScreen: View {
         initialActivitySheet: ActivitySheetKind? = nil,
         startupError: String? = nil,
         notificationContextError: String? = nil,
+        onDismissNotificationContextError: @escaping () -> Void = {},
         replyTarget: JarvisReplyNotificationTarget? = nil,
         replyOpenRevision: Int = 0,
         proactiveOpenRevision: Int = 0,
@@ -161,6 +163,7 @@ struct JarvisChatScreen: View {
         dictationClient = client
         self.initialActivitySheet = fixtureMode ? initialActivitySheet : nil
         self.notificationContextError = notificationContextError
+        self.onDismissNotificationContextError = onDismissNotificationContextError
         self.replyTarget = replyTarget
         self.replyOpenRevision = replyOpenRevision
         self.proactiveOpenRevision = proactiveOpenRevision
@@ -282,10 +285,7 @@ struct JarvisChatScreen: View {
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
-        .onChange(of: notificationContextError, initial: true) { _, error in
-            syncWarmOpenContext()
-            if let error { model.actionError = error }
-        }
+        .onChange(of: notificationContextError, initial: true) { _, _ in syncWarmOpenContext() }
         .task(id: isActiveSession && (handoff?.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission)) ? handoff?.id : nil) {
             // Observe the root-owned action directly, even when navigation renders
             // Chat before its parent refreshes. Readiness replaces the old 10s poll.
@@ -365,7 +365,6 @@ struct JarvisChatScreen: View {
                             return false
                         }
                         await chatModel.resumeIfSuspended()
-                        Self.restateContextNotice(model: chatModel, context: context)
                         return !Task.isCancelled
                             && context.isActiveSession
                             && !chatModel.isObservationSuspended
@@ -606,14 +605,7 @@ struct JarvisChatScreen: View {
                     }
                 )
             }
-            Self.restateContextNotice(model: chatModel, context: context)
         }
-    }
-
-    /// Opening a message clears Chat's notice, so a failed context selection is said again afterwards.
-    @MainActor
-    private static func restateContextNotice(model: JarvisChatModel, context: ChatWarmOpenLiveContext) {
-        if model.actionError == nil, let notice = context.notificationContextError { model.actionError = notice }
     }
 
     private func scheduleWarmOpenIfReady() {
@@ -648,16 +640,13 @@ struct JarvisChatScreen: View {
                 return .unavailableOrFailed
             }
             let outcome = await model.openReplyTarget(target)
-            restateContextNotice(model: model, context: context)
             if outcome == .completed, (Task.isCancelled || !context.isActiveSession) {
                 return .interrupted
             }
             return outcome
         case .proactive:
-            if let error = context.notificationContextError {
-                model.actionError = error
-                return .completed
-            }
+            // The screen shows the failure itself; without that context there is nothing to refresh.
+            if context.notificationContextError != nil { return .completed }
             let outcome = await model.openProactiveContext()
             if outcome == .completed, (Task.isCancelled || !context.isActiveSession) {
                 return .interrupted
@@ -817,7 +806,7 @@ struct JarvisChatScreen: View {
                         streamingText: model.streamingText,
                         tools: model.liveTools,
                         isReconnecting: model.isReconnecting,
-                        errors: [model.historyError, model.actionError, model.turnNotice]
+                        errors: [model.historyError, model.actionError, model.turnNotice, notificationContextError]
                     ),
                     layoutState: JarvisChatFollowLayout(
                         inspectedTurn: inspectedTurn,
@@ -915,6 +904,21 @@ struct JarvisChatScreen: View {
                 }
                 .font(JarvisFont.font(.bodySmall))
                 .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            // Its own line: what Chat says about History or a send never hides or repeats it.
+            if let notice = notificationContextError {
+                JarvisThemeHStack(spacing: .small) {
+                    Text(notice)
+                        .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
+                        .foregroundStyle(design.palette.critical)
+                        .accessibilityAddTraits(.isStaticText)
+                    Spacer(minLength: 0)
+                    JarvisLabelledButton(title: "Dismiss", accessibilityTitle: "Dismiss notification notice") {
+                        onDismissNotificationContextError()
+                    }
+                }
+                .jarvisPadding(.horizontal, .large)
+                .accessibilityElement(children: .contain)
             }
             if let bannerText = model.composerBannerText {
                 JarvisThemeHStack(spacing: .small) {

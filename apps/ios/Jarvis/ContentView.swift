@@ -349,6 +349,7 @@ struct ContentView: View {
                                         ? .activity : nil),
                                 startupError: startupError,
                                 notificationContextError: proactiveOpenError,
+                                onDismissNotificationContextError: { proactiveOpenError = nil },
                                 replyTarget: openingReplyTarget,
                                 replyOpenRevision: replyOpenRevision,
                                 proactiveOpenRevision: proactiveOpenRevision,
@@ -633,6 +634,7 @@ struct ContentView: View {
                 fixtureMode: fixtureMode,
                 startupError: startupError,
                 notificationContextError: proactiveOpenError,
+                onDismissNotificationContextError: { proactiveOpenError = nil },
                 replyTarget: openingReplyTarget,
                 replyOpenRevision: replyOpenRevision,
                 proactiveOpenRevision: proactiveOpenRevision,
@@ -825,7 +827,7 @@ struct ContentView: View {
                     // No proactive revision: it would supersede the reply that is being opened.
                     openingReplyTarget = readable
                     replyOpenRevision += 1
-                    proactiveOpenError = "Couldn't confirm this alert as context for Chat and Voice. Say which alert you mean when you ask."
+                    proactiveOpenError = "Couldn't confirm this alert for Chat and Voice, so a follow-up may refer to an earlier alert. Say which one you mean."
                 } else {
                     proactiveOpenError = "This alert changed or is unavailable. Its context was not loaded. Reopen it to try again."
                     proactiveOpenRevision += 1
