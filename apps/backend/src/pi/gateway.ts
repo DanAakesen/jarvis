@@ -419,7 +419,7 @@ function createSpendTracker() {
       return {
         estimatedInput: true,
         ...(completed?.cacheUnknown ? { cacheUnknown: true } : {}),
-        ...(completed?.cacheWriteTokens ? { cacheWriteTokens: completed.cacheWriteTokens } : {}),
+        ...(completed?.cacheWriteTokens !== undefined ? { cacheWriteTokens: completed.cacheWriteTokens } : {}),
         inputTokens: (completed?.inputTokens ?? 0) + ESTIMATED_PROMPT_TOKENS, cachedTokens: completed?.cachedTokens ?? 0,
         outputTokens: (completed?.outputTokens ?? 0) + Math.ceil(characters / 3),
       };
@@ -444,7 +444,7 @@ export function addResponseUsage(previous: PiUsage | undefined, next: PiUsage): 
     inputTokens: (previous?.inputTokens ?? 0) + next.inputTokens,
     cachedTokens: (previous?.cachedTokens ?? 0) + next.cachedTokens,
     outputTokens: (previous?.outputTokens ?? 0) + next.outputTokens,
-    ...(writes ? { cacheWriteTokens: writes } : {}),
+    ...(previous?.cacheWriteTokens !== undefined || next.cacheWriteTokens !== undefined ? { cacheWriteTokens: writes } : {}),
     ...(previous?.cacheUnknown || next.cacheUnknown ? { cacheUnknown: true } : {}),
     ...(previous?.estimatedInput || next.estimatedInput ? { estimatedInput: true } : {}),
   };

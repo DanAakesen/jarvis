@@ -1,3 +1,4 @@
+import { estimateUsageCost } from '../../proactive/budget.js';
 import { createMemoryProfileReflectionCursorStore } from '../../database/profile-reflection-store.js';
 import { createProactiveNudgeDelivery } from '../../inbox/proactive-hook.js';
 import { randomUUID } from 'node:crypto';
@@ -155,6 +156,8 @@ describe('the direct background route', () => {
     for (const tool of first!.tools) expect(tool.parameters.properties).not.toHaveProperty('turn');
     expect(JSON.stringify(first!.input)).toContain('WAKE: a meeting moved');
     expect(outputs(second!)[0]).toContain('list_projects');
+    // Stateless tool rounds resend earlier history. A cache discount is counted only if reported.
+    expect(outputs(third!)[0]).toBe(outputs(second!)[0]);
     expect(outputs(third!)[1]).toContain('"outcome":"ok"');
     expect(t.store.turns).toMatchObject([{ kind: 'brain', model: 'gpt-6.1-terra', inputTokens: 3000, outputTokens: 300, outcome: 'ok' }]);
     expect(t.usage).toMatchObject([{ model: 'gpt-6.1-terra', inputTokens: 3000, outputTokens: 300, eventId: 'pi:brain:run-direct' }]);
@@ -515,6 +518,42 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       moveRoute: (pin: BrainRoutePin) => storeRoute(settingsStore, pin),
     };
   }
+
+  it.each(['reported', 'zero', 'missing', 'estimate'])('preserves %s cache usage through screening and tool rounds', async mode => {
+    const details = mode === 'reported' ? { cached_tokens: 600, cache_write_tokens: 100 }
+      : mode === 'zero' ? { cached_tokens: 0, cache_write_tokens: 0 } : undefined;
+    const usage = { input_tokens: mode === 'estimate' ? -1 : 1000, input_tokens_details: details, output_tokens: 100 };
+    const t = await dormantPath([
+      () => answered([say(JSON.stringify({ scores: [{ ref: 0, score: 85, reasons: ['policy_match'] }] }))], { usage }),
+      () => answered([call('find_tools', { query: 'probe' })], { usage: { ...usage, input_tokens: 1000,
+        input_tokens_details: details ?? { cached_tokens: 0 } } }),
+      body => answered([say(quietText(JSON.stringify(body.input)))], { usage: { ...usage, input_tokens: 1000,
+        input_tokens_details: details ?? { cached_tokens: 0 } } }),
+    ]);
+    const ledger = vi.spyOn(t.proactive.spend, 'record');
+    expect((await (await t.start()).tick(signal())).outcome).toBe('done');
+    const [score, wake] = ledger.mock.calls.map(([entry]) => entry);
+    expect(score?.kind).toBe('scoring');
+    if (details) {
+      expect(score?.cache).toEqual({ cachedTokens: details.cached_tokens, cacheWriteTokens: details.cache_write_tokens });
+      expect(wake?.cache).toEqual({ cachedTokens: 2 * details.cached_tokens, cacheWriteTokens: 2 * details.cache_write_tokens });
+      expect(score!.estimatedDkk).toBeCloseTo(mode === 'reported' ? 0.006403 : 0.01005, 7);
+      const luna = estimateUsageCost({ model: 'gpt-6-luna', inputTokens: score!.inputTokens, outputTokens: score!.outputTokens,
+        cache: score!.cache! });
+      expect(luna.estimatedDkk).toBeCloseTo(0.00098683, 8);
+      expect(score!.estimatedDkk).toBeGreaterThan(luna.estimatedDkk);
+    } else {
+      expect(score).not.toHaveProperty('cache');
+      expect(wake?.cache).toEqual({ cachedTokens: 0 });
+    }
+    if (mode === 'estimate') {
+      expect(score?.estimatedInput).toBe(true);
+      expect(score!.inputTokens).toBeGreaterThan(0);
+      expect(score!.estimatedDkk).toBeGreaterThan(0);
+    }
+    expect(t.sent).toHaveLength(3);
+    expect(t.chatFetch).not.toHaveBeenCalled();
+  });
 
   it('screens with PI’s saved model, changes through the tool door and tells Dan once in his existing Chat', async () => {
     const t = await dormantPath([

@@ -1017,6 +1017,9 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             .input('owner', sql.UniqueIdentifier, owner)
             .input('run', sql.UniqueIdentifier, input.runId)
             .input('month', sql.Char(7), input.month)
+            .input('cached', sql.Int, input.cache?.cachedTokens ?? null)
+            .input('cacheWrites', sql.Int, input.cache?.cacheWriteTokens ?? null)
+            .input('estimatedInput', sql.Bit, input.estimatedInput ?? (input.cache ? false : null))
             .input('inputTokens', sql.Int, input.inputTokens)
             .input('outputTokens', sql.Int, input.outputTokens)
             .input('estimated', sql.Decimal(9, 4), input.estimatedDkk)
@@ -1047,8 +1050,10 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
                 SELECT 1 FROM dbo.proactive_spend WHERE owner_object_id = @owner AND run_id = @run
               )
                 INSERT dbo.proactive_spend (
-                  id, owner_object_id, run_id, month_key, input_tokens, output_tokens, estimated_dkk, created_at, kind
-                ) VALUES (@id, @owner, @run, @month, @inputTokens, @outputTokens, @estimated, @createdAt, @kind);
+                  id, owner_object_id, run_id, month_key, input_tokens, output_tokens, estimated_dkk, created_at, kind,
+                  cached_tokens, cache_write_tokens, estimated_input
+                ) VALUES (@id, @owner, @run, @month, @inputTokens, @outputTokens, @estimated, @createdAt, @kind,
+                  @cached, @cacheWrites, @estimatedInput);
               SELECT id FROM dbo.proactive_event_batches WITH (UPDLOCK, HOLDLOCK)
                 WHERE owner_object_id = @owner AND id = @run;
 

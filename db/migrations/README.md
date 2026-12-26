@@ -270,3 +270,5 @@ The follow-up [0143_reminder_actions.sql](0143_reminder_actions.sql) extends bot
 `0164_event_claim_deadline.sql` mirrors the lease deadline. The check rejects an older binary's claim or renewal without the matching deadline, including an expired row retaining a UUID. First drain and stop every old worker. Keep the compatible binary and schema on route rollback. Foreign closures invalidate claim identity, including cancellation, replacement and receipt delivery.
 
 `0165_pi_inbox_review.sql` stores a pending scheduled or catch-up review with its greeting. A worker claims it once, recording started until success. A started review of uncertain outcome requires reconciliation. Never replay the whole morning.
+
+`0166_pi_cache_usage.sql` preserves reported cache reads and writes in the proactive spend ledger and marks estimated input. Missing counters stay null. Retain the accounting on route rollback.

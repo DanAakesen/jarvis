@@ -157,6 +157,8 @@ export type ProactiveSpendKind = 'turn' | 'scoring' | 'rehearsal' | 'home';
 export interface ProactiveSpendStore {
   /** A call without a kind is a model turn. Scoring, rehearsal and Home spend are stored with their own kind but count toward the same monthly cap; only turns and scoring count against the daily wake allowance. */
   record(input: {
+    cache?: import('../core/usage-pricing.js').InputCache;
+    estimatedInput?: boolean;
     runId: string; month: string; inputTokens: number; outputTokens: number; estimatedDkk: number; createdAt: Date;
     /** Total cap charge, including any unpriced usage reserve. Never add this to estimatedDkk. */
     capAccountedDkk?: number;

@@ -8,7 +8,7 @@ import type { PriorityScorer, ScorerAnswer, ScorerUsage } from '../../proactive/
 import { cancellable, InvalidModelOutput } from '../../proactive/model.js';
 import { normalizeFoundryProjectEndpoint } from '../../voice/realtime-protocol.js';
 import type { PiBrainSelection } from '../gateway.js';
-import { hasVerifiedPiPricing } from '../pricing.js';
+import { hasVerifiedPiPricing, piUsageDetails, type PiUsage } from '../pricing.js';
 import { finalText, mayHaveBeenSent, refused, responseUsage, servedSelectedModel } from './direct.js';
 
 /**
@@ -53,8 +53,8 @@ export function createPiPriorityScorer(options: PiPriorityScorerOptions): PiPrio
       const chosen = priced();
       if (!chosen) return { scores: [], failure: 'unavailable' };
       let usage: ScorerUsage | undefined;
-      const record = (tokens: { inputTokens: number; outputTokens: number }) => {
-        usage = { model: chosen.underlying, inputTokens: tokens.inputTokens, outputTokens: tokens.outputTokens };
+      const record = (tokens: PiUsage) => {
+        usage = { model: chosen.underlying, ...piUsageDetails(tokens), inputTokens: tokens.inputTokens, outputTokens: tokens.outputTokens };
       };
       const work = async (): Promise<ScorerAnswer> => {
         const body = JSON.stringify({
@@ -73,7 +73,7 @@ export function createPiPriorityScorer(options: PiPriorityScorerOptions): PiPrio
         if (typeof token !== 'string' || !token.trim() || /[\r\n]/u.test(token)) throw new Error('Token unavailable');
         // Unknown usage is never zero: from here on the request is charged unless the failure shows it was not billed.
         const estimate = (replyCharacters = 0) => ({
-          inputTokens: Math.ceil(Buffer.byteLength(body) / 3),
+          inputTokens: Math.ceil(Buffer.byteLength(body) / 3), cachedTokens: 0, estimatedInput: true,
           outputTokens: Math.max(scorerAnswerTokens(inputs.length), Math.ceil(replyCharacters / 3)),
         });
         record(estimate());

@@ -64,14 +64,16 @@ type Posted = { readonly reply: Record<string, unknown> } | { readonly error: un
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
-const tokens = (value: unknown): number =>
-  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 100_000_000 ? value : 0;
+const tokens = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 100_000_000 ? value : undefined;
 
 export function responseUsage(value: unknown): PiUsage | undefined {
   if (!isRecord(value) || typeof value.input_tokens !== 'number') return undefined;
   const inputTokens = tokens(value.input_tokens);
+  const outputTokens = tokens(value.output_tokens);
+  if (inputTokens === undefined || outputTokens === undefined) return undefined;
   const { cache } = inputCache(value.input_tokens_details, inputTokens);
-  return { inputTokens, outputTokens: tokens(value.output_tokens), ...(cache ?? { cachedTokens: 0, cacheUnknown: true }) };
+  return { inputTokens, outputTokens, ...(cache ?? { cachedTokens: 0, cacheUnknown: true }) };
 }
 
 // Unknown usage is never zero: the whole request is charged at full input price.

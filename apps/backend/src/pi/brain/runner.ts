@@ -35,7 +35,7 @@ import {
 } from '../../proactive/types.js';
 import { effectiveDailyXWatchChecksLimit, proactiveSettingsRevision } from '../../proactive/preferences.js';
 import {
-  verifiedPiCostDkk, verifiedPiWakePreflightDkk, type PiUsage,
+  piUsageDetails, verifiedPiCostDkk, verifiedPiWakePreflightDkk, type PiUsage,
 } from '../pricing.js';
 import type { PiBrainRun } from '../turns.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
@@ -1594,7 +1594,7 @@ export function createBrain(options: BrainOptions) {
     await proactive.spend.record({
       runId, month: reservationMonth, inputTokens: outcome.usage.inputTokens, outputTokens: outcome.usage.outputTokens,
       wake: wakeFacts(trigger, outcome.ok, outcome.run, survivors.length),
-      estimatedDkk: outcome.costDkk, capAccountedDkk: outcome.capAccountedDkk, createdAt: at,
+      ...piUsageDetails(outcome.usage), estimatedDkk: outcome.costDkk, capAccountedDkk: outcome.capAccountedDkk, createdAt: at,
     }).then(() => slots.reconcile(runId)).catch(() => log('warn', { reason: 'spend_record_failed' }));
     const routeLost = !await onRoute();
     if (!routeLost && await holdsLease()) await watches?.afterRun({ runId, costDkk: outcome.costDkk, events: survivors.length, run: outcome.run, due: extra.due }, signal)
@@ -1936,7 +1936,7 @@ export function createBrain(options: BrainOptions) {
       month: reservationMonth,
       inputTokens: outcome.usage.inputTokens,
       outputTokens: outcome.usage.outputTokens,
-      estimatedDkk: outcome.costDkk, capAccountedDkk: outcome.capAccountedDkk,
+      ...piUsageDetails(outcome.usage), estimatedDkk: outcome.costDkk, capAccountedDkk: outcome.capAccountedDkk,
       createdAt: at,
     }).then(() => slots.reconcile(claim.run.id)).catch(() => log('warn', { reason: 'spend_record_failed' }));
     // A look that lost its claim leaves the watches to the worker that holds them now.

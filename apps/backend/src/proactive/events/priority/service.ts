@@ -236,6 +236,8 @@ export function createPriorityService(options: PriorityServiceOptions) {
       const { estimatedDkk } = estimateUsageCost(answer.usage);
       unflushed.push({
         runId: newRunId(), month, inputTokens: answer.usage.inputTokens, outputTokens: answer.usage.outputTokens,
+        ...(answer.usage.cache ? { cache: answer.usage.cache } : {}),
+        ...(answer.usage.estimatedInput ? { estimatedInput: true } : {}),
         estimatedDkk, createdAt: now, kind: 'scoring',
       });
       // The answer was paid for, so it is used; the next batch waits until the spend is stored.

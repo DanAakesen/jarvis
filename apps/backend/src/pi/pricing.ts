@@ -12,6 +12,16 @@ export interface PiUsage {
   readonly outputTokens: number;
 }
 
+export function piUsageDetails(usage: PiUsage) {
+  return {
+    ...(usage.cacheUnknown || usage.estimatedInput ? {} : { cache: {
+      cachedTokens: usage.cachedTokens,
+      ...(usage.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: usage.cacheWriteTokens }),
+    } }),
+    ...(usage.estimatedInput ? { estimatedInput: true } : {}),
+  };
+}
+
 /** One harness call measured about 18,008 input tokens. Use this estimate when a started call reports no usage. */
 export const ESTIMATED_PROMPT_TOKENS = 18_000;
 

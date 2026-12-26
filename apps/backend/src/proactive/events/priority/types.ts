@@ -86,6 +86,8 @@ export interface ScoreInput {
 }
 
 export interface ScorerUsage {
+  readonly cache?: import('../../../core/usage-pricing.js').InputCache;
+  readonly estimatedInput?: boolean;
   readonly model: string;
   readonly inputTokens: number;
   readonly outputTokens: number;
