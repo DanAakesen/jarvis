@@ -166,8 +166,8 @@ export function receiptOutcome(receipt: ToolReceipt, input: unknown, result: unk
     ? result.items as Record<string, unknown>[] : undefined;
   if (hasNoChangeFlag(result)) {
     // A repeat of a write whose outcome is unknown is still unknown.
-    return result.replayed === true && (items?.some(item => normalizeResultStatus(item.status) === 'unverified') ||
-      classifyResultStatus(result.status) === 'unverified') ? unconfirmed() : unchanged;
+    return result.replayed === true && (items?.some(item => isUnconfirmedStatus(item.status)) ||
+      isUnconfirmedStatus(result.status)) ? unconfirmed() : unchanged;
   }
   if (items) {
     const completed = items.filter(item => normalizeResultStatus(item.status) === 'completed');

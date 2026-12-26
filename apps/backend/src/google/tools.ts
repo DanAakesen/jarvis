@@ -32,7 +32,7 @@ import {
 } from '../proactive/sources/calendar-reader.js';
 import { chatTravel } from '../core/chat-travel.js';
 import { calendarWakeWrites } from './calendar-wake-writes.js';
-import { googleWriteLedger, GoogleWriteNotRecorded, type GoogleWriteOutcome } from './write-ledger.js';
+import { googleWriteLedger, googleWriteTurn, GoogleWriteNotRecorded, type GoogleWriteOutcome } from './write-ledger.js';
 import type { SettingsStore } from '../core/settings.js';
 import type { BackendModule } from '../modules.js';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
@@ -298,15 +298,16 @@ function recurrenceRules(value: unknown): string[] {
 
 const wakeGuestRefusal = 'Background calendar changes cannot change guests or send invitations.';
 
-/** The same booking is the same start in one request: a retry may reword the title or change the length. */
-const eventWrite = (messageId: string, event: ReturnType<typeof createEvent>) => ({
-  messageId,
+const eventWrite = (source: ConversationMessage, event: ReturnType<typeof createEvent>) => ({
+  messageId: source.id,
+  turn: googleWriteTurn.getStore() ?? source,
   effect: `event:${event.window.start.toISOString()}`,
   content: JSON.stringify({ body: event.body, workMirror: event.workMirror }),
-  label: shortLabel(event.subject),
+  subject: event.subject,
 });
 
-const shortLabel = (value: string) => `"${Array.from(value).slice(0, 80).join('')}"`;
+const eventCreated = 'The event was created in Google Calendar.';
+const mailAccepted = 'Gmail accepted the message for sending.';
 
 const unknownMail = {
   status: 'unverified',
@@ -317,9 +318,9 @@ const unknownEvent = {
   detail: 'This event may already have been created, so it was not created again. Check Google Calendar before asking again.',
 };
 
-const eventConflict = ({ label, completed }: Extract<GoogleWriteOutcome, { kind: 'conflict' }>) => completed
-  ? `${label} was already added at this time for this request, so nothing more was created. Only if Dan asked for two different events at this time, add both together with calendar_create_events.`
-  : `${label} may already have been added at this time, so nothing more was created. Check Google Calendar before asking again.`;
+const eventConflict = ({ completed }: Extract<GoogleWriteOutcome, { kind: 'conflict' }>) => completed
+  ? 'An event was already added at this time for this request, so nothing more was created.'
+  : 'An event may already have been added at this time. Check Google Calendar before asking again.';
 
 /** What a background wake never does for Dan; each says so in plain words, before any Google call. */
 function refuseInWake(request: FastifyRequest, refusal: string): void {
@@ -1544,7 +1545,7 @@ export function createGoogleModule(
                 return {
                   ...(eventId
                     // The new event's id lets a later call in the same turn or wake refer to it, such as a travel block to it.
-                    ? { status: 'completed', detail: 'The event was created in Google Calendar.', eventId }
+                    ? { status: 'completed', detail: eventCreated, eventId }
                     : { status: 'unverified', detail: 'Google Calendar accepted the request but did not return an event id. Check your calendar before retrying.' }),
                   ...(shouldMirror ? { workCalendarMirrored: true } : {}),
                   ...(optedOut ? { workCalendarOptedOut: true } : {}),
@@ -1554,9 +1555,12 @@ export function createGoogleModule(
               // A wake has its own duplicate checks above.
               if (wake) saved = await post();
               else {
-                const write = await once(eventWrite(source.id, event), post, signal, request.log);
-                if (write.kind === 'conflict') throw new ToolRefusal(eventConflict(write));
-                if (write.kind === 'earlier') return { ...(write.result ?? unknownEvent), replayed: true };
+                const write = await once(eventWrite(source, event), post, signal, request.log);
+                if (write.kind === 'conflict') {
+                  if (!write.completed) return { ...unknownEvent, replayed: true };
+                  throw new ToolRefusal(eventConflict(write));
+                }
+                if (write.kind === 'earlier') return { detail: eventCreated, ...(write.result ?? unknownEvent), replayed: true };
                 saved = write.result;
               }
               const eventId = saved.status === 'completed' ? saved.eventId as string : undefined;
@@ -1927,9 +1931,9 @@ export function createGoogleModule(
                 const sendUpdates = shouldMirror ? 'all' : isPiWake(request) ? 'none' : undefined;
                 let created: Record<string, unknown> = {};
                 const write = await once({
-                  ...eventWrite(source.id, event),
+                  ...eventWrite(source, event),
                   together: events.filter((other) => other.window.start.getTime() === event.window.start.getTime())
-                    .map((other) => eventWrite(source.id, other).content),
+                    .map((other) => eventWrite(source, other).content),
                 }, async () => {
                   created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
                     method: 'POST', signal, body: writeBody,
@@ -1937,7 +1941,7 @@ export function createGoogleModule(
                   const eventId = typeof created.id === 'string' && created.id.trim() ? created.id : undefined;
                   return {
                     ...(eventId
-                      ? { status: 'completed', detail: 'The event was created in Google Calendar.', eventId }
+                      ? { status: 'completed', detail: eventCreated, eventId }
                       : { status: 'unverified', detail: 'Google Calendar accepted the request but did not return an event id. Check your calendar before retrying.' }),
                     ...(shouldMirror ? { workCalendarMirrored: true } : {}),
                     ...(optedOut ? { workCalendarOptedOut: true } : {}),
@@ -3183,23 +3187,22 @@ export function createGoogleModule(
                 messageId: source.id,
                 effect: `mail:${JSON.stringify(to)}`,
                 content: JSON.stringify([to, subject, body]),
-                label: `subject ${shortLabel(subject)}`,
+                turn: googleWriteTurn.getStore() ?? source, subject,
               }, async () => {
                 const sent = await google.request('gmail', '/users/me/messages/send', {
                   method: 'POST',
                   signal,
                   body: { raw: mail },
                 });
-                return typeof sent.id === 'string' && sent.id
-                  ? { status: 'completed', detail: 'Gmail accepted the message for sending.' }
+                return typeof sent.id === 'string' && sent.id.trim()
+                  ? { status: 'completed', detail: mailAccepted }
                   : { status: 'unverified', detail: 'Gmail accepted the request but did not return a message id. Check Gmail Sent before asking again.' };
               }, signal, request.log);
               if (write.kind === 'conflict') {
-                throw new ToolRefusal(write.completed
-                  ? `An email to these recipients was already sent for this request (${write.label}), so this different one was not sent. Dan can ask for it in a new message.`
-                  : `An email to these recipients may already have been sent for this request (${write.label}), so nothing more was sent. Check Gmail Sent before asking again.`);
+                if (!write.completed) return { ...unknownMail, replayed: true };
+                throw new ToolRefusal('An email to these recipients was already sent for this request, so nothing more was sent.');
               }
-              if (write.kind === 'earlier') return { ...(write.result ?? unknownMail), replayed: true };
+              if (write.kind === 'earlier') return { detail: mailAccepted, ...(write.result ?? unknownMail), replayed: true };
               return write.result;
             } catch (error) { googleFailure(error); }
           },

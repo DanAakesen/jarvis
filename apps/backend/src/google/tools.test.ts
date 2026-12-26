@@ -976,23 +976,17 @@ describe('repeating a write', () => {
 
   it('says plainly when too many changes were made in the last ten minutes', async () => {
     const { call } = tools();
-    const booking = (index: number) => ({
-      subject: `Booking ${index}`,
-      startDateTime: new Date(Date.UTC(2026, 11, 1 + index, 10)).toISOString(),
-      endDateTime: new Date(Date.UTC(2026, 11, 1 + index, 11)).toISOString(),
-    });
     for (let index = 0; index < 50; index += 1) {
-      expect(await call('calendar_create_event', booking(index))).toMatchObject({ outcome: 'ok' });
+      expect(await call('calendar_create_event', { ...create, subject: `Booking ${index}` })).toMatchObject({ outcome: 'ok' });
     }
-    expect(await call('calendar_create_event', booking(50))).toMatchObject({
+    expect(await call('calendar_create_event', { ...create, subject: 'One too many' })).toMatchObject({
       outcome: 'refused',
       result: { refused: 'Too many calendar and mail changes were requested in the last 10 minutes (the limit is 50). Wait a few minutes and try again.' },
     });
   });
 
   // SQL settings rows outlive the module, as across a restart or the two revisions of a deploy.
-  const sqlStore = (broken = () => false) => {
-    const values = new Map<string, string>();
+  const sqlStore = (broken = () => false, values = new Map<string, string>()) => {
     return {
       read: async () => ({}),
       readInternal: async (key: string) => values.get(key),
@@ -1010,6 +1004,61 @@ describe('repeating a write', () => {
     { name: 'calendar_create_event', input: create, reworded: { ...create, subject: 'Dentist appointment' }, place: 'Check Google Calendar' },
   ];
   const nextMessage = { ...danMessage, id: '102' };
+
+  it.each(effects)('$name retains an unsettled claim through old row redaction and another restart',
+    async ({ name, input, place }) => {
+      const values = new Map<string, string>();
+      const store = sqlStore(() => false, values);
+      await tools({ fail: item => item.method === 'POST' ? new GoogleApiError('uncertain') : undefined }, store).call(name, input);
+      const [key, raw] = [...values][0]!;
+      const [entry] = JSON.parse(raw);
+      expect(entry).toEqual({ content: expect.stringMatching(/^[a-f0-9]{64}$/u) });
+      for (const result of [undefined, { status: 'unverified', detail: 'private text' }]) {
+        values.set(key, JSON.stringify([{ ...entry, label: 'private title', result }]));
+        const readOnly = tools({}, sqlStore(() => true, values));
+        expect((await readOnly.call(name, input)).result).toMatchObject({ status: 'unverified', replayed: true });
+        expect(writes(readOnly.calls)).toHaveLength(0);
+        for (let restart = 0; restart < 2; restart++) {
+          const { call, calls } = tools({}, store);
+          const replay = await call(name, input);
+          expect(replay.result).toMatchObject({ status: 'unverified', detail: expect.stringContaining(place), replayed: true });
+          expect(receiptOutcome(declared(name), input, replay.result).kind).toBe('unconfirmed');
+          expect(writes(calls)).toHaveLength(0);
+          expect(values.get(key)).toBe(raw);
+        }
+      }
+    });
+
+  it.each(effects)('$name keeps the claim when Google succeeded but the result save failed', async ({ name, input }) => {
+    let attempts = 0;
+    const store = sqlStore(() => ++attempts === 2);
+    expect(await tools({}, store).call(name, input)).toMatchObject({ result: { status: 'completed' } });
+    const { call, calls } = tools({}, store);
+    expect(await call(name, input)).toMatchObject({ result: { status: 'unverified', replayed: true } });
+    expect(writes(calls)).toHaveLength(0);
+  });
+
+  it.each([
+    { name: 'mail_send', first: lunch, other: { ...lunch, subject: 'Invoice', body: 'Please pay the invoice.' } },
+    { name: 'calendar_create_event', first: create, other: { ...create, subject: 'School pickup' } },
+  ])('$name allows two distinct actions at the same target in the original turn and records only replay evidence',
+    async ({ name, first, other }) => {
+      const values = new Map<string, string>();
+      const store = sqlStore(() => false, values);
+      const original = tools({}, store);
+      for (const input of [first, other]) expect(await original.call(name, input)).toMatchObject({ result: { status: 'completed' } });
+      expect(writes(original.calls)).toHaveLength(2);
+      expect(values.size).toBe(1);
+      const entries = JSON.parse([...values.values()][0]!);
+      expect(entries).toHaveLength(2);
+      for (const entry of entries) expect(entry).toEqual({
+        content: expect.stringMatching(/^[a-f0-9]{64}$/u),
+        result: { status: 'completed', ...(name === 'mail_send' ? {} : { eventId: expect.any(String) }) },
+      });
+      const retry = tools({}, store);
+      for (const input of [other, first]) expect(await retry.call(name, input)).toMatchObject({ result: { replayed: true } });
+      expect(writes(retry.calls)).toHaveLength(0);
+    });
 
   it.each(effects)('$name writes once when the same and a reworded call arrive together, also at a second instance',
     async ({ name, input, reworded }) => {
@@ -1046,7 +1095,9 @@ describe('repeating a write', () => {
       expect(again).toMatchObject({ outcome: 'ok', result: { status: 'unverified', replayed: true } });
       expect(confirmToolCall(name, 'ok', again.result)).toContain(place);
       expect(receiptOutcome(declared(name), input, again.result).kind).toBe('unconfirmed');
-      expect(await call(name, reworded)).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining(place) } });
+      const changed = await call(name, reworded);
+      expect(changed).toMatchObject({ outcome: 'ok', result: { replayed: true, status: 'unverified', detail: expect.stringContaining(place) } });
+      expect(receiptOutcome(declared(name), reworded, changed.result).kind).toBe('unconfirmed');
       expect(writes(calls)).toHaveLength(0);
     });
 
