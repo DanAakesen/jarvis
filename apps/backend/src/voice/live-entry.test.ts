@@ -8081,6 +8081,52 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(device.state()).toBe('live');
     });
 
+    it('uses the available Live continuation before choosing a Windows launch, and consumes it once', async () => {
+      const decided: string[] = [];
+      let pc!: FakePc;
+      const { service, provider, sessionId } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands: [] }, reserveVideo: false, pcTools: {},
+        beforeDial: (app, lease) => {
+          pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
+          pc.attach();
+        },
+        reflexClassifier: {
+          classify: async (text, targets) => {
+            decided.push(text);
+            // Simulated Decision would open the app on the prefix alone.
+            const app = text === 'Open Outlook' ? 'Outlook' : text === 'Open Spotify.' ? 'Spotify' : undefined;
+            const target = targets.find(item => item.choice === 'pc_app_open');
+            return { addressed: !!app, intent: 'action', confidence: 0.99, needsConfirmation: false, wholeRequest: true,
+              target: app && target ? { ...target, arguments: { ...target.arguments, value: app } } : null };
+          },
+        },
+      });
+      const say = (delta: string, start_ms: number) =>
+        service.emit(sessionId, { type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 300 });
+      const control = (id: string, offset_ms: number, continuation?: string) => {
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms, delegation: { id, type: 'delegation', target: 'responses', response_id: `resp_${id}` } });
+        if (continuation) say(continuation, offset_ms + 100);
+        service.emit(sessionId, { type: 'response.event', delegation_id: id, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${id}`, name: 'control_windows', arguments: '{"request":"Open Outlook"}' } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: id, event: { type: 'response.completed' } });
+      };
+      const count = () => service.received(sessionId).filter(frame => frame.type === 'response.item.create').length;
+      say('Open Outlook', 100);
+      control('first', 500, ", actually don't.");
+      await until(() => count() === 1, 'the corrected request');
+      expect(pc.commands).toEqual([]);
+      expect(decided).toEqual(["Open Outlook, actually don't."]);
+      control('again', 1_500);
+      await until(() => count() === 2, 'a repeated delegation');
+      expect(decided).toHaveLength(1);
+      expect(pc.commands).toEqual([]);
+      say('Open Spotify.', 3_000);
+      control('affirmative', 3_500);
+      await until(() => count() === 3, 'one complete affirmative request');
+      expect(decided).toEqual(["Open Outlook, actually don't.", 'Open Spotify.']);
+      expect(pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Spotify' } }]);
+      expect(provider.runs).toEqual([]);
+    });
+
     it('gives PI the whole sentence once when Dan went on past the delegation, with his correction, and runs none of it again', async () => {
       const decided: string[] = [];
       let pc!: FakePc;
@@ -8120,7 +8166,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(JSON.parse(outputs()[1]!.output)).toMatchObject({ ok: false, status: 'already_executed', doNotRetry: true });
       await quiet();
       expect(provider.runs).toHaveLength(1);
-      expect(decided).toEqual(['Open Notepad and']);
+      expect(decided).toEqual(['Open Notepad and type hello.']);
       expect(pc.commands).toEqual([]);
       expect(device.state()).toBe('live');
     });

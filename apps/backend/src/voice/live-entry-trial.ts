@@ -24,7 +24,7 @@ import {
   type VoiceLiveOverrides,
   type VoiceLiveServerOptions,
 } from './settings.js';
-import { VOICE_TOOL_ASK_JARVIS, voiceToolIdentity, type VoiceToolExecutor, type VoiceToolRequest, type VoiceToolRun } from './tool-contract.js';
+import { VOICE_TOOL_ASK_JARVIS, VOICE_TOOL_CONTROL_WINDOWS, voiceToolIdentity, type VoiceToolExecutor, type VoiceToolRequest, type VoiceToolRun } from './tool-contract.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
 import { createProactiveContextRead, createVoiceHistory } from './voice-context.js';
 import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
@@ -558,7 +558,10 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       let words: SpokenRequest;
       if (stored) words = await stored;
       else {
-        const heard = wordsIn(call.epoch).read(delegationId, call.tool === VOICE_TOOL_ASK_JARVIS);
+        // A delegation can precede the end of the sentence. Include its already received continuation
+        // before storing the request and choosing a control, just as for PI. Live emits no turn-final event.
+        const finish = call.tool === VOICE_TOOL_ASK_JARVIS || call.tool === VOICE_TOOL_CONTROL_WINDOWS;
+        const heard = wordsIn(call.epoch).read(delegationId, finish);
         if (heard.status === 'no_transcript') return { kind: 'unavailable', recognitionDown: true };
         if (heard.status === 'uncorrelated') return { kind: 'uncorrelated' };
         if (heard.status === 'taken') return { kind: 'taken', by: heard.by };
