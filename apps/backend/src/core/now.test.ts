@@ -132,6 +132,19 @@ describe('GET /now/events workspace-ready handshake (#2563)', () => {
     return { app, broker, nowEventHub, address };
   }
 
+  it('keeps the legacy browser activity finish shape and passes receipt details to native clients', async () => {
+    const { app: server, address } = await startApp();
+    const browser = await openSse(address, '/now/events?client=browser');
+    const native = await openSse(address, '/now/events', { 'x-jarvis-windows-client': randomUUID() });
+    openStreams.push(browser, native);
+    await Promise.all([browser.nextEvent(), native.nextEvent()]);
+    const finish = { type: 'tool-call-finished', activityId: randomUUID(), source: 'chat',
+      toolName: 'mail_send', messageId: '100', outcome: 'error' } as const;
+    server.jarvisActivityHub.publish({ ...finish, outcomeUnknown: true });
+    expect(await browser.nextEvent()).toEqual({ event: 'jarvis-activity', data: finish });
+    expect(await native.nextEvent()).toEqual({ event: 'jarvis-activity', data: { ...finish, outcomeUnknown: true } });
+  });
+
   it('only sends Mail receipts to Windows sessions, even when a browser copies the client header',async () => {
     const {address,nowEventHub} = await startApp();
     const headers = {'x-jarvis-windows-client':randomUUID()};

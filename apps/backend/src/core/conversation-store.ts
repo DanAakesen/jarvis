@@ -1,5 +1,5 @@
 import type { RuntimeTest } from './runtime-session.js';
-import type { ChatBlock, NativeResult } from '@jarvis/contracts';
+import type { ChatBlock, ConversationProvenance, NativeResult } from '@jarvis/contracts';
 import type { VisualContext } from './visual-context.js';
 import type {
   SubmissionConflictReason, SubmissionEvidence, SubmissionKind, SubmissionReceipt, TypedAnswerRefusal, UndispatchedRefusal, VoiceJoinRefusal,
@@ -26,7 +26,7 @@ export interface ConversationMessage {
   readonly text: string;
   readonly model: string | null;
   readonly at: Date;
-  /** The accepted message that opened the typed turn, even if a follow-up steered its answer. */
+  /** The accepted request that owns this answer, including a single bound spoken input. */
   readonly replyToTurnId?: string;
   readonly metadata?: { readonly visualContext: VisualContext };
   /** Structured content saved with an assistant reply; never changes after the reply is stored. */
@@ -67,7 +67,8 @@ export interface ConversationToolCall {
   readonly outcome: 'ok' | 'refused' | 'error';
   readonly taskId: string | null;
   readonly artifactId?: string;
-  readonly status?: 'opened_unverified';
+  readonly status?: 'opened_unverified' | 'partial' | 'not_completed';
+  readonly outcomeUnknown?: true;
 }
 
 export interface ConversationAttachmentReference {
@@ -78,6 +79,11 @@ export interface ConversationAttachmentReference {
 }
 
 export interface ConversationHistoryMessage extends ConversationMessage {
+  readonly provenance?: ConversationProvenance;
+  /** Internal continuity marker from the server's answer key, never the model's words. */
+  readonly liveAnswer?: true;
+  /** Realtime receipts can replace their own summary card but cannot authorize a Live quote. */
+  readonly realtimeAnswer?: true;
   readonly channel: ConversationChannel;
   readonly language: ConversationLanguage;
   readonly interrupted: boolean;
@@ -108,9 +114,39 @@ export interface ConversationSteeringMessage {
   readonly text: string;
 }
 
+/** Internal continuity data only. Speech has no known speaker turn, tool outcome or reply owner. */
+export type LiveTranscriptQuote = Pick<ConversationMessage, 'id' | 'sessionId' | 'at' | 'text'> & {
+  readonly bookingRequestId: string;
+};
+
+export type LiveSpeechRow = Pick<ConversationMessage, 'id' | 'sessionId' | 'at' | 'text'> & { sourceItemId: string | null };
+
+/** Legacy keys still carry a warning in History, but cannot identify which receipt would qualify a quote. */
+export function liveTranscriptQuote({ id, sessionId, at, text, sourceItemId }: LiveSpeechRow): LiveTranscriptQuote[] {
+  const bookingRequestId = /^live-speech:unverified:([1-9]\d{0,18}):[a-f0-9]{64}$/u.exec(sourceItemId ?? '')?.[1];
+  return bookingRequestId ? [{ id, sessionId, at, text, bookingRequestId }] : [];
+}
+
+export function isStoredVoiceAnswer(message: ConversationMessage, source: string | null): boolean {
+  return message.role === 'jarvis' && !!message.replyToTurnId && !message.blocks?.length &&
+    (source === `typed-answer:${message.replyToTurnId}` || (message.model === 'pi' && /^live-answer:[a-f0-9]{64}$/u.test(source ?? '')));
+}
+
+export function isRealtimeBookingAnswer(message: ConversationMessage, source: string | null): boolean {
+  return message.role === 'jarvis' && message.model === 'pi' && !!message.replyToTurnId && !message.blocks?.length &&
+    source === `realtime-answer:${message.replyToTurnId}`;
+}
+
 export interface ConversationHistoryPage {
   readonly messages: readonly ConversationHistoryMessage[];
+  readonly liveTranscriptQuotes?: readonly LiveTranscriptQuote[];
   readonly nextCursor: string | null;
+}
+
+// Only decorate the read projection. Search continues to match the original words, even for an excerpt mid-sentence.
+export function liveTranscriptText(text: string, language: ConversationLanguage): string {
+  const label = language === 'da' ? 'Talt svar (ubekræftet) · ' : 'Voice transcript (unverified) · ';
+  return label + text.replace(/^(?:(?:Talt svar \(ubekræftet\)|Voice transcript \(unverified\)) · )+/u, '');
 }
 
 export interface ConversationSearchInput {
@@ -365,6 +401,8 @@ export interface ConversationStore {
     readonly visualContext: VisualContext;
   }): Promise<boolean>;
   updateMessage?(input: {
+    /** A completed spoken answer may already exist as a partial transcript. */
+    readonly replyToTurnId?: string;
     readonly messageId: string;
     readonly sessionId: string;
     readonly role: ConversationRole;
@@ -386,6 +424,8 @@ export interface ConversationStore {
     readonly before?: string;
     /** UI feed only; internal context/source reads retain global history. */
     readonly excludeRuntimeTests?: boolean;
+    /** Automatic continuity reads select their full window of turns before unverified speech can displace them. */
+    readonly excludeLiveTranscripts?: boolean;
     /** The owner's object ID. Only then are the owner's submission receipts attached to their messages; any other caller gets none. */
     readonly submissionOwner?: string;
   }): Promise<ConversationHistoryPage>;

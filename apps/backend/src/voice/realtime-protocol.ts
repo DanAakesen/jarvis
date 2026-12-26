@@ -208,14 +208,12 @@ export class VoiceTerminationStateMachine {
   }
 
   private failFinalized(reason: string): VoiceTerminationEffect {
-    const pending = this.pendingFailure ?? this.pendingEnd ?? {
-      reason: 'Voice session failed',
-      notifyClient: true,
-    };
-    const failure: VoiceTerminationFailure = {
+    // A storage deadline can fail a clean End. It cannot turn a known refusal or
+    // an interrupted close into a different, retryable failure.
+    const failure: VoiceTerminationFailure = this.pendingFailure ?? {
       closeCode: 1011,
       reason,
-      notifyClient: pending.notifyClient,
+      notifyClient: this.pendingEnd?.notifyClient ?? true,
     };
     this.pendingFailure = failure;
     this.phaseValue = 'failed';

@@ -3,6 +3,7 @@ import { backendLogAuthorizationSchema } from '../operations/backend-log-authori
 import { randomUUID } from 'node:crypto';
 import { generatedViewSchema, isGeneratedView, type JarvisToolCallStatus } from '@jarvis/contracts';
 import { isOpenedUnverifiedBrowserResult } from './browser-agent.js';
+import { classifyResult, classifyResultStatus, receiptOutcome } from '../pi/action-outcome.js';
 import { isPiDispatch } from './pi-authority.js';
 import type { BackendModule } from '../modules.js';
 import { confirmToolCall, isOpenedUnverifiedPcResult, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
@@ -36,6 +37,7 @@ import { findChatReflexReplay } from './reflex.js';
 import {
   isWindowsActionsBlockedForMessage,
   isWindowsScopeUnboundForMessage,
+  movesOwnerScreen,
   scrollStopCue,
   scrollStopCueForMessage,
   sharedVoiceTab,
@@ -239,6 +241,7 @@ export const coreModule: BackendModule = {
         ...(tool.bodyLimit ? { bodyLimit: tool.bodyLimit } : {}),
         schema: { body: tool.inputSchema },
         preValidation: async (request, reply) => {
+          if (toolCancel.getStore()?.aborted) return reply.code(408).send({ error: 'Turn ended before dispatch' });
           // Fastify otherwise silently removes unknown root properties.
           const error = unexpectedToolArgument(request.body, tool.inputSchema) ??
             (tool.validateInput?.(request.body) === false
@@ -329,17 +332,21 @@ export const coreModule: BackendModule = {
           }
         }
 
+        // The turn can end in preHandler or while resolving the owner message or an earlier receipt.
+        const turnSignal = toolCancel.getStore();
+        if (turnSignal?.aborted) return reply.code(408).send({ error: 'Turn ended before dispatch' });
         const activityId = randomUUID();
         // The PI door says a call belongs to a spoken turn; only its in-process identity gets this far with a PI header.
         const source = voiceItemHeader !== undefined || (piHeader === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice') ? 'voice' : 'chat';
         const activityMessage = validMessageId ? { messageId: messageId! } : {};
-        const activity = (type: 'tool-call-started' | 'tool-call-finished' | 'failed', outcome?: ToolCallOutcome, status?: JarvisToolCallStatus) => {
+        const activity = (type: 'tool-call-started' | 'tool-call-finished' | 'failed', outcome?: ToolCallOutcome,
+          details?: { status?: JarvisToolCallStatus; outcomeUnknown?: true }) => {
           if (type === 'tool-call-started') {
             app.jarvisActivityHub.publish({ type, activityId, source, toolName: tool.name, ...activityMessage });
           } else if (type === 'tool-call-finished') {
             app.jarvisActivityHub.publish({
               type, activityId, source, toolName: tool.name, outcome: outcome ?? 'error',
-              ...(status === undefined ? {} : { status }),
+              ...details,
               ...activityMessage,
             });
           } else {
@@ -354,7 +361,8 @@ export const coreModule: BackendModule = {
         };
         request.raw.once('aborted', abortOnRequest);
         reply.raw.once('close', abortOnClose);
-        const cancel = toolCancel.getStore();
+        // Only screen controls follow turn cancellation once execution has started.
+        const cancel = movesOwnerScreen(tool) ? turnSignal : undefined;
         if (cancel?.aborted) controller.abort();
         else cancel?.addEventListener('abort', abortOnRequest, { once: true });
         const isVoiceTurn = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' && validMessageId;
@@ -374,12 +382,14 @@ export const coreModule: BackendModule = {
         const nativeTurnContext: NativeResultTurnContext | undefined = validMessageId && !smoke && !brain
           ? { ownerId: app.ownerObjectId, turnId: messageId!, staged: [], deletedCalendarEvents: [] }
           : undefined;
+        const effect = declaredEffectOf(tool, request.body);
         let outcome: ToolCallOutcome = 'ok';
         let result: unknown;
         // `automaticVisual`: Jarvis derived a visual from this result (a task card, a usage summary). `attachedVisual`: any visual for Dan.
         let automaticVisual = false;
         let attachedVisual = false;
         let phoneVisual: PresentationOutcome | undefined;
+        let dispatched = false;
         try {
           const blockedRefusal = windowsActionsBlocked !== undefined
             ? windowsActionsBlockedToolRefusal(tool, request.body)
@@ -388,8 +398,16 @@ export const coreModule: BackendModule = {
             throw new ToolRefusal(blockedRefusal);
           }
           if (windowsOrigin?.mail) await verifySelection(request, windowsOrigin.mail, tool, controller.signal);
+          // Mail verification and phone confirmation can both yield. Check again in the callback that actually
+          // starts the tool. Once it starts, its own result decides what happened, even if Stop arrives.
+          const dispatch = async () => {
+            turnSignal?.throwIfAborted();
+            controller.signal.throwIfAborted();
+            dispatched = true;
+            return tool.execute(request.body, request, controller.signal);
+          };
           const execute = async () => phoneSessionId === undefined
-            ? tool.execute(request.body, request, controller.signal)
+            ? dispatch()
             : executePhoneTool({
               tool,
               sessionId: phoneSessionId,
@@ -397,7 +415,7 @@ export const coreModule: BackendModule = {
               store: app.phoneSessionStore,
               notifications: app.ownerInteractions,
               signal: controller.signal,
-              execute: () => tool.execute(request.body, request, controller.signal),
+              execute: dispatch,
             });
           const withNativeTurn = nativeTurnContext
             ? () => nativeResultTurn.run(nativeTurnContext, execute)
@@ -436,7 +454,10 @@ export const coreModule: BackendModule = {
             throw new Error('Tool result is not serializable or exceeds the size limit');
           }
         } catch (error) {
-          if (error instanceof ToolRefusal && !controller.signal.aborted) {
+          if (!dispatched && (turnSignal?.aborted || controller.signal.aborted)) {
+            outcome = 'refused';
+            result = { refused: 'Turn ended before dispatch' };
+          } else if (error instanceof ToolRefusal && !controller.signal.aborted) {
             outcome = 'refused';
             result = { refused: error.message, ...dispatchFieldsOf(error) };
           } else if (error instanceof ToolFailure && !controller.signal.aborted) {
@@ -509,14 +530,34 @@ export const coreModule: BackendModule = {
               isOpenedUnverifiedPcResult(tool.name, result))
             ? 'opened_unverified'
             : undefined;
+          // The handler may return or throw after some writes. A batch with
+          // completed and rejected items is partial, but has no unknown effect.
+          const action = effect === 'action' && outcome !== 'refused' && !toolCallStatus && isObject(result) ? result : undefined;
+          const category = action && classifyResult(action);
+          const batch = category === 'partial' && Array.isArray(action?.items) && action.items.length > 0
+            ? action.items.map((item: unknown) => isObject(item) ? classifyResultStatus(item.status) : undefined)
+            : undefined;
+          const unknown = (outcome === 'error' && isObject(result) && result.outcomeUnknown === true) ||
+            (batch ? batch.includes('unverified') : category === 'unverified' || category === 'partial' ||
+              (outcome === 'ok' && action && tool.receipt && receiptOutcome(tool.receipt, request.body, action).kind === 'unconfirmed'));
+          const status: JarvisToolCallStatus | undefined = batch?.includes('done_with_proof') ? 'partial'
+            : batch && !unknown && batch.every(item => item === 'not_done') ? 'not_completed' : toolCallStatus;
+          const details = {
+            ...(status ? { status } : {}),
+            ...(unknown ? { outcomeUnknown: true as const } : {}),
+          };
           try {
+            // Keep the original result status in non-private audits. A tool can
+            // report a partial read without having attempted any change.
+            const redact = windowsOrigin?.mail || (tool.sensitive && tool.name !== 'image_generation');
+            const audit = redact ? { redacted: true, ...details } : auditToolResult(tool.name, outcome, result);
             await app.toolCallStore!.record({
               messageId: messageId!,
               tool: tool.name,
               arguments: tool.sensitive || windowsOrigin?.mail ? { redacted: true } : auditToolArguments(tool.name, request.body),
-              result: windowsOrigin?.mail || (tool.sensitive && tool.name !== 'image_generation')
-                ? (toolCallStatus ? { redacted: true, status: toolCallStatus } : { redacted: true })
-                : auditToolResult(tool.name, outcome, result),
+              result: !redact && isObject(audit) && (status || details.outcomeUnknown)
+                ? { ...audit, ...(status ? { activityStatus: status } : {}), ...(details.outcomeUnknown ? { outcomeUnknown: true } : {}) }
+                : audit,
               outcome,
             });
           } catch (error) {
@@ -524,10 +565,10 @@ export const coreModule: BackendModule = {
             // write that went through, so the reply stays what the tool made it and the lost audit row is reported here.
             request.log.error({ tool: tool.name, outcome, ...safeErrorFields(error) }, 'tool.audit_failed');
           }
-          activity('tool-call-finished', outcome, toolCallStatus);
+          activity('tool-call-finished', outcome, details);
         }
         const confirmation = confirmToolCall(tool.name, outcome, result, {
-          effect: declaredEffectOf(tool, request.body),
+          effect,
           ...(tool.receipt ? { receipt: tool.receipt } : {}),
           input: request.body,
         });
