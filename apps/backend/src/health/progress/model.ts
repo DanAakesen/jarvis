@@ -410,6 +410,7 @@ export function buildSessions(rows: ProgressRows): HealthProgressSession[] {
 
   const session = (apple: (typeof synced)[number] | undefined, jarvis: (typeof logged)[number] | undefined): HealthProgressSession => {
     const jarvisId = jarvis?.row.id.toLowerCase() ?? null;
+    const personalName = jarvis?.row.title || (apple ? undefined : jarvis?.groups.join(', '));
     const startedMs = apple?.startedMs ?? jarvis?.startedMs ?? null;
     const endMs = timestamp(apple?.row.end_at ?? null);
     const seconds = apple?.row.duration_seconds
@@ -418,7 +419,9 @@ export function buildSessions(rows: ProgressRows): HealthProgressSession[] {
       id: apple?.row.id ?? jarvisId!,
       date: jarvis?.row.day ?? apple!.row.day,
       startedAt: startedMs === null ? null : new Date(startedMs).toISOString(),
-      name: jarvis?.row.title || (apple ? appleName(apple.row) : jarvis!.groups.join(', ') || 'Workout'),
+      name: personalName || (apple ? appleName(apple.row) : 'Workout'),
+      // Apple-only names are always generated. A Jarvis entry can also inherit an Apple name or the unnamed fallback.
+      ...(jarvis && !personalName ? { generatedActivityName: true } : {}),
       category: jarvis?.category ?? apple?.category ?? 'other',
       source: apple && jarvis ? 'both' : apple ? 'apple_health' : 'jarvis',
       appleWorkoutId: apple?.row.id ?? null,

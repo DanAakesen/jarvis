@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
-  buildProgress, progressRanges, weeklyFacts,
+  buildProgress, buildSessions, progressRanges, weeklyFacts,
   type ProgressEntryRow, type ProgressLiftRow, type ProgressMetricRow, type ProgressRows, type ProgressWorkoutRow,
 } from './model.js';
+import { healthSummaryReadout } from '../tools/health-readouts.js';
 
 // Synthetic figures only. 2026-05-04 and 2026-05-11 are Mondays.
 const targets = {
@@ -22,6 +23,28 @@ const lift = (name: string, weight_kg: number, reps: number, gym_day: string, wo
   exercise_name: name, exercise_key: name.toLowerCase(), weight_kg, reps, sets: 3, gym_day, workout_id, performed_at: `${gym_day}T12:00:00Z`,
 });
 const empty: ProgressRows = { metrics: [], sleep: [], meals: [], workouts: [], entries: [], lifts: [] };
+it('localizes only generated activity names after matching, including the untitled Jarvis fallback', () => {
+  const day = '2026-05-13';
+  const cases = [
+    { title: null, groups: '', matched: false, name: 'Workout', spoken: 'Træning' },
+    { title: 'Workout', groups: '', matched: false, name: 'Workout', spoken: 'Workout' },
+    { title: null, groups: '', matched: true, name: 'Running', spoken: 'Løb' },
+    { title: 'Soccer', groups: '', matched: true, name: 'Soccer', spoken: 'Soccer' },
+    { title: null, groups: 'Cardio', matched: false, name: 'Cardio', spoken: 'Cardio' },
+  ];
+  for (const { title, groups, matched, name, spoken } of cases) {
+    const sessions = buildSessions({
+      ...empty, entries: [entry('personal', day, '10:00', groups, { title, session_type: matched ? 'running' : 'other' })],
+      workouts: matched ? [workout('watch', day, '10:05', 'running')] : [],
+    });
+    expect(sessions).toEqual([expect.objectContaining({ name, source: matched ? 'both' : 'jarvis' })]);
+    // The tool crosses JSON before the PI door composes a readout.
+    const result = JSON.parse(JSON.stringify({ thisWeek: { startDate: day, sessions } }));
+    expect(healthSummaryReadout(result, { operation: 'get_health_summary' }, 'da')).toContain(` ${spoken},`);
+    expect(healthSummaryReadout(result, { operation: 'get_health_summary' }, 'en')).toContain(` ${name},`);
+  }
+});
+
 const build = (rows: Partial<ProgressRows>, overrides: Partial<Parameters<typeof buildProgress>[0]> = {}) => buildProgress({
   period: 'week', date: '2026-05-13', today: '2026-05-13', now: '2026-05-13T12:00:00Z', targets, rows: { ...empty, ...rows }, ...overrides,
 });

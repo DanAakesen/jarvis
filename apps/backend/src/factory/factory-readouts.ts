@@ -1,5 +1,6 @@
-import { listReadout, type ReadoutLanguage } from '../core/list-readout.js';
+import { listReadout, readoutText, spokenInstantDay, type ReadoutLanguage } from '../core/list-readout.js';
 import type { JarvisTool } from '../core/tool-registry.js';
+import { taskStateWords } from './task-readout.js';
 
 type Words = Readonly<Record<string, Readonly<Record<ReadoutLanguage, string>>>>;
 
@@ -107,4 +108,78 @@ export const checksListReadout: NonNullable<JarvisTool['readout']> = (result, in
     .sort((left, right) => rank(left.check) - rank(right.check) || left.index - right.index)
     .map(({ check }) => check);
   return checksList({ ...result, checks }, input, language);
+};
+
+const taskChecks: Words = {
+  pending: { en: 'Its checks are still running.', da: 'Dens checks kører stadig.' },
+  passed: { en: 'Its checks passed.', da: 'Dens checks er bestået.' },
+  failed: { en: 'Its checks failed.', da: 'Dens checks fejlede.' },
+};
+
+/** One task by title, state and check outcome. The activity and event summaries are worker free text and are never read out. */
+export const factoryTaskReadout: NonNullable<JarvisTool['readout']> = (result, _input, language = 'en') => {
+  if (!isRecord(result)) return undefined;
+  const title = readoutText(result.title);
+  const state = word(taskStateWords, result.state, language);
+  if (!title || !state) return undefined;
+  const lead = language === 'da' ? `Factory-opgaven “${title}”: ${state}.` : `Factory task “${title}”: ${state}.`;
+  const checks = word(taskChecks, result.checks, language);
+  return checks ? `${lead} ${checks}` : lead;
+};
+
+const runOutcomes: Words = {
+  success: { en: 'succeeded', da: 'lykkedes' },
+  skipped: { en: 'was skipped', da: 'blev sprunget over' },
+  failure: { en: 'failed', da: 'fejlede' },
+  timed_out: { en: 'failed', da: 'fejlede' },
+  startup_failure: { en: 'failed', da: 'fejlede' },
+  cancelled: { en: 'was cancelled', da: 'blev annulleret' },
+};
+
+export const deploymentReadout: NonNullable<JarvisTool['readout']> = (result, _input, language = 'en') => {
+  if (!isRecord(result) || !isRecord(result.project)) return undefined;
+  const name = readoutText(result.project.name);
+  const run = result.deployment;
+  if (!name) return undefined;
+  const da = language === 'da';
+  if (run === null) return da ? `Jeg fandt ingen deploy-kørsel for ${name}.` : `I found no deploy run for ${name}.`;
+  if (!isRecord(run) || typeof run.status !== 'string') return undefined;
+  const workflow = da ? `Den seneste Deploy-kørsel for ${name}` : `The latest Deploy workflow for ${name}`;
+  if (run.status !== 'completed') return da ? `${workflow} er ikke færdig endnu.` : `${workflow} has not finished yet.`;
+  const day = spokenInstantDay(run.updatedAt, language);
+  const outcome = word(runOutcomes, run.conclusion, language);
+  if (!outcome) return da ? `${workflow} er afsluttet med ukendt resultat.` : `${workflow} finished with an unknown result.`;
+  const when = day ? (da ? ` ${day}` : ` on ${day}`) : '';
+  const scope = run.conclusion !== 'success' ? '' : da
+    ? ' Det bekræfter ikke, at backend er opdateret.' : ' This does not confirm that the backend was deployed.';
+  return `${workflow} ${outcome}${when}.${scope}`;
+};
+
+const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
+function checksSentence(checks: unknown, da: boolean): string | undefined {
+  if (!isRecord(checks) || !count(checks.total) || !count(checks.failing) || !count(checks.pending)) return undefined;
+  const { total, failing, pending } = checks;
+  if (checks.truncated === true) return da
+    ? `Jeg så ${total} checks, ${failing} med fejl og ${pending} uafsluttede. Listen over checks eller workflows var ufuldstændig, så den samlede status er ukendt.`
+    : `I saw ${total} checks, ${failing} failing and ${pending} pending. The checks or workflow list was incomplete, so the overall status is unknown.`;
+  return failing > 0 ? (da ? `${failing} af ${total} checks fejler.` : `${failing} of ${total} checks are failing.`)
+    : pending > 0 ? (da ? `${pending} af ${total} checks kører stadig.` : `${pending} of ${total} checks are still running.`)
+      : total === 0 ? (da ? 'Ingen checks er kørt.' : 'No checks have run.')
+        : da ? `Alle ${total} checks er færdige, og ingen fejlede.` : `All ${total} checks are done and none failed.`;
+}
+
+/** Where one pull request stands, by title. Its description and the names of its checks stay out. */
+export const pullRequestReadout: NonNullable<JarvisTool['readout']> = (result, _input, language = 'en') => {
+  if (!isRecord(result) || (result.state !== 'open' && result.state !== 'closed')) return undefined;
+  const da = language === 'da';
+  const title = readoutText(result.title);
+  const checks = checksSentence(result.checks, da);
+  if (!title || !checks) return undefined;
+  const open = result.state === 'open';
+  const state = result.merged === true ? (da ? 'er flettet' : 'is merged')
+    : !open ? (da ? 'er lukket uden at være flettet' : 'was closed without being merged')
+      : result.draft === true ? (da ? 'er åben som kladde' : 'is open as a draft') : da ? 'er åben' : 'is open';
+  const conflicts = open && result.mergeable === false ? ` ${da ? 'Den har flettekonflikter.' : 'It has merge conflicts.'}` : '';
+  return `${da ? 'Pull request' : 'The pull request'} “${title}” ${state}. ${checks}${conflicts}`;
 };
