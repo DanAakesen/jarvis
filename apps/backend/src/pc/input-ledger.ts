@@ -175,6 +175,12 @@ export class PcActionPlan {
 
   get expected() { return this.sequence?.[this.steps.length]; }
 
+  // Never look in the accumulated references. A condition belongs to this step on this observation.
+  conditionHolds(items: readonly { name: string }[]): boolean {
+    const condition = this.expected?.whenVisible;
+    return !condition || items.some(item => planKey(item.name) === planKey(condition.source));
+  }
+
   completion(proposed?: boolean) {
     return this.sequence && this.steps.length + 1 < this.sequence.length ? false : proposed;
   }
@@ -323,7 +329,8 @@ export class PcActionPlan {
       if (!expected || times !== expected.count) return false;
       const matches = kind === 'text' ? expected.kind === (replace ? 'replace' : 'text') && expected.target === target
         : kind === 'scroll' ? expected.kind === target
-        : kind === 'keys' ? expected.kind === 'keys' && expected.target === target
+        : kind === 'keys' ? (expected.kind === 'keys' && expected.target === target) ||
+          (expected.kind === 'outcome' && expected.proposedShortcut === target && intent.kind === 'keys')
         : expected.kind === 'description' ? intent.kind === 'description' && !!evidence
         : expected.kind === 'click' && planKey(expected.target) === value;
       if (!matches) return false;

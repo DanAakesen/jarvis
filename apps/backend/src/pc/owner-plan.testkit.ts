@@ -4,7 +4,7 @@ import { routineModel } from '../core/model-catalog.js';
 import { ownerResponseSchema, readOwnerResponse, type OwnerAction, type OwnerResponse } from './owner-plan.js';
 
 export const step = (kind: OwnerAction['kind'], target: string, source = target, count = 1, occurrence = 1): OwnerAction =>
-  ({ kind, target, source, occurrence, count });
+  ({ kind, target, source, occurrence, count, whenVisible: null, proposedShortcut: null });
 export const requested = (actions: OwnerAction[], excluded: string[] = []): OwnerResponse => ({
   mode: actions.length ? 'actions' : 'none', actions, excluded: excluded.map(source => ({ source, occurrence: 1 })),
 });

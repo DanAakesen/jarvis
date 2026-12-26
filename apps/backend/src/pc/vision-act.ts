@@ -473,10 +473,20 @@ export async function runVisionAct(
         if (!ledger.actions.bind('click', target, selected.times, lastRepeat ? undefined : selected.completes,
           JSON.stringify(selected.bounds), 'independent', selected.intent))
           throw new ToolRefusal(disagreed);
+        let currentId = snapshotId;
+        if (ledger.actions.expected?.whenVisible) {
+          if (!ledger.actions.conditionHolds(screenLabels(text))) throw new ToolRefusal(disagreed);
+          const fresh = await picture();
+          try {
+            if (!fresh || fresh.application !== application || digestOf(fresh) !== digest ||
+                !ledger.actions.conditionHolds(screenLabels(fresh.text))) throw new ToolRefusal(disagreed);
+            currentId = fresh.snapshotId;
+          } finally { fresh?.image.fill(0); }
+        }
         deadline.throwIfAborted();
         sent = true;
         const result = await bridge.actPoint!(
-          { snapshotId, x, y, action: 'click', confirmed: risky,
+          { snapshotId: currentId, x, y, action: 'click', confirmed: risky,
             ...(frame!.ocr === 'truncated' ? { expectedLabel: selected.name ?? '' } : {}) }, deadline,
         ).catch((error: unknown) => {
           if (notActed(error)) sent = false;

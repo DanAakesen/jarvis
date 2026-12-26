@@ -1703,6 +1703,18 @@ export async function runPcAct(
       };
       const action = async (confirmed: boolean): Promise<void> => {
         if (deadline.aborted) throw deadline.reason;
+        if (ledger.actions.expected?.whenVisible) {
+          // Re-observe after inference and any confirmation. Send against that exact snapshot.
+          // An unbound visual fallback cannot attest to a listed control on a new frame.
+          if (snapshot.visual || !ledger.actions.conditionHolds(snapshot.elements)) throw new ToolRefusal(refusedOwnerIntent);
+          const fresh = await look();
+          const current = target && fresh.elements[target.index];
+          if (fresh.application !== snapshot.application || !ledger.actions.conditionHolds(fresh.elements) ||
+              (target && (!current || current.role !== target.role || current.name !== target.name ||
+                references.get(current) !== references.get(target) || identity === '')))
+            throw new ToolRefusal(refusedOwnerIntent);
+          snapshot = fresh;
+        }
         if (snapshot.visual &&
             (operation === 'click' || operation === 'scroll_up' || operation === 'scroll_down')) {
           const point = visualCenter(target!, snapshot.visual.width, snapshot.visual.height);

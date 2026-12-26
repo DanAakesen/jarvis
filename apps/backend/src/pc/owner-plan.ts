@@ -5,7 +5,9 @@ import { maxPcRepeats } from './input-ledger.js';
 // without asking a language model to count UTF-16 offsets.
 const mention = z.strictObject({ source: z.string(), occurrence: z.int() });
 const action = mention.extend({
-  kind: z.enum(['click', 'description', 'keys', 'text', 'replace', 'scroll_up', 'scroll_down']),
+  kind: z.enum(['click', 'description', 'keys', 'outcome', 'text', 'replace', 'scroll_up', 'scroll_down']),
+  whenVisible: mention.nullable(),
+  proposedShortcut: z.string().nullable(),
   target: z.string(),
   count: z.int(),
 });
@@ -44,8 +46,15 @@ export function readOwnerResponse(request: string, content: string | undefined):
     const span = locate(request, step);
     if (!span || span.start < end || excluded.some(ref => !ref || (span.start < ref.end && ref.start < span.end)))
       return undefined;
-    if (step.count < 1 || step.count > maxPcRepeats || !step.target.trim() ||
-        (step.kind !== 'keys' && !step.source.includes(step.target))) return undefined;
+    if (step.count < 1 || step.count > maxPcRepeats || !step.target.trim() || !step.source.includes(step.target))
+      return undefined;
+    // A literal chord has to be cited, an inferred one belongs to a separately cited outcome.
+    if (step.kind === 'outcome' ? !step.proposedShortcut?.trim() : step.proposedShortcut !== null) return undefined;
+    if (step.whenVisible) {
+      const condition = locate(request, step.whenVisible);
+      if (!condition || excluded.some(ref => !ref || (condition.start < ref.end && ref.start < condition.end)))
+        return undefined;
+    }
     end = span.end;
   }
   return answer;

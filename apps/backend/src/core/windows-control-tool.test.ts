@@ -3796,7 +3796,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           const words = mode === 'mixed' ? 'Click 7 then select all' : 'Click 7 then 8';
           const click = { operation: 'click', owner_intent: 'ordered', target: 'element_0', completes: 'yes' };
           const first = ownerStep('click', '7');
-          const second = mode === 'mixed' ? ownerStep('keys', 'Ctrl+A', 'select all') : ownerStep('click', '8');
+          const second = mode === 'mixed' ? { ...ownerStep('outcome', 'select all'), proposedShortcut: 'Ctrl+A' } : ownerStep('click', '8');
           const answer = requested([first, mode === 'malformed' ? first : second]);
           const script: Record<string, string>[] = [{ ...click, times: mode === 'repeat' ? 'two' : 'once' }];
           if (mode === 'fresh 8') script.push({ ...click, target: 'element_1' });
@@ -3946,15 +3946,19 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         const keys = { owner_intent: 'keys_5', key_sequence: 'keys_5', operation: 'keys', completes: 'yes' };
         const click = { operation: 'click', target: 'element_0', completes: 'yes' };
         const seven = requested([ownerStep('click', '7')]);
-        const condition = requested([ownerStep('click', '7')], ['3']);
+        const condition = requested([{ ...ownerStep('click', '7'), whenVisible: { source: '3', occurrence: 1 } }]);
         const conditional = 'If 3 is visible, click 7.';
         const cases: [string, string, OwnerResponse, boolean, Record<string, string>, unknown[]][] = [
           ['correct click', 'Click 7', seven, true, keys, []],
           ['wrong outcome', 'Click 7', { mode: 'outcome', actions: [], excluded: [] }, true, keys, [['Ctrl+A']]],
-          ['wrong inferred shortcut', 'Click 7', requested([ownerStep('keys', 'Ctrl+A', 'Click 7')]), true, keys, [['Ctrl+A']]],
+          // The old schema accepted this as explicit keys. Only an incorrectly classified outcome can now infer it.
+          ['uncited shortcut', 'Click 7', requested([ownerStep('keys', 'Ctrl+A', 'Click 7')]), true, keys, []],
+          ['wrong inferred shortcut', 'Click 7', requested([{ ...ownerStep('outcome', 'Click 7'),
+            proposedShortcut: 'Ctrl+A' }]), true, keys, [['Ctrl+A']]],
           ['condition met', conditional, condition, true, { ...click, owner_intent: 'only_1' }, [0]],
           ['condition unmet, respected', conditional, condition, false, { operation: 'blocked', owner_intent: 'none' }, []],
-          ['condition unmet, ignored', conditional, condition, false, { ...click, owner_intent: 'ordered' }, [0]],
+          ['condition unmet, ignored by planner', conditional, condition, false, { ...click, owner_intent: 'ordered' }, []],
+          ['condition dropped by reader', conditional, seven, false, { ...click, owner_intent: 'ordered' }, [0]],
         ];
         for (const [mode, words, answer, visible, operation, effects] of cases) {
           const planner = proofPlanner([operation, { operation: 'done' }], answer);
@@ -3971,6 +3975,70 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           await closeApps();
         }
       }, 120000);
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'offline step conditions require current evidence when the screen changes in %s', async channel => {
+        for (const mode of ['appeared', 'disappeared', 'stale'] as const) {
+          const words = 'Click 7 then, if 3 is visible, click 8';
+          const controls: [string, string][] = [['button', '7'], ['button', '8'], ['button', mode === 'appeared' ? 'Help' : '3']];
+          const click = { operation: 'click', owner_intent: 'ordered' };
+          const planner = proofPlanner([
+            { ...click, target: 'element_0', completes: 'no' }, { ...click, target: 'element_1', completes: 'yes' },
+            { operation: 'done' },
+          ], requested([ownerStep('click', '7'), { ...ownerStep('click', '8'), whenVisible: { source: '3', occurrence: 1 } }]));
+          const { sent, reply } = await clickDemo(channel, {
+            words, goal: words, listed: { vscode: controls }, painted: { application: 'vscode', labels: [] },
+            points: { next: async () => ({ kind: 'other' }) },
+            afterClick: () => { if (mode !== 'stale') controls[2] = ['button', mode === 'appeared' ? '3' : 'Help']; },
+            planner: { ...planner, decide: async (input, signal) => {
+              const result = await planner.decide(input, signal);
+              if (mode === 'stale' && input.step === 2) controls[2] = ['button', 'Help'];
+              return result;
+            } },
+          });
+          planner.check(words);
+          expect.soft(sent('uia_act').map(row => row.arguments.elementIndex), mode).toEqual(mode === 'appeared' ? [0, 1] : [0]);
+          if (mode !== 'appeared') expect.soft(JSON.stringify(reply), mode).not.toContain('Done.');
+          else if (channel === 'Live control_windows') expect.soft(reply).toMatchObject({ output: { status: 'completed' } });
+          else expect.soft(JSON.stringify(reply)).toContain('Done.');
+          await closeApps();
+        }
+      });
+
+    it.each(['visible', 'stale'] as const)('offline step conditions recheck %s pixels after grounding', async mode => {
+      const words = 'If 3 is visible, click 7';
+      const labels: [string, number, number][] = [['7', 10, 10], ['3', 100, 10]];
+      const planner = proofPlanner([{ operation: 'click', target: 'element_0', owner_intent: 'only_1', completes: 'yes' }],
+        requested([{ ...ownerStep('click', '7'), whenVisible: { source: '3', occurrence: 1 } }]));
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, planner, painted: { application: 'vscode', labels, after: demoStarted },
+        points: { next: async input => {
+          if (input.clicked.length) return { kind: 'done' };
+          if (mode === 'stale') labels.pop();
+          return { kind: 'click', target: '7', x: 15, y: 20, completes: true };
+        } },
+      });
+      planner.check(words);
+      expect(sent('click_point')).toHaveLength(mode === 'visible' ? 1 : 0);
+    });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'offline owner plan separates explicit keys and inferred outcome shortcuts in %s', async channel => {
+        for (const literal of [false, true]) for (const substitute of [false, true]) {
+          const words = literal ? 'Press Ctrl+A' : 'Select all';
+          const which = substitute ? 'keys_3' : 'keys_5';
+          const planner = proofPlanner([
+            { operation: 'keys', key_sequence: which, owner_intent: which, completes: 'yes' }, { operation: 'done' },
+          ], requested([literal ? ownerStep('keys', 'Ctrl+A') : { ...ownerStep('outcome', 'Select all'), proposedShortcut: 'Ctrl+A' }]));
+          const { sent } = await clickDemo(channel, {
+            words, goal: words, planner, listed: { vscode: [['button', 'Edit'], ['button', 'File'], ['button', 'Help']] },
+            painted: { application: 'vscode', labels: [] }, points: { next: async () => ({ kind: 'other' }) },
+          });
+          planner.check(words);
+          expect.soft(sent('uia_act').map(row => row.arguments.keys), words).toEqual(substitute ? [] : [['Ctrl+A']]);
+          await closeApps();
+        }
+      });
 
     it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
       'RECHECK owner evidence across fallback and edits on %s', async channel => {
@@ -3996,7 +4064,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           ['Do not click 3. Click 7.', [{ ...click, owner_intent: 'only_1', completes: 'yes' }, done], [0], exclude],
           ['Click 7. Do not click 3.', [{ ...click, owner_intent: 'only_0', completes: 'yes' }, done], [0], exclude],
           ['Do not press Ctrl+A. Click 7.', [{ ...keys, owner_intent: 'only_1' }, done], [], requested([seven], ['Ctrl+A'])],
-          ['If 3 is visible, click 7.', [{ ...click, owner_intent: 'only_1', completes: 'yes' }, done], [0], exclude],
+          ['If 3 is visible, click 7.', [{ ...click, owner_intent: 'only_1', completes: 'yes' }, done], [0],
+            requested([{ ...seven, whenVisible: { source: '3', occurrence: 1 } }])],
           ['Click "7"', [{ operation: 'type_focused', owner_intent: 'text', text_value: 'value_0' }, done], []],
           ['Do not type "hello". Click 7.', [{ operation: 'type_focused', owner_intent: 'text', text_value: 'value_0' },
             done], [], requested([seven], ['hello'])],
