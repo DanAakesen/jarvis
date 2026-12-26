@@ -492,6 +492,17 @@ export const coreModule: BackendModule = {
           reply.raw.removeListener('close', abortOnClose);
           cancel?.removeEventListener('abort', abortOnRequest);
         }
+        // A structured Google result can carry verified items for the native calendar even
+        // when the overall request failed. Keep those items and report failure before audit.
+        if (outcome === 'ok' && isObject(result) && request.jarvisPi !== 'wake') {
+          if (tool.name === 'calendar_create_events' && result.status === 'partial' && typeof result.error === 'string') {
+            outcome = 'error';
+          } else if ((tool.name === 'calendar_create_event' || tool.name === 'mail_send') &&
+              result.status === 'unverified' && typeof result.detail === 'string') {
+            outcome = 'error';
+            result = { ...result, error: result.detail, outcomeUnknown: true };
+          }
+        }
         if (validMessageId) {
           const toolCallStatus: JarvisToolCallStatus | undefined = outcome === 'ok' &&
             (((tool.name === 'browser_do' || tool.name === 'browser_do_shared') && isOpenedUnverifiedBrowserResult(result)) ||
