@@ -101,8 +101,10 @@ function whyNoSuggestion(error: unknown): string {
 }
 
 export type Composer = ReturnType<typeof createComposer>;
+const staleReply = "The original message changed or is unavailable. Reopen it before replying.";
 export function createComposer(options: {
   adapter: MailAdapter; accountId: string; sends: Sends; uuid?: () => string; now?: () => number;
+  currentSource?: (source: Omit<Selection, "accountId">) => boolean;
   /** Debounced autosave; omit in tests and call `flush`. */
   schedule?: (fn: () => void, ms: number) => () => void;
   autosaveMs?: number;
@@ -209,38 +211,71 @@ export function createComposer(options: {
     set({ saving: false, dirty: has() });
   }
   const run = (fn: () => Promise<void>) => { queue = queue.then(fn, fn); return queue; };
+  // Retry belongs to this editor. An open is never turned into a create, and a create
+  // keeps its original request key even if its acknowledgement was lost.
+  let retry: (() => Promise<void>) | undefined;
 
   const api = {
     get state() { return state; },
+    get resumed() { return !!state.draft && !fresh; },
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     dispose() { disposed = true; cancelTimer?.(); listeners.clear(); },
     hasUnsaved: () => state.phase === "ready" && (state.dirty || has() || state.saving),
 
-    /** Creates the draft on the service. A reply, reply-all or forward names only its source message: the service derives the rest. */
-    async create(input: { mode: DraftMode; threadId?: string; messageId?: string; to?: Address[]; subject?: string; signature?: string }) {
+    async retry() {
+      if (!disposed && state.phase === "failed" && !state.final) await retry?.();
+    },
+    /** A reply, reply-all or forward names only its source message. The service derives the rest. */
+    async create(input: { mode: DraftMode; threadId?: string; messageId?: string; revision?: string; to?: Address[]; subject?: string; signature?: string; suggest?: boolean }) {
       pending = {}; pendingAttachments = false; written = false; fresh = false;
-      set({ ...emptyCompose(), phase: "creating" });
       const body: DraftCreate = { mode: input.mode };
       if (input.threadId) body.threadId = input.threadId;
       if (input.messageId) body.messageId = input.messageId;
       if (input.mode === "compose") { if (input.to) body.to = input.to; if (input.subject) body.subject = input.subject; }
-      try {
-        const draft = await adapter.createDraft(body, uuid());
-        if (disposed) return;
-        fresh = true;
-        set({ phase: "ready", draft, fields: fieldsOf(draft), attachments: held(draft.attachments), recipientHint: draft.recipientReviewRequired === true });
-        // The signature is local, per account. It goes above any quoted history the service added, once, and then autosaves.
-        if (input.signature) {
-          const text = "\n\n-- \n" + input.signature + (draft.text ? "\n\n" + draft.text : "");
-          if (draft.html) {
-            const sig = input.signature.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>");
-            api.edit({ html: "<div><br></div><div>-- </div><div>" + sig + "</div>" + draft.html, text }, true);
-          } else api.edit({ text }, true);
+      const key = uuid(), { threadId, messageId, revision, signature, suggest } = input;
+      const source = threadId && messageId && revision ? { threadId, messageId, revision } : null;
+      let receipt: Draft | undefined;
+      const attempt = async (again: boolean) => {
+        set({ ...emptyCompose(), phase: "creating" });
+        try {
+          if (again && body.mode !== "compose") {
+            if (!source || options.currentSource?.(source) === false) throw new Error(staleReply);
+            const detail = await adapter.detail(source.threadId, source.messageId);
+            if (disposed) return;
+            if (!detail.messages.some(m => m.threadId === source.threadId && m.messageId === source.messageId && m.revision === source.revision)
+                || options.currentSource?.(source) === false) throw new Error(staleReply);
+          }
+          // POST with the same key returns the original receipt. Read that exact draft
+          // again before editing it, since another window may already have written in it.
+          receipt ??= await adapter.createDraft(body, key, again ? { replay: true } : undefined);
+          if (disposed) return;
+          const draft = again ? await adapter.getDraft(receipt.draftId, { fresh: true }) : receipt;
+          if (disposed) return;
+          if (draft.draftId !== receipt.draftId || draft.mode !== body.mode ||
+              (source && (draft.threadId !== source.threadId || draft.messageId !== source.messageId)) ||
+              (draft.mailSelection && draft.mailSelection.accountId !== accountId)) throw new Error(staleReply);
+          fresh = draft.revision === receipt.revision;
+          set({ phase: "ready", draft, fields: fieldsOf(draft), attachments: held(draft.attachments), recipientHint: draft.recipientReviewRequired === true });
+          if (fresh && signature) insertSignature(draft, signature);
+          if (suggest && source) void api.suggest(source);
+        } catch (error) {
+          set({ phase: "failed", error: message(error, "The draft could not be created.") });
         }
-      } catch (error) { set({ phase: "failed", error: message(error, "The draft could not be created.") }); }
+      };
+      retry = () => attempt(true);
+      await attempt(false);
+      function insertSignature(draft: Draft, signature: string) {
+        // The signature is local, per account. It goes above any quoted history the service added, once, and then autosaves.
+        const text = "\n\n-- \n" + signature + (draft.text ? "\n\n" + draft.text : "");
+        if (draft.html) {
+          const sig = signature.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>");
+          api.edit({ html: "<div><br></div><div>-- </div><div>" + sig + "</div>" + draft.html, text }, true);
+        } else api.edit({ text }, true);
+      }
     },
     /** Opens a saved draft: from the Drafts folder, or one recovered after a reload. */
     async open(draftId: string) {
+      retry = () => api.open(draftId);
       pending = {}; pendingAttachments = false; written = false; fresh = false;
       set({ ...emptyCompose(), phase: "creating" });
       try {

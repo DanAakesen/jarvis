@@ -40,11 +40,15 @@ public static class CommandPolicy
                 file.ValueKind == JsonValueKind.String &&
                 TryNormalizeRepoPath(file.GetString(), out _),
             "active_window" => !arguments.EnumerateObject().Any(),
+            // From is the Jarvis window Dan asked from: nothing behind it is chosen or raised once he has left it.
+            "previous_window" => HasOnly(arguments, "from") && IsId(arguments, "from"),
             "focus_window" => HasOnly(arguments, "title") &&
                 arguments.TryGetProperty("title", out var title) &&
                 title.ValueKind == JsonValueKind.String &&
                 IsWindowTitle(title.GetString()) ||
-                IsWindowReference(arguments),
+                IsWindowReference(arguments) ||
+                HasOnly(arguments, new[] { "windowId", "from" }) && IsId(arguments, "windowId") &&
+                IsId(arguments, "from"),
             "browser_tabs" => !arguments.EnumerateObject().Any() ||
                 (HasOnly(arguments, "offset") &&
                  arguments.TryGetProperty("offset", out var offset) &&
@@ -55,7 +59,11 @@ public static class CommandPolicy
             "browser_act" => IsBrowserAction(arguments),
             "uia_snapshot" => !arguments.EnumerateObject().Any() || IsWindowReference(arguments),
             "uia_act" => IsUiAutomationAction(arguments),
-            "window_capture" => !arguments.EnumerateObject().Any() || IsWindowReference(arguments),
+            "window_capture" when arguments.TryGetProperty("withText", out var withText) =>
+                withText.ValueKind == JsonValueKind.True && (HasOnly(arguments, "withText") ||
+                    HasOnly(arguments, new[] { "windowId", "withText" }) && IsId(arguments, "windowId")),
+            "window_capture" or "window_text" =>
+                !arguments.EnumerateObject().Any() || IsWindowReference(arguments),
             "click_point" => IsPointAction(arguments, "click"),
             "scroll_point" => IsPointAction(arguments, "scroll"),
             "clipboard_read" => !arguments.EnumerateObject().Any(),
@@ -69,7 +77,8 @@ public static class CommandPolicy
 
     public static bool IsControlAction(string command) => command is
         "open_url" or "open_app" or "close_app" or "open_folder" or "open_file" or "focus_window" or "uia_act" or
-        "browser_act" or "media" or "window_capture" or "click_point" or "scroll_point" or "clipboard_write";
+        "browser_act" or "media" or "window_capture" or "window_text" or "click_point" or "scroll_point" or
+        "clipboard_write";
 
     public static bool IsValidClipboardText(string? value) =>
         value is not null &&
@@ -77,10 +86,12 @@ public static class CommandPolicy
         Encoding.UTF8.GetByteCount(value) <= MaxClipboardTextBytes;
 
     private static bool IsWindowReference(JsonElement arguments) =>
-        HasOnly(arguments, "windowId") &&
-        arguments.TryGetProperty("windowId", out var windowId) &&
-        windowId.ValueKind == JsonValueKind.String &&
-        Guid.TryParseExact(windowId.GetString(), "D", out _);
+        HasOnly(arguments, "windowId") && IsId(arguments, "windowId");
+
+    private static bool IsId(JsonElement arguments, string property) =>
+        arguments.TryGetProperty(property, out var id) &&
+        id.ValueKind == JsonValueKind.String &&
+        Guid.TryParseExact(id.GetString(), "D", out _);
 
     private static bool IsPointAction(JsonElement arguments, string action)
     {
@@ -98,7 +109,9 @@ public static class CommandPolicy
         var common = new[] { "snapshotId", "x", "y" };
         if (action == "click")
         {
-            return HasOnly(arguments, common.Append("confirmed").ToArray()) &&
+            var named = arguments.TryGetProperty("expectedLabel", out _);
+            return HasOnly(arguments, named ? [.. common, "confirmed", "expectedLabel"] : [.. common, "confirmed"]) &&
+                (!named || HasBoundedString(arguments, "expectedLabel", 128, allowEmpty: true)) &&
                 arguments.TryGetProperty("confirmed", out var confirmed) &&
                 (confirmed.ValueKind is JsonValueKind.True or JsonValueKind.False);
         }
@@ -186,6 +199,16 @@ public static class CommandPolicy
         return virtualKey != 0;
     }
 
+    private static bool HasValueFields(JsonElement arguments, string[] fields)
+    {
+        if (!arguments.TryGetProperty("replace", out var replace)) return HasOnly(arguments, fields);
+        if (replace.ValueKind == JsonValueKind.False) return HasOnly(arguments, [.. fields, "replace"]);
+        return replace.ValueKind == JsonValueKind.True &&
+            HasOnly(arguments, [.. fields, "replace", "expectedValueHash"]) &&
+            arguments.TryGetProperty("expectedValueHash", out var hash) && hash.ValueKind == JsonValueKind.String &&
+            hash.GetString() is { Length: 64 } digest && digest.All(char.IsAsciiHexDigit);
+    }
+
     private static bool IsUiAutomationAction(JsonElement arguments)
     {
         if (!arguments.TryGetProperty("snapshotId", out var snapshotId) ||
@@ -224,8 +247,8 @@ public static class CommandPolicy
             "click" => HasOnly(arguments, common.Append("confirmed").ToArray()) &&
                 arguments.TryGetProperty("confirmed", out var confirmed) &&
                 (confirmed.ValueKind is JsonValueKind.True or JsonValueKind.False),
-            // Line breaks pass here; the executor takes them only into a new document's own editor.
-            "type" => HasOnly(arguments, common.Append("text").Append("confirmed").ToArray()) &&
+            // Old senders cannot authorize a whole-value write with a flag alone.
+            "type" => HasValueFields(arguments, [.. common, "text", "confirmed"]) &&
                 arguments.TryGetProperty("confirmed", out var confirmed) &&
                 (confirmed.ValueKind is JsonValueKind.True or JsonValueKind.False) &&
                 HasBoundedString(arguments, "text", 4_096, lineBreaks: true) &&

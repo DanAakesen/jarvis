@@ -1,5 +1,5 @@
 // Offline, rendered: the Live call's controls as Dan sees and uses them. The real Electron window (hidden from creation, never shown or focused),
-// the real Windows page (src/chat: Interactive thread, compact browser summary, Manual voice screen and Chat's composer on another page), the real Live host preload
+// the real Windows page (src/chat: Chat's thread, compact browser summary and Chat's composer on another page), the real Live host preload
 // (window.jarvisLive) and the real Live controller (shared/live-voice.mjs) around a SYNTHETIC main process: the owner:live-* channels answer what this script says,
 // no host, no relay, no account, no network and no device. Until the mic-only step there is no RTCPeerConnection (the peer's offer is never asked for). The microphone is an oscillator stream that is
 // never played. Keyboard presses go through Chromium's in-process input pipeline of the hidden page with renderer focus emulation (the debugger protocol), never the
@@ -8,7 +8,7 @@
 // row), the exact stop each button sends and the one note it leaves (and the device's own report as its own word); the stops disabled and explained while reconnecting;
 // the uncertainty notice (an ambiguous reply stays until the verified answer's row of the SAME conversation is in History; another conversation's row and a timeout never
 // clear it); keyboard use (Tab order, Enter and Space, focus kept, a visible focus ring, disabled stops skipped, Mute by key); the fixed Voice band and the composer
-// holding every control, with nothing clipped, covered or off screen, in the Interactive thread, the compact browser summary, Manual and another page, at two window
+// holding every control, with nothing clipped, covered or off screen, in Chat's thread, the compact browser summary and another page, at two window
 // sizes; text contrast of the state words; and that the conversation and an unrelated draft are still there after End; that, with the device's Voice model set to Live, the one Voice button is an explicit press that starts
 // nothing by itself and can start another call after End (there is no standalone Live button), and that the same button is the Realtime path once the device is set back to Realtime 2.1.
 // Its last two steps run on one more Live call and then on Usage. The call gets a SYNTHETIC peer connection (an offer with a documentation-range candidate, no network) and a synthetic remote track
@@ -33,10 +33,10 @@ const voiceProfile=()=>({scope:"windows",revision:"1".repeat(64),voice:"marin",t
     voiceModels:[{id:"realtime",available:true},{id:"live",available:true}]},appliesTo:"next_session",voiceModel:voiceModel.value});
 // The report `usage` answers, by fixture case name; null until the Usage step, so nothing earlier reads it. `hold` keeps the next read unanswered until `held` is run.
 const usageState={name:null,reads:[],hold:false,held:[]};
-// The Azure bill `azureBill` answers: unavailable, or a bill whose last refresh failed (one stale part, as Azure reports a 429).
-const azureState={stale:false,reads:[]};
-const staleBill=input=>({period:input.period,groupBy:input.groupBy,timeZone:"Europe/Copenhagen",today:"2026-07-14",
-  bill:{status:"ok",fetchedAt:"2026-07-14T10:00:00.000Z",stale:true,refreshError:"Azure returned 429",currency:"DKK",from:"2026-07-01",to:"2026-07-14",total:100,billedThrough:"2026-07-13",
+// A 429 leaves the last bill visible. A successful manual refresh starts a new episode.
+const azureState={status:"unavailable",reads:[]};
+const azureBill=(input,stale)=>({period:input.period,groupBy:input.groupBy,timeZone:"Europe/Copenhagen",today:"2026-07-14",
+  bill:{status:"ok",fetchedAt:"2026-07-14T10:00:00.000Z",stale,refreshError:stale?"Azure returned 429":null,currency:"DKK",from:"2026-07-01",to:"2026-07-14",total:100,billedThrough:"2026-07-13",
     series:["Compute"],groups:[{name:"Compute",cost:100}],groupCount:1,daily:[{date:"2026-07-13",complete:true,total:100,costs:[100]}],previousAvailable:false,partial:false,delayed:false}});
 const longName="reconcile_calendar_travel_and_mail_commitments_this_week";
 const dockControls=".jv-dock .jv-ic-voice-controls";
@@ -255,7 +255,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
   // The Usage page opens on the Azure bill: it is answered as unavailable unless the call-end steps ask for a stale bill.
   if(usageState.name&&op==="azureBill"){
     azureState.reads.push({period:input.period,groupBy:input.groupBy});
-    return azureState.stale?staleBill(input):{period:input.period,groupBy:input.groupBy,timeZone:"Europe/Copenhagen",today:"2026-07-14",bill:{status:"unavailable",reason:"Not used by this check.",checkedAt:"2026-07-14T12:00:00.000Z"}};
+    return azureState.status!=="unavailable"?azureBill(input,azureState.status==="stale"):{period:input.period,groupBy:input.groupBy,timeZone:"Europe/Copenhagen",today:"2026-07-14",bill:{status:"unavailable",reason:"Not used by this check.",checkedAt:"2026-07-14T12:00:00.000Z"}};
   }
   return undefined;
 },handlers:()=>({
@@ -302,7 +302,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
   await step("setup",async()=>{
     await wc.executeJavaScript("("+pageProbe.toString()+")()");
     rows.push(make("dan","What is on my calendar tomorrow?"),make("jarvis","You have two meetings: planning at 10:00 and a review at 14:30."));
-    await h.openChat("interactive");
+    await h.openChat();
     await h.stubMicrophone();
   });
 
@@ -453,14 +453,16 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
   const thread=async tag=>{
     await renewNote();
     await lv("scrollBottom");await sleep(250);
-    const m={vp:await lv("viewport"),band:await lv("fit",".jv-dock > .jv-ic-voice"),dock:await lv("fit",".jv-dock",".jv-ic-voice"),work:await lv("fit",".jv-livework"),block:await lv("box",".jv-ic-voice-work"),
+    const m={vp:await lv("viewport"),band:await lv("fit",".jv-dock > .jv-ic-voice"),dock:await lv("fit",".jv-dock",".jv-ic-voice"),work:await lv("fit",".jv-livework"),block:await lv("box",".jv-ic-voice-work"),acts:await lv("box",".jv-syn-acts"),
       textarea:await lv("box",".jv-dock textarea"),dockBox:await lv("box",".jv-dock"),sizes:await lv("sizes",dockControls+" button, .jv-livework__stop"),
       hits:await lv("hit",dockControls+" button:not(:disabled), .jv-livework__stop:not(:disabled)"),tool:await lv("trunc",".jv-livework__row:last-child .jv-livework__tool"),words:await wordsOf()};
     measured[tag]=m;
     await is(tag+": the fixed Voice band keeps its height and nothing in it is clipped",{h:m.band?.root.h,n:m.band?.n,out:m.band?.outside,sh:m.band?.sh,ch:m.band?.ch},s=>s.h===82&&s.n===0&&s.sh<=s.ch+1);
     await is(tag+": the composer holds every control, inside the window, with a usable text field",{dock:m.dock?.n,out:m.dock?.outside,r:m.dockBox?.r,l:m.dockBox?.l,vw:m.vp.w,field:m.textarea?.w},s=>s.dock===0&&s.l>=0&&s.r<=s.vw&&s.field>=200);
     await is(tag+": every control is at least 24 by 24 and is the element a click reaches (nothing covers it)",{min:[m.sizes.minW,m.sizes.minH],bad:m.hits.filter(x=>!x.ok)},s=>s.min[0]>=24&&s.min[1]>=24&&s.bad.length===0&&m.hits.length>=6);
-    await is(tag+": the work list fits its own width, and the thread's work block ends above the band",{n:m.work?.n,out:m.work?.outside,block:m.block?.b,band:m.band?.root.t},s=>s.n===0&&s.block<=s.band+1);
+    // Wide windows list running work in the Actions column; narrow ones keep it in the thread.
+    await is(tag+": the work list fits its own width, sits in Actions when that column is shown, and is not under the band",{n:m.work?.n,out:m.work?.outside,work:m.work?.root,acts:m.acts,block:m.block,band:m.band?.root},
+      s=>s.n===0&&(s.acts?s.work.l>=s.acts.l-1&&s.work.r<=s.acts.r+1&&(s.work.b<=s.band.t+1||s.work.l>=s.band.r-1):s.block.b<=s.band.t+1));
     await is(tag+": a long lookup name is cut to its row and its full name stays in the title",{title:m.tool?.title},s=>s.title===longName);
   };
   const compact=async tag=>{
@@ -474,15 +476,6 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     await is(tag+": the composer's controls are all reachable",{n:m.hits.length,bad:m.hits.filter(x=>!x.ok),min:[m.sizes.minW,m.sizes.minH]},s=>s.n>=4&&s.bad.length===0&&s.min[0]>=24&&s.min[1]>=24);
     await is(tag+": the summary shows the notice and the note without scrolling",{notice:m.seen.filter(x=>/unanswered/.test(x.el)),note:m.seen.filter(x=>/note/.test(x.el))},s=>s.notice.length===1&&s.notice.every(x=>x.in)&&s.note.length===1&&s.note.every(x=>x.in));
     await is(tag+": every work line and its Stop is visible without scrolling the summary",{rows:m.seen.filter(x=>/livework__row/.test(x.el)).length,hidden:m.seen.filter(x=>!x.in),scroll:m.scroll},s=>s.rows===5&&s.hidden.length===0);
-  };
-  const manual=async tag=>{
-    await renewNote();
-    const m={vp:await lv("viewport"),view:await lv("fit",".voice-view"),controls:await lv("fit",".voice-controls"),
-      seen:await lv("inView",".voice-view .jv-livework__row, .voice-view .jv-livework__note, .voice-controls button",".voice-view"),hits:await lv("hit",".voice-controls button:not(:disabled), .voice-view .jv-livework__stop:not(:disabled)"),
-      sizes:await lv("sizes",".voice-controls button, .voice-view .jv-livework__stop"),words:await lv("work")};
-    measured[tag]=m;
-    await is(tag+": the Manual voice screen shows the work list and the stops",{rows:m.words.length,hits:m.hits.length},s=>s.rows===5&&s.hits>=5);
-    await is(tag+": the controls and work are inside the screen, uncovered and at least 24 by 24",{seen:m.seen.filter(x=>!x.in),bad:m.hits.filter(x=>!x.ok),min:[m.sizes.minW,m.sizes.minH]},s=>s.seen.length===0&&s.bad.length===0&&s.min[0]>=24&&s.min[1]>=24);
   };
   const away=async tag=>{
     await renewNote();
@@ -505,7 +498,6 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     await press("Close browser");
     await until(()=>wc.executeJavaScript("!!document.querySelector('.jv-chatscroll')"),"the thread is back");
   });
-  await step("Manual voice screen at the full size",async()=>{await press("Manual",".jv-mode-switch");await until(()=>wc.executeJavaScript("!!document.querySelector('.voice-view')"),"Manual voice view");await sleep(300);await manual("manual-1360");});
   await step("composer on another page at the full size",async()=>{
     await press("Notes",".jv-rail");
     await until(()=>wc.executeJavaScript("!!document.querySelector('.desktop-call .jv-dock')"),"the composer on Notes");
@@ -518,14 +510,8 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
       o=>/^Stop all work/.test(o[0]??"")&&o[1]==="End voice and return to typing");
   });
   await step("composer on another page at the narrow size",async()=>{await h.resize(760,680);await away("away-760");});
-  await step("Manual voice screen at the narrow size",async()=>{
-    await press("Chat",".jv-rail");
-    await until(()=>wc.executeJavaScript("!!document.querySelector('.voice-view')"),"Manual voice view");
-    await sleep(300);
-    await manual("manual-760");
-  });
   await step("Interactive thread at the narrow size",async()=>{
-    await press("Interactive",".jv-mode-switch");
+    await press("Chat",".jv-rail");
     await until(()=>wc.executeJavaScript("!!document.querySelector('.jv-chatscroll')&&!!document.querySelector('.jv-ic-voice')"),"Interactive thread");
     await sleep(300);
     await thread("thread-760");
@@ -776,7 +762,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     const panel='section[aria-label="Live voice"].is-live',flat=value=>(value??"").replace(/\s+/g,""),kpi=(v,i)=>v?.kpis[i]??{};
     const noMoney=v=>!/\b0[.,]00\b|\bDKK\b|\bUSD\b/.test(v.text);
     // The charge is never an amount: the figure is exactly "Not known" and the foot says where it can be seen.
-    const unknownCharge=v=>kpi(v,3).label==="Actual charge"&&kpi(v,3).value==="Not known"&&/Only the Azure bill shows it/.test(kpi(v,3).foot)&&noMoney(v);
+    const unknownCharge=v=>kpi(v,3).label==="Estimated cost"&&kpi(v,3).value==="–"&&kpi(v,4).label==="Actual charge"&&kpi(v,4).value==="Not known"&&/Only the Azure bill shows it/.test(kpi(v,4).foot)&&noMoney(v);
     const cases=[
       {name:"endedUnconfirmed",what:"two calls ended in Jarvis, the provider has confirmed neither: a reported but not final duration, the charge not known, and a call that may still be open is a possibility",
         ok:v=>v&&kpi(v,0).label==="Provider-reported time"&&flat(kpi(v,0).value)==="4min22s"&&/Not final, may still grow · 2 calls/.test(kpi(v,0).foot)&&kpi(v,1).label==="Elapsed in Jarvis"&&flat(kpi(v,1).value)==="4min51s"
@@ -794,6 +780,10 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
       {name:"providerConfirmed",what:"the provider confirmed every call: closure confirmed, no may-still-be-open note, and still no amount, since only the Azure bill shows a charge",
         ok:v=>v&&flat(kpi(v,2).value)==="2of2calls"&&/Provider confirmed every call/.test(kpi(v,2).foot)&&/Final · 2 calls/.test(kpi(v,0).foot)&&unknownCharge(v)&&v.note===""
           &&v.rows.length===2&&v.rows.every(r=>/Closed/.test(r[2]))},
+      {name:"estimated",what:"priced calls: a period and per-call estimate marked as one, beside the Azure bill's own figure, and no estimate for a call with no provider seconds",
+        ok:v=>v&&kpi(v,3).label==="Estimated cost"&&/^(1[.,]27DKK|0[.,]19USD)est\.$/.test(flat(kpi(v,3).value))&&/so far/.test(kpi(v,3).foot)&&/2 of 3 calls priced/.test(kpi(v,3).foot)
+          &&kpi(v,4).label==="Actual charge"&&/^1[.,]19DKK$/.test(flat(kpi(v,4).value))&&/Azure bill to 2026-12-25/.test(kpi(v,4).foot)
+          &&v.rows.length===3&&v.rows[0][5]==="–"&&/so far/.test(v.rows[1][5])&&/est\./.test(v.rows[2][5])&&/list price, not a charge/.test(v.foot)},
       {name:"olderBackend",what:"a report without Live figures for a dated period: an empty state that says actual usage is unknown and where older undated calls show, and no tiles",
         ok:v=>v&&v.kpis.length===0&&/The server reported no Live calls for this period\.\s*Actual usage is unknown\. Older calls with no recorded date may appear only in All time\./.test(v.text)&&noMoney(v)},
     ];
@@ -843,7 +833,6 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     const starts=live.starts;
     await press("Chat",".jv-rail");
     await until(()=>wc.executeJavaScript("!!document.querySelector('.jv-dock textarea')"),"the composer");
-    await p("click","Interactive",".jv-mode-switch");
     await pressVoice();
     await until(async()=>live.starts===starts+1&&await wc.executeJavaScript("!!document.querySelector('.jv-ic-voice-controls')"),"the Live call");
   };
@@ -860,7 +849,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
   const release=()=>usageState.held.splice(0).forEach(answer=>answer());
 
   await step("Usage open when a Live call ends: the report is read again, and a read still in flight at the end never replaces it",async()=>{
-    azureState.stale=false;
+    azureState.status="unavailable";
     usageState.name="endedUnconfirmed";
     await startLiveCall();
     await press("Usage",".jv-rail");
@@ -882,7 +871,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
   });
 
   await step("Azure bill open when a Live call ends: one refresh warning that End neither repeats nor answers again, and Jarvis estimates are read fresh afterwards",async()=>{
-    azureState.stale=true;
+    azureState.status="stale";
     usageState.name="endedUnconfirmed";
     await startLiveCall();
     await press("Usage",".jv-rail");
@@ -898,6 +887,9 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     await sleep(700);
     await is("End left the very same warning in place: still one, not announced again, and the bill was not read again",
       {toasts:await lv("toasts"),azure:azureState.reads.length-azure,usage:readsAt30().length-before},s=>s.toasts.length===1&&s.toasts[0].kept&&s.azure===0&&s.usage===0);
+    await expect("the last Azure cost stays visible after End",
+      ()=>wc.executeJavaScript(`document.querySelector('section[aria-label="Cost"] .jv-kpi__value')?.innerText`),
+      text=>/^100[.,]00\s*DKK$/.test(text??""));
     // The report read before the end is not what Usage shows on opening again, not even while the fresh read is still in flight.
     usageState.hold=true;
     await openEstimates();
@@ -911,18 +903,30 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     await press("Azure bill",usageViews);
     await sleep(700);
     await is("a failure that lasts is not told a second time on opening Azure again, and the header still says stale",{toasts:await lv("toasts"),chip:await lv("chip")},s=>s.toasts.length===0&&/^Azure · stale · read /.test(s.chip??""));
-    azureState.stale=false;
+    const refresh=async(status,fromNotice=false)=>{
+      const before=azureState.reads.length;
+      azureState.status=status;
+      if(fromNotice)await press("Refresh",".jv-feedback-stack");
+      else await press("Refresh Azure cost",".jv-pagehead");
+      await expect("manual Refresh from "+(fromNotice?"the notice":"the header")+" reads once and shows a "+status+" bill",
+        async()=>({reads:azureState.reads.length-before,toasts:await lv("toasts"),chip:await lv("chip")}),
+        s=>s.reads===1&&(status==="stale"
+          ? /^Azure · stale · read /.test(s.chip??"")&&s.toasts.length===1&&s.toasts[0].actions.join()==="Refresh"
+          : /^Azure · read /.test(s.chip??"")&&s.toasts.length===0));
+    };
+    await refresh("fresh");
+    await refresh("stale");
+    await refresh("fresh",true);
   });
 
   await step("Usage open when a Realtime 2.1 call ends: the report is read again once, exactly as for a Live call, and no Live call is involved",async()=>{
-    azureState.stale=false;
+    azureState.status="unavailable";
     usageState.name="providerConfirmed";
     voiceModel.value="realtime";
     try{
       const base={realtime:calls.start,stops:calls.stop,live:live.starts,liveStops:live.stops};
       await press("Chat",".jv-rail");
       await until(()=>wc.executeJavaScript("!!document.querySelector('.jv-dock textarea')"),"the composer");
-      await p("click","Interactive",".jv-mode-switch");
       await pressVoice();
       await until(()=>calls.start===base.realtime+1,"the Realtime call");
       voiceEvent("jarvis.session.ready",{});

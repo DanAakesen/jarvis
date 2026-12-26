@@ -1,13 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {linkedFeedbackRefusal,checkNowRefusal,workspaceRequest} from "../electron/workspace-request.mjs";
-import {stamp,inboxRows,validItem,validDetail,budgetMax,inboxKey,ambiguousIds,confirmsClose} from "../src/ui/proactive-data.ts";
+import {suggestionDeadline,stamp,inboxRows,validItem,validDetail,budgetMax,inboxKey,ambiguousIds,confirmsClose} from "../src/ui/proactive-data.ts";
 import {describeWake,groupByDay} from "../src/ui/proactive-activity.ts";
 import {counts,rowsFor,confirmsRating,withRow,overlay,noteProblem,reasonFor,deliveryOf,noteView,createDraftStore,isLinkedPartial,retryDecision,linkedDecision,findingDecision,findingStateOf,linkedRow,linkedStateOf,noteForVote,savedRow,isWriteUnavailable,ratingChanged,revisionOf,pendingKind,lostRevision,agreementOf,agreementText,linkView,guardOf,linkedMessageOf,isRatingConflict} from "../src/ui/proactive-outreach.ts";
 import {judge,followDelay,createFollower} from "../src/ui/proactive-follow.ts";
 import {rebase,resetField,scheduleProblem,nextDigestTime,cancelConfirmed,parseInboxStatus,moneyText,localTime,checkNowState,checkRefusalText,isCheckLimit,checkLimitText,checkRefusalFallback} from "../src/ui/proactive-owner.ts";
 import {parseWatches,watchNotices,derivedLines,standingLines,stoppedLine,incomplete,parseBrain,diagnosticFacts} from "../src/ui/proactive-watches.ts";
 
+test("task suggestions retain Copenhagen date and time without inventing a deadline",()=>{
+  assert.deepEqual(suggestionDeadline(null),{due:"",time:""});
+  assert.deepEqual(suggestionDeadline("2026-01-05"),{due:"2026-01-05",time:""});
+  assert.deepEqual(suggestionDeadline("2026-01-05T13:05:00Z"),{due:"2026-01-05",time:"14:05"});
+  assert.deepEqual(suggestionDeadline("2026-07-01T22:15:00Z"),{due:"2026-07-02",time:"00:15"});
+});
 const id="abcde123",expectedSha="a".repeat(40);
 const note={id,title:"Test",path:"Inbox/Test.md",excerpt:"Meeting",closed:false,date:"2026-12-16"};
 test("duplicate IDs stay ambiguous when search hides a sibling, but selection follows the path",()=>{

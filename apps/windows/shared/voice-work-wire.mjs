@@ -74,7 +74,7 @@ export const workRefusals = Object.freeze({
   idle: "Start Voice before stopping a lookup.",
   connecting: "Voice is still connecting. Nothing was stopped.",
   reconnecting: "Voice is reconnecting. Nothing was stopped.",
-  briefing: "A call about a Home message has no lookup to stop.",
+  briefing: "Stop is not available yet for this Home message.",
   capability: "This Jarvis server cannot stop a single lookup. Nothing was stopped.",
   notRunning: "That lookup is not running any more. Nothing was stopped.",
   invalid: "Jarvis could not name that lookup. Nothing was stopped.",

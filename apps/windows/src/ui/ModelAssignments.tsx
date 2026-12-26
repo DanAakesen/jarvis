@@ -109,8 +109,8 @@ export function ModelAssignments({ account, report, edits, edit, onRefresh, chil
     </Section>}
     {!!legacy.length && <Section title="Advanced">
       {advanced || legacyEdited
-        ? <>{legacy.map(row)}<Row plain label="Does not change PI" help="Legacy Chat is the earlier chat model." /></>
-        : <Row plain label="Legacy Chat" help="The earlier chat model. Does not change PI.">
+        ? <>{legacy.map(row)}<Row plain label="Does not change PI" help="Only the legacy runtime uses these settings. Ordinary Chat and Voice handoffs are unchanged." /></>
+        : <Row plain label="Legacy Chat" help="Legacy runtime only. Does not change PI or ordinary Chat.">
           <button type="button" className="jv-btn jv-btn--sm" aria-expanded="false" onClick={() => setAdvanced(true)}>Show</button></Row>}
     </Section>}
     {!items.length && <Section title="Assignments"><Row plain label="No assignments reported" help="The server returned no model assignments." /></Section>}

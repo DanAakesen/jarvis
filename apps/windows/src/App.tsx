@@ -48,12 +48,12 @@ import { Activity, useActivity } from "./ui/Activity";
 import { ChatView } from "./chat/ChatView";
 import { ChatComposer } from "./chat/ChatComposer";
 import { DesktopCallBar } from "./chat/VoiceBar";
-import { useChatMode } from "./chat/chat-mode";
 import { replyToastAction } from "./chat/reply-toast.mjs";
 import FullChatApp from "./chat/FullChatApp";
 import { NotesView, TasksView } from "./library/LibraryView";
 import { useExitGuard } from "./ui/useExitGuard";
 import { rememberWindow, windowMemory } from "./ui/window-memory";
+import { suggestionDeadline } from "./ui/proactive-data";
 import { localDate, useLibrary } from "./library/useLibrary";
 import "./design/tokens.css";
 import "./design/components.css";
@@ -623,7 +623,8 @@ export function App() {
     if(library.saving||draft&&(!anchor||JSON.stringify(anchor)!==JSON.stringify(draft)))return false;
     const scope=item.suggestionScope==="work"?"Work":"Personal";
     library.setScope(scope);
-    library.suggestTask(item.title,item.dueAt,scope);
+    const {due,time}=suggestionDeadline(item.dueAt);
+    library.suggestTask(item.title,due,scope,time);
     openDestination("tasks");
     return true;
   },()=>openDestination("factory"),()=>{if(fullApp)openDestination("chat");else openChat();});
@@ -631,7 +632,6 @@ export function App() {
   useFailureNotice("chat", chat.error, chat.retrySync);
   useFailureNotice("attachments", chat.attachments.error);
   const panelTabs = usePanelTabs(workspace, account);
-  const [chatMode, setChatMode] = useChatMode();
   useNoteRecents(workspace.control, library, openDestination);
   useScreenControls(workspace.control, account, fullApp ? desktopPage ?? section : "widget");
   const deliveredReplies=useRef(new Set<string>());
@@ -718,8 +718,6 @@ export function App() {
       openReminder={id=>attention.setTarget("reminder:"+id)}
       onNote={(path,directory)=>{library.setFolder(directory);void library.notes.open(path);select("notes");}}
       onExpand={full?undefined:()=>void changeWindowMode(true)}
-      chatMode={full?chatMode:"manual"}
-      setChatMode={full?setChatMode:undefined}
       panelTabs={full?panelTabs:undefined}
       workspace={full?workspace:undefined}
       chat={chat} reduced={reduced} backgroundMotion={appearance.profile?.effective["background-motion"] !== false} full={full} />;
@@ -1082,6 +1080,14 @@ export function App() {
         )}
         {fullApp && (
           <FullChatApp
+            discussAlert={id=>{
+              const now=latestReply.current;
+              if(!account||now.account!==account)return;
+              const target=id?replyToastAction({toastAccount:account,account:now.account,owner:now.owner,messages:now.messages,id})?.target:null;
+              now.open("chat");
+              setReplyTarget(target??null);
+              if(id&&!target)notifyReply("Alert selected for Chat and Voice. The original is outside loaded history.");
+            }}
             appearance={appearance}
             chat={chat}
             library={library}
@@ -1091,7 +1097,6 @@ export function App() {
             workspace={workspace}
             panelTabs={panelTabs}
             attention={attention}
-            chatMode={chatMode}
             reduced={reduced}
             onReturn={() => void changeWindowMode(false)}
           >

@@ -177,7 +177,61 @@ button.jv-lib-twist:hover { color: var(--ink); } .jv-lib-twist svg { transition:
 .jv-lib-title { margin: 0; max-width: 660px; font-size: 24px; line-height: 30px; font-weight: 600; letter-spacing: -.015em; overflow-wrap: anywhere; }
 .jv-lib-sheet .jv-titlein { font-size: 24px; line-height: 30px; letter-spacing: -.015em; }
 .jv-lib-sheet .body-field { flex: 1 0 auto; display: flex; flex-direction: column; min-height: 160px; cursor: text; }
-.jv-lib-sheet .body-field .jv-area { flex: 1 0 auto; min-height: 160px; overflow: hidden; padding: 0; border: 0; border-radius: 0; box-shadow: none; background: transparent; font: 14px/23px var(--font-sans); caret-color: var(--accent-ink); tab-size: 4; }
+/* The note is formatted text that takes the caret where it is read, so there is no second view to switch to. */
+.jv-note-editor-host { position: relative; flex: 1 0 auto; display: flex; flex-direction: column; width: 100%; max-width: 660px; }
+.jv-note-editor { flex: 1 0 auto; min-width: 0; min-height: 160px; outline: 0; font: 14px/23px var(--font-sans); color: var(--ink); caret-color: var(--accent-ink); overflow-wrap: anywhere; font-variant-ligatures: none; tab-size: 4; }
+.jv-note-editor > :last-child { margin-bottom: 0; }
+.jv-note-editor :is(p, ul, ol, blockquote, pre, hr) { margin: 0 0 var(--space-2); }
+.jv-note-editor :is(h1, h2, h3, h4, h5, h6) { margin: var(--space-5) 0 var(--space-2); font-size: 15px; line-height: 22px; font-weight: 600; color: var(--ink); }
+.jv-note-editor h1 { font-size: 18px; line-height: 24px; }
+.jv-note-editor > :first-child { margin-top: 0; }
+.jv-note-editor :is(ul, ol) { padding-inline-start: 22px; }
+.jv-note-editor li > :is(ul, ol) { margin: 0; }
+.jv-note-editor li > p { margin: 0; }
+.jv-note-editor li + li { margin-top: 2px; }
+.jv-note-editor .jv-note-task { display: flex; align-items: flex-start; gap: var(--space-2); margin-inline-start: -22px; list-style: none; }
+.jv-note-editor .jv-note-task__box { flex: none; width: 15px; height: 15px; margin: 4px 0 0; accent-color: var(--accent); cursor: pointer; }
+.jv-note-editor .jv-note-task__body { flex: 1; min-width: 0; }
+.jv-note-editor .jv-note-task[data-checked=true] > .jv-note-task__body { color: var(--ink-faint); text-decoration: line-through; }
+.jv-note-editor blockquote { padding: var(--space-1) var(--space-3); border-radius: var(--jv-r-control); background: var(--fill-control); color: var(--ink-muted); }
+.jv-note-editor blockquote > :last-child { margin-bottom: 0; }
+.jv-note-editor hr { height: 1px; border: 0; background: var(--line-strong); }
+.jv-note-editor :is(code, .jv-inline-raw) { padding: 1px 5px; border-radius: 4px; background: var(--fill-control); font: 12px var(--font-mono); }
+.jv-note-editor .jv-inline-raw { color: var(--ink-muted); cursor: default; }
+.jv-note-editor .jv-note-photo.is-shown { display: block; width: fit-content; max-width: 100%; margin-block: var(--space-2); padding: 0; background: none; }
+.jv-note-editor .jv-note-photo img { display: block; max-width: 100%; height: auto; border-radius: var(--jv-r-control); }
+.jv-note-editor .jv-note-photo.ProseMirror-selectednode img { outline: 2px solid var(--accent); outline-offset: 2px; }
+.jv-note-editor pre.jv-code, .jv-note-editor pre.jv-raw { padding: var(--space-2) var(--space-3); border: 1px solid var(--line); border-radius: var(--jv-r-control); background: var(--fill-field); font: 12px/18px var(--font-mono); white-space: pre-wrap; overflow-x: auto; }
+.jv-note-editor pre.jv-raw { color: var(--ink-muted); }
+.jv-note-editor pre code { padding: 0; background: none; font: inherit; }
+.jv-note-editor :is(a.jv-link-mark, .jv-wikilink) { color: var(--accent-ink); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent); text-underline-offset: 3px; }
+.jv-note-editor :is(a.jv-link-mark, .jv-wikilink):hover { text-decoration-color: currentColor; }
+.jv-note-editor .jv-note-empty::before { content: attr(data-placeholder); float: left; height: 0; color: var(--ink-faint); pointer-events: none; }
+.jv-note-editor .ProseMirror-selectednode { outline: 2px solid var(--focus); outline-offset: 1px; }
+.jv-grid-wrap { max-width: 100%; margin: var(--space-2) 0 var(--space-3); overflow-x: auto; }
+.jv-grid { border-collapse: collapse; min-width: min(100%, 360px); table-layout: auto; }
+.jv-grid .jv-cell { min-width: 7em; padding: 5px 10px; border: 1px solid var(--line); text-align: start; vertical-align: top; font-weight: 400; overflow-wrap: anywhere; }
+.jv-grid th.jv-cell { background: var(--fill-control); font-weight: 600; border-bottom-color: var(--line-strong); }
+.jv-grid .jv-cell[data-align=center] { text-align: center; }
+.jv-grid .jv-cell[data-align=right] { text-align: end; }
+.jv-grid .jv-cell.selectedCell { background: var(--accent-soft); }
+/* The insert points sit on the table's own edges and appear where the pointer or the keyboard is. */
+.jv-grid-adds { position: absolute; inset: 0; z-index: 2; pointer-events: none; }
+.jv-grid-add { position: absolute; width: 0; height: 0; }
+.jv-grid-add__guide { position: absolute; background: var(--accent); opacity: 0; pointer-events: none; transition: opacity var(--jv-fast); }
+.jv-grid-add--row .jv-grid-add__guide { left: 0; top: -1px; height: 2px; }
+.jv-grid-add--column .jv-grid-add__guide { left: -1px; top: 0; width: 2px; }
+.jv-grid-add__btn { position: absolute; left: -11px; top: -11px; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 50%; background: transparent; display: grid; place-items: center; opacity: 0; pointer-events: none; cursor: pointer; transition: opacity var(--jv-fast); }
+.jv-grid-add__dot { width: 16px; height: 16px; border-radius: 50%; background: var(--accent); color: var(--on-accent); display: grid; place-items: center; box-shadow: 0 0 0 2px var(--surface-raised); transition: transform var(--jv-fast) var(--jv-ease); }
+.jv-grid-add.is-hot > :is(.jv-grid-add__btn, .jv-grid-add__guide), .jv-grid-add:focus-within > :is(.jv-grid-add__btn, .jv-grid-add__guide) { opacity: 1; }
+.jv-grid-add.is-hot > .jv-grid-add__btn, .jv-grid-add__btn:focus-visible { pointer-events: auto; }
+.jv-grid-add__btn:hover .jv-grid-add__dot { transform: scale(1.15); }
+.jv-grid-add__btn:active .jv-grid-add__dot { transform: scale(.92); }
+.jv-grid-add__btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; opacity: 1; }
+html[data-motion=reduced] :is(.jv-grid-add__guide, .jv-grid-add__btn, .jv-grid-add__dot) { transition: none; }
+@media (prefers-reduced-motion: reduce) { .jv-grid-add__guide, .jv-grid-add__btn, .jv-grid-add__dot { transition: none; } }
+.jv-lib-tools--row { justify-content: flex-start; gap: var(--space-1); }
+.jv-lib-linkfield { flex: 1 1 220px; max-width: 360px; }
 .jv-lib-page .jv-doc { max-width: 660px; font-size: 14px; line-height: 23px; color: var(--ink); overflow-wrap: anywhere; }
 .jv-lib-page .jv-doc .jarvis-markdown { font-size: 14px; line-height: 23px; }
 .jv-lib-page .jv-doc .jarvis-markdown :is(h1, h2, h3) { margin: var(--space-5) 0 var(--space-2); font-size: 15px; line-height: 22px; font-weight: 600; color: var(--ink); }
@@ -186,7 +240,7 @@ button.jv-lib-twist:hover { color: var(--ink); } .jv-lib-twist svg { transition:
 .jv-lib-page .jv-doc :is(a, .note-link) { padding: 0; border: 0; background: none; font: inherit; color: var(--accent-ink); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent); text-underline-offset: 3px; cursor: pointer; }
 .jv-lib-page .jv-doc code { padding: 1px 5px; border-radius: 4px; background: var(--fill-control); font: 12px var(--font-mono); }
 .jv-lib-page .jv-doc pre code { padding: 0; background: none; }
-.jv-lib-page .jv-doc section > h3 { margin: var(--space-5) 0 var(--space-2); font-size: 15px; line-height: 22px; font-weight: 600; }
+.jv-lib-page section.jv-doc > h3 { margin: var(--space-5) 0 var(--space-2); font-size: 15px; line-height: 22px; font-weight: 600; }
 .jv-lib-page .jv-doc__task { display: flex; align-items: center; gap: var(--space-2); min-height: 30px; padding: 0 var(--space-2); margin: 0 calc(var(--space-2) * -1); border-radius: var(--jv-r-control); }
 .jv-lib-page .jv-doc__task:hover { background: var(--fill-control); } .jv-lib-page .jv-doc__task > span:nth-child(2) { flex: 1; min-width: 0; }
 .jv-lib-page .jv-doc__task[data-done=true] > span:nth-child(2) { color: var(--ink-faint); text-decoration: line-through; }
