@@ -49,11 +49,12 @@ public struct ChatMessage: Codable, Equatable, Sendable {
     /// The press id the server stored this message under, when it echoes one. An older backend sends none, and a
     /// malformed echo is read as none: a stored message is never dropped for it.
     public let submissionId: ChatSubmissionID?
+    public let replyToTurnId: String?
     /// The running turn's first message, on the message a Steer stored.
     public let sourceTurnId: String?
 
     private enum CodingKeys: String, CodingKey {
-        case id, sessionId, role, text, model, at, blocks, nativeResults, submissionId, sourceTurnId
+        case id, sessionId, role, text, model, at, blocks, nativeResults, submissionId, sourceTurnId, replyToTurnId
     }
 
     public init(from decoder: Decoder) throws {
@@ -66,6 +67,7 @@ public struct ChatMessage: Codable, Equatable, Sendable {
         at = try container.decode(String.self, forKey: .at)
         submissionId = try? container.decodeIfPresent(ChatSubmissionID.self, forKey: .submissionId)
         sourceTurnId = try? container.decodeIfPresent(String.self, forKey: .sourceTurnId)
+        replyToTurnId = try? container.decodeIfPresent(String.self, forKey: .replyToTurnId)
         blocks = ChatBlock.decodeLossy(from: container, forKey: .blocks)
         nativeResults = ChatNativeResult.decodeLossy(
             from: container, forKey: .nativeResults, role: role, blocks: blocks
@@ -175,6 +177,8 @@ public struct ChatHistoryToolCall: Codable, Equatable, Sendable {
     public let id: String
     public let tool: String
     public let outcome: ChatToolOutcome
+    public internal(set) var outcomeUnknown: Bool? = nil
+    public internal(set) var status: String? = nil
     public let taskId: String?
     public let artifactId: String?
 }

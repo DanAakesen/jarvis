@@ -20,6 +20,140 @@ final class ChatToolKindTests: XCTestCase {
         XCTAssertEqual(ChatToolStatus(outcome: .ok), .succeeded)
         XCTAssertEqual(ChatToolStatus(outcome: .error), .failed)
         XCTAssertEqual(ChatToolStatus(outcome: .refused), .refused)
+        for outcome in [ChatToolOutcome.error, .ok] {
+            XCTAssertEqual(ChatToolStatus(outcome: outcome, status: "partial"), .partial)
+            XCTAssertEqual(ChatToolStatus(outcome: outcome, outcomeUnknown: true, status: "partial"), .partialUnknown)
+            XCTAssertEqual(ChatToolStatus(outcome: outcome, status: "not_completed"), .failed)
+        }
+    }
+
+    func testHistoryKeepsUncertaintyAcrossGroupsAndOnlyForExplicitErrors() throws {
+        let data = Data("""
+        [{"id":"1","tool":"mail_send","outcome":"error","outcomeUnknown":true},
+         {"id":"2","tool":"mail_send","outcome":"ok"},
+         {"id":"3","tool":"vault_write","outcome":"error"}]
+        """.utf8)
+        let calls = try JSONDecoder().decode([ChatHistoryToolCall].self, from: data)
+        let groups = ChatToolActivityGroup.grouping(calls)
+        XCTAssertEqual(groups.map(\.status), [.unconfirmed, .failed])
+        XCTAssertEqual(groups[0].calls.map(\.status), [.unconfirmed, .succeeded])
+    }
+
+    func testLiveUnconfirmedSendHasTheSameStatusAsHistory() throws {
+        let data = Data("""
+        {"type":"tool-call-finished","source":"chat","activityId":"00000000-0000-4000-8000-000000000101",
+         "messageId":"100","toolName":"mail_send","outcome":"error","outcomeUnknown":true}
+        """.utf8)
+        let event = try JSONDecoder().decode(ChatToolActivity.self, from: data)
+        XCTAssertEqual(ChatToolActivityGroup.grouping([event]).first?.status, .unconfirmed)
+    }
+
+    func testReplayedBatchCanSupplyPartialCompletionAndUncertaintySeparately() throws {
+        func finish(_ details: String) throws -> ChatToolActivity {
+            let json = """
+            {"type":"tool-call-finished","source":"voice","activityId":"00000000-0000-4000-8000-000000000101",
+             "messageId":"100","toolName":"calendar_create_events","outcome":"error",\(details)}
+            """
+            return try JSONDecoder().decode(ChatToolActivity.self, from: Data(json.utf8))
+        }
+        let partial = try finish(#""status":"partial""#)
+        let unknown = try finish(#""outcomeUnknown":true"#)
+        for events in [[partial, unknown], [unknown, partial]] {
+            let merged = events[0].merging(events[1])
+            XCTAssertTrue(merged.outcomeUnknown)
+            XCTAssertEqual(merged.status, "partial")
+            XCTAssertEqual(ChatToolActivityGroup.grouping(events).map(\.status), [.partialUnknown])
+        }
+    }
+
+    func testReceiptsKeepStrongerEvidenceAcrossDuplicateFinishesAndStoredIDs() throws {
+        func finish(_ suffix: Int, unknown: Bool) throws -> ChatToolActivity {
+            let data = Data("""
+            {"type":"tool-call-finished","source":"chat","activityId":"00000000-0000-4000-8000-00000000010\(suffix)",
+             "messageId":"100","toolName":"mail_send","outcome":"error","outcomeUnknown":\(unknown)}
+            """.utf8)
+            return try JSONDecoder().decode(ChatToolActivity.self, from: data)
+        }
+        let plain = try finish(1, unknown: false)
+        let marked = try finish(1, unknown: true)
+        let other = try finish(2, unknown: false)
+        let stored = ChatHistoryToolCall(id: "1", tool: "mail_send", outcome: .error, taskId: nil, artifactId: nil)
+        for events in [[plain, marked], [marked, plain]] {
+            XCTAssertEqual(ChatToolActivityGroup.grouping(events).first?.status, .unconfirmed)
+            XCTAssertTrue(events[0].merging(events[1]).outcomeUnknown)
+            let saved = ChatToolPlacement.reconciled([stored], live: events)
+            XCTAssertEqual(saved.count, 1)
+            XCTAssertEqual(saved.first?.outcomeUnknown, true)
+            XCTAssertEqual(ChatToolPlacement.reconciled([stored], previous: saved), saved)
+            XCTAssertEqual(ChatToolPlacement.reconciled([stored] + saved + [stored]), saved)
+        }
+        let data = Data("""
+        [{"id":"2","tool":"mail_send","outcome":"error","outcomeUnknown":true},
+         {"id":"3","tool":"calendar_create_events","outcome":"ok","status":"partial","outcomeUnknown":true},
+         {"id":"4","tool":"calendar_create_event","outcome":"ok","outcomeUnknown":true}]
+        """.utf8)
+        let calls = try JSONDecoder().decode([ChatHistoryToolCall].self, from: data)
+        let mixed = ChatToolPlacement.reconciled([stored] + calls, live: [marked, other])
+        let groups = ChatToolActivityGroup.grouping(mixed)
+        XCTAssertEqual(groups.map(\.status), [.unconfirmed, .partialUnknown, .unconfirmed])
+        XCTAssertEqual(groups[0].calls.map(\.status), [.failed, .unconfirmed])
+    }
+
+    func testUnlinkedSpeechCannotBorrowAnEarlierSendAndLateAnswersFindTheirRequest() {
+        let send = ChatHistoryToolCall(id: "7", tool: "mail_send", outcome: .ok, taskId: nil, artifactId: nil)
+        let a = ChatToolPlacement.Message(id: "1", sessionID: "7", channel: .voice, role: .dan, tools: [send])
+        let b = ChatToolPlacement.Message(id: "2", sessionID: "7", channel: .voice, role: .dan, tools: [])
+        let unlinked = ChatToolPlacement.Message(id: "3", sessionID: "7", channel: .voice, role: .jarvis, tools: [])
+        XCTAssertEqual(ChatToolPlacement(messages: [a, b, unlinked]).unanswered, ["1": [send]])
+        let linked = ChatToolPlacement(messages: [
+            a, b, unlinked,
+            .init(id: "4", sessionID: "7", channel: .voice, role: .jarvis, tools: [], replyToTurnID: "1"),
+            .init(id: "5", sessionID: "7", channel: .voice, role: .jarvis, tools: [], replyToTurnID: "2")
+        ])
+        XCTAssertEqual(linked.replies, ["4": [send]])
+        XCTAssertTrue(linked.unanswered.isEmpty)
+    }
+
+    func testStoppedSendStaysOnItsRequestWhenAnotherDeviceAnswersAndSteers() {
+        let send = ChatHistoryToolCall(id: "1", tool: "mail_send", outcome: .ok, taskId: nil, artifactId: nil)
+        let lookup = ChatHistoryToolCall(id: "2", tool: "calendar_list_events", outcome: .ok, taskId: nil, artifactId: nil)
+        let placement = ChatToolPlacement(messages: [
+            .init(id: "100", sessionID: "7", channel: .chat, role: .dan, tools: [send]),
+            .init(id: "101", sessionID: "7", channel: .chat, role: .dan, tools: []),
+            .init(id: "102", sessionID: "7", channel: .chat, role: .jarvis, tools: [], replyToTurnID: "101"),
+            .init(id: "proactive", sessionID: "7", channel: .chat, role: .jarvis, tools: []),
+            .init(id: "103", sessionID: "7", channel: .chat, role: .dan, tools: [lookup], sourceTurnID: "103"),
+            .init(id: "104", sessionID: "7", channel: .chat, role: .jarvis, tools: [], interrupted: true),
+            .init(id: "105", sessionID: "7", channel: .chat, role: .dan, tools: [], sourceTurnID: "103"),
+            .init(id: "106", sessionID: "7", channel: .chat, role: .jarvis, tools: [], replyToTurnID: "103")
+        ])
+        XCTAssertEqual(placement.unanswered, ["100": [send]])
+        XCTAssertEqual(placement.replies, ["106": [lookup]])
+    }
+
+    func testReloadedHistoryKeepsTheVoiceCalendarOutcomeOnItsSavedAnswer() throws {
+        // GET /conversation/history after hang-up: labelled speech has no owner, the saved answer names its request.
+        let data = Data("""
+        {"nextCursor":null,"messages":[
+         {"id":"1","sessionId":"7","channel":"voice","language":"en","role":"dan","text":"Book both","model":null,
+          "interrupted":false,"voiceMinutes":null,"at":"2026-12-26T10:00:00Z","attachments":[],
+          "toolCalls":[{"id":"9","tool":"calendar_create_events","outcome":"error","taskId":null,
+                        "status":"partial","outcomeUnknown":true}]},
+         {"id":"2","sessionId":"7","channel":"voice","language":"en","role":"jarvis","model":null,
+          "text":"Voice transcript (unverified) · Both are booked","provenance":"live_transcript",
+          "interrupted":false,"voiceMinutes":null,"at":"2026-12-26T10:00:01Z","attachments":[],"toolCalls":[]},
+         {"id":"3","sessionId":"7","channel":"voice","language":"en","role":"jarvis","text":"One is booked.",
+          "model":"pi","replyToTurnId":"1","interrupted":false,"voiceMinutes":null,"at":"2026-12-26T10:00:02Z",
+          "attachments":[],"toolCalls":[]}]}
+        """.utf8)
+        let page = try JSONDecoder().decode(ChatHistoryPage.self, from: data)
+        let placement = ChatToolPlacement(messages: page.messages.map {
+            .init(id: $0.id, sessionID: $0.sessionId, channel: $0.channel, role: $0.role, tools: $0.toolCalls,
+                  interrupted: $0.interrupted, sourceTurnID: $0.sourceTurnId, replyToTurnID: $0.replyToTurnId)
+        })
+        XCTAssertEqual(Array(placement.replies.keys), ["3"])
+        XCTAssertTrue(placement.unanswered.isEmpty)
+        XCTAssertEqual(ChatToolActivityGroup.grouping(placement.replies["3"] ?? []).map(\.status), [.partialUnknown])
     }
 
     func testGroupStatusKeepsRunningAndFailureVisibleAmongCompletedChildren() {

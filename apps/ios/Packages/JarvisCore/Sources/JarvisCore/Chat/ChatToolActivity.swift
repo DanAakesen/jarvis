@@ -6,13 +6,26 @@ public struct ChatToolActivity: Decodable, Equatable, Sendable, Identifiable {
     public let messageId: String
     public let toolName: String
     public let outcome: ChatToolOutcome?
+    public private(set) var outcomeUnknown: Bool
+    public private(set) var status: String?
+
+    /// A replay can add receipt evidence but must never erase it or restart a finished call.
+    public func merging(_ event: Self) -> Self {
+        guard id == event.id, messageId == event.messageId, toolName == event.toolName else { return self }
+        guard outcome != nil else { return event }
+        guard event.outcome != nil else { return self }
+        var merged = self
+        merged.outcomeUnknown = outcomeUnknown || event.outcomeUnknown
+        if status == nil || event.status == "partial" { merged.status = event.status }
+        return merged
+    }
     public let source: String
     public var id: String { activityId }
     public var changesPersonalMemory: Bool {
         outcome == .ok && ["memory_remember", "memory_correct", "memory_forget"].contains(toolName)
     }
 
-    private enum CodingKeys: String, CodingKey { case type, source, activityId, messageId, toolName, outcome }
+    private enum CodingKeys: String, CodingKey { case type, source, activityId, messageId, toolName, outcome, outcomeUnknown, status }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -22,6 +35,8 @@ public struct ChatToolActivity: Decodable, Equatable, Sendable, Identifiable {
         messageId = try values.decode(String.self, forKey: .messageId)
         toolName = try values.decode(String.self, forKey: .toolName)
         outcome = try values.decodeIfPresent(ChatToolOutcome.self, forKey: .outcome)
+        outcomeUnknown = (try? values.decode(Bool.self, forKey: .outcomeUnknown)) == true
+        status = try? values.decode(String.self, forKey: .status)
         self.source = source
         guard ["chat", "voice"].contains(source),
               ["tool-call-started", "tool-call-finished"].contains(type),

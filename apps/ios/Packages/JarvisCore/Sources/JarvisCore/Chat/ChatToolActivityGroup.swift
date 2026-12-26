@@ -7,8 +7,8 @@ public struct ChatToolActivityGroup: Equatable, Sendable, Identifiable {
         public let id: String
         public let toolName: String
         public let outcome: ChatToolOutcome?
+        public let status: ChatToolStatus
         public var kind: ChatToolKind { ChatToolKind(toolName: toolName) }
-        public var status: ChatToolStatus { ChatToolStatus(outcome: outcome) }
     }
 
     public var id: String { calls[0].id }
@@ -16,19 +16,22 @@ public struct ChatToolActivityGroup: Equatable, Sendable, Identifiable {
     public private(set) var calls: [Call]
     public var kind: ChatToolKind { ChatToolKind(toolName: toolName) }
 
-    /// Running while any child runs; otherwise failure outranks refusal, and success needs every child to succeed.
+    /// Keep a partial or unconfirmed result visible even alongside definite failures.
     public var status: ChatToolStatus {
-        let statuses = calls.map { ChatToolStatus(outcome: $0.outcome) }
-        for status in [ChatToolStatus.running, .failed, .refused] where statuses.contains(status) { return status }
+        let statuses = calls.map(\.status)
+        if statuses.contains(.running) { return .running }
+        for status in [ChatToolStatus.partialUnknown, .partial, .unconfirmed, .failed, .refused] where statuses.contains(status) { return status }
         return .succeeded
     }
 
     public static func grouping(_ activity: [ChatToolActivity]) -> [Self] {
-        group(activity.map { Call(id: $0.id, toolName: $0.toolName, outcome: $0.outcome) })
+        group(activity.map { Call(id: $0.id, toolName: $0.toolName, outcome: $0.outcome,
+                                  status: .init(outcome: $0.outcome, outcomeUnknown: $0.outcomeUnknown, status: $0.status)) })
     }
 
     public static func grouping(_ history: [ChatHistoryToolCall]) -> [Self] {
-        group(history.map { Call(id: $0.id, toolName: $0.tool, outcome: $0.outcome) })
+        group(history.map { Call(id: $0.id, toolName: $0.tool, outcome: $0.outcome,
+                                 status: .init(outcome: $0.outcome, outcomeUnknown: $0.outcomeUnknown == true, status: $0.status)) })
     }
 
     private static func group(_ events: [Call]) -> [Self] {
@@ -37,7 +40,14 @@ public struct ChatToolActivityGroup: Equatable, Sendable, Identifiable {
         for event in events {
             if let index = indices[event.id] {
                 // A replayed start must not turn a completed call back into Running.
-                if calls[index].outcome == nil || event.outcome != nil { calls[index] = event }
+                let previous = calls[index].status
+                if (previous == .partial && event.status == .unconfirmed) ||
+                    (previous == .unconfirmed && event.status == .partial) {
+                    calls[index] = Call(id: event.id, toolName: event.toolName, outcome: event.outcome, status: .partialUnknown)
+                } else if previous == .running || event.status == .partialUnknown ||
+                            (previous != .partialUnknown && (event.status == .partial || event.status == .unconfirmed)) {
+                    calls[index] = event
+                }
             } else {
                 indices[event.id] = calls.count
                 calls.append(event)

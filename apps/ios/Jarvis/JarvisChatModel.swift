@@ -11,6 +11,8 @@ struct JarvisChatRow: Identifiable, Equatable {
     var text: String
     let at: String
     let order: ChatTranscript.Order
+    var sourceTurnID: String?
+    var replyToTurnID: String?
     var interrupted: Bool
     var toolCalls: [ChatHistoryToolCall]
     let attachments: [ChatHistoryAttachment]
@@ -28,6 +30,8 @@ struct JarvisChatRow: Identifiable, Equatable {
         text = message.text
         at = message.at
         order = .init(id: message.id, at: message.at)
+        sourceTurnID = message.sourceTurnId
+        replyToTurnID = message.replyToTurnId
         interrupted = message.interrupted
         toolCalls = message.toolCalls
         attachments = message.attachments.filter { !Self.isLiveFrame($0) }
@@ -64,6 +68,8 @@ struct JarvisChatRow: Identifiable, Equatable {
         text = message.text
         at = message.at
         order = .init(id: message.id, at: message.at)
+        sourceTurnID = message.sourceTurnId
+        replyToTurnID = message.replyToTurnId
         interrupted = false
         toolCalls = []
         self.attachments = attachments
@@ -4084,7 +4090,7 @@ final class JarvisChatModel: ObservableObject {
 
     private func recordToolActivity(_ tool: ChatToolActivity) {
         if let index = toolActivities.firstIndex(where: { $0.id == tool.id }) {
-            if toolActivities[index].outcome == nil || tool.outcome != nil { toolActivities[index] = tool }
+            toolActivities[index] = toolActivities[index].merging(tool)
         } else {
             toolActivities.append(tool)
             if toolActivities.count > 128 { toolActivities.removeFirst() }
@@ -4339,10 +4345,18 @@ final class JarvisChatModel: ObservableObject {
         if remaining.count != messages.count { setMessages(remaining) }
     }
 
-    private func setMessages(_ values: [JarvisChatRow], latestChanged: Bool = true) {
+    private func setMessages(_ rows: [JarvisChatRow], latestChanged: Bool = true) {
+        let previous = Dictionary(messages.map { ($0.id, $0.toolCalls) }, uniquingKeysWith: +)
+        let live = Dictionary(grouping: toolActivities, by: \.messageId)
+        let values = rows.map { row in
+            var value = row
+            value.toolCalls = ChatToolPlacement.reconciled(row.toolCalls, previous: previous[row.id] ?? [], live: live[row.id] ?? [])
+            return value
+        }
         let placement = ChatToolPlacement(messages: values.map {
             .init(id: $0.id, sessionID: $0.sessionID, channel: $0.channel, role: $0.role,
-                  tools: $0.toolCalls, interrupted: $0.interrupted)
+                  tools: $0.toolCalls, interrupted: $0.interrupted,
+                  sourceTurnID: $0.sourceTurnID, replyToTurnID: $0.replyToTurnID)
         })
         renderedRows = values.map { message in
             RenderedChatRow(message: message, replyTools: placement.replies[message.id] ?? [],
