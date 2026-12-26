@@ -1,6 +1,6 @@
 import { selectedContent, sendSelected, staleMail } from './mail-selection.js';
 import { saveDraft } from './mail-drafts.js';
-import { byStart, calendarFailure, calendarPattern, ICloudCalendar } from '../icloud/calendar.js';
+import { byStart, calendarFailure, calendarPattern, ICloudCalendar, supportsSeries } from '../icloud/calendar.js';
 import { isCloud, isCloudEvent } from '../icloud/caldav.js';
 import { CalendarError } from '../icloud/credentials.js';
 import { calendarLocalTime, localDateTimeUtc, validDateParts } from '../calendar-time.js';
@@ -3231,7 +3231,9 @@ export function createGoogleModule(
           const needsPrimaryCheck = Boolean(mirror.email && ids.some((id) => id !== undefined && !isCloud(id) && id !== 'primary'));
           const [primaryCalendarId, results] = await Promise.all([
             needsPrimaryCheck ? primaryCalendar.resolve() : Promise.resolve(undefined),
-            Promise.allSettled(ids.map((id) => isCloud(id) ? cloud.range(id!, { from, to, query: request.query.q })
+            Promise.allSettled(ids.map((id) => isCloud(id) ? cloud.range(id!, {
+              from, to, query: request.query.q, seriesCapable: supportsSeries(request.headers),
+            })
               : pagedCalendarEvents(google, from, to, 200, controller.signal, request.query.q, id))),
           ]);
           if (results.every((result) => result.status === 'rejected')) throw results[0]!.reason;
@@ -3296,7 +3298,7 @@ export function createGoogleModule(
         try {
           if (isCloud(request.query.calendarId) || isCloudEvent(request.params.id)) {
             reply.header('Cache-Control', 'private, no-store');
-            try { return await cloud.detail(request.query.calendarId, request.params.id); }
+            try { return await cloud.detail(request.query.calendarId, request.params.id, undefined, supportsSeries(request.headers)); }
             catch (error) { return calendarFailure(error, reply); }
           }
           const mirror = await mirrorSettingsFor(request);

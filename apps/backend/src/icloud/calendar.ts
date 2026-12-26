@@ -1,16 +1,27 @@
+import { createHash } from 'node:crypto';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { CalendarProvider } from '../proactive/sources/calendar-reader.js';
 import type { Appointment } from '../google/calendar-edit-routes.js';
 import { CalDav, cloudCalendarPattern, eventParts, resourceParts, strongTag, unavailable, type Collection } from './caldav.js';
 import { CalendarError, type ConnectionState, type ICloudCredentials } from './credentials.js';
 import { checkWritable, readEvents, serialize } from './events.js';
+import { editOccurrence, editSeries, recurringSeries, repeats, splitSeries } from './series.js';
+import { eventBlocks } from './ics.js';
 
 export const calendarPattern = (google: string) => `(?!icloud_)(?:${google})|^${cloudCalendarPattern}$`;
 const disconnected = () => new CalendarError(409, 'Connect iCloud Calendar first.', 'not_connected');
 
+// Either write may already have landed. A retry must use the same draft and original revision.
+class PartlyChangedSeries extends CalendarError {
+  constructor() {
+    super(503, 'The series may be partly changed. Retry the same edit or check Apple Calendar.');
+  }
+}
+
 export function calendarFailure(error: unknown, reply: FastifyReply) {
   const safe = error instanceof CalendarError ? error : unavailable();
-  return reply.code(safe.status).send({ error: safe.message });
+  const code = safe instanceof PartlyChangedSeries ? { code: 'series_partly_changed' } : {};
+  return reply.code(safe.status).send({ error: safe.message, ...code });
 }
 
 const discoveryTtl = 15 * 60_000;
@@ -20,10 +31,56 @@ const personalOverfetchMs = 26 * 3_600_000;
 type Session = { client: CalDav; calendars: Collection[] };
 type Rejection = { client: CalDav; error: CalendarError };
 type Access = 'owner' | 'write' | 'personal';
-type Window = { from: Date; to: Date; query?: string | undefined };
+type Window = { from: Date; to: Date; query?: string | undefined; seriesCapable?: boolean };
 type Page = { events: Record<string, unknown>[]; truncated: boolean; incomplete: boolean; accessRole?: string };
 type Stage = 'discovery' | 'query' | 'read' | 'write';
 type Change = Appointment & { scope?: 'following' };
+
+// An existing client cannot distinguish a moved split from a deleted event.
+export const supportsSeries = (headers: Record<string, unknown>) => headers['x-jarvis-icloud-series'] === '1';
+
+// Compare complete calendars without depending on property order, line folding or generated
+// timestamps. Keep each property's component boundary, including overrides and time zones.
+function contents(text: string) {
+  const stack: string[][] = [[]];
+  for (const line of unfolded(text).split('\n')) {
+    if (!line || /^(?:DTSTAMP|LAST-MODIFIED):/iu.test(line)) continue;
+    if (/^BEGIN:/iu.test(line)) stack.push([]);
+    if (/^END:/iu.test(line) && stack.length > 1) {
+      const component = stack.pop()!;
+      stack.at(-1)!.push(digest([...component.sort(), line]));
+    } else stack.at(-1)!.push(line);
+  }
+  return JSON.stringify(stack);
+}
+
+const unfolded = (text: string) => text.replace(/\r?\n[ \t]/gu, '').replace(/\r\n/gu, '\n');
+const digest = (fields: unknown[]) => createHash('sha256').update(JSON.stringify(fields)).digest('hex').slice(0, 32);
+
+function splitIdentity(url: URL, calendarId: string, occurrence: string, tag: string, input: Change) {
+  // All cuts of the same original revision contend for ONE If-None-Match: * resource.
+  // This is the cross-worker claim, including after a lost reply or process restart.
+  const slot = digest(['jarvis-series-split', calendarId, url.pathname, tag]);
+  const fields = Object.keys(input).sort().map(key => [key, input[key as keyof Change]]);
+  // The standard UID survives a server dropping X-properties. Bind the request and both
+  // halves into it, using the slot alone as the placeholder in the digest's own input.
+  const uid = (before: string, after: string) =>
+    slot + '-' + digest([slot, occurrence, fields, contents(before), contents(after)]);
+  return {
+    slot, url: new URL(slot + '.ics', url),
+    mark(before: string, after: string) {
+      const value = uid(before, after);
+      return after.replace(/^UID:[^\r\n]+/gmu, line => line === 'UID:' + slot ? 'UID:' + value : line);
+    },
+    confirms(before: string, after: string) {
+      const text = unfolded(after);
+      const ids = [...text.matchAll(/^UID:([^\n]+)$/gimu)];
+      if (!ids.length || ids.length !== eventBlocks(text).length) return false;
+      const expected = uid(before, text.replace(/^UID:[^\n]+$/gimu, 'UID:' + slot));
+      return ids.every(match => match[1] === expected);
+    },
+  };
+}
 
 // Discovery can be shared with the app, but waiting on it cannot hold up a wake or Voice.
 async function bounded<T>(deadline: AbortSignal, work: () => Promise<T>) {
@@ -216,7 +273,7 @@ export class ICloudCalendar implements CalendarProvider {
     for (const resource of resources) {
       if (signal.aborted) { incomplete = true; break; }
       if (!resource) { incomplete = true; continue; }
-      try { events.push(...readEvents(resource, calendar, this.timeZone, window, undefined, personal ? client : undefined)); }
+      try { events.push(...readEvents(resource, calendar, this.timeZone, window, undefined, personal ? client : undefined, window.seriesCapable)); }
       catch { incomplete = true; }
       if (events.length > 2000) { incomplete = true; break; }
     }
@@ -234,43 +291,129 @@ export class ICloudCalendar implements CalendarProvider {
     return parts;
   }
 
-  async detail(calendarId: string | undefined, id: string, signal = AbortSignal.timeout(4500)) {
+  async detail(calendarId: string | undefined, id: string, signal = AbortSignal.timeout(4500), seriesCapable = false) {
     const { calendarId: key, occurrence, file } = this.target(calendarId, id);
     const [event] = await this.withCalendar(key, 'owner', signal, (client, calendar) => this.observe('read', async () => {
       const resource = await client.get(new URL(file + '.ics', calendar.url), signal);
-      return readEvents({ ...resource, file }, calendar, this.timeZone, undefined, occurrence);
+      return readEvents({ ...resource, file }, calendar, this.timeZone, undefined, occurrence, undefined, seriesCapable);
     }));
     if (!event) throw new CalendarError(404, 'iCloud event not found.');
     const { timeZone, ...detail } = event;
     return { event: detail, timeZone };
   }
 
-  async write(calendarId: string | undefined, id: string, input: Change | undefined, tag?: string, following = false) {
+  async write(calendarId: string | undefined, id: string, input: Change | undefined, tag?: string, following = false,
+    seriesCapable = false) {
     const signal = AbortSignal.timeout(9000);
     const { calendarId: key, occurrence, file } = this.target(calendarId, id);
     return this.withCalendar(key, 'write', signal, (client, calendar) =>
-      this.writeEvent(client, calendar, file, occurrence, input, tag, following, signal));
+      this.writeEvent(client, calendar, file, occurrence, input, tag, following, signal, seriesCapable));
   }
 
   private async writeEvent(client: CalDav, calendar: Collection, file: string, occurrence: string | undefined,
-    input: Change | undefined, tag: string | undefined, following: boolean, signal: AbortSignal) {
+    input: Change | undefined, tag: string | undefined, following: boolean, signal: AbortSignal, seriesCapable: boolean) {
     const url = new URL(file + '.ics', calendar.url);
     if (calendar.readOnly) throw new CalendarError(403, 'This iCloud calendar is read-only.');
-    if (following || occurrence || input?.scope || input?.recurrence !== undefined) {
-      throw new CalendarError(400, 'Repeating iCloud events are read-only, including this and later occurrences.');
-    }
     if (input?.workMirror !== undefined || input?.noteId !== undefined || input?.reminders !== undefined) {
       throw new CalendarError(400, 'iCloud does not support work mirroring, note links or reminder changes here.');
     }
-    const existing = tag === undefined ? undefined : await this.observe('read', async () => {
-      const current = await client.get(url, signal);
-      if (!strongTag.test(tag) || tag !== current.etag) throw new CalendarError(409, 'Refresh the calendar to see the current event.');
-      return checkWritable(current.text);
+    if (tag === undefined) {
+      if (!input || following || occurrence || input.scope || input.recurrence !== undefined) {
+        throw new CalendarError(400, 'Jarvis can’t create repeating iCloud events yet.');
+      }
+      return this.observe('write', () =>
+        client.write(url, serialize(input, file, this.now(), this.timeZone), undefined, signal));
+    }
+    const current = await this.observe('read', () => client.get(url, signal));
+    const identity = seriesCapable && occurrence && input?.scope === 'following'
+      ? splitIdentity(url, calendar.id, occurrence, tag, input) : undefined;
+    if (!strongTag.test(tag) || tag !== current.etag) {
+      if (identity && strongTag.test(tag) && strongTag.test(current.etag ?? '')) {
+        const copy = await this.readReplacement(client, identity.url, signal);
+        if (copy && identity.confirms(current.text, copy.text)) return;
+      }
+      throw new CalendarError(409, 'Refresh the calendar to see the current event.');
+    }
+    await this.observe('write', async () => {
+      if (!repeats(current.text)) {
+        if (following || occurrence || input?.scope) {
+          throw new CalendarError(400, 'This iCloud event doesn’t repeat. Refresh the calendar.');
+        }
+        if (input?.recurrence !== undefined) {
+          throw new CalendarError(400, 'Jarvis can’t turn a single iCloud event into a repeating one yet.');
+        }
+        const existing = checkWritable(current.text);
+        return client.write(url, input && serialize(input, file, this.now(), this.timeZone, existing), tag, signal);
+      }
+      if (!input) {
+        throw new CalendarError(400, 'Repeating iCloud events can’t be deleted in Jarvis. Delete them in Apple Calendar.');
+      }
+      if (!seriesCapable) throw new CalendarError(400, 'Update Jarvis to edit repeating iCloud events.');
+      const series = recurringSeries(current.text);
+      if (!series) {
+        throw new CalendarError(400, 'This repeating event can’t be edited safely in Jarvis. Edit it in Apple Calendar.');
+      }
+      // The master ID means every date. An occurrence ID never widens beyond the scope the owner sent.
+      if (occurrence === undefined) {
+        if (input.scope) throw new CalendarError(400, 'Choose the date where the change should start.');
+        return client.write(url, editSeries(series, input, this.now(), this.timeZone), tag, signal);
+      }
+      if (input.scope !== 'following') {
+        return client.write(url, editOccurrence(series, occurrence, input, this.now(), this.timeZone), tag, signal);
+      }
+      if (!identity) throw new CalendarError(400, 'Choose the date where the change should start.');
+      const split = splitSeries(series, occurrence, input, this.now(), this.timeZone, identity.slot);
+      if (split.next === undefined) return client.write(url, split.text, tag, signal);
+      await this.writeSplit(client, { url, text: split.text, tag },
+        { url: identity.url, text: identity.mark(split.text, split.next) }, signal);
     });
-    await this.observe('write', () => {
-      const text = input && serialize(input, file, this.now(), this.timeZone, existing);
-      return client.write(url, text, tag, signal);
-    });
+  }
+
+  private async readReplacement(client: CalDav, url: URL, signal: AbortSignal) {
+    try {
+      const copy = await client.get(url, signal);
+      if (!strongTag.test(copy.etag ?? '')) throw new PartlyChangedSeries();
+      return copy;
+    } catch (error) {
+      if (error instanceof CalendarError && error.status === 404) return undefined;
+      throw new PartlyChangedSeries();
+    }
+  }
+
+  // Never compensate with DELETE. Even a matching preimage can change between GET and DELETE,
+  // e.g. a concurrent retry may have just shortened the original. Resume from the fixed UID.
+  private async writeSplit(client: CalDav, old: { url: URL; text: string; tag: string },
+    next: { url: URL; text: string }, signal: AbortSignal) {
+    let copy = await this.readReplacement(client, next.url, signal);
+    if (!copy) {
+      let failed: unknown;
+      try { await client.write(next.url, next.text, undefined, signal); }
+      catch (error) {
+        if (error instanceof CalendarError && [401, 403].includes(error.appleStatus ?? 0)) throw error;
+        failed = error;
+      }
+      copy = await this.readReplacement(client, next.url, AbortSignal.timeout(4000));
+      if (!copy) {
+        if (failed instanceof CalendarError && failed.appleStatus) throw failed;
+        throw new PartlyChangedSeries();
+      }
+      if (contents(copy.text) !== contents(next.text) && !(failed instanceof CalendarError && failed.status === 409)) {
+        throw new PartlyChangedSeries();
+      }
+    }
+    if (contents(copy.text) !== contents(next.text)) {
+      throw new CalendarError(409, 'The following events differ. Check the series in Apple Calendar.');
+    }
+    try { await client.write(old.url, old.text, old.tag, signal); }
+    catch {
+      const check = AbortSignal.timeout(4000);
+      const earlier = await client.get(old.url, check).catch(() => undefined);
+      if (earlier && strongTag.test(earlier.etag ?? '') && contents(earlier.text) === contents(old.text)) {
+        const later = await this.readReplacement(client, next.url, check);
+        if (later && later.etag === copy.etag && contents(later.text) === contents(next.text)) return;
+      }
+      throw new PartlyChangedSeries();
+    }
   }
 }
 

@@ -1,4 +1,4 @@
-import { calendarFailure, calendarPattern, type ICloudCalendar } from '../icloud/calendar.js';
+import { calendarFailure, calendarPattern, supportsSeries, type ICloudCalendar } from '../icloud/calendar.js';
 import { eventKey, isCloud, isCloudEvent } from '../icloud/caldav.js';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { safeErrorFields } from '../logging.js';
@@ -234,7 +234,11 @@ export function registerCalendarEdits(
     if (!body) return reply.code(400).send({ error: 'Choose a valid event interval.' });
     if (isCloud(request.body.calendarId) || isCloudEvent(request.params.id)) {
       try {
-        await cloud.write(request.body.calendarId, request.params.id, request.body, String(request.headers['if-match']));
+        if (Object.hasOwn(request.query as object, 'scope')) {
+          return reply.code(400).send({ error: 'Send the edit scope in the request body.' });
+        }
+        await cloud.write(request.body.calendarId, request.params.id, request.body, String(request.headers['if-match']),
+          false, supportsSeries(request.headers));
         app.nowEventHub.publish({ type: 'refresh' });
         return reply.code(204).send();
       } catch (error) { return calendarFailure(error, reply); }
