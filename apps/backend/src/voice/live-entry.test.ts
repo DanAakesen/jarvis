@@ -6725,6 +6725,37 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     run.finish('Done.');
   });
 
+  it('refuses a typed turn whose selected Mail access lapsed and keeps the call open', async () => {
+    let server: ReturnType<typeof buildApp> | undefined;
+    const { device, windows, provider } = await startTrialCall({
+      scope: 'windows', windowsApp: { commands: [] },
+      beforeDial: app => { server = app; app.mailService = { google: {} as never }; },
+    });
+    const mailSelection = { accountId: 'account', threadId: 'thread', messageId: 'message', revision: 'r1' };
+    const results = () => device.of('jarvis.live.windows.context.result');
+    const select = async (revision: number) => {
+      device.sendRaw(JSON.stringify({
+        type: 'jarvis.live.windows.context', revision, windowsOrigin: windows!.context.windowsOrigin, mailSelection,
+      }));
+      await device.waitFor(() => results().length === revision - 1, 'Mail update');
+      return results().at(-1)?.applied;
+    };
+    expect(await select(2)).toBe(true);
+    const lapsed = vi.spyOn(server!.workspaceCommands, 'resolveWindowsContextUpdate').mockReturnValue(undefined);
+    // A normal composer Send names no Mail; the host keeps the selection on it.
+    device.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: 'Read this email.' }));
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'the refused Mail turn');
+    expect(device.of('jarvis.live.work.finished')[0]).toMatchObject({ callId: 'typed_1', outcome: 'failed' });
+    expect(device.closedWith()).toBeUndefined();
+    expect(provider.runs).toHaveLength(0);
+    lapsed.mockRestore();
+    expect(await select(3)).toBe(true);
+    device.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(2), text: 'Read it now.' }));
+    await until(() => provider.runs.length === 1, 'the reselected Mail turn');
+    expect(windowsOriginForMessage(ownerId, provider.runs[0]!.messageId)?.mail?.selection).toEqual(mailSelection);
+    provider.runs[0]!.finish('Done.');
+  });
+
   it.each(['End', 'hangup'])('keeps the sentence Dan is still saying as one message when %s comes after a quiet spell', async how => {
     const { service, store, device, sessionId, clock } = await startTrialCall();
     const say = (side: 'input' | 'output', delta: string, start_ms: number, end_ms: number) =>

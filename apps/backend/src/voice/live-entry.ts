@@ -730,11 +730,12 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         },
       };
     };
-    // A typed press can name the current selection, never install or replace it.
+    // A typed press can name the current selection, never install or replace it. Lapsed access does not end the call here:
+    // the turn keeps its snapshot and `tool-execution` refuses it.
     const bindsMail = (value: unknown) => {
       const parsed = mailSelectionSchema.safeParse(value);
       const selected = mail?.selection;
-      return parsed.success && selected && mail?.active() &&
+      return parsed.success && selected &&
         parsed.data.accountId === selected.accountId && parsed.data.threadId === selected.threadId &&
         parsed.data.messageId === selected.messageId && parsed.data.revision === selected.revision;
     };
