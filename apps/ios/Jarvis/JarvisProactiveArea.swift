@@ -22,7 +22,8 @@ struct JarvisProactiveArea: View {
     let onRetryConfiguration: () -> Void
     /// Turns a finding into a task through the Notes client; the backend has no proactive route for it.
     let addTask: (JarvisProactiveItem) async throws -> Void
-    var onOpenChat: () -> Void = {}
+    /// Called as Talk in chat starts; the closure it returns opens Chat once the selection succeeded.
+    var beginTalkInChat: () -> () -> Void = { {} }
     var onDiscussOutreach: (JarvisOutreachRecord) -> Void = { _ in }
     /// Opens a vault note in Notes by its path.
     var onOpenNote: (String) -> Void = { _ in }
@@ -1371,9 +1372,10 @@ struct JarvisProactiveArea: View {
         openingChatID = item.id
         actionFailure = nil
         defer { openingChatID = nil }
+        let openChat = beginTalkInChat()
         do {
             try await client.openConversation(id: item.id)
-            onOpenChat()
+            openChat()
         } catch {
             actionFailure = text(.proactiveChatFailed)
         }

@@ -698,7 +698,7 @@ struct ContentView: View {
                 language: language,
                 onRetryConfiguration: { remakeInsightsClients() },
                 addTask: { item in try await addProactiveTask(item) },
-                onOpenChat: { navigate(to: .chat) },
+                beginTalkInChat: { beginInboxSelection() },
                 onDiscussOutreach: { record in
                     if let messageID = record.messageId {
                         openPIMessage(messageID, outreachID: record.id)
@@ -788,11 +788,11 @@ struct ContentView: View {
             openProactiveNotification(itemID: itemID)
         case .reply(let replyTarget):
             openingProactiveItemID = nil
-            proactiveOpenError = nil
             if replyTarget.isProactive {
                 openPIMessage(replyTarget.messageID, sessionID: replyTarget.sessionID)
                 return
             }
+            proactiveOpenError = nil
             openingReplyTarget = replyTarget
             replyOpenRevision += 1
             navigate(to: .chat)
@@ -809,30 +809,49 @@ struct ContentView: View {
         alertRequest = request
         openingProactiveItemID = nil
         openingReplyTarget = nil
-        proactiveOpenError = nil
         Task { @MainActor in
             do {
                 guard let proactiveClient else { throw JarvisInsightsError.invalidRequest }
                 let target = try await proactiveClient.selectMessage(id, sessionID: sessionID, outreachID: outreachID)
                 guard epoch == appliedSessionEpoch, alertRequest == request else { return }
                 alertRequest = nil
+                proactiveOpenError = nil
                 openingReplyTarget = target
                 replyOpenRevision += 1
             } catch {
                 guard epoch == appliedSessionEpoch, alertRequest == request else { return }
                 alertRequest = nil
+                let unconfirmed = "Couldn't confirm this alert for Chat and Voice, so a follow-up may refer to an earlier alert. Say which one you mean."
                 if let readable = JarvisReplyNotificationTarget.readableAfterFailedSelection(
                     sessionID: sessionID, messageID: id, error: error
                 ) {
                     // No proactive revision: it would supersede the reply that is being opened.
                     openingReplyTarget = readable
                     replyOpenRevision += 1
-                    proactiveOpenError = "Couldn't confirm this alert for Chat and Voice, so a follow-up may refer to an earlier alert. Say which one you mean."
+                    proactiveOpenError = unconfirmed
                 } else {
-                    proactiveOpenError = "This alert changed or is unavailable. Its context was not loaded. Reopen it to try again."
+                    proactiveOpenError = JarvisReplyNotificationTarget.isPassingSelectionFailure(error)
+                        ? unconfirmed
+                        : "This alert changed or is unavailable. Its context was not loaded. Reopen it to try again."
                     proactiveOpenRevision += 1
                 }
             }
+            navigate(to: .chat)
+        }
+    }
+
+    /// Inbox's Talk in chat selects on the server itself. The returned closure runs on its success and takes over only
+    /// if Dan stayed and nothing newer was opened.
+    private func beginInboxSelection() -> () -> Void {
+        let request = UUID()
+        let epoch = sessionEpoch
+        alertRequest = request
+        openingProactiveItemID = nil
+        return {
+            guard epoch == appliedSessionEpoch, alertRequest == request else { return }
+            alertRequest = nil
+            proactiveOpenError = nil
+            openingReplyTarget = nil
             navigate(to: .chat)
         }
     }
@@ -842,7 +861,6 @@ struct ContentView: View {
         alertRequest = nil
         openingProactiveItemID = id
         openingReplyTarget = nil
-        proactiveOpenError = nil
         let epoch = sessionEpoch
         Task { @MainActor in
             do {
@@ -950,7 +968,11 @@ struct ContentView: View {
     }
 
     private func prepareNavigation(to destination: JarvisDestination, from previous: JarvisDestination) {
-        if previous != destination { alertRequest = nil }
+        // Leaving a screen drops its pending alert opens, so a late answer neither moves Dan nor changes the notice.
+        if previous != destination {
+            alertRequest = nil
+            openingProactiveItemID = nil
+        }
         if previous == .notes && destination != .notes {
             notesSelectedTab = .notes
             pendingNotePath = nil

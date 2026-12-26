@@ -22,18 +22,21 @@ public struct JarvisReplyNotificationTarget: Codable, Equatable, Sendable {
         self.messageID = messageID
     }
 
+    /// A selection that failed for a passing reason may or may not be saved. A refusal or a changed message is not one.
+    public static func isPassingSelectionFailure(_ error: any Error) -> Bool {
+        switch error as? JarvisClientError {
+        case .networkFailure, .timedOut, .serviceUnavailable, .rateLimited, .httpStatus(500...599): true
+        default: false
+        }
+    }
+
     /// A tapped alert whose selection failed for a passing reason can still show its saved message from History.
-    /// The result is an ordinary reply target, so it selects nothing. A refusal or a changed message gets none.
+    /// The result is an ordinary reply target, so it selects nothing. Without its conversation there is none.
     public static func readableAfterFailedSelection(
         sessionID: String?, messageID: String, error: any Error
     ) -> Self? {
-        guard let sessionID, let failure = error as? JarvisClientError else { return nil }
-        switch failure {
-        case .networkFailure, .timedOut, .serviceUnavailable, .rateLimited, .httpStatus(500...599):
-            return Self(sessionID: sessionID, messageID: messageID)
-        default:
-            return nil
-        }
+        guard let sessionID, isPassingSelectionFailure(error) else { return nil }
+        return Self(sessionID: sessionID, messageID: messageID)
     }
 
     public func encode(to encoder: Encoder) throws {
