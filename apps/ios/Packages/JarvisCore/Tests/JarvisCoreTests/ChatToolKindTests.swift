@@ -66,6 +66,29 @@ final class ChatToolKindTests: XCTestCase {
         }
     }
 
+    func testHeadingKeepsUncertaintyWhenSeparateCallsArePartialAndUnconfirmed() throws {
+        let partial = #""outcome":"error","status":"partial""#
+        let unconfirmed = #""outcome":"error","outcomeUnknown":true"#
+        for (order, rows) in [([partial, unconfirmed], [ChatToolStatus.partial, .unconfirmed]),
+                              ([unconfirmed, partial], [.unconfirmed, .partial])] {
+            let live = try order.enumerated().map { index, details in
+                try JSONDecoder().decode(ChatToolActivity.self, from: Data("""
+                {"type":"tool-call-finished","source":"voice","messageId":"100","toolName":"calendar_create_events",
+                 "activityId":"00000000-0000-4000-8000-00000000010\(index)",\(details)}
+                """.utf8))
+            }
+            let reloaded = try order.enumerated().map { index, details in
+                try JSONDecoder().decode(ChatHistoryToolCall.self, from: Data("""
+                {"id":"\(index)","tool":"calendar_create_events","taskId":null,\(details)}
+                """.utf8))
+            }
+            for groups in [ChatToolActivityGroup.grouping(live), ChatToolActivityGroup.grouping(reloaded)] {
+                XCTAssertEqual(groups.map(\.status), [.partialUnknown])
+                XCTAssertEqual(groups.first?.calls.map(\.status), rows)
+            }
+        }
+    }
+
     func testReceiptsKeepStrongerEvidenceAcrossDuplicateFinishesAndStoredIDs() throws {
         func finish(_ suffix: Int, unknown: Bool) throws -> ChatToolActivity {
             let data = Data("""

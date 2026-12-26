@@ -20,6 +20,8 @@ public struct ChatToolActivityGroup: Equatable, Sendable, Identifiable {
     public var status: ChatToolStatus {
         let statuses = calls.map(\.status)
         if statuses.contains(.running) { return .running }
+        // Separate calls can supply each half of "Partially completed · Some unconfirmed".
+        if statuses.contains(.partial) && statuses.contains(.unconfirmed) { return .partialUnknown }
         for status in [ChatToolStatus.partialUnknown, .partial, .unconfirmed, .failed, .refused] where statuses.contains(status) { return status }
         return .succeeded
     }
