@@ -9,7 +9,6 @@ import { SearchPane, type Detail } from "../chat/SearchPane";
 import type { PaneSize } from "../chat/PaneResizer";
 import { formatDate, type Library, type Note, type Task } from "../library/useLibrary";
 import { useNoteSearch } from "../library/useNoteSearch";
-import { keepEditing } from "../library/NotesDesktop";
 import { NoteContextMenu, useNoteMenu } from "../library/NoteMenu";
 import { MarkdownText } from "../ui/MarkdownText";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
@@ -254,7 +253,7 @@ export function SearchView({ onDetail, pane, library, reduced, account, navigate
     {host && detail && <SearchPane library={library} origin="Search" source={id => editNote({ id, folder: id.split("/").slice(0, -1).join("/") }, detail.kind === "Task" ? detail : undefined)}
       pane={pane ?? { width, setWidth }} reduced={reduced} host={host} detail={detail}
       back={() => setDetail(detail.kind === "Note" ? detail.parent : undefined)} close={() => setDetail(undefined)}>{null}</SearchPane>}
-    <NoteContextMenu menu={menu} library={library} onEdit={note => { keepEditing(); openNote(note); }}
+    <NoteContextMenu menu={menu} library={library} onOpen={openNote}
       onDeleted={note => { if (selected === (brain?.byPath.get(note.id) ?? note.id)) setSelected(""); if (detail?.kind === "Note" && detail.note.id === note.id) setDetail(undefined); read.refresh(); }} />
   </div>;
 }

@@ -27,6 +27,19 @@ export function validDetail(data:{item:InboxDetail}){
   const item=data?.item;
   return validItem(item)&&typeof item.content==="string"&&typeof item.sha==="string"&&/^[a-f0-9]{40}$/.test(item.sha);
 }
+// Vault tasks use Copenhagen wall time, as in the iPhone suggestion flow.
+export function suggestionDeadline(dueAt:string|null){
+  if(!dueAt)return {due:"",time:""};
+  if(/^\d{4}-\d{2}-\d{2}$/.test(dueAt))return {due:dueAt,time:""};
+  const instant=new Date(dueAt);
+  if(!Number.isFinite(instant.getTime()))return {due:"",time:""};
+  const parts=new Intl.DateTimeFormat("en-GB",{
+    timeZone:"Europe/Copenhagen",year:"numeric",month:"2-digit",day:"2-digit",
+    hour:"2-digit",minute:"2-digit",hourCycle:"h23",
+  }).formatToParts(instant);
+  const {year,month,day,hour,minute}=Object.fromEntries(parts.map(({type,value})=>[type,value]));
+  return {due:year+"-"+month+"-"+day,time:hour+":"+minute};
+}
 export function stamp(value?:string|null){
   if(!value||typeof value!=="string")return "";
   const day=/^\d{4}-\d{2}-\d{2}$/.test(value);

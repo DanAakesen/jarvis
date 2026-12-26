@@ -1,4 +1,6 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
+import { sampleReleases, validReleases, type Releases } from "./factory-data";
+import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { WarningCircle } from "@phosphor-icons/react";
 import { Button } from "../design/Buttons";
 import { Loading, type LoadShape } from "../design/Loading";
@@ -28,6 +30,10 @@ export function useTick(tick:number,refresh:()=>void) {
   const seen=useRef(tick);
   useEffect(()=>{if(seen.current!==tick){seen.current=tick;refresh();}},[tick]);
 }
+export function useProjectReleases(account:string|null, projectId:string) {
+  const valid=useCallback((value:Releases)=>validReleases(value)&&value.project.id===projectId,[projectId]);
+  return useLastAvailable(useWorkspaceRead(account,"factoryReleases",{projectId},sampleReleases,valid));
+}
 export function useFactoryRefresh(refresh:()=>void) {
   const latest=useRef(refresh);
   useEffect(()=>{latest.current=refresh;},[refresh]);
@@ -37,7 +43,15 @@ export function useFactoryRefresh(refresh:()=>void) {
     let pending=0;
     const coalesce=()=>{clearTimeout(pending);pending=window.setTimeout(update,250);};
     window.addEventListener("jarvis-workspace-update",coalesce);
-    window.addEventListener("focus",update);
-    return ()=>{clearTimeout(pending);window.removeEventListener("jarvis-workspace-update",coalesce);clearInterval(timer);window.removeEventListener("focus",update);};
+    window.addEventListener("jarvis-factory-changed",coalesce);
+    window.addEventListener("focus",coalesce);
+    document.addEventListener("visibilitychange",coalesce);
+    return ()=>{
+      clearTimeout(pending);clearInterval(timer);
+      window.removeEventListener("jarvis-workspace-update",coalesce);
+      window.removeEventListener("jarvis-factory-changed",coalesce);
+      window.removeEventListener("focus",coalesce);
+      document.removeEventListener("visibilitychange",coalesce);
+    };
   },[]);
 }

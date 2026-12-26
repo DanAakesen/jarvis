@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { getMailDraft, getMailSelection, onMailContext } from "./assist.ts";
+import { getMailDraft, getMailSelection, onMailContext, type DraftTarget } from "./assist.ts";
 import type { Hub } from "./hub.ts";
 import type { SendEvent } from "./mail-types.ts";
 import { mailRuntime } from "./runtime.ts";
@@ -11,9 +11,9 @@ const hasMail = () => (typeof window === "undefined" ? undefined : window.jarvis
  * A Chat or Voice turn went out with a Mail context. Keeps the account and the saved draft (id and `MailDraft.revision`) of that
  * moment, so a later `mail_send` completion looks for that draft even after Dan opens something else.
  */
-export function mailTurnSubmitted(source: "chat" | "voice") {
-  if (!hasMail() || !getMailSelection()) return;
-  mailRuntime().hub.capture(source, getMailDraft());
+export function mailTurnSubmitted(source: "chat" | "voice", target: DraftTarget | null | undefined = getMailSelection() ? getMailDraft() : undefined) {
+  if (!hasMail() || target === undefined) return;
+  mailRuntime().hub.capture(source, target);
 }
 
 /**

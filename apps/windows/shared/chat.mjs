@@ -174,7 +174,26 @@ export function chatTransition(state, event) {
         }
         return [m.id,m];
       }));
-      for(const m of state.messages) { const stored=byId.get(m.id); byId.set(m.id,stored ? {...m,...stored,historical:m.historical && stored.historical} : m); }
+      for(const m of state.messages) {
+        const stored=byId.get(m.id);
+        if(!stored){ byId.set(m.id,m); continue; }
+        const merged={...m,...stored,historical:m.historical && stored.historical};
+        // A replay from a server without receipt details can arrive after a richer page.
+        if(m.toolCalls?.length && stored.toolCalls?.length){
+          merged.toolCalls=stored.toolCalls.map(call=>{
+            const prior=m.toolCalls.find(old=>old.id===call.id && old.tool===call.tool && old.outcome===call.outcome);
+            if(!prior || prior.activityId && call.activityId && prior.activityId!==call.activityId)return call;
+            return {...call,
+              ...(prior.activityId && !call.activityId ? {activityId:prior.activityId} : {}),
+              ...(prior.itemNames && !call.itemNames ? {itemNames:prior.itemNames} : {}),
+              ...(prior.incomplete ? {incomplete:true} : {}),
+              ...(prior.startedAt !== undefined && call.startedAt === undefined ? {startedAt:prior.startedAt} : {}),
+              ...(prior.endedAt !== undefined && call.endedAt === undefined ? {endedAt:prior.endedAt} : {}),...(prior.outcomeUnknown===true?{outcomeUnknown:true}:{}),
+              ...(prior.status && !call.status?{status:prior.status}:{})};
+          });
+        }
+        byId.set(m.id,merged);
+      }
       return {...state,request:state.request+(notify?1:0),messages:[...byId.values()].sort(compare)};
     }
     case "native-clear-partial": return {...state,messages:state.messages.filter(m=>m.id!=="streaming")};

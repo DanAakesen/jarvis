@@ -1,4 +1,4 @@
-// Offline: the server-built calendar-schedule is one native week in Chat, in Manual, Interactive and Voice history, and in the live panel.
+// Offline: the server-built calendar-schedule is one native week in Chat (typed and Voice history), and in the live panel.
 // Over the real preload, the real chat transport and synthetic history; every event is read through the real workspace bridge from fixtures.
 // Replay proves: one schedule per answer, no list box, no numbered or generic buttons and no event reads while drawing; a requested week
 // shows all seven days, Monday to Sunday, with its empty ones; all-day events span their days with an exclusive end; overlaps stay visible;
@@ -80,7 +80,6 @@ run({name:"calendar-schedule",seed,shots:process.env.CHAT_SHOTS,timeout:480000,
   const {p,expect,press,sleep,wc,receipts,snapshots}=h;
   const js=code=>wc.executeJavaScript(code);
   const shot=name=>h.shot(name);
-  const mode=name=>press(name==="manual"?"Manual":"Interactive",".jv-mode-switch");
   const workspace=event=>wc.send("owner:workspace-event",event);
   const send=(command,wait=15000)=>workspace({type:"command",command,expiresAt:Date.now()+wait});
   const applied=commandId=>expect("command "+commandId+" gets one applied receipt",async()=>receipts.filter(r=>r.id===commandId),r=>r.length===1&&r[0].applied===true&&!r[0].reason,8000);
@@ -110,9 +109,9 @@ run({name:"calendar-schedule",seed,shots:process.env.CHAT_SHOTS,timeout:480000,
   const scrollTo=index=>js(`document.querySelectorAll(".jv-chatscroll .inline-calendar")[${index}]?.scrollIntoView({block:"center"})`);
   const page=async()=>(await js(`!!document.querySelector(".jv-dock textarea")`))?"chat":"calendar";
 
-  await h.openChat("manual");
+  await h.openChat();
   await h.stubMicrophone();
-  const all=await expect("Manual draws one layout for each bound answer: chat, voice, the second item of the mixed reply, the archived live week and the two later partial ones",schedules,s=>s.length===6&&s.every(a=>a.buttons.length>0));
+  const all=await expect("Chat draws one layout for each bound answer: chat, voice, the second item of the mixed reply, the archived live week and the two later partial ones",schedules,s=>s.length===6&&s.every(a=>a.buttons.length>0));
   const [first,voice]=all;
   await expect("the first schedule names its zone and has all seven day columns, Monday to Sunday, in view",async()=>({zone:first?.zone,days:first?.days.map(d=>d.split(/[ ,]/)[0]).join(),heads:first?.heads,shown:first?.shown}),
     s=>/Time zone/.test(s.zone)&&s.zone.includes(zone)&&s.days==="Monday,Tuesday,Wednesday,Thursday,Friday,Saturday,Sunday"&&s.heads===7&&s.shown===7);
@@ -154,15 +153,14 @@ run({name:"calendar-schedule",seed,shots:process.env.CHAT_SHOTS,timeout:480000,
   await expect("closing it hides the layout again without another read",async()=>({reads:reads.length,layouts:await js(`document.querySelectorAll("[data-legacy-calendar] .inline-calendar").length`)}),s=>s.reads===2&&s.layouts===0);
   reads.length=0;
 
-  await mode("interactive");
-  await expect("Interactive shows the latest exchange compactly, with earlier schedules above and none duplicated",async()=>({n:(await schedules()).length}),s=>s.n===6);
   await h.resize(760,900);
   await expect("narrow: the schedule does not overflow sideways",()=>js(`[...document.querySelectorAll(".inline-calendar")].every(a=>a.scrollWidth<=a.clientWidth+1)`),v=>v===true);
-  await scrollTo(0);await shot("05-schedule-interactive-narrow-dark");
+  await expect("narrow: still one schedule per answer, none duplicated",async()=>(await schedules()).length,n=>n===6);
+  await scrollTo(0);await shot("05-schedule-narrow-dark");
   await h.resize(1360,940);
   await p("theme","light");await sleep(500);
-  await mode("manual");await scrollTo(0);await shot("06-schedule-manual-wide-light");
-  await h.resize(760,900);await sleep(300);await scrollTo(0);await shot("07-schedule-manual-narrow-light");
+  await scrollTo(0);await shot("06-schedule-wide-light");
+  await h.resize(760,900);await sleep(300);await scrollTo(0);await shot("07-schedule-narrow-light");
   await h.resize(1360,940);await p("theme","dark");await sleep(300);
 
   // Keyboard: Tab to an event name and press Enter. A fresh read with the exact identity, then the Calendar opens.
@@ -175,7 +173,6 @@ run({name:"calendar-schedule",seed,shots:process.env.CHAT_SHOTS,timeout:480000,
   await expect("back in Chat there is still one schedule per answer, nothing duplicated",async()=>(await schedules()).length,n=>n===6);
 
   // A read-only event keeps its identity: its calendar is the family one.
-  await mode("manual");
   const readsBeforeRo=reads.length;
   await js(`[...document.querySelectorAll(".jv-chatscroll .inline-calendar")[0].querySelectorAll("button.cal-ev")].find(b=>b.textContent.includes("Christmas")).click()`);
   await expect("the read-only all-day event is read from its own calendar",async()=>reads.slice(readsBeforeRo),r=>r.length>=1&&r.every(x=>x==="evt-christmas@family"),8000);
@@ -288,7 +285,6 @@ run({name:"calendar-schedule",seed,shots:process.env.CHAT_SHOTS,timeout:480000,
   await press("Chat",".jv-rail");
   // Close the panel, leave and come back: History still says so, and the archived week is back once.
   send({commandId:"live-close-2",operation:"close",viewId:"google-turn-7"});await applied("live-close-2");
-  await mode("interactive");await mode("manual");
   await expect("after closing the panel and revisiting History, the same weeks are still marked, none twice",async()=>({c:await staleCues(),s:await suppressed(),p:await panel()}),
     s=>s.c.join()==="true,false,true,true,false,false"&&s.s.length===0&&s.p===null);
   await scrollTo(3);await shot("11-history-revisited-stale-dark");
@@ -299,7 +295,7 @@ run({name:"calendar-schedule",seed,shots:process.env.CHAT_SHOTS,timeout:480000,
   await expect("the panel is back for the next test",panel,s=>s&&s.count===1);
   h.account("Someone else");
   await h.reload();
-  if(!await js(`!!document.querySelector(".jv-dock textarea")`))await h.openChat("manual");
+  if(!await js(`!!document.querySelector(".jv-dock textarea")`))await h.openChat();
   await expect("after a reload nothing live survives: no live panel",panel,s=>s===null);
 
   await expect("Voice, the microphone and live calls were never used",async()=>({mic:await p("mic"),voice:await p("voice")}),s=>!s.mic&&!s.voice);

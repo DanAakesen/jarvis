@@ -190,13 +190,13 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
           }break;
         // The server takes typed messages once its provider is ready, which can be after the microphone opened.
         case inputTextReadyType:
-          if(!run.briefing&&validReady(e)){run.text=true;run.interrupt=interruptsResponse(e);patch({voiceText:"ready"});}break;
-        // Its own capability, never taken from `input_text.ready`. A Home call never has it; `joins` is never read.
+          if(validReady(e)){run.text=true;run.interrupt=interruptsResponse(e);patch({voiceText:"ready"});}break;
+        // Its own capability, never taken from `input_text.ready`. `joins` is never read.
         case controlReadyType:
-          if(!run.briefing&&validControlReady(e))run.workStop=true;break;
+          if(validControlReady(e))run.workStop=true;break;
         // The announced set replaces what is shown; `[]` clears it. Main already validated it, and it is checked again here before it is shown.
         case workActiveType:{
-          const next=run.workStop&&!run.briefing?validWorkActive(e):null;
+          const next=run.workStop?validWorkActive(e):null;
           if(next)setLookups(shown=>lookupsAfterActive(shown,next));break;
         }
         // The first typed message is binding the call, so the microphone waits for the answer (main drops, never queues, audio).
@@ -248,11 +248,11 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
     sink.current.patch({muted:value});sink.current.status(value?"Microphone muted":"Listening");
   }
   /** Types into the running call over its own socket. It never starts a Chat turn and never touches the microphone. */
-  async function sendText(clientMessageId:string,text:string):Promise<VoiceTextResult>{
+  async function sendText(clientMessageId:string,text:string,expectedMail?:import("../mail/mail-types").Selection):Promise<VoiceTextResult>{
     const run=active.current;
     const refused=(message:string):VoiceTextResult=>({status:"refused",message});
     if(!api||!run)return refused(refusals.idle);
-    if(run.briefing)return refused(refusals.briefing);
+    if(run.briefing&&!run.text)return refused(refusals.briefing);
     if(!run.ready)return refused(run.reconnected?refusals.reconnecting:refusals.connecting);
     if(!run.text)return refused(refusals.waiting);
     // What Jarvis said before this message: the reply being heard or still owed a playback end, and every reply with audio still queued or
@@ -263,7 +263,8 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
     const suspended=run.micSent&&!run.muted&&run.audio.captureSuspended()===true;
     const session=run.session;
     try{
-      const result=await (suspended?api.sendVoiceText(clientMessageId,text,{microphoneSuspended:true}):api.sendVoiceText(clientMessageId,text));
+      const signal={...(suspended?{microphoneSuspended:true as const}:{}),...(expectedMail?{expectedMail}:{})};
+      const result=await (suspended||expectedMail?api.sendVoiceText(clientMessageId,text,signal):api.sendVoiceText(clientMessageId,text));
       // The call ended or the account changed while it waited: nothing here may claim the message arrived.
       if(active.current!==run)return session?{status:"unconfirmed",stale:true,sessionId:session}:{status:"unconfirmed",stale:true};
       if(result.status==="accepted"&&run.interrupt)run.retire(earlier);
@@ -284,7 +285,7 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
   async function stopLookup(callId:string,responseId:string){
     const run=active.current;
     const row=lookups.find(entry=>entry.callId===callId&&entry.responseId===responseId);
-    if(!api||!run||run.briefing||!run.workStop||!row||row.state!=="running")return;
+    if(!api||!run||!run.workStop||!row||row.state!=="running")return;
     setLookups(shown=>lookupsAfterStop(shown,callId,responseId,"stopping"));
     try{
       const result=await api.stopVoiceWork(callId,responseId);

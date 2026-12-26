@@ -227,13 +227,14 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
     return { status: "idle" };
   }
 
-  async function sendText(id, text, view) {
+  async function sendText(id, text, view, expectedMail) {
     const provider = mode === "live" ? transport : mode === "realtime" ? realtime : undefined;
     if (!provider) throw new Error(refusals.idle);
     if (suspect.has(id) && suspect.get(id) !== provider) throw new Error(refusals.unknown);
     // A call that told the host where Dan is also checks that it still holds the place he pressed Send in.
     const place = provider === transport && placed && typeof windows?.place === "function" ? { at: () => windows.place(), settled: contextChanged } : undefined;
-    const result = await provider.sendText(id, text, view, ...(place ? [place] : []));
+    if (expectedMail !== undefined && provider !== transport) throw new Error(refusals.mail);
+    const result = await provider.sendText(id, text, view, ...(expectedMail !== undefined ? [place, expectedMail] : place ? [place] : []));
     if (result?.status === "unconfirmed") suspect.set(id, provider);
     else suspect.delete(id);
     return result;

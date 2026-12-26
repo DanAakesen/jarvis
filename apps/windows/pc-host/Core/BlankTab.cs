@@ -12,6 +12,10 @@ internal interface IDocumentWindow<T> : ITabbedWindow<T>
     // False also when the text cannot be read.
     bool IsEmpty(T element);
     bool HasFocus(T element);
+    // Null when the text cannot be read.
+    string? Text(T element);
+    // Puts the cursor after the text, where the window allows it.
+    void CaretToEnd(T element) { }
     // The id the element has among a snapshot's controls.
     string ControlId(T element);
 }
@@ -21,8 +25,9 @@ internal interface IDocumentWindow<T> : ITabbedWindow<T>
 internal readonly record struct BlankTab(
     bool Supported, string? Id = null, Func<bool>? StillShown = null, BlankEditor? Editor = null);
 
-// The proven tab's editor. StillEmpty reads the window again, so it is asked at the input itself.
-internal sealed record BlankEditor(string ControlId, Func<bool> StillEmpty, Func<bool> HasFocus);
+// The proven tab's editor. StillEmpty and Text read the window again, so they are asked at the input itself.
+internal sealed record BlankEditor(
+    string ControlId, Func<bool> StillEmpty, Func<bool> HasFocus, Func<string?> Text, Action CaretToEnd);
 
 /// <summary>Gets an empty tab to type into, without ever taking one that was there.</summary>
 internal static class BlankTabs
@@ -63,15 +68,28 @@ internal static class BlankTabs
         (T Element, string Id, bool Selected) tab, T editor)
     {
         var editorId = window.ControlId(editor);
+        // Reads the window again, and asks only while the proven tab is shown with its own editor.
+        bool Shows(Func<IDocumentWindow<T>, T, bool, bool> check) => Holds(() =>
+        {
+            var current = open();
+            return Read(current, root, default) is { Complete: true, Editor: { } now } reading &&
+                current.ControlId(now) == editorId &&
+                reading.Tabs.Where(other => other.Selected).ToArray() is [var shown] && shown.Id == tab.Id &&
+                check(current, now, reading.Blank);
+        });
         return new(true, tab.Id, () => Holds(() => window.IsSelected(tab.Element)), new(editorId,
-            () => Holds(() =>
+            StillEmpty: () => Shows((_, _, blank) => blank),
+            HasFocus: () => Holds(() => window.HasFocus(editor)),
+            Text: () =>
             {
-                var current = open();
-                return Read(current, root, default) is { Complete: true, Blank: true, Editor: { } now } reading &&
-                    current.ControlId(now) == editorId &&
-                    reading.Tabs.Where(other => other.Selected).ToArray() is [var shown] && shown.Id == tab.Id;
-            }),
-            () => Holds(() => window.HasFocus(editor))));
+                string? text = null;
+                return Shows((current, now, _) => (text = current.Text(now)) is not null) ? text : null;
+            },
+            CaretToEnd: () => Holds(() =>
+            {
+                window.CaretToEnd(editor);
+                return true;
+            })));
     }
 
     // An element that is gone or cannot be read proves nothing.

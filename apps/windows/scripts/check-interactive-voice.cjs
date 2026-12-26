@@ -163,16 +163,14 @@ async function scenario(h){
   await press("Expand to full app");
   await press("Chat",".jv-rail");
   await until(()=>h.wc.executeJavaScript("!!document.querySelector('.jv-dock textarea')"),"composer");
-  await press("Interactive",".jv-mode-switch");
 
   // The spy is installed before any Voice press: nothing may reach the microphone until Dan asks for Voice.
   await h.wc.executeJavaScript(`(async()=>{
     window.__mic=0;const context=new AudioContext(),osc=context.createOscillator(),out=context.createMediaStreamDestination();
     osc.connect(out);osc.start();await context.resume();
     navigator.mediaDevices.getUserMedia=async()=>{window.__mic++;return out.stream.clone();};return true;})()`);
-  await press("Manual",".jv-mode-switch");await press("Interactive",".jv-mode-switch");
   await press("Show browser");await sleep(300);await press("Hide browser");await sleep(300);
-  await expect("No microphone, voice session or prepare call before the Voice press, across mode and browser switches",
+  await expect("No microphone, voice session or prepare call before the Voice press, across browser switches",
     async()=>({mic:await p("mic"),...calls,voice:await p("voice")}),s=>s.mic===0&&s.prepare===0&&s.start===0&&!s.voice,1200);
   await expect("Without a Live host in this harness the composer draws no Live button (it never has one), only Voice",async()=>({live:await h.wc.executeJavaScript("typeof window.jarvisLive"),
     entry:await h.wc.executeJavaScript("!!document.querySelector('[aria-label=\"Start a Live call\"]')"),voice:await p("has","Voice")}),s=>s.live==="undefined"&&!s.entry&&s.voice,1200);
@@ -328,15 +326,15 @@ async function scenario(h){
   await expect("an owner change ends Voice, clears the row and stops the session",async()=>({voice:await p("voice"),work:(await work()).length,stop:calls.stop}),
     s=>!s.voice&&s.work===0&&s.stop===2,8000);
   await expect("no stop was sent to Chat without a real typed turn",async()=>calls.chatStop,n=>n===stopBefore,300);
-  await expect("mode switching leaves Interactive intact",async()=>p("mode"),m=>m==="interactive",300);
+  await expect("Chat stays one layout",async()=>p("mode"),m=>m==="synapse",300);
 }
 
 // A real Voice call: captions go intermediate -> completed, and the user bubble comes only from the persisted history row
 // (role dan, channel voice); then an explicit workspace command navigates to Settings while Voice stays active.
 async function voiceHistoryAndNavigation(h){
   const {p,expect,press,until,sleep,voiceEvent,calls,rows,receipts,snapshots,wc}=h;
-  // Interactive reads one exchange at a time; the whole thread is read in Manual, over the same Voice call, then Interactive returns.
-  const wholeThread=async read=>{await press("Manual",".jv-mode-switch");try{return await read();}finally{await press("Interactive",".jv-mode-switch");}};
+  // Chat shows the whole thread during a call, so it is read where it is.
+  const wholeThread=read=>read();
   const workspace=event=>wc.send("owner:workspace-event",event);
   const refresh=async()=>{workspace({type:"conversation"});await sleep(450);};
   const voiceRow=(role,text,at)=>({...row(role,text),channel:"voice",at:new Date(at).toISOString()});
@@ -403,9 +401,8 @@ async function voiceHistoryAndNavigation(h){
 // "Home" is an explicit command, and closing the live visual removes exactly that window: its command gets one receipt,
 // focus moves only to an open window (never to a minimised or stale one), and the second view and the archive survive.
 async function visualHistoryHomeAndClose(h){
-  const {p,expect,press,sleep,voiceEvent,calls,rows,receipts,snapshots,wc}=h;
-  // Interactive reads one exchange at a time; the whole thread is read in Manual, over the same Voice call, then Interactive returns.
-  const wholeThread=async read=>{await press("Manual",".jv-mode-switch");try{return await read();}finally{await press("Interactive",".jv-mode-switch");}};
+  const {p,expect,sleep,voiceEvent,calls,rows,receipts,snapshots,wc}=h;
+  const wholeThread=read=>read();
   const workspace=event=>wc.send("owner:workspace-event",event);
   const refresh=async()=>{workspace({type:"conversation"});await sleep(450);};
   const voiceRow=(role,text,at)=>({...row(role,text),channel:"voice",at:new Date(at).toISOString()});

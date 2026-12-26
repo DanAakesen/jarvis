@@ -142,6 +142,8 @@ export interface MailAdapter {
   /** Removes the label from every thread. The threads stay. */
   deleteLabel(id: string, revision: string): Promise<void>;
   threads(query: ThreadsQuery): Promise<Page>;
+  /** Gmail's own drafts list, never a saved copy: each row names its draft and that draft's message. */
+  drafts(cursor?: string): Promise<Page>;
   home(filter: HomeFilter, limit: number): Promise<Page>;
   detail(threadId: string, messageId?: string): Promise<Detail>;
   changes(cursor: string): Promise<Changes>;
@@ -152,8 +154,9 @@ export interface MailAdapter {
   /** The shared Mail mirror. Absent on a transport that has none; a service without the routes answers `not-found` to `state()`. */
   mirror?: Mirror;
   act(items: ActionItem[], action: ActionKind, labelId?: string): Promise<ActionResult[]>;
-  createDraft(input: DraftCreate, key: string): Promise<Draft>;
-  getDraft(id: string): Promise<Draft>;
+  /** A replay can return the original receipt long after the draft was edited. */
+  createDraft(input: DraftCreate, key: string, options?: { replay: true }): Promise<Draft>;
+  getDraft(id: string, options?: { fresh: true }): Promise<Draft>;
   patchDraft(id: string, revision: string, patch: DraftPatch, key: string): Promise<Draft>;
   deleteDraft(id: string, revision: string, key: string): Promise<void>;
   upload(file: { name: string; mimeType: string; bytes: ArrayBuffer }, key: string): Promise<Attachment>;

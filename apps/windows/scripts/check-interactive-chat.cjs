@@ -7,7 +7,7 @@ const assert=require('node:assert/strict');
 app.setPath('userData',mkdtempSync(join(tmpdir(),'jarvis-ic-check-')));
 app.disableHardwareAcceleration();
 const deadline=setTimeout(()=>{console.error('Interactive Chat check timed out');app.exit(1)},100000);
-// Synthetic renderer check of Interactive Chat: inline voice, mode persistence, selection to quote, Compare and native-view hiding.
+// Synthetic renderer check of Chat: inline voice, remembered column widths, selection to quote, Compare and native-view hiding.
 void app.whenReady().then(async()=>{
  const win=new BrowserWindow({width:1280,height:840,useContentSize:true,show:false,webPreferences:{offscreen:true,backgroundThrottling:false,sandbox:true,contextIsolation:true}});
  const wc=win.webContents;
@@ -34,7 +34,7 @@ void app.whenReady().then(async()=>{
  const mode=()=>run(()=>document.querySelector('.jv-chat')?.dataset.chatMode);
 
  await openChat();
- assert.equal(await mode(),'interactive',"Chat starts in Interactive");
+ assert.equal(await mode(),'synapse',"Chat is one layout");
 
  // The microphone stays off until Dan presses Voice.
  assert(await run(()=>!document.querySelector('.jv-ic-voice')&&![...document.querySelectorAll('button')].some(b=>b.getAttribute('aria-label')==='Mute microphone')),"No voice or live microphone before an explicit press");
@@ -43,30 +43,29 @@ void app.whenReady().then(async()=>{
  assert(await run(()=>{
    const v=document.querySelector('.jv-ic-voice').getBoundingClientRect(),d=document.querySelector('.jv-dock').getBoundingClientRect();
    return !document.querySelector('.voice-dock')&&!!document.querySelector('.jv-dock textarea')&&document.querySelector('.jv-dock > .jv-ic-voice')&&v.bottom<=d.top+1&&d.top-v.bottom<160;
- }),"Interactive Voice sits inline directly above the composer, with no Voice dock");
+ }),"Voice sits inline directly above the composer, with no Voice dock");
 
- // Switching mode mid-call keeps the one session and the one background canvas and never touches the microphone.
- await run(()=>{window.__field=document.querySelector('.jv-ic-field');window.__mic=0;const md=navigator.mediaDevices;if(md){const g=md.getUserMedia?.bind(md);md.getUserMedia=(...a)=>{window.__mic++;return g?g(...a):Promise.reject(new Error('none'));};}});
- await click("Manual",".jv-mode-switch");
- await until(()=>!document.querySelector('.jv-ic-voice')&&!!document.querySelector('.voice-view'),'Manual shows its own Voice panel');
- assert(await run(()=>document.querySelector('.chat-view').dataset.voice==='true'&&document.querySelector('.jv-ic-field')===window.__field),"The call and the shared background survive Manual");
- await click("Interactive",".jv-mode-switch");
- await until(()=>!!document.querySelector('.jv-ic-voice')&&!document.querySelector('.voice-view'),'inline voice returns');
- assert(await run(()=>document.querySelector('.jv-ic-field')===window.__field&&window.__mic===0),"Toggling mid-call keeps one background canvas and opens no microphone");
+ // Opening the browser mid-call keeps the one session and never touches the microphone again.
+ await run(()=>{window.__mic=0;const md=navigator.mediaDevices;if(md){const g=md.getUserMedia?.bind(md);md.getUserMedia=(...a)=>{window.__mic++;return g?g(...a):Promise.reject(new Error('none'));};}});
+ await click("Show browser");
+ await until(()=>!!document.querySelector('.jv-ic-browser')&&!!document.querySelector('.jv-ic-voice'),'browser with the call');
+ await click("Back to Chat");
+ await until(()=>!document.querySelector('.jv-ic-browser')&&!!document.querySelector('.jv-ic-voice'),'thread with the call');
+ assert(await run(()=>document.querySelector('.chat-view').dataset.voice==='true'&&window.__mic===0),"The call survives the browser and opens no microphone");
  await click("End voice and return to typing");
  await until(()=>!document.querySelector('.jv-ic-voice'),'inline voice ends');
  assert(await run(()=>![...document.querySelectorAll('button')].some(b=>b.getAttribute('aria-label')==='Mute microphone')),"Ending voice releases the microphone controls");
 
- // Mode choice survives a reload; Manual shows no inline voice.
- await click("Manual",".jv-mode-switch");await delay(240);
- assert.equal(await mode(),'manual');
+ // A column width Dan chose survives a reload.
+ const leftWidth=()=>run(()=>document.querySelector('.jv-syn-divider[data-side=left]')?.getAttribute('aria-valuenow'));
+ const initial=await leftWidth();
+ await run(()=>document.querySelector('.jv-syn-divider[data-side=left]').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',shiftKey:true,bubbles:true})));
+ await delay(240);
+ const chosen=await leftWidth();
+ assert(chosen!==initial,"The keyboard resizes the sources column");
  await wc.reloadIgnoringCache();await delay(900);
  await openChat();
- assert.equal(await mode(),'manual',"Manual persists after reload");
- await click("Interactive",".jv-mode-switch");await delay(240);
- await wc.reloadIgnoringCache();await delay(900);
- await openChat();
- assert.equal(await mode(),'interactive',"Interactive persists after reload");
+ assert.equal(await leftWidth(),chosen,"The column width persists after reload");
 
  // Selecting message text offers one quote action that fills the composer.
  assert(await run(()=>{
@@ -124,7 +123,7 @@ void app.whenReady().then(async()=>{
  await click("One tab");await delay(300);
  assert(await run(()=>document.querySelector('.jv-ic-browser__pages').dataset.layout==='single'),"One tab returns to a single pane");
  await click("Back to Chat");await delay(300);
- assert.equal(await mode(),'interactive');
- console.log("PASS: Interactive Chat inline voice, explicit microphone, mode persistence, selection to quote, two-tab Compare and native-view hiding.");
+ assert.equal(await mode(),'synapse');
+ console.log("PASS: Chat inline voice, explicit microphone, remembered column width, selection to quote, two-tab Compare and native-view hiding.");
  clearTimeout(deadline);app.exit(0);
 }).catch(error=>{console.error(error);app.exit(1);});

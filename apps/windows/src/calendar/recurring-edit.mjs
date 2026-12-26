@@ -40,12 +40,13 @@ export function isRepeatingOccurrence(event) {
   return Boolean(event && !event.fresh && typeof event.recurringEventId === "string" && event.recurringEventId.length > 0);
 }
 
-/** @param {{ fresh?: boolean; readOnly?: boolean; id?: string; calendarId?: string; source?: string; recurringEventId?: string; recurrence?: string[] } | null | undefined} event */
+/** @param {{ fresh?: boolean; readOnly?: boolean; id?: string; calendarId?: string; source?: string; recurringEventId?: string; recurrence?: string[]; editScopes?: EditScope[] } | null | undefined} event */
 export function editRestriction(event) {
   if (!event || event.fresh) return null;
   if (event.readOnly) return "This calendar is read-only. Change the event where it was made.";
-  if (isICloudEvent(event) && (isRepeatingOccurrence(event) || (Array.isArray(event.recurrence) && event.recurrence.length > 0))) {
-    return "Repeating iCloud events are read-only, including this and later occurrences.";
+  if (isICloudEvent(event) && !event.editScopes?.length
+    && (isRepeatingOccurrence(event) || (Array.isArray(event.recurrence) && event.recurrence.length > 0))) {
+    return "This repeating iCloud event is read-only in Jarvis. Change it in Apple Calendar.";
   }
   return null;
 }
@@ -154,8 +155,15 @@ function parseFreshCalendarEvent(response, options) {
     ? (typeof event.recurringEventId === "string" && event.recurringEventId ? event.recurringEventId : options.fallbackRecurringEventId)
     : undefined;
   const source = typeof event.source === "string" && event.source ? event.source : options.fallbackSource;
+  if ((options.fallbackSource && source !== options.fallbackSource) ||
+      (source && calendarId && (source === "icloud") !== isICloudCalendar(calendarId))) {
+    throw Error("The event belongs to a different provider. Refresh before editing.");
+  }
   const readOnly = event.readOnly === true || options.fallbackReadOnly === true;
   const transparency = event.transparency === "free" ? /** @type {"free"} */ ("free") : event.transparency === "busy" ? /** @type {"busy"} */ ("busy") : undefined;
+  const editScopes = Array.isArray(event.editScopes)
+    ? EDIT_SCOPES.map(item => item.id).filter(scope => /** @type {unknown[]} */ (event.editScopes).includes(scope))
+    : [];
   const baseline = {
     id,
     subject: typeof event.subject === "string" ? event.subject : "",
@@ -171,6 +179,8 @@ function parseFreshCalendarEvent(response, options) {
     ...(transparency ? { transparency } : {}),
     ...(typeof event.workMirror === "boolean" ? { workMirror: event.workMirror } : {}),
     ...(recurrence ? { recurrence } : {}),
+    ...(editScopes.length ? { editScopes } : {}),
+    ...(event.canDelete === false ? { canDelete: false } : {}),
   };
   const draft = {
     ...baseline,
@@ -192,15 +202,18 @@ function parseFreshCalendarEvent(response, options) {
 /** Validate a fresh `calendarEvent` response for the selected occurrence or standalone event.
  *  Always uses the server's fresh detail ETag and confirmed fields.
  * @param {unknown} response
- * @param {{ id: string; calendarId?: string; recurringEventId?: string; source?: string; readOnly?: boolean }} selected */
-export function parseFreshDetail(response, selected) {
+ * @param {{ id: string; calendarId?: string; recurringEventId?: string; source?: string; readOnly?: boolean }} selected
+ * @param {boolean} [retry] */
+export function parseFreshDetail(response, selected, retry = false) {
+  const event = response && typeof response === "object" && "event" in response ? response.event : null;
+  const writable = retry && event && typeof event === "object" && "readOnly" in event && event.readOnly === false;
   return parseFreshCalendarEvent(response, {
     expectedId: selected.id,
     kind: "detail",
     fallbackCalendarId: selected.calendarId,
     fallbackRecurringEventId: selected.recurringEventId,
     fallbackSource: selected.source,
-    fallbackReadOnly: selected.readOnly,
+    fallbackReadOnly: writable ? false : selected.readOnly,
   });
 }
 
@@ -316,13 +329,15 @@ export function workMirrorEligibility(draft) {
 }
 
 /** Whether the Repeat field can be edited for the given draft and scope.
- * @param {{ fresh?: boolean; recurringEventId?: string; calendarId?: string; source?: string; id?: string; readOnly?: boolean }} draft
+ * @param {{ fresh?: boolean; recurringEventId?: string; calendarId?: string; source?: string; id?: string; readOnly?: boolean; editScopes?: EditScope[] }} draft
  * @param {EditScope} scope */
 export function repeatCapability(draft, scope) {
   if (isReadOnlyEvent(draft)) return { editable: false, note: editRestriction(draft) ?? "" };
-  if (isICloudEvent(draft)) return { editable: false, note: "Repeat rules are not supported for iCloud events." };
   if (isRepeatingOccurrence(draft) && scope === "this") {
     return { editable: false, note: "Repeat rules can only be changed for this and following or the entire series." };
+  }
+  if (isICloudEvent(draft) && (draft.fresh || !draft.editScopes?.length)) {
+    return { editable: false, note: "Repeat rules are not supported for iCloud events." };
   }
   return { editable: true, note: "" };
 }
@@ -416,12 +431,13 @@ export function buildSaveRequest(draft) {
 
 /** Build the full IPC request for deleting an event.
  *  Always targets the single occurrence — never sends `scope` and never targets a series master.
- * @param {{ id: string; etag?: string; calendarId?: string; source?: string; readOnly?: boolean; fresh?: boolean; recurringEventId?: string; recurrence?: string[] }} occurrence */
+ * @param {{ id: string; etag?: string; calendarId?: string; source?: string; readOnly?: boolean; fresh?: boolean; recurringEventId?: string; recurrence?: string[]; editScopes?: EditScope[]; canDelete?: boolean }} occurrence */
 export function buildDeleteRequest(occurrence) {
   if (!occurrence || occurrence.fresh) throw Error("Unsaved events cannot be deleted.");
   if (!occurrence.recurringEventId && occurrence.recurrence?.length) throw Error("Select an occurrence before deleting.");
   const restriction = editRestriction(occurrence);
   if (restriction) throw Error(restriction);
+  if (occurrence.canDelete === false) throw Error("Delete repeating iCloud events in Apple Calendar.");
   if (!hasValidEtag(occurrence.etag)) {
     throw Error("This event is missing a version tag and cannot be deleted safely. Refresh and try again.");
   }

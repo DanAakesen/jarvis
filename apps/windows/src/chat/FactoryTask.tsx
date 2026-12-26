@@ -135,7 +135,7 @@ export function FactoryDetail({ account, id, onOpen, ask, shared }: { account: s
       if (data.id !== id) throw Error("The updated task could not be verified.");
       if (action === "steer") setMessage("");
       setOffset(0);
-    } catch (e) { setError(errorText(e)); } finally { read.refresh(); own.refresh(); window.dispatchEvent(new Event("jarvis-factory-changed")); hold.current = false; setBusy(false); }
+    } catch (e) { setError(errorText(e)); } finally { window.dispatchEvent(new Event("jarvis-factory-changed")); hold.current = false; setBusy(false); }
   }
   // Cancel asks first, like every action that cannot be taken back. Start again is asked by the server, which says that it starts a paid run.
   const begin = (action: string, text = "") => action === "cancel" ? setChoice({ action, message: "", explanation: cancelAsk }) : void run(action, text);
