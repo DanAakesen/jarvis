@@ -71,13 +71,10 @@ function GoalInput({goal,current,note,unsaved,write,clear,begin,invalid,empty="U
     // Enter also saves an untouched value that Jarvis does not have yet; leaving the field does not.
     if(draft===null&&!(enter&&unsaved))return;
     const typed=(draft??shown).trim(),value=parse(goal,typed);
-    if(!typed&&(clear||current===null)){
-      try{clear?.();setDraft(null);setError("");}
-      catch(e){setError(e instanceof Error?e.message:"Could not save this goal.");}
-      return;
-    }
-    if(value===null){setError(invalid??"Use a positive number up to "+number(spec[goal].max)+".");return;}
-    void edits.save(enter?"enter":"blur",()=>write(value,enter),()=>{setDraft(null);setError("");},e=>{
+    const clearing=!typed&&(clear!==undefined||current===null);
+    if(value===null&&!clearing){setError(invalid??"Use a positive number up to "+number(spec[goal].max)+".");return;}
+    const commit=value===null?()=>clear?.():()=>write(value,enter);
+    void edits.save(enter?"enter":"blur",commit,()=>{setDraft(null);setError("");},e=>{
       setDraft(typed);setError(e instanceof Error?e.message:"Could not save this goal.");
     });
   }

@@ -48,6 +48,25 @@ test("a failed goal waits for Enter or a real edit, including when blur attempte
   }
 });
 
+test("a failed local clear keeps the stored goal through blur and retries once on Enter", async () => {
+  const edits = new GoalEdits(), feedback = [];
+  let stored = 140, attempts = 0;
+  const clear = trigger => edits.save(trigger, () => {
+    if (++attempts === 1) throw Error("Storage unavailable");
+    stored = null;
+  }, () => feedback.push("cleared"), error => feedback.push(error.message));
+  await clear("enter");
+  await clear("blur");
+  await clear("blur");
+  assert.equal(stored, 140);
+  assert.equal(attempts, 1);
+  assert.deepEqual(feedback, ["Storage unavailable"]);
+  await Promise.all([clear("enter"), clear("blur")]);
+  assert.equal(stored, null);
+  assert.equal(attempts, 2);
+  assert.deepEqual(feedback, ["Storage unavailable", "cleared"]);
+});
+
 test("the calorie budget follows the Nutrition targets and is unknown when one is unset", () => {
   assert.equal(calorieBudget(2100, 400, 500), 2000);
   assert.equal(calorieBudget(2100, 400, 0), 2500);
