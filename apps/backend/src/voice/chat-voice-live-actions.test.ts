@@ -692,6 +692,7 @@ function settingsAndStatus(): Domain {
     writes: () => [],
     state: async () => ({
       settings: await settings(),
+      chatAssignment: await group.appOptions!.piSettings!.read(),
       jobs: (await backgroundJobStore.list(parityOwner)).map(job => `${job.title}:${job.status}`),
       replicas: await containerAppScaler.getMinimumReplicas(),
       credentials: (await credentialStatusStore.list(parityOwner)).map(({ name, status }) => ({ name, status })),
@@ -720,7 +721,8 @@ function settingsAndStatus(): Domain {
         tool: 'set_jarvis_model', said: 'switch to the Luna model', external: 0, args: { model: 'gpt-6-luna' },
         verify: async result => {
           expect(result).toMatchObject({ model: 'gpt-6-luna' });
-          expect(JSON.stringify(await settings())).toContain('gpt-6-luna');
+          expect(await group.appOptions!.piSettings!.read()).toMatchObject({ model: 'gpt-6-luna', reasoningEffort: 'medium' });
+          expect(JSON.stringify(await settings())).not.toContain('gpt-6-luna');
         },
       },
       {
