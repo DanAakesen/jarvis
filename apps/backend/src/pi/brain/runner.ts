@@ -1911,6 +1911,41 @@ export function createBrain(options: BrainOptions) {
     });
   }
 
+  // Take this before selecting the route. A process arriving after the pause cannot start work,
+  // and a process already inside stays visible through the last Inbox or reflection write.
+  async function asWorker<T>(signal: AbortSignal, busy: () => T, work: (owned: AbortSignal) => Promise<T>): Promise<T> {
+    const token = randomUUID();
+    const runs = proactive.runs;
+    const at = now();
+    if (!await runs.acquireWorker(token, at)) return busy();
+    const revoked = new AbortController();
+    const owned = AbortSignal.any([signal, revoked.signal]);
+    let expiry: ReturnType<typeof setTimeout>;
+    const arm = (start: Date) => {
+      clearTimeout(expiry);
+      const remaining = start.getTime() + RUN_LEASE_MS - CLAIM_MARGIN_MS - now().getTime();
+      if (remaining <= 0) revoked.abort();
+      else {
+        expiry = setTimeout(() => revoked.abort(), remaining);
+        expiry.unref();
+      }
+    };
+    arm(at);
+    try {
+      return await keeping(async () => {
+        if (owned.aborted) return false;
+        const start = now();
+        if (!await runs.renewWorker(token, start)) { revoked.abort(); return false; }
+        if (!owned.aborted) arm(start);
+        return !owned.aborted;
+      }, () => work(owned));
+    } finally {
+      revoked.abort();
+      clearTimeout(expiry!);
+      await runs.releaseWorker(token).catch(() => log('warn', { reason: 'claim_lost' }));
+    }
+  }
+
   async function runScheduled(claim: SweepClaim, signal: AbortSignal = new AbortController().signal): Promise<ScheduledRunResult> {
     if (running || scheduledActive) {
       await finishWithoutWake(claim, 'skipped', 'satisfied_by_active_activation');
@@ -1937,7 +1972,12 @@ export function createBrain(options: BrainOptions) {
       await claims.renew(now(), LEASE_MS);
       return true;
     };
-    try { return await keeping(keep, () => calendarDiscovery.run({}, runScheduledOnce, claim, signal, hold)); }
+    try {
+      return await asWorker<ScheduledRunResult>(signal, () => {
+        claim.freeReclaimed = true;
+        return RELEASED_RUN_REASON;
+      }, owned => keeping(keep, () => calendarDiscovery.run({}, runScheduledOnce, claim, owned, hold)));
+    }
     finally { scheduledActive = false; }
   }
 
@@ -1982,7 +2022,10 @@ export function createBrain(options: BrainOptions) {
       if (nextWorkAt !== null && nextWorkAt <= current) nextWorkAt = null;
       const claims = queue = holdingClaims(options.queue);
       const keep = async () => { await claims.renew(now(), LEASE_MS); return true; };
-      running = keeping(keep, () => calendarDiscovery.run({}, runTick, signal)).then(async (tick): Promise<BrainTick> => {
+      running = asWorker<RanTick>(signal, () => {
+        wake(new Date(now().getTime() + RETRY_MS));
+        return { outcome: 'route_blocked', claimed: 0 };
+      }, owned => keeping(keep, () => calendarDiscovery.run({}, runTick, owned))).then(async (tick): Promise<BrainTick> => {
         // Another wake may have replaced a later deadline; read the queue again so no event is lost. Blocked outcomes keep their own deadline.
         if (!['off', 'paused', 'budget_exhausted', 'daily_cap', 'spaced', 'daily_budget', 'waiting', 'route_blocked', 'claim_lost']
           .includes(tick.outcome)) {

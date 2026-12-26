@@ -17,7 +17,7 @@ export type PiBackgroundSettingsRead = Extract<PiBackgroundSettings, { readonly 
 export interface PiBackgroundSettingsService {
   /** As last read or saved here. Undefined means PI holds its work: Chat's model is never used instead. */
   selection(): PiBrainSelection | undefined;
-  refresh(): Promise<PiBrainSelection | undefined>;
+  refresh(fresh?: boolean): Promise<PiBrainSelection | undefined>;
   read(options?: { readonly fresh?: boolean }): Promise<PiBackgroundSettingsRead>;
   /** Saves only while `route` is still the stored route at the same epoch, checked in the write's own transaction. */
   update(input: PiSettingsUpdate, route: BrainRoutePin): Promise<PiBackgroundSettingsRead>;
@@ -140,9 +140,9 @@ export function createPiBackgroundSettings(input: {
 
   return {
     selection: () => cached,
-    async refresh() {
-      await load().catch(() => undefined);
-      return cached;
+    async refresh(fresh = false) {
+      // Return the result of this read, even if a concurrent settings read updates the display cache.
+      return load(fresh).then(({ stored, options }) => resolve(stored, options), () => undefined);
     },
     read,
     async update({ model, reasoningEffort, expectedVersion }, route) {

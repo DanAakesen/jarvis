@@ -747,6 +747,35 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
       },
     },
     runs: {
+      async acquireWorker(token) {
+        const { rowsAffected } = await pool.request()
+          .input('owner', sql.UniqueIdentifier, owner).input('token', sql.UniqueIdentifier, token)
+          .input('duration', sql.Int, RUN_LEASE_MS)
+          .query(`MERGE dbo.pi_worker WITH (HOLDLOCK) AS w
+            USING (SELECT @owner AS owner_object_id) AS incoming ON w.owner_object_id = incoming.owner_object_id
+            WHEN MATCHED AND w.lease_until <= SYSUTCDATETIME() THEN
+              UPDATE SET token = @token, lease_until = DATEADD(millisecond, @duration, SYSUTCDATETIME())
+            WHEN NOT MATCHED THEN INSERT (owner_object_id, token, lease_until)
+              VALUES (@owner, @token, DATEADD(millisecond, @duration, SYSUTCDATETIME()));`);
+        return rowsAffected[0] === 1;
+      },
+      async renewWorker(token) {
+        const { rowsAffected } = await pool.request()
+          .input('owner', sql.UniqueIdentifier, owner).input('token', sql.UniqueIdentifier, token)
+          .input('duration', sql.Int, RUN_LEASE_MS)
+          .query(`UPDATE dbo.pi_worker SET lease_until = DATEADD(millisecond, @duration, SYSUTCDATETIME())
+            WHERE owner_object_id = @owner AND token = @token AND lease_until > SYSUTCDATETIME();`);
+        return rowsAffected[0] === 1;
+      },
+      async releaseWorker(token) {
+        await pool.request().input('owner', sql.UniqueIdentifier, owner).input('token', sql.UniqueIdentifier, token)
+          .query('DELETE dbo.pi_worker WHERE owner_object_id = @owner AND token = @token;');
+      },
+      async workerBusy() {
+        const { recordset } = await pool.request().input('owner', sql.UniqueIdentifier, owner)
+          .query('SELECT 1 AS busy FROM dbo.pi_worker WHERE owner_object_id = @owner AND lease_until > SYSUTCDATETIME();');
+        return recordset.length > 0;
+      },
       async claim({ trigger, slot, now, preparing = false }) {
         const transaction = new sql.Transaction(pool);
         await transaction.begin();

@@ -13,7 +13,7 @@ import {
 import type { PriorityScorer } from '../../proactive/events/priority/types.js';
 import type { EventConsumer } from '../../proactive/events/wiring.js';
 import { contentOf } from '../../proactive/events/content.js';
-import type { ProactiveStore } from '../../proactive/store.js';
+import { createMemoryProactiveStore, type ProactiveStore } from '../../proactive/store.js';
 import { latestSlotAtOrBefore, monthKey } from '../../proactive/time.js';
 import { proactiveNotificationAlert } from '../../push/reply-notifications.js';
 import type { PiBackgroundSlotStatus } from '../activation-slots.js';
@@ -189,8 +189,9 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
       costDkk += entry.estimatedDkk;
     },
   };
-  // The run row of a rehearsed look is not written; nothing else of the runs store writes.
-  const proactive = { ...options.proactive, spend, runs: { ...options.proactive.runs, async finish() { return true; }, async heartbeat() { return true; } } };
+  // Neither run rows nor the worker lease of a synthetic look belong in production.
+  const proactive = { ...options.proactive, spend, runs: { ...createMemoryProactiveStore(options.owner).runs,
+    async finish() { return true; }, async heartbeat() { return true; }, async beginWake() { return true; } } };
 
   let screening: ScreenResult | undefined;
   const service = createPriorityService({

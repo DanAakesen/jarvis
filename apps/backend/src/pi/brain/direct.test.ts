@@ -712,7 +712,8 @@ describe('the whole dormant path, from a queued change to Dan', () => {
         await expect(t.proactive.runs.running(t.now())).resolves.toBeNull();
 
         const wait = vi.fn(() => new Promise<void>((resolve) => setTimeout(resolve, 1)));
-        const moving = moveTo(t, 'direct', { wait });
+        // The switch runs on a different worker and cannot see this process’s busy flag.
+        const moving = moveTo(t, 'direct', { wait, busy: () => false });
         await vi.waitFor(() => expect(wait.mock.calls.length).toBeGreaterThan(1));
         expect(await t.routeRaw()).toContain('paused');
         release();
@@ -720,6 +721,21 @@ describe('the whole dormant path, from a queued change to Dan', () => {
         await expect(moving).resolves.toEqual({ outcome: 'switched', pin: { route: 'direct', epoch: 1 } });
       },
     );
+
+    it('never renews or releases a successor’s background work', async () => {
+      const t = await dormantPath([], { route: null });
+      const { runs } = t.proactive;
+      const a = randomUUID(), b = randomUUID();
+      expect(await runs.acquireWorker(a, t.now())).toBe(true);
+      expect(await runs.acquireWorker(b, t.now())).toBe(false);
+      t.advance(11 * 60_000);
+      expect(await runs.acquireWorker(b, t.now())).toBe(true);
+      expect(await runs.renewWorker(a, t.now())).toBe(false);
+      await runs.releaseWorker(a);
+      expect(await moveTo(t, 'direct', { drainTimeoutMs: 0 })).toEqual({ outcome: 'not_drained' });
+      await runs.releaseWorker(b);
+      expect(await moveTo(t, 'direct')).toMatchObject({ outcome: 'switched' });
+    });
 
     it('waits out a crashed worker’s claims instead of taking them over, then the new route judges the change once', async () => {
       const t = await dormantPath([scored, quiet], { route: null });
@@ -837,6 +853,21 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       { ...catalogue.deployments[0]!, name: 'pi-medium', reasoningEfforts: ['medium'] },
     ] };
     const unfit = [[luna, 'low'], ['pi-medium', 'medium']] as const;
+
+    it.each(['capability', 'price', 'identity', 'unavailable'])('revalidates %s after the drain', async kind => {
+      const options = { route: null, catalogue: narrow };
+      const t = await dormantPath([], options);
+      t.composed.judgmentWork(async () => 'done', 'deferred');
+      let active = true;
+      const result = await moveTo(t, 'direct', { busy: () => active, wait: async () => {
+        active = false;
+        options.catalogue = { ...narrow, deployments: kind === 'unavailable' ? [] : narrow.deployments.map(deployment =>
+          deployment.name !== 'gpt-6.1-terra' ? deployment : { ...deployment, ...(kind === 'capability'
+            ? { capabilities: ['responses'] } : { model: kind === 'identity' ? luna : 'unpriced' }) }) };
+      } });
+      expect(result.outcome).toBe('refused');
+      expect(parseBrainRoute(await t.routeRaw())).toEqual({ route: 'legacy', epoch: 0 });
+    });
 
     it('refuses to move while reflection or the inbox review could not run on PI’s model', async () => {
       const t = await dormantPath([], { route: null, unsetModel: true, catalogue: narrow });

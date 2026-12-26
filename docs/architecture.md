@@ -408,7 +408,7 @@ These fences also apply on the current route:
 - Toward `direct` it first needs PI's model with a verified price. It saves the caller's seed (Chat's current model) only while PI has no saved model, so one saved meanwhile is a conflict and is kept. The final write fails if PI's model changed during the drain.
 - While this build runs reflection or the inbox review, that model must also serve them on Chat Completions at a low effort, as confirmed by the live catalogue. A Responses-only or medium-only model is refused (`judgment_unsupported`) before anything pauses, and such a seed is never saved.
 - Running it toward the route PI is already on checks the same, so a repeat or a resume reports a model that no longer fits and a paused route stays paused. Saving a fitting model and running it again resumes. Toward `legacy` no model is checked.
-- It pauses new claims, then waits until this process is idle, no event claim is leased and no run is `running`. If that takes 11 minutes, it restores the old route.
+- It pauses new claims, then waits until the shared worker (migration 0163), local work, event leases and scheduled runs are idle. One owner token covers screening, the wake, reflection and post-run Inbox work. Only its holder renews or releases it. Expiry aborts work. After draining, the switch checks the deployment identity, effort, price and judgment capability against fresh catalogue reads and compares the original saved setting. On timeout or drift it lifts only its own pause.
 - Every route write is a compare-and-set. Nothing is replayed or moved, and unclaimed events stay queued for the new route.
 - A switch that stops part-way leaves PI paused. Running it again toward the target finishes it, and toward the old route cancels it. A cancelled switch lifts only the pause it set itself and may leave a seeded model saved; a failed or cancelled re-run keeps an earlier pause.
 
@@ -434,7 +434,7 @@ Client gaps: after a direct save, a model deployment lists the raw role `pi-back
 Activation is a later change and needs:
 
 - `direct` added to the supported routes, and something that calls `switchBrainRoute`.
-- One serving revision and replica during a switch. The drain sees only its own process's reflection and inbox review, and a revision without pause support reads a paused route as unreadable.
+- One compatible serving revision during a switch. Earlier binaries cannot participate in the shared worker fence.
 - Every older revision drained (they ignore the fences).
 - Two-backend, timeout and restart proof on Azure SQL (the claim SQL has run only on a local SQL Server).
 - A live check of the Responses and Chat Completions replies and the model names they report.

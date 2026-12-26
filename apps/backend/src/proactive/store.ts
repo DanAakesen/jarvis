@@ -124,6 +124,11 @@ export interface ProactiveItemsStore {
   renameEvidenceTaskPaths?(moves: readonly { readonly from: string; readonly to: string }[]): Promise<number>;
 }
 export interface ProactiveRunsStore {
+  /** All active PI work, including reflection and the Inbox tail that outlives a scheduled run. */
+  acquireWorker(token: string, now: Date): Promise<boolean>;
+  renewWorker(token: string, now: Date): Promise<boolean>;
+  releaseWorker(token: string): Promise<void>;
+  workerBusy(now: Date): Promise<boolean>;
   claim(input: { trigger: RunSummary['trigger']; slot: string | null; now: Date; preparing?: boolean }): Promise<{ run: RunSummary; generation: number } | null>;
   /** Commits the boundary after which a crash must not automatically replay the work. */
   beginWake(id: string, generation: number, now: Date): Promise<boolean>;
@@ -215,6 +220,7 @@ export function createMemoryProactiveStore(
   const items = new Map<string, Item>();
   const findings = new Map<string, string>();
   const materials = new Map<string, string>();
+  let worker: { token: string; until: number } | undefined;
   const runs: (RunSummary & { generation: number; leaseUntil: number })[] = [];
   const sources = new Map<SourceId, SourceStatus>();
   const spend: {
@@ -458,6 +464,18 @@ export function createMemoryProactiveStore(
       },
     },
     runs: {
+      async acquireWorker(token, now) {
+        if (worker && worker.until > now.getTime()) return false;
+        worker = { token, until: now.getTime() + RUN_LEASE_MS };
+        return true;
+      },
+      async renewWorker(token, now) {
+        if (worker?.token !== token || worker.until <= now.getTime()) return false;
+        worker.until = now.getTime() + RUN_LEASE_MS;
+        return true;
+      },
+      async releaseWorker(token) { if (worker?.token === token) worker = undefined; },
+      async workerBusy(now) { return Boolean(worker && worker.until > now.getTime()); },
       async claim({ trigger, slot, now, preparing = false }) {
         let releasedHere = false;
         const reason = preparing && slot ? 'preparing' : null;

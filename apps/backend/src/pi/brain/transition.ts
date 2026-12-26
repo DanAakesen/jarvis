@@ -22,7 +22,7 @@ export interface BrainRouteSwitchOptions {
   /** Whether reflection and the inbox review, where this build runs them, could run on that model on the direct route. */
   readonly canJudge: (deployment: string) => Promise<boolean>;
   readonly queue: Pick<EventQueueStore, 'recovery'>;
-  readonly runs: Pick<ProactiveStore['runs'], 'running'>;
+  readonly runs: Pick<ProactiveStore['runs'], 'running' | 'workerBusy'>;
   /** True while this process is still working a wake, sweep, reflection or inbox review. */
   readonly busy: () => boolean;
   readonly onSwitched?: ((pin: BrainRoutePin) => void) | undefined;
@@ -64,10 +64,11 @@ export async function switchBrainRoute(
     if (!background) return refused('route_unsupported');
     // Read before the check, so a model saved after it fails the write instead of running unchecked.
     const model = await settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY);
-    const selection = await background.refresh();
+    const selection = await background.refresh(true);
     if (!selection || verifiedPiWakePreflightDkk(selection.underlyingModel ?? null) === null) return refused('model_unavailable');
     if (!await canJudge(selection.model)) return refused('judgment_unsupported');
-    return { guards: [{ key: PI_BACKGROUND_MODEL_KEY, expected: model }] };
+    return { guards: [{ key: PI_BACKGROUND_MODEL_KEY, expected: model }],
+      identity: JSON.stringify([selection.model, selection.underlyingModel, selection.effort]) };
   };
 
   let raw: string | undefined;
@@ -84,6 +85,7 @@ export async function switchBrainRoute(
     return await write(raw, from, checked.guards) ? { outcome: 'resumed', pin: from } : { outcome: 'conflict' };
   }
 
+  let identity: string | undefined;
   let guards: Parameters<typeof settingsStore.compareAndWriteInternal>[3] = [];
   if (to === 'direct') {
     const { background, seed, canJudge } = options;
@@ -103,6 +105,7 @@ export async function switchBrainRoute(
     const checked = await directModel();
     if ('outcome' in checked) return checked;
     guards = checked.guards;
+    identity = checked.identity;
   }
 
   let paused = raw!;
@@ -117,11 +120,24 @@ export async function switchBrainRoute(
   const pin: BrainRoutePin = { route: to, epoch: from.epoch + 1 };
   try {
     const deadline = now().getTime() + (options.drainTimeoutMs ?? DRAIN_TIMEOUT_MS);
-    while (busy() || (await queue.recovery(now())).leased > 0 || await runs.running(now()) !== null) {
+    while (busy() || await runs.workerBusy(now()) || (await queue.recovery(now())).leased > 0 || await runs.running(now()) !== null) {
       if (now().getTime() >= deadline) return await restore() ? { outcome: 'not_drained' } : { outcome: 'conflict' };
       signal?.throwIfAborted();
       await wait(DRAIN_POLL_MS, signal);
       signal?.throwIfAborted();
+    }
+    if (to === 'direct') {
+      // The saved value can remain identical while a deployment changes or loses a capability.
+      // Keep the original write guard even though the catalogue and selection are read again.
+      const current = await directModel();
+      if (await settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY) !== guards?.[0]?.expected) {
+        await restore();
+        return { outcome: 'conflict' };
+      }
+      if ('outcome' in current || current.identity !== identity) {
+        if (!await restore()) return { outcome: 'conflict' };
+        return 'outcome' in current ? current : refused('model_unavailable');
+      }
     }
     // Idle queues never enter the loop, so the flip has its own check.
     signal?.throwIfAborted();

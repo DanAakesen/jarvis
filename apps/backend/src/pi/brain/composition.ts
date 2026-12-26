@@ -91,8 +91,8 @@ export function composePiBrain(sources: PiBrainCompositionSources): PiBrainCompo
   const scorer = createPiPriorityScorer({ projectEndpoint, getToken, selection, ...(fetcher ? { fetcher } : {}) });
   let judges = false;
   /** A deployment at its lowest Chat Completions effort. Only the live catalogue counts: the static list cannot confirm it. */
-  const lowEffort = async (deployment: string) => {
-    const catalogue = await modelCatalogue.read();
+  const lowEffort = async (deployment: string, fresh = false) => {
+    const catalogue = await modelCatalogue.read({ fresh });
     return catalogue.source === 'arm' ? chooseApprovalModel(catalogue, deployment) : undefined;
   };
   const canJudge = async (deployment: string) => !judges || await lowEffort(deployment) !== undefined;
@@ -152,7 +152,7 @@ export function composePiBrain(sources: PiBrainCompositionSources): PiBrainCompo
         return selected === null || (selected && await completionModel(selected)) ? run(...args) : held;
       };
     },
-    canJudge,
+    canJudge: async deployment => !judges || await lowEffort(deployment, true) !== undefined,
     async wakePreflightDkk(legacyModel) {
       const selected = await piDeployment();
       if (selected === null) return verifiedPiWakePreflightDkk(legacyModel());
