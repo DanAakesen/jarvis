@@ -1436,8 +1436,13 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               const bound = writing && !writing.text && !guarded.sent() && choice.step === 1
                 ? newDocumentWrite(choice.goal, ownerMessage, choice.snapshot)
                 : undefined;
-              const decision = bound && ledger.actions.expected ? { ...bound, intent: { kind: 'text' as const } }
-                : bound ?? await options.pcActPlanner!.decide(choice, commandSignal);
+              // The first write is proven by its words alone. After an earlier input, Decision also judges it; the
+              // action stays this exact write, so that answer can only let it through or stop it.
+              const judged = bound && ledger.actions.active && !ledger.actions.expected
+                ? await options.pcActPlanner!.decide(choice, commandSignal) : undefined;
+              const decision = !bound ? await options.pcActPlanner!.decide(choice, commandSignal)
+                : judged === undefined ? { ...bound, intent: { kind: 'text' as const } }
+                : judged && !isJevFailure(judged) ? { ...bound, intent: judged.intent } : judged;
               step.decision = decision;
               // Nothing has been written, so a quoted text cannot already be there.
               if (writing && !writing.text && !guarded.sent() && decision && !isJevFailure(decision) &&

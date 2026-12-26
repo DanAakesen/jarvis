@@ -4836,6 +4836,54 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     // Dan names the two lines; PI puts them in one quoted value.
     const dictated = 'Open Notepad in a new tab and write two lines, "Fyrtårn" and "Havbrise". Do not save.';
 
+    const runThenWrite = 'Press the Run button, then write "Fyrtårn" in Notepad. Do not save.';
+    const inNewTab = 'Press the Run button, then write "Fyrtårn" in a new Notepad tab. Do not save.';
+    const asText = { owner_intent: 'text', operation: 'type_focused', text_value: 'value_0' };
+    const whenOpen = (name: string) => `Press the Run button, then, if the ${name} is open, write "Fyrtårn" in Notepad.`;
+    const conditionalPlan = (name: string) => requested([ownerStep('click', 'Run'),
+      { ...ownerStep('text', 'Fyrtårn'), whenVisible: { source: name, occurrence: 1 } }]);
+
+    // Scripted answers show what the code does with a judgment, not that a real model gives it.
+    it.each<[string, string, string, Record<string, string> | undefined, string[], OwnerResponse?]>([
+      ['Decision judges it text', runThenWrite, 'ordered', asText, ['Fyrtårn']],
+      ['Decision judges it not asked for', runThenWrite, 'ordered', { ...asText, owner_intent: 'none' }, []],
+      ['Decision judges it Ctrl+A', runThenWrite, 'ordered',
+        { operation: 'keys', key_sequence: 'keys_5', owner_intent: 'keys_5' }, []],
+      ['Decision judges it a click', runThenWrite, 'ordered', { ...asText, owner_intent: 'description' }, []],
+      ['"tab" judged as no key press', inNewTab, 'only_0', asText, ['Fyrtårn']],
+      ['"tab" judged as a requested key', inNewTab, 'ordered', asText, []],
+      ['planned condition met', whenOpen('Text editor'), 'ordered', undefined, ['Fyrtårn'],
+        conditionalPlan('Text editor')],
+      ['planned condition unmet', whenOpen('Dialog'), 'ordered', undefined, [], conditionalPlan('Dialog')],
+    ])('writes a new document after an earlier click only when the request allows it: %s', async (
+      _case, message, clickIntent, judgment, typed, plan,
+    ) => {
+      const script = [{ owner_intent: clickIntent, operation: 'click', target: 'element_0', completes: 'no' },
+        { operation: 'done' }, ...(judgment ? [judgment] : [])];
+      const steps = script.length;
+      const asked = plan ? proofPlanner(script, plan) : scriptedPcAct(script, 0.99, true);
+      const decide = vi.fn<PcActPlanner['decide']>((input, signal) => asked.decide(input, signal));
+      const results: unknown[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        pcActPlanner: { ...asked, decide },
+        async *piStream(_input, { callTool }) {
+          results.push((await callTool('pc_act', { goal: 'Click the Run button' })).body);
+          await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+          results.push((await callTool('pc_act', { goal: 'Type "Fyrtårn" into the text editor' })).body);
+          yield 'Checked.';
+        },
+      });
+
+      await h.sendChat(message);
+
+      expect(h.pc.typed).toEqual(typed);
+      expect(h.pc.commands.filter(({ command }) => command === 'uia_act')
+        .map(({ arguments: args }) => args.action)).toEqual(['click', ...typed.map(() => 'type_focused')]);
+      expect(results).toMatchObject([{ outcome: 'ok' }, { outcome: typed.length ? 'ok' : 'refused' }]);
+      expect(decide).toHaveBeenCalledTimes(steps);
+    });
+
     it.each([
       ['the two lines', dictated, `${twoLineGoal}. Do not save.`, twoLines, 'type'],
       ['one line', dictated, 'Type "Fyrtårn" into the text editor', 'Fyrtårn', 'type_focused'],
