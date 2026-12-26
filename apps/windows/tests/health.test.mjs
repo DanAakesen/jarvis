@@ -1,6 +1,27 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { calorieBudget, catchUp, dayBudgets, dayEnergy, dayTotals, liftsByExercise, parseSleepGoal, periodBurn, saveSleepGoal, sessionsOf, sleepGoalConflict, sleepPercent, sleepShare, weeksOf, zoneMinutes } from "../src/health/health-math.mjs";
+import {GoalEdits} from "../src/ui/goal-edits.ts";
+
+test("Enter and blur submit one goal, the next edit waits and a refused save can be retried", async () => {
+  const edits = new GoalEdits(), gate = Promise.withResolvers(), sent = [], shown = [];
+  const save = n => edits.save(async () => { sent.push(n); await gate.promise; }, () => shown.push(n), assert.fail);
+  const enter = save(9);
+  assert.equal(save(9), enter);
+  await Promise.resolve();
+  edits.changed();
+  const next = save(8);
+  assert.equal(save(8), next);
+  assert.deepEqual(sent, [9]);
+  gate.resolve();
+  await next;
+  assert.deepEqual(sent, [9, 8]);
+  assert.deepEqual(shown, [8]);
+  edits.changed();
+  await edits.save(() => { throw Error("offline"); }, assert.fail, e => shown.push(e.message));
+  await save(7);
+  assert.deepEqual(shown, [8, "offline", 7]);
+});
 
 test("the calorie budget follows the Nutrition targets and is unknown when one is unset", () => {
   assert.equal(calorieBudget(2100, 400, 500), 2000);

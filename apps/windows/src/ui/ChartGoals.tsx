@@ -1,3 +1,4 @@
+import {GoalEdits} from "./goal-edits";
 import {PageReadContext} from "./useWorkspaceRead";
 import {useContext,useEffect,useRef,useState,useSyncExternalStore} from "react";
 import {number} from "../chat/health-data";
@@ -65,7 +66,8 @@ export const useSleepTarget=(account:string|null)=>useSleepSources(account);
 function GoalInput({goal,current,note,unsaved,write,clear,begin,invalid,empty="Unset"}:{goal:Goal;current:number|null;note?:string;unsaved?:boolean;write:(value:number,enter:boolean)=>Promise<void>|void;clear?:()=>void;begin?:()=>void;invalid?:string;empty?:string}){
   const [draft,setDraft]=useState<string|null>(null),[error,setError]=useState("");
   const shown=current===null?"":String(current);
-  async function save(enter:boolean){
+  const [edits]=useState(()=>new GoalEdits());
+  function save(enter:boolean){
     // Enter also saves an untouched value that Jarvis does not have yet; leaving the field does not.
     if(draft===null&&!(enter&&unsaved))return;
     const typed=(draft??shown).trim(),value=parse(goal,typed);
@@ -75,21 +77,17 @@ function GoalInput({goal,current,note,unsaved,write,clear,begin,invalid,empty="U
       return;
     }
     if(value===null){setError(invalid??"Use a positive number up to "+number(spec[goal].max)+".");return;}
-    try{
-      await write(value,enter);
-      setDraft(now=>now===draft?null:now);setError("");
-    }catch(e){
-      // The typed value stays in the field, so a refused save can be confirmed or retried.
-      setDraft(now=>now??typed);setError(e instanceof Error?e.message:"Could not save this goal.");
-    }
+    void edits.save(()=>write(value,enter),()=>{setDraft(null);setError("");},e=>{
+      setDraft(typed);setError(e instanceof Error?e.message:"Could not save this goal.");
+    });
   }
   // The unit is also on the label as data, so Settings can show it outside the field.
   return <label className="chart-goal" data-unit={spec[goal].unit}><span>{goal} <span className="chart-goal__unit">({spec[goal].unit})</span></span>
     <input aria-label={goal+" goal"} inputMode="decimal" placeholder={empty} value={draft??shown}
-      aria-invalid={!!error} onChange={e=>{if(draft===null)begin?.();setDraft(e.target.value);setError("");}} onBlur={()=>void save(false)}
+      aria-invalid={!!error} onChange={e=>{edits.changed();if(draft===null)begin?.();setDraft(e.target.value);setError("");}} onBlur={()=>void save(false)}
       onKeyDown={e=>{
         if(e.key==="Enter"){e.preventDefault();void save(true);}
-        if(e.key==="Escape"){e.stopPropagation();setDraft(null);setError("");}
+        if(e.key==="Escape"){e.stopPropagation();edits.changed();setDraft(null);setError("");}
       }}/>
     {error?<small role="alert">{error}</small>:note&&<small className="is-note">{note}</small>}
   </label>;
@@ -114,6 +112,7 @@ function SleepField({account}:{account:string|null}){
   const begin=()=>{seen.current=saved.value;warned.current=null;};
   async function write(value:number,enter:boolean){
     if(!api||!account){keep("Sleep",value);return;}
+    if(!reads.goalSaved)return; // A queued edit belongs only to its original account.
     // An untouched value is only offered while Jarvis holds no goal.
     if(enter&&saved.unsaved&&warned.current===null)seen.current=null;
     let shared:number|null;

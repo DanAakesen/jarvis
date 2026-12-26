@@ -71,6 +71,25 @@ export function bulkLabel(kind, count) {
   return kind === "delete_branch" ? "Delete " + what : "Close " + what + (kind === "close_issue_done" ? " as done" : kind === "close_issue_not_planned" ? " as not planned" : "");
 }
 
+/** Snapshot the targets named by a clean-up question, including the project and repository.
+ * @typedef {{taskId:string, projectId:string, repo:string, issue:{number:number}|null, pullRequest:{number:number}|null, branch:string|null, githubActions:string[]}} CleanupItem
+ * @param {GitHubAction} kind @param {{id:string,repo:string}} project @param {CleanupItem[]} items @param {string[]} chosen */
+export function cleanupOffers(kind, project, items, chosen) {
+  return items.flatMap(item => {
+    if (!chosen.includes(item.taskId) || item.projectId !== project.id || item.repo !== project.repo || !knownActions(item.githubActions).includes(kind)) return [];
+    const target = { issue: item.issue?.number ?? null, pull: item.pullRequest?.number ?? null, branch: item.branch };
+    const label = actionLabel(kind, target);
+    return label ? [{ taskId: item.taskId, projectId: item.projectId, repo: item.repo, target, label }] : [];
+  });
+}
+
+/** Check a remaining action against the latest verified list, even if it replaced the original report.
+ * @param {GitHubAction} kind @param {ReturnType<typeof cleanupOffers>[number]} offer @param {CleanupItem[]} items */
+export function stillInBatch(kind, offer, items) {
+  const matches = cleanupOffers(kind, { id: offer.projectId, repo: offer.repo }, items, [offer.taskId]);
+  return matches.length === 1 && matches[0].label === offer.label;
+}
+
 /** The one question asked before the action runs on each of them, naming every one. @param {GitHubAction} kind @param {ActionTarget[]} targets */
 export function bulkAsk(kind, targets) {
   const names = targets.map(target => subject(kind, target).replace(/^(branch|pull request|issue) /, "")).filter(Boolean).join(", ");

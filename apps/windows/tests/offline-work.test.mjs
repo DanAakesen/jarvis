@@ -132,6 +132,84 @@ test("verified goals survive late reads and offline visits",async t=>{
       ipc.online=false;
       assert.deepEqual(await workspace(op),shared(original+2));
     });
+    await t.test("only an acknowledged newer PATCH can supersede an earlier save",async()=>{
+      for(const accepted of [true,false]){
+        ipc.online=true;
+        const delayed=Promise.withResolvers(),started=Promise.withResolvers();
+        globalThis.fetch=async(_,init)=>{
+          if(JSON.parse(init.body).sleepHours===9){started.resolve();return delayed.promise;}
+          return Response.json(goal(accepted?8:7));
+        };
+        const earlier=workspace("saveSleepTarget",{sleepHours:9});
+        await started.promise;
+        await workspace("saveSleepTarget",{sleepHours:8});
+        delayed.resolve(Response.json(goal(9)));
+        await earlier;
+        ipc.online=false;
+        restart();
+        assert.deepEqual(await workspace("sleepTarget"),goal(accepted?8:9));
+      }
+    });
+    for(const early of [true,false])await t.test("older PATCH settles "+(early?"before":"after")+" a newer verified save",async()=>{
+      ipc.online=true;
+      const old=Promise.withResolvers(),verify=Promise.withResolvers(),started=Promise.withResolvers(),checking=Promise.withResolvers();
+      globalThis.fetch=async(_,init)=>{
+        if(init.method==="GET"){checking.resolve();return verify.promise;}
+        if(JSON.parse(init.body).sleepHours===9){started.resolve();return old.promise;}
+        throw Error("lost receipt");
+      };
+      const previous=workspace("saveSleepTarget",{sleepHours:9});
+      await started.promise;
+      const newer=saveSleepGoal({workspace},8);
+      await checking.promise;
+      const finishOld=async()=>{old.resolve(Response.json(goal(9)));await previous;};
+      if(early)await finishOld();
+      verify.resolve(Response.json(goal(8)));
+      assert.deepEqual(await newer,{hours:8});
+      if(!early)await finishOld();
+      ipc.online=false;
+      restart();
+      assert.deepEqual(await workspace("sleepTarget"),goal(8));
+    });
+    for(const kind of ["sleep","training","nutrition"]){
+      const sleep=kind==="sleep",op=sleep?"sleepTarget":kind+"Targets",original=sleep?7:kind==="training"?2:1600;
+      const keys=sleep?["sleepHours"]:targetFields[kind],field=keys[0];
+      const bounds=Object.fromEntries(keys.map(k=>[k,{label:k,min:0,max:3000,unit:"unit"}]));
+      const report=sleep?goal:n=>({targets:Object.fromEntries(keys.map(k=>[k,k===field?n:null])),bounds});
+      for(const check of ["failed","invalid","newer"])for(const first of [true,false]){
+        await t.test(kind+" verification finishes "+(first?"before":"after")+" a competing read ("+check+")",async()=>{
+          ipc.online=true;
+          globalThis.fetch=async()=>Response.json(report(original));
+          await workspace(op);
+          const verify=Promise.withResolvers(),started=Promise.withResolvers(),other=Promise.withResolvers();
+          let patches=0,reads=0;
+          globalThis.fetch=async(_,init)=>{
+            if(init.method==="PATCH"){patches++;throw Error("lost receipt");}
+            if(++reads===1){started.resolve();return verify.promise;}
+            return other.promise;
+          };
+          const saved=original+2;
+          const save=sleep?saveSleepGoal({workspace},saved):saveTargets({workspace},kind,{[field]:saved},()=>true);
+          await started.promise;
+          const concurrent=workspace(op,{fresh:true});
+          const finishSave=async()=>{
+            verify.resolve(Response.json(report(saved)));
+            assert.deepEqual(await save,sleep?{hours:saved}:report(saved));
+          };
+          const finishOther=async()=>{
+            other.resolve(check==="failed"?new Response("{}",{status:503}):Response.json(check==="invalid"?{}:report(saved+1)));
+            if(check==="newer")assert.deepEqual(await concurrent,report(saved+1));
+            else await assert.rejects(concurrent);
+          };
+          if(first){await finishSave();await finishOther();}
+          else{await finishOther();await finishSave();}
+          assert.deepEqual([patches,reads],[1,2]);
+          ipc.online=false;
+          restart();
+          assert.deepEqual(await workspace(op),report(check==="newer"?saved+1:saved));
+        });
+      }
+    }
   }finally{
     globalThis.fetch=realFetch;
     hook.deregister();

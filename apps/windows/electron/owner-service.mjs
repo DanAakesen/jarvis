@@ -47,10 +47,11 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
   // Six reads at a time: a page that asks for twenty at once is served in turn instead of timing out.
   const reads=readQueue({limit:6});
   const cache=offlineStore(userData,safeStorage,()=>session);
+  const goalOrder=kind=>({kind,read:0,write:0,savedRead:0,savedWrite:0});
   const targets=new Map([
-    ["/health/sleep-target",{kind:"sleep",read:0,write:0}],
-    ["/health/training-targets",{kind:"training",read:0,write:0}],
-    ["/health/nutrition-targets",{kind:"nutrition",read:0,write:0}]
+    ["/health/sleep-target",goalOrder("sleep")],
+    ["/health/training-targets",goalOrder("training")],
+    ["/health/nutrition-targets",goalOrder("nutrition")]
   ]);
   const mailbox=mailboxStore(userData,safeStorage,()=>session);
   let transition;
@@ -454,7 +455,9 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
       : linkedFeedbackOperations.has(operation) ? [409,503] : operation==="runProactive" ? [409,503] : null;
     const goal=targets.get(path);
     const goalWrite=goal&&method==="PATCH";
-    const version=goal&&(goalWrite?++goal.write:++goal.read);
+    // A verification GET belongs to the most recently issued PATCH for this target.
+    const write=goal&&(goalWrite?++goal.write:goal.write);
+    const read=goal&&!goalWrite?++goal.read:0;
     const remember=method==="GET"&&cachedReads.has(operation)&&!input?.fresh&&!input?.query&&!input?.before&&!(operation==="history"&&input?.limit===1);
     let response;
     try{
@@ -504,12 +507,14 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     if(goal){
       if(session?.token!==owner.token)throw Error("The signed-in account changed.");
       if(!validGoalReport(goal.kind,value))throw Error("Jarvis returned an incomplete goal report.");
-      if(goalWrite){
-        if(version===goal.write&&confirmsTargets(value,input)){
-          goal.read++;
-          await saveCopy();
-        }
-      }else if(version===goal.read)await saveCopy();
+      // Only a validated result advances the order. A PATCH fences concurrent
+      // reads of its own save, never a later save's verification.
+      const newerRead=write>goal.savedWrite||read>goal.savedRead;
+      if(write>=goal.savedWrite && (goalWrite ? confirmsTargets(value,input) : newerRead)){
+        goal.savedWrite=write;
+        goal.savedRead=goalWrite?goal.read:read;
+        await saveCopy();
+      }
     }else if(remember)void saveCopy();
     return value;
   });

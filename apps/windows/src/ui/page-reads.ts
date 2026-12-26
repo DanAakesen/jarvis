@@ -52,6 +52,9 @@ export class PageReads {
     const value=row.data as T;
     return valid(value)?value:undefined;
   }
+  pending(key:string){
+    return this.current(key)?.flight;
+  }
   isCurrent(key:string,data:unknown){
     const row=this.current(key);
     return !!row&&!row.flight&&Number.isFinite(row.at)&&row.data===data;

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { workspaceRequest } from "../electron/workspace-request.mjs";
-import { actionAsk, actionDone, actionLabel, knownActions, stillOffered, validActionResult } from "../src/factory/github-actions.mjs";
+import { cleanupOffers, stillInBatch, actionAsk, actionDone, actionLabel, knownActions, stillOffered, validActionResult } from "../src/factory/github-actions.mjs";
 
 test("a GitHub action on a Factory task is sent only when confirmed and names what it touches", () => {
   assert.deepEqual(workspaceRequest("factoryGithubAction", { id: "42", kind: "delete_branch", confirmed: true }),
@@ -34,6 +34,27 @@ test("several tasks at once: one button and one question that names every target
   const ask = bulkAsk("delete_branch", [{ issue: 1, pull: null, branch: "factory/a" }, { issue: 2, pull: null, branch: "factory/b" }]);
   assert.match(ask, /^Delete 2 branches on GitHub: factory\/a, factory\/b\? This cannot be undone/);
   assert.equal(bulkAsk("close_issue_done", [{ issue: 7, pull: null, branch: null }]), "Close 1 issue as done on GitHub: #7?");
+});
+
+test("clean-up rechecks each selected task against the latest actions and exact repository target", () => {
+  const project = { id: "p", repo: "example/one" };
+  const items = ["31", "32", "33"].map(taskId => ({
+    taskId, projectId: project.id, repo: project.repo, branch: "factory/" + taskId,
+    issue: { number: +taskId }, pullRequest: { number: +taskId + 10 },
+    githubActions: ["delete_branch", "close_issue_done", "close_pull_request"]
+  }));
+  for (const kind of items[0].githubActions) {
+    const list = cleanupOffers(kind, project, items, ["31", "32", "33"]);
+    assert.equal(list.length, 3);
+    const remaining = latest => list.slice(1).filter(offer => stillInBatch(kind, offer, latest)).map(o => o.taskId);
+    assert.deepEqual(remaining(structuredClone(items).reverse()), ["32", "33"]);
+    assert.deepEqual(remaining(items.slice(2)), ["33"]);
+    for (const changed of [{ githubActions: [] }, { repo: "example/two" }, { projectId: "other" },
+      { branch: "moved", issue: { number: 9 }, pullRequest: { number: 10 } }]) {
+      assert.deepEqual(remaining([{ ...items[1], ...changed }, items[2]]), ["33"]);
+    }
+    assert.deepEqual(cleanupOffers(kind, project, items, ["31"]), list.slice(0, 1));
+  }
 });
 
 test("a confirmation belongs to an offered action, target, task and verified report",()=>{
