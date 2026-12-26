@@ -63,6 +63,13 @@ type Category = typeof categories[number];
 export interface AzureBreakdown extends Pick<AzureTotal, 'from' | 'to' | 'currency' | 'billedThrough'> {
   categories: { key: Category; cost: number }[];
 }
+/** The GPT-Live 1.2 meter lines (active and standby) on the bill; null when it has none. */
+export interface AzureLiveMeters { total: number; standby: number }
+/** `liveMeters` is missing on a reading stored before the Live lines were read, which says nothing about them. */
+export type AzureDetail = AzureBreakdown & { daily: Map<string, number>; liveMeters?: AzureLiveMeters | null };
+// Exact Azure meter names. The standby meter is in Azure's price list but has not been seen on the bill.
+const liveActiveMeter = 'gpt-live-12 Gl Unit';
+const liveStandbyMeter = 'gpt-live-12 standby Gl Unit';
 
 export interface AzureBill {
   /** ISO 4217 billing currency as Azure reports it; null when the period has no cost rows. */
@@ -111,7 +118,7 @@ export interface AzureCostReader {
   readonly resources?: { billScope?: string; budgetResourceId?: string };
   bill(period: AzureUsagePeriod, grouping: AzureCostGrouping, now: Date, signal: AbortSignal): Promise<AzureBill & { groupKeys: string[] }>;
   subscription(period: AzureUsagePeriod, now: Date, signal: AbortSignal): Promise<AzureTotal>;
-  detail(period: AzureUsagePeriod, now: Date, signal: AbortSignal): Promise<AzureBreakdown & { daily: Map<string, number> }>;
+  detail(period: AzureUsagePeriod, now: Date, signal: AbortSignal): Promise<AzureDetail>;
   previous(period: AzureUsagePeriod, grouping: AzureCostGrouping, now: Date, signal: AbortSignal): Promise<Comparison>;
   budget(now: Date, signal: AbortSignal, current?: (AzureBill & { fetchedAt: string }) | null,
     revokeCost?: (domain: string) => Promise<void>): Promise<AzureBudget>;
@@ -352,7 +359,7 @@ function category(row: CostRow): Category {
   const meter = row.meter?.toLowerCase() ?? '';
   if (/\/microsoft\.app\/sessionpools\/jarvis-runner-|\/microsoft\.app\/sandboxgroups\/jarvis-factory(?:\/|$)/u.test(resource)) return 'factory';
   if (/\/microsoft\.cognitiveservices\/accounts\//u.test(resource)) {
-    if (/real[- ]?time|mai[- ]transcribe|speech to text|text to speech/u.test(meter)) return 'voice';
+    if (/real[- ]?time|gpt[- ]live|mai[- ]transcribe|speech to text|text to speech/u.test(meter)) return 'voice';
     if (/gpt|terra|luna|embedding|image[- ]tokens/u.test(meter)) return 'models';
     return 'shared';
   }
@@ -517,12 +524,20 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
       if (!rows.length) throw new AzureUsageError('cost_response');
       const daily = new Map<string, number>();
       const sums = new Map<Category, number>();
+      let live: { total: number; standby: number } | undefined;
       for (const row of rows) {
         const key = category(row);
         sums.set(key, (sums.get(key) ?? 0) + row.cost);
         daily.set(row.day!, (daily.get(row.day!) ?? 0) + row.cost);
+        const standby = row.meter === liveStandbyMeter;
+        if (standby || row.meter === liveActiveMeter) {
+          live ??= { total: 0, standby: 0 };
+          live.total += row.cost;
+          if (standby) live.standby += row.cost;
+        }
       }
-      return { ...range, daily, categories: categories.map(key => ({ key, cost: money(sums.get(key) ?? 0) })) };
+      return { ...range, daily, categories: categories.map(key => ({ key, cost: money(sums.get(key) ?? 0) })),
+        liveMeters: live ? { total: money(live.total), standby: money(live.standby) } : null };
     },
 
     async previous(period, grouping, now, signal) {
