@@ -125,7 +125,7 @@ export function recoveryWords(evidence: RecoveryEvidence): Recovery {
     }, []);
   const answers = tellings(receipt => receipt.answer);
   // A list of matches is only search evidence, so it is told beside a write, but never beside the answer of a read it could stand in for.
-  const readAnswered = receipts.some(receipt => !receipt.action && !receipt.visual && receipt.answer?.trim());
+  const readAnswered = receipts.some(receipt => !receipt.action && !receipt.visual && !receipt.partialReadout && receipt.answer?.trim());
   const told = readAnswered ? answers : tellings(receipt => receipt.answer ?? receipt.partial);
   const firstEarlier = told.findIndex(item => item.earlier);
   const lines = firstEarlier < 0 ? told : [...told.slice(0, firstEarlier), { text: recoveryCopy.earlier[language], earlier: false }, ...told.slice(firstEarlier)];
@@ -134,7 +134,7 @@ export function recoveryWords(evidence: RecoveryEvidence): Recovery {
   const failed = receipts.some(receipt => receipt.failed && !receipt.unresolved);
   const succeeded = receipts.filter(receipt => !receipt.failed);
   // A write's receipt is never the whole answer: the model's closing words could add what the receipt does not say.
-  const complete = answers.length > 0 && succeeded.every(receipt => receipt.visual === true || (!receipt.action && receipt.answer !== undefined));
+  const complete = answers.length > 0 && succeeded.every(receipt => receipt.visual === true || (!receipt.action && !receipt.partialReadout && receipt.answer !== undefined));
   // A read that finished and left nothing to tell is a reply that was not written, never the sentence for a failed lookup.
   const readSucceeded = succeeded.some(receipt => !receipt.action);
   const uncertain = unresolved.length > 0 || evidence.unverified;

@@ -1962,6 +1962,48 @@ describe('browser_do asked from the iPhone, by the state of that phone\'s screen
   });
 });
 
+describe('week against goal when the model gives no answer', () => {
+  it.each(['chat', 'voice'] as const)('keeps sessions and targets in either order on %s, once', async surface => {
+    const runs: string[] = [];
+    const world = await createParityWorld({
+      modules: store => [composeHealthModule(contextOver(store)).module],
+      onToolRun: name => { runs.push(name); },
+    });
+    try {
+      const device = await speaker(surface, world);
+      const summary = { name: 'health_summary', arguments: { operation: 'get_health_summary' } };
+      const goal = { name: 'health_query', arguments: { source: 'daily.health.training-targets' } };
+      const orders = [[summary, goal], [goal, summary], [summary, goal]];
+      for (const [i, order] of orders.entries()) {
+        const normal = 'Your training comparison is ready.';
+        world.foundry.enqueue({ steps: [
+          ...order.flatMap(args => [
+            { mcp: { tool: 'find_tools' as const, args: { query: args.name } } },
+            { mcp: { tool: 'call_tool' as const, args } },
+          ]),
+          ...(i === 2 ? [{ say: normal }] : []),
+        ] });
+        const replay = await device.say('How many workouts have I logged this week compared with my training goals?', i + 1);
+        await replay();
+        expect(runs).toEqual(orders.slice(0, i + 1).flat().map(t => t.name));
+        const answers = world.store.messages.filter(m => m.role === 'jarvis');
+        expect(answers).toHaveLength(i + 1);
+        const text = answers[i]!.text;
+        if (i === 2) expect(text).toBe(normal);
+        else {
+          const week = (world.foundry.mcp.find(m => m.args.name === 'health_summary')!.outcome.body!.result as Result).thisWeek;
+          expect(text).toContain(week.allSessions ? `I found ${week.allSessions} training session` : 'I found no training sessions');
+          expect(text).toContain(`Towards your weekly goals: ${week.gymSessions} gym session`);
+          expect(text).toContain(`and ${week.runs} run`);
+          expect(text).toContain('3 gym sessions a week, 2 runs a week');
+          expect(text).toContain("I couldn't finish writing the reply.");
+        }
+      }
+      await device.end();
+    } finally { await world.close(); }
+  }, 120_000);
+});
+
 describe('everyday actions through Chat, Voice and Live', () => {
   it.each([
     ['calendar changes', calendar],

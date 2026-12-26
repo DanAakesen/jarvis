@@ -74,6 +74,8 @@ export interface JarvisTool {
    * when no reply was written, but never as the complete answer, because a list of matches does not show that any of them was read.
    */
   readonly searchEvidence?: (result: unknown, input: unknown) => boolean;
+  /** A useful part of this read belongs beside other answers, but cannot settle the whole request. */
+  readonly partialReadout?: boolean;
   /**
    * Why a background wake may not make this call with these arguments, or undefined when it may. PI's tool door checks it before the
    * call runs or is stubbed, so a rehearsal refuses what a real wake would; the tool checks it again itself.
