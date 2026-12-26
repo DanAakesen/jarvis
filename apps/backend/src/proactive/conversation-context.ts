@@ -163,22 +163,30 @@ export function createProactiveConversationContext(
         const age = at.getTime() - delivery.at.getTime();
         return Number.isFinite(age) && age < lifetimeMs;
       });
-      // The newest delivery sent after the selection is added beside it, with its receipts from the validated
-      // lookup, so a newer action stays referable. It never replaces the selection.
-      const sentAfter = active && validDeliveries.find(delivery => delivery.at > active.selectedAt &&
+      // The delivery list carries no action receipts; the validated lookup adds them and their source events.
+      const lookup = (delivery: PiProactiveMessageContext) =>
+        exact({ messageId: delivery.messageId, sessionId: delivery.sessionId }).catch(() => undefined);
+      // A selected message, or a finding that changed, is joined only by the newest delivery sent after that message
+      // (after the open when it cannot be read), so a newer action stays referable. It never replaces the selection.
+      const sentAfter = active && !opened && validDeliveries.find(delivery => delivery.at > (selected?.at ?? active.selectedAt) &&
         !('messageId' in active && delivery.messageId === active.messageId) && delivery.textHash !== selected?.textHash);
       let newer: Record<string, unknown> | undefined;
       if (sentAfter) {
-        const match = await exact({ messageId: sentAfter.messageId, sessionId: sentAfter.sessionId }).catch(() => undefined);
+        const match = await lookup(sentAfter);
         newer = match ? serializeOutgoingMessage(match.delivery) : { messageId: sentAfter.messageId, status: 'unavailable' };
       }
       if (unavailable && !newer) return JSON.stringify(unavailable);
-      const latestDelivery = active ? selected : validDeliveries[0];
-      const outgoing = latestDelivery ? serializeOutgoingMessage(latestDelivery) : undefined;
-      const earlierPendingDelivery = !active && latestDelivery && !hasActionableTaskOrFollowUp(latestDelivery)
+      // Without a selection, and beside an opened finding, the latest delivery and an earlier open task stay in view,
+      // whether they were sent before or after the open.
+      const recent = !active || opened !== undefined;
+      const latestDelivery = recent ? validDeliveries[0] : selected;
+      const earlierPendingDelivery = recent && latestDelivery && !hasActionableTaskOrFollowUp(latestDelivery)
         ? validDeliveries.slice(1).find(hasActionableTaskOrFollowUp)
         : undefined;
-      let earlierPending = earlierPendingDelivery ? serializeOutgoingMessage(earlierPendingDelivery) : undefined;
+      const serialize = async (delivery: PiProactiveMessageContext) =>
+        serializeOutgoingMessage(opened ? (await lookup(delivery))?.delivery ?? delivery : delivery);
+      let outgoing = latestDelivery ? await serialize(latestDelivery) : undefined;
+      let earlierPending = earlierPendingDelivery ? await serialize(earlierPendingDelivery) : undefined;
       if (!opened && !outgoing && !unavailable) return undefined;
       const compose = (extra: Record<string, unknown>) => JSON.stringify({
         ...unavailable,
@@ -192,6 +200,10 @@ export function createProactiveConversationContext(
       });
       if (json.length > 32_000 && (earlierPending || newer)) {
         earlierPending = undefined;
+        json = compose({});
+      }
+      if (json.length > 32_000 && opened) {
+        outgoing = undefined;
         json = compose({});
       }
       if (json.length > 32_000) throw new RangeError('Notification context exceeds its bound');

@@ -1481,10 +1481,10 @@ it('selects an action report vote for the source of the change it acted on, not 
   expect(await read(['mail', 'calendar'])).toMatchObject({ messageId: mailReport, rating: 'useful', matchedSources: ['mail'] });
 });
 
-it('keeps an opened finding and adds a later action report with its receipt, read through the real stores (#2255)', async () => {
+it('keeps an opened finding beside an action report sent before it was opened, with its receipt, read through the real stores (#2255)', async () => {
   const owner = randomUUID();
   const at = new Date();
-  let clock = new Date(at.getTime() - 4 * 3_600_000);
+  let clock = new Date(at.getTime() + 1_000);
   const { items } = createProactiveStore(pool, owner);
   const finding = await items.upsertFinding({
     dedupeKey: `opened:${randomUUID()}`, title: 'Synthetic flight check', body: 'Synthetic finding', category: 'status',
@@ -1492,7 +1492,6 @@ it('keeps an opened finding and adds a later action report with its receipt, rea
   });
   const context = () => createProactiveConversationContext(owner, items, createSqlConversationSelectionStore(pool, owner),
     createPiStore(pool), () => clock);
-  expect(await context().select(owner, finding.id)).toBe(true);
 
   const mail = (await createProactiveEventStore(pool, owner).enqueue(
     { source: 'mail', kind: 'message.new', dedupeKey: `mail:${randomUUID()}`, summary: 'Synthetic change', occurredAt: at }, at)).id;
@@ -1510,10 +1509,11 @@ it('keeps an opened finding and adds a later action report with its receipt, rea
   });
   if (stored.status !== 'stored') throw new Error(stored.status);
 
-  clock = new Date(at.getTime() + 1_000);
+  expect(await context().select(owner, finding.id)).toBe(true);
+  clock = new Date(clock.getTime() + 1_000);
   const read = (await context().read(owner))!;
   expect(JSON.parse(read.slice(read.lastIndexOf('\n') + 1))).toMatchObject({
     openedFinding: { id: finding.id },
-    newerProactiveMessage: { messageId: stored.message.id, actions: [{ receiptId: actionId, sourceEventId: mail }] },
+    outgoingProactiveMessage: { messageId: stored.message.id, actions: [{ receiptId: actionId, sourceEventId: mail }] },
   });
 });

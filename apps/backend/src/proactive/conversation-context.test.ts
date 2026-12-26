@@ -366,6 +366,7 @@ describe('explicit outreach selection', () => {
     });
     let older: ReturnType<typeof make> | undefined = make('31');
     const newer = make('32');
+    let latest = newer;
     let selection: ConversationSelection | undefined;
     const context = () => createProactiveConversationContext(owner, { async get() { return makeFinding(findingA, 'Finding'); } }, {
       async read() { return selection; },
@@ -374,7 +375,7 @@ describe('explicit outreach selection', () => {
         if (target.outreachId && target.outreachId !== findingB) return;
         return target.messageId === '31' ? older : target.messageId === '32' ? newer : undefined;
       },
-    }, { async latestProactiveMessage() { return newer; } }, () => now);
+    }, { async latestProactiveMessage() { return latest; } }, () => now);
     const chat = context();
     const voice = context();
     let refreshes = 0;
@@ -415,19 +416,21 @@ describe('explicit outreach selection', () => {
       expect((await open('31', { sessionId: '44' })).statusCode).toBe(404);
       expect((await open('32', { outreachId: findingB })).statusCode).toBe(200);
       expect(await voice.read(owner)).toContain('thread:32');
+      latest = make('33');
       await chat.select(owner, findingA);
       expect(await voice.read(owner)).toContain('openedFinding');
-      expect(await voice.read(owner)).not.toContain('thread:32');
+      expect(await voice.read(owner)).toContain('thread:33'); // the latest delivery stays beside the finding
+      expect(await voice.read(owner)).not.toContain('thread:32'); // the superseded selection does not
       await open('32', { sessionId: '44' });
       expect(await chat.openedFinding?.(owner)).toBeUndefined();
     } finally { await app.close(); }
   });
 });
 
-describe('a newer delivery beside an explicit selection', () => {
+describe('a delivery beside an explicit selection', () => {
   const morning = new Date('2026-11-15T07:05:00.000Z');
   const later = new Date('2026-11-15T11:00:00.000Z');
-  const delivery = (messageId: string, at: Date, extra: { text?: string; textHash?: string } = {}) => ({
+  const delivery = (messageId: string, at: Date, extra: { text?: string; textHash?: string; followUpIds?: string[] } = {}) => ({
     ownerObjectId: owner, runId: findingA, sessionId: '44', messageId, textHash: messageId.padStart(64, '0'),
     text: 'Delivery ' + messageId, at, evidence: [], followUpIds: ['follow-' + messageId],
     actions: [{ receiptId: 'receipt-' + messageId, sourceEventId: 'event-' + messageId, eventId: 'calendar-' + messageId }],
@@ -438,13 +441,15 @@ describe('a newer delivery beside an explicit selection', () => {
       sent: [delivery('31', new Date('2026-11-15T07:00:00.000Z'))] };
     const messages = new Map(state.sent.map(item => [item.messageId, item]));
     const send = (item: ReturnType<typeof delivery>) => { state.sent.push(item); messages.set(item.messageId, item); };
+    // Like the stored list, the recent deliveries carry no action receipts.
+    const listed = () => [...state.sent].reverse().map(item => ({ ...item, actions: undefined }));
     const context = () => createProactiveConversationContext(owner, { async get(id) { return makeFinding(id, 'Flight check'); } }, {
       async read() { return state.selection; },
       async select(value) { state.selection = value; return true; },
       async message(target) { return messages.get(target.messageId); },
     }, {
-      async latestProactiveMessage() { return state.sent.at(-1); },
-      async recentProactiveMessages() { if (state.down) throw new Error('unavailable'); return [...state.sent].reverse(); },
+      async latestProactiveMessage() { return listed()[0]; },
+      async recentProactiveMessages() { if (state.down) throw new Error('unavailable'); return listed(); },
     }, () => state.clock);
     const read = async (surface = context()) => {
       const text = (await surface.read(owner))!;
@@ -455,34 +460,56 @@ describe('a newer delivery beside an explicit selection', () => {
   const referable = (id: string) => ({ messageId: id, pendingFollowUpIds: ['follow-' + id],
     actions: [{ receiptId: 'receipt-' + id, sourceEventId: 'event-' + id }] });
 
-  it.each(['finding', 'message'] as const)('keeps a selected %s primary and adds the newer action for Chat and Voice', async kind => {
+  it('keeps a selected message primary and adds only what was sent after it, even before it was opened', async () => {
     const t = world();
     const chat = t.context();
     const voice = t.context();
-    if (kind === 'finding') await chat.select(owner, findingA);
-    else await chat.selectMessage!(owner, { sessionId: '44', messageId: '31' });
-    t.send(delivery('30', morning)); // the same instant is not newer
+    t.messages.set('29', delivery('29', new Date('2026-11-15T06:00:00.000Z')));
+    t.state.sent.unshift(t.messages.get('29')!);
+    await chat.selectMessage!(owner, { sessionId: '44', messageId: '31' });
     expect((await t.read(chat)).newerProactiveMessage).toBeUndefined();
-    t.state.clock = later;
-    t.send(delivery('32', later));
-    // A resend of the selected words is not a newer action.
-    t.send(delivery('33', later, { textHash: '31'.padStart(64, '0'), text: 'Delivery 31' }));
+    t.send(delivery('32', new Date('2026-11-15T07:02:00.000Z'))); // reported between the alert and the open
     for (const surface of [chat, voice]) {
       const context = await t.read(surface);
-      if (kind === 'finding') expect(context.openedFinding).toMatchObject({ title: 'Flight check' });
-      else expect(context.outgoingProactiveMessage).toMatchObject(referable('31'));
-      expect(context.newerProactiveMessage).toMatchObject(kind === 'finding' ? referable('33') : referable('32'));
-      if (kind === 'finding') expect(context.outgoingProactiveMessage).toBeUndefined();
+      expect(context.outgoingProactiveMessage).toMatchObject(referable('31'));
+      expect(context.newerProactiveMessage).toMatchObject(referable('32'));
     }
+    t.state.clock = later;
+    t.send(delivery('33', later));
+    // A resend of the selected words is not a newer action.
+    t.send(delivery('34', later, { textHash: '31'.padStart(64, '0'), text: 'Delivery 31' }));
+    expect((await t.read(voice)).newerProactiveMessage).toMatchObject(referable('33'));
   });
 
-  it('reports a changed selection beside the newer delivery, never as a substitute', async () => {
+  it('keeps an opened finding beside the latest delivery and an earlier open task, sent before or after the open', async () => {
+    const t = world();
+    const chat = t.context();
+    const voice = t.context();
+    t.send(delivery('32', new Date('2026-11-15T07:02:00.000Z'))); // reported between the alert and the open
+    await chat.select(owner, findingA);
+    for (const surface of [chat, voice]) {
+      const context = await t.read(surface);
+      expect(context.openedFinding).toMatchObject({ title: 'Flight check' });
+      expect(context.outgoingProactiveMessage).toMatchObject(referable('32'));
+      expect(Object.keys(context)).toEqual(['openedFinding', 'outgoingProactiveMessage']);
+    }
+    t.state.clock = later;
+    t.send(delivery('33', later, { followUpIds: [] }));
+    const context = await t.read(voice);
+    expect(context.outgoingProactiveMessage).toMatchObject({ messageId: '33' });
+    expect(context.earlierPendingProactiveMessage).toMatchObject(referable('32'));
+    expect(context.newerProactiveMessage).toBeUndefined();
+  });
+
+  it('reports a changed selection beside only what was sent after the open, never as a substitute', async () => {
     const t = world();
     const chat = t.context();
     await chat.selectMessage!(owner, { sessionId: '44', messageId: '31' });
+    t.send(delivery('30', new Date('2026-11-15T07:02:00.000Z')));
+    t.messages.set('31', delivery('31', morning, { text: 'Edited' }));
+    expect(Object.keys(await t.read(chat))).toEqual(['openedProactiveMessage']);
     t.state.clock = later;
     t.send(delivery('32', later));
-    t.messages.set('31', delivery('31', morning, { text: 'Edited' }));
     const context = await t.read(chat);
     expect(context.openedProactiveMessage).toEqual({ messageId: '31', status: 'changed_or_unavailable' });
     expect(context.outgoingProactiveMessage).toBeUndefined();
@@ -491,7 +518,7 @@ describe('a newer delivery beside an explicit selection', () => {
     expect(await chat.read(owner)).toBe(JSON.stringify({ openedProactiveMessage: context.openedProactiveMessage }));
   });
 
-  it('keeps the selection when the newer lookup fails or does not fit', async () => {
+  it('keeps the selected message when the newer lookup fails or does not fit', async () => {
     const t = world();
     const chat = t.context();
     t.messages.set('31', delivery('31', morning, { text: 'x'.repeat(20_000) }));
@@ -505,5 +532,19 @@ describe('a newer delivery beside an explicit selection', () => {
     expect((await t.read(chat)).newerProactiveMessage).toEqual({ messageId: '32', status: 'unavailable' });
     t.messages.set('32', delivery('32', later, { text: 'y'.repeat(20_000) }));
     expect(Object.keys(await t.read(chat))).toEqual(['outgoingProactiveMessage']);
+  });
+
+  it('keeps the opened finding when a delivery beside it cannot be read or does not fit', async () => {
+    const t = world();
+    const chat = t.context();
+    await chat.select(owner, findingA);
+    t.messages.delete('31');
+    const unvalidated = (await t.read(chat)).outgoingProactiveMessage!;
+    expect(unvalidated).toMatchObject({ messageId: '31' });
+    expect(unvalidated).not.toHaveProperty('actions');
+    t.send(delivery('32', morning, { text: 'z'.repeat(40_000) }));
+    expect(Object.keys(await t.read(chat))).toEqual(['openedFinding']);
+    t.state.down = true;
+    expect(Object.keys(await t.read(chat))).toEqual(['openedFinding']);
   });
 });
