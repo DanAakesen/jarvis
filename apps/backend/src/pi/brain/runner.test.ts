@@ -342,10 +342,10 @@ describe('the brain route fence', () => {
   });
 
   /** The scheduler over the real brain held as production composes it, at the 18:00 slot; `readRoute` is the stored route. */
-  function looks(readRoute: (read: number) => string | undefined) {
+  function looks(readRoute: (read: number) => string | undefined, start = '2026-11-16T17:00:30Z') {
     let reads = 0;
     const route = createBrainRouteGate({ readInternal: async () => readRoute(reads += 1) }, ['legacy']);
-    const t = setup({ route, start: '2026-11-16T17:00:30Z' });
+    const t = setup({ route, start });
     const held = holdWhileRehearsing(t.brain, () => false);
     const scheduler = () => createProactiveScheduler({ store: t.proactive, now: t.now, run: held.runScheduled, deferSlot: held.deferScheduledSlot });
     return { t, scheduler };
@@ -369,6 +369,26 @@ describe('the brain route fence', () => {
     const [first, second, afterRestart] = await Promise.all(claim.mock.results.map((result) => result.value));
     expect(second).toMatchObject({ run: { id: first!.run.id }, generation: first!.generation + 1 });
     expect(afterRestart).toBeNull();
+  });
+
+  it.each(['before', 'after'])('returns an untouched morning after a worker error %s acquisition', async stage => {
+    const { t, scheduler } = looks(() => undefined, '2026-11-16T06:00:00Z');
+    await t.ready;
+    const runs = t.proactive.runs;
+    const acquire = runs.acquireWorker.bind(runs);
+    vi.spyOn(runs, 'acquireWorker').mockImplementationOnce(async (...args) => {
+      if (stage === 'after') await acquire(...args);
+      throw new Error('missing acquisition reply');
+    });
+    const first = scheduler();
+    await first.tick();
+    await vi.waitFor(async () => expect(await runs.latest()).toMatchObject({ reason: 'route_blocked' }));
+    await first.stop();
+    expect(await runs.workerBusy(t.now())).toBe(false);
+    t.advance(11 * 60_000);
+    await scheduler().tick();
+    await vi.waitFor(() => expect(sentToDan(t)).toHaveLength(1));
+    expect(t.gateway.wakes).toHaveLength(1);
   });
 
   it.each(['restart', 'expiry'])('recovers the first failed route read after %s without the old retry queue', async cause => {

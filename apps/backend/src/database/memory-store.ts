@@ -1,3 +1,4 @@
+import { fencePiCommit } from './pi-worker.js';
 import { createHash } from 'node:crypto';
 import sql from 'mssql';
 import { readFile } from 'node:fs/promises';
@@ -536,6 +537,7 @@ export function createMemoryStore(pool: sql.ConnectionPool): MemoryStore {
       } & Parameters<typeof recordFromRow>[0]) | undefined;
       if (!row) throw new Error('Memory save did not return the saved record');
       const memory = recordFromRow(row);
+      await fencePiCommit(transaction);
       await transaction.commit();
       return { memory, created: row.created, changed: row.changed };
     } catch (error) {

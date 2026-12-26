@@ -1,3 +1,4 @@
+import { currentPiWorker } from './worker-context.js';
 import { updateFeeds } from './source-priority.js';
 import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
@@ -125,6 +126,8 @@ export interface ProactiveItemsStore {
 }
 export interface ProactiveRunsStore {
   /** All active PI work, including reflection and the Inbox tail that outlives a scheduled run. */
+  /** Synchronous fence for the memory store. SQL checks the same token under lock before commit. */
+  ownsWorker?(token: string, now: Date): boolean;
   acquireWorker(token: string, now: Date): Promise<boolean>;
   renewWorker(token: string, now: Date): Promise<boolean>;
   releaseWorker(token: string): Promise<void>;
@@ -425,6 +428,7 @@ export function createMemoryProactiveStore(
             throw new Error('lease_lost');
           }
         }
+        currentPiWorker();
         items.set(item.id, item);
         for (const key of datedKeys) {
           const duplicate = items.get(findings.get(key)!);
@@ -464,6 +468,7 @@ export function createMemoryProactiveStore(
       },
     },
     runs: {
+      ownsWorker(token, now) { return worker?.token === token && worker.until > now.getTime(); },
       async acquireWorker(token, now) {
         if (worker && worker.until > now.getTime()) return false;
         worker = { token, until: now.getTime() + RUN_LEASE_MS };

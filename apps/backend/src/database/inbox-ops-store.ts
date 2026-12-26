@@ -1,12 +1,13 @@
+import { fencedPiStatement } from './pi-worker.js';
 import sql from 'mssql';
 import type { InboxOpsStore, InboxSpendKind, InboxSpendRow } from '../inbox/ops.js';
 import { databaseReadRequest } from './wake-retry.js';
 
-async function query<T>(request: sql.Request, statement: string, signal: AbortSignal): Promise<sql.IResult<T>> {
+async function query<T>(request: sql.Request, statement: string, signal: AbortSignal, mutation = false): Promise<sql.IResult<T>> {
   signal.throwIfAborted();
   const cancel = () => { request.cancel(); };
   signal.addEventListener('abort', cancel, { once: true });
-  try { return await request.query<T>(statement); }
+  try { return await request.query<T>(mutation ? fencedPiStatement(request, statement) : statement); }
   finally { signal.removeEventListener('abort', cancel); }
 }
 
@@ -30,10 +31,10 @@ export function createInboxOpsStore(pool: sql.ConnectionPool): InboxOpsStore {
         BEGIN CATCH
           IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
           THROW;
-        END CATCH;`, signal);
+        END CATCH;`, signal, true);
     },
     async deleteState(key, signal) {
-      await query(pool.request().input('key', sql.VarChar(40), key), 'DELETE FROM dbo.inbox_state WHERE state_key=@key;', signal);
+      await query(pool.request().input('key', sql.VarChar(40), key), 'DELETE FROM dbo.inbox_state WHERE state_key=@key;', signal, true);
     },
     async addSpend(day, kind, usage, signal) {
       await query(pool.request()

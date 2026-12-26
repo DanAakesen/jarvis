@@ -1,3 +1,4 @@
+import { fencePiCommit } from './pi-worker.js';
 import { storedFeeds, updateFeeds } from '../proactive/source-priority.js';
 import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
@@ -710,6 +711,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
                   AND state <> N'dismissed' AND ${datedKey};`);
           }
           check();
+          await fencePiCommit(transaction, owner);
           await transaction.commit();
           if (newMessage) {
             try { announceChat?.(); } catch { /* History retains the committed reminder on reconnect. */ }

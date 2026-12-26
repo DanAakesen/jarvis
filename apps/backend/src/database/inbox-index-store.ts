@@ -1,3 +1,4 @@
+import { fencedPiStatement } from './pi-worker.js';
 import sql from 'mssql';
 import type { InboxFeedback, InboxIndexRow, InboxIndexStore } from '../inbox/item-index.js';
 import { databaseReadRequest } from './wake-retry.js';
@@ -29,11 +30,11 @@ function row(value: Row): InboxIndexRow {
   };
 }
 
-async function query<T>(request: sql.Request, statement: string, signal: AbortSignal): Promise<sql.IResult<T>> {
+async function query<T>(request: sql.Request, statement: string, signal: AbortSignal, mutation = false): Promise<sql.IResult<T>> {
   signal.throwIfAborted();
   const cancel = () => { request.cancel(); };
   signal.addEventListener('abort', cancel, { once: true });
-  try { return await request.query<T>(statement); }
+  try { return await request.query<T>(mutation ? fencedPiStatement(request, statement) : statement); }
   finally { signal.removeEventListener('abort', cancel); }
 }
 
@@ -90,7 +91,7 @@ export function createInboxIndexStore(pool: sql.ConnectionPool): InboxIndexStore
         BEGIN CATCH
           IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
           THROW;
-        END CATCH;`, signal);
+        END CATCH;`, signal, true);
     },
     async upsertMany(values, signal) {
       if (values.length === 0) return;
@@ -114,7 +115,7 @@ export function createInboxIndexStore(pool: sql.ConnectionPool): InboxIndexStore
         BEGIN CATCH
           IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
           THROW;
-        END CATCH;`, signal);
+        END CATCH;`, signal, true);
     },
     async remove(itemIds, signal) {
       if (itemIds.length === 0) return;
@@ -135,14 +136,14 @@ export function createInboxIndexStore(pool: sql.ConnectionPool): InboxIndexStore
             AND last_nudged_at IS NULL
             AND last_nudge_item_id IS NULL
             AND last_feedback=@feedback
-            AND last_feedback_at=@at;`, signal);
+            AND last_feedback_at=@at;`, signal, true);
       return result.rowsAffected[0] === 1;
     },
     async markNudged(itemId, at, signal, nudgeItemId) {
       const result = await query(pool.request()
         .input('id', sql.VarChar(32), itemId).input('at', sql.DateTime2(7), at)
         .input('nudge', sql.UniqueIdentifier, nudgeItemId ?? null),
-      `UPDATE dbo.inbox_items SET last_nudged_at=@at, last_nudge_item_id=@nudge, updated_at=SYSUTCDATETIME() WHERE item_id=@id;`, signal);
+      `UPDATE dbo.inbox_items SET last_nudged_at=@at, last_nudge_item_id=@nudge, updated_at=SYSUTCDATETIME() WHERE item_id=@id;`, signal, true);
       return result.rowsAffected[0] === 1;
     },
     async setFeedback(itemId, feedback, at, signal, options) {
@@ -193,7 +194,7 @@ export function createInboxIndexStore(pool: sql.ConnectionPool): InboxIndexStore
         BEGIN CATCH
           IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
           THROW;
-        END CATCH;`, signal);
+        END CATCH;`, signal, true);
       return result.recordset[0]?.updated === 1;
     },
   };

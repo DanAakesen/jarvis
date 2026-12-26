@@ -1,3 +1,4 @@
+import { piWorker } from '../../proactive/worker-context.js';
 import { BriefingEvidence } from '../../home/briefing-evidence.js';
 import { jobQueue } from './job.js';
 import { isWatchChange, picturePath, type WatchPicture } from '../watch/picture.js';
@@ -1345,7 +1346,11 @@ export function createBrain(options: BrainOptions) {
       if (onlyWaiting) await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0, settings.schedule);
       if (expired.length) return result('filtered', expired.length);
       if (!reflectionReady || !settings.sources.memory || !options.runReflection) return result(onlyWaiting ? 'waiting' : 'empty');
-      const reflection = await options.runReflection({ at: current, settings, slots, signal });
+      const reflection = await options.runReflection({ at: current, settings, slots, signal }).catch(error => {
+        if (signal.aborted) return 'deferred' as const;
+        throw error;
+      });
+      if (signal.aborted) return result('claim_lost');
       if (reflection !== 'deferred') reflectionRetryAfter = nextCopenhagenDayStart(current).getTime();
       return result(reflection === 'done' ? 'reflected' : reflection === 'failed' ? 'failed' : 'empty');
     }
@@ -1956,7 +1961,13 @@ export function createBrain(options: BrainOptions) {
     const token = randomUUID();
     const runs = proactive.runs;
     const at = now();
-    if (!await runs.acquireWorker(token, at)) return busy();
+    try {
+      if (!await runs.acquireWorker(token, at)) return busy();
+    } catch {
+      // Only acquisition is untouched. Its commit may have succeeded despite the missing reply.
+      await runs.releaseWorker(token).catch(() => undefined);
+      return busy();
+    }
     const revoked = new AbortController();
     const owned = AbortSignal.any([signal, revoked.signal]);
     let expiry: ReturnType<typeof setTimeout>;
@@ -1977,7 +1988,10 @@ export function createBrain(options: BrainOptions) {
         if (!await runs.renewWorker(token, start)) { revoked.abort(); return false; }
         if (!owned.aborted) arm(start);
         return !owned.aborted;
-      }, () => work(owned));
+      }, () => piWorker.run({
+        owner: options.owner, token, signal: owned,
+        current: () => runs.ownsWorker?.(token, now()) ?? true,
+      }, work, owned));
     } finally {
       revoked.abort();
       clearTimeout(expiry!);
