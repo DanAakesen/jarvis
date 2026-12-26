@@ -570,12 +570,42 @@ void app.whenReady().then(async()=>{
        await saveReopen();
        check(draft(c).trim()==="- Confirm tickets"&&!pm(c).querySelector(".jv-note-task__box")&&
          !(await c.v.tasks()).length&&!c.l.tasks.items.length,kind+" keeps Confirm tickets without importing an invisible completion: "+JSON.stringify(draft(c)));
-       const effects=["filter:opacity(0)","transform:scale(0)","scale:0","opacity:var(--unknown)","clip-path:inset(100%)","opacity:calc(50% * 0)"];
+       const effects=["filter:opacity(0)","transform:scale(0)","scale:0","opacity:var(--unknown)","clip-path:inset(100%)","opacity:calc(50% * 0)",
+         "display:var(--missing,none)","position:absolute;left:-10000px","font-size:0;width:1em","mask:linear-gradient(transparent,transparent)"];
        replace('<ul>'+effects.map((style,i)=>'<li><input type="checkbox" checked style="'+style+'">Input '+i+'</li>'+
          '<li style="'+style+'"><input type="checkbox" checked>Ancestor '+i+'</li>').join("")+'</ul>');
        await saveReopen();
        check(draft(c).trim()===effects.flatMap((_,i)=>["- Input "+i,"- Ancestor "+i]).join("\n")&&
          !(await c.v.tasks()).length&&!c.l.tasks.items.length,kind+" keeps text when effects may conceal an input or its ancestor: "+JSON.stringify(draft(c)));
+
+       const reopenedTasks=async(done,open)=>{
+         const saved=await c.v.tasks(),shown=c.l.tasks.items;
+         return taskBox(c,done,true)&&taskBox(c,open,false)&&
+           saved.length===2&&saved[0].text===done&&saved[0].done&&saved[1].text===open&&!saved[1].done&&
+           shown.length===2&&shown.some(t=>t.title===done&&t.done)&&shown.some(t=>t.title===open&&!t.done);
+       };
+       for(const [style,done,open] of [
+         ["list-style-type:none","Confirm tickets","Renew"],
+         ["margin:0","Book seats","Check in"],
+         ["font-size:16px","Buy tickets","Print pass"],
+         ["line-height:1.5","Plan route","Pack bags"],
+         ["list-style:none;padding:0;margin:0 6px;font:16px/1.5 sans-serif;color:navy","Call hotel","Book taxi"]
+       ]){
+         replace('<ul style="'+style+'"><li><input type="checkbox" checked>'+done+'</li><li><input type="checkbox">'+open+'</li></ul>');
+         await saveReopen();
+         check(draft(c).trim()==="- [x] "+done+"\n- [ ] "+open&&await reopenedTasks(done,open),
+           kind+" keeps both formatted tasks with "+style+": "+JSON.stringify(draft(c)));
+       }
+       replace('<ul style="padding-left:12px;line-height:1.5;list-style-type:none">'+
+         '<li style="display:list-item;margin:0"><input type="checkbox" checked style="width:13px;height:calc(10px + 3px);margin-right:4px">Paid</li>'+
+         '<li style="font-size:16px"><input type="checkbox" style="inline-size:1em;block-size:1em;vertical-align:middle">Pack</li>'+
+         '<li><input type="checkbox" checked style="width:0;height:13px">No width</li>'+
+         '<li><input type="checkbox" checked style="height:calc(13px - 13px)">No height</li>'+
+         '<li><input type="checkbox" checked style="max-inline-size:0">Capped</li>'+
+         '<li style="height:0;overflow:hidden"><input type="checkbox" checked>Clipped</li></ul>');
+       await saveReopen();
+       check(draft(c).trim()==="- [x] Paid\n- [ ] Pack\n- No width\n- No height\n- Capped\n- Clipped"&&await reopenedTasks("Paid","Pack"),
+         kind+" distinguishes positive sizing from zero or clipped boxes: "+JSON.stringify(draft(c)));
 
        for(const [html,expected] of [
          ['<tr data-pm-slice="0 0 -1 []"><td>One</td><td>Two</td></tr><p>After</p>',"| One | Two |\n| --- | --- |\n\nAfter"],
@@ -592,6 +622,14 @@ void app.whenReady().then(async()=>{
          check(draft(c).trim()===expected&&pm(c).querySelectorAll("table").length===lines(expected).filter(line=>line.startsWith("| ---")).length,
            kind+" keeps bare table fragments and surrounding content in order: "+JSON.stringify(draft(c)));
        }
+       replace('<td>One</td></tr><tr><td>Two</td>Tail');
+       await saveReopen();
+       check(draft(c).trim()==="| One |\n| --- |\n| Two |\n\nTail"&&pm(c).querySelectorAll("tr").length===2,
+         kind+" keeps trailing text after a partial row: "+JSON.stringify(draft(c)));
+       replace('<td>A</td><td>B</td></tr><tr data-pm-slice="0 0 -1 []"><td>C</td><td>D</td><p>End</p><p>Next</p>');
+       await saveReopen();
+       check(draft(c).trim()==="| A | B |\n| --- | --- |\n| C | D |\n\nEnd\n\nNext"&&pm(c).querySelectorAll("tr").length===2,
+         kind+" keeps paragraphs after a partial row with metadata: "+JSON.stringify(draft(c)));
        replace('<p data-pm-slice="0 0 -1 []">First paragraph</p><p>Second paragraph</p>');
        await saveReopen();
        check(draft(c).trim()==="First paragraph\n\nSecond paragraph",kind+" keeps both paragraphs despite a forged wrapper count: "+JSON.stringify(draft(c)));
