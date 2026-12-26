@@ -180,9 +180,10 @@ export interface PiGatewayOptions {
   readonly activations: PiActivationService;
   readonly getToken: (scope: string, signal: AbortSignal) => Promise<string>;
   /** The owner-specific persona block; it is re-read each turn and sent only when it changed. */
-  readonly context: (signal: AbortSignal) => Promise<string>;
+  readonly context: (signal: AbortSignal) => Promise<string | { text: string; profile: string }>;
   readonly memoryContext?: (text: string, signal: AbortSignal) => Promise<{
     readonly count: number; readonly context: string; readonly status: string;
+    readonly profile?: string; readonly matchesOnly?: string;
   }>;
   readonly vaultContext?: (signal: AbortSignal) => Promise<string>;
   /** The environment note (Azure subscription and resource group, GitHub defaults); the smoke sends it on the turn that needs it. */
@@ -896,6 +897,10 @@ function isQuietEvent(type: string, payload: Record<string, unknown>): boolean {
 export function createPiGateway(options: PiGatewayOptions): PiGateway {
   const fetcher = options.fetcher ?? fetch;
   const now = options.now ?? (() => new Date());
+  async function readContext(signal: AbortSignal) {
+    const context = await options.context(signal);
+    return typeof context === 'string' ? { text: context, profile: '' } : context;
+  }
   const log = (event: string, fields: Record<string, unknown>) => {
     try { options.log?.(event, fields); } catch { /* Diagnostics cannot fail a turn. */ }
   };
@@ -1716,7 +1721,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     if (paused) return { state: 'cold', alreadyWarm: false, ms: 0, skipped: paused };
     // The context a turn sends: persona and situational state. The warm-up sends and records the same text, so a turn after it
     // repeats nothing, and a warm-up right after a turn finds the conversation warm instead of sending it all again.
-    const context = [await options.context(signal), (await options.activations.situation.context(signal)).text].filter(Boolean).join('\n\n').trim();
+    const context = [(await readContext(signal)).text, (await options.activations.situation.context(signal)).text].filter(Boolean).join('\n\n').trim();
     const stored = await options.store.getConversation(options.owner, signal);
     const fresh = stored?.agentName === options.agentName && stored.warmedAt !== null && stored.contextHash === contextHash(context) &&
       now().getTime() - stored.warmedAt.getTime() < warmFreshMs;
@@ -1923,7 +1928,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       const readMemory = options.memoryContext;
       const memoryDeadline = AbortSignal.any([deadline, AbortSignal.timeout(1_500)]);
       const [context, recall, vaultContext, continuityLocal] = await Promise.all([
-        untilAborted(() => options.context(deadline), deadline),
+        untilAborted(() => readContext(deadline), deadline),
         readMemory
           ? untilAborted(() => readMemory(input.text, memoryDeadline), memoryDeadline)
             .catch(() => ({ count: 0, context: '', status: 'unavailable' }))
@@ -1939,7 +1944,6 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       if (vaultContext) notes.push(vaultContext);
       if (recall) {
         memoryRecall = { count: recall.count, status: recall.status };
-        if (recall.context) notes.push(recall.context);
       }
       deadline.throwIfAborted();
       const activation = await options.activations.begin({
@@ -1950,6 +1954,15 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         messageId: input.messageId,
         signal: deadline,
       });
+      const activationContext = [context.text, activation.context].filter(Boolean).join('\n\n').trim();
+      const activationHash = contextHash(activationContext);
+      const attachedContext = stored?.contextHash !== activationHash ? activationContext : undefined;
+      // Only omit the profile when this very prompt already carries the same complete value.
+      if (recall) {
+        const note = attachedContext && context.profile && 'profile' in recall && recall.profile === context.profile
+          ? recall.matchesOnly ?? recall.context : recall.context;
+        if (note) notes.push(note);
+      }
       if (options.greetingContinuity) {
         const continuity = options.greetingContinuity.buildPiTurnNotes({
           includeRecentDialogue: !!scratch || bridgeDialogue,
@@ -1991,9 +2004,6 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       if (input.continuation) turn.continuation = input.continuation;
       // A revision is immutable. Recheck it and the origin after token acquisition, including first-round retries.
       if (selection) turn.beforeSend = async signal => { await selection.resolve(signal); };
-      const activationContext = [context, activation.context].filter(Boolean).join('\n\n').trim();
-      const activationHash = contextHash(activationContext);
-      const attachedContext = stored?.contextHash !== activationHash ? activationContext : undefined;
       contextAttachmentEvaluated = true;
       contextAttached = Boolean(attachedContext?.trim());
       contextResent = contextAttached && Boolean(stored?.contextHash && stored.contextHash !== emptyContextHash);
@@ -2296,7 +2306,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         if (store?.notified) run.markNotified = store.notified;
       }
       trace.stage = 'context';
-      const context = await options.context(deadline);
+      const { text: context } = await readContext(deadline);
       trace.stage = 'activation';
       const activation = await options.activations.begin({
         id: input.runId,

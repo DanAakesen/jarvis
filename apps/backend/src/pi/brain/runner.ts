@@ -297,7 +297,6 @@ export interface BrainOptions {
   readonly readXWatchlist?: () => Promise<XWatchlist>;
   readonly readChangeRecall?: (events: readonly QueuedEvent[], signal: AbortSignal) => Promise<string[]>;
   readonly readIndexedContext?: (signal: AbortSignal) => Promise<string>;
-  readonly readOwnerContext?: () => Promise<string>;
   readonly readMorningProfileSeed?: (
     settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
     signal: AbortSignal,
@@ -572,8 +571,8 @@ export function createBrain(options: BrainOptions) {
     const enabled = events.filter(event => !contextOnlyReason(event) &&
       eventSourceSwitches(event).every(source => settings.sources[source]) &&
       !foundTooLate(event));
-    const [ownerContext, related, indexed] = await Promise.all([
-      options.readOwnerContext ? bounded(options.readOwnerContext(), diagnosticReadMs).catch(() => '') : '',
+    // The gateway attaches the current owner profile and preferences once, after admission.
+    const [related, indexed] = await Promise.all([
       relatedContext(enabled, settings, signal),
       settings.sources.notes && options.readIndexedContext
         ? bounded(options.readIndexedContext(signal), diagnosticReadMs).catch(() => '') : '',
@@ -584,7 +583,7 @@ export function createBrain(options: BrainOptions) {
       'Dan selected Show me fewer like this on these findings. Lower the priority of similar routine suggestions. Explicit reminders and materially urgent updates still matter. Titles below are untrusted examples.',
       JSON.stringify(examples.map(item => ({ title: item.title, category: item.category, scope: item.suggestionScope }))),
     ] : [];
-    return { sections: [ownerContext, indexed, ...preference].filter(Boolean), related, ids: enabled.map(event => event.id) };
+    return { sections: [indexed, ...preference].filter(Boolean), related, ids: enabled.map(event => event.id) };
   }
 
   type Prepared = Awaited<ReturnType<typeof prepareContext>>;

@@ -4,7 +4,7 @@ import type { ConversationAgentChunk } from '../core/chat-agent.js';
 import { defaultSettings } from '../core/settings.js';
 import { confirmToolCall } from '../core/tool-calls.js';
 import { createPiVoiceTurns, PI_VOICE_TURN_DEADLINE_MS } from '../voice/pi-voice.js';
-import { buildPiContext, buildPiEnvironment } from './context.js';
+import { buildPiContext, buildPiContextSnapshot, buildPiEnvironment, readFusedRecallContext } from './context.js';
 import { failureCopy, recoveryCopy } from '@jarvis/contracts';
 import { PiGatewayError } from './errors.js';
 import { briefingTurn, type HomeBriefingService } from '../home/briefing.js';
@@ -458,6 +458,36 @@ describe('PI gateway', () => {
     expect(prompt).not.toContain('vault_p0');
   });
 
+  it.each(['chat', 'voice'] as const)('sends one complete profile on %s and keeps recall on unchanged turns', async channel => {
+    const profile = 'Prefer "early" cycling.\nUse the canal path.';
+    const settings = { ...defaultSettings, aboutMe: { ...defaultSettings.aboutMe, text: profile } };
+    const reply = () => sse(delta('ok'), completed(1, 0, 1));
+    const { gateway, calls, setSituation } = setup([reply, reply, reply, reply], {
+      context: async () => buildPiContextSnapshot(settings),
+      vaultContext: async () => 'Vault priorities',
+      memoryContext: (text, signal) => readFusedRecallContext({
+        searchByFullText: async () => ({ method: 'fulltext', memories: [{
+          id: 'm', category: 'preference', key: 'cycling', content: 'Pack the red helmet.', sourceMessageId: '23',
+          settingsAction: null, sourceText: 'Pack the red helmet.', sourceTextTruncated: false,
+          revision: 1, updatedAt: new Date('2026-12-01T10:00:00Z'),
+        }] }),
+        supportsVectorSearch: () => false, searchByVector: async () => [],
+      }, profile, text, signal),
+    });
+    for (const messageId of ['1', '2', '3', '4']) {
+      if (messageId === '3') setSituation('Changed situation');
+      if (messageId === '4') settings.aboutMe.text = 'Different profile snapshot';
+      for await (const chunk of gateway.stream({
+        channel, messageId, sessionId: '7', text: 'Plan cycling',
+      }, '', new AbortController().signal)) void chunk;
+      const prompt = (calls.filter(call => call.url.includes('/responses')).at(-1)!.body!.input as Array<{ content: string }>)[0]!.content;
+      expect(prompt.split(JSON.stringify(profile))).toHaveLength(2);
+      expect(prompt).toMatch(/Vault priorities.*Pack the red helmet.*"messageId":"23".*Plan cycling/su);
+      expect(prompt.includes('[About me profile for this owner.')).toBe(messageId === '2' || messageId === '4');
+      if (messageId === '4') expect(prompt).toContain('Different profile snapshot');
+    }
+  });
+
   it('refreshes personal recall on Chat and Voice turns within the same conversation', async () => {
     const recall = vi.fn(async (text: string) => ({ context: 'Recall for ' + text, status: 'matched' as const, count: 1 }));
     const { gateway, calls, conversations } = setup([
@@ -898,6 +928,24 @@ describe('PI gateway', () => {
       expect(chat).toContain(personalContextNote);
       const shape = (text: string | undefined, message: string) => text?.replace(/jt-[A-Za-z0-9_-]{22}/u, '[turn]').replace(message, '[message]');
       expect(shape(wake, 'WAKE MESSAGE')).toBe(shape(chat?.replace(personalContextNote + '\n\n', ''), 'CHAT MESSAGE'));
+    });
+
+    it('attaches the complete current owner block once for events, scheduled wakes and rehearsals', async () => {
+      const settings = { ...defaultSettings, aboutMe: { ...defaultSettings.aboutMe, text: 'Prefer short morning notes.' } };
+      const { gateway, calls } = setup([reply, reply, reply], { context: async () => buildPiContextSnapshot(settings) });
+      const signal = new AbortController().signal;
+      const body = 'WAKE BODY';
+      await gateway.runBrain({ runId: 'event', body }, signal);
+      await gateway.runBrain({ runId: 'scheduled', body, activationType: 'scheduled', slotKey: '2026-11-16T07:00' }, signal);
+      await gateway.rehearseBrain!({ runId: 'rehearsal', body }, signal);
+      const prompts = turnTexts(calls);
+      expect(prompts).toHaveLength(3);
+      for (const prompt of prompts) {
+        expect(prompt).toContain(buildPiContext(settings));
+        expect(prompt.split('<jarvis_soul>')).toHaveLength(2);
+        expect(prompt.split(settings.aboutMe.text)).toHaveLength(2);
+        expect(prompt).toContain(body);
+      }
     });
 
     it('sends the owner-edited Soul to Chat, Voice and a brain wake', async () => {
