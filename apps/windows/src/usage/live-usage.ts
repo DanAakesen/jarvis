@@ -1,14 +1,31 @@
 /** GPT-Live 1.2 voice usage as `GET /usage` reports it in the optional `liveUsage` key (contract: packages/contracts live-usage.fixtures.json).
-    It stays apart from `entries`: nothing here is priced, added to a total or compared with an Azure figure. The parser is local on purpose, because the pinned contracts predate the type. */
+    It stays apart from `entries` and is never added to a total. The estimate and the Azure reading are the server's: nothing is priced or compared here. The parser is local on purpose, because the pinned contracts predate the type. */
 export type LiveClosure = "confirmed" | "unconfirmed";
+/** A list-price estimate, never a charge: `usd`/`dkk` count all the time as active, `lowUsd`/`lowDkk` all of it as standby. */
+export type LiveAmount = { usd: number; dkk: number; lowUsd: number; lowDkk: number };
+export type LiveCallEstimate = LiveAmount & { billedSeconds: number };
+export type LiveEstimate = LiveAmount & {
+  pricedCalls: number; unpricedCalls: number; notFinalCalls: number;
+  rate: { activeUsdPerHour: number; standbyUsdPerHour: number; dkkPerUsd: number; minimumSeconds: number };
+};
+/** The GPT-Live 1.2 lines of the last stored Azure cost reading, in Azure's currency and billing days. */
+export type LiveAzureBill = {
+  from: string; to: string; billedThrough: string | null; currency: string | null; stale: boolean; total: number | null; standby: number | null;
+  scope?: string; partial?: boolean; delayed?: boolean;
+};
 export type LiveCall = {
   jarvisSessionId: string; epoch: number | null; startedAt: string; endedAt: string | null;
   elapsedSeconds: number | null; providerSeconds: number | null; providerSecondsFinal: boolean; closure: LiveClosure;
+  estimate?: LiveCallEstimate | null;
 };
 export type LiveCost = { status: "measured" | "estimated" | "unverified"; usd: number | null; dkk: number | null };
 export type LiveUsage = {
   model: string; calls: number; providerSeconds: number | null; unreportedCalls: number; elapsedSeconds: number | null; cost: LiveCost;
   unconfirmedCalls: number; mayStillBeCharging: boolean; recent: LiveCall[];
+  /** Absent from a server that does not estimate; null when no call could be priced. */
+  estimate?: LiveEstimate | null;
+  /** Absent when the server sends no Azure reading for this period; null when none is stored yet. */
+  azure?: LiveAzureBill | null;
 };
 /** Absent is not zero: the key is missing when no Live call started in the period and from servers that predate it, so the two cannot be told apart. `unavailable` is different: the server's Live read failed, so the figures are unknown. */
 export type LiveUsageView = { state: "absent" } | { state: "unavailable" } | { state: "unreadable"; reason: string } | ({ state: "ok" } & LiveUsage);
@@ -21,13 +38,49 @@ const count = (v: unknown): v is number => typeof v === "number" && Number.isSaf
 const seconds = (v: unknown): v is number | null => v === null || typeof v === "number" && Number.isFinite(v) && v >= 0;
 const amount = (v: unknown): v is number | null => v === null || typeof v === "number" && Number.isFinite(v) && v >= 0;
 const moment = (v: unknown): v is string => typeof v === "string" && Number.isFinite(Date.parse(v));
+const price = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+// Azure lines are signed: a credit is negative.
+const billed = (v: unknown): v is number | null => v === null || typeof v === "number" && Number.isFinite(v);
+const nullableText = (v: unknown): v is string | null => v === null || typeof v === "string";
+
+/** `false` is a figure that was sent and not understood; absent and null are passed through. */
+function optional<T>(raw: unknown, read: (v: Record<string, unknown>) => T | null): T | null | undefined | false {
+  if (raw === undefined || raw === null) return raw;
+  return object(raw) ? read(raw) ?? false : false;
+}
+
+function readAmount(v: Record<string, unknown>): LiveAmount | null {
+  const { usd, dkk, lowUsd, lowDkk } = v;
+  return price(usd) && price(dkk) && price(lowUsd) && price(lowDkk) ? { usd, dkk, lowUsd, lowDkk } : null;
+}
+
+function readCallEstimate(v: Record<string, unknown>): LiveCallEstimate | null {
+  const amount = readAmount(v), { billedSeconds } = v;
+  return amount && price(billedSeconds) ? { ...amount, billedSeconds } : null;
+}
+
+function readEstimate(v: Record<string, unknown>): LiveEstimate | null {
+  const amount = readAmount(v), { pricedCalls, unpricedCalls, notFinalCalls, rate } = v;
+  if (!amount || !object(rate) || !count(pricedCalls) || !count(unpricedCalls) || !count(notFinalCalls)) return null;
+  const { activeUsdPerHour, standbyUsdPerHour, dkkPerUsd, minimumSeconds } = rate;
+  if (!price(activeUsdPerHour) || !price(standbyUsdPerHour) || !price(dkkPerUsd) || !price(minimumSeconds)) return null;
+  return { ...amount, pricedCalls, unpricedCalls, notFinalCalls, rate: { activeUsdPerHour, standbyUsdPerHour, dkkPerUsd, minimumSeconds } };
+}
+
+function readAzure(v: Record<string, unknown>): LiveAzureBill | null {
+  const { from, to, billedThrough, currency, stale, total, standby, scope, partial, delayed } = v;
+  if (typeof from !== "string" || typeof to !== "string" || !nullableText(billedThrough) || !nullableText(currency) || typeof stale !== "boolean" || !billed(total) || !billed(standby)) return null;
+  if ((scope !== undefined && typeof scope !== "string") || (partial !== undefined && typeof partial !== "boolean") || (delayed !== undefined && typeof delayed !== "boolean")) return null;
+  return { from, to, billedThrough, currency, stale, total, standby, scope, partial, delayed };
+}
 
 function readCall(raw: unknown): LiveCall | null {
   if (!object(raw)) return null;
   const { jarvisSessionId, epoch, startedAt, endedAt, elapsedSeconds, providerSeconds, providerSecondsFinal, closure } = raw;
+  const estimate = optional(raw.estimate, readCallEstimate);
   if (typeof jarvisSessionId !== "string" || !(epoch === null || count(epoch)) || !moment(startedAt) || !(endedAt === null || moment(endedAt)) ||
-    !seconds(elapsedSeconds) || !seconds(providerSeconds) || typeof providerSecondsFinal !== "boolean" || closure !== "confirmed" && closure !== "unconfirmed") return null;
-  return { jarvisSessionId, epoch, startedAt, endedAt, elapsedSeconds, providerSeconds, providerSecondsFinal, closure };
+    !seconds(elapsedSeconds) || !seconds(providerSeconds) || typeof providerSecondsFinal !== "boolean" || closure !== "confirmed" && closure !== "unconfirmed" || estimate === false) return null;
+  return { jarvisSessionId, epoch, startedAt, endedAt, elapsedSeconds, providerSeconds, providerSecondsFinal, closure, estimate };
 }
 
 /** Reads `liveUsage` from a usage report, with the report's `liveUsageUnavailable`. A key that is missing is `absent`; `liveUsageUnavailable: true` without `liveUsage` is `unavailable` (the server's Live read failed); one that is not understood is `unreadable`, so nothing is guessed and the rest of the report is unaffected. */
@@ -50,9 +103,12 @@ export function parseLiveUsage(raw: unknown, unavailable?: unknown): LiveUsageVi
   if (recent.length > calls) return bad("more calls are listed than counted");
   const list = recent.slice(0, liveRecentLimit).map(readCall);
   if (list.some(call => call === null)) return bad("a call is not understood");
+  const estimate = optional(raw.estimate, readEstimate), azure = optional(raw.azure, readAzure);
+  if (estimate === false) return bad("the estimate is not understood");
+  if (azure === false) return bad("the Azure figure is not understood");
   // A flag the server cleared while a call has no provider receipt is not believed: only a receipt clears it.
   return { state: "ok", model, calls, providerSeconds, unreportedCalls, elapsedSeconds, unconfirmedCalls, mayStillBeCharging: mayStillBeCharging || unconfirmedCalls > 0,
-    cost: { status: cost.status, usd: cost.usd, dkk: cost.dkk }, recent: list as LiveCall[] };
+    cost: { status: cost.status, usd: cost.usd, dkk: cost.dkk }, recent: list as LiveCall[], estimate, azure };
 }
 
 /** "46 s", "3 min 36 s", "4 min", "1 h 02 min", as value and unit pairs so a figure can be set large with a small unit. A real figure under a second is "<1 s", never "0 s". */
