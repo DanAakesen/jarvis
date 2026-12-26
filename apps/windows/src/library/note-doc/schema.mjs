@@ -18,20 +18,31 @@ const cells = tableNodes({
   },
 });
 
-// The clipboard DOM must stay detached. Accept plain boxes and text formatting, but never infer
-// completion through an unknown layout, clipping, animation or visual effect on the box or its parents.
+// The clipboard stays detached. Check properties that can hide a checkbox on it or its
+// ancestors. Ordinary spacing, typography and list markers can coexist with visible tasks.
+const boxEffect = /^(transform|translate|scale|rotate|filter|clip-path|mask-image|offset-path|animation-name)$/;
+const boxSize = /^(max-)?(width|height|inline-size|block-size)$/;
+const boxOffset = /^(top|right|bottom|left|inset-(inline|block)-(start|end))$/;
+
 function visibleBox(box) {
   for (let node = box; node; node = node.parentElement) {
-    if (node.hasAttribute("hidden")) return false;
-    for (const name of node.style) {
-      if (/^(color|background-color|font-(family|style|weight)|text-(align|decoration-\w+)|white-space)$/.test(name)) continue;
-      const value = node.style.getPropertyValue(name);
-      if (name === "display" && /^(block|inline|inline-block|list-item|flex|grid)$/.test(value)) continue;
-      if ((name === "visibility" || name === "content-visibility") && value === "visible") continue;
-      if ((name === "transform" || name === "filter") && value === "none") continue;
-      // Typed OM resolves numeric calculations. Unresolved expressions have no positive numeric value.
-      if (name === "opacity" && node.attributeStyleMap?.get(name)?.value > 0) continue;
-      return false;
+    const { style } = node;
+    if (node.hasAttribute("hidden") || style.display === "none" ||
+        (node === box && (style.display === "contents" || style.appearance === "none")) ||
+        (style.visibility && style.visibility !== "visible") ||
+        (style.contentVisibility && style.contentVisibility !== "visible") ||
+        (style.clip && style.clip !== "auto")) return false;
+    for (const name of style) {
+      const value = style.getPropertyValue(name);
+      if (boxEffect.test(name) && value !== "none") return false;
+      if (/^overflow-(x|y|inline|block)$/.test(name) && !/^(visible|auto|scroll)$/.test(value)) return false;
+      if (boxOffset.test(name) && style.position && style.position !== "static" && value !== "auto") return false;
+      if (name === "display" && !node.attributeStyleMap?.get(name)?.value) return false;
+      if (name === "font-size" && node.attributeStyleMap?.get(name)?.value <= 0) return false;
+      // Typed OM folds calc() and keeps unresolved expressions distinct from positive numbers.
+      if (name === "opacity" || name === "zoom" || (boxSize.test(name) && value !== "auto" && value !== "none")) {
+        if (!(node.attributeStyleMap?.get(name)?.value > 0)) return false;
+      }
     }
   }
   return true;

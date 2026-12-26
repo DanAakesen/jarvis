@@ -98,6 +98,13 @@ function wrapTableFragments(template, html) {
   template.innerHTML = html.replace(/(<\/?)(?=(?:table|thead|tbody|tfoot|tr|th|td)[\s/>])/gi, "$1" + prefix);
   const root = template.content;
   const tag = node => node.localName?.startsWith(prefix) ? node.localName.slice(prefix.length) : "";
+  // A clipboard selection can end outside the last cell but omit the row's closing tag.
+  // Move that suffix out before HTML table parsing would move it ahead of the whole table.
+  for (const row of root.querySelectorAll(prefix + "tr")) {
+    if (tag(row.parentNode)) continue;
+    const lastCell = [...row.children].findLast(child => tag(child) === "td" || tag(child) === "th");
+    if (lastCell) while (row.lastChild !== lastCell) row.after(row.lastChild);
+  }
   let changed = false;
   for (const parent of [root, ...root.querySelectorAll("*")]) {
     if (tag(parent)) continue;
