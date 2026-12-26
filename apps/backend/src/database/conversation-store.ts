@@ -1,4 +1,4 @@
-import { fencedPiStatement } from './pi-worker.js';
+import { fencePiCommit, fencedPiStatement } from './pi-worker.js';
 import { insertReplyNotificationDeliveries } from './reply-notification-outbox.js';
 import { parseRuntimeTest, validateRuntimeSessionId } from '../core/runtime-session.js';
 import { createRuntimeSessionStore } from './runtime-session-store.js';
@@ -667,13 +667,13 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           WHERE owner_object_id = @owner AND inbox_review IN ('scheduled', 'catchup')
             AND (@run IS NULL OR run_id = @run) ORDER BY id)
         UPDATE pending SET inbox_review = 'started'
-        OUTPUT RTRIM(inserted.run_id) AS runId, deleted.inbox_review AS [trigger];`));
+        OUTPUT RTRIM(inserted.run_id) AS runId, deleted.inbox_review AS [trigger];`, owner));
       return result.recordset[0];
     },
     async finishInboxReview(owner, runId) {
       const request = pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.Char(36), runId);
       await request.query(fencedPiStatement(request, `UPDATE dbo.pi_message SET inbox_review = NULL
-        WHERE owner_object_id = @owner AND run_id = @run AND inbox_review = 'started';`));
+        WHERE owner_object_id = @owner AND run_id = @run AND inbox_review = 'started';`, owner));
     },
     async addProactiveMessage(input): Promise<AddProactiveMessageResult> {
       input.signal?.throwIfAborted();
@@ -788,6 +788,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         const existingRecord = existing.recordsets[0] as MessageRow[] | undefined;
         if (existingRecord?.[0]) {
           await coverActionReceipts(existingRecord[0].id);
+          await fencePiCommit(transaction, input.ownerObjectId);
           input.signal?.throwIfAborted();
           await transaction.commit();
           return { status: 'existing', message: messageFromRow(existingRecord[0]) };
@@ -982,6 +983,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           outreachId = insertedOutreach.recordset[0]?.id;
         }
         await coverActionReceipts(message.id);
+        await fencePiCommit(transaction, input.ownerObjectId);
         input.signal?.throwIfAborted();
         await transaction.commit();
         return {

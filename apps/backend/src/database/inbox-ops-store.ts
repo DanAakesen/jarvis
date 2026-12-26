@@ -3,20 +3,19 @@ import sql from 'mssql';
 import type { InboxOpsStore, InboxSpendKind, InboxSpendRow } from '../inbox/ops.js';
 import { databaseReadRequest } from './wake-retry.js';
 
-async function query<T>(request: sql.Request, statement: string, signal: AbortSignal, mutation = false): Promise<sql.IResult<T>> {
-  signal.throwIfAborted();
-  const cancel = () => { request.cancel(); };
-  signal.addEventListener('abort', cancel, { once: true });
-  try { return await request.query<T>(mutation ? fencedPiStatement(request, statement) : statement); }
-  finally { signal.removeEventListener('abort', cancel); }
-}
-
 /** Azure SQL implementation of the inbox's small operational state and spend ledger (migration 0085). */
-export function createInboxOpsStore(pool: sql.ConnectionPool): InboxOpsStore {
+export function createInboxOpsStore(pool: sql.ConnectionPool, owner?: string): InboxOpsStore {
+  async function query<T>(request: sql.Request, statement: string, signal: AbortSignal, mode: 'read' | 'write' | 'usage'): Promise<sql.IResult<T>> {
+    signal.throwIfAborted();
+    const cancel = () => { request.cancel(); };
+    signal.addEventListener('abort', cancel, { once: true });
+    try { return await request.query<T>(mode === 'write' ? fencedPiStatement(request, statement, owner) : statement); }
+    finally { signal.removeEventListener('abort', cancel); }
+  }
   return {
     async getState(key, signal) {
       const result = await query<{ state_value: string }>(databaseReadRequest(pool).input('key', sql.VarChar(40), key),
-        'SELECT state_value FROM dbo.inbox_state WHERE state_key=@key;', signal);
+        'SELECT state_value FROM dbo.inbox_state WHERE state_key=@key;', signal, 'read');
       return result.recordset[0]?.state_value ?? null;
     },
     async setState(key, value, signal) {
@@ -31,11 +30,12 @@ export function createInboxOpsStore(pool: sql.ConnectionPool): InboxOpsStore {
         BEGIN CATCH
           IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
           THROW;
-        END CATCH;`, signal, true);
+        END CATCH;`, signal, 'write');
     },
     async deleteState(key, signal) {
-      await query(pool.request().input('key', sql.VarChar(40), key), 'DELETE FROM dbo.inbox_state WHERE state_key=@key;', signal, true);
+      await query(pool.request().input('key', sql.VarChar(40), key), 'DELETE FROM dbo.inbox_state WHERE state_key=@key;', signal, 'write');
     },
+    // Usage already incurred belongs in the ledger even when work lost its lease before completion.
     async addSpend(day, kind, usage, signal) {
       await query(pool.request()
         .input('day', sql.Date, day).input('kind', sql.VarChar(16), kind).input('calls', sql.Int, usage.calls)
@@ -54,13 +54,13 @@ export function createInboxOpsStore(pool: sql.ConnectionPool): InboxOpsStore {
         BEGIN CATCH
           IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
           THROW;
-        END CATCH;`, signal);
+        END CATCH;`, signal, 'usage');
     },
     async spendSince(fromDay, signal) {
       const result = await query<{ day: string; kind: InboxSpendKind; calls: number; input_tokens: string; output_tokens: string; estimated_dkk: number }>(
         databaseReadRequest(pool).input('from', sql.Date, fromDay),
         `SELECT CONVERT(char(10), spend_day, 23) AS day, kind, calls, input_tokens, output_tokens, estimated_dkk
-           FROM dbo.inbox_spend WHERE spend_day >= @from ORDER BY spend_day, kind;`, signal);
+           FROM dbo.inbox_spend WHERE spend_day >= @from ORDER BY spend_day, kind;`, signal, 'read');
       return result.recordset.map((row): InboxSpendRow => ({
         day: row.day, kind: row.kind, calls: row.calls,
         inputTokens: Number(row.input_tokens), outputTokens: Number(row.output_tokens), estimatedDkk: Number(row.estimated_dkk),

@@ -381,8 +381,8 @@ try {
   const usageStore = database ? createUsageStore(database.pool, {
     onLiveUsageError: (error) => logger.warn({ failure: errorClassName(error) }, 'usage.live_unavailable'),
   }) : undefined;
-  const memoryStore = database ? createMemoryStore(database.pool) : undefined;
-  const settingsStore = database ? createSettingsStore(database.pool) : undefined;
+  const memoryStore = database ? createMemoryStore(database.pool, config.auth.ownerObjectId) : undefined;
+  const settingsStore = database ? createSettingsStore(database.pool, config.auth.ownerObjectId) : undefined;
   const readXWatchlist = settingsStore ? async () => (await readSettings(settingsStore)).xWatchlist : undefined;
   const reflectionCursor = database ? createProfileReflectionCursorStore(database.pool, config.auth.ownerObjectId) : undefined;
   const workspaceHtmlArtifactStore = database ? new WorkspaceHtmlArtifactStore(database.pool) : undefined;
@@ -981,9 +981,9 @@ try {
     log: (fields) => logger.info({ msg: 'inbox.write', ...fields }, 'inbox.write'),
   }) : undefined;
   const inboxIndex = inboxStore && database
-    ? createInboxIndex({ store: createInboxIndexStore(database.pool), inbox: inboxStore })
+    ? createInboxIndex({ store: createInboxIndexStore(database.pool, config.auth.ownerObjectId), inbox: inboxStore })
     : undefined;
-  const inboxOps = config.inboxEnabled && database ? createInboxOpsStore(database.pool) : undefined;
+  const inboxOps = config.inboxEnabled && database ? createInboxOpsStore(database.pool, config.auth.ownerObjectId) : undefined;
   const inboxCredentials = config.inboxEnabled && database
     ? new InboxCaptureCredentials(createInboxCaptureCredentialStore(database.pool), config.auth.ownerObjectId)
     : undefined;

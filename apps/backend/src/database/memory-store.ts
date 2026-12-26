@@ -370,7 +370,7 @@ const memoryColumns = `CONVERT(varchar(20), m.id) AS id, m.category, m.memory_ke
 const sourceJoin = `LEFT JOIN dbo.messages AS source
   ON source.id = m.source_message_id AND source.role = N'dan'`;
 
-export function createMemoryStore(pool: sql.ConnectionPool): MemoryStore {
+export function createMemoryStore(pool: sql.ConnectionPool, workerOwner?: string): MemoryStore {
   let vectorSearchAvailable = false;
   let jsonEmbeddingAvailable = false;
   let fullTextSearchAvailable = false;
@@ -537,7 +537,7 @@ export function createMemoryStore(pool: sql.ConnectionPool): MemoryStore {
       } & Parameters<typeof recordFromRow>[0]) | undefined;
       if (!row) throw new Error('Memory save did not return the saved record');
       const memory = recordFromRow(row);
-      await fencePiCommit(transaction);
+      await fencePiCommit(transaction, workerOwner);
       await transaction.commit();
       return { memory, created: row.created, changed: row.changed };
     } catch (error) {

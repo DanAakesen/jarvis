@@ -11,6 +11,7 @@ const fence = `IF NOT EXISTS (
 function bindWorker(request: sql.Request, owner?: string) {
   const worker = currentPiWorker();
   if (!worker) return false;
+  if (owner !== undefined && owner.toLowerCase() !== worker.owner.toLowerCase()) throw new Error('PI worker owner mismatch');
   request.input('workerOwner', sql.UniqueIdentifier, owner ?? worker.owner)
     .input('workerToken', sql.UniqueIdentifier, worker.token);
   return true;
@@ -25,8 +26,8 @@ export async function fencePiCommit(transaction: sql.Transaction, owner?: string
 }
 
 /** Wrap a standalone Inbox mutation, including any nested transaction, in the same fence. */
-export function fencedPiStatement(request: sql.Request, statement: string): string {
-  if (!bindWorker(request)) return statement;
+export function fencedPiStatement(request: sql.Request, statement: string, owner?: string): string {
+  if (!bindWorker(request, owner)) return statement;
   return `SET XACT_ABORT ON;
     BEGIN TRY
       BEGIN TRANSACTION;

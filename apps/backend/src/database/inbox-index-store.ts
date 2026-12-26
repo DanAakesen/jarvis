@@ -30,25 +30,24 @@ function row(value: Row): InboxIndexRow {
   };
 }
 
-async function query<T>(request: sql.Request, statement: string, signal: AbortSignal, mutation = false): Promise<sql.IResult<T>> {
-  signal.throwIfAborted();
-  const cancel = () => { request.cancel(); };
-  signal.addEventListener('abort', cancel, { once: true });
-  try { return await request.query<T>(mutation ? fencedPiStatement(request, statement) : statement); }
-  finally { signal.removeEventListener('abort', cancel); }
-}
-
 /** SQL reservations, nudge state and feedback keyed by the stable Inbox item ID. */
-export function createInboxIndexStore(pool: sql.ConnectionPool): InboxIndexStore & Required<Pick<InboxIndexStore, 'removeIfUnchanged'>> {
+export function createInboxIndexStore(pool: sql.ConnectionPool, owner?: string): InboxIndexStore & Required<Pick<InboxIndexStore, 'removeIfUnchanged'>> {
+  async function query<T>(request: sql.Request, statement: string, signal: AbortSignal, mode: 'read' | 'write'): Promise<sql.IResult<T>> {
+    signal.throwIfAborted();
+    const cancel = () => { request.cancel(); };
+    signal.addEventListener('abort', cancel, { once: true });
+    try { return await request.query<T>(mode === 'write' ? fencedPiStatement(request, statement, owner) : statement); }
+    finally { signal.removeEventListener('abort', cancel); }
+  }
   return {
     async all(signal) {
       const result = await query<Row>(databaseReadRequest(pool),
-        `SELECT TOP (${maxRows}) ${projection} FROM dbo.inbox_items ORDER BY created_at, item_id;`, signal);
+        `SELECT TOP (${maxRows}) ${projection} FROM dbo.inbox_items ORDER BY created_at, item_id;`, signal, 'read');
       return result.recordset.map(row);
     },
     async get(itemId, signal) {
       const result = await query<Row>(databaseReadRequest(pool).input('id', sql.VarChar(32), itemId),
-        `SELECT ${projection} FROM dbo.inbox_items WHERE item_id=@id;`, signal);
+        `SELECT ${projection} FROM dbo.inbox_items WHERE item_id=@id;`, signal, 'read');
       return result.recordset[0] ? row(result.recordset[0]) : null;
     },
     async reserve(itemId, signal) {
@@ -68,7 +67,7 @@ export function createInboxIndexStore(pool: sql.ConnectionPool): InboxIndexStore
         BEGIN CATCH
           IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
           THROW;
-        END CATCH;`, signal);
+        END CATCH;`, signal, 'write');
       const value = result.recordset[0];
       if (!value) throw new Error('Inbox item was not reserved');
       return { row: row(value), inserted: Boolean(value.inserted) };
@@ -91,7 +90,7 @@ export function createInboxIndexStore(pool: sql.ConnectionPool): InboxIndexStore
         BEGIN CATCH
           IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
           THROW;
-        END CATCH;`, signal, true);
+        END CATCH;`, signal, 'write');
     },
     async upsertMany(values, signal) {
       if (values.length === 0) return;
@@ -115,12 +114,12 @@ export function createInboxIndexStore(pool: sql.ConnectionPool): InboxIndexStore
         BEGIN CATCH
           IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
           THROW;
-        END CATCH;`, signal, true);
+        END CATCH;`, signal, 'write');
     },
     async remove(itemIds, signal) {
       if (itemIds.length === 0) return;
       await query(pool.request().input('ids', sql.NVarChar(sql.MAX), JSON.stringify(itemIds)),
-        `DELETE FROM dbo.inbox_items WHERE item_id IN (SELECT value FROM OPENJSON(@ids));`, signal);
+        `DELETE FROM dbo.inbox_items WHERE item_id IN (SELECT value FROM OPENJSON(@ids));`, signal, 'write');
     },
     async removeIfUnchanged(itemId, match, signal) {
       const result = await query(pool.request()
@@ -136,14 +135,14 @@ export function createInboxIndexStore(pool: sql.ConnectionPool): InboxIndexStore
             AND last_nudged_at IS NULL
             AND last_nudge_item_id IS NULL
             AND last_feedback=@feedback
-            AND last_feedback_at=@at;`, signal, true);
+            AND last_feedback_at=@at;`, signal, 'write');
       return result.rowsAffected[0] === 1;
     },
     async markNudged(itemId, at, signal, nudgeItemId) {
       const result = await query(pool.request()
         .input('id', sql.VarChar(32), itemId).input('at', sql.DateTime2(7), at)
         .input('nudge', sql.UniqueIdentifier, nudgeItemId ?? null),
-      `UPDATE dbo.inbox_items SET last_nudged_at=@at, last_nudge_item_id=@nudge, updated_at=SYSUTCDATETIME() WHERE item_id=@id;`, signal, true);
+      `UPDATE dbo.inbox_items SET last_nudged_at=@at, last_nudge_item_id=@nudge, updated_at=SYSUTCDATETIME() WHERE item_id=@id;`, signal, 'write');
       return result.rowsAffected[0] === 1;
     },
     async setFeedback(itemId, feedback, at, signal, options) {
@@ -194,7 +193,7 @@ export function createInboxIndexStore(pool: sql.ConnectionPool): InboxIndexStore
         BEGIN CATCH
           IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
           THROW;
-        END CATCH;`, signal, true);
+        END CATCH;`, signal, 'write');
       return result.recordset[0]?.updated === 1;
     },
   };
