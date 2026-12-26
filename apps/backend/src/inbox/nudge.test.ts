@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createFoundryJsonCompletion } from '../core/approval-interpreter-foundry.js';
 import type { FoundryModelUsage } from '../core/usage.js';
 import { estimateCost } from '../proactive/budget.js';
 import type { FindingsStoredContext } from '../proactive/types.js';
@@ -388,6 +389,41 @@ describe('inbox nudge hook', () => {
     const hook = createInboxNudgeHook({ pass: () => ({ run: async () => value }) as never,
       store: store as never, takeUsage: () => [], now: () => now });
     await expect(hook(context)).resolves.toBe(expected);
+  });
+
+  it('admits each Inbox call separately and settles the same IDs once before the next request', async () => {
+    const { context } = proactive();
+    const store = createMemoryProactiveStore();
+    await store.settings.patch({ monthlyBudgetDkk: 100, sources: { ...(await store.settings.read()).sources, notes: true } });
+    const usage: FoundryModelUsage[] = [];
+    const reserve = vi.spyOn(store.spend, 'reserveSpend');
+    const record = vi.spyOn(store.spend, 'record');
+    const fetcher = vi.fn(async () => Response.json({
+      choices: [{ finish_reason: 'stop', message: { content: '{}' } }],
+      usage: { prompt_tokens: 1000, completion_tokens: 100, prompt_tokens_details: { cached_tokens: 600, cache_write_tokens: 100 } },
+    }));
+    const complete = createFoundryJsonCompletion({
+      scope: 'test', endpoint: 'https://fixture.invalid', getToken: async () => 'synthetic', fetcher,
+      selectModel: async () => ({ model: 'gpt-6.1-terra', reasoningEffort: 'low', maxCompletionTokens: 4096 }),
+      recordUsage: async value => { usage.push(value); },
+    });
+    const run = async () => {
+      const call = () => complete({ system: 'test', user: 'test' }, signal);
+      expect(await call()).toBe('{}');
+      expect(record).toHaveBeenCalledOnce();
+      expect(await call()).toBe('{}');
+      reserve.mockResolvedValueOnce(false);
+      expect(await call()).toBeUndefined();
+      return { status: 'done' as const, nudged: null, rewrites: 0 };
+    };
+    const hook = createInboxNudgeHook({ store, now: () => now, pass: () => ({ run }) as never });
+    expect(await hook(context)).toBe('done');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    const ids = usage.map(item => item.eventId);
+    expect(new Set(ids).size).toBe(2);
+    expect(reserve.mock.calls.slice(0, 2).map(([row]) => row.runId)).toEqual(ids);
+    expect(record.mock.calls.map(([row]) => row.runId)).toEqual(ids);
+    expect(await store.spend.monthTotal('2026-11')).toBeCloseTo(2 * 0.006403, 7);
   });
 
   it('forwards actual cache counters on the Inbox judgment', async () => {

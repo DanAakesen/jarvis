@@ -144,6 +144,7 @@ export interface RehearsalReport {
   readonly messages: readonly WouldBeMessage[];
   /** Counts and codes the brain and the screening logged; never content. */
   readonly notes: readonly string[];
+  readonly unresolved?: { holds: number; heldDkk: number } | 'unknown';
   readonly costDkk: number;
   readonly capAccountedDkk: number;
 }
@@ -188,14 +189,20 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   let costDkk = 0;
   let capAccountedDkk = 0;
   const recordedCharges = new Set<string>();
+  const reservations = new Map<string, number>();
   const realSpend = options.proactive.spend;
   const spend: RehearsalOptions['proactive']['spend'] = {
     ...(realSpend.reserveSpend ? {
       reserveSpend: async input => {
         const createdAt = wallClock();
-        return realSpend.reserveSpend!({ ...input, createdAt, month: monthKey(createdAt), kind: 'rehearsal' });
+        const allowed = await realSpend.reserveSpend!({ ...input, createdAt, month: monthKey(createdAt), kind: 'rehearsal' });
+        if (allowed) reservations.set(input.runId, input.amount);
+        return allowed;
       },
-      releaseSpend: async runId => realSpend.releaseSpend?.(runId),
+      releaseSpend: async runId => {
+        await realSpend.releaseSpend?.(runId);
+        reservations.delete(runId);
+      },
     } : {}),
     monthTotal: (_month, view) => options.proactive.spend.monthTotal(monthKey(wallClock()), view),
     monthTotalOfKind: (month, kind) => options.proactive.spend.monthTotalOfKind(month, kind),
@@ -203,13 +210,14 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
     async record(entry) {
       // Only what reached a model is stored, always as rehearsal spend in the current month.
       if ((entry.capAccountedDkk ?? entry.estimatedDkk) <= 0 && entry.inputTokens + entry.outputTokens === 0) {
-        await realSpend.releaseSpend?.(entry.runId);
+        await spend.releaseSpend?.(entry.runId);
         return;
       }
       const at = wallClock();
       await options.proactive.spend.record({ ...entry, kind: 'rehearsal', month: monthKey(at), createdAt: at });
       if (recordedCharges.has(entry.runId)) return;
       recordedCharges.add(entry.runId);
+      reservations.delete(entry.runId);
       costDkk += entry.estimatedDkk;
       capAccountedDkk += entry.capAccountedDkk ?? entry.estimatedDkk;
     },
@@ -356,7 +364,24 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   const notice = returned.length ? heldEventNotice(returned) : undefined;
   const alert = notice && proactiveNotificationAlert({ text: notice.text, notificationTitle: notice.notificationTitle ?? null, notificationBody: notice.notificationBody ?? null });
   const fromHeld: WouldBeMessage[] = notice && alert ? [{ from: 'held_notice', chat: notice.text, pushTitle: alert.title, pushBody: alert.body }] : [];
+  // A failed settlement may have committed. Read only this rehearsal's IDs,
+  // including pending holds and the exact decimal values used by admission.
+  let unresolved: RehearsalReport['unresolved'];
+  const ids = [...recordedCharges, ...reservations.keys()];
+  if (realSpend.rehearsalTotals && ids.length) {
+    const totals = await realSpend.rehearsalTotals(ids).catch(() => undefined);
+    if (!totals) unresolved = 'unknown';
+    else {
+      ({ costDkk, capAccountedDkk } = totals);
+      if (totals.holds) unresolved = { holds: totals.holds, heldDkk: totals.heldDkk };
+    }
+  } else if (reservations.size) {
+    const heldDkk = [...reservations.values()].reduce((sum, amount) => sum + amount, 0);
+    unresolved = { holds: reservations.size, heldDkk };
+    capAccountedDkk += heldDkk;
+  }
   return {
+    ...(unresolved ? { unresolved } : {}),
     at: options.at, loaded: options.recorded.length,
     processedInProduction: options.recorded.filter(({ processedAt }) => processedAt !== null).length,
     copied: original.size, screening, ...tick, look, events, notes,
@@ -453,7 +478,11 @@ export function formatRehearsal(report: RehearsalReport, options: { readonly sho
       ? '   Push: none'
       : `   Push: ${message.pushTitle ?? ''} / ${message.pushBody ?? '(by the watch\'s own delivery choice)'}`);
   }
-  add(`Reported rehearsal spend ${report.costDkk.toFixed(6)} DKK. Total against cap ${report.capAccountedDkk.toFixed(6)} DKK.`);
+  if (report.unresolved === 'unknown') add('Reported rehearsal spend and total against cap unavailable. Check the spend ledger.');
+  else {
+    add(`Reported rehearsal spend ${report.costDkk.toFixed(6)} DKK. Total against cap ${report.capAccountedDkk.toFixed(6)} DKK.`);
+    if (report.unresolved) add(`Unresolved reservations included in that total: ${report.unresolved.holds} (${report.unresolved.heldDkk.toFixed(6)} DKK).`);
+  }
   add();
   add('Events (oldest first): id | source:kind | production outcome | rehearsal score | rehearsal outcome | summary | content');
   for (const event of report.events) {

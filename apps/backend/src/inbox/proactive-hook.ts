@@ -1,3 +1,4 @@
+import { jsonCallAdmission } from '../core/approval-interpreter-foundry.js';
 import type { FoundryModelUsage } from '../core/usage.js';
 import {
   budgetState, canRunWithinBudget, effectiveProactiveBudget, estimateUsageCost,
@@ -90,7 +91,7 @@ export function createInboxNudgeHook(options: {
   readonly ops?: InboxOpsStore | undefined;
   readonly store: Pick<ProactiveStore, 'settings' | 'spend'>;
   /** Usage the model transport recorded since the last call. */
-  readonly takeUsage: () => FoundryModelUsage[];
+  readonly takeUsage?: () => FoundryModelUsage[];
   readonly now: () => Date;
   readonly log?: (fields: { readonly outcome: string }) => void;
 }) {
@@ -125,30 +126,56 @@ export function createInboxNudgeHook(options: {
         log({ outcome: 'budget_exhausted' });
         return { ok: false };
       }
-      options.takeUsage();
+      options.takeUsage?.();
+      const calls = new Set<string>();
+      let dkk = 0;
+      let input = 0;
+      let output = 0;
+      const spend = options.store.spend;
+      const save = async (usage: FoundryModelUsage, createdAt: Date) => {
+        if (calls.has(usage.eventId)) return;
+        calls.add(usage.eventId);
+        const { estimatedDkk } = estimateUsageCost(usage);
+        spentToday += estimatedDkk;
+        dkk += estimatedDkk;
+        input += usage.inputTokens;
+        output += usage.outputTokens;
+        try {
+          await spend.record({
+            runId: usage.eventId, month: monthKey(createdAt), kind: 'turn', createdAt, estimatedDkk,
+            inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, ...(usage.cache ? { cache: usage.cache } : {}),
+          });
+        } catch { log({ outcome: 'spend_not_recorded' }); }
+      };
+      const admit = async (runId: string) => {
+        const createdAt = options.now();
+        const release = async () => {
+          await spend.releaseSpend?.(runId).catch(() => log({ outcome: 'spend_not_recorded' }));
+        };
+        if (spentToday >= INBOX_DAILY_CEILING_DKK) { log({ outcome: 'daily_ceiling' }); return; }
+        try {
+          if (!await spend.reserveSpend?.({
+            runId, month: monthKey(createdAt), kind: 'turn', createdAt, amount: worstCaseDkk, limit: budgetLimit,
+          })) { log({ outcome: 'budget_exhausted' }); return; }
+        } catch {
+          // Admission may have committed. No transport call has started for this UUID.
+          await release();
+          log({ outcome: 'spend_not_recorded' });
+          return;
+        }
+        return {
+          release,
+          settle: (usage: FoundryModelUsage) => save(usage, createdAt),
+        };
+      };
       let value: T | undefined;
       try {
-        value = await work();
+        value = await jsonCallAdmission.run(admit, work);
       } finally {
-        const used = options.takeUsage();
-        let dkk = 0;
-        let input = 0;
-        let output = 0;
-        for (const usage of used) {
-          const cost = estimateUsageCost(usage);
-          dkk += cost.estimatedDkk; input += usage.inputTokens; output += usage.outputTokens;
-          try {
-            await options.store.spend.record({
-              // The shared ledger charges one row per ID. The parent PI wake already has its own row.
-              runId: usage.eventId, month, ...(usage.cache ? { cache: usage.cache } : {}), inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
-              estimatedDkk: cost.estimatedDkk, createdAt: options.now(),
-            });
-          } catch { log({ outcome: 'spend_not_recorded' }); }
-        }
-        spentToday += dkk;
+        for (const usage of options.takeUsage?.() ?? []) await save(usage, at);
         spentMonth += dkk;
-        if (used.length > 0 && options.ops) {
-          await options.ops.addSpend(today, kind, { calls: used.length, inputTokens: input, outputTokens: output, estimatedDkk: dkk }, new AbortController().signal)
+        if (calls.size > 0 && options.ops) {
+          await options.ops.addSpend(today, kind, { calls: calls.size, inputTokens: input, outputTokens: output, estimatedDkk: dkk }, new AbortController().signal)
             .catch(() => log({ outcome: 'spend_not_recorded' }));
         }
       }

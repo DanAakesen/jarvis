@@ -234,6 +234,10 @@ export function createPriorityService(options: PriorityServiceOptions) {
     }
 
     const timeout = AbortSignal.timeout(Math.max(1, Math.min(SCORER_TIMEOUT_MS, timeoutMs)));
+    if (signal.aborted) {
+      await spend.releaseSpend?.(runId).catch(() => log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' }));
+      signal.throwIfAborted();
+    }
     let answer: ScorerAnswer;
     try {
       answer = await active.score(
@@ -241,7 +245,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
         AbortSignal.any([signal, timeout]),
       );
     } catch {
-      signal.throwIfAborted();
+      // An implementation throwing without dispatch evidence cannot prove a free call.
       answer = { scores: [], failure: 'unavailable', usageUnknown: true };
     }
     if (answer.usage) {
@@ -260,6 +264,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
     } else {
       await spend.releaseSpend?.(runId).catch(() => log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' }));
     }
+    signal.throwIfAborted();
     const byRef = new Map(answer.scores.map((entry) => [entry.ref, entry]));
     const answered = batch.map((_, ref) => {
       const entry = byRef.get(ref);

@@ -32,13 +32,14 @@ export function standaloneSpend(pool: sql.ConnectionPool, owner: string) {
         .input('at', sql.DateTime2, input.createdAt)
         .query<{ allowed: number }>(`${lock}
           DECLARE @spent decimal(19,6) = (
-            SELECT ISNULL(SUM(COALESCE(b.actual_dkk, s.cap_charge_dkk, s.estimated_dkk)), 0)
+            -- SQL Server widens SUM to decimal(38,s). Narrow before adding, or it drops fractional digits.
+            SELECT CAST(ISNULL(SUM(COALESCE(b.actual_dkk, s.cap_charge_dkk, s.estimated_dkk)), 0) AS decimal(19,6))
             FROM dbo.pi_budget_spend s LEFT JOIN dbo.proactive_event_batches b
               ON b.owner_object_id = s.owner_object_id AND b.id = s.run_id
             WHERE s.owner_object_id = @owner AND s.month_key = @month AND s.run_id <> @run
-          ) + (SELECT ISNULL(SUM(reserved_dkk),0) FROM dbo.proactive_event_batches
+          ) + (SELECT CAST(ISNULL(SUM(reserved_dkk),0) AS decimal(19,6)) FROM dbo.proactive_event_batches
             WHERE owner_object_id = @owner AND month_key = @month AND actual_dkk IS NULL)
-            + (SELECT ISNULL(SUM(reserved_dkk),0) FROM dbo.home_briefing_generation
+            + (SELECT CAST(ISNULL(SUM(reserved_dkk),0) AS decimal(19,6)) FROM dbo.home_briefing_generation
               WHERE owner_object_id = @owner AND month_key = @month);
           IF @spent + @amount > @limit OR EXISTS (
             SELECT 1 FROM dbo.pi_budget_spend WHERE owner_object_id = @owner AND run_id = @run
@@ -103,5 +104,18 @@ export function standaloneSpend(pool: sql.ConnectionPool, owner: string) {
     }
     return true;
   }
-  return { reserveSpend, releaseSpend, recoverSpend, settle };
+  async function rehearsalTotals(ids: readonly string[]) {
+    const { recordset } = await pool.request().input('owner', sql.UniqueIdentifier, owner)
+      .input('ids', sql.NVarChar(sql.MAX), JSON.stringify(ids))
+      .query<{ costDkk: number; capAccountedDkk: number; heldDkk: number; holds: number }>(`
+        SELECT ISNULL(SUM(estimated_dkk),0) AS costDkk,
+          ISNULL(SUM(COALESCE(cap_charge_dkk,estimated_dkk)),0) AS capAccountedDkk,
+          ISNULL(SUM(CASE WHEN estimated_dkk IS NULL THEN cap_charge_dkk END),0) AS heldDkk,
+          COUNT(*) - COUNT(estimated_dkk) AS holds
+        FROM dbo.pi_budget_spend WITH (HOLDLOCK)
+        WHERE owner_object_id = @owner AND kind = 'rehearsal'
+          AND run_id IN (SELECT CONVERT(uniqueidentifier, value) FROM OPENJSON(@ids));`);
+    return recordset[0]!;
+  }
+  return { reserveSpend, releaseSpend, recoverSpend, settle, rehearsalTotals };
 }

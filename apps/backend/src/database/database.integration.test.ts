@@ -122,12 +122,15 @@ async function homeGenerationScenario() {
     createdAt: at, estimatedDkk: 0, capAccountedDkk: 0.01005 };
   expect(await spend.reserveSpend!({ ...entry, amount: 0.02, limit: 1 })).toBe(true);
   expect(await spend.monthTotal(entry.month)).toBeCloseTo(0.02, 7);
+  expect(await spend.rehearsalTotals!([entry.runId])).toEqual({ costDkk: 0, capAccountedDkk: 0.02, heldDkk: 0.02, holds: 1 });
   expect(await spend.monthTotal(entry.month, 'reported')).toBe(0);
   expect((await rehearsal.pi(0.988)).allowed).toBe(false);
   expect((await rehearsal.claim(randomUUID(), 0.988)).ok).toBe(false);
   await spend.record(entry);
   await spend.record({ ...entry, capAccountedDkk: 0.6 });
   expect(await spend.monthTotal('2026-11')).toBeCloseTo(0.01005, 7);
+  expect(await spend.rehearsalTotals!([entry.runId, entry.runId]))
+    .toEqual({ costDkk: 0, capAccountedDkk: 0.01005, heldDkk: 0, holds: 0 });
   expect(await spend.monthTotal('2026-11', 'reported')).toBe(0);
   expect(await spend.monthTotalOfKind('2026-11', 'rehearsal')).toBe(0);
   expect((await spend.dayTotals('2026-11', dayStart)).day).toBe(0);
@@ -141,6 +144,44 @@ async function homeGenerationScenario() {
   expect(await restarted.monthTotal(score.month)).toBeCloseTo(0.0165, 3);
   expect((await scoring.pi(0.988)).allowed).toBe(false);
   expect((await scoring.claim(randomUUID(), 0.988)).ok).toBe(false);
+
+  // Inbox shares the cap in either order. The hold stays a turn and survives failed ledger posting.
+  const inbox = await fresh(1);
+  const review = { ...score, kind: 'turn' as const, runId: randomUUID(), amount: 0.016439, limit: 1,
+    estimatedDkk: 0.0164, capAccountedDkk: 0.0164 };
+  const shared = inbox.proactive.spend;
+  expect(await shared.reserveSpend!(review)).toBe(true);
+  const nextReview = { ...review, runId: randomUUID() };
+  expect(await shared.reserveSpend!({ ...nextReview, amount: 0.9836 })).toBe(false);
+  expect(await shared.reserveSpend!({ ...nextReview, amount: 0.983561 })).toBe(true);
+  expect(await shared.monthTotal(review.month)).toBe(1);
+  await shared.releaseSpend!(nextReview.runId);
+  expect((await inbox.pi(0.9836)).allowed).toBe(false);
+  expect((await inbox.claim(randomUUID(), 0.9836)).ok).toBe(false);
+  const undoInbox = await readFile(new URL('../../../../db/migrations/down/0171_pi_inbox_spend.sql', import.meta.url), 'utf8');
+  await expect(pool.request().batch(undoInbox)).rejects.toThrow(/Reconcile pending Inbox charges/);
+  await pool.request().batch(`CREATE TRIGGER dbo.test_inbox_post ON dbo.proactive_spend AFTER INSERT AS
+    BEGIN THROW 51000, 'posting unavailable', 1; END`);
+  try {
+    await shared.record(review);
+    expect(await shared.monthTotal(review.month)).toBe(review.capAccountedDkk);
+    expect((await inbox.claim(randomUUID(), 0.988)).ok).toBe(false);
+  } finally { await pool.request().batch('DROP TRIGGER dbo.test_inbox_post;'); }
+  const recovered = createProactiveStore(pool, inbox.owner).spend;
+  await Promise.all([shared.recoverSpend!(), recovered.recoverSpend!()]);
+  await recovered.record(review);
+  expect(await recovered.monthTotalOfKind(review.month, 'turn')).toBe(review.estimatedDkk);
+  expect((await recovered.dayTotals(review.month, dayStart)).day).toBe(review.estimatedDkk);
+  await pool.request().batch(undoInbox);
+  await pool.request().batch(await readFile(new URL('../../../../db/migrations/0171_pi_inbox_spend.sql', import.meta.url), 'utf8'));
+  for (const first of ['pi', 'home']) {
+    const held = await fresh(1);
+    if (first === 'pi') expect((await held.pi(0.9836)).allowed).toBe(true);
+    else expect((await held.claim(randomUUID(), 0.9836)).ok).toBe(true);
+    expect(await held.proactive.spend.reserveSpend!(review)).toBe(false);
+    expect(await held.proactive.spend.reserveSpend!({ ...review, amount: 0.0164 })).toBe(true);
+    await held.proactive.spend.releaseSpend!(review.runId);
+  }
 
   // Home holds the cap, then PI is refused; once Home settles below the cap PI is admitted and then holds the cap against Home.
   const sequential = await fresh(1);
@@ -1465,6 +1506,7 @@ describe('real SQL Server migration contract', () => {
         '0168_pi_spend_cap.sql',
         '0169_pi_run_review.sql',
         '0170_pi_spend_pending.sql',
+        '0171_pi_inbox_spend.sql',
       ];
       for (const file of piMigrations) await pool.request().batch(await readMigration(file));
       const signal = new AbortController().signal;

@@ -316,7 +316,7 @@ export function feedbackGuardSql(request: sql.Request, expected: FeedbackGuard):
 
 export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: string, announceChat?: () => void): ProactiveStore {
   const owner = ownerObjectId.toLowerCase();
-  const { reserveSpend, releaseSpend, recoverSpend, settle } = standaloneSpend(pool, owner);
+  const { reserveSpend, releaseSpend, recoverSpend, settle, rehearsalTotals } = standaloneSpend(pool, owner);
   const defaults = defaultProactiveSettings();
   const preferenceListeners = new Set<() => void>();
   const readSettings = async (): Promise<ProactiveSettings> => {
@@ -1043,9 +1043,9 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
       },
     },
     spend: {
-      reserveSpend, releaseSpend, recoverSpend,
+      reserveSpend, releaseSpend, recoverSpend, rehearsalTotals,
       async record(input) {
-        if ((input.kind === 'rehearsal' || input.kind === 'scoring') && await settle(input)) return;
+        if ((input.kind === 'rehearsal' || input.kind === 'scoring' || (input.kind === 'turn' && !input.wake)) && await settle(input)) return;
         const transaction = new sql.Transaction(pool);
         try {
           await transaction.begin();

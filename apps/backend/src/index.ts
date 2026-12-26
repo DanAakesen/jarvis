@@ -2326,7 +2326,6 @@ try {
       logger,
     })
     : undefined;
-  const inboxUsage: FoundryModelUsage[] = [];
   const inboxNudgeHook = config.inboxNudgesEnabled && config.proactiveEnabled && inboxStore && inboxIndex && proactiveStore &&
       approvalEndpoint && credential && settingsStore && usageStore?.recordFoundryUsage
     ? (() => {
@@ -2341,7 +2340,7 @@ try {
           const selected = await piBrain.judgment(routineModel);
           return selected ? { ...selected, maxCompletionTokens: 4096 } : undefined;
         },
-        recordUsage: async (usage) => { inboxUsage.push(usage); await usageStore.recordFoundryUsage!(usage); },
+        recordUsage: async (usage) => usageStore.recordFoundryUsage!(usage),
         onFailure: onFoundryJsonFailure,
       });
       const audit = conversationStore?.readDanMessagesSince
@@ -2357,7 +2356,6 @@ try {
         store: proactiveStore,
         ops: inboxOps,
         audit,
-        takeUsage: () => inboxUsage.splice(0),
         now: () => new Date(),
         log: (fields) => logger.info({ msg: 'inbox.nudge', ...fields }, 'inbox.nudge'),
         pass: (context) => createInboxNudgePass({

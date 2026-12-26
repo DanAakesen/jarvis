@@ -109,8 +109,8 @@ export function createPiPriorityScorer(options: PiPriorityScorerOptions): PiPrio
         failures = answer.scores.length ? 0 : failures + 1;
         return answer;
       } catch (error) {
-        // A request already sent is recorded even when the deadline gave up on it.
-        if (!usage) signal.throwIfAborted();
+        // The estimate is installed immediately before fetch. A cancelled token wait
+        // cannot reach fetch, even if the token resolves after cancellation.
         failures += 1;
         return {
           scores: [], failure: error instanceof InvalidModelOutput ? 'invalid' : 'unavailable',

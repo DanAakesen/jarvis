@@ -1,5 +1,6 @@
 import { inputCache, servedModelName } from './usage-pricing.js';
 import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ModelCatalogue } from '@jarvis/contracts';
 import type { ApprovalModelPort, ApprovalModelPrompt } from './approval-interpreter.js';
 import { isRoleModelSupported } from './model-catalog.js';
@@ -139,6 +140,12 @@ function safeStatusCode(value: number): number | undefined {
   return Number.isInteger(value) && value >= 100 && value <= 599 ? value : undefined;
 }
 
+/** A scoped background caller can reserve each billable request. Other JSON callers share no state with it. */
+export const jsonCallAdmission = new AsyncLocalStorage<(eventId: string) => Promise<{
+  release(): Promise<void>;
+  settle(usage: FoundryModelUsage): Promise<void>;
+} | undefined>>();
+
 /**
  * One tool-free, bounded chat completion. It returns the model's text only: the interpreter validates the verdict, so a
  * model that ignores its instructions, refuses, is cut off or is filtered, or a reply from a model other than the chosen
@@ -189,6 +196,16 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
       return undefined;
     }
 
+    // Reserve at the actual transport boundary, including every call within a review.
+    const eventId = randomUUID();
+    const admit = jsonCallAdmission.getStore();
+    const hold = admit && await admit(eventId);
+    if (admit && !hold) return undefined;
+    if (signal.aborted) {
+      await hold?.release();
+      signal.throwIfAborted();
+    }
+    // A lost response or missing usage cannot prove the request was free.
     const response = await fetcher(options.endpoint, {
       method: 'POST',
       redirect: 'error',
@@ -198,6 +215,7 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
     });
     if (!response.ok || response.redirected) {
       await response.body?.cancel().catch(() => undefined);
+      if (response.status >= 400 && response.status < 500 && response.status !== 408) await hold?.release();
       reportFailure(response.redirected ? 'redirected' : 'http_error', {
         statusCode: response.status,
         model: selected.model,
@@ -219,15 +237,17 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
       return undefined;
     }
     const otherModelAnswered = selected.servedBy ? !selected.servedBy(result.model) : false;
-    await options.recordUsage({
+    const usage: FoundryModelUsage = {
       role: 'chat',
       ...(otherModelAnswered ? { model: servedModelName(result.model, selected.model), pricingUnverified: true }
         : { model: selected.pricingModel ?? selected.model }),
       ...inputCache(tokens.prompt_tokens_details, tokens.prompt_tokens),
       inputTokens: tokens.prompt_tokens,
       outputTokens: tokens.completion_tokens,
-      eventId: randomUUID(),
-    });
+      eventId,
+    };
+    await hold?.settle(usage);
+    await options.recordUsage(usage);
     signal.throwIfAborted();
 
     if (otherModelAnswered) {

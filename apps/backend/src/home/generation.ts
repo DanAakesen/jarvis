@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { HomeBriefingStatus } from '@jarvis/contracts';
 import { homePromptMaxBytes, type BriefingTrigger, type HomeBriefingService } from './briefing.js';
 import { homeFixedRules } from './instructions.js';
-import { effectiveProactiveBudget } from '../proactive/budget.js';
+import { canRunWithinBudget, effectiveProactiveBudget } from '../proactive/budget.js';
 import type { ProactiveStore } from '../proactive/store.js';
 import { dayKey, monthKey } from '../proactive/time.js';
 import { findingCategories } from '../proactive/types.js';
@@ -116,7 +116,8 @@ export function admit(
     }
   }
   if (run.dayKey === dayKey(input.at) && run.runsToday >= homeRunsPerDay) return { reason: 'daily_cap' };
-  if (round4(ledger.sharedSpentDkk + ledger.otherReservedDkk + run.reservedDkk + worstCaseDkk) > ledger.budgetLimitDkk) {
+  // PI holds have six decimal places, even though Home's own charges have four.
+  if (!canRunWithinBudget(ledger.budgetLimitDkk, ledger.sharedSpentDkk + ledger.otherReservedDkk + run.reservedDkk, worstCaseDkk)) {
     return { reason: 'budget' };
   }
   if (settings.monthlyCeilingDkk !== null &&
@@ -153,7 +154,7 @@ export function createHomeGenerationStore(backend: HomeBackend): HomeGenerationS
         // The ledger was read before the charge, so add it when it falls in this month.
         if ((run.monthKey ?? month) === month) {
           ledger = {
-            ...ledger, sharedSpentDkk: round4(ledger.sharedSpentDkk + charge), homeSpentDkk: round4(ledger.homeSpentDkk + charge),
+            ...ledger, sharedSpentDkk: ledger.sharedSpentDkk + charge, homeSpentDkk: round4(ledger.homeSpentDkk + charge),
             homeHeldDkk: round4(ledger.homeHeldDkk + charge),
           };
         }

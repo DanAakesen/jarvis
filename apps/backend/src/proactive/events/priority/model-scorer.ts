@@ -149,7 +149,7 @@ export function createFoundryPriorityScorer(options: FoundryPriorityScorerOption
       };
       try { return await cancellable(work(), signal); }
       catch (error) {
-        signal.throwIfAborted();
+        // Return dispatch evidence even on cancellation so admission can settle first.
         return {
           scores: [], failure: error instanceof InvalidModelOutput ? 'invalid' : 'unavailable',
           ...(usage ? { usage } : dispatched ? { usageUnknown: true } : {}),

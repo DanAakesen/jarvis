@@ -75,6 +75,9 @@ describe('PI rehearsal', () => {
     // The budget notice the tick would have sent is reported, not stored or pushed.
     expect(report.messages).toEqual([expect.objectContaining({ pushTitle: 'Proactive budget nearing its limit' })]);
     expect(formatRehearsal(report)).toContain('Would-be message 1 (tick):');
+    expect(formatRehearsal({ ...report, unresolved: { holds: 1, heldDkk: 0.101907 }, capAccountedDkk: 0.111957 }))
+      .toContain('Total against cap 0.111957 DKK.\nUnresolved reservations included in that total: 1 (0.101907 DKK).');
+    expect(formatRehearsal({ ...report, unresolved: 'unknown' })).toContain('total against cap unavailable');
 
     // Production is as it was: the queue, the day's turns, the messages; the only write is the scoring, as rehearsal spend.
     expect(await live.explain({ limit: 10 })).toEqual(before);

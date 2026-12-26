@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createPiPriorityScorer } from '../../../pi/brain/scorer.js';
+import { createFoundryPriorityScorer, PRIORITY_SCORER_MODEL } from './model-scorer.js';
 import { readEventRankingContext } from '../../../pi/watch/store.js';
 import { P0_PATH_SEARCH_LIMIT } from '../../../pi/vault-context.js';
 import { estimateCost } from '../../budget.js';
@@ -52,6 +54,33 @@ const asFake = (scorer: PriorityScorer) => scorer as FakeScorer;
 const ownerMail = { ownerDirect: true };
 
 describe('scoring at screening', () => {
+  it.each(['direct', 'legacy'] as const)('settles %s cancellation according to whether fetch started', async route => {
+    for (const dispatched of [false, true]) {
+      const controller = new AbortController();
+      const reason = new Error('caller cancelled');
+      const cancel = () => { controller.abort(reason); return new Promise<never>(() => {}); };
+      const token = async () => dispatched ? 'synthetic' : cancel();
+      const fetcher = vi.fn(cancel);
+      const endpoint = 'https://fixture.services.ai.azure.com/api/projects/test';
+      const scorer = route === 'direct' ? createPiPriorityScorer({
+        projectEndpoint: endpoint, getToken: token, fetcher,
+        selection: () => ({ model: 'pi', underlyingModel: 'gpt-6.1-terra', effort: 'low' }),
+      }) : createFoundryPriorityScorer({
+        foundryProjectEndpoint: endpoint, getCredentialToken: token, fetcher,
+        modelCatalogue: { read: async () => ({ source: 'arm', reason: null, deployments: [{
+          name: PRIORITY_SCORER_MODEL, model: PRIORITY_SCORER_MODEL, version: '1', sku: 'GlobalStandard', capacity: 1,
+          capabilities: ['chat'], reasoningEfforts: ['none'],
+        }] }) },
+      });
+      const { queue, service, store } = setup({ scorer, pi: { scorer, model: () => 'pi' } });
+      await arrive(queue, minutesBefore(1), 'calendar', 'event.created');
+      await expect(service.screen({ route, now: NOW, limit: 10, budgetDkk: 10, signal: controller.signal,
+        turnsAvailable: async () => true })).rejects.toBe(reason);
+      expect(fetcher).toHaveBeenCalledTimes(dispatched ? 1 : 0);
+      expect((await store.spend.monthTotal(monthKey(NOW))) > 0).toBe(dispatched);
+    }
+  });
+
   it('scores waiting events once, stores score, reasons and policy version, orders by score, applies the wait only at claim time, and records the spend apart from turns', async () => {
     const { queue, screen, scorer, explain, store } = setup();
     await store.spend.record({

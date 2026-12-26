@@ -159,14 +159,15 @@ export interface ProactiveSourceStatusStore {
 }
 export type ProactiveSpendKind = 'turn' | 'scoring' | 'rehearsal' | 'home';
 export interface StandaloneSpend {
-  runId: string; month: string; kind: 'scoring' | 'rehearsal'; createdAt: Date;
+  runId: string; month: string; kind: 'scoring' | 'rehearsal' | 'turn'; createdAt: Date;
   amount: number; limit: number;
 }
 export interface ProactiveSpendStore {
-  /** No live batch is created for scoring or rehearsal. A top-up replaces the same run's hold. */
+  /** Scoring, rehearsal and Inbox calls have no live batch. A top-up replaces the same run's hold. */
   reserveSpend?(input: StandaloneSpend): Promise<boolean>;
   releaseSpend?(runId: string): Promise<void>;
   recoverSpend?(): Promise<void>;
+  rehearsalTotals?(ids: readonly string[]): Promise<{ costDkk: number; capAccountedDkk: number; heldDkk: number; holds: number }>;
   /** A call without a kind is a model turn. Scoring, rehearsal and Home spend are stored with their own kind but count toward the same monthly cap; only turns and scoring count against the daily wake allowance. */
   record(input: {
     cache?: import('../core/usage-pricing.js').InputCache;
