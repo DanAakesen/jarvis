@@ -38,6 +38,7 @@ export interface PiBrainRun {
   taskConflicts?: Map<string, { source: string; complete: () => Promise<string> }>;
   reconciledHandles?: Set<string>;
   readonly watchChanges?: readonly import('../proactive/events/types.js').QueuedEvent[];
+  readonly changes?: ReadonlyMap<string, import('../proactive/events/types.js').QueuedEvent>;
   basis?: Map<string, import('./watch/picture.js').Basis>;
   readChanges?: Map<string, string>;
   stoppedChanges?: Set<string>;
@@ -49,6 +50,9 @@ export interface PiBrainRun {
   pendingFindings?: Set<string>;
   /** A delivered receipt no longer needs sending, but still constrains later reports. */
   mixedActions?: boolean;
+  /** Reassessment of these versions is still constrained by earlier action results. */
+  mixedFindings?: Set<string>;
+  workKeys?: ReadonlyMap<string, string>;
   work?: import('./brain/work.js').WakeProgress;
   markNotified?: import('./brain/work.js').WakeWorkStore['notified'];
   recovered?: Map<string, import('./brain/work.js').WorkReference[]>;

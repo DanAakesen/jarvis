@@ -4,10 +4,13 @@ import {
   BrainCommsRefusal,
   MAX_BRAIN_MESSAGES_PER_DAY,
   actionReceiptText,
+  citedFacts,
   createBrainComms,
   reconcileWakeActions,
   type BrainPushState,
 } from './comms.js';
+import type { PiBrainRun } from '../turns.js';
+import { activationEvidence } from './wake.js';
 
 const signal = new AbortController().signal;
 let runSequence = 0;
@@ -46,6 +49,41 @@ function setup(options: {
   });
   return { comms, conversations, pushes, pauses };
 }
+
+describe('rebuilt findings', () => {
+  const at = new Date('2026-11-16T10:00:00Z');
+  const event = (id: string, detail: Record<string, unknown> = {}) => ({
+    id, source: 'calendar', kind: 'event.moved', dedupeKey: id, summary: 'Dentist', detail, receivedAt: at, occurredAt: at, attempts: 1,
+  });
+  it('includes the changed room, keeps incomplete moves pending and skips the version already told', () => {
+    const events = [event('a', { previousLocation: 'Room 2', location: 'Room 7' }), event('b')];
+    const evidence = activationEvidence(events);
+    const r: PiBrainRun = { ...run(), evidence, changes: new Map(events.map(e => [e.id, e])) };
+    const facts = citedFacts(r, evidence, 1500);
+    expect(facts.text).toContain('Room 2 → Room 7');
+    expect(facts.evidence.map(e => e.ref)).toEqual(['a']);
+    expect(r.pendingFindings).toEqual(new Set(['b']));
+    r.sent.push({ title: null, text: facts.text, messageId: '1', eventRefs: ['a'] });
+    expect(citedFacts(r, evidence, 1500).text).toBe('');
+    expect(r.pendingFindings).toEqual(new Set(['b']));
+  });
+
+  it('distinguishes identical labels by version and checks stored coverage on a receipt replay', async () => {
+    const { comms, pushes } = setup();
+    const events = ['a', 'b'].map(id => ({ ...event(id), kind: 'event.created', identity: 'dentist', materialHash: id }));
+    const [a, b] = activationEvidence(events);
+    const r: PiBrainRun = { ...run(), workKeys: new Map(events.map(e => [e.id, e.id.repeat(64)])) };
+    const send = (entry: typeof a, receiptSummary = false) => comms.send({
+      text: 'Dentist', evidence: [entry!], findingReport: true, ...(receiptSummary ? { receiptSummary, actionIds: ['action'] } : {}),
+    }, r, signal);
+    const first = await send(a, true);
+    expect(await send(b, true)).toMatchObject({ delivery: 'existing', messageId: first.messageId });
+    expect(r.pendingFindings).toEqual(new Set(['b']));
+    const second = await send(b);
+    expect(second.messageId).not.toBe(first.messageId);
+    expect(pushes).toHaveLength(2);
+  });
+});
 
 describe('the brain\'s chat message', () => {
   it('is stored in the owner\'s chat feed, announced to an open app, and pushed exactly once', async () => {

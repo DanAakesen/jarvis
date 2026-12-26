@@ -277,7 +277,7 @@ export function memoryConversations(options: {
       const message = messages.find((candidate) => candidate.id === existing.messageId);
       if (!message) return { status: 'session_missing' as const, message: null };
       cover(message.id);
-      return { status: 'existing' as const, message };
+      return { status: 'existing' as const, message, evidence: existing.evidence };
     }
     const today = [...proactiveReceipts.values()].filter((receipt) =>
       receipt.ownerObjectId.toLowerCase() === input.ownerObjectId.toLowerCase() &&

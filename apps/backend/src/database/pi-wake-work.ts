@@ -16,17 +16,27 @@ export function createWakeWorkStore(pool: sql.ConnectionPool, owner: string): Wa
     }
   }
   return {
-    async read(keys) {
+    async read(keys, versions = []) {
       const result = await pool.request().input('owner', sql.UniqueIdentifier, owner)
+        .input('versions', sql.NVarChar(sql.MAX), JSON.stringify(versions))
         .input('keys', sql.NVarChar(sql.MAX), JSON.stringify(keys)).query<WorkReference>(`
         SELECT w.work_key AS [key], w.operation_key AS operation, LOWER(CONVERT(char(36), w.original_run)) AS run,
           w.judgment_finished AS finished, w.writer, w.is_message AS isMessage, w.notified,
-          CASE WHEN w.cited = 1 AND m.message_id IS NOT NULL THEN 'sent' ELSE w.assessment END AS assessment, a.id AS receipt, a.certainty, m.message_id AS message
+          CASE WHEN w.cited = 1 AND m.message_id IS NOT NULL THEN 'sent' ELSE w.assessment END AS assessment,
+          a.id AS receipt, a.certainty, m.message_id AS message
         FROM dbo.pi_wake_work w
         LEFT JOIN dbo.pi_action_receipts a ON a.owner_object_id = w.owner_object_id AND a.run_id = LOWER(CONVERT(char(36), w.original_run))
           AND a.operation_key = w.operation_key
         LEFT JOIN dbo.pi_message m ON m.owner_object_id = w.owner_object_id AND m.run_id = w.delivery_run
           AND m.text_hash = w.delivery_hash
+          AND (w.cited = 0 OR EXISTS (
+            SELECT 1 FROM OPENJSON(CASE WHEN ISJSON(m.evidence_json) = 1 THEN m.evidence_json ELSE N'[]' END)
+              WITH (workKey varchar(64), origin varchar(16), ref nvarchar(400), materialHash varchar(64)) e
+            WHERE e.workKey = w.work_key OR (e.workKey IS NULL AND e.origin = 'event' AND EXISTS (
+              SELECT 1 FROM OPENJSON(@versions) WITH ([key] varchar(64), ref nvarchar(400), materialHash varchar(64)) v
+              WHERE v.[key] = w.work_key AND v.ref = e.ref AND v.materialHash = e.materialHash
+            ))
+          ))
         WHERE w.owner_object_id = @owner AND w.work_key IN (SELECT value FROM OPENJSON(@keys));`);
       return result.recordset;
     },

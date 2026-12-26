@@ -2022,7 +2022,9 @@ export function createBrain(options: BrainOptions) {
         // What the look changed goes into the check-in, as message_dan does elsewhere: one message that covers the receipts. When
         // the two do not fit or cannot be sent together, the check-in goes alone and the receipts follow on their own.
         const rawActions = outcome.run.actions ?? [];
-        const partial = outcome.run.mixedActions || rawActions.some(action => action.certainty === 'failed' || action.certainty === 'unconfirmed');
+        const { cited: named } = wakeDecisions(outcome.text);
+        const partial = outcome.run.mixedActions || [...named].some(id => outcome.run.mixedFindings?.has(id)) ||
+          rawActions.some(action => action.certainty === 'failed' || action.certainty === 'unconfirmed');
         const prior = await priorDeliveredFor(rawActions);
         const { kept: actions, dropped } = reconcileWakeActions(rawActions, prior, at);
         if (dropped.length) {
@@ -2050,7 +2052,6 @@ export function createBrain(options: BrainOptions) {
           if (noteAppended) baseText = flagged;
           emit('warn', 'pi.unbacked_action_claim', { surface: 'morning_checkin', noteAppended });
         }
-        const { cited: named } = wakeDecisions(outcome.text);
         const cited = folded.filter(e => {
           if (!isWatchChange(e)) return named.has(e.id) && e.source !== 'x';
           const link = outcome.run.readChanges?.get(e.id);
@@ -2135,7 +2136,7 @@ export function createBrain(options: BrainOptions) {
             if (sent.delivery === 'existing' && !outcome.run.sent.some(entry => entry.messageId === sent!.messageId)) {
               outcome.run.sent.push({ messageId: sent.messageId, text: words, title: baseMessage.notificationTitle ?? null,
                 ...(covers ? { actionIds: withActions.actionIds } : {}),
-                eventRefs: morningEvidence.flatMap(entry => entry.ref ? [entry.ref] : []) });
+                eventRefs: morningEvidence.flatMap(entry => entry.ref && !outcome.run.pendingFindings?.has(entry.ref) ? [entry.ref] : []) });
             }
             if (covers) rememberDelivered(actions);
             morningMessageSent = true;

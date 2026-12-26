@@ -36,6 +36,8 @@ export interface ConversationMessage {
 }
 
 export interface ProactiveConversationEvidence {
+  /** Immutable wake version for crash recovery. Assigned by the server only. */
+  readonly workKey?: string;
   readonly source: string;
   readonly ref: string | null;
   readonly identity: string | null;
@@ -62,7 +64,7 @@ export interface ProactiveToldCheck {
 
 export type AddProactiveMessageResult =
   | { readonly status: 'stored'; readonly message: ConversationMessage; readonly pushDeliveries?: number; readonly outreachId?: string }
-  | { readonly status: 'existing'; readonly message: ConversationMessage }
+  | { readonly status: 'existing'; readonly message: ConversationMessage; readonly evidence?: readonly ProactiveConversationEvidence[] }
   | { readonly status: 'already_told'; readonly message: null; readonly earlier: { readonly ids: readonly string[]; readonly text: string } }
   | { readonly status: 'daily_limit'; readonly message: null; readonly limit?: number }
   | { readonly status: 'duplicate' | 'session_missing'; readonly message: null };

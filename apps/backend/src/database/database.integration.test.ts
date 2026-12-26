@@ -1592,6 +1592,11 @@ describe('real SQL Server migration contract', () => {
         const delivery = '3'.repeat(64);
         await work.plan([firstKey, secondKey], deliveryRun, deliveryWriter, [delivery], { messages: [delivery], prior: [] });
         await work.delivery(deliveryWriter, delivery, original, 'd'.repeat(64), [firstKey]);
+        // The matching run and hash alone cannot tell us what the stored message contained.
+        expect((await work.read([firstKey]))[0]?.assessment).toBeNull();
+        await pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.Char(36), original)
+          .input('evidence', sql.NVarChar(sql.MAX), JSON.stringify([{ workKey: firstKey }])).query(`
+            UPDATE dbo.pi_message SET evidence_json = @evidence WHERE owner_object_id = @owner AND run_id = @run;`);
         const siblings = await work.read([firstKey, secondKey]);
         expect(siblings.find(row => row.key === firstKey)?.assessment).toBe('sent');
         expect(siblings.find(row => row.key === secondKey)?.assessment).toBeNull();

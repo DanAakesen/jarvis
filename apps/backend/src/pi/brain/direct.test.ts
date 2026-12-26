@@ -1,4 +1,4 @@
-import type { WakeWorkStore, WorkReference } from './work.js';
+import { workKeys, type WakeWorkStore, type WorkReference } from './work.js';
 import { estimateUsageCost } from '../../proactive/budget.js';
 import { createMemoryProfileReflectionCursorStore } from '../../database/profile-reflection-store.js';
 import { createProactiveNudgeDelivery } from '../../inbox/proactive-hook.js';
@@ -156,6 +156,22 @@ describe('durable wake identity', () => {
     };
     return { rows, work };
   }
+
+  it('carries mixed receipts only to the same deferred version after notification', async () => {
+    const { rows, work } = journal();
+    const deferred = change(randomUUID(), '1');
+    const fresh = change(randomUUID(), '1');
+    const run = randomUUID();
+    const key = workKeys({ runId: run, changes: [deferred] }).get(deferred.id)!;
+    for (const certainty of ['confirmed', 'unconfirmed']) {
+      rows.push({ key, run, operation: randomUUID(), receipt: randomUUID(), certainty, notified: true, finished: true });
+    }
+    const t = await setup([() => answered([say('Quiet.')]), () => answered([say('Quiet.')])], { work });
+    const retry = await t.wake({ changes: [deferred, fresh] });
+    expect(retry.run.mixedFindings).toEqual(new Set([deferred.id]));
+    const later = await t.wake({ changes: [change(deferred.id, '2')] });
+    expect(later.run.mixedFindings).toBeUndefined();
+  });
 
   it('keeps only references before the first write, splits and regroups after interruption without a second judgment', async () => {
     const { rows, work } = journal();

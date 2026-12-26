@@ -308,6 +308,7 @@ export function createBrainTools(options: {
       concerned = [...new Set([...citedEvents,
         ...(brain.evidence ?? []).filter(entry => entry.origin === 'event' && submittedEvidence.some(value => claims(entry, value))),
       ].flatMap(entry => entry.ref ?? []))];
+      const mixed = brain.mixedActions || concerned.some(id => brain.mixedFindings?.has(id));
       const evidenceRefusal = (value: unknown): readonly [OutreachRefusalCode, string] | undefined => {
         if (!isRecord(value) ||
             typeof value.source !== 'string' || !sourceIds.includes(value.source as SourceId) ||
@@ -339,7 +340,7 @@ export function createBrainTools(options: {
       // Only server-supplied events can be left out of a rebuilt report.
       // Submitted tuples still go through every validation and matching check.
       const usableEvents = citedEvents.filter(entry => {
-        if (!brain.mixedActions || !entry.ref || entry.source === 'x') return true;
+        if (!mixed || !entry.ref || entry.source === 'x') return true;
         if (entry.label?.trim() && !shouldRedact(JSON.stringify({ ...entry, names: undefined }))) return true;
         (brain.pendingFindings ??= new Set()).add(entry.ref);
         return false;
@@ -502,7 +503,7 @@ export function createBrainTools(options: {
         let deliveredEvidence: readonly PiProactiveEvidence[] = canonicalEvidence;
         let deliveryTitle = notificationTitle;
         let notificationBody: string | undefined;
-        if (watches.length && brain.mixedActions) {
+        if (watches.length && mixed) {
           // X owns its Inbox item and appends the verified post links. Keep other
           // findings out of that item and leave them for their own assessment.
           for (const entry of canonicalEvidence) {
@@ -593,7 +594,7 @@ export function createBrainTools(options: {
           }
           body = baseText;
           const partial = pendingActions.some(action => action.certainty === 'failed' || action.certainty === 'unconfirmed');
-          if (brain.mixedActions || (partial && needs !== 'unsure')) {
+          if (mixed || (partial && needs !== 'unsure')) {
             // Delivery discharges receipt IDs only. The status constraint survives
             // for the whole wake, including later findings in a different language.
             coveredActions = activePending;
@@ -650,6 +651,7 @@ export function createBrainTools(options: {
         const sent = await comms.send({
           text: body,
           ...(receiptSummary ? { receiptSummary: true } : {}),
+          ...(deliveredEvidence !== canonicalEvidence && !watches.length ? { findingReport: true } : {}),
           ...(coveredActions.length ? { actionIds: coveredActions.map(action => action.id) } : {}),
           ...(deliveryTitle === undefined ? {} : { notificationTitle: deliveryTitle }),
           ...(notificationBody === undefined ? {} : { notificationBody }),
@@ -667,7 +669,7 @@ export function createBrainTools(options: {
           },
         }, deliveryRun, signal);
         if (sent.delivery === 'existing') {
-          for (const id of concerned) (brain.previouslyTold ??= new Set()).add(id);
+          for (const id of concerned) if (!brain.pendingFindings?.has(id)) (brain.previouslyTold ??= new Set()).add(id);
         }
         const pushNote = pushStateNote(sent.delivery);
         return {

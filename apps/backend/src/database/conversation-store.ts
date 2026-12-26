@@ -177,14 +177,18 @@ interface ToldRow {
   evidence_json: string;
 }
 
-function toldFromRow(row: ToldRow): ToldProactiveMessage {
+function storedEvidence(json: string) {
   let evidence: unknown = [];
-  try { evidence = JSON.parse(row.evidence_json); } catch { /* Unreadable evidence tells nothing. */ }
+  try { evidence = JSON.parse(json); } catch { /* Unreadable evidence tells nothing. */ }
+  return Array.isArray(evidence) ? evidence.filter(proactiveEvidence) : [];
+}
+
+function toldFromRow(row: ToldRow): ToldProactiveMessage {
   return {
     messageId: String(row.message_id),
     runId: row.run_id.trim(),
     text: row.message_text,
-    evidence: Array.isArray(evidence) ? evidence.filter(proactiveEvidence) : [],
+    evidence: storedEvidence(row.evidence_json),
   };
 }
 
@@ -767,7 +771,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           EXEC @lockResult = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive',
             @LockOwner = 'Transaction', @LockTimeout = 10000;
           IF @lockResult < 0 THROW 51001, 'Could not acquire PI message admission lock', 1;
-          SELECT CONVERT(varchar(20), receipt.message_id) AS id,
+          SELECT CONVERT(varchar(20), receipt.message_id) AS id, receipt.evidence_json,
             CONVERT(varchar(20), receipt.session_id) AS session_id,
             message.role, message.text, message.model, message.at, message.metadata
           FROM dbo.pi_message AS receipt
@@ -794,13 +798,14 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           WHERE owner_object_id = @owner AND @checkDelivery = 1 AND text_hash = @hash
             AND action_receipt = 0 AND message_text IS NOT NULL
           ORDER BY at DESC, message_id DESC;`);
-        const existingRecord = existing.recordsets[0] as MessageRow[] | undefined;
+        const existingRecord = existing.recordsets[0] as (MessageRow & { evidence_json: string })[] | undefined;
         if (existingRecord?.[0]) {
           await coverActionReceipts(existingRecord[0].id);
           await fencePiCommit(transaction, input.ownerObjectId);
           input.signal?.throwIfAborted();
           await transaction.commit();
-          return { status: 'existing', message: messageFromRow(existingRecord[0]) };
+          const row = existingRecord[0];
+          return { status: 'existing', message: messageFromRow(row), evidence: storedEvidence(row.evidence_json) };
         }
         const counts = (existing.recordsets[1] as Array<{
           sent_today: number;

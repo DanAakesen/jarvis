@@ -3,6 +3,7 @@ import { setTimeout as pauseFor } from 'node:timers/promises';
 import type { ConversationStore, ProactiveToldCheck } from '../../core/conversation-store.js';
 import type { PiProactiveEvidence } from '../store.js';
 import { copenhagenDayStart } from '../../proactive/time.js';
+import { contentOf } from '../../proactive/events/content.js';
 import { effectiveDailyOutreachLimit } from '../../proactive/preferences.js';
 import { shouldRedact } from '../../vault/index.js';
 import type { MessageNeed, PiBrainRun } from '../turns.js';
@@ -115,30 +116,68 @@ export function reconcileWakeActions<T extends { readonly tool: string; readonly
   return { kept, dropped };
 }
 
+function findingVersion(run: PiBrainRun, entry: PiProactiveEvidence) {
+  const basis = entry.origin === 'event' && entry.ref ? run.basis?.get(entry.ref) : undefined;
+  return JSON.stringify([entry.source, basis?.identity ?? entry.identity ?? entry.ref,
+    basis?.version ?? entry.materialHash ?? entry.observedAt ?? entry.ref]);
+}
+
+// Only use fields from the cited, current server event. A move can change just
+// the location or end time, and a mail subject does not include its snippet.
+function serverFact(run: PiBrainRun, entry: PiProactiveEvidence) {
+  const id = entry.origin === 'event' && entry.ref;
+  const label = entry.label?.trim();
+  if (!id) return label;
+  if (run.watchChanges?.some(event => event.id === id)) return run.readChanges?.get(id);
+  const event = run.changes?.get(id);
+  if (!event) return label;
+  if (event.source === 'mail' && event.kind === 'message.new') return contentOf(event.detail);
+  if (event.source !== 'calendar' || event.kind !== 'event.moved') return label;
+  const fields: string[] = [];
+  for (const [field, previous, title] of [
+    ['start', 'previousStart', 'Start'], ['end', 'previousEnd', 'End'], ['location', 'previousLocation', 'Place'],
+  ] as const) {
+    const before = event.detail[previous], after = event.detail[field];
+    if (before === undefined || before === after) continue;
+    if ((before != null && typeof before !== 'string') || (after != null && typeof after !== 'string')) return;
+    fields.push(`${title}: ${before || '—'} → ${after || '—'}`);
+  }
+  return fields.length ? [label, ...fields].join('\n') : undefined;
+}
+
 // Only complete facts from the authorized server tuples count as delivered. A
 // watch change requires its verified source link, not just the watch title.
 export function citedFacts(run: PiBrainRun, evidence: readonly PiProactiveEvidence[], space: number) {
   const rendered: PiProactiveEvidence[] = [];
-  const facts = new Set<string>();
+  const sent = new Set(run.sent.flatMap(message => message.eventRefs ?? []));
+  const told = new Set((run.evidence ?? []).filter(e => e.origin === 'event' && e.ref && sent.has(e.ref))
+    .map(e => findingVersion(run, e)));
+  const facts = new Map<string, string>();
   for (const entry of evidence) {
     const id = entry.origin === 'event' && entry.ref;
-    const link = id && run.readChanges?.get(id);
-    const watch = id && run.watchChanges?.some(event => event.id === id);
-    const fact = link || (!watch && entry.label?.trim());
+    const version = findingVersion(run, entry);
+    if (id && (sent.has(id) || told.has(version))) {
+      (run.previouslyTold ??= new Set()).add(id);
+      continue;
+    }
+    const fact = serverFact(run, entry);
     if (!fact || shouldRedact(fact) || shouldRedact(JSON.stringify(entry))) continue;
-    if (!facts.has(fact)) {
+    const key = id || version;
+    if (!facts.has(key)) {
       const length = Array.from(fact).length + (facts.size ? 1 : 0);
       if (length > space) continue;
       space -= length;
-      facts.add(fact);
+      facts.set(key, fact);
     }
     rendered.push(entry);
   }
   const included = new Set(rendered.map(entry => entry.ref));
   for (const entry of evidence) {
-    if (entry.origin === 'event' && entry.ref && !included.has(entry.ref)) (run.pendingFindings ??= new Set()).add(entry.ref);
+    if (entry.origin === 'event' && entry.ref && !included.has(entry.ref) && !run.previouslyTold?.has(entry.ref)) {
+      (run.pendingFindings ??= new Set()).add(entry.ref);
+    }
   }
-  return { text: [...facts].join('\n'), evidence: rendered };
+  return { text: [...facts.values()].join('\n'), evidence: rendered };
 }
 
 type ActionReceiptLine = { readonly confirmation: string; readonly certainty: PiActionCertainty };
@@ -198,6 +237,7 @@ export interface BrainCommsSend {
   readonly actionReceipt?: boolean;
   /** A receipt-based replacement for a mixed report uses the action key but keeps ordinary outreach limits. */
   readonly receiptSummary?: boolean;
+  readonly findingReport?: boolean;
   /** A server notice keyed by the resume event. It still counts toward the daily limit. */
   readonly unfinishedAction?: boolean;
   /** The message is always stored. `push: false` sends no push; otherwise the push is queued at once, at any hour. */
@@ -239,12 +279,17 @@ export function createBrainComms(options: BrainCommsOptions) {
     const watchFinding = /^x-watch-finding:[0-9a-f]{32}$/u.test(run.runId);
     // A receipt message is identified by its run and exact action set: a retry reuses it, a later group of the same run is a new message.
     const actionSet = [...new Set((input.actionIds ?? []).map(id => id.toLowerCase()))].sort().join(',');
-    const messageHash = hash(input.actionReceipt || (input.receiptSummary && actionSet) ? `autonomous-actions:${run.runId}:${actionSet}` : subscription || watchFinding ? run.runId : input.checkInText?.trim() ?? text);
     const evidence = (Array.isArray(input.evidence) ? input.evidence : []).map((entry) => ({
       ...entry,
+      ...(entry.origin === 'event' && entry.ref && run.workKeys?.has(entry.ref) ? { workKey: run.workKeys.get(entry.ref) } : {}),
       origin: entry.origin ?? 'event',
       materialHash: entry.materialHash ?? null,
     }));
+    const versions = input.findingReport ? [...new Set(evidence.map(e => findingVersion(run, e)))].sort() : [];
+    const messageHash = hash(input.actionReceipt || (input.receiptSummary && actionSet)
+      ? `autonomous-actions:${run.runId}:${actionSet}`
+      : subscription || watchFinding ? run.runId
+      : versions.length ? JSON.stringify(['findings', versions]) : input.checkInText?.trim() ?? text);
     // Use the ordinary atomic run/hash receipt. A paraphrase next week still refers to the same uncertainty.
     const subjects = evidence.map(entry => {
       const basis = entry.ref ? run.basis?.get(entry.ref) : undefined;
@@ -376,7 +421,16 @@ export function createBrainComms(options: BrainCommsOptions) {
         pushDeliveries = atomic.pushDeliveries;
         outreachId = atomic.outreachId;
       }
-      if (atomic.status === 'existing') delivery = 'existing';
+      if (atomic.status === 'existing') {
+        delivery = 'existing';
+        // A receipt key can be reused with a different set of accompanying
+        // findings. The committed evidence alone owns those versions.
+        const stored = atomic.evidence ?? [];
+        for (const entry of evidence) {
+          if (entry.origin !== 'event' || !entry.ref || !entry.workKey) continue;
+          if (!stored.some(saved => saved.workKey === entry.workKey)) (run.pendingFindings ??= new Set()).add(entry.ref);
+        }
+      }
     }
     if (!message) throw new BrainCommsRefusal('The chat could not store the message. Nothing was sent.');
     if (newlyStored) {

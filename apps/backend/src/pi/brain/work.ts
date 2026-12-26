@@ -24,7 +24,7 @@ export interface WorkReference {
   message?: string;
 }
 export interface WakeWorkStore {
-  read(keys: string[]): Promise<WorkReference[]>;
+  read(keys: string[], versions?: { key: string; ref: string; materialHash: string }[]): Promise<WorkReference[]>;
   plan(keys: string[], run: string, writer: string, operations: string[],
     options?: { messages: string[]; prior: WorkReference[] }): Promise<void>;
   delivery(writer: string, operation: string, run: string, hash: string, cited?: string[]): Promise<void>;
@@ -84,7 +84,11 @@ export function workKeys(input: WorkInput) {
 
 export async function inspectWork(store: WakeWorkStore, input: WorkInput) {
   const refs = workKeys(input);
-  const prior = refs.size ? await store.read([...refs.values()]) : [];
+  // An interrupted earlier build has no workKey in pi_message. Its receipt
+  // must still identify this exact event and material version.
+  const versions = (input.changes ?? []).flatMap(event => event.materialHash
+    ? [{ key: refs.get(event.id)!, ref: event.id, materialHash: event.materialHash }] : []);
+  const prior = refs.size ? await store.read([...refs.values()], versions) : [];
   const recovered = new Map<string, WorkReference[]>();
   for (const [id, key] of refs) {
     const records = prior.filter(row => row.key === key);
@@ -102,6 +106,18 @@ export async function wakeWork(store: WakeWorkStore, input: BrainWakeInput, gran
   const keys = [...refs].filter(([id]) => !recovered.has(id)).map(([, key]) => key);
   if (!refs.size) return;
   const previous = prior.filter(row => keys.includes(row.key));
+  if (grant.brain) {
+    grant.brain.workKeys = refs;
+    // Notifying an action discharges delivery, not the truth of its result.
+    // Only the deferred version from the same original run inherits that result.
+    for (const [id, key] of refs) {
+      const actions = previous.filter(row => row.key === key && !row.isMessage && row.receipt);
+      if (actions.some(row => (row.certainty === 'failed' || row.certainty === 'unconfirmed') &&
+          actions.some(other => other.run === row.run && other.receipt !== row.receipt))) {
+        (grant.brain.mixedFindings ??= new Set()).add(id);
+      }
+    }
+  }
   const messages = new Set<string>();
   const writer = randomUUID();
   const recorded = new Set<string>();
