@@ -325,6 +325,67 @@ test("single-occurrence delete stays scoped to the clicked occurrence and never 
   );
 });
 
+const ICLOUD_OCCURRENCE = {
+  id: "icloud_home_weekly_20261028T090000",
+  recurringEventId: "icloud_home_weekly",
+  source: "icloud",
+  calendarId: "icloud:aaaaaaaaaaaaaaaa",
+  readOnly: false,
+  editScopes: ["this", "following", "series"],
+  canDelete: false,
+  subject: "Standup",
+  start: "2026-10-28T08:00:00.000Z",
+  end: "2026-10-28T08:30:00.000Z",
+  allDay: false,
+  etag: '"series-3"',
+};
+
+test("an editable repeating iCloud event saves one, this and following, or the entire series, and never deletes", () => {
+  const list = workspaceRequest("calendar", { calendarIds: ICLOUD_OCCURRENCE.calendarId });
+  assert.equal(list.headers["X-Jarvis-iCloud-Series"], "1");
+  assert.equal(new URL(list.path, "https://example.invalid").searchParams.get("calendarIds"), ICLOUD_OCCURRENCE.calendarId);
+  assert.equal(workspaceRequest("calendarEvent", ICLOUD_OCCURRENCE).headers["X-Jarvis-iCloud-Series"], "1");
+  const detail = parseFreshDetail({ event: ICLOUD_OCCURRENCE }, ICLOUD_OCCURRENCE);
+  assert.deepEqual(detail.baseline.editScopes, ["this", "following", "series"]);
+  assert.equal(detail.baseline.canDelete, false);
+  assert.equal(isReadOnlyEvent(detail.draft), false);
+  assert.throws(() => buildDeleteRequest(detail.baseline), /Apple Calendar/);
+
+  const one = buildSaveRequest({ ...detail.draft, subject: "Moved standup", editScope: "this" });
+  const oneWire = workspaceRequest(one.op, one.input);
+  assert.equal(oneWire.path, `/calendar/events/${ICLOUD_OCCURRENCE.id}`);
+  assert.equal(oneWire.headers["If-Match"], '"series-3"');
+  assert.equal(oneWire.body.calendarId, ICLOUD_OCCURRENCE.calendarId);
+  assert.equal("scope" in oneWire.body, false);
+  assert.equal("recurrence" in oneWire.body, false);
+  assert.equal(repeatCapability(detail.draft, "this").editable, false);
+
+  assert.equal(repeatCapability(detail.draft, "following").editable, true);
+  const later = buildSaveRequest({
+    ...detail.draft, editScope: "following", seriesRecurrence: ["RRULE:FREQ=WEEKLY"],
+    recurrence: ["RRULE:FREQ=DAILY"], recurrenceEdited: true,
+  });
+  const laterWire = workspaceRequest(later.op, later.input);
+  assert.equal(laterWire.headers["X-Jarvis-iCloud-Series"], "1");
+  assert.equal(laterWire.body.scope, "following");
+  assert.deepEqual(laterWire.body.recurrence, ["RRULE:FREQ=DAILY"]);
+
+  const master = parseFreshMaster({
+    event: {
+      ...ICLOUD_OCCURRENCE, id: ICLOUD_OCCURRENCE.recurringEventId, recurringEventId: undefined,
+      editScopes: ["series"], recurrence: ["RRULE:FREQ=WEEKLY"], etag: '"series-3"',
+      start: "2026-10-21T07:00:00.000Z", end: "2026-10-21T07:30:00.000Z",
+    },
+  }, ICLOUD_OCCURRENCE.recurringEventId, ICLOUD_OCCURRENCE.calendarId);
+  assert.equal(isReadOnlyEvent(master.baseline), false);
+  assert.equal(repeatCapability(master.draft, "series").editable, true);
+  const all = buildSaveRequest({ ...master.draft, subject: "Moved standup" });
+  const allWire = workspaceRequest(all.op, all.input);
+  assert.equal(allWire.path, `/calendar/events/${ICLOUD_OCCURRENCE.recurringEventId}`);
+  assert.equal("scope" in allWire.body, false);
+  assert.equal("recurrence" in allWire.body, false);
+});
+
 test("provider and work-mirror limits are enforced explicitly for iCloud, read-only, secondary, and free events", () => {
   const icloudRepeating = {
     id: "icloud_evt_1",

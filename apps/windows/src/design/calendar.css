@@ -11,6 +11,11 @@
 .jv-calside { display: flex; flex-direction: column; gap: var(--jv-gap); min-width: 0; min-height: 0; }
 .jv-calside { overflow-y: auto; scrollbar-width: thin; } .jv-calside > .jv-panel { flex: none; } .jv-calside > .calendar-agenda { flex: 1 0 160px; }
 .jv-calmain { min-height: 0; }
+.jv-calsources > .jv-scroll { max-height: 180px; overflow-y: auto; padding: 0 var(--space-2) var(--space-2); }
+.jv-calsources label { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2); border-radius: var(--jv-r-tiny); font-size: 12px; cursor: pointer; }
+.jv-calsources label:is(:hover, :focus-within) { background: var(--fill-control); }
+.jv-calsources input { flex: none; margin: 0; accent-color: var(--accent); }
+.jv-calsources label:has(input:disabled) { color: var(--ink-muted); cursor: not-allowed; }
 /* The old page styles tint these two hooks; here the panel is the surface. */
 .jv-calendar-page .calendar-grid, .jv-calendar-page .calendar-agenda { border-radius: 0; background-color: transparent; }
 .jv-calendar-page .calendar-agenda { border-radius: var(--jv-r-card); background-color: var(--surface); }

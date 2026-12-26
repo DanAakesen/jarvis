@@ -1,3 +1,4 @@
+import {eventKey} from "../calendar/calendar-sources";
 import {createContext, useContext, useEffect, useMemo, useSyncExternalStore, type ReactNode} from "react";
 import {allowsDeferredRetry, buildSavePayload, buildSaveRequest, unconfirmedRecurringMessage, type EditScope} from "../calendar/recurring-edit.mjs";
 import {online,useOnline} from "../ui/connectivity";
@@ -16,6 +17,8 @@ export type Draft = CalendarEntry & {
   seriesRecurrence?: string[];
   /** Clicked occurrence retained when editing "series" so single-occurrence delete and scope switching stay exact. */
   occurrenceAnchor?: CalendarEntry;
+  /** Local changes saved beside a master draft, never part of a provider payload. */
+  occurrenceEdits?: Pick<Draft, "subject" | "location" | "start" | "end" | "allDay" | "workMirror" | "recurrence" | "recurrenceEdited">;
 };
 /** What a save sends: the times and title, the place only when it changed, a repeat rule only when explicitly changed,
  *  optional `scope: "following"` on a split, and the work calendar choice for a new event or when it changed. */
@@ -67,11 +70,11 @@ function session(owner:string|null) {
     setBusy(busy:boolean){update({busy},false);},
     async enqueue(draft:Draft){
       if(!loaded)throw Error("Calendar recovery is still loading. Try Save again.");
-      const pending=[...state.pending.filter(item=>item.draft.id!==draft.id),{draft}];
+      const pending=[...state.pending.filter(item=>eventKey(item.draft)!==eventKey(draft)),{draft}];
       update({pending,draft:null,initial:null,revision:state.revision+1});
       try{await persist();}catch(e){update({draft,initial:null});throw e;}
     },
-    accepted(){update({pending:state.pending.filter(item=>item.draft.id!==state.draft?.id),draft:null,initial:null,revision:state.revision+1});}
+    accepted(){update({pending:state.pending.filter(item=>(!state.draft||eventKey(item.draft)!==eventKey(state.draft))),draft:null,initial:null,revision:state.revision+1});}
   };
 }
 const Context=createContext<ReturnType<typeof session>|null>(null);
@@ -95,11 +98,11 @@ export function EventDraft({owner,children}:{owner:string|null;children:ReactNod
     async function flush(){
       if(!active||flushing||retryTimer||!online())return;
       const state=store.snapshot();
-      const next=state.pending.find(item=>!item.review&&item.draft.id!==state.draft?.id);
+      const next=state.pending.find(item=>!item.review&&(!state.draft||eventKey(item.draft)!==eventKey(state.draft)));
       if(!next||state.busy)return;
       flushing=true;
       const {draft}=next;
-      store.update({syncingId:draft.id},false);
+      store.update({syncingId:eventKey(draft)},false);
       const change=(replacement?:Pending)=>{
         const state=store.snapshot();
         store.update({pending:state.pending.flatMap(item=>item.draft===draft?(replacement?[replacement]:[]):[item]),revision:state.revision+1});
@@ -109,6 +112,10 @@ export function EventDraft({owner,children}:{owner:string|null;children:ReactNod
         change({draft,review:"Sync was interrupted. Check the event before retrying."});
         await store.persist();
         if(!active||!online()){change(next);return;}
+        if(!allowsDeferredRetry(draft)){
+          change({draft,review:unconfirmedRecurringMessage(draft.editScope??"this")});
+          return;
+        }
         const request=buildSaveRequest(draft);
         await api!.workspace(request.op,request.input);
         retryDelay=30000;change();recordCalendarChange(draft);

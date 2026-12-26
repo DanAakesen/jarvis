@@ -340,8 +340,8 @@ export function OnLoggedDays() {
 }
 
 export function BudgetToday() {
-  const report = useReport<Budget>("nutritionBudget", {}, sampleBudget, budgetReport);
   const { today } = useHealth(), progress = useHealthProgress({ period: "day" });
+  const report = useReport<Budget>("nutritionBudget", {}, sampleBudget, value => budgetReport(value) && value.localDate === today);
   // Today's figures are the progress budget, the same as on Home.
   const served = progress.data?.today === today ? progress.data.todayBudget : null;
   const data = report.data && { ...report.data, kcal: served?.kcal ?? report.data.kcal, protein: served?.protein ?? report.data.protein };
@@ -355,19 +355,23 @@ export function BudgetToday() {
 }
 
 export function Meals() {
-  const report = useReport<MealPage>("mealLog", {}, sampleMeals, listReport);
-  const [extra, setExtra] = useState<Meal[]>([]), [next, setNext] = useState<MealPage["next"]>(), [busy, setBusy] = useState(false), [error, setError] = useState("");
-  const cursor = next === undefined ? report.data?.next : next;
+  const valid = (page: MealPage) => listReport(page) && page.items.every(meal =>
+    typeof meal?.id === "string" && typeof meal.name === "string" && typeof meal.occurredAt === "string");
+  const report = useReport<MealPage>("mealLog", {}, sampleMeals, valid);
+  const [later, setLater] = useState<{ after?: MealPage; items: Meal[]; next: MealPage["next"] }>();
+  const extra = later?.after === report.data ? later : undefined;
+  const [busy, setBusy] = useState(false), [error, setError] = useState("");
+  const cursor = extra ? extra.next : report.data?.next;
   async function more() {
     if (!cursor || !window.jarvisWindow || busy) return;
     setBusy(true); setError("");
     try {
       const page = await window.jarvisWindow.workspace<MealPage>("mealLog", { beforeAt: cursor.occurredAt, beforeId: cursor.id });
-      if (!listReport(page)) throw new Error("Could not read meal history.");
-      setExtra(old => [...old, ...page.items]); setNext(page.next ?? null);
+      if (!valid(page)) throw new Error("Could not read meal history.");
+      setLater({ after: report.data, items: [...(extra?.items ?? []), ...page.items], next: page.next });
     } catch (e) { setError(e instanceof Error ? e.message : "Could not load earlier meals."); } finally { setBusy(false); }
   }
-  const meals = [...(report.data?.items ?? []), ...extra], grams = (value?: number | null) => value == null ? <span className="jv-faint">–</span> : whole(value) + " g";
+  const meals = [...(report.data?.items ?? []), ...(extra?.items ?? [])], grams = (value?: number | null) => value == null ? <span className="jv-faint">–</span> : whole(value) + " g";
   return <Panel title="Meals" sub="newest first" w={6} flush reads={[report]}>{() => !meals.length
     ? <Empty icon={<BowlFood aria-hidden="true" />} title="No meals logged" />
     : <div className="jv-scroll jv-hl-tall"><Columns id="tabwidgets.5"><table className="jv-table"><thead><tr><th>Meal</th><th>When</th><th className="is-num">Calories</th><th className="is-num">Protein</th><th className="is-num">Carbs</th><th className="is-num">Fat</th></tr></thead>

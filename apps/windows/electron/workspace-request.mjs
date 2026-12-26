@@ -437,7 +437,8 @@ export function workspaceRequest(operation, input={}) {
     case "tasks": return {method:"GET",path:query("/vault/tasks",input,["q","state"])};
     case "conversationSearch": return {method:"GET",path:query("/conversation/search",input,["q","source","from","limit"])};
     case "history": return {method:"GET",path:query("/conversation/history",input,["before","limit","sourceMessageId"])};
-    case "calendar": return {method:"GET",path:query("/calendar/events",input,["from","to"])};
+    case "calendarSources": return {method:"GET",path:"/calendar/calendars"};
+    case "calendar": return {method:"GET",path:query("/calendar/events",input,["from","to","calendarIds"]),headers:{"X-Jarvis-iCloud-Series":"1"}};
     case "resultTasks": return {method:"GET",path:"/vault/tasks?state=all"};
     case "resultWorkouts": return {method:"GET",path:"/health/workouts?limit=500"};
     case "azureBill": {
@@ -468,12 +469,13 @@ export function workspaceRequest(operation, input={}) {
       if(calendarId!==undefined && (typeof calendarId!=="string" || !/^(?:(?!\.+$)[A-Za-z0-9._@#+-]{1,256}|icloud:[A-Za-z0-9_-]{16})$/.test(calendarId))) throw new Error("Invalid calendar.");
       const path="/calendar/events/"+encodeURIComponent(id);
       // Fetch the master on the occurrence's own calendar. This read must never use the offline list cache.
-      if(operation==="calendarEvent")return {method:"GET",path:query(path,body,["calendarId"])};
+      const series=calendarId?.startsWith("icloud:")?{"X-Jarvis-iCloud-Series":"1"}:undefined;
+      if(operation==="calendarEvent")return {method:"GET",path:query(path,body,["calendarId"]),...(series?{headers:series}:{})};
       if(typeof etag!=="string" || !/^"[^"\r\n]{1,180}"$/.test(etag)) throw new Error("Reload the event before changing it.");
       const headers={"If-Match":etag};
       if(operation==="deleteEvent")return {method:"DELETE",path:query(path,body,["calendarId"]),headers};
       if(body.scope!==undefined && body.scope!=="following") throw new Error("Invalid calendar edit scope.");
-      return {method:"PATCH",path,headers,body};
+      return {method:"PATCH",path,headers:{...headers,...series},body};
     }
     default: throw new Error("Unsupported workspace operation.");
   }

@@ -38,6 +38,8 @@ type Props = {
   retrySeries?: () => void;
   /** True after an unconfirmed recurring write so the owner refreshes before saving again (no ambiguous retry). */
   saveBlocked?: boolean;
+  keepOriginal?: () => void;
+  originalKept?: boolean;
   save: () => void; remove: () => void; discard: () => void; duplicate: () => void; keepAsNew: () => void;
 };
 
@@ -48,7 +50,7 @@ export function EventDialog({
   isRecurring = false, scope = "this", chooseScope,
   detailStatus = "ready", detailError = "", retryDetail,
   seriesStatus = "idle", seriesError = "", seriesStartLabel = "", seriesSkippedSchedule = false, retrySeries,
-  saveBlocked = false,
+  saveBlocked = false, keepOriginal, originalKept,
   save, remove, discard, duplicate, keepAsNew,
 }: Props) {
   const startDay = draft.start.slice(0, 10), endDay = draft.end.slice(0, 10);
@@ -57,6 +59,10 @@ export function EventDialog({
   const minutes = draft.allDay ? 0 : (Date.parse(draft.end) - Date.parse(draft.start)) / 60000;
   const days = draft.allDay ? daysBetween(startDay, lastDay).length : 0;
   const restriction = editRestriction(draft);
+  const retained = (!!restriction || scope === "following") && !!initial && changed(draft, initial) > 0;
+  // The master only advertises "series"; the occurrence the dialog was opened on carries every offered scope.
+  const offeredScopes = (draft.occurrenceAnchor ?? draft).editScopes;
+  const canDelete = draft.canDelete !== false && draft.occurrenceAnchor?.canDelete !== false;
   const detailPending = isRecurring && detailStatus !== "ready";
   const seriesPending = isRecurring && scope === "series" && seriesStatus !== "ready";
   const fieldsLocked = busy || !!restriction || detailPending || seriesPending;
@@ -138,24 +144,27 @@ export function EventDialog({
               : "";
 
   return <>
-    <div className="jv-scrim" onClick={() => { if (!busy) discard(); }} />
+    <div className="jv-scrim" onClick={() => { if (!busy && !retained) discard(); }} />
     <form className="jv-float jv-evdialog" role="dialog" aria-modal="true" aria-labelledby="event-dialog-title"
       onSubmit={e => { e.preventDefault(); if (!saveDisabled) save(); }}
-      onKeyDown={e => { if (e.key === "Escape" && !busy) { e.stopPropagation(); discard(); } }}>
+      onKeyDown={e => { if (e.key === "Escape" && !busy) { e.stopPropagation(); if (!retained) discard(); } }}>
       <header className={"jv-panel__head" + (refreshing ? refreshLine : "")}>
         <h3 id="event-dialog-title">{draft.fresh ? "New event" : "Edit event"}</h3>
         {state && <span className={"jv-fresh " + (restriction ? "is-stale" : "is-partial")}>{state}</span>}
         <span className="jv-grow" />
         {!draft.fresh && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Duplicate as a new event" data-tip="Duplicate" data-tip-side="bottom" disabled={busy} onClick={duplicate}><CopySimple size={16} aria-hidden="true" /></button>}
-        <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Close without saving" data-tip="Close" data-tip-side="bottom" disabled={busy} onClick={discard}><X size={16} aria-hidden="true" /></button>
+        {!retained && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Close without saving" data-tip="Close" data-tip-side="bottom" disabled={busy} onClick={discard}><X size={16} aria-hidden="true" /></button>}
       </header>
       <div className="jv-evform">
-        {restriction && <p className="jv-evform__notice" role="status"><Lock size={14} aria-hidden="true" /><span>{restriction}</span></p>}
+        {restriction && <p className="jv-evform__notice" role="status"><Lock size={14} aria-hidden="true" /><span>{restriction}
+          {retained && " Your edits are still on this PC."}</span>
+          {retained && retryDetail && scope !== "series" && <button type="button" className="jv-btn jv-btn--sm" disabled={busy || detailPending} onClick={retryDetail}>Reload event</button>}
+        </p>}
         {isRecurring && !restriction && chooseScope && <>
           <label id="event-scope-label">Apply to</label>
           <div className="jv-evform__scope">
             <div className="jv-seg" role="group" aria-labelledby="event-scope-label" data-control="choice">
-              {EDIT_SCOPES.map(item => <button type="button" key={item.id} aria-pressed={scope === item.id} disabled={busy || detailPending || saveBlocked}
+              {EDIT_SCOPES.filter(item => !offeredScopes || offeredScopes.includes(item.id)).map(item => <button type="button" key={item.id} aria-pressed={scope === item.id} disabled={busy || detailPending || saveBlocked}
                 onClick={() => chooseScope(item.id)}>{item.label}</button>)}
             </div>
             {scopeHint && <p className="jv-evform__scope-hint" aria-live="polite"><ArrowsClockwise size={13} aria-hidden="true" /><span>{scopeHint}</span></p>}
@@ -214,6 +223,13 @@ export function EventDialog({
         </>}
         <label htmlFor="event-place">Where</label>
         <span className="jv-field jv-evform__wide"><MapPin size={15} aria-hidden="true" /><input id="event-place" maxLength={500} placeholder="Add a place" disabled={fieldsLocked} value={draft.location ?? ""} onChange={e => change({ ...draft, location: e.target.value })} /></span>
+        {keepOriginal && <div className="jv-evform__error" role="alert">
+          <div className="jv-evform__notice-body">
+            <span>Check this date and later dates in Apple Calendar. If only the original series remains, keep it and leave your edits unsaved.</span>
+            <button type="button" className="jv-btn jv-btn--sm" disabled={busy} onClick={keepOriginal}>Keep original</button>
+          </div>
+        </div>}
+        {originalKept && <p className="jv-evform__notice" role="status">Original kept. The split was not applied. Your edits are still unsaved.</p>}
         {error && <div className="jv-evform__error" role="alert">
           <div className="jv-evform__notice-body">
             <span>{error}</span>
@@ -224,12 +240,13 @@ export function EventDialog({
       </div>
       <footer className="jv-evdialog__foot">
         {review && <button type="button" className="jv-btn jv-btn--ghost" disabled={busy} onClick={keepAsNew}>Keep my edit as a new event</button>}
-        {isRecurring && !restriction && (scope !== "this" || confirming) && <span className="jv-evdialog__delnote">Delete removes only this occurrence.</span>}
+        {isRecurring && !restriction && !canDelete && <span className="jv-evdialog__delnote">Delete repeating events in Apple Calendar.</span>}
+        {isRecurring && !restriction && canDelete && (scope !== "this" || confirming) && <span className="jv-evdialog__delnote">Delete removes only this occurrence.</span>}
         <span className="jv-grow" />
-        {!draft.fresh && !restriction && <button type="button" className="jv-btn jv-btn--ghost jv-btn--danger" disabled={deleteDisabled}
+        {!draft.fresh && !restriction && canDelete && <button type="button" className="jv-btn jv-btn--ghost jv-btn--danger" disabled={deleteDisabled}
           title={isRecurring ? "Deletes only this single occurrence" : undefined}
           onClick={remove}>{deleteLabel}</button>}
-        <button type="button" className="jv-btn" disabled={busy} onClick={discard}>{restriction ? "Close" : "Discard"}</button>
+        <button type="button" className="jv-btn" disabled={busy} onClick={discard}>{restriction && !retained ? "Close" : "Discard"}</button>
         {!restriction && <button type="submit" className={"jv-btn jv-btn--primary" + (busy ? " is-busy" : "")} disabled={saveDisabled}><Check size={15} weight="bold" aria-hidden="true" />{saveLabel}</button>}
       </footer>
     </form>

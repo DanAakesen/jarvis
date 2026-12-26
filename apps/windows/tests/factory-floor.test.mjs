@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {ballOf,floorRows,onTheLine} from "../src/factory/delivery.ts";
+import {ballOf,floorStatusError,floorRows,onTheLine,pullAction,canConfirm} from "../src/factory/delivery.ts";
 
 const task=(id,state,extra={})=>({id,projectId:"1",title:"Task "+id,request:"",state,agent:"codex",attemptCount:1,createdAt:"2026-01-0"+id+"T08:00:00Z",startedAt:"2026-01-01T09:00:00Z",...extra});
 const report=(taskId,flowStep,extra={})=>({taskId,flowStep,headline:"",explanation:null,checkedAt:"2026-01-01T10:00:00Z",pullRequest:null,canMerge:false,canRerun:false,...extra});
@@ -30,4 +30,37 @@ test("A task without a delivery report is placed by its own record",()=>{
   assert.equal(ballOf(task("2","NeedsAttention"),null),"bad");
   assert.equal(ballOf(task("3","Paused"),null),"you");
   assert.deepEqual([task("4","Done",{pullRequest:{number:7,state:"merged"}}),task("5","Cancelled"),task("6","Done"),task("7","Done",{pullRequest:{number:9,state:"open"}})].map(onTheLine),[false,false,false,true]);
+});
+
+test("confirmation needs the same verified task, PR, head, permission and failed run",()=>{
+  const pull={number:7,url:"https://github.com/example/app/pull/7",state:"open",headSha:"a".repeat(40),
+    checks:"failed",checkRuns:[{name:"Build",state:"failed",runId:17}]};
+  const status=report("1","review",{canMerge:true,canRerun:true,pullRequest:pull});
+  for(const kind of ["merge","rerun"]){
+    const confirm=pullAction(status,"1",kind);
+    assert.ok(confirm);
+    assert.equal(canConfirm(confirm,status,"1"),true);
+    for(const changed of [undefined,{...status,taskId:"2"},{...status,canMerge:false,canRerun:false},
+      {...status,pullRequest:null},...[{number:8},{url:"https://github.com/example/other/pull/7"},{headSha:"b".repeat(40)},{state:"closed"}]
+        .map(fields=>({...status,pullRequest:{...pull,...fields}}))]){
+      assert.equal(canConfirm(confirm,changed,"1"),false);
+    }
+    assert.equal(canConfirm(confirm,status,"2"),false);
+  }
+  const rerun=pullAction(status,"1","rerun");
+  for(const run of [{state:"passed",runId:17},{state:"failed",runId:18}]){
+    assert.equal(canConfirm(rerun,{...status,pullRequest:{...pull,checkRuns:[{name:"Build",...run}]}},"1"),false);
+  }
+});
+
+test("Floor warnings follow current settled rows, preserving other failures until recovery",()=>{
+  const statuses={selected:undefined,other:undefined};
+  assert.equal(floorStatusError(statuses),undefined);
+  statuses.selected=null;
+  assert.match(floorStatusError(statuses),/checks failed/);
+  statuses.other=null;
+  statuses.selected=report("selected","review");
+  assert.match(floorStatusError(statuses),/checks failed/);
+  statuses.other=report("other","checks");
+  assert.equal(floorStatusError(statuses),undefined);
 });

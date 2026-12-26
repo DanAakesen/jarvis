@@ -20,7 +20,13 @@ contextBridge.exposeInMainWorld("jarvisWindow", {
   startVoice: homeBriefingRef => ipcRenderer.invoke("owner:voice-start", homeBriefingRef),
   stopVoice: () => ipcRenderer.invoke("owner:voice-stop"),
   voiceFrame: frame => ipcRenderer.send("owner:voice-frame",frame),
-  sendVoiceText: (clientMessageId,text,signal) => ipcRenderer.invoke("owner:voice-text",clientMessageId,text,signal?.microphoneSuspended === true ? { microphoneSuspended: true } : undefined).catch(error => { throw new Error(String(error?.message ?? error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "")); }),
+  sendVoiceText: (clientMessageId,text,signal) => {
+    const options = signal && {
+      ...(signal.expectedMail !== undefined ? { expectedMail: signal.expectedMail } : {}),
+      ...(signal.microphoneSuspended === true ? { microphoneSuspended: true } : {}),
+    };
+    return ipcRenderer.invoke("owner:voice-text",clientMessageId,text,options).catch(error => { throw new Error(String(error?.message ?? error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "")); });
+  },
   onVoiceEvent: callback => subscribe("owner:voice-event",callback),
   stopVoiceWork: (callId,responseId) => ipcRenderer.invoke("owner:voice-work-stop",callId,responseId).catch(error => { throw new Error(String(error?.message ?? error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "")); }),
   pcSettings:()=>ipcRenderer.invoke("owner:pc-settings"),

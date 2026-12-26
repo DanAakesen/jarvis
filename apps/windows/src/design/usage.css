@@ -27,7 +27,8 @@
 .jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-meters { grid-column: span 7; height: 300px; } .jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-tools { grid-column: span 5; height: 300px; }
 .jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-activity { max-height: 460px; }
 /* Live voice: every caveat stays readable, so the figure notes wrap instead of cutting off, and a note in the foot sits clear of the panel edge. */
-.jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-live { max-height: 460px; }
+.jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-live { max-height: 540px; }
+.is-live .jv-usage-kpis .jv-kpi__label { white-space: normal; }
 .is-live .jv-usage-kpis .jv-kpi__foot { flex-wrap: wrap; white-space: normal; }
 .is-live .jv-usage-kpis .jv-kpi__foot span { overflow: visible; text-overflow: clip; white-space: normal; }
 .is-live .jv-usage-kpis .jv-kpi__foot .jv-status { white-space: normal; align-items: flex-start; }
@@ -52,6 +53,8 @@
 .jv-usage-page .jv-cellbar { margin: 0 6px 0 0; }
 /* A name column keeps room for the longest source name ("Foundry models") and scrolls sideways before it cuts a name; a name that still does not fit shows in full on hover. */
 .jv-usage-page .jv-table td.is-main { min-width: 22ch; }
+/* Live rows start with a date, not a name, and have six columns to fit. */
+.jv-usage-page .is-live .jv-table td.is-main { min-width: 13ch; }
 .jv-usage-two { display: flex; flex-direction: column; padding: 4px 0; line-height: 16px; min-width: 0; } .jv-usage-two b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
 .jv-usage-task { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; font-weight: 500; } .jv-usage-task:disabled { opacity: .55; cursor: wait; }
 .jv-usage-task svg { flex: none; color: var(--ink-faint); }
