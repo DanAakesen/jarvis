@@ -3013,6 +3013,35 @@ function decodeShowDataPlan(
   return outcome;
 }
 
+/** Use the native Windows edit questions with a single observed editor. Its contents stay on the PC. */
+export function prepareExactEdit(owner: string, app: string, revision: string, index: number) {
+  const ref = 'editor_' + index;
+  const context = buildWindowsAppDecisionAugmentation({
+    text: owner,
+    snapshot: { controlContext: {
+      version: 2, revision, surface: app, recent: [],
+      targets: [{ ref, label: app, actions: ['replace'] }],
+    } },
+  });
+  if (!context.eligible || context.limits.ownerTokensTruncated || context.limits.ownerQuotesTruncated ||
+      context.limits.ownerBlocksTruncated || context.limits.ownerTailsTruncated) return undefined;
+  const needed = new Set([Q_SINGLE_ACTION, Q_CONTROL_TARGET, Q_CONTROL_ACTION, Q_EXPLICIT_SAVE, Q_TEXT_SPAN,
+    Q_TEXT_START, Q_TEXT_END, Q_MATCH_SOURCE, Q_MATCH_START, Q_MATCH_END] as string[]);
+  return {
+    state: { text: owner, ...context.statePatch },
+    questions: Object.fromEntries(Object.entries(context.questions).filter(([id]) => needed.has(id))),
+    match(answers: Record<string, unknown>, text: string) {
+      const thresholds = resolveThresholds();
+      const single = parseNoul(answers, Q_SINGLE_ACTION);
+      if (!single || single.noul < thresholds.singleAction) return undefined;
+      const decoded = decodeControlPlan(context, answers, thresholds, false, new Set());
+      return decoded.kind === 'control' && decoded.command.action === 'replace' &&
+        decoded.command.ref === ref && decoded.command.text === text && !decoded.selectionMatchRequired
+        ? decoded.command.match : undefined;
+    },
+  };
+}
+
 function decodeControlPlan(
   augmentation: WindowsAppDecisionEligibleAugmentation,
   answers: Readonly<Record<string, unknown>>,
