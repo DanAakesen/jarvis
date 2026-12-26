@@ -9,7 +9,7 @@ import {
 } from '../core/reflex.js';
 import { appLaunchProblem } from '../core/app-launch.js';
 import {
-  pcTurn as pcTurnScope, pcUsedWindow, type PcDocument, type PcOpening, type PcTurn, type PcWindowUse,
+  pcNotOriginComputer, pcTurn as pcTurnScope, pcUsedWindow, type PcDocument, type PcOpening, type PcTurn, type PcWindowUse,
   type PcWritten,
 } from '../pc/pc-tools.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
@@ -476,10 +476,11 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       windowsRun.status = fastPath?.terminalStatus ?? 'no_action';
       if (request.windowsOrigin.held?.() === false) {
         forgetControl();
-      } else if (uncertainEffect) {
+      } else if (uncertainEffect && !pcTurn.unconfirmed) {
         // Nothing to follow up on, but input still belongs only where it may already have gone.
         remember(undefined, window, confirms);
-      } else if (fastPath?.terminalStatus === 'completed') {
+      } else if (fastPath?.terminalStatus === 'completed' || pcTurn.unconfirmed) {
+        // A click that went in but showed no result is still what Dan's next words are about.
         remember(now, window, confirms);
       } else if (fastPath?.terminalStatus === 'ambiguous' && fastPath.reply) {
         remember(now, window, claims);
@@ -495,6 +496,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       return output({
         ok: fastPath?.terminalStatus === 'completed',
         status: fastPath?.terminalStatus ?? 'no_action',
+        ...(pcTurn.refusal && fastPath?.terminalStatus === 'refused' ? { doNotRetry: true } : {}),
         ...(uncertainEffect ? { uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } : {}),
         message: fastPath?.reply ?? (
           fastPath?.terminalStatus === 'completed'
@@ -629,7 +631,8 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       const previous = !windowsOrigin ? undefined
         : overtaken ? controlOf(request.sessionId, windowsOrigin.clientId, undefined, windowSaidOver(place, windowsOrigin.clientId))
           : previousControl(request.sessionId, windowsOrigin.clientId);
-      const pcTurn = overtakable(order, heldTo(previous) ?? {});
+      // Without Windows access, as on the iPhone, it holds no window and only carries back what PI's tools could not confirm.
+      const pcTurn: PcTurn = windowsOrigin ? overtakable(order, heldTo(previous) ?? {}) : {};
       const after = windowsOrigin ? opensBefore(order, request.sessionId, windowsOrigin.clientId) : [];
       if (after.length) pcTurn.after = after;
       const pcRun = windowsOrigin ? { order, sessionId: request.sessionId, clientId: windowsOrigin.clientId, pcTurn } : undefined;
@@ -676,11 +679,12 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
           [earlierAnswer, fastPathAnswerNote(action)].filter(Boolean).join('\n'));
         if (!run.isCurrent()) return abandoned;
         const uncertain = action.terminalStatus === 'unverified';
+        const done = action.outcome === 'ok' && !uncertain;
         return output({
-          ok: action.outcome === 'ok',
-          outcome: action.outcome === 'ok' ? 'ok' : 'failed',
+          ok: done,
+          outcome: done ? 'ok' : 'failed',
           answer: action.reply,
-          ...(uncertain ? { uncertainEffect: true, doNotRetry: true } : {}),
+          ...(uncertain ? { status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } : {}),
         });
       }
       const fastPathNote = [earlierAnswer, opening?.note].filter(Boolean).join('\n');
@@ -705,7 +709,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
         ...(voiceConversationContext ? { voiceConversationContext } : {}),
         ...(voiceConversationMessageIds?.length ? { voiceConversationMessageIds } : {}),
-        ...(windowsOrigin ? { pcTurn } : {}),
+        pcTurn,
         startedAt,
       }).catch((error: unknown) => {
         settlePcTurn(false);
@@ -728,19 +732,33 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // `answeredFromResult` (a complete, confirmed, read-only turn). It also needs words, no write receipt and no draft save in
       // the turn at all, whatever its outcome. Provenance stays in `answeredFromResult` and the turn's own log and health record;
       // every other failure goes out as a failure with its words as they are.
-      const recovered = (result.outcome === 'failed' || result.outcome === 'timeout') && result.answeredFromResult === true &&
+      const recovered = !result.itemizedBooking && (result.outcome === 'failed' || result.outcome === 'timeout') &&
+        result.answeredFromResult === true &&
         (result.reply ?? '').trim() !== '' && draftCommitOutcome === undefined && !result.writeReceipts?.length;
+      // An unsupported "done" can contradict even an unverified receipt. Keep the PC's own account
+      // unless another outcome also needs to reach Dan.
+      const usePcReceipt = !launchProblem && !draftCommitOutcome && !result.visualShown &&
+        !result.writeReceipts?.length && !result.retainedResult && !result.itemizedBooking;
+      if (usePcReceipt && pcTurn.refusal && !pcTurn.unconfirmed)
+        return output({
+          ok: false, message: pcTurn.refusal, doNotRetry: true,
+          ...(pcTurn.refusal !== pcNotOriginComputer ? { status: 'refused' } : {}),
+        });
+      const answer = usePcReceipt && pcTurn.unverifiedResult ? pcTurn.unverifiedResult : result.reply;
       // PI can complete successfully even when some or all appointments remain unconfirmed.
       const outcome = recovered ? 'ok' : result.itemizedBooking && result.outcome === 'ok' ? 'failed' : result.outcome;
       const settlement = output({
         ok: outcome === 'ok',
         outcome,
-        ...(result.visualShown ? { visual: 'shown' } : { answer: result.reply }),
+        ...(result.visualShown ? { visual: 'shown' } : { answer }),
         ...(launchProblem ? { appLaunchProblem: launchProblem } : {}),
         ...(draftCommitOutcome ? { draftCommitOutcome } : {}),
         ...(draftCommitOutcome === 'uncertain' || result.retainedResult === 'mixed_change' || result.retainedResult === 'unverified_booking'
           ? { uncertainEffect: true, doNotRetry: true }
           : result.retainedResult === 'partial_change' || result.retainedResult === 'failed_booking' ? { doNotRetry: true } : {}),
+        // A successful tool call can still describe an unverified effect.
+        ...(pcTurn.unconfirmed
+          ? { status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } : {}),
       }, result.visualShown === true && result.outcome === 'ok' && !launchProblem);
       return result.retainedResult && draftCommitOutcome === undefined && !result.visualShown
         ? { ...settlement, retainedResult: result.retainedResult, ...(result.itemizedBooking ? { itemizedBooking: true } : {}) } : settlement;

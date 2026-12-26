@@ -28,7 +28,10 @@ export const pcCapabilityGroups = {
   apps: ['open_app', 'close_app', 'open_folder', 'open_file', 'focus_window'],
   media: ['media'],
   clipboard: ['clipboard_read', 'clipboard_write'],
-  windows: ['active_window', 'uia_snapshot', 'uia_act', 'window_capture', 'click_point', 'scroll_point'],
+  windows: [
+    'active_window', 'previous_window', 'uia_snapshot', 'uia_act', 'window_capture', 'window_text', 'click_point',
+    'scroll_point',
+  ],
   chrome: ['open_url', 'browser_tabs', 'browser_snapshot', 'browser_act'],
 } as const;
 export type PcCapability = keyof typeof pcCapabilityGroups;
@@ -52,7 +55,10 @@ export interface DesktopPcStatus {
 export type DesktopPcFrame =
   | {
     event: 'pc-command';
-    data: { id: string; command: string; arguments: Record<string, unknown>; expiresAt: number; windowIdentity: true; tabIdentity: true };
+    data: {
+      id: string; command: string; arguments: Record<string, unknown>; expiresAt: number;
+      windowIdentity: true; tabIdentity: true; controlIdentity?: true; userInput: true; inputSince?: number;
+    };
   }
   | { event: 'pc-cancel'; data: { id: string } }
   | { event: 'pc-voice-state'; data: { active: boolean } };
@@ -161,8 +167,11 @@ export class DesktopPcChannel {
     };
   }
 
-  /** Sends one command and resolves with the app's raw receipt body (`{type:'result',…}` or `{type:'error',…}`). */
-  request(command: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
+  /**
+   * Sends one command and resolves with the app's raw receipt body (`{type:'result',…}` or `{type:'error',…}`).
+   * With `inputSince` the app refuses it once Dan has used his mouse or keyboard after that count.
+   */
+  request(command: string, args: Record<string, unknown>, signal: AbortSignal, inputSince?: number): Promise<unknown> {
     const blocked = windowsActionsBlockedTurn.getStore();
     if (blocked && (!this.host || this.host.owner.toLowerCase() === blocked.ownerId.toLowerCase())) {
       assertWindowsActionsAllowed(blocked.ownerId);
@@ -173,11 +182,13 @@ export class DesktopPcChannel {
     if (this.pending.size >= 16) throw new ToolFailure('The PC is busy with other commands. Try again in a moment.');
     const id = randomUUID();
     // windowIdentity asks the app for window ids and an explicit "not in front" answer, tabIdentity for the Chrome
-    // tab an open or switch landed on; older apps ignore both.
+    // tab an open or switch landed on, userInput for its count of Dan's own input; older apps ignore them.
     const frame: DesktopPcFrame = {
       event: 'pc-command',
       data: {
         id, command, arguments: args, expiresAt: Date.now() + this.timeoutMs, windowIdentity: true, tabIdentity: true,
+        ...(command === 'uia_snapshot' ? { controlIdentity: true as const } : {}),
+        userInput: true, ...(inputSince === undefined ? {} : { inputSince }),
       },
     };
     if (Buffer.byteLength(JSON.stringify(frame.data)) > maxFrameBytes) throw new ToolRefusal('The PC command is too large.');
@@ -312,14 +323,17 @@ export function registerDesktopPcRoutes(app: FastifyInstance, channel: DesktopPc
     return reply.code(channel.updateStatus(ownerId, sessionId, status) ? 204 : 409).send();
   });
 
-  type Receipt = { sessionId: string; type: 'result' | 'error'; result?: unknown; error?: unknown };
+  type Receipt = { sessionId: string; type: 'result' | 'error'; result?: unknown; error?: unknown; userInput?: number };
   app.post<{ Params: { id: string }; Body: Receipt }>('/now/windows/pc/:id/receipt', {
     bodyLimit: 1_200_000,
     schema: {
       params: { type: 'object', required: ['id'], properties: { id: session } },
       body: {
         type: 'object', additionalProperties: false, required: ['sessionId', 'type'],
-        properties: { sessionId: session, type: { type: 'string', enum: ['result', 'error'] }, result: {}, error: { type: 'string', maxLength: 32 } },
+        properties: {
+          sessionId: session, type: { type: 'string', enum: ['result', 'error'] }, result: {},
+          error: { type: 'string', maxLength: 32 }, userInput: { type: 'integer' },
+        },
       },
     },
   }, async (request, reply) => {

@@ -123,6 +123,7 @@ import { createProjectPolicyStore } from './database/project-policy-store.js';
 import { createProjectPolicyEvaluator } from './github/project-policy.js';
 import { createGitHubDeliveryHandler } from './github/delivery.js';
 import { createPcModule } from './pc/pc-tools.js';
+import { createPcPointModel } from './pc/vision-act.js';
 import { PcBridgeConnection } from './pc-bridge/bridge.js';
 import { createStatusEvidenceStore } from './database/status-evidence-store.js';
 import { createPcStatusStore } from './database/pc-status-store.js';
@@ -1300,6 +1301,13 @@ try {
   const pcModule = createPcModule({
     legacyBridge: (onChange) => new PcBridgeConnection({ onChange }),
     ...(screenVisionModel ? { pcActVisionModel: screenVisionModel } : {}),
+    ...(screenVisionModel && usageStore?.recordFoundryUsage ? {
+      pcPointModel: createPcPointModel({
+        model: screenVisionModel,
+        deployment: routineModel,
+        recordUsage: (usage) => usageStore.recordFoundryUsage!(usage),
+      }),
+    } : {}),
     ...(pcActPlanner ? {
       pcActPlanner,
       onPcActStep: (activity) => logger.info(activity, 'pc_act.step'),
