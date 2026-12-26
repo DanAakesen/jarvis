@@ -31,16 +31,40 @@ public struct ChatToolPlacement: Sendable {
     /// Unanswered requests retain a separate assistant activity group, not a user attachment.
     public private(set) var unanswered: [String: [ChatHistoryToolCall]] = [:]
 
+    /// Only the latest open spoken turn in each call can own live sources.
+    private var spoken: [String: [Message]] = [:]
+    private var latestVoiceSession: String?
+
+    /// With no local call, the header follows the newest question across both channels.
+    public func spokenWork(sessionID: String?, events: [ChatToolActivity],
+                           starts: [String: Date] = [:], ends: [String: Date] = [:]) -> SynapseTurn {
+        guard let session = sessionID ?? latestVoiceSession, let questions = spoken[session] else { return SynapseTurn() }
+        let ids = Set(questions.map(\.id))
+        let stored = questions.flatMap(\.tools).map { SynapseStep(saved: $0) }
+        let recorded = Set(stored.map(\.id))
+        let observed = events.filter {
+            $0.source == "voice" && ids.contains($0.messageId) && !recorded.contains($0.id)
+        }.map { SynapseStep(live: $0, started: starts[$0.id], finished: ends[$0.id]) }
+        let turn = SynapseTurn(steps: stored + observed)
+        // Saved results remain in the transcript. Only an observed open step makes idle Chat busy.
+        return sessionID == nil && turn.current == nil ? SynapseTurn() : turn
+    }
+
     public init(messages: [Message]) {
         var pending: [String: [Message]] = [:]
         var latest: [String: String] = [:]
+        var interrupted: [String: Set<String>] = [:]
         let linked = Set(messages.compactMap(\.replyToTurnID))
         for message in messages {
             let stream = "\(message.channel.rawValue):\(message.sessionID)"
             if message.role == .dan {
+                latestVoiceSession = message.channel == .voice ? message.sessionID : nil
                 latest[stream] = message.id
                 pending[stream, default: []].append(message)
                 continue
+            }
+            if message.interrupted, let root = message.replyToTurnID {
+                interrupted[stream, default: []].insert(root)
             }
             var tools: [ChatHistoryToolCall] = []
             if !message.interrupted, let requests = pending[stream] {
@@ -56,8 +80,12 @@ public struct ChatToolPlacement: Sendable {
             tools.append(contentsOf: message.tools)
             if !tools.isEmpty { replies[message.id] = Self.reconciled(tools) }
         }
-        for requests in pending.values {
+        for (stream, requests) in pending {
             let groups = Dictionary(grouping: requests) { $0.sourceTurnID ?? $0.id }
+            if let last = requests.last, last.channel == .voice, last.id == latest[stream] {
+                let root = last.sourceTurnID ?? last.id
+                if interrupted[stream]?.contains(root) != true { spoken[last.sessionID] = groups[root] }
+            }
             for group in groups.values {
                 let tools = Self.reconciled(group.flatMap(\.tools))
                 if let first = group.first, !tools.isEmpty { unanswered[first.id] = tools }

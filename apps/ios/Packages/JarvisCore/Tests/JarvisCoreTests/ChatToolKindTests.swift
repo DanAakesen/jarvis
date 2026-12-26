@@ -27,6 +27,40 @@ final class ChatToolKindTests: XCTestCase {
         XCTAssertEqual(SynapseSource(tool: "vault_task_create"), .tasks)
     }
 
+    func testSynapseObservesOnlyOpenWindowsVoiceWorkOnTheNewestQuestion() throws {
+        let mail = try JSONDecoder().decode(ChatHistoryToolCall.self, from: Data("""
+        {"id":"30","activityId":"11111111-1111-4111-8111-111111111111","tool":"mail_search","outcome":"ok","itemNames":["Viewing"]}
+        """.utf8))
+        let event = try JSONDecoder().decode(ChatToolActivity.self, from: Data("""
+        {"type":"tool-call-started","messageId":"22","source":"voice","toolName":"calendar_create_event",
+         "activityId":"22222222-2222-4222-8222-222222222222"}
+        """.utf8))
+        let voice: [ChatToolPlacement.Message] = [
+            .init(id: "21", sessionID: "8", channel: .voice, role: .dan, tools: [mail]),
+            .init(id: "22", sessionID: "8", channel: .voice, role: .dan, tools: [], sourceTurnID: "21")
+        ]
+        let active = ChatToolPlacement(messages: voice)
+        let remote = active.spokenWork(sessionID: nil, events: [event])
+        XCTAssertEqual(remote.uses(.mail).details, ["Viewing"])
+        XCTAssertEqual(remote.current?.source, .calendar)
+        XCTAssertEqual(active.spokenWork(sessionID: "9", events: [event]).steps, [])
+        XCTAssertEqual(active.spokenWork(sessionID: nil, events: []).steps, [])
+        let typed = ChatToolPlacement(messages: voice + [
+            .init(id: "23", sessionID: "9", channel: .chat, role: .dan, tools: [])
+        ])
+        XCTAssertEqual(typed.spokenWork(sessionID: nil, events: [event]).steps, [])
+        XCTAssertEqual(typed.spokenWork(sessionID: "8", events: [event]), remote)
+        for interrupted in [true, false] {
+            let ended = ChatToolPlacement(messages: voice + [
+                .init(id: "23", sessionID: "8", channel: .voice, role: .jarvis, tools: [],
+                      interrupted: interrupted, replyToTurnID: "21")
+            ])
+            XCTAssertEqual(ended.spokenWork(sessionID: nil, events: [event]).steps, [])
+            XCTAssertEqual(ended.spokenWork(sessionID: "8", events: [event]).steps, [])
+            XCTAssertEqual(ended.replies["23"] ?? ended.unanswered["21"], [mail])
+        }
+    }
+
     func testIconKindComesFromTheToolIdentifier() {
         let expected: [String: ChatToolKind] = [
             "read_html_view": .read, "calendar_list_events": .read, "pr_diff": .read,

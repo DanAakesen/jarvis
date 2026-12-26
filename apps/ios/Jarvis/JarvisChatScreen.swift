@@ -672,13 +672,15 @@ struct JarvisChatScreen: View {
     }
 
     private var chatHeader: some View {
+        let work = model.chatWork
+        let working = isTurnBusy || work.current != nil
         let state = model.isReconnecting || model.isAwaitingSharedSubmission ? copy(.thinkingReconnecting) :
-            (isTurnBusy ? (model.chatWork.current != nil ? copy(.turnWorking) :
+            (working ? (work.current != nil ? copy(.turnWorking) :
                 (model.streamingText.isEmpty ? copy(.turnThinking) : copy(.turnWriting))) :
                 (model.historyError != nil ? "Unavailable" : (model.isLoading ? "Loading" : "Ready")))
         return JarvisSynapseHeader(
             title: JarvisDestination.chat.localizedTitle(language: appLanguage), language: appLanguage,
-            state: state, active: isTurnBusy, turn: inspection ?? model.chatWork,
+            state: state, active: working, turn: inspection ?? work,
             inspecting: inspection != nil, showStage: !inCall && !composerFocused && (!readingHistory || inspection != nil),
             onClose: { inspectedTurn = nil }, onVoice: { openVoice() }
         )
@@ -739,12 +741,15 @@ struct JarvisChatScreen: View {
                                 .frame(maxWidth: .infinity)
                                 .jarvisPadding(.bottom, .medium)
                             }
+                            let shownAbove = Set(model.chatWork.steps.map(\.id))
                             ForEach(Array(model.renderedRows.enumerated()), id: \.element.id) { index, row in
                                 JarvisChatTranscriptRow(
                                     row: row,
                                     dayDivider: dayDividerLabel(at: index),
                                     appLanguage: appLanguage,
-                                    isSending: model.isSending,
+                                    hideOpenSummary: model.isSending || row.unansweredTools.contains {
+                                        shownAbove.contains($0.activityId ?? $0.id)
+                                    },
                                     inspectedTurn: $inspectedTurn,
                                     expandedBlockDataIDs: $model.expandedBlockDataIDs,
                                     selectedTimestampID: $selectedTimestampID,
@@ -1524,7 +1529,7 @@ struct JarvisChatTranscriptRow: View {
     let row: RenderedChatRow
     let dayDivider: String?
     let appLanguage: JarvisAppLanguage
-    let isSending: Bool
+    let hideOpenSummary: Bool
     @Binding var inspectedTurn: String?
     @Binding var expandedBlockDataIDs: Set<String>
     @Binding var selectedTimestampID: String?
@@ -1546,7 +1551,7 @@ struct JarvisChatTranscriptRow: View {
             }
             if !row.replyTools.isEmpty { completedTools(row.replyTools) }
             if !holdsOnlyLiveVisual { messageRow }
-            if !row.unansweredTools.isEmpty && !isSending { completedTools(row.unansweredTools) }
+            if !row.unansweredTools.isEmpty && !hideOpenSummary { completedTools(row.unansweredTools) }
         }
     }
 

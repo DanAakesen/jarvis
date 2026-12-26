@@ -330,28 +330,17 @@ final class JarvisChatModel: ObservableObject {
         SynapseStep(live: tool, started: toolStarts[tool.id], finished: toolEnds[tool.id])
     }
 
+    private var placement = ChatToolPlacement(messages: [])
+
     var chatWork: SynapseTurn {
-        guard isSending else { return SynapseTurn() }
-        return SynapseTurn(steps: liveTools.map { liveStep($0) }, started: turnStartedAt)
+        if isSending { return SynapseTurn(steps: liveTools.map { liveStep($0) }, started: turnStartedAt) }
+        // Observing a call elsewhere must never activate the local microphone, Stop or steering.
+        return placement.spokenWork(sessionID: nil, events: toolActivities, starts: toolStarts, ends: toolEnds)
     }
 
-    /// The account feed can include other calls. Only a stored question from this call binds its work.
-    /// Keep a quick finish while history catches up, and let the next question clear those sources.
     func voiceWork(sessionID: String?) -> SynapseTurn {
-        guard let sessionID,
-              let latest = messages.last(where: { $0.role == .dan && $0.channel == .voice && $0.sessionID == sessionID })
-        else { return SynapseTurn() }
-        let root = latest.sourceTurnID ?? latest.id
-        let questions = messages.filter {
-            $0.role == .dan && $0.channel == .voice && $0.sessionID == sessionID && ($0.sourceTurnID ?? $0.id) == root
-        }
-        let ids = Set(questions.map(\.id))
-        let stored = questions.flatMap(\.toolCalls).map { SynapseStep(saved: $0) }
-        let recorded = Set(stored.map(\.id))
-        let live = toolActivities.filter {
-            $0.source == "voice" && ids.contains($0.messageId) && !recorded.contains($0.id)
-        }.map { liveStep($0) }
-        return SynapseTurn(steps: stored + live)
+        guard let sessionID else { return SynapseTurn() }
+        return placement.spokenWork(sessionID: sessionID, events: toolActivities, starts: toolStarts, ends: toolEnds)
     }
 
     func returnedFromCall() async {
@@ -3028,7 +3017,9 @@ final class JarvisChatModel: ObservableObject {
                             _ = await reattachActiveTurnIfNeeded()
                         }
                     }
-                case .settingsChanged, .workspaceCommand, .workspaceCancel, .connectionInterrupted, .unknown:
+                case .connectionInterrupted:
+                    discardOpenVoiceActivity()
+                case .settingsChanged, .workspaceCommand, .workspaceCancel, .unknown:
                     break
                 }
             }
@@ -3038,6 +3029,7 @@ final class JarvisChatModel: ObservableObject {
                 activityError = message(for: error)
             }
         }
+        discardOpenVoiceActivity()
         refresh.finish()
         await reload
     }
@@ -4125,6 +4117,13 @@ final class JarvisChatModel: ObservableObject {
         }
     }
 
+    private func discardOpenVoiceActivity() {
+        let open = Set(toolActivities.filter { $0.source == "voice" && $0.outcome == nil }.map(\.id))
+        guard !open.isEmpty else { return }
+        toolActivities.removeAll { open.contains($0.id) }
+        toolStarts = toolStarts.filter { !open.contains($0.key) }
+    }
+
     private func resetTurnActivities() {
         toolActivities.removeAll { $0.source == "chat" }
         let kept = Set(toolActivities.map(\.id))
@@ -4406,7 +4405,7 @@ final class JarvisChatModel: ObservableObject {
             value.toolCalls = ChatToolPlacement.reconciled(row.toolCalls, previous: previous[row.id] ?? [], live: (live[row.id] ?? []).filter { $0.source == row.channel.rawValue })
             return value
         }
-        let placement = ChatToolPlacement(messages: values.map {
+        placement = ChatToolPlacement(messages: values.map {
             .init(id: $0.id, sessionID: $0.sessionID, channel: $0.channel, role: $0.role,
                   tools: $0.toolCalls, interrupted: $0.interrupted,
                   sourceTurnID: $0.sourceTurnID, replyToTurnID: $0.replyToTurnID)
