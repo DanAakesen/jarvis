@@ -1,5 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import sql from 'mssql';
+import { settlementCeiling } from '../core/usage-pricing.js';
+import { BRAIN_ROUTE_KEY, parseBrainRoute } from '../pi/brain/route.js';
+import { currentPiWorker } from '../proactive/worker-context.js';
 import { databaseReadRequest } from './wake-retry.js';
 import { messageVoteApplySql } from './proactive-message-vote.js';
 import {
@@ -53,6 +56,7 @@ interface EventRow {
   /** Only on an unprocessed row: the receipt of the wake that held a message about it and gave it back (`retryLater`). */
   outcome?: string | null;
   /** Only on the rows a claim returns: the lease it wrote. */
+  claim_id?: string | null;
   claimed_until?: Date | string | null;
 }
 
@@ -132,6 +136,7 @@ function mapRow(row: EventRow): QueuedEvent {
     identity: row.identity_key, materialHash: row.material_hash?.trim() ?? null,
     notBeforeAt: row.not_before_at ? date(row.not_before_at) : null,
     ...(row.outcome ? { heldOutreach: row.outcome } : {}),
+    ...(row.claimed_until && row.claim_id ? { claimId: row.claim_id } : {}),
     ...(row.claimed_until ? { leaseToken: date(row.claimed_until) } : {}),
   };
 }
@@ -224,7 +229,7 @@ async function enqueueInTransaction(
         .input('active', sql.UniqueIdentifier, active.id)
         .input('now', sql.DateTime2, now)
         .query(`UPDATE dbo.proactive_events
-          SET processed_at = @now, claimed_until = NULL, reopenable = 1,
+          SET processed_at = @now, claim_id = NULL, claimed_until = NULL, claim_deadline = NULL, reopenable = 1,
             outcome = N'superseded by material change'
           WHERE owner_object_id = @owner AND id = @active AND processed_at IS NULL;`);
     }
@@ -248,7 +253,7 @@ async function enqueueInTransaction(
       .input('active', sql.UniqueIdentifier, active.id)
       .input('now', sql.DateTime2, now)
       .query(`UPDATE dbo.proactive_events
-        SET processed_at = @now, claimed_until = NULL, reopenable = 1,
+        SET processed_at = @now, claim_id = NULL, claimed_until = NULL, claim_deadline = NULL, reopenable = 1,
           outcome = N'superseded by material change'
         WHERE owner_object_id = @owner AND id = @active AND processed_at IS NULL;`);
   }
@@ -301,7 +306,7 @@ async function cancelInTransaction(
     .input('now', sql.DateTime2, now)
     .input('outcome', sql.NVarChar(400), reason.slice(0, 400))
     .query(`UPDATE dbo.proactive_events
-      SET processed_at = @now, claimed_until = NULL, outcome = @outcome, reopenable = 1
+      SET processed_at = @now, claim_id = NULL, claimed_until = NULL, claim_deadline = NULL, outcome = @outcome, reopenable = 1
       WHERE owner_object_id = @owner AND identity_key = @identity AND processed_at IS NULL;`);
   return (rowsAffected[0] ?? 0) > 0;
 }
@@ -641,7 +646,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         .input('source', sql.NVarChar(64), source)
         .input('now', sql.DateTime2, now)
         .input('outcome', sql.NVarChar(400), outcome.slice(0, 400))
-        .query(`UPDATE dbo.proactive_events SET processed_at = @now, claimed_until = NULL,
+        .query(`UPDATE dbo.proactive_events SET processed_at = @now, claim_id = NULL, claimed_until = NULL, claim_deadline = NULL,
             outcome = @outcome, reopenable = 0
           WHERE owner_object_id = @owner AND source = @source AND processed_at IS NULL;`);
       return rowsAffected[0] ?? 0;
@@ -682,7 +687,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         .input('owner', sql.UniqueIdentifier, owner).input('now', sql.DateTime2, now)
         .input('limit', sql.Int, limit).input('digestBefore', sql.DateTime2, digestBefore ?? null)
         .query<EventRow>(`SELECT TOP (@limit) id, source, kind, dedupe_key, summary, detail_json, occurred_at,
-          received_at, attempts, identity_key, material_hash, not_before_at, outcome, claimed_until FROM dbo.proactive_events
+          received_at, attempts, identity_key, material_hash, not_before_at, outcome, claimed_until, claim_id FROM dbo.proactive_events
           WHERE owner_object_id = @owner AND ${dueForReview(digestBefore)} ORDER BY ${EVENT_CLAIM_ORDER_SQL};`);
       return recordset.map(mapRow);
     },
@@ -712,10 +717,10 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               SELECT TOP (@limit) * FROM dbo.proactive_events WITH (UPDLOCK, READPAST, ROWLOCK)
               WHERE owner_object_id = @owner AND ${eligible}
               ORDER BY ${EVENT_CLAIM_ORDER_SQL})
-            UPDATE due SET claimed_until = @until, attempts = attempts + 1
+            UPDATE due SET claim_id = NEWID(), claimed_until = @until, claim_deadline = @until, attempts = attempts + 1
             OUTPUT inserted.id, inserted.source, inserted.kind, inserted.dedupe_key, inserted.summary,
               inserted.detail_json, inserted.occurred_at, inserted.received_at, inserted.attempts,
-              inserted.identity_key, inserted.material_hash, inserted.not_before_at, inserted.outcome, inserted.claimed_until;`);
+              inserted.identity_key, inserted.material_hash, inserted.not_before_at, inserted.outcome, inserted.claimed_until, inserted.claim_id;`);
         await transaction.commit();
         return recordset.map(mapRow).sort(compareEventsForClaim);
       } catch (error) {
@@ -735,12 +740,12 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('noticeWake', sql.UniqueIdentifier, noticeWakeId ?? null)
           .input('reopenable', sql.Bit, reopenable === true)
           .input('collapsedInto', sql.UniqueIdentifier, collapsedInto ?? null)
-          .input('lease', sql.DateTime2, leases?.get(id) ?? null)
-          .query(`UPDATE dbo.proactive_events SET processed_at = @now, claimed_until = NULL,
+          .input('lease', sql.UniqueIdentifier, leases?.get(id) ?? null)
+          .query(`UPDATE dbo.proactive_events SET processed_at = @now, claim_id = CASE WHEN claimed_until > @now THEN @lease END, claimed_until = NULL, claim_deadline = NULL,
               outcome = @outcome, batch_id = @batch, reopenable = @reopenable, collapsed_into = @collapsedInto,
               notice_wake_id = COALESCE(@noticeWake, notice_wake_id)
             WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL
-              AND (claimed_until = @lease OR (@lease IS NULL AND (claimed_until IS NULL OR claimed_until <= @now)));`);
+              AND ((claim_id = @lease AND claimed_until IS NOT NULL) OR (@lease IS NULL AND (claimed_until IS NULL OR claimed_until <= @now)));`);
         if (!collapsedInto || (rowsAffected[0] ?? 0) === 0) continue;
         await pool.request()
           .input('owner', sql.UniqueIdentifier, owner)
@@ -865,8 +870,8 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               SELECT * FROM dbo.proactive_events WITH (UPDLOCK, READPAST, ROWLOCK)
               WHERE owner_object_id = @owner AND ${dueClause}
                 AND id IN (SELECT TRY_CONVERT(uniqueidentifier, value) FROM OPENJSON(@ids)))
-            UPDATE due SET claimed_until = @until, attempts = attempts + 1
-            OUTPUT ${PRIORITY_OUTPUT_COLUMNS}, inserted.claimed_until;`);
+            UPDATE due SET claim_id = NEWID(), claimed_until = @until, claim_deadline = @until, attempts = attempts + 1
+            OUTPUT ${PRIORITY_OUTPUT_COLUMNS}, inserted.claimed_until, inserted.claim_id;`);
         await transaction.commit();
         const position = new Map(ids.map((id, index) => [id.toLowerCase(), index]));
         return recordset.map(mapPriorityRow)
@@ -911,10 +916,11 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       }]));
     },
 
-    async explain({ eventId, since, limit }) {
+    async explain({ eventId, since, limit, reconciliation }) {
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner).input('limit', sql.Int, limit)
         .input('id', sql.UniqueIdentifier, eventId ?? null).input('since', sql.DateTime2, since ?? null)
+        .input('reconciliation', sql.Bit, reconciliation ?? false)
         .query<{
           id: string; source: string; kind: string; occurred_at: Date | string; received_at: Date | string; processed_at: Date | string | null;
           outcome: string | null; priority_context: string | null; priority_score: number | null; priority_reasons: string | null;
@@ -927,6 +933,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             signal_subject_at, signal_owner_direct, signal_importance, signal_group, attempts
           FROM dbo.proactive_events
           WHERE owner_object_id = @owner AND (@id IS NULL OR id = @id) AND (@since IS NULL OR received_at >= @since)
+            AND (@reconciliation = 0 OR outcome = N'legacy effect needs reconciliation')
           ORDER BY received_at DESC, id;`);
       return recordset.map((row): EventPriorityRecord => ({
         occurredAt: date(row.occurred_at), id: row.id.toLowerCase(), source: row.source, kind: row.kind, receivedAt: date(row.received_at),
@@ -946,13 +953,80 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('retryAt', sql.DateTime2, retryAt).input('deferred', sql.Bit, reason === 'deferred')
           .input('held', sql.NVarChar(400), held?.slice(0, 400) ?? null)
           .input('noticeWake', sql.UniqueIdentifier, noticeWakeId ?? null)
-          .input('lease', sql.DateTime2, leases?.get(id) ?? null)
+          .input('lease', sql.UniqueIdentifier, leases?.get(id) ?? null)
           .input('now', sql.DateTime2, now ?? null)
           .query(`UPDATE dbo.proactive_events SET attempts = CASE WHEN @deferred=1 AND claimed_until IS NOT NULL AND attempts>0 THEN attempts-1 ELSE attempts END,
-            claimed_until = NULL, retry_at = @retryAt, outcome = COALESCE(@held, outcome), notice_wake_id = COALESCE(@noticeWake, notice_wake_id)
+            claim_id = NULL, claimed_until = NULL, claim_deadline = NULL, retry_at = @retryAt, outcome = COALESCE(@held, outcome), notice_wake_id = COALESCE(@noticeWake, notice_wake_id)
             WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL
-              AND (claimed_until = @lease OR (@lease IS NULL AND (claimed_until IS NULL OR claimed_until <= @now)));`);
+              AND ((claim_id = @lease AND claimed_until IS NOT NULL) OR (@lease IS NULL AND (claimed_until IS NULL OR claimed_until <= @now)));`);
       }
+    },
+
+    async authorizeDispatch({ pin, events, now, run }) {
+      const worker = currentPiWorker();
+      if (!worker || worker.owner.toLowerCase() !== owner) return 'lost';
+      // Commit orders dispatch against cancellation and takeover. A lost reply
+      // authorizes nothing. The caller must repeat the entire decision.
+      const { recordset } = await pool.request()
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('token', sql.UniqueIdentifier, worker.token)
+        .input('routeKey', sql.NVarChar(128), BRAIN_ROUTE_KEY)
+        .input('run', sql.UniqueIdentifier, run?.id ?? null)
+        .input('generation', sql.BigInt, run?.generation ?? null)
+        .input('now', sql.DateTime2, now)
+        .input('claims', sql.NVarChar(sql.MAX), JSON.stringify(events.map(({ id, claimId }) => ({ id, claimId }))))
+        .query<{ stored: string | null; held: number }>(`SET XACT_ABORT ON;
+          BEGIN TRY
+            BEGIN TRANSACTION;
+            DECLARE @stored nvarchar(max), @held int = 0;
+            SELECT @stored = value FROM dbo.settings WITH (HOLDLOCK) WHERE scope = N'global' AND [key] = @routeKey;
+            IF (@run IS NULL OR EXISTS (
+                SELECT 1 FROM dbo.proactive_runs WITH (HOLDLOCK)
+                WHERE owner_object_id = @owner AND id = @run AND status = N'running'
+                  AND claim_generation = @generation AND lease_until > @now))
+              AND NOT EXISTS (
+                SELECT 1 FROM OPENJSON(@claims) WITH (id uniqueidentifier, claimId uniqueidentifier) c
+                WHERE NOT EXISTS (
+                  SELECT 1 FROM dbo.proactive_events e WITH (HOLDLOCK)
+                  WHERE e.owner_object_id = @owner AND e.id = c.id AND e.claim_id = c.claimId
+                    AND (e.processed_at IS NOT NULL OR e.claimed_until > @now)))
+              AND EXISTS (SELECT 1 FROM dbo.pi_worker WITH (HOLDLOCK)
+                WHERE owner_object_id = @owner AND token = @token AND lease_until > SYSUTCDATETIME())
+              SET @held = 1;
+            COMMIT TRANSACTION;
+            SELECT @stored AS stored, @held AS held;
+          END TRY
+          BEGIN CATCH
+            IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+            THROW;
+          END CATCH;`);
+      const result = recordset[0];
+      if (!result) throw new Error('Missing dispatch decision');
+      const route = parseBrainRoute(result.stored ?? undefined);
+      if (route?.route !== pin.route || route.epoch !== pin.epoch) return 'route_changed';
+      return result.held === 1 ? 'held' : 'lost';
+    },
+
+    async renewClaims(now, leaseMs, held) {
+      const renewed = new Map<string, Date | null>();
+      const until = new Date(now.getTime() + leaseMs);
+      for (const [id, token] of held) {
+        const { recordset } = await pool.request()
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('id', sql.UniqueIdentifier, id)
+          .input('now', sql.DateTime2, now)
+          .input('until', sql.DateTime2, until)
+          .input('lease', sql.UniqueIdentifier, token)
+          .query<{ renewed: number; processed: number }>(`UPDATE dbo.proactive_events SET claimed_until = @until, claim_deadline = @until
+              WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL
+                AND claim_id = @lease AND claimed_until > @now;
+            DECLARE @renewed int = @@ROWCOUNT;
+            SELECT @renewed AS renewed, IIF(processed_at IS NULL, 0, 1) AS processed
+              FROM dbo.proactive_events WHERE owner_object_id = @owner AND id = @id AND claim_id = @lease;`);
+        if (recordset[0]?.renewed === 1) renewed.set(id, until);
+        else if (recordset[0]?.processed === 1) renewed.set(id, null);
+      }
+      return renewed;
     },
 
     async startBatch(batchId, now, eventCount, metadata) {
@@ -969,6 +1043,35 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
 
     // The SQL spend store updates actual_dkk and releases this reservation in its write transaction.
     async reconcileBatch() { /* SQL reconciles reservations in spend.record. */ },
+
+    async releaseBatch(batchId, generation) {
+      const transaction = new sql.Transaction(pool);
+      try {
+        await transaction.begin();
+        await new sql.Request(transaction)
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('id', sql.UniqueIdentifier, batchId)
+          .input('generation', sql.BigInt, generation ?? null)
+          .query(`DECLARE @lockResult int;
+            DECLARE @resource nvarchar(255) =
+              CONCAT(N'jarvis.pi.background:', LOWER(CONVERT(nvarchar(36), @owner)));
+            EXEC @lockResult = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive',
+              @LockOwner = 'Transaction', @LockTimeout = 10000;
+            IF @lockResult < 0 THROW 51001, 'Could not acquire PI background slot lock', 1;
+            IF @generation IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM dbo.proactive_runs WITH (UPDLOCK, HOLDLOCK)
+              WHERE owner_object_id = @owner AND id = @id AND claim_generation = @generation AND status = N'running'
+            ) RETURN;
+            DELETE FROM dbo.proactive_event_batches
+              WHERE owner_object_id = @owner AND id = @id AND month_key IS NOT NULL AND actual_dkk IS NULL
+                AND (@generation IS NOT NULL OR activation_type <> 'scheduled'
+                  OR NOT EXISTS (SELECT 1 FROM dbo.proactive_runs WHERE owner_object_id = @owner AND id = @id));`);
+        await transaction.commit();
+      } catch (error) {
+        try { await transaction.rollback(); } catch { /* Preserve the release error. */ }
+        throw error;
+      }
+    },
 
     async reserveBatch(input) {
       const transaction = new sql.Transaction(pool);
@@ -1013,6 +1116,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         const { recordset } = await new sql.Request(transaction)
           .input('owner', sql.UniqueIdentifier, owner)
           .input('id', sql.UniqueIdentifier, input.batchId)
+          .input('generation', sql.BigInt, input.generation ?? null)
           .input('at', sql.DateTime2, sampled.at)
           .input('dayStart', sql.DateTime2, sampled.dayStart)
           .input('count', sql.Int, input.eventCount)
@@ -1030,14 +1134,14 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('policyMatches', sql.Bit, policyMatches)
           .input('policyRevision', sql.Char(64), input.expectedPolicyRevision)
           .input('budgetLimit', sql.Decimal(9, 4), budgetLimit)
-          .input('worstCase', sql.Decimal(9, 4), input.worstCaseDkk)
+          .input('worstCase', sql.Decimal(9, 4), settlementCeiling(input.worstCaseDkk))
           .input('monthKey', sql.Char(7), monthKey(sampled.at))
           .input('digestWindow', sql.NVarChar(16), input.digestWindow ?? null)
           .input('digestWindowAlt', sql.NVarChar(16), input.digestWindow
             ? digestWindowAliases(input.digestWindow).find((alias) => alias !== input.digestWindow) ?? null
             : null)
           .input('continuation', sql.Bit, input.continuationObservedDkk !== undefined)
-          .input('observedDkk', sql.Decimal(9, 4), input.continuationObservedDkk ?? 0)
+          .input('observedDkk', sql.Decimal(9, 4), settlementCeiling(input.continuationObservedDkk ?? 0))
           .query<{
             allowed: boolean;
             reason: EventBatchReserveResult['reason'] | null;
@@ -1048,6 +1152,23 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             activation_type: 'event' | 'scheduled' | null;
           }>(`IF @allowedTurns < 1 SET @allowedTurns = @fallbackAllowed;
             IF @allowedTurns > @fallbackAllowed SET @allowedTurns = @fallbackAllowed;
+
+            -- Under the slot lock, hold the live run generation until commit. A preparing
+            -- successor can return only its own unused reservation before full re-admission.
+            IF @generation IS NOT NULL
+            BEGIN
+              DECLARE @preparing bit;
+              SELECT @preparing = IIF(reason = N'preparing', 1, 0)
+                FROM dbo.proactive_runs WITH (UPDLOCK, HOLDLOCK)
+                WHERE owner_object_id = @owner AND id = @id AND claim_generation = @generation
+                  AND status = N'running' AND lease_until > @at;
+              IF @preparing IS NULL SET @policyMatches = 0;
+              ELSE IF @preparing = 1 AND @generation > 1 AND @continuation = 0
+                DELETE FROM dbo.proactive_event_batches
+                  WHERE owner_object_id = @owner AND id = @id AND activation_type = 'scheduled'
+                    AND month_key IS NOT NULL AND actual_dkk IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM dbo.proactive_spend WHERE owner_object_id = @owner AND run_id = @id);
+            END;
 
             DECLARE @used int = (
               SELECT COUNT(*) FROM dbo.proactive_event_batches WITH (UPDLOCK, HOLDLOCK)
@@ -1086,21 +1207,21 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
                 WHERE owner_object_id = @owner AND urgent_bypass_key = @urgentBypassKey
             ) THEN 1 ELSE 0 END;
             DECLARE @applyUrgentBypass bit = CASE WHEN @isSpaced = 1 AND @urgentBypassKey IS NOT NULL AND @urgentBypassUsed = 0 THEN 1 ELSE 0 END;
-            DECLARE @spent decimal(19,4) = (
-              SELECT ISNULL(SUM(COALESCE(b.actual_dkk, s.estimated_dkk)), 0)
-              FROM dbo.proactive_spend s WITH (UPDLOCK, HOLDLOCK)
+            DECLARE @spent decimal(19,6) = (
+              SELECT ISNULL(SUM(COALESCE(b.actual_dkk, s.cap_charge_dkk, s.estimated_dkk)), 0)
+              FROM dbo.pi_budget_spend s WITH (UPDLOCK, HOLDLOCK)
               LEFT JOIN dbo.proactive_event_batches b WITH (UPDLOCK, HOLDLOCK)
                 ON b.owner_object_id = s.owner_object_id AND b.id = s.run_id
               WHERE s.owner_object_id = @owner AND s.month_key = @monthKey
             );
             DECLARE @reserved decimal(19,4) = (
-              SELECT ISNULL(SUM(reserved_dkk), 0) FROM dbo.proactive_event_batches WITH (UPDLOCK, HOLDLOCK)
+              SELECT CAST(ISNULL(SUM(reserved_dkk), 0) AS decimal(19,4)) FROM dbo.proactive_event_batches WITH (UPDLOCK, HOLDLOCK)
                 WHERE owner_object_id = @owner AND month_key = @monthKey AND actual_dkk IS NULL
             ) + (
               -- An in-flight Home assessment holds its worst case under the same lock until it settles. The row is only
               -- written under this owner's applock, so it is read without hints: a range lock on a missing row would
               -- reach into other owners' keys and deadlock against their Home runs.
-              SELECT ISNULL(SUM(reserved_dkk), 0) FROM dbo.home_briefing_generation
+              SELECT CAST(ISNULL(SUM(reserved_dkk), 0) AS decimal(19,4)) FROM dbo.home_briefing_generation
                 WHERE owner_object_id = @owner AND month_key = @monthKey
             );
             DECLARE @existingPolicy char(64);

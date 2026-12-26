@@ -613,4 +613,36 @@ describe('approval interpreter JSON-mode prompts and Foundry completion failures
       { reason: 'invalid_choice', model: 'gpt-6-luna' },
     ]);
   });
+
+  it('records the priced model behind a deployment and never uses an answer from another model', async () => {
+    const failures: FoundryJsonCompletionFailure[] = [];
+    const recordUsage = vi.fn<(usage: { readonly model: string; readonly pricingUnverified?: boolean }) => Promise<void>>(async () => {});
+    let served: string | undefined = 'gpt-6.1-terra-2026-10-26';
+    const model = createFoundryJsonCompletion({
+      endpoint: new URL('https://foundry.invalid/models/chat/completions'),
+      scope: 'fixture-scope',
+      getToken: async () => 'fixture-token',
+      selectModel: async () => ({
+        model: 'pi-background', pricingModel: 'gpt-6.1-terra', servedBy: (name) => name === 'gpt-6.1-terra-2026-10-26',
+        reasoningEffort: 'low', maxCompletionTokens: 1_024,
+      }),
+      recordUsage,
+      onFailure: (failure) => failures.push(failure),
+      fetcher: async () => Response.json({
+        model: served, usage: { prompt_tokens: 10, completion_tokens: 5 },
+        choices: [{ finish_reason: 'stop', message: { content: '{}' } }],
+      }),
+    });
+    const complete = () => model({ system: 'Return JSON.', user: 'fixture' }, new AbortController().signal);
+    await expect(complete()).resolves.toBe('{}');
+    // Another model's tokens are recorded as that model's, never priced as PI's, even when it has a rate of its own.
+    served = 'gpt-5.6-luna';
+    await expect(complete()).resolves.toBeUndefined();
+    served = undefined;
+    await expect(complete()).resolves.toBeUndefined();
+    expect(recordUsage.mock.calls.map(([usage]) => [usage.model, usage.pricingUnverified ?? false])).toEqual([
+      ['gpt-6.1-terra', false], ['gpt-5.6-luna', true], ['pi-background', true],
+    ]);
+    expect(failures).toEqual(Array(2).fill({ reason: 'served_model_mismatch', model: 'pi-background' }));
+  });
 });

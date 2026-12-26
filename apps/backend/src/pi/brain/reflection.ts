@@ -208,6 +208,7 @@ export function createProfileReflectionJob(options: ProfileReflectionOptions) {
     const messages = safeReflectionMessages(scanned);
     if (!messages.length) {
       options.onStage?.('advance_cursor');
+      signal.throwIfAborted();
       await options.cursor.advance(scanned.at(-1)!.id, options.now());
       return { outcome: 'idle', messages: 0, profileChanged: false, memoriesSaved: 0, cursorMessageId: scanned.at(-1)!.id };
     }
@@ -236,6 +237,7 @@ export function createProfileReflectionJob(options: ProfileReflectionOptions) {
     const prompt = reflectionPrompt(usableProfile, messages, automaticCapture, captureHealthAndFinance, mapContext);
     options.onStage?.('model_request');
     const raw = await options.generate(prompt, signal);
+    signal.throwIfAborted();
     options.onStage?.('validate_proposal');
     const proposal = parseProposal(raw);
     const validIds = new Set(messages.map(({ id }) => id));
@@ -300,6 +302,7 @@ export function createProfileReflectionJob(options: ProfileReflectionOptions) {
     const last = scanned.at(-1)!;
     const summary = { messages: messages.length, profileChanged, memoriesSaved };
     options.onStage?.('advance_cursor');
+    signal.throwIfAborted();
     await options.cursor.advance(last.id, options.now(), summary);
     return { outcome: 'completed', ...summary, cursorMessageId: last.id, vaultMap };
   }

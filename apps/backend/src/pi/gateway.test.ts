@@ -70,13 +70,22 @@ function setup(replies: Array<(call: Call, signal: AbortSignal) => Response | Pr
   const calls: Call[] = [];
   const usage: Array<{ model: string; inputTokens: number; outputTokens: number }> = [];
   let conversations = 0;
+  let created: (() => void) | undefined;
   let cancelReply: () => Response | Promise<Response> = () => Response.json({ status: 'cancelled', output: [] });
   let cleanupReply: (signal: AbortSignal) => Response | Promise<Response> = () => new Response(null, { status: 204 });
   const fetcher = (async (url: string, init: RequestInit) => {
     const call: Call = { method: init.method, url, body: init.body ? JSON.parse(init.body as string) : undefined, headers: init.headers as Record<string, string> };
     calls.push(call);
     if (init.method === 'DELETE') return cleanupReply(init.signal!);
-    if (url.includes('/conversations')) { conversations += 1; return Response.json({ id: `conv_${conversations}` }); }
+    if (url.includes('/conversations')) {
+      conversations += 1;
+      const response = Response.json({ id: `conv_${conversations}` });
+      if (created) {
+        const read = response.json.bind(response);
+        response.json = async () => { const body = await read(); created?.(); return body; };
+      }
+      return response;
+    }
     if (url.includes('/cancel')) return cancelReply();
     return replies.shift()!(call, init.signal!);
   }) as typeof fetch;
@@ -92,6 +101,7 @@ function setup(replies: Array<(call: Call, signal: AbortSignal) => Response | Pr
   };
   return {
     gateway, store, registry, calls, usage, run, conversations: () => conversations,
+    setCreated: (callback: () => void) => { created = callback; },
     setCancel: (reply: typeof cancelReply) => { cancelReply = reply; },
     setCleanup: (reply: typeof cleanupReply) => { cleanupReply = reply; },
     setSituation: (text: string) => { situationText = text; },
@@ -731,18 +741,31 @@ describe('PI gateway', () => {
     } finally { clock.mockRestore(); }
   });
 
-  it('deletes the scratch conversation when the wake is cancelled, even with an aborted turn signal', async () => {
+  it('cancels during context without creating a conversation or spending', async () => {
     const controller = new AbortController();
-    const { gateway, calls, setCleanup } = setup([], {
+    const { gateway, calls, registry } = setup([], {
       context: async () => { controller.abort(); controller.signal.throwIfAborted(); return ''; },
     });
+    const result = await gateway.runBrain({ runId: 'run-3', body: 'WAKE' }, controller.signal);
+    expect(result).toMatchObject({ ok: false, outcome: 'cancelled', costDkk: 0 });
+    expect(calls).toEqual([]);
+    expect(registry.size).toBe(0);
+  });
+
+  it('deletes the scratch conversation when the wake is cancelled, even with an aborted turn signal', async () => {
+    const controller = new AbortController();
+    const { gateway, calls, registry, setCreated, setCleanup } = setup([]);
+    setCreated(() => { expect(registry.size).toBe(1); controller.abort(); });
+    let independent = false;
     setCleanup(signal => {
-      expect(signal.aborted).toBe(false);
+      independent = signal !== controller.signal && !signal.aborted && controller.signal.aborted;
       return new Response(null, { status: 204 });
     });
     const result = await gateway.runBrain({ runId: 'run-3', body: 'WAKE' }, controller.signal);
     expect(result).toMatchObject({ ok: false, outcome: 'cancelled', costDkk: 0 });
     expect(calls.map(call => call.method)).toEqual(['POST', 'DELETE']);
+    expect(independent).toBe(true);
+    expect(registry.size).toBe(0);
   });
 
   it.each(['request_failed', 'timeout'])('keeps a successful wake successful when scratch cleanup reports %s', async (reason) => {

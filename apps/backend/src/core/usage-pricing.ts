@@ -19,6 +19,8 @@ export const terraRates = { cacheRead: 0.34, cacheWrite: 8.39, input: 6.7, outpu
 export interface InputCache {
   cachedTokens: number;
   cacheWriteTokens?: number;
+  /** A known subtotal for pricing only. Never present it as a complete write count. */
+  partialCacheWriteTokens?: number;
 }
 
 // Responses and Chat Completions report inclusive input. Missing cache information is distinct from zero hits.
@@ -141,7 +143,7 @@ export function foundryTokenCosts(
   let input = inputTokens * rates.input;
   if (rates === terraRates && cache) {
     const reads = validCount(cache.cachedTokens);
-    const writes = validCount(cache.cacheWriteTokens);
+    const writes = validCount(cache.cacheWriteTokens ?? cache.partialCacheWriteTokens);
     if (reads === null || writes === null || reads + writes > inputTokens) return null;
     // Both are subsets of total input. No premium for writes unless the provider reported them.
     input = (inputTokens - reads - writes) * rates.input + reads * terraRates.cacheRead + writes * terraRates.cacheWrite;
@@ -161,6 +163,54 @@ export function recordedTokenCosts(model: string, input: number, output: number,
   breakdown?: FoundryTokenModalityBreakdown) {
   if (model.trim().toLowerCase() === 'gpt-6.1-terra' && input > 0 && !cache) return null;
   return foundryTokenCosts(model, input, output, breakdown, cache);
+}
+
+/** The name to record a reply under when another model than the requested one served it, so its tokens are not priced as that one's. */
+export function servedModelName(served: unknown, requested: string): string {
+  return typeof served === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(served) ? served : requested;
+}
+
+/** Reservation only. A cache miss can be billed as a write. Never manufacture a cache report. */
+export function foundryReservationDkk(model: string, input: number, output: number): number {
+  if (![input, output].every(n => Number.isSafeInteger(n) && n >= 0)) throw new RangeError('Invalid token bound');
+  const rate = ratesDkkPerMillionTokens.get(model.trim().toLowerCase());
+  const candidates = rate ? [rate] : [...ratesDkkPerMillionTokens.values()];
+  const inputRate = Math.max(...candidates.map(r => r === terraRates ? Math.max(r.input, terraRates.cacheWrite) : r.input));
+  const outputRate = Math.max(...candidates.map(r => r.output));
+  return roundCost((input * inputRate + output * outputRate) / 1_000_000);
+}
+
+/** A rejected reply can still be billed at the highest verified full rates. */
+export function directRequestBoundDkk(model: string, bound: { inputTokens: number; outputTokens: number }) {
+  const { inputTokens, outputTokens } = bound;
+  const fallback = highestFoundryTokenCosts(inputTokens, outputTokens);
+  return Math.max(foundryReservationDkk(model, inputTokens, outputTokens), roundCost(fallback.inputDkk + fallback.outputDkk));
+}
+
+/** Two text messages, framing and an optional response schema. Use the complete
+ * UTF-8 envelope as a byte bound plus the scorer's framing allowance. */
+export function jsonReservationDkk(model: string, body: string, limit: number, coverMismatch = false): number {
+  const inputTokens = Buffer.byteLength(body, 'utf8') + 256;
+  return coverMismatch ? directRequestBoundDkk(model, { inputTokens, outputTokens: limit })
+    : foundryReservationDkk(model, inputTokens, limit);
+}
+
+/** SQL settlement and Home holds use decimal(9,4). Keep exact fits exact. */
+export function settlementCeiling(amount: number): number {
+  if (!Number.isFinite(amount) || amount < 0) throw new RangeError('Invalid cost bound');
+  return ceilingUnits(amount, 10_000);
+}
+
+/** Standalone spend uses decimal(12,6). Multiplication can move an exact amount
+ * just above an integer, so compare against the original decimal instead. */
+export function spendCeiling(amount: number): number {
+  if (!Number.isFinite(amount) || amount < 0) throw new RangeError('Invalid cost bound');
+  return ceilingUnits(amount, 1_000_000);
+}
+
+function ceilingUnits(amount: number, scale: number) {
+  const units = Math.round(amount * scale);
+  return (units / scale >= amount ? units : units + 1) / scale;
 }
 
 export function highestFoundryTokenCosts(inputTokens: number, outputTokens: number) {

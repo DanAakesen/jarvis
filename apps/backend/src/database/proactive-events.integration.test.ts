@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import sql from 'mssql';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { loadDatabaseConfig } from './config.js';
 import { createDailyWeatherStore } from './pi-daily-weather.js';
 import { createProactiveEventStore } from './proactive-event-store.js';
@@ -60,6 +60,8 @@ beforeAll(async () => {
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0131_pi_event_priority.sql', import.meta.url), 'utf8'));
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0139_priority_context.sql', import.meta.url), 'utf8'));
+  await pool.request().batch(await readFile(new URL('../../../../db/migrations/0162_event_claim_identity.sql', import.meta.url), 'utf8'));
+  await pool.request().batch(await readFile(new URL('../../../../db/migrations/0164_event_claim_deadline.sql', import.meta.url), 'utf8'));
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0147_outreach_message_link.sql', import.meta.url), 'utf8'));
 });
 it('admits one forecast per owner and local day across independent concurrent claimants', async () => {
@@ -288,6 +290,57 @@ describe('proactive event queue on SQL Server', () => {
     await reader.peekDue(expired, 10);
     await reader.retryLater([byId.id], new Date(expired.getTime() + 300_000));
     expect(await row(byId.id)).toEqual({ processed_at: null, claimed_until: null });
+  });
+
+  it('rejects a deadline-only reclaim and invalidates a claim on foreign closure', async () => {
+    const { id } = await queue.enqueue(event('mixed-worker'), now);
+    const held = holdingClaims(queue);
+    const taken = await held.claimIds(now, [id], 60_000);
+    const after = new Date(now.getTime() + 60_050);
+    await expect(pool.request().input('id', sql.UniqueIdentifier, id).input('now', sql.DateTime2, after)
+      .query(`UPDATE dbo.proactive_events SET claimed_until = DATEADD(minute, 1, @now), attempts = attempts + 1
+        WHERE id = @id AND claimed_until <= @now`)).rejects.toThrow('CK_proactive_events_claim_format');
+    await queue.settle([{ id, outcome: 'closed' }], after);
+    await held.renew(after, 60_000);
+    expect(held.held(taken, after)).toBe(false);
+  });
+
+  it.each([0, 1])('fences a stale claim when the successor starts %i ms after the unanswered renewal', async offset => {
+    await pool.request().query('DELETE dbo.proactive_events');
+    const at = now;
+    const { id } = await queue.enqueue(event('collision'), at);
+    const a = holdingClaims(queue);
+    const b = holdingClaims(queue);
+    const [first] = await a.claim(at, 1, 60_000);
+    const expired = new Date(at.getTime() + 60_050);
+    vi.spyOn(queue, 'renewClaims').mockRejectedValueOnce(new Error('before commit'));
+    await expect(a.renew(expired, 60_000)).rejects.toThrow('before commit');
+    const next = new Date(expired.getTime() + offset);
+    const [second] = await b.claimIds(next, [id], 60_000);
+    expect(second!.claimId).not.toEqual(first!.claimId);
+    await a.renew(next, 60_000);
+    expect(a.held([first!], next)).toBe(false);
+    await a.retryLater([id], next, 'deferred');
+    await a.settle([{ id, outcome: 'stale' }], next);
+    await b.renew(next, 60_000);
+    expect(b.held([second!], next)).toBe(true);
+    await b.settle([{ id, outcome: 'successor' }], next);
+    expect(await queue.explain({ eventId: id, limit: 1 })).toMatchObject([{ outcome: 'successor' }]);
+  });
+  it('renews only a claim this worker still holds, and reports a closed row', async () => {
+    await pool.request().query('DELETE dbo.proactive_events');
+    const { id } = await queue.enqueue(event('renewed'), now);
+    const [claimed] = await queue.claim(now, 1, 60_000);
+    const held = new Map([[id, claimed!.claimId!]]);
+    const soon = new Date(now.getTime() + 59_000);
+    const until = new Date(soon.getTime() + 60_000);
+    expect(await queue.renewClaims(soon, 60_000, held)).toEqual(new Map([[id, until]]));
+    // A lost reply can be recovered by the same owner, but expiry is final.
+    const renewed = held;
+    expect(await queue.renewClaims(soon, 60_000, held)).toHaveProperty('size', 1);
+    expect(await queue.renewClaims(until, 60_000, renewed)).toEqual(new Map());
+    await queue.settle([{ id, outcome: 'quiet' }], soon, renewed);
+    expect(await queue.renewClaims(soon, 60_000, renewed)).toEqual(new Map([[id, null]]));
   });
 
   it('lets no unheld write from a read before another replica’s claim release or close that claim', async () => {

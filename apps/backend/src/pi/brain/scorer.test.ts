@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { highestFoundryTokenCosts, settlementCeiling } from '../../core/usage-pricing.js';
 import { scorerAnswerTokens, scorerWorstCaseDkk } from '../../proactive/events/priority/model-scorer.js';
 import type { ScoreInput } from '../../proactive/events/priority/types.js';
 import type { PiBrainSelection } from '../gateway.js';
@@ -26,6 +27,21 @@ function setup(fetcher: (url: string, init: RequestInit) => Promise<Response>, o
 }
 
 describe('the background priority call', () => {
+  it('pins the deployment, effort and exact serialized request through the reservation', async () => {
+    let selection: PiBrainSelection = { model: 'luna', underlyingModel: 'gpt-6-luna', effort: 'low' };
+    const fetcher = vi.fn<typeof fetch>(async () => reply(ranking));
+    const scorer = createPiPriorityScorer({ projectEndpoint: project, selection: () => selection, getToken: async () => 'token', fetcher });
+    const prepared = scorer.prepare!({ context: '字'.repeat(10), inputs });
+    selection = { ...background, effort: 'high' };
+    const answer = await prepared.score(new AbortController().signal);
+    const body = String(fetcher.mock.calls[0]![1]?.body);
+    const output = scorerAnswerTokens(2) + 2_048;
+    expect(JSON.parse(body)).toMatchObject({ model: 'luna', max_output_tokens: output, reasoning: { effort: 'low' } });
+    const fallback = highestFoundryTokenCosts(Buffer.byteLength(body) + 256, output);
+    expect(prepared.amount).toBe(settlementCeiling(fallback.inputDkk + fallback.outputDkk));
+    expect(answer).toMatchObject({ failure: 'invalid', usage: { pricingUnverified: true } });
+  });
+
   it('ranks on PI\'s own deployment with room for its reasoning, and records usage under the underlying model', async () => {
     const { score, scorer, fetch } = setup(async () => reply(ranking));
     await expect(score()).resolves.toEqual({
@@ -68,6 +84,12 @@ describe('the background priority call', () => {
     }
     await score();
     expect(scorer.consecutiveFailures()).toBe(0);
+  });
+
+  it('records another model\'s answer under its own name, unpriced', async () => {
+    await expect(setup(async () => reply(ranking, { model: 'gpt-6-luna' })).score()).resolves.toMatchObject({
+      failure: 'invalid', usage: { model: 'gpt-6-luna', pricingUnverified: true, inputTokens: 900, outputTokens: 60 },
+    });
   });
 
   it('charges a request that may have been billed, and not one that never left or was rejected', async () => {

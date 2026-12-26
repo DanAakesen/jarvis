@@ -208,6 +208,21 @@ it('runs the model once when two replicas race, and charges a reclaimed lease ex
   expect(await lease.home()).toBeCloseTo(0.05, 4);
 });
 
+it.each([[0.882924, false], [0.8829, true], [0.882901, false]] as const)(
+  'uses the stored four-place quote for Home status, preflight and admission with %s already spent', async (spent, allowed) => {
+    const f = await fixture();
+    const now = new Date('2026-12-19T05:30:00Z');
+    await f.proactive.settings.patch({ monthlyBudgetDkk: 1 });
+    await f.proactive.spend.record({ runId: randomUUID(), month: '2026-12', estimatedDkk: spent, inputTokens: 1, outputTokens: 1, createdAt: now });
+    f.model.quote.mockResolvedValue({ worstCaseDkk: 0.1170758 });
+    const generator = f.generator();
+    expect(await generator.admission(now)).toBe(allowed ? 'ok' : 'budget');
+    expect((await generator.status(signal)).run === 'budget').toBe(!allowed);
+    const claim = await f.spendStore.claim({ runId: randomUUID(), trigger: 'never', basis: 'a', now, worstCaseDkk: 0.1170758 }, signal);
+    expect(claim.ok).toBe(allowed);
+    expect((await f.backend.peek('2026-12', signal)).run.reservedDkk).toBe(allowed ? 0.1171 : 0);
+  });
+
 it('enforces the pause, a zero ceiling, the Home ceiling and the shared cap before any model call', async () => {
   const f = await fixture();
   const generator = f.generator();

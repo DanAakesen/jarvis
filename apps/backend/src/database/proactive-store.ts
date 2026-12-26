@@ -1,3 +1,5 @@
+import { standaloneSpend } from './pi-spend.js';
+import { fencePiCommit, fencedPiStatement } from './pi-worker.js';
 import { storedFeeds, updateFeeds } from '../proactive/source-priority.js';
 import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
@@ -23,7 +25,7 @@ import {
   type ProactiveStore,
 } from '../proactive/store.js';
 import {
-  findingCategories, RELEASED_RUN_REASON, sourceIds, type FindingCategory, type Item, type ProactiveSettings,
+  findingCategories, RELEASED_RUN_REASON, RUN_LEASE_MS, sourceIds, type FindingCategory, type Item, type ProactiveSettings,
   type RunSummary, type SourceId, type SourceStatus, type SuggestionScope,
 } from '../proactive/types.js';
 import { findingAllowed, itemAllowed } from '../proactive/policy.js';
@@ -168,7 +170,7 @@ function mapRun(row: RunRow): RunSummary {
     trigger: row.trigger,
     slot: row.slot_key,
     status: row.status,
-    reason: row.reason,
+    reason: row.status === 'running' ? null : row.reason,
     startedAt: iso(row.started_at)!,
     finishedAt: iso(row.finished_at),
     findingCount: row.finding_count,
@@ -248,10 +250,10 @@ export async function readDayTotals(request: sql.Request, owner: string, month: 
     .input('month', sql.Char(7), month)
     .input('dayStart', sql.DateTime2, dayStart)
     .query<{ before_day: number | null; day: number | null; reported: number | null }>(`SELECT
-        SUM(CASE WHEN s.created_at < @dayStart THEN COALESCE(b.actual_dkk, s.estimated_dkk) END) AS before_day,
-        SUM(CASE WHEN s.created_at >= @dayStart AND s.kind IN ('turn', 'scoring') THEN COALESCE(b.actual_dkk, s.estimated_dkk) END) AS day,
+        SUM(CASE WHEN s.created_at < @dayStart THEN COALESCE(b.actual_dkk, s.cap_charge_dkk, s.estimated_dkk) END) AS before_day,
+        SUM(CASE WHEN s.created_at >= @dayStart AND s.kind IN ('turn', 'scoring') THEN COALESCE(b.actual_dkk, s.cap_charge_dkk, s.estimated_dkk) END) AS day,
         SUM(CASE WHEN s.created_at >= @dayStart AND s.kind IN ('turn', 'scoring') THEN s.estimated_dkk END) AS reported
-      FROM dbo.proactive_spend s
+      FROM dbo.pi_budget_spend s WITH (HOLDLOCK)
       LEFT JOIN dbo.proactive_event_batches b ON b.owner_object_id = s.owner_object_id AND b.id = s.run_id
       WHERE s.owner_object_id = @owner AND s.month_key = @month;`);
   const day = Number(recordset[0]?.day ?? 0);
@@ -314,6 +316,7 @@ export function feedbackGuardSql(request: sql.Request, expected: FeedbackGuard):
 
 export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: string, announceChat?: () => void): ProactiveStore {
   const owner = ownerObjectId.toLowerCase();
+  const { reserveSpend, releaseSpend, recoverSpend, settle, rehearsalTotals } = standaloneSpend(pool, owner);
   const defaults = defaultProactiveSettings();
   const preferenceListeners = new Set<() => void>();
   const readSettings = async (): Promise<ProactiveSettings> => {
@@ -710,6 +713,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
                   AND state <> N'dismissed' AND ${datedKey};`);
           }
           check();
+          await fencePiCommit(transaction, owner);
           await transaction.commit();
           if (newMessage) {
             try { announceChat?.(); } catch { /* History retains the committed reminder on reconnect. */ }
@@ -747,7 +751,36 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
       },
     },
     runs: {
-      async claim({ trigger, slot, now }) {
+      async acquireWorker(token) {
+        const { rowsAffected } = await pool.request()
+          .input('owner', sql.UniqueIdentifier, owner).input('token', sql.UniqueIdentifier, token)
+          .input('duration', sql.Int, RUN_LEASE_MS)
+          .query(`MERGE dbo.pi_worker WITH (HOLDLOCK) AS w
+            USING (SELECT @owner AS owner_object_id) AS incoming ON w.owner_object_id = incoming.owner_object_id
+            WHEN MATCHED AND w.lease_until <= SYSUTCDATETIME() THEN
+              UPDATE SET token = @token, lease_until = DATEADD(millisecond, @duration, SYSUTCDATETIME())
+            WHEN NOT MATCHED THEN INSERT (owner_object_id, token, lease_until)
+              VALUES (@owner, @token, DATEADD(millisecond, @duration, SYSUTCDATETIME()));`);
+        return rowsAffected[0] === 1;
+      },
+      async renewWorker(token) {
+        const { rowsAffected } = await pool.request()
+          .input('owner', sql.UniqueIdentifier, owner).input('token', sql.UniqueIdentifier, token)
+          .input('duration', sql.Int, RUN_LEASE_MS)
+          .query(`UPDATE dbo.pi_worker SET lease_until = DATEADD(millisecond, @duration, SYSUTCDATETIME())
+            WHERE owner_object_id = @owner AND token = @token AND lease_until > SYSUTCDATETIME();`);
+        return rowsAffected[0] === 1;
+      },
+      async releaseWorker(token) {
+        await pool.request().input('owner', sql.UniqueIdentifier, owner).input('token', sql.UniqueIdentifier, token)
+          .query('DELETE dbo.pi_worker WHERE owner_object_id = @owner AND token = @token;');
+      },
+      async workerBusy() {
+        const { recordset } = await pool.request().input('owner', sql.UniqueIdentifier, owner)
+          .query('SELECT 1 AS busy FROM dbo.pi_worker WHERE owner_object_id = @owner AND lease_until > SYSUTCDATETIME();');
+        return recordset.length > 0;
+      },
+      async claim({ trigger, slot, now, preparing = false }) {
         const transaction = new sql.Transaction(pool);
         await transaction.begin();
         try {
@@ -756,22 +789,27 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             .input('owner', sql.UniqueIdentifier, owner)
             .input('slot', sql.NVarChar(16), slot)
             .input('slotAlt', sql.NVarChar(16), slotAlt)
+            .input('phase', sql.NVarChar(64), preparing && slot ? 'preparing' : null)
             .input('trigger', sql.NVarChar(16), trigger)
             .input('id', sql.UniqueIdentifier, randomUUID())
             .input('now', sql.DateTime2, now)
             .input('dayStart', sql.DateTime2, copenhagenDayStart(now))
-            .input('lease', sql.DateTime2, new Date(now.getTime() + 10 * 60_000))
+            .input('lease', sql.DateTime2, new Date(now.getTime() + RUN_LEASE_MS))
             .input('released', sql.NVarChar(64), RELEASED_RUN_REASON);
           const { recordset } = await request.query<RunRow>(`DECLARE @lockResult int;
             DECLARE @lockResource nvarchar(255) = CONCAT(N'jarvis.proactive.runs:', LOWER(CONVERT(nvarchar(36), @owner)));
             EXEC @lockResult = sys.sp_getapplock @Resource = @lockResource, @LockMode = 'Exclusive',
               @LockOwner = 'Transaction', @LockTimeout = 10000;
             IF @lockResult < 0 THROW 51001, 'Could not acquire proactive run claim lock', 1;
+            DECLARE @expired TABLE (slot_key nvarchar(16), reason nvarchar(64));
             UPDATE dbo.proactive_runs WITH (UPDLOCK, HOLDLOCK)
-              SET status = N'failed', reason = N'lease_lost', finished_at = @now,
+              SET status = IIF(reason = N'preparing', N'skipped', N'failed'),
+                reason = IIF(reason = N'preparing', @released, N'lease_lost'), finished_at = @now,
                 claim_generation = claim_generation + 1
+              OUTPUT inserted.slot_key, inserted.reason INTO @expired
               WHERE owner_object_id = @owner AND status = N'running' AND lease_until <= @now;
-            IF EXISTS (SELECT 1 FROM dbo.proactive_runs WITH (UPDLOCK, HOLDLOCK)
+            IF EXISTS (SELECT 1 FROM @expired WHERE reason = @released AND slot_key = @slot)
+              OR EXISTS (SELECT 1 FROM dbo.proactive_runs WITH (UPDLOCK, HOLDLOCK)
               WHERE owner_object_id = @owner AND status = N'running' AND lease_until > @now)
               SELECT CAST(NULL AS uniqueidentifier) AS id, CAST(NULL AS nvarchar(16)) AS [trigger],
                 CAST(NULL AS nvarchar(16)) AS slot_key, CAST(NULL AS nvarchar(16)) AS status,
@@ -789,7 +827,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             -- Only released rows are left for this slot: write one again, because a slot has one row for good.
             ELSE IF @slot IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.proactive_runs WITH (UPDLOCK, HOLDLOCK)
               WHERE owner_object_id = @owner AND (slot_key = @slot OR (@slotAlt IS NOT NULL AND slot_key = @slotAlt)))
-              UPDATE TOP (1) dbo.proactive_runs SET [trigger] = @trigger, status = N'running', reason = NULL,
+              UPDATE TOP (1) dbo.proactive_runs SET [trigger] = @trigger, status = N'running', reason = @phase,
                 started_at = @now, finished_at = NULL, finding_count = 0, lease_until = @lease,
                 claim_generation = claim_generation + 1
               OUTPUT inserted.id, inserted.[trigger], inserted.slot_key, inserted.status, inserted.reason,
@@ -809,10 +847,10 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
                 CAST(NULL AS bigint) AS claim_generation;
             ELSE
               INSERT dbo.proactive_runs
-                (id, owner_object_id, [trigger], slot_key, status, started_at, finding_count, lease_until, claim_generation)
+                (id, owner_object_id, [trigger], slot_key, status, reason, started_at, finding_count, lease_until, claim_generation)
               OUTPUT inserted.id, inserted.[trigger], inserted.slot_key, inserted.status, inserted.reason,
                 inserted.started_at, inserted.finished_at, inserted.finding_count, inserted.claim_generation
-              VALUES (@id, @owner, @trigger, @slot, N'running', @now, 0, @lease, 1);`);
+              VALUES (@id, @owner, @trigger, @slot, N'running', @phase, @now, 0, @lease, 1);`);
           await transaction.commit();
           const row = recordset[0];
           return row?.id ? { run: mapRun(row), generation: Number(row.claim_generation) } : null;
@@ -821,19 +859,42 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           throw error;
         }
       },
+      async beginWake(id, generation, now) {
+        const { rowsAffected } = await pool.request()
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('id', sql.UniqueIdentifier, id)
+          .input('generation', sql.BigInt, generation)
+          .input('now', sql.DateTime2, now)
+          .query(`UPDATE dbo.proactive_runs SET reason = NULL
+            WHERE owner_object_id = @owner AND id = @id AND status = N'running' AND claim_generation = @generation
+              AND lease_until > @now;`);
+        return rowsAffected[0] === 1;
+      },
+      async ownsRun(id, generation, now) {
+        const { recordset } = await pool.request()
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('id', sql.UniqueIdentifier, id)
+          .input('generation', sql.BigInt, generation)
+          .input('now', sql.DateTime2, now)
+          .query(`SELECT 1 AS held FROM dbo.proactive_runs
+            WHERE owner_object_id = @owner AND id = @id AND status = N'running' AND claim_generation = @generation
+              AND lease_until > @now;`);
+        return recordset.length === 1;
+      },
       async heartbeat(id, generation, now) {
         const { rowsAffected } = await pool.request()
           .input('owner', sql.UniqueIdentifier, owner)
           .input('id', sql.UniqueIdentifier, id)
           .input('generation', sql.BigInt, generation)
           .input('now', sql.DateTime2, now)
-          .input('lease', sql.DateTime2, new Date(now.getTime() + 10 * 60_000))
+          .input('lease', sql.DateTime2, new Date(now.getTime() + RUN_LEASE_MS))
           .query(`UPDATE dbo.proactive_runs SET lease_until = @lease
-            WHERE owner_object_id = @owner AND id = @id AND status = N'running' AND claim_generation = @generation;`);
+            WHERE owner_object_id = @owner AND id = @id AND status = N'running' AND claim_generation = @generation
+              AND lease_until > @now;`);
         return (rowsAffected[0] ?? 0) === 1;
       },
-      async finish(id, generation, status, reason, findingCount, finishedAt) {
-        const { rowsAffected } = await pool.request()
+      async finish(id, generation, status, reason, findingCount, finishedAt, freeReclaimed = false, review = false) {
+        const request = pool.request()
           .input('owner', sql.UniqueIdentifier, owner)
           .input('id', sql.UniqueIdentifier, id)
           .input('generation', sql.BigInt, generation)
@@ -841,10 +902,38 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           .input('reason', sql.NVarChar(64), reason)
           .input('findingCount', sql.Int, findingCount)
           .input('finishedAt', sql.DateTime2, finishedAt)
-          .query(`UPDATE dbo.proactive_runs SET status = @status, reason = @reason,
-            finding_count = @findingCount, finished_at = @finishedAt
-            WHERE owner_object_id = @owner AND id = @id AND status = N'running' AND claim_generation = @generation;`);
-        return (rowsAffected[0] ?? 0) === 1;
+          .input('free', sql.Bit, freeReclaimed && status === 'skipped' && reason === RELEASED_RUN_REASON)
+          .input('review', sql.Bit, review && status === 'done');
+        const statement = `UPDATE dbo.proactive_runs SET
+              inbox_review_deferrals = CASE WHEN @review = 1 AND lease_until > @finishedAt THEN 0 END,
+              status = CASE WHEN @status = N'done' AND lease_until <= @finishedAt THEN N'failed' ELSE @status END,
+              reason = CASE WHEN @status = N'done' AND lease_until <= @finishedAt THEN N'claim_lost' ELSE @reason END,
+              finding_count = @findingCount, finished_at = @finishedAt
+            OUTPUT inserted.status
+            WHERE owner_object_id = @owner AND id = @id AND ((status = N'running' AND claim_generation = @generation)
+              OR (@free = 1 AND status = N'failed' AND reason IN (N'lease_lost', N'interrupted_by_restart')
+                AND claim_generation = @generation + 1));`;
+        const { recordset } = await request.query<{ status: string }>(review ? fencedPiStatement(request, statement, owner) : statement);
+        return recordset[0]?.status === status;
+      },
+      async takeReview(token, runId) {
+        const request = pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.UniqueIdentifier, runId ?? null)
+          .input('token', sql.UniqueIdentifier, token);
+        const result = await request.query<{ runId: string; trigger: RunSummary['trigger'] }>(fencedPiStatement(request, `
+          ;WITH pending AS (SELECT TOP (1) * FROM dbo.proactive_runs WITH (UPDLOCK, HOLDLOCK)
+            WHERE owner_object_id = @owner AND status = 'done' AND inbox_review_deferrals < 3
+              AND (inbox_review_claim IS NULL OR inbox_review_claim = @token) AND (@run IS NULL OR id = @run)
+            ORDER BY CASE WHEN inbox_review_claim = @token THEN 0 ELSE 1 END, inbox_review_deferrals, finished_at, id)
+          UPDATE pending SET inbox_review_claim = @token
+          OUTPUT LOWER(CONVERT(char(36), inserted.id)) AS runId, inserted.[trigger];`, owner));
+        return result.recordset[0];
+      },
+      async finishReview(token, runId, deferred) {
+        const request = pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.UniqueIdentifier, runId)
+          .input('token', sql.UniqueIdentifier, token).input('deferred', sql.Bit, deferred);
+        await request.query(fencedPiStatement(request, `UPDATE dbo.proactive_runs SET inbox_review_claim = NULL,
+            inbox_review_deferrals = CASE WHEN @deferred = 1 THEN inbox_review_deferrals + 1 END
+          WHERE owner_object_id = @owner AND id = @run AND inbox_review_claim = @token;`, owner));
       },
       async latest() {
         const { recordset } = await databaseReadRequest(pool)
@@ -888,7 +977,9 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
         const { rowsAffected } = await pool.request()
           .input('owner', sql.UniqueIdentifier, owner)
           .input('now', sql.DateTime2, now)
-          .query(`UPDATE dbo.proactive_runs SET status = N'failed', reason = N'interrupted_by_restart',
+          .input('released', sql.NVarChar(64), RELEASED_RUN_REASON)
+          .query(`UPDATE dbo.proactive_runs SET status = IIF(reason = N'preparing', N'skipped', N'failed'),
+            reason = IIF(reason = N'preparing', @released, N'interrupted_by_restart'),
             finished_at = @now, claim_generation = claim_generation + 1
             WHERE owner_object_id = @owner AND status = N'running' AND lease_until <= @now;`);
         return rowsAffected[0] ?? 0;
@@ -952,7 +1043,9 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
       },
     },
     spend: {
+      reserveSpend, releaseSpend, recoverSpend, rehearsalTotals,
       async record(input) {
+        if ((input.kind === 'rehearsal' || input.kind === 'scoring' || (input.kind === 'turn' && !input.wake)) && await settle(input)) return;
         const transaction = new sql.Transaction(pool);
         try {
           await transaction.begin();
@@ -961,10 +1054,16 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             .input('owner', sql.UniqueIdentifier, owner)
             .input('run', sql.UniqueIdentifier, input.runId)
             .input('month', sql.Char(7), input.month)
+            .input('judgmentCached', sql.Int, input.judgmentCache?.cachedTokens ?? null)
+            .input('judgmentWrites', sql.Int, input.judgmentCache?.cacheWriteTokens ?? null)
+            .input('cached', sql.Int, input.cache?.cachedTokens ?? null)
+            .input('cacheWrites', sql.Int, input.cache?.cacheWriteTokens ?? null)
+            .input('estimatedInput', sql.Bit, input.estimatedInput ?? (input.cache ? false : null))
             .input('inputTokens', sql.Int, input.inputTokens)
             .input('outputTokens', sql.Int, input.outputTokens)
             .input('estimated', sql.Decimal(9, 4), input.estimatedDkk)
-            .input('capCharge', sql.Decimal(9, 4), input.capAccountedDkk ?? input.estimatedDkk)
+            .input('capCharge', sql.Decimal(12, 6), input.capAccountedDkk ?? input.estimatedDkk)
+            .input('capOverride', sql.Decimal(12, 6), input.capAccountedDkk !== input.estimatedDkk ? input.capAccountedDkk ?? null : null)
             .input('createdAt', sql.DateTime2, input.createdAt)
             .input('kind', sql.VarChar(16), input.kind ?? 'turn')
             .input('wake', sql.NVarChar(sql.MAX), input.wake ? JSON.stringify(input.wake) : null)
@@ -991,8 +1090,10 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
                 SELECT 1 FROM dbo.proactive_spend WHERE owner_object_id = @owner AND run_id = @run
               )
                 INSERT dbo.proactive_spend (
-                  id, owner_object_id, run_id, month_key, input_tokens, output_tokens, estimated_dkk, created_at, kind
-                ) VALUES (@id, @owner, @run, @month, @inputTokens, @outputTokens, @estimated, @createdAt, @kind);
+                  id, owner_object_id, run_id, month_key, input_tokens, output_tokens, estimated_dkk, created_at, kind,
+                  cached_tokens, cache_write_tokens, estimated_input, cap_charge_dkk, judgment_cached_tokens, judgment_cache_write_tokens
+                ) VALUES (@id, @owner, @run, @month, @inputTokens, @outputTokens, @estimated, @createdAt, @kind,
+                  @cached, @cacheWrites, @estimatedInput, @capOverride, @judgmentCached, @judgmentWrites);
               SELECT id FROM dbo.proactive_event_batches WITH (UPDLOCK, HOLDLOCK)
                 WHERE owner_object_id = @owner AND id = @run;
 
@@ -1013,10 +1114,10 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           .input('owner', sql.UniqueIdentifier, owner)
           .input('month', sql.Char(7), month)
           .query<{ total: number | null }>(view === 'reported'
-            ? `SELECT SUM(estimated_dkk) AS total FROM dbo.proactive_spend
+            ? `SELECT SUM(estimated_dkk) AS total FROM dbo.pi_budget_spend WITH (HOLDLOCK)
                 WHERE owner_object_id = @owner AND month_key = @month
                   AND NOT (kind = 'home' AND input_tokens = 0 AND output_tokens = 0);`
-            : `SELECT SUM(COALESCE(b.actual_dkk, s.estimated_dkk)) AS total FROM dbo.proactive_spend s
+            : `SELECT SUM(COALESCE(b.actual_dkk, s.cap_charge_dkk, s.estimated_dkk)) AS total FROM dbo.pi_budget_spend s WITH (HOLDLOCK)
                 LEFT JOIN dbo.proactive_event_batches b ON b.owner_object_id = s.owner_object_id AND b.id = s.run_id
                 WHERE s.owner_object_id = @owner AND s.month_key = @month;`);
         return recordset[0]?.total ?? 0;
@@ -1026,7 +1127,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           .input('owner', sql.UniqueIdentifier, owner)
           .input('month', sql.Char(7), month)
           .input('kind', sql.VarChar(16), kind)
-          .query<{ total: number | null }>(`SELECT SUM(estimated_dkk) AS total FROM dbo.proactive_spend
+          .query<{ total: number | null }>(`SELECT SUM(estimated_dkk) AS total FROM dbo.pi_budget_spend WITH (HOLDLOCK)
             WHERE owner_object_id = @owner AND month_key = @month AND kind = @kind;`);
         return recordset[0]?.total ?? 0;
       },

@@ -157,7 +157,13 @@ export function createWatchTools(options: {
             if (!run || !watches.picture) throw new ToolRefusal('Use eventIds only in their wake.');
             return { changes: await watches.picture.readChanges(input.eventIds, run, signal) };
           }
-          return { watches: await watches.list(signal), ...await watches.picture?.list(signal) };
+          const excluded = wake(request)?.brain?.excludedWatches;
+          const listed = await watches.list(signal);
+          const picture = await watches.picture?.list(signal);
+          return {
+            watches: listed.filter(w => !excluded?.has(w.name)),
+            ...(picture ? { ...picture, derived: picture.derived.filter(f => !excluded?.has(f.id)) } : {}),
+          };
         } catch (error) { return translate(error); }
       },
     },
@@ -246,6 +252,7 @@ export function createWatchTools(options: {
         const grant = wake(request);
         if (!grant?.brain) throw new ToolRefusal('Only a background wake records a look. Nothing was done.');
         if (!isRecord(input) || typeof input.name !== 'string' || typeof input.result !== 'string') throw new ToolRefusal('The look is invalid. Nothing was recorded.');
+        if (grant.brain.excludedWatches?.has(input.name)) throw new ToolRefusal('This occurrence is being reconciled.');
         const nextLook = parseLook(input.nextLook, 'nextLook');
         try {
           if (input.derive !== undefined && watches.picture)

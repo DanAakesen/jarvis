@@ -1,3 +1,4 @@
+import { currentPiWorker, piWorker } from '../proactive/worker-context.js';
 import { randomBytes } from 'node:crypto';
 import { calendarDiscovery, type CalendarDiscovery } from '../proactive/sources/calendar-reader.js';
 import type { RemoteMcpStatus } from './remote-mcp.js';
@@ -26,11 +27,18 @@ export interface PiBrainRun {
   readonly startJob?: ReturnType<typeof import('./brain/job.js').jobQueue> | undefined;
   /** False once the wake no longer holds its claimed work: it then starts no effect and publishes nothing. */
   readonly holdsLease?: (() => Promise<boolean>) | undefined;
+  /**
+   * What this wake judges: claimed row ids and stable hashes of their source versions and due watches (`actionSources`).
+   * An action records them, so a later wake judging the same thing does not repeat it.
+   */
+  readonly sources?: readonly string[];
   readonly reviewWatches?: boolean;
+  readonly excludedWatches?: ReadonlySet<string> | undefined;
   readonly mailContext?: boolean;
   taskConflicts?: Map<string, { source: string; complete: () => Promise<string> }>;
   reconciledHandles?: Set<string>;
   readonly watchChanges?: readonly import('../proactive/events/types.js').QueuedEvent[];
+  readonly changes?: ReadonlyMap<string, import('../proactive/events/types.js').QueuedEvent>;
   basis?: Map<string, import('./watch/picture.js').Basis>;
   readChanges?: Map<string, string>;
   stoppedChanges?: Set<string>;
@@ -38,6 +46,19 @@ export interface PiBrainRun {
   incomplete?: Set<string>;
   reported?: Set<string>;
   previouslyTold?: Set<string>;
+  /** A cited change omitted from a rebuilt message still needs assessment. */
+  pendingFindings?: Set<string>;
+  /** A delivered receipt no longer needs sending, but still constrains later reports. */
+  mixedActions?: boolean;
+  /** Reassessment of these versions is still constrained by earlier action results. */
+  mixedFindings?: Set<string>;
+  /** As `mixedFindings`, for a single earlier action that failed or could not be confirmed. */
+  unsettledFindings?: Set<string>;
+  workKeys?: ReadonlyMap<string, string>;
+  work?: import('./brain/work.js').WakeProgress;
+  markNotified?: import('./brain/work.js').WakeWorkStore['notified'];
+  recovered?: Map<string, import('./brain/work.js').WorkReference[]>;
+  reconciliationRequired?: Set<string>;
   uncertain?: Set<string>;
   derived?: Set<string>;
   readonly runId: string;
@@ -290,6 +311,15 @@ export function noteRequest(grant: PiTurnGrant, identity: string | undefined, as
   return grant.identities.reused ? 'id_reused' : 'on';
 }
 
+// Hosted MCP arrives on a different async chain. Keep the originating authority off the
+// serializable grant and bind every await (including a retry) to that same worker.
+const wakeWorkers = new WeakMap<PiTurnGrant, NonNullable<ReturnType<typeof currentPiWorker>>>();
+
+export function withGrantWorker<T>(grant: PiTurnGrant | undefined, dispatch: () => T): T {
+  const worker = grant && wakeWorkers.get(grant);
+  return worker ? piWorker.run(worker, dispatch) : piWorker.exit(dispatch);
+}
+
 export function createPiTurnRegistry(): PiTurnRegistry {
   const grants = new Map<string, PiTurnGrant>();
   return {
@@ -303,6 +333,11 @@ export function createPiTurnRegistry(): PiTurnRegistry {
         actions: { count: 0 }, actionRuns: [], remoteTools: new Map(), identities: { asked: new Map(), reused: false },
         pushes: { count: 0 }, requests: { count: 0, completed: 0 },
       };
+      const worker = input.brain && currentPiWorker();
+      if (worker) {
+        if (worker.owner.toLowerCase() !== grant.ownerObjectId.toLowerCase()) throw new Error('PI worker owner mismatch');
+        wakeWorkers.set(grant, worker);
+      }
       grants.set(turn, grant);
       return grant;
     },

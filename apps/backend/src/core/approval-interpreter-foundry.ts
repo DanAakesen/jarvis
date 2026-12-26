@@ -1,5 +1,6 @@
-import { inputCache } from './usage-pricing.js';
+import { inputCache, jsonReservationDkk, servedModelName, settlementCeiling } from './usage-pricing.js';
 import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ModelCatalogue } from '@jarvis/contracts';
 import type { ApprovalModelPort, ApprovalModelPrompt } from './approval-interpreter.js';
 import { isRoleModelSupported } from './model-catalog.js';
@@ -30,6 +31,10 @@ export interface ApprovalModelSelection {
   readonly model: string;
   readonly reasoningEffort: string;
   readonly maxCompletionTokens: number;
+  /** The priced model behind `model`, recorded with the usage so a deployment name never loses its price. */
+  readonly pricingModel?: string;
+  /** Whether a reply came from the chosen model. A reply from another model is billed, recorded and never used. */
+  readonly servedBy?: (model: unknown) => boolean;
 }
 
 export const foundryJsonCompletionFailureReasons = [
@@ -41,6 +46,7 @@ export const foundryJsonCompletionFailureReasons = [
   'redirected',
   'invalid_response',
   'missing_usage',
+  'served_model_mismatch',
   'invalid_choice',
 ] as const;
 
@@ -134,11 +140,17 @@ function safeStatusCode(value: number): number | undefined {
   return Number.isInteger(value) && value >= 100 && value <= 599 ? value : undefined;
 }
 
+/** A scoped background caller can reserve each billable request. Other JSON callers share no state with it. */
+export const jsonCallAdmission = new AsyncLocalStorage<(eventId: string, amount: number) => Promise<{
+  release(): Promise<void>;
+  settle(usage: FoundryModelUsage): Promise<void>;
+} | undefined>>();
+
 /**
  * One tool-free, bounded chat completion. It returns the model's text only: the interpreter validates the verdict, so a
- * model that ignores its instructions, refuses, is cut off or is filtered can only ever produce 'neither'. Usage is
- * recorded under the chat role before the output is judged, so a billed but rejected call is still accounted for.
- * No message text, proposal text or token reaches a log or an error.
+ * model that ignores its instructions, refuses, is cut off or is filtered, or a reply from a model other than the chosen
+ * one, can only ever produce 'neither'. Usage is recorded under the chat role before the output is judged, so a billed but
+ * rejected call is still accounted for. No message text, proposal text or token reaches a log or an error.
  */
 export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions): ApprovalModelPort {
   const fetcher = options.fetcher ?? fetch;
@@ -162,13 +174,19 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
   };
   return async (prompt, signal) => {
     signal.throwIfAborted();
-    const selected = await options.selectModel(signal);
-    if (!selected) {
+    const selection = await options.selectModel(signal);
+    if (!selection) {
       reportFailure('model_unavailable');
       return undefined;
     }
     signal.throwIfAborted();
-    if (selected.model.length > MAX_APPROVAL_MODEL_NAME_CHARS || selected.reasoningEffort.length > 16) {
+    const admit = jsonCallAdmission.getStore();
+    // Legacy Inbox selections can omit the limit. Pin the same explicit limit
+    // as the current Inbox composition before serializing or pricing anything.
+    const selected = admit && selection.maxCompletionTokens === undefined
+      ? { ...selection, maxCompletionTokens: 4096 } : selection;
+    if (selected.model.length > MAX_APPROVAL_MODEL_NAME_CHARS || selected.reasoningEffort.length > 16 ||
+        (admit && (!Number.isSafeInteger(selected.maxCompletionTokens) || selected.maxCompletionTokens <= 0))) {
       reportFailure('invalid_model_selection');
       return undefined;
     }
@@ -184,6 +202,16 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
       return undefined;
     }
 
+    // Reserve at the actual transport boundary, including every call within a review.
+    const eventId = randomUUID();
+    const hold = admit && await admit(eventId,
+      settlementCeiling(jsonReservationDkk(selected.pricingModel ?? selected.model, body, selected.maxCompletionTokens, !!selected.servedBy)));
+    if (admit && !hold) return undefined;
+    if (signal.aborted) {
+      await hold?.release();
+      signal.throwIfAborted();
+    }
+    // A lost response or missing usage cannot prove the request was free.
     const response = await fetcher(options.endpoint, {
       method: 'POST',
       redirect: 'error',
@@ -193,6 +221,7 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
     });
     if (!response.ok || response.redirected) {
       await response.body?.cancel().catch(() => undefined);
+      if (response.status >= 400 && response.status < 500 && response.status !== 408) await hold?.release();
       reportFailure(response.redirected ? 'redirected' : 'http_error', {
         statusCode: response.status,
         model: selected.model,
@@ -213,16 +242,24 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
       reportFailure('missing_usage', { model: selected.model });
       return undefined;
     }
-    await options.recordUsage({
+    const otherModelAnswered = selected.servedBy ? !selected.servedBy(result.model) : false;
+    const usage: FoundryModelUsage = {
       role: 'chat',
-      model: selected.model,
+      ...(otherModelAnswered ? { model: servedModelName(result.model, selected.model), pricingUnverified: true }
+        : { model: selected.pricingModel ?? selected.model }),
       ...inputCache(tokens.prompt_tokens_details, tokens.prompt_tokens),
       inputTokens: tokens.prompt_tokens,
       outputTokens: tokens.completion_tokens,
-      eventId: randomUUID(),
-    });
+      eventId,
+    };
+    await hold?.settle(usage);
+    await options.recordUsage(usage);
     signal.throwIfAborted();
 
+    if (otherModelAnswered) {
+      reportFailure('served_model_mismatch', { model: selected.model });
+      return undefined;
+    }
     if (!Array.isArray(result.choices) || result.choices.length !== 1) {
       reportFailure('invalid_choice', { model: selected.model });
       return undefined;

@@ -1486,6 +1486,33 @@ describe('two processes on one store: a restart never takes a run another revisi
     expect(await store.runs.markInterruptedOnStartup(minutes(10))).toBe(1);
     expect(await store.runs.latest()).toMatchObject({ id: claim.run.id, status: 'failed', reason: 'interrupted_by_restart' });
   });
+
+  it('renews a live run lease but never revives an expired one', async () => {
+    const store = createMemoryProactiveStore(OWNER);
+    const claim = (await store.runs.claim({ trigger: 'manual', slot: null, now: SLOT_TIME }))!;
+    expect(await store.runs.heartbeat(claim.run.id, claim.generation, minutes(9))).toBe(true);
+    expect(await store.runs.heartbeat(claim.run.id, claim.generation, minutes(19))).toBe(false);
+    expect(await store.runs.running(minutes(19))).toBeNull();
+    // Too late to be done: the row says why instead.
+    expect(await store.runs.finish(claim.run.id, claim.generation, 'done', null, 0, minutes(19))).toBe(false);
+    expect(await store.runs.latest()).toMatchObject({ status: 'failed', reason: 'claim_lost' });
+  });
+
+  it('frees a slot reclaimed as abandoned only for the holder that did nothing', async () => {
+    const store = createMemoryProactiveStore(OWNER);
+    const first = (await store.runs.claim({ trigger: 'scheduled', slot: '2026-11-15T07:00', now: SLOT_TIME }))!;
+    expect(await store.runs.markInterruptedOnStartup(minutes(10))).toBe(1);
+    const release = (freeReclaimed?: boolean) =>
+      store.runs.finish(first.run.id, first.generation, 'skipped', 'route_blocked', 0, minutes(11), freeReclaimed);
+    // A late plain release changes nothing.
+    expect(await release()).toBe(false);
+    expect(await store.runs.claim({ trigger: 'catchup', slot: '2026-11-15T07:00', now: minutes(11) })).toBeNull();
+    expect(await release(true)).toBe(true);
+    expect(await store.runs.claim({ trigger: 'catchup', slot: '2026-11-15T07:00', now: minutes(12) }))
+      .toMatchObject({ run: { id: first.run.id, status: 'running' } });
+    // Once the slot is claimed again, the old holder can free nothing.
+    expect(await release(true)).toBe(false);
+  });
 });
 
 describe('a manual check that fails', () => {

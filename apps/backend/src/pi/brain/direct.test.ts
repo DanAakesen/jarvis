@@ -1,3 +1,7 @@
+import { deliveryCovers, workKeys, type WakeWorkStore, type WorkReference } from './work.js';
+import { estimateUsageCost } from '../../proactive/budget.js';
+import { createMemoryProfileReflectionCursorStore } from '../../database/profile-reflection-store.js';
+import { createProactiveNudgeDelivery } from '../../inbox/proactive-hook.js';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -16,19 +20,22 @@ import { createPiActivationService } from '../activation.js';
 import { createPiArea } from '../area.js';
 import { PI_BACKGROUND_MODEL_KEY } from '../background-settings.js';
 import { createPiGateway, type PiBrainSelection, type PiGateway } from '../gateway.js';
+import { conservativeUnverifiedPiCapDkk, verifiedPiWakePreflightDkk, type PiUsage } from '../pricing.js';
 import { createPiRoutes } from '../routes.js';
 import { createMemoryPiSituationStore, createPiSituationService } from '../situation.js';
 import { createMemoryPiStore } from '../store.js';
 import { createPiTurnRegistry } from '../turns.js';
-import { memoryActionReceipts, memoryConversations, memoryVault } from './brain.testkit.js';
+import { memoryActionReceipts, memoryConversations, memoryVault, scriptedGateway } from './brain.testkit.js';
 import { createBrainComms } from './comms.js';
 import { composePiBrain, type PiBrainComposition } from './composition.js';
 import { createDecisionLog } from './decision-log.js';
 import { createDirectBrain, servedSelectedModel } from './direct.js';
 import type { PiDoorFactory } from './door.js';
 import { brainHealth } from './health.js';
-import { BRAIN_ROUTE_KEY, type BrainRoutePin } from './route.js';
-import { MIN_WAKE_GAP_MS, createBrain } from './runner.js';
+import { holdWhileRehearsing } from './rehearsal.js';
+import { BRAIN_ROUTE_KEY, createBrainRouteGate, parseBrainRoute, type BrainRoute, type BrainRoutePin } from './route.js';
+import { MIN_WAKE_GAP_MS, createBrain, type BrainOptions } from './runner.js';
+import { switchBrainRoute } from './transition.js';
 
 // The model is scripted; the gateway, activation, tool door and tool dispatch are the real ones.
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
@@ -58,6 +65,8 @@ const outputs = (body: Body) => body.input.filter((item) => item.type === 'funct
 async function setup(replies: Reply[] = [], options: {
   selection?: PiBrainSelection | undefined; transport?: boolean; fallback?: Reply; token?: () => Promise<string>;
   now?: () => Date; actionReceipts?: PiActionReceiptStore;
+  work?: WakeWorkStore;
+  beforeEffect?: () => void;
   /** Takes the transport and its tool door from the backend composition instead. */
   compose?: (fetcher: typeof fetch, turns: ReturnType<typeof createMemoryPiStore>) => PiBrainComposition;
 } = {}) {
@@ -72,8 +81,8 @@ async function setup(replies: Reply[] = [], options: {
   const probes: JarvisTool[] = ['list_projects', 'create_issue'].map((name) => ({
     name, description: `Probe ${name}. Keyword: probe.`,
     ...(name === 'create_issue' ? { receipt: { intent: () => 'create a probe issue', changed: () => 'I created a probe issue.' } } : {}),
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-    execute: async (_input, request) => { ran.push(`${name}:${String(request.headers['x-jarvis-message-id'])}`); return { ok: true }; },
+    inputSchema: { type: 'object', properties: { title: { type: 'string' } }, additionalProperties: false },
+    execute: async (_input, request) => { options.beforeEffect?.(); ran.push(`${name}:${String(request.headers['x-jarvis-message-id'])}`); return { ok: true }; },
   }));
   const sent: Array<{ url: string; body: Body }> = [];
   const modelFetch = vi.fn(async (url: string, init: RequestInit) => {
@@ -100,6 +109,7 @@ async function setup(replies: Reply[] = [], options: {
   const logs: Array<[string, Record<string, unknown>]> = [];
   const runtime = vi.fn();
   const gateway: PiGateway = createPiGateway({
+    ...(options.work ? { wakeWorkStore: options.work } : {}),
     owner, now, registry, activations: createPiActivationService({ registry, situation }),
     projectEndpoint: project, agentName: 'jarvis-pi', monthlyCapDkk: 20, timeZone: 'Europe/Copenhagen', store,
     context: async () => 'Soul', getToken: async () => 'token', fetcher: chatFetch as unknown as typeof fetch,
@@ -127,6 +137,155 @@ async function setup(replies: Reply[] = [], options: {
   return { gateway, registry, proactive, store, ran, sent, modelFetch, chatFetch, usage, runtime, wake, brainLog };
 }
 
+describe('durable wake identity', () => {
+  const change = (id: string, version: string) => ({
+    id, kind: 'event.created', source: 'calendar', identity: id, dedupeKey: id, summary: 'Review',
+    materialHash: version, attempts: 1, occurredAt: new Date(), receivedAt: new Date(), detail: {},
+  });
+  const issue = (title: string) => call('call_tool', { name: 'create_issue', arguments: { title } });
+  const find = () => answered([call('find_tools', { query: 'probe' })]);
+  function journal() {
+    const rows: WorkReference[] = [];
+    const work: WakeWorkStore = {
+      async read(keys) { return structuredClone(rows.filter(row => keys.includes(row.key))); },
+      async plan(keys, run, _writer, operations) {
+        for (const key of keys) for (const operation of operations) rows.push({ key, run, operation, finished: false });
+      },
+      async delivery() { throw new Error('unexpected delivery'); },
+      async finish() { for (const row of rows) row.finished = true; },
+    };
+    return { rows, work };
+  }
+
+  it('carries mixed receipts only to the same deferred version after notification', async () => {
+    const { rows, work } = journal();
+    const deferred = change(randomUUID(), '1');
+    const fresh = change(randomUUID(), '1');
+    const run = randomUUID();
+    const key = workKeys({ runId: run, changes: [deferred] }).get(deferred.id)!;
+    // Only the confirmed additive call has a journal operation. A second,
+    // unconfirmed move contributes to the run outcome without a replay key.
+    rows.push({ key, run, operation: randomUUID(), receipt: randomUUID(), certainty: 'confirmed',
+      mixedActions: true, notified: true, finished: true });
+    const t = await setup([() => answered([say('Quiet.')]), () => answered([say('Quiet.')])], { work });
+    const retry = await t.wake({ changes: [deferred, fresh] });
+    expect(retry.run.mixedFindings).toEqual(new Set([deferred.id]));
+    const later = await t.wake({ changes: [change(deferred.id, '2')] });
+    expect(later.run.mixedFindings).toBeUndefined();
+  });
+
+  it('recognises only the exact legacy watch occurrence and never overrides a supplied key', () => {
+    const watch = { source: 'notes', origin: 'event' as const, ref: 'watch:Build', label: 'Build',
+      observedAt: '2026-12-01T10:00:00.000Z', verifiedAt: '2026-12-01T10:00:01.000Z', materialHash: null };
+    const keyAt = (observedAt: string) => workKeys({ runId: randomUUID(), dueWatch: true,
+      evidence: [{ ...watch, observedAt }] }).get(watch.ref)!;
+    const key = keyAt(watch.observedAt);
+    const later = keyAt('2026-12-01T11:00:00.000Z');
+    expect(deliveryCovers(key, JSON.stringify([watch]), [])).toBe(true);
+    expect(deliveryCovers(later, JSON.stringify([watch]), [])).toBe(false);
+    for (const change of [{ ref: 'watch:build' }, { origin: 'direct' }, { workKey: later },
+      { observedAt: null }, { materialHash: 'other' }]) {
+      expect(deliveryCovers(key, JSON.stringify([{ ...watch, ...change }]), [])).toBe(false);
+    }
+    const event = { key: 'ordinary', ref: 'appointment', materialHash: 'exact' };
+    const covers = (fields: object) => deliveryCovers(event.key,
+      JSON.stringify([{ ...watch, ref: event.ref, ...fields }]), [event]);
+    expect(covers({})).toBe(false);
+    expect(covers({ materialHash: 'other' })).toBe(false);
+    expect(covers({ materialHash: 'exact', workKey: key })).toBe(false);
+    expect(covers({ materialHash: 'exact' })).toBe(true);
+  });
+
+  it('keeps only references before the first write, splits and regroups after interruption without a second judgment', async () => {
+    const { rows, work } = journal();
+    const actionReceipts = memoryActionReceipts(owner);
+    const [a, b, c] = [change(randomUUID(), '1'), change(randomUUID(), '2'), change(randomUUID(), '3')] as const;
+    const sentinel = 'Blue paper crane on the desk';
+    let snapshot = '';
+    const t = await setup([find, () => answered([issue(sentinel), issue('Second issue'),
+      call('call_tool', { name: 'message_dan', arguments: { text: sentinel } })])],
+    { work, actionReceipts, beforeEffect: () => { snapshot = JSON.stringify(rows); } });
+    const first = await t.wake({ changes: [a, b], holdsLease: async () => !t.ran.length });
+    expect(t.ran).toHaveLength(1);
+    expect(snapshot).toEqual(JSON.stringify(rows));
+    expect(rows).toHaveLength(6);
+    expect(snapshot).not.toContain(sentinel);
+    expect(rows.every(row => !row.finished && row.run === first.run.runId)).toBe(true);
+    const restart = await setup([find, () => answered([issue('Rephrased under a fresh call id')]),
+      () => answered([say('done')])], { work, actionReceipts });
+    const regrouped = await restart.wake({ changes: [a, c], route: 'legacy' });
+    expect([...regrouped.run.recovered!.keys()]).toEqual([a.id]);
+    expect((await restart.wake({ changes: [b] })).run.recovered?.get(b.id)).toHaveLength(3);
+    expect(restart.chatFetch).not.toHaveBeenCalled();
+    expect(restart.sent).toHaveLength(0);
+    expect(restart.ran).toHaveLength(0);
+    expect((await restart.wake({ changes: [c] })).ok).toBe(true);
+    expect(restart.ran).toHaveLength(1);
+  }, 20_000);
+
+  it.each(['watch', 'resume'])('blocks reworded ancillary effects for the same %s handle but allows the next one', async source => {
+    const { work } = journal();
+    const ref = randomUUID();
+    const input = (item: number) => source === 'watch'
+      ? { dueWatch: true, changes: [], evidence: [{ source: 'notes', ref: 'watch:build', origin: 'event' as const,
+          label: 'Build', observedAt: new Date(item * 3600000).toISOString(), verifiedAt: new Date().toISOString() }] }
+      : { changes: [{ ...change(randomUUID(), '1'), kind: 'action.resume', source: 'action',
+          detail: { tool: 'vault_task_create', ref, item } }] };
+    const actionReceipts = memoryActionReceipts(owner);
+    const first = await setup([find, () => answered([issue('Track failed build')]), () => { throw new Error('interrupted'); }], { actionReceipts, work });
+    expect((await first.wake(input(1))).ok).toBe(false);
+    expect(first.ran).toHaveLength(1);
+    const restart = await setup([find, () => answered([issue('Track the failed build')]), () => answered([say('done')])], { actionReceipts, work });
+    expect((await restart.wake(input(1))).run.recovered?.size).toBe(1);
+    expect(restart.sent).toHaveLength(0);
+    expect(restart.ran).toHaveLength(0);
+    expect((await restart.wake(input(2))).ok).toBe(true);
+    expect(restart.ran).toHaveLength(1);
+  }, 20_000);
+
+  it('retains both distinct creates in one judgment and permits the next version', async () => {
+    const { rows, work } = journal();
+    const actionReceipts = memoryActionReceipts(owner);
+    const a = change(randomUUID(), '1');
+    const t = await setup([find, () => answered([issue('A'), issue('B')]), () => answered([say('done')]),
+      find, () => answered([issue('A')]), () => answered([say('done')])], { actionReceipts, work });
+    expect((await t.wake({ changes: [a] })).ok).toBe(true);
+    expect(t.ran).toHaveLength(2);
+    expect(rows).toHaveLength(2);
+    expect(rows.every(row => row.finished)).toBe(true);
+    await t.wake({ changes: [{ ...a, materialHash: '2' }] });
+    expect(t.ran).toHaveLength(3);
+  }, 20_000);
+
+  it('cannot close a scheduled replay refusal as quiet even if the model returns a final log', async () => {
+    const { rows, work } = journal();
+    const slot = { slotKey: '2026-11-16T18:00', activationType: 'scheduled' as const };
+    const t = await setup([find, () => answered([issue('Original')]), () => { throw new Error('interrupted'); }],
+      { work, actionReceipts: memoryActionReceipts(owner) });
+    expect((await t.wake(slot)).ok).toBe(false);
+    expect(t.ran).toHaveLength(1);
+    rows[0]!.notified = true;
+    const restart = await setup([find, () => answered([issue('Rephrased')]), () => answered([say('quiet')])], { work });
+    expect((await restart.wake(slot)).ok).toBe(false);
+    expect(restart.sent).toHaveLength(3);
+    expect(restart.ran).toHaveLength(0);
+    expect(rows).toMatchObject([{ finished: false }]);
+  }, 20_000);
+
+  it('keeps an errored operation unresolved after dispatch and before final judgment across slot aliases', async () => {
+    const { rows, work } = journal();
+    const t = await setup([find, () => answered([issue('One')]), () => { throw new Error('interrupted'); }],
+      { work, actionReceipts: memoryActionReceipts(owner), beforeEffect: () => { throw new Error('unanswered'); } });
+    expect((await t.wake({ slotKey: '2026-11-16T18:00' })).ok).toBe(false);
+    expect(rows).toMatchObject([{ finished: false }]);
+    const next = await setup([], { work });
+    expect((await next.wake({ slotKey: '2026-11-16#even' })).run.recovered?.get('slot')).toEqual(rows);
+    expect(next.sent).toHaveLength(0);
+    expect((await next.wake({ slotKey: '2026-11-17#even' })).run.recovered).toBeUndefined();
+    expect(next.sent.length).toBeGreaterThan(0);
+  }, 20_000);
+});
+
 describe('the direct background route', () => {
   it('runs a wake on PI’s own deployment through the tool door, with no agent, conversation or Chat model', async () => {
     const t = await setup([
@@ -150,6 +309,8 @@ describe('the direct background route', () => {
     for (const tool of first!.tools) expect(tool.parameters.properties).not.toHaveProperty('turn');
     expect(JSON.stringify(first!.input)).toContain('WAKE: a meeting moved');
     expect(outputs(second!)[0]).toContain('list_projects');
+    // Stateless tool rounds resend earlier history. A cache discount is counted only if reported.
+    expect(outputs(third!)[0]).toBe(outputs(second!)[0]);
     expect(outputs(third!)[1]).toContain('"outcome":"ok"');
     expect(t.store.turns).toMatchObject([{ kind: 'brain', model: 'gpt-6.1-terra', inputTokens: 3000, outputTokens: 300, outcome: 'ok' }]);
     expect(t.usage).toMatchObject([{ model: 'gpt-6.1-terra', inputTokens: 3000, outputTokens: 300, eventId: 'pi:brain:run-direct' }]);
@@ -158,6 +319,22 @@ describe('the direct background route', () => {
     });
     expect(t.runtime).not.toHaveBeenCalled();
   });
+
+  it.each([[true, 0], [false, 0], [true, 100], [false, 100]] as const)(
+    'keeps a partial write count out of reported totals (known first %s, writes %i)', async (first, writes) => {
+      const known = { cached_tokens: 0, cache_write_tokens: writes };
+      const missing = { cached_tokens: 200 };
+      const usage = (details: object) => ({ usage: { input_tokens: 1000, input_tokens_details: details, output_tokens: 100 } });
+      const t = await setup([
+        () => answered([call('find_tools', { query: 'probe' })], usage(first ? known : missing)),
+        () => answered([say('Quiet.')], usage(first ? missing : known)),
+      ]);
+      const result = await t.wake({ runId: 'mixed-counters' });
+      expect(result.usage.cachedTokens).toBe(200);
+      expect(result.usage.cacheWriteTokens).toBeUndefined();
+      expect(t.usage[0]?.cache?.cacheWriteTokens).toBeUndefined();
+      expect(result.costDkk).toBeCloseTo(0.018828 + writes * 0.00000169, 7);
+    });
 
   it('keeps every door check: a model-written turn, a switched-off source and a lost claim change nothing', async () => {
     const chatTurn = { value: '' };
@@ -170,13 +347,15 @@ describe('the direct background route', () => {
     const chat = t.registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '41', signal: new AbortController().signal });
     chatTurn.value = chat.turn;
     await t.proactive.settings.patch({ sources: { factory: false } });
-    const result = await t.wake({ holdsLease: async () => false });
-    expect(result.ok).toBe(true);
+    // The first three requests own the lease. Lose it during the action, before a fourth request.
+    const result = await t.wake({ holdsLease: async () => t.sent.length < 3 });
+    expect(result.ok).toBe(false);
+    expect(t.sent).toHaveLength(3);
     expect(t.ran).toEqual([]);
-    const [refused, found, lost] = outputs(t.sent[3]!.body);
+    const [refused, found] = outputs(t.sent[2]!.body);
     expect(refused).toContain('disabled in Proactive settings');
     expect(found).toContain('create_issue');
-    expect(lost).toContain('no longer holds its work');
+    expect(result.toolResults.at(-1)).toMatchObject({ tool: 'create_issue', outcome: 'refused' });
     expect(chat.results).toEqual([]);
     expect([...chat.discovered]).toEqual([]);
   });
@@ -241,6 +420,27 @@ describe('the direct background route', () => {
     expect(t.store.turns).toMatchObject([{ outcome: 'failed', inputTokens: 1000, outputTokens: 100 }]);
   });
 
+  it.each([
+    ['a whole answer', {}, 'gpt-6-luna'],
+    ['an unfinished one', { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } }, 'gpt-6-luna'],
+    ['one naming no model', { model: undefined }, 'gpt-6.1-terra'],
+  ] as const)('never prices another model’s tokens as PI’s: %s', async (_name, extra, recorded) => {
+    const t = await setup([
+      () => answered([call('find_tools', { query: 'probe' })]),
+      () => answered([say('Half')], { model: 'gpt-6-luna', ...extra }),
+    ]);
+    const result = await t.wake({ runId: 'run-mixed' });
+    expect(result).toMatchObject({ ok: false, costStatus: 'unverified', costDkk: 0 });
+    expect(result.capAccountedDkk).toBe(conservativeUnverifiedPiCapDkk({ inputTokens: 2000, outputTokens: 200 }));
+    expect(t.store.turns).toMatchObject([{ inputTokens: 2000, costDkk: 0, costStatus: 'unverified' }]);
+    // The round PI's own model answered stays priced; the other one is recorded under its own name, unpriced.
+    expect(t.usage).toMatchObject([
+      { model: 'gpt-6.1-terra', inputTokens: 1000, outputTokens: 100, eventId: 'pi:brain:run-mixed' },
+      { model: recorded, inputTokens: 1000, outputTokens: 100, eventId: 'pi:brain:run-mixed:other-model', pricingUnverified: true },
+    ]);
+    expect(t.usage[0]).not.toHaveProperty('pricingUnverified');
+  });
+
   it('accepts the requested deployment or the model it is mapped to, dated or not, and nothing else', () => {
     const alias: PiBrainSelection = { model: 'pi-background', underlyingModel: 'gpt-6.1-terra', effort: 'low' };
     for (const served of ['pi-background', 'gpt-6.1-terra', 'GPT-6.1-Terra-2026-06-01']) {
@@ -253,9 +453,35 @@ describe('the direct background route', () => {
   });
 
   it('prices and names PI’s model only, and reports none without a selection', async () => {
-    expect((await setup()).gateway.brainPricingModel?.()).toBe('gpt-6.1-terra');
-    expect((await setup([], { selection: undefined })).gateway.brainPricingModel?.()).toBeNull();
-    expect((await setup([], { transport: false })).gateway.brainPricingModel?.()).toBeNull();
+    expect((await setup()).gateway.brainSelection?.()?.underlyingModel).toBe('gpt-6.1-terra');
+    expect((await setup([], { selection: undefined })).gateway.brainSelection?.()).toBeUndefined();
+    expect((await setup([], { transport: false })).gateway.brainSelection?.()).toBeUndefined();
+  });
+
+  it('refuses the first serialized request before fetch and prices all UTF-8 bytes at the real response limit', async () => {
+    const t = await setup();
+    const authorize = vi.fn(async () => false);
+    const result = await t.wake({ body: '🌍'.repeat(10_000), authorizeContinuation: authorize });
+    expect(result.error?.code).toBe('pi_budget_exhausted');
+    expect(result.costDkk).toBe(0);
+    expect(t.sent).toHaveLength(0);
+    expect(authorize).toHaveBeenCalledWith({ inputTokens: 0, cachedTokens: 0, outputTokens: 0 },
+      { inputTokens: expect.toSatisfy((n: number) => n > 40_256), outputTokens: 16_000 });
+  });
+
+  it.each([429, 500])('prices encrypted history and tool output before dispatch and accounts a %i once', async status => {
+    const reasoning = { type: 'reasoning', encrypted_content: 'A'.repeat(310_000) };
+    const t = await setup([() => answered([reasoning, call('find_tools', { query: 'probe' })]), () => new Response(null, { status })]);
+    const authorize = vi.fn(async () => true);
+    const result = await t.wake({ authorizeContinuation: authorize });
+    expect(t.sent).toHaveLength(2);
+    const body = JSON.stringify(t.sent[1]!.body);
+    expect(body).toContain(reasoning.encrypted_content);
+    expect(outputs(t.sent[1]!.body)[0]).toContain('create_issue');
+    expect(authorize).toHaveBeenNthCalledWith(2, expect.objectContaining({ inputTokens: 1000, outputTokens: 100 }),
+      { inputTokens: Buffer.byteLength(body) + 256, outputTokens: 16_000 });
+    expect(result.usage.inputTokens).toBe(1000 + (status === 500 ? Math.ceil(body.length / 3) : 0));
+    expect(result.usage.outputTokens).toBe(100);
   });
 
   it('stops a model that keeps calling tools, and stops at the allowance between requests', async () => {
@@ -265,15 +491,19 @@ describe('the direct background route', () => {
     expect(looping.sent).toHaveLength(24);
 
     const capped = await setup([() => answered([call('find_tools', { query: 'probe' })])]);
-    const authorize = vi.fn(async () => false);
+    const authorize = vi.fn(async (observed: PiUsage) => observed.inputTokens === 0);
     const stopped = await capped.wake({ authorizeContinuation: authorize });
     expect(stopped.error?.code).toBe('pi_budget_exhausted');
     expect(capped.sent).toHaveLength(1);
-    expect(authorize).toHaveBeenCalledWith(expect.objectContaining({ inputTokens: 1000, outputTokens: 100 }));
+    expect(authorize).toHaveBeenCalledTimes(2);
+    expect(authorize).toHaveBeenNthCalledWith(1, { inputTokens: 0, cachedTokens: 0, outputTokens: 0 },
+      { inputTokens: Math.max(18_000, Buffer.byteLength(JSON.stringify(capped.sent[0]!.body)) + 256), outputTokens: 16_000 });
+    expect(authorize).toHaveBeenNthCalledWith(2, expect.objectContaining({ inputTokens: 1000, outputTokens: 100 }),
+      expect.objectContaining({ outputTokens: 16_000 }));
   });
 });
 
-function settingsInMemory(): SettingsStore {
+function settingsInMemory(): SettingsStore & Required<Pick<SettingsStore, 'readInternal' | 'compareAndWriteInternal'>> {
   const values = new Map<string, string>();
   return {
     read: async () => ({}),
@@ -317,44 +547,111 @@ describe('composing the background route', () => {
     expect([composed.background, composed.directBrain, composed.onDoor, composed.priority])
       .toEqual([undefined, undefined, undefined, undefined]);
     await expect(composed.route.claimable()).resolves.toEqual({ blocked: 'route_unsupported' });
+    // The legacy build keeps every other model choice and price exactly as it was, and reads nothing for it.
     const work = vi.fn(async () => 'done');
-    expect(composed.legacyModelWork(work, 'deferred')).toBe(work);
+    expect(composed.judgmentWork(work, 'deferred')).toBe(work);
+    await expect(composed.wakePreflightDkk(() => 'gpt-5.6-luna')).resolves.toBe(verifiedPiWakePreflightDkk('gpt-5.6-luna'));
+    await expect(composed.wakePreflightDkk(() => null)).resolves.toBeNull();
     for (const source of [getToken, readServingInstructions, fetcher, readCatalogue]) expect(source).not.toHaveBeenCalled();
+    // Reflection and the inbox review choose their model from the catalogue only when they run.
+    await expect(composed.judgment('gpt-6.1-terra'))
+      .resolves.toEqual({ model: 'gpt-6.1-terra', reasoningEffort: 'low', maxCompletionTokens: 1_024 });
+    expect(readCatalogue).toHaveBeenCalledOnce();
   });
 
-  it('reads PI’s saved deployment on each direct claim and keeps other models’ judgment off that route', async () => {
+  it('moves every PI judgment to PI’s saved deployment on the direct route, and holds it without one', async () => {
     const settingsStore = settingsInMemory();
+    // The routine model both Chat Completions judgments use on the legacy route.
+    const chat = { ...catalogue.deployments[0]!, name: 'gpt-6-luna', model: 'gpt-6-luna' };
+    let live: ModelCatalogue = { source: 'arm', deployments: [...catalogue.deployments, chat] };
     const composed = composePiBrain({
-      supported: ['legacy', 'direct'], settingsStore, modelCatalogue: { read: async () => catalogue }, projectEndpoint: project,
+      supported: ['legacy', 'direct'], settingsStore, modelCatalogue: { read: async () => live }, projectEndpoint: project,
       getToken: async () => 'token', piSettings: { readServingInstructions: vi.fn() },
     });
     const work = vi.fn(async () => 'done');
-    const held = composed.legacyModelWork(work, 'deferred');
+    const held = composed.judgmentWork(work, 'deferred');
+    const chatPrice = () => 'gpt-6-luna';
+    const chosen = { model: 'gpt-6-luna', reasoningEffort: 'low', maxCompletionTokens: 1_024 };
     await composed.route.claimable();
     expect(composed.priority!.model()).toBeUndefined();
+    await expect(composed.judgment('gpt-6-luna')).resolves.toEqual(chosen);
+    await expect(composed.wakePreflightDkk(chatPrice)).resolves.toBe(verifiedPiWakePreflightDkk('gpt-6-luna'));
     await expect(held()).resolves.toBe('done');
 
     await storeRoute(settingsStore, { route: 'direct', epoch: 1 });
-    await settingsStore.compareAndWriteInternal!(
+    await expect(composed.judgment('gpt-6-luna')).resolves.toBeUndefined();
+    await expect(composed.wakePreflightDkk(chatPrice)).resolves.toBeNull();
+    await expect(held()).resolves.toBe('deferred');
+
+    await settingsStore.compareAndWriteInternal(
       PI_BACKGROUND_MODEL_KEY, undefined, JSON.stringify({ model: 'gpt-6.1-terra', reasoningEffort: 'medium' }),
     );
     await expect(composed.route.claimable()).resolves.toEqual({ pin: { route: 'direct', epoch: 1 } });
     expect(composed.priority!.model()).toBe('gpt-6.1-terra');
-    await expect(held()).resolves.toBe('deferred');
-    expect(work).toHaveBeenCalledTimes(1);
+    const judgment = await composed.judgment('gpt-6-luna');
+    // The lowest supported effort, as on the legacy route, whatever effort PI has saved.
+    expect(judgment).toMatchObject({ model: 'gpt-6.1-terra', pricingModel: 'gpt-6.1-terra', reasoningEffort: 'low' });
+    expect([judgment!.servedBy!('gpt-6.1-terra-2026-10-26'), judgment!.servedBy!('gpt-6-luna'), judgment!.servedBy!(undefined)])
+      .toEqual([true, false, false]);
+    await expect(composed.wakePreflightDkk(chatPrice)).resolves.toBe(verifiedPiWakePreflightDkk('gpt-6.1-terra'));
+    await expect(held()).resolves.toBe('done');
+    expect(work).toHaveBeenCalledTimes(2);
+
+    // PI's model must be confirmed live for Chat Completions. Otherwise PI holds: the configured model never stands in.
+    const offline = live;
+    for (const unconfirmed of [
+      { source: 'fallback', deployments: offline.deployments, reason: 'Foundry ARM is unavailable' },
+      { source: 'arm', deployments: [{ ...catalogue.deployments[0]!, capabilities: ['responses'] }, chat] },
+    ] satisfies ModelCatalogue[]) {
+      live = unconfirmed;
+      await expect(composed.judgment('gpt-6-luna')).resolves.toBeUndefined();
+      await expect(composed.canJudge('gpt-6.1-terra')).resolves.toBe(false);
+      await expect(held()).resolves.toBe('deferred');
+    }
+    expect(work).toHaveBeenCalledTimes(2);
+  });
+
+  it('records a deployment alias under the model it is priced as', async () => {
+    const settingsStore = settingsInMemory();
+    await storeRoute(settingsStore, { route: 'direct', epoch: 1 });
+    await settingsStore.compareAndWriteInternal(
+      PI_BACKGROUND_MODEL_KEY, undefined, JSON.stringify({ model: 'pi-background', reasoningEffort: 'low' }),
+    );
+    const composed = composePiBrain({
+      supported: ['legacy', 'direct'], settingsStore, projectEndpoint: project, getToken: async () => 'token',
+      modelCatalogue: { read: async () => ({ source: 'arm', deployments: [{ ...catalogue.deployments[0]!, name: 'pi-background' }] }) },
+      piSettings: { readServingInstructions: vi.fn() },
+    });
+    await expect(composed.judgment('gpt-6-luna'))
+      .resolves.toMatchObject({ model: 'pi-background', pricingModel: 'gpt-6.1-terra' });
   });
 });
 
 describe('the whole dormant path, from a queued change to Dan', () => {
   const signal = () => new AbortController().signal;
   const scored: Reply = () => answered([say(JSON.stringify({ scores: [{ ref: 0, score: 85, reasons: ['policy_match'] }] }))]);
+  const eventIdIn = (text: string) => /- ([\da-f-]{36}) \|/u.exec(text)![1]!;
+  const quietText = (text: string) => JSON.stringify({ quiet: { [eventIdIn(text)]: 'unchanged' } });
+  const quiet: Reply = (body) => answered([say(quietText(JSON.stringify(body.input)))]);
+  const legacyQuiet = async ({ body }: { body: string }) => ({ text: quietText(body) });
 
-  async function dormantPath(replies: Reply[]) {
+  async function dormantPath(replies: Reply[], options: {
+    /** The route stored at the start. Null stores none, which is the legacy route. */
+    route?: BrainRoutePin | null;
+    /** Plays the hosted agent. Without it the legacy agent and scorer must not run. */
+    legacy?: Parameters<typeof scriptedGateway>[0];
+    unsetModel?: boolean;
+    catalogue?: ModelCatalogue;
+    reflect?: NonNullable<BrainOptions['runReflection']>;
+    reviewInbox?: NonNullable<BrainOptions['afterScheduledWake']>;
+  } = {}) {
     const clock = { t: new Date('2026-11-16T10:00:00Z') };
     const now = () => clock.t;
     const settingsStore = settingsInMemory();
-    await storeRoute(settingsStore, { route: 'direct', epoch: 1 });
-    const receipts = memoryActionReceipts(owner, now);
+    const route = options.route === undefined ? { route: 'direct', epoch: 1 } as const : options.route;
+    if (route) await storeRoute(settingsStore, route);
+    const received = new Map<string, Date>();
+    const receipts = memoryActionReceipts(owner, now, received);
     const recordAction = vi.spyOn(receipts, 'record');
     const conversations = memoryConversations({ receipts });
     const serving = vi.fn(async () => ({ version: '7', instructions: 'PI rules', skills: definition.skills }));
@@ -362,48 +659,187 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     const t = await setup(replies, {
       now, actionReceipts: receipts,
       compose: (fetcher, turns) => composed = composePiBrain({
-        supported: ['legacy', 'direct'], settingsStore, modelCatalogue: { read: async () => catalogue }, turns,
+        supported: ['legacy', 'direct'], settingsStore, modelCatalogue: { read: async () => options.catalogue ?? catalogue }, turns,
         projectEndpoint: project, getToken: async () => 'token', piSettings: { readServingInstructions: serving }, fetcher,
       }),
     });
     const background = composed!.background!;
-    await background.update(
+    if (!options.unsetModel) await background.update(
       { model: 'gpt-6.1-terra', reasoningEffort: 'low', expectedVersion: (await background.read()).version },
-      { route: 'direct', epoch: 1 },
+      route ?? { route: 'legacy', epoch: 0 },
     );
     await t.store.writeBrainSwitch(owner, true, now(), signal());
     const queue = createMemoryEventQueueStore();
     const comms = createBrainComms({ conversations: conversations.store, ownerObjectId: owner, push: () => {}, announce: () => {}, now });
-    const legacyScore = vi.fn(async () => { throw new Error('the legacy scorer must not run'); });
+    const legacy = scriptedGateway(options.legacy ?? (async () => { throw new Error('the legacy agent must not run'); }));
+    const chat = { model: 'gpt-5.6-luna' };
+    const gateway: BrainOptions['gateway'] = {
+      runBrain: (input, abort) => input.route === 'direct' ? t.gateway.runBrain(input, abort) : legacy.runBrain(input, abort),
+      activePricingModel: () => chat.model,
+      brainSelection: () => t.gateway.brainSelection?.(),
+    };
+    const legacyScore = vi.fn(async ({ inputs }: { inputs: readonly { ref: number }[] }) => {
+      if (!options.legacy) throw new Error('the legacy scorer must not run');
+      return { scores: inputs.map(({ ref }) => ({ ref, score: 85, reasons: ['policy_match' as const] })) };
+    });
+    const brains: Array<ReturnType<typeof holdWhileRehearsing>> = [];
     const vault = memoryVault();
     const brainLines: Array<Record<string, unknown>> = [];
     const logLine = (data: Record<string, unknown>, message: string) => { if (message === 'pi.brain') brainLines.push(data); };
     // A new runner over the same stores stands in for a restarted process: it reads the queue again on start.
     const start = async () => {
-      const brain = createBrain({
-        queue, gateway: t.gateway, proactive: t.proactive, piStore: t.store, comms, actionReceipts: receipts, owner, now,
+      const brain = holdWhileRehearsing(createBrain({
+        queue, gateway, proactive: t.proactive, piStore: t.store, comms, actionReceipts: receipts, owner, now,
         timeZone: 'Europe/Copenhagen', decisionLog: createDecisionLog({ area: createPiArea({ vault }) }),
         logger: { info: logLine, warn: logLine }, route: composed!.route,
+        ...(options.reflect ? { runReflection: composed!.judgmentWork(options.reflect, 'deferred') } : {}),
+        ...(options.reviewInbox ? { afterScheduledWake: composed!.judgmentWork(options.reviewInbox, 'deferred') } : {}),
         priority: createPriorityService({
           queue, policies: t.proactive.priorities, spend: t.proactive.spend, scorer: { worstCaseDkk: () => 0, score: legacyScore },
           pi: composed!.priority,
         }),
-      });
+      }), () => false);
+      brains.push(brain);
       await brain.start();
       return brain;
     };
-    const enqueue = () => queue.enqueue(
-      { source: 'calendar', kind: 'calendar.changed', dedupeKey: 'calendar:1', summary: 'Design review moved', occurredAt: now() }, now(),
-    );
+    const enqueue = (change: { dedupeKey?: string; summary?: string } = {}) => queue.enqueue(
+      { source: 'calendar', kind: 'calendar.changed', dedupeKey: 'calendar:1', summary: 'Design review moved', occurredAt: now(), ...change },
+      now(),
+    ).then(result => { if (result.inserted) received.set(result.id, now()); return result; });
     await enqueue();
     await enqueue();
     const advance = (ms: number) => { clock.t = new Date(clock.t.getTime() + ms); };
     const toDan = () => conversations.messages.filter((message) => message.role === 'jarvis').map((message) => message.text);
     return {
-      ...t, now, queue, start, advance, legacyScore, toDan, serving, recordAction, conversations, vault, brainLines, background,
+      ...t, now, queue, start, enqueue, advance, legacy, legacyScore, chat, toDan, serving, recordAction, receipts, conversations,
+      vault, brainLines, background, settingsStore, composed: composed!,
+      busy: () => brains.some((brain) => brain.busy),
+      routeRaw: () => settingsStore.readInternal(BRAIN_ROUTE_KEY),
       moveRoute: (pin: BrainRoutePin) => storeRoute(settingsStore, pin),
     };
   }
+
+  it.each(['reported', 'zero', 'missing', 'estimate'])('preserves %s cache usage through screening and tool rounds', async mode => {
+    const details = mode === 'reported' ? { cached_tokens: 600, cache_write_tokens: 100 }
+      : mode === 'zero' ? { cached_tokens: 0, cache_write_tokens: 0 } : undefined;
+    const usage = { input_tokens: mode === 'estimate' ? -1 : 1000, input_tokens_details: details, output_tokens: 100 };
+    const t = await dormantPath([
+      () => answered([say(JSON.stringify({ scores: [{ ref: 0, score: 85, reasons: ['policy_match'] }] }))], { usage }),
+      () => answered([call('find_tools', { query: 'probe' })], { usage: { ...usage, input_tokens: 1000,
+        input_tokens_details: details ?? { cached_tokens: 0 } } }),
+      body => answered([say(quietText(JSON.stringify(body.input)))], { usage: { ...usage, input_tokens: 1000,
+        input_tokens_details: details ?? { cached_tokens: 0 } } }),
+    ]);
+    const ledger = vi.spyOn(t.proactive.spend, 'record');
+    expect((await (await t.start()).tick(signal())).outcome).toBe('done');
+    const [score, wake] = ledger.mock.calls.map(([entry]) => entry);
+    expect(score?.kind).toBe('scoring');
+    if (details) {
+      expect(score?.cache).toEqual({ cachedTokens: details.cached_tokens, cacheWriteTokens: details.cache_write_tokens });
+      expect(wake?.cache).toEqual({ cachedTokens: 2 * details.cached_tokens, cacheWriteTokens: 2 * details.cache_write_tokens });
+      expect(score!.estimatedDkk).toBeCloseTo(mode === 'reported' ? 0.006403 : 0.01005, 7);
+      const luna = estimateUsageCost({ model: 'gpt-6-luna', inputTokens: score!.inputTokens, outputTokens: score!.outputTokens,
+        cache: score!.cache! });
+      expect(luna.estimatedDkk).toBeCloseTo(0.00098683, 8);
+      expect(score!.estimatedDkk).toBeGreaterThan(luna.estimatedDkk);
+    } else {
+      expect(score).not.toHaveProperty('cache');
+      expect(wake?.cache).toEqual({ cachedTokens: 0 });
+    }
+    if (mode === 'estimate') {
+      expect(score?.estimatedInput).toBe(true);
+      expect(score!.inputTokens).toBeGreaterThan(0);
+      expect(score!.estimatedDkk).toBeGreaterThan(0);
+    }
+    expect(t.sent).toHaveLength(3);
+    expect(t.chatFetch).not.toHaveBeenCalled();
+  });
+
+  it.each(['known', 'missing', 'mismatch'] as const)('settles only the final request at fallback after cached history (%s)', async mode => {
+    const t = await dormantPath([
+      scored,
+      () => answered([call('find_tools', { query: 'probe' })], { usage: {
+        input_tokens: 8000, output_tokens: 100, input_tokens_details: { cached_tokens: 6500, cache_write_tokens: 500 },
+      } }),
+      body => answered([say(quietText(JSON.stringify(body.input)))], {
+        ...(mode === 'mismatch' ? { model: 'gpt-6-luna' } : {}),
+        usage: { input_tokens: 8600, output_tokens: 15000,
+          ...(mode === 'missing' ? {} : { input_tokens_details: { cached_tokens: 0 } }) },
+      }),
+    ]);
+    const ledger = vi.spyOn(t.proactive.spend, 'record');
+    const admission = vi.spyOn(t.queue, 'reserveBatch');
+    const gateway = vi.spyOn(t.gateway, 'runBrain');
+    await (await t.start()).tick(signal());
+    const result = await gateway.mock.results[0]!.value;
+    // 1,000 normal + 6,500 hits + 500 writes + 100 output, then 8,600 full-rate + 15,000 output.
+    expect(result).toMatchObject({ ok: mode !== 'mismatch', costStatus: mode === 'known' ? 'verified' : 'unverified',
+      costDkk: mode === 'known' ? 0.576575 : 0, capAccountedDkk: 0.576575 });
+    expect(ledger.mock.calls.at(-1)![0]).toMatchObject({
+      inputTokens: 16600, outputTokens: 15100, estimatedDkk: mode === 'known' ? 0.576575 : 0.016455,
+      capAccountedDkk: 0.576575,
+    });
+    expect(admission.mock.calls.at(-1)![0].continuationObservedDkk).toBe(0.0165);
+    if (mode !== 'known') {
+      expect(t.usage).toMatchObject([
+        { inputTokens: 8000, cache: { cachedTokens: 6500, cacheWriteTokens: 500 } },
+        { inputTokens: 8600, pricingUnverified: true },
+      ]);
+      expect(t.usage[0]).not.toHaveProperty('pricingUnverified');
+      expect(t.usage[0]!.eventId).not.toBe(t.usage[1]!.eventId);
+    }
+  });
+
+  it.each(['500', 'socket', 'missing', '429'] as const)('exports measured cache usage separately from a later %s response', async mode => {
+    const t = await dormantPath([
+      scored,
+      () => answered([call('find_tools', { query: 'probe' })], { usage: {
+        input_tokens: 8000, output_tokens: 100, input_tokens_details: { cached_tokens: 6500, cache_write_tokens: 500 },
+      } }),
+      body => {
+        if (mode === 'socket') throw new Error('connection lost');
+        if (mode === 'missing') return answered([say(quietText(JSON.stringify(body.input)))], { usage: undefined });
+        return new Response(null, { status: Number(mode) });
+      },
+    ]);
+    const ledger = vi.spyOn(t.proactive.spend, 'record');
+    const gateway = vi.spyOn(t.gateway, 'runBrain');
+    const tick = await (await t.start()).tick(signal());
+    const turn = ledger.mock.calls.at(-1)![0];
+    expect(await gateway.mock.results[0]!.value).toMatchObject({ estimated: mode !== '429' });
+    expect(t.usage[0]).toMatchObject({
+      eventId: `pi:brain:${tick.runId}`, inputTokens: 8000, outputTokens: 100, cache: { cachedTokens: 6500, cacheWriteTokens: 500 },
+    });
+    expect(t.usage[0]).not.toHaveProperty('pricingUnverified');
+    if (mode === '429') {
+      expect(t.usage).toHaveLength(1);
+      expect(turn.capAccountedDkk).toBe(0.016455);
+    } else {
+      expect(t.usage).toHaveLength(2);
+      expect(t.usage[1]).toMatchObject({ eventId: `pi:brain:${tick.runId}:estimated`, inputTokens: 18000, pricingUnverified: true });
+      expect(t.usage[1]).not.toHaveProperty('cache');
+      expect(turn.estimatedInput).toBe(true);
+      expect(turn.capAccountedDkk).toBeCloseTo(0.016455 + 0.1206 + Number(t.usage[1]!.outputTokens) * 0.0000335, 6);
+    }
+  });
+
+  it('carries unpriced middle requests through later admission without forfeiting earlier cache hits', async () => {
+    const t = await dormantPath([
+      scored,
+      () => answered([call('find_tools', { query: 'probe' })], { usage: {
+        input_tokens: 10000, output_tokens: 100, input_tokens_details: { cached_tokens: 10000 },
+      } }),
+      () => answered([call('find_tools', { query: 'other' })], { usage: { input_tokens: 7000, output_tokens: 100 } }),
+      quiet,
+    ]);
+    const admission = vi.spyOn(t.queue, 'reserveBatch');
+    const ledger = vi.spyOn(t.proactive.spend, 'record');
+    await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'done' });
+    expect(admission.mock.calls.at(-1)![0].continuationObservedDkk).toBe(0.057);
+    expect(new Set(admission.mock.calls.map(([r]) => r.batchId)).size).toBe(1);
+    expect(ledger.mock.calls.at(-1)![0]).toMatchObject({ estimatedDkk: 0.0168, capAccountedDkk: 0.06705 });
+  });
 
   it('screens with PI’s saved model, changes through the tool door and tells Dan once in his existing Chat', async () => {
     const t = await dormantPath([
@@ -441,6 +877,49 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     expect(t.toDan()).toHaveLength(1);
   });
 
+  it.each(['first', 'later'] as const)('leaves work pending at a denied %s dispatch and settles only completed rounds', async when => {
+    const t = await dormantPath([scored, () => answered([call('find_tools', { query: 'probe' })]),
+      () => answered([{ type: 'reasoning', encrypted_content: 'A'.repeat(300_000) },
+        call('call_tool', { name: 'create_issue', arguments: { title: 'Check the upload' } })])]);
+    if (when === 'first') t.serving.mockResolvedValue({ version: '8', instructions: 'A'.repeat(300_000), skills: definition.skills });
+    await t.proactive.settings.patch({ monthlyBudgetDkk: 2 });
+    const admission = vi.spyOn(t.queue, 'reserveBatch');
+    const ledger = vi.spyOn(t.proactive.spend, 'record');
+    const gateway = vi.spyOn(t.gateway, 'runBrain');
+    await (await t.start()).tick(signal());
+    const result = await gateway.mock.results[0]!.value;
+    expect(result.error?.code).toBe('pi_budget_exhausted');
+    expect(t.sent).toHaveLength(when === 'first' ? 1 : 3); // includes screening
+    expect(t.ran).toHaveLength(when === 'first' ? 0 : 1);
+    expect(t.toDan()).toEqual(when === 'first' ? [] : [expect.stringContaining('I created a probe issue.')]);
+    expect(new Set(admission.mock.calls.map(([r]) => r.batchId)).size).toBe(1);
+    expect(admission.mock.calls.filter(([r]) => r.continuationObservedDkk === undefined)).toHaveLength(1);
+    expect(admission.mock.calls.at(-1)![0].worstCaseDkk).toBeGreaterThan(2);
+    expect(ledger.mock.calls.at(-1)![0]).toMatchObject({
+      inputTokens: when === 'first' ? 0 : 2000, outputTokens: when === 'first' ? 0 : 200,
+      estimatedDkk: when === 'first' ? 0 : 0.0201,
+    });
+    expect(await t.queue.explain({ limit: 10 })).toEqual([expect.objectContaining({ processedAt: null })]);
+  });
+
+  it('does not repeat a change a failed wake already made when it judges the retained change again', async () => {
+    const t = await dormantPath([
+      scored,
+      () => answered([call('find_tools', { query: 'probe' })]),
+      () => answered([call('call_tool', { name: 'create_issue', arguments: {} })]),
+      () => new Response('busy', { status: 503 }),
+      () => answered([call('find_tools', { query: 'probe' })]),
+      () => answered([call('call_tool', { name: 'create_issue', arguments: {} })]),
+      quiet,
+    ]);
+    await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'failed', claimed: 1 });
+    t.advance(Math.max((await t.queue.nextDueAt())!.getTime() - t.now().getTime(), MIN_WAKE_GAP_MS));
+    await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
+    expect(t.ran).toHaveLength(1);
+    expect(outputs(t.sent.at(-1)!.body).at(-1)).toContain('already did this');
+    expect(t.toDan()).toEqual([expect.stringContaining('I created a probe issue.')]);
+  });
+
   it('acts on nothing once the route has moved while the model answered, and leaves the change waiting', async () => {
     let moveRoute = async () => {};
     const t = await dormantPath([
@@ -453,8 +932,11 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       () => answered([say('Raised it.')]),
     ]);
     moveRoute = () => t.moveRoute({ route: 'legacy', epoch: 2 });
+    const wake = vi.spyOn(t.gateway, 'runBrain');
     await (await t.start()).tick(signal());
-    expect(outputs(t.sent[3]!.body).at(-1)).toContain('no longer holds its work');
+    // The refusal is recorded at the door. Sending it back to the model would spend on the old route.
+    expect((await wake.mock.results[0]!.value).toolResults.at(-1)).toMatchObject({ tool: 'create_issue', outcome: 'refused' });
+    expect(t.sent).toHaveLength(3);
     expect(t.ran).toEqual([]);
     expect(t.recordAction).not.toHaveBeenCalled();
     expect(t.toDan()).toEqual([]);
@@ -489,10 +971,6 @@ describe('the whole dormant path, from a queued change to Dan', () => {
   });
 
   it('keeps a change it could not assess and judges it after a restart, without asking Chat', async () => {
-    const quiet: Reply = (body) => {
-      const id = /- ([\da-f-]{36}) \|/u.exec(JSON.stringify(body.input))![1]!;
-      return answered([say(JSON.stringify({ quiet: { [id]: 'unchanged' } }))]);
-    };
     const t = await dormantPath([scored, () => new Response('busy', { status: 503 }), quiet]);
     await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'failed', claimed: 1 });
     expect(await t.queue.explain({ limit: 10 })).toEqual([expect.objectContaining({ processedAt: null })]);
@@ -512,6 +990,596 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     expect(t.brainLines.map(({ reason, events, retried }) => ({ reason, events, retried }))).toEqual([
       { reason: 'pi_unavailable', events: 1, retried: undefined }, { reason: 'done', events: 1, retried: 1 },
     ]);
+  });
+
+  describe('moving the background route', () => {
+    type Path = Awaited<ReturnType<typeof dormantPath>>;
+    const moveTo = (
+      t: Path, to: BrainRoute, extra: Partial<Parameters<typeof switchBrainRoute>[0]> = {}, abort = AbortSignal.timeout(10_000),
+    ) => switchBrainRoute({
+      settingsStore: t.settingsStore, to, background: t.background, seed: { model: 'gpt-6.1-terra', reasoningEffort: 'low' },
+      canJudge: t.composed.canJudge, queue: t.queue, runs: t.proactive.runs, busy: t.busy, now: t.now,
+      wait: () => new Promise((resolve) => setTimeout(resolve, 1)), ...extra,
+    }, abort);
+    const saveModel = async (t: Path, model: string, reasoningEffort = 'low') => t.settingsStore.compareAndWriteInternal(
+      PI_BACKGROUND_MODEL_KEY, await t.settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY), JSON.stringify({ model, reasoningEffort }),
+    );
+    const pause = async (t: Path, from: BrainRoute, epoch: number) => t.settingsStore.compareAndWriteInternal(
+      BRAIN_ROUTE_KEY, await t.routeRaw(), JSON.stringify({ route: 'paused', from, epoch, id: randomUUID() }),
+    );
+    const aborted = { name: 'AbortError' };
+    const luna = 'gpt-6-luna';
+    const onLuna = (output: unknown[]) => answered(output, { model: `${luna}-2026-06-01` });
+
+    it('seeds only an absent PI selection and refuses to replace an already saved choice', async () => {
+      const t = await dormantPath([], { route: null, unsetModel: true });
+      const first = { expectedEpoch: 0, requireUnsavedSeed: true };
+      expect(await moveTo(t, 'direct', first)).toMatchObject({ outcome: 'switched' });
+      const saved = await t.settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY);
+      await moveTo(t, 'legacy', { expectedEpoch: 1 });
+      expect(await moveTo(t, 'direct', { ...first, expectedEpoch: 2 })).toEqual({ outcome: 'conflict' });
+      expect(await t.settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY)).toBe(saved);
+      expect(parseBrainRoute(await t.routeRaw())).toEqual({ route: 'legacy', epoch: 2 });
+    });
+
+    it('refuses stale operator commands in both directions without changing either selection', async () => {
+      const t = await dormantPath([], { route: null, unsetModel: true });
+      expect(await moveTo(t, 'direct', { expectedEpoch: 1 })).toEqual({ outcome: 'conflict' });
+      expect(await t.settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY)).toBeUndefined();
+      expect(await moveTo(t, 'direct', { expectedEpoch: 0 })).toMatchObject({ outcome: 'switched', pin: { epoch: 1 } });
+      const saved = await t.settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY);
+      expect(await moveTo(t, 'legacy', { expectedEpoch: 0 })).toEqual({ outcome: 'conflict' });
+      expect(await moveTo(t, 'legacy', { expectedEpoch: 1 })).toMatchObject({ outcome: 'switched', pin: { epoch: 2 } });
+      expect(await t.settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY)).toBe(saved);
+    });
+
+    it('lets a legacy wake finish under its claim, then moves to PI’s model at a newer epoch', async () => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      let held: boolean | undefined;
+      const t = await dormantPath([], {
+        route: null, unsetModel: true,
+        legacy: async (wake) => {
+          await gate;
+          held = await wake.run.holdsLease?.();
+          return legacyQuiet(wake);
+        },
+      });
+      const first = (await t.start()).tick(signal());
+      await vi.waitFor(() => expect(t.legacy.wakes).toHaveLength(1));
+      const moving = moveTo(t, 'direct');
+      await vi.waitFor(async () => expect(await t.routeRaw()).toContain('paused'));
+      await t.enqueue({ dedupeKey: 'calendar:2', summary: 'Standup moved' });
+      await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'route_blocked', claimed: 0 });
+      release();
+      await expect(first).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
+      await expect(moving).resolves.toEqual({ outcome: 'switched', pin: { route: 'direct', epoch: 1 } });
+      expect(held).toBe(true);
+      expect(await t.queue.explain({ limit: 10 })).toEqual(expect.arrayContaining([
+        expect.objectContaining({ outcome: 'background_outreach:quiet:unchanged' }),
+        expect.objectContaining({ processedAt: null, attempts: 0 }),
+      ]));
+      // PI's own model was seeded once before the switch; nothing direct ran while it drained.
+      expect(await t.background.read()).toMatchObject({ model: 'gpt-6.1-terra', reasoningEffort: 'low' });
+      expect(t.sent).toEqual([]);
+    });
+
+    it('fences a delayed post-run card and reflection cursor after worker expiry and switch', async () => {
+      const cursor = createMemoryProfileReflectionCursorStore();
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const errors: string[] = [];
+      const t = await dormantPath([], {
+        route: null, legacy: async () => ({ text: 'Nothing needs you.' }),
+        reviewInbox: async context => {
+          const delivery = createProactiveNudgeDelivery(t.proactive, context, t.now);
+          await delivery.deliver({ id: 'case-1', title: 'Review', itemTitle: 'Case', body: 'old', tier: 'low' }, context.signal)
+            .catch(error => errors.push(error.message));
+          await cursor.advance('12', t.now()).catch(error => errors.push(error.message));
+        },
+      });
+      const brain = await t.start();
+      const { runs, items } = t.proactive;
+      const save = items.upsertFinding.bind(items);
+      vi.spyOn(items, 'upsertFinding').mockImplementationOnce(async (...args) => {
+        entered.resolve();
+        await resume.promise;
+        return save(...args);
+      });
+      const look = await runs.claim({ trigger: 'manual', slot: null, now: t.now() });
+      const pass = brain.runScheduled!(look!, signal());
+      await entered.promise;
+      t.advance(601_000);
+      expect(await moveTo(t, 'direct', { busy: () => false })).toMatchObject({ outcome: 'switched' });
+      const next = randomUUID();
+      expect(await runs.acquireWorker(next, t.now())).toBe(true);
+      const card = await save({ dedupeKey: 'inbox:case-1', title: 'Review', body: 'new', category: 'suggestion',
+        suggestionScope: 'unknown', urgency: 'fyi', dueAt: null, evidence: [], runId: randomUUID() });
+      resume.resolve();
+      await pass;
+      expect((await items.get(card.id))?.body).toBe('new');
+      expect(await cursor.read()).toBe('0');
+      expect(errors).toEqual(['lease_lost', 'lease_lost']);
+      expect(await runs.workerBusy(t.now())).toBe(true);
+      await runs.releaseWorker(next);
+    });
+
+    it.each([['a reflection', 'reflection'], ['an inbox review', 'inbox']] as const)(
+      'waits for %s, which holds no claim, before it moves',
+      async (_name, work) => {
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        const running = vi.fn(async () => { await gate; });
+        const t = await dormantPath([], {
+          route: null,
+          legacy: work === 'inbox' ? async () => ({ text: 'Nothing needs you.' }) : legacyQuiet,
+          ...(work === 'inbox' ? { reviewInbox: running } : { reflect: async () => { await running(); return 'done' as const; } }),
+        });
+        const brain = await t.start();
+        let pass: Promise<unknown>;
+        if (work === 'inbox') {
+          const look = await t.proactive.runs.claim({ trigger: 'manual', slot: null, now: t.now() });
+          pass = brain.runScheduled!(look!, signal());
+        } else {
+          await brain.tick(signal());
+          t.advance(10 * 3_600_000); // 21:00 in Copenhagen, with nothing queued
+          pass = brain.tick(signal());
+        }
+        await vi.waitFor(() => expect(running).toHaveBeenCalledTimes(1));
+        expect((await t.queue.recovery(t.now())).leased).toBe(0);
+        await expect(t.proactive.runs.running(t.now())).resolves.toBeNull();
+
+        const wait = vi.fn(() => new Promise<void>((resolve) => setTimeout(resolve, 1)));
+        // The switch runs on a different worker and cannot see this process’s busy flag.
+        const moving = moveTo(t, 'direct', { wait, busy: () => false });
+        await vi.waitFor(() => expect(wait.mock.calls.length).toBeGreaterThan(1));
+        expect(await t.routeRaw()).toContain('paused');
+        release();
+        await pass;
+        await expect(moving).resolves.toEqual({ outcome: 'switched', pin: { route: 'direct', epoch: 1 } });
+      },
+    );
+
+    it('never renews or releases a successor’s background work', async () => {
+      const t = await dormantPath([], { route: null });
+      const { runs } = t.proactive;
+      const a = randomUUID(), b = randomUUID();
+      expect(await runs.acquireWorker(a, t.now())).toBe(true);
+      expect(await runs.acquireWorker(b, t.now())).toBe(false);
+      t.advance(11 * 60_000);
+      expect(await runs.acquireWorker(b, t.now())).toBe(true);
+      expect(await runs.renewWorker(a, t.now())).toBe(false);
+      await runs.releaseWorker(a);
+      expect(await moveTo(t, 'direct', { drainTimeoutMs: 0 })).toEqual({ outcome: 'not_drained' });
+      await runs.releaseWorker(b);
+      expect(await moveTo(t, 'direct')).toMatchObject({ outcome: 'switched' });
+    });
+
+    it('waits out a crashed worker’s claims instead of taking them over, then the new route judges the change once', async () => {
+      const t = await dormantPath([scored, quiet], { route: null });
+      const [event] = await t.queue.explain({ limit: 1 });
+      await t.queue.claimIds(t.now(), [event!.id], 6 * 60_000);
+      await t.proactive.runs.claim({ trigger: 'manual', slot: null, now: t.now() });
+      const wait = async (ms: number) => { t.advance(ms); };
+
+      await expect(moveTo(t, 'direct', { wait, drainTimeoutMs: 60_000 })).resolves.toEqual({ outcome: 'not_drained' });
+      expect(parseBrainRoute(await t.routeRaw())).toEqual({ route: 'legacy', epoch: 0 });
+      await expect(moveTo(t, 'direct', { wait, seed: { model: 'gpt-6.1-terra', reasoningEffort: 'medium' } }))
+        .resolves.toEqual({ outcome: 'switched', pin: { route: 'direct', epoch: 1 } });
+      // The saved choice is never replaced by the seed.
+      expect(await t.background.read()).toMatchObject({ reasoningEffort: 'low' });
+
+      await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
+      expect(await t.queue.explain({ limit: 10 }))
+        .toEqual([expect.objectContaining({ outcome: 'background_outreach:quiet:unchanged' })]);
+      expect(t.legacy.wakes).toEqual([]);
+      expect(t.sent).toHaveLength(2);
+    });
+
+    it('refuses a switch whose model changed while it drained, and leaves legacy running', async () => {
+      const t = await dormantPath([], { route: null });
+      const [event] = await t.queue.explain({ limit: 1 });
+      await t.queue.claimIds(t.now(), [event!.id], 3_000);
+      let changed = false;
+      const wait = async (ms: number) => {
+        if (!changed) { changed = true; await saveModel(t, 'gpt-6.1-terra', 'medium'); }
+        t.advance(ms);
+      };
+      await expect(moveTo(t, 'direct', { wait })).resolves.toEqual({ outcome: 'conflict' });
+      expect(parseBrainRoute(await t.routeRaw())).toEqual({ route: 'legacy', epoch: 0 });
+      expect(await t.background.read()).toMatchObject({ reasoningEffort: 'medium' });
+    });
+
+    it('never replaces a model that was saved while it was about to seed one', async () => {
+      const t = await dormantPath([], { route: null, unsetModel: true });
+      let saved = false;
+      const settingsStore: Path['settingsStore'] = {
+        ...t.settingsStore,
+        readInternal: async (key) => {
+          const value = await t.settingsStore.readInternal(key);
+          if (key === PI_BACKGROUND_MODEL_KEY && !saved) { saved = true; await saveModel(t, luna, 'medium'); }
+          return value;
+        },
+      };
+      await expect(moveTo(t, 'direct', { settingsStore })).resolves.toEqual({ outcome: 'conflict' });
+      expect(await t.routeRaw()).toBeUndefined();
+      expect(await t.background.read()).toMatchObject({ model: luna, reasoningEffort: 'medium' });
+    });
+
+    it('changes nothing for a switch that is already called off, and never flips one called off on the way', async () => {
+      const t = await dormantPath([], { route: null, unsetModel: true });
+      await expect(moveTo(t, 'direct', {}, AbortSignal.abort())).rejects.toMatchObject(aborted);
+      expect(await t.routeRaw()).toBeUndefined();
+      expect(await t.settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY)).toBeUndefined();
+
+      const beforePause = new AbortController();
+      const background = { ...t.background, refresh: async () => { beforePause.abort(); return t.background.refresh(); } };
+      await expect(moveTo(t, 'direct', { background }, beforePause.signal)).rejects.toMatchObject(aborted);
+      expect(await t.routeRaw()).toBeUndefined();
+
+      // Nothing to drain, so only the check right before the flip can stop this one.
+      const beforeFlip = new AbortController();
+      await expect(moveTo(t, 'direct', { busy: () => { beforeFlip.abort(); return false; } }, beforeFlip.signal))
+        .rejects.toMatchObject(aborted);
+      expect(parseBrainRoute(await t.routeRaw())).toEqual({ route: 'legacy', epoch: 0 });
+    });
+
+    it('lifts only a pause it made itself', async () => {
+      const t = await dormantPath([], { route: null });
+      const [event] = await t.queue.explain({ limit: 1 });
+      await t.queue.claimIds(t.now(), [event!.id], 6 * 60_000);
+      await pause(t, 'legacy', 0);
+      const stopped = await t.routeRaw();
+      const wait = async (ms: number) => { t.advance(ms); };
+
+      await expect(moveTo(t, 'direct', { wait, drainTimeoutMs: 60_000 })).resolves.toEqual({ outcome: 'not_drained' });
+      expect(await t.routeRaw()).toBe(stopped);
+      const abort = new AbortController();
+      await expect(moveTo(t, 'direct', { wait: async () => { abort.abort(); } }, abort.signal)).rejects.toMatchObject(aborted);
+      expect(await t.routeRaw()).toBe(stopped);
+      await expect(moveTo(t, 'legacy', {}, AbortSignal.abort())).rejects.toMatchObject(aborted);
+      expect(await t.routeRaw()).toBe(stopped);
+      await expect(moveTo(t, 'legacy')).resolves.toEqual({ outcome: 'resumed', pin: { route: 'legacy', epoch: 0 } });
+    });
+
+    it('moves once when two switches race', async () => {
+      const t = await dormantPath([], { route: null });
+      const results = await Promise.all([moveTo(t, 'direct'), moveTo(t, 'direct')]);
+      expect(results.map(({ outcome }) => outcome).sort()).toEqual(['conflict', 'switched']);
+      expect(parseBrainRoute(await t.routeRaw())).toEqual({ route: 'direct', epoch: 1 });
+    });
+
+    it('pauses nothing it could not switch safely', async () => {
+      const t = await dormantPath([], { route: null, unsetModel: true });
+      await expect(moveTo(t, 'direct', { background: undefined }))
+        .resolves.toEqual({ outcome: 'refused', reason: 'route_unsupported' });
+      const unavailable = { outcome: 'refused', reason: 'model_unavailable' };
+      await expect(moveTo(t, 'direct', { seed: { model: 'gpt-nope', reasoningEffort: 'low' } })).resolves.toEqual(unavailable);
+      await expect(moveTo(t, 'direct', { seed: undefined })).resolves.toEqual(unavailable);
+      await saveModel(t, 'gpt-nope');
+      await expect(moveTo(t, 'direct')).resolves.toEqual(unavailable);
+      await expect(moveTo(t, 'legacy')).resolves.toEqual({ outcome: 'unchanged', pin: { route: 'legacy', epoch: 0 } });
+      expect(await t.routeRaw()).toBeUndefined();
+      await t.settingsStore.compareAndWriteInternal(BRAIN_ROUTE_KEY, undefined, '{broken');
+      await expect(moveTo(t, 'legacy')).resolves.toEqual({ outcome: 'refused', reason: 'route_unreadable' });
+      expect(await t.routeRaw()).toBe('{broken');
+    });
+
+    it('never pauses or mutates a route when the next epoch cannot be represented', async () => {
+      const t = await dormantPath([], { route: { route: 'legacy', epoch: Number.MAX_SAFE_INTEGER } });
+      const write = vi.spyOn(t.settingsStore, 'compareAndWriteInternal');
+      await expect(moveTo(t, 'direct')).resolves.toEqual({ outcome: 'refused', reason: 'route_unreadable' });
+      expect(write).not.toHaveBeenCalled();
+      expect(await t.routeRaw()).toContain(String(Number.MAX_SAFE_INTEGER));
+    });
+
+    const narrow: ModelCatalogue = { ...catalogue, deployments: [
+      ...catalogue.deployments,
+      { ...catalogue.deployments[0]!, name: luna, model: luna, capabilities: ['responses'] },
+      { ...catalogue.deployments[0]!, name: 'pi-medium', reasoningEfforts: ['medium'] },
+    ] };
+    const unfit = [[luna, 'low'], ['pi-medium', 'medium']] as const;
+
+    it.each(['drain', 'resume'])('rejects a deployment that loses Responses during %s validation', async phase => {
+      let switched = false;
+      let reads = 0;
+      const t = await dormantPath([], {
+        route: phase === 'resume' ? { route: 'direct', epoch: 1 } : null,
+        get catalogue() {
+          if (!switched || ++reads === 1) return catalogue;
+          return { ...catalogue, deployments: catalogue.deployments.map(d => ({ ...d, capabilities: ['chat'] as const })) };
+        },
+      });
+      t.composed.judgmentWork(async () => true, false);
+      if (phase === 'resume') { await pause(t, 'direct', 1); switched = true; }
+      const result = await moveTo(t, 'direct', { busy: () => !switched, wait: async () => { switched = true; } });
+      expect(result.outcome).toBe('refused');
+      expect(parseBrainRoute(await t.routeRaw())).toEqual(phase === 'resume'
+        ? { route: 'direct', epoch: 1, paused: true } : { route: 'legacy', epoch: 0 });
+    });
+
+    it.each(['capability', 'price', 'identity', 'unavailable'])('revalidates %s after the drain', async kind => {
+      const options = { route: null, catalogue: narrow };
+      const t = await dormantPath([], options);
+      t.composed.judgmentWork(async () => 'done', 'deferred');
+      let active = true;
+      const result = await moveTo(t, 'direct', { busy: () => active, wait: async () => {
+        active = false;
+        options.catalogue = { ...narrow, deployments: kind === 'unavailable' ? [] : narrow.deployments.map(deployment =>
+          deployment.name !== 'gpt-6.1-terra' ? deployment : { ...deployment, ...(kind === 'capability'
+            ? { capabilities: ['responses'] } : { model: kind === 'identity' ? luna : 'unpriced' }) }) };
+      } });
+      expect(result.outcome).toBe('refused');
+      expect(parseBrainRoute(await t.routeRaw())).toEqual({ route: 'legacy', epoch: 0 });
+    });
+
+    it('refuses to move while reflection or the inbox review could not run on PI’s model', async () => {
+      const t = await dormantPath([], { route: null, unsetModel: true, catalogue: narrow });
+      t.composed.judgmentWork(async () => 'done', 'deferred');
+      const refusal = { outcome: 'refused', reason: 'judgment_unsupported' };
+      // Chat’s model is checked before it can become PI’s.
+      for (const [model, reasoningEffort] of unfit) {
+        await expect(moveTo(t, 'direct', { seed: { model, reasoningEffort } })).resolves.toEqual(refusal);
+      }
+      expect(await t.settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY)).toBeUndefined();
+      for (const [model, reasoningEffort] of unfit) {
+        await saveModel(t, model, reasoningEffort);
+        await expect(moveTo(t, 'direct')).resolves.toEqual(refusal);
+      }
+      expect(await t.routeRaw()).toBeUndefined();
+      await saveModel(t, 'gpt-6.1-terra');
+      await expect(moveTo(t, 'direct')).resolves.toMatchObject({ outcome: 'switched' });
+    });
+
+    it.each(unfit)('moves with %s at %s effort while PI has no other judgment to run', async (model, reasoningEffort) => {
+      const t = await dormantPath([], { route: null, unsetModel: true, catalogue: narrow });
+      await expect(moveTo(t, 'direct', { seed: { model, reasoningEffort } })).resolves.toMatchObject({ outcome: 'switched' });
+    });
+
+    it('keeps an active PI model able to run reflection and the inbox review, on edits, resume and drift', async () => {
+      const options: { catalogue: ModelCatalogue } = { catalogue: narrow };
+      const t = await dormantPath([], options);
+      t.composed.judgmentWork(async () => 'done', 'deferred');
+      const pin = { route: 'direct', epoch: 1 } as const;
+      const before = await t.background.read();
+      expect(before.models).toEqual(['gpt-6.1-terra']);
+      for (const [model, reasoningEffort] of unfit) {
+        await expect(t.background.update({ model, reasoningEffort, expectedVersion: before.version }, pin))
+          .rejects.toMatchObject({ statusCode: 400, code: 'invalid_selection' });
+      }
+      await expect(t.background.read()).resolves.toMatchObject({ version: before.version, health: { status: 'unknown' } });
+      await expect(moveTo(t, 'direct')).resolves.toEqual({ outcome: 'unchanged', pin });
+
+      // The saved deployment is redeployed without Chat Completions.
+      const lost = (name: string) => ({ ...catalogue, deployments: [
+        ...narrow.deployments.map((d) => d.name === name ? { ...d, capabilities: ['responses'] } : d),
+        { ...catalogue.deployments[0]!, name: 'pi-spare', capabilities: name === 'pi-spare' ? ['responses'] : ['chat', 'responses'] },
+      ] } satisfies ModelCatalogue);
+      options.catalogue = lost('gpt-6.1-terra');
+      await expect(t.background.read()).resolves.toMatchObject({
+        model: 'gpt-6.1-terra', models: ['pi-spare'], health: { status: 'degraded', reason: 'no_model' },
+      });
+      // Wakes still run on it; only the two judgments wait.
+      expect(t.background.selection()).toMatchObject({ model: 'gpt-6.1-terra' });
+
+      const refusal = { outcome: 'refused', reason: 'judgment_unsupported' };
+      await expect(moveTo(t, 'direct')).resolves.toEqual(refusal);
+      await pause(t, 'direct', 1);
+      const paused = await t.routeRaw();
+      await expect(moveTo(t, 'direct')).resolves.toEqual(refusal);
+      expect(await t.routeRaw()).toBe(paused);
+      // Choosing a capable model while paused lets the switch resume.
+      const { version } = await t.background.read();
+      await t.background.update({ model: 'pi-spare', reasoningEffort: 'low', expectedVersion: version }, pin);
+      // A model saved between the check and the resume keeps the pause.
+      const settingsStore: Path['settingsStore'] = { ...t.settingsStore, compareAndWriteInternal: async (...args) => {
+        if (args[0] === BRAIN_ROUTE_KEY) await saveModel(t, luna);
+        return t.settingsStore.compareAndWriteInternal(...args);
+      } };
+      await expect(moveTo(t, 'direct', { settingsStore })).resolves.toEqual({ outcome: 'conflict' });
+      expect(await t.routeRaw()).toBe(paused);
+      await saveModel(t, 'pi-spare');
+      await expect(moveTo(t, 'direct')).resolves.toEqual({ outcome: 'resumed', pin });
+
+      // Rolling back never needs a capable model.
+      options.catalogue = lost('pi-spare');
+      await expect(moveTo(t, 'legacy')).resolves.toMatchObject({ outcome: 'switched' });
+    });
+
+    it('blocks new claims while paused but not started work, and a re-run finishes or cancels a stopped switch', async () => {
+      const t = await dormantPath([], { route: null });
+      await pause(t, 'legacy', 0);
+      const gate = createBrainRouteGate(t.settingsStore, ['legacy']);
+      await expect(gate.claimable()).resolves.toEqual({ blocked: 'route_paused' });
+      await expect(gate.holds({ route: 'legacy', epoch: 0 })).resolves.toBe(true);
+      await expect(gate.holds({ route: 'legacy', epoch: 1 })).resolves.toBe(false);
+      await expect(moveTo(t, 'direct')).resolves.toEqual({ outcome: 'switched', pin: { route: 'direct', epoch: 1 } });
+      await pause(t, 'direct', 1);
+      await expect(moveTo(t, 'direct')).resolves.toEqual({ outcome: 'resumed', pin: { route: 'direct', epoch: 1 } });
+      expect(parseBrainRoute(await t.routeRaw())).toEqual({ route: 'direct', epoch: 1 });
+    });
+
+    it('moves to PI’s model in the same conversation, and repeats nothing across restarts', async () => {
+      const t: Path = await dormantPath([
+        scored,
+        () => answered([call('find_tools', { query: 'probe' })]),
+        () => answered([call('call_tool', { name: 'create_issue', arguments: {} })]),
+        () => answered([say('{"log":"Raised an issue for the moved standup."}')]),
+      ], {
+        route: null,
+        legacy: async ({ run, body }) => {
+          const action = { id: randomUUID(), tool: 'create_issue', certainty: 'confirmed' as const, confirmation: 'I created a legacy issue.' };
+          await t.receipts.record({ ...action, runId: run.runId });
+          run.actions!.push({ ...action, receiptPersisted: true, eventRef: eventIdIn(body) });
+          return { text: '{"log":"Raised a legacy issue."}' };
+        },
+      });
+      await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
+      await expect(moveTo(t, 'direct')).resolves.toEqual({ outcome: 'switched', pin: { route: 'direct', epoch: 1 } });
+      t.advance(MIN_WAKE_GAP_MS);
+      await t.enqueue({ dedupeKey: 'calendar:2', summary: 'Standup moved' });
+      await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
+
+      expect(t.sent.map((request) => request.body.model)).toEqual(Array(4).fill('gpt-6.1-terra'));
+      expect(t.chatFetch).not.toHaveBeenCalled();
+      expect(t.legacy.wakes).toHaveLength(1);
+      expect(t.toDan()).toEqual([
+        expect.stringContaining('I created a legacy issue.'), expect.stringContaining('I created a probe issue.'),
+      ]);
+      expect(t.conversations.messages.filter((message) => message.role === 'jarvis').map((message) => message.sessionId))
+        .toEqual(['7', '7']);
+
+      t.advance(MIN_WAKE_GAP_MS);
+      await (await t.start()).tick(signal());
+      expect([t.sent.length, t.ran.length, t.toDan().length]).toEqual([4, 1, 2]);
+    });
+
+    it('rolls back at a newer epoch while a direct wake finishes under its claim', async () => {
+      let moving: ReturnType<typeof moveTo> | undefined;
+      const t: Path = await dormantPath([
+        scored,
+        () => answered([call('find_tools', { query: 'probe' })]),
+        async () => {
+          moving = moveTo(t, 'legacy');
+          await vi.waitFor(async () => expect(await t.routeRaw()).toContain('paused'));
+          return answered([call('call_tool', { name: 'create_issue', arguments: {} })]);
+        },
+        () => answered([say('{"log":"Raised an issue for the moved review."}')]),
+      ], { legacy: legacyQuiet });
+      await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
+      await expect(moving).resolves.toEqual({ outcome: 'switched', pin: { route: 'legacy', epoch: 2 } });
+      expect(t.ran).toHaveLength(1);
+      expect(t.toDan()).toEqual([expect.stringContaining('I created a probe issue.')]);
+      await expect(t.composed.route.holds({ route: 'direct', epoch: 1 })).resolves.toBe(false);
+
+      t.advance(MIN_WAKE_GAP_MS);
+      await t.enqueue({ dedupeKey: 'calendar:2', summary: 'Standup moved' });
+      await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
+      expect(t.legacy.wakes).toHaveLength(1);
+      expect(t.legacyScore).toHaveBeenCalled();
+      expect([t.sent.length, t.toDan().length]).toEqual([4, 1]);
+    });
+
+    it('hands a change the direct route could not judge back to legacy, which judges it once', async () => {
+      const t = await dormantPath([scored, () => new Response('busy', { status: 503 })], { legacy: legacyQuiet });
+      await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'failed', claimed: 1 });
+      await expect(moveTo(t, 'legacy')).resolves.toEqual({ outcome: 'switched', pin: { route: 'legacy', epoch: 2 } });
+      t.advance(Math.max((await t.queue.nextDueAt())!.getTime() - t.now().getTime(), MIN_WAKE_GAP_MS));
+      await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
+      expect(await t.queue.explain({ limit: 10 }))
+        .toEqual([expect.objectContaining({ outcome: 'background_outreach:quiet:unchanged' })]);
+      t.advance(MIN_WAKE_GAP_MS);
+      await (await t.start()).tick(signal());
+      expect([t.legacy.wakes.length, t.sent.length]).toEqual([1, 2]);
+    });
+
+    const withLuna: ModelCatalogue = { ...catalogue, deployments: [...catalogue.deployments, {
+      name: luna, model: luna, version: '1', sku: 'GlobalStandard', capacity: 10,
+      capabilities: ['chat', 'responses'], reasoningEfforts: ['low', 'medium'],
+    }] };
+
+    it('assesses a deferred Luna change once when the competing hold settles, without repeating screening', async () => {
+      const t = await dormantPath([
+        () => onLuna([say(JSON.stringify({ scores: [{ ref: 0, score: 85, reasons: ['policy_match'] }] }))]),
+        () => onLuna([call('find_tools', { query: 'probe' })]),
+        body => onLuna([say(quietText(JSON.stringify(body.input)))]),
+      ], { catalogue: withLuna });
+      await saveModel(t, luna);
+      await t.background.refresh();
+      await t.proactive.settings.patch({ monthlyBudgetDkk: 2 });
+      // Home's pending claim is visible at admission only. It is not a paid turn or a budget warning.
+      const reserve = t.queue.reserveBatch.bind(t.queue);
+      let competing = 1.858;
+      vi.spyOn(t.queue, 'reserveBatch').mockImplementation(input => reserve({
+        ...input, fallbackSpentDkkForMonth: async month => competing + await t.proactive.spend.monthTotal(month),
+      }));
+      const ledger = vi.spyOn(t.proactive.spend, 'record');
+      const brain = await t.start();
+      expect((await brain.tick(signal())).outcome).toBe('failed');
+      expect(t.sent).toHaveLength(1); // screening only
+      expect(await t.queue.explain({ limit: 1 })).toMatchObject([{ attempts: 0, processedAt: null, outcome: 'assessment failed' }]);
+      competing = 0.1681;
+      t.advance(MIN_WAKE_GAP_MS);
+      brain.wake();
+      expect((await brain.tick(signal())).outcome).toBe('done');
+      t.advance(MIN_WAKE_GAP_MS);
+      brain.wake();
+      expect((await brain.tick(signal())).outcome).toBe('empty');
+      expect(t.sent).toHaveLength(3);
+      expect(ledger.mock.calls.map(([r]) => r.kind ?? 'turn')).toEqual(['scoring', 'turn', 'turn']);
+      expect(ledger.mock.calls[1]![0].capAccountedDkk).toBe(0);
+      expect(await t.queue.explain({ limit: 1 })).toMatchObject([{ attempts: 1, outcome: 'background_outreach:quiet:unchanged' }]);
+      expect(t.toDan()).toHaveLength(0);
+    });
+
+    it.each(['first', 'continuation', 'ample', 'mismatch'] as const)('covers unverified exposure before every Luna dispatch (%s)', async mode => {
+      const history = mode === 'first' || mode === 'continuation' ? '大'.repeat(90_000) : '';
+      const t = await dormantPath([
+        () => onLuna([say(JSON.stringify({ scores: [{ ref: 0, score: 85, reasons: ['policy_match'] }] }))]),
+        () => onLuna([{ type: 'reasoning', encrypted_content: history }, call('find_tools', { query: 'probe' })]),
+        body => answered([say(quietText(JSON.stringify(body.input)))], {
+          model: mode === 'mismatch' ? 'gpt-6.1-terra' : luna,
+        }),
+      ], { catalogue: withLuna });
+      await saveModel(t, luna);
+      await t.background.refresh();
+      if (mode === 'first') t.serving.mockResolvedValue({ version: '9', instructions: history, skills: definition.skills });
+      await t.proactive.settings.patch({ monthlyBudgetDkk: 2 });
+      const admission = vi.spyOn(t.queue, 'reserveBatch');
+      const ledger = vi.spyOn(t.proactive.spend, 'record');
+      const tick = await (await t.start()).tick(signal());
+      expect(tick.outcome).toBe(mode === 'ample' ? 'done' : 'failed');
+      expect(t.sent).toHaveLength(mode === 'first' ? 1 : mode === 'continuation' ? 2 : 3);
+      const holds = admission.mock.calls.slice(1).map(([row]) => row);
+      expect(holds[0]!.continuationObservedDkk).toBe(0);
+      for (const [index, request] of t.sent.slice(1).entries()) {
+        const inputTokens = Math.max(18000, Buffer.byteLength(JSON.stringify(request.body)) + 256);
+        const fallback = conservativeUnverifiedPiCapDkk({ inputTokens, outputTokens: 16000 });
+        expect(holds[index]!.worstCaseDkk).toBe(Math.ceil(fallback * 10000) / 10000);
+      }
+      const spend = ledger.mock.calls.at(-1)![0];
+      if (mode === 'first' || mode === 'continuation') {
+        expect(holds.at(-1)!.worstCaseDkk).toBeGreaterThan(2);
+        expect(spend.capAccountedDkk).toBe(mode === 'first' ? 0 : 0.000987);
+      } else {
+        expect(spend.estimatedDkk).toBe(mode === 'ample' ? 0.001974 : 0.000987);
+        expect(spend.capAccountedDkk).toBe(mode === 'ample' ? 0.001974 : 0.011037);
+      }
+    });
+
+    it('prices and runs each wake on the model it started with, whatever Chat uses', async () => {
+      const t = await dormantPath([
+        scored,
+        () => answered([call('find_tools', { query: 'probe' })]),
+        quiet,
+        () => onLuna([say(JSON.stringify({ scores: [{ ref: 0, score: 85, reasons: ['policy_match'] }] }))]),
+        (body) => onLuna([say(quietText(JSON.stringify(body.input)))]),
+        () => onLuna([say('Nothing needs you.')]),
+      ], { catalogue: withLuna });
+      t.chat.model = 'gpt-unpriced';
+      // Each reservation is made after the wake's model was priced, so a save here lands mid-wake.
+      const reserve = t.queue.reserveBatch.bind(t.queue);
+      const switchModelAtReserve = (model: string) => vi.spyOn(t.queue, 'reserveBatch').mockImplementationOnce(async (input) => {
+        await saveModel(t, model);
+        await t.background.refresh();
+        return reserve(input);
+      });
+
+      switchModelAtReserve(luna);
+      await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
+      t.advance(MIN_WAKE_GAP_MS);
+      await t.enqueue({ dedupeKey: 'calendar:2', summary: 'Standup moved' });
+      await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
+
+      t.advance(MIN_WAKE_GAP_MS);
+      switchModelAtReserve('gpt-6.1-terra');
+      const look = await t.proactive.runs.claim({ trigger: 'manual', slot: null, now: t.now() });
+      await (await t.start()).runScheduled!(look!, signal());
+
+      expect(t.sent.map((request) => request.body.model))
+        .toEqual(['gpt-6.1-terra', 'gpt-6.1-terra', 'gpt-6.1-terra', luna, luna, luna]);
+      expect(t.store.turns.map((turn) => [turn.model, turn.outcome])).toEqual([['gpt-6.1-terra', 'ok'], [luna, 'ok'], [luna, 'ok']]);
+    });
   });
 });
 
