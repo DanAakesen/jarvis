@@ -28,7 +28,7 @@ import type {
   TypedAnswerResult,
   UndispatchedResult,
 } from '../core/conversation-store.js';
-import { InvalidConversationAttachmentsError, isStoredVoiceAnswer, liveTranscriptText } from '../core/conversation-store.js';
+import { InvalidConversationAttachmentsError, isRealtimeBookingAnswer, isStoredVoiceAnswer, liveTranscriptText } from '../core/conversation-store.js';
 import {
   chatBlockLimits, filterNativeResultsForBlocks, isChatBlock, isNativeResults,
   type ChatBlock, type NativeResult,
@@ -1272,6 +1272,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           ...message,
           ...(excludeLiveTranscripts && row.channel === 'voice' && isStoredVoiceAnswer(message, row.source_item_id)
             ? { liveAnswer: true as const } : {}),
+          ...(excludeLiveTranscripts && row.channel === 'voice' && isRealtimeBookingAnswer(message, row.source_item_id)
+            ? { realtimeAnswer: true as const } : {}),
           ...(row.live_transcript ? { provenance: 'live_transcript' as const, text: liveTranscriptText(row.text, row.language) } : {}),
           channel: row.channel,
           language: row.language,

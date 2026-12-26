@@ -1260,7 +1260,7 @@ function registerVoiceRoute(
     // Every output write in flight, so session end stores them before it closes the session.
     const pendingOutputWrites = new Set<Promise<void>>();
     // The verified answer stays with the original request until a linked write succeeds.
-    const bookingAnswers = new Map<InputGroup, { facts: string }>();
+    const bookingAnswers = new Map<InputGroup, { facts: string; batch?: ActiveToolBatch; attempted?: boolean; stopped?: boolean }>();
     const jointAnswers = new WeakSet<InputGroup>();
     // Every typed press save in flight, with the never-dispatched record it may owe, so session end waits for both.
     const pendingPressWrites = new Set<Promise<void>>();
@@ -2696,6 +2696,9 @@ function registerVoiceRoute(
         stopBatch(batch);
       }
       for (const batch of owedResumes) if (matches(batch)) stopped.add(batch);
+      for (const pending of bookingAnswers.values()) {
+        if (pending.batch && stopped.has(pending.batch)) pending.stopped = true;
+      }
       owedResumes = owedResumes.filter(batch => !stopped.has(batch));
       if (stopped.size > 0) {
         log.info({ stopped: stopped.size, channel: 'voice', language }, 'voice.work_stopped');
@@ -2812,13 +2815,14 @@ function registerVoiceRoute(
         owedResumes.push(batch);
         // A single speaker response can cover several owners. Save their answers
         // separately as soon as both are owed, even if End precedes response.created.
-        if (batch.piAnswer && owedResumes.length > 1) {
-          const ready = owedResumes.filter(pending => pending.piAnswer && !pending.controller.signal.aborted);
+        if (owedResumes.length > 1) {
+          // A failed or silent lookup still participates in the shared response.
+          const ready = owedResumes.filter(pending => !pending.controller.signal.aborted);
           if (ready.some(pending => pending.piAnswer?.booking) && ready.some(pending => pending.owner !== batch.owner)) {
             for (const { owner, piAnswer } of ready) {
-              if (!piAnswer || jointAnswers.has(owner)) continue;
+              if (jointAnswers.has(owner)) continue;
               jointAnswers.add(owner);
-              bookingAnswers.delete(owner);
+              if (!piAnswer) continue;
               const write = savePiAnswer(owner, piAnswer.facts);
               pendingOutputWrites.add(write);
               void write.finally(() => pendingOutputWrites.delete(write));
@@ -3021,10 +3025,11 @@ function registerVoiceRoute(
         if (!voiceToolIdentityMatches(settlement.identity, issuedIdentity)) throw new Error('voice_tool_identity_mismatch');
         const handedOff = sendFunctionCallOutputOnce(slot, settlement.output);
         if (handedOff && toolBatchIsCurrent(batch, signal) && isLookupSlot(slot) &&
-            (settlement.output.ok === true || settlement.retainedResult || settlement.itemizedBooking) &&
+            (settlement.output.ok === true || settlement.retainedResult || settlement.itemizedBooking ||
+              settlement.output.outcome === 'failed' || settlement.output.outcome === 'timeout') &&
             typeof settlement.output.answer === 'string' && settlement.output.answer.trim()) {
-          batch.piAnswer = { facts: settlement.output.answer, booking: settlement.itemizedBooking === true };
-          if (settlement.itemizedBooking) bookingAnswers.set(ownerGroup, batch.piAnswer);
+          if (!batch.piAnswer?.booking) batch.piAnswer = { facts: settlement.output.answer, booking: settlement.itemizedBooking === true };
+          if (settlement.itemizedBooking) bookingAnswers.set(ownerGroup, { facts: batch.piAnswer.facts, batch });
         }
         // A visual on Dan's screen was the whole answer: the result is handed over but Realtime is not asked to speak.
         if (settlement.visualAnswer && batch.slots.length === 1) silentVisualAnswer = true;
@@ -3763,6 +3768,10 @@ function registerVoiceRoute(
     const savePiAnswer = async (owner: InputGroup, text: string) => {
       const request = owner.persisted;
       if (!request || !sessionId || request.sessionId !== sessionId || owner.answerSaved) return;
+      const pending = bookingAnswers.get(owner);
+      if (pending?.attempted || pending?.stopped) return;
+      if (pending) pending.attempted = true;
+      const retryUntil = performance.now() + Math.min(drainTimeoutMs, CLEAN_END_TIMEOUT_MS);
       const model = 'pi';
       const answer = { sessionId, text, model, language };
       // SQL locks the existing press key or the spoken request key. A lost acknowledgement and
@@ -3777,9 +3786,17 @@ function registerVoiceRoute(
       try {
         if (!withinEnd() || sessionRevoked || request.role !== 'dan') throw new Error('Booking answer expired');
         const saved = await save().catch(async (error: unknown) => {
-          if (!canRetryBooking() || !mayRetryAnswer(error)) throw error;
+          // A deadlock victim can retry its exact keyed insert once while the call is still open.
+          // Draining on End must never grant a third attempt or extend this write's budget.
+          const activeDeadlock = pending && jointAnswers.has(owner) && error instanceof Error &&
+            'number' in error && error.number === 1205;
+          const allowed = () => !pending?.stopped && performance.now() < retryUntil && (canRetryBooking() ||
+            (activeDeadlock && termination.isActive && !sessionRevoked && !controller.signal.aborted &&
+              !pending.batch?.controller.signal.aborted && browser.readyState === WebSocket.OPEN &&
+              ownerObjectId.toLowerCase() === app.ownerObjectId.toLowerCase()));
+          if (!allowed() || !mayRetryAnswer(error)) throw error;
           if (ownerSessionId && !await app.ownerSessionConnections?.isConnectionSessionActive(ownerSessionId)) throw error;
-          if (!canRetryBooking()) throw error;
+          if (!allowed()) throw error;
           return save();
         });
         if (!saved || saved.sessionId !== sessionId || saved.role !== 'jarvis' || saved.replyToTurnId !== request.id ||
@@ -3787,6 +3804,7 @@ function registerVoiceRoute(
           throw new Error('Booking answer refused');
         }
         owner.answerSaved = true;
+        bookingAnswers.delete(owner);
         if (jointAnswers.has(owner)) {
           const id = `realtime-answer:${request.id}`;
           recordVoiceHistory('jarvis', id, text, owner.id);

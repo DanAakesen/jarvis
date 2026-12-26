@@ -1036,7 +1036,8 @@ function preferBookingReceipts(
         !card.blocks?.some(block => block.type === 'voice-window' && block.source.status === 'partial' &&
           card.nativeResults?.some(result => result.kind === 'calendar' && result.blockId === block.id))) continue;
     if (!history.some(m => m.id === card.replyToTurnId && m.sessionId === card.sessionId && partialBooking(m))) continue;
-    const answers = history.filter(m => m.liveAnswer && m.sessionId === card.sessionId && m.replyToTurnId === card.replyToTurnId);
+    const answers = history.filter(m => (m.liveAnswer || m.realtimeAnswer) &&
+      m.sessionId === card.sessionId && m.replyToTurnId === card.replyToTurnId);
     const answer = answers[0];
     if (!answer || answers.length !== 1 || selected.has(answer) || quoted.has(answer.id)) continue;
     const clean = sanitizePlainText(answer.text);

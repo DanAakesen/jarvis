@@ -730,7 +730,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // every other failure goes out as a failure with its words as they are.
       const recovered = (result.outcome === 'failed' || result.outcome === 'timeout') && result.answeredFromResult === true &&
         (result.reply ?? '').trim() !== '' && draftCommitOutcome === undefined && !result.writeReceipts?.length;
-      // PI can complete successfully while only part of a booking was confirmed.
+      // PI can complete successfully even when some or all appointments remain unconfirmed.
       const outcome = recovered ? 'ok' : result.itemizedBooking && result.outcome === 'ok' ? 'failed' : result.outcome;
       const settlement = output({
         ok: outcome === 'ok',
@@ -738,8 +738,9 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         ...(result.visualShown ? { visual: 'shown' } : { answer: result.reply }),
         ...(launchProblem ? { appLaunchProblem: launchProblem } : {}),
         ...(draftCommitOutcome ? { draftCommitOutcome } : {}),
-        ...(draftCommitOutcome === 'uncertain' || result.retainedResult === 'mixed_change' ? { uncertainEffect: true, doNotRetry: true }
-          : result.retainedResult === 'partial_change' ? { doNotRetry: true } : {}),
+        ...(draftCommitOutcome === 'uncertain' || result.retainedResult === 'mixed_change' || result.retainedResult === 'unverified_booking'
+          ? { uncertainEffect: true, doNotRetry: true }
+          : result.retainedResult === 'partial_change' || result.retainedResult === 'failed_booking' ? { doNotRetry: true } : {}),
       }, result.visualShown === true && result.outcome === 'ok' && !launchProblem);
       return result.retainedResult && draftCommitOutcome === undefined && !result.visualShown
         ? { ...settlement, retainedResult: result.retainedResult, ...(result.itemizedBooking ? { itemizedBooking: true } : {}) } : settlement;

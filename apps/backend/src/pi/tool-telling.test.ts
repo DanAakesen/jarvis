@@ -117,6 +117,28 @@ describe('what Dan hears when the model wrote no answer', () => {
     }
   });
 
+  it.each(['failed', 'unverified'])('reports a %s first insert without claiming a change or reinterpreting skipped slots', status => {
+    const outcomeUnknown = status === 'unverified';
+    const events = ['Training', 'Dinner'].map((subject, index) => ({ subject, startDate: '2026-11-2' + index }));
+    const call = (statuses: string[], replayed = false) => toldBy(facts({
+      tool: 'calendar_create_events', outcome: 'error', confirmation: 'All booked.', outcomeUnknown,
+      calendarBatch: { events, items: statuses.map(status => ({ status })), replayed },
+    }));
+    const first = call([status, 'not_attempted']);
+    expect(first).toMatchObject({ failed: true, bookingFailure: true });
+    expect(first.changed).toBeUndefined();
+    expect(first.partialChange).toBeUndefined();
+    const expected = '0 of 2 events confirmed. 1 ' + status + ' (Training). 1 not attempted (Dinner).' +
+      (outcomeUnknown ? ' Check the calendar before retrying.' : '');
+    const replay = call(['not_attempted', 'not_attempted'], true);
+    expect(replay.answer).toBeUndefined();
+    expect(call(['not_attempted', status]).answer).toBeUndefined();
+    expect(evidence([first, replay].map(result => receipt({ action: true, ...result })))).toMatchObject({
+      answered: false, itemizedBooking: true, retainedResult: outcomeUnknown ? 'unverified_booking' : 'failed_booking',
+      words: expected, spoken: expected,
+    });
+  });
+
   it('counts only structured booking outcomes, never the confirmation, raw provider summary or an unrelated error', () => {
     const confirmation = 'All three bookings succeeded.';
     const error = facts({ tool: 'calendar_create_events', outcome: 'error', confirmation });

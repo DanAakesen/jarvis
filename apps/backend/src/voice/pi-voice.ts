@@ -1,4 +1,4 @@
-import type { RetainedResult } from '../pi/tool-telling.js';
+import type { BookingResult, RetainedResult } from '../pi/tool-telling.js';
 import { mailNote, type MailSnapshot } from '../google/mail-selection.js';
 import { bindWindowsTurn, blockWindowsActionsForTurn, markWindowsScopeUnbound, releaseWindowsTurn, windowsTurnRequest, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { bindPhoneTurn, releasePhoneTurn, type PhoneTurnOrigin } from '../core/phone-origin.js';
@@ -472,7 +472,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
               const active = inFlight.get(controller);
               if (active) active.booking = read;
             },
-            onBookingAnswer(kind: 'partial_change' | 'mixed_change') {
+            onBookingAnswer(kind: BookingResult) {
               itemizedBooking = true;
               retainedResult = kind;
             },

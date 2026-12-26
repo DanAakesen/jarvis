@@ -430,8 +430,9 @@ export function lookupEnd(settlement: VoiceToolSettlement): LiveLookupEnd {
 /** The receipt can be saved alongside a failed lookup without declaring the unresolved step answered. */
 export function hasMixedReceipt(settlement: VoiceToolSettlement): boolean {
   if (settlement.kind !== 'output' || (settlement.output.outcome !== 'failed' && settlement.output.outcome !== 'timeout')) return false;
-  return settlement.retainedResult === 'mixed_change' && settlement.output.uncertainEffect === true ||
-    settlement.retainedResult === 'partial_change' && !settlement.output.uncertainEffect;
+  return (settlement.retainedResult === 'mixed_change' || settlement.retainedResult === 'unverified_booking') &&
+    settlement.output.uncertainEffect === true ||
+    (settlement.retainedResult === 'partial_change' || settlement.retainedResult === 'failed_booking') && !settlement.output.uncertainEffect;
 }
 
 export interface LiveLedgerEntry {

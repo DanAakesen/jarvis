@@ -82,6 +82,8 @@ export interface ConversationHistoryMessage extends ConversationMessage {
   readonly provenance?: ConversationProvenance;
   /** Internal continuity marker from the server's answer key, never the model's words. */
   readonly liveAnswer?: true;
+  /** Realtime receipts can replace their own summary card but cannot authorize a Live quote. */
+  readonly realtimeAnswer?: true;
   readonly channel: ConversationChannel;
   readonly language: ConversationLanguage;
   readonly interrupted: boolean;
@@ -118,6 +120,11 @@ export type LiveTranscriptQuote = Pick<ConversationMessage, 'id' | 'sessionId' |
 export function isStoredVoiceAnswer(message: ConversationMessage, source: string | null): boolean {
   return message.role === 'jarvis' && !!message.replyToTurnId && !message.blocks?.length &&
     (source === `typed-answer:${message.replyToTurnId}` || (message.model === 'pi' && /^live-answer:[a-f0-9]{64}$/u.test(source ?? '')));
+}
+
+export function isRealtimeBookingAnswer(message: ConversationMessage, source: string | null): boolean {
+  return message.role === 'jarvis' && message.model === 'pi' && !!message.replyToTurnId && !message.blocks?.length &&
+    source === `realtime-answer:${message.replyToTurnId}`;
 }
 
 export interface ConversationHistoryPage {

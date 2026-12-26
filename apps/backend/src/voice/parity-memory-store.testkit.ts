@@ -3,7 +3,7 @@ import type {
   ConversationSession, ConversationStore,
 } from '../core/conversation-store.js';
 import type { ToolCallRecord } from '../core/tool-calls.js';
-import { ConversationSubmissionConflictError, ConversationSubmissionReceivedError, isStoredVoiceAnswer, liveTranscriptText } from '../core/conversation-store.js';
+import { ConversationSubmissionConflictError, ConversationSubmissionReceivedError, isRealtimeBookingAnswer, isStoredVoiceAnswer, liveTranscriptText } from '../core/conversation-store.js';
 import { decideSubmission, type SubmissionReceipt } from '../core/conversation-submissions.js';
 
 /** One stored message with the facts the parity report compares; `replyNotification` is the chat-only durable push. */
@@ -151,8 +151,13 @@ export function createMemoryConversationStore(messageClock?: () => Date): Memory
       const eligible = messages.filter(message =>
         (!excludeLiveTranscripts || !transcript(message)) &&
         (before === undefined || BigInt(message.id) < BigInt(before)) && (sessionId === undefined || message.sessionId === sessionId));
-      const page = eligible.slice(-limit).map(m => excludeLiveTranscripts && m.channel === 'voice' && isStoredVoiceAnswer(m, m.sourceItemId)
-        ? { ...history(m), liveAnswer: true as const } : history(m));
+      const page = eligible.slice(-limit).map(m => {
+        const row = history(m);
+        if (!excludeLiveTranscripts || m.channel !== 'voice') return row;
+        if (isStoredVoiceAnswer(m, m.sourceItemId)) return { ...row, liveAnswer: true as const };
+        if (isRealtimeBookingAnswer(m, m.sourceItemId)) return { ...row, realtimeAnswer: true as const };
+        return row;
+      });
       const quotes = excludeLiveTranscripts ? messages.filter(m => !m.replyToTurnId && transcript(m) &&
         (before === undefined || BigInt(m.id) < BigInt(before)) &&
         page.filter(owner => owner.sessionId === m.sessionId && owner.role === 'dan' && BigInt(owner.id) < BigInt(m.id)).length >= 2)

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { OWNER_CONTEXT_ALOUD } from '../core/owner-context-aloud.js';
 import { loadConfig } from '../config.js';
-import type { ConversationHistoryMessage } from '../core/conversation-store.js';
+import { isRealtimeBookingAnswer, isStoredVoiceAnswer, type ConversationHistoryMessage } from '../core/conversation-store.js';
 import type { NowFeedSnapshot } from '../core/now.js';
 import type { PiSituationView } from './situation.js';
 import { createVaultPiContext, gateVaultReadOnNotesSource } from './vault-context.js';
@@ -162,13 +162,13 @@ function makeHistoryMessage(
 }
 
 describe('owner shared greeting and continuity', () => {
-  it('uses the same partial booking receipt when its late Calendar card alone would displace it', () => {
+  it.each(['live', 'realtime'])('keeps the %s booking receipt when its late Calendar card alone would displace it', origin => {
     const continuity = createOwnerGreetingContinuity({ now: () => NOW });
     const voice = { sessionId: '7', channel: 'voice' as const, at: NOW };
     const request = (id: string) => makeHistoryMessage({ ...voice, id, role: 'dan', text: 'Book meetings ' + id,
       toolCalls: [{ id, taskId: null, tool: 'calendar_create_events', outcome: 'error', status: 'partial' }] });
     const receipt = (id: string, owner: string) => makeHistoryMessage({ ...voice, id, role: 'jarvis',
-      text: 'Receipt ' + owner, replyToTurnId: owner, liveAnswer: true });
+      text: 'Receipt ' + owner, replyToTurnId: owner, ...(origin === 'live' ? { liveAnswer: true } : { realtimeAnswer: true }) });
     const card = (id: string, owner: string) => makeHistoryMessage({ ...voice, id, role: 'jarvis', text: 'Counts ' + owner,
       replyToTurnId: owner, blocks: [{ type: 'voice-window', id, version: 1, title: 'Calendar', summary: 'Partial',
         source: { status: 'partial', label: 'Calendar', issuedAt: NOW.toISOString() },
@@ -215,6 +215,14 @@ describe('owner shared greeting and continuity', () => {
     expect(note).toContain('- Unverified Live transcript: "Both events booked."');
     expect(note).not.toContain('Jarvis (voice): "Both events booked."');
     expect(projected.freshness).toEqual(build([]).freshness);
+    const realtime = makeHistoryMessage({ ...voice, id: '2', role: 'jarvis', text: receipt.text, model: 'pi', replyToTurnId: '1' });
+    expect(isRealtimeBookingAnswer(realtime, 'realtime-answer:1')).toBe(true);
+    expect(isStoredVoiceAnswer(realtime, 'realtime-answer:1')).toBe(false);
+    expect(isRealtimeBookingAnswer(realtime, 'realtime-answer:11')).toBe(false);
+    expect(isRealtimeBookingAnswer({ ...realtime, model: null }, 'realtime-answer:1')).toBe(false);
+    const separate = build([detail, delayed], [request, { ...realtime, realtimeAnswer: true }, question]).notes.join('\n');
+    expect(separate).toContain(receipt.text);
+    expect(separate).not.toContain('Unverified Live transcript');
     expect(build([detail, detail]).notes.join('\n').split(detail.text)).toHaveLength(2);
     for (const result of [
       build([detail], history, [detail.id]), build([detail], history, [receipt.id]), build([detail], [request, question]),

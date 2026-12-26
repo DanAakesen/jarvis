@@ -200,6 +200,8 @@ export interface PiTurnGrant {
     readonly unresolved?: { readonly intent?: string };
     /** A failed batch still proved that specific items completed. The entire action never counts as successful. */
     readonly partialChange?: true;
+    /** A Calendar batch stopped without a confirmed item. This is evidence of failure, never of a change. */
+    readonly bookingFailure?: true;
     /** Ordered calendar write targets scoped to this request. A replay carries no new effect. */
     readonly bookingTargets?: string;
     readonly bookingReplay?: true;

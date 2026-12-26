@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { GoogleApiError } from '../google/api-client.js';
+import { PiGatewayError } from '../pi/errors.js';
 import { createOwnerGreetingContinuity } from '../pi/greeting-continuity.js';
 import { composeHealthModule } from '../pi/conformance/groups/health.testkit.js';
 import { closeParityWorlds, contextOver, createParityWorld, savePressReplies, until } from './parity-world.testkit.js';
@@ -26,11 +27,12 @@ const summary = [
 const press = '5b0e7a11-3c2d-4f10-9a01-000000000001';
 const modes = ['chat', 'voice', 'voice typed', 'spoken', 'typed'] as const;
 type Mode = typeof modes[number];
-type Fault = 'rejected' | 'uncertain' | 'none';
+type Fault = 'rejected' | 'uncertain' | 'none' | 'uncertain first';
 type Order = 'read first' | 'booking first';
 
 interface Scenario {
   completion?: string;
+  noAnswer?: boolean;
   progress?: number;
   silent?: boolean;
   lateTranscript?: string;
@@ -71,6 +73,8 @@ async function readBookingAnswers(world: Awaited<ReturnType<typeof createParityW
 }
 
 async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', order?: Order, scenario: Scenario = {}) {
+  const firstFailed = fault === 'none' || fault === 'uncertain first';
+  const unknown = fault === 'uncertain' || fault === 'uncertain first';
   const request = order ? `${book} Hvordan ser min træning ud i denne uge?` : book;
   const steps = order === 'read first' ? [...summary, ...batch] : order === 'booking first' ? [...batch, ...summary] : batch;
   const retry = structuredClone(batch);
@@ -88,8 +92,8 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
     google: async (_api, _path, method) => {
       if (method !== 'POST') return {};
       posts++;
-      if (posts === 1 && fault !== 'none') return { id: 'booked' };
-      throw fault === 'uncertain' ? new GoogleApiError('uncertain') : new GoogleApiError('throttled', 429);
+      if (posts === 1 && !firstFailed) return { id: 'booked' };
+      throw unknown ? new GoogleApiError('uncertain') : new GoogleApiError('throttled', 429);
     },
   });
   savePressReplies(world);
@@ -136,12 +140,20 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
       { say: 'Jeg undersøger kalenderen. '.repeat(60).slice(0, scenario.progress) }, ...stream,
       ...(scenario.progress === 501 ? [] : [{ say: '  ' }]),
     ] });
-  } else world.foundry.enqueue({ steps: [...stream, { say: completion ?? 'Begge aftaler er oprettet.' }],
+  } else if (scenario.noAnswer) world.foundry.enqueue({ steps: stream });
+  else world.foundry.enqueue({ steps: [...stream, { say: completion ?? 'Begge aftaler er oprettet.' }],
     ...(completion ? {} : { failWith: scenario.silent || scenario.save ? 'server_error' : 'rate_limit_exceeded' }) });
   let delivered: string | undefined;
   if (mode === 'chat') {
     const turn = await world.chat.turn(request);
     const again = await world.chat.reattach(turn.sessionId, world.store.messages[0]!.id);
+    if (firstFailed) {
+      for (const result of [turn, again]) {
+        expect(result.events.filter(event => event.name === 'done').map(event => event.data.text))
+          .toEqual([expect.stringContaining('1 blev ikke forsøgt (Middag).')]);
+        expect(JSON.stringify(result.events)).not.toContain('Begge aftaler er oprettet.');
+      }
+    }
     if (scenario.progress) {
       for (const result of [turn, again]) {
         expect(result.events.filter(event => event.name === 'done').map(event => event.data.text))
@@ -207,8 +219,8 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
       const { output } = live.outputs()[0]!;
       delivered = output.answer as string;
       expect(output).toMatchObject({ ok: false, outcome: 'failed' });
-      if (fault !== 'none') expect(output.doNotRetry).toBe(true);
-      if (fault === 'uncertain') expect(output.uncertainEffect).toBe(true);
+      expect(output.doNotRetry).toBe(true);
+      if (unknown) expect(output.uncertainEffect).toBe(true);
       else expect(output).not.toHaveProperty('uncertainEffect');
     } else {
       await device.waitFor(() => device.typed.view().ready, 'typing enabled');
@@ -226,15 +238,15 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
     }
     if (scenario.save === 'hold') expect(attempts).toHaveLength(1);
   }
-  expect(posts).toBe(fault === 'none' ? 1 : 2);
+  expect(posts).toBe(firstFailed ? 1 : 2);
   expect(world.foundry.requests.filter(r => r.kind !== 'warmup')).toHaveLength(1);
   expect(world.piStore.turns.filter(t => t.kind === 'chat')).toEqual([expect.objectContaining({ outcome: completion ? 'ok' : 'failed', actionCount: 0 })]);
   const calls = world.foundry.mcp.filter(c => c.tool === 'call_tool');
   expect(calls.map(c => c.args.name)).toEqual(script.flatMap(s => 'name' in s.mcp.args ? [s.mcp.args.name] : []));
   expect(calls.find(c => c.args.name === 'calendar_create_events')!.outcome.body).toMatchObject({
     outcome: 'error', result: { status: 'partial', items: [
-      { status: fault === 'none' ? 'failed' : 'completed' },
-      { status: fault === 'none' ? 'not_attempted' : fault === 'uncertain' ? 'unverified' : 'failed' },
+      { status: firstFailed ? unknown ? 'unverified' : 'failed' : 'completed' },
+      { status: firstFailed ? 'not_attempted' : fault === 'uncertain' ? 'unverified' : 'failed' },
     ] },
   });
   const response = await world.app.inject({ method: 'GET', url: '/conversation/history', headers: { authorization: 'Bearer a.b.c' } });
@@ -254,8 +266,8 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
     expect(search.json().results).toMatchObject([{ messageId: speech!.id, provenance: 'live_transcript', snippet: speech!.text }]);
   } else expect(transcripts).toEqual([]);
   if (archive) {
-    expect(windows).toHaveLength(fault === 'none' ? 0 : 1);
-    if (fault !== 'none') {
+    expect(windows).toHaveLength(firstFailed ? 0 : 1);
+    if (!firstFailed) {
       expect(windows[0]!.replyToTurnId).toBe(messages[0]!.id);
       expect(windows[0]!.nativeResults).toMatchObject([{ kind: 'calendar', events: [{ eventId: 'booked' }] }]);
       const title = '1 of 2 calendar events confirmed. ' + (fault === 'uncertain' ? '1 unverified.' : '1 failed.');
@@ -271,12 +283,23 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
     }
   }
   expect(messages[0]?.toolCalls).toContainEqual(expect.objectContaining({
-    tool: 'calendar_create_events', status: fault === 'none' ? 'not_completed' : 'partial', outcome: 'error',
-    ...(fault === 'uncertain' ? { outcomeUnknown: true } : {}),
+    tool: 'calendar_create_events', ...(!firstFailed ? { status: 'partial' } : unknown ? {} : { status: 'not_completed' }), outcome: 'error',
+    ...(unknown ? { outcomeUnknown: true } : {}),
   }));
   expect(world.store.toolCalls.find(c => c.tool === 'calendar_create_events')?.result).toMatchObject({ redacted: true });
-  if (fault === 'none') {
-    expect(messages.filter(m => m.role === 'jarvis' && m.text.includes('Træning'))).toEqual([]);
+  if (firstFailed) {
+    const text = '0 af 2 aftaler er bekræftet. ' + (unknown ? '1 er uafklaret' : '1 mislykkedes') +
+      ' (Træning). 1 blev ikke forsøgt (Middag).' + (unknown ? ' Tjek kalenderen, før du prøver igen.' : '');
+    expect(messages).toHaveLength(2);
+    expect(messages[1]).toMatchObject({ role: 'jarvis', text, replyToTurnId: messages[0]!.id });
+    if (completion) expect(world.taps.flatMap(tap => tap.chunks)).toEqual([text]);
+    if (delivered !== undefined) expect(delivered).toBe(text);
+    for (const title of ['Træning', 'Middag']) {
+      const search = await world.app.inject({ method: 'GET', url: '/conversation/search?q=' + encodeURIComponent(title),
+        headers: { authorization: 'Bearer a.b.c' } });
+      expect(search.json().results.filter((hit: { role: string }) => hit.role === 'jarvis'))
+        .toMatchObject([{ messageId: messages[1]!.id, snippet: text }]);
+    }
     return;
   }
   expect(messages).toHaveLength(2);
@@ -390,6 +413,12 @@ for (const mode of modes) {
     exercise(mode, 'uncertain', 'windows', progress === 1300 ? 'read first' : undefined, { progress }), 90_000);
   it(mode + ' replaces a misleading completion with the verified itemized booking', () =>
     exercise(mode, 'uncertain', 'windows', undefined, { completion: 'Begge aftaler er oprettet.' }), 90_000);
+  for (const first of ['none', 'uncertain first'] as const) {
+    it(mode + ' keeps zero confirmed after a misleading completion (' + first + ')', () =>
+      exercise(mode, first, 'windows', undefined, { completion: 'Begge aftaler er oprettet.' }), 90_000);
+    it(mode + ' keeps zero confirmed without a model answer (' + first + ')', () =>
+      exercise(mode, first, 'iphone', undefined, { noAnswer: true }), 90_000);
+  }
   it(mode + ' keeps the other result alongside a truthful partial booking completion', () =>
     exercise(mode, 'rejected', 'iphone', 'booking first', { completion: 'Kun Træning blev oprettet. Middag mislykkedes.' }), 90_000);
   if (mode !== 'voice typed') {
@@ -457,6 +486,31 @@ it.each(['spoken', 'typed'] as const)('keeps the %s Live receipt in Chat after m
     expect(context).not.toContain('Suitcase');
   }
   expect(posts).toBe(2);
+}, 90_000);
+
+it('keeps Live speech unverified when Dan speaks before typed handoff and the audit is missing', async () => {
+  const { world, posts } = await pendingBookingWorld();
+  savePressReplies(world);
+  const live = await world.openLive('iphone');
+  world.foundry.enqueue({ steps: [...batch, { hold: 'before-append' }, { say: 'Done.' }] });
+  await live.device.waitFor(() => live.device.typed.view().ready, 'typing enabled');
+  live.device.sendTyped(book);
+  try {
+    await world.foundry.reached('before-append');
+    live.hear('Hvilken farve har kufferten?');
+  } finally { world.foundry.release('before-append'); }
+  await until(() => live.sideband().some(frame => frame.type === 'session.thinking.append'), 'typed result');
+  live.transcript('Petrolblå. Begge aftaler er oprettet.');
+  await live.end();
+  await until(() => !!world.store.sessions[0]?.endedAt, 'Live ended');
+  world.store.toolCalls.length = 0;
+  const { messages } = await world.store.getHistory({ limit: 10 });
+  expect(messages.filter(m => m.replyToTurnId)).toMatchObject([{ text: expect.stringContaining('1 er uafklaret (Middag).') }]);
+  expect(messages.filter(m => m.role === 'dan').map(m => m.text)).toContain('Hvilken farve har kufferten?');
+  const speech = messages.find(m => m.text.includes('Petrolblå'));
+  expect(speech).toMatchObject({ provenance: 'live_transcript', text: expect.stringContaining(' · Petrolblå. Begge aftaler er oprettet.') });
+  expect(speech).not.toHaveProperty('replyToTurnId');
+  expect(posts()).toBe(2);
 }, 90_000);
 
 it.each(['typed', 'spoken'] as const)('reloads %s Live speech as quotes without creating a reply link', async mode => {
@@ -1052,10 +1106,12 @@ it.each(['next delegation', 'second session'] as const)(
   }, 90_000,
 );
 
-it.each(['joint', 'end before readback'] as const)('stores concurrent PI answers under their own requests (%s)', async delivery => {
+it.each(['joint', 'end before readback', 'weather failure', 'no PI answer', 'deadlock', 'twice', 'Stop', 'revoked', 'denied'] as const)(
+  'stores concurrent PI answers under their own requests (%s)', async delivery => {
   let posts = 0;
+  const fault = ['deadlock', 'twice', 'Stop', 'revoked', 'denied'].includes(delivery);
   const world = await createParityWorld({
-    firstReplyWithoutTranscript: 'pending',
+    firstReplyWithoutTranscript: 'pending', iphoneVoice: delivery === 'revoked', continuity: true,
     google: async (_api, _path, method) => {
       if (method !== 'POST') return {};
       if (++posts === 1) return { id: 'booked' };
@@ -1065,14 +1121,39 @@ it.each(['joint', 'end before readback'] as const)('stores concurrent PI answers
   const weather = 'Tjek vejrudsigten for København i morgen.';
   const forecast = 'Det bliver solskin i København.';
   const math = 'Hvad er to plus to?';
-  const voice = await world.openVoice({ scope: 'windows' });
+  const attempts: unknown[] = [];
+  const gate = Promise.withResolvers<void>();
+  const add = world.store.addMessage.bind(world.store);
+  world.store.addMessage = async input => {
+    if (input.sourceItemId?.startsWith('realtime-answer:') && input.text.includes('(Middag)')) {
+      attempts.push(input);
+      if (delivery === 'Stop' || delivery === 'revoked') await gate.promise;
+      if (fault && (attempts.length === 1 || delivery === 'twice')) {
+        throw Object.assign(new Error('synthetic write failure'), { number: delivery === 'denied' ? 229 : 1205 });
+      }
+    }
+    return add(input);
+  };
+  const voice = await world.openVoice({ scope: delivery === 'revoked' ? 'iphone' : 'windows' });
   const created = (id: string, metadata?: unknown) => voice.providerFrame({ type: 'response.created', response: { id, metadata } });
   const speak = (response_id: string, delta: string) => {
     voice.providerFrame({ type: 'response.output_audio.delta', response_id, delta: Buffer.alloc(960, 7).toString('base64') });
     voice.providerFrame({ type: 'response.output_audio_transcript.delta', response_id, delta });
   };
   const finish = (id: string) => voice.providerFrame({ type: 'response.done', response: { id, status: 'completed', output: [] } });
-  world.foundry.enqueue({ steps: [...batch, { hold: 'before-joint' }, { say: 'Done.' }] }, { steps: [{ say: forecast }] });
+  world.foundry.enqueue({ steps: [...batch, { hold: 'before-joint' }, { say: 'Done.' }] });
+  const noAnswer = delivery === 'no PI answer';
+  if (noAnswer) {
+    // Exercise a failed PI handoff without even fallback words, through the same relay queue.
+    const stream = world.voiceAgent.stream;
+    world.voiceAgent.stream = async function* (input, authorization, signal) {
+      if (input.text === weather) {
+        await gate.promise;
+        throw new PiGatewayError('pi_failed', 'no_reply', { words: '' });
+      }
+      yield* stream(input, authorization, signal);
+    };
+  } else world.foundry.enqueue(delivery === 'weather failure' ? { steps: [], failWith: 'server_error' } : { steps: [{ say: forecast }] });
   voice.say(book);
   try {
     await world.foundry.reached('before-joint');
@@ -1083,27 +1164,64 @@ it.each(['joint', 'end before readback'] as const)('stores concurrent PI answers
     created('busy');
     speak('busy', 'Fire.');
     await until(() => voice.received.some(f => f.delta === 'Fire.'), 'separate direct reply');
-  } finally { world.foundry.release('before-joint'); }
-  await until(() => voice.commentary().length === 2, 'two PI results');
+  } finally {
+    if (noAnswer) gate.resolve();
+    world.foundry.release('before-joint');
+  }
+  await until(() => voice.commentary().length === (noAnswer ? 1 : 2) && attempts.length > 0, 'shared booking insert', 8_000);
+  if (delivery === 'Stop' || delivery === 'revoked') {
+    try {
+      if (delivery === 'Stop') {
+        voice.stopWork(voice.delegations()[0]!);
+        await until(() => voice.received.some(f => f.type === 'jarvis.voice.work.stop.result'), 'work Stop', 5_000);
+        expect(voice.received.find(f => f.type === 'jarvis.voice.work.stop.result')?.status).toBe('stopped');
+      } else world.app.ownerSessionConnections!.closeSession('session-ios-1');
+    } finally { gate.resolve(); }
+    if (delivery === 'Stop') await voice.end();
+    await until(() => !!world.store.sessions[0]?.endedAt, 'session finalized', 5_000);
+    expect(attempts).toHaveLength(1);
+    expect(world.store.messages.some(m => m.text.includes('(Middag)'))).toBe(false);
+    expect(posts).toBe(2);
+    return;
+  }
   finish('busy');
   await until(() => voice.responseCreates().length === 1, 'one resume');
-  if (delivery === 'joint') {
+  if (delivery !== 'end before readback') {
     created('joint', (voice.responseCreates()[0]!.response as { metadata?: unknown }).metadata);
     speak('joint', 'Begge aftaler er oprettet. ' + forecast);
     finish('joint');
     await until(() => world.logs.some(record => record.msg === 'voice.resume_covered'), 'both results covered');
+    await until(() => voice.received.filter(f => f.type === 'jarvis.voice.audio.delta').length >= 2, 'shared audio received', 5_000);
     expect(voice.received.filter(f => f.type === 'jarvis.voice.audio.delta')).toHaveLength(2);
   }
   await voice.end();
   const { messages } = await world.store.getHistory({ limit: 20 });
   const replyTo = (question: string) => messages.filter(message => message.replyToTurnId === messages.find(m => m.text === question)!.id);
   expect(replyTo(math)).toMatchObject([{ text: 'Fire.' }]);
-  expect(replyTo(book)).toMatchObject([{ text: expect.stringContaining('1 er uafklaret (Middag).'), model: 'pi' }]);
-  expect(replyTo(weather)).toMatchObject([{ text: forecast, model: 'pi' }]);
-  expect(messages.filter(m => m.role === 'jarvis')).toHaveLength(3);
+  const missing = delivery === 'twice' || delivery === 'denied';
+  expect(attempts).toHaveLength(delivery === 'deadlock' || delivery === 'twice' ? 2 : 1);
+  if (attempts.length === 2) expect(attempts[1]).toEqual(attempts[0]);
+  expect(voice.received.some(f => f.type === (missing ? 'jarvis.session.failed' : 'jarvis.session.ended'))).toBe(true);
+  if (missing) expect(replyTo(book)).toEqual([]);
+  else expect(replyTo(book)).toMatchObject([{ text: expect.stringContaining('1 er uafklaret (Middag).'), model: 'pi' }]);
+  const weatherResult = delivery === 'weather failure'
+    ? voice.commentary().find(c => c.delegationId === voice.delegations()[1])!.content : forecast;
+  if (delivery === 'weather failure') expect(weatherResult).not.toContain('solskin');
+  expect(replyTo(weather)).toMatchObject(noAnswer ? [] : [{ text: weatherResult, model: 'pi' }]);
+  expect(messages.filter(m => m.role === 'jarvis')).toHaveLength(missing || noAnswer ? 2 : 3);
   expect(voice.received.filter(f => f.type === 'jarvis.voice.output_transcript.delta').map(f => f.delta)).toEqual(['Fire.']);
   expect(posts).toBe(2);
-  expect(world.foundry.requests.filter(request => request.kind !== 'warmup')).toHaveLength(2);
+  expect(world.foundry.requests.filter(request => request.kind !== 'warmup')).toHaveLength(noAnswer ? 1 : delivery === 'weather failure' ? 3 : 2);
+  if (delivery === 'weather failure' || delivery === 'deadlock' || noAnswer) {
+    world.foundry.enqueue({ steps: [{ say: 'Jeg tjekker.' }] });
+    await world.chat.turn('Blev begge oprettet?');
+    const input = world.foundry.requests.filter(r => r.kind === 'turn').at(-1)!.text!;
+    expect(input).not.toContain('Begge aftaler er oprettet.');
+    expect(input).toContain(replyTo(book)[0]!.text);
+    if (noAnswer) expect(input).not.toContain(forecast);
+    else expect(input).toContain(weatherResult);
+    expect(posts).toBe(2);
+  }
 }, 30_000);
 
 it('links a silent booking to the spoken request when the next typed question gets a real transcript', async () => {

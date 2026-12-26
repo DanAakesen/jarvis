@@ -247,7 +247,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   const answerTo = (turnId: string) => `jarvis:${turnId}`;
   // The provider gives speech no response identity. Carry the distinction across pauses and later questions,
   // even when a tool audit or the answer write is unavailable. Never attach a request id to these words.
-  let hasPartialBooking = false;
+  let hasItemizedBooking = false;
   // Dan's verified words (spoken or typed) enter the history as his turn starts, and PI's own successful answer as the reply to it.
   // Whether Dan HEARD that answer is not known on Live, so a Jarvis line is what Jarvis answered.
   // A SPOKEN answer is also stored once in the conversation, below, as PI's own result.
@@ -311,12 +311,14 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
           // A typed press stores its own answer (the host's `saveTypedAnswer`). A spoken answer is stored only while the job is still
           // Dan's: one he stopped, one a newer turn replaced and one whose grant ended (the signal covers all three) has no answer to keep.
           if (answer.trim() && run.isCurrent() && !run.signal.aborted) {
+            // Typed handoff may skip a readback boundary when Dan has already spoken again.
+            // The result still establishes session provenance, independently of the audit write.
+            if (settlement.itemizedBooking) hasItemizedBooking = true;
             // A typed answer reaches the model only once the host has stored it.
             const epoch = turnEpochs.get(asked.turnId);
             replies.answered(epoch, answer, asked.typed ? () => Promise.resolve(true)
               : () => storeAnswer(asked, answer, settlement.itemizedBooking, run.replyStopped));
             if (settlement.itemizedBooking && epoch !== undefined && asked.delegationId) {
-              hasPartialBooking = true;
               replies.bookingReadback(epoch, { delegationId: asked.delegationId });
             }
           }
@@ -401,7 +403,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   const storeSpeech = (said: LiveSpeech): void => {
     speechMessages += 1;
     const sequence = speechMessages;
-    const source = hasPartialBooking ? 'live-speech:unverified:' : 'live-speech:';
+    const source = hasItemizedBooking ? 'live-speech:unverified:' : 'live-speech:';
     if (sequence > MAX_LIVE_SPEECH_MESSAGES) {
       if (sequence === MAX_LIVE_SPEECH_MESSAGES + 1) app.log.warn({ outcome: 'limit' }, 'voice.live_entry.speech_stored');
       return;
@@ -543,10 +545,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     },
     typedAnswerHandedOff: (epoch, eventId, itemizedBooking) => {
       wordsIn(epoch).typedAnswerHandedOff(eventId);
-      if (itemizedBooking) {
-        hasPartialBooking = true;
-        replies.bookingReadback(epoch, { eventId });
-      }
+      if (itemizedBooking) replies.bookingReadback(epoch, { eventId });
     },
     resolveOwnerWords: async call => {
       const { delegationId } = call.identity;

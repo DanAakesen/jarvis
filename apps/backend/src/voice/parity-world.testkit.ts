@@ -147,6 +147,7 @@ export interface VoiceCall {
   /** Dan types into an iPhone- or Windows-scoped call and GPT-Realtime 2.1 answers with an `ask_jarvis` tool call. */
   type(text: string, pressId?: string): void;
   disconnect(): void;
+  stopWork(callId: string): void;
   /** The tool call ids of the utterances Dan has spoken, in order. */
   delegations(): string[];
   /** When GPT-Realtime 2.1 last received tool output (epoch ms). */
@@ -164,6 +165,8 @@ export interface LiveCall {
   readonly device: LiveDevice;
   /** A provider transcript repeating the result. It is absent unless the scenario supplies it. */
   transcript(text: string): void;
+  /** Dan speaks without a new delegation, for example during a typed lookup. */
+  hear(text: string): void;
   /** The Jarvis conversation the call opened. */
   readonly sessionId: string;
   /** Dan speaks: the provider's input transcript, the delegation it made for it and the model's `ask_jarvis` call. Returns the delegation id. */
@@ -859,6 +862,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
         };
       },
       disconnect() { browser.terminate(); },
+      stopWork(callId) { browser.send(JSON.stringify({ type: 'jarvis.voice.work.stop', callId })); },
       type(text, pressId) {
         utterances += 1;
         const id = `u${utterances}`;
@@ -915,6 +919,10 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
         timeline += 510;
       },
       sessionId: device.binding()!.jarvisSessionId,
+      hear(text) {
+        liveService.emit(providerSession, { type: 'session.input_transcript.delta', delta: text, start_ms: timeline + 100, end_ms: timeline + 1100 });
+        timeline += 1300;
+      },
       say(text) {
         const id = `live-d${delegationIds.length + 1}`;
         delegationIds.push(id);

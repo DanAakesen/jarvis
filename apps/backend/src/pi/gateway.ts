@@ -10,7 +10,7 @@ import {
 import { PI_MCP_SERVER_LABEL, PI_MODEL, PI_PREVIEW_HEADER, PI_REASONING_EFFORT } from './definition.js';
 import { answerClientTool, argumentKeyNames, type ClientToolOutcome } from './client-tools.js';
 import { PiGatewayError } from './errors.js';
-import { failureWords, hasItemizedBooking, recoveryWords } from './tool-telling.js';
+import { failureWords, hasItemizedBooking, recoveryWords, type BookingResult } from './tool-telling.js';
 import { detectLanguage } from '../proactive/language.js';
 import { isBrainFailureDetail, type BrainGatewayStage } from './brain/outcomes.js';
 import type { BrainRoute } from './brain/route.js';
@@ -304,8 +304,8 @@ interface PiTurnInput extends ConversationAgentInput {
   readonly onTurnDeadline?: (spokenMessage: string) => void;
   /** Voice may read this turn's verified booking facts synchronously just before deliberate End. */
   readonly onBookingRecovery?: (read: () => string | undefined) => void;
-  /** The provider finished, but the verified booking itself only partly succeeded. */
-  readonly onBookingAnswer?: (kind: 'partial_change' | 'mixed_change') => void;
+  /** The provider finished with an incomplete Calendar batch, possibly with zero confirmed appointments. */
+  readonly onBookingAnswer?: (kind: BookingResult) => void;
   /** Told when a tool call starts and ends; it must not throw or wait, and it never changes the turn. */
   readonly onToolActivity?: (activity: PiToolActivity) => void;
   /** Monotonic deadline when the channel has a shorter wait than the gateway. */
@@ -2037,12 +2037,15 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         deadline.throwIfAborted();
         const { recovery } = recordedRecovery(turn, ownerLanguage, true);
         segment = channel === 'voice' ? recovery.spoken : recovery.words;
-        input.onBookingAnswer?.(recovery.retainedResult === 'mixed_change' ? 'mixed_change' : 'partial_change');
+        const kind = recovery.retainedResult;
+        if (kind === 'mixed_change' || kind === 'partial_change' || kind === 'failed_booking' || kind === 'unverified_booking') {
+          input.onBookingAnswer?.(kind);
+        }
         yield segment;
       }
       // A completed HTTP response can contain just a tool call and its progress note. Its
       // recorded receipt still belongs to Dan even when the model never writes the answer.
-      // Even long pre-tool text retained in the stream cannot answer a later partial booking.
+      // Even long pre-tool text retained in the stream cannot answer a later incomplete booking.
       if (grant.receipts.length && !segment.trim() && (!retainedReply || hasItemizedBooking(grant.receipts))) {
         if (!visualIsTheAnswer(grant)) throw new PiGatewayError('pi_failed', 'no_reply', { detail: 'no_final_reply' });
         try { input.onVisualAnswer?.(); } catch { /* Observing the turn never changes it. */ }
