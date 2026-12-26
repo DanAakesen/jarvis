@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { GoogleApiError } from '../google/api-client.js';
+import { createGoogleApiClient, GoogleApiError } from '../google/api-client.js';
 import { PiGatewayError } from '../pi/errors.js';
 import { createOwnerGreetingContinuity } from '../pi/greeting-continuity.js';
 import { composeHealthModule } from '../pi/conformance/groups/health.testkit.js';
@@ -49,7 +49,8 @@ function archiveWindows(world: Awaited<ReturnType<typeof createParityWorld>>) {
     if (!turn) return false;
     return !!await world.store.addMessage({
       sessionId: turn.sessionId, sourceItemId, role: 'jarvis', text: block.title, model: null,
-      replyToTurnId: turn.id, blocks: [block], ...(result ? { nativeResults: [result] } : {}),
+      // SQL saveWindow can archive the confirmed subset against its original turn after End.
+      allowEndedSession: true, replyToTurnId: turn.id, blocks: [block], ...(result ? { nativeResults: [result] } : {}),
     });
   };
 }
@@ -487,6 +488,92 @@ it.each(['spoken', 'typed'] as const)('keeps the %s Live receipt in Chat after m
   }
   expect(posts).toBe(2);
 }, 90_000);
+
+for (const mode of ['typed', 'spoken'] as const) it.each(['token1', 'send1', 'token2', 'send2', 'late failure', 'confirmed'] as const)(
+  mode + ' Live Stop protects the first Chat request before Calendar settles (%s)', async when => {
+    const release = Promise.withResolvers<void>();
+    let blocked = false;
+    const hold = async (point: string) => {
+      if (point !== (when === 'late failure' ? 'send2' : when)) return;
+      blocked = true;
+      await release.promise;
+    };
+    let tokens = 0;
+    let posts = 0;
+    const client = createGoogleApiClient({
+      tokens: { getToken: async () => { await hold('token' + ++tokens); return 'fixture'; } },
+      fetch: async (_url, init) => {
+        if (init?.method !== 'POST') return Response.json({});
+        await hold('send' + ++posts);
+        if (posts === 2 && when === 'late failure') return Response.json({}, { status: 503 });
+        return Response.json({ id: 'confirmed' + posts });
+      },
+    });
+    const world = await createParityWorld({
+      live: true, continuity: true, googleFake: { client, now: () => new Date('2026-11-21T22:00:00Z') },
+    });
+    savePressReplies(world);
+    archiveWindows(world);
+    const audit = world.app.toolCallStore!;
+    const record = audit.record.bind(audit);
+    audit.record = async call => {
+      if (call.tool === 'calendar_create_events') {
+        await hold('confirmed');
+        if (mode === 'spoken') throw new Error('audit unavailable');
+      }
+      return record(call);
+    };
+    const live = await world.openLive(mode === 'typed' ? 'iphone' : 'windows');
+    const { device } = live;
+    const risky = when !== 'token1' && when !== 'confirmed';
+    const words = risky ? 'Both appointments are confirmed.' : 'The suitcase is blue.';
+    const verify = async () => {
+      const { messages } = await world.store.getHistory({ sessionId: live.sessionId, limit: 20 });
+      const speech = messages.find(m => m.text.includes(words))!;
+      expect(speech).not.toHaveProperty('replyToTurnId');
+      expect(speech.text).toBe(risky ? 'Voice transcript (unverified) · ' + words : words);
+      expect(speech.provenance).toBe(risky ? 'live_transcript' : undefined);
+      const search = await world.store.searchMessages!({ query: risky ? 'appointments' : 'blue', limit: 10 }, new AbortController().signal);
+      expect(search.results).toMatchObject([{ messageId: speech.id, snippet: speech.text, ...(risky ? { provenance: 'live_transcript' } : {}) }]);
+      expect(messages.filter(m => m.replyToTurnId && !m.blocks?.some(b => b.type === 'voice-window'))).toEqual([]);
+      world.foundry.enqueue({ steps: [{ say: 'Checking.' }] });
+      expect((await world.chat.turn('What got booked?')).status).toBe(200);
+      const next = world.foundry.requests.filter(r => r.kind === 'turn').at(-1)!.text!;
+      if (risky) expect(next).not.toContain(words);
+      return messages;
+    };
+    world.foundry.enqueue({ steps: [...batch, { say: 'Done.' }] });
+    await device.waitFor(() => device.typed.view().ready, 'typing enabled');
+    if (mode === 'typed') device.sendTyped(book);
+    else live.say(book);
+    try {
+      await until(() => blocked, 'Calendar held');
+      const { callId, delegationId, epoch } = device.of('jarvis.live.work.started')[0]!;
+      const target = mode === 'spoken' ? { kind: 'work', delegationId } : { kind: 'retained_work', callId, epoch };
+      const id = device.control('jarvis.live.stop', { target });
+      await device.waitFor(() => device.results.has(id), 'Stop acknowledged');
+      expect(device.results.get(id)?.result).toMatchObject({ status: 'applied' });
+      live.hear('What about my suitcase?');
+      live.transcript(words);
+      live.hear('Could you describe it?');
+      await until(() => world.store.messages.some(m => m.text === words), 'speech stored');
+      await live.end();
+      await until(() => !!world.store.sessions[0]?.endedAt, 'Live ended');
+      await verify();
+      expect(world.foundry.mcp.some(c => c.tool === 'call_tool')).toBe(false);
+    } finally { release.resolve(); }
+    await until(() => world.foundry.mcp.some(c => c.tool === 'call_tool'), 'Calendar settled after End');
+    const messages = await verify();
+    const expected = when === 'token1' ? 0 : when === 'send1' || when === 'token2' ? 1 : 2;
+    expect(posts).toBe(expected);
+    expect(world.foundry.mcp.filter(c => c.tool === 'call_tool')).toHaveLength(1);
+    if (expected === 1 || when === 'late failure') {
+      expect(messages.filter(m => m.blocks?.some(b => b.type === 'voice-window'))).toMatchObject([{
+        replyToTurnId: messages[0]!.id, nativeResults: [{ kind: 'calendar', events: [{ eventId: 'confirmed1' }] }],
+      }]);
+    }
+  }, 90_000,
+);
 
 for (const mode of ['typed', 'spoken'] as const) it.each(['rejected', 'uncertain', 'partial', 'Stop', 'End', 'complete'] as const)(
   mode + ' Live classifies speech before the Calendar audit settles (%s)', async scenario => {

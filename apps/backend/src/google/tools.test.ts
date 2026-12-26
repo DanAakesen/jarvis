@@ -1045,6 +1045,58 @@ describe('repeating a write', () => {
   ];
   const nextMessage = { ...danMessage, id: '102' };
 
+  it.each([
+    'token1', 'send1', 'ledger1', 'token2', 'earlier then token', 'send2', 'send2 rejected', 'send2 uncertain', 'ledger2',
+  ] as const)('marks incomplete Live speech synchronously at Calendar Stop (%s)', async when => {
+    const shared = sqlStore();
+    const earlier = when === 'earlier then token';
+    if (earlier) {
+      const saved = await tools({}, shared).call('calendar_create_event', batch.events[0]!);
+      expect(saved.result).toMatchObject({ status: 'completed' });
+    }
+    const stop = new AbortController();
+    const observe = vi.fn();
+    let atStop: number | undefined;
+    const stopNow = () => {
+      stop.abort();
+      atStop = observe.mock.calls.length;
+    };
+    let tokens = 0;
+    let posts = 0;
+    const signals: AbortSignal[] = [];
+    const provider = createGoogleApiClient({
+      tokens: { getToken: async () => {
+        tokens++;
+        if (when === 'token' + tokens || earlier) stopNow();
+        return 'fixture';
+      } },
+      fetch: async (_url, init) => {
+        posts++;
+        signals.push(init!.signal!);
+        if (when.startsWith('send' + posts)) stopNow();
+        if (posts === 2 && when === 'send2 rejected') return Response.json({}, { status: 400 });
+        if (posts === 2 && when === 'send2 uncertain') return Response.json({}, { status: 503 });
+        return Response.json({ id: 'confirmed' + posts });
+      },
+    });
+    const worker = tools({}, { ...shared, async compareAndWriteInternal(key, expected, value, guards) {
+      if (key.startsWith('google.write.') && value.includes('"result"') && when === 'ledger' + posts) stopNow();
+      return shared.compareAndWriteInternal!(key, expected, value, guards);
+    } }, undefined, provider);
+    const { result } = await googleWriteTurn.run({ onIncompleteCalendarBatch: observe }, () =>
+      toolCancel.run(stop.signal, () => worker.call('calendar_create_events', batch)));
+    const risky = when !== 'token1' && when !== 'ledger2';
+    expect(atStop).toBe(risky ? 1 : 0);
+    expect(observe.mock.calls).toEqual(risky ? [[]] : []);
+    expect(posts).toBe(when === 'token1' || earlier ? 0 : when.startsWith('send2') || when === 'ledger2' ? 2 : 1);
+    expect(signals.every(signal => !signal.aborted)).toBe(true);
+    const second = posts < 2 ? 'not_attempted' : when === 'send2 rejected' ? 'failed' :
+      when === 'send2 uncertain' ? 'unverified' : 'completed';
+    expect(result).toMatchObject({ items: [
+      { status: when === 'token1' ? 'not_attempted' : 'completed' }, { status: second },
+    ] });
+  });
+
   it.each(['expired', 'first claim', 'second claim', 'token', 'in flight'] as const)(
     'honors turn Stop at the Calendar dispatch boundary (%s)', async when => {
       const stop = new AbortController();

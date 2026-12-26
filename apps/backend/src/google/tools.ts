@@ -1926,6 +1926,14 @@ export function createGoogleModule(
             };
             const dispatchSignal = calendarDispatchSignal(signal);
             const batch = await beginBatch(writes, request.log);
+            // Stop can be acknowledged while a POST, its ledger write or the next token
+            // is pending. Only the provider handoff proves dispatch. An event id proves
+            // completion before the ledger settles, as does a durable earlier result.
+            let dispatched = false;
+            let confirmed = 0;
+            const stopped = () => {
+              if ((dispatched || confirmed > 0) && confirmed < events.length) incomplete();
+            };
             let claimError = false;
             const createdNativeEvents: StagedCalendarEntry[] = [];
             for (const [index, event] of events.entries()) {
@@ -1941,6 +1949,7 @@ export function createGoogleModule(
                 item.detail = 'Execution was cancelled before this event was attempted.';
                 break;
               }
+              dispatchSignal.addEventListener('abort', stopped, { once: true });
               try {
                 const optedOut = event.workMirror === false;
                 const baseBody: Record<string, unknown> = optedOut
@@ -1967,13 +1976,15 @@ export function createGoogleModule(
                   try {
                     created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
                       method: 'POST', signal, dispatchSignal, body: writeBody,
+                      onDispatch: () => { dispatched = true; },
                     });
                   } catch (error) {
                     if (!(error instanceof GoogleWriteNotStarted && dispatchSignal.aborted)) incomplete();
                     throw error;
                   }
                   const eventId = typeof created.id === 'string' && created.id.trim() ? created.id : undefined;
-                  if (!eventId) incomplete();
+                  if (eventId) confirmed += 1;
+                  else incomplete();
                   return {
                     ...(eventId
                       ? { status: 'completed', detail: eventCreated, eventId }
@@ -1995,6 +2006,7 @@ export function createGoogleModule(
                   item.detail = String(saved.detail);
                   break;
                 }
+                if (write.kind === 'earlier') confirmed += 1;
                 if (saved.workCalendarMirrored === true) mirroredCount += 1;
                 if (saved.workCalendarOptedOut === true) optedOutCount += 1;
                 const verified = write.kind === 'written'
@@ -2026,6 +2038,8 @@ export function createGoogleModule(
                   : 'Google did not create this event. Resolve the failure before trying again.';
                 if (error instanceof GoogleApiError && !uncertain) item.detail = googleFailureReason(error);
                 break;
+              } finally {
+                dispatchSignal.removeEventListener('abort', stopped);
               }
             }
             // Include prior results, conflicts and cancellation after a confirmed insert.
