@@ -5,6 +5,7 @@ import type { EventQueueStore } from '../../proactive/events/event-queue.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import { PI_BACKGROUND_MODEL_KEY, UNSAVED_PI_MODEL_VERSION, type PiBackgroundSettingsService } from '../background-settings.js';
 import { verifiedPiWakePreflightDkk } from '../pricing.js';
+import type { PiBrainSelection } from '../gateway.js';
 import { PiSettingsError } from '../settings.js';
 import { BRAIN_ROUTE_KEY, parseBrainRoute, type BrainRoute, type BrainRoutePin } from './route.js';
 
@@ -15,12 +16,14 @@ const DRAIN_POLL_MS = 1_000;
 export interface BrainRouteSwitchOptions {
   readonly settingsStore: Required<Pick<SettingsStore, 'readInternal' | 'compareAndWriteInternal'>>;
   readonly to: BrainRoute;
+  /** A delayed operator command must never undo a later handover. */
+  readonly expectedEpoch?: number;
   /** Only a build that composes the direct route has PI's own model. */
   readonly background?: Pick<PiBackgroundSettingsService, 'refresh' | 'update'> | undefined;
   /** Chat's current model, saved as PI's only when PI has none. */
   readonly seed?: { readonly model: string; readonly reasoningEffort: string } | undefined;
   /** Whether reflection and the inbox review, where this build runs them, could run on that model on the direct route. */
-  readonly canJudge: (deployment: string) => Promise<boolean>;
+  readonly canJudge: (deployment: string, expected?: PiBrainSelection) => Promise<boolean>;
   readonly queue: Pick<EventQueueStore, 'recovery'>;
   readonly runs: Pick<ProactiveStore['runs'], 'running' | 'workerBusy'>;
   /** True while this process is still working a wake, sweep, reflection or inbox review. */
@@ -46,7 +49,7 @@ const refused = (reason: Extract<BrainRouteSwitchResult, { outcome: 'refused' }>
  * Moves PI's background judgment to either route at a newer epoch: pause new claims, let claimed work finish, then flip
  * once. Nothing is replayed or moved; unclaimed events wait in the queue. Every write is a compare-and-set, and running
  * it again finishes or cancels a switch that stopped part-way. A called-off run writes nothing more than lifting its own
- * pause: a pause an earlier run left behind stays until a run finishes or cancels it. Nothing in production calls it yet.
+ * pause: a pause an earlier run left behind stays until a run finishes or cancels it.
  */
 export async function switchBrainRoute(
   options: BrainRouteSwitchOptions,
@@ -66,7 +69,7 @@ export async function switchBrainRoute(
     const model = await settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY);
     const selection = await background.refresh(true);
     if (!selection || verifiedPiWakePreflightDkk(selection.underlyingModel ?? null) === null) return refused('model_unavailable');
-    if (!await canJudge(selection.model)) return refused('judgment_unsupported');
+    if (!await canJudge(selection.model, selection)) return refused('judgment_unsupported');
     return { guards: [{ key: PI_BACKGROUND_MODEL_KEY, expected: model }],
       identity: JSON.stringify([selection.model, selection.underlyingModel, selection.effort]) };
   };
@@ -75,6 +78,7 @@ export async function switchBrainRoute(
   try { raw = await settingsStore.readInternal(BRAIN_ROUTE_KEY); } catch { return refused('route_unreadable'); }
   const record = parseBrainRoute(raw);
   if (!record) return refused('route_unreadable');
+  if (options.expectedEpoch !== undefined && options.expectedEpoch !== record.epoch) return { outcome: 'conflict' };
   const from: BrainRoutePin = { route: record.route, epoch: record.epoch };
   if (record.route === to) {
     // Already on direct is checked too: a model that no longer fits is reported, and a paused route stays paused.

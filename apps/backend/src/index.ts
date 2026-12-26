@@ -792,10 +792,9 @@ try {
       log: (event, fields) => logger.info({ msg: event, ...fields }, event),
     })
     : undefined;
-  // Production runs PI's legacy route only, so nothing below builds or reads anything for the direct route. Adding 'direct'
-  // to `supported` is the activation step; a stored direct route is refused until then.
+  // The stored epoch selects one background route. An absent key continues serving legacy.
   const piBrain = composePiBrain({
-    supported: ['legacy'],
+    supported: ['legacy', 'direct'],
     settingsStore: config.pi ? settingsStore : undefined,
     modelCatalogue,
     turns: piStore,
@@ -2656,8 +2655,8 @@ try {
       owner: config.auth.ownerObjectId, timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       // The live X text is peeked, never taken: a rehearsal must not change what the real review of that post records.
       scorer: priorityScorer, rankingContext, sourceInputs, wake: piGateway.rehearseBrain,
-      // A rehearsal wakes the legacy route, so it is priced on that route's model.
-      wakePreflightDkk: () => verifiedPiWakePreflightDkk(legacyPiPricingModel()),
+      route: piBrain.route, pi: piBrain.priority, brainSelection: piGateway.brainSelection,
+      activePricingModel: piGateway.activePricingModel, wakePreflightDkk: currentPiWakePreflightDkk,
       context: { ...brainContext, takeLiveSourceContext: liveXContext.peek, ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}) },
       brainBusy: () => heldBrain?.busy ?? false,
     })

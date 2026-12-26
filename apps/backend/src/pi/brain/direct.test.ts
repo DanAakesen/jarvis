@@ -1,3 +1,5 @@
+import { createMemoryProfileReflectionCursorStore } from '../../database/profile-reflection-store.js';
+import { createProactiveNudgeDelivery } from '../../inbox/proactive-hook.js';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -444,7 +446,8 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     const settingsStore = settingsInMemory();
     const route = options.route === undefined ? { route: 'direct', epoch: 1 } as const : options.route;
     if (route) await storeRoute(settingsStore, route);
-    const receipts = memoryActionReceipts(owner, now);
+    const received = new Map<string, Date>();
+    const receipts = memoryActionReceipts(owner, now, received);
     const recordAction = vi.spyOn(receipts, 'record');
     const conversations = memoryConversations({ receipts });
     const serving = vi.fn(async () => ({ version: '7', instructions: 'PI rules', skills: definition.skills }));
@@ -499,7 +502,7 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     const enqueue = (change: { dedupeKey?: string; summary?: string } = {}) => queue.enqueue(
       { source: 'calendar', kind: 'calendar.changed', dedupeKey: 'calendar:1', summary: 'Design review moved', occurredAt: now(), ...change },
       now(),
-    );
+    ).then(result => { if (result.inserted) received.set(result.id, now()); return result; });
     await enqueue();
     await enqueue();
     const advance = (ms: number) => { clock.t = new Date(clock.t.getTime() + ms); };
@@ -655,6 +658,17 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     const luna = 'gpt-6-luna';
     const onLuna = (output: unknown[]) => answered(output, { model: `${luna}-2026-06-01` });
 
+    it('refuses stale operator commands in both directions without changing either selection', async () => {
+      const t = await dormantPath([], { route: null, unsetModel: true });
+      expect(await moveTo(t, 'direct', { expectedEpoch: 1 })).toEqual({ outcome: 'conflict' });
+      expect(await t.settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY)).toBeUndefined();
+      expect(await moveTo(t, 'direct', { expectedEpoch: 0 })).toMatchObject({ outcome: 'switched', pin: { epoch: 1 } });
+      const saved = await t.settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY);
+      expect(await moveTo(t, 'legacy', { expectedEpoch: 0 })).toEqual({ outcome: 'conflict' });
+      expect(await moveTo(t, 'legacy', { expectedEpoch: 1 })).toMatchObject({ outcome: 'switched', pin: { epoch: 2 } });
+      expect(await t.settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY)).toBe(saved);
+    });
+
     it('lets a legacy wake finish under its claim, then moves to PI’s model at a newer epoch', async () => {
       let release!: () => void;
       const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -684,6 +698,46 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       // PI's own model was seeded once before the switch; nothing direct ran while it drained.
       expect(await t.background.read()).toMatchObject({ model: 'gpt-6.1-terra', reasoningEffort: 'low' });
       expect(t.sent).toEqual([]);
+    });
+
+    it('fences a delayed post-run card and reflection cursor after worker expiry and switch', async () => {
+      const cursor = createMemoryProfileReflectionCursorStore();
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const errors: string[] = [];
+      const t = await dormantPath([], {
+        route: null, legacy: async () => ({ text: 'Nothing needs you.' }),
+        reviewInbox: async context => {
+          const delivery = createProactiveNudgeDelivery(t.proactive, context, t.now);
+          await delivery.deliver({ id: 'case-1', title: 'Review', itemTitle: 'Case', body: 'old', tier: 'low' }, context.signal)
+            .catch(error => errors.push(error.message));
+          await cursor.advance('12', t.now()).catch(error => errors.push(error.message));
+        },
+      });
+      const brain = await t.start();
+      const { runs, items } = t.proactive;
+      const save = items.upsertFinding.bind(items);
+      vi.spyOn(items, 'upsertFinding').mockImplementationOnce(async (...args) => {
+        entered.resolve();
+        await resume.promise;
+        return save(...args);
+      });
+      const look = await runs.claim({ trigger: 'manual', slot: null, now: t.now() });
+      const pass = brain.runScheduled!(look!, signal());
+      await entered.promise;
+      t.advance(601_000);
+      expect(await moveTo(t, 'direct', { busy: () => false })).toMatchObject({ outcome: 'switched' });
+      const next = randomUUID();
+      expect(await runs.acquireWorker(next, t.now())).toBe(true);
+      const card = await save({ dedupeKey: 'inbox:case-1', title: 'Review', body: 'new', category: 'suggestion',
+        suggestionScope: 'unknown', urgency: 'fyi', dueAt: null, evidence: [], runId: randomUUID() });
+      resume.resolve();
+      await pass;
+      expect((await items.get(card.id))?.body).toBe('new');
+      expect(await cursor.read()).toBe('0');
+      expect(errors).toEqual(['lease_lost', 'lease_lost']);
+      expect(await runs.workerBusy(t.now())).toBe(true);
+      await runs.releaseWorker(next);
     });
 
     it.each([['a reflection', 'reflection'], ['an inbox review', 'inbox']] as const)(
@@ -853,6 +907,24 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       { ...catalogue.deployments[0]!, name: 'pi-medium', reasoningEfforts: ['medium'] },
     ] };
     const unfit = [[luna, 'low'], ['pi-medium', 'medium']] as const;
+
+    it.each(['drain', 'resume'])('rejects a deployment that loses Responses during %s validation', async phase => {
+      let switched = false;
+      let reads = 0;
+      const t = await dormantPath([], {
+        route: phase === 'resume' ? { route: 'direct', epoch: 1 } : null,
+        get catalogue() {
+          if (!switched || ++reads === 1) return catalogue;
+          return { ...catalogue, deployments: catalogue.deployments.map(d => ({ ...d, capabilities: ['chat'] as const })) };
+        },
+      });
+      t.composed.judgmentWork(async () => true, false);
+      if (phase === 'resume') { await pause(t, 'direct', 1); switched = true; }
+      const result = await moveTo(t, 'direct', { busy: () => !switched, wait: async () => { switched = true; } });
+      expect(result.outcome).toBe('refused');
+      expect(parseBrainRoute(await t.routeRaw())).toEqual(phase === 'resume'
+        ? { route: 'direct', epoch: 1, paused: true } : { route: 'legacy', epoch: 0 });
+    });
 
     it.each(['capability', 'price', 'identity', 'unavailable'])('revalidates %s after the drain', async kind => {
       const options = { route: null, catalogue: narrow };

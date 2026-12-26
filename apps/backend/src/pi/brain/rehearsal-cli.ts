@@ -1,3 +1,7 @@
+import { createSettingsStore } from '../../database/settings-store.js';
+import { createPiBackgroundSettings } from '../background-settings.js';
+import { createBrainRouteGate } from './route.js';
+import { createPiPriorityScorer } from './scorer.js';
 import { DefaultAzureCredential } from '@azure/identity';
 import { request as httpRequest } from 'node:http';
 import { pathToFileURL } from 'node:url';
@@ -17,7 +21,7 @@ const usage = `Usage: node dist/pi/brain/rehearsal-cli.js (--since <ISO> [--unti
        node dist/pi/brain/rehearsal-cli.js --look --at <ISO> [--since <ISO> [--until <ISO>] | --ids <uuid,...>] [...]
 Replays recorded PI events through screening, the plan, the claim and the gates of a wake, without sending anything.
   --look       rehearse the 07:00 or 18:00 scheduled look of the slot at or before --at, over the given events or none
-  --wake       ask the running backend in this container to run the wake too, on the hosted agent, in rehearsal mode
+  --wake       ask the running backend in this container to run the wake too, on the active route, in rehearsal mode
   --limit      events to load, oldest first (default 50, at most ${SCREEN_WINDOW})
   --at         the time the rehearsal runs at (default: one second after the last loaded event arrived)
   --free-turn  pretend a turn is free now (no spacing, daily turn fuse or spend today)
@@ -86,13 +90,30 @@ async function main(args: readonly string[]): Promise<void> {
   const database = createDatabase(sqlConfig);
   try {
     await database.initialize();
+    const modelCatalogue = config.foundryAccountResourceId
+      ? createArmModelCatalogueReader({ resourceId: config.foundryAccountResourceId, getToken: token })
+      : { read: async () => fallbackModelCatalogue() };
+    const settingsStore = createSettingsStore(database.pool);
+    const background = createPiBackgroundSettings({ settingsStore, modelCatalogue });
+    const direct = config.foundryProjectEndpoint && createPiPriorityScorer({
+      projectEndpoint: config.foundryProjectEndpoint, getToken: token, selection: background.selection,
+    });
+    const gate = createBrainRouteGate(settingsStore, direct ? ['legacy', 'direct'] : ['legacy']);
     const runner = createRehearsalRunner({
+      route: {
+        holds: gate.holds,
+        async claimable() {
+          const selected = await gate.claimable();
+          if ('pin' in selected && selected.pin.route === 'direct') await background.refresh(true);
+          return selected;
+        },
+      },
+      brainSelection: background.selection,
+      ...(direct ? { pi: { model: () => background.selection()?.model, scorer: direct } } : {}),
       ...sqlRehearsalSources(database.pool, owner, createProactiveStore(database.pool, owner)),
       owner, timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       scorer: createFoundryPriorityScorer({
-        modelCatalogue: config.foundryAccountResourceId
-          ? createArmModelCatalogueReader({ resourceId: config.foundryAccountResourceId, getToken: token })
-          : { read: async () => fallbackModelCatalogue() },
+        modelCatalogue,
         getCredentialToken: token,
         foundryProjectEndpoint: config.foundryProjectEndpoint,
       }),

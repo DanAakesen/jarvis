@@ -31,7 +31,7 @@ import { createBrain, heldEventNotice, type BrainOptions, type BrainTick } from 
  * pause, spacing, daily turn fuse, daily allowance, monthly cap). Production state is only read. Nothing is claimed, settled, closed, folded or
  * rescored in the live queue, no turn is reserved, no message is stored or pushed, and nothing is logged with content.
  *
- * With `wake` (only inside the serving backend, through the gateway's `rehearseBrain`) the wake runs on the hosted agent: the MCP door
+ * With `wake` (only inside the serving backend, through the gateway's `rehearseBrain`) the wake runs on the selected PI route: the MCP door
  * runs read-only tools for real and stubs the rest, and `message_dan` runs its checks and records the message instead of sending it.
  * Without it the wake is captured, not run. Every model call is stored as spend of kind `rehearsal`.
  *
@@ -64,8 +64,12 @@ export interface RehearsalOptions {
   /** How earlier events of each class ended in production (read-only). */
   readonly outcomeStats: EventQueueStore['outcomeStats'];
   readonly scorer: PriorityScorer;
+  readonly pi?: PriorityServiceOptions['pi'];
+  readonly route?: BrainOptions['route'];
+  readonly brainSelection?: PiGateway['brainSelection'];
+  readonly activePricingModel?: PiGateway['activePricingModel'];
   readonly context?: BrainContextReaders | undefined;
-  /** Runs the wake on the hosted agent in rehearsal mode. Without it the wake is captured, not run. */
+  /** Runs the wake on the active background route in rehearsal mode. Without it the wake is captured, not run. */
   readonly wake?: PiGateway['runBrain'] | undefined;
   /** Pretend a turn is free now (no spacing, daily turn fuse or spend today), to see what the wake would get. */
   readonly freeTurn?: boolean;
@@ -195,7 +199,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
 
   let screening: ScreenResult | undefined;
   const service = createPriorityService({
-    queue, scorer: options.scorer, spend,
+    queue, scorer: options.scorer, pi: options.pi, spend,
     policies: options.policies, context: options.rankingContext, sourceInputs: options.sourceInputs,
     log: (level, fields) => note(`pi.priority.${level}`)(fields),
   });
@@ -208,7 +212,9 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   };
   let wake: Omit<RehearsedWake, 'events'> | undefined;
   let result: PiBrainRunResult | undefined;
-  const gateway: Pick<PiGateway, 'runBrain'> = {
+  const gateway: BrainOptions['gateway'] = {
+    ...(options.brainSelection ? { brainSelection: options.brainSelection } : {}),
+    ...(options.activePricingModel ? { activePricingModel: options.activePricingModel } : {}),
     async runBrain(input, signal) {
       wake = { activationType: input.activationType ?? 'event', activationSource: input.activationSource ?? 'event', body: toRecordedIds(input.body) };
       result = options.wake ? await options.wake(input, signal) : undefined;
@@ -240,7 +246,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
 
   const brain = createBrain({
     ...options.context,
-    queue, gateway, proactive, piStore, comms, decisionLog,
+    queue, gateway, proactive, piStore, comms, decisionLog, route: options.route,
     owner: options.owner, timeZone: options.timeZone, now,
     slots: {
       status: slotStatus,
@@ -488,7 +494,7 @@ export interface RehearsalRunnerOptions extends Omit<RehearsalOptions, 'recorded
   /** True while the real brain is in a tick or a scheduled run. */
   readonly brainBusy?: () => boolean;
   /** Model-aware preflight worst-case cost for a rehearsed wake; null when verified pricing is unavailable. */
-  readonly wakePreflightDkk?: () => number | null;
+  readonly wakePreflightDkk?: () => number | null | Promise<number | null>;
 }
 
 /**
@@ -504,7 +510,10 @@ export function createRehearsalRunner(options: RehearsalRunnerOptions) {
       if (active) return refused('another rehearsal is running.');
       if (request.wake && !options.wake) return refused('the wake can only be rehearsed inside the serving backend.');
       active = true;
+      // The seven-minute deadline is shorter than the shared ten-minute worker lease.
+      const token = randomUUID();
       try {
+        if (!await options.proactive.runs.acquireWorker(token, new Date())) return refused('another PI worker is active.');
         if (options.brainBusy?.()) return refused('a real PI wake is running; try again in a minute.');
         // A hung read, scorer or wake must not hold the real brain: at the deadline the run is aborted and the hold released.
         const deadline = AbortSignal.timeout(REHEARSAL_DEADLINE_MS);
@@ -518,6 +527,7 @@ export function createRehearsalRunner(options: RehearsalRunnerOptions) {
           text: `Failed: the rehearsal passed its ${REHEARSAL_DEADLINE_MS / 60_000}-minute deadline and was stopped. The real brain is free again; any model spend so far is stored as rehearsal spend.\n`,
         };
       } finally {
+        await options.proactive.runs.releaseWorker(token).catch(() => undefined);
         active = false;
       }
     },
@@ -531,14 +541,21 @@ export function createRehearsalRunner(options: RehearsalRunnerOptions) {
     const at = request.at ?? new Date(Math.max(...recorded.map(({ event }) => event.receivedAt.getTime())) + 1_000);
     const settings = await options.proactive.settings.read();
     const batches = Math.ceil(Math.min(recorded.length, MAX_SCORED_PER_SCREEN) / SCORE_BATCH_SIZE);
+    const gate = await options.route?.claimable();
+    if (gate && 'blocked' in gate) return refused('the PI route is paused or unavailable.');
+    const direct = gate?.pin.route === 'direct';
+    if (direct && (!options.pi || !options.brainSelection?.()?.underlyingModel)) return refused('the PI model is unavailable.');
     const wakePreflightDkk = request.wake
-      ? (options.wakePreflightDkk ? options.wakePreflightDkk() : PI_WAKE_PREFLIGHT_DKK)
+      ? (options.wakePreflightDkk ? await options.wakePreflightDkk() : PI_WAKE_PREFLIGHT_DKK)
       : 0;
     if (wakePreflightDkk === null) {
       return refused('verified pricing for the active PI model is unavailable.');
     }
     // Reserve the maximum UTF-8 bytes per UTF-16 code unit without reading any personal context for preflight.
-    const worstCaseDkk = batches * scorerWorstCaseDkk(SCORE_BATCH_SIZE, MAX_RANKING_PAYLOAD * 3) + wakePreflightDkk;
+    const scoring = direct ? options.pi!.scorer.worstCaseDkk(SCORE_BATCH_SIZE, '界'.repeat(MAX_RANKING_PAYLOAD))
+      : scorerWorstCaseDkk(SCORE_BATCH_SIZE, MAX_RANKING_PAYLOAD * 3);
+    if (direct && scoring <= 0) return refused('verified pricing for PI screening is unavailable.');
+    const worstCaseDkk = batches * scoring + wakePreflightDkk;
     const limitDkk = effectiveProactiveBudget(settings.monthlyBudgetDkk);
     const spentDkk = await options.proactive.spend.monthTotal(monthKey(new Date()));
     if (limitDkk <= 0 || !canRunWithinBudget(limitDkk, spentDkk, worstCaseDkk)) {

@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { type ApprovalModelSelection, chooseApprovalModel } from '../../core/approval-interpreter-foundry.js';
-import type { ModelCatalogueReader } from '../../core/model-catalog.js';
+import { piModelOptions, type ModelCatalogueReader } from '../../core/model-catalog.js';
 import type { SettingsStore } from '../../core/settings.js';
 import type { PriorityServiceOptions } from '../../proactive/events/priority/service.js';
 import { createPiBackgroundSettings, type PiBackgroundSettingsService } from '../background-settings.js';
@@ -50,7 +50,7 @@ export interface PiBrainComposition {
    * Whether every work wrapped by `judgmentWork` could run on this PI deployment on the direct route, so a switch never
    * strands reflection or the inbox review. True while nothing is wrapped.
    */
-  canJudge(deployment: string): Promise<boolean>;
+  canJudge(deployment: string, expected?: PiBrainSelection): Promise<boolean>;
   /** The worst case of one PI wake on the active route; `legacyModel` names what prices it on the legacy route. */
   wakePreflightDkk(legacyModel: () => string | null | undefined): Promise<number | null>;
 }
@@ -66,6 +66,22 @@ export async function readBundledSkill(name: string, signal?: AbortSignal): Prom
   const description = field('description');
   if (field('name') !== name || !description || !body.trim()) throw new Error(`Invalid PI skill file: ${name}`);
   return { name, description, instructions: `${body.trim()}\n` };
+}
+
+/** Every condition is checked against the same fresh snapshot. An earlier selection
+ * is only the expected identity, never evidence of current price or capabilities. */
+export async function verifyPiDeployment(reader: ModelCatalogueReader, deployment: string,
+  expected: PiBrainSelection | undefined, judgments: boolean): Promise<boolean> {
+  const snapshot = await reader.read({ fresh: true });
+  if (snapshot.source !== 'arm' || snapshot.deployments.filter(d => d.name === deployment).length !== 1) return false;
+  if (expected) {
+    const options = piModelOptions(snapshot);
+    const underlying = options?.underlyingModelByDeployment[deployment.toLowerCase()];
+    if (expected.model !== deployment || !underlying || underlying !== expected.underlyingModel ||
+        !options?.reasoningEffortsByModel[deployment]?.includes(expected.effort) ||
+        verifiedPiWakePreflightDkk(underlying) === null) return false;
+  }
+  return !judgments || !!chooseApprovalModel(snapshot, deployment);
 }
 
 /** Builds every part of PI's background route, so the same code serves production and a direct build. */
@@ -152,7 +168,8 @@ export function composePiBrain(sources: PiBrainCompositionSources): PiBrainCompo
         return selected === null || (selected && await completionModel(selected)) ? run(...args) : held;
       };
     },
-    canJudge: async deployment => !judges || await lowEffort(deployment, true) !== undefined,
+    canJudge: async (deployment, expected) => !expected && !judges ||
+      verifyPiDeployment(modelCatalogue, deployment, expected, judges),
     async wakePreflightDkk(legacyModel) {
       const selected = await piDeployment();
       if (selected === null) return verifiedPiWakePreflightDkk(legacyModel());

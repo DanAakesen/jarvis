@@ -118,7 +118,7 @@ describe('PI rehearsal', () => {
     expect(await live.peekDue(at, 10)).toHaveLength(2);
   });
 
-  it('rehearses the scheduled look at a given time with the real look message, and writes no run row, turn or Chat message', async () => {
+  it.each(['legacy', 'direct'] as const)('rehearses a scheduled %s look without writing a run row, turn or Chat message', async route => {
     const proactive = createMemoryProactiveStore(owner);
     const piStore = createMemoryPiStore(() => at);
     await piStore.writeBrainSwitch(owner, true, at, AbortSignal.timeout(1_000));
@@ -129,7 +129,11 @@ describe('PI rehearsal', () => {
       recorded: [], at: morning, look: true, owner, timeZone: 'Europe/Copenhagen', proactive, piStore, rankingContext: sampleRanking, scorer: createFakeScorer(),
       policies: createMemoryPriorityPolicyStore(), slotStatus: () => slots.status(), outcomeStats: (since) => live.outcomeStats(since),
       wallClock: () => morning,
+      route: { claimable: async () => ({ pin: { route, epoch: 5 } }), holds: async () => true },
+      brainSelection: () => ({ model: 'pi-deployment', underlyingModel: 'gpt-6-luna', effort: 'low' }),
       async wake(input): Promise<PiBrainRunResult> {
+        expect(input.route).toBe(route);
+        expect(input.directSelection?.model).toBe(route === 'direct' ? 'pi-deployment' : undefined);
         return {
           ok: true, text: JSON.stringify({ title: 'Invented title', message: 'Invented check-in' }), outcome: 'ok', estimated: false,
           usage: { inputTokens: 100, cachedTokens: 0, outputTokens: 10 }, costDkk: 0.01, firstTextMs: 1, totalMs: 1, toolResults: [],
