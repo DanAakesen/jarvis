@@ -1244,6 +1244,44 @@ describe('server-derived nativeResults (#2588)', () => {
     }
   });
 
+  it.each(['failed', 'unverified'])('preserves partial Calendar evidence after pruning and archive (%s)', async status => {
+    const nativeResults = new NativeResultBuffer();
+    const turnId = '401';
+    const title = '2 of 3 calendar events confirmed. 1 ' + status + '.';
+    const reason = status === 'unverified' ? title + ' Check Google Calendar before retrying.' : title;
+    const identity = { eventId: 'ev-a', calendarId: 'primary', readOnly: false };
+    const result = nativeResultTurn.run({ ownerId, turnId, staged: [], deletedCalendarEvents: [] }, () => {
+      stageVerifiedCalendarEvents([
+        { identity, item: { title: 'Training' } },
+        { identity: { ...identity, eventId: 'ev-b' }, item: { title: 'Reading' } },
+      ], { title, totalDisplayed: 2, incompleteReason: reason });
+      return nativeResults.recordToolResult({
+        ownerId, turnId, toolName: 'calendar_create_events', toolInput: {}, result: {
+          status: 'partial', items: [{ status: 'completed' }, { status: 'completed' }, { status }],
+        },
+        staged: nativeResultTurn.getStore()!.staged,
+      }).calendarResult!;
+    });
+    const partial = { status: 'partial', reason };
+    expect(result).toMatchObject({ exactIndexAlignment: true, incompleteReason: reason, fallbackView: { title, source: partial } });
+    const saveVoiceWindow = vi.fn(async () => true);
+    const app = { ownerObjectId: ownerId, conversationStore: { saveVoiceWindow }, nowEventHub: { publish: () => {} } };
+    await archiveVoiceWindow({ app: app as never, turnId }, 'google-401', result.fallbackView, result.payload);
+    expect(saveVoiceWindow).toHaveBeenCalledWith(ownerId, turnId, expect.stringMatching(/^voice-window:/u),
+      expect.objectContaining({ title, summary: 'Training, Reading', source: expect.objectContaining(partial) }),
+      expect.objectContaining({ kind: 'calendar', events: result.payload.events }));
+    nativeResults.recordToolResult({
+      ownerId, turnId, toolName: 'calendar_delete_event', toolInput: {}, result: {},
+      deletedCalendarEvents: [{ calendarId: 'primary', eventId: 'ev-b' }],
+    });
+    const reply = nativeResults.finalizeChatReply({ ownerId, turnId, blocks: [] });
+    expect(reply.blocks).toMatchObject([{ title, source: partial, data: { view: {
+      source: partial, data: { items: [{ title: 'Training' }] },
+    } } }]);
+    expect(reply.blocks[0]!.summary).toBe(reason + ' Training');
+    expect(reply.nativeResults).toMatchObject([{ blockId: reply.blocks[0]!.id, events: [identity] }]);
+  });
+
   describe('one visual per result, whoever produced it', () => {
     const taskCardFor = (id: string): ChatBlock => ({
       version: 1, id: randomUUID(), type: 'view', title: 'Task', source: { label: 'Vault tasks', issuedAt: '2026-12-15T08:00:00Z' }, summary: 'A task',
