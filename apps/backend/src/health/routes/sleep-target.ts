@@ -41,7 +41,11 @@ export function sleepTargetRoutes(access: SleepTargetAccess): FastifyPluginAsync
       if (hours === null) {
         return reply.code(400).send({ error: `Send only sleepHours, from ${sleepTargetBound.min} to ${sleepTargetBound.max} hours.` });
       }
-      return bounded(reply, signal => access(request).write(hours, signal));
+      return bounded(reply, async signal => {
+        const saved = await access(request).write(hours, signal);
+        app.nowEventHub.publish({ type: 'refresh' });
+        return saved;
+      });
     });
   };
 }
