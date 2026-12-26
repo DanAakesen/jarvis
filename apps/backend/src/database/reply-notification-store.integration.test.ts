@@ -12,8 +12,11 @@ import { createPiActionReceiptStore } from './pi-action-receipts.js';
 import { sqlBriefingStore } from './home-briefing-store.js';
 import { sqlMailStore } from '../google/mail-store.js';
 import { createPiStore } from './pi-store.js';
+import { createProactiveEventStore } from './proactive-event-store.js';
 import { createProactiveOutreachStore } from './proactive-outreach-store.js';
 import { createProactiveStore } from './proactive-store.js';
+import { createSqlConversationSelectionStore } from './proactive-conversation-context.js';
+import { createProactiveConversationContext } from '../proactive/conversation-context.js';
 import { OutreachRatingConflictError } from '../proactive/events/outreach-store.js';
 import { describePiActionReceiptContract, type PiActionReceiptConversations } from './pi-action-receipt-contract.testkit.js';
 
@@ -1358,5 +1361,159 @@ describe('linked proactive feedback on SQL Server', () => {
     await linkedOutreach(visible.id);
     expect(await outreach.rateByItem(visible.id, 'down')).toBe(true);
     expect(await feedbackOf(visible.id)).toBe('wrong');
+  });
+});
+
+it('counts a direct vote only for the change its message cited or acted on in a mixed wake (#2255)', async () => {
+  const owner = randomUUID();
+  const queue = createProactiveEventStore(pool, owner);
+  const conversations = createConversationStore(pool);
+  const receipts = createPiActionReceiptStore(pool, owner);
+  const piStore = createPiStore(pool);
+  const signal = new AbortController().signal;
+  const at = new Date();
+  const runId = randomUUID();
+  const change = async (source: string, kind: string) => (await queue.enqueue(
+    { source, kind, dedupeKey: `${source}:${randomUUID()}`, summary: 'Synthetic change', occurredAt: at }, at)).id;
+  const mail = await change('mail', 'message.new');
+  const news = await change('news', 'observation.changed');
+  const unrelated = await change('memory', 'memory.updated');
+  await queue.settle([
+    { id: mail, outcome: 'background_outreach:sent', batchId: runId },
+    { id: news, outcome: 'report pending', batchId: runId },
+    { id: unrelated, outcome: 'background_outreach:sent', batchId: runId },
+  ], at);
+  const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+  const acted = async (source: string) => {
+    const id = randomUUID();
+    await receipts.record({ id, runId, tool: 'calendar_create_event', certainty: 'unconfirmed', confirmation: 'Synthetic action.' });
+    await receipts.settle(owner, id, { certainty: 'confirmed', confirmation: 'Synthetic action.', eventRef: source });
+    return id;
+  };
+  const send = async (text: string, cited: string[], actionIds: string[]) => {
+    const stored = await conversations.addProactiveMessage!({
+      sessionId: session.id, text, model: 'pi', language: 'en', ownerObjectId: owner, runId,
+      textHash: randomBytes(32).toString('hex'), followUpIds: [], at, dayStart: new Date(at.getTime() - 86_400_000), maxMessages: 100,
+      evidence: cited.map(ref => ({ source: 'mail', ref, identity: `event:${ref}`, label: 'Synthetic', observedAt: at.toISOString(),
+        verifiedAt: at.toISOString(), origin: 'event' as const })),
+      ...(actionIds.length ? { actionReceipts: { actionIds }, actionReceipt: true } : {}),
+    });
+    if (stored.status !== 'stored') throw new Error(stored.status);
+    return stored.message.id;
+  };
+  // The mail message cites and reports its change. The action report cites nothing and covers two receipts for one change.
+  const cited = await send('Synthetic mail update.', [mail, mail], [await acted(mail)]);
+  const report = await send('Synthetic action report.', [], [await acted(news), await acted(news)]);
+  const vote = (messageId: string, rating: 'useful' | 'wrong') =>
+    piStore.recordProactiveMessageFeedback(owner, messageId, rating, new Date(), signal);
+  expect(await vote(cited, 'useful')).toBe(true);
+  expect(await vote(report, 'wrong')).toBe(true);
+  const stats = async () => Object.fromEntries(await queue.outcomeStats(new Date(at.getTime() - 60_000), 'direct'));
+  expect(await stats()).toEqual({
+    'mail:message.new': { sent: 1, quiet: 0, useful: 1, wrong: 0 },
+    'news:observation.changed': { sent: 1, quiet: 0, useful: 0, wrong: 1 },
+    'memory:memory.updated': { sent: 1, quiet: 0, useful: 0, wrong: 0 },
+  });
+  expect(await vote(report, 'useful')).toBe(true);
+  expect((await stats())['news:observation.changed']).toEqual({ sent: 1, quiet: 0, useful: 1, wrong: 0 });
+
+  // The retry hold on an unchanged row survives a new store instance, so a restart keeps it.
+  const due = await change('followup', 'commitment.due');
+  const [claimed] = await queue.claim(at, 1, 60_000);
+  expect(claimed?.id).toBe(due);
+  await queue.retryLater([due], at, 'deferred', 'assessment failed after paid work', undefined,
+    new Map([[due, claimed!.claimId ?? null]]), at);
+  expect(await createProactiveEventStore(pool, owner).claim(new Date(at.getTime() + 1), 1, 60_000))
+    .toMatchObject([{ id: due, attempts: 1, heldOutreach: 'assessment failed after paid work' }]);
+});
+
+it('selects an action report vote for the source of the change it acted on, not the rest of its wake (#2255)', async () => {
+  const owner = randomUUID();
+  const queue = createProactiveEventStore(pool, owner);
+  const conversations = createConversationStore(pool);
+  const receipts = createPiActionReceiptStore(pool, owner);
+  const signal = new AbortController().signal;
+  const at = new Date();
+  const runId = randomUUID();
+  const change = async (source: string, kind: string, detail?: Record<string, unknown>) => (await queue.enqueue(
+    { source, kind, dedupeKey: `${source}:${randomUUID()}`, summary: 'Synthetic change', occurredAt: at, ...(detail ? { detail } : {}) },
+    at)).id;
+  const mail = await change('mail', 'message.new');
+  await change('calendar', 'event.updated'); // same wake, never acted on
+  const deploy = await change('github', 'workflow_run.failure');
+  const followUp = await change('followup', 'commitment.due', { evidenceSources: ['todos'] });
+  const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+  // Each report covers the receipts of the changes it acted on and cites nothing, or cites one unrelated source.
+  const send = async (text: string, acted: string[], cited?: string) => {
+    const actionIds: string[] = [];
+    for (const source of acted) {
+      const id = randomUUID();
+      await receipts.record({ id, runId, tool: 'calendar_create_event', certainty: 'unconfirmed', confirmation: 'Synthetic action.' });
+      await receipts.settle(owner, id, { certainty: 'confirmed', confirmation: 'Synthetic action.', eventRef: source });
+      actionIds.push(id);
+    }
+    const stored = await conversations.addProactiveMessage!({
+      sessionId: session.id, text, model: 'pi', language: 'en', ownerObjectId: owner, runId,
+      textHash: randomBytes(32).toString('hex'), followUpIds: [], at, dayStart: new Date(at.getTime() - 86_400_000), maxMessages: 100,
+      evidence: cited ? [{ source: cited, ref: 'synthetic', identity: 'synthetic', label: 'Synthetic', observedAt: null,
+        verifiedAt: at.toISOString() }] : [],
+      ...(actionIds.length ? { actionReceipts: { actionIds }, actionReceipt: true } : {}),
+    });
+    if (stored.status !== 'stored') throw new Error(stored.status);
+    return stored.message.id;
+  };
+  const mailReport = await send('Synthetic mail action.', [mail, mail]);
+  const factoryReport = await send('Synthetic factory action.', [deploy, followUp]);
+  const newsUpdate = await send('Synthetic news update.', [], 'news');
+  let minute = 0;
+  const vote = (messageId: string, rating: 'useful' | 'wrong') => createPiStore(pool)
+    .recordProactiveMessageFeedback(owner, messageId, rating, new Date(at.getTime() + ++minute * 60_000), signal);
+  expect(await vote(mailReport, 'wrong')).toBe(true);
+  expect(await vote(factoryReport, 'wrong')).toBe(true);
+  expect(await vote(newsUpdate, 'useful')).toBe(true);
+  // A new store instance reads the same votes, as after a restart.
+  const read = (sources: string[]) => createPiStore(pool).latestProactiveMessageFeedback(owner, signal, sources);
+  expect(await read(['mail', 'calendar'])).toMatchObject({ messageId: mailReport, rating: 'wrong', matchedSources: ['mail'] });
+  expect(await read(['calendar'])).toMatchObject({ messageId: newsUpdate, rating: 'useful', matchedSources: [] });
+  expect(await read(['factory'])).toMatchObject({ messageId: factoryReport, matchedSources: ['factory'] });
+  expect(await read(['todos'])).toMatchObject({ messageId: factoryReport, matchedSources: ['todos'] });
+  expect(await vote(mailReport, 'useful')).toBe(true);
+  expect(await read(['mail', 'calendar'])).toMatchObject({ messageId: mailReport, rating: 'useful', matchedSources: ['mail'] });
+});
+
+it('keeps an opened finding beside an action report sent before it was opened, with its receipt, read through the real stores (#2255)', async () => {
+  const owner = randomUUID();
+  const at = new Date();
+  let clock = new Date(at.getTime() + 1_000);
+  const { items } = createProactiveStore(pool, owner);
+  const finding = await items.upsertFinding({
+    dedupeKey: `opened:${randomUUID()}`, title: 'Synthetic flight check', body: 'Synthetic finding', category: 'status',
+    suggestionScope: 'unknown', urgency: 'normal', dueAt: null, evidence: [], runId: null,
+  });
+  const context = () => createProactiveConversationContext(owner, items, createSqlConversationSelectionStore(pool, owner),
+    createPiStore(pool), () => clock);
+
+  const mail = (await createProactiveEventStore(pool, owner).enqueue(
+    { source: 'mail', kind: 'message.new', dedupeKey: `mail:${randomUUID()}`, summary: 'Synthetic change', occurredAt: at }, at)).id;
+  const runId = randomUUID();
+  const actionId = randomUUID();
+  const receipts = createPiActionReceiptStore(pool, owner);
+  await receipts.record({ id: actionId, runId, tool: 'calendar_create_event', certainty: 'unconfirmed', confirmation: 'Synthetic action.' });
+  await receipts.settle(owner, actionId, { certainty: 'confirmed', confirmation: 'Synthetic action.', eventRef: mail });
+  const conversations = createConversationStore(pool);
+  const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+  const stored = await conversations.addProactiveMessage!({
+    sessionId: session.id, text: 'Synthetic travel added.', model: 'pi', language: 'en', ownerObjectId: owner, runId,
+    textHash: randomBytes(32).toString('hex'), evidence: [], followUpIds: [], at, dayStart: new Date(at.getTime() - 86_400_000),
+    maxMessages: 100, actionReceipts: { actionIds: [actionId] }, actionReceipt: true,
+  });
+  if (stored.status !== 'stored') throw new Error(stored.status);
+
+  expect(await context().select(owner, finding.id)).toBe(true);
+  clock = new Date(clock.getTime() + 1_000);
+  const read = (await context().read(owner))!;
+  expect(JSON.parse(read.slice(read.lastIndexOf('\n') + 1))).toMatchObject({
+    openedFinding: { id: finding.id },
+    outgoingProactiveMessage: { messageId: stored.message.id, actions: [{ receiptId: actionId, sourceEventId: mail }] },
   });
 });

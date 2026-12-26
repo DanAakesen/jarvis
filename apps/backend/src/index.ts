@@ -149,7 +149,7 @@ import { createPiActionReceiptStore } from './database/pi-action-receipts.js';
 import { createPiSituationStore } from './database/pi-situation-store.js';
 import { createVaultPiContext, gateVaultReadOnNotesSource } from './pi/vault-context.js';
 import { hasCredentialMarker, memoryContainsCredential } from './core/memory-policy.js';
-import { buildMailReplyStyleContext, buildPiContext, buildPiEnvironment, buildPiOwnerContext, readFusedRecallContext } from './pi/context.js';
+import { buildMailReplyStyleContext, buildPiContextSnapshot, buildPiEnvironment, readFusedRecallContext } from './pi/context.js';
 import { createPiGateway } from './pi/gateway.js';
 import { chatTurnKinds } from './pi/store.js';
 import { createPiBudgetSettings } from './pi/budget-settings.js';
@@ -255,7 +255,7 @@ import {
 import { createVaultMirrorStatusReader } from './vault-mirror-status.js';
 import { createProductionModules } from './production-modules.js';
 import { createBackendLogsModule } from './operations/backend-logs.js';
-import { createPushStore } from './database/push-store.js';
+import { createItemDeliveryStore, createPushStore } from './database/push-store.js';
 import { createActivityRegistrationStore } from './database/activitykit-store.js';
 import { createActivityPushSender, loadActivityKitConfig } from './push/activitykit.js';
 import { createAppleMapsServer, loadAppleMapsServerConfig } from './core/apple-maps-server.js';
@@ -273,7 +273,7 @@ import { createReminderActions } from './database/reminder-actions.js';
 import { registerReminderActions } from './proactive/reminder-actions.js';
 import { createAutomaticReminderReceipts } from './database/automatic-reminder-receipts.js';
 import { createNativeProactiveDelivery } from './proactive/native-delivery.js';
-import { createSystemPushSender } from './proactive/push-delivery.js';
+import { createSystemPushDelivery } from './proactive/push-delivery.js';
 import { composeHealth } from './health/composition.js';
 import { registerProactive } from './proactive/composition.js';
 import { readSnoozedIdentities } from './proactive/snoozed-identities.js';
@@ -829,7 +829,7 @@ try {
         if (!token) throw new Error('PI identity unavailable');
         return token.token;
       },
-      context: async () => buildPiContext(
+      context: async () => buildPiContextSnapshot(
         await readSettings(settingsStore, await modelCatalogue.read()),
         piEnvironment,
       ),
@@ -2299,21 +2299,21 @@ try {
   });
   announceSharedMessage = () => app.jarvisActivityHub.publish({ type: 'ended', activityId: randomUUID(), source: 'chat' });
   const webOrigin = config.staticWebAppOrigin;
-  const pushStore = database && config.pushEnabled ? createPushStore(database.pool, !!webOrigin) : undefined;
-  if (proactiveStore || pushStore) {
+  const itemDelivery = database && config.pushEnabled ? createItemDeliveryStore(database.pool) : undefined;
+  const webPush = database && itemDelivery && webOrigin
+    ? { store: createPushStore(database.pool, itemDelivery), publicOrigin: webOrigin, ownerObjectId: config.auth.ownerObjectId }
+    : undefined;
+  if (proactiveStore || itemDelivery) {
     // With push off, the proactive plugin serves detail with outreach revisions. PI alone has no plugin.
     const proactiveOwnsDetail = config.proactiveEnabled && !config.pushEnabled;
     registerItemRoutes(app, proactiveOwnsDetail ? undefined : async (owner, id) => {
       if (proactiveStore && owner.toLowerCase() === config.auth.ownerObjectId.toLowerCase()) {
         return proactiveStore.items.get(id, true);
       }
-      return pushStore?.readItem(owner, id);
+      return itemDelivery?.readItem(owner, id);
     });
   }
-  if (webOrigin && pushStore) {
-    registerPushRoutes(app, true, () => ({ store: pushStore, publicOrigin: webOrigin }));
-  }
-  const alertPushStore = config.proactiveEnabled ? pushStore : undefined;
+  if (webPush) registerPushRoutes(app, true, () => webPush);
   const reminderActions = ownerReminderStore && vaultClient && vaultModule && database
     ? createReminderActions(database.pool, config.auth.ownerObjectId) : undefined;
   if (reminderActions && vaultClient && vaultModule) {
@@ -2333,15 +2333,15 @@ try {
       () => logger.warn('reminder.action_save_failed'),
     )
     : undefined;
-  const alertPushSender = alertPushStore
-    ? createSystemPushSender({
-      store: alertPushStore,
-      ...(nativeProactive ? { nativeSend: nativeProactive.send } : {}),
-      ownerObjectId: config.auth.ownerObjectId,
-      ...(webOrigin ? { publicOrigin: webOrigin } : {}),
-      now: () => new Date(),
-      logger,
-    })
+  const proactivePush = config.proactiveEnabled && itemDelivery
+    ? {
+      updateItemDelivery: itemDelivery.updateItemDelivery,
+      ...createSystemPushDelivery({
+        ...(nativeProactive ? { native: nativeProactive } : {}),
+        ...(webPush ? { web: webPush } : {}),
+        logger,
+      }),
+    }
     : undefined;
   const inboxNudgeHook = config.inboxNudgesEnabled && config.proactiveEnabled && inboxStore && inboxIndex && proactiveStore &&
       approvalEndpoint && credential && settingsStore && usageStore?.recordFoundryUsage
@@ -2653,9 +2653,6 @@ try {
       const result = await readFusedRecallContext(memoryStore, '', text, signal);
       return result.count ? [result.context] : [];
     } } : {}),
-    readOwnerContext: async () => settingsStore
-      ? buildPiOwnerContext(await readSettings(settingsStore))
-      : '',
   };
   const rankingContext = async (signal: AbortSignal) => readEventRankingContext(
     (await proactiveStore?.settings.read())?.sources.notes === true, vaultIndexStore, watches, signal,
@@ -2705,7 +2702,6 @@ try {
     ...(brainControl ? { background: brainControl } : {}),
     ...(inboxNudgeHook ? { reviewInbox: piBrain.judgmentWork(inboxNudgeHook, 'deferred') } : {}),
     healthEnabled: config.healthEnabled === true,
-    ...(nativeProactive ? { hasNativeRecipients: nativeProactive.hasRecipients } : {}),
     ...(memoryStore ? { memoryStore } : {}),
     enabled: config.proactiveEnabled,
     ownerObjectId: config.auth.ownerObjectId,
@@ -2768,10 +2764,9 @@ try {
         return heldBrain;
       },
     } : {}),
-    ...(alertPushStore ? { pushStore: alertPushStore } : {}),
+    ...(proactivePush ? { push: proactivePush } : {}),
     ...(ownerReminderStore ? { ownerReminderStore, calendarEventAlertStore: ownerReminderStore } : {}),
     registerEventAlertTrigger: (trigger: () => void) => { triggerEventAlertPlanning = trigger; },
-    ...(alertPushSender ? { systemPushSender: alertPushSender } : {}),
     registerReminderWakeHandler: (handler: (fireAt: Date) => void) => { scheduleOwnerReminderWake = handler; },
     pushEnabled: config.pushEnabled,
     alertsEnabled: config.proactiveAlertsEnabled,

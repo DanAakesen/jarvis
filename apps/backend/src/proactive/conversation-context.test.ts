@@ -1,3 +1,5 @@
+import Fastify from 'fastify';
+import { registerItemRoutes } from './item-routes.js';
 import { describe, expect, it } from 'vitest';
 import { createProactiveConversationContext, findingMaterial, type ConversationSelection } from './conversation-context.js';
 import type { Item } from './types.js';
@@ -16,13 +18,14 @@ function makeFinding(id: string, title: string): Item {
     title,
     body: `${title} body`,
     dueAt: null,
-    dedupeKey: id,
+    suggestionScope: 'personal',
+    runId: null,
+    todoAdded: false,
     evidence: [],
     state: 'new',
     snoozedUntil: null,
     feedback: null,
     createdAt: now.toISOString(),
-    updatedAt: now.toISOString(),
   };
 }
 
@@ -96,7 +99,7 @@ describe('proactive conversation context', () => {
     expect(await ctx.openedFinding?.('22222222-2222-4222-8222-222222222222')).toBeUndefined();
 
     // Mutating the finding after select must NOT overwrite the open-time material even after read().
-    const mutatedA = { ...itemA, title: 'Renew passport urgently', urgency: 'high' as const, conversationState: 'asked_in_chat' as const };
+    const mutatedA = { ...itemA, title: 'Renew passport urgently', urgency: 'time_critical' as const, conversationState: 'asked_in_chat' as const };
     items.set(findingA, mutatedA);
     await ctx.read(owner);
     expect(await ctx.openedFinding?.(owner)).toEqual({ itemId: findingA, selectedAt: initialAt, material: initialMaterial });
@@ -139,6 +142,25 @@ describe('proactive conversation context', () => {
     // Expiring past 24 hours clears the active opened finding.
     clock = new Date(clock.getTime() + 24 * 60 * 60_000 + 1);
     expect(await restarted.openedFinding?.(owner)).toBeUndefined();
+  });
+
+  it('keeps an opened finding when its evidence is only re-read, and drops it when the evidence changes', async () => {
+    let stored: ConversationSelection | undefined;
+    const evidence = { source: 'calendar' as const, label: 'Flight', observedAt: now.toISOString(),
+      task: { path: 'Tasks.md', version: '1' } };
+    let item: Item = { ...makeFinding(findingA, 'Flight check-in'), evidence: [evidence] };
+    const ctx = createProactiveConversationContext(owner, { async get() { return item; } }, {
+      async read() { return stored; },
+      async select(selection: ConversationSelection, snapshot?: string) {
+        stored = { ...selection, snapshot } as ConversationSelection;
+        return true;
+      },
+    }, undefined, () => now);
+    expect(await ctx.select(owner, findingA)).toBe(true);
+    item = { ...item, evidence: [{ ...evidence, observedAt: new Date(now.getTime() + 60_000).toISOString() }] };
+    expect(await ctx.read(owner)).toContain('"openedFinding":{"id"');
+    item = { ...item, evidence: [{ ...evidence, task: { path: 'Tasks.md', version: '2' } }] };
+    expect(await ctx.read(owner)).toContain('changed_or_unavailable');
   });
 
   it('guides single-shot verified task completion on explicit owner confirmation with strict negative boundaries (#2584)', async () => {
@@ -194,15 +216,9 @@ describe('proactive conversation context', () => {
       {
         async get(id) {
           return id === 'item-1' ? {
-            id: 'item-1',
-            kind: 'finding',
-            title: 'Invoice due tomorrow',
+            ...makeFinding(id, 'Invoice due tomorrow'),
             body: 'Matches open task Pay supplier invoice.',
-            source: 'mail',
-            status: 'unread',
-            occurredAt: selectionTime.toISOString(),
             createdAt: selectionTime.toISOString(),
-            updatedAt: selectionTime.toISOString(),
           } : undefined;
         },
       },
@@ -314,5 +330,221 @@ describe('proactive conversation context', () => {
     expect(text).toContain('Pick up winter tires');
     expect(text).not.toContain('Other owner task');
     expect(text).toContain('Never infer that a bare "yes" or brief reply to a newer unrelated message authorizes closing a task from earlierPendingProactiveMessage');
+  });
+});
+
+describe('explicit outreach selection', () => {
+  it('does not let a delayed older open displace a newer selection at the same clock tick', async () => {
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    let selected: ConversationSelection | undefined;
+    const context = createProactiveConversationContext(owner, {
+      async get(id) { return makeFinding(id, 'Later choice'); },
+    }, {
+      async read() { return selected; },
+      async select(value) { selected = value; return true; },
+      async message() {
+        await pending;
+        return { ownerObjectId: owner, runId: findingA, sessionId: '44', messageId: '31',
+          textHash: 'a'.repeat(64), text: 'Older choice', at: now, evidence: [], followUpIds: [] };
+      },
+    }, undefined, () => now);
+    const earlier = context.selectMessage!(owner, { sessionId: '44', messageId: '31' });
+    expect(await context.select(owner, findingB)).toBe(true);
+    release();
+    expect(await earlier).toBeUndefined();
+    expect(await context.read(owner)).toContain('Later choice');
+  });
+
+  it('uses the tapped message across turns and replicas, supersedes it and never substitutes another alert', async () => {
+    const make = (messageId: string) => ({
+      ownerObjectId: owner, runId: findingA, sessionId: '44', messageId, textHash: 'a'.repeat(64),
+      text: 'Appointment confirmed', at: now,
+      evidence: [{ source: 'mail', ref: 'thread:' + messageId, identity: 'mail:' + messageId,
+        label: 'Appointment', observedAt: null, verifiedAt: now.toISOString() }],
+      followUpIds: ['pending-' + messageId], actions: [{ receiptId: findingB, eventId: 'calendar-' + messageId }],
+    });
+    let older: ReturnType<typeof make> | undefined = make('31');
+    const newer = make('32');
+    let latest = newer;
+    let selection: ConversationSelection | undefined;
+    const context = () => createProactiveConversationContext(owner, { async get() { return makeFinding(findingA, 'Finding'); } }, {
+      async read() { return selection; },
+      async select(value) { selection = value; return true; },
+      async message(target) {
+        if (target.outreachId && target.outreachId !== findingB) return;
+        return target.messageId === '31' ? older : target.messageId === '32' ? newer : undefined;
+      },
+    }, { async latestProactiveMessage() { return latest; } }, () => now);
+    const chat = context();
+    const voice = context();
+    let refreshes = 0;
+    chat.subscribe(async () => { refreshes++; });
+    const app = Fastify();
+    app.decorate('proactiveConversationContext', chat);
+    app.addHook('preHandler', async req => {
+      const caller = req.headers['x-test-owner'];
+      if (typeof caller === 'string') req.principal = { objectId: caller } as never;
+    });
+    registerItemRoutes(app);
+    const open = (id: string, payload: Record<string, string>, caller = owner) => app.inject({
+      method: 'POST', url: '/proactive/messages/' + id + '/conversation', headers: { 'x-test-owner': caller }, payload,
+    });
+    try {
+      expect(await chat.read(owner)).toContain('thread:32');
+      expect(selection).toBeUndefined();
+      expect((await open('31', { sessionId: '44' }, findingB)).statusCode).toBe(404);
+      expect((await open('31', { sessionId: '45' })).statusCode).toBe(404);
+      expect((await open('31', { outreachId: findingA })).statusCode).toBe(404);
+      expect((await open('31', { sessionId: '44', text: 'other' })).statusCode).toBe(400);
+      expect((await open('9223372036854775808', { sessionId: '44' })).statusCode).toBe(400);
+      expect(refreshes).toBe(0);
+      expect((await open('31', { sessionId: '44' })).json()).toEqual({ sessionId: '44', messageId: '31' });
+      expect(refreshes).toBe(1);
+      for (const surface of [chat, voice]) {
+        const answer = await surface.read(owner);
+        expect(answer).toContain('thread:31');
+        expect(answer).toContain('pending-31');
+        expect(answer).toContain('calendar-31');
+        expect(answer).not.toContain('thread:32');
+        expect(await surface.read(findingB)).toBeUndefined();
+      }
+      older.followUpIds = ['different'];
+      expect(await voice.read(owner)).toContain('changed_or_unavailable');
+      older = undefined;
+      expect(await chat.read(owner)).not.toContain('thread:32');
+      expect((await open('31', { sessionId: '44' })).statusCode).toBe(404);
+      expect((await open('32', { outreachId: findingB })).statusCode).toBe(200);
+      expect(await voice.read(owner)).toContain('thread:32');
+      latest = make('33');
+      await chat.select(owner, findingA);
+      expect(await voice.read(owner)).toContain('openedFinding');
+      expect(await voice.read(owner)).toContain('thread:33'); // the latest delivery stays beside the finding
+      expect(await voice.read(owner)).not.toContain('thread:32'); // the superseded selection does not
+      await open('32', { sessionId: '44' });
+      expect(await chat.openedFinding?.(owner)).toBeUndefined();
+    } finally { await app.close(); }
+  });
+});
+
+describe('a delivery beside an explicit selection', () => {
+  const morning = new Date('2026-11-15T07:05:00.000Z');
+  const later = new Date('2026-11-15T11:00:00.000Z');
+  const delivery = (messageId: string, at: Date, extra: { text?: string; textHash?: string; followUpIds?: string[] } = {}) => ({
+    ownerObjectId: owner, runId: findingA, sessionId: '44', messageId, textHash: messageId.padStart(64, '0'),
+    text: 'Delivery ' + messageId, at, evidence: [], followUpIds: ['follow-' + messageId],
+    actions: [{ receiptId: 'receipt-' + messageId, sourceEventId: 'event-' + messageId, eventId: 'calendar-' + messageId }],
+    ...extra,
+  });
+  function world() {
+    const state = { clock: morning, down: false, selection: undefined as ConversationSelection | undefined,
+      sent: [delivery('31', new Date('2026-11-15T07:00:00.000Z'))] };
+    const messages = new Map(state.sent.map(item => [item.messageId, item]));
+    const send = (item: ReturnType<typeof delivery>) => { state.sent.push(item); messages.set(item.messageId, item); };
+    // Like the stored list, the recent deliveries carry no action receipts.
+    const listed = () => [...state.sent].reverse().map(item => ({ ...item, actions: undefined }));
+    const context = () => createProactiveConversationContext(owner, { async get(id) { return makeFinding(id, 'Flight check'); } }, {
+      async read() { return state.selection; },
+      async select(value) { state.selection = value; return true; },
+      async message(target) { return messages.get(target.messageId); },
+    }, {
+      async latestProactiveMessage() { return listed()[0]; },
+      async recentProactiveMessages() { if (state.down) throw new Error('unavailable'); return listed(); },
+    }, () => state.clock);
+    const read = async (surface = context()) => {
+      const text = (await surface.read(owner))!;
+      return JSON.parse(text.slice(text.lastIndexOf('\n') + 1)) as Record<string, Record<string, unknown>>;
+    };
+    return { state, messages, send, context, read };
+  }
+  const referable = (id: string) => ({ messageId: id, pendingFollowUpIds: ['follow-' + id],
+    actions: [{ receiptId: 'receipt-' + id, sourceEventId: 'event-' + id }] });
+
+  it('keeps a selected message primary and adds only what was sent after it, even before it was opened', async () => {
+    const t = world();
+    const chat = t.context();
+    const voice = t.context();
+    t.messages.set('29', delivery('29', new Date('2026-11-15T06:00:00.000Z')));
+    t.state.sent.unshift(t.messages.get('29')!);
+    await chat.selectMessage!(owner, { sessionId: '44', messageId: '31' });
+    expect((await t.read(chat)).newerProactiveMessage).toBeUndefined();
+    t.send(delivery('32', new Date('2026-11-15T07:02:00.000Z'))); // reported between the alert and the open
+    for (const surface of [chat, voice]) {
+      const context = await t.read(surface);
+      expect(context.outgoingProactiveMessage).toMatchObject(referable('31'));
+      expect(context.newerProactiveMessage).toMatchObject(referable('32'));
+    }
+    t.state.clock = later;
+    t.send(delivery('33', later));
+    // A resend of the selected words is not a newer action.
+    t.send(delivery('34', later, { textHash: '31'.padStart(64, '0'), text: 'Delivery 31' }));
+    expect((await t.read(voice)).newerProactiveMessage).toMatchObject(referable('33'));
+  });
+
+  it('keeps an opened finding beside the latest delivery and an earlier open task, sent before or after the open', async () => {
+    const t = world();
+    const chat = t.context();
+    const voice = t.context();
+    t.send(delivery('32', new Date('2026-11-15T07:02:00.000Z'))); // reported between the alert and the open
+    await chat.select(owner, findingA);
+    for (const surface of [chat, voice]) {
+      const context = await t.read(surface);
+      expect(context.openedFinding).toMatchObject({ title: 'Flight check' });
+      expect(context.outgoingProactiveMessage).toMatchObject(referable('32'));
+      expect(Object.keys(context)).toEqual(['openedFinding', 'outgoingProactiveMessage']);
+    }
+    t.state.clock = later;
+    t.send(delivery('33', later, { followUpIds: [] }));
+    const context = await t.read(voice);
+    expect(context.outgoingProactiveMessage).toMatchObject({ messageId: '33' });
+    expect(context.earlierPendingProactiveMessage).toMatchObject(referable('32'));
+    expect(context.newerProactiveMessage).toBeUndefined();
+  });
+
+  it('reports a changed selection beside only what was sent after the open, never as a substitute', async () => {
+    const t = world();
+    const chat = t.context();
+    await chat.selectMessage!(owner, { sessionId: '44', messageId: '31' });
+    t.send(delivery('30', new Date('2026-11-15T07:02:00.000Z')));
+    t.messages.set('31', delivery('31', morning, { text: 'Edited' }));
+    expect(Object.keys(await t.read(chat))).toEqual(['openedProactiveMessage']);
+    t.state.clock = later;
+    t.send(delivery('32', later));
+    const context = await t.read(chat);
+    expect(context.openedProactiveMessage).toEqual({ messageId: '31', status: 'changed_or_unavailable' });
+    expect(context.outgoingProactiveMessage).toBeUndefined();
+    expect(context.newerProactiveMessage).toMatchObject(referable('32'));
+    t.state.down = true;
+    expect(await chat.read(owner)).toBe(JSON.stringify({ openedProactiveMessage: context.openedProactiveMessage }));
+  });
+
+  it('keeps the selected message when the newer lookup fails or does not fit', async () => {
+    const t = world();
+    const chat = t.context();
+    t.messages.set('31', delivery('31', morning, { text: 'x'.repeat(20_000) }));
+    await chat.selectMessage!(owner, { sessionId: '44', messageId: '31' });
+    t.state.clock = later;
+    t.send(delivery('32', later));
+    t.state.down = true;
+    expect(Object.keys(await t.read(chat))).toEqual(['outgoingProactiveMessage']);
+    t.state.down = false;
+    t.messages.delete('32');
+    expect((await t.read(chat)).newerProactiveMessage).toEqual({ messageId: '32', status: 'unavailable' });
+    t.messages.set('32', delivery('32', later, { text: 'y'.repeat(20_000) }));
+    expect(Object.keys(await t.read(chat))).toEqual(['outgoingProactiveMessage']);
+  });
+
+  it('keeps the opened finding when a delivery beside it cannot be read or does not fit', async () => {
+    const t = world();
+    const chat = t.context();
+    await chat.select(owner, findingA);
+    t.messages.delete('31');
+    const unvalidated = (await t.read(chat)).outgoingProactiveMessage!;
+    expect(unvalidated).toMatchObject({ messageId: '31' });
+    expect(unvalidated).not.toHaveProperty('actions');
+    t.send(delivery('32', morning, { text: 'z'.repeat(40_000) }));
+    expect(Object.keys(await t.read(chat))).toEqual(['openedFinding']);
+    t.state.down = true;
+    expect(Object.keys(await t.read(chat))).toEqual(['openedFinding']);
   });
 });

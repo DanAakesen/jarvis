@@ -134,7 +134,8 @@ export function createSourceChangePoller(options: {
   allowed?: () => Promise<boolean>;
   googleChanges?: (source: 'mail' | 'calendar', generation: string, signal: AbortSignal) => Promise<void>;
   googleSourceStatuses?: () => Promise<readonly SourceStatus[]>;
-  observe?: (source: SourceId, result: SourceResult, signal: AbortSignal) => Promise<{
+  directPoll?: () => Promise<boolean>;
+  observe?: (source: SourceId, result: SourceResult, signal: AbortSignal, directReadAt?: Date) => Promise<{
     readonly changed: boolean;
     readonly baseline: boolean;
     readonly admissible: boolean;
@@ -183,8 +184,43 @@ export function createSourceChangePoller(options: {
     }
   }
 
-  async function pollSource(source: ProactiveSource, settings: ProactiveSettings) {
-    const timeout = AbortSignal.any([controller.signal, AbortSignal.timeout(SOURCE_TIMEOUT_MS)]);
+  const deadline = () => AbortSignal.any([controller.signal, AbortSignal.timeout(SOURCE_TIMEOUT_MS)]);
+  // Reads remain concurrent. Each observation updates the same owner revision. On direct
+  // give each writer its own turn and timeout, without refreshing the age of its evidence.
+  let writing = Promise.resolve();
+  function observe(source: SourceId, result: SourceResult, readSignal: AbortSignal, directReadAt?: Date) {
+    const write = async () => {
+      const signal = directReadAt ? deadline() : readSignal;
+      try {
+        if (directReadAt) signal.throwIfAborted();
+        return await options.observe!(source, result, signal, directReadAt);
+      } catch (error) {
+        if (directReadAt && stopped) throw error;
+        const { number, code } = (error ?? {}) as { number?: unknown; code?: unknown };
+        const failure = signal.aborted ? 'timeout' : code === 'conflict' || code === 'invalid' || code === 'unavailable' ||
+          code === 'redacted' ? code : typeof number === 'number' ? 'sql' : 'other';
+        options.logger?.warn?.({
+          reason: 'source_observe_failed', source, stage: 'observe',
+          ...(directReadAt ? { failure, sourceState: result.state } : {}),
+          ...(typeof number === 'number' && Number.isInteger(number) && number >= 0 && number <= 65535
+            ? { sqlNumber: number } : {}),
+        }, 'proactive.event_producer');
+        throw error;
+      }
+    };
+    if (!directReadAt) return write();
+    // Never start a write with a provider response that arrived after its deadline.
+    if (readSignal.aborted && !stopped) {
+      options.logger?.warn?.({ reason: 'source_read_timeout', source }, 'proactive.event_source');
+    }
+    readSignal.throwIfAborted();
+    const next = writing.then(write);
+    writing = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  async function pollSource(source: ProactiveSource, settings: ProactiveSettings, direct: boolean) {
+    const timeout = deadline();
     const now = options.now();
     let result: SourceResult;
     try {
@@ -202,20 +238,7 @@ export function createSourceChangePoller(options: {
     }
     const newsBatch = result.newsBatch;
     if (newsBatch) { result = { ...result }; delete result.newsBatch; }
-    let observation: Awaited<ReturnType<NonNullable<typeof options.observe>>> | undefined;
-    if (options.observe) {
-      try {
-        observation = await options.observe(source.id, result, timeout);
-      } catch (error) {
-        const numeric = (error as { number?: unknown } | null)?.number;
-        options.logger?.warn?.({
-          reason: 'source_observe_failed', source: source.id, stage: 'observe',
-          ...(typeof numeric === 'number' && Number.isInteger(numeric) && numeric >= 0 && numeric <= 65535
-            ? { sqlNumber: numeric } : {}),
-        }, 'proactive.event_producer');
-        throw error;
-      }
-    }
+    const observation = options.observe ? await observe(source.id, result, timeout, direct ? now : undefined) : undefined;
     if (observation?.admissible === false) return;
     if (source.id === 'news' && newsBatch && observation) {
       await collectNews(newsBatch, now);
@@ -225,10 +248,15 @@ export function createSourceChangePoller(options: {
       const weather = options.sources.find(entry => entry.id === 'weather');
       if (weather) {
         try {
-          const forecast = await weather.read({ now, signal: timeout, settings, calendarFacts: result.facts });
-          if (forecast.reason !== 'daily_forecast_reserved') await options.observe('weather', forecast, timeout);
+          const weatherSignal = direct ? deadline() : timeout;
+          if (direct) weatherSignal.throwIfAborted();
+          const forecast = await weather.read({ now, signal: weatherSignal, settings, calendarFacts: result.facts });
+          if (forecast.reason !== 'daily_forecast_reserved') {
+            if (direct) await observe('weather', forecast, weatherSignal, now);
+            else await options.observe('weather', forecast, timeout);
+          }
         } catch {
-          options.logger?.warn?.({ reason: 'source_poll_failed', source: 'weather' }, 'proactive.event_producer');
+          if (!direct || !stopped) options.logger?.warn?.({ reason: 'source_poll_failed', source: 'weather' }, 'proactive.event_producer');
         }
       }
     }
@@ -337,6 +365,7 @@ export function createSourceChangePoller(options: {
   async function poll() {
     if (options.allowed && !await options.allowed()) return;
     const settings = await options.settings();
+    const direct = await options.directPoll?.() === true;
     for (const source of options.sources) {
       if (!settings.sources[source.id]) {
         disabled.add(source.id);
@@ -366,9 +395,11 @@ export function createSourceChangePoller(options: {
             catch { options.logger?.warn?.({ reason: 'google_sync_failed', source: source.id }, 'proactive.event_source'); }
             if (stopped) return;
           }
-          await pollSource(source, settings);
+          await pollSource(source, settings, direct);
         }
-        catch { options.logger?.warn?.({ reason: 'source_poll_failed', source: source.id }, 'proactive.event_producer'); }
+        catch {
+          if (!direct || !stopped) options.logger?.warn?.({ reason: 'source_poll_failed', source: source.id }, 'proactive.event_producer');
+        }
       }));
     }
   }

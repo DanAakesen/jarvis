@@ -76,7 +76,7 @@ function setup(options: {
   isLiveSourceTextUnavailable?: BrainOptions['isLiveSourceTextUnavailable'];
   readXWatchlist?: BrainOptions['readXWatchlist'];
   wasLiveSourceTextPresented?: BrainOptions['wasLiveSourceTextPresented'];
-  readOwnerContext?: BrainOptions['readOwnerContext'];
+  readIndexedContext?: BrainOptions['readIndexedContext'];
   runReflection?: BrainOptions['runReflection'];
   afterScheduledWake?: BrainOptions['afterScheduledWake'];
   pushEnabled?: boolean;
@@ -128,7 +128,7 @@ function setup(options: {
     ...(options.priority ? { priority: options.priority } : options.scorer ? {
       priority: createPriorityService({ queue, policies: proactive.priorities, scorer: options.scorer, context: options.rankingContext, spend: proactive.spend }),
     } : {}),
-    ...(options.readOwnerContext ? { readOwnerContext: options.readOwnerContext } : {}),
+    ...(options.readIndexedContext ? { readIndexedContext: options.readIndexedContext } : {}),
     ...(options.runReflection ? { runReflection: options.runReflection } : {}),
     ...(options.readWakeSources ? { readWakeSources: options.readWakeSources } : {}),
     ...(options.readLooseEnds ? { readLooseEnds: options.readLooseEnds } : {}),
@@ -584,6 +584,7 @@ describe('a wake on the direct route, judged only by PI\'s own model', () => {
 
   it('keeps a relevant vote in view when a later vote was about an unrelated notice', async () => {
     const t = priced(setup({ route: direct() }));
+    const wake = vi.spyOn(t.gateway, 'runBrain');
     await t.ready;
     for (const [source, rating, messageId] of [['mail', 'wrong', '1'], ['proactive-budget', 'useful', '2']] as const) {
       const stamp = t.now().toISOString();
@@ -596,8 +597,14 @@ describe('a wake on the direct route, judged only by PI\'s own model', () => {
       t.advance(1000);
     }
     await t.enqueue({ ...event(1, 'mail'), kind: 'message.new' });
+    await t.enqueue({ ...event(2), signals: { importance: 'critical' } });
     expect((await t.tick()).outcome).toBe('done');
     expect(t.gateway.wakes[0]!.body).toContain('rated message 1 wrong');
+    const input = wake.mock.calls[0]![0];
+    expect(input.changes?.map(change => change.source).sort()).toEqual(['calendar', 'mail']);
+    expect(input).toMatchObject({ feedbackContext: 'wrong', feedbackSources: 'mail' });
+    const remaining = input.changes!.filter(change => change.source === 'calendar');
+    expect(input.freshInput!(remaining, new Set()).feedbackSources).toBe('');
     expect((await t.piStore.latestProactiveMessageFeedback(owner, signal()))?.messageId).toBe('2');
   });
 
@@ -1552,15 +1559,15 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
   });
 
   it('prepares local context before a budget hold and uses fresh context on the next admitted batch', async () => {
-    const ownerContext = vi.fn().mockResolvedValueOnce('Previous profile').mockResolvedValue('Current profile');
+    const indexed = vi.fn().mockResolvedValueOnce('Previous map').mockResolvedValue('Current map');
     const remote = vi.fn(async () => ['Live source facts']);
-    const t = setup({ budgetDkk: 0, readOwnerContext: ownerContext, readWakeSources: remote });
+    const t = setup({ budgetDkk: 0, readIndexedContext: indexed, readWakeSources: remote });
     const meeting = { source: 'calendar', kind: 'event.updated', dedupeKey: 'calendar:meeting',
       identity: 'calendar:meeting', occurredAt: t.now() };
     await t.enqueue({ ...meeting, material: 'first', summary: 'Meeting in Hall A' });
     await t.enqueue({ ...event(1, 'github', t.now().toISOString()), summary: 'Review the still-open pull request' });
     expect((await t.tick()).outcome).toBe('budget_exhausted');
-    expect(ownerContext).toHaveBeenCalledOnce();
+    expect(indexed).toHaveBeenCalledOnce();
     expect(remote).not.toHaveBeenCalled();
     expect(t.gateway.wakes).toHaveLength(0);
     expect(await t.queue.peekDue(t.now(), 2)).toMatchObject([{ attempts: 0 }, { attempts: 0 }]);
@@ -1569,9 +1576,9 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     await t.enqueue({ ...meeting, occurredAt: t.now(), material: 'revised', summary: 'Meeting moved to Hall B' });
     await t.enqueue(event(2, 'mail', t.now().toISOString()));
     expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 3 });
-    expect(ownerContext).toHaveBeenCalledTimes(2);
-    expect(t.gateway.wakes[0]!.body).toContain('Current profile');
-    expect(t.gateway.wakes[0]!.body).not.toContain('Previous profile');
+    expect(indexed).toHaveBeenCalledTimes(2);
+    expect(t.gateway.wakes[0]!.body).toContain('Current map');
+    expect(t.gateway.wakes[0]!.body).not.toContain('Previous map');
     expect(t.gateway.wakes[0]!.body).toContain('Meeting moved to Hall B');
     expect(t.gateway.wakes[0]!.body).toContain('Review the still-open pull request');
     expect(t.gateway.wakes[0]!.body).not.toContain('Meeting in Hall A');
@@ -2922,10 +2929,10 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(await t.proactive.runs.latest()).toMatchObject(run);
   });
 
-  it('runs a scheduled sweep with category and scope policy and the current owner profile', async () => {
+  it('leaves the owner profile to the gateway and keeps scheduled sources and policy in order', async () => {
     const t = setup({
       readWakeSources: async () => ['Calendar sample (source data): event tomorrow', 'Tasks sample (source data): prepare the slides'],
-      readOwnerContext: async () => 'Trusted owner profile: Soul=warm; About me="Dan likes concise morning notes." Response length=concise.',
+      readIndexedContext: async () => 'Current Vault map',
       decide: async () => ({ text: JSON.stringify({
         title: 'Calendar prep',
         message: 'Good morning, Dan. Your calendar has an event tomorrow, and you have slides to prepare.',
@@ -2942,8 +2949,8 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.gateway.wakes[0]!.body).not.toMatch(/enabled categories=[^;]*travel/u);
     expect(t.gateway.wakes[0]!.body).toContain('Calendar sample (source data)');
     expect(t.gateway.wakes[0]!.body).toContain('Tasks sample (source data)');
-    expect(t.gateway.wakes[0]!.body).toContain('Dan likes concise morning notes');
-    expect(t.gateway.wakes[0]!.body).toContain('Response length=concise');
+    expect(t.gateway.wakes[0]!.body).toMatch(/Current Vault map.*Calendar sample.*Tasks sample/su);
+    expect(t.gateway.wakes[0]!.body).not.toContain('<jarvis_soul>');
     expect(t.gateway.wakes[0]!.body).toContain('Check today’s conflicts first.');
     expect(t.gateway.wakes[0]!.body).toContain('Vault p0.md alone sets personal priorities');
     expect(t.gateway.wakes[0]!.body).toContain('send exactly one short, personal update during the 07:00 Copenhagen sweep');

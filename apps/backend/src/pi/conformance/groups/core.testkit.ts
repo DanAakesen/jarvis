@@ -1,6 +1,7 @@
 import type { SystemSmokeCheckId } from '@jarvis/contracts';
 import { createConversationModule } from '../../../core/conversation.js';
 import { foundryProjectFixture } from '../../../core/foundry-agents.testkit.js';
+import { PiSettingsError, type PiSettingsService } from '../../settings.js';
 import { coreModule } from '../../../core/index.js';
 import { createRecipeModule } from '../../../core/recipe-management.js';
 import type { BackendModule } from '../../../modules.js';
@@ -48,6 +49,24 @@ const expectList = (result: unknown, key: string) => {
  */
 export const coreGroup: GroupFactory = (context) => {
   const settingsStore = createSettingsFake();
+  // Serving assignment is separate from the legacy role in SettingsStore.
+  const models = ['gpt-6.1-terra', 'gpt-6-luna'];
+  let serving = { model: models[0]!, reasoningEffort: 'medium', version: '1', models,
+    reasoningEffortsByModel: Object.fromEntries(models.map(model => [model, ['low', 'medium', 'high']])) };
+  const piSettings: PiSettingsService = {
+    read: async () => structuredClone(serving),
+    async update({ expectedVersion, model, reasoningEffort }) {
+      if (expectedVersion !== serving.version) throw new PiSettingsError(409, 'conflict', 'Serving assignment changed.');
+      serving = { ...serving, model, reasoningEffort, version: String(Number(serving.version) + 1) };
+      return structuredClone(serving);
+    },
+    activeSelection: () => ({ ...serving, underlyingModel: serving.model, effort: serving.reasoningEffort }),
+    readLiveServing: async () => ({ ...serving, underlyingModel: serving.model, effort: serving.reasoningEffort, pinned: true }),
+    readServingInstructions: async () => { throw new Error('Unexpected instruction read'); },
+    observeActiveSelection() { throw new Error('Unexpected external activation'); },
+    syncFromFoundry: async () => false,
+    syncFromFoundryWithRetry: async () => false,
+  };
   const modelCatalogue = createModelCatalogueFake();
   const ownerInteractions = createOwnerInteractionsFake(context.owner);
   const credentialStatusStore = createCredentialStatusFake();
@@ -279,7 +298,7 @@ export const coreGroup: GroupFactory = (context) => {
       createNotesPreferencesModule(createNotesPreferencesFake()),
     ],
     appOptions: {
-      settingsStore,
+      settingsStore, piSettings,
       modelCatalogue,
       foundryAgentAdmin: foundryProjectFixture().admin,
       modelDeploymentWorkflow: createModelDeploymentFake(modelCatalogue, settingsStore, ownerInteractions),

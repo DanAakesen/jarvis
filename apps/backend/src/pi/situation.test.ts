@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createMemoryProactiveStore, defaultProactiveSettings } from '../proactive/store.js';
 import { createMemoryEventQueueStore } from '../proactive/events/event-queue.js';
-import { sourceIds, type ProactiveSource } from '../proactive/types.js';
+import { sourceIds, type ProactiveSource, type SourceResult } from '../proactive/types.js';
 import { createSourceChangePoller } from '../proactive/events/scheduled-producers.js';
 import { hasCredentialMarkerDeep } from '../core/memory-policy.js';
 import {
@@ -1285,6 +1285,28 @@ describe('PI situational state', () => {
     expect(restored.state?.summary).toBe('Mail matters.');
     expect(restored.state?.followUps.map(({ id }) => id)).toContain('follow:epoch');
     expect(await queue.nextDueAt()).toEqual(new Date(at.getTime() + 30 * 60_000));
+  });
+
+  it('preserves direct poll freshness and skips undated watch cancellations without losing a real deadline', async () => {
+    const { service, store, proactive } = setup();
+    const first = await service.read(signal());
+    const dueAt = new Date(at.getTime() + 30 * 60_000).toISOString();
+    await service.commit({
+      expectedRevision: first.revision, expectedHash: first.hash, policyRevision: first.policyRevision,
+      state: state({ followUps: [
+        { id: 'watch:open', text: 'Watch', dueAt: null, refIds: ['mail:42'] },
+        { id: 'follow:trip', text: 'Check the trip', dueAt, refIds: ['mail:42'] },
+      ] }),
+      activation: { id: '00000000-0000-4000-8000-000000000020', type: 'chat', source: 'chat', at },
+    }, signal());
+    const commit = vi.spyOn(store, 'commit');
+    const result: SourceResult = { source: 'calendar', state: 'ok', reason: null, facts: [], observedAt: at.toISOString() };
+    await service.observe('calendar', result, signal(), at);
+    expect(commit.mock.calls[0]![0].followUpActions).toEqual([expect.objectContaining({ operation: 'upsert', followUpId: 'follow:trip' })]);
+    await proactive.sources.upsert({ id: 'calendar', label: 'Calendar', enabled: true, state: 'ok', reason: null,
+      observedAt: at.toISOString(), verifiedAt: new Date(at.getTime() + 100).toISOString() });
+    await expect(service.observe('calendar', result, signal(), at)).resolves.toMatchObject({ admissible: false });
+    expect(commit).toHaveBeenCalledTimes(1);
   });
 
   it('schedules, updates and cancels evidence-linked dueAt follow-ups through the event queue', async () => {

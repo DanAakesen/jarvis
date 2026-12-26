@@ -1669,6 +1669,7 @@ function registerVoiceRoute(
         nextEventSequence: 0,
       };
       pendingBriefing = undefined;
+      if (!windowsOrigin) iphoneVision?.beginScreenTurn(group.id);
       currentInput = group;
       latestInput = group;
       if (providerItemId) inputByProviderItemId.set(providerItemId, group);
@@ -1678,9 +1679,11 @@ function registerVoiceRoute(
     const sendInputCompletion = (group: InputGroup) => {
       if (group.completedSent || !group.transcriptionFinalized || group.transcriptionFailed || !group.text.trim()) return;
       group.completedSent = true;
+      const shareId = iphoneVision?.screenShareForTurn(group.id);
       sendClient({
         type: 'jarvis.voice.input_transcript.completed',
         itemId: group.id,
+        ...(shareId ? { shareId } : {}),
         transcript: group.text,
       });
     };
@@ -2220,7 +2223,8 @@ function registerVoiceRoute(
       }
       return false;
     };
-    const typedInputAllowed = (voiceScope === 'windows' || voiceScope === 'iphone') && !optedIn;
+    // A Home call first needs its spoken request and the final briefing read at PI handoff.
+    let controlsReady = (voiceScope === 'windows' || voiceScope === 'iphone') && !optedIn;
     // True once an accepted typed turn carried the binding; the first audio then must not bind again.
     let typedBound = false;
 
@@ -2249,7 +2253,7 @@ function registerVoiceRoute(
           reason,
         });
       };
-      if (optedIn) return receipt('unavailable');
+      if (!controlsReady || (optedIn && (event.mailSelection !== undefined || event.windowsOrigin !== undefined || event.windowsTabGrant !== undefined || event.joins !== undefined))) return receipt('unavailable');
       const rawText = event.text;
       const awaitingReceipt = typedTurns.get(clientMessageId)?.messageId === undefined && typedTurns.has(clientMessageId);
       const allowedKeys = voiceScope === 'iphone' ? IPHONE_TYPED_EVENT_KEYS : TYPED_EVENT_KEYS;
@@ -2645,13 +2649,21 @@ function registerVoiceRoute(
     // The lookups a device may name in `jarvis.voice.work.stop`: the ones running in this call, announced whenever that set changes.
     // Only a Windows or iPhone call may send the stop, so only those are told. An older relay never sends this frame, which is how a
     // device knows it has no id to name.
-    const workStopAllowed = (voiceScope === 'windows' || voiceScope === 'iphone') && !optedIn;
+    const announceControls = () => {
+      sendClient({
+        type: 'jarvis.voice.input_text.ready',
+        maxChars: voiceInputTextMaxChars,
+        interruptResponse: canInterruptActiveResponse(),
+        acceptsMicrophoneSuspended: true,
+      });
+      sendClient({ type: 'jarvis.voice.control.ready', workStop: true, ...(typedCorrections && !optedIn ? { joins: true } : {}) });
+    };
     let announcedWork = '[]';
     // The lookups the device was last told about: only one of these is a target a typed correction may name.
     let announcedTargets = new Set<string>();
     const targetKey = (callId: string, responseId: string): string => `${callId}\0${responseId}`;
     const publishWork = (): void => {
-      if (!workStopAllowed || !providerReady || controller.signal.aborted || !termination.isActive) return;
+      if (!controlsReady || !providerReady || controller.signal.aborted || !termination.isActive) return;
       const work = [...activeToolBatches].flatMap(batch => batch.slots
         .filter(slot => isLookupSlot(slot) && !slot.settled)
         .map(slot => ({ callId: slot.entry.callId, responseId: batch.responseId })));
@@ -2720,7 +2732,7 @@ function registerVoiceRoute(
      * call's) stops nothing and is told so; nothing is retried.
      */
     const receiveWorkStop = (event: Record<string, unknown>): void => {
-      if (!workStopAllowed) {
+      if (!controlsReady) {
         closeSession(1008, 'Unsupported voice event');
         return;
       }
@@ -3015,7 +3027,17 @@ function registerVoiceRoute(
                 !!app.workspaceCommands.resolveWindowsContextUpdate(dispatchOrigin, origin), rejectBriefing);
               requireBriefingTurn = false;
               syncRealtimeSessionConfig();
-              return turn;
+              return {
+                resolve: async (readSignal: AbortSignal) => {
+                  const card = await turn.resolve(readSignal);
+                  if (!controlsReady && toolBatchIsCurrent(batch, signal)) {
+                    controlsReady = true;
+                    announceControls();
+                    publishWork();
+                  }
+                  return card;
+                },
+              };
             },
           } : {}),
         }).finally(() => untrackCorrections?.());
@@ -3254,6 +3276,7 @@ function registerVoiceRoute(
           sendClient({
             type: 'jarvis.session.ready',
             windowsVision: true,
+            ...(iphoneVision && resolvedVoiceSettings.scope === 'iphone' && !optedIn ? { screenShareState: true } : {}),
             ...(optedIn ? { homeBriefingVersion: 1 } : { windowsVoiceContextUpdates: true, callSettingsReconnect: true }),
             ...(windowsControlTimingEnabled ? { timingVersion: WINDOWS_VOICE_CONTROL_TIMING_VERSION } : {}),
             sessionId,
@@ -3262,17 +3285,7 @@ function registerVoiceRoute(
             voiceSettings: resolvedVoiceSettings.effective,
           });
           refreshActivity('microphone_active');
-          if (typedInputAllowed) {
-            sendClient({
-              type: 'jarvis.voice.input_text.ready',
-              maxChars: voiceInputTextMaxChars,
-              interruptResponse: canInterruptActiveResponse(),
-              acceptsMicrophoneSuspended: true,
-            });
-          }
-          if (workStopAllowed) {
-            sendClient({ type: 'jarvis.voice.control.ready', workStop: true, ...(typedCorrections ? { joins: true } : {}) });
-          }
+          if (controlsReady) announceControls();
           if (sessionId && statusAnnouncer) {
             unregisterVisionVoice = visionWatch?.registerVoice(
               sessionId,

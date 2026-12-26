@@ -230,7 +230,7 @@ export interface PriorityQueueStore {
   /** Claims exactly these events when they are still due, in the order given. */
   claimIds(now: Date, ids: readonly string[], leaseMs: number): Promise<QueuedEvent[]>;
   /** How events of each class ended since `since`, keyed by `source:kind`. */
-  outcomeStats(since: Date): Promise<ReadonlyMap<string, TrackRecord>>;
+  outcomeStats(since: Date, route?: import('../../pi/brain/route.js').BrainRoute): Promise<ReadonlyMap<string, TrackRecord>>;
   /** Score, reasons and timing of events, without their content. */
   explain(query: EventExplainQuery): Promise<EventPriorityRecord[]>;
 }

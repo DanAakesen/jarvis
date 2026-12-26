@@ -3,6 +3,7 @@ import { presentNutritionList } from './food-presentation.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { pcTurn, type PcTurn } from '../pc/pc-tools.js';
 import { RecoverableChat } from './recoverable-chat.js';
+import { isUiNavigationDraftSaveIntent } from '../ui-navigation/broker.js';
 import { draftOwner, draftRevisionSchema, draftToSend, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
 import { registerSseShutdown } from './sse.js';
 import { briefingTurn, BriefingTurnError, type BriefingTurn } from '../home/briefing.js';
@@ -1116,10 +1117,38 @@ return {
                   rememberFastPathAnswer(request.principal!.objectId, 'chat', sessionId, turnFastPathAnswer);
                 }
               } else {
+                // PI reads text only. Caption the saved message's single-use frame at most once, even across steering rounds.
+                const captionFrame = async () => {
+                  if (isSteering || visualCaptionAttempted || !boundVisualFrame || !piRequested || !moduleOptions.frameCaptioner ||
+                      !visualContext?.frameId || agentVisualContext?.description || !request.principal) return;
+                  signal.throwIfAborted();
+                  visualCaptionAttempted = true;
+                  const question = visualContext.question ?? (Array.from(text.trim()).slice(0, 500).join('') || undefined);
+                  try {
+                    const caption = await moduleOptions.frameCaptioner.captionFrame({
+                      ownerObjectId: request.principal.objectId, sessionId, frameId: visualContext.frameId,
+                      messageId: userMessage.id, signal, capturedAt: new Date(visualContext.capturedAt),
+                      ...(visualContext.turnId === undefined ? {} : { turnId: visualContext.turnId }),
+                      ...(question === undefined ? {} : { question }),
+                    });
+                    signal.throwIfAborted();
+                    agentVisualContext = { ...persistedVisualContext(visualContext), description: caption.description };
+                    visualResult = { visualPath: 'caption', visualReason: 'image_accepted',
+                      description: caption.description, captionMs: caption.captionMs };
+                  } catch (error) {
+                    if (signal.aborted) throw error;
+                    visualResult = { visualPath: 'caption', visualReason: mapVisionErrorReason(error) };
+                  }
+                };
                 let proactiveContext: string | undefined;
                 if (!session.runtimeTest && app.proactiveConversationContext) {
                   const readPromise = contextRead ?? app.proactiveConversationContext.read(request.principal!.objectId);
                   contextRead = undefined;
+                  // Only the owner context read is independent. A possible draft save still has to pass the gate below first.
+                  if (boundVisualFrame && !isSteering && !isUiNavigationDraftSaveIntent(turnText)) {
+                    void readPromise.catch(() => {}); // The read can fail while vision is still running.
+                    await captionFrame();
+                  }
                   try {
                     if (signal.aborted) {
                       void readPromise.catch(() => {});
@@ -1226,27 +1255,7 @@ return {
                 const screenNote = [origin ? app.workspaceCommands.windowsScreen(origin) : undefined,
                   selection && !isSteering ? mailNote : undefined].filter(Boolean).join('\n');
                 try {
-                // PI reads text only. A handle-only frame is captioned once by the vision model, bound to this saved message; when it fails
-                // nothing is invented and PI still refuses the frame as cannot_see_frame.
-                if (!isSteering && !visualCaptionAttempted && boundVisualFrame && piRequested && moduleOptions.frameCaptioner &&
-                    visualContext?.frameId && !agentVisualContext?.description && request.principal) {
-                  visualCaptionAttempted = true;
-                  const question = visualContext.question ?? (Array.from(text.trim()).slice(0, 500).join('') || undefined);
-                  try {
-                    const caption = await moduleOptions.frameCaptioner.captionFrame({
-                      ownerObjectId: request.principal.objectId, sessionId, frameId: visualContext.frameId,
-                      messageId: userMessage.id, signal, capturedAt: new Date(visualContext.capturedAt),
-                      ...(visualContext.turnId === undefined ? {} : { turnId: visualContext.turnId }),
-                      ...(question === undefined ? {} : { question }),
-                    });
-                    agentVisualContext = { ...persistedVisualContext(visualContext), description: caption.description };
-                    visualResult = { visualPath: 'caption', visualReason: 'image_accepted',
-                      description: caption.description, captionMs: caption.captionMs };
-                  } catch (error) {
-                    if (signal.aborted) throw error;
-                    visualResult = { visualPath: 'caption', visualReason: mapVisionErrorReason(error) };
-                  }
-                }
+                if (boundVisualFrame && !visualCaptionAttempted) await captionFrame();
                 const pc: PcTurn = {};
                 agentIterator = agent.stream({
                   messageId: turnMessageId,
