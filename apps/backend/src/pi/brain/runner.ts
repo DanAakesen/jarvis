@@ -678,7 +678,11 @@ export function createBrain(options: BrainOptions) {
       const failedEarlier = returnedHold(event.heldOutreach);
       const keptFailure = failedEarlier?.code === 'delivery_failed' ? failedEarlier : undefined;
       const unsaved = keptFailure && (!refusal || isCorrectableHold(refusal.reason)) ? keptFailure : undefined;
-      if (run.stoppedChanges?.has(id)) finish('watch stopped');
+      if (run.reconciliationRequired) {
+        const retryAt = new Date(at.getTime() + HOUR_MS);
+        await queue.retryLater([id], retryAt, 'deferred', 'legacy effect needs reconciliation');
+        wake(retryAt);
+      } else if (run.stoppedChanges?.has(id)) finish('watch stopped');
       else if (run.incomplete?.has(id) && event.kind !== 'action.resume') finish('follow-up queued');
       // Delivery belongs to the receipt outbox. Only its SQL transaction can upgrade this to sent.
       else if (pending.has(id)) finish('report pending');

@@ -28,7 +28,7 @@ export interface EarlierPiAction extends Pick<PiActionReceipt, 'certainty' | 'co
    * `same`: this exact operation on the same work. `unlinked`: this operation, on work that cannot be matched.
    * `similar`: the same tool on the same work with other arguments.
    */
-  readonly match?: 'same' | 'unlinked' | 'similar';
+  readonly match?: 'same' | 'unlinked' | 'similar' | 'legacy';
   /** Every matching receipt, this one first, so a refusal can name them. */
   readonly all?: readonly { readonly id: string; readonly confirmation: string }[];
 }
@@ -120,6 +120,7 @@ const ownerLock = `DECLARE @lockResult int;
 /** Effects that stand in the way of one with @operation on @sources; same rules as the memory twin in brain.testkit. */
 const matchQuery = `SELECT TOP (10) CONVERT(varchar(36), id) AS id, certainty, confirmation, match_kind FROM (
   SELECT id, certainty, confirmation, created_at, CASE
+      WHEN operation_key IS NULL AND legacy_overlap = 1 THEN 'legacy'
       WHEN operation_key = @operation AND linked = 1 THEN 'same'
       WHEN @additive = 1 AND declared_other = 0 AND operation_key = @operation AND (@sourceless = 1 OR source_events IS NULL)
         AND created_at > DATEADD(hour, -20, SYSUTCDATETIME()) THEN 'unlinked'
@@ -127,16 +128,24 @@ const matchQuery = `SELECT TOP (10) CONVERT(varchar(36), id) AS id, certainty, c
     END AS match_kind
   FROM (
     SELECT id, certainty, confirmation, created_at, operation_key, source_events,
+      -- A receipt delivered to Chat still describes an effect. Old binaries had no operation key.
+      -- Include deferred rows (attempts can be zero) but never hold a newer event for an old unrelated write.
+      CASE WHEN operation_key IS NULL AND (run_id = @run OR EXISTS (
+        SELECT 1 FROM OPENJSON(@sources) AS wanted
+        INNER JOIN dbo.proactive_events AS e ON e.id = TRY_CONVERT(uniqueidentifier, wanted.value)
+        WHERE e.owner_object_id = @owner AND e.processed_at IS NULL
+          AND (e.id = receipt.source_event_id OR (receipt.source_event_id IS NULL AND e.received_at <= receipt.created_at))
+      )) THEN 1 ELSE 0 END AS legacy_overlap,
       CASE WHEN run_id = @run OR EXISTS (SELECT 1 FROM OPENJSON(source_events) AS stored
         INNER JOIN OPENJSON(@sources) AS wanted ON wanted.value = stored.value) THEN 1 ELSE 0 END AS linked,
       CASE WHEN id IN (SELECT TRY_CONVERT(uniqueidentifier, value) FROM OPENJSON(@separate)) THEN 1 ELSE 0 END AS declared_other
-    FROM dbo.pi_action_receipts
+    FROM dbo.pi_action_receipts AS receipt
     WHERE owner_object_id = @owner AND tool = @tool AND certainty <> 'failed'
       AND id NOT IN (SELECT TRY_CONVERT(uniqueidentifier, value) FROM OPENJSON(@except))
   ) AS candidates
 ) AS matches
 WHERE match_kind IS NOT NULL
-ORDER BY CASE WHEN match_kind = 'same' THEN 0 ELSE 1 END, CASE WHEN certainty = 'unconfirmed' THEN 1 ELSE 0 END,
+ORDER BY CASE WHEN match_kind = 'legacy' THEN -1 WHEN match_kind = 'same' THEN 0 ELSE 1 END, CASE WHEN certainty = 'unconfirmed' THEN 1 ELSE 0 END,
   created_at DESC, id DESC;`;
 
 interface MatchRow {

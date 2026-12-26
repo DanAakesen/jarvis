@@ -2485,6 +2485,21 @@ describe('one effect per intended wake action', () => {
     expect(write.runs.count).toBe(2);
   }, 15_000);
 
+  it('does not repeat a legacy effect on retained work, even after its notification was delivered', async () => {
+    const { receipts, write, wake, create } = door();
+    const source = randomUUID();
+    const prior = { id: randomUUID(), runId: randomUUID(), tool: 'create_issue', certainty: 'unconfirmed' as const,
+      confirmation: 'Could not verify the write.', eventRef: source };
+    await receipts.record(prior);
+    receipts.cover(config.auth.ownerObjectId, prior.runId, [prior.id], '41');
+    expect(receipts.pending()).toEqual([]);
+    const grant = wake([source]);
+    expect((await create(grant, 'Fix login', 'a', { separateFrom: [prior.id] })).body?.outcome).toBe('refused');
+    expect(grant.brain!.reconciliationRequired).toBe(true);
+    expect(write.runs.count).toBe(0);
+    expect((await create(wake([randomUUID()]), 'Fix login', 'b')).body?.outcome).toBe('ok');
+  });
+
   it('runs the same create again for a different change', async () => {
     const { write, wake, create } = door();
     await create(wake(['event-1']), 'Fix login', 'a');
@@ -2508,11 +2523,17 @@ describe('one effect per intended wake action', () => {
   it('lets a distinct concurrent create proceed after naming the first reservation', async () => {
     const { gate, state } = busy();
     const grant = state.wake(['event-1']);
-    const outcomes = await atOnce(state, gate, [() => state.create(grant, 'Fix login', 'a'), () => state.create(grant, 'Rotate the key', 'b')]);
-    expect(outcomes).toEqual(['ok', 'refused']);
+    const first = state.create(grant, 'Fix login', 'a');
+    await vi.waitFor(() => expect(state.write.runs.count).toBe(1));
+    const other = 'Rotate the key';
+    const conflict = await state.create(grant, other, 'b');
+    expect(conflict.body?.outcome).toBe('refused');
+    const refusal = String(conflict.body?.result?.refused);
+    const earlier = refusal.match(/[0-9a-f-]{36}(?=: )/i)?.[0];
+    gate.resolve();
+    expect((await first).body?.outcome).toBe('ok');
+    expect(earlier, refusal).toBeDefined();
     expect(state.write.runs.count).toBe(1);
-    const earlier = grant.brain!.actions![0]!.id;
-    const other = grant.brain!.actions![0]!.confirmation.includes('Fix login') ? 'Rotate the key' : 'Fix login';
     expect((await state.create(grant, other, 'c', { separateFrom: [earlier] })).body?.outcome).toBe('ok');
     expect(state.write.runs.count).toBe(2);
   }, 15_000);

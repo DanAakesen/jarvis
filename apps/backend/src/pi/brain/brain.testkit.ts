@@ -72,6 +72,8 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
     const recent = clock().getTime() - 20 * 60 * 60_000;
     const kind = (row: Row): EarlierPiAction['match'] => {
       const linked = row.runId === lower(check.runId) || row.sources?.some(source => wanted.has(lower(source))) === true;
+      // Without event timestamps in this twin, simulate a retained source for an unlinked old receipt.
+      if (!row.operationKey && (linked || (row.eventRef ? wanted.has(lower(row.eventRef)) : wanted.size > 0))) return 'legacy';
       if (row.operationKey === operationKey && linked) return 'same';
       if (!check.additive || declaredOther.has(row.id)) return undefined;
       if (row.operationKey !== operationKey) return linked ? 'similar' : undefined;

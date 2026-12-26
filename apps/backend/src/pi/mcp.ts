@@ -419,6 +419,9 @@ const distinctOnly = 'Only if this is a different action, call call_tool again w
 
 /** What to tell the model about an earlier attempt that stands in the way. */
 function earlierRefusal(earlier: EarlierPiAction): string {
+  if (earlier.match === 'legacy') {
+    return 'An earlier worker may already have made this change. Its operation identity is missing. Nothing was repeated. Check the original system before resuming this work.';
+  }
   if (earlier.match === 'similar') {
     return `Changes of this kind were already made for this work: ${listed(earlier.all ?? [])} Nothing was done. ` +
       `Check with a read if unsure. ${distinctOnly}`;
@@ -628,6 +631,7 @@ export function createPiMcpRoutes(options: {
     if (store) {
       try {
         const earlier = await store.record(check ? { ...action, check } : action);
+        if (earlier?.match === 'legacy') brain.reconciliationRequired = true;
         if (earlier) return { refusal: earlierRefusal(earlier) };
         persisted = true;
       } catch (error) {
@@ -776,6 +780,7 @@ export function createPiMcpRoutes(options: {
       if (!sources.length && !check.additive) return undefined;
       return refused(grant, tool, 'Could not check whether an earlier attempt already did this, so nothing was done. Try once more.');
     }
+    if (earlier?.match === 'legacy') brain.reconciliationRequired = true;
     return earlier && refused(grant, tool, earlierRefusal(earlier));
   };
 
