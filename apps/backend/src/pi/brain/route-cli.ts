@@ -15,9 +15,11 @@ import { switchBrainRoute } from './transition.js';
 
 /** Container operator command. No public endpoint, schema initialization, model inference or implicit model change. */
 async function main(args: string[]) {
-  const [command, epoch] = args;
+  const [command, epoch, model, reasoningEffort] = args;
+  const seed = command === 'direct' && args.length === 4 && model && reasoningEffort
+    ? { model, reasoningEffort } : undefined;
   if (!(command === 'status' && args.length === 1) &&
-      !((command === 'direct' || command === 'legacy') && args.length === 2 && /^\d+$/u.test(epoch!) &&
+      !((command === 'direct' || command === 'legacy') && (args.length === 2 || seed) && /^\d+$/u.test(epoch!) &&
         Number.isSafeInteger(Number(epoch)))) {
     throw new Error('Invalid arguments');
   }
@@ -41,6 +43,7 @@ async function main(args: string[]) {
         workerBusy: await runs.workerBusy(at), runActive: !!await runs.running(at) };
     };
     if (command === 'status') { console.log(JSON.stringify(await status())); return; }
+    if (seed && await settings.readInternal!(PI_BACKGROUND_MODEL_KEY) !== undefined) throw new Error('Already selected');
     const resourceId = config.foundryAccountResourceId;
     if (command === 'direct' && (!resourceId || !config.foundryProjectEndpoint)) throw new Error('Catalogue unavailable');
     const managedIdentityClientId = process.env.SQL_MANAGED_IDENTITY_CLIENT_ID;
@@ -52,7 +55,7 @@ async function main(args: string[]) {
       !!modelCatalogue && verifyPiDeployment(modelCatalogue, deployment, expected, true);
     const result = await switchBrainRoute({
       settingsStore: { readInternal: settings.readInternal!, compareAndWriteInternal: settings.compareAndWriteInternal! },
-      to: command, expectedEpoch: Number(epoch), queue, runs, busy: () => false, canJudge,
+      to: command, seed, requireUnsavedSeed: true, expectedEpoch: Number(epoch), queue, runs, busy: () => false, canJudge,
       background: modelCatalogue && createPiBackgroundSettings({ settingsStore: settings, modelCatalogue, canJudge }),
     });
     const current = await status();
@@ -64,7 +67,7 @@ async function main(args: string[]) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main(process.argv.slice(2)).catch(() => {
-    process.stderr.write('PI route command failed. Check status before retrying. Usage: route-cli.js status | (legacy|direct) <current-epoch>\n');
+    process.stderr.write('PI route command failed. Check status before retrying. Usage: route-cli.js status | legacy <epoch> | direct <epoch> [initial-model effort]\n');
     process.exitCode = 1;
   });
 }

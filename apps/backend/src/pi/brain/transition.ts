@@ -18,9 +18,10 @@ export interface BrainRouteSwitchOptions {
   readonly to: BrainRoute;
   /** A delayed operator command must never undo a later handover. */
   readonly expectedEpoch?: number;
+  readonly requireUnsavedSeed?: boolean;
   /** Only a build that composes the direct route has PI's own model. */
   readonly background?: Pick<PiBackgroundSettingsService, 'refresh' | 'update'> | undefined;
-  /** Chat's current model, saved as PI's only when PI has none. */
+  /** Explicit first PI selection, saved only when PI has none. */
   readonly seed?: { readonly model: string; readonly reasoningEffort: string } | undefined;
   /** Whether reflection and the inbox review, where this build runs them, could run on that model on the direct route. */
   readonly canJudge: (deployment: string, expected?: PiBrainSelection) => Promise<boolean>;
@@ -94,7 +95,9 @@ export async function switchBrainRoute(
   if (to === 'direct') {
     const { background, seed, canJudge } = options;
     if (!background) return refused('route_unsupported');
-    if (seed && await settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY) === undefined) {
+    const saved = seed && await settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY);
+    if (seed && options.requireUnsavedSeed && saved !== undefined) return { outcome: 'conflict' };
+    if (seed && saved === undefined) {
       // Checked before it is saved, so a model that could not serve them never becomes PI's.
       if (!await canJudge(seed.model)) return refused('judgment_unsupported');
       signal?.throwIfAborted();

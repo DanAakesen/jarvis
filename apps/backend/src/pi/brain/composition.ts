@@ -14,7 +14,7 @@ import { createBrainRouteGate, readBrainRoute, type BrainRoute, type BrainRouteG
 import { createPiPriorityScorer } from './scorer.js';
 
 export interface PiBrainCompositionSources {
-  /** The routes this build can run. Production passes only `legacy`, which builds and reads nothing for the direct route. */
+  /** The routes this build can run. The stored epoch selects exactly one route. */
   readonly supported: readonly BrainRoute[];
   readonly settingsStore: SettingsStore | undefined;
   readonly modelCatalogue: ModelCatalogueReader;
@@ -111,7 +111,8 @@ export function composePiBrain(sources: PiBrainCompositionSources): PiBrainCompo
     const catalogue = await modelCatalogue.read({ fresh });
     return catalogue.source === 'arm' ? chooseApprovalModel(catalogue, deployment) : undefined;
   };
-  const canJudge = async (deployment: string) => !judges || await lowEffort(deployment) !== undefined;
+  const canJudge = async (deployment: string, expected?: PiBrainSelection) =>
+    expected ? verifyPiDeployment(modelCatalogue, deployment, expected, judges) : !judges || await lowEffort(deployment) !== undefined;
   const background = createPiBackgroundSettings({
     settingsStore, modelCatalogue, turns: sources.turns, screeningFailures: () => scorer.consecutiveFailures(), canJudge,
     ...(sources.onSettingsChanged ? { onChanged: sources.onSettingsChanged } : {}),

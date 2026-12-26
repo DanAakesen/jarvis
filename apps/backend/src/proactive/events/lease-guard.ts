@@ -50,7 +50,11 @@ export function holdingClaims(queue: EventQueueStore): HeldClaims {
       const events = await queue.peekDue(...args);
       // Seeing an expired claim grants no authority over a concurrent renewal.
       for (const event of events) peeked.set(event.id, args[0]);
-      return events.map(({ claimId: _claim, ...event }) => event);
+      return events.map(event => {
+        const view = { ...event };
+        delete view.claimId;
+        return view;
+      });
     },
     claim: async (...args) => claimed(await queue.claim(...args)),
     claimIds: async (...args) => claimed(await queue.claimIds(...args)),

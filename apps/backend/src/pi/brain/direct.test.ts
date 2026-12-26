@@ -697,6 +697,17 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     const luna = 'gpt-6-luna';
     const onLuna = (output: unknown[]) => answered(output, { model: `${luna}-2026-06-01` });
 
+    it('seeds only an absent PI selection and refuses to replace an already saved choice', async () => {
+      const t = await dormantPath([], { route: null, unsetModel: true });
+      const first = { expectedEpoch: 0, requireUnsavedSeed: true };
+      expect(await moveTo(t, 'direct', first)).toMatchObject({ outcome: 'switched' });
+      const saved = await t.settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY);
+      await moveTo(t, 'legacy', { expectedEpoch: 1 });
+      expect(await moveTo(t, 'direct', { ...first, expectedEpoch: 2 })).toEqual({ outcome: 'conflict' });
+      expect(await t.settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY)).toBe(saved);
+      expect(parseBrainRoute(await t.routeRaw())).toEqual({ route: 'legacy', epoch: 2 });
+    });
+
     it('refuses stale operator commands in both directions without changing either selection', async () => {
       const t = await dormantPath([], { route: null, unsetModel: true });
       expect(await moveTo(t, 'direct', { expectedEpoch: 1 })).toEqual({ outcome: 'conflict' });

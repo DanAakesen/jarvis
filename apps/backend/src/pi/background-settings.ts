@@ -65,7 +65,7 @@ export function createPiBackgroundSettings(input: {
   readonly turns?: Pick<PiStore, 'recentTurns'> | undefined;
   readonly screeningFailures?: (() => number) | undefined;
   /** Whether PI's other judgments could run on this deployment too. */
-  readonly canJudge?: ((deployment: string) => Promise<boolean>) | undefined;
+  readonly canJudge?: ((deployment: string, expected?: PiBrainSelection) => Promise<boolean>) | undefined;
   readonly onChanged?: () => void;
   readonly now?: () => Date;
 }): PiBackgroundSettingsService {
@@ -123,7 +123,7 @@ export function createPiBackgroundSettings(input: {
   async function read(options?: { readonly fresh?: boolean }): Promise<PiBackgroundSettingsRead> {
     const { raw, stored, options: all } = await load(options?.fresh);
     const priced = all.models.filter(model => hasVerifiedPiPricing(all.underlyingModelByDeployment[model.toLowerCase()]));
-    const capable = await Promise.all(priced.map(canJudge));
+    const capable = await Promise.all(priced.map(model => canJudge(model)));
     const models = priced.filter((_, index) => capable[index]);
     const measured = await health();
     const drifted = cached && measured.reason !== 'model_not_priced' && !await canJudge(cached.model);
@@ -156,7 +156,7 @@ export function createPiBackgroundSettings(input: {
       if (!resolve({ model, reasoningEffort }, options) || !hasVerifiedPiPricing(underlying)) {
         throw new PiSettingsError(400, 'invalid_selection', 'That model and reasoning effort cannot run PI.');
       }
-      if (!await canJudge(model)) {
+      if (!await canJudge(model, { model, underlyingModel: underlying ?? null, effort: reasoningEffort })) {
         throw new PiSettingsError(400, 'invalid_selection',
           'That model cannot run PI’s reflection and inbox review. Choose another one.');
       }
