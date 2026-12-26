@@ -276,9 +276,16 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         }
     }
 
-    public bool HoldsText(UiAutomationControl control) =>
-        control.NativeElement is AutomationElement element &&
-        element.Current.ControlType == ControlType.Document && !IsEmptyEditor(element);
+    public bool HoldsText(UiAutomationControl control)
+    {
+        if (control.NativeElement is not AutomationElement element) return true;
+        var type = element.Current.ControlType;
+        // SetValue replaces the entire value of a plain Edit too. Its line breaks are real text.
+        if (type == ControlType.Edit)
+            return !element.TryGetCurrentPattern(ValuePattern.Pattern, out var value) ||
+                ((ValuePattern)value).Current.Value.Length != 0;
+        return type == ControlType.Document && !IsEmptyEditor(element);
+    }
 
     private static bool IsEmptyEditor(AutomationElement element)
     {
