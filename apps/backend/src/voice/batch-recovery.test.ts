@@ -322,6 +322,46 @@ for (const closeDuringSave of ['end', 'hangup'] as const) {
 it.each(['before', 'after'] as const)('typed insert fails %s commit', save =>
   exercise('typed', 'rejected', 'windows', undefined, { save }), 90_000);
 
+for (const mode of ['spoken', 'typed'] as const) it.each(['targeted', 'all', 'playback'] as const)(
+  mode + ' booking respects %s Stop between Google writes', async stop => {
+    let posts = 0;
+    const gate = Promise.withResolvers<void>();
+    const world = await createParityWorld({
+      live: true,
+      google: async (_api, _path, method) => {
+        if (method !== 'POST') return {};
+        if (++posts === 1) await gate.promise;
+        return { id: 'booked-' + posts };
+      },
+    });
+    savePressReplies(world);
+    const live = await world.openLive('iphone');
+    const { device } = live;
+    world.foundry.enqueue({ steps: [...batch, { say: 'Done.' }] });
+    await device.waitFor(() => device.typed.view().ready, 'typing enabled');
+    if (mode === 'spoken') live.say(book);
+    else device.sendTyped(book);
+    try {
+      await until(() => posts === 1, 'first Google POST');
+      const { callId, delegationId, epoch } = device.of('jarvis.live.work.started')[0]!;
+      const target = stop === 'playback' ? { kind: 'speech' } : stop === 'all' ? { kind: 'all_work' }
+        : mode === 'spoken' ? { kind: 'work', delegationId } : { kind: 'retained_work', callId, epoch };
+      const id = device.control('jarvis.live.stop', { target });
+      await device.waitFor(() => device.results.has(id), 'Stop acknowledged');
+      expect(device.results.get(id)?.result).toMatchObject({ status: 'applied' });
+      expect(world.grants.at(-1)!.signal.aborted).toBe(stop !== 'playback');
+    } finally { gate.resolve(); }
+    await until(() => world.foundry.mcp.some(c => c.tool === 'call_tool'), 'batch settled after Stop');
+    expect(posts).toBe(stop === 'playback' ? 2 : 1);
+    const result = world.foundry.mcp.find(c => c.tool === 'call_tool')!.outcome.body;
+    expect(result).toMatchObject({ result: { items: [
+      { status: 'completed' }, { status: stop === 'playback' ? 'completed' : 'not_attempted' },
+    ] } });
+    expect(result?.result).not.toHaveProperty('outcomeUnknown');
+    await live.end();
+  }, 90_000,
+);
+
 async function pendingBookingWorld(liveClock?: ReturnType<typeof manualClock>) {
   let posts = 0;
   const world = await createParityWorld({

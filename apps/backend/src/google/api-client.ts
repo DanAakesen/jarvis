@@ -23,6 +23,8 @@ export interface GoogleApiRequest {
   readonly method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   readonly body?: unknown;
   readonly signal: AbortSignal;
+  /** Checked after token acquisition, never forwarded to an already dispatched write. */
+  readonly dispatchSignal?: AbortSignal;
   /** A larger JSON answer than the default 1 MiB, for a call that returns a file's content as base64. */
   readonly maxResponseBytes?: number;
 }
@@ -237,6 +239,7 @@ export function createGoogleApiClient({
       signal.throwIfAborted();
       token = boundToken ?? await accessToken(signal);
       signal.throwIfAborted();
+      options.dispatchSignal?.throwIfAborted();
     } catch (error) {
       if (!write || (error instanceof GoogleApiError && error.kind === 'credentials-expired')) throw error;
       throw new GoogleWriteNotStarted();

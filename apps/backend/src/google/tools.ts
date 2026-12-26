@@ -36,6 +36,7 @@ import { googleWriteLedger, googleWriteTurn, GoogleWriteNotRecorded, type Google
 import type { SettingsStore } from '../core/settings.js';
 import type { BackendModule } from '../modules.js';
 import { GoogleApiError, GoogleWriteNotStarted, type GoogleApiClient } from './api-client.js';
+import { toolCancel } from '../core/windows-origin.js';
 import { gmailMessageContent } from './message-content.js';
 import { registerCalendarEdits, eventExtras } from './calendar-edit-routes.js';
 import {
@@ -1208,6 +1209,12 @@ function confirmationResult(
     });
 }
 
+// Stop withdraws authority for the next Calendar insert. The request already sent keeps its own signal and result.
+function calendarDispatchSignal(signal: AbortSignal): AbortSignal {
+  const turn = toolCancel.getStore();
+  return turn ? AbortSignal.any([signal, turn]) : signal;
+}
+
 export function createGoogleModule(
   google: GoogleApiClient,
   { timeZone, now = () => new Date(), pendingActions = new PendingGoogleActions(), settingsStore, iCloud }: GoogleOptions,
@@ -1538,10 +1545,11 @@ export function createGoogleModule(
                 }
               }
               let created: Record<string, unknown> = {};
+              const dispatchSignal = calendarDispatchSignal(signal);
               const post = async (): Promise<Record<string, unknown>> => {
                 created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
                   method: 'POST',
-                  signal,
+                  signal, dispatchSignal,
                   body,
                 });
                 const eventId = typeof created.id === 'string' && created.id.trim().length > 0 ? created.id : undefined;
@@ -1558,7 +1566,7 @@ export function createGoogleModule(
               // A wake has its own duplicate checks above.
               if (wake) saved = await post();
               else {
-                const write = await once(eventWrite(source, event), post, signal, request.log);
+                const write = await once(eventWrite(source, event), post, dispatchSignal, request.log);
                 if (write.kind === 'conflict') {
                   if (write.blockedBatch) throw new ToolRefusal('This event was not attempted because an earlier batch for this request stopped or is still running. Check Google Calendar before asking again.');
                   if (!write.completed) return { ...unknownEvent, replayed: true };
@@ -1908,6 +1916,7 @@ export function createGoogleModule(
             let written = 0;
             let earlier = 0;
             const writes = events.map(event => eventWrite(source, event));
+            const dispatchSignal = calendarDispatchSignal(signal);
             const batch = await beginBatch(writes, request.log);
             let claimError = false;
             const createdNativeEvents: StagedCalendarEntry[] = [];
@@ -1920,7 +1929,7 @@ export function createGoogleModule(
                 if (item.status === 'failed') item.detail = 'Google did not create this event.';
                 continue;
               }
-              if (signal.aborted) {
+              if (dispatchSignal.aborted) {
                 item.detail = 'Execution was cancelled before this event was attempted.';
                 break;
               }
@@ -1948,7 +1957,7 @@ export function createGoogleModule(
                   together: writes.filter(other => other.effect === writes[index]!.effect).map(other => other.content),
                 }, async () => {
                   created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
-                    method: 'POST', signal, body: writeBody,
+                    method: 'POST', signal, dispatchSignal, body: writeBody,
                   });
                   const eventId = typeof created.id === 'string' && created.id.trim() ? created.id : undefined;
                   return {
@@ -1958,7 +1967,7 @@ export function createGoogleModule(
                     ...(shouldMirror ? { workCalendarMirrored: true } : {}),
                     ...(optedOut ? { workCalendarOptedOut: true } : {}),
                   };
-                }, signal, request.log);
+                }, dispatchSignal, request.log);
                 if (write.kind === 'conflict') {
                   item.status = write.completed ? 'not_attempted' : 'unverified';
                   item.detail = eventConflict(write);
@@ -1982,6 +1991,10 @@ export function createGoogleModule(
                   ? 'This event was already added for this request.'
                   : 'The event was created in Google Calendar.';
               } catch (error) {
+                if (error instanceof GoogleWriteNotStarted && dispatchSignal.aborted) {
+                  item.detail = 'Execution was cancelled before this event was attempted.';
+                  break;
+                }
                 if (error instanceof GoogleWriteNotRecorded) {
                   claimError = true;
                   item.status = 'failed';

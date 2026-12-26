@@ -12,6 +12,7 @@ import { readWakeSources } from '../pi/brain/wake-sources.js';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { coreModule } from '../core/index.js';
+import { toolCancel } from '../core/windows-origin.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import * as nativeResults from '../core/native-results.js';
 import { receiptOutcome } from '../pi/action-outcome.js';
@@ -1011,6 +1012,49 @@ describe('repeating a write', () => {
     { name: 'calendar_create_event', input: create, reworded: { ...create, subject: 'Dentist appointment' }, place: 'Check Google Calendar' },
   ];
   const nextMessage = { ...danMessage, id: '102' };
+
+  it.each(['expired', 'first claim', 'second claim', 'token', 'in flight'] as const)(
+    'honors turn Stop at the Calendar dispatch boundary (%s)', async when => {
+      const stop = new AbortController();
+      const values = new Map<string, string>();
+      const shared = sqlStore(undefined, values);
+      let claims = 0;
+      let posts = 0;
+      const provider = createGoogleApiClient({
+        tokens: { getToken: async () => {
+          if (when === 'token') stop.abort();
+          return 'fixture';
+        } },
+        fetch: async (_url, init) => {
+          posts++;
+          if (when === 'in flight') stop.abort();
+          expect(init?.signal?.aborted).toBe(false);
+          return Response.json({ id: 'booked' });
+        },
+      });
+      const worker = tools({}, { ...shared, async compareAndWriteInternal(key, expected, value, guards) {
+        const result = await shared.compareAndWriteInternal!(key, expected, value, guards);
+        if (result.ok && key.startsWith('google.write.') && value.includes('"owner"')) {
+          claims++;
+          if ((when === 'first claim' && claims === 1) || (when === 'second claim' && claims === 2)) stop.abort();
+        }
+        return result;
+      } }, undefined, provider);
+      if (when === 'expired') stop.abort();
+      const { result } = await toolCancel.run(stop.signal, () => worker.call('calendar_create_events', batch));
+      const firstDone = when === 'second claim' || when === 'in flight';
+      expect(stop.signal.aborted).toBe(true);
+      expect(posts).toBe(firstDone ? 1 : 0);
+      expect(result).toMatchObject({ items: [{ status: firstDone ? 'completed' : 'not_attempted' }, { status: 'not_attempted' }] });
+      expect(result).not.toHaveProperty('outcomeUnknown');
+      for (const [key, value] of values) if (key.startsWith('google.write.')) expect(value).not.toContain('"owner"');
+      const retry = tools({}, shared);
+      await retry.call('calendar_create_events', batch);
+      expect(writes(retry.calls)).toHaveLength(firstDone ? 0 : 2);
+      const replay = tools({}, shared);
+      await replay.call('calendar_create_events', batch);
+      expect(writes(replay.calls)).toHaveLength(0);
+    });
 
   it.each([
     { fault: 'rejected', title: '1 of 2 calendar events confirmed. 1 failed.' },
