@@ -4,6 +4,8 @@
 
 ### Current focus
 
+**iPhone delivery.** Apple confirmed [TestFlight 346](https://github.com/DanAakesen/jarvis/actions/runs/52023978841/job/160854595657) for internal testing on 27 December at 00:48 CET. The signed build from 63d012878 has the same iOS files as the reviewed 77e8e8333. Device checks remain open for Synapse sources after a follow-up, PI alert selection and Realtime screen sharing across two broadcasts. The [Calendar return change](https://github.com/DanAakesen/jarvis/issues/2588) is separate from 346.
+
 **PI alerts and Voice.** [Deploy 1293](https://github.com/DanAakesen/jarvis/actions/runs/52023099669) shipped the [shared backend](https://github.com/DanAakesen/jarvis/pull/2863) at 381cba058. Startup migrations and readiness passed. Healthy revision 0001109 served the matching image at 100% traffic with PI enabled. No older replicas remained. Verify that opening a PI alert keeps it selected after a newer report arrives. For iPhone screen answers, update the app and start a fresh Realtime call. Check that a late answer from the first broadcast cannot appear under a question about the next one.
 
 [Project priorities](p0.md) guide delivery. Current work includes [Windows vision-first control](https://github.com/DanAakesen/jarvis/pull/2842), [PI migration](https://github.com/DanAakesen/jarvis/issues/2821), [proactive outreach](https://github.com/DanAakesen/jarvis/issues/2182), [Synapse Chat](https://github.com/DanAakesen/jarvis/issues/2822) and [daily tool parity](https://github.com/DanAakesen/jarvis/issues/2661) across Chat and Voice.
