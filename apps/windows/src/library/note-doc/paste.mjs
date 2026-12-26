@@ -88,18 +88,55 @@ function validSlice(node, root) {
   return parent.childElementCount > 0 && [...parent.children].every(child => child.matches(depth === "2" ? "tr" : "td,th"));
 }
 
+// A leading paragraph makes the HTML parser discard bare tr/td tags. Conversely, parsing the
+// entire paste inside a table moves text between rows outside it. Give table tags temporary
+// neutral names in an inert template so we can wrap only adjacent fragments in source order.
+function wrapTableFragments(template, html) {
+  if (!/<(?:thead|tbody|tfoot|tr|th|td)[\s/>]/i.test(html)) return false;
+  // A per-paste prefix also lets us undo substitutions in quoted attributes and comments verbatim.
+  const prefix = "jv-" + crypto.randomUUID() + "-";
+  template.innerHTML = html.replace(/(<\/?)(?=(?:table|thead|tbody|tfoot|tr|th|td)[\s/>])/gi, "$1" + prefix);
+  const root = template.content;
+  const tag = node => node.localName?.startsWith(prefix) ? node.localName.slice(prefix.length) : "";
+  let changed = false;
+  for (const parent of [root, ...root.querySelectorAll("*")]) {
+    if (tag(parent)) continue;
+    let table, row;
+    for (const node of [...parent.childNodes]) {
+      if (node.nodeType === 8 || (node.nodeType === 3 && !node.data.trim())) continue;
+      const name = tag(node);
+      if (!name || name === "table") { table = row = null; continue; }
+      if (!table) {
+        table = root.ownerDocument.createElement("table");
+        node.before(table);
+        changed = true;
+      }
+      if (name === "td" || name === "th") {
+        if (!row) row = table.appendChild(root.ownerDocument.createElement("tr"));
+        row.append(node);
+      } else {
+        row = null;
+        table.append(node);
+      }
+    }
+  }
+  // Restore real table parsing, including implicit tbody. The new wrappers are not a copied selection.
+  if (changed) template.innerHTML = template.innerHTML.replaceAll(prefix, "");
+  return changed;
+}
+
 /** Keep visible clipboard content and fit pasted tables to Markdown. Needs a browser. */
 export function preparePastedHtml(html) {
-  if (!/<table[\s>]|data-pm-slice/i.test(html)) return html;
-  // An inert template keeps bare row and cell fragments, which a document body would discard.
+  if (!/<(?:table|thead|tbody|tfoot|tr|th|td)[\s/>]|data-pm-slice/i.test(html)) return html;
   const template = document.createElement("template");
-  template.innerHTML = html;
+  const wrapped = wrapTableFragments(template, html);
+  if (!wrapped) template.innerHTML = html;
   const parsed = template.content;
-  let changed = false;
+  let changed = wrapped;
   // ProseMirror can restore omitted ancestors from JSON after DOM parsing. They can supply a task without
   // a checkbox or even a different Markdown source. Keep slice depths only for fully represented content.
   for (const node of parsed.querySelectorAll("[data-pm-slice]")) {
-    if (validSlice(node, parsed)) continue;
+    if (!wrapped && validSlice(node, parsed)) continue;
     node.removeAttribute("data-pm-slice");
     changed = true;
   }

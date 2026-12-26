@@ -18,16 +18,29 @@ const cells = tableNodes({
   },
 });
 
+// The clipboard DOM must stay detached. Accept plain boxes and text formatting, but never infer
+// completion through an unknown layout, clipping, animation or visual effect on the box or its parents.
+function visibleBox(box) {
+  for (let node = box; node; node = node.parentElement) {
+    if (node.hasAttribute("hidden")) return false;
+    for (const name of node.style) {
+      if (/^(color|background-color|font-(family|style|weight)|text-(align|decoration-\w+)|white-space)$/.test(name)) continue;
+      const value = node.style.getPropertyValue(name);
+      if (name === "display" && /^(block|inline|inline-block|list-item|flex|grid)$/.test(value)) continue;
+      if ((name === "visibility" || name === "content-visibility") && value === "visible") continue;
+      if ((name === "transform" || name === "filter") && value === "none") continue;
+      // Typed OM resolves numeric calculations. Unresolved expressions have no positive numeric value.
+      if (name === "opacity" && node.attributeStyleMap?.get(name)?.value > 0) continue;
+      return false;
+    }
+  }
+  return true;
+}
+
 // Copy, cut and paste go through the editor's own HTML, so what the Markdown depends on is written there and read back.
 function taskOfItem(li) {
   const box = li.querySelector(":scope > input[type=checkbox], :scope > p:first-child > input[type=checkbox]:first-child");
-  if (!box) return null;
-  // Clipboard DOM is detached. Check the input and every ancestor, including the list and its wrappers.
-  for (let node = box; node; node = node.parentElement) {
-    const style = node.style;
-    if (node.hasAttribute("hidden") || style.display === "none" || style.visibility === "hidden" ||
-        style.visibility === "collapse" || style.contentVisibility === "hidden" || Number.parseFloat(style.opacity) <= 0) return null;
-  }
+  if (!box || !visibleBox(box)) return null;
   // The checkbox determines completion. The editor's attribute only preserves a capital X.
   if (!box.checked) return " ";
   return li.getAttribute("data-task") === "X" ? "X" : "x";
