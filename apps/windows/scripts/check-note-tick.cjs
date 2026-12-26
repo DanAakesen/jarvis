@@ -556,7 +556,7 @@ void app.whenReady().then(async()=>{
        ctx.unmount();
      }
      for(const kind of ["page","widget"]){
-       const c=await mount(kind,true,"# Paste\n\nStart\n",0);
+       const c=await mount(kind,true,"# Paste\n\n- [ ] Confirm tickets\n",1);
        const replace=html=>{all(c);clip(c,"paste",{"text/html":html});};
        const saveReopen=async()=>{
          const count=c.v.saves.length,body=draft(c);
@@ -566,6 +566,32 @@ void app.whenReady().then(async()=>{
          await wait(()=>c.l.notes.anchor&&pm(c)&&draft(c)===body,"the pasted note reopens");
          check(c.v.file==="# Paste\n"+body&&pm(c).noteMarkdown===body&&!c.l.notes.edits.has(PATH),kind+" reopens the saved clipboard content unchanged");
        };
+       replace('<ul><li><input type="checkbox" checked style="opacity:calc(0)">Confirm tickets</li></ul>');
+       await saveReopen();
+       check(draft(c).trim()==="- Confirm tickets"&&!pm(c).querySelector(".jv-note-task__box")&&
+         !(await c.v.tasks()).length&&!c.l.tasks.items.length,kind+" keeps Confirm tickets without importing an invisible completion: "+JSON.stringify(draft(c)));
+       const effects=["filter:opacity(0)","transform:scale(0)","scale:0","opacity:var(--unknown)","clip-path:inset(100%)","opacity:calc(50% * 0)"];
+       replace('<ul>'+effects.map((style,i)=>'<li><input type="checkbox" checked style="'+style+'">Input '+i+'</li>'+
+         '<li style="'+style+'"><input type="checkbox" checked>Ancestor '+i+'</li>').join("")+'</ul>');
+       await saveReopen();
+       check(draft(c).trim()===effects.flatMap((_,i)=>["- Input "+i,"- Ancestor "+i]).join("\n")&&
+         !(await c.v.tasks()).length&&!c.l.tasks.items.length,kind+" keeps text when effects may conceal an input or its ancestor: "+JSON.stringify(draft(c)));
+
+       for(const [html,expected] of [
+         ['<tr data-pm-slice="0 0 -1 []"><td>One</td><td>Two</td></tr><p>After</p>',"| One | Two |\n| --- | --- |\n\nAfter"],
+         ['<td>Left</td><td>Right</td>Tail',"| Left | Right |\n| --- | --- |\n\nTail"],
+         ['Before<th data-pm-slice="0 0 -3 []">City</th> <th>Day</th>After',"Before\n\n| City | Day |\n| --- | --- |\n\nAfter"],
+         ['<p>First</p><tr><td>A</td></tr>\n<tr><td>B</td></tr><p>Middle</p><tr><td>C</td></tr><p>Last</p>',
+           "First\n\n| A |\n| --- |\n| B |\n\nMiddle\n\n| C |\n| --- |\n\nLast"],
+         ['<td>Here</td>Between<td>There</td><p>End</p>',"| Here |\n| --- |\n\nBetween\n\n| There |\n| --- |\n\nEnd"],
+         ['<table data-pm-slice="1 1 -2 []"><tr><td>Trip</td></tr></table>Next<td>City</td><td>Day</td><tr><td>Oslo</td><td>Tue</td></tr><p>Finish</p>',
+           "| Trip |\n| --- |\n\nNext\n\n| City | Day |\n| --- | --- |\n| Oslo | Tue |\n\nFinish"]
+       ]){
+         replace(html);
+         await saveReopen();
+         check(draft(c).trim()===expected&&pm(c).querySelectorAll("table").length===lines(expected).filter(line=>line.startsWith("| ---")).length,
+           kind+" keeps bare table fragments and surrounding content in order: "+JSON.stringify(draft(c)));
+       }
        replace('<p data-pm-slice="0 0 -1 []">First paragraph</p><p>Second paragraph</p>');
        await saveReopen();
        check(draft(c).trim()==="First paragraph\n\nSecond paragraph",kind+" keeps both paragraphs despite a forged wrapper count: "+JSON.stringify(draft(c)));
