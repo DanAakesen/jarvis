@@ -1921,7 +1921,7 @@ describe('what pc_act and codex_prompt can say about typing and sending', () => 
 });
 
 describe('pc_act keeps the text in Notepad unless Dan asked to replace it', () => {
-  const set = (text: string) => ({ operation: 'type', confidence: 1, targetIndex: 0, text });
+  const set = (text: string) => ({ intent: { kind: 'text' }, operation: 'type', confidence: 1, targetIndex: 0, text });
   const atCursor = (text: string) => ({ operation: 'type_focused', confidence: 1, text });
   const done = { operation: 'done', confidence: 1 };
 
@@ -2136,7 +2136,7 @@ describe('pc_act clicking from pictures of the window', () => {
     };
     // Independent decisions for the scripted window. No proposal or goal feeds this queue.
     const decisions: { label?: string; times?: number; completes?: boolean }[] = [];
-    const decide = vi.fn(async () => ({ operation: 'click', confidence: 1, ...decisions.shift() }));
+    const decide = vi.fn(async () => ({ intent: { kind: 'description' }, operation: 'click', confidence: 1, ...decisions.shift() }));
     const { tools } = createPcModule({ desktop: channel, pcActPlanner: { decide } as never, pcPointModel: model, ...extra });
     const act = (goal = 'Click five then equals', turn = '401', signal = live()) => withConfirmationTurn(turn, () =>
       tools.find((tool) => tool.name === 'pc_act')!.execute({ goal }, turn === '401' ? heard : {
@@ -2187,7 +2187,7 @@ describe('pc_act clicking from pictures of the window', () => {
     finished,
   ];
   function keypad(said: string, points: PcPoint[], targetIndex = 0, times = 1) {
-    const decide = vi.fn(async () => ({ operation: 'click' as const, confidence: 1, targetIndex, times, completes: true as const }));
+    const decide = vi.fn(async () => ({ intent: { kind: 'named' as const }, operation: 'click' as const, confidence: 1, targetIndex, times, completes: true as const }));
     const h = start(points, { pcActPlanner: { decide } }, said);
     h.pc.labels = [['7', 10, 20], ['3', 40, 20]];
     return { ...h, decide };
@@ -2270,7 +2270,7 @@ describe('pc_act clicking from pictures of the window', () => {
 
   it('never promotes an unlocated written label to an icon', async () => {
     const { act, of } = start([point(40, 20, '7'), finished], {
-      pcActPlanner: { decide: async () => ({ operation: 'click', label: '7', confidence: 1 }) },
+      pcActPlanner: { decide: async () => ({ intent: { kind: 'named' as const }, operation: 'click', label: '7', confidence: 1 }) },
     }, sevens);
     await rejection(act(sevens));
     expect(of('click_point')).toHaveLength(0);
@@ -2319,7 +2319,7 @@ describe('pc_act clicking from pictures of the window', () => {
     const mark = (stage: string, duration: number) => { stages.push([stage, ms]); ms += duration; };
     const decide = vi.fn(async () => {
       mark('decision', 80);
-      return { operation: 'click' as const, confidence: 1, targetIndex: 0, times: 1, completes: true as const };
+      return { intent: { kind: 'named' as const }, operation: 'click' as const, confidence: 1, targetIndex: 0, times: 1, completes: true as const };
     });
     const { pc, act } = start([point(10, 20, '7'), finished], { pcActPlanner: { decide } }, sevens);
     pc.labels = [['7', 10, 20]];
@@ -2334,7 +2334,7 @@ describe('pc_act clicking from pictures of the window', () => {
   });
 
   it('uses only the ordinary planner for an initial other with readable text', async () => {
-    const steps = [{ operation: 'type' as const, targetIndex: 0, text: 'hello', confidence: 1, final: true as const }];
+    const steps = [{ intent: { kind: 'text' as const }, operation: 'type' as const, targetIndex: 0, text: 'hello', confidence: 1, final: true as const }];
     const decide = vi.fn(async () => steps.shift()!);
     const goal = 'Type "hello"';
     const { act, pc, of } = start([{ kind: 'other' }], { pcActPlanner: { decide } }, goal);
@@ -2424,7 +2424,7 @@ describe('pc_act clicking from pictures of the window', () => {
     });
 
   it.each(['done', 'other'] as const)('keeps an unchanged click unverified on retry via %s', async (kind) => {
-    const choices = [{ operation: 'click' as const, label: '7', confidence: 1 }, { operation: 'done' as const, confidence: 1 }];
+    const choices = [{ intent: { kind: 'named' as const }, operation: 'click' as const, label: '7', confidence: 1 }, { operation: 'done' as const, confidence: 1 }];
     const { act, pc, of, fromWindows } = start([point(10, 20, '7'), finished, { kind }],
       { pcActPlanner: { decide: async () => choices.shift()! } }, 'klik på 7');
     const turn: PcTurn = {};
@@ -2440,7 +2440,7 @@ describe('pc_act clicking from pictures of the window', () => {
 
   it('sends no key another way after a click in the picture ends unproven', async () => {
     const enter = { operation: 'keys', confidence: 1, keys: ['Enter'] };
-    const choices = [{ operation: 'click', label: '=', confidence: 1 }, enter];
+    const choices = [{ intent: { kind: 'description' }, operation: 'click', label: '=', confidence: 1 }, enter];
     const { act, of, pc } = start(
       [{ ...point(10, 20, '='), plan: ['='] }, { kind: 'other' }, { kind: 'other' }],
       { pcActPlanner: { decide: async () => choices.shift() } as never }, 'Press equals');
@@ -2775,8 +2775,8 @@ describe('pc_act clicking from pictures of the window', () => {
   });
 
   it('holds a press by control to the clicks listed from the picture', async () => {
-    const press = { operation: 'click', confidence: 1, targetIndex: 0 };
-    const steps: object[] = [{ operation: 'click', confidence: 1, label: 'Five', completes: false }, press, { operation: 'done', confidence: 1 }, press];
+    const press = { intent: { kind: 'named' as const }, operation: 'click', confidence: 1, targetIndex: 0 };
+    const steps: object[] = [{ intent: { kind: 'named' as const }, operation: 'click', confidence: 1, label: 'Five', completes: false }, press, { operation: 'done', confidence: 1 }, press];
     const { act, pc, of } = start(
       [{ ...point(10, 20, 'Five'), plan: ['Five', 'Equals'] }, finished, { kind: 'other' }, { kind: 'other' }],
       { pcActPlanner: { decide: async () => steps.shift()! } as never }, 'Click five then equals');
@@ -2793,7 +2793,7 @@ describe('pc_act clicking from pictures of the window', () => {
   });
 
   it('counts a press by control against a first list read from a later picture', async () => {
-    const steps: object[] = [{ operation: 'click', confidence: 1, targetIndex: 0 }, { operation: 'done', confidence: 1 }];
+    const steps: object[] = [{ intent: { kind: 'named' as const }, operation: 'click', confidence: 1, targetIndex: 0 }, { operation: 'done', confidence: 1 }];
     const { act, pc, of } = start(
       [{ kind: 'other' }, { ...point(10, 20, 'Equals', 2), plan: ['Equals', 'Equals'] }, finished],
       { pcActPlanner: { decide: async () => steps.shift()! } as never }, 'Press equals');
@@ -2862,7 +2862,7 @@ describe('pc_act clicking from pictures of the window', () => {
 describe('one requested input has one effect, even when nothing shows it', () => {
   const button = (index: number, name: string) => ({ index, role: 'button', name });
   const click = (targetIndex: number, declared: { times?: number; completes?: boolean } = {}) =>
-    ({ operation: 'click', confidence: 1, targetIndex, ...declared });
+    ({ intent: { kind: 'named' }, operation: 'click', confidence: 1, targetIndex, ...declared });
   const type = (text: string) => ({ operation: 'type', confidence: 1, targetIndex: 0, text });
   const enter = { operation: 'keys', confidence: 1, keys: ['Enter'] };
   const done = { operation: 'done', confidence: 1 };
@@ -2974,7 +2974,7 @@ describe('one requested input has one effect, even when nothing shows it', () =>
 
   it('sends nothing another way after a click in the picture changed nothing', async () => {
     const points: PcPoint[] = [{ kind: 'click', x: 0, y: 0, target: 'Three' }, { kind: 'done' }, { kind: 'other' }];
-    const choices = [{ operation: 'click', confidence: 1, label: 'Three' }, enter];
+    const choices = [{ intent: { kind: 'named' }, operation: 'click', confidence: 1, label: 'Three' }, enter];
     const { act, of } = start(() => choices.shift()!, { label: 'Three', pcPointModel: { next: async () => points.shift()! } });
 
     expect(await act('Click Three')).toMatchObject({ status: 'unverified' });

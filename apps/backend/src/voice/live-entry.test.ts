@@ -7945,7 +7945,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       const stopAct = device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
       await device.waitFor(() => device.results.has(stopAct), 'the second stop result');
       expect(device.results.get(stopAct)).toMatchObject({ result: { status: 'applied', stoppedCallIds: ['call-3'] } });
-      choose!({ operation: 'click', confidence: 0.99, targetIndex: 1 });
+      choose!({ intent: { kind: 'named' as const }, operation: 'click', confidence: 0.99, targetIndex: 1 });
       await quiet();
       expect(pc.commands).toHaveLength(beforeChoice.length);
 
@@ -8166,7 +8166,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         targetIndex: number; times: number; completes?: boolean;
       }[] = [{ targetIndex: 0, times: 1, completes: false }, { targetIndex: 1, times: 1, completes: true }],
       planner?: PcActPlanner) => {
-        const decide = vi.fn(async () => ({ operation: 'click' as const, confidence: 1, ...choices.shift() }));
+        const decide = vi.fn(async () => ({ intent: { kind: 'named' as const }, operation: 'click' as const, confidence: 1, ...choices.shift() }));
         const call = await spokenPcCall(planner ?? { decide }, actsInTheWindow, model,
           messageIds += 1_000);
         const display = (clicked: readonly string[]) => [...keys, [`= ${clicked.join('')}`.trim(), 10, 200] as const];
@@ -8215,7 +8215,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
             requests.push(body.state.request);
             const action = kind === 'other' ? { operation: choice('keys'), key_sequence: choice('keys_5') }
               : { operation: choice('click'), target: choice('element_0'), written_name: choice('name_1') };
-            return Response.json({ answers: { ...action, times: choice('once'), completes: choice('yes', 0.4) } });
+            return Response.json({ answers: { ...action, owner_intent: choice('ordered'), times: choice('once'), completes: choice('yes', 0.4) } });
           });
         const call = await calculatorCall(points, [], planner);
         await call.ask(1, 'klik på 7', through!);
@@ -8411,7 +8411,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         const { app, pc, provider, say, outputs, tool } = await spokenPcCall(
           { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length > 0
             ? { operation: 'done', confidence: 1 }
-            : { operation: 'type', targetIndex: 2, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } },
+            : { intent: { kind: 'text' as const }, operation: 'type', targetIndex: 2, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } },
           {
             classify: async (text, targets) => {
               const closing = text.startsWith('Close');
@@ -8465,7 +8465,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       const { pc, provider, say, outputs, receipt, tool } = await spokenPcCall(
         { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length > 0
           ? { operation: 'done', confidence: 1 }
-          : { operation: 'type', targetIndex: 0, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } },
+          : { intent: { kind: 'text' as const }, operation: 'type', targetIndex: 0, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } },
         {
           classify: async (text, targets) => {
             const opening = text.startsWith('Open');
@@ -8503,8 +8503,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     const typesQuoted: PcActPlanner = { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length > 0
       ? { operation: 'done', confidence: 1 }
       : goal.startsWith('Scroll')
-        ? { operation: 'scroll_down', targetIndex: 1, confidence: 1 }
-        : { operation: 'type', targetIndex: 1, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } };
+        ? { intent: { kind: 'scroll' as const }, operation: 'scroll_down', targetIndex: 1, confidence: 1 }
+        : { intent: { kind: 'text' as const }, operation: 'type', targetIndex: 1, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } };
     const opensSpotifyOrActs: NonNullable<NonNullable<CallOptions>['reflexClassifier']> = {
       classify: async (text, targets) => {
         const opening = text.startsWith('Open Spotify');
@@ -8899,7 +8899,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         { decide: async ({ goal, previousActions, snapshot }): Promise<PcActDecision> => {
           if (previousActions.length > 0) return { operation: 'done', confidence: 1 };
           typedInto.push(snapshot.application);
-          return { operation: 'type', targetIndex: snapshot.elements.find(({ role }) => role === 'edit')!.index,
+          return { intent: { kind: 'text' as const }, operation: 'type', targetIndex: snapshot.elements.find(({ role }) => role === 'edit')!.index,
             text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 };
         } },
         { classify: async (text, targets) => {

@@ -16,6 +16,7 @@ export interface PcPlannedClick {
 
 /** Decision picks a control and its count independently of the point proposal. */
 export interface PcClickIntent {
+  readonly intent?: OwnerIntent | undefined;
   readonly name: string | undefined;
   readonly times: number;
   readonly completes: boolean | undefined;
@@ -118,7 +119,12 @@ export function blockedMessage(input: PcInput, reason: PcInputBlock): string {
   return `Jarvis already clicked "${nameOf(input)}" for this request and did not click again.`;
 }
 
-type SourceSpan = { start: number; end: number; value: string };
+export type OwnerIntent =
+  | { kind: 'order'; requested: readonly SourceSpan[]; excluded: readonly SourceSpan[] }
+  | { kind: 'keys'; keys: string }
+  | { kind: 'named' | 'description' | 'text' | 'scroll' | 'none' };
+
+type SourceSpan = { start: number; end: number; value: string; operation?: 'click' | 'keys' };
 type RequestedStep = {
   kind: 'click' | 'keys' | 'text' | 'scroll';
   target: string;
@@ -153,13 +159,18 @@ export class PcActionPlan {
   private readonly shortcuts = new Set<string>();
   private pending?: RequestedStep | undefined;
   private through = 0;
+  private order?: Extract<OwnerIntent, { kind: 'order' }>;
+  private readonly excluded = new Set<number>();
 
   observe(request: string, labels: readonly string[], shortcuts: readonly (readonly string[])[] = []): void {
     this.request ??= request;
     for (const sequence of shortcuts) this.shortcuts.add(textKey(sequence.join(' ')));
+    const controls = new Set(labels.map(textKey));
     for (const name of [...labels, ...shortcuts.flat()]) {
       for (const span of ownerSpans(this.request, name)) {
-        if ((this.references.get(span.start)?.end ?? -1) < span.end) this.references.set(span.start, span);
+        const current = this.references.get(span.start);
+        if (!current || current.end < span.end || (current.end === span.end && controls.has(span.value)))
+          this.references.set(span.start, { ...span, operation: controls.has(span.value) ? 'click' : 'keys' });
       }
     }
   }
@@ -170,15 +181,42 @@ export class PcActionPlan {
     return this.steps.at(-1)?.completes === true && !this.outstanding;
   }
 
-  private nextReference() {
-    return [...this.references.values()].filter(ref => ref.start >= this.through)
-      .sort((a, b) => a.start - b.start)[0];
+  private remainingReferences() {
+    const ordered = [...this.references.values()].filter(ref => ref.start >= this.through && !this.excluded.has(ref.start))
+      .sort((a, b) => a.start - b.start);
+    let through = 0;
+    return ordered.filter(ref => {
+      if (ref.start < through) return false;
+      through = ref.end;
+      return true;
+    });
+  }
+
+  private nextReference() { return this.remainingReferences()[0]; }
+
+  /** Only owner spans, never a point model's list or PI's paraphrase. Preserve offsets for
+   * identical occurrences. A later proposal cannot reclassify an excluded mention. */
+  intentOptions(): Record<string, OwnerIntent> {
+    const refs = this.remainingReferences();
+    const options: Record<string, OwnerIntent> = {
+      none: { kind: 'none' }, description: { kind: 'description' }, text: { kind: 'text' }, scroll: { kind: 'scroll' },
+    };
+    if (refs.length) options.ordered = { kind: 'order', requested: refs, excluded: [] };
+    else options.named = { kind: 'named' };
+    if (refs.length > 1 && refs.length <= maxPcRepeats && !this.order) {
+      refs.forEach((ref, index) => {
+        const others = refs.filter(other => other !== ref);
+        options['only_' + index] = { kind: 'order', requested: [ref], excluded: others };
+        if (refs.length > 2) options['except_' + index] = { kind: 'order', requested: others, excluded: [ref] };
+      });
+    }
+    return options;
   }
 
   shortcutAfter(control: string): boolean {
     if (!this.request) return false;
     const source = ownerSpans(this.request, control).find(span => span.start >= this.through);
-    return !!source && [...this.references.values()].some(ref => ref.start >= source.end && this.shortcuts.has(ref.value));
+    return !!source && this.remainingReferences().some(ref => ref.start >= source.end && this.shortcuts.has(ref.value));
   }
 
   get expectsShortcut(): boolean {
@@ -186,12 +224,19 @@ export class PcActionPlan {
     return this.steps.at(-1)?.completes === false && !!next && this.shortcuts.has(next.value);
   }
 
-  /** A shortcut inferred from purpose, or text also naming a visible control, needs its own
-   * owner-only choice. The location model's "other" says nothing about either effect. */
-  needsOwnerChoice(kind: 'keys' | 'text', target: string): boolean {
-    if (!this.request) return false;
-    const source = ownerSpans(this.request, target).find(span => span.start >= this.through);
-    return kind === 'keys' ? !source && !!this.nextReference() : !!source && this.references.has(source.start);
+  private sourceOf(target: string) {
+    return ownerSpans(this.request ?? '', target).find(span => span.start >= this.through && !this.excluded.has(span.start));
+  }
+
+  private repeatAllowed(kind: RequestedStep['kind'], target: string, identity?: string) {
+    const made = this.steps.filter(step => step.kind === kind && step.target === planKey(target) &&
+      step.identity === identity);
+    return made.length > 0 && made.length < made[0]!.times;
+  }
+
+  // Normalized offsets are for comparing references only. Every decision sees the full original request.
+  private get hasRemainingWords() {
+    return !!this.request && !!textKey(this.request).slice(this.through).replace(nameEdges, '');
   }
 
   get outstanding(): string | undefined {
@@ -199,33 +244,51 @@ export class PcActionPlan {
     if (!last) return undefined;
     const missingRepeat = this.steps.some(step => step.times > 1 && this.steps.filter(other =>
       other.kind === step.kind && other.target === step.target && other.identity === step.identity).length < step.times);
-    if (last.completes === false || this.pending || missingRepeat)
+    const unresolved = this.order?.requested.some(span => span.start >= this.through) ||
+      (last.completes === undefined && last.source && this.nextReference());
+    if (last.completes === false || this.pending || missingRepeat || unresolved)
       return `Jarvis sent ${this.steps.length} input(s), but did not verify the rest of the request.`;
     return undefined;
   }
 
   /** A refused attempt can locate this same step again without getting a different edit or shortcut. */
   bind(kind: RequestedStep['kind'], target: string, times: number, completes?: boolean, identity?: string,
-    ownerChoice = false) {
+    evidence?: 'description' | 'independent', intent?: OwnerIntent) {
     if (this.request === undefined) return true;
     const value = planKey(target);
     const previous = this.steps.at(-1);
     const position = this.steps.length;
+    const authorizedRepeat = this.repeatAllowed(kind, target, identity);
+    if (!intent || intent.kind === 'none') return false;
+    if (intent.kind === 'order') {
+      if (!intent.requested.length || (kind !== 'keys' && kind !== 'click')) return false;
+      if (!this.order) {
+        this.order = intent;
+        for (const ref of intent.excluded) this.excluded.add(ref.start);
+      }
+    } else if (intent.kind === 'named' || intent.kind === 'description') {
+      if (kind !== 'click') return false;
+    } else if (intent.kind !== kind || (intent.kind === 'keys' && intent.keys !== target)) return false;
+
     const next = this.nextReference();
-    const source = ownerSpans(this.request, target).find(span => span.start >= this.through);
-    const repeat = this.steps.filter(step => step.kind === kind && step.target === value &&
-      step.identity === identity).length;
-    const authorizedRepeat = repeat > 0 && repeat < times;
+    const source = this.sourceOf(target);
+    const expected = this.order?.requested.find(ref => ref.start >= this.through);
+    if (expected && !authorizedRepeat &&
+        (source?.start !== expected.start || source.end !== expected.end || kind !== expected.operation)) return false;
+    if (this.order?.excluded.some(ref => ref.value === value) && !source && !authorizedRepeat) return false;
+    if (intent.kind === 'named' && !source && !authorizedRepeat) return false;
     if (this.pending && (this.pending.kind !== kind || this.pending.target !== value ||
         this.pending.identity !== identity || this.pending.times !== times)) return false;
     if (previous?.completes === true && !authorizedRepeat) return false;
-    // Silence about completion cannot authorize another effect after the last named click.
-    if (previous?.kind === 'click' && previous.source && previous.completes === undefined &&
-        !source && !authorizedRepeat) return false;
-    if (kind === 'keys' && !source && next && (!ownerChoice || this.expectsShortcut)) return false;
+    if (!authorizedRepeat && !source) {
+      if (previous && !this.hasRemainingWords) return false;
+      if (kind === 'keys' && (intent.kind !== 'keys' || this.expectsShortcut || (next && completes === undefined)))
+        return false;
+      if (kind === 'click' && !evidence) return false;
+    }
+    if (kind === 'text' && (!source || !this.request.includes(target))) return false;
     if (kind === 'click' && next && (!source || next.start < source.start) &&
-        !authorizedRepeat && !ownerChoice) return false;
-    if (kind === 'text' && !source) return false;
+        !authorizedRepeat && evidence !== 'description') return false;
     if (kind === 'keys' && source && next && next.start < source.start) return false;
     this.pending = { kind, target: value, source, times, completes, position, identity };
     return true;

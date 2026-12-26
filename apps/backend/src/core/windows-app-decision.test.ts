@@ -119,13 +119,14 @@ describe('PC exact editor match', () => {
   const request = 'Replace "first" with "second" in Notepad';
   const edit = prepareExactEdit(request, 'notepad', 'rev_1', 0);
   const answers = {
-    win_app_control_action: choice('replace'), win_app_control_target: choice('t_0'),
+    whole_request: noul(0.99), win_app_control_action: choice('replace'), win_app_control_target: choice('t_0'),
     win_app_single_action: noul(0.99), win_app_explicit_save: noul(0.01),
     win_app_match_source: choice('quote_0'), win_app_text_span: choice('quote_1'),
   };
 
   it('uses the owner message, a real target and both exact spans', () => {
     expect(edit?.state.text).toBe(request);
+    expect(edit?.questions.whole_request).toMatchObject({ instructions: expect.stringContaining('non-negated') });
     expect(edit?.match(answers, 'second')).toBe('first');
     expect(edit?.match(answers, 'different')).toBeUndefined();
     expect(edit?.questions.win_app_control_action).toMatchObject({
@@ -138,6 +139,7 @@ describe('PC exact editor match', () => {
     { win_app_control_target: choice('t_1') }, { win_app_control_target: choice('ambiguous') },
     { win_app_control_action: choice('replace', 0.4) }, { win_app_explicit_save: noul(0.98) },
     { win_app_single_action: noul(0.12) }, { win_app_match_source: choice('none') },
+    { whole_request: undefined }, { whole_request: noul(0.1) }, { whole_request: noul(0.6) },
   ])('cannot authorize an unbound or compound edit %j', override => {
     expect(edit?.match({ ...answers, ...override }, 'second')).toBeUndefined();
   });

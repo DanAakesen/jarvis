@@ -5,7 +5,7 @@ import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import type { FoundryModelUsage } from '../core/usage.js';
 import type { ImageJsonModel } from '../vision/foundry-model.js';
 import { keySequencesFor } from '../core/keyboard-actions.js';
-import { blockedMessage, interruptedInput, ownerSpans, PcInputLedger, planKey, textKey, type PcClickIntent, type PcInput } from './input-ledger.js';
+import { blockedMessage, interruptedInput, ownerSpans, PcInputLedger, planKey, textKey, type PcClickIntent, type PcInput, type OwnerIntent } from './input-ledger.js';
 import {
   afterInput,
   checkPcActGoal,
@@ -194,9 +194,9 @@ const named = (target: string): string => {
 const disagreed = 'The requested control or number of presses did not match the proposed clicks, so Jarvis did not click.';
 
 async function decideClick(planner: PcActPlanner, request: string, snapshot: PcActSnapshot,
-  previousActions: readonly string[], signal: AbortSignal): Promise<PcClickIntent> {
+  previousActions: readonly string[], signal: AbortSignal, ownerOptions: Record<string, OwnerIntent>): Promise<PcClickIntent> {
   const choice = await planner.decide({
-    goal: request, ownerMessage: request, step: previousActions.length + 1, previousActions, snapshot,
+    goal: request, ownerMessage: request, step: previousActions.length + 1, previousActions, snapshot, ownerOptions,
   }, signal);
   if (!choice || isJevFailure(choice) || !(choice.confidence >= jevChoiceConfidenceThreshold) ||
       choice.operation !== 'click') throw new ToolRefusal(disagreed);
@@ -206,7 +206,7 @@ async function decideClick(planner: PcActPlanner, request: string, snapshot: PcA
   if (name && choice.label && planKey(name) !== planKey(choice.label)) throw new ToolRefusal(disagreed);
   const duplicate = name && snapshot.elements.filter(item => planKey(item.name) === planKey(name)).length > 1;
   if (duplicate && !element?.bounds) throw new ToolRefusal(disagreed);
-  return { name, bounds: duplicate ? element?.bounds : undefined, times: choice.times ?? 1, completes: choice.completes };
+  return { name, intent: choice.intent, bounds: duplicate ? element?.bounds : undefined, times: choice.times ?? 1, completes: choice.completes };
 }
 
 /** A list constrains the order. Only Decision can authorize the next distinct control and its count. */
@@ -363,6 +363,7 @@ export async function runVisionAct(
           };
         }
         if (!clicks.length) return noPcInput(ledger, step);
+        if (coversAll && ledger.outstanding) return unverified(step, ledger.outstanding);
         if (coversAll && ledger.actions.expectsShortcut)
           return unverified(step, 'The requested keyboard input has not been sent.');
         const judged = short ? `this part done ${short}` : 'the request done';
@@ -398,7 +399,7 @@ export async function runVisionAct(
       const requested = !ledger.sealed && first >= 0 && (!ledger.hasClicks || prior) &&
         made < list.length && planKey(list[made]!) === planKey(point.target) && (point.step ?? 1) === made + 1;
       const decide = () => decideClick(options.planner, ownerMessage ?? goal,
-        text.words.length ? visibleChoices(text) : frame!.snapshot, ledger.history(), deadline);
+        text.words.length ? visibleChoices(text) : frame!.snapshot, ledger.history(), deadline, ledger.actions.intentOptions());
       let selected = requested ? await ledger.clickIntent(goal, wholeRequest, first, decide) : undefined;
       if (selected) {
         const separate = selected.bounds && selected.times === 1 && list.filter(item =>
@@ -415,7 +416,7 @@ export async function runVisionAct(
 
         // A missing OCR or UIA match cannot identify an icon. Require a second
         // independently located, uniquely named control in this very bitmap before sending it.
-        if (!selected.name) {
+        if (!selected.name || (frame.ocr !== 'truncated' && !text.words.length && options.visionModel)) {
           const candidates = await options.visionModel?.locateElements({
             image: frame.image, model: options.visionDeployment!, signal: deadline,
           });
@@ -423,7 +424,7 @@ export async function runVisionAct(
           const found = candidates.filter(item => planKey(item.name) === planKey(point.target) &&
             ownerSpans(requestText, item.name).length > 0);
           if (found.length !== 1 || !found[0]?.bounds) throw new ToolRefusal(disagreed);
-          selected = { ...selected, bounds: found[0].bounds };
+          selected = { ...selected, name: undefined, bounds: found[0].bounds };
         }
       }
       if (clicks.length >= maxClicks) return unverified(step, `It stopped after ${maxClicks} clicks.`);
@@ -464,7 +465,7 @@ export async function runVisionAct(
         // A cached first occurrence's "more follows" does not describe the final repeat (5 + 5).
         const lastRepeat = made > first && made + 1 === list.length && selected.times > 1 && completes === true;
         if (!ledger.actions.bind('click', target, selected.times, lastRepeat ? undefined : selected.completes,
-          JSON.stringify(selected.bounds)))
+          JSON.stringify(selected.bounds), 'independent', selected.intent))
           throw new ToolRefusal(disagreed);
         deadline.throwIfAborted();
         sent = true;

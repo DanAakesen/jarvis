@@ -3028,10 +3028,17 @@ export function prepareExactEdit(owner: string, app: string, revision: string, i
   const needed = new Set([Q_SINGLE_ACTION, Q_CONTROL_TARGET, Q_CONTROL_ACTION, Q_EXPLICIT_SAVE, Q_TEXT_SPAN,
     Q_TEXT_START, Q_TEXT_END, Q_MATCH_SOURCE, Q_MATCH_START, Q_MATCH_END] as string[]);
   return {
-    state: { text: owner, ...context.statePatch },
-    questions: Object.fromEntries(Object.entries(context.questions).filter(([id]) => needed.has(id))),
+    state: { text: owner, windows_surface: app, windows_tab_shared: false, ...context.statePatch },
+    questions: {
+      ...Object.fromEntries(Object.entries(context.questions).filter(([id]) => needed.has(id))),
+      whole_request: alignWholeRequestQuestionForV2({ type: 'noul',
+        instructions: WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS + PC_APP_WHOLE_REQUEST_NOTE }),
+    },
     match(answers: Record<string, unknown>, text: string) {
       const thresholds = resolveThresholds();
+      // Single-action counts edits. Only the whole-request judgment checks affirmative intent.
+      const whole = parseNoul(answers, 'whole_request');
+      if (!whole || whole.noul < reflexCompleteCommandThreshold) return undefined;
       const single = parseNoul(answers, Q_SINGLE_ACTION);
       if (!single || single.noul < thresholds.singleAction) return undefined;
       const decoded = decodeControlPlan(context, answers, thresholds, false, new Set());

@@ -79,9 +79,10 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
   // What an answered turn still owes PI is kept per owner and session for the whole process.
   let sessionSeq = 1_000;
 
-  afterEach(async () => {
+  const closeApps = async () => {
     await Promise.all(apps.splice(0).map((app) => app.close()));
-  });
+  };
+  afterEach(closeApps);
 
   function createHarness(options: {
     readonly onDecision?: (body: { text?: string; questions?: Record<string, { type?: string; criteria?: Record<string, string> }> }) => Response | Promise<Response>;
@@ -1490,7 +1491,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         pcDecision('pc_app_close', 'Notepad'),
       ];
       const decide = vi.fn<PcActPlanner['decide']>()
-        .mockResolvedValueOnce({ operation: 'click', confidence: 0.99, targetIndex: 1 })
+        .mockResolvedValueOnce({ intent: { kind: 'named' }, operation: 'click', confidence: 0.99, targetIndex: 1 })
         .mockResolvedValue({ operation: 'done', confidence: 0.99 });
       const h = pcHarness({
         pcActPlanner: { decide },
@@ -1681,7 +1682,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         (async () => {
           const answers = Object.fromEntries(
             Object.entries(script.shift() ?? {}).map(([key, value]) => [
-              key, ['win_app_single_action', 'win_app_explicit_save'].includes(key) ? noul(Number(value)) : choice(value, confidence),
+              key, ['win_app_single_action', 'win_app_explicit_save', 'whole_request'].includes(key) ? noul(Number(value)) : choice(value, confidence),
             ]));
           return new Response(JSON.stringify({ answers }), { status: 200, headers: { 'content-type': 'application/json' } });
         }) as typeof fetch,
@@ -1718,7 +1719,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       async (provider, url, model, token) => {
         const sent: Array<[string, string, string | null]> = [];
         const routes = [pcDecision('pc_app_open', 'Notepad'), pcDecision('pc_app_act'), pcDecision('pc_app_act')];
-        const steps: Array<Record<string, string>> = [{ operation: 'click', target: 'element_0' }, { operation: 'done' }];
+        const steps: Array<Record<string, string>> = [{ owner_intent: 'ordered', operation: 'click', target: 'element_0' }, { operation: 'done' }];
         const decisions = createDecisionResolver({
           getProvider: async () => provider,
           getJevApiKey: async () => 'jev-key',
@@ -1844,9 +1845,9 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     it.each(['voice', 'chat'] as const)(
       'carries one PC journey from %s: switch app, click, type, scroll, stop and return', async (input) => {
         const steps = [
-          { operation: 'click', target: 'element_0' }, { operation: 'done' },
-          { operation: 'scroll_down', target: 'element_0' }, { operation: 'done' },
-          { operation: 'scroll_down', target: 'element_0' },
+          { owner_intent: 'ordered', operation: 'click', target: 'element_0' }, { operation: 'done' },
+          { owner_intent: 'scroll', operation: 'scroll_down', target: 'element_0' }, { operation: 'done' },
+          { owner_intent: 'scroll', operation: 'scroll_down', target: 'element_0' },
         ];
         // Answered by what was said: Chat asks once before PI and control_windows asks again.
         const route = (body: DecisionBody) => {
@@ -1942,7 +1943,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       const stop = new AbortController();
       const decide = vi.fn<PcActPlanner['decide']>(async () => {
         stop.abort();
-        return { operation: 'click', confidence: 0.99, targetIndex: 1 };
+        return { intent: { kind: 'named' }, operation: 'click', confidence: 0.99, targetIndex: 1 };
       });
       const classifier = voiceClassifier(pcDecision('pc_app_act'));
       const h = pcHarness({ reflexClassifier: classifier, pcActPlanner: { decide }, async *piStream() {} });
@@ -2855,7 +2856,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
     const writing = 'Write my vault tasks in a new Notepad tab';
     const taskLines = 'Call the dentist\nFinish the report\nBook the train';
-    const typeIntoEditor = { operation: 'type', target: 'element_0', text_value: 'value_0' };
+    const typeIntoEditor = { owner_intent: 'text', operation: 'type', target: 'element_0', text_value: 'value_0' };
 
     const literalMessage = 'Åbn Notesblok i en ny tom fane og skriv præcis to linjer, Fyrtårn på første linje og '
       + 'Havbrise på anden linje. Gem ikke dokumentet.';
@@ -3088,7 +3089,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         pcActPlanner: {
           decide: async ({ previousActions }) => previousActions.length
             ? { operation: 'done', confidence: 0.99 }
-            : { operation: 'type', targetIndex: 0, text: 'hej Dan', confidence: 0.99 },
+            : { intent: { kind: 'text' }, operation: 'type', targetIndex: 0, text: 'hej Dan', confidence: 0.99 },
         },
         async *piStream(_input, { callTool }) {
           await callTool('pc_act', { goal: 'Type "hej Dan" into Notepad', replaceText: true });
@@ -3109,7 +3110,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         const index = snapshot.elements.findIndex(({ name }) => name === 'Start demo');
         return index < 0
           ? { operation: 'blocked', confidence: 0.99 }
-          : { operation: 'click', targetIndex: index, confidence: 0.99 };
+          : { intent: { kind: 'named' }, operation: 'click', targetIndex: index, confidence: 0.99 };
       },
     };
     const demoButton = ['Start demo', 400, 300] as const;
@@ -3342,10 +3343,11 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
     it.each(['normal', 'replace', 'select', 'retry keys'] as const)(
       'preserves existing text across two Chat requests and a %s attempt', async attempt => {
-        const type = { operation: 'type', target: 'element_0', text_value: 'value_0' };
-        const select = { operation: 'keys', key_sequence: 'keys_5' };
-        const focused = { operation: 'type_focused', text_value: 'value_0' };
+        const type = { owner_intent: 'text', operation: 'type', target: 'element_0', text_value: 'value_0' };
+        const select = { operation: 'keys', key_sequence: 'keys_5', owner_intent: 'keys_5' };
+        const focused = { owner_intent: 'text', operation: 'type_focused', text_value: 'value_0' };
         const done = { operation: 'done' };
+        // Even when both choices mistakenly select everything, replacement remains unauthorized.
         const script = [type, done, ...(attempt === 'select' ? [select, focused, done] :
           attempt === 'replace' ? [type, type, done] : attempt === 'retry keys' ? [type, select, focused, done] : [type])];
         let turn = 0;
@@ -3397,7 +3399,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         const { h, sent, reply } = await clickDemo('Live ask_jarvis', {
           words: 'klik på 7', goal: 'klik på 7', painted: paintedKeys,
           ...(capture === 'moved' ? { movesOnAt: 'window_capture' } : { capture }),
-          planner: scriptedPcAct([{ operation: 'click', target: 'none', written_name: 'name_1', completes: 'yes' }]),
+          planner: scriptedPcAct([{ owner_intent: 'named', operation: 'click', target: 'none', written_name: 'name_1', completes: 'yes' }]),
           points: { next: async () => ({ kind: 'click', x: 105, y: 20, target: '7' }) },
         });
         expect(sent('click_point')).toHaveLength(0);
@@ -3410,7 +3412,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       const labels = [...Array.from({ length: 100 }, (_, i) => ['Item', 500, i * 6] as const), ...numericKeys];
       const { h, sent, reply } = await clickDemo('Live ask_jarvis', {
         words: 'klik på 7', goal: 'klik på 7', painted: { application: 'vscode', labels, after: demoStarted },
-        planner: scriptedPcAct([{ operation: 'click', target: 'none', written_name: 'name_1', completes: 'yes' }]),
+        planner: scriptedPcAct([{ owner_intent: 'named', operation: 'click', target: 'none', written_name: 'name_1', completes: 'yes' }]),
         points: { next: vi.fn<PcPointModel['next']>()
           .mockResolvedValueOnce({ kind: 'click', x, y: 20, target: '7' }).mockResolvedValue({ kind: 'done' }) },
       });
@@ -3438,8 +3440,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       const { sent } = await clickDemo('Chat', {
         words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
         points: { next: async () => ({ kind: 'other' }) },
-        planner: scriptedPcAct([{ operation: 'keys', key_sequence: 'keys_5', completes: 'no' },
-          { operation: 'click', target: 'element_0', completes: 'yes' }, { operation: 'done' }]),
+        planner: scriptedPcAct([{ owner_intent: 'ordered', operation: 'keys', key_sequence: 'keys_5', completes: 'no' },
+          { owner_intent: 'ordered', operation: 'click', target: 'element_0', completes: 'yes' }, { operation: 'done' }]),
       });
       expect(sent('uia_act').map(c => c.arguments.keys ?? c.arguments.elementIndex)).toEqual([['Ctrl+A'], 0]);
     });
@@ -3453,8 +3455,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           .mockResolvedValueOnce({ kind: 'click', target: '7', plan: ['7', '7'], step: 1, x: 15, y: 20 })
           .mockResolvedValueOnce({ kind: 'click', target: '7', step: 2, x: 105, y: 20 })
           .mockResolvedValue({ kind: 'done' }) },
-        planner: scriptedPcAct([{ operation: 'click', target: 'element_0', times: 'once', completes: 'no' },
-          { operation: 'click', target: 'element_1', times: 'once', completes: 'yes' }]),
+        planner: scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', times: 'once', completes: 'no' },
+          { owner_intent: 'ordered', operation: 'click', target: 'element_1', times: 'once', completes: 'yes' }]),
       });
       expect(sent('click_point').map(c => c.arguments.x)).toEqual([15, 105]);
     });
@@ -3467,8 +3469,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           .mockResolvedValueOnce({ kind: 'done' })
           .mockResolvedValueOnce(kind === 'none' ? { kind: 'none' } : { kind: 'click', target: '8', step: 2, x: 205, y: 20 })
           .mockResolvedValue({ kind: 'done' }) },
-        pcActPlanner: scriptedPcAct([{ operation: 'click', target: 'element_0', times: 'once', completes: 'no' },
-          { operation: 'click', target: 'element_2', times: 'once', completes: 'yes' }]),
+        pcActPlanner: scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', times: 'once', completes: 'no' },
+          { owner_intent: 'ordered', operation: 'click', target: 'element_2', times: 'once', completes: 'yes' }]),
         async *piStream(_input, { callTool }) {
           results.push((await callTool('pc_act', { goal: 'Click 7' })).body);
           if (kind === 'takeover') h.pc.takenOver = true;
@@ -3503,7 +3505,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       });
 
     const exactEdit = {
-      win_app_single_action: '1', win_app_explicit_save: '0', win_app_control_action: 'replace',
+      whole_request: '1', win_app_single_action: '1', win_app_explicit_save: '0', win_app_control_action: 'replace',
       win_app_control_target: 't_0', win_app_match_source: 'quote_0', win_app_text_span: 'quote_1',
     };
     it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
@@ -3514,7 +3516,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           const { sent, reply } = await clickDemo(channel, {
             words, goal: words, front: 'notepad', editor, replaceText: true,
             planner: scriptedPcAct([
-              { operation: 'type', target: 'element_0', text_value: 'value_1' }, exactEdit, { operation: 'done' },
+              { owner_intent: 'text', operation: 'type', target: 'element_0', text_value: 'value_1' }, exactEdit, { operation: 'done' },
             ]),
           });
           expect(sent('open_app')).toEqual([]);
@@ -3533,7 +3535,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           const { sent, reply } = await clickDemo(channel, {
             words, goal: 'Replace with "second"', front: 'notepad', editor, replaceText: true,
             planner: scriptedPcAct([
-              { operation: 'type', target: 'element_0', text_value: 'value_0' },
+              { owner_intent: 'text', operation: 'type', target: 'element_0', text_value: 'value_0' },
               { ...exactEdit, win_app_control_action: action }, { operation: 'done' },
             ]),
           });
@@ -3547,7 +3549,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       const words = 'Press the gear';
       const { sent } = await clickDemo('Chat', {
         words, goal: words, painted: paintedKeys,
-        planner: scriptedPcAct([{ operation: 'click', target: 'none', written_name: 'none', completes: 'yes' }]),
+        planner: scriptedPcAct([{ owner_intent: 'description', operation: 'click', target: 'none', written_name: 'none', completes: 'yes' }]),
         points: { next: vi.fn<PcPointModel['next']>().mockResolvedValueOnce({ kind: 'click', target: 'gear', x, y: 20 })
           .mockResolvedValue({ kind: 'done' }) },
         vision: { locateElements: async () => [{ index: 0, role: 'button', name: 'gear',
@@ -3562,7 +3564,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           const words = 'Click 7';
           const { sent, reply } = await clickDemo(channel, {
             words, goal: words, painted: paintedKeys, calls: 2,
-            planner: scriptedPcAct([{ operation: 'click', target: 'element_0', times: 'once', completes: 'yes' }]),
+            planner: scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', times: 'once', completes: 'yes' }]),
             points: { next: vi.fn<PcPointModel['next']>()
               .mockResolvedValueOnce({ kind: 'click', target: '7', x: 15, y: 20, completes: true })
               .mockResolvedValueOnce({ kind: 'done' })
@@ -3577,7 +3579,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     it('RECHECK first flag against explicit no overwrite', async () => {
       const h = pcHarness({
         pcPointModel: { next: async () => ({ kind: 'other' }) },
-        pcActPlanner: scriptedPcAct([{ operation: 'type', target: 'element_0', text_value: 'value_0' }, { operation: 'done' }]),
+        pcActPlanner: scriptedPcAct([{ owner_intent: 'text', operation: 'type', target: 'element_0', text_value: 'value_0' }, { operation: 'done' }]),
         async *piStream(input, { callTool }) {
           await callTool('pc_act', { goal: input.text, replaceText: true });
           yield 'Done.';
@@ -3613,9 +3615,9 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           const { sent, reply } = await clickDemo(path, {
             words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
             points: { next: async () => ({ kind: 'other' }) },
-            planner: scriptedPcAct([{ operation: 'click', target: 'element_0', completes: 'no' },
-              correct ? { operation: 'keys', key_sequence: 'keys_5', completes: 'yes' }
-                : { operation: 'click', target: 'element_1', completes: 'yes' }, { operation: 'done' }]),
+            planner: scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', completes: 'no' },
+              correct ? { owner_intent: 'ordered', operation: 'keys', key_sequence: 'keys_5', completes: 'yes' }
+                : { owner_intent: 'ordered', operation: 'click', target: 'element_1', completes: 'yes' }, { operation: 'done' }]),
           });
           expect(sent('uia_act').map(c => c.arguments.keys ?? c.arguments.elementIndex)).toEqual(correct ? [0, ['Ctrl+A']] : [0]);
           if (!correct) expect(JSON.stringify(reply)).not.toContain('Done.');
@@ -3627,18 +3629,18 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         const { sent } = await clickDemo('Chat', {
           words, goal: words, painted: { application: 'vscode', labels: [[name, 10, 10]] },
           points: { next: async () => ({ kind: 'other' }) },
-          planner: scriptedPcAct([{ operation: 'keys', key_sequence: key }, { operation: 'done' }]),
+          planner: scriptedPcAct([{ owner_intent: key, operation: 'keys', key_sequence: key }, { operation: 'done' }]),
         });
         expect(sent('uia_act').map(c => c.arguments.keys)).toEqual([[chord]]);
       });
 
     it('RECHECK allows an independently chosen keyboard operation even with All on screen', async () => {
       const words = 'Select all';
-      const keys = { operation: 'keys', key_sequence: 'keys_5', completes: 'yes' };
+      const keys = { operation: 'keys', key_sequence: 'keys_5', completes: 'yes', owner_intent: 'keys_5' };
       const { sent } = await clickDemo('Chat', {
         words, goal: words, painted: { application: 'vscode', labels: [['All', 10, 10]] },
         points: { next: async () => ({ kind: 'other' }) },
-        planner: scriptedPcAct([keys, keys, { operation: 'done' }]),
+        planner: scriptedPcAct([keys, { operation: 'done' }]),
       });
       expect(sent('uia_act').map(c => c.arguments.keys)).toEqual([['Ctrl+A']]);
     });
@@ -3661,8 +3663,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           points: { next: vi.fn<PcPointModel['next']>()
             .mockResolvedValueOnce({ kind: 'click', target: '7', plan: ['7'], x: 15, y: 20, completes: true })
             .mockResolvedValue({ kind: 'other' }) },
-          planner: scriptedPcAct([{ operation: 'click', target: 'element_0', completes: 'no' },
-            { operation: 'keys', key_sequence: 'keys_5', completes: 'yes' }, { operation: 'done' }]),
+          planner: scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', completes: 'no' },
+            { owner_intent: 'ordered', operation: 'keys', key_sequence: 'keys_5', completes: 'yes' }, { operation: 'done' }]),
         });
         expect(sent('click_point').map(row => row.arguments.x)).toEqual([15]);
         expect(sent('uia_act').map(row => row.arguments.keys)).toEqual([['Ctrl+A']]);
@@ -3674,21 +3676,217 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         const { sent, reply } = await clickDemo('Live ask_jarvis', {
           words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
           points: { next: async () => ({ kind: 'other' }) },
-          planner: scriptedPcAct([{ operation: 'click', target: 'element_0', times: 'once' },
-            operation === 'keys' ? { operation, key_sequence: 'keys_5', completes: 'yes' }
-              : { operation, target: 'element_1', times: 'once', completes: 'yes' }, { operation: 'done' }]),
+          planner: scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', times: 'once' },
+            operation === 'keys' ? { operation, owner_intent: 'keys_5', key_sequence: 'keys_5', completes: 'yes' }
+              : { operation, target: 'element_1', owner_intent: 'description', written_name: 'none', completes: 'yes' }, { operation: 'done' }]),
         });
         expect(sent('uia_act').map(row => row.arguments.elementIndex)).toEqual([0]);
         expect(reply).toMatchObject({ output: { status: 'unverified', uncertainEffect: true, doNotRetry: true } });
       });
+
+    it.each(['keys', 'click'] as const)(
+      'RECHECK an incorrect continuation for one control cannot add a second %s', async operation => {
+        const words = 'Click 7';
+        const { sent, reply } = await clickDemo('Live ask_jarvis', {
+          words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+          points: { next: async () => ({ kind: 'other' }) },
+          planner: scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', times: 'once', completes: 'no' },
+            operation === 'keys' ? { operation, owner_intent: 'keys_5', key_sequence: 'keys_5', completes: 'yes' }
+              : { operation, target: 'element_1', owner_intent: 'description', written_name: 'none', completes: 'yes' }, { operation: 'done' }]),
+        });
+        expect(sent('uia_act').map(row => row.arguments.elementIndex)).toEqual([0]);
+        expect(reply).toMatchObject({ output: { status: 'unverified', uncertainEffect: true, doNotRetry: true } });
+      });
+
+    it.each(['Click 7', 'Klik på "Fortsæt"', 'Activate Next'])(
+      'RECHECK no visible reference for %s cannot substitute a shortcut', async words => {
+        const { sent, reply } = await clickDemo('Live ask_jarvis', {
+          words, goal: words, painted: { application: 'vscode', labels: [['File', 10, 10]] },
+          listed: { vscode: [['button', 'File'], ['button', 'Edit'], ['button', 'Help']] },
+          points: { next: async () => ({ kind: 'other' }) },
+          planner: scriptedPcAct([{ operation: 'keys', key_sequence: 'keys_5', completes: 'yes' }, { operation: 'done' }]),
+        });
+        expect(sent('uia_act')).toHaveLength(0);
+        expect(sent('click_point')).toHaveLength(0);
+        expect(reply).toMatchObject({ output: { status: 'refused', doNotRetry: true } });
+      });
+
+    it.each(['keys', 'click'] as const)(
+      'RECHECK binds a genuine inferred second %s to the remaining owner words', async operation => {
+        const words = operation === 'keys' ? 'Click 7 then select all' : 'Click 7 then the neighbouring button';
+        const second = operation === 'keys' ? { operation, key_sequence: 'keys_5', owner_intent: 'keys_5', completes: 'yes' }
+          : { operation, target: 'element_1', times: 'once', owner_intent: 'description', written_name: 'none', completes: 'yes' };
+        const planner = scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', times: 'once', completes: 'no' },
+          second, { operation: 'done' }]);
+        const decide = vi.fn(planner.decide);
+        const { sent } = await clickDemo('Chat', {
+          words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+          points: { next: async () => ({ kind: 'other' }) }, planner: { decide },
+        });
+        expect(sent('uia_act').map(row => row.arguments.keys ?? row.arguments.elementIndex))
+          .toEqual(operation === 'keys' ? [0, ['Ctrl+A']] : [0, 1]);
+        expect(decide).toHaveBeenCalledTimes(3);
+        expect(decide.mock.calls[1]?.[0]).toMatchObject({ goal: words, ownerMessage: words });
+      });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'RECHECK owner evidence across fallback and edits on %s', async channel => {
+        const done = { operation: 'done' };
+        const keys = { operation: 'keys', key_sequence: 'keys_5', completes: 'yes' };
+        const click = { operation: 'click', target: 'element_0', times: 'once' };
+        const wrong = { ...click, target: 'element_1', completes: 'yes' };
+        const cases: [string, Array<Record<string, string>>, number[], boolean?][] = [
+          ['Click 7', [wrong, done], [], true],
+          ['Click 7', [keys, keys, done], []],
+          ['Click 7 then 8', [{ ...click, owner_intent: 'ordered' }, done], [0]],
+          ['Click 7 then 8', [{ ...click, owner_intent: 'ordered', completes: 'yes' }, done], [0]],
+          ['Click 7', [{ ...click, owner_intent: 'ordered', completes: 'no' },
+            { operation: 'scroll_down', owner_intent: 'scroll', target: 'element_0' }, done], [0]],
+          ['Do not click 3. Click 7.', [{ ...wrong, completes: 'no' }, done], []],
+          ['Do not click 3. Click 7.', [{ ...click, target: 'element_1' }, done], []],
+          ['Do not click 3.', [wrong, done], []],
+          ['Do not click 3. Click 7.', [wrong, done], []],
+          ['Do not click 3. Click 7.', [{ ...wrong, owner_intent: 'only_1' }, done], []],
+          ['Do not click 3. Click 7.', [{ ...click, owner_intent: 'only_1', completes: 'yes' }, done], [0]],
+          ['Click 7. Do not click 3.', [{ ...click, owner_intent: 'only_0', completes: 'yes' }, done], [0]],
+          ['Do not press Ctrl+A. Click 7.', [{ ...keys, owner_intent: 'only_1' }, done], []],
+        ];
+        for (const [words, script, indices, blank] of cases) {
+          const success = script[0]?.owner_intent?.startsWith('only_') && indices.length === 1;
+          const { sent, reply } = await clickDemo(channel, {
+            words, goal: words, painted: blank ? { application: 'vscode', labels: [] } : paintedKeys,
+            listed: { vscode: blank ? [['button', 'File'], ['button', 'Edit'], ['button', 'Help']]
+              : [['button', '7'], ['button', '3'], ['button', '8']] },
+            points: { next: async () => ({ kind: 'other' }) }, planner: scriptedPcAct(script),
+          });
+          expect.soft(sent('uia_act').map(row => row.arguments.elementIndex), words).toEqual(indices);
+          expect.soft(sent('click_point'), words).toHaveLength(0);
+          if (!success) {
+            expect.soft(JSON.stringify(reply), words).not.toContain('Done.');
+            if (channel !== 'Chat') expect.soft(reply, words).toMatchObject({ output: indices.length
+              ? { status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true }
+              : { status: 'refused', doNotRetry: true } });
+          } else if (channel === 'Chat') expect.soft(reply).toContain('Done.');
+          // Release each isolated backend here so the afterEach hook never has to drain the entire matrix.
+          await closeApps();
+        }
+        const words = 'Do not replace "old" with "new"';
+        const editor = { text: 'old', selected: false };
+        const { sent, reply } = await clickDemo(channel, {
+          words, goal: words, front: 'notepad', editor, replaceText: true,
+          planner: scriptedPcAct([{ owner_intent: 'text', operation: 'type', target: 'element_0', text_value: 'value_1' },
+            { ...exactEdit, whole_request: '0' }, done]),
+        });
+        expect.soft(sent('uia_act')).toHaveLength(0);
+        expect.soft(editor.text).toBe('old');
+        expect.soft(JSON.stringify(reply)).not.toContain('Done.');
+      }, 60000);
+
+    it.each([
+      ['Click 7', 'ordered', 'element_0', 0],
+      ['If 3 is visible, click 7.', 'only_1', 'element_0', 0],
+      ['If 3 is visible, click 7.', 'only_1', 'element_1', null],
+      ['Do not click 7.', 'none', 'element_0', null],
+    ] as const)('RECHECK affirmative reference and planner calls for %s (%s %s)', async (words, intent, target, index) => {
+      const planner = scriptedPcAct([{ operation: 'click', target, owner_intent: intent, completes: 'yes' },
+        { operation: 'done' }]);
+      const decide = vi.fn(planner.decide);
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+        points: { next: async () => ({ kind: 'other' }) }, planner: { decide },
+      });
+      expect(sent('uia_act').map(row => row.arguments.elementIndex)).toEqual(index === null ? [] : [index]);
+      expect(decide).toHaveBeenCalledTimes(index === null ? 1 : 2);
+    });
+
+    it('RECHECK retains the exact owner text after a click', async () => {
+      const words = 'Click 7 then type "Hej  Dan, AÆø!"';
+      const planner = scriptedPcAct([{ operation: 'click', target: 'element_0', owner_intent: 'ordered', completes: 'no' },
+        { operation: 'type_focused', text_value: 'value_0', owner_intent: 'text', completes: 'yes' }, { operation: 'done' }]);
+      const decide = vi.fn(planner.decide);
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+        points: { next: async () => ({ kind: 'other' }) }, planner: { decide },
+      });
+      expect(sent('uia_act').map(row => row.arguments.text ?? row.arguments.elementIndex)).toEqual([0, 'Hej  Dan, AÆø!']);
+      expect(decide).toHaveBeenCalledTimes(3);
+      expect(decide.mock.calls[1]?.[0]).toMatchObject({ goal: words, ownerMessage: words });
+    });
+
+    it.each(['gear', '×'])('RECHECK independently locates %s with no OCR or UIA match', async label => {
+      const words = 'Press ' + label;
+      const planner = scriptedPcAct([{ owner_intent: 'named', operation: 'click', target: 'none', written_name: 'name_1', completes: 'yes' }]);
+      const decide = vi.fn(planner.decide);
+      const locateElements = vi.fn(async () => [{ index: 0, role: 'button', name: label,
+        bounds: { x: 0.26, y: 0.01, width: 0.05, height: 0.04 } }]);
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: { application: 'vscode', labels: [], after: demoStarted },
+        listed: { vscode: [['button', 'File'], ['button', 'Edit'], ['button', 'Help']] },
+        points: { next: vi.fn<PcPointModel['next']>().mockResolvedValueOnce({ kind: 'click', target: label, x: 350, y: 20 })
+          .mockResolvedValue({ kind: 'done' }) }, planner: { decide }, vision: { locateElements },
+      });
+      expect(sent('click_point').map(row => row.arguments.x)).toEqual([350]);
+      expect(decide).toHaveBeenCalledTimes(1);
+      expect(locateElements).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([undefined, choice('only_0', 0.1), choice('invented'), choice('none')])(
+      'RECHECK owner choice is required independently of the operation %j', async answer => {
+        const words = 'Do not click 3. Click 7.';
+        const bodies: DecisionBody[] = [];
+        const planner = createJevPcActPlanner(
+          async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            bodies.push(JSON.parse(String(init?.body)) as DecisionBody);
+            return Response.json({ answers: {
+              owner_intent: answer, operation: choice('click'), target: choice('element_1'), completes: choice('no'),
+            } });
+          });
+        const { sent } = await clickDemo('Chat', {
+          words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+          points: { next: async () => ({ kind: 'other' }) }, planner,
+        });
+        expect(sent('uia_act')).toHaveLength(0);
+        expect(bodies).toHaveLength(1);
+        const criteria = bodies[0]?.questions?.owner_intent?.criteria;
+        expect(JSON.parse(criteria!.only_1!)).toMatchObject({
+          requested: [{ operation: 'click', value: '7' }], excluded: [{ operation: 'click', value: '3' }],
+        });
+      });
+
+    it('RECHECK keeps shorthand without another decision for a literal second target', async () => {
+      const words = '7 3';
+      const planner = scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', completes: 'no' },
+        { owner_intent: 'ordered', operation: 'click', target: 'element_1', completes: 'yes' }, { operation: 'done' }]);
+      const decide = vi.fn(planner.decide);
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+        points: { next: async () => ({ kind: 'other' }) }, planner: { decide },
+      });
+      expect(sent('uia_act').map(row => row.arguments.elementIndex)).toEqual([0, 1]);
+      expect(decide).toHaveBeenCalledTimes(3);
+    });
+
+    it('RECHECK a false continuation cannot append a picture click or replay the first', async () => {
+      const words = 'Click 7.';
+      const { sent, reply } = await clickDemo('Live ask_jarvis', {
+        words, goal: words, painted: paintedKeys, calls: 2, points: sequencePoints('3'),
+        planner: scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', times: 'once', completes: 'no' },
+          { owner_intent: 'description', written_name: 'none', operation: 'click', target: 'element_1', times: 'once', completes: 'yes' }]),
+      });
+      expect(sent('click_point').map(row => row.arguments.x)).toEqual([15]);
+      expect(sent('uia_act')).toHaveLength(0);
+      expect(reply).toMatchObject({ output: { status: 'unverified', uncertainEffect: true,
+        outcomeUnknown: true, doNotRetry: true } });
+    });
 
     it('RECHECK scroll before click', async () => {
       const words = 'Scroll down then click 7';
       const { sent } = await clickDemo('Chat', {
         words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
         points: { next: async () => ({ kind: 'other' }) },
-        planner: scriptedPcAct([{ operation: 'scroll_down', target: 'element_0' },
-          { operation: 'click', target: 'element_0', completes: 'yes' }, { operation: 'done' }]),
+        planner: scriptedPcAct([{ owner_intent: 'scroll', operation: 'scroll_down', target: 'element_0' },
+          { owner_intent: 'ordered', operation: 'click', target: 'element_0', completes: 'yes' }, { operation: 'done' }]),
       });
       expect(sent('uia_act').map(c => c.arguments.action)).toEqual(['scroll_down', 'click']);
     });
@@ -3705,7 +3903,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           const planner = createJevPcActPlanner(
             async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
             async () => new Response(JSON.stringify({ answers: {
-              operation: choice('click'), target: choice('element_0'), times: choice('once'),
+              owner_intent: choice('ordered'), operation: choice('click'), target: choice('element_0'), times: choice('once'),
               ...(uncertain ? { completes: choice('yes', 0.4) } : {}),
             } }), { headers: { 'content-type': 'application/json' } }));
           const { sent, reply } = await clickDemo(channel, {
@@ -3718,8 +3916,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       });
 
     it.each(['3', '8'] as const)('compares the entire owner sequence against a second proposed %s', async second => {
-      const planner = scriptedPcAct([{ operation: 'click', target: 'element_0', times: 'once', completes: 'no',
-      }, { operation: 'click', target: 'element_2', times: 'once', completes: 'yes' }]);
+      const planner = scriptedPcAct([{ owner_intent: 'ordered', operation: 'click', target: 'element_0', times: 'once', completes: 'no',
+      }, { owner_intent: 'ordered', operation: 'click', target: 'element_2', times: 'once', completes: 'yes' }]);
       const { h, sent } = await clickDemo('Chat', {
         words: 'Click 7 then 8', goal: 'Press the keys', planner, painted: paintedKeys, points: sequencePoints(second),
       });
@@ -3728,8 +3926,10 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     });
 
     it.each(['click', 'keys'] as const)('binds an initial other to the original %s intent', async requested => {
-      const planner = scriptedPcAct([{ operation: 'keys', key_sequence: 'keys_5' },
-        { operation: 'done' }]);
+      // Both cases get the same fixed responses. A visible competing reference still blocks
+      // the uncertain shortcut, while an implicit shortcut needs a matching owner-only choice.
+      const keys = { operation: 'keys', key_sequence: 'keys_5', owner_intent: 'keys_5' };
+      const planner = scriptedPcAct([keys, { operation: 'done' }]);
       const { sent } = await clickDemo('Chat', {
         words: requested === 'click' ? 'klik på 7' : 'Select all', goal: 'Select all', planner, painted: paintedKeys,
         points: { next: async () => ({ kind: 'other' }) },
@@ -3753,7 +3953,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     it('does not let the point model supply a missing decision about a readable target', async () => {
       const { sent, results } = await clickDemo('Chat', {
         words: 'klik på 7', goal: 'Press the key',
-        planner: scriptedPcAct([{ operation: 'click', target: 'none', written_name: 'none', times: 'once', completes: 'yes' }]),
+        planner: scriptedPcAct([{ owner_intent: 'description', operation: 'click', target: 'none', written_name: 'none', times: 'once', completes: 'yes' }]),
         points: { next: vi.fn<PcPointModel['next']>()
           .mockResolvedValueOnce({ kind: 'click', x: 105, y: 20, target: '3' })
           .mockResolvedValueOnce({ kind: 'done' }) },
@@ -3778,7 +3978,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
     it('Live ask_jarvis reports a corrected point after refusing the wrong coordinates', async () => {
       const decide = vi.fn(scriptedPcAct([
-        { operation: 'click', target: 'element_0', times: 'once', completes: 'yes' },
+        { owner_intent: 'ordered', operation: 'click', target: 'element_0', times: 'once', completes: 'yes' },
       ]).decide);
       const next = vi.fn<PcPointModel['next']>()
         .mockResolvedValueOnce({ kind: 'click', x: 105, y: 20, target: '7' })
@@ -3800,7 +4000,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         const words = 'Type "hello" in Notepad, do not overwrite';
         const { sent } = await clickDemo(channel, {
           front: 'notepad', words, goal: words, planner: scriptedPcAct([
-            { operation: 'type', target: 'element_0', text_value: 'value_0' }, { operation: 'done' },
+            { owner_intent: 'text', operation: 'type', target: 'element_0', text_value: 'value_0' }, { operation: 'done' },
           ]),
         });
         const inputs = sent('uia_act').map(({ arguments: args }) => args);
@@ -4001,7 +4201,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     const sureOfRun: PcActPlanner = {
       decide: async ({ snapshot }) => {
         const index = snapshot.elements.findIndex(({ name }) => name === 'Start demo');
-        return { operation: 'click', targetIndex: Math.max(index, 0), confidence: 0.99 };
+        return { intent: { kind: 'named' }, operation: 'click', targetIndex: Math.max(index, 0), confidence: 0.99 };
       },
     };
 
@@ -4025,7 +4225,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         if (previousActions.length) return { operation: 'done', confidence: 0.99 };
         const exact = snapshot.elements.findIndex(({ name }) => name === 'Start demo');
         const near = snapshot.elements.findIndex(({ name }) => name === 'Start demo settings');
-        return { operation: 'click', targetIndex: exact < 0 ? near : exact, confidence: 0.99, ...(label ? { label } : {}) };
+        return { intent: { kind: 'named' }, operation: 'click', targetIndex: exact < 0 ? near : exact, confidence: 0.99, ...(label ? { label } : {}) };
       },
     });
 
@@ -4073,7 +4273,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         goal, words: goal, listed: { vscode: [['button', 'Start demo'], ['button', 'Run'], ['edit', 'Search']] },
         planner: {
           decide: async ({ previousActions }) => previousActions.length
-            ? { operation: 'done', confidence: 0.99 } : { operation: 'click', targetIndex: 1, confidence: 0.99 },
+            ? { operation: 'done', confidence: 0.99 }
+            : { operation: 'click', targetIndex: 1, confidence: 0.99, intent: { kind: 'description' } },
         },
       });
 
@@ -4085,7 +4286,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       'keeps "%s" apart from "%s", also when Jev is sure of the other one', async (wanted, other) => {
         const sureOfOther: PcActPlanner = {
           decide: async ({ snapshot }) => ({
-            operation: 'click', confidence: 0.99,
+            intent: { kind: 'named' }, operation: 'click', confidence: 0.99,
             targetIndex: Math.max(snapshot.elements.findIndex(({ name }) => name === other), 0),
           }),
         };
@@ -4134,11 +4335,9 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
     it('leaves the choice among several quoted values to Jev', async () => {
       const goal = 'In the "Export" dialog click "Preview"';
-      const preview: PcActPlanner = {
-        decide: async ({ snapshot, previousActions }) => previousActions.length
-          ? { operation: 'done', confidence: 0.99 }
-          : { operation: 'click', confidence: 0.99, targetIndex: snapshot.elements.findIndex(({ name }) => name === 'Preview') },
-      };
+      const preview = scriptedPcAct([
+        { operation: 'click', target: 'element_1', owner_intent: 'only_1' }, { operation: 'done' },
+      ]);
       const { sent } = await clickDemo('Chat', {
         goal, words: goal, planner: preview,
         listed: { vscode: [['button', 'Export'], ['button', 'Preview'], ['button', 'Cancel']] },
@@ -4551,7 +4750,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       const results: unknown[] = [];
       const h = pcHarness({
         onDecision: pcDecision('pc_app_open', 'thing', 0.2),
-        pcActPlanner: scriptedPcAct([{ operation: 'type_focused', text_value: 'value_0' }, { operation: 'done' }]),
+        pcActPlanner: scriptedPcAct([{ owner_intent: 'text', operation: 'type_focused', text_value: 'value_0' }, { operation: 'done' }]),
         async *piStream(_input, { callTool }) {
           await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
           await callTool('pc_open', { target: 'app', value: 'Spotify' });
@@ -4571,7 +4770,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       const results: unknown[] = [];
       const h = pcHarness({
         onDecision: pcDecision('pc_app_open', 'thing', 0.2),
-        pcActPlanner: scriptedPcAct([{ operation: 'type_focused', text_value: 'value_0' }, { operation: 'done' }]),
+        pcActPlanner: scriptedPcAct([{ owner_intent: 'text', operation: 'type_focused', text_value: 'value_0' }, { operation: 'done' }]),
         async *piStream(_input, { callTool }) {
           const call = async (name: string, payload: Record<string, unknown>) =>
             results.push((await callTool(name, payload)).body);

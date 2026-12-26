@@ -496,6 +496,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       return output({
         ok: fastPath?.terminalStatus === 'completed',
         status: fastPath?.terminalStatus ?? 'no_action',
+        ...(pcTurn.refusal && fastPath?.terminalStatus === 'refused' ? { doNotRetry: true } : {}),
         ...(uncertainEffect ? { uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } : {}),
         message: fastPath?.reply ?? (
           fastPath?.terminalStatus === 'completed'
