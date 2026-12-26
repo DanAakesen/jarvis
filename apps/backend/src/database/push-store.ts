@@ -75,7 +75,7 @@ function mapItem(row: ItemRow): ProactiveItem {
   };
 }
 
-export function createPushStore(pool: sql.ConnectionPool): PushStore {
+export function createPushStore(pool: sql.ConnectionPool, webPushEnabled = true): PushStore {
   return {
     async readVapidKey() {
       const { recordset } = await databaseReadRequest(pool).query<VapidKeyPair>(
@@ -142,6 +142,8 @@ export function createPushStore(pool: sql.ConnectionPool): PushStore {
         .query('DELETE FROM dbo.push_subscriptions WHERE owner_object_id = @owner AND endpoint_hash = @endpointHash;');
     },
     async listSubscriptions(ownerObjectId) {
+      // Old browser registrations must not count as recipients on a native-only deployment.
+      if (!webPushEnabled) return [];
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, ownerObjectId)
         .query<StoredPushSubscription>(`SELECT TOP (10) id, endpoint, p256dh, auth

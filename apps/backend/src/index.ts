@@ -265,6 +265,7 @@ import {
   loadApprovalNotificationConfig,
 } from './push/approval-notifications.js';
 import { createReplyNotificationWorker } from './push/reply-notifications.js';
+import { registerItemRoutes } from './proactive/item-routes.js';
 import { registerPushRoutes } from './push/routes.js';
 import { createReminderActions } from './database/reminder-actions.js';
 import { registerReminderActions } from './proactive/reminder-actions.js';
@@ -1447,7 +1448,7 @@ try {
     })
     : undefined;
   let scheduleOwnerReminderWake: (fireAt: Date) => void = () => {};
-  const ownerReminderStore = config.proactiveEnabled && config.pushEnabled && config.staticWebAppOrigin &&
+  const ownerReminderStore = config.proactiveEnabled && config.pushEnabled &&
       database && vaultClient
     ? createOwnerReminderStore(database.pool, config.auth.ownerObjectId)
     : undefined;
@@ -2296,17 +2297,22 @@ try {
     ...(phoneSessionStore ? { phoneSessionStore } : {}),
   });
   announceSharedMessage = () => app.jarvisActivityHub.publish({ type: 'ended', activityId: randomUUID(), source: 'chat' });
-  registerPushRoutes(app, config.pushEnabled, () => ({
-    store: createPushStore(database!.pool),
-    ...(proactiveStore ? {
-      proactiveItems: { ownerObjectId: config.auth.ownerObjectId, store: proactiveStore.items },
-    } : {}),
-    publicOrigin: config.staticWebAppOrigin!,
-  }));
-  const alertPushStore = config.proactiveEnabled && config.pushEnabled &&
-      database && config.staticWebAppOrigin
-    ? createPushStore(database.pool)
-    : undefined;
+  const webOrigin = config.staticWebAppOrigin;
+  const pushStore = database && config.pushEnabled ? createPushStore(database.pool, !!webOrigin) : undefined;
+  if (proactiveStore || pushStore) {
+    // With push off, the proactive plugin serves detail with outreach revisions. PI alone has no plugin.
+    const proactiveOwnsDetail = config.proactiveEnabled && !config.pushEnabled;
+    registerItemRoutes(app, proactiveOwnsDetail ? undefined : async (owner, id) => {
+      if (proactiveStore && owner.toLowerCase() === config.auth.ownerObjectId.toLowerCase()) {
+        return proactiveStore.items.get(id, true);
+      }
+      return pushStore?.readItem(owner, id);
+    });
+  }
+  if (webOrigin && pushStore) {
+    registerPushRoutes(app, true, () => ({ store: pushStore, publicOrigin: webOrigin }));
+  }
+  const alertPushStore = config.proactiveEnabled ? pushStore : undefined;
   const reminderActions = ownerReminderStore && vaultClient && vaultModule && database
     ? createReminderActions(database.pool, config.auth.ownerObjectId) : undefined;
   if (reminderActions && vaultClient && vaultModule) {
@@ -2326,12 +2332,12 @@ try {
       () => logger.warn('reminder.action_save_failed'),
     )
     : undefined;
-  const alertPushSender = alertPushStore && config.staticWebAppOrigin
+  const alertPushSender = alertPushStore
     ? createSystemPushSender({
       store: alertPushStore,
       ...(nativeProactive ? { nativeSend: nativeProactive.send } : {}),
       ownerObjectId: config.auth.ownerObjectId,
-      publicOrigin: config.staticWebAppOrigin,
+      ...(webOrigin ? { publicOrigin: webOrigin } : {}),
       now: () => new Date(),
       logger,
     })
