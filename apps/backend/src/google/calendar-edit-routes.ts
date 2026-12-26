@@ -1,4 +1,4 @@
-import { calendarFailure, calendarPattern, type ICloudCalendar } from '../icloud/calendar.js';
+import { calendarFailure, calendarPattern, supportsSeries, type ICloudCalendar } from '../icloud/calendar.js';
 import { eventKey, isCloud, isCloudEvent } from '../icloud/caldav.js';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { safeErrorFields } from '../logging.js';
@@ -212,13 +212,25 @@ export function registerCalendarEdits(
   });
 
   type Change = Appointment & { calendarId?: string; scope?: 'following' };
-  app.patch<{ Params: { id: string }; Body: Change }>('/calendar/events/:id', {
+  const changeOptions = {
     preValidation: validateCloud,
     schema: { params, headers: conditionalHeaders, body: {
       type: 'object', additionalProperties: false, required: ['subject', 'start', 'end', 'allDay'],
       properties: { ...fields, noteId: { anyOf: [noteId, { type: 'null' }] }, scope: { enum: ['following'] } },
     } },
-  }, async (request, reply) => {
+  };
+  app.post<{ Params: { id: string }; Body: Change }>('/calendar/events/:id/keep-original', changeOptions, async (request, reply) => {
+    const token = request.headers['x-jarvis-recovery'];
+    if (!supportsSeries(request.headers) || typeof token !== 'string' || !/^[a-f0-9]{32}$/u.test(token) ||
+        !isCloud(request.body.calendarId) || !isCloudEvent(request.params.id) || request.body.scope !== 'following') {
+      return reply.code(400).send({ error: 'Send the original iCloud split and its recovery token.' });
+    }
+    try {
+      await cloud.keepOriginal(request.body.calendarId, request.params.id, request.body, String(request.headers['if-match']), token);
+      return reply.send({ resolution: 'original_kept' });
+    } catch (error) { return calendarFailure(error, reply); }
+  });
+  app.patch<{ Params: { id: string }; Body: Change }>('/calendar/events/:id', changeOptions, async (request, reply) => {
     const body = eventBody({
       subject: request.body.subject,
       start: request.body.start,
@@ -234,7 +246,11 @@ export function registerCalendarEdits(
     if (!body) return reply.code(400).send({ error: 'Choose a valid event interval.' });
     if (isCloud(request.body.calendarId) || isCloudEvent(request.params.id)) {
       try {
-        await cloud.write(request.body.calendarId, request.params.id, request.body, String(request.headers['if-match']));
+        if (Object.hasOwn(request.query as object, 'scope')) {
+          return reply.code(400).send({ error: 'Send the edit scope in the request body.' });
+        }
+        await cloud.write(request.body.calendarId, request.params.id, request.body, String(request.headers['if-match']),
+          false, supportsSeries(request.headers));
         app.nowEventHub.publish({ type: 'refresh' });
         return reply.code(204).send();
       } catch (error) { return calendarFailure(error, reply); }
