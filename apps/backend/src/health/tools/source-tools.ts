@@ -13,7 +13,7 @@ import type { HealthData } from '../query.js';
 import { profilePatch } from '../coach-store.js';
 import { resolveHealthOwner } from '../owner.js';
 import type { NutritionTargetsAccess } from '../nutrition/targets-store.js';
-import { parseTrainingTargetsPatch, presentTrainingTargets } from '../training/targets.js';
+import { parseTrainingTargetsPatch, presentTrainingTargets, type TrainingTargets } from '../training/targets.js';
 import { parseSleepHours } from '../sleep-target.js';
 import { healthSummaryReadout, nutritionHistoryReadout } from './health-readouts.js';
 
@@ -130,8 +130,8 @@ function rows<T extends Record<string, unknown>>(page: { items?: T[]; rows?: T[]
 async function currentTraining(data: HealthData, today: string, signal: AbortSignal) {
   if (!data.progress) return null;
   try {
-    // Seven days always include this week's Monday. Goals are not used, so a failed goal read must not hide the sessions.
-    return (await data.progress.readWithReadableGoals({ period: '7d', date: today }, signal)).training.current;
+    // Seven days include Monday. Session matching uses no goals and the summary reads its own targets.
+    return (await data.progress.readWithReadableGoals({ period: '7d', date: today }, signal, 'none')).training.current;
   } catch {
     signal.throwIfAborted();
     return null;
@@ -219,14 +219,15 @@ const withoutGoals = (profile: Record<string, unknown> | null) => profile &&
   Object.fromEntries(Object.entries(profile).filter(([field]) => !profileGoalFields.has(field)));
 
 // Never rejects: a goal that cannot be read is listed in `unavailable`, which is not the same as an unset (null) goal.
-async function settingsGoals(data: HealthData, nutritionTargets: NutritionTargetsAccess | undefined, request: FastifyRequest, signal: AbortSignal) {
+async function settingsGoals(data: HealthData, nutritionTargets: NutritionTargetsAccess | undefined, request: FastifyRequest,
+  signal: AbortSignal, summaryTargets?: TrainingTargets) {
   const reads = [
     { fields: ['restingKcal', 'deficitKcal', 'proteinGrams'], read: async () => {
       const { targets } = await nutritionTargets!(request).read(signal);
       return { restingKcal: targets.restingKcal, deficitKcal: targets.deficitKcal, proteinGrams: targets.proteinGrams };
     } },
     { fields: ['steps', 'gymSessionsPerWeek', 'runsPerWeek'], read: async () => {
-      const { targets } = await data.trainingTargets!(request).read(signal);
+      const targets = summaryTargets ?? (await data.trainingTargets!(request).read(signal)).targets;
       return { steps: targets.dailySteps, gymSessionsPerWeek: targets.gymSessionsPerWeek, runsPerWeek: targets.runSessionsPerWeek };
     } },
     { fields: ['sleepHours'], read: async () => ({ sleepHours: (await data.sleepTarget!(request).read(signal)).sleepHours }) },
@@ -452,7 +453,8 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
         nutrition(request).days({ from: weekStart, to: today, limit: 20 }, signal),
         coach(request).profile(signal),
         coach(request).recovery(weekStart, today, signal),
-        settingsGoals(data, nutritionTargets, request, signal),
+        // Reuse only this status read's successful snapshot. An unavailable read still gets its own retry.
+        settingsGoals(data, nutritionTargets, request, signal, 'targets' in summary.targets ? summary.targets.targets : undefined),
       ]);
       return { generatedAt: new Date(now()).toISOString(), timeZone: 'Europe/Copenhagen', health: summary,
         nutrition: { period: { startDate: weekStart, endDate: today }, days: mealDays.rows, source: 'daily.nutrition_meals',

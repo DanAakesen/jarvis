@@ -18,9 +18,10 @@ export interface HealthProgressReader {
   read(query: HealthProgressQuery, signal: AbortSignal): Promise<HealthProgress>;
   /**
    * `read` for server readers: a goal whose store fails or is too slow to answer is null, so the records and other
-   * goals still come through. Not for clients, which could not tell it from a goal that is unset.
+   * goals still come through. Server readers that only use training can skip goals altogether.
+   * Not for clients, which could not tell an omitted goal from one that is unset.
    */
-  readWithReadableGoals(query: HealthProgressQuery, signal: AbortSignal): Promise<HealthProgress>;
+  readWithReadableGoals(query: HealthProgressQuery, signal: AbortSignal, goals?: 'readable' | 'none'): Promise<HealthProgress>;
   /** The last 7 completed days against the 7 before, for Home and the Health briefing. */
   weeklyAssessment(signal: AbortSignal): Promise<HealthWeeklyAssessment>;
 }
@@ -101,7 +102,7 @@ export function createHealthProgress(pool: sql.ConnectionPool, ownerObjectId: st
     }
   };
 
-  const readDay = async (query: HealthProgressQuery, goals: 'required' | 'readable', signal: AbortSignal) => {
+  const readDay = async (query: HealthProgressQuery, goals: 'required' | 'readable' | 'none', signal: AbortSignal) => {
     const at = now();
     const today = copenhagenDate(at);
     const date = query.date ?? today;
@@ -111,7 +112,7 @@ export function createHealthProgress(pool: sql.ConnectionPool, ownerObjectId: st
 
   return {
     read: (query, signal) => readDay(query, 'required', signal),
-    readWithReadableGoals: (query, signal) => readDay(query, 'readable', signal),
+    readWithReadableGoals: (query, signal, goals = 'readable') => readDay(query, goals, signal),
     async weeklyAssessment(signal) {
       const at = now();
       const today = copenhagenDate(at);

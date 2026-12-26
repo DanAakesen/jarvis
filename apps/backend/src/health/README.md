@@ -103,7 +103,9 @@ namespace. `/health/*` and `health_*` are the current route and tool names.
   as unset. Home reads with `readWithReadableGoals`, which keeps the records and
   other goals and leaves that goal and anything computed from it out. There each
   goal read has 1.5 seconds before it is cancelled and logged as
-  `health.home_goal_unavailable`. The weekly assessment reads no goals.
+  `health.home_goal_unavailable`. The weekly assessment and the summary's
+  session calculation read no goals. Coach status uses the summary's successful
+  training targets for that request only. An unavailable read still gets a retry.
 - [Nutrition](nutrition/README.md) owns the meal ledger and its owner-facing
   tools. [Health upload](health-upload/README.md) owns ingestion and delivery
   receipts. See the [native contract](../../../../docs/ios/integration-contract.md)

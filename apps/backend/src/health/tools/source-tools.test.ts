@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createOwnerInteractionService } from '../../core/owner-interactions.js';
 import { HealthReadModel } from '../health/read-model.js';
 import { buildProgress, type ProgressRows } from '../progress/model.js';
+import { createHealthProgress } from '../progress/service.js';
 import { HealthQueryService, type HealthData } from '../query.js';
 import { healthQueryTool } from './query.js';
 import { healthShowTool } from './show.js';
@@ -151,6 +152,28 @@ describe('coach goals come from Settings', () => {
     }
   });
 
+  it('uses one training revision per status and reads the next revision on the next request', async () => {
+    const { training, saved, call } = coachSetup();
+    for (const steps of [null, 0, 9_000]) {
+      saved.dailySteps = steps;
+      await expect(call({ operation: 'get_coach_status' })).resolves.toMatchObject({
+        health: { targets: { targets: { dailySteps: steps } } },
+        settingsGoals: { steps },
+      });
+    }
+    expect(training.read).toHaveBeenCalledTimes(3);
+  });
+
+  it('still checks Settings if the summary could not read training targets', async () => {
+    const { training, call } = coachSetup();
+    training.read.mockRejectedValueOnce(new Error('synthetic'));
+    await expect(call({ operation: 'get_coach_status' })).resolves.toMatchObject({
+      health: { targets: { status: 'unavailable' } },
+      settingsGoals: { gymSessionsPerWeek: 5 },
+    });
+    expect(training.read).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps Status when the training goals cannot be read', async () => {
     const { training, call } = coachSetup();
     training.read.mockRejectedValue(new Error('synthetic'));
@@ -232,6 +255,28 @@ describe('Chat totals match the Health pages', () => {
   });
   const counts = (allSessions: number | null, gymSessions: number | null, runs: number | null, otherSessions: number | null) =>
     ({ allSessions, gymSessions, runs, otherSessions, workoutCount: gymSessions === null || runs === null ? null : gymSessions + runs });
+
+  it('reads only the owner-bound progress batch for sessions, even when the Copenhagen date changes', async () => {
+    const reads: Record<string, unknown>[] = [];
+    const pool = { request: () => {
+      const inputs: Record<string, unknown> = {};
+      return {
+        input(name: string, _type: unknown, value: unknown) { inputs[name] = value; return this; },
+        cancel() {},
+        async query() {
+          reads.push(inputs);
+          return { recordsets: [[], [], [], [], [], []] };
+        },
+      };
+    } } as unknown as sql.ConnectionPool;
+    let at = '2026-03-28T22:59:00Z';
+    const progress = createHealthProgress(pool, owner, () => at);
+    for (const [today, from] of [['2026-03-28', '2026-03-15'], ['2026-03-29', '2026-03-16']] as const) {
+      expect((await summary(today, progress)).rolling7).toMatchObject(counts(0, 0, 0, 0));
+      expect(reads.splice(0)).toEqual([expect.objectContaining({ owner, from: new Date(from), to: new Date(today) })]);
+      at = '2026-03-28T23:01:00Z';
+    }
+  });
 
   it('counts every session this week and over seven days, keeping gym and runs apart from other activities', async () => {
     const sunday = await summary('2026-11-22', reader('2026-11-22'));
