@@ -397,7 +397,11 @@ The [daily Azure cost report](../infra/README.md#daily-azure-cost-report) uses t
 
 The six-hourly spend check compares ledger totals for today and the previous seven complete Copenhagen days. It can queue one cost alert per local day when both thresholds are met.
 
-### Route fencing and PI's direct route (built, not activated)
+### Route fencing and PI's direct route
+
+Production switched to direct inference at epoch 1 on 26 December 2026 after [Deploy 1289](https://github.com/DanAakesen/jarvis/actions/runs/51990295305). The old worker stopped before migrations 0161–0173. One compatible replica started on legacy, then switched to GPT-6 Luna Medium for background PI. The operator read back the active route and saved selection. Chat and Voice keep their separate settings.
+
+The first mixed wake stopped at a continuation budget reservation before acting or sending a notification. Verify the next scheduled briefing, Inbox review and actual device delivery separately.
 
 The internal setting `pi.brain_route.v1` holds `{route: "legacy" | "direct", epoch}`, or `{route: "paused", from, epoch, id}` while a switch drains. An absent key selects legacy at epoch zero. The production composition supports both routes when dependencies are available. The [route gate](../apps/backend/src/pi/brain/route.ts) refuses unreadable or unsupported selections. Pausing prevents new claims while work already on the source epoch finishes.
 
@@ -441,19 +445,14 @@ Not covered by the direct route:
 
 Client gaps: after a direct save, a model deployment lists the raw role `pi-background` and stays in use after a rollback. No voice or text tool changes PI's model (`set_jarvis_model` sets the Chat role). The web client is unchanged.
 
-Before the release owner activates direct, verify the following.
+**Handover and rollback.** Follow the [worker handover procedure](runbook.md#pi-worker-handover-and-route-rollback). Drain all older revisions, including those with no traffic, and use one compatible serving revision during a switch. Reconcile legacy effects against original sources even when a report was delivered. Keep ambiguous effects isolated. Other events retain their own delivery, retry or quiet decision.
 
-- Reconcile legacy effects against original sources, even when the report has been delivered. Ambiguous pre-0161 effects receive a durable reconciliation outcome on implicated events. Other events retain their own delivery, retry or quiet decision.
-- One compatible serving revision during a switch. Earlier binaries cannot participate in the shared worker fence.
-- Every older revision drained (they ignore the fences).
-- Two-backend, timeout and restart proof on Azure SQL (the claim SQL has run only on a local SQL Server).
-- A live check of the Responses and Chat Completions replies and the model names they report.
-- Verify active prices and capabilities again after restart and in each direction across both devices.
-Roll back the route on the compatible image. Keep the newer schema, worker fence, resources, saved models and conversation.
-Switch the route back to `legacy` before rolling the code back, or PI holds all its work.
+To roll back, switch to `legacy` on the compatible image. Retain the schema, worker fence, resources, saved models and conversation. Never restart a pre-migration worker.
 
-Cutover gates still open in the code, to close before activation:
+**Remaining verification and reliability risks**
 
+- Verify two-worker contention, timeouts and restart recovery on Azure SQL. Local SQL checks and a single production handover do not prove these cases.
+- Verify the models reported by Responses and Chat Completions, active prices and capabilities after restart, and PI settings in both directions between Windows and iPhone.
 - **Restart coverage.** The action and message checks above depend on durable receipts. Earlier binaries have no operation identity and must drain before handover. Evidence cannot distinguish two interpretations of identical source material without an explicit distinction from the model.
 - **Valid outcomes and health.** A completed reply with any text counts as a successful assessment, even one that decides nothing about its changes (they stay queued). Health reads ledger turns by deployment name, and backoff and scorer failures are in memory per instance; none of these is per route or epoch.
 
