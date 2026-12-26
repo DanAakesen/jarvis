@@ -59,6 +59,11 @@ describe('Factory delivery status', () => {
     expect(await readFactoryDelivery(app(cancelled, 'write'), '25')).toMatchObject({
       canRerun: true, canMerge: false,
     });
+    const skipped = { ...pull.checkRuns![0]!, conclusion: 'skipped' };
+    expect(await readFactoryDelivery(app({ ...cancelled, checkRuns: [...cancelled.checkRuns!, skipped] }, 'write'), '25'))
+      .toMatchObject({ canRerun: true, canMerge: false });
+    expect(await readFactoryDelivery(app({ ...pull, checkRuns: [skipped] }), '25'))
+      .toMatchObject({ headline: 'No successful checks', canMerge: false, canRerun: false });
     for (const unsupported of [
       { conclusion: 'action_required', runId: 401 },
       { conclusion: 'stale', runId: 402 },
