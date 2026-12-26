@@ -3,6 +3,8 @@ import { GoogleApiError, type GoogleApiClient } from '../google/api-client.js';
 import { createFakeGoogle } from '../pi/conformance/groups/google-fake.testkit.js';
 import { NOW, OWNER, TIME_ZONE, googleSeed } from '../pi/conformance/groups/google-seed.testkit.js';
 import { closeParityWorlds, createParityWorld, until } from './parity-world.testkit.js';
+import { liveTurn, voiceTurn } from './parity-turns.testkit.js';
+import type { ScriptedMcp } from './parity-foundry.testkit.js';
 
 const text = 'Send Anna an email that I cannot meet tomorrow and book the dentist at three.';
 const press = '5b0e7a11-3c2d-4f10-9a01-000000000001';
@@ -20,40 +22,105 @@ const book = [
     arguments: { subject: 'Dentist', startDateTime: '2026-11-24T15:00:00+01:00', endDateTime: '2026-11-24T16:00:00+01:00' } } } },
 ];
 
-async function setup(live = false, first = [...send, ...book], loseReply = false) {
+async function setup(live = false, first: { mcp: ScriptedMcp }[] = [...send, ...book], fault?: 'lost' | 'reject-second') {
   const google = createFakeGoogle({ seed: googleSeed(), down: new Set(), now: () => NOW, timeZone: TIME_ZONE, owner: OWNER });
   const initial = google.sent().length;
   const initialEvents = google.events().length;
-  const client: GoogleApiClient = loseReply ? {
+  let posts = 0;
+  const client: GoogleApiClient = fault ? {
     ...google.client,
     async request(api, path, options) {
+      if (options.method === 'POST' && ++posts === 2 && fault === 'reject-second') throw new GoogleApiError('throttled', 429);
       const response = await google.client.request(api, path, options);
-      if (options.method === 'POST') throw new GoogleApiError('uncertain');
+      if (options.method === 'POST' && fault === 'lost') throw new GoogleApiError('uncertain');
       return response;
     },
   } : google.client;
   const world = await createParityWorld({ googleFake: { client, now: () => NOW }, live, iphoneVoice: true });
   const writes = () => ({ sent: google.sent().length - initial, booked: google.events().length - initialEvents });
-  world.foundry.enqueue({ steps: [...first, { hold: 'after-write' }, { say: loseReply ? 'Check Gmail and Calendar.' : 'Done.' }] });
+  world.foundry.enqueue({ steps: [...first, { hold: 'after-write' }, { say: fault ? 'Check Gmail and Calendar.' : 'Done.' }] });
   world.foundry.enqueue({ steps: [...send, ...book, { say: 'Done.' }] });
   return { world, writes };
 }
 
 afterEach(closeParityWorlds);
 
+const batch = [
+  { mcp: { tool: 'find_tools' as const, args: { query: 'calendar create events' } } },
+  { mcp: { tool: 'call_tool' as const, args: { name: 'calendar_create_events', arguments: { events: [
+    { subject: 'Training', startDateTime: '2026-11-24T15:00:00+01:00', endDateTime: '2026-11-24T16:00:00+01:00' },
+    { subject: 'Dinner', startDateTime: '2026-11-24T18:00:00+01:00', endDateTime: '2026-11-24T19:00:00+01:00' },
+  ] } } } },
+];
+
+it.each(['Chat', 'Realtime', 'Live'])('%s keeps a lost first booking receipt on the original batch and its replay', async surface => {
+  const { world, writes } = await setup(surface === 'Live', [...batch, ...batch], 'lost');
+  world.foundry.release('after-write');
+  const words = 'Book training at three and dinner at six.';
+  if (surface === 'Chat') await world.chat.turn(words);
+  else if (surface === 'Realtime') {
+    const voice = await world.openVoice({ scope: 'iphone' });
+    voice.say(words);
+    await voiceTurn(world, voice, 1);
+    await voice.end();
+  } else {
+    const live = await world.openLive();
+    live.say(words);
+    await liveTurn(world, live, 1);
+    await live.end();
+  }
+  expect(writes().booked).toBe(1);
+  const calls = world.foundry.mcp.filter(record => record.tool === 'call_tool');
+  expect(calls).toHaveLength(2);
+  const finished = world.activity.filter(event => event.type === 'tool-call-finished' && event.toolName === 'calendar_create_events');
+  expect(finished.map(event => event.outcome)).toEqual(['error', 'error']);
+  const history = await world.app.inject({ method: 'GET', url: '/conversation/history', headers: { authorization: 'Bearer a.b.c' } });
+  expect(history.json().messages[0].toolCalls).toMatchObject([{ outcome: 'error' }, { outcome: 'error' }]);
+  for (const [index, call] of calls.entries()) {
+    expect(call.outcome.body).toMatchObject({
+      outcome: 'error', result: { status: 'partial', outcomeUnknown: true, ...(index ? { replayed: true } : {}),
+        items: [{ status: 'unverified' }, { status: 'not_attempted' }] },
+    });
+    expect(world.store.toolCalls[index]?.result).toMatchObject({ redacted: true });
+    expect(world.store.toolCalls[index]?.result).not.toHaveProperty('items');
+  }
+}, 45000);
+
+it('keeps a confirmed first event and a refused second event out of the unknown category', async () => {
+  const { world, writes } = await setup(false, [...batch, ...batch], 'reject-second');
+  world.foundry.release('after-write');
+  await world.chat.turn('Book training at three and dinner at six.');
+  expect(writes().booked).toBe(1);
+  const calls = world.foundry.mcp.filter(record => record.tool === 'call_tool');
+  expect(calls).toHaveLength(2);
+  for (const call of calls) {
+    expect(call.outcome.body).toMatchObject({
+      outcome: 'error', confirmation: '1 of 2 calendar events confirmed. 1 failed.',
+      result: { status: 'partial', items: [{ status: 'completed' }, { status: 'failed' }] },
+    });
+    expect(call.outcome.body?.result).not.toHaveProperty('outcomeUnknown');
+  }
+  const finished = world.activity.filter(event => event.type === 'tool-call-finished' && event.toolName === 'calendar_create_events');
+  expect(finished).toHaveLength(2);
+  for (const event of finished) {
+    expect(event.outcome).toBe('error');
+    expect(event).not.toHaveProperty('outcomeUnknown');
+  }
+}, 45000);
+
 it('loses the provider acknowledgements after both writes and does not repeat either reworded action', async () => {
   const retryMail = { mcp: { tool: 'call_tool' as const, args: { name: 'mail_send',
     arguments: { to: ['anna@example.com'], subject: 'Meeting', body: 'Tomorrow does not work.' } } } };
   const retryBooking = { mcp: { tool: 'call_tool' as const, args: { name: 'calendar_create_event',
     arguments: { subject: 'Dental appointment', startDateTime: '2026-11-24T14:00:00Z', endDateTime: '2026-11-24T15:00:00Z' } } } };
-  const { world, writes } = await setup(false, [...send, ...book, retryMail, retryBooking], true);
+  const { world, writes } = await setup(false, [...send, ...book, retryMail, retryBooking], 'lost');
   world.foundry.release('after-write');
   await world.chat.turn(text);
   expect(writes()).toEqual({ sent: 1, booked: 1 });
   const calls = world.foundry.mcp.filter(record => record.tool === 'call_tool');
   expect(calls).toHaveLength(4);
   for (const call of calls.slice(2)) expect(call.outcome.body).toMatchObject({
-    result: { status: 'unverified', replayed: true },
+    outcome: 'error', result: { status: 'unverified', outcomeUnknown: true, replayed: true },
   });
 }, 45000);
 

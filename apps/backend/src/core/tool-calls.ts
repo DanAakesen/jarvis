@@ -463,7 +463,9 @@ export function confirmToolCall(
   const failed = result as { failure?: unknown; error?: unknown; outcomeUnknown?: unknown } | null;
   const failure = failed?.failure ?? failed?.error;
   if (typeof failure !== 'string') return "Not done. It didn't work, and no reason came back.";
-  return failed?.outcomeUnknown === true ? failure : `Not done. ${failure}`;
+  // The batch's own count distinguishes confirmed, failed, unverified and untouched items.
+  return failed?.outcomeUnknown === true || (tool === 'calendar_create_events' && (result as { status?: unknown })?.status === 'partial')
+    ? failure : `Not done. ${failure}`;
 }
 
 export type ToolFailureClass = 'stopped' | 'timeout' | 'dropped' | 'not_sent' | 'unexpected';

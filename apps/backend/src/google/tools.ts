@@ -1213,7 +1213,7 @@ export function createGoogleModule(
   catch { throw new TypeError('Google Calendar time zone is invalid'); }
   const cloud = iCloud ?? new ICloudCalendar(undefined, timeZone, now);
   const wakeWrites = calendarWakeWrites(settingsStore);
-  const once = googleWriteLedger(settingsStore);
+  const { once, beginBatch } = googleWriteLedger(settingsStore);
   const mirrorSettingsFor = (request: FastifyRequest) => readWorkMirrorSettingsSafe(
     settingsStore ?? request.server?.settingsStore,
     (error) => request.log?.warn?.(safeErrorFields(error), 'calendar.work_mirror_settings_read_failed'),
@@ -1903,13 +1903,20 @@ export function createGoogleModule(
             let optedOutCount = 0;
             let written = 0;
             let earlier = 0;
-            let stopped = false;
+            const writes = events.map(event => eventWrite(source, event));
+            const batch = await beginBatch(writes, request.log);
             const createdNativeEvents: StagedCalendarEntry[] = [];
             for (const [index, event] of events.entries()) {
               const item = items[index]!;
+              if (batch.replay) {
+                item.status = batch.replay[index]!;
+                if (item.status === 'completed') item.detail = 'This event was already added for this request.';
+                if (item.status === 'unverified') item.detail = unknownEvent.detail;
+                if (item.status === 'failed') item.detail = 'Google did not create this event.';
+                continue;
+              }
               if (signal.aborted) {
                 item.detail = 'Execution was cancelled before this event was attempted.';
-                stopped = true;
                 break;
               }
               try {
@@ -1931,9 +1938,8 @@ export function createGoogleModule(
                 const sendUpdates = shouldMirror ? 'all' : isPiWake(request) ? 'none' : undefined;
                 let created: Record<string, unknown> = {};
                 const write = await once({
-                  ...eventWrite(source, event),
-                  together: events.filter((other) => other.window.start.getTime() === event.window.start.getTime())
-                    .map((other) => eventWrite(source, other).content),
+                  ...writes[index]!,
+                  together: writes.filter(other => other.effect === writes[index]!.effect).map(other => other.content),
                 }, async () => {
                   created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
                     method: 'POST', signal, body: writeBody,
@@ -1950,7 +1956,7 @@ export function createGoogleModule(
                 if (write.kind === 'conflict') {
                   item.status = write.completed ? 'not_attempted' : 'unverified';
                   item.detail = eventConflict(write);
-                  continue;
+                  break;
                 }
                 if (write.kind === 'earlier') earlier += 1;
                 else written += 1;
@@ -1958,8 +1964,6 @@ export function createGoogleModule(
                 if (saved.status !== 'completed') {
                   item.status = 'unverified';
                   item.detail = String(saved.detail);
-                  if (write.kind === 'earlier') continue;
-                  stopped = true;
                   break;
                 }
                 if (saved.workCalendarMirrored === true) mirroredCount += 1;
@@ -1972,7 +1976,6 @@ export function createGoogleModule(
                   ? 'This event was already added for this request.'
                   : 'The event was created in Google Calendar.';
               } catch (error) {
-                stopped = true;
                 if (error instanceof GoogleWriteNotRecorded) {
                   item.status = 'failed';
                   item.detail = error.message;
@@ -1991,15 +1994,25 @@ export function createGoogleModule(
                 break;
               }
             }
-            const completed = items.filter((item) => item.status === 'completed').length;
+            await batch.finish?.(items);
+            const completed = items.filter(item => item.status === 'completed').length;
+            const unknown = items.filter(item => item.status === 'unverified').length;
+            const skipped = items.filter(item => item.status === 'not_attempted').length;
+            const failed = items.length - completed - unknown - skipped;
+            const complete = completed === items.length;
+            const detail = complete ? `${completed} of ${items.length} calendar events were created. The requested events are complete.`
+              : [`${completed} of ${items.length} calendar events confirmed.`, unknown && `${unknown} unverified.`,
+                failed && `${failed} failed.`, skipped && `${skipped} not attempted.`,
+                unknown && 'Check Google Calendar before retrying.'].filter(Boolean).join(' ');
             stageNativeCalendarEntries(createdNativeEvents, 'Calendar events created');
             return {
-              status: completed === events.length ? 'completed' : 'partial',
-              detail: `${completed} of ${events.length} calendar events were created. ${completed === events.length ? 'The requested events are complete.' : stopped ? 'The batch stopped; no automatic retry will run. Verify unverified events before trying again.' : 'Check the calendar before trying again.'}`,
+              status: complete ? 'completed' : 'partial',
+              detail,
+              ...(!complete ? { error: detail, ...(unknown ? { outcomeUnknown: true } : {}) } : {}),
               items,
-              ...(earlier > 0 && written === 0 ? { replayed: true } : {}),
-              ...(mirroredCount > 0 ? { workCalendarMirrored: true } : {}),
-              ...(optedOutCount > 0 ? { workCalendarOptedOut: true } : {}),
+              ...(batch.replay || (earlier > 0 && written === 0) ? { replayed: true } : {}),
+              ...(mirroredCount > 0 || batch.mirrored ? { workCalendarMirrored: true } : {}),
+              ...(optedOutCount > 0 || batch.optedOut ? { workCalendarOptedOut: true } : {}),
             };
           },
         });

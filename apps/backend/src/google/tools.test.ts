@@ -938,7 +938,7 @@ describe('repeating a write', () => {
       outcome: 'ok',
       result: {
         status: 'partial',
-        detail: '0 of 2 calendar events were created. The batch stopped; no automatic retry will run. Verify unverified events before trying again.',
+        detail: '0 of 2 calendar events confirmed. 1 failed. 1 not attempted.',
         items: [{ status: 'failed' }, { status: 'not_attempted' }],
       },
     });
@@ -1143,15 +1143,72 @@ describe('repeating a write', () => {
     expect(writes(calls)).toEqual([expect.objectContaining({ body: expect.objectContaining({ summary: 'School pickup' }) })]);
   });
 
-  it('completes an interrupted batch without repeating an event whose outcome is unknown', async () => {
+  it('keeps the rest of an interrupted batch untouched after a restart, even in reverse order', async () => {
     const store = sqlStore();
     await tools({ fail: (item) => item.method === 'POST' ? new GoogleApiError('uncertain', 500) : undefined }, store)
       .call('calendar_create_events', batch);
     const { call, calls } = tools({}, store);
     expect(await call('calendar_create_events', batch)).toMatchObject({
-      result: { status: 'partial', items: [{ status: 'unverified' }, { status: 'completed' }] },
+      result: { status: 'partial', outcomeUnknown: true, replayed: true, items: [{ status: 'unverified' }, { status: 'not_attempted' }] },
     });
-    expect(writes(calls)).toEqual([expect.objectContaining({ body: expect.objectContaining({ summary: 'Dinner with Lars' }) })]);
+    expect(await call('calendar_create_events', { events: [...batch.events].reverse() })).toMatchObject({
+      result: { status: 'partial', outcomeUnknown: true, items: [{ status: 'not_attempted' }, { status: 'unverified' }] },
+    });
+    const [unknown, untouched] = batch.events;
+    const rewritten = { ...unknown, subject: 'Train journey' };
+    expect(await call('calendar_create_events', { events: [untouched, rewritten, unknown] })).toMatchObject({
+      result: { status: 'partial', outcomeUnknown: true, items: [
+        { status: 'not_attempted' }, { status: 'not_attempted' }, { status: 'unverified' },
+      ] },
+    });
+    expect(writes(calls)).toHaveLength(0);
+    expect(await call('calendar_create_events', batch, nextMessage)).toMatchObject({ result: { status: 'completed' } });
+    expect(writes(calls)).toHaveLength(2);
+  });
+
+  it('never treats an unresolved claim as permission to add a rewritten event at the same time', async () => {
+    const store = sqlStore();
+    const lost = tools({ fail: item => item.method === 'POST' ? new GoogleApiError('uncertain') : undefined }, store);
+    await lost.call('calendar_create_event', create);
+    const changed = { ...create, subject: 'Dental appointment' };
+    const { call, calls } = tools({}, store);
+    for (const events of [[create, changed], [changed, create]]) {
+      const replay = await call('calendar_create_events', { events });
+      expect(replay.result).toMatchObject({ outcomeUnknown: true, items: events.map(event =>
+        ({ status: event === create ? 'unverified' : 'not_attempted' })) });
+    }
+    expect(writes(calls)).toHaveLength(0);
+    expect(await call('calendar_create_events', { events: [create, changed] }, nextMessage))
+      .toMatchObject({ result: { status: 'completed' } });
+    expect(writes(calls)).toHaveLength(2);
+  });
+
+  it('keeps a confirmed first item and a definite rejection distinct across a batch restart', async () => {
+    const store = sqlStore();
+    const first = tools({ fail: (item, nth) => item.method === 'POST' && nth === 2 ? throttled() : undefined }, store);
+    await first.call('calendar_create_events', batch);
+    const { call, calls } = tools({}, store);
+    const replay = await call('calendar_create_events', batch);
+    expect(replay.result).toMatchObject({ status: 'partial', replayed: true, items: [{ status: 'completed' }, { status: 'failed' }] });
+    expect(replay.result).not.toHaveProperty('outcomeUnknown');
+    expect(writes(calls)).toHaveLength(0);
+  });
+
+  it('lets only one replica begin a batch even if the second reverses the requested order', async () => {
+    const values = new Map<string, string>();
+    const store = sqlStore(() => false, values);
+    const first = tools({}, store);
+    const second = tools({}, store);
+    const outcomes = await Promise.all([
+      first.call('calendar_create_events', batch),
+      second.call('calendar_create_events', { events: [...batch.events].reverse() }),
+    ]);
+    expect([writes(first.calls).length, writes(second.calls).length].sort()).toEqual([0, 2]);
+    expect(outcomes.filter(item => (item.result as Json).replayed)).toHaveLength(1);
+    const [key, value] = [...values].find(([name]) => name.startsWith('google.batch.'))!;
+    expect(key).toMatch(/^google\.batch\.[a-f0-9]{64}$/u);
+    expect(Object.keys(JSON.parse(value))).toEqual([expect.stringMatching(/^[a-f0-9]{64}$/u), expect.stringMatching(/^[a-f0-9]{64}$/u)]);
+    expect(Object.values(JSON.parse(value))).toEqual(['completed', 'completed']);
   });
 });
 

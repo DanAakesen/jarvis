@@ -54,6 +54,8 @@ export class GoogleWriteNotRecorded extends ToolFailure {
 }
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+const keyOf = (write: GoogleWrite) => `google.write.${digest(JSON.stringify([write.messageId, write.effect]))}`;
+type BatchStatus = 'completed' | 'unverified' | 'failed' | 'not_attempted';
 
 /**
  * One SQL row per message and effect, claimed before Google is called. A claim without a result stays after a crash,
@@ -78,7 +80,7 @@ export function googleWriteLedger(store?: SettingsStore) {
       const clean = entries.map(compact);
       const next = change(clean);
       const value = JSON.stringify(next.entries ?? clean);
-      if (value === raw) return next.value;
+      if (value === raw || (!next.entries && raw === undefined)) return next.value;
       // Cleaning a legacy label is best effort. If that CAS fails, the evidence we just read
       // still answers the replay. Only a successful claim can authorize a new write.
       if (!next.entries) {
@@ -104,13 +106,65 @@ export function googleWriteLedger(store?: SettingsStore) {
   // another grant, an interrupted write or a replay after restart cannot establish that ordering.
   const completed = new WeakMap<object, Map<string, string>>();
 
-  return function once(
+  // Claim the batch before its first item. Per-event claims still protect single creates, changed
+  // batches and older rows. A replay only reads evidence, even when the caller reordered the items.
+  async function beginBatch(writes: readonly GoogleWrite[], log?: FastifyBaseLogger) {
+    const ids = writes.map(write => digest(write.content));
+    const key = `google.batch.${digest(JSON.stringify([writes[0]!.messageId, [...ids].sort()]))}`;
+    try {
+      const current = await read(key);
+      const empty = current === undefined || current === '[]';
+      const claim = empty ? await swap(key, current, '{}') : { ok: false, current };
+      const prior: Record<string, BatchStatus> = claim.ok ? {} : JSON.parse(claim.current ?? '{}');
+      // Check every target first. Otherwise a rewritten or reordered batch could post a later
+      // item before discovering an earlier unresolved write. The claim in once() closes races.
+      const targets = new Map<string, Promise<Entry[]>>();
+      for (const write of writes) {
+        const target = keyOf(write);
+        if (!targets.has(target)) targets.set(target, update(target, entries => ({ value: entries })));
+      }
+      const rows = await Promise.all(writes.map(write => targets.get(keyOf(write))!));
+      const evidence = rows.map((entries, index) => entries.find(entry => entry.content === ids[index]));
+      const statuses = rows.map((entries, index): BatchStatus => {
+        const id = ids[index]!;
+        const exact = evidence[index];
+        if (exact) return exact.result ? 'completed' : 'unverified';
+        if (entries.some(entry => !entry.result && !ids.includes(entry.content))) return 'unverified';
+        if (prior[id] === 'unverified' || prior[id] === 'completed') return 'unverified';
+        if (prior[id] === 'failed') return 'failed';
+        return 'not_attempted';
+      });
+      if (!claim.ok || statuses.includes('unverified')) {
+        // A competing worker may have claimed the batch but not reached its first item.
+        if (!claim.ok && !Object.keys(prior).length && !statuses.includes('unverified')) {
+          const pending = statuses.indexOf('not_attempted');
+          if (pending >= 0) statuses[pending] = 'unverified';
+        }
+        return {
+          replay: statuses,
+          mirrored: evidence.some(entry => entry?.result?.workCalendarMirrored === true),
+          optedOut: evidence.some(entry => entry?.result?.workCalendarOptedOut === true),
+        };
+      }
+      return { finish: async (items: readonly { status: string }[]) => {
+        const retryable = items.every(item => item.status === 'failed' || item.status === 'not_attempted');
+        const value = retryable ? '[]' : JSON.stringify(Object.fromEntries(items.map((item, index) => [ids[index], item.status])));
+        // A lost settlement leaves the batch claimed. Never resume its tail automatically.
+        await swap(key, '{}', value).catch(error => log?.warn?.(safeErrorFields(error), 'google.batch_record_failed'));
+      } };
+    } catch (error) {
+      log?.warn?.(safeErrorFields(error), 'google.batch_record_failed');
+      throw new GoogleWriteNotRecorded();
+    }
+  }
+
+  function once(
     write: GoogleWrite,
     perform: () => Promise<Record<string, unknown>>,
     signal: AbortSignal,
     log?: FastifyBaseLogger,
   ): Promise<GoogleWriteOutcome> {
-    const key = `google.write.${digest(JSON.stringify([write.messageId, write.effect]))}`;
+    const key = keyOf(write);
     const content = digest(write.content);
     const together = new Set([write.content, ...write.together ?? []].map(digest));
     const subject = digest(write.subject.normalize('NFC').trim().toLowerCase());
@@ -122,8 +176,8 @@ export function googleWriteLedger(store?: SettingsStore) {
         claimed = await update<GoogleWriteOutcome | undefined>(key, (entries) => {
           const same = entries.find((entry) => entry.content === content);
           if (same) return { value: { kind: 'earlier', ...(same.result ? { result: same.result } : {}) } };
-          const conflicts = entries.filter(entry => !together.has(entry.content) &&
-            (!entry.result || !prior.has(entry.content) || prior.get(entry.content) === subject));
+          const conflicts = entries.filter(entry => !entry.result || (!together.has(entry.content) &&
+            (!prior.has(entry.content) || prior.get(entry.content) === subject)));
           if (conflicts.length) return { value: { kind: 'conflict', completed: conflicts.every(entry => !!entry.result) } };
           return { entries: [...entries, { content }], value: undefined };
         });
@@ -155,5 +209,6 @@ export function googleWriteLedger(store?: SettingsStore) {
       }
       return { kind: 'written', result };
     });
-  };
+  }
+  return { once, beginBatch };
 }
