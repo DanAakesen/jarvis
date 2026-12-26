@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-26 · Keep native reminders independent of the website ([#2853](https://github.com/DanAakesen/jarvis/pull/2853))
+
+The backend can start, schedule reminders, send Apple notifications and reopen a finding in Chat without a website origin. A configured website retains browser support. When push is off, the proactive route serves finding details and preserves the outreach revision. Website removal and native device acceptance remain separate.
+
 ### 2026-12-26 · Bind Windows clicks to the selected window ([#2842](https://github.com/DanAakesen/jarvis/pull/2842))
 
 Chat and Voice use a fresh image of the selected Windows application for native clicks. Input history carries across repeated calls so the next observation can verify the effect and avoid repeated input. Text, keyboard and browser actions retain their existing paths. Decision evaluates a follow-up write to a new document after prior input and the write stays bound to the exact quoted value. The backend and shared contracts passed CI and independent review against Windows 9d121c1fb. Device acceptance remains separate.
