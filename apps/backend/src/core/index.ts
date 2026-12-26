@@ -332,6 +332,9 @@ export const coreModule: BackendModule = {
           }
         }
 
+        // The turn can end in preHandler or while resolving the owner message or an earlier receipt.
+        const turnSignal = toolCancel.getStore();
+        if (turnSignal?.aborted) return reply.code(408).send({ error: 'Turn ended before dispatch' });
         const activityId = randomUUID();
         // The PI door says a call belongs to a spoken turn; only its in-process identity gets this far with a PI header.
         const source = voiceItemHeader !== undefined || (piHeader === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice') ? 'voice' : 'chat';
@@ -359,7 +362,7 @@ export const coreModule: BackendModule = {
         request.raw.once('aborted', abortOnRequest);
         reply.raw.once('close', abortOnClose);
         // Only screen controls follow turn cancellation once execution has started.
-        const cancel = movesOwnerScreen(tool) ? toolCancel.getStore() : undefined;
+        const cancel = movesOwnerScreen(tool) ? turnSignal : undefined;
         if (cancel?.aborted) controller.abort();
         else cancel?.addEventListener('abort', abortOnRequest, { once: true });
         const isVoiceTurn = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' && validMessageId;
@@ -386,6 +389,7 @@ export const coreModule: BackendModule = {
         let automaticVisual = false;
         let attachedVisual = false;
         let phoneVisual: PresentationOutcome | undefined;
+        let dispatched = false;
         try {
           const blockedRefusal = windowsActionsBlocked !== undefined
             ? windowsActionsBlockedToolRefusal(tool, request.body)
@@ -394,8 +398,16 @@ export const coreModule: BackendModule = {
             throw new ToolRefusal(blockedRefusal);
           }
           if (windowsOrigin?.mail) await verifySelection(request, windowsOrigin.mail, tool, controller.signal);
+          // Mail verification and phone confirmation can both yield. Check again in the callback that actually
+          // starts the tool. Once it starts, its own result decides what happened, even if Stop arrives.
+          const dispatch = async () => {
+            turnSignal?.throwIfAborted();
+            controller.signal.throwIfAborted();
+            dispatched = true;
+            return tool.execute(request.body, request, controller.signal);
+          };
           const execute = async () => phoneSessionId === undefined
-            ? tool.execute(request.body, request, controller.signal)
+            ? dispatch()
             : executePhoneTool({
               tool,
               sessionId: phoneSessionId,
@@ -403,7 +415,7 @@ export const coreModule: BackendModule = {
               store: app.phoneSessionStore,
               notifications: app.ownerInteractions,
               signal: controller.signal,
-              execute: () => tool.execute(request.body, request, controller.signal),
+              execute: dispatch,
             });
           const withNativeTurn = nativeTurnContext
             ? () => nativeResultTurn.run(nativeTurnContext, execute)
@@ -442,7 +454,10 @@ export const coreModule: BackendModule = {
             throw new Error('Tool result is not serializable or exceeds the size limit');
           }
         } catch (error) {
-          if (error instanceof ToolRefusal && !controller.signal.aborted) {
+          if (!dispatched && (turnSignal?.aborted || controller.signal.aborted)) {
+            outcome = 'refused';
+            result = { refused: 'Turn ended before dispatch' };
+          } else if (error instanceof ToolRefusal && !controller.signal.aborted) {
             outcome = 'refused';
             result = { refused: error.message, ...dispatchFieldsOf(error) };
           } else if (error instanceof ToolFailure && !controller.signal.aborted) {
