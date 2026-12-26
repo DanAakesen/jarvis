@@ -18,7 +18,7 @@ import { azureToolPrefix, githubToolPrefix, type RemoteMcpBridge } from './remot
 import { compactLargeSchema } from './compact-schema.js';
 import { asksToReadRepositoryFile, providersNamedBy, searchJarvisTools, shortenToolDescription } from './tool-search.js';
 import {
-  noteRequest, piTurnPattern, type PiActionRun, type PiBrainRun, type PiReplayCheck, type PiToolAnswer, type PiTurnGrant,
+  noteRequest, piTurnPattern, withGrantWorker, type PiActionRun, type PiBrainRun, type PiReplayCheck, type PiToolAnswer, type PiTurnGrant,
   type PiTurnRegistry, type PiTurnWriteOutcome,
 } from './turns.js';
 import type { PiSituationService } from './situation.js';
@@ -947,8 +947,9 @@ export function createPiMcpRoutes(options: {
       try {
         const asked = askedOf(tool, question);
         const identity = requestIdentity(ctx.mcpReq._meta);
-        door = { grant, asked, identity, replayCheck: grant ? noteRequest(grant, identity, asked) : undefined };
-        settled = await run(input, ctx, door);
+        const request = { grant, asked, identity, replayCheck: grant ? noteRequest(grant, identity, asked) : undefined };
+        door = request;
+        settled = await withGrantWorker(grant, () => run(input, ctx, request));
         if (grant) grant.requests.completed += 1;
         return settled.reply;
       } finally {

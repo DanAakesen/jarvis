@@ -1,3 +1,4 @@
+import { currentPiWorker, piWorker } from '../proactive/worker-context.js';
 import { randomBytes } from 'node:crypto';
 import { calendarDiscovery, type CalendarDiscovery } from '../proactive/sources/calendar-reader.js';
 import type { RemoteMcpStatus } from './remote-mcp.js';
@@ -285,6 +286,15 @@ export function noteRequest(grant: PiTurnGrant, identity: string | undefined, as
   return grant.identities.reused ? 'id_reused' : 'on';
 }
 
+// Hosted MCP arrives on a different async chain. Keep the originating authority off the
+// serializable grant and bind every await (including a retry) to that same worker.
+const wakeWorkers = new WeakMap<PiTurnGrant, NonNullable<ReturnType<typeof currentPiWorker>>>();
+
+export function withGrantWorker<T>(grant: PiTurnGrant | undefined, dispatch: () => T): T {
+  const worker = grant && wakeWorkers.get(grant);
+  return worker ? piWorker.run(worker, dispatch) : piWorker.exit(dispatch);
+}
+
 export function createPiTurnRegistry(): PiTurnRegistry {
   const grants = new Map<string, PiTurnGrant>();
   return {
@@ -298,6 +308,11 @@ export function createPiTurnRegistry(): PiTurnRegistry {
         actions: { count: 0 }, actionRuns: [], remoteTools: new Map(), identities: { asked: new Map(), reused: false },
         pushes: { count: 0 }, requests: { count: 0, completed: 0 },
       };
+      const worker = input.brain && currentPiWorker();
+      if (worker) {
+        if (worker.owner.toLowerCase() !== grant.ownerObjectId.toLowerCase()) throw new Error('PI worker owner mismatch');
+        wakeWorkers.set(grant, worker);
+      }
       grants.set(turn, grant);
       return grant;
     },

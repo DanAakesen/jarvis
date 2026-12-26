@@ -1,9 +1,33 @@
 import { describe, expect, it } from 'vitest';
-import { createPiTurnRegistry, noteRequest } from './turns.js';
+import { currentPiWorker, piWorker } from '../proactive/worker-context.js';
+import { createPiTurnRegistry, noteRequest, withGrantWorker } from './turns.js';
 
 const owner = '11111111-1111-4111-8111-111111111111';
 
 describe('PI turn authority', () => {
+  it('restores only the server-side wake owner across callbacks and retries, never the caller or successor', async () => {
+    const registry = createPiTurnRegistry();
+    const controller = new AbortController();
+    const worker = { owner, token: 'private-original', signal: controller.signal, current: () => true };
+    const input = { ownerObjectId: owner, sessionId: '7', messageId: '42', signal: new AbortController().signal };
+    const brain = { runId: 'wake', sent: [], wrote: [], looked: [] };
+    const grant = piWorker.run(worker, () => registry.open({ ...input, brain }));
+    expect(JSON.stringify(grant)).not.toContain(worker.token);
+    expect(() => piWorker.run(worker, () => registry.open({ ...input, ownerObjectId: 'other', brain }))).toThrow('owner mismatch');
+    const interactive = registry.open(input);
+    await piWorker.run({ ...worker, token: 'successor', signal: new AbortController().signal }, async () => {
+      await withGrantWorker(registry.resolve(grant.turn), async () => {
+        expect(currentPiWorker()).toBe(worker);
+        await Promise.resolve();
+        expect(currentPiWorker()).toBe(worker);
+      });
+      expect(withGrantWorker(interactive, currentPiWorker)).toBeUndefined();
+      controller.abort();
+      expect(() => withGrantWorker(grant, currentPiWorker)).toThrow();
+      expect(currentPiWorker()?.token).toBe('successor');
+    });
+  });
+
   it('resolves only a live, well-formed reference and ends with the turn', () => {
     const registry = createPiTurnRegistry();
     const grant = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '42', signal: new AbortController().signal });
