@@ -17,7 +17,7 @@ class PartlyChangedSeries extends CalendarError {
   constructor(readonly keepOriginalToken?: string) {
     super(503, keepOriginalToken
       ? 'The replacement is missing. Check Apple Calendar before choosing to keep the unchanged original.'
-      : 'The series may be partly changed. Retry the same edit or check Apple Calendar.');
+      : 'The series may be partly changed. Check this and later dates in Apple Calendar before retrying the same edit.');
   }
 }
 
@@ -429,16 +429,18 @@ export class ICloudCalendar implements CalendarProvider {
       // a deletion in Apple Calendar. Never recreate it on a guess.
       if (guard.resuming) throw new PartlyChangedSeries(guard.offerRecovery());
       await guard.reserve();
-      await guard.verify();
+      await guard.dispatch();
       let failed: unknown;
       try { await client.write(next.url, next.text, undefined, signal); }
       catch (error) {
-        if (error instanceof CalendarError && [401, 403].includes(error.appleStatus ?? 0)) { guard.absent(); throw error; }
+        if (error instanceof CalendarError && [401, 403].includes(error.appleStatus ?? 0)) { guard.denied(); throw error; }
         failed = error;
       }
       copy = await this.readReplacement(client, next.url, AbortSignal.timeout(4000));
       if (!copy) {
-        if (failed instanceof CalendarError && failed.appleStatus) { guard.absent(); throw failed; }
+        // A 5xx and an immediate 404 can precede a late commit. Preserve the
+        // original provider error and the dispatched reservation in that case.
+        if (failed instanceof CalendarError && failed.appleStatus) throw failed;
         throw new PartlyChangedSeries();
       }
       if (contents(copy.text) !== contents(next.text) && !(failed instanceof CalendarError && failed.status === 409)) {
@@ -448,8 +450,7 @@ export class ICloudCalendar implements CalendarProvider {
     if (contents(copy.text) !== contents(next.text)) {
       throw new CalendarError(409, 'The following events differ. Check the series in Apple Calendar.');
     }
-    await guard.reserve();
-    await guard.verify();
+    await guard.dispatch();
     // Even an acknowledged PUT says nothing about a native client's concurrent edit
     // to the other resource. Confirm both halves before releasing the reservation.
     await client.write(old.url, old.text, old.tag, signal).catch(() => undefined);

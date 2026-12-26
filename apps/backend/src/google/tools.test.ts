@@ -4385,9 +4385,11 @@ describe('iCloud in the owner Calendar API', () => {
       ['holiday', hold('holiday', 'DTSTART;VALUE=DATE:20260329\nDTEND;VALUE=DATE:20260331')],
     ]);
     const state = { stored: undefined as Account | undefined, password: pair.appPassword, missingStatus: 404,
-      beforeCreate: undefined as undefined | ((text: string) => Promise<void>),
+      beforeCreate: undefined as undefined | ((text: string, name: string) => Promise<void | Response>),
+      legacyClaim: false,
+      beforeCompare: undefined as undefined | (() => Promise<void>),
       beforeUpdate: undefined as undefined | (() => Promise<void>),
-      afterReservation: undefined as undefined | (() => Promise<void>),
+      afterReservation: undefined as undefined | ((phase?: string) => Promise<void>),
       normalize: undefined as undefined | ((text: string) => string),
       down: false, slow: false, race: false, discoveryDelay: 0, discoveries: 0, elapsed: 0,
       fault: undefined as undefined | ((method: string, name: string) => 'refused' | 'lost' | undefined) };
@@ -4455,7 +4457,10 @@ describe('iCloud in the owner Calendar API', () => {
       }
       // Check and commit atomically like a conditional PUT, even with multiple clients.
       const text = await request.text();
-      if (request.headers.has('if-none-match')) await state.beforeCreate?.(text);
+      if (request.headers.has('if-none-match')) {
+        const response = await state.beforeCreate?.(text, name);
+        if (response) return response;
+      }
       if (request.headers.has('if-match')) await state.beforeUpdate?.();
       writes.push(request.method);
       if (state.race || (files.has(name) ? request.headers.get('if-match') !== etagOf(name) : request.headers.get('if-none-match') !== '*')) {
@@ -4472,11 +4477,15 @@ describe('iCloud in the owner Calendar API', () => {
     const worker = () => new ICloudCalendar(store ?? { read: async () => state.stored }, 'Europe/Copenhagen', clock, server, {
       readInternal: async key => claims.get(key),
       async compareAndWriteInternal(key, expected, value) {
+        await state.beforeCompare?.();
+        if (state.legacyClaim && value.includes('"recovery":')) {
+          value = JSON.stringify(JSON.parse(value), (key, field) => key === 'phase' ? undefined : field);
+        }
         // Same binary key alphabet and length as dbo.settings in 0001_core_tables.sql.
         if (!/^[a-z][-a-z0-9._]{0,127}$/u.test(key)) throw Error('CK_settings_key');
         if (claims.get(key) !== expected) return { ok: false, current: claims.get(key) };
         claims.set(key, value);
-        if (value.includes('"pending":true')) await state.afterReservation?.();
+        if (state.afterReservation && value.includes('"pending":true')) await state.afterReservation(JSON.parse(value)[0]?.phase);
         return { ok: true };
       },
     });
@@ -5300,6 +5309,114 @@ describe('iCloud in the owner Calendar API', () => {
     expect(fx.writes).toEqual(['PUT']);
   });
 
+  it.for(['disconnect', 'timeout', 'server error'])(
+    'keeps a delayed replacement fenced until provider confirmation after %s', async (failure, { onTestFinished }) => {
+      const fx = fixture();
+      onTestFinished(() => fx.app.close());
+      fx.files.set('swim', swim);
+      const page = await open(fx);
+      const date = await page.row('2026-04-06T15:00:00.000Z');
+      const payload = { calendarId: page.family.id, subject: 'Club', allDay: false, start: date.start!, end: date.end!, scope: 'following' as const };
+      const headers = { ...owner, 'if-match': date.etag! };
+      const url = base + '/' + date.id;
+      const send = () => fx.app.inject({ method: 'PATCH', url, headers, payload });
+      const late: Array<() => void> = [];
+      fx.state.beforeCreate = async (text, name) => {
+        late.push(() => fx.change(name, text));
+        if (failure === 'server error') return new Response(null, { status: 500 });
+        if (failure === 'timeout') throw new DOMException('timeout', 'TimeoutError');
+        throw Error('connection reset after dispatch');
+      };
+      const first = await send();
+      expect(first.statusCode).toBe(503);
+      expect(first.json().keepOriginalToken).toBeUndefined();
+      fx.state.elapsed += 86400000;
+      const retry = await send();
+      const resolution = await fx.app.inject({ method: 'POST', url: url + '/keep-original',
+        headers: { ...headers, 'x-jarvis-recovery': retry.json().keepOriginalToken ?? '0'.repeat(32) }, payload });
+      expect.soft(resolution.statusCode).toBe(409);
+      expect.soft(retry.json().keepOriginalToken).toBeUndefined();
+      expect.soft(retry.json().code).toBe('series_partly_changed');
+      expect.soft(late).toHaveLength(1);
+      expect.soft((await page.save(date.id!, { location: 'Pool' })).statusCode).toBe(409);
+      expect(fx.files.get('swim')).toBe(swim);
+      late[0]!();
+      expect(await page.list()).toHaveLength(8);
+      await fx.worker().write(page.family.id, date.id!, payload, date.etag, true, true);
+      expect((await send()).statusCode).toBe(204);
+      expect(await page.list()).toHaveLength(5);
+      expect(fx.writes).toEqual(['PUT']);
+      expect(page.added()).toHaveLength(1);
+    });
+
+  it('checks the fence after persisting dispatch and before sending the replacement', async ({ onTestFinished }) => {
+    const fx = fixture();
+    onTestFinished(() => fx.app.close());
+    fx.files.set('swim', swim);
+    const page = await open(fx);
+    const date = await page.row('2026-04-06T15:00:00.000Z');
+    const send = await page.prepare(date.id!, { scope: 'following', subject: 'Club' });
+    const pause = Promise.withResolvers<void>(), wake = Promise.withResolvers<void>();
+    fx.state.afterReservation = async phase => {
+      if (phase !== 'dispatched') return;
+      fx.state.afterReservation = undefined;
+      pause.resolve();
+      await wake.promise;
+    };
+    const pending = send().then(response => response.statusCode);
+    await pause.promise;
+    try {
+      fx.state.elapsed += 86400000;
+      const retry = await send();
+      expect(retry.statusCode).toBe(503);
+      expect(retry.json()).not.toHaveProperty('keepOriginalToken');
+      expect(retry.json().error).toContain('Apple Calendar');
+    } finally { wake.resolve(); }
+    expect(await pending).toBe(409);
+    expect(fx.writes).toEqual([]);
+    expect((await page.save(date.id!, { location: 'Pool' })).statusCode).toBe(409);
+  });
+
+  it('rejects a stale retry paused before CAS and remembers the owner choice across restarts', async ({ onTestFinished }) => {
+    const fx = fixture();
+    onTestFinished(() => fx.app.close());
+    fx.files.set('swim', swim);
+    const page = await open(fx);
+    const date = await page.row('2026-04-06T15:00:00.000Z');
+    const payload = { calendarId: page.family.id, subject: 'Club', allDay: false, start: date.start!, end: date.end!, scope: 'following' as const };
+    const attempt = () => fx.worker().write(page.family.id, date.id!, payload, date.etag, true, true);
+    const headers = { ...owner, 'if-match': date.etag! };
+    const url = base + '/' + date.id;
+    const send = () => fx.app.inject({ method: 'PATCH', url, headers, payload });
+    const pause = Promise.withResolvers<void>(), wake = Promise.withResolvers<void>();
+    fx.state.afterReservation = () => { fx.state.afterReservation = undefined; pause.resolve(); return wake.promise; };
+    const original = attempt().catch((error: unknown) => error);
+    await pause.promise;
+    fx.state.elapsed += 86400000;
+    const token = (await send()).json().keepOriginalToken;
+    expect(token).toBeTruthy();
+    const seen = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    fx.state.beforeCompare = async () => { fx.state.beforeCompare = undefined; seen.resolve(); await release.promise; };
+    const stale = attempt().catch((error: unknown) => error);
+    await seen.promise;
+    try {
+      const kept = await fx.app.inject({ method: 'POST', url: url + '/keep-original',
+        headers: { ...headers, 'x-jarvis-recovery': token }, payload });
+      expect(kept.json()).toEqual({ resolution: 'original_kept' });
+    } finally { release.resolve(); wake.resolve(); }
+    expect(await original).toMatchObject({ status: 409 });
+    expect.soft(await stale).toMatchObject({ status: 409 });
+    expect.soft(fx.writes).toEqual([]);
+    fx.state.elapsed += 86400000;
+    await expect(attempt()).rejects.toMatchObject({ status: 409 });
+    expect((await send()).statusCode).toBe(409);
+    expect(fx.writes).toEqual([]);
+    expect(await page.dates()).toEqual(swimDates);
+    expect((await page.save(date.id!, { ...payload, subject: 'New plan' })).statusCode).toBe(204);
+    expect(await page.list()).toHaveLength(5);
+    expect(fx.writes).toEqual(['PUT', 'PUT']);
+  });
+
   it('fences a worker suspended after reservation and lets the owner keep the unchanged original after a day', async ({ onTestFinished }) => {
     const fx = fixture();
     onTestFinished(() => fx.app.close());
@@ -5347,23 +5464,130 @@ describe('iCloud in the owner Calendar API', () => {
     expect(page.added()).toHaveLength(0);
   });
 
+  it('does not let an empty-to-empty CAS race resurrect an edit even after unrelated work', async ({ onTestFinished }) => {
+    const fx = fixture();
+    onTestFinished(() => fx.app.close());
+    fx.files.set('swim', swim);
+    const page = await open(fx);
+    const date = await page.row('2026-04-06T15:00:00.000Z');
+    const payload = { calendarId: page.family.id, subject: 'Club', allDay: false, start: date.start!, end: date.end!, scope: 'following' as const };
+    const headers = { ...owner, 'if-match': date.etag! };
+    const url = base + '/' + date.id;
+    const send = () => fx.app.inject({ method: 'PATCH', url, headers, payload });
+    const pause = Promise.withResolvers<void>(), wake = Promise.withResolvers<void>();
+    fx.state.beforeCompare = async () => { fx.state.beforeCompare = undefined; pause.resolve(); await wake.promise; };
+    const stale = fx.worker().write(page.family.id, date.id!, payload, date.etag, true, true).catch((error: unknown) => error);
+    await pause.promise;
+    try {
+      fx.state.afterReservation = async () => { fx.state.afterReservation = undefined; throw Error('SQL reply lost before dispatch'); };
+      expect((await send()).statusCode).toBe(503);
+      const token = (await send()).json().keepOriginalToken;
+      expect(token).toBeTruthy();
+      const kept = await fx.app.inject({ method: 'POST', url: url + '/keep-original',
+        headers: { ...headers, 'x-jarvis-recovery': token }, payload });
+      expect(kept.statusCode).toBe(200);
+      const other = 'icloud_' + page.family.id.slice(7) + '__holiday';
+      expect((await page.save(other, { subject: 'Day off' })).statusCode).toBe(204);
+    } finally { wake.resolve(); }
+    expect(await stale).toMatchObject({ status: 409 });
+    expect((await send()).statusCode).toBe(409);
+    expect(fx.writes).toEqual(['PUT']);
+    expect(fx.files.get('swim')).toBe(swim);
+    // The owner can submit the same fields against a later original revision.
+    fx.change('swim', swim.replace('LOCATION:Hall', 'LOCATION:Annex'));
+    expect((await page.save(date.id!, payload)).statusCode).toBe(204);
+    expect(fx.writes).toEqual(['PUT', 'PUT', 'PUT']);
+  });
+
+  it('never offers recovery after a dispatched split loses its verified replacement', async ({ onTestFinished }) => {
+    const fx = fixture();
+    onTestFinished(() => fx.app.close());
+    fx.files.set('swim', swim);
+    const page = await open(fx);
+    const date = await page.row('2026-04-06T15:00:00.000Z');
+    const send = await page.prepare(date.id!, { scope: 'following', subject: 'Club' });
+    fx.state.fault = (method, name) => method === 'PUT' && name === 'swim' ? 'refused' : undefined;
+    expect((await send()).statusCode).toBe(503);
+    fx.state.fault = undefined;
+    const copy = page.added()[0]!;
+    const saved = fx.files.get(copy)!;
+    fx.files.delete(copy);
+    fx.state.elapsed += 86400000;
+    const missing = await send();
+    expect(missing.json().code).toBe('series_partly_changed');
+    expect(missing.json()).not.toHaveProperty('keepOriginalToken');
+    expect((await page.save(date.id!, { location: 'Pool' })).statusCode).toBe(409);
+    expect(fx.writes).toEqual(['PUT']);
+    fx.change(copy, saved);
+    expect((await send()).statusCode).toBe(204);
+    expect(await page.list()).toHaveLength(5);
+    expect(fx.writes).toEqual(['PUT', 'PUT']);
+  });
+
+  it('rejects a legacy recovery token when dispatch was never recorded', async ({ onTestFinished }) => {
+    const fx = fixture();
+    onTestFinished(() => fx.app.close());
+    fx.files.set('swim', swim);
+    const page = await open(fx);
+    const date = await page.row('2026-04-06T15:00:00.000Z');
+    const payload = { calendarId: page.family.id, subject: 'Club', allDay: false, start: date.start!, end: date.end!, scope: 'following' };
+    const headers = { ...owner, 'if-match': date.etag! };
+    const url = base + '/' + date.id;
+    const send = () => fx.app.inject({ method: 'PATCH', url, headers, payload });
+    fx.state.afterReservation = async () => { fx.state.afterReservation = undefined; throw Error('interrupted'); };
+    expect((await send()).statusCode).toBe(503);
+    fx.state.legacyClaim = true;
+    const token = (await send()).json().keepOriginalToken;
+    expect(token).toBeTruthy();
+    fx.state.legacyClaim = false;
+    const keep = await fx.app.inject({ method: 'POST', url: url + '/keep-original',
+      headers: { ...headers, 'x-jarvis-recovery': token }, payload });
+    expect(keep.statusCode).toBe(409);
+    expect((await send()).json()).not.toHaveProperty('keepOriginalToken');
+    expect((await page.save(date.id!, { location: 'Pool' })).statusCode).toBe(409);
+    expect(fx.writes).toEqual([]);
+  });
+
+  it.for([401, 403])('preserves an explicit CalDAV authorization refusal (%i)', async (status, { onTestFinished }) => {
+    const fx = fixture();
+    onTestFinished(() => fx.app.close());
+    fx.files.set('swim', swim);
+    const page = await open(fx);
+    const date = await page.row('2026-04-06T15:00:00.000Z');
+    const send = await page.prepare(date.id!, { scope: 'following', subject: 'Club' });
+    fx.state.beforeCreate = async () => new Response(null, { status });
+    const denied = await send();
+    expect(denied.statusCode).toBe(403);
+    expect(denied.json()).not.toHaveProperty('keepOriginalToken');
+    expect(fx.writes).toEqual([]);
+    fx.state.beforeCreate = undefined;
+    fx.state.elapsed += 86400000;
+    expect((await send()).statusCode).toBe(204);
+    expect(await page.list()).toHaveLength(5);
+  });
+
   it.for(['unchanged', 'original changed', 'replacement reappeared', 'unreadable'])(
-    'rechecks both resources before resolving an externally deleted replacement (%s)', async (scenario, { onTestFinished }) => {
+    'rechecks both resources before resolving a pre-dispatch interruption (%s)', async (scenario, { onTestFinished }) => {
       const fx = fixture();
       onTestFinished(() => fx.app.close());
       fx.files.set('swim', swim);
       const page = await open(fx);
+      // Start from an explicitly saved revision. Keeping the original must
+      // retain that prior edit, even if a different client races resolution.
+      const earlier = await page.row('2026-03-30T15:00:00.000Z');
+      expect((await page.save(earlier.id!, { location: 'Pool' })).statusCode).toBe(204);
       const date = await page.row('2026-04-06T15:00:00.000Z');
       const payload = { calendarId: page.family.id, subject: 'Club', allDay: false, start: date.start!, end: date.end!, scope: 'following' };
       const headers = { ...owner, 'if-match': date.etag! };
       const url = base + '/' + date.id;
       const send = () => fx.app.inject({ method: 'PATCH', url, headers, payload });
-      fx.state.fault = (method, name) => method === 'PUT' && name === 'swim' ? 'refused' : undefined;
+      let copy = '';
+      fx.state.fault = (method, name) => { if (method === 'GET' && name !== 'swim') copy = name; };
+      fx.state.afterReservation = async () => { fx.state.afterReservation = undefined; throw Error('interrupted before dispatch'); };
       expect((await send()).statusCode).toBe(503);
+      expect(copy).toBeTruthy();
       fx.state.fault = undefined;
-      const copy = page.added()[0]!;
-      const saved = fx.files.get(copy)!;
-      fx.files.delete(copy);
+      const saved = swim.replace('SUMMARY:Swim', 'SUMMARY:External');
       fx.state.elapsed += 86400000;
       const missing = await send();
       const token = missing.json().keepOriginalToken;
