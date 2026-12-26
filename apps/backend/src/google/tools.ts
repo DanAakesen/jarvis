@@ -17,7 +17,7 @@ import {
   calendarNoVisualNote, calendarPartialVisualNote, calendarVisualAttachedNote, calendarVoiceVisualNote, presentInputSchema,
   readVerifiedCalendarIdentity,
   scheduleGapReason, stageDeletedCalendarEvent,
-  stageVerifiedCalendarEvents, stageVerifiedCalendarSchedule, wantsVisualPresentation,
+  stageVerifiedCalendarEvents, stageVerifiedCalendarSchedule, wantsVisualPresentation, type CalendarFallbackOptions,
   type CalendarFallbackItem, type VerifiedScheduleEntry,
 } from '../core/native-results.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
@@ -800,12 +800,15 @@ function nativePrimaryCalendarWriteItem(
 function stageNativeCalendarEntries(
   entries: readonly StagedCalendarEntry[],
   title: string,
-  totalDisplayed = entries.length,
+  incompleteReason?: string,
 ): void {
   if (entries.length === 0) return;
+  const options: CalendarFallbackOptions & { readonly incompleteReason?: string } = {
+    title, totalDisplayed: entries.length, ...(incompleteReason ? { incompleteReason } : {}),
+  };
   stageVerifiedCalendarEvents(
     entries.map((entry) => ({ identity: entry.identity, item: entry.fallbackItem })),
-    { title, totalDisplayed },
+    options,
   );
 }
 
@@ -2004,11 +2007,11 @@ export function createGoogleModule(
             const skipped = items.filter(item => item.status === 'not_attempted').length;
             const failed = items.length - completed - unknown - skipped;
             const complete = completed === items.length;
+            const title = [`${completed} of ${items.length} calendar events confirmed.`, unknown && `${unknown} unverified.`,
+              failed && `${failed} failed.`, skipped && `${skipped} not attempted.`].filter(Boolean).join(' ');
             const detail = complete ? `${completed} of ${items.length} calendar events were created. The requested events are complete.`
-              : [`${completed} of ${items.length} calendar events confirmed.`, unknown && `${unknown} unverified.`,
-                failed && `${failed} failed.`, skipped && `${skipped} not attempted.`,
-                unknown && 'Check Google Calendar before retrying.'].filter(Boolean).join(' ');
-            stageNativeCalendarEntries(createdNativeEvents, 'Calendar events created');
+              : unknown ? `${title} Check Google Calendar before retrying.` : title;
+            stageNativeCalendarEntries(createdNativeEvents, title, complete ? undefined : detail);
             return {
               status: complete ? 'completed' : 'partial',
               detail,

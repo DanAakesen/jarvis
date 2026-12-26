@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { FastifyRequest } from 'fastify';
 import pino from 'pino';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished as afterFixture, vi } from 'vitest';
 import { localDateTimeUtc } from '../calendar-time.js';
 import { createApprovalInterpreter, type ApprovalInterpreter } from '../core/approval-interpreter.js';
 import { vaultCredentials, type Account, type ICloudCredentials } from '../icloud/credentials.js';
@@ -13,6 +13,7 @@ import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { coreModule } from '../core/index.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
+import * as nativeResults from '../core/native-results.js';
 import { receiptOutcome } from '../pi/action-outcome.js';
 import { confirmToolCall } from '../core/tool-calls.js';
 import { createGoogleApiClient, GoogleApiError, type GoogleApiClient } from './api-client.js';
@@ -1010,6 +1011,35 @@ describe('repeating a write', () => {
     { name: 'calendar_create_event', input: create, reworded: { ...create, subject: 'Dentist appointment' }, place: 'Check Google Calendar' },
   ];
   const nextMessage = { ...danMessage, id: '102' };
+
+  it.each([
+    { fault: 'rejected', title: '1 of 2 calendar events confirmed. 1 failed.' },
+    { fault: 'uncertain', title: '1 of 2 calendar events confirmed. 1 unverified.' },
+    { fault: 'none', title: '2 of 2 calendar events confirmed.' },
+  ])('stages an accurate Calendar card when the second booking has fault $fault', async ({ fault, title }) => {
+    const staged = vi.spyOn(nativeResults, 'stageVerifiedCalendarEvents');
+    afterFixture(() => { staged.mockRestore(); });
+    const worker = tools({ fail: (item, nth) => item.method === 'POST' && nth === 2 && fault !== 'none'
+      ? fault === 'rejected' ? throttled() : new GoogleApiError('uncertain') : undefined });
+    const context: nativeResults.NativeResultTurnContext = { ownerId: 'owner', turnId: '101', staged: [], deletedCalendarEvents: [] };
+    const input = { events: batch.events.map(event => ({ ...event, attendees: ['fixture@example.com'] })) };
+    const { result } = await nativeResults.nativeResultTurn.run(context, () => worker.call('calendar_create_events', input));
+    const card = new nativeResults.NativeResultBuffer().recordToolResult({
+      ownerId: context.ownerId, turnId: context.turnId, toolName: 'calendar_create_events', toolInput: input, result, staged: context.staged,
+    }).calendarResult;
+    expect(card?.fallbackView.title).toBe(title);
+    expect(card?.exactIndexAlignment).toBe(true);
+    const confirmed = fault === 'none' ? 2 : 1;
+    expect(staged.mock.calls[0]?.[1]).toEqual({
+      title, totalDisplayed: confirmed,
+      ...(fault === 'none' ? {} : { incompleteReason: fault === 'uncertain' ? title + ' Check Google Calendar before retrying.' : title }),
+    });
+    expect(card?.payload).toEqual({ kind: 'calendar', events: Array.from({ length: confirmed }, (_, index) =>
+      ({ calendarId: 'primary', eventId: 'created-' + (index + 1), readOnly: false })) });
+    expect(card?.fallbackView.data.items).toHaveLength(confirmed);
+    expect(JSON.stringify(card)).not.toContain('fixture@example.com');
+    if (fault !== 'none') expect(JSON.stringify(card)).not.toContain('Dinner with Lars');
+  });
 
   it.each(['split seal', 'claim rollback', 'claim committed', 'refusal receipt', 'rollback receipt', 'success receipt'])(
     'atomic batch survives %s with no dispatch inferred from missing evidence', async fault => {
