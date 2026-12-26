@@ -51,7 +51,10 @@ const danishActivities = new Map([
   ['Traditional strength training', 'Traditionel styrketræning'], ['Functional strength training', 'Funktionel styrketræning'],
   ['Running', 'Løb'], ['Walking', 'Gang'], ['Cycling', 'Cykling'], ['Swimming', 'Svømning'], ['Hiking', 'Vandring'],
   ['Rowing', 'Roning'], ['Core training', 'Coretræning'], ['High intensity interval training', 'Intensiv intervaltræning'],
-  ['Elliptical', 'Crosstrainer'], ['Workout', 'Træning'],
+  ['Elliptical', 'Crosstrainer'], ['Workout', 'Træning'], ['Cross training', 'Krydstræning'], ['Stair climbing', 'Trappetræning'],
+  ['Mixed cardio', 'Blandet konditionstræning'], ['Soccer', 'Fodbold'], ['Cooldown', 'Nedkøling'],
+  ['Flexibility', 'Smidighedstræning'], ['Mind and body', 'Krop og sind'],
+  // Yoga, Pilates, tennis, badminton and basketball have the same names in Danish.
 ]);
 const activityName = (name: unknown, language: ReadoutLanguage) =>
   language === 'da' && typeof name === 'string' ? danishActivities.get(name) ?? name : name;
@@ -161,7 +164,8 @@ const sessions = listReadout({
   items: 'items',
   noun: { en: { one: 'training session', many: 'training sessions' }, da: { one: 'træningspas', many: 'træningspas' } },
   describe: (session, language) => [
-    activityName(session.name, language),
+    // A matched session can carry Dan's own title, even when it happens to be an English activity name.
+    session.source === 'apple_health' ? activityName(session.name, language) : session.name,
     spokenDay(session.date, language),
     finite(session.durationMinutes) ? `${number(session.durationMinutes, language)} min` : undefined,
   ],

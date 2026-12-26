@@ -446,6 +446,33 @@ describe('the list readouts the real tools declare', () => {
     expect(healthQueryReadout({ source: 'daily.health.sleep', period: today, items: [] }, {}, 'en')).toBeUndefined();
   });
 
+  it('names the recognized Apple activities in Danish in both the workout list and the weekly summary, preserving custom titles', () => {
+    const date = '2026-11-21';
+    const query = (workout_type: string | number) => healthQueryReadout({
+      source: 'daily.health.workouts', period: { startDate: date, endDate: date }, items: [{ workout_type }],
+    }, {}, 'da');
+    const week = (name: string, source: string) => healthSummaryReadout({
+      thisWeek: { startDate: date, sessions: [{ name, date, source }] },
+    }, { operation: 'get_health_summary' }, 'da');
+    for (const [id, name, da] of [
+      [50, 'Traditional strength training', 'Traditionel styrketræning'], [20, 'Functional strength training', 'Funktionel styrketræning'],
+      [59, 'Core training', 'Coretræning'], [11, 'Cross training', 'Krydstræning'], [63, 'High intensity interval training', 'Intensiv intervaltræning'],
+      [37, 'Running', 'Løb'], [52, 'Walking', 'Gang'], [24, 'Hiking', 'Vandring'], [13, 'Cycling', 'Cykling'],
+      [46, 'Swimming', 'Svømning'], [35, 'Rowing', 'Roning'], [16, 'Elliptical', 'Crosstrainer'], [44, 'Stair climbing', 'Trappetræning'],
+      [73, 'Mixed cardio', 'Blandet konditionstræning'], [57, 'Yoga', 'Yoga'], [66, 'Pilates', 'Pilates'], [80, 'Cooldown', 'Nedkøling'],
+      [19, 'Flexibility', 'Smidighedstræning'], [29, 'Mind and body', 'Krop og sind'], [41, 'Soccer', 'Fodbold'], [48, 'Tennis', 'Tennis'],
+      [4, 'Badminton', 'Badminton'], [6, 'Basketball', 'Basketball'], [3000, 'Workout', 'Træning'],
+    ] as const) {
+      expect(query(id)).toContain(` ${da}.`);
+      expect(week(name, 'apple_health')).toContain(` ${da},`);
+    }
+    expect(query('HKWorkoutActivityTypeStairClimbing')).toContain('Trappetræning');
+    expect(query('football')).toContain('Fodbold');
+    expect(week('Running', 'jarvis')).toContain(' Running,');
+    expect(week('Soccer', 'both')).toContain(' Soccer,');
+    expect(week('Friday football', 'jarvis')).toContain(' Friday football,');
+  });
+
   it('tells food and training targets and this week\'s sessions, and nothing for another operation', () => {
     const targets = { targets: { restingKcal: 1900, deficitKcal: null, proteinGrams: 150 } };
     expect(nutritionTargetsReadout(targets, { operation: 'read' }, 'en')).toBe('Your nutrition targets: resting burn 1,900 kcal, daily deficit not set, protein 150 g.');
