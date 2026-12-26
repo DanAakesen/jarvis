@@ -15,7 +15,8 @@ import { coreModule } from '../core/index.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { receiptOutcome } from '../pi/action-outcome.js';
 import { confirmToolCall } from '../core/tool-calls.js';
-import { GoogleApiError, type GoogleApiClient } from './api-client.js';
+import { createGoogleApiClient, GoogleApiError, type GoogleApiClient } from './api-client.js';
+import { createGoogleTokenProvider } from './oauth.js';
 import {
   mirrorEmailHash,
   recordWorkMirrorEmailChange,
@@ -100,9 +101,10 @@ function scriptedGoogle(options: {
 }
 
 /** One tool call as the dispatcher reports it: the result, a refusal or a failure. */
-function tools(options: Parameters<typeof scriptedGoogle>[0] = {}, settingsStore?: SettingsStore, pendingActions = new PendingGoogleActions()) {
+function tools(options: Parameters<typeof scriptedGoogle>[0] = {}, settingsStore?: SettingsStore, pendingActions = new PendingGoogleActions(),
+  provider?: GoogleApiClient) {
   const { client, calls, events } = scriptedGoogle(options);
-  const module = createGoogleModule(client, { timeZone: 'Europe/Copenhagen', now, pendingActions, ...(settingsStore ? { settingsStore } : {}) });
+  const module = createGoogleModule(provider ?? client, { timeZone: 'Europe/Copenhagen', now, pendingActions, ...(settingsStore ? { settingsStore } : {}) });
   const request = (message: typeof danMessage | null, wakeRunId?: string) => ({
     headers: wakeRunId ? { 'x-jarvis-brain': wakeRunId } : {}, principal: { objectId: 'owner' },
     agentPrincipal: wakeRunId ? { objectId: 'pi' } : null, ...(wakeRunId ? { jarvisPi: 'wake' } : {}), log: { error() {} },
@@ -997,6 +999,7 @@ describe('repeating a write', () => {
           return { ok: false as const, current: values.get(key) };
         }
         values.set(key, value);
+        for (const guard of guards) if (guard.replaceWith !== undefined) values.set(guard.key, guard.replaceWith);
         return { ok: true as const };
       },
     } as unknown as SettingsStore;
@@ -1007,6 +1010,126 @@ describe('repeating a write', () => {
     { name: 'calendar_create_event', input: create, reworded: { ...create, subject: 'Dentist appointment' }, place: 'Check Google Calendar' },
   ];
   const nextMessage = { ...danMessage, id: '102' };
+
+  it.each(['split seal', 'claim rollback', 'claim committed', 'refusal receipt', 'rollback receipt', 'success receipt'])(
+    'atomic batch survives %s with no dispatch inferred from missing evidence', async fault => {
+      const values = new Map<string, string>();
+      const shared = sqlStore(() => false, values);
+      let interrupted = false;
+      let rolledBack = false;
+      const first = tools({ fail: item => fault === 'refusal receipt' && item.method === 'POST' ? throttled() : undefined }, {
+        ...shared,
+        async readInternal(key) {
+          if (interrupted) throw new Error('offline until restart');
+          return shared.readInternal!(key);
+        },
+        async compareAndWriteInternal(key, expected, value, guards) {
+          if (interrupted) throw new Error('offline until restart');
+          const event = key.startsWith('google.write.');
+          if (event && !rolledBack && (fault === 'claim rollback' || fault === 'rollback receipt')) {
+            rolledBack = true;
+            interrupted = fault === 'claim rollback';
+            throw new Error('transaction rolled back');
+          }
+          const result = await shared.compareAndWriteInternal!(key, expected, value, guards);
+          const split = key.startsWith('google.targets.') && expected?.includes('preflight') && !value.includes('preflight') && value !== '[]';
+          const receipt = key.startsWith('google.batch.') && (value === '[]' || value.includes('completed'));
+          if (result.ok && ((fault === 'split seal' && split) || (fault === 'claim committed' && event) ||
+            (fault.endsWith('receipt') && receipt))) {
+            interrupted = true;
+            throw new Error('commit acknowledgement lost');
+          }
+          return result;
+        },
+      });
+      await first.call('calendar_create_events', batch);
+      const retry = tools({}, shared);
+      const recovered = await retry.call('calendar_create_events', batch);
+      const replay = tools({}, shared);
+      await replay.call('calendar_create_events', batch);
+      const posts = [first, retry, replay].map(worker => writes(worker.calls).length);
+      const confirmed = fault === 'split seal' || fault === 'success receipt';
+      expect(posts).toEqual(confirmed ? [2, 0, 0] : fault === 'claim committed' ? [0, 0, 0] :
+        [fault === 'refusal receipt' ? 1 : 0, 2, 0]);
+      expect(interrupted).toBe(fault !== 'split seal');
+      expect(recovered.result).toMatchObject(fault === 'claim committed' ?
+        { status: 'partial', outcomeUnknown: true } : { status: 'completed' });
+    });
+
+  const writeCases = [...effects, { name: 'calendar_create_events', input: batch }];
+  it.each(writeCases)('$name keeps the claim after a possible provider write', async ({ name, input }) => {
+    for (const fault of ['connection', 'response', 'abort', 'unclassified']) {
+      const shared = sqlStore();
+      const stop = new AbortController();
+      let posts = 0;
+      const provider: GoogleApiClient = fault === 'unclassified' ? {
+        async request() {
+          posts++;
+          throw new GoogleApiError('unavailable');
+        },
+      } : createGoogleApiClient({
+        tokens: { getToken: async () => 'fixture' },
+        fetch: async () => {
+          posts++;
+          if (fault === 'response') return new Response('invalid json');
+          if (fault === 'abort') stop.abort();
+          throw new Error('lost response');
+        },
+      });
+      await tools({}, shared, undefined, provider).call(name, input, danMessage, undefined, stop.signal);
+      expect(posts).toBe(1);
+      const retry = tools({}, shared);
+      const result = await retry.call(name, input);
+      expect(writes(retry.calls)).toHaveLength(0);
+      expect(result.result).toMatchObject(name === 'calendar_create_events' ?
+        { outcomeUnknown: true, items: [{ status: 'unverified' }, { status: 'not_attempted' }] } : { status: 'unverified' });
+    }
+  });
+
+  it.each(writeCases)('$name retries a proven token outage before provider HTTP on the same and fresh worker', async ({ name, input }) => {
+    for (const restart of [false, true]) {
+      let refreshes = 0;
+      let posts = 0;
+      const shared = sqlStore();
+      const tokens = createGoogleTokenProvider({
+        getCredentials: async () => ({ clientId: 'fixture', clientSecret: 'fixture', refreshToken: 'fixture' }),
+        onInvalidGrant: async () => {},
+        fetch: async () => ++refreshes === 1 ? new Response(null, { status: 503 }) :
+          Response.json({ access_token: 'fixture', expires_in: 3600 }),
+      });
+      const provider = createGoogleApiClient({ tokens, fetch: async (_url, init) => {
+        expect(init?.method).toBe('POST');
+        return Response.json({ id: 'created-' + ++posts });
+      } });
+      const worker = () => tools({}, shared, undefined, provider);
+      const first = worker();
+      const failed = await first.call(name, input);
+      expect([refreshes, posts]).toEqual([1, 0]);
+      const retry = await (restart ? worker() : first).call(name, input);
+      await worker().call(name, input);
+      expect([refreshes, posts]).toEqual([2, name === 'calendar_create_events' ? 2 : 1]);
+      expect(failed.result).not.toHaveProperty('outcomeUnknown');
+      expect(retry.result).toMatchObject({ status: 'completed' });
+    }
+  });
+
+  it.each(writeCases)('$name retries cancellation after claim and before perform', async ({ name, input }) => {
+    const shared = sqlStore();
+    const stop = new AbortController();
+    const first = tools({}, { ...shared, async compareAndWriteInternal(key, expected, value, guards) {
+      const result = await shared.compareAndWriteInternal!(key, expected, value, guards);
+      if (result.ok && key.startsWith('google.write.')) stop.abort();
+      return result;
+    } });
+    const failed = await first.call(name, input, danMessage, undefined, stop.signal);
+    expect(writes(first.calls)).toHaveLength(0);
+    expect(failed.result).not.toHaveProperty('outcomeUnknown');
+    expect(await first.call(name, input)).toMatchObject({ result: { status: 'completed' } });
+    expect(writes(first.calls)).toHaveLength(name === 'calendar_create_events' ? 2 : 1);
+    const replay = tools({}, shared);
+    await replay.call(name, input);
+    expect(writes(replay.calls)).toHaveLength(0);
+  });
 
   it.each(['reservation acknowledgement', 'marker acknowledgement', 'target read and cleanup'])(
     'recovers an undispatched batch after storage loses the %s', async fault => {
@@ -1058,7 +1181,7 @@ describe('repeating a write', () => {
     const successorPaused = Promise.withResolvers<void>();
     const successorResume = Promise.withResolvers<void>();
     const first = tools({}, { ...shared, async compareAndWriteInternal(key, expected, value, guards) {
-      const admission = key.startsWith('google.targets.') && guards?.some(guard => guard.key.startsWith('google.write.'));
+      const admission = key.startsWith('google.write.') && guards?.some(guard => guard.replaceWith !== undefined);
       if (admission && order === 'before') {
         paused.resolve();
         await resume.promise;
@@ -1071,7 +1194,7 @@ describe('repeating a write', () => {
       return result;
     } });
     const second = tools({}, { ...shared, async compareAndWriteInternal(key, expected, value, guards) {
-      if (key.startsWith('google.targets.') && guards?.some(guard => guard.key.startsWith('google.write.'))) {
+      if (key.startsWith('google.write.') && guards?.some(guard => guard.replaceWith !== undefined)) {
         successorPaused.resolve();
         await successorResume.promise;
       }

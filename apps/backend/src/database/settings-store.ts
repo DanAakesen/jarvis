@@ -54,17 +54,28 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
           WHEN NOT MATCHED THEN INSERT (scope, [key], value) VALUES (source.scope, source.[key], source.value);`);
     },
     async compareAndWriteInternal(key, expected, value, guards = []) {
+      // Both the primary row and a guarded row can be the primary in another
+      // transaction. Acquire their key/range locks in the same order every time.
+      const rows = [{ key, expected, replaceWith: value }, ...guards]
+        .sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+      if (new Set(rows.map(row => row.key)).size !== rows.length) throw new Error('Duplicate internal setting key');
       const transaction = new sql.Transaction(pool);
       try {
         await transaction.begin();
-        const current = await readInternalForUpdate(transaction, key);
-        let matches = current === expected;
-        for (const guard of guards) matches &&= await readInternalForUpdate(transaction, guard.key) === guard.expected;
+        let current: string | undefined;
+        let matches = true;
+        for (const row of rows) {
+          const actual = await readInternalForUpdate(transaction, row.key);
+          if (row.key === key) current = actual;
+          if (actual !== row.expected) matches = false;
+        }
         if (!matches) {
           await transaction.rollback();
           return { ok: false, current };
         }
-        await mergeInternal(transaction, key, value);
+        for (const row of rows) {
+          if (row.replaceWith !== undefined) await mergeInternal(transaction, row.key, row.replaceWith);
+        }
         await transaction.commit();
         return { ok: true };
       } catch (error) {

@@ -19,6 +19,8 @@ import { createPiStore } from './pi-store.js';
 import { createNotesPreferencesStore } from './notes-preferences-store.js';
 import { createXPostStore } from './x-post-store.js';
 import { createSettingsStore } from './settings-store.js';
+import { googleWriteLedger, GoogleWriteNotRecorded } from '../google/write-ledger.js';
+import { GoogleApiError } from '../google/api-client.js';
 import { compareAndWriteXDailyPostCap } from '../core/settings.js';
 import { createNotesFolderOrderStore } from './notes-folder-order-store.js';
 import { createPiSituationStore } from './pi-situation-store.js';
@@ -560,6 +562,59 @@ describe('real SQL Server migration contract', () => {
       expect(await compareAndWriteXDailyPostCap(store, 100, 5)).toEqual({ ok: false, current: 0 });
       expect(await compareAndWriteXDailyPostCap(store, 0, 7)).toEqual({ ok: true, changed: true });
       expect(await stored()).toBe('7');
+    } finally {
+      await pool.request().batch(await readFile(new URL('down/' + core, migrations), 'utf8'));
+    }
+  });
+
+  it('commits Calendar admission and release atomically across SQL workers', async () => {
+    const migrations = new URL('../../../../db/migrations/', import.meta.url);
+    const core = '0001_core_tables.sql';
+    await pool.request().batch(await readFile(new URL(core, migrations), 'utf8'));
+    try {
+      const store = createSettingsStore(pool);
+      const ledger = () => googleWriteLedger(createSettingsStore(pool));
+      const writes = ['2026-12-01T10:00Z', '2026-12-01T11:00Z'].map(time => ({
+        messageId: 'fixture-only', effect: 'event:' + time, content: time, turn: {}, subject: 'fixture',
+      }));
+      const signal = AbortSignal.timeout(30_000);
+      let posts = 0;
+      const post = async () => ({ status: 'completed', eventId: String(++posts) });
+      const first = ledger();
+      const claim = await first.beginBatch(writes);
+      // The registry sorts before the event. Force the second merge to fail after
+      // the first one ran, then simulate process death without calling finish.
+      await pool.request().batch("ALTER TABLE dbo.settings ADD CONSTRAINT CK_test_rollback CHECK ([key] NOT LIKE 'google.write.%');");
+      await expect(first.once({ ...writes[0]!, batchToken: claim.token! }, post, signal)).rejects.toThrow(GoogleWriteNotRecorded);
+      await pool.request().batch('ALTER TABLE dbo.settings DROP CONSTRAINT CK_test_rollback;');
+      const registry = 'google.targets.' + createHash('sha256').update('fixture-only').digest('hex');
+      expect(JSON.parse((await store.readInternal!(registry))!)).toMatchObject([{ token: claim.token, preflight: expect.any(String) }]);
+      expect(posts).toBe(0);
+
+      const rejected = ledger();
+      const second = await rejected.beginBatch(writes);
+      await expect(rejected.once({ ...writes[0]!, batchToken: second.token! }, async () => {
+        posts++;
+        throw new GoogleApiError('throttled', 429);
+      }, signal)).rejects.toMatchObject({ kind: 'throttled' });
+      await second.finish!([{ status: 'failed' }, { status: 'not_attempted' }]);
+      expect(await store.readInternal!(registry)).toBe('[]');
+
+      const winner = ledger();
+      const third = await winner.beginBatch(writes);
+      const contender = ledger();
+      const [created, blocked] = await Promise.all([
+        winner.once({ ...writes[0]!, batchToken: third.token! }, post, signal),
+        contender.once(writes[1]!, post, signal),
+      ]);
+      expect(created.kind).toBe('written');
+      expect(blocked.kind).toBe('conflict');
+      expect(JSON.parse((await store.readInternal!(registry))!)[0]).not.toHaveProperty('preflight');
+      expect((await ledger().beginBatch(writes)).replay).toBeDefined();
+      await winner.once({ ...writes[1]!, batchToken: third.token! }, post, signal);
+      await third.finish!([{ status: 'completed' }, { status: 'completed' }]);
+      expect((await ledger().beginBatch(writes)).replay).toEqual(['completed', 'completed']);
+      expect(posts).toBe(3); // One refusal followed by two confirmed bookings.
     } finally {
       await pool.request().batch(await readFile(new URL('down/' + core, migrations), 'utf8'));
     }

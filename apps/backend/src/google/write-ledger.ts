@@ -4,7 +4,7 @@ import type { FastifyBaseLogger } from 'fastify';
 import type { InternalSettingGuard, SettingsStore } from '../core/settings.js';
 import { ToolFailure } from '../core/tool-registry.js';
 import { safeErrorFields } from '../logging.js';
-import { GoogleApiError } from './api-client.js';
+import { GoogleApiError, GoogleWriteNotStarted } from './api-client.js';
 
 export interface GoogleWrite {
   /** Dan's message that asked for the write. A retry keeps it; a new request has its own. */
@@ -93,6 +93,7 @@ export function googleWriteLedger(store?: SettingsStore) {
       return { ok: false as const, current: local.get(key) };
     }
     local.set(key, value);
+    if (guard?.replaceWith !== undefined) local.set(guard.key, guard.replaceWith);
     return { ok: true as const };
   };
 
@@ -119,20 +120,14 @@ export function googleWriteLedger(store?: SettingsStore) {
         await swap(key, raw, value).catch(() => undefined);
         return next.value;
       }
+      let claimGuard: InternalSettingGuard | undefined = guard;
       if (admission?.batchToken && owner?.preflight && guard) {
-        // The first event claim and any replacement contend on the same row. Only the
-        // winner may proceed to the event ledger and Google. A lost acknowledgement
-        // here leaves the reservation sealed, even if no event receipt ever arrives.
+        // The reservation becomes non-replaceable in the transaction that creates
+        // the first event claim. A rollback leaves both rows in preflight.
         delete owner.preflight;
-        const sealed = JSON.stringify(rows);
-        const admitted = await swap(guard.key, guard.expected, sealed, { key, expected: raw });
-        if (!admitted.ok) {
-          raw = await read(key);
-          continue;
-        }
-        guard.expected = sealed;
+        claimGuard = { ...guard, replaceWith: JSON.stringify(rows) };
       }
-      const written = await swap(key, raw, value, guard);
+      const written = await swap(key, raw, value, claimGuard);
       if (written.ok) return next.value;
       raw = written.current;
     }
@@ -186,11 +181,17 @@ export function googleWriteLedger(store?: SettingsStore) {
 
   // Fence both marker installation and settlement. A paused worker must not be able
   // to overwrite its replacement's receipt, even before the replacement reads it.
-  async function recordBatch(registry: string, own: Reservation, expected: string | undefined, value: string) {
+  async function recordBatch(registry: string, own: Reservation, expected: string | undefined, value: string,
+    release: 'retain' | 'preflight' | 'release' = 'retain') {
     for (let attempt = 0; attempt < 8; attempt++) {
       const raw = await read(registry);
-      if (!reservations(raw).some(row => row.token === own.token)) return false;
-      const result = await swap(own.key, expected, value, { key: registry, expected: raw });
+      const rows = reservations(raw);
+      const owner = rows.find(row => row.token === own.token);
+      if (!owner || (release === 'preflight' && !owner.preflight)) return false;
+      const result = await swap(own.key, expected, value, {
+        key: registry, expected: raw,
+        ...(release === 'retain' ? {} : { replaceWith: JSON.stringify(rows.filter(row => row !== owner)) }),
+      });
       if (result.ok) return true;
       if (result.current !== expected) return false;
     }
@@ -254,12 +255,14 @@ export function googleWriteLedger(store?: SettingsStore) {
       // survive in that case, and only the original batch may supersede it.
       releaseOnFailure = false;
       if (!await recordBatch(registry, own, current, marker)) throw new Error('Google batch changed during preflight');
-      return { token: own.token, finish: async (items: readonly { status: string }[]) => {
+      return { token: own.token, finish: async (items: readonly { status: string }[], claimError = false) => {
         const retryable = items.every(item => item.status === 'failed' || item.status === 'not_attempted');
         const value = retryable ? '[]' : JSON.stringify(Object.fromEntries(items.map((item, index) => [ids[index], item.status])));
-        // A lost settlement leaves the batch claimed. Never resume its tail automatically.
-        const written = await recordBatch(registry, own, marker, value).catch(warn);
-        if (written && (retryable || items.every(item => item.status === 'completed'))) await release();
+        // A thrown first claim may have committed. Only release it if the same
+        // transaction proves it stayed in preflight. A partial batch keeps its fence.
+        const disposition = retryable && claimError ? 'preflight' :
+          retryable || items.every(item => item.status === 'completed') ? 'release' : 'retain';
+        await recordBatch(registry, own, marker, value, disposition).catch(warn);
       } };
     } catch (error) {
       // No provider dispatch is possible until beginBatch returns.
@@ -281,7 +284,7 @@ export function googleWriteLedger(store?: SettingsStore) {
     const subject = digest(write.subject.normalize('NFC').trim().toLowerCase());
     const prior = new Map(completed.get(write.turn));
     return inTurn(key, async () => {
-      signal.throwIfAborted();
+      if (signal.aborted) throw new GoogleWriteNotStarted();
       let claimed: GoogleWriteOutcome | undefined;
       try {
         claimed = await update<GoogleWriteOutcome | undefined>(key, (entries, blocked) => {
@@ -304,12 +307,15 @@ export function googleWriteLedger(store?: SettingsStore) {
       const release = () => settle((entries) => entries.filter((entry) => entry.content !== content));
       if (signal.aborted) {
         await release();
-        signal.throwIfAborted();
+        throw new GoogleWriteNotStarted();
       }
       let result: Record<string, unknown>;
       try {
         result = await perform();
       } catch (error) {
+        if (error instanceof GoogleApiError && error.kind === 'unavailable' && !(error instanceof GoogleWriteNotStarted)) {
+          throw new GoogleApiError('uncertain');
+        }
         if (error instanceof GoogleApiError && error.kind !== 'uncertain') await release();
         throw error;
       }

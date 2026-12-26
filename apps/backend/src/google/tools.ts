@@ -35,7 +35,7 @@ import { calendarWakeWrites } from './calendar-wake-writes.js';
 import { googleWriteLedger, googleWriteTurn, GoogleWriteNotRecorded, type GoogleWriteOutcome } from './write-ledger.js';
 import type { SettingsStore } from '../core/settings.js';
 import type { BackendModule } from '../modules.js';
-import { GoogleApiError, type GoogleApiClient } from './api-client.js';
+import { GoogleApiError, GoogleWriteNotStarted, type GoogleApiClient } from './api-client.js';
 import { gmailMessageContent } from './message-content.js';
 import { registerCalendarEdits, eventExtras } from './calendar-edit-routes.js';
 import {
@@ -1906,6 +1906,7 @@ export function createGoogleModule(
             let earlier = 0;
             const writes = events.map(event => eventWrite(source, event));
             const batch = await beginBatch(writes, request.log);
+            let claimError = false;
             const createdNativeEvents: StagedCalendarEntry[] = [];
             for (const [index, event] of events.entries()) {
               const item = items[index]!;
@@ -1979,6 +1980,7 @@ export function createGoogleModule(
                   : 'The event was created in Google Calendar.';
               } catch (error) {
                 if (error instanceof GoogleWriteNotRecorded) {
+                  claimError = true;
                   item.status = 'failed';
                   item.detail = error.message;
                   break;
@@ -1986,8 +1988,8 @@ export function createGoogleModule(
                 if (!(error instanceof GoogleApiError) && !signal.aborted) {
                   request.log.error(safeErrorFields(error), 'google.calendar_batch_item_failed');
                 }
-                const uncertain = signal.aborted || !(error instanceof GoogleApiError) ||
-                  error.kind === 'uncertain' || error.kind === 'unavailable';
+                const uncertain = !(error instanceof GoogleApiError) || error.kind === 'uncertain' ||
+                  (error.kind === 'unavailable' && !(error instanceof GoogleWriteNotStarted));
                 item.status = uncertain ? 'unverified' : 'failed';
                 item.detail = uncertain
                   ? 'The result is unverified. Check the calendar before trying again.'
@@ -1996,7 +1998,7 @@ export function createGoogleModule(
                 break;
               }
             }
-            await batch.finish?.(items);
+            await batch.finish?.(items, claimError);
             const completed = items.filter(item => item.status === 'completed').length;
             const unknown = items.filter(item => item.status === 'unverified').length;
             const skipped = items.filter(item => item.status === 'not_attempted').length;
