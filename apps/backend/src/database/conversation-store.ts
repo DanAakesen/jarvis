@@ -96,6 +96,7 @@ interface ToolCallRow {
   outcome: 'ok' | 'refused' | 'error';
   task_id: string | null;
   artifact_id: string | null;
+  outcome_unknown: boolean;
   status: string | null;
 }
 
@@ -622,6 +623,33 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         .input('sourceItemId', sql.NVarChar(128), input.sourceItemId ?? null)
         .input('allowEndedSession', sql.Bit, input.allowEndedSession ?? false)
         .input('metadata', sql.NVarChar(sql.MAX), messageMetadata(input));
+      if (input.role === 'jarvis' && input.sourceItemId?.startsWith('live-answer:')) {
+        if (!validReplyToTurnId(input.replyToTurnId) || input.model !== 'pi' || input.interrupted || !input.text.trim()) return null;
+        request.input('requestId', sql.BigInt, BigInt(input.replyToTurnId));
+        // A retry can race a late first commit. Lock the key range in the insert itself, then return only an exact match.
+        // Never treat a row with a different role, request or payload as the acknowledgement of this write.
+        const save = () => request.query<MessageRow & { source_item_id: string; interrupted: boolean }>(`
+          INSERT INTO dbo.messages (jarvis_session_id, role, text, model, language, interrupted, source_item_id, metadata)
+          SELECT s.id, @role, @text, @model, @language, 0, @sourceItemId, @metadata
+          FROM dbo.jarvis_sessions s
+          JOIN dbo.messages d ON d.id = @requestId AND d.jarvis_session_id = s.id AND d.role = N'dan'
+          WHERE s.id = @sessionId AND s.ended_at IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM dbo.messages WITH (UPDLOCK, HOLDLOCK)
+              WHERE source_item_id = @sourceItemId AND jarvis_session_id = @sessionId
+            );
+          SELECT TOP (2) CONVERT(varchar(20), m.id) AS id, CONVERT(varchar(20), m.jarvis_session_id) AS session_id,
+            m.role, m.text, m.model, m.at, m.metadata, m.source_item_id, m.interrupted
+          FROM dbo.messages m
+          JOIN dbo.messages d ON d.id = @requestId AND d.jarvis_session_id = m.jarvis_session_id AND d.role = N'dan'
+          WHERE m.source_item_id = @sourceItemId AND m.jarvis_session_id = @sessionId;`);
+        const saved = input.signal ? await execute(request, input.signal, save) : await save();
+        const row = saved.recordset[0];
+        if (saved.recordset.length !== 1 || !row || row.source_item_id !== input.sourceItemId || row.role !== input.role ||
+            row.session_id !== input.sessionId || row.model !== input.model || row.text !== input.text || row.interrupted) return null;
+        const message = messageFromRow(row);
+        return message.replyToTurnId === input.replyToTurnId ? message : null;
+      }
       const write = () => request.query<MessageRow>(`INSERT INTO dbo.messages
             (jarvis_session_id, role, text, model, language, interrupted, source_item_id, metadata)
           OUTPUT CONVERT(varchar(20), INSERTED.id) AS id,
@@ -978,18 +1006,25 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       return result.rowsAffected[0] === 1;
     },
 
-    async updateMessage({ messageId, sessionId, role, text }) {
+    async updateMessage({ messageId, sessionId, role, text, replyToTurnId }) {
+      if (replyToTurnId !== undefined && (role !== 'jarvis' || !validReplyToTurnId(replyToTurnId))) return null;
       const result = await pool.request()
+        .input('replyToTurnId', sql.NVarChar(20), replyToTurnId ?? null)
         .input('messageId', sql.BigInt, BigInt(messageId))
         .input('sessionId', sql.BigInt, BigInt(sessionId))
         .input('role', sql.NVarChar(16), role)
         .input('text', sql.NVarChar(sql.MAX), text)
         .query<MessageRow>(`UPDATE dbo.messages
-          SET text = @text
+          SET text = @text,
+            metadata = CASE WHEN @replyToTurnId IS NULL THEN metadata
+              ELSE JSON_MODIFY(COALESCE(metadata, N'{}'), '$.replyToTurnId', @replyToTurnId) END
           OUTPUT CONVERT(varchar(20), INSERTED.id) AS id,
             CONVERT(varchar(20), INSERTED.jarvis_session_id) AS session_id,
             INSERTED.role, INSERTED.text, INSERTED.model, INSERTED.at, INSERTED.metadata
-          WHERE id = @messageId AND jarvis_session_id = @sessionId AND role = @role;`);
+          WHERE id = @messageId AND jarvis_session_id = @sessionId AND role = @role
+            AND (@replyToTurnId IS NULL OR (COALESCE(JSON_VALUE(metadata, '$.replyToTurnId'), @replyToTurnId) = @replyToTurnId
+              AND EXISTS (SELECT 1 FROM dbo.messages AS origin WHERE origin.jarvis_session_id = @sessionId
+                AND origin.role = N'dan' AND origin.id = TRY_CONVERT(bigint, @replyToTurnId))));`);
       const row = result.recordset[0];
       return row ? messageFromRow(row) : null;
     },
@@ -1122,12 +1157,20 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           SELECT CONVERT(varchar(20), tc.id) AS id,
             CONVERT(varchar(20), tc.message_id) AS message_id, tc.tool, tc.outcome,
             CONVERT(varchar(20), tc.task_id) AS task_id,
+            CAST(CASE WHEN tc.outcome IN (N'error', N'ok') AND EXISTS (
+              SELECT 1 FROM OPENJSON(CASE WHEN ISJSON(tc.result) = 1 THEN tc.result ELSE N'{}' END)
+              WHERE [key] = N'outcomeUnknown' AND [type] = 3 AND [value] = N'true'
+            ) THEN 1 ELSE 0 END AS bit) AS outcome_unknown,
             CASE WHEN tc.tool = N'image_generation' AND tc.outcome = N'ok'
               THEN TRY_CONVERT(varchar(36), TRY_CONVERT(uniqueidentifier, JSON_VALUE(tc.result, '$.artifactId')))
               ELSE NULL END AS artifact_id,
             CASE WHEN tc.tool IN (N'browser_do', N'browser_do_shared', N'pc_open') AND tc.outcome = N'ok'
               AND JSON_VALUE(tc.result, '$.status') = N'opened_unverified'
               THEN N'opened_unverified'
+              WHEN tc.outcome IN (N'ok', N'error') AND ISJSON(tc.result) = 1 THEN
+                CASE COALESCE(JSON_VALUE(tc.result, '$.activityStatus'),
+                  CASE WHEN JSON_VALUE(tc.result, '$.redacted') = N'true' THEN JSON_VALUE(tc.result, '$.status') END)
+                  WHEN N'partial' THEN N'partial' WHEN N'not_completed' THEN N'not_completed' END
               ELSE NULL END AS status
           FROM dbo.tool_calls AS tc
           INNER JOIN @history AS h ON h.id = tc.message_id
@@ -1173,8 +1216,10 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           tool: call.tool,
           outcome: call.outcome,
           taskId: call.task_id,
+          ...(call.outcome_unknown ? { outcomeUnknown: true } : {}),
           ...(artifactId === undefined ? {} : { artifactId }),
-          ...(call.status === 'opened_unverified' ? { status: 'opened_unverified' as const } : {}),
+          ...(call.status === 'opened_unverified' || call.status === 'not_completed' ||
+            call.status === 'partial' ? { status: call.status } : {}),
         });
         callsByMessage.set(call.message_id, calls);
       }

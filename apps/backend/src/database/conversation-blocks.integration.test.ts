@@ -13,6 +13,7 @@ import { loadDatabaseConfig } from './config.js';
 import { consumeDraft } from './conversation-drafts.js';
 import { applyMigrations, readDownMigration, readMigrations, revertMigration } from './migrations.js';
 import { WorkspaceHtmlArtifactStore } from './workspace-html-artifact-store.js';
+import { createToolCallStore } from './tool-call-store.js';
 import { createConversationStore } from './conversation-store.js';
 import { createApprovalNotificationStore } from './approval-notification-store.js';
 import { createReplyNotificationStore } from './reply-notification-store.js';
@@ -55,6 +56,37 @@ afterAll(async () => {
       DROP DATABASE [${database}]; END;`);
   }
   await administrator.close();
+});
+
+it('returns the original Live answer to concurrent stores and rejects conflicting or stale request identities', async () => {
+  const store = createConversationStore(pool);
+  const retry = createConversationStore(pool);
+  const { id: sessionId } = await store.createSession({ channel: 'voice', language: 'en' });
+  const other = await store.createSession({ channel: 'voice', language: 'en' });
+  const ask = (sessionId: string, text: string) => store.addMessage({ sessionId, role: 'dan', text, model: null });
+  const first = await ask(sessionId, 'What time?');
+  const second = await ask(sessionId, 'What time again?');
+  const foreign = await ask(other.id, 'Different session');
+  const key = () => `live-answer:${randomUUID()}`;
+  const answer = { sessionId, role: 'jarvis' as const, model: 'pi', text: 'Ten.', replyToTurnId: first!.id, sourceItemId: key() };
+  const [a, b] = await Promise.all([store.addMessage(answer), retry.addMessage(answer)]);
+  expect(a).toMatchObject({ role: 'jarvis', text: answer.text, replyToTurnId: first!.id });
+  expect(b).toEqual(a);
+  expect(await retry.addMessage({ ...answer, replyToTurnId: second!.id })).toBeNull();
+  expect(await retry.addMessage({ ...answer, text: 'ten. ' })).toBeNull();
+  expect(await retry.addMessage({ ...answer, model: 'gpt-live-1.2' })).toBeNull();
+  expect(await retry.addMessage({ ...answer, sourceItemId: key(), replyToTurnId: a!.id })).toBeNull();
+  expect(await retry.addMessage({ ...answer, sourceItemId: key(), replyToTurnId: foreign!.id })).toBeNull();
+  expect(await retry.addMessage({ ...answer, sourceItemId: key(), replyToTurnId: '9000000000000000000' })).toBeNull();
+  const wrongRole = key();
+  await store.addMessage({ sessionId, role: 'dan', text: answer.text, model: null, sourceItemId: wrongRole });
+  expect(await retry.addMessage({ ...answer, sourceItemId: wrongRole })).toBeNull();
+  const next = await retry.addMessage({ ...answer, sourceItemId: key(), replyToTurnId: second!.id });
+  expect(next!.id).not.toEqual(a!.id);
+  await store.endSession(sessionId);
+  expect(await retry.addMessage({ ...answer, sourceItemId: key() })).toBeNull();
+  const { messages } = await store.getHistory({ sessionId, limit: 10 });
+  expect(messages.filter(m => m.role === 'jarvis').map(m => [m.replyToTurnId, m.text])).toEqual([[first!.id, 'Ten.'], [second!.id, 'Ten.']]);
 });
 
 it('shares one Jarvis message per reminder occurrence across concurrent delivery attempts', async () => {
@@ -466,6 +498,39 @@ describe('conversation blocks in the message store', () => {
     expect(withLegacy).toHaveLength(5);
     expect(withLegacy.slice(0, 4)).toEqual(replayed);
     expect(withLegacy[4]?.block?.id).toBe(legacy.id);
+  });
+
+  it('projects only an explicit boolean unknown outcome on a failed tool call', async () => {
+    const store = createConversationStore(pool);
+    const tools = createToolCallStore(pool);
+    const session = await store.createSession({ channel: 'chat', language: 'en', ownerObjectId: randomUUID() });
+    const request = await store.addMessage({ sessionId: session.id, role: 'dan', text: 'Send', model: null });
+    for (const outcomeUnknown of [true, false, 'true', undefined]) {
+      await tools.record({ messageId: request!.id, tool: 'mail_send', arguments: {}, result: { redacted: true, outcomeUnknown }, outcome: 'error' });
+    }
+    for (const result of [{ redacted: true, status: 'partial', outcomeUnknown: true }, { redacted: true, status: 'partial' },
+      { redacted: true, status: 'not_completed' }]) {
+      await tools.record({ messageId: request!.id, tool: 'calendar_create_events', arguments: {}, result, outcome: 'error' });
+    }
+    const page = await store.getHistory({ sessionId: session.id, limit: 10 });
+    expect(page.messages[0]?.toolCalls.map(call => call.outcomeUnknown)).toEqual([true, undefined, undefined, undefined, true, undefined, undefined]);
+    expect(page.messages[0]?.toolCalls.slice(-3).map(call => call.status)).toEqual(['partial', 'partial', 'not_completed']);
+  });
+
+  it('links an already persisted spoken transcript once to a request in the same session', async () => {
+    const store = createConversationStore(pool);
+    const session = await store.createSession({ channel: 'voice', language: 'en', ownerObjectId: randomUUID() });
+    const add = (role: 'dan' | 'jarvis', text: string) => store.addMessage({ sessionId: session.id, role, text, model: null });
+    const a = await add('dan', 'First');
+    const b = await add('dan', 'Next');
+    const answer = await add('jarvis', 'Four.');
+    const link = (replyToTurnId: string) => store.updateMessage!({
+      sessionId: session.id, role: 'jarvis', messageId: answer!.id, text: 'Four.', replyToTurnId,
+    });
+    expect(await link(b!.id)).toBeTruthy();
+    expect(await link(a!.id)).toBeNull();
+    const page = await store.getHistory({ sessionId: session.id, limit: 10 });
+    expect(page.messages.map(row => row.replyToTurnId)).toEqual([undefined, undefined, b!.id]);
   });
 
   it.each([false, true])('keeps the saved reply linked to its turn in history (reply push enabled: %s)', async (notify) => {

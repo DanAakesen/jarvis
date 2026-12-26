@@ -8,7 +8,7 @@ import type { WindowsTurnOrigin } from '../core/windows-origin.js';
 import type { StopMotion } from '../core/work-context.js';
 import type { LiveTypedVisualTurn } from './live-typed-visual.js';
 import type { LiveTypedSend } from './live-spoken-words.js';
-import { lookupEnd, type LiveAnswerHold, type LiveContextOutcome, type LiveLifecycleEvent, type LiveTransport } from './live-webrtc.js';
+import { hasMixedReceipt, lookupEnd, type LiveAnswerHold, type LiveContextOutcome, type LiveLifecycleEvent, type LiveTransport } from './live-webrtc.js';
 import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolRun, type VoiceToolSettlement } from './tool-contract.js';
 import { whenAborted } from './tool-policy.js';
 
@@ -104,7 +104,8 @@ import { whenAborted } from './tool-policy.js';
  *     not the epoch). Otherwise the frame is `withheld`. The rejection says the write is unconfirmed, never that the reply is absent
  *     or that a tool effect failed, and nothing is retried or resent. A store that resolves `existing: true` found the one reply
  *     already in History: it is recorded as stored (`replySave: 'existing'`) and nothing is written, spoken or sent for it. A write
- *     still pending sends nothing. No client frame exists for `failed`, `abandoned` or `silent`, so what the client shows then is the
+ *     still pending sends nothing. A validated Stop during that write suppresses delivery and the unavailable frame.
+ *     No client frame exists for `failed`, `abandoned` or `silent`, so what the client shows then is the
  *     host's and the client's to settle. A `run` that ignores its `hold` gets the store after the lane, as before. Stop, revocation
  *     and the media path never wait for the write.
  *  T16 `persist` receives the validated, lower-cased `clientMessageId`. A host that already holds it answers `existing: true` with the
@@ -363,14 +364,17 @@ export interface LiveTypedAnswerRequest {
  * silent: a visual answer or nothing to say. abandoned: stopped, superseded or not current. failed: the turn did not succeed.
  */
 export type LiveTypedAnswer =
-  | { readonly status: 'text'; readonly text: string }
+  | { readonly status: 'text'; readonly text: string; readonly itemizedBooking?: true }
   | { readonly status: 'timeout' | 'silent' | 'abandoned' | 'failed' };
 
 /** Stores one answer's text and hands it to the live session. Never rejects: a failed store is recorded on the turn (`store_failed`). */
-export type LiveTypedAnswerHold = (text: string) => Promise<void>;
+export type LiveTypedAnswerHold = (text: string, itemizedBooking?: true, stopped?: () => boolean) => Promise<void>;
 
 /** The Jarvis answer to write to the conversation. `answerKey` is the same for the same turn on every attempt (T13). */
 export interface LiveTypedStoredReply {
+  readonly itemizedBooking?: true;
+  /** A validated Stop may withdraw a retry while the first write is pending. */
+  readonly stopped?: () => boolean;
   readonly answerKey: string;
   readonly clientMessageId: string;
   /** The saved message of Dan's that this answers. */
@@ -670,12 +674,13 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
 
   // The answer goes into the conversation before it is voiced, so Chat has whatever Dan hears, and a failed store voices nothing. It
   // never rejects: a failure is recorded on the turn, so it can sit inside the ask lane as the lane's hold without breaking it (T15).
-  const store = async (turn: Turn, text: string): Promise<void> => {
+  const store = async (turn: Turn, text: string, itemizedBooking?: true, stopped?: () => boolean): Promise<void> => {
     if (!answered) return;
     turn.storing = true;
     let pending: Promise<LiveTypedStoreResult>;
     try {
       pending = answered.store({
+        ...(itemizedBooking ? { itemizedBooking, ...(stopped ? { stopped } : {}) } : {}),
         answerKey: `typed-answer:${turn.messageId as string}`,
         clientMessageId: turn.clientMessageId,
         messageId: turn.messageId as string,
@@ -694,12 +699,12 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
         turn.replyMessageId = result.messageId;
         // The one reply this press already has: it is in History, so it is neither written nor spoken again, and it is not a failure.
         turn.replySave = result.existing === true ? 'existing' : 'new';
-        if (result.existing !== true) deliver(turn, text);
+        if (result.existing !== true && !stopped?.()) deliver(turn, text);
       },
       (error: unknown) => {
         turn.reply = 'store_failed';
         // Only the call the turn was accepted in is told. Whatever the cause, the write is unconfirmed, so nothing is said about it.
-        if (sameCall(turn)) unavailable(turn, 'ambiguous');
+        if (!stopped?.() && sameCall(turn)) unavailable(turn, 'ambiguous');
         else turn.noReplyFrame = 'withheld';
         options.onError?.(error);
       },
@@ -733,7 +738,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
         ...(picture ? { resolveVisual: () => picture, ...(answered.confirmVisual ? { confirmVisual: answered.confirmVisual } : {}) } : {}),
       }, () => {
         if (turn.reply === 'asked') turn.reply = 'running';
-      }, text => store(turn, text));
+      }, (text, itemized, stopped) => store(turn, text, itemized, stopped));
     } catch (error) {
       pending = Promise.reject(error);
     }
@@ -742,7 +747,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
         // Still `asked` means it was never dispatched, and a turn that ends like this never will be (T19).
         if (result.status === 'abandoned' && turn.reply === 'asked') reportUndispatched(turn, turn.messageId as string);
         // A `run` that did not call the hold still gets its answer stored, here and after the lane.
-        if (result.status === 'text' && result.text.trim()) return turn.storing ? undefined : store(turn, result.text);
+        if (result.status === 'text' && result.text.trim()) return turn.storing ? undefined : store(turn, result.text, result.itemizedBooking);
         // A write already started settles the turn when it ends.
         if (!turn.storing) settle(turn);
         if (result.status === 'timeout') {
@@ -1030,8 +1035,8 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
 
 /**
  * The host's side of the existing Jarvis turn for one saved typed message (T11): `ask_jarvis` with `typed: true`, run on the
- * transport's one ask lane (`broker.askJarvis`), so it queues behind running work and never aborts or replaces it. Text only: an
- * answer that is a visual, or that did not succeed, is never spoken, and a canned failure copy is not an answer. `onDispatched` is
+ * transport's one ask lane (`broker.askJarvis`), so it queues behind running work and never aborts or replaces it. A visual
+ * is silent. A confirmed change receipt is an answer even if the provider failed. A failure sentence alone is not. `onDispatched` is
  * the moment the turn leaves the lane's wait. `signal` and `isCurrent` are the host's own view of the identity the turn runs under
  * (for example the grant's lifetime). Called once per saved turn by the module above.
  */
@@ -1041,13 +1046,15 @@ export function createLiveTypedAnswer(options: {
   readonly isCurrent: () => boolean;
 }): (request: LiveTypedAnswerRequest, onDispatched: () => void, keep?: LiveTypedAnswerHold) => Promise<LiveTypedAnswer> {
   const answerOf = (settlement: VoiceToolSettlement): LiveTypedAnswer => {
-    // The same reading the broker reports to the device (`work.finished`), so the reply and the outcome cannot disagree. Only a real
-    // timeout is "no reply" (reply.unavailable): the answer text of a failed turn is the canned copy, never a reply.
+    // A mixed receipt keeps both what was done and what remains uncertain, even though the lookup reports failure.
+    // A failure sentence alone never counts as an answer.
     const end = lookupEnd(settlement);
-    if (end !== 'answered') return { status: end };
+    if (end !== 'answered' && !hasMixedReceipt(settlement)) return { status: end };
     if (settlement.kind !== 'output' || settlement.visualAnswer) return { status: 'silent' };
     const { answer } = settlement.output;
-    return typeof answer === 'string' && answer.trim() ? { status: 'text', text: answer } : { status: 'silent' };
+    return typeof answer === 'string' && answer.trim() ? {
+      status: 'text', text: answer, ...(settlement.itemizedBooking ? { itemizedBooking: true } : {}),
+    } : { status: 'silent' };
   };
   return async (request, onDispatched, keep) => {
     const settlement = await options.askJarvis({
@@ -1066,10 +1073,10 @@ export function createLiveTypedAnswer(options: {
       dispatched: onDispatched,
       ...(request.resolveVisual ? { resolveVisual: request.resolveVisual } : {}),
       ...(request.confirmVisual ? { confirmVisual: request.confirmVisual } : {}),
-    }, keep && (async held => {
+    }, keep && (async (held, stopped) => {
       // The lane runs this after the answer and before it frees the lane, so a spoken follow-up behind this turn sees the stored answer.
       const answer = answerOf(held);
-      if (answer.status === 'text' && answer.text.trim()) await keep(answer.text);
+      if (answer.status === 'text' && answer.text.trim()) await keep(answer.text, answer.itemizedBooking, stopped);
     }));
     return answerOf(settlement);
   };

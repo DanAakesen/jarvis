@@ -1,3 +1,4 @@
+import type { RetainedResult } from '../pi/tool-telling.js';
 import { mailNote, type MailSnapshot } from '../google/mail-selection.js';
 import { bindWindowsTurn, blockWindowsActionsForTurn, markWindowsScopeUnbound, releaseWindowsTurn, windowsTurnRequest, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { bindPhoneTurn, releasePhoneTurn, type PhoneTurnOrigin } from '../core/phone-origin.js';
@@ -134,6 +135,9 @@ export interface PiVoiceTurnResult {
    * turn as answered reads this field.
    */
   readonly answeredFromResult?: boolean;
+  /** A receipt or partial readout, distinct from a complete read or a successful model turn. */
+  readonly retainedResult?: RetainedResult;
+  readonly itemizedBooking?: true;
   /** Server-observed write tool receipts recorded by PI during this turn (never inferred from reply text or read tools). */
   readonly writeReceipts?: readonly PiTurnWriteOutcome[];
 }
@@ -421,6 +425,8 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     let reply: string | undefined;
     let visualShown = false;
     let answeredFromResult = false;
+    let itemizedBooking = false;
+    let retainedResult: RetainedResult | undefined;
     const engine = turn.fastPath?.reply ? 'fast_path' : 'pi';
     try {
       signal.throwIfAborted();
@@ -492,6 +498,8 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
         outcome = deadline.aborted || gatewayFailure?.code === 'pi_timeout' ? 'timeout' : 'failed';
         endReason = outcome === 'timeout' ? 'timeout' : 'failed';
         answeredFromResult = gatewayFailure?.answered === true;
+        itemizedBooking = gatewayFailure?.itemizedBooking === true;
+        retainedResult = gatewayFailure?.retainedResult;
         // An error nobody expected says nothing about what ran: the engine's own ledger decides whether to warn.
         reply = gatewayFailure?.spokenMessage ??
           failureWords(detectLanguage([turn.text]), !nothingRan());
@@ -530,6 +538,8 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       hadToolActivity,
       ...(visualOnly ? { visualShown: true } : {}),
       ...(answeredFromResult ? { answeredFromResult: true } : {}),
+      ...(itemizedBooking ? { itemizedBooking: true } : {}),
+      ...(retainedResult ? { retainedResult } : {}),
       writeReceipts,
     };
   }

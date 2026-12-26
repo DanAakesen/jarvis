@@ -1638,6 +1638,24 @@ describe('the existing Jarvis turn for a typed message', () => {
   const request: LiveTypedAnswerRequest = { clientMessageId: ID(1), messageId: 'm-7', text: 'Only the red one.', jarvisSessionId: 'js-1', epoch: 2, grantId: 'grant-1' };
   const settlement = (output: Record<string, unknown>, visualAnswer = false): VoiceToolSettlement => ({ kind: 'output', identity: { callId: 'typed_m-7' }, output, visualAnswer });
 
+  it.each(['confirmed_change', 'partial_readout'] as const)('keeps an internal %s on a failure or timeout, never a stop or uncertain result', async retainedResult => {
+    const run = (outcome: string, uncertainEffect = false, verified = true) => createLiveTypedAnswer({
+      signal: new AbortController().signal, isCurrent: () => true,
+      askJarvis: async () => ({
+        kind: 'output', identity: { callId: 'typed_m-7' }, visualAnswer: false,
+        ...(verified ? { retainedResult } : {}),
+        // The same words, even a marker inside the model-facing output, cannot prove a change.
+        output: { ok: false, outcome, uncertainEffect, answer: 'Completed task.', retainedResult },
+      }),
+    })(request, () => undefined);
+    for (const outcome of ['failed', 'timeout']) {
+      expect(await run(outcome)).toEqual({ status: 'text', text: 'Completed task.' });
+      expect(await run(outcome, true)).toEqual({ status: outcome });
+      expect(await run(outcome, false, false)).toEqual({ status: outcome });
+    }
+    for (const outcome of ['cancelled', 'superseded']) expect(await run(outcome)).toEqual({ status: 'abandoned' });
+  });
+
   it('is one ask_jarvis turn with the saved message, flagged typed, on the lane it is given, and reports when it leaves the lane wait', async () => {
     const runs: VoiceToolRun[] = [];
     const controller = new AbortController();

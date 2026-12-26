@@ -1,0 +1,471 @@
+import { afterEach, expect, it } from 'vitest';
+import { GoogleApiError } from '../google/api-client.js';
+import { composeHealthModule } from '../pi/conformance/groups/health.testkit.js';
+import { closeParityWorlds, contextOver, createParityWorld, savePressReplies, until } from './parity-world.testkit.js';
+import { manualClock } from './live-foundry-fake.testkit.js';
+import { PROPOSED_LIVE_BOUNDS } from './live-webrtc.js';
+import { liveTurn, voiceTurn } from './parity-turns.testkit.js';
+
+afterEach(closeParityWorlds);
+
+const batch = [
+  { mcp: { tool: 'find_tools' as const, args: { query: 'calendar create events' } } },
+  { mcp: { tool: 'call_tool' as const, args: { name: 'calendar_create_events', arguments: { events: [
+    { subject: 'Træning', startDateTime: '2026-11-24T15:00:00+01:00', endDateTime: '2026-11-24T16:00:00+01:00' },
+    { subject: 'Middag', startDateTime: '2026-11-24T18:00:00+01:00', endDateTime: '2026-11-24T19:00:00+01:00' },
+  ] } } } },
+];
+const book = 'Kan du oprette to aftaler i min kalender? Træning klokken tre og middag klokken seks.';
+
+const summary = [
+  { mcp: { tool: 'find_tools' as const, args: { query: 'health_summary' } } },
+  { mcp: { tool: 'call_tool' as const, args: { name: 'health_summary', arguments: { operation: 'get_health_summary' } } } },
+];
+const press = '5b0e7a11-3c2d-4f10-9a01-000000000001';
+const modes = ['chat', 'voice', 'voice typed', 'spoken', 'typed'] as const;
+type Mode = typeof modes[number];
+type Fault = 'rejected' | 'uncertain' | 'none';
+type Order = 'read first' | 'booking first';
+
+interface Scenario {
+  silent?: boolean;
+  lateTranscript?: string;
+  replay?: 'same' | 'changed';
+  save?: 'before' | 'after' | 'hold';
+  immediate?: boolean;
+  closeDuringSave?: 'end' | 'hangup';
+}
+
+function archiveWindows(world: Awaited<ReturnType<typeof createParityWorld>>) {
+  world.store.saveVoiceWindow = async (_owner, turnId, sourceItemId, block, result) => {
+    const turn = world.store.messages.find(m => m.id === turnId && m.role === 'dan');
+    if (!turn) return false;
+    return !!await world.store.addMessage({
+      sessionId: turn.sessionId, sourceItemId, role: 'jarvis', text: block.title, model: null,
+      replyToTurnId: turn.id, blocks: [block], ...(result ? { nativeResults: [result] } : {}),
+    });
+  };
+}
+
+async function readBookingAnswers(world: Awaited<ReturnType<typeof createParityWorld>>) {
+  const headers = { authorization: 'Bearer a.b.c' };
+  const response = await world.app.inject({ method: 'GET', url: '/conversation/history', headers });
+  const search = await world.app.inject({ method: 'GET', url: '/conversation/search?q=Middag&source=voice', headers });
+  expect([response.statusCode, search.statusCode]).toEqual([200, 200]);
+  const { messages } = response.json<Awaited<ReturnType<typeof world.store.getHistory>>>();
+  const cards = messages.filter(message => message.blocks?.some(block => block.type === 'voice-window'));
+  expect(cards).toMatchObject([{ replyToTurnId: messages[0]!.id, nativeResults: [{ kind: 'calendar', events: [{ eventId: 'booked' }] }] }]);
+  const answers = messages.filter(message => message.role === 'jarvis' && !cards.includes(message));
+  expect(search.json().results.filter((hit: { role: string }) => hit.role === 'jarvis')
+    .map((hit: { messageId: string }) => hit.messageId)).toEqual(answers.map(answer => answer.id));
+  for (const answer of answers) {
+    expect(answer.replyToTurnId).toBe(messages[0]!.id);
+    expect(answer.text).toContain('(Middag).');
+  }
+  return answers;
+}
+
+async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', order?: Order, scenario: Scenario = {}) {
+  const request = order ? `${book} Hvordan ser min træning ud i denne uge?` : book;
+  const steps = order === 'read first' ? [...summary, ...batch] : order === 'booking first' ? [...batch, ...summary] : batch;
+  const retry = structuredClone(batch);
+  if (scenario.replay === 'changed') {
+    for (const event of retry[1]!.mcp.args.arguments!.events) event.subject += ' ændret';
+  }
+  const script = scenario.replay ? [...steps, ...retry] : steps;
+  let posts = 0;
+  const world = await createParityWorld({
+    ...(scenario.silent ? { firstReplyWithoutTranscript: scenario.immediate ? 'pending' as const : 'completed' as const } : {}),
+    ...(scenario.lateTranscript ? { lateTranscript: scenario.lateTranscript } : {}),
+    live: mode === 'spoken' || mode === 'typed', iphoneVoice: scope === 'iphone',
+    ...(order ? { modules: store => [composeHealthModule(contextOver(store)).module] } : {}),
+    google: async (_api, _path, method) => {
+      if (method !== 'POST') return {};
+      posts++;
+      if (posts === 1 && fault !== 'none') return { id: 'booked' };
+      throw fault === 'uncertain' ? new GoogleApiError('uncertain') : new GoogleApiError('throttled', 429);
+    },
+  });
+  savePressReplies(world);
+  const archive = scenario.silent || scenario.save || (scenario.replay && mode !== 'chat');
+  if (archive) archiveWindows(world);
+  const barrier = Promise.withResolvers<void>();
+  const attempts: unknown[] = [];
+  if (scenario.save) {
+    const add = world.store.addMessage.bind(world.store);
+    const typed = world.store.addTypedAnswer!;
+    let committed: Awaited<ReturnType<typeof typed>> | undefined;
+    world.store.addTypedAnswer = async input => {
+      attempts.push(input);
+      if (attempts.length === 1 && scenario.closeDuringSave && scenario.save === 'before') await barrier.promise;
+      if (attempts.length === 1 && scenario.save === 'before') throw new Error('before commit');
+      if (scenario.save === 'hold') await barrier.promise;
+      if (committed?.status === 'stored') return { status: 'existing', message: committed.message };
+      committed = await typed(input);
+      if (scenario.save === 'after') {
+        if (scenario.closeDuringSave) await barrier.promise;
+        throw new Error('lost acknowledgement');
+      }
+      return committed;
+    };
+    world.store.addMessage = async input => {
+      if (input.sourceItemId?.startsWith('live-answer:')) {
+        attempts.push(input);
+        if (scenario.save === 'hold') await barrier.promise;
+      }
+      return add(input);
+    };
+  }
+  world.foundry.enqueue({ steps: [...script, { say: 'Begge aftaler er oprettet.' }],
+    failWith: scenario.silent || scenario.save ? 'server_error' : 'rate_limit_exceeded' });
+  if (mode === 'chat') {
+    const turn = await world.chat.turn(request);
+    await world.chat.reattach(turn.sessionId, world.store.messages[0]!.id);
+  } else if (mode === 'voice' || mode === 'voice typed') {
+    const voice = await world.openVoice({ scope });
+    const say = mode === 'voice' ? voice.say(request) : undefined;
+    if (!say) voice.type(request, press);
+    await voiceTurn(world, voice, 1, !scenario.silent);
+    if (scenario.silent) await until(() => voice.commentary().length > 0, 'PI result handed off');
+    if (scenario.immediate) await voice.end();
+    else {
+      if (say) say.replay();
+      else voice.type(request, press);
+      await voice.settle();
+      await voice.end();
+    }
+    expect(voice.commentary()).toHaveLength(1);
+  } else {
+    const live = await world.openLive(scope);
+    const { device } = live;
+    if (scenario.save === 'hold' || scenario.closeDuringSave) {
+      if (mode === 'spoken') live.say(request);
+      else {
+        await device.waitFor(() => device.typed.view().ready, 'typing enabled');
+        device.sendRaw(JSON.stringify({ type: 'jarvis.voice.input_text', clientMessageId: press, text: request }));
+      }
+      await until(() => attempts.length > 0, 'answer insert in progress');
+      const sent = live.sideband().length;
+      try {
+        if (scenario.closeDuringSave === 'hangup') {
+          device.control('jarvis.live.hangup');
+          await until(() => device.closedWith() !== undefined, 'hang-up');
+        } else await live.end();
+        expect(world.store.sessions[0]!.endedAt).toBeNull();
+        if (scenario.closeDuringSave) {
+          expect(await readBookingAnswers(world)).toHaveLength(scenario.save === 'after' ? 1 : 0);
+        }
+      } finally { barrier.resolve(); }
+      await until(() => !!world.store.sessions[0]?.endedAt, 'session closed after insert');
+      if (scenario.closeDuringSave) {
+        expect(live.sideband().slice(sent).filter(frame => frame.type !== 'session.close')).toEqual([]);
+        expect(device.of('jarvis.voice.reply.unavailable')).toEqual([]);
+      }
+    } else if (mode === 'spoken') {
+      const id = live.say(request);
+      await liveTurn(world, live, 1);
+      live.redeliver(id);
+      const { output } = live.outputs()[0]!;
+      expect(output).toMatchObject({ ok: false, outcome: 'failed' });
+      if (fault !== 'none') expect(output.doNotRetry).toBe(true);
+      if (fault === 'uncertain') expect(output.uncertainEffect).toBe(true);
+      else expect(output).not.toHaveProperty('uncertainEffect');
+    } else {
+      await device.waitFor(() => device.typed.view().ready, 'typing enabled');
+      const frame = JSON.stringify({ type: 'jarvis.voice.input_text', clientMessageId: press, text: request });
+      device.sendRaw(frame);
+      await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'batch finished');
+      expect(device.of('jarvis.live.work.finished')[0]).toMatchObject({ outcome: 'failed' });
+      device.sendRaw(frame);
+      await device.waitFor(() => device.of('jarvis.voice.input_text.receipt').length === 2, 'same press acknowledged');
+    }
+    if (scenario.save !== 'hold' && !scenario.closeDuringSave) {
+      await live.end();
+      await until(() => !!world.store.sessions[0]?.endedAt, 'session closed');
+    }
+    if (scenario.save === 'hold') expect(attempts).toHaveLength(1);
+  }
+  expect(posts).toBe(fault === 'none' ? 1 : 2);
+  expect(world.foundry.requests.filter(r => r.kind !== 'warmup')).toHaveLength(1);
+  expect(world.piStore.turns.filter(t => t.kind === 'chat')).toEqual([expect.objectContaining({ outcome: 'failed', actionCount: 0 })]);
+  const calls = world.foundry.mcp.filter(c => c.tool === 'call_tool');
+  expect(calls.map(c => c.args.name)).toEqual(script.flatMap(s => 'name' in s.mcp.args ? [s.mcp.args.name] : []));
+  expect(calls.find(c => c.args.name === 'calendar_create_events')!.outcome.body).toMatchObject({
+    outcome: 'error', result: { status: 'partial', items: [
+      { status: fault === 'none' ? 'failed' : 'completed' },
+      { status: fault === 'none' ? 'not_attempted' : fault === 'uncertain' ? 'unverified' : 'failed' },
+    ] },
+  });
+  const response = await world.app.inject({ method: 'GET', url: '/conversation/history', headers: { authorization: 'Bearer a.b.c' } });
+  expect(response.statusCode).toBe(200);
+  const history = response.json<Awaited<ReturnType<typeof world.store.getHistory>>>();
+  const windows = history.messages.filter(m => m.blocks?.some(b => b.type === 'voice-window'));
+  const messages = history.messages.filter(m => !windows.includes(m));
+  if (archive) {
+    expect(windows).toHaveLength(fault === 'none' ? 0 : 1);
+    if (fault !== 'none') {
+      expect(windows[0]!.replyToTurnId).toBe(messages[0]!.id);
+      expect(windows[0]!.nativeResults).toMatchObject([{ kind: 'calendar', events: [{ eventId: 'booked' }] }]);
+      const title = '1 of 2 calendar events confirmed. ' + (fault === 'uncertain' ? '1 unverified.' : '1 failed.');
+      const reason = fault === 'uncertain' ? 'Check Google Calendar before retrying.' : 'Only confirmed events are shown.';
+      const source = { status: 'partial', reason };
+      expect(windows[0]!.text).toBe(title);
+      expect(windows[0]!.blocks).toMatchObject([{
+        title, summary: 'Træning', source, data: { view: { title, source, data: { items: [{ title: 'Træning' }] } } },
+      }]);
+      expect(windows[0]!.nativeResults![0]!.blockId).toBe(windows[0]!.blocks![0]!.id);
+      const reopened = await world.app.inject({ method: 'GET', url: '/conversation/history', headers: { authorization: 'Bearer a.b.c' } });
+      expect(reopened.json().messages).toEqual(history.messages);
+    }
+  }
+  expect(messages[0]?.toolCalls).toContainEqual(expect.objectContaining({
+    tool: 'calendar_create_events', status: fault === 'none' ? 'not_completed' : 'partial', outcome: 'error',
+    ...(fault === 'uncertain' ? { outcomeUnknown: true } : {}),
+  }));
+  expect(world.store.toolCalls.find(c => c.tool === 'calendar_create_events')?.result).toMatchObject({ redacted: true });
+  if (fault === 'none') {
+    expect(messages.filter(m => m.role === 'jarvis' && m.text.includes('Træning'))).toEqual([]);
+    return;
+  }
+  expect(messages).toHaveLength(2);
+  const answer = messages[1]!.text;
+  if (scenario.closeDuringSave) {
+    const search = await world.app.inject({ method: 'GET', url: '/conversation/search?q=Middag&source=voice',
+      headers: { authorization: 'Bearer a.b.c' } });
+    expect(search.statusCode).toBe(200);
+    expect(search.json().results.filter((hit: { role: string }) => hit.role === 'jarvis')).toMatchObject([
+      { messageId: messages[1]!.id, sessionId: messages[0]!.sessionId, snippet: answer },
+    ]);
+  }
+  if (scenario.save && scenario.save !== 'hold') {
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]).toEqual(attempts[0]);
+    expect(attempts[0]).toMatchObject({ requestMessageId: messages[0]!.id, sessionId: messages[0]!.sessionId, text: answer });
+  }
+  if (scenario.silent) {
+    expect(messages[1]!.replyToTurnId).toBe(messages[0]!.id);
+    if (scenario.lateTranscript) {
+      expect(answer).toBe(scenario.lateTranscript);
+      return;
+    }
+    expect(messages[1]!.model).toBe('pi');
+  }
+  if (scenario.replay) {
+    expect(answer).not.toContain('ændret');
+    expect(answer).not.toContain('Det virkede ikke.');
+    expect(answer.split('Tjek kalenderen')).toHaveLength(fault === 'uncertain' ? 2 : 1);
+    expect(answer).toBe('1 af 2 aftaler er bekræftet (Træning). ' + (fault === 'uncertain'
+      ? '1 er uafklaret (Middag). Tjek kalenderen, før du prøver igen.' : '1 mislykkedes (Middag).'));
+  }
+  expect(answer).toContain('1 af 2 aftaler er bekræftet (Træning).');
+  expect(answer).toContain(fault === 'uncertain' ? '1 er uafklaret (Middag).' : '1 mislykkedes (Middag).');
+  if (order) {
+    expect(calls.find(c => c.args.name === 'health_summary')!.outcome.body).toMatchObject({ outcome: 'ok' });
+    expect(answer).toContain('Denne uge, fra');
+    expect(answer).toContain('Til ugemålene tæller');
+    expect(answer).toContain('Jeg nåede ikke at skrive svaret færdigt.');
+    expect(answer.indexOf('Træning')).toBeLessThan(answer.indexOf('Denne uge, fra'));
+    expect(answer.includes('Tjek kalenderen')).toBe(fault === 'uncertain');
+  }
+  expect(answer).not.toContain('Begge aftaler');
+  expect(answer).not.toContain('Det virkede ikke.');
+  if (mode === 'typed' || mode === 'spoken') expect(messages[1]!.replyToTurnId).toBe(messages[0]!.id);
+}
+
+for (const mode of modes) {
+  if (mode !== 'voice typed') {
+    it.each(['rejected', 'uncertain', 'none'] as const)(`${mode} keeps proven bookings after a failed stream (%s)`, fault =>
+      exercise(mode, fault, mode === 'spoken' ? 'iphone' : 'windows'), 90_000);
+  }
+  for (const scope of ['windows', 'iphone'] as const) {
+    if (mode === 'chat' && scope === 'iphone') continue;
+    for (const order of ['read first', 'booking first'] as const) {
+      it.each(['rejected', 'uncertain'] as const)(`${mode} ${scope} keeps a partial booking with a summary (${order}, %s)`, fault =>
+        exercise(mode, fault, scope, order), 90_000);
+    }
+  }
+}
+
+for (const mode of ['voice', 'voice typed'] as const) {
+  it.each(['rejected', 'uncertain', 'none'] as const)(mode + ' silent result (%s)', fault =>
+    exercise(mode, fault, 'windows', undefined, { silent: true }), 90_000);
+  it(mode + ' immediate End', () => exercise(mode, 'uncertain', 'iphone', undefined, { silent: true, immediate: true }), 90_000);
+  it(mode + ' late transcript wins', () => exercise(mode, 'rejected', 'iphone', undefined,
+    { silent: true, lateTranscript: 'Kun træning blev oprettet.' }), 90_000);
+}
+for (const mode of ['chat', 'spoken', 'typed'] as const) {
+  for (const replay of ['same', 'changed'] as const) {
+    it.each(['rejected', 'uncertain'] as const)(mode + ' replay ' + replay + ' (%s)', fault =>
+      exercise(mode, fault, 'windows', undefined, { replay }), 90_000);
+  }
+}
+for (const mode of ['spoken', 'typed'] as const) {
+  it(mode + ' End during insert', () => exercise(mode, 'uncertain', 'iphone', undefined, { save: 'hold' }), 90_000);
+}
+for (const closeDuringSave of ['end', 'hangup'] as const) {
+  for (const save of ['before', 'after'] as const) {
+    it.each(['rejected', 'uncertain'] as const)('typed ' + closeDuringSave + ' overlaps failure ' + save + ' commit (%s)', fault =>
+      exercise('typed', fault, closeDuringSave === 'end' ? 'iphone' : 'windows', undefined, { save, closeDuringSave }), 90_000);
+  }
+}
+it.each(['before', 'after'] as const)('typed insert fails %s commit', save =>
+  exercise('typed', 'rejected', 'windows', undefined, { save }), 90_000);
+
+it.each(['socket', 'replacement', 'revocation', 'deadline', 'stop'] as const)(
+  'typed booking with expired authority never starts another save (%s)', async reason => {
+    const clock = manualClock();
+    let posts = 0;
+    const world = await createParityWorld({
+      live: true, liveClock: clock,
+      google: async (_api, _path, method) => {
+        if (method !== 'POST') return {};
+        if (++posts === 1) return { id: 'booked' };
+        throw new GoogleApiError('uncertain');
+      },
+    });
+    let attempts = 0;
+    const gate = Promise.withResolvers<void>();
+    world.store.addTypedAnswer = async () => {
+      attempts++;
+      await gate.promise;
+      throw new Error('insert rejected');
+    };
+    const live = await world.openLive('iphone');
+    const { device } = live;
+    world.foundry.enqueue({ steps: [...batch, ...(reason === 'stop' ? [{ hold: 'before-answer' }] : [])], failWith: 'server_error' });
+    await device.waitFor(() => device.typed.view().ready, 'typing enabled');
+    device.sendTyped(book);
+    try {
+      if (reason === 'stop') {
+        await world.foundry.reached('before-answer');
+        const { callId, epoch } = device.of('jarvis.live.work.started')[0]!;
+        device.control('jarvis.live.stop', { target: { kind: 'retained_work', callId, epoch } });
+        await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'stopped lookup');
+        await live.end();
+      } else {
+        await until(() => attempts === 1, 'first insert');
+        if (reason === 'revocation') world.app.ownerSessionConnections!.closeSession('session-ios-1');
+        if (reason === 'socket') device.close();
+        if (reason === 'replacement') await (await world.openLive('windows')).end();
+        if (reason === 'deadline') {
+          await live.end();
+          await live.confirmClose();
+          clock.advance(PROPOSED_LIVE_BOUNDS.closeMs);
+          await until(() => !!world.store.sessions[0]?.endedAt, 'close deadline');
+        }
+        await until(() => world.logs.some(record => record.msg === 'voice.live_entry.ended'), 'original grant ended');
+      }
+    } finally {
+      if (reason === 'stop') world.foundry.release('before-answer');
+      gate.resolve();
+    }
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(attempts).toBe(reason === 'stop' ? 0 : 1);
+    expect(posts).toBe(2);
+    expect(world.store.messages.filter(m => m.role === 'jarvis')).toEqual([]);
+    expect(live.outputs()).toEqual([]);
+  }, 90_000,
+);
+
+for (const action of ['end then revoke', 'hangup then revoke', 'targeted Stop', 'all-work Stop'] as const) {
+  it.each(['rejected insert', 'lost acknowledgement', 'successful insert'] as const)(
+    action + ' during a pending typed booking save (%s)', async failure => {
+      let posts = 0;
+      const world = await createParityWorld({
+        live: true,
+        google: async (_api, _path, method) => {
+          if (method !== 'POST') return {};
+          if (++posts === 1) return { id: 'booked' };
+          throw new GoogleApiError('uncertain');
+        },
+      });
+      savePressReplies(world);
+      const save = world.store.addTypedAnswer!;
+      const gate = Promise.withResolvers<void>();
+      let attempts = 0;
+      let waiting = false;
+      world.store.addTypedAnswer = async input => {
+        if (++attempts > 1) return save(input);
+        const committed = failure === 'lost acknowledgement' ? await save(input) : undefined;
+        waiting = true;
+        await gate.promise;
+        if (committed) throw new Error('acknowledgement lost');
+        if (failure === 'rejected insert') throw Object.assign(new Error('insert rejected'), { number: 547 });
+        return save(input);
+      };
+      const live = await world.openLive('iphone');
+      const { device } = live;
+      archiveWindows(world);
+      world.foundry.enqueue({ steps: batch, failWith: 'server_error' });
+      await device.waitFor(() => device.typed.view().ready, 'typing enabled');
+      device.sendTyped(book);
+      await until(() => waiting, 'pending insert or acknowledgement');
+      const stopping = action === 'targeted Stop' || action === 'all-work Stop';
+      const sent = live.sideband().length;
+      try {
+        if (stopping) {
+          const { epoch, callId } = device.of('jarvis.live.work.started')[0]!;
+          const target = action === 'targeted Stop' ? { kind: 'retained_work', epoch, callId } : { kind: 'all_work' };
+          const id = device.control('jarvis.live.stop', { target });
+          await device.waitFor(() => device.results.has(id), 'Stop acknowledged');
+          expect(device.results.get(id)?.result).toEqual({ status: 'nothing_running' });
+        } else {
+          if (action === 'end then revoke') await live.end();
+          else device.control('jarvis.live.hangup');
+          await until(() => device.closedWith() !== undefined && world.app.websocketServer.clients.size === 0, 'socket gone');
+          await live.confirmClose();
+        }
+        expect(world.store.sessions[0]?.endedAt).toBeNull();
+        expect(await readBookingAnswers(world)).toHaveLength(failure === 'lost acknowledgement' ? 1 : 0);
+        if (!stopping) world.app.ownerSessionConnections!.closeSession('session-ios-1');
+      } finally { gate.resolve(); }
+      if (stopping) {
+        // A subsequent control round trip lets any pending send reach the provider before closing the socket.
+        const id = device.control('jarvis.live.stop', { target: { kind: 'speech' } });
+        await device.waitFor(() => device.results.has(id), 'control round trip');
+        await live.end();
+      }
+      await until(() => !!world.store.sessions[0]?.endedAt, 'session closed');
+      expect(attempts).toBe(1);
+      expect(await readBookingAnswers(world)).toHaveLength(failure === 'rejected insert' ? 0 : 1);
+      expect(posts).toBe(2);
+      expect(world.foundry.requests.filter(r => r.kind !== 'warmup')).toHaveLength(1);
+      expect(live.sideband().slice(sent).filter(frame => frame.type !== 'session.close')).toEqual([]);
+      expect(device.of('jarvis.voice.reply.unavailable')).toEqual([]);
+    }, 90_000,
+  );
+}
+
+it('links a silent booking to the spoken request when the next typed question gets a real transcript', async () => {
+  let posts = 0;
+  const world = await createParityWorld({
+    firstReplyWithoutTranscript: 'completed',
+    google: async (_api, _path, method) => {
+      if (method !== 'POST') return {};
+      if (++posts === 1) return { id: 'booked' };
+      throw new GoogleApiError('uncertain');
+    },
+  });
+  savePressReplies(world);
+  const voice = await world.openVoice({ scope: 'windows' });
+  world.foundry.enqueue({ steps: [...batch, { say: 'Begge aftaler er oprettet.' }], failWith: 'server_error' });
+  const first = voice.say(book);
+  await until(() => voice.commentary().length === 1, 'booking handed off');
+  await voice.settle();
+  first.replay();
+  world.foundry.enqueue({ steps: [{ say: 'Fire.' }] });
+  voice.type('Hvad er to plus to?', press);
+  await voiceTurn(world, voice, 2);
+  await voice.end();
+  const { messages } = await world.store.getHistory({ limit: 10 });
+  const requests = messages.filter(m => m.role === 'dan');
+  expect(requests).toHaveLength(2);
+  const answers = messages.filter(m => m.role === 'jarvis');
+  expect(answers).toHaveLength(2);
+  expect(answers.find(m => m.replyToTurnId === requests[0]!.id)).toMatchObject({
+    model: 'pi', text: expect.stringContaining('1 er uafklaret (Middag).'),
+  });
+  expect(answers.find(m => m.replyToTurnId === requests[1]!.id)?.text).toBe('Fire.');
+  expect(voice.commentary()).toHaveLength(2);
+  expect(posts).toBe(2);
+}, 90_000);

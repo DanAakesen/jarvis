@@ -1112,6 +1112,10 @@ export function createPiMcpRoutes(options: {
             const readout = outcome === 'ok' && readOnly && !notDone ? readoutOf(tool, parsed.result, input.arguments, grant.language) : undefined;
             const told = toldBy({
               tool: tool.name, readOnly, outcome, notDone, confirmation,
+              ...(tool.name === 'calendar_create_events' && isRecord(parsed.result) && parsed.result.status === 'partial' &&
+                isRecord(input.arguments) ? { calendarBatch: {
+                  items: parsed.result.items, events: input.arguments.events, replayed: parsed.result.replayed === true,
+                } } : {}),
               readout: readout?.words, searchEvidence: readout?.evidence === true,
               changed: observed.changed === true, outcomeUnknown: observed.outcomeUnknown === true || outcomeUnknown,
               intent: tool.receipt ? intentOf(tool.receipt, input.arguments) : undefined,

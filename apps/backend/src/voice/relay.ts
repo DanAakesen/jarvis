@@ -224,6 +224,9 @@ interface OutputGroup {
   adopted?: boolean;
   /** The provider ended this reply with `response.done` completed and no tool call: the only proof it is a finished answer. */
   finalReply?: boolean;
+  /** Only a completed response bound to one spoken input may own its receipts. */
+  spokenAnswer?: InputGroup;
+  linked?: boolean;
   /** The tail of this group's write chain: writes of one group run in request order and always store the latest text. */
   persisting?: Promise<void>;
   lastPersistedAt: number;
@@ -1225,18 +1228,25 @@ function registerVoiceRoute(
 
     // Every output write in flight, so session end stores them before it closes the session.
     const pendingOutputWrites = new Set<Promise<void>>();
+    // Only PI's structured batch recovery qualifies. Keep it separate from speech, and give the
+    // provider's own completed reply (including a late final transcript) precedence until End.
+    const bookingAnswers = new Map<InputGroup, { facts: string; silentResponse?: string; transcript?: string }>();
     // Every typed press save in flight, with the never-dispatched record it may owe, so session end waits for both.
     const pendingPressWrites = new Set<Promise<void>>();
 
     const persistOutput = (group: OutputGroup): Promise<void> => {
-      if (!group.text.trim() || group.requestedText === group.text) return group.persisting ?? Promise.resolve();
+      if (!group.text.trim() || (group.requestedText === group.text && (!group.spokenAnswer || group.linked))) {
+        return group.persisting ?? Promise.resolve();
+      }
       group.requestedText = group.text;
       const write = (group.persisting ?? Promise.resolve())
         .then(() => settleOwnerTurnBefore(group))
         .then(() => serializePersistence(async () => {
           // Read at write time: a write queued behind an older one stores the newest text and never reverts it.
           const text = group.text;
-          if (group.storedText === text || group.adopted) return;
+          // A long reply can already have been saved as partial text before response.done.
+          const replyToTurnId = group.spokenAnswer?.persisted?.id;
+          if ((group.storedText === text && (!replyToTurnId || group.linked)) || group.adopted) return;
           if (!sessionId) throw new Error('Voice session was not created');
           if (group.messageId && store.updateMessage) {
             const updated = await store.updateMessage({
@@ -1244,6 +1254,7 @@ function registerVoiceRoute(
               sessionId,
               role: 'jarvis',
               text,
+              ...(replyToTurnId ? { replyToTurnId } : {}),
             });
             if (!updated) throw new Error('Voice transcript was not updated');
           } else {
@@ -1276,6 +1287,7 @@ function registerVoiceRoute(
               text,
               model: GPT_REALTIME_DEPLOYMENT,
               sourceItemId: group.id,
+              ...(replyToTurnId ? { replyToTurnId } : {}),
             });
             if (!message) throw new Error('Voice transcript was not stored');
             if (stored && press) press.answerSaved = true;
@@ -1289,6 +1301,8 @@ function registerVoiceRoute(
             group.messageId = message.id;
           }
           group.storedText = text;
+          if (group.finalReply && group.answers && (replyToTurnId || group.answers.answerSaved)) bookingAnswers.delete(group.answers);
+          if (replyToTurnId) group.linked = true;
           app.nowEventHub.publish({ type: 'refresh' });
         })).then(() => {
           if (group.messageId) recordStoredVoiceTurn('jarvis', group.id, group.messageId);
@@ -2954,7 +2968,11 @@ function registerVoiceRoute(
         // A result for any other call, response or delegation is never handed to this slot: it fails like any tool error and
         // each unanswered slot gets the generic failure under its own call id.
         if (!voiceToolIdentityMatches(settlement.identity, issuedIdentity)) throw new Error('voice_tool_identity_mismatch');
-        sendFunctionCallOutputOnce(slot, settlement.output);
+        const handedOff = sendFunctionCallOutputOnce(slot, settlement.output);
+        if (handedOff && toolBatchIsCurrent(batch, signal) && settlement.itemizedBooking &&
+            typeof settlement.output.answer === 'string' && settlement.output.answer.trim()) {
+          bookingAnswers.set(ownerGroup, { facts: settlement.output.answer });
+        }
         // A visual on Dan's screen was the whole answer: the result is handed over but Realtime is not asked to speak.
         if (settlement.visualAnswer && batch.slots.length === 1) silentVisualAnswer = true;
       }
@@ -3484,7 +3502,14 @@ function registerVoiceRoute(
             closeSession(1009, 'Voice output transcript too large');
             return;
           }
-          const group = ensureOutputGroup(extractResponseId(event));
+          const responseId = extractResponseId(event);
+          const binding = responseId ? responseBindings.get(responseId) : undefined;
+          const pending = binding?.owner && bookingAnswers.get(binding.owner);
+          if (binding && pending && pending.silentResponse === binding.responseId) {
+            if (!binding.cancelled && binding.epoch === bargeInEpoch) pending.transcript ??= event.transcript;
+            return;
+          }
+          const group = ensureOutputGroup(responseId);
           if (!group) return;
           if (!group.text.trim()) {
             group.text = event.transcript;
@@ -3571,6 +3596,13 @@ function registerVoiceRoute(
         const staleOrCancelledDone = Boolean(
           doneBinding && (doneBinding.cancelled || doneBinding.epoch !== bargeInEpoch),
         );
+        const pending = doneBinding?.owner && bookingAnswers.get(doneBinding.owner);
+        if (doneBinding && pending && doneBinding.kind === 'tool_resume' && terminal === 'completed' && !staleOrCancelledDone &&
+            !doneBinding.covers?.some(batch => batch.owner !== doneBinding.owner) &&
+            extractCompletedResponseFunctionCalls(event).calls.length === 0 &&
+            !(activeOutput?.providerResponseId === doneBinding.responseId && activeOutput.text.trim())) {
+          pending.silentResponse = doneBinding.responseId;
+        }
         const spokeAudio = activeOutput !== undefined && activeOutput.hasAudio &&
           (!doneResponseId || !activeOutput.providerResponseId || activeOutput.providerResponseId === doneResponseId);
         if (!doneResponseId || doneResponseId === activeResponseId) {
@@ -3580,11 +3612,14 @@ function registerVoiceRoute(
         if (activeOutput && (!doneResponseId || !activeOutput.providerResponseId || activeOutput.providerResponseId === doneResponseId)) {
           // Only this event proves a finished answer: completed, current, and ended without a tool call (a spoken preamble before a
           // lookup ends with one). A cancel, a stale response, a close or a timer never does.
-          finishOutputGroup(
-            activeOutput,
-            staleOrCancelledDone ? 'cancelled' : terminal,
-            terminal === 'completed' && !staleOrCancelledDone && extractCompletedResponseFunctionCalls(event).calls.length === 0,
-          );
+          const finalReply = terminal === 'completed' && !staleOrCancelledDone &&
+            extractCompletedResponseFunctionCalls(event).calls.length === 0;
+          const owner = doneBinding?.owner;
+          if (finalReply && owner && !owner.typed && doneBinding.responseId === activeOutput.providerResponseId &&
+              activeOutput.answers === owner && !doneBinding.covers?.some(batch => batch.owner !== owner)) {
+            activeOutput.spokenAnswer = owner;
+          }
+          finishOutputGroup(activeOutput, staleOrCancelledDone ? 'cancelled' : terminal, finalReply);
           if (terminal === 'completed' && !staleOrCancelledDone) {
             app.systemStatusReader.recordEvidence('foundry.voice', {
               status: 'ok',
@@ -3673,6 +3708,28 @@ function registerVoiceRoute(
       }
     };
 
+    const saveBookingAnswers = async () => {
+      for (const [owner, { facts, transcript }] of bookingAnswers) {
+        const request = owner.persisted;
+        if (!request || !sessionId || request.sessionId !== sessionId || owner.answerSaved) continue;
+        const text = transcript ?? facts;
+        const model = transcript ? GPT_REALTIME_DEPLOYMENT : 'pi';
+        try {
+          if (owner.typed) {
+            const saved = await saveTypedAnswer(store, { owner: ownerObjectId, sessionId, requestMessageId: request.id, text, model, language });
+            if (saved.status === 'unavailable') throw new Error('Booking answer refused');
+          } else {
+            const saved = await store.addMessage({ sessionId, role: 'jarvis', text, model, language, replyToTurnId: request.id });
+            if (!saved) throw new Error('Booking answer refused');
+          }
+          app.nowEventHub.publish({ type: 'refresh' });
+        } catch (error) {
+          persistenceFailed = true;
+          log.warn({ failure: safeFailure(error) }, 'voice.booking_answer_failed');
+        }
+      }
+    };
+
     const finalizeSession = (allowWallClockFallback: boolean) => {
       finalization ??= (async () => {
         if (activeOutput && !activeOutput.completed) {
@@ -3688,6 +3745,7 @@ function registerVoiceRoute(
           await persistOwnerGroup(open, 'session_end');
         }
         await drainOutputWrites();
+        await saveBookingAnswers();
         const transcriptsPersisted = !persistenceFailed;
         if (!sessionId || !await store.endSession(
           sessionId,

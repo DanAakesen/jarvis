@@ -28,7 +28,7 @@ const baseTime = Date.parse('2026-11-21T22:00:00Z');
 
 /**
  * A conversation store with the same observable rules as the SQL one: numeric ids that only grow, messages that join a
- * live session only, `getHistory` returning the newest page below `before` oldest first, and no uniqueness on
+ * live session only, `getHistory` returning the newest page below `before` oldest first, and, except for the Live answer key, no uniqueness on
  * `sourceItemId`, so a duplicate write by the relay or the chat route shows up here instead of being hidden.
  */
 export function createMemoryConversationStore(messageClock?: () => Date): MemoryConversationStore {
@@ -43,9 +43,15 @@ export function createMemoryConversationStore(messageClock?: () => Date): Memory
     sessions.find(session => session.id === sessionId)?.channel ?? 'chat';
   const history = (message: StoredMessage): ConversationHistoryMessage => ({
     id: message.id, sessionId: message.sessionId, role: message.role, text: message.text, model: message.model, at: message.at,
+    ...(message.blocks ? { blocks: message.blocks } : {}),
+    ...(message.nativeResults ? { nativeResults: message.nativeResults } : {}),
+    ...(message.replyToTurnId ? { replyToTurnId: message.replyToTurnId } : {}),
     channel: message.channel, language: message.language, interrupted: message.interrupted, voiceMinutes: null,
     toolCalls: toolCalls.filter(call => call.messageId === message.id).map((call, index) => ({
       id: String(index + 1), tool: call.tool, outcome: call.outcome, taskId: null,
+      ...((call.result as { outcomeUnknown?: unknown } | null)?.outcomeUnknown === true ? { outcomeUnknown: true as const } : {}),
+      ...((call.result as { status?: unknown } | null)?.status === 'partial' ? { status: 'partial' as const } : {}),
+      ...((call.result as { status?: unknown } | null)?.status === 'not_completed' ? { status: 'not_completed' as const } : {}),
     })),
     attachments: [],
   });
@@ -87,13 +93,22 @@ export function createMemoryConversationStore(messageClock?: () => Date): Memory
         if ('replay' in decision) throw new ConversationSubmissionReceivedError(decision.replay);
         if ('conflict' in decision) throw new ConversationSubmissionConflictError(decision.reason);
       }
+      if (input.role === 'jarvis' && input.sourceItemId?.startsWith('live-answer:')) {
+        const rows = messages.filter(message => message.sessionId === input.sessionId);
+        if (!rows.some(row => row.role === 'dan' && row.id === input.replyToTurnId)) return null;
+        const existing = rows.find(row => row.sourceItemId === input.sourceItemId);
+        if (existing) return existing.role === input.role && existing.model === input.model && existing.text === input.text &&
+          existing.replyToTurnId === input.replyToTurnId ? existing : null;
+      }
       const message: StoredMessage = {
         id: String(nextMessage), sessionId: input.sessionId, role: input.role, text: input.text, model: input.model,
         at: messageClock?.() ?? new Date(baseTime + nextMessage * 1_000),
         channel: session.channel, language: input.language ?? session.language,
         interrupted: input.interrupted ?? false, sourceItemId: input.sourceItemId ?? null,
         replyNotification: input.replyNotification !== undefined,
+        ...(input.replyToTurnId ? { replyToTurnId: input.replyToTurnId } : {}),
         ...(input.blocks ? { blocks: input.blocks } : {}),
+        ...(input.nativeResults ? { nativeResults: input.nativeResults } : {}),
       };
       nextMessage += 1;
       messages.push(message);
@@ -107,7 +122,8 @@ export function createMemoryConversationStore(messageClock?: () => Date): Memory
       const index = messages.findIndex(message =>
         message.id === input.messageId && message.sessionId === input.sessionId && message.role === input.role);
       if (index === -1) return null;
-      messages[index] = { ...messages[index]!, text: input.text };
+      messages[index] = { ...messages[index]!, text: input.text,
+        ...(input.replyToTurnId ? { replyToTurnId: input.replyToTurnId } : {}) };
       return messages[index]!;
     },
     async getDanMessageIdBySourceItemId(sourceItemId) {

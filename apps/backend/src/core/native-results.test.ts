@@ -1248,7 +1248,7 @@ describe('server-derived nativeResults (#2588)', () => {
     const nativeResults = new NativeResultBuffer();
     const turnId = '401';
     const title = '2 of 3 calendar events confirmed. 1 ' + status + '.';
-    const reason = status === 'unverified' ? title + ' Check Google Calendar before retrying.' : title;
+    const reason = status === 'unverified' ? 'Check Google Calendar before retrying.' : 'Only confirmed events are shown.';
     const identity = { eventId: 'ev-a', calendarId: 'primary', readOnly: false };
     const result = nativeResultTurn.run({ ownerId, turnId, staged: [], deletedCalendarEvents: [] }, () => {
       stageVerifiedCalendarEvents([
@@ -1278,7 +1278,7 @@ describe('server-derived nativeResults (#2588)', () => {
     expect(reply.blocks).toMatchObject([{ title, source: partial, data: { view: {
       source: partial, data: { items: [{ title: 'Training' }] },
     } } }]);
-    expect(reply.blocks[0]!.summary).toBe(reason + ' Training');
+    expect(reply.blocks[0]!.summary).toBe('Confirmed events include Training');
     expect(reply.nativeResults).toMatchObject([{ blockId: reply.blocks[0]!.id, events: [identity] }]);
   });
 

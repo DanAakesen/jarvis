@@ -14,7 +14,7 @@ import { createLiveSharedView, LIVE_SHARED_VIEW_TOOLS } from './live-shared-view
 import { createLiveSpokenHistory, type LiveSpeech } from './live-spoken-replies.js';
 import { createLiveSpokenWords, type LiveSpokenWords } from './live-spoken-words.js';
 import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live-trial-config.js';
-import { lookupEnd, type LiveBounds, type LiveClock } from './live-webrtc.js';
+import { hasMixedReceipt, lookupEnd, type LiveBounds, type LiveClock } from './live-webrtc.js';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import { buildRealtimeInstructions, buildRealtimeTools, foundryRealtimeEndpoint } from './realtime-protocol.js';
 import {
@@ -298,7 +298,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       const rekeyed = isAsk && asked.delegationId !== undefined;
       const settlement = await askExecutor.execute(rekeyed ? { ...forRun, request: { ...asked, delegationId: asked.turnId } } : forRun);
       if (late.status) return { kind: 'abandoned' };
-      if (isAsk && settlement.kind === 'output' && !settlement.visualAnswer && lookupEnd(settlement) === 'answered') {
+      if (isAsk && settlement.kind === 'output' && !settlement.visualAnswer && (lookupEnd(settlement) === 'answered' || hasMixedReceipt(settlement))) {
         const { answer } = settlement.output;
         if (typeof answer === 'string') {
           history.record('jarvis', answerTo(asked.turnId), answer, asked.turnId);
@@ -336,9 +336,8 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   // executor settles. A delegated request the call has not stored yet waits for them, so History keeps the order of the call.
   let writes: Promise<unknown> = Promise.resolve();
   const failureName = (error: unknown) => (error instanceof Error ? error.name.replace(/[^A-Za-z0-9_]/gu, '').slice(0, 60) || 'Error' : 'unknown');
-  // PI's confirmed answer to a spoken request, stored once per delegation. A delegation is tried once, so an uncertain failure can
-  // never add a second message. `model: 'pi'` is the provenance Chat gives PI's reply; no signal says what was heard, so the message
-  // makes no claim of being spoken and never carries `interrupted`. Resolves true when the answer is in History.
+  // The PI row belongs to the delegation. A lost acknowledgement must never turn the same answer into a speech row.
+  // Only retry storage, under the same guarded key. Neither a receipt nor a transcript says what Dan heard.
   const answered = new Map<string, Promise<boolean>>();
   const storeAnswer = (asked: VoiceToolRequest, text: string): Promise<boolean> => {
     const earlier = answered.get(asked.turnId);
@@ -349,16 +348,24 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
         app.log.warn({ outcome: 'grant_ended' }, 'voice.live_entry.answer_stored');
         return false;
       }
+      const input = {
+        sessionId: asked.sessionId,
+        role: 'jarvis' as const,
+        text,
+        model: LIVE_ANSWER_MODEL,
+        replyToTurnId: asked.messageId,
+        sourceItemId: `live-answer:${createHash('sha256').update(`${context.grant.grantId}:${asked.turnId}`).digest('hex')}`,
+      };
       try {
-        const message = await context.store.addMessage({
-          sessionId: asked.sessionId,
-          role: 'jarvis',
-          text,
-          model: LIVE_ANSWER_MODEL,
-          replyToTurnId: asked.messageId,
-          sourceItemId: `live-answer:${createHash('sha256').update(`${context.grant.grantId}:${asked.turnId}`).digest('hex')}`,
+        const message = await context.store.addMessage(input).catch(error => {
+          if (context.signal.aborted) throw error;
+          // The same store operation returns the original row if the first insert landed. Never search History by text.
+          return context.store.addMessage(input);
         });
-        if (!message) throw new Error('live_trial_answer_not_stored');
+        if (!message || message.role !== input.role || message.sessionId !== input.sessionId ||
+            message.replyToTurnId !== input.replyToTurnId || message.model !== input.model || message.text !== input.text) {
+          throw new Error('live_trial_answer_not_stored');
+        }
         history.stored('jarvis', answerTo(asked.turnId), message.id);
         app.log.info({ outcome: 'stored' }, 'voice.live_entry.answer_stored');
         app.nowEventHub.publish({ type: 'refresh' });
@@ -383,9 +390,9 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       return;
     }
     writes = writes.then(async () => {
-      // The answer is already in History as PI's result; the same answer said aloud is not a second message.
-      if (said.voices && await said.voices) {
-        app.log.info({ outcome: 'voiced_answer' }, 'voice.live_entry.speech_stored');
+      // A matched readback belongs to the PI write even when storage is disabled or its outcome is unknown.
+      if (said.voices) {
+        app.log.info({ outcome: await said.voices ? 'voiced_answer' : 'answer_unconfirmed' }, 'voice.live_entry.speech_stored');
         return;
       }
       try {
@@ -498,6 +505,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     },
     observeProvider: (event, epoch) => { wordsIn(epoch).observe(event); cuesIn(epoch).observe(event); replies.observe(event, epoch); diagnostics.provider(event, epoch); },
     // A typed message follows what was said before it.
+    pendingAnswers: () => [...answered.values()],
     beforeTypedSave: () => { replies.flush(); return writes; },
     typedAnswerStored: (turnId, messageId) => { history.stored('jarvis', answerTo(turnId), messageId); },
     typedMessageSent: epoch => {

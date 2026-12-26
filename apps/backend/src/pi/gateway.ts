@@ -795,6 +795,8 @@ function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefin
   const keepsVisual = grant.receipts.some(receipt => receipt.visual === true && !receipt.failed);
   return new PiGatewayError(error.code, kind, {
     cause: error, detail: error.detail, words: recovery.words,
+    ...(recovery.itemizedBooking ? { itemizedBooking: true } : {}),
+    ...(recovery.retainedResult ? { retainedResult: recovery.retainedResult } : {}),
     ...(recovery.told || keepsVisual ? { receipt: recovery.spoken } : {}), ...(recovery.answered ? { answered: true } : {}),
   });
 }

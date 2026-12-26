@@ -114,7 +114,8 @@ import { handOffToPi, serializeAskJarvis } from './tool-policy.js';
  *     the existing `retained_work {epoch, callId}` stop: the broker ends the host's wait, aborts the executor's signal and, only if
  *     the lookup had dispatched (the adapter's own rule), calls `stopRunningWork({callId}, tool)` so the host cancels its PI turn.
  *     Its effect is `unconfirmed` once dispatched and `never_started` before, never a claim that nothing happened. A stop is positive
- *     only while the lookup runs: once the answer exists, even while its write is held, it finds `nothing_running`. A result that
+ *     only while the lookup runs. Once the answer exists it finds `nothing_running`, but still suppresses a pending reply's
+ *     delivery and further storage attempts without cancelling an insert already started. A result that
  *     arrives after the stop is withheld (`lateResultWithheld`), never stored or voiced. `all_work` stops every lookup of this grant that
  *     still runs, from any epoch, together with the current and kept provider work, each on its own terms and executor (a call id both
  *     share is stopped twice, listed once). `{work, delegationId}`, `speech`, hangup, revoke and reconnect never stop one, and a name both
@@ -128,7 +129,7 @@ import { handOffToPi, serializeAskJarvis } from './tool-policy.js';
  *     fails is reported with `onError` and releases the lane; one that never ends holds it until that abort. Stop, revoke and hangup
  *     never wait for it.
  *     A lookup ends once, and the device is told its outcome in `work.finished`: `answered` only for a successful result (`ok` exactly
- *     `true`, or a visual that is the whole answer), never inferred from a missing `ok`; `failed` for an executor that rejects, an
+ *     `true`, a visual answer or a confirmed change receipt), never inferred from copy; `failed` for an executor that rejects, an ordinary
  *     `ok: false` result and a timeout (the typed reply still sends its single `reply.unavailable` for the timeout), with the effect
  *     `unconfirmed` once dispatched or reported `uncertainEffect`, else `never_started`; `session_ended` for a cancelled or abandoned
  *     one that was not Dan's stop, and for a failure that only arrives after the host's own signal ended it; `stopped` for Dan's stop,
@@ -407,21 +408,30 @@ export type LiveWorkOutcome = 'running' | 'answered' | 'stopped' | 'share_ended'
  */
 export type LiveLookupOutcome = LiveWorkOutcome | 'failed';
 
-/** How a host lookup's settlement ends. Only `answered` is an answer, and only a successful output (or a visual that is the whole answer) is one. */
+/** How a host lookup's settlement ends. A failed lookup can still carry a mixed receipt for History. */
 export type LiveLookupEnd = 'answered' | 'timeout' | 'failed' | 'abandoned';
 
 /**
- * Read once for everything that reports a lookup's end (`work.finished` and the typed reply), so the two cannot disagree. A result is
- * never inferred successful: anything but `ok === true` is `timeout`, `abandoned` (cancelled or superseded) or `failed`, whatever copy
- * it carries and whether or not it names an outcome. A settlement with no output is `abandoned`.
+ * A confirmed change or verified partial readout can give the host words even when the provider failed. Never infer this from copy.
+ * That internal receipt does not change the provider outcome, or say that the answer was saved or heard.
  */
 export function lookupEnd(settlement: VoiceToolSettlement): LiveLookupEnd {
   if (settlement.kind !== 'output') return 'abandoned';
   if (settlement.visualAnswer) return 'answered';
   const { ok, outcome } = settlement.output;
   if (ok === true) return 'answered';
+  const retained = settlement.retainedResult === 'confirmed_change' || settlement.retainedResult === 'partial_readout';
+  if (retained && (outcome === 'failed' || outcome === 'timeout') && !settlement.output.uncertainEffect &&
+    typeof settlement.output.answer === 'string' && settlement.output.answer.trim()) return 'answered';
   if (outcome === 'timeout') return 'timeout';
   return outcome === 'cancelled' || outcome === 'superseded' ? 'abandoned' : 'failed';
+}
+
+/** The receipt can be saved alongside a failed lookup without declaring the unresolved step answered. */
+export function hasMixedReceipt(settlement: VoiceToolSettlement): boolean {
+  if (settlement.kind !== 'output' || (settlement.output.outcome !== 'failed' && settlement.output.outcome !== 'timeout')) return false;
+  return settlement.retainedResult === 'mixed_change' && settlement.output.uncertainEffect === true ||
+    settlement.retainedResult === 'partial_change' && !settlement.output.uncertainEffect;
 }
 
 export interface LiveLedgerEntry {
@@ -598,7 +608,7 @@ export type LiveEffectOutcome = 'recorded' | 'duplicate' | 'not_stopped' | 'unkn
  * The durable write of one host-originated turn's answer (W14), given the settlement it follows. It runs inside the ask lane, so the
  * lane is held until it ends. It should not reject; one that does is reported and the lane is released.
  */
-export type LiveAnswerHold = (settlement: VoiceToolSettlement) => Promise<void>;
+export type LiveAnswerHold = (settlement: VoiceToolSettlement, stopped?: () => boolean) => Promise<void>;
 
 /**
  * What the host's own close of an orphaned Foundry session reached. `closed` only when Foundry confirmed it (`session.closed`);
@@ -814,6 +824,7 @@ interface RetainedCall {
 /** One host-typed lookup the transport lists (W14): its public view, the abort that reaches its executor, and the host's wait. */
 interface HostLookupState {
   readonly lookup: LiveHostLookup;
+  replyStopped?: true;
   readonly own: AbortController;
   /** Resolves the host's wait `abandoned` the moment Dan's stop is applied, without the executor's cooperation. */
   readonly release: () => void;
@@ -1423,7 +1434,12 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
   // lookup that is running, is not called for it.
   const stopLookup = (state: HostLookupState): boolean => {
     const { lookup } = state;
-    if (lookup.outcome !== 'running') return false;
+    // The effect and lookup are settled before the answer is stored. Stop can still withdraw
+    // delivery without changing either outcome or cancelling an unrelated executor.
+    if (lookup.outcome !== 'running') {
+      state.replyStopped = true;
+      return false;
+    }
     const dispatched = lookup.dispatched;
     markStopped(lookup, 'stopped');
     toClient(lookup.epoch, { type: 'jarvis.live.work.finished', callId: lookup.callId, outcome: 'stopped' });
@@ -1837,7 +1853,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
         },
       };
       lookupOf.set(asked, state);
-      if (hold) holds.set(asked, hold);
+      if (hold) holds.set(asked, settlement => hold(settlement, () => state.replyStopped === true));
       toClient(epoch.n, { type: 'jarvis.live.work.started', callId, tool: lookup.tool });
       const done = lane.execute(asked).then(
         settlement => {

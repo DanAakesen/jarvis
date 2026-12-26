@@ -803,7 +803,7 @@ function stageNativeCalendarEntries(
   incompleteReason?: string,
 ): void {
   if (entries.length === 0) return;
-  const options: CalendarFallbackOptions & { readonly incompleteReason?: string } = {
+  const options: CalendarFallbackOptions = {
     title, totalDisplayed: entries.length, ...(incompleteReason ? { incompleteReason } : {}),
   };
   stageVerifiedCalendarEvents(
@@ -2009,9 +2009,11 @@ export function createGoogleModule(
             const complete = completed === items.length;
             const title = [`${completed} of ${items.length} calendar events confirmed.`, unknown && `${unknown} unverified.`,
               failed && `${failed} failed.`, skipped && `${skipped} not attempted.`].filter(Boolean).join(' ');
+            const retryAdvice = 'Check Google Calendar before retrying.';
             const detail = complete ? `${completed} of ${items.length} calendar events were created. The requested events are complete.`
-              : unknown ? `${title} Check Google Calendar before retrying.` : title;
-            stageNativeCalendarEntries(createdNativeEvents, title, complete ? undefined : detail);
+              : unknown ? `${title} ${retryAdvice}` : title;
+            const reason = complete ? undefined : unknown ? retryAdvice : 'Only confirmed events are shown.';
+            stageNativeCalendarEntries(createdNativeEvents, title, reason);
             return {
               status: complete ? 'completed' : 'partial',
               detail,

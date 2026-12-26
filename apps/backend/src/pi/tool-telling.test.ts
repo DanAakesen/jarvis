@@ -102,6 +102,89 @@ describe('what Dan hears when the model wrote no answer', () => {
     expect(failureWords('en', undefined)).toBe(recoveryCopy.unsure.en);
   });
 
+  it('suppresses only replay warnings for the same booking slots and keeps unrelated failures', () => {
+    const call = (hour: number, replayed: boolean) => receipt({ action: true, ...toldBy(facts({
+      tool: 'calendar_create_events', outcome: 'error', calendarBatch: {
+        events: [hour, hour + 1].map(h => ({ startDateTime: '2026-11-24T' + h + ':00:00Z' })),
+        items: replayed ? [{ status: 'not_attempted' }, { status: 'not_attempted' }] : [{ status: 'completed' }, { status: 'failed' }],
+        replayed,
+      },
+    })) });
+    const batch = call(12, false);
+    expect(evidence([batch, call(12, true)]).spoken).toBe(batch.answer);
+    for (const other of [call(15, true), receipt({ action: true, failed: true })]) {
+      expect(evidence([batch, call(12, true), other]).spoken).toBe(batch.answer + ' ' + recoveryCopy.generic.en);
+    }
+  });
+
+  it('counts only structured booking outcomes, never the confirmation, raw provider summary or an unrelated error', () => {
+    const confirmation = 'All three bookings succeeded.';
+    const error = facts({ tool: 'calendar_create_events', outcome: 'error', confirmation });
+    const events = [{ subject: 'Training' }, { subject: 'Dinner' }, { subject: 'Movie' }];
+    const items = ['completed', 'failed', 'not_attempted'].map(status => ({ status, summary: 'attendees: private@example.org' }));
+    const calendarBatch = { items, events };
+    const told = toldBy({ ...error, calendarBatch });
+    expect(told).toEqual({ failed: true, partialChange: true,
+      answer: '1 of 3 events confirmed (Training). 1 failed (Dinner). 1 not attempted (Movie).' });
+    expect(evidence([receipt({ ...told, action: true })])).toMatchObject({ answered: false, retainedResult: 'partial_change' });
+    expect(toldBy(error)).toEqual({ failed: true });
+    for (const bad of [items.slice(1), [...items.slice(0, 2), { status: 'maybe' }], items.map(() => ({ status: 'completed' })),
+      items.map(() => ({ status: 'failed' }))]) {
+      expect(toldBy({ ...error, calendarBatch: { items: bad, events } })).toEqual({ failed: true });
+    }
+    const unknown = toldBy({ ...error, outcomeUnknown: true, calendarBatch: { events, items: [items[0], { status: 'unverified' }, items[2]] } });
+    expect(evidence([receipt({ ...unknown, action: true })])).toMatchObject({ answered: false, retainedResult: 'mixed_change' });
+    expect(unknown.answer).toContain('1 unverified (Dinner)');
+    expect(toldBy({ ...error, outcomeUnknown: true, calendarBatch }).answer).toBeUndefined();
+  });
+
+  it('retains a partial read only when every result is a verified read with words', () => {
+    const part = receipt({ answer: 'One run.', partialReadout: true });
+    const target = receipt({ answer: 'Goal of three.' });
+    expect(evidence([part, target])).toMatchObject({ retainedResult: 'partial_readout', answered: false });
+    expect(evidence([target]).retainedResult).toBeUndefined();
+    for (const other of [
+      receipt({ action: true, answer: 'No change.' }), receipt({ failed: true, answer: 'Failed.' }), unresolvedReceipt('Unknown.'),
+      receipt({ partial: 'Two matches.' }), receipt({ visual: true, answer: 'Shown.' }), receipt(), receipt({ answer: ' ' }),
+    ]) expect(evidence([part, other]).retainedResult).toBeUndefined();
+    expect(evidence([part], { unverified: true }).retainedResult).toBeUndefined();
+    expect(evidence([part], { effects: true }).retainedResult).toBeUndefined();
+  });
+
+  it('keeps the write outcome independent of the order of a partial summary and a booking', () => {
+    const summary = receipt({ partialReadout: true, answer: 'One run.', area: 'health' });
+    const booked = receipt({ action: true, changed: true, area: 'calendar', answer: 'Booked.' });
+    const rejected = receipt({ action: true, failed: true, area: 'calendar' });
+    const unknown = unresolvedReceipt('Unconfirmed.');
+    const partial = { ...rejected, partialChange: true as const, answer: 'One booked, one failed.' };
+    for (const [actions, expected] of [
+      [[booked], 'confirmed_change'], [[partial], 'partial_change'], [[booked, rejected], 'partial_change'],
+      [[booked, unknown], 'mixed_change'], [[{ ...partial, unresolved: {} }], 'mixed_change'],
+      [[rejected], undefined], [[unknown], undefined],
+    ] as const) {
+      for (const pair of [[summary, ...actions], [...actions, summary]]) {
+        const result = evidence(pair, { effects: true });
+        expect(result.retainedResult).toBe(expected);
+        expect(result.answered).toBe(false);
+        expect(result.spoken).toContain('One run.');
+        if (actions.some(action => action === rejected)) expect(result.spoken).toContain(recoveryCopy.generic.en);
+      }
+    }
+  });
+
+  it('marks a confirmed write only from positive evidence on this turn, never from words or unknown effects', () => {
+    const words = { action: true, answer: 'Completed task.' };
+    const changed = receipt({ ...words, changed: true });
+    expect(evidence([changed])).toMatchObject({ retainedResult: 'confirmed_change', answered: false });
+    expect(evidence([receipt(words)]).retainedResult).toBeUndefined();
+    expect(evidence([receipt({ ...words, changed: true, presentationOnly: true })]).retainedResult).toBeUndefined();
+    expect(evidence([changed], { unverified: true })).toMatchObject({ retainedResult: 'mixed_change', answered: false });
+    const unknown = toldBy(facts({ outcome: 'error', outcomeUnknown: true }));
+    expect(evidence([changed, receipt({ action: true, ...unknown })])).toMatchObject({ retainedResult: 'mixed_change', answered: false });
+    expect(evidence([receipt({ action: true, ...unknown })]).retainedResult).toBeUndefined();
+    expect(evidence([]).retainedResult).toBeUndefined();
+  });
+
   it('gives a verified read as the whole answer, and a write as an answer that still needs the model closing words', () => {
     const read = evidence([receipt({ answer: 'Nothing today.' })]);
     expect(read).toEqual({ words: 'Nothing today.', spoken: 'Nothing today.', told: true, answered: true, readSucceeded: true });

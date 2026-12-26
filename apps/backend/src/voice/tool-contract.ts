@@ -1,3 +1,4 @@
+import type { RetainedResult } from '../pi/tool-telling.js';
 import type { VisualContext } from '../core/visual-context.js';
 import type { MailSnapshot } from '../google/mail-selection.js';
 import type { BriefingTurn } from '../home/briefing.js';
@@ -146,6 +147,10 @@ export interface VoiceToolOutputSettlement {
   readonly output: VoiceToolOutput;
   /** A visual on Dan's screen was the whole answer, so the model has nothing to say. */
   readonly visualAnswer: boolean;
+  /** Internal evidence for History. Never part of the output sent to the model. */
+  readonly retainedResult?: RetainedResult;
+  /** Server-side evidence that the answer was built from a partially completed booking, independent of provider speech. */
+  readonly itemizedBooking?: true;
   /** Set only on a control call that did nothing and is owed to PI; `handOffToPi` consumes it, so no adapter sends it. */
   readonly handOff?: typeof VOICE_TOOL_ASK_JARVIS;
 }

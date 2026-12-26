@@ -1024,16 +1024,42 @@ describe('repeating a write', () => {
     const context: nativeResults.NativeResultTurnContext = { ownerId: 'owner', turnId: '101', staged: [], deletedCalendarEvents: [] };
     const input = { events: batch.events.map(event => ({ ...event, attendees: ['fixture@example.com'] })) };
     const { result } = await nativeResults.nativeResultTurn.run(context, () => worker.call('calendar_create_events', input));
-    const card = new nativeResults.NativeResultBuffer().recordToolResult({
+    const buffer = new nativeResults.NativeResultBuffer();
+    const card = buffer.recordToolResult({
       ownerId: context.ownerId, turnId: context.turnId, toolName: 'calendar_create_events', toolInput: input, result, staged: context.staged,
     }).calendarResult;
     expect(card?.fallbackView.title).toBe(title);
     expect(card?.exactIndexAlignment).toBe(true);
     const confirmed = fault === 'none' ? 2 : 1;
+    const reason = fault === 'uncertain' ? 'Check Google Calendar before retrying.' : 'Only confirmed events are shown.';
+    const detail = fault === 'uncertain' ? title + ' ' + reason : title;
+    expect(result).toMatchObject(fault === 'none'
+      ? { status: 'completed', detail: '2 of 2 calendar events were created. The requested events are complete.' }
+      : { status: 'partial', detail, error: detail });
+    if (fault === 'uncertain') expect(result).toHaveProperty('outcomeUnknown', true);
+    else expect(result).not.toHaveProperty('outcomeUnknown');
     expect(staged.mock.calls[0]?.[1]).toEqual({
-      title, totalDisplayed: confirmed,
-      ...(fault === 'none' ? {} : { incompleteReason: fault === 'uncertain' ? title + ' Check Google Calendar before retrying.' : title }),
+      title, totalDisplayed: confirmed, ...(fault === 'none' ? {} : { incompleteReason: reason }),
     });
+    const reply = buffer.finalizeChatReply({ ownerId: context.ownerId, turnId: context.turnId, blocks: [] });
+    expect(reply.blocks).toHaveLength(1);
+    const block = reply.blocks[0]!;
+    expect(block.title).toBe(title);
+    expect(reply.nativeResults).toMatchObject([{ ...card!.payload, blockId: block.id }]);
+    expect(block.summary).toContain('Train to Aarhus');
+    if (fault === 'none') {
+      expect(card?.fallbackView.source.status).toBe('complete');
+      expect(card?.fallbackView.source).not.toHaveProperty('reason');
+      expect(block.source).not.toHaveProperty('reason');
+      expect(block.summary).toContain('Dinner with Lars');
+    } else {
+      const source = { status: 'partial', reason };
+      expect(block).toMatchObject({ source, data: { view: { title, source } } });
+      expect(block.summary).toMatch(/^Confirmed events include Train to Aarhus/u);
+      expect(block.summary).not.toContain('Dinner with Lars');
+      expect(block.summary).not.toContain(reason);
+      expect(block.summary).not.toContain(title);
+    }
     expect(card?.payload).toEqual({ kind: 'calendar', events: Array.from({ length: confirmed }, (_, index) =>
       ({ calendarId: 'primary', eventId: 'created-' + (index + 1), readOnly: false })) });
     expect(card?.fallbackView.data.items).toHaveLength(confirmed);

@@ -26,7 +26,7 @@ export interface ConversationMessage {
   readonly text: string;
   readonly model: string | null;
   readonly at: Date;
-  /** The accepted message that opened the typed turn, even if a follow-up steered its answer. */
+  /** The accepted request that owns this answer, including a single bound spoken input. */
   readonly replyToTurnId?: string;
   readonly metadata?: { readonly visualContext: VisualContext };
   /** Structured content saved with an assistant reply; never changes after the reply is stored. */
@@ -67,7 +67,8 @@ export interface ConversationToolCall {
   readonly outcome: 'ok' | 'refused' | 'error';
   readonly taskId: string | null;
   readonly artifactId?: string;
-  readonly status?: 'opened_unverified';
+  readonly status?: 'opened_unverified' | 'partial' | 'not_completed';
+  readonly outcomeUnknown?: true;
 }
 
 export interface ConversationAttachmentReference {
@@ -365,6 +366,8 @@ export interface ConversationStore {
     readonly visualContext: VisualContext;
   }): Promise<boolean>;
   updateMessage?(input: {
+    /** A completed spoken answer may already exist as a partial transcript. */
+    readonly replyToTurnId?: string;
     readonly messageId: string;
     readonly sessionId: string;
     readonly role: ConversationRole;

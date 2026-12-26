@@ -198,6 +198,11 @@ export interface PiTurnGrant {
     readonly link?: string;
     /** An action that may have changed something the server could not confirm. `intent` completes "I tried to …" when the tool declares one. */
     readonly unresolved?: { readonly intent?: string };
+    /** A failed batch still proved that specific items completed. The entire action never counts as successful. */
+    readonly partialChange?: true;
+    /** Ordered calendar write targets scoped to this request. A replay carries no new effect. */
+    readonly bookingTargets?: string;
+    readonly bookingReplay?: true;
     /** The door saw a positive sign that this action changed something. An `answer` alone is not that proof. */
     readonly changed?: boolean;
     /** The module the tool belongs to, so a read can be told apart from a change in another module. Absent when the tool has none. */

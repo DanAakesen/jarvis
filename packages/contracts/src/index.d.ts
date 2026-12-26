@@ -1505,7 +1505,7 @@ export interface UsageReport {
 export type JarvisActivitySource = 'chat' | 'voice';
 export type JarvisActivityOutcome = 'ok' | 'refused' | 'error';
 
-export type JarvisToolCallStatus = 'opened_unverified';
+export type JarvisToolCallStatus = 'opened_unverified' | 'partial' | 'not_completed';
 export const jarvisWorkActivityKinds: readonly [
   'vault_search', 'repo_read', 'repo_search', 'web_search', 'task', 'other',
 ];
@@ -1541,6 +1541,7 @@ export type JarvisActivityEvent =
     messageId?: string;
     outcome: JarvisActivityOutcome;
     status?: JarvisToolCallStatus;
+    outcomeUnknown?: true;
   };
 
 export function isJarvisActivityEvent(value: unknown): value is JarvisActivityEvent;

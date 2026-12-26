@@ -2356,17 +2356,20 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       const ops: Array<{ op: 'add' | 'update'; role: string; text: string }> = [];
       const rows = new Map<string, { role: string; text: string }>();
       let seq = 0;
+      let answerOwner: string | undefined;
       const store = {
         createSession: async () => ({ id: '3004', channel: 'voice', language: 'en', startedAt: new Date(), endedAt: null }),
         endSession: async () => true,
-        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => {
+        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null; replyToTurnId?: string }) => {
+          if (input.role === 'jarvis') answerOwner = input.replyToTurnId;
           seq += 1;
           const id = `3004-${seq}`;
           ops.push({ op: 'add', role: input.role, text: input.text });
           rows.set(id, { role: input.role, text: input.text });
           return { id, sessionId: input.sessionId, role: input.role, text: input.text, model: input.model, at: new Date() };
         },
-        updateMessage: async (input: { messageId: string; sessionId: string; role: string; text: string }) => {
+        updateMessage: async (input: { messageId: string; sessionId: string; role: string; text: string; replyToTurnId?: string }) => {
+          if (input.role === 'jarvis' && input.replyToTurnId) answerOwner = input.replyToTurnId;
           ops.push({ op: 'update', role: input.role, text: input.text });
           rows.set(input.messageId, { role: input.role, text: input.text });
           return { id: input.messageId, sessionId: input.sessionId, role: input.role, text: input.text, model: null, at: new Date() };
@@ -2393,6 +2396,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       const jarvisTexts = ops.filter(o => o.role === 'jarvis').map(o => o.text);
       expect(jarvisTexts.at(-1)).toBe('I like the blue one.');
       expect([...rows.values()].filter(r => r.role === 'jarvis')).toEqual([{ role: 'jarvis', text: 'I like the blue one.' }]);
+      expect(answerOwner).toBe('3004-1');
     });
 
     it('never splits output responses or writes duplicate SQL rows across >600ms speech pauses', async () => {

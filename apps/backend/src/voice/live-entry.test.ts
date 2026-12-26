@@ -174,7 +174,7 @@ function createFakeStore(firstMessageId = 1): FakeStore {
   let pressGate: { reached(): void; wait: Promise<void> } | undefined;
   let answerGate: { reached(): void; wait: Promise<void> } | undefined;
   let lostAnswerAck = false;
-  const asMessage = (row: FakeStore['messages'][number]) => ({ ...row, model: null, at: new Date() }) as unknown as ConversationMessage;
+  const asMessage = (row: FakeStore['messages'][number]) => ({ ...row, model: row.model ?? null, at: new Date() }) as unknown as ConversationMessage;
   const receiptOfMessage = (owner: string, messageId: string) =>
     [...receipts.values()].find(item => item.owner === owner && item.messageId === messageId);
   const answerFor = (sessionId: string, requestId: string) =>
@@ -2005,8 +2005,7 @@ describe('Live entry: typed text, saved once and handed off once', () => {
 });
 
 describe('Live entry: the one Jarvis answer to a typed press', () => {
-  async function answered(harness: Harness) {
-    const device = harness.device();
+  async function answered(harness: Harness, device = harness.device()) {
     const call = await enter(harness, device);
     await device.waitFor(() => device.typed.view().ready, 'typed ready');
     device.sendTyped('What is next today?');
@@ -2062,6 +2061,81 @@ describe('Live entry: the one Jarvis answer to a typed press', () => {
     harness.held.get(harness.started[1]!.callId)!('Lunch.');
     await until(() => commentary(harness, call.sessionId).length === 1, 'the next answer written to Foundry');
     expect(harness.store.messages.filter(message => message.role === 'jarvis').map(message => message.text)).toEqual(['Your next meeting is at ten.', 'Lunch.']);
+  });
+
+  function trackOwnerCleanup(harness: Harness) {
+    const registry = harness.app.ownerSessionConnections!;
+    const register = registry.register.bind(registry);
+    const removed = vi.fn();
+    vi.spyOn(registry, 'register').mockImplementation((id, revoke) => {
+      const unregister = register(id, revoke);
+      return () => { removed(); unregister(); };
+    });
+    return removed;
+  }
+
+  it('releases the owner registration once when the same socket errors and closes', async () => {
+    const harness = await startHarness();
+    const removed = trackOwnerCleanup(harness);
+    const device = harness.device({ token: iphoneToken });
+    await enter(harness, device);
+    const [socket] = harness.app.websocketServer.clients;
+    socket!.emit('error', new Error('test disconnect'));
+    socket!.terminate();
+    await closed(device);
+    await until(() => harness.app.websocketServer.clients.size === 0, 'socket closed');
+    await quiet();
+    expect(removed).toHaveBeenCalledTimes(1);
+    expect(harness.logged('voice.live_entry.ended')).toBe(1);
+  });
+
+  it('refuses to resume an explicitly ended call while its answer is still saving', async () => {
+    const harness = await startHarness();
+    const { device, call, callId } = await answered(harness);
+    const saving = harness.store.gateNextAnswer();
+    harness.gates.push(saving);
+    harness.held.get(callId)!('Your next meeting is at ten.');
+    await saving.reached;
+    device.end();
+    await closed(device);
+    try {
+      const next = harness.device();
+      await next.waitFor(() => next.state() === 'entry', 'new socket');
+      next.offer(offerSdp(2), { resume: call.jarvisSessionId });
+      await next.waitFor(() => next.of('jarvis.live.refused').length === 1, 'refusal during drain');
+      expect(next.of('jarvis.live.refused')[0]).toMatchObject({ reason: 'conversation_unavailable' });
+      expect(harness.store.ended).toHaveLength(0);
+      expect(harness.service.creates).toHaveLength(1);
+    } finally { saving.release(); }
+    await until(() => harness.store.ended.length === 1, 'original session closed');
+    expect(harness.store.messages.filter(m => m.role === 'jarvis')).toHaveLength(1);
+  });
+
+  it('bounds the End wait for an in-flight answer without keeping the grant alive', async () => {
+    const harness = await startHarness();
+    const removed = trackOwnerCleanup(harness);
+    const { device, call, callId } = await answered(harness, harness.device({ token: iphoneToken }));
+    const saving = harness.store.gateNextAnswer();
+    harness.gates.push(saving);
+    harness.held.get(callId)!('Your next meeting is at ten.');
+    await saving.reached;
+    device.end();
+    await closed(device);
+    try {
+      await until(() => harness.closes(call.sessionId) === 1, 'provider close');
+      harness.service.closeSession(call.sessionId, 'close_requested');
+      await quiet();
+      expect(harness.binds[0]!.signal.aborted).toBe(true);
+      harness.clock.advance(PROPOSED_LIVE_BOUNDS.closeMs - 1);
+      expect(removed).not.toHaveBeenCalled();
+      expect(harness.store.ended).toHaveLength(0);
+      harness.clock.advance(1);
+      await until(() => harness.store.ended.length === 1, 'bounded close');
+      expect(removed).toHaveBeenCalledTimes(1);
+    } finally { saving.release(); }
+    await quiet();
+    expect(harness.started).toHaveLength(1);
+    expect(commentary(harness, call.sessionId)).toEqual([]);
   });
 
   it('a rejection that settles after the call was replaced is withheld: no notice reaches the old or the new call, the committed answer stays in History, and the new call is untouched', async () => {
@@ -2634,7 +2708,7 @@ describe('Live entry: Dan stops just the typed lookup, and only that dispatched 
     expect(reused.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
   });
 
-  it('a stop while the answer is being saved finds nothing running, cancels nothing, and the answer is stored and voiced once; a press sent again starts no second turn', async () => {
+  it('a stop while the answer is being saved leaves the lookup complete and the stored reply silent even on redelivery', async () => {
     const harness = await startHarness();
     const { device, call, callId } = await typedRunning(harness);
     const saving = harness.store.gateNextAnswer();
@@ -2646,9 +2720,9 @@ describe('Live entry: Dan stops just the typed lookup, and only that dispatched 
     expect(await stopNamed(device, { kind: 'all_work' })).toEqual({ status: 'nothing_running' });
     expect(harness.cancels).toEqual([]);
     saving.release();
-    await until(() => commentary(harness, call.sessionId).length === 1, 'the answer written to Foundry');
+    await until(() => harness.store.messages.some(m => m.role === 'jarvis'), 'stored reply');
     await quiet();
-    expect(commentary(harness, call.sessionId)).toHaveLength(1);
+    expect(commentary(harness, call.sessionId)).toHaveLength(0);
     expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([expect.objectContaining({ sourceItemId: 'typed-answer:1', text: 'Your next meeting is at ten.' })]);
 
     // The id is used up: a stop finds nothing, and the same press sent again is acknowledged as saved without a second turn or lookup.
@@ -2660,7 +2734,7 @@ describe('Live entry: Dan stops just the typed lookup, and only that dispatched 
     expect(harness.started).toHaveLength(1);
     expect(typedStarts(device)).toHaveLength(1);
     expect(harness.cancels).toEqual([]);
-    expect(commentary(harness, call.sessionId)).toHaveLength(1);
+    expect(commentary(harness, call.sessionId)).toHaveLength(0);
   });
 
   it('a replaced call ends its typed turn without a cancel naming it: a late answer is never stored or voiced, and the new call cannot name the old lookup', async () => {
