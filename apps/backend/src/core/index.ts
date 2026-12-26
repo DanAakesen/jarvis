@@ -340,7 +340,7 @@ export const coreModule: BackendModule = {
         const source = voiceItemHeader !== undefined || (piHeader === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice') ? 'voice' : 'chat';
         const activityMessage = validMessageId ? { messageId: messageId! } : {};
         const activity = (type: 'tool-call-started' | 'tool-call-finished' | 'failed', outcome?: ToolCallOutcome,
-          details?: { status?: JarvisToolCallStatus; outcomeUnknown?: true }) => {
+          details?: { status?: JarvisToolCallStatus; outcomeUnknown?: true; itemNames?: string[]; incomplete?: true }) => {
           if (type === 'tool-call-started') {
             app.jarvisActivityHub.publish({ type, activityId, source, toolName: tool.name, ...activityMessage });
           } else if (type === 'tool-call-finished') {
@@ -389,6 +389,7 @@ export const coreModule: BackendModule = {
         let automaticVisual = false;
         let attachedVisual = false;
         let phoneVisual: PresentationOutcome | undefined;
+        let committedCalendarResult: VoiceCalendarArchiveInput | undefined;
         let dispatched = false;
         try {
           const blockedRefusal = windowsActionsBlocked !== undefined
@@ -471,7 +472,6 @@ export const coreModule: BackendModule = {
           }
         } finally {
           if (outcome === 'error') app.systemHealthDiagnostics.record('failed');
-          let committedCalendarResult: VoiceCalendarArchiveInput | undefined;
           if (outcome === 'ok' && nativeTurnContext) {
             const committed = app.nativeResults?.recordToolResult({
               ownerId: nativeTurnContext.ownerId,
@@ -542,6 +542,9 @@ export const coreModule: BackendModule = {
               (outcome === 'ok' && action && tool.receipt && receiptOutcome(tool.receipt, request.body, action).kind === 'unconfirmed'));
           const status: JarvisToolCallStatus | undefined = batch?.includes('done_with_proof') ? 'partial'
             : batch && !unknown && batch.every(item => item === 'not_done') ? 'not_completed' : toolCallStatus;
+          const work = request.jarvisPi === 'wake' ? undefined : presentation?.evidence(
+            outcome === 'ok' ? result : undefined, outcome === 'ok' || status === 'partial' ? committedCalendarResult : undefined,
+          );
           const details = {
             ...(status ? { status } : {}),
             ...(unknown ? { outcomeUnknown: true as const } : {}),
@@ -559,13 +562,17 @@ export const coreModule: BackendModule = {
                 ? { ...audit, ...(status ? { activityStatus: status } : {}), ...(details.outcomeUnknown ? { outcomeUnknown: true } : {}) }
                 : audit,
               outcome,
-            });
+            }, work);
           } catch (error) {
             // The tool has already run. Failing the reply now would tell the caller that nothing happened and invite a retry of a
             // write that went through, so the reply stays what the tool made it and the lost audit row is reported here.
             request.log.error({ tool: tool.name, outcome, ...safeErrorFields(error) }, 'tool.audit_failed');
           }
-          activity('tool-call-finished', outcome, details);
+          activity('tool-call-finished', outcome, {
+            ...details,
+            ...(work?.itemNames ? { itemNames: work.itemNames } : {}),
+            ...(outcome === 'ok' && work?.incomplete ? { incomplete: true } : {}),
+          });
         }
         const confirmation = confirmToolCall(tool.name, outcome, result, {
           effect,

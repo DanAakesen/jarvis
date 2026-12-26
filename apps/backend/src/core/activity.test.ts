@@ -3,6 +3,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { BackendModule } from '../modules.js';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
+import { createToolCallStore } from '../database/tool-call-store.js';
+import { workItems } from './work-presentation.js';
+import { withWorkEvidence } from '../database/conversation-store.js';
+import { stageVerifiedCalendarEvents } from './native-results.js';
+import { type WorkEvidence } from './tool-calls.js';
 import { coreModule } from './index.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 
@@ -15,6 +20,91 @@ afterEach(async () => {
 });
 
 describe('Jarvis tool activity events', () => {
+  it('only names returned items and keeps a bounded title valid across UTF-16 boundaries', () => {
+    const title = 'a'.repeat(99);
+    expect(workItems('mail_search', {
+      messages: [title + '\u{1f4ec}', '(No title)', undefined, 'Two', 'Three', 'Four'].map(subject => ({ subject })),
+    })).toEqual({ itemNames: [title, 'Two', 'Three'], incomplete: true });
+    expect(workItems('health_query', { source: 'metrics', items: [{ metric_name: 'Steps' }, { workout_type: 'Indoor walk' }] }))
+      .toEqual({ itemNames: ['Steps', 'Indoor walk'] });
+    expect(workItems('health_query', { source: 'metrics', items: [{}] })).toEqual({});
+  });
+
+  it('only a failed receipt insert fails the caller, even if the message cannot take the presentation', async () => {
+    const call = { messageId: '4', tool: 'calendar_create_event', arguments: {}, result: {}, outcome: 'ok' as const };
+    const queries: string[] = [];
+    const pool = { request: () => ({
+      input() { return this; },
+      async query(sql: string) {
+        queries.push(sql);
+        if (queries.length > 1) throw new Error('simulated storage failure');
+        return { recordset: [{ id: '39' }] };
+      },
+    }) };
+    const store = createToolCallStore(pool as unknown as Parameters<typeof createToolCallStore>[0]);
+    await expect(store.record(call, { activityId: 'a', startedAt: 1, endedAt: 2 })).resolves.toBeUndefined();
+    expect(queries).toHaveLength(2);
+    expect(queries[1]).toContain('64000');
+    await expect(store.record(call)).rejects.toThrow('simulated storage failure');
+  });
+
+  it.each(['chat', 'voice'])('keeps %s item names on the precise receipt with no connected PC', async source => {
+    const work: Record<string, WorkEvidence> = {};
+    const audit: unknown[] = [];
+    const tools: BackendModule = {
+      id: 'item-test',
+      tools: ['mail_search', 'calendar_create_event'].map(name => ({
+        name, sensitive: true, description: 'Simulated result.',
+        inputSchema: { type: 'object', properties: { query: { type: 'string' } } },
+        execute: async () => {
+          if (name === 'mail_search') return {
+            messages: [{ subject: 'Viewing', body: 'private text' }, { subject: 'Your verification code 123456' }],
+            truncated: true,
+          };
+          stageVerifiedCalendarEvents([{
+            identity: { calendarId: 'primary', eventId: 'event-1', readOnly: false }, item: { title: 'Viewing on Thursday' },
+          }], { title: 'Calendar events', totalDisplayed: 1 });
+          return { status: 'completed', eventId: 'event-1', summary: 'private summary' };
+        },
+      })),
+      registerRoutes: async () => {},
+    };
+    const app = buildApp(config, undefined, {
+      modules: [coreModule, tools],
+      auth: async () => ({ kind: 'jarvis-agent', objectId: 'b331004a-777a-4e53-b7b0-40bf9ab3b9ef', tenantId: config.auth.tenantId }),
+      toolCallStore: { record: async (call, evidence) => {
+        audit.push(call);
+        if (evidence) work['work_' + audit.length] = evidence;
+      } },
+    });
+    activities.push(app);
+    const events: unknown[] = [];
+    app.jarvisActivityHub.subscribe(event => events.push(event));
+    for (const tool of tools.tools!) {
+      const response = await app.inject({
+        method: 'POST', url: '/tools/' + tool.name,
+        headers: { authorization: 'Bearer ' + agentToken, 'x-jarvis-message-id': '101',
+          ...(source === 'voice' ? { 'x-jarvis-voice-item-id': 'sample' } : {}) },
+        payload: { query: 'private input' },
+      });
+      expect(response.statusCode).toBe(200);
+    }
+    const calls = tools.tools!.map(({ name }, i) => ({ id: String(i + 1), tool: name, outcome: 'ok' as const, taskId: null }));
+    const history = withWorkEvidence(calls, JSON.stringify(work));
+    expect(events.every(isJarvisActivityEvent)).toBe(true);
+    expect(history[0]).toMatchObject({ itemNames: ['Viewing'], incomplete: true });
+    expect(history[1]).toMatchObject({ itemNames: ['Viewing on Thursday'] });
+    for (const [index, call] of history.entries()) {
+      expect(events[2 * index]).toMatchObject({ activityId: call.activityId, messageId: '101', source });
+      expect(events[2 * index + 1]).toMatchObject({ activityId: call.activityId, messageId: '101', source, itemNames: call.itemNames });
+    }
+    expect(history[0]?.activityId).not.toBe(history[1]?.activityId);
+    expect(withWorkEvidence(calls, '{}')).toEqual(calls);
+    expect(JSON.stringify(audit)).not.toMatch(/Viewing|private|123456/u);
+    expect(JSON.stringify([events, work])).not.toMatch(/private|123456/u);
+    expect(isJarvisActivityEvent({ ...events[1] as object, messageId: undefined })).toBe(false);
+  });
+
   it.each([
     ['ok', async () => ({ secret: 'private result' })],
     ['ok', async () => ({ status: 'partial', items: [{ status: 'unverified' }] })],

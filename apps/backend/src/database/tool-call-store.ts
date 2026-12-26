@@ -31,17 +31,36 @@ export function createToolCallStore(pool: sql.ConnectionPool): ToolCallStore {
           VALUES (NULL, @requestId, @tool, @arguments, @result, @outcome, SYSUTCDATETIME());`);
       } finally { signal.removeEventListener('abort', cancel); }
     },
-    async record(call) {
+    async record(call, work) {
       const argumentsJson = serialize(call.arguments);
       const resultJson = serialize(call.result);
-      await pool.request()
+      const inserted = await pool.request()
         .input('messageId', sql.BigInt, BigInt(call.messageId))
         .input('tool', sql.NVarChar(64), call.tool)
         .input('arguments', sql.NVarChar(sql.MAX), argumentsJson)
         .input('result', sql.NVarChar(sql.MAX), resultJson)
         .input('outcome', sql.NVarChar(16), call.outcome)
-        .query(`INSERT INTO dbo.tool_calls (message_id, tool, [arguments], result, outcome, at)
-          VALUES (@messageId, @tool, @arguments, @result, @outcome, SYSUTCDATETIME());`);
+        .query<{ id: string }>(`INSERT INTO dbo.tool_calls (message_id, tool, [arguments], result, outcome, at)
+          VALUES (@messageId, @tool, @arguments, @result, @outcome, SYSUTCDATETIME());
+          SELECT CONVERT(varchar(20), SCOPE_IDENTITY()) AS id;`);
+      if (!work) return;
+      // The action and receipt have already succeeded. Decoration must never invite a retry,
+      // including a timeout, lost connection or a full message (the owner limit in migration 0104).
+      try {
+        const id = inserted.recordset[0]?.id;
+        if (!id || !/^[1-9]\d{0,18}$/u.test(id)) return;
+        const request = pool.request()
+          .input('messageId', sql.BigInt, BigInt(call.messageId))
+          .input('path', sql.NVarChar(40), '$.work_' + id)
+          .input('work', sql.NVarChar(sql.MAX), serialize(work));
+        const timer = setTimeout(() => request.cancel(), 1500);
+        try {
+          await request.query(`UPDATE dbo.messages
+            SET metadata = JSON_MODIFY(COALESCE(metadata, N'{}'), @path, JSON_QUERY(@work))
+            WHERE id = @messageId AND role = N'dan' AND (metadata IS NULL OR ISJSON(metadata) = 1)
+              AND DATALENGTH(JSON_MODIFY(COALESCE(metadata, N'{}'), @path, JSON_QUERY(@work))) <= 64000;`);
+        } finally { clearTimeout(timer); }
+      } catch { /* History still has the recorded outcome. Never log the presentation. */ }
     },
   };
 }
