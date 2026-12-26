@@ -9674,9 +9674,11 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       const say = (delta: string, start_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
       say('Call Mum.', 100);
       const sent = words.typedMessageSent();
+      expect(sent.hasLaterSpeech?.()).toBe(false);
       if (ending === 'replayed') sent.replayed();
       if (ending === 'unanswered') sent.unanswered();
       say(' Tomorrow.', 2_000);
+      expect(sent.hasLaterSpeech?.()).toBe(true);
       words.observe({ type: 'session.delegation.created', offset_ms: 4_000, delegation: { id: 'd' } });
       return words.read('d');
     };
@@ -10126,6 +10128,22 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       { text: 'It will rain after noon.', voicesAnswer: false },
       { text: 'Rain after noon.', voicesAnswer: false },
     ]);
+  });
+
+  it.each([false, true])('parts a Live booking from an overlapping question after a late typed append boundary (late input %s)', late => {
+    const said: string[] = [];
+    const replies = createLiveSpokenReplies({ clock: manualClock(), emit: speech => said.push(speech.text), heard: async () => 'his' });
+    const fragment = (side: 'input' | 'output', delta: string, start_ms: number, end_ms: number) =>
+      replies.observe({ type: `session.${side}_transcript.delta`, delta, start_ms, end_ms });
+    replies.bookingReadback({ eventId: 'typed' });
+    fragment('output', 'Earlier answer.', 1400, 1900);
+    fragment('output', 'Misleading summary.', 2100, 3200);
+    replies.observe({ type: 'session.thinking.appended', client_event_id: 'typed', start_ms: 2000 });
+    if (!late) fragment('input', 'What colour is my suitcase?', 2800, 3500);
+    fragment('output', 'It is blue.', 3600, 4500);
+    if (late) fragment('input', 'What colour is my suitcase?', 2800, 3500);
+    replies.end();
+    expect(said).toEqual(['Earlier answer.', 'It is blue.']);
   });
 
   it('limits a partial booking readback to its own handoff and preserves overlapping and later speech', () => {

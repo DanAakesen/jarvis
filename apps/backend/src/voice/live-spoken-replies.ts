@@ -96,7 +96,7 @@ export function createLiveSpokenReplies(options: {
   // `read` is where the last repeated piece of the answer ended. Dan's words that start after `from` on the timeline are new to it.
   const answers: Array<{ readonly words: string; readonly stored: Promise<boolean>; until: number; read: number; from: number }> = [];
   // Dan's latest fragments, held only to tell whether he said something before a piece of speech began.
-  const danWords: Array<{ readonly start: number; readonly text: string }> = [];
+  const danWords: LiveFragment[] = [];
   let danStart = -1;
   // The message Dan is saying now, and when its latest fragment arrived.
   let dan: LiveFragment[] = [];
@@ -245,9 +245,9 @@ export function createLiveSpokenReplies(options: {
   };
 
   // Dan's words that began in a pause of Jarvis's end its message there, also when they are transcribed after what it said next.
-  const divide = (at: number): void => {
+  const divide = (at: number, inclusive = false): void => {
     if (!open) return;
-    const next = open.parts.findIndex(part => part.start > at);
+    const next = open.parts.findIndex(part => inclusive ? part.start >= at : part.start > at);
     if (next < 1 || open.parts[next - 1]!.end > at) return;
     const before = open.parts.splice(0, next);
     open.start = open.parts[0]!.start;
@@ -274,7 +274,12 @@ export function createLiveSpokenReplies(options: {
     observe: event => {
       reports.observe(event);
       if (event.type === 'session.thinking.appended' && booking?.eventId && event.client_event_id === booking.eventId &&
-          typeof event.start_ms === 'number') booking.from = Math.max(booking.from, event.start_ms);
+          typeof event.start_ms === 'number' && Number.isFinite(event.start_ms)) {
+        booking.from = Math.max(booking.from, event.start_ms);
+        // The acknowledgement can arrive after both speech fragments. Split the
+        // still-open transcript at the same boundary as an on-time acknowledgement.
+        divide(booking.from, true);
+      }
       if (event.type === 'session.delegation.created') {
         const at = event.offset_ms;
         if (typeof at === 'number' && !handoffs.some(handoff => handoff.at === at)) {
@@ -307,16 +312,32 @@ export function createLiveSpokenReplies(options: {
       if (seen.has(key)) return;
       seen.add(key);
       if (!jarvis) {
+        let nextSpeech: number | undefined;
         if (fragment.text.trim()) {
           danStart = Math.max(danStart, fragment.start);
-          danWords.push({ start: fragment.start, text: fragment.text });
+          danWords.push(fragment);
           if (danWords.length > DAN_FRAGMENTS_KEPT) danWords.shift();
           // Words that overlap Jarvis's (an "mm-hmm", a barge-in) do not cut its sentence.
           if (open && fragment.start >= open.end) close();
-          else divide(fragment.start);
+          else if (open && booking && open.start >= booking.from && fragment.start > open.start) {
+            // The input transcript may arrive after both outputs. Only split at a fragment boundary.
+            const previous = open.start;
+            divide(fragment.end, true);
+            if (open.start !== previous) nextSpeech = open.start;
+          } else divide(fragment.start);
         }
         hear(fragment);
+        if (nextSpeech !== undefined) { closeDan(nextSpeech); release(); }
         return;
+      }
+      // Dan can start the next question while the readback is still playing.
+      // Its answer follows his words, even if he started before the last output ended.
+      const start = open?.start;
+      if (booking && start !== undefined && start >= booking.from &&
+          danWords.some(word => word.start > start && word.end <= fragment.start)) {
+        close();
+        closeDan(fragment.start);
+        release();
       }
       if (open && ((booking && open.start < booking.from && fragment.start >= booking.from)
         || fragment.start - open.end >= LIVE_SPEECH_GAP_MS || danBegan(open.end, fragment.start)

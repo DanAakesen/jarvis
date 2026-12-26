@@ -644,7 +644,10 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
     const eventId = answered.newEventId();
     let outcome: LiveContextOutcome;
     try {
-      outcome = itemizedBooking ? answered.speak(content, eventId, true) : answered.speak(content, eventId);
+      // The next speech could answer a newer spoken question. Keep the stored result,
+      // but never let a silent typed append take that question's reply.
+      const readback = itemizedBooking && !turn.sent?.hasLaterSpeech?.();
+      outcome = readback ? answered.speak(content, eventId, true) : answered.speak(content, eventId);
     } catch (error) {
       options.onError?.(error);
       return notDelivered(turn, 'unavailable');
