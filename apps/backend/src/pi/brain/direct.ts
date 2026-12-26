@@ -60,7 +60,8 @@ interface FunctionCall {
   readonly arguments: string;
 }
 
-type Posted = { readonly reply: Record<string, unknown>; readonly usage: PiUsage } | { readonly error: unknown; readonly usage?: PiUsage | undefined };
+type Posted = { readonly reply: Record<string, unknown>; readonly usage: PiUsage; readonly reduced: boolean }
+  | { readonly error: unknown; readonly usage?: PiUsage | undefined };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -141,11 +142,14 @@ export const finalText = (output: readonly unknown[]) => output
   .join('')
   .trim();
 
-function unfinished(reply: Record<string, unknown>): PiGatewayError {
+function unfinished(reply: Record<string, unknown>, reduced: boolean): PiGatewayError {
   const code = isRecord(reply.error) ? reply.error.code : undefined;
   const reason = isRecord(reply.incomplete_details) ? reply.incomplete_details.reason : undefined;
+  if (reduced && reply.status === 'incomplete' && reason === 'max_output_tokens') {
+    return new PiGatewayError('pi_failed', 'cut_off', { detail: 'reduced_response_truncated' });
+  }
   const detail = reply.status === 'failed'
-    ? typeof code === 'string' && isBrainFailureDetail(code) ? code : 'other'
+    ? typeof code === 'string' && code !== 'reduced_response_truncated' && isBrainFailureDetail(code) ? code : 'other'
     : reason === 'max_output_tokens' || reason === 'content_filter' ? reason : 'incomplete_response';
   return new PiGatewayError('pi_failed', 'cut_off', { detail });
 }
@@ -214,7 +218,7 @@ export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport
     }
     try {
       const reply = await readFoundryObject(response, both);
-      return { reply, usage: responseUsage(reply.usage) ??
+      return { reply, reduced: limit < maxOutputTokens, usage: responseUsage(reply.usage) ??
         estimatedUsage(body.length, limit, JSON.stringify(Array.isArray(reply.output) ? reply.output : []).length) };
     } catch (error) {
       if (signal.aborted) return { error, usage: estimate };
@@ -285,7 +289,7 @@ export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport
           ? { otherModel: servedModelName(reply.model, selection.model) } : {};
         if (reply.status !== 'completed') {
           yield { kind: 'round_done', usage, ...other };
-          throw unfinished(reply);
+          throw unfinished(reply, posted.reduced);
         }
         // Before any call is announced or run: an answer from another model, or one that refuses, changes nothing.
         const rejected = !served ? 'served_model_mismatch' : refused(output) ? 'refused' : undefined;

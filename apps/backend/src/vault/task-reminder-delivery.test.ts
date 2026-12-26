@@ -21,9 +21,9 @@ it.each([true, false])('delivers the exact desktop task and counts it once with 
   const reminders = createMemoryProactiveReminderStore(owner);
   const store = createMemoryProactiveStore(owner, now);
   const ticker = createReminderTicker({
-    store, reminders, vault, ownerObjectId: owner, now, ledger: createMemoryAlertLedgerStore(now),
-    pushStore: { listSubscriptions: async () => [], updateItemDelivery: async () => {} },
-    hasNativeRecipients: async () => pushAvailable,
+    store, reminders, vault, now, ledger: createMemoryAlertLedgerStore(now),
+    updateItemDelivery: async () => {},
+    hasRecipients: async () => pushAvailable,
     send: async () => ({ status: 'sent', reason: null, attempted: 1, accepted: 1, statusCode: 200 }),
   });
   const planner = createVaultPushReminderPass({
@@ -73,9 +73,9 @@ it('completes each accepted task independently when a grouped reminder retry fai
     title: task.text, dueAt: new Date(task.dueAt!), fireAt: now(), deadlineAlertKey: null, plannedRunId: null })), now());
   const items = createMemoryProactiveStore(owner, now);
   const ticker = createReminderTicker({
-    store: items, reminders, vault, ownerObjectId: owner, now, ledger: createMemoryAlertLedgerStore(now),
-    pushStore: { listSubscriptions: async () => [], updateItemDelivery: async () => {} },
-    hasNativeRecipients: async () => true,
+    store: items, reminders, vault, now, ledger: createMemoryAlertLedgerStore(now),
+    updateItemDelivery: async () => {},
+    hasRecipients: async () => true,
     send: async request => ({
       status: 'failed', reason: 'provider_unavailable', attempted: 1, accepted: 1, statusCode: null,
       perOccurrence: Object.fromEntries(request.automaticOccurrences!.map(o => [
@@ -101,10 +101,11 @@ it('keeps the daily count on the insertion day when a reminder retry succeeds af
   const reminders = createMemoryProactiveReminderStore(owner);
   const store = createMemoryProactiveStore(owner, now);
   let sends = 0;
+  const hasRecipients = vi.fn(async () => sends === 0);
   const ticker = createReminderTicker({
-    store, reminders, vault, ownerObjectId: owner, now, ledger: createMemoryAlertLedgerStore(now),
-    pushStore: { listSubscriptions: async () => [], updateItemDelivery: async () => {} },
-    hasNativeRecipients: async () => true,
+    store, reminders, vault, now, ledger: createMemoryAlertLedgerStore(now),
+    updateItemDelivery: async () => {},
+    hasRecipients,
     send: async () => {
       sends++;
       const result = sends === 1
@@ -147,6 +148,7 @@ it('keeps the daily count on the insertion day when a reminder retry succeeds af
     expect(await reminders.countSent('2026-12-03')).toBe(1);
     expect(await reminders.countSent('2026-12-04')).toBe(0);
     expect(sends).toBe(2);
+    expect(hasRecipients).toHaveBeenCalledTimes(1);
   } finally {
     await planner.stop();
     await ticker.stop();

@@ -331,6 +331,9 @@ interface PiTurnInput extends ConversationAgentInput {
 }
 
 export interface BrainWakeInput {
+  /** Direct telemetry only. The prompt already contains the chosen vote when available. */
+  readonly feedbackContext?: 'none' | 'unavailable' | 'useful' | 'wrong';
+  readonly feedbackSources?: string;
   /** Rebuild the wake if another writer left work between admission and dispatch. */
   readonly freshInput?: (events: NonNullable<BrainWakeInput['changes']>, excluded: ReadonlySet<string>) => BrainWakeInput;
   readonly excludedWatches?: ReadonlySet<string> | undefined;
@@ -2457,6 +2460,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     }
     const fields = {
       configuredModel: turnSelection.model, configuredEffort: turnSelection.effort, ...(servedModel ? { servedModel } : {}),
+      ...(direct && !rehearsal && trace.sawModelActivity && input.feedbackContext ? {
+        feedbackContext: input.feedbackContext, feedbackSources: input.feedbackSources,
+      } : {}),
       stage: trace.stage, round: trace.round, attempt: trace.attempt, headersReceived: trace.headersReceived,
       ...(trace.firstEventMs !== null ? { firstEventMs: trace.firstEventMs } : {}),
       sawModelActivity: trace.sawModelActivity || (requests?.count ?? 0) > 0,

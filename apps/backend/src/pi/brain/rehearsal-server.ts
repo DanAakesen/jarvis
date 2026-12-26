@@ -32,7 +32,7 @@ export function sqlRehearsalSources(pool: sql.ConnectionPool, owner: string, pro
     },
     policies: proactive.priorities,
     slotStatus: (at: Date) => createPiBackgroundSlotService({ queue: liveQueue, proactive, now: () => at }).status(),
-    outcomeStats: (since: Date) => liveQueue.outcomeStats(since),
+    outcomeStats: liveQueue.outcomeStats,
     load: (query: RehearsalRequest) => readRecordedEvents(pool, owner, query),
   } satisfies Partial<RehearsalRunnerOptions>;
 }

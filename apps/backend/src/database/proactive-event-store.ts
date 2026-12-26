@@ -882,18 +882,49 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       }
     },
 
-    async outcomeStats(since) {
+    async outcomeStats(since, route) {
       const sent = sentOutcomes.map((_, index) => `@sent${index}`);
       const quiet = quietOutcomes.map((_, index) => `@quiet${index}`);
       const request = databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner).input('since', sql.DateTime2, since);
       sentOutcomes.forEach((value, index) => request.input(`sent${index}`, sql.NVarChar(400), value));
       quietOutcomes.forEach((value, index) => request.input(`quiet${index}`, sql.NVarChar(400), value));
-      // A rating belongs to a message and a message to a batch, so it counts for every class in that batch. A message
-      // rated on its linked Outreach row counts the same as one rated in chat.
+      // The direct brain can send several messages per wake or deliver a receipt in a later run.
+      // A message names the changes it was about: its event citations and, for actions it reports, each receipt's
+      // source event. The UNION counts a change once when both name it, and nothing else in the wake shares the vote.
       const { recordset } = await request.query<{
         source: string; kind: string; sent: number; quiet: number; useful: number; wrong: number;
-      }>(`SELECT e.source, e.kind,
+      }>(route === 'direct' ? `WITH rated AS (
+          SELECT receipt.message_id, receipt.evidence_json, feedback.rating
+          FROM dbo.pi_message AS receipt
+          INNER JOIN dbo.messages AS message
+            ON message.id = receipt.message_id AND message.jarvis_session_id = receipt.session_id
+          ${messageVoteApplySql}
+          WHERE receipt.owner_object_id = @owner AND receipt.message_text IS NOT NULL
+            AND feedback.rated_at IS NOT NULL AND feedback.rating IN (N'useful', N'wrong')
+        ), votes AS (
+          SELECT rated.message_id, rated.rating, TRY_CONVERT(uniqueidentifier, evidence.ref) AS event_id
+          FROM rated
+          CROSS APPLY OPENJSON(CASE WHEN ISJSON(rated.evidence_json) = 1 THEN rated.evidence_json END)
+            WITH (origin varchar(16) '$.origin', ref nvarchar(64) '$.ref') AS evidence
+          WHERE evidence.origin = 'event' AND DATALENGTH(evidence.ref) = 72
+          UNION
+          SELECT rated.message_id, rated.rating, action.source_event_id AS event_id
+          FROM rated
+          INNER JOIN dbo.pi_action_receipts AS action
+            ON action.owner_object_id = @owner AND action.message_id = rated.message_id
+          WHERE action.source_event_id IS NOT NULL
+        )
+        SELECT e.source, e.kind,
+          COUNT(DISTINCT CASE WHEN e.outcome IN (${sent.join(', ')}) THEN e.id END) AS sent,
+          COUNT(DISTINCT CASE WHEN e.outcome IN (${quiet.join(', ')}) THEN e.id END) AS quiet,
+          COUNT(DISTINCT CASE WHEN votes.rating = N'useful' THEN votes.message_id END) AS useful,
+          COUNT(DISTINCT CASE WHEN votes.rating = N'wrong' THEN votes.message_id END) AS wrong
+        FROM dbo.proactive_events AS e
+        LEFT JOIN votes ON votes.event_id = e.id
+        WHERE e.owner_object_id = @owner AND e.processed_at >= @since
+          AND e.outcome IN (${[...sent, ...quiet].join(', ')})
+        GROUP BY e.source, e.kind;` : `SELECT e.source, e.kind,
           SUM(CASE WHEN e.outcome IN (${sent.join(', ')}) THEN 1 ELSE 0 END) AS sent,
           SUM(CASE WHEN e.outcome IN (${quiet.join(', ')}) THEN 1 ELSE 0 END) AS quiet,
           SUM(COALESCE(rated.useful, 0)) AS useful, SUM(COALESCE(rated.wrong, 0)) AS wrong

@@ -720,6 +720,35 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     };
   }
 
+  it.each(['none', 'wrong', 'useful'] as const)('carries the current %s vote through a fresh runner into the direct request', async rating => {
+    const t = await dormantPath([scored, quiet]);
+    const stamp = t.now().toISOString();
+    await t.store.recordMessage({
+      ownerObjectId: owner, runId: randomUUID(), sessionId: '5', messageId: '1', textHash: 'a'.repeat(64),
+      text: 'Previous calendar update', evidence: [{ source: 'calendar', ref: '1', identity: '1', label: 'calendar',
+        observedAt: stamp, verifiedAt: stamp }],
+    }, t.now(), signal());
+    if (rating !== 'none') await t.store.recordProactiveMessageFeedback(owner, '1', 'wrong', t.now(), signal());
+    t.advance(1000);
+    if (rating !== 'none') await t.store.recordProactiveMessageFeedback(owner, '1', rating, t.now(), signal());
+    // Same scripted answer in every case. Only the input and telemetry demonstrate feedback coverage.
+    expect((await (await t.start()).tick(signal())).outcome).toBe('done');
+    const request = JSON.stringify(t.sent[1]!.body.input);
+    expect(request.match(/rated message 1 (wrong|useful)/gu) ?? []).toEqual(rating === 'none' ? [] : ['rated message 1 ' + rating]);
+    expect(t.brainLog()).toMatchObject({ feedbackContext: rating, feedbackSources: rating === 'none' ? '' : 'calendar' });
+    expect(JSON.stringify(t.brainLog())).not.toContain('Previous calendar update');
+  });
+
+  it.each([false, true])('reads fewer-like-this on direct restart with undo=%s', async undo => {
+    const t = await dormantPath([scored, quiet]);
+    const item = await t.proactive.items.upsertFinding({ dedupeKey: 'routine', title: 'Routine project digest',
+      body: 'Routine update', category: 'status', suggestionScope: 'unknown', urgency: 'normal', dueAt: null, evidence: [], runId: null });
+    await t.proactive.items.applyFeedback(item.id, 'fewer');
+    if (undo) await t.proactive.items.applyFeedback(item.id, 'undo_fewer');
+    expect((await (await t.start()).tick(signal())).outcome).toBe('done');
+    expect(JSON.stringify(t.sent[1]!.body.input).includes('Routine project digest')).toBe(!undo);
+  });
+
   it.each(['reported', 'zero', 'missing', 'estimate'])('preserves %s cache usage through screening and tool rounds', async mode => {
     const details = mode === 'reported' ? { cached_tokens: 600, cache_write_tokens: 100 }
       : mode === 'zero' ? { cached_tokens: 0, cache_write_tokens: 0 } : undefined;
@@ -1512,11 +1541,14 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       expect(t.toDan()).toHaveLength(0);
     });
 
-    it('finishes a paid Luna turn with a smaller fully covered response and no repeated call', async () => {
+    it.each(['completed', 'truncated'])('handles a smaller fully covered response without repeating a paid Luna turn (%s)', async status => {
       const t = await dormantPath([
         () => onLuna([say(JSON.stringify({ scores: [{ ref: 0, score: 85, reasons: ['policy_match'] }] }))]),
         () => onLuna([{ type: 'reasoning', encrypted_content: 'A'.repeat(40_000) }, call('find_tools', { query: 'probe' })]),
-        body => onLuna([say(quietText(JSON.stringify(body.input)))]),
+        body => status === 'completed' ? onLuna([say(quietText(JSON.stringify(body.input)))])
+          : answered([call('call_tool', { name: 'create_issue', arguments: {} })], {
+            model: luna, status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' },
+          }),
       ], { catalogue: withLuna });
       await saveModel(t, luna);
       await t.background.refresh();
@@ -1528,7 +1560,7 @@ describe('the whole dormant path, from a queued change to Dan', () => {
         if (!competing && input.continuationObservedDkk) competing = 2 - input.worstCaseDkk + 0.20;
         return reserve({ ...input, fallbackSpentDkkForMonth: async month => competing + await t.proactive.spend.monthTotal(month) });
       });
-      expect((await (await t.start()).tick(signal())).outcome).toBe('done');
+      expect((await (await t.start()).tick(signal())).outcome).toBe(status === 'completed' ? 'done' : 'failed');
       expect(t.sent.slice(1).map(request => request.body.max_output_tokens)).toEqual([16000, 6000]);
       expect(t.brainLines).toContainEqual(expect.objectContaining({ reason: 'response_budget_reduced' }));
       const [full, smaller] = admission.mock.calls.slice(-2).map(([row]) => row);
@@ -1536,7 +1568,44 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       expect(full!.worstCaseDkk - smaller!.worstCaseDkk).toBeCloseTo(0.335, 4);
       const inputTokens = Math.max(18000, Buffer.byteLength(JSON.stringify(t.sent[2]!.body)) + 256);
       expect(smaller!.worstCaseDkk).toBeGreaterThanOrEqual(conservativeUnverifiedPiCapDkk({ inputTokens, outputTokens: 6000 }));
-      expect(await t.queue.explain({ limit: 1 })).toMatchObject([{ attempts: 1, outcome: 'background_outreach:quiet:unchanged' }]);
+      if (status === 'completed') {
+        expect(await t.queue.explain({ limit: 1 })).toMatchObject([{ attempts: 1, outcome: 'background_outreach:quiet:unchanged' }]);
+      } else {
+        expect(t.ran).toHaveLength(0);
+        expect(await t.queue.nextDueAt()).toEqual(new Date('2026-11-16T13:00:00Z'));
+        t.advance(MIN_WAKE_GAP_MS);
+        expect((await (await t.start()).tick(signal())).outcome).toBe('idle');
+        expect(t.sent).toHaveLength(3);
+      }
+      expect(t.toDan()).toHaveLength(0);
+    });
+
+    it('gives due commitments and failed Deploy one prompt retry after a paid continuation cannot fit', async () => {
+      const paid = () => onLuna([{ type: 'reasoning', encrypted_content: '大'.repeat(90_000) }, call('find_tools', { query: 'probe' })]);
+      const t = await dormantPath([
+        () => onLuna([say(JSON.stringify({ scores: [0, 1, 2].map(ref => ({ ref, score: 85, reasons: ['policy_match'] })) }))]),
+        paid, paid,
+      ], { catalogue: withLuna });
+      await saveModel(t, luna);
+      await t.background.refresh();
+      await t.proactive.settings.patch({ monthlyBudgetDkk: 2, repositoryEvents: true });
+      await t.queue.enqueue({ source: 'followup', kind: 'commitment.due', dedupeKey: 'trip', summary: 'Check the trip',
+        occurredAt: t.now(), notBeforeAt: t.now(), detail: { evidenceSources: ['mail'] } }, t.now());
+      await t.queue.enqueue({ source: 'github', kind: 'workflow_run.failure', dedupeKey: 'deploy', summary: 'Run failed',
+        occurredAt: t.now(), detail: { deployment: true }, signals: { importance: 'high' } }, t.now());
+      await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'failed', claimed: 3 });
+      expect(t.sent).toHaveLength(2);
+      t.advance(MIN_WAKE_GAP_MS);
+      expect((await t.queue.peekDue(t.now(), 3)).map(event => [event.source, event.heldOutreach]).sort()).toEqual([
+        ['followup', 'assessment failed after paid work'], ['github', 'assessment failed after paid work'],
+      ]);
+      // The retry is paid too. Both now wait for the digest, also after a restart.
+      await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'failed', claimed: 2 });
+      expect(t.sent).toHaveLength(3);
+      expect(await t.queue.nextDueAt()).toEqual(new Date('2026-11-16T13:00:00Z'));
+      t.advance(60 * 60_000);
+      expect((await (await t.start()).tick(signal())).outcome).toBe('idle');
+      expect(t.sent).toHaveLength(3);
       expect(t.toDan()).toHaveLength(0);
     });
 
@@ -1571,6 +1640,62 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       expect(await t.queue.nextDueAt()).toBeNull();
       expect(t.sent).toHaveLength(5);
       expect(t.toDan()).toHaveLength(0);
+    });
+
+    const cutOff = () => answered([say('Half')], { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } });
+    const twoScores = () => answered([say(JSON.stringify({ scores: [0, 1].map(ref => ({ ref, score: 85, reasons: ['policy_match'] })) }))]);
+    const minutes = (value: number) => new Date(Date.parse('2026-11-16T10:00:00Z') + value * 60_000);
+    const flight = (t: Path, due: Date) => t.queue.enqueue({ source: 'calendar', kind: 'event.moved', dedupeKey: 'calendar:flight',
+      summary: 'Flight moved', occurredAt: t.now(), signals: { importance: 'critical', subjectAt: due } }, t.now());
+
+    it('keeps one last try before a deadline that the backoff would pass, also across a restart', async () => {
+      const t: Path = await dormantPath([twoScores, cutOff, cutOff, cutOff]);
+      await flight(t, minutes(24));
+      const brain = await t.start();
+      expect((await brain.tick(signal())).outcome).toBe('failed');
+      t.advance(MIN_WAKE_GAP_MS);
+      brain.wake();
+      expect((await brain.tick(signal())).outcome).toBe('failed');
+      expect(await t.queue.nextDueAt()).toEqual(minutes(19)); // the backoff alone would say 10:20
+      t.advance(MIN_WAKE_GAP_MS);
+      expect((await (await t.start()).tick(signal())).outcome).toBe('failed');
+      expect(await t.queue.nextDueAt()).toEqual(minutes(180)); // the digest
+      t.advance(60 * 60_000);
+      expect((await (await t.start()).tick(signal())).outcome).toBe('idle');
+      expect(t.sent).toHaveLength(4);
+    });
+
+    it('never schedules the first prompt retry past a deadline', async () => {
+      const t: Path = await dormantPath([twoScores, cutOff]);
+      await flight(t, minutes(3));
+      expect((await (await t.start()).tick(signal())).outcome).toBe('failed');
+      expect(await t.queue.nextDueAt()).toEqual(minutes(1));
+    });
+
+    it.each([
+      ['a refusal', () => answered([{ type: 'message', content: [{ type: 'refusal', refusal: 'no' }] }]), undefined],
+      ['an empty answer', () => answered([]), undefined],
+      ['a filtered answer', () => answered([], { status: 'incomplete', incomplete_details: { reason: 'content_filter' } }), undefined],
+      ['a tool call without an id', () => answered([{ type: 'function_call', name: 'find_tools', arguments: '{}' }]), undefined],
+      ['an already held change', cutOff, 'watch unread'],
+    ] as const)('gives %s one prompt retry, then rests the change across restart', async (_name, failed, held) => {
+      const t: Path = await dormantPath([twoScores, failed, failed]);
+      await t.queue.enqueue({ source: 'followup', kind: 'commitment.due', dedupeKey: 'trip', summary: 'Check the trip',
+        occurredAt: t.now(), notBeforeAt: t.now(), detail: { evidenceSources: ['mail'] } }, t.now());
+      const followUp = async () => (await t.queue.peekDue(t.now(), 5)).find(event => event.source === 'followup');
+      if (held) {
+        const { id } = (await followUp())!;
+        const [claimed] = await t.queue.claimIds(t.now(), [id], 60_000);
+        await t.queue.retryLater([id], t.now(), undefined, held, undefined, new Map([[id, claimed!.claimId ?? null]]), t.now());
+      }
+      expect((await (await t.start()).tick(signal())).outcome).toBe('failed');
+      t.advance(MIN_WAKE_GAP_MS);
+      expect(await followUp()).toMatchObject({ heldOutreach: held ?? 'assessment failed after paid work' });
+      expect((await (await t.start()).tick(signal())).outcome).toBe('failed');
+      expect(await t.queue.nextDueAt()).toEqual(minutes(180));
+      t.advance(60 * 60_000);
+      expect((await (await t.start()).tick(signal())).outcome).toBe('idle');
+      expect(t.sent).toHaveLength(3);
     });
 
     it.each(['first', 'continuation', 'ample', 'mismatch'] as const)('covers unverified exposure before every Luna dispatch (%s)', async mode => {
