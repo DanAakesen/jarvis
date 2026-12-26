@@ -3940,6 +3940,39 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       }, 120000);
 
     it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'offline owner plan characterizes semantic errors that schema validation cannot detect in %s', async channel => {
+        // Diagnostic counterexamples for the isolated transport. These are known unsafe effects,
+        // never acceptance criteria for an enabled reader. The response is fixed before dispatch.
+        const keys = { owner_intent: 'keys_5', key_sequence: 'keys_5', operation: 'keys', completes: 'yes' };
+        const click = { operation: 'click', target: 'element_0', completes: 'yes' };
+        const seven = requested([ownerStep('click', '7')]);
+        const condition = requested([ownerStep('click', '7')], ['3']);
+        const conditional = 'If 3 is visible, click 7.';
+        const cases: [string, string, OwnerResponse, boolean, Record<string, string>, unknown[]][] = [
+          ['correct click', 'Click 7', seven, true, keys, []],
+          ['wrong outcome', 'Click 7', { mode: 'outcome', actions: [], excluded: [] }, true, keys, [['Ctrl+A']]],
+          ['wrong inferred shortcut', 'Click 7', requested([ownerStep('keys', 'Ctrl+A', 'Click 7')]), true, keys, [['Ctrl+A']]],
+          ['condition met', conditional, condition, true, { ...click, owner_intent: 'only_1' }, [0]],
+          ['condition unmet, respected', conditional, condition, false, { operation: 'blocked', owner_intent: 'none' }, []],
+          ['condition unmet, ignored', conditional, condition, false, { ...click, owner_intent: 'ordered' }, [0]],
+        ];
+        for (const [mode, words, answer, visible, operation, effects] of cases) {
+          const planner = proofPlanner([operation, { operation: 'done' }], answer);
+          const { sent, reply } = await clickDemo(channel, {
+            words, goal: words, planner, listed: { vscode: [['button', '7'], ['button', visible ? '3' : 'Edit'], ['button', 'Help']] },
+            painted: { application: 'vscode', labels: [] }, points: { next: async () => ({ kind: 'other' }) },
+          });
+          planner.check(words);
+          expect.soft(sent('uia_act').map(row => row.arguments.keys ?? row.arguments.elementIndex), mode).toEqual(effects);
+          expect.soft(sent('click_point'), mode).toHaveLength(0);
+          if (!effects.length) expect.soft(JSON.stringify(reply), mode).not.toContain('Done.');
+          else if (channel === 'Live control_windows') expect.soft(reply, mode).toMatchObject({ output: { status: 'completed' } });
+          else expect.soft(JSON.stringify(reply), mode).toContain('Done.');
+          await closeApps();
+        }
+      }, 120000);
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
       'RECHECK owner evidence across fallback and edits on %s', async channel => {
         const done = { operation: 'done' };
         const keys = { owner_intent: 'keys_5', operation: 'keys', key_sequence: 'keys_5', completes: 'yes' };
