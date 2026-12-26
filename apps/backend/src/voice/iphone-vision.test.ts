@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import sharp from 'sharp';
@@ -44,6 +45,106 @@ function createFakeUsage(reserveResult: 'reserved' | 'limit' = 'reserved'): {
 }
 
 describe('IphoneVoiceVision', () => {
+  function screenFixture() {
+    const clock = createVirtualClock();
+    const sent: Record<string, unknown>[] = [];
+    const vision = new IphoneVoiceVision({
+      clock, ownerObjectId: 'owner', getSessionId: () => '91', sendClient: event => sent.push(event),
+      captioner: { captionFrame: async () => { throw new Error('Already captioned'); } },
+    });
+    const state = (shareId?: string) => vision.receive({ type: 'jarvis.screen.state', shareId });
+    const caption = (itemId: string, shareId = 'one') => vision.receive({
+      type: 'jarvis.screen.context', itemId, shareId, source: 'screen',
+      capturedAt: new Date().toISOString(), description: 'Caption for ' + itemId,
+    });
+    const failure = (itemId: string, shareId?: string) => vision.receive({
+      type: 'jarvis.screen.context.unavailable', itemId, shareId, reason: 'vision_failed',
+    });
+    return { clock, vision, state, caption, failure, sent };
+  }
+
+  it('uses only the remaining screen wait after preparation, and none when the answer is already ready', async () => {
+    const { clock, vision, state, caption } = screenFixture();
+    const { signal } = new AbortController();
+    state('one');
+    vision.beginScreenTurn('input_ready');
+    caption('input_ready');
+    const ready = vision.prepareScreenTurn('input_ready', signal)!;
+    expect(clock.nextDeadline()).toBeUndefined();
+    await ready.ready;
+    expect(ready.take()?.description).toBe('Caption for input_ready');
+
+    vision.beginScreenTurn('input_slow');
+    const start = clock.now();
+    const slow = vision.prepareScreenTurn('input_slow', signal)!;
+    clock.runTo(start + 3_000); // Other preparation completed while the phone was working.
+    expect(clock.nextDeadline()! - clock.now()).toBe(11_000);
+    caption('input_slow');
+    await slow.ready;
+    expect(slow.take()?.description).toBe('Caption for input_slow');
+    expect(clock.nextDeadline()).toBeUndefined();
+  });
+
+  it('settles each outstanding screen question once even when answers arrive in reverse order', async () => {
+    const { clock, vision, state, caption, failure, sent } = screenFixture();
+    const { signal } = new AbortController();
+    vision.beginScreenTurn('input_before');
+    state('one');
+    expect(vision.prepareScreenTurn('input_before', signal)).toBeUndefined();
+    expect(clock.nextDeadline()).toBeUndefined();
+    vision.beginScreenTurn('input_a');
+    vision.beginScreenTurn('input_b');
+    const a = vision.prepareScreenTurn('input_a', signal)!;
+    const b = vision.prepareScreenTurn('input_b', signal)!;
+    caption('input_other');
+    caption('input_a', 'other');
+    failure('input_a');
+    failure('input_a', 'other');
+    failure('input_b', 'one');
+    caption('input_b');
+    await b.ready;
+    expect(b.take()?.description).toBe('Shared frame unavailable for this request.');
+    expect(b.take()).toBeUndefined();
+    expect(clock.nextDeadline()).toBeDefined();
+    caption('input_a');
+    failure('input_a', 'one');
+    await a.ready;
+    expect(a.take()?.description).toBe('Caption for input_a');
+    expect(a.take()).toBeUndefined();
+    expect(sent).toEqual([{ type: 'jarvis.visual_context', visualPath: 'caption', itemId: 'input_a' }]);
+    expect(clock.nextDeadline()).toBeUndefined();
+    expect(getEventListeners(signal, 'abort')).toHaveLength(0);
+  });
+
+  it.each(['timeout', 'abort', 'stop', 'replace', 'close', 'evict'])(
+    'releases the screen wait on %s and ignores both late outcomes',
+    async reason => {
+      const { clock, vision, state, caption, failure, sent } = screenFixture();
+      const controller = new AbortController();
+      state('one');
+      vision.beginScreenTurn('input_a');
+      const wait = vision.prepareScreenTurn('input_a', controller.signal)!;
+      const deadline = clock.nextDeadline()!;
+      expect(deadline - clock.now()).toBe(14_000);
+      switch (reason) {
+        case 'timeout': clock.runTo(deadline); break;
+        case 'abort': controller.abort(); break;
+        case 'stop': state(); break;
+        case 'replace': state('two'); break;
+        case 'close': vision.close(); break;
+        case 'evict': for (let n = 0; n < 4; n++) vision.beginScreenTurn('input_' + n); break;
+      }
+      await wait.ready;
+      expect(clock.nextDeadline()).toBeUndefined();
+      expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+      caption('input_a');
+      failure('input_a', 'one');
+      expect(wait.take()).toBeUndefined();
+      expect(vision.screenShareForTurn('input_a')).toBeUndefined();
+      expect(sent).toEqual([]);
+    },
+  );
+
   it('captions an uploaded photo through FrameStore + ScreenVisionService, zeroes the image, and delivers once', async () => {
     const clock = createVirtualClock();
     const nowMs = Date.parse('2026-12-10T10:00:00.000Z');
@@ -515,7 +616,7 @@ describe('/voice relay iPhone vision integration', () => {
     );
     await app.listen({ port: 0, host: '127.0.0.1' });
     const port = (app.server.address() as AddressInfo).port;
-    const browser = new WebSocket(`ws://127.0.0.1:${port}/voice`, [VOICE_SUBPROTOCOL, 'jarvis.auth.aaa.bbb.ccc']);
+    const browser = new WebSocket(`ws://127.0.0.1:${port}/voice?scope=iphone`, [VOICE_SUBPROTOCOL, 'jarvis.auth.aaa.bbb.ccc']);
     const received: Record<string, unknown>[] = [];
     liveSockets.push(browser);
     browser.on('message', data => received.push(JSON.parse(data.toString()) as Record<string, unknown>));
@@ -545,8 +646,95 @@ describe('/voice relay iPhone vision integration', () => {
         maiSockets.length === 1,
       'ready',
     );
-    return { browser, received, upstreamSockets, maiSockets, upstreamEvents, maiEvents, piInputs, until };
+    return { browser, received, upstreamSockets, maiSockets, upstreamEvents, maiEvents, piInputs, until,
+      advanceAfterDelivery: async (ms: number) => {
+        await settle(liveSockets);
+        clock.runTo(clock.now() + ms);
+      },
+    };
   }
+
+  it('keeps late screen replies out of the next spoken request and delivers only its own caption to PI', async () => {
+    const relay = await startVoiceRelay({ withVision: true });
+    expect(relay.received.find(e => e.type === 'jarvis.session.ready')?.screenShareState).toBe(true);
+    const send = (event: Record<string, unknown>) => relay.browser.send(JSON.stringify(event));
+    const provider = (event: Record<string, unknown>) => relay.upstreamSockets[0]!.send(JSON.stringify(event));
+    const ask = async (id: string, transcript: string, reply: (itemId: string, shareId: unknown) => void, delayMs = 0) => {
+      const count = (type: string) => relay.maiEvents.filter(e => e.type === type).length;
+      const appends = count('input_audio_buffer.append');
+      const commits = count('input_audio_buffer.commit');
+      send({ type: 'jarvis.voice.input_audio.append', audio: Buffer.alloc(320, 5).toString('base64') });
+      await relay.until(() => count('input_audio_buffer.append') > appends, 'audio');
+      provider({ type: 'input_audio_buffer.speech_started', item_id: id });
+      provider({ type: 'input_audio_buffer.committed', item_id: id });
+      await relay.until(() => count('input_audio_buffer.commit') > commits, 'commit');
+      relay.maiSockets[0]!.send(JSON.stringify({
+        type: 'conversation.item.input_audio_transcription.completed', item_id: id, transcript,
+      }));
+      const completed = () => relay.received.find(e =>
+        e.type === 'jarvis.voice.input_transcript.completed' && e.transcript === transcript);
+      await relay.until(() => !!completed(), 'transcript');
+      const itemId = String(completed()!.itemId);
+      if (!delayMs) {
+        reply(itemId, completed()?.shareId);
+        await relay.advanceAfterDelivery(0);
+      }
+      provider({ type: 'response.created', response: { id: 'resp-' + id } });
+      provider({ type: 'response.done', response: { id: 'resp-' + id, status: 'completed', output: [{
+        type: 'function_call', call_id: id, name: 'ask_jarvis', arguments: JSON.stringify({ request: transcript }),
+      }] } });
+      if (delayMs) {
+        await relay.advanceAfterDelivery(delayMs);
+        reply(itemId, completed()?.shareId);
+      }
+      await relay.until(() => relay.upstreamEvents.some(e =>
+        (e.item as Record<string, unknown> | undefined)?.call_id === id), 'reply');
+      return itemId;
+    };
+    const capturedAt = new Date().toISOString();
+    const caption = { type: 'jarvis.screen.context', source: 'screen', capturedAt, description: 'Blue square' };
+    send({ type: 'jarvis.microphone.active' });
+    await ask('first', 'Which shape?', () => {});
+    // Older phones omitted itemId entirely. That must never mean a standalone photo.
+    send(caption);
+    await ask('second', 'What day is it?', () => {});
+    expect(relay.piInputs.map(input => [input.text, input.visualContext])).toEqual([
+      ['Which shape?', undefined], ['What day is it?', undefined],
+    ]);
+    send({ type: 'jarvis.screen.state', shareId: 'one' });
+    const third = await ask('third', 'What colour?', (itemId, shareId) => {
+      expect(shareId).toBe('one');
+      send({ ...caption, shareId, itemId });
+    }, 100);
+    expect(relay.piInputs[2]?.visualContext).toEqual({ source: 'screen', capturedAt, description: 'Blue square' });
+    await ask('fourth', 'How late is it?', () => {
+      send({ ...caption, shareId: 'one', itemId: third });
+      send({ type: 'jarvis.screen.context.unavailable', shareId: 'one', itemId: third, reason: 'vision_failed' });
+    });
+    expect(relay.piInputs[3]?.visualContext).toBeUndefined();
+    await ask('fifth', 'What is missing?', itemId => {
+      send({ type: 'jarvis.screen.context.unavailable', itemId, shareId: 'one', reason: 'capture_failed' });
+    }, 100);
+    expect(relay.piInputs[4]?.visualContext).toMatchObject({ source: 'screen', description: 'Shared frame unavailable for this request.' });
+    await ask('sixth', 'Which page?', itemId => {
+      send({ ...caption, shareId: 'one', itemId });
+      send({ type: 'jarvis.screen.state', shareId: 'two' });
+      send({ ...caption, shareId: 'two', itemId });
+    });
+    expect(relay.piInputs[5]?.visualContext).toBeUndefined();
+    await ask('seventh', 'Which tab?', (itemId, shareId) => {
+      expect(shareId).toBe('two');
+      send({ ...caption, shareId, itemId });
+      send({ type: 'jarvis.screen.state' });
+    });
+    expect(relay.piInputs[6]?.visualContext).toBeUndefined();
+    send({ type: 'jarvis.screen.state', shareId: 'three' });
+    await ask('eighth', 'Which shape is visible now?', (itemId, shareId) => {
+      send({ ...caption, description: 'Green triangle', shareId, itemId });
+    });
+    expect(relay.piInputs[7]?.visualContext).toEqual({ source: 'screen', capturedAt, description: 'Green triangle' });
+    expect(relay.piInputs).toHaveLength(8);
+  });
 
   it('delivers an iPhone photo and a live camera frame to PI on delegated turns and returns commentary', async () => {
     const logs: string[] = [];

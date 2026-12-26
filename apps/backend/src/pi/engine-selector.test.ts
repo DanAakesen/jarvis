@@ -4,7 +4,7 @@ import { createPiAuth, piMcpPath } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import { createConversationModule } from '../core/conversation.js';
 import type { ConversationAgent } from '../core/chat-agent.js';
-import { failureCopy, recoveryCopy } from '@jarvis/contracts';
+import { failureCopy, recoveryCopy, uiNavigationHeaders } from '@jarvis/contracts';
 import type { ConversationChannel, ConversationMessage, ConversationStore } from '../core/conversation-store.js';
 import { ConversationDraftAlreadySentError, ConversationSubmissionConflictError, ConversationSubmissionReceivedError } from '../core/conversation-store.js';
 import { noStoredDraft, sendDraft } from '../core/conversation-drafts.js';
@@ -1510,13 +1510,14 @@ describe('Chat hands a client-uploaded frame to PI as a real vision description'
   const stores: FrameStore[] = [];
   afterEach(() => { for (const frames of stores.splice(0)) frames.close(); });
 
-  async function world(vision: { reserve?: 'reserved' | 'limit' } = {}) {
+  async function world(vision: { reserve?: 'reserved' | 'limit'; inspect?: (signal: AbortSignal) => Promise<void> } = {}) {
     const frames = new FrameStore();
     stores.push(frames);
     const images: Buffer[] = [];
     const model: ScreenVisionModel = {
-      describe: async ({ image }) => {
+      describe: async ({ image, signal }) => {
         images.push(image);
+        await vision.inspect?.(signal);
         return { description: 'A red mug on a wooden desk.', inputTokens: 100, outputTokens: 12 };
       },
     };
@@ -1554,6 +1555,66 @@ describe('Chat hands a client-uploaded frame to PI as a real vision description'
     const handle = (frameId: string) => ({ source: 'camera', turnId: 'turn-camera-1', frameId, capturedAt: new Date().toISOString() });
     return { ...chat, images, piRequests, upload, ask, handle };
   }
+
+  it('starts vision while owner context is pending and gives PI both results once', async () => {
+    const started = Promise.withResolvers<void>();
+    const { app, ask, handle, upload, piRequests } = await world({ inspect: async () => started.resolve() });
+    const context = Promise.withResolvers<string>();
+    const read = vi.fn(() => context.promise);
+    app.proactiveConversationContext = { read, select: async () => false, subscribe: () => () => {} };
+    const pending = ask(handle(await upload()));
+    try {
+      await started.promise;
+      expect(read).toHaveBeenCalledWith(owner);
+      expect(piRequests).toHaveLength(0);
+    } finally { context.resolve('Earlier update'); }
+    await pending;
+    expect(piRequests).toHaveLength(1);
+    expect(piRequests[0]).toContain('Earlier update');
+    expect(piRequests[0]).toContain('A red mug');
+  });
+
+  it('discards a late caption after Stop while owner context is still pending', async () => {
+    const context = Promise.withResolvers<string>();
+    const started = Promise.withResolvers<AbortSignal>();
+    const finish = Promise.withResolvers<void>();
+    const { app, ask, handle, upload, images, piRequests } = await world({
+      inspect: signal => { started.resolve(signal); return finish.promise; },
+    });
+    app.proactiveConversationContext = { read: () => context.promise, select: async () => false, subscribe: () => () => {} };
+    const pending = ask(handle(await upload()));
+    try {
+      const signal = await started.promise;
+      const stop = await app.inject({
+        method: 'POST', url: '/conversation/sessions/7/turns/1/cancel', headers: { authorization: 'Bearer a.b.c' }, payload: {},
+      });
+      expect(stop.statusCode).toBe(200);
+      expect(signal.aborted).toBe(true);
+      finish.resolve();
+      expect((await pending).events.at(-1)?.data).toMatchObject({ code: 'stopped' });
+      expect(piRequests).toHaveLength(0);
+      expect(images[0]!.every(byte => byte === 0)).toBe(true);
+    } finally { finish.resolve(); context.resolve('Late update'); }
+  });
+
+  it('keeps a refused draft save ahead of any vision call', async () => {
+    const { app, handle, upload, images, piRequests } = await world();
+    app.proactiveConversationContext = { read: async () => 'Update', select: async () => false, subscribe: () => () => {} };
+    vi.spyOn(app.uiNavigation, 'bindChatTurn').mockReturnValue(true);
+    vi.spyOn(app.uiNavigation, 'shouldGateDraftSave').mockReturnValue(true);
+    vi.spyOn(app.uiNavigation, 'preparePiDraftSave').mockReturnValue({
+      status: 'no_staged_draft', reason: 'stale', message: 'Draft changed',
+    });
+    const result = await app.inject({
+      method: 'POST', url: '/conversation/sessions/7/turns',
+      headers: { authorization: 'Bearer a.b.c', [uiNavigationHeaders.session]: 'session',
+        [uiNavigationHeaders.device]: 'device', [uiNavigationHeaders.binding]: 'binding' },
+      payload: { engine: 'pi', text: 'Save that', visualContext: handle(await upload()) },
+    });
+    expect(result.body).toContain('Draft changed');
+    expect(images).toHaveLength(0);
+    expect(piRequests).toHaveLength(0);
+  });
 
   it('gives PI the vision description of the handle, consumes the frame once and never replays it', async () => {
     const { ask, handle, upload, images, piRequests } = await world();

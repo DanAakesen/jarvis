@@ -44,7 +44,7 @@ type LogFields = Record<string, string | number | boolean>;
 /** The context readers of the real brain, so a rehearsed wake gets the context a real one would. */
 export type BrainContextReaders = Pick<BrainOptions,
   'readWakeSources' | 'readLooseEnds' | 'takeLiveSourceContext' | 'readXWatchlist' | 'readChangeRecall' | 'readIndexedContext' |
-  'readOwnerContext' | 'readMorningProfileSeed'>;
+  'readMorningProfileSeed'>;
 
 export interface RehearsalOptions {
   readonly recorded: readonly RecordedEvent[];

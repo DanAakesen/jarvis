@@ -1,4 +1,5 @@
-import { modelRoles } from '@jarvis/contracts';
+import { isDeepStrictEqual } from 'node:util';
+import { isPiSettings, modelRoles, type PiSettings } from '@jarvis/contracts';
 import type { FastifyRequest } from 'fastify';
 import {
   InternalSettingConflict, publishSettingsChanged, readSettings, settingsFieldsForCatalogue, settingsOptionsForCatalogue, settingsPatchRefusal,
@@ -6,12 +7,13 @@ import {
 } from './settings.js';
 import { readCatalogueWithCodex } from './model-catalog.js';
 import { changesFactoryLabelColours } from '../factory/label-colours.js';
-import { ToolRefusal, type JarvisTool } from './tool-registry.js';
+import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { isRecord, receiptName, type ToolReceipt } from './tool-receipt.js';
 import { hasCredentialMarker } from './memory-policy.js';
 import { planWorkMirrorEmailChange } from '../google/calendar-mirror.js';
 import { readDeviceLocation } from '../proactive/sources/location.js';
 import { backdropPictureProblem, backdropPictureRemoved, pruneAfterBackdropSave } from './appearance-backdrop.js';
+import { prepareChatAssignment } from './model-tools.js';
 import { isPiWake } from './pi-authority.js';
 
 const getSettingsSchema = {
@@ -51,7 +53,7 @@ function confirmationSummary(patch: SettingsPatch): string | null {
   return changes.length ? `Change ${changes.join(' and ')} in Jarvis settings.` : null;
 }
 
-export async function applySettingsPatch(
+async function prepareSettingsPatch(
   request: FastifyRequest,
   value: unknown,
   signal: AbortSignal,
@@ -108,6 +110,7 @@ export async function applySettingsPatch(
         ? await planWorkMirrorEmailChange(store, latest.calendar.workMirrorEmail, acceptedPatch.calendar.workMirrorEmail)
         : undefined;
       try {
+        signal.throwIfAborted();
         await store.write(acceptedPatch, undefined, undefined, undefined, plan?.writes);
         workMirrorChanged = plan?.runBackground ?? false;
         break;
@@ -127,10 +130,15 @@ export async function applySettingsPatch(
     return saved;
   };
 
-  if (!summary && !removal) return save();
+  const actionSummary = [summary, removal ? 'Remove your saved backdrop picture.' : null].filter(Boolean).join(' ');
+  return { save, patch, removal, actionSummary, read: () => readSettings(store, catalogue) };
+}
+
+export async function applySettingsPatch(request: FastifyRequest, value: unknown, signal: AbortSignal) {
+  const { save, removal, actionSummary } = await prepareSettingsPatch(request, value, signal);
+  if (!actionSummary) return save();
   const notifications = request.server.ownerInteractions;
   if (!notifications) throw new ToolRefusal('Action execution is unavailable; no settings were changed.');
-  const actionSummary = [summary, removal ? 'Remove your saved backdrop picture.' : null].filter(Boolean).join(' ');
   return notifications.runRequested(removal ? 'delete' : 'other', actionSummary, save, signal);
 }
 
@@ -214,6 +222,22 @@ const updateSettingsReceipt: ToolReceipt = {
   },
 };
 
+// A tool reads the same assignment it can change. Never present the Advanced
+// runtime's saved values as a fallback for an unreadable serving assignment.
+function chatView(settings: Awaited<ReturnType<typeof readSettings>>, assignment: Pick<PiSettings, 'model' | 'reasoningEffort'> | undefined) {
+  const other = without(settings, 'jarvis');
+  const roles = without(settings.roles, 'chat');
+  if (!assignment) return { ...other, roles };
+  const { model, reasoningEffort } = assignment;
+  return { ...other, jarvis: { model, reasoning: reasoningEffort }, roles: { ...roles, chat: { model, reasoningEffort } } };
+}
+
+function without<T extends object, K extends keyof T>(value: T, key: K): Omit<T, K> {
+  const copy: Partial<T> = { ...value };
+  delete copy[key];
+  return copy as Omit<T, K>;
+}
+
 export const getSettingsTool: JarvisTool = {
   name: 'get_settings',
   description: 'Read non-secret settings and valid options before updates. Use the calendar area for work calendar mirror (calendar.workMirrorEmail, calendar.workMirrorPrivate) and phone event alerts (calendar.eventAlerts). Use the aboutMe or identity area in an owner turn for recent profile changes and their sources. The location area reports only the last passive approximate observation and its time. The read-only Home briefing rules (options.homeBriefingFixed) come in full with the homeBriefing area; the all-areas read holds only a pointer to them and the notice about a withheld instruction. Use get_current_location for the current position.',
@@ -227,9 +251,23 @@ export const getSettingsTool: JarvisTool = {
     const catalogue = area === undefined || area === 'roles'
       ? await readCatalogueWithCodex(request.server.modelCatalogue, request.server.codexModelCatalogue)
       : await request.server.modelCatalogue.read();
-    const settings = await readSettings(store, catalogue);
-    const options = settingsOptionsForCatalogue(catalogue, request.server.runtimeModelAssignments?.(), settings);
-    const fields = settingsFieldsForCatalogue(catalogue, settings);
+    const stored = await readSettings(store, catalogue);
+    const options = settingsOptionsForCatalogue(catalogue, request.server.runtimeModelAssignments?.(), stored);
+    let fields = settingsFieldsForCatalogue(catalogue, stored);
+    const current = area === undefined || area === 'roles'
+      ? await request.server.piSettings?.read(signal).catch(() => undefined) : undefined;
+    signal.throwIfAborted();
+    const chat = isPiSettings(current) ? current : undefined;
+    const settings = chatView(stored, chat);
+    options.jarvisModels = chat?.models ?? [];
+    if (chat) options.roles.chat = { models: chat.models, reasoningEffortsByModel: chat.reasoningEffortsByModel };
+    else delete options.roles.chat;
+    fields = fields.filter(field => {
+      if (!field.path.startsWith('jarvis.') && !field.path.startsWith('roles.chat.')) return true;
+      if (!chat) return false;
+      field.allowedValues = field.path.endsWith('.model') ? chat.models : chat.reasoningEffortsByModel[chat.model] ?? [];
+      return true;
+    });
     const optionKeys = {
       roles: ['roles', 'reasoningEfforts', 'jarvisModels', 'codexModels', 'codexReasoningEfforts', 'copilotModels', 'copilotReasoningEfforts', 'taskOnlyModels'],
       voice: [],
@@ -268,6 +306,105 @@ export const getSettingsTool: JarvisTool = {
   },
 };
 
+// Split only the serving assignment. Keep every other role and field on the regular
+// validation, DELETE, transaction and post-save path. Explicit roles override aliases.
+function splitChat(patch: Record<string, unknown>) {
+  const other = { ...patch };
+  const chat: { model?: string; reasoning?: string } = {};
+  function merge(pair: unknown, effort: 'reasoning' | 'reasoningEffort') {
+    if (!isObject(pair) || !Object.keys(pair).length ||
+        Object.keys(pair).some(key => (key !== 'model' && key !== effort) || typeof pair[key] !== 'string')) {
+      throw new ToolRefusal('Provide a supported Chat model or reasoning level.');
+    }
+    if (typeof pair.model === 'string') chat.model = pair.model;
+    if (typeof pair[effort] === 'string') chat.reasoning = pair[effort];
+  }
+  if (Object.hasOwn(other, 'jarvis')) {
+    merge(other.jarvis, 'reasoning');
+    delete other.jarvis;
+  }
+  if (isObject(other.roles) && Object.hasOwn(other.roles, 'chat')) {
+    const { chat: pair, ...roles } = other.roles;
+    merge(pair, 'reasoningEffort');
+    if (Object.keys(roles).length) other.roles = roles;
+    else delete other.roles;
+  }
+  return { chat, other };
+}
+
+type StoredSettings = Awaited<ReturnType<typeof readSettings>>;
+type ChatPlan = Awaited<ReturnType<typeof prepareChatAssignment>>;
+
+// Compare effective settings, including normalized aliases and cleared overrides.
+// Only validated field names can appear in the error, never private values.
+function verifyCombined(chat: ChatPlan, patch: SettingsPatch, serving: PiSettings | undefined,
+  stored: StoredSettings | undefined, interrupted: boolean) {
+  const matches: string[] = [], differs: string[] = [], unknown: string[] = [];
+  function check(path: string, expected: unknown, actual: unknown, known: boolean) {
+    if (isObject(expected) && (path.startsWith('roles.') || path === 'personality.modeInstructions')) {
+      for (const [key, value] of Object.entries(expected)) {
+        check(path + '.' + key, value, isObject(actual) ? actual[key] : undefined, known);
+      }
+      return;
+    }
+    if (!known) unknown.push(path);
+    else if (isDeepStrictEqual(expected, actual) || (expected === null && actual === undefined)) matches.push(path);
+    else differs.push(path);
+  }
+  check('Chat model', chat.model, serving?.model, !!serving);
+  check('Chat reasoning', chat.reasoningEffort, serving?.reasoningEffort, !!serving);
+  for (const [area, fields] of Object.entries(patch)) {
+    const current: unknown = stored?.[area as keyof StoredSettings];
+    for (const [key, value] of Object.entries(fields)) {
+      check(area + '.' + key, value, isObject(current) ? current[key] : undefined, !!stored);
+    }
+  }
+  if (!interrupted && !differs.length && !unknown.length) return;
+  const detail = [
+    differs.length && 'Different now: ' + differs.join(', '),
+    unknown.length && 'Unverified: ' + unknown.join(', '),
+    matches.length && 'Matches now: ' + matches.join(', '),
+  ].filter(Boolean).join('. ');
+  throw new ToolFailure('Combined save incomplete or unconfirmed. ' +
+    (detail.length > 390 ? detail.slice(0, 387) + '…' : detail) + '. Review Settings before retrying.',
+    { outcomeUnknown: true });
+}
+
+async function updateWithChat(request: FastifyRequest, patch: Record<string, unknown>, signal: AbortSignal) {
+  const { chat: input, other } = splitChat(patch);
+  const stored = Object.keys(other).length ? await prepareSettingsPatch(request, other, signal) : undefined;
+  const chat = await prepareChatAssignment(request, input, signal);
+  if (!stored) {
+    const current = await readSettings(chat.settingsStore, await request.server.modelCatalogue.read());
+    const saved = await chat.ownerInteractions.runRequested('other', chat.summary, chat.save, signal);
+    return { settings: chatView(current, saved) };
+  }
+
+  // One owner interaction covers both writes. A stale assignment stops before any SQL
+  // change. The SQL conflict loop cannot repeat the serving change.
+  const summary = [chat.summary, stored.actionSummary].filter(Boolean).join(' ');
+  return chat.ownerInteractions.runRequested(stored.removal ? 'delete' : 'other', summary, async () => {
+    let serving: PiSettings | undefined;
+    let settings: StoredSettings;
+    try {
+      serving = await chat.save();
+      settings = await stored.save();
+    } catch (error) {
+      if (!serving && !(error instanceof ToolFailure && error.outcomeUnknown)) throw error;
+      // Either write could have committed despite a lost response. Read only, never
+      // compensate or replay. Stop also precludes starting new reads.
+      const [live, current] = signal.aborted ? [] : await Promise.all([
+        chat.read().catch(() => undefined),
+        stored.read().catch(() => undefined),
+      ]);
+      verifyCombined(chat, stored.patch, isPiSettings(live) ? live : undefined, current, true);
+      throw error;
+    }
+    verifyCombined(chat, stored.patch, serving, settings, false);
+    return { settings: chatView(settings, serving) };
+  }, signal);
+}
+
 export const updateSettingsTool: JarvisTool = {
   name: 'update_settings',
   description: 'Update supported non-secret Jarvis settings; read get_settings first when unsure of fields or values. Use calendar.workMirrorEmail for the owner’s work email address (empty string disables it): the work calendar mirror invites that address to eligible personal primary-calendar events so the work calendar shows him busy (calendar.workMirrorPrivate, default true, marks them private) and never reads the work calendar or work mail. When the owner gives a work email without saying what for, either set calendar.workMirrorEmail or ask one short question first before saving it anywhere, and never say the mirror is saved unless this tool wrote calendar.workMirrorEmail. First save or changing calendar.workMirrorEmail triggers a bounded backfill sending invitations for up to 100 upcoming eligible events per pass (and update mail to any other guests on those events), so tell the owner what will happen. Use calendar.eventAlerts (boolean, default false) to turn calendar event alerts on or off: event alerts are iPhone push notifications shortly before a calendar event, not email and unrelated to the work email address. Execute requested model-role and vision-budget changes directly.',
@@ -278,8 +415,14 @@ export const updateSettingsTool: JarvisTool = {
     if (!isObject(input) || !isObject(input.settings) || Object.keys(input).some((key) => key !== 'settings')) {
       throw new ToolRefusal('Provide a settings object with supported keys and values.');
     }
-    const settings = await applySettingsPatch(request, input.settings, signal);
-    return { settings };
+    const patch = input.settings;
+    if (Object.hasOwn(patch, 'jarvis') || (isObject(patch.roles) && Object.hasOwn(patch.roles, 'chat'))) {
+      return updateWithChat(request, patch, signal);
+    }
+    const settings = await applySettingsPatch(request, patch, signal);
+    // Keep an unrelated save independent of live provider reads. Only include a previously verified assignment.
+    const active = request.server.piSettings?.activeSelection();
+    return { settings: chatView(settings, active?.version ? { model: active.model, reasoningEffort: active.effort } : undefined) };
   },
 };
 
