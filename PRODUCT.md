@@ -85,6 +85,8 @@ iPhone and Windows share the owner Appearance profile: display mode, orb/icon, a
 
 ### Workouts
 
+Health on iPhone and Windows uses the same Day, Week, Month and Year periods through today. Weeks start on Monday. Keep the selection when returning to Health.
+
 Show workouts and lifts without double-counting or treating missing values as zero. Only an Apple Health Traditional Strength Training workout is a gym session, and each one counts once, with or without notes; Functional Strength Training and other activities are not gym sessions, and a generic label such as "Gym" or "Strength", or a title, is not proof of the Apple type. A muscle log records which muscles Dan trained and is never a workout: it adds no session, duration, energy or activity credit, also when no workout exists that day. Jarvis connects muscle logs and gym workouts by local training date on every read, however far apart their times are, so a later Watch sync or a changed date is picked up and Dan never links anything. Each muscle counts once per training day, whatever the number of logs, sets or workouts that day, and stays visible without a workout. A logged run and its synced run still count once when they start within two hours. Gym sessions and runs count toward the training target; walks count toward workouts and steps. Show workout-only kcal and measured session heart rate in Training. Keep editable lift history and best weight and reps per exercise. A lift logged from Home must be visible in the app, Chat and Voice; both channels report the same entry and can correct it.
 
 ### Nutrition

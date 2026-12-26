@@ -38,6 +38,6 @@ void app.whenReady().then(async()=>{
    if(!b||b.getBoundingClientRect().bottom>innerHeight)throw Error("Missing stop sharing button");
    b.click();`);
  await new Promise(r=>setTimeout(r,200));
- if(!await wc.executeJavaScript('!!document.querySelector(".voice-view")&&!document.querySelector(".voice-sharing")'))throw Error("Sharing did not stop");
+ if(!await wc.executeJavaScript('!!document.querySelector(".jv-chat.is-voicing")&&!document.querySelector(".voice-sharing")'))throw Error("Sharing did not stop");
  clearTimeout(deadline);app.exit(0);
 }).catch(e=>{console.error(e);app.exit(1)});

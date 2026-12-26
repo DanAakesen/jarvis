@@ -133,7 +133,7 @@ export function sessionsOf(synced, logged, includeActivities = false) {
     if (row.deletedAt || !Number.isFinite(at) || isMuscleLog(row)) continue;
     const kind = loggedKind(row) ?? "other";
     if (kind === "other" && !includeActivities) continue;
-    const session = { id: String(row.id), logId: row.id, name: row.sessionType ?? "Other", kind, day: dayKey(new Date(at)), at, minutes: number(row.durationMinutes), activeKcal: null, avg: null, max: null, km: null, synced: false };
+    const session = { id: String(row.id), logId: row.id, name: row.sessionType ?? "Other", kind, day: trainingDay(row.startedAt), at, minutes: number(row.durationMinutes), activeKcal: null, avg: null, max: null, km: null, synced: false };
     manual.push(session);
     if (kind === "run") unused.add(session);
   }

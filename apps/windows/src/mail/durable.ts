@@ -508,13 +508,18 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
         return results;
       },
 
-      async getDraft(id) {
+      async getDraft(id, options) {
         const box = await mine();
         if (!box) return inner.getDraft(id);
         try { const d = await ask(a, () => inner.getDraft(id)); await attempt(() => box.putDraft(d)); return d; }
-        catch (error) { const kept = soft(error) ? await attempt(() => box.draft(id)) : null; if (kept) return kept; throw error; }
+        catch (error) { const kept = !options?.fresh && soft(error) ? await attempt(() => box.draft(id)) : null; if (kept) return kept; throw error; }
       },
-      async createDraft(input, k) { const d = await inner.createDraft(input, k); await keep(a, d); return d; },
+      async createDraft(input, k, options) {
+        const d = await inner.createDraft(input, k);
+        // A replay proves which draft was created. Only the subsequent GET can update the cached contents.
+        if (!options?.replay) await keep(a, d);
+        return d;
+      },
       async patchDraft(id, revision, patch, k) { const d = await inner.patchDraft(id, revision, patch, k); await keep(a, d); return d; },
       async deleteDraft(id, revision, k) { await inner.deleteDraft(id, revision, k); await gone(a, id); },
       async send(draftId, revision, k) { const r = await inner.send(draftId, revision, k); await gone(a, draftId, true); return r; },

@@ -126,7 +126,6 @@ test("PaneResizer CSS provides generous non-scrollbar-stealing hit zone, zero id
   assert.match(css, /--resizer-in:\s*16px;/);
   assert.match(css, /--resizer-proximity:\s*0;/);
   assert.match(css, /--resizer-color:\s*var\(--accent,\s*var\(--amber\)\);/);
-  assert.match(css, /\.jv-ctx\s*>\s*\.side-panel-resizer\s*\{[^}]*--resizer-in:\s*10px;/);
   assert.match(css, /\.search-panel\s*>\s*\.side-panel-resizer\s*\{[^}]*--resizer-in:\s*14px;/);
   assert.match(css, /\.side-panel-resizer:is\(\[data-dragging="true"\],:focus-visible\)::before/);
   assert.match(css, /html\[data-motion=reduced\]\s+\.side-panel-resizer::before\s*\{\s*transition:\s*none;\s*\}/);

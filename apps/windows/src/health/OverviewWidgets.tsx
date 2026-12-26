@@ -7,7 +7,7 @@ import { Empty, clock } from "../design/Widget";
 import { BurnFigures } from "../design/BurnFigures";
 import { Loading } from "../design/Loading";
 import { useChartGoal, useSleepGoal } from "../ui/ChartGoals";
-import { addDays, hoursText, length, muscleDays, weekStart } from "../home/home-data.mjs";
+import { addDays, hoursText, length, muscleDays, trainingDay, weekStart } from "../home/home-data.mjs";
 import { muscleGroups, type Lift, type Row } from "../chat/health-data";
 import { catchUp, dayBudgets, dayEnergy, dayTotals, liftsByExercise, periodBurn, sleepShare, streaks, weeksOf, workoutTypes, zoneMinutes } from "./health-math.mjs";
 import { progressQuery } from "./health-progress.mjs";
@@ -33,12 +33,12 @@ export function useEnergy() {
   const read = (report: typeof recent.data) => report?.today === today ? report : null;
   const served = [selected.data, recent.data].flatMap(report => read(report) ? [...report!.previousDays, ...report!.days] : []);
   const energy = dayEnergy(year, valuesOf(dayTotals(basal.data?.items), "metric_date", year), valuesOf(dayTotals(active.data?.items), "metric_date", year), served);
-  const nutrient = (field: string) => valuesOf(days.data?.items, "meal_date", year, row => row[field]);
+  const nutrient = (field: string) => valuesOf(days.data?.items?.filter(row => Number(row.meal_count) > 0), "meal_date", year, row => row[field]);
   const eaten = nutrient("energy_kcal");
   const restingTarget = targets.data?.targets.restingKcal ?? null, deficitTarget = targets.data?.targets.deficitKcal ?? null;
   return { year, ...energy, eaten, nutrient, deficit: year.map((_, i) => energy.burned[i] === null || eaten[i] === null ? null : energy.burned[i]! - eaten[i]!),
     budget: dayBudgets(year, energy.active, served, restingTarget, deficitTarget),
-    /** The server's burned total for the selected period; null where it does not cover it (90 days and a year). */
+    /** The server's burned total for the selected period; null where it does not cover it (Year). */
     periodServed: query && query.period !== "day" ? read(selected.data)?.energyBurned.current ?? null : null,
     deficitTarget, proteinTarget: targets.data?.targets.proteinGrams ?? null, reads: [active, basal, days, targets] };
 }
@@ -46,8 +46,7 @@ export function useEnergy() {
 const trainingTypes: ChartType[] = ["heat", "bars", "line", "area", "dots"];
 export function TrainingYear({ selected, onSelect }: { selected: string; onSelect: (day: string) => void }) {
   const { today } = useHealth(), training = useTraining(), active = useMetric("active_energy_burned");
-  // The days the period control selects; a year is the 53 weeks that are loaded.
-  const view = useWindow(), year = view.weekly ? view.year : view.days, { sessions, gymTarget, runTarget } = training;
+  const view = useWindow(), year = view.days, { sessions, gymTarget, runTarget } = training;
   const trained = useMemo(() => muscleDays(training.log.data?.items ?? []), [training.log.data]);
   const fromDay = year[0], toDay = year.at(-1)!;
   const model = useMemo(() => {
@@ -56,36 +55,36 @@ export function TrainingYear({ selected, onSelect }: { selected: string; onSelec
     const kcal = valuesOf(active.data?.items, "metric_date", year), top = Math.max(1, ...year.map((day, i) => byDay.has(day) ? kcal[i] ?? 0 : 0));
     const firstMonday = weekStart(fromDay), columns = Math.ceil((year.length + (new Date(fromDay + "T12:00:00").getDay() + 6) % 7) / 7);
     const weeks = weeksOf(sessions.filter(s => s.day >= fromDay && s.day <= toDay), Array.from({ length: columns }, (_, c) => addDays(firstMonday, c * 7)), gymTarget, runTarget);
-    // The first column starts before the year that is loaded, and an open current week cannot miss a target yet.
+    // Do not judge a clipped first week or an unfinished week below target.
     const openLast = toDay === today && !weeks.at(-1)!.met;
-    const judged = weeks.slice(1, openLast ? -1 : undefined).filter(week => week.met !== null);
+    const judged = weeks.slice(firstMonday < fromDay ? 1 : 0, openLast ? -1 : undefined).filter(week => week.met !== null);
     return { byDay, kcal, weeks, judged, run: streaks(judged.map(week => !!week.met)),
       values: year.map((day, i) => byDay.has(day) ? .3 + .7 * Math.min(1, (kcal[i] ?? top / 2) / top) : null) };
   }, [sessions, active.data, today, fromDay, toDay, year.length, gymTarget, runTarget]);
-  const inYear = sessions.filter(s => s.day >= fromDay && s.day <= toDay), count = (kind: string) => inYear.filter(s => s.kind === kind).length, weeksLoaded = year.length / 7;
+  const inYear = sessions.filter(s => s.day >= fromDay && s.day <= toDay), count = (kind: string) => inYear.filter(s => s.kind === kind).length;
   const minutes = sum(inYear.map(s => s.minutes));
   const describe = (i: number) => {
     const list = model.byDay.get(year[i]), spent = list ? sum(list.map(s => s.minutes)) : 0, muscles = trained.get(year[i])?.groups;
     return dayText(year[i], true) + (list ? " · " + (list.length > 1 ? list.length + " sessions" : "1 session") + (spent ? " · " + whole(spent) + " min" : "") : " · no workout") + (muscles?.length ? " · " + muscles.join(", ") : "") + (model.kcal[i] === null ? "" : " · " + whole(model.kcal[i]!) + " kcal active");
   };
   // Drawn as a chart instead of the grid: minutes per day, or per week for a year.
-  const per = view.weekly ? 7 : 1, buckets = Array.from({ length: Math.ceil(year.length / per) }, (_, b) => year.slice(b * per, b * per + per));
+  const buckets = view.groups.map(group => group.map(i => view.year[i]));
   return <Panel title="Training year" heading="Training" w={12} reads={[...training.reads, active]}>{() => !inYear.length
     ? <Empty icon={<Barbell aria-hidden="true" />} title={"No training " + view.inPeriod}>Workouts synced from Apple Health and runs you log appear here.</Empty>
     : <Pickable label="Training days" types={trainingTypes} natural="heat">{type => <>
       {type === "heat" || !type ? <DayGrid pick={false} days={year} values={model.values} today={today} selected={selected} onSelect={onSelect} describe={describe} label={"Training days " + view.inPeriod}
-        weeks={model.weeks.map((week, c) => c === 0 || week.met === null ? null : week.met)} />
+        weeks={model.weeks.map((week, c) => (c === 0 && week.monday < fromDay) || week.met === null ? null : week.met)} />
         : <Chart type={type} choice={false} label={"Training minutes per " + view.per} unit="min" labels={buckets.map(days => (view.weekly ? "Week of " : "") + dayText(days[0], !view.weekly))} axis={buckets.map(days => dayText(days[0]))}
           layers={[{ kind: "bars", series: [{ name: "Training", colour: tone(1), values: buckets.map(days => sum(days.flatMap(day => (model.byDay.get(day) ?? []).map(s => s.minutes)))) }] }]}
           onPick={view.weekly ? undefined : i => onSelect(year[i])} />}
       <Stats>
         <Stat label="Sessions" value={whole(inYear.length)} />
-        <Stat label="Gym a week" tone={standing(count("gym") / weeksLoaded, gymTarget)} value={one(count("gym") / weeksLoaded)} unit={gymTarget === null ? undefined : "/ " + gymTarget} />
-        <Stat label="Runs a week" tone={standing(count("run") / weeksLoaded, runTarget)} value={one(count("run") / weeksLoaded)} unit={runTarget === null ? undefined : "/ " + runTarget} />
+        <Stat label="Gym" value={count("gym")} />
+        <Stat label="Runs" value={count("run")} />
         {model.judged.length > 0 && <><Stat label="Weeks on target" tone={shareStanding(model.judged.filter(week => week.met).length, model.judged.length)} value={model.judged.filter(week => week.met).length} unit={"of " + model.judged.length} />
           <Stat label="Current run" value={model.run.current} unit={model.run.current === 1 ? "week" : "weeks"} />
           <Stat label="Longest run" value={model.run.longest} unit={model.run.longest === 1 ? "week" : "weeks"} /></>}
-        <Stat label="Training time" value={minutes ? whole(minutes / 60) : null} unit="h" />
+        <Stat label="Training time" value={inYear.some(s => s.minutes !== null) ? whole(minutes) : null} unit="min" />
       </Stats>
       <div className="jv-legend"><span>Less<i className="jv-key" style={{ background: shade(1, .3) }} /><i className="jv-key" style={{ background: shade(1, .65) }} /><i className="jv-key" />more active calories</span>
         {model.judged.length > 0 && <span><i className="jv-key jv-hl-keyweek" />Week on target</span>}</div>
@@ -170,7 +169,7 @@ export function SessionPanel({ id, onSelect, other = false, w = 9, from = "", to
   const session: Session | undefined = measured[at], peak = training.peak;
   const rate = useStored("heart-rate:" + (session?.id ?? ""), () => session ? heartRate(session.id) : Promise.resolve({ rates: [], partial: false }));
   const rates = rate.data?.rates ?? [], zones = zoneMinutes(rates, peak), beats = known(rates);
-  const records = (lifts.data?.items ?? []).filter(lift => !other && session && addDaysKey(lift.performedAt) === session.day);
+  const records = (lifts.data?.items ?? []).filter(lift => !other && session && trainingDay(lift.performedAt) === session.day);
   const move = (by: number) => measured[at + by] ? () => onSelect(measured[at + by].id) : undefined;
   return <Panel title={other ? "Activity" : "Session"} w={w} reads={training.reads}
     controls={session && <Stepper what="session" label={(session.kind === "gym" ? "Gym" : session.kind === "run" ? "Run" : "Activity") + " · " + dayText(session.day, true)} previous={move(-1)} next={move(1)} />}
@@ -196,8 +195,6 @@ export function SessionPanel({ id, onSelect, other = false, w = 9, from = "", to
       </Stats>
     </>}</Panel>;
 }
-const addDaysKey = (iso: string) => { const d = new Date(iso); return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0")].join("-"); };
-
 export function useStrength() {
   const { today } = useHealth(), lifts = useLifts(), body = useBody();
   const groups = useMemo(() => liftsByExercise(lifts.data?.items ?? [], today) as LiftGroup[], [lifts.data, today]);
@@ -326,9 +323,7 @@ export function WorkoutTypes({ w = 4, go }: { w?: number; /** Opens the tab that
   const top = Math.max(1, ...muscleGroups.map(name => trained.get(name)?.count ?? 0));
   const ago = (day: string) => { const days = Math.round((Date.parse(today + "T12:00:00") - Date.parse(day + "T12:00:00")) / 86400000); return days <= 0 ? "today" : days === 1 ? "yesterday" : days + " days ago"; };
   const loose = trained.get("No muscle group")?.count ?? 0, sessions = sum(activity.map(row => row.count));
-  const partial = !!(training.log.data?.hasMore || training.workouts.data?.partial);
   return <Panel title="Workout types" w={w} flush reads={[training.workouts, training.log]}
-    fresh={partial ? <span className="jv-fresh is-partial">Partial history</span> : undefined}
     foot={<span>Each muscle counts once a day, with or without a workout. Sessions are Apple Health workouts and logged runs. See Other in Sessions for other activities.</span>}>{() => !rows.length
     ? <Empty icon={<Barbell aria-hidden="true" />} title={"No training " + view.inPeriod} />
     : <Pickable label="Workout types">{() => <div className="jv-hl-types">
@@ -394,8 +389,8 @@ export function NutritionOverview() {
   const { today } = useHealth(), energy = useEnergy(), view = useWindow();
   const carbGoal = useChartGoal("Carbohydrates"), fatGoal = useChartGoal("Fat");
   const budgetMean = average(view.cut(energy.budget.map((v, i) => energy.eaten[i] === null ? null : v)));
-  const grid = energy.year.slice(-84), logged = energy.eaten.slice(-84).map(v => v === null ? null : 1), count = known(logged).length;
-  const lastAt = lastKnown(energy.eaten), last = lastAt < 0 ? null : energy.year[lastAt], quiet = last === null || last < addDays(today, -7);
+  const grid = view.days, eaten = view.cut(energy.eaten), logged = eaten.map(v => v === null ? null : 1), count = known(logged).length;
+  const lastAt = lastKnown(eaten), last = lastAt < 0 ? null : grid[lastAt], quiet = last === null || last < addDays(today, -7);
   const stretches = logged.filter((v, i) => v !== null && (logged[i - 1] ?? null) === null).length;
   // Calories, carbohydrates and fat are limits to stay under; protein is a floor to reach.
   const rows = [{ name: "Calories", values: energy.eaten, target: budgetMean, unit: "kcal", lower: true }, { name: "Protein", values: energy.nutrient("protein_grams"), target: energy.proteinTarget, unit: "g", lower: false },
@@ -403,9 +398,9 @@ export function NutritionOverview() {
     .map(row => ({ ...row, mean: average(view.cut(row.values)) })).filter(row => row.mean !== null).map(row => ({ ...row, tone: standing(row.mean, row.target, { lower: row.lower, near: row.lower ? .9 : .8 }) }));
   return <Panel title="Nutrition" w={4} reads={energy.reads} fresh={quiet && count > 0 ? <span className="jv-status jv-status--idle"><i className="jv-hl-ring" />Not logging now</span> : undefined}
     foot={rows.length > 0 ? <span>Averages are of logged days.</span> : undefined}>{() => !count
-    ? <Empty icon={<BowlFood aria-hidden="true" />} title="No nutrition logged in 12 weeks">Days you log a meal appear here.</Empty>
+    ? <Empty icon={<BowlFood aria-hidden="true" />} title={"No nutrition logged " + view.inPeriod}>Days you log a meal appear here.</Empty>
     : <>
-      <div className="jv-hl-side"><DayGrid days={grid} values={logged} today={today} label="Days with a nutrition log, 12 weeks" describe={i => dayText(grid[i], true) + (logged[i] ? " · logged, " + whole(energy.eaten.slice(-84)[i]!) + " kcal" : " · not logged")} />
+      <div className="jv-hl-side"><DayGrid days={grid} values={logged} today={today} label={"Days with a nutrition log " + view.inPeriod} describe={i => dayText(grid[i], true) + (logged[i] ? " · logged, " + whole(eaten[i]!) + " kcal" : " · not logged")} />
         <Stat label="Logged" value={count} unit={"of " + grid.length + " days"} note={<>{stretches} {stretches === 1 ? "stretch" : "stretches"}{last && <> · last log {dayText(last)}</>}</>} /></div>
       {rows.length > 0 && <div className="jv-hl-bars" aria-label={"Averages on logged days, " + view.heading}>{rows.map(row => <div key={row.name}><span>{row.name}</span>
         <i className={"jv-kpi__bar" + (row.tone ? " is-" + row.tone : "")} role="img" aria-label={row.target ? Math.round(row.mean! / row.target * 100) + "% of target" + (row.tone ? ", " + standingWord(row.tone, row.lower) : "") : "No target"}><i style={{ "--v": row.target ? Math.min(100, row.mean! / row.target * 100) : 0 } as React.CSSProperties} /></i>

@@ -159,7 +159,7 @@ run({name:"live-lifecycle",native:true,live:true,timeout:400000,workspace:(op,in
     await sleep(1200);
   };
 
-  await h.openChat("interactive");
+  await h.openChat();
   await stubs();
   await until(()=>wc.executeJavaScript("!!document.querySelector('.jv-dock [data-slot=voice]')"),"the Voice button");
 
@@ -196,7 +196,7 @@ run({name:"live-lifecycle",native:true,live:true,timeout:400000,workspace:(op,in
         await foldTo("Orb only");
       }else failures.push(kind+": the widget panel could not be folded");
       frame.setContentSize(1360,940);
-      await h.openChat("interactive");await sleep(800);
+      await h.openChat();await sleep(800);
       await reachable(kind+" in the full app again",await survives(kind+" in the full app again",index,sent,stops));
       // Stop from another page: the capture ends and the call goes on; sharing again is Dan's own press.
       await rail("Notes");
@@ -341,7 +341,7 @@ run({name:"live-lifecycle",native:true,live:true,timeout:400000,workspace:(op,in
 
   await step("HTTP 503 on the voice read and the pages, then recovery on a manual press",async()=>{
     await h.reload();
-    if(!await wc.executeJavaScript("!!document.querySelector('.jv-dock textarea')"))await h.openChat("interactive");
+    if(!await wc.executeJavaScript("!!document.querySelector('.jv-dock textarea')"))await h.openChat();
     await stubs();
     await until(()=>wc.executeJavaScript("!!document.querySelector('.jv-dock [data-slot=voice]')"),"the Voice button");
     const starts=live.starts;

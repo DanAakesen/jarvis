@@ -225,7 +225,7 @@ run({ name: "live-barge-in", live: true, timeout: 400000, workspace: op => (op =
   provider = await hidden(join(root, "blank.html"));
   shared = await hidden(join(root, "first.html"));
   shared.webContents.setFrameRate(10);
-  await h.openChat("interactive");
+  await h.openChat();
   await inPage(`(${observe})(${listen},${JSON.stringify(DAN)})`);
   await h.until(() => inPage("!!document.querySelector('.jv-dock [data-slot=voice]')"), "the Voice button");
   await inPage("document.querySelector('.jv-dock [data-slot=voice]').click()");

@@ -118,3 +118,139 @@ test("after a call ends, Usage is read again and a response from before the end 
   hold.resolve(4);
   assert.equal(await next,4);
 });
+
+test("Factory reuses only complete recent results for this account and project, and retries a failed panel",async()=>{
+  let now=0;
+  const reads=new PageReads("owner",()=>now);
+  const a=reads.key("owner","factoryBoard",'{"project":"a"}'), b=reads.key("owner","factoryBoard",'{"project":"b"}');
+  const ok=value=>!!value?.project;
+  await reads.read(a,async()=>({project:"a"}),ok);
+  assert.equal(reads.recent(a,ok).project,"a");
+  assert.equal(reads.recent(b,ok),undefined);
+  assert.equal(reads.recent(reads.key("other","factoryBoard",'{"project":"a"}'),ok),undefined);
+  await reads.read(b,async()=>({project:"b",stale:true}),ok);
+  assert.equal(reads.recent(b,ok),undefined);
+  await assert.rejects(reads.read(a,async()=>{throw Error("offline")},ok));
+  assert.equal(reads.recent(a,ok),undefined);
+  assert.equal(reads.peek(a,ok).project,"a");
+  await reads.read(a,async()=>({project:"a"}),ok);
+  now=30001;
+  assert.equal(reads.recent(a,ok),undefined);
+  const status=reads.key("owner","factoryTaskStatus","task");
+  await reads.read(status,async()=>1,valid);
+  assert.equal(reads.recent(status,valid),undefined,"actions require a status check on this visit");
+});
+
+test("a workspace change detaches pending Factory reads and expires hidden reports",async()=>{
+  const reads=new PageReads("owner");
+  const board=reads.key("owner","factoryBoard","a"), releases=reads.key("owner","factoryReleases","b");
+  await reads.read(releases,async()=>2,valid);
+  const delayed=Promise.withResolvers();
+  const old=reads.read(board,()=>delayed.promise,valid);
+  reads.invalidateFactory();
+  assert.equal(reads.recent(releases,valid),undefined);
+  assert.equal(reads.peek(releases,valid),2);
+  await reads.read(board,async()=>3,valid);
+  delayed.resolve(1);
+  await old;
+  assert.equal(reads.recent(board,valid),3);
+});
+
+test("Floor and selected task share a status started this visit, never a delayed check from before it",async()=>{
+  const reads=new PageReads("owner");
+  const key=reads.key("owner","factoryTaskStatus","task");
+  const slow=Promise.withResolvers();
+  const prior=reads.read(key,()=>slow.promise,valid);
+  const visit=reads.sequence;
+  assert.equal(reads.statusSince(key,valid,visit),undefined);
+  const current=reads.read(key,async()=>2,valid,false,visit);
+  assert.equal(reads.read(key,()=>assert.fail("duplicate"),valid,false,visit),current);
+  await current;
+  slow.resolve(1);
+  await prior;
+  assert.equal(reads.statusSince(key,valid,visit),2);
+  assert.equal(reads.statusSince(key,valid,reads.sequence),undefined);
+});
+
+test("a Floor subscriber gets the selected status without a second read, ignoring another project and late responses",async()=>{
+  const reads=new PageReads("owner");
+  const key=reads.key("owner","factoryTaskStatus",'{"id":"31"}');
+  const other=reads.key("owner","factoryTaskStatus",'{"id":"32"}');
+  const shown=[];
+  const unsubscribe=reads.subscribeStatus(slot=>{
+    if(slot===key)shown.push(reads.statusSince(slot,valid,0));
+  });
+  const slow=Promise.withResolvers();
+  await reads.read(key,async()=>1,valid);
+  const old=reads.read(key,()=>slow.promise,valid);
+  await reads.read(other,async()=>4,valid);
+  await reads.read(key,async()=>3,valid,true);
+  slow.resolve(2);await old;
+  assert.deepEqual(shown.filter(Boolean),[1,3]);
+  reads.invalidateFactory();
+  assert.equal(reads.statusSince(key,valid,0),undefined);
+  unsubscribe();
+  await reads.read(key,async()=>5,valid);
+  assert.deepEqual(shown.filter(Boolean),[1,3]);
+});
+
+test("a confirmed sleep goal survives a pre-save read, the echo and a failed recheck in either order",async()=>{
+  for(const early of [true,false]){
+    const reads=new PageReads("owner"), key=reads.key("owner","sleepTarget","{}");
+    const goal=sleepHours=>({targets:{sleepHours}});
+    const ok=value=>typeof value?.targets?.sleepHours==="number";
+    await reads.read(key,async()=>goal(7),ok);
+    const stale=Promise.withResolvers(),focus=reads.read(key,()=>stale.promise,ok,true);
+    const before=reads.sleepRevision;
+    reads.invalidateSleep(9);
+    reads.invalidateSleep();
+    assert.notEqual(before,reads.sleepRevision);
+    const check=()=>assert.deepEqual(reads.peek(key,ok),goal(9));
+    const settle=async()=>{stale.resolve(goal(7));await focus;check();};
+    check();
+    if(early)await settle();
+    await assert.rejects(reads.read(key,async()=>{throw Error("offline")},ok,true));
+    if(!early)await settle();
+    check();
+    assert.equal(reads.recent(key,ok),undefined);
+    assert.equal(reads.peek(reads.key("other","sleepTarget","{}"),ok),undefined);
+    await reads.read(key,async()=>goal(8),ok,true);
+    assert.deepEqual(reads.peek(key,ok),goal(8));
+  }
+});
+
+test("only the current settled delivery can fail its Floor row, regardless of completion order",async()=>{
+  for(const early of [true,false]){
+    const reads=new PageReads("owner"),key=reads.key("owner","factoryTaskStatus","task");
+    const old=Promise.withResolvers(),fresh=Promise.withResolvers();
+    const first=reads.read(key,()=>old.promise,valid);
+    const second=reads.read(key,()=>fresh.promise,valid,true);
+    const status=()=>reads.settledStatus(key,valid,0);
+    if(early){old.resolve(1);await first;assert.equal(status(),undefined);}
+    fresh.resolve(2);await second;
+    if(!early){old.resolve(1);await first;}
+    assert.equal(status(),2);
+    await assert.rejects(reads.read(key,async()=>{throw Error("unavailable")},valid,true));
+    assert.equal(status(),null);
+    assert.equal(reads.statusSince(key,valid,0),undefined);
+    reads.invalidateFactory();
+    assert.equal(status(),undefined);
+    await reads.read(key,async()=>3,valid,true);
+    assert.equal(status(),3);
+  }
+});
+
+test("ending a session retires pending Floor lists before dependent status checks and invalidates clean-up actions",async()=>{
+  const reads=new PageReads("first");
+  const cleanup=reads.key("first","factoryCleanup",'{"project":"a"}');
+  const data=await reads.read(cleanup,async()=>({items:[]}),Boolean);
+  assert.ok(reads.isCurrent(cleanup,data));
+  const revision=reads.factoryRevision, pending=Promise.withResolvers();
+  const lists=reads.read(reads.key("first","factoryTasks","a"),()=>pending.promise,Array.isArray);
+  reads.endSession();
+  pending.resolve(["31","32"]);
+  const ids=await lists;
+  assert.deepEqual(revision===reads.factoryRevision?ids:[],[]);
+  assert.equal(reads.isCurrent(cleanup,data),false);
+  assert.equal(reads.recent(reads.key("first","factoryTasks","a"),Array.isArray),undefined);
+});

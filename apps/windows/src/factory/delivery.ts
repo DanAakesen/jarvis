@@ -27,6 +27,26 @@ export const validStatus = (v: Delivery) => !!v && typeof v.taskId === "string" 
     (v.pullRequest.headSha === null || typeof v.pullRequest.headSha === "string" && /^[a-f0-9]{40}$/.test(v.pullRequest.headSha)) &&
     Array.isArray(v.pullRequest.checkRuns) && v.pullRequest.checkRuns.every(c => typeof c.name === "string" && ["pending", "passed", "failed"].includes(c.state) && (c.runId === null || Number.isSafeInteger(c.runId) && c.runId > 0)));
 
+export type PullAction = {
+  kind: "merge" | "rerun"; taskId: string; number: number; url: string; headSha: string; runId?: number;
+};
+
+/** A task can move to another PR or lose permission without a change of commit. */
+export function pullAction(status: Delivery | undefined, id: string, kind: PullAction["kind"]): PullAction | null {
+  if (!status || !validStatus(status) || status.taskId !== id) return null;
+  const pull = status.pullRequest;
+  if (!pull?.headSha || pull.state !== "open") return null;
+  const runId = pull.checkRuns.find(check => check.state === "failed" && check.runId)?.runId;
+  if (kind === "merge" ? status.canMerge !== true : status.canRerun !== true || !runId) return null;
+  return { kind, taskId: id, number: pull.number, url: pull.url, headSha: pull.headSha, ...(kind === "rerun" && runId ? { runId } : {}) };
+}
+
+export function canConfirm(action: PullAction, status: Delivery | undefined, id: string) {
+  const current = pullAction(status, id, action.kind);
+  return !!current && current.taskId === action.taskId && current.number === action.number && current.url === action.url &&
+    current.headSha === action.headSha && current.runId === action.runId;
+}
+
 /** The stages to draw when the report names only the current step. */
 export const fallbackStages = (step: string): Stage[] => {
   const index = Math.max(0, stageIds.indexOf(step));
@@ -53,6 +73,11 @@ export function ballOf(task: Job, status: Delivery | null): Ball {
 }
 /** A failed or blocked mark takes the decision colour only when it waits on Dan's decision; otherwise it is the Factory's to fix. */
 export const calm = (tone: string, decision = false) => tone !== "critical" ? tone : decision ? "decision" : "idle";
+
+/** Pending and unchecked rows are absent. Only a settled failure is null. */
+export function floorStatusError(statuses: Record<string, Delivery | null | undefined>) {
+  return Object.values(statuses).includes(null) ? "Some delivery checks failed. Showing task records for those rows." : undefined;
+}
 
 /** The floor: one row per task, furthest along first, oldest first within a step. A task waiting for Dan's test is that before anything else. */
 export function floorRows(tasks: Job[], statuses: Record<string, Delivery | null | undefined>, isTest: (task: Job) => boolean = () => false): FloorRow[] {

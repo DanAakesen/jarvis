@@ -11,7 +11,7 @@ import { createMailStore, visibleItems } from "../src/mail/mail-store.ts";
 import { MailError } from "../src/mail/mail-types.ts";
 import { parseAddresses, isEmail, size, decodeEntities, emptyWords } from "../src/mail/format.ts";
 import { createMailCache } from "../src/mail/mail-cache.ts";
-import { deriveSelection } from "../src/mail/assist.ts";
+import { deriveSelection, findDraftId, isUnsent } from "../src/mail/assist.ts";
 import { bodyOf, readsBody } from "../src/mail/body.ts";
 import { mailWorkspaceEvent } from "../src/mail/useMailBackground.ts";
 import { homeFilter, homeCount, homeNote, readHomeCount, writeHomeCount, homeRows } from "../src/mail/home.ts";
@@ -34,6 +34,89 @@ const settle = () => new Promise(r => setTimeout(r, 0));
 const ready = async (c, mode, ids) => { await c.create({ mode, ...ids }); assert.equal(c.state.phase, "ready", c.state.error); return c.state.draft; };
 /** What the person does: look at the review, then press Send on it. */
 const reviewedSend = async c => { assert.equal(await c.startReview(), true, c.state.saveError || c.state.notice); return c.send(); };
+
+test("Retry never substitutes a newer message, changed revision or different mailbox after create fails", async () => {
+  for (const change of ["missing", "changed", "account"]) {
+    const r = rig(), t = r.fx.thread("t01"), first = t.messages[0];
+    const source = { threadId: t.threadId, messageId: first.messageId, revision: first.revision };
+    const c = r.composer({ currentSource: () => change !== "account" });
+    r.fx.controls.fail.set("mailDraftCreate", { status: 503, once: true });
+    await c.create({ mode: "reply", ...source, suggest: true });
+    assert.equal(c.state.phase, "failed");
+    r.fx.deliver(t.threadId, { subject: "M2", text: "Other sender" });
+    r.fx.deliver(t.threadId, { subject: "M3", text: "Latest" });
+    if (change === "missing") t.messages.shift();
+    if (change === "changed") r.fx.damage(t.threadId, first.messageId, { text: "Revised" });
+    await c.retry();
+    assert.equal(c.state.phase, "failed");
+    assert.deepEqual(r.seen.filter(x => x.operation === "mailDraftCreate").map(x => x.input.messageId), [source.messageId]);
+    assert.equal(r.fx.controls.asked.length, 0);
+    assert.equal(r.fx.state.drafts.size, 0);
+  }
+});
+
+test("lost create acknowledgement recovers one reply, keeps edits and Reply-To through Review, and remembers suggestion intent", async () => {
+  for (const suggest of [true, false]) {
+    const r = rig(), c = r.composer();
+    const t = r.fx.deliver("thread", { subject: "Invitation", text: "Can you come?", from: { email: "sender@example.test" }, replyTo: [{ email: "desk@example.test" }] });
+    const { messageId, revision } = t.messages[0];
+    r.fx.controls.loseReply.add("mailDraftCreate");
+    await c.create({ mode: "reply", threadId: t.threadId, messageId, revision, suggest, signature: "Signature" });
+    assert.equal(c.state.phase, "failed");
+    const [id] = r.fx.state.drafts.keys();
+    r.fx.touchDraft(id, { text: "My words" });
+    r.fx.deliver(t.threadId, { subject: "Newer", text: "Another topic" });
+    await Promise.all([c.retry(), c.retry()]);
+    await settle();
+    const posts = r.seen.filter(x => x.operation === "mailDraftCreate");
+    assert.equal(posts.length, 2);
+    assert.deepEqual(posts[0].input, posts[1].input);
+    assert.equal(r.fx.state.drafts.size, 1);
+    assert.equal(c.state.draft?.draftId, id, c.state.error);
+    assert.equal(c.resumed, true);
+    assert.equal(c.state.fields.text, "My words");
+    assert.deepEqual(r.fx.controls.asked.map(a => [a.messageId, a.expectedRevision]), suggest ? [[messageId, revision]] : []);
+    assert.equal(!!c.state.alternative, suggest);
+    assert.equal(await c.startReview(), true);
+    assert.deepEqual(c.state.reviewing.to.map(a => a.email), ["desk@example.test"]);
+    assert.equal(c.state.reviewing.text, "My words");
+    assert.equal(c.state.reviewing.draftId, id);
+    assert.equal(r.fx.sends().length, 0);
+  }
+});
+
+test("a delayed create cannot trigger a second create or a suggestion in a replaced editor", async () => {
+  const r = rig();
+  const { threadId, messageId, revision } = (await r.adapter.detail("t01")).messages[0];
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const c = r.composer({ adapter: { ...r.adapter, async createDraft(body, key) {
+    const saved = await r.adapter.createDraft(body, key);
+    await gate;
+    return saved;
+  } } });
+  const creating = c.create({ mode: "reply", threadId, messageId, revision, suggest: true });
+  await settle();
+  assert.equal(r.fx.state.drafts.size, 1);
+  assert.equal(c.state.phase, "creating");
+  await c.retry();
+  c.dispose();
+  release();
+  await creating;
+  assert.equal(r.seen.filter(x => x.operation === "mailDraftCreate").length, 1);
+  assert.equal(r.fx.controls.asked.length, 0);
+  assert.equal(c.state.draft, null);
+});
+
+test("retrying a failed draft open only reopens that draft", async () => {
+  const r = rig(), first = await ready(r.composer(), "reply", { threadId: "t01", messageId: "t01m1" });
+  const c = r.composer();
+  r.fx.controls.fail.set("mailDraftGet", { status: 503, once: true });
+  await c.open(first.draftId);
+  await c.retry();
+  assert.equal(c.state.draft.draftId, first.draftId);
+  assert.equal(r.seen.filter(x => x.operation === "mailDraftCreate").length, 1);
+});
 
 test("routes: account header, idempotency and If-Match go where the contract says; nothing else passes", () => {
   assert.equal(mailRoute("mailStatus", {}).headers?.["x-jarvis-mail-account"], undefined);
@@ -1255,6 +1338,24 @@ test("assist selection: a saved draft speaks for itself, a dirty or foreign one 
   assert.equal(deriveSelection({ ...base, assist: false }), null);
   assert.equal(deriveSelection({ ...base, ready: false }), null);
   assert.equal(deriveSelection({ ...base, accountId: null }), null);
+});
+
+test("a saved, unsent reply is never read as the email, and Edit draft finds the draft behind its message", async () => {
+  const mail = { threadId: "t1", messageId: "m1", revision: "r-m1", labelIds: ["INBOX"] };
+  const reply = { threadId: "t1", messageId: "d-msg", revision: "r-d", labelIds: ["DRAFT"] };
+  const base = { ready: true, assist: true, accountId: "a1", writing: false, composerSelection: null, detail: { messages: [mail, reply] }, active: "" };
+  assert.equal(deriveSelection(base).messageId, "m1", "the newest email, not the reply Jarvis saved after it");
+  assert.equal(deriveSelection({ ...base, active: "d-msg" }).messageId, "d-msg", "what Dan points at stays the target");
+  assert.equal(deriveSelection({ ...base, detail: { messages: [reply] } }).messageId, "d-msg", "a conversation that is only a draft");
+
+  const r = rig();
+  const [row] = (await r.adapter.threads({ folder: "inbox" })).items;
+  const created = await r.adapter.createDraft({ mode: "reply", threadId: row.threadId, messageId: row.messageId }, r.uuid());
+  const saved = (await r.adapter.drafts()).items.find(item => item.draftId === created.draftId);
+  const [unsent] = (await r.adapter.detail(saved.threadId)).messages;
+  assert.equal(isUnsent(unsent), true);
+  assert.equal(await findDraftId(r.adapter, unsent.messageId), created.draftId);
+  assert.equal(await findDraftId(r.adapter, row.messageId), null, "an email that is not a draft has none");
 });
 
 test("home widget: needs reply is the default view, the count is per account and bounded", () => {

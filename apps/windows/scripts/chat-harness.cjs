@@ -368,12 +368,11 @@ function run(options,scenario){
       async reload(){const loaded=new Promise(resolve=>wc.once("did-finish-load",resolve));wc.reload();await loaded;await wc.executeJavaScript(probe);await sleep(1500);},
       async resize(nextWidth,nextHeight){w.setContentSize(nextWidth,nextHeight);await sleep(500);},
       // Open Chat in the full window, as Dan does.
-      async openChat(mode){
+      async openChat(){
         await h.until(()=>p("click","Open Chat"),"Open Chat");
         await h.press("Expand to full app");
         await h.press("Chat",".jv-rail");
         await h.until(()=>wc.executeJavaScript("!!document.querySelector('.jv-dock textarea')"),"composer");
-        if(mode)await h.press(mode==="manual"?"Manual":"Interactive",".jv-mode-switch");
       },
       async stubMicrophone(){
         await wc.executeJavaScript(`(async()=>{

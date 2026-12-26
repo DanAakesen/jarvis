@@ -123,6 +123,7 @@ export function createAdapter(transport: Transport, account: () => string | null
     async renameLabel(id, revision, name) { needAccount(); return label(await json("mailLabelRename", { id, revision, name, key: crypto.randomUUID() })); },
     async deleteLabel(id, revision) { needAccount(); await call("mailLabelDelete", { id, revision, key: crypto.randomUUID() }); },
     async threads(q: ThreadsQuery) { needAccount(); return page(await json("mailThreads", { ...q }).catch(e => { throw readFailure(e); })); },
+    async drafts(cursor) { needAccount(); return page(await json("mailThreads", { folder: "drafts", limit: 50, ...(cursor ? { cursor } : {}) }).catch(e => { throw readFailure(e); })); },
     async home(filter: HomeFilter, limit: number) { needAccount(); return page(await json("mailHome", { filter, limit }).catch(e => { throw readFailure(e); })); },
     async detail(threadId, messageId) { return direct(threadId, messageId); },
     async changes(cursor) {

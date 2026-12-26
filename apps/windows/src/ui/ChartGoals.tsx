@@ -1,4 +1,6 @@
-import {useEffect,useRef,useState,useSyncExternalStore} from "react";
+import {GoalEdits} from "./goal-edits";
+import {PageReadContext} from "./useWorkspaceRead";
+import {useContext,useEffect,useRef,useState,useSyncExternalStore} from "react";
 import {number} from "../chat/health-data";
 import {parseSleepGoal,readSleepGoal,saveSleepGoal,sleepGoalConflict} from "../health/health-math.mjs";
 import {useHomeRead} from "../home/useHomeRead";
@@ -35,19 +37,19 @@ const sleepReport=(value:SleepTarget)=>{
 /** The sleep goal Jarvis holds, so every device measures against the same one. */
 function useSavedSleepGoal(account:string|null){
   const read=useHomeRead<SleepTarget>(account,"sleepTarget",{},noServer,sleepReport);
-  const [written,setWritten]=useState<number>(),refresh=useRef(read.refresh);
+  const reads=useContext(PageReadContext);
+  const slot=reads.key(account,"sleepTarget","{}");
+  const current=useSyncExternalStore(reads.subscribeSleep,()=>reads.peek(slot,sleepReport))??read.data;
+  const refresh=useRef(read.refresh);
   refresh.current=read.refresh;
   useEffect(()=>{
-    const saved=(e:Event)=>{setWritten((e as CustomEvent<number>).detail);refresh.current();};
     // Another device may have changed the goal, so it is read again on focus and on a page's Refresh.
     const again=()=>refresh.current();
-    window.addEventListener("sleep-goal",saved);
     window.addEventListener("sleep-goal-read",again);
     window.addEventListener("focus",again);
-    return ()=>{window.removeEventListener("sleep-goal",saved);window.removeEventListener("sleep-goal-read",again);window.removeEventListener("focus",again);};
+    return ()=>{window.removeEventListener("sleep-goal-read",again);window.removeEventListener("focus",again);};
   },[]);
-  useEffect(()=>setWritten(undefined),[read.data]);
-  return {value:written??read.data?.targets.sleepHours??null,unsaved:written===undefined&&read.data?.targets.sleepHours===null,failed:!!read.error&&!read.data};
+  return {value:current?.targets.sleepHours??null,unsaved:current?.targets.sleepHours===null,failed:!!read.error&&!current};
 }
 export const refreshSleepGoal=()=>window.dispatchEvent(new Event("sleep-goal-read"));
 /** The one sleep goal every chart and the Settings field use: Jarvis's, with no stand-in when it is unset or cannot be
@@ -64,31 +66,25 @@ export const useSleepTarget=(account:string|null)=>useSleepSources(account);
 function GoalInput({goal,current,note,unsaved,write,clear,begin,invalid,empty="Unset"}:{goal:Goal;current:number|null;note?:string;unsaved?:boolean;write:(value:number,enter:boolean)=>Promise<void>|void;clear?:()=>void;begin?:()=>void;invalid?:string;empty?:string}){
   const [draft,setDraft]=useState<string|null>(null),[error,setError]=useState("");
   const shown=current===null?"":String(current);
-  async function save(enter:boolean){
+  const [edits]=useState(()=>new GoalEdits());
+  function save(enter:boolean){
     // Enter also saves an untouched value that Jarvis does not have yet; leaving the field does not.
     if(draft===null&&!(enter&&unsaved))return;
     const typed=(draft??shown).trim(),value=parse(goal,typed);
-    if(!typed&&(clear||current===null)){
-      try{clear?.();setDraft(null);setError("");}
-      catch(e){setError(e instanceof Error?e.message:"Could not save this goal.");}
-      return;
-    }
-    if(value===null){setError(invalid??"Use a positive number up to "+number(spec[goal].max)+".");return;}
-    try{
-      await write(value,enter);
-      setDraft(now=>now===draft?null:now);setError("");
-    }catch(e){
-      // The typed value stays in the field, so a refused save can be confirmed or retried.
-      setDraft(now=>now??typed);setError(e instanceof Error?e.message:"Could not save this goal.");
-    }
+    const clearing=!typed&&(clear!==undefined||current===null);
+    if(value===null&&!clearing){setError(invalid??"Use a positive number up to "+number(spec[goal].max)+".");return;}
+    const commit=value===null?()=>clear?.():()=>write(value,enter);
+    void edits.save(enter?"enter":"blur",commit,()=>{setDraft(null);setError("");},e=>{
+      setDraft(typed);setError(e instanceof Error?e.message:"Could not save this goal.");
+    });
   }
   // The unit is also on the label as data, so Settings can show it outside the field.
   return <label className="chart-goal" data-unit={spec[goal].unit}><span>{goal} <span className="chart-goal__unit">({spec[goal].unit})</span></span>
     <input aria-label={goal+" goal"} inputMode="decimal" placeholder={empty} value={draft??shown}
-      aria-invalid={!!error} onChange={e=>{if(draft===null)begin?.();setDraft(e.target.value);setError("");}} onBlur={()=>void save(false)}
+      aria-invalid={!!error} onChange={e=>{edits.changed();if(draft===null)begin?.();setDraft(e.target.value);setError("");}} onBlur={()=>void save(false)}
       onKeyDown={e=>{
         if(e.key==="Enter"){e.preventDefault();void save(true);}
-        if(e.key==="Escape"){e.stopPropagation();setDraft(null);setError("");}
+        if(e.key==="Escape"){e.stopPropagation();edits.changed();setDraft(null);setError("");}
       }}/>
     {error?<small role="alert">{error}</small>:note&&<small className="is-note">{note}</small>}
   </label>;
@@ -108,28 +104,30 @@ function GoalField({goal}:{goal:Goal}){
 }
 function SleepField({account}:{account:string|null}){
   const {local,saved,value:current,unavailable}=useSleepSources(account);
-  const api=window.jarvisWindow;
+  const api=window.jarvisWindow,reads=useContext(PageReadContext);
   const seen=useRef<number|null>(null),warned=useRef<number|null>(null);
   const begin=()=>{seen.current=saved.value;warned.current=null;};
   async function write(value:number,enter:boolean){
     if(!api||!account){keep("Sleep",value);return;}
+    if(!reads.goalSaved)return; // A queued edit belongs only to its original account.
     // An untouched value is only offered while Jarvis holds no goal.
     if(enter&&saved.unsaved&&warned.current===null)seen.current=null;
     let shared:number|null;
     try{shared=await readSleepGoal(api);}
     catch{throw new Error("Not saved. Jarvis's sleep goal is unavailable right now; try again.");}
+    if(!reads.goalSaved)return; // The signed-in account changed during the preflight read.
     // A goal set elsewhere in the meantime is replaced only after the owner has read about it and pressed Enter.
     if(sleepGoalConflict(seen.current,shared,value)&&!(enter&&warned.current===shared)){
       warned.current=shared;
-      window.dispatchEvent(new CustomEvent("sleep-goal",{detail:shared}));
+      reads.goalSaved(shared);
       throw new Error("Jarvis now has "+shared+" h, set elsewhere. Press Enter to replace it.");
     }
     // Already stored, such as an unconfirmed save that did arrive: nothing to send.
-    const {hours,message}=shared===value?{hours:value,message:undefined}:await saveSleepGoal(api,value);
-    if(hours!==undefined)window.dispatchEvent(new CustomEvent("sleep-goal",{detail:hours}));
+    const {hours,message}=shared===value?{hours:value,message:undefined}:await saveSleepGoal(api,value,()=>!!reads.goalSaved);
+    if(hours!==undefined)reads.goalSaved?.(hours);
     if(message)throw new Error(message);
+    // The owner service keeps the shared goal encrypted. Never offer it as a different account’s local draft.
     seen.current=hours!;
-    keep("Sleep",hours!);
   }
   const offered=!!api&&!!account&&saved.unsaved&&local!==null;
   const note=!api||!account?undefined:offered?"Not saved to Jarvis yet. Press Enter to save it.":saved.failed?"Could not read Jarvis's goal.":undefined;
@@ -140,7 +138,7 @@ function SleepField({account}:{account:string|null}){
 export function ChartGoals({metric,account}:{metric?:"sleep"|"nutrition";account:string|null}){
   return <section className="chart-goals">
     <p>The sleep goal is saved to Jarvis and shared with your devices; carbohydrate and fat goals save on this PC. Calories and protein follow your Nutrition targets.</p>
-    <div>{(Object.keys(spec) as Goal[]).filter(g=>!metric||(metric==="sleep")===(g==="Sleep")).map(g=>g==="Sleep"?<SleepField key={g} account={account}/>:<GoalField key={g} goal={g}/>)}</div>
+    <div>{(Object.keys(spec) as Goal[]).filter(g=>!metric||(metric==="sleep")===(g==="Sleep")).map(g=>g==="Sleep"?<SleepField key={account??g} account={account}/>:<GoalField key={g} goal={g}/>)}</div>
   </section>;
 }
 

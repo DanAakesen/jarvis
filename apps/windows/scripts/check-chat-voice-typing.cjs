@@ -1,7 +1,7 @@
 // Offline: a message typed during an active Voice call goes to the call itself, never to Chat. Real Electron window, real preload,
 // real IPC, real main-process voice transport over a synthetic socket, real renderer voice hook and composer, synthetic relay
 // (a fake backend that offers the capability, persists the typed words, answers by voice and sends the receipt). No account,
-// network, microphone or model. Proves, in Manual and Interactive, from Send and from Enter, while Voice is listening, speaking
+// network, microphone or model. Proves, from Send and from Enter, while Voice is listening, speaking
 // and muted: exactly one jarvis.voice.input_text frame on the call's own socket, zero Chat sends or steers, no unmute and no
 // audio frame, one history row, the spoken answer and caption through Voice, and the draft cleared only by the receipt. A busy
 // answer (speaking) keeps the draft, interrupts nothing and sends nothing else. A refused message while connecting,
@@ -15,11 +15,11 @@
 // rejected, unknown or interrupted turn leaves no Thinking or Sending state behind. Journey: speech, mute, typed constraint,
 // explicit unmute (microphone.active before the first audio), spoken follow-up on the same socket, zero Chat sends, one history
 // row. Unanswered: when the server reports an accepted typed message abandoned (jarvis.voice.reply.unavailable, reason timeout or
-// ambiguous) the stored user message shows "Message saved. No reply received." as a status, once, on that message only, in both
-// modes, even when History holds the row later and even when an unrelated assistant row sits beside it (the server's event is
+// ambiguous) the stored user message shows "Message saved. No reply received." as a status, once, on that message only, even when
+// History holds the row later and even when an unrelated assistant row sits beside it (the server's event is
 // final, so no adjacent reply hides it); it shows on its thread row and, while that is the newest exchange, in the compact summary; an unknown or
 // client id, a rejected or answered turn, a bad reason, a duplicate and an event after the call ended or from an old call add
-// nothing; the notice survives mode switches, history refresh and the end of the call, a new Voice call (same owner) or an account
+// nothing; the notice survives history refresh and the end of the call, a new Voice call (same owner) or an account
 // change clears it, and the next send, the draft and the mute still work. With Voice off, Send is a normal Chat turn.
 // Build first (vite build) and run with Electron: npx electron scripts/check-chat-voice-typing.cjs
 const {run}=require("./chat-harness.cjs");
@@ -87,8 +87,7 @@ run({name:"voice-typing",voiceTransport:true,windowsContext:true,receiptWait:900
     await expect("the call ended",()=>p("voice"),v=>!v);
   }
 
-  for(const mode of ["manual","interactive"]){
-    await press(mode==="manual"?"Manual":"Interactive",".jv-mode-switch");
+  for(const mode of ["chat"]){
     await until(()=>h.wc.executeJavaScript("!!document.querySelector('.jv-dock textarea')"),mode+" composer");
     const sends0=calls.send,steers0=calls.steer;
     const noChat=label=>expect(label+": zero independent Chat sends or steers",async()=>({send:calls.send-sends0,steer:calls.steer-steers0}),s=>s.send===0&&s.steer===0,400);
@@ -673,26 +672,20 @@ run({name:"voice-typing",voiceTransport:true,windowsContext:true,receiptWait:900
       return {adjacent:ids.indexOf(unrelated.id)>=0&&ids.indexOf(unrelated.id)===ids.indexOf(savedId)+1,found:(await notices()).filter(n=>n.id===savedId&&n.owner===savedId&&n.where==="turn").length};
     },s=>s.adjacent&&s.found===1,8000);
     await onlyReported(mode+" / unanswered: with the unrelated row beside it, still that message alone",[savedId]);
-    if(mode==="interactive"){
+    {
       // The compact summary above the browser shows the same notice although the exchange now has a reply.
       await press("Show browser");
-      await until(()=>h.wc.executeJavaScript("!!document.querySelector('.jv-ic-compact')"),"interactive / unanswered: compact summary");
-      await expect("interactive / unanswered: the compact summary shows the notice for its question beside the unrelated reply",async()=>({found:await notices(),reply:await said("Unrelated note from Jarvis")}),
+      await until(()=>h.wc.executeJavaScript("!!document.querySelector('.jv-ic-compact')"),mode+" / unanswered: compact summary");
+      await expect(mode+" / unanswered: the compact summary shows the notice for its question beside the unrelated reply",async()=>({found:await notices(),reply:await said("Unrelated note from Jarvis")}),
         s=>s.found.length===1&&s.found[0].where==="compact"&&s.found[0].id===savedId&&s.found[0].text===noticeText&&s.found[0].role==="status"&&!s.found[0].hidden&&s.reply>=1,8000);
       await press("Close browser");
-      await until(async()=>(await p("turns")).some(t=>t.id===savedId),"interactive / unanswered: the thread is back");
+      await until(async()=>(await p("turns")).some(t=>t.id===savedId),mode+" / unanswered: the thread is back");
     }
     // Duplicates and ids this call never accepted change nothing.
     un.receive(unavailable(savedId,"ambiguous"));un.receive(unavailable(savedId,"timeout"));
     un.receive(unavailable("987654","timeout"));un.receive(unavailable(savedFrame.clientMessageId,"timeout"));un.receive(unavailable(savedId,"later"));
     await sleep(400);
     await onlyReported(mode+" / unanswered: a duplicate, an unknown id, the client id and a bad reason change nothing",[savedId]);
-    // Switching render mode and back keeps one conversation and the same single notice.
-    for(const other of [mode==="manual"?"Interactive":"Manual",mode==="manual"?"Manual":"Interactive"]){
-      await press(other,".jv-mode-switch");
-      await until(()=>h.wc.executeJavaScript("!!document.querySelector('.jv-dock textarea')"),mode+" / unanswered: composer in "+other);
-      await onlyReported(mode+" / unanswered: the notice follows the message into "+other,[savedId]);
-    }
     // An unrelated draft, a history refresh and a mute are untouched, and a rejected turn gets no notice.
     const rejectedText="Rejected after the notice in "+mode;
     await typeAndFocus(rejectedText);await submit("Send");
@@ -735,13 +728,11 @@ run({name:"voice-typing",voiceTransport:true,windowsContext:true,receiptWait:900
     un.receive(unavailable("chat-"+nextFrame.clientMessageId.slice(-6)));un.receive(unavailable(nextFrame.clientMessageId));un.receive(unavailable("987655","ambiguous"));
     await sleep(500);
     await onlyReported(mode+" / unanswered: after the call ends the notices stay, and nothing from the old call adds one",[ambiguousRow.id]);
-    // The whole conversation in Manual must still carry every reported notice, each on its own message.
-    await press("Manual",".jv-mode-switch");
-    await expect(mode+" / unanswered: the whole conversation in Manual still shows every reported notice, each on its own message",async()=>{
+    // The whole conversation must still carry every reported notice, each on its own message.
+    await expect(mode+" / unanswered: the whole conversation still shows every reported notice, each on its own message",async()=>{
       const visible=new Set((await p("turns")).map(t=>t.id)),found=await notices();
       return {all:[...reported.keys()].every(id=>visible.has(id)&&found.some(n=>n.owner===id&&n.id===id)),extra:found.filter(n=>!reported.has(n.id)).length,shown:found.every(n=>n.text===noticeText)};
     },s=>s.all&&s.extra===0&&s.shown,8000);
-    await press(mode==="manual"?"Manual":"Interactive",".jv-mode-switch");
 
     // Another Voice session, same owner: the old marks go, an old call's events reach nothing, and a new typed message is judged on its own.
     const second=await startCall(mode+" second call");
@@ -775,7 +766,6 @@ run({name:"voice-typing",voiceTransport:true,windowsContext:true,receiptWait:900
   }
 
   // An account change ends the call and forgets a message that was still waiting for its receipt.
-  await press("Interactive",".jv-mode-switch");
   const call=await startCall("account");
   const accText="Saved and never answered, just before the account changed";
   await typeAndFocus(accText);await submit("Send");
@@ -793,7 +783,6 @@ run({name:"voice-typing",voiceTransport:true,windowsContext:true,receiptWait:900
   await expect("account switch: Voice ends and no reply or notice of the old account is shown",async()=>({voice:await p("voice"),told:await said("did not confirm"),notices:(await notices()).length}),s=>!s.voice&&s.told===0&&s.notices===0,8000);
   await expect("account switch: nothing more reached any socket and Chat was not used",async()=>({frames:allFrames().length-framesThen,send:calls.send-sendsThen}),s=>s.frames===0&&s.send===0,600);
   // The same stored rows are still served, but the other account sees none of this account's "saved, no reply" notices.
-  await press("Manual",".jv-mode-switch");
   await expect("account switch: the history is shown again with no notice carried over from the old account",async()=>({turns:(await p("turns")).length,notices:(await notices()).length,served:(await shownIds()).has(accRow.id)}),s=>s.turns>0&&s.served&&s.notices===0,8000);
   call.receive(unavailable(accRow.id,"ambiguous"));
   await sleep(500);

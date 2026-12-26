@@ -1,3 +1,4 @@
+import {usePageUpdates} from "../ui/usePageUpdates";
 import {PageReadContext} from "../ui/useWorkspaceRead";
 import {PageReads} from "../ui/page-reads";
 import { ResultNavigation } from "./NativeResult";
@@ -12,7 +13,6 @@ import { Activity, type useActivity } from "../ui/Activity";
 import "./desktop-insights.css";
 import { OpenPanelLink } from "../ui/OpenPanelLink";
 import type { PanelTabs } from "./usePanelTabs";
-import type { ChatMode } from "./chat-mode";
 
 import { ChatReading, ChatResultSlot } from "./ChatResultSlot";
 import type { WorkspaceDisplay } from "./useWorkspaceDisplay";
@@ -22,7 +22,7 @@ import type { PreviewChat } from "./usePreviewChat";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { PageView, usePageHistory } from "../design/PageMemory";
 import { PageChat } from "./PageChat";
-import { AnimatePresence, motion } from "motion/react";
+import { motion } from "motion/react";
 import { SidebarSimple, ArrowUpRight } from "@phosphor-icons/react";
 import { DesktopCommands } from "./DesktopCommands";
 import "@fontsource-variable/geist";
@@ -42,14 +42,12 @@ import type { Library } from "../library/useLibrary";
 import { useControl, useControlPart } from "../control/useWorkspaceControl";
 import { useMailBackground } from "../mail/useMailBackground";
 import { SendBar } from "../mail/SendBar";
-import { onMailAsk } from "../mail/assist";
+import { onMailAsk, type MailAsk } from "../mail/assist";
 
 function DestinationPart({ name, state = null }: { name: "chat" | "search"; state?: unknown }) {
   useControlPart(useControl(), name, [], state);
   return null;
 }
-
-const ChatSidePanel=lazy(()=>import("./ChatSidePanel").then(m=>({default:m.ChatSidePanel})));
 
 const DesktopFactory=lazy(()=>import("./DesktopFactory").then(m=>({default:m.DesktopFactory})));
 const DesktopHealth=lazy(()=>import("./DesktopHealth").then(m=>({default:m.DesktopHealth})));
@@ -114,7 +112,6 @@ export default function FullChatApp({
   library,
   chat,
   desktopPage, openDestination, workspace, panelTabs, attention,
-  chatMode,
   reduced,
   onReturn,
   children,
@@ -128,7 +125,6 @@ export default function FullChatApp({
   workspace: WorkspaceDisplay;
   panelTabs: PanelTabs;
   attention: ReturnType<typeof useActivity>;
-  chatMode: ChatMode;
   reduced: boolean;
   onReturn: () => void;
   children: ReactNode;
@@ -174,6 +170,7 @@ export default function FullChatApp({
   const account=appearance.account?.name??null;
   useMailBackground(account);
   const pageReads=useMemo(()=>new PageReads(account),[account]);
+  usePageUpdates(pageReads);
   const page=desktopPage??section, history=usePageHistory(account);
   const reading=useMemo(()=>({}),[account]);
   const [topic,describe]=useState(""), [sideChat,setSideChat]=useState(false), [searchDetail,setSearchDetail]=useState(false);
@@ -188,9 +185,11 @@ export default function FullChatApp({
   const call=desktopCallBar({voice:chat.state.voice,page,beside});
   useLayoutEffect(()=>{setSideChat(false);setSearchDetail(false);},[page,account]);
   // "Ask Jarvis" on a mail sends the request through the ordinary Chat turn, beside the page when there is room.
-  const ask=useRef<(text:string)=>boolean>(()=>false);
-  ask.current=text=>{chat.dispatch({type:"send",text});if(available)setSideChat(true);else openDestination("chat");return true;};
-  useEffect(()=>onMailAsk(text=>ask.current(text)),[]);
+  const ask=useRef<MailAsk>(()=>false);
+  ask.current=(text,selected)=>{
+    if(!chat.sendMail(text,selected))return false;
+    if(available)setSideChat(true);else openDestination("chat");return true;};
+  useEffect(()=>onMailAsk((text,selected)=>ask.current(text,selected)),[]);
   const host=record?document.querySelector<HTMLElement>(".desktop-columns"):null;
   function inspectNote(id:string,parent?:Detail){
     library.notes.close();void library.notes.open(id);
@@ -226,7 +225,7 @@ export default function FullChatApp({
   const headingActions=<div className="full-heading-actions">
     {account&&(!library.connected||library.queued>0)&&<small role="status" className="sync-state">{library.connected?"Syncing":"Offline"}{library.queued?" · "+library.queued+" pending":""}</small>}
     {(!window.jarvisWindow||account)&&<Activity key={account} feed={attention} library={library} openTask={inspectTask}/> }
-    {!desktopPage&&section==="chat"&&<IconButton label={chatMode==="interactive"?(workspace.display.panelOpen?"Hide browser":"Show browser"):(workspace.display.panelOpen?"Hide side panel":"Show side panel")} aria-expanded={workspace.display.panelOpen} aria-controls="chat-side-panel" onClick={()=>workspace.setPanel(!workspace.display.panelOpen)}><SidebarSimple size={19} style={{transform:"scaleX(-1)"}}/></IconButton>}
+    {!desktopPage&&section==="chat"&&<IconButton label={workspace.display.panelOpen?"Hide browser":"Show browser"} aria-expanded={workspace.display.panelOpen} aria-controls="chat-side-panel" onClick={()=>workspace.setPanel(!workspace.display.panelOpen)}><SidebarSimple size={19} style={{transform:"scaleX(-1)"}}/></IconButton>}
   </div>;
   // The navigation shows icons only, or the names beside them; the choice is remembered.
   const [navWide,setNavWideState]=useState(()=>{try{return localStorage.getItem("jarvis.windows.nav.wide")==="1";}catch{return false;}});
@@ -333,9 +332,6 @@ export default function FullChatApp({
               back={()=>setRecord(record.kind==="Note"?record.parent:undefined)}
               source={id=>inspectNote(id,record.kind==="Task"?record:undefined)}>{null}</RecordPane>}
         </Suspense>}
-        {!desktopPage&&section==="chat"&&chatMode==="manual"&&<Suspense fallback={null}><AnimatePresence>
-          {workspace.display.panelOpen&&<ChatSidePanel key="browser" tabs={panelTabs} workspace={workspace} account={account} onNote={openGraphNote} reduced={reduced}/>}
-        </AnimatePresence></Suspense>}
         </OpenPanelLink.Provider>
         </ChatReading.Provider>
         </ResultNavigation.Provider>
@@ -343,8 +339,8 @@ export default function FullChatApp({
         {call&&<CallComposer chat={chat} reduced={reduced} backgroundMotion={appearance.profile?.effective["background-motion"]!==false}/>}
         </div>
       </div>
-      <Feedback feed={attention} alerts={attention.alerts} key={account} library={library}/>
-      <SendBar key={account} account={account} openMail={()=>openDestination("mail")}/>
+      <Feedback feed={attention} alerts={attention.alerts} key={"feedback:"+account} library={library}/>
+      <SendBar key={"send:"+account} account={account} openMail={()=>openDestination("mail")}/>
       {beat<3&&<div className={"jv jv-opening"+(beat===2?" is-leaving":"")} aria-hidden="true">
         <span className="jv-opening__orb"><JarvisOrb reduced={false} activity={beat===0?"connecting":beat===1?"thinking":"idle"}/></span>
         <b>{[..."Jarvis"].map((letter,i)=><i key={i} style={{animationDelay:.55+i*.07+"s"}}>{letter}</i>)}</b>

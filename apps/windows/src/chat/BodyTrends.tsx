@@ -38,8 +38,8 @@ async function readAll(account: string | null, range: Range): Promise<Reading[]>
   return readings.filter(r => typeof r.value === "number" && Number.isFinite(r.value) && typeof r.metric_date === "string" && typeof r.unit === "string").sort((a, b) => a.metric_date.localeCompare(b.metric_date));
 }
 function Readings({ range }: { range: Range }) {
-  const { account } = useHealth();
-  const read = useStored(reportKey(account, "healthReadings", { metric: range.metric_name, from: range.first_date, to: range.last_date }), () => readAll(account, range));
+  const { account, today } = useHealth();
+  const read = useStored(reportKey(account, "healthReadings", { metric: range.metric_name, from: range.first_date, to: range.last_date }, today), () => readAll(account, range));
   const [unit, setUnit] = useState(""), [picked, setPicked] = useState<number | null>(null);
   const values = read.data ?? [];
   const units = [...new Set(values.map(r => r.unit))], currentUnit = units.includes(unit) ? unit : units[0];
@@ -64,7 +64,7 @@ function Readings({ range }: { range: Range }) {
 }
 /** Every stored body measurement, by measure and year. */
 export function BodyTrends({ account }: { account: string | null }) {
-  const catalog = useStored(reportKey(account, "healthHistory", { metric: "body" }), async () => {
+  const catalog = useStored(reportKey(account, "healthHistory", { metric: "body" }, useHealth().today), async () => {
     const api = window.jarvisWindow;
     if (api && !account) throw new Error("Sign in to load your health data.");
     const data = api ? await api.workspace<{ ranges: Range[] }>("healthHistory", { metric: "body" }) : samples();
