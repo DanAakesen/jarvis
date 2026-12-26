@@ -486,15 +486,15 @@ void app.whenReady().then(async()=>{
        let api;const root=createRoot(host);
        root.render(h(NoteEditor,{value,onChange(){},onOpenNote(){},onProblem(){},onReady:a=>{if(a)api=a;}}));
        await wait(()=>api,"the editor is open");
-       return {host,md:()=>api.view.dom.noteMarkdown,dom:api.view.dom,unmount:()=>{root.unmount();host.remove();}};
+       return {host,md:()=>api.view.dom.noteMarkdown,unmount:()=>{root.unmount();host.remove();}};
      };
      const clip=(ctx,type,parts={})=>{
        const data=new DataTransfer();
        for(const [kind,value] of Object.entries(parts))data.setData(kind,value);
-       ctx.dom.dispatchEvent(new ClipboardEvent(type,{clipboardData:data,bubbles:true,cancelable:true}));
+       pm(ctx).dispatchEvent(new ClipboardEvent(type,{clipboardData:data,bubbles:true,cancelable:true}));
        return data;
      };
-     const all=ctx=>{ctx.dom.focus();key(ctx,"a",{ctrlKey:true});};
+     const all=ctx=>{pm(ctx).focus();key(ctx,"a",{ctrlKey:true});};
      const source=["## Trip","",rent,"- [x] Book hotel","","One line","wrapped here","","<details><summary>More</summary>","Hidden","</details>","",
        "\x60\x60\x60js","let a = 1;","\x60\x60\x60","","3. third","4. fourth","","See https://example.com/a and [[Hotel]].","",
        "Photo ![[trip.jpg|300]] and ![view](view.png) and ![dock](trip(1).jpg \"Harbour\")","","- [X] Done","","| Place | City |","| --- | --- |","| Louvre<br>wing | Paris |"].join("\n");
@@ -531,7 +531,7 @@ void app.whenReady().then(async()=>{
      ctx.unmount();
      const end=(ctx,word)=>{
        const node=cellOf(ctx,word).firstChild;
-       ctx.dom.focus();getSelection().setBaseAndExtent(node,node.textContent.length,node,node.textContent.length);
+       pm(ctx).focus();getSelection().setBaseAndExtent(node,node.textContent.length,node,node.textContent.length);
        document.dispatchEvent(new Event("selectionchange"));
      };
      ctx=await editor("| Place | City |\n| --- | --- |\n| Louvre | Paris |\n| Prado | Madrid |\n");
@@ -543,6 +543,63 @@ void app.whenReady().then(async()=>{
      clip(ctx,"paste",{"text/plain":"x","text/html":"<table data-pm-slice=\"0 0 []\"><tr><td colspan=\"2\"><p>Plan</p></td></tr><tr><td rowspan=\"2\"><p>Day 1</p></td><td><p>Arrive</p><p>Check in</p></td></tr><tr><td>Dinner</td></tr></table>"});
      check(ctx.md().trim()==="| Plan |  |\n| --- | --- |\n| Day 1 | Arrive<br>Check in |\n|  | Dinner |","a web table with paragraphs and merged cells is one table: "+JSON.stringify(ctx.md()));
      ctx.unmount();
+     for(const html of [
+       '<table data-pm-slice="1 1 -2 []"><tbody><tr><td>First</td></tr></tbody></table><p>Second</p>',
+       'First<table data-pm-slice="1 1 -2 []"><tbody><tr><td>Second</td></tr></tbody></table>',
+       '<table data-pm-slice="1 1 -2 []"><tbody><tr><td>First</td></tr></tbody><tbody><tr><td>Second</td></tr></tbody></table>',
+       '<table data-pm-slice="0 0 -3 []"><tbody><tr><td>First</td></tr><tr><td>Second</td></tr></tbody></table>',
+       '<p>First</p><p data-pm-slice="0 0 -999 []">Second</p>'
+     ]){
+       ctx=await editor("");all(ctx);
+       clip(ctx,"paste",{"text/html":html});
+       check(ctx.md().includes("First")&&ctx.md().includes("Second"),"wrapper metadata never drops a sibling: "+JSON.stringify(ctx.md()));
+       ctx.unmount();
+     }
+     for(const kind of ["page","widget"]){
+       const c=await mount(kind,true,"# Paste\n\nStart\n",0);
+       const replace=html=>{all(c);clip(c,"paste",{"text/html":html});};
+       const saveReopen=async()=>{
+         const count=c.v.saves.length,body=draft(c);
+         submit(c);
+         await wait(()=>c.v.saves.length===count+1,"the pasted note saves");await settled(c);
+         c.l.notes.close();await c.l.notes.open(PATH);
+         await wait(()=>c.l.notes.anchor&&pm(c)&&draft(c)===body,"the pasted note reopens");
+         check(c.v.file==="# Paste\n"+body&&pm(c).noteMarkdown===body&&!c.l.notes.edits.has(PATH),kind+" reopens the saved clipboard content unchanged");
+       };
+       replace('<p data-pm-slice="0 0 -1 []">First paragraph</p><p>Second paragraph</p>');
+       await saveReopen();
+       check(draft(c).trim()==="First paragraph\n\nSecond paragraph",kind+" keeps both paragraphs despite a forged wrapper count: "+JSON.stringify(draft(c)));
+
+       const checked='<input type="checkbox" checked>';
+       replace('<ul><li><input type="checkbox" checked style="opacity:0">Transparent</li>'+
+         '<li><p style="content-visibility:hidden">'+checked+'Hidden paragraph</p></li>'+
+         '<li style="opacity:0%">'+checked+'Hidden item</li>'+
+         '<li style="visibility:hidden">'+checked+'Invisible item</li>'+
+         '<li><input type="checkbox" checked style="content-visibility:hidden">Hidden input</li>'+
+         '<li><p style="opacity:50%">'+checked+'Visible</p></li><li><input type="checkbox">Open</li></ul>'+
+         '<div style="content-visibility:hidden"><ul><li>'+checked+'Hidden wrapper</li></ul></div>'+
+         '<table><tr><th>City</th><th>Country</th></tr><tr><td>Oslo</td><td>Norway</td></tr><tr><td>Berlin</td><td>Germany</td></tr></table>');
+       await saveReopen();
+       check(pm(c).querySelectorAll(".jv-note-task__box").length===2&&taskBox(c,"Visible",true)&&taskBox(c,"Open",false)&&
+         (await c.v.tasks()).map(t=>t.text+":"+t.done).join(",")==="Visible:true,Open:false",kind+" accepts only visible checkbox states: "+JSON.stringify(draft(c)));
+       check(["Transparent","Hidden paragraph","Hidden item","Invisible item","Hidden input","Hidden wrapper"].every(label=>lines(draft(c)).includes("- "+label)),kind+" keeps the list text without hidden checkbox states");
+       all(c);
+       const originalBody=draft(c),copy=clip(c,"copy").getData("text/html");
+       replace(copy);
+       check(draft(c)===originalBody&&taskBox(c,"Visible",true)&&taskBox(c,"Open",false),kind+" copies the table and both task states unchanged");
+       // Shift-click selects a real range of cells. ProseMirror wraps the copied row in table and tbody.
+       end(c,"Oslo");
+       const cell=cellOf(c,"Norway"),rect=cell.getBoundingClientRect();
+       cell.dispatchEvent(new MouseEvent("mousedown",{button:0,shiftKey:true,clientX:rect.left+6,clientY:rect.top+6,bubbles:true,cancelable:true}));
+       cell.dispatchEvent(new MouseEvent("mouseup",{button:0,bubbles:true}));
+       const copiedRow=clip(c,"copy").getData("text/html");
+       check(copiedRow.includes(" -2 []")&&copiedRow.includes("Oslo")&&copiedRow.includes("Norway"),kind+" copies both selected cells");
+       end(c,"Berlin");
+       clip(c,"paste",{"text/html":copiedRow});
+       await saveReopen();
+       check([...pm(c).querySelectorAll("td")].map(td=>td.textContent).join(",")==="Oslo,Norway,Oslo,Norway"&&taskBox(c,"Visible",true)&&taskBox(c,"Open",false),kind+" pastes the selected cells and keeps both checkboxes");
+       c.unmount();
+     }
    }
    // What the real keys and clicks below drive: a list as Obsidian writes it, indented with tabs.
    const nested=["---","tags: [travel]","---","# Trips","","- [ ] Book trip","\t- [ ] Book flights 📅 2026-02-01","\t\t- Window seat","- [ ] Call bank","",

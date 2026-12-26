@@ -70,15 +70,36 @@ function unmerge(table) {
   });
 }
 
+// ProseMirror follows the first element at each wrapper level and discards its siblings. Only a
+// copied row (table > tbody) or cells (table > tbody > tr) need wrappers in the Notes schema.
+function validSlice(node, root) {
+  const slice = /^\d+ \d+(?: -([23]))? \[\]$/.exec(node.getAttribute("data-pm-slice"));
+  if (!slice) return false;
+  const depth = slice[1];
+  if (!depth) return true;
+  if (node !== root.firstElementChild) return false;
+  const chain = depth === "2" ? ["TABLE", "TBODY"] : ["TABLE", "TBODY", "TR"];
+  let parent = root;
+  for (const tag of chain) {
+    if (parent.childElementCount !== 1 || parent.firstElementChild.nodeName !== tag ||
+        [...parent.childNodes].some(child => child.nodeType === 3 && child.data.trim())) return false;
+    parent = parent.firstElementChild;
+  }
+  return parent.childElementCount > 0 && [...parent.children].every(child => child.matches(depth === "2" ? "tr" : "td,th"));
+}
+
 /** Keep visible clipboard content and fit pasted tables to Markdown. Needs a browser. */
 export function preparePastedHtml(html) {
   if (!/<table[\s>]|data-pm-slice/i.test(html)) return html;
-  const parsed = new DOMParser().parseFromString(html, "text/html");
+  // An inert template keeps bare row and cell fragments, which a document body would discard.
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const parsed = template.content;
   let changed = false;
   // ProseMirror can restore omitted ancestors from JSON after DOM parsing. They can supply a task without
   // a checkbox or even a different Markdown source. Keep slice depths only for fully represented content.
   for (const node of parsed.querySelectorAll("[data-pm-slice]")) {
-    if (/^\d+ \d+(?: -\d+)? \[\]$/.test(node.getAttribute("data-pm-slice"))) continue;
+    if (validSlice(node, parsed)) continue;
     node.removeAttribute("data-pm-slice");
     changed = true;
   }
@@ -87,5 +108,5 @@ export function preparePastedHtml(html) {
     for (const cell of cells) if (cell.querySelector(blocks)) { flattenCell(cell); changed = true; }
     if (cells.some(cell => cell.colSpan !== 1 || cell.rowSpan !== 1)) { unmerge(table); changed = true; }
   }
-  return changed ? parsed.body.innerHTML : html;
+  return changed ? template.innerHTML : html;
 }

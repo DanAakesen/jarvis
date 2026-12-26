@@ -21,9 +21,12 @@ const cells = tableNodes({
 // Copy, cut and paste go through the editor's own HTML, so what the Markdown depends on is written there and read back.
 function taskOfItem(li) {
   const box = li.querySelector(":scope > input[type=checkbox], :scope > p:first-child > input[type=checkbox]:first-child");
-  if (!box || box.closest("[hidden]")) return null;
-  for (let node = box; node && node !== li; node = node.parentElement) {
-    if (node.style.display === "none" || node.style.visibility === "hidden") return null;
+  if (!box) return null;
+  // Clipboard DOM is detached. Check the input and every ancestor, including the list and its wrappers.
+  for (let node = box; node; node = node.parentElement) {
+    const style = node.style;
+    if (node.hasAttribute("hidden") || style.display === "none" || style.visibility === "hidden" ||
+        style.visibility === "collapse" || style.contentVisibility === "hidden" || Number.parseFloat(style.opacity) <= 0) return null;
   }
   // The checkbox determines completion. The editor's attribute only preserves a capital X.
   if (!box.checked) return " ";
