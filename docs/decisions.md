@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-26 · Count attempts to save a meal ([#2841](https://github.com/DanAakesen/jarvis/pull/2841))
+
+The meal confirmation test checks for exactly one write and verifies the saved meal in Chat and Voice. A repeated request can return the first result and hide a second attempt. Injecting an extra write reproduced that gap offline.
+
 ### 2026-12-26 · Keep Calendar results with the original request ([#2838](https://github.com/DanAakesen/jarvis/pull/2838))
 
 Chat, Voice and History use itemized booking receipts. Keep confirmed, failed, uncertain and untouched entries separate. Recover a missing answer from the receipt without repeating a booking. An unrelated or unidentified voice transcript cannot confirm an action.
