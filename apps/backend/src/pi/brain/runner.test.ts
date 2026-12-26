@@ -567,6 +567,56 @@ describe('a wake on the direct route, judged only by PI\'s own model', () => {
     return t;
   };
 
+  it('keeps one warning through restarts and changing spend, then reports exhaustion separately', async () => {
+    const conversations = memoryConversations();
+    const check = async (spentTodayDkk: number) => {
+      const t = priced(setup({ route: direct(), conversations, budgetDkk: 100, spentTodayDkk }));
+      await t.enqueue(event(1));
+      await t.tick();
+      return t.pushes.length;
+    };
+    expect(await check(81)).toBe(1);
+    expect(await check(97)).toBe(0);
+    expect(await check(100)).toBe(1);
+    expect(await check(100)).toBe(0);
+    expect(sentToDan({ conversations })).toHaveLength(2);
+  });
+
+  it('keeps a relevant vote in view when a later vote was about an unrelated notice', async () => {
+    const t = priced(setup({ route: direct() }));
+    await t.ready;
+    for (const [source, rating, messageId] of [['mail', 'wrong', '1'], ['proactive-budget', 'useful', '2']] as const) {
+      const stamp = t.now().toISOString();
+      await t.piStore.recordMessage({
+        ownerObjectId: owner, runId: 'earlier-' + messageId, sessionId: '7', messageId, textHash: messageId.repeat(64),
+        text: 'Previous ' + source, evidence: [{ source, ref: messageId, identity: messageId, label: source,
+          observedAt: stamp, verifiedAt: stamp }],
+      }, t.now(), signal());
+      await t.piStore.recordProactiveMessageFeedback(owner, messageId, rating, t.now(), signal());
+      t.advance(1000);
+    }
+    await t.enqueue({ ...event(1, 'mail'), kind: 'message.new' });
+    expect((await t.tick()).outcome).toBe('done');
+    expect(t.gateway.wakes[0]!.body).toContain('rated message 1 wrong');
+    expect((await t.piStore.latestProactiveMessageFeedback(owner, signal()))?.messageId).toBe('2');
+  });
+
+  it('identifies a capped budget warning and retries it on the next day', async () => {
+    const logs = captureLogs();
+    const t = priced(setup({ route: direct(), logger: logs.logger, budgetDkk: 100, spentTodayDkk: 81 }));
+    await t.ready;
+    for (let n = 0; n < 8; n += 1) await t.comms.send({ text: `Earlier news ${n}.` }, { runId: 'x', sent: [], wrote: [], looked: [] }, signal());
+    await t.enqueue(event(1));
+    await t.tick();
+    expect(t.pushes).toHaveLength(8);
+    expect(logs.named('pi.brain').some(({ data }) => data.reason === 'budget_notice_failed' && data.holdCode === 'daily_limit')).toBe(true);
+    t.advance(24 * 60 * 60_000);
+    await t.enqueue(event(2, 'calendar', '2026-11-17T09:00:00Z'));
+    await t.tick();
+    expect(t.pushes).toHaveLength(9);
+    expect(t.pushes[8]!.text).toContain('more sparing');
+  });
+
   it('keeps an unanswered change queued at no attempt cost, backs off, and never closes it', async () => {
     const logs = captureLogs();
     const t = priced(setup({ route: direct(), logger: logs.logger, decide: async () => ({ text: '', fail: true }) }));

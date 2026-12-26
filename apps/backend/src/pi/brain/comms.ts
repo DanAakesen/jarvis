@@ -277,6 +277,8 @@ export function createBrainComms(options: BrainCommsOptions) {
     if (shouldRedact(text)) throw new BrainCommsRefusal('Secrets and credentials are never sent. Nothing was sent.');
     // Owner subscriptions have stable event IDs. A replay or updated wording must reuse the receipt.
     const subscription = /^(?:azure-cost:\d{4}-\d{2}-\d{2}(?::fallback)?|tibo-reset:[1-9]\d{0,19})$/u.test(run.runId);
+    // The amount changes between workers. The month and state identify the notice, without exempting it from outreach limits.
+    const budgetNotice = /^budget:\d{4}-\d{2}:(?:warn|exhausted)$/u.test(run.runId);
     const legacyNotice = /^legacy-tasks:(?:Personal|Work)$/u.test(run.runId);
     const watchFinding = /^x-watch-finding:[0-9a-f]{32}$/u.test(run.runId);
     // A receipt message is identified by its run and exact action set: a retry reuses it, a later group of the same run is a new message.
@@ -290,7 +292,7 @@ export function createBrainComms(options: BrainCommsOptions) {
     const versions = input.findingReport ? [...new Set(evidence.map(e => findingVersion(run, e)))].sort() : [];
     const messageHash = hash(input.actionReceipt || (input.receiptSummary && actionSet)
       ? `autonomous-actions:${run.runId}:${actionSet}`
-      : subscription || watchFinding ? run.runId
+      : subscription || watchFinding || budgetNotice ? run.runId
       : versions.length ? JSON.stringify(['findings', versions]) : input.checkInText?.trim() ?? text);
     // Use the ordinary atomic run/hash receipt. A paraphrase next week still refers to the same uncertainty.
     const subjects = evidence.map(entry => {

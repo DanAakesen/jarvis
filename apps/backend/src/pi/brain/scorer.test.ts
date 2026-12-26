@@ -64,7 +64,7 @@ describe('the background priority call', () => {
     for (const selection of [undefined, { model: 'custom', effort: 'low' }, { ...background, underlyingModel: 'unpriced-model' }] as const) {
       const { score, scorer, fetch } = setup(async () => reply(ranking), { selection });
       expect(scorer.worstCaseDkk(2, 'context')).toBe(0);
-      await expect(score()).resolves.toEqual({ scores: [], failure: 'unavailable' });
+      await expect(score()).resolves.toEqual({ scores: [], failure: 'unavailable', failureDetail: 'unpriced' });
       expect(fetch).not.toHaveBeenCalled();
     }
   });
@@ -79,7 +79,8 @@ describe('the background priority call', () => {
     ];
     const { score, scorer } = setup(async () => replies.shift()!);
     for (let attempt = 1; attempt <= 4; attempt += 1) {
-      await expect(score()).resolves.toMatchObject({ scores: [], failure: 'invalid', usage: { inputTokens: 900, outputTokens: 60 } });
+      await expect(score()).resolves.toMatchObject({ scores: [], failure: 'invalid', usage: { inputTokens: 900, outputTokens: 60 },
+        failureDetail: ['incomplete_response', 'refused', 'invalid_scores', 'served_model_mismatch'][attempt - 1] });
       expect(scorer.consecutiveFailures()).toBe(attempt);
     }
     await score();
@@ -94,8 +95,8 @@ describe('the background priority call', () => {
 
   it('charges a request that may have been billed, and not one that never left or was rejected', async () => {
     const unsent = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
-    await expect(setup(async () => { throw unsent; }).score()).resolves.toEqual({ scores: [], failure: 'unavailable' });
-    await expect(setup(async () => new Response('', { status: 400 })).score()).resolves.toEqual({ scores: [], failure: 'unavailable' });
+    await expect(setup(async () => { throw unsent; }).score()).resolves.toEqual({ scores: [], failure: 'unavailable', failureDetail: 'transport' });
+    await expect(setup(async () => new Response('', { status: 400 })).score()).resolves.toEqual({ scores: [], failure: 'unavailable', failureDetail: 'http_400' });
     const failed = await setup(async () => new Response('', { status: 500 })).score();
     expect(failed).toMatchObject({ failure: 'unavailable', usage: { model: 'gpt-6.1-terra' } });
     expect(failed.usage!.inputTokens).toBeGreaterThan(0);

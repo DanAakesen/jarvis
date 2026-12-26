@@ -103,6 +103,9 @@ export interface ScorerAnswer {
   readonly usageUnknown?: boolean;
   /** Why no scores came back. A scorer that cannot answer reports this instead of throwing. */
   readonly failure?: 'unavailable' | 'invalid' | undefined;
+  /** Fixed direct-route diagnostics only. Never include a provider message or model output. */
+  readonly failureDetail?: 'unpriced' | 'token_unavailable' | 'transport' | 'aborted' | 'timeout' | `http_${number}` |
+    'malformed_response' | 'served_model_mismatch' | 'incomplete_response' | 'refused' | 'invalid_scores';
 }
 
 export interface ScoringRequest {

@@ -60,7 +60,7 @@ interface FunctionCall {
   readonly arguments: string;
 }
 
-type Posted = { readonly reply: Record<string, unknown> } | { readonly error: unknown; readonly billable: boolean };
+type Posted = { readonly reply: Record<string, unknown>; readonly usage: PiUsage } | { readonly error: unknown; readonly usage?: PiUsage | undefined };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -77,10 +77,10 @@ export function responseUsage(value: unknown): PiUsage | undefined {
 }
 
 // Unknown usage is never zero: the whole request is charged at full input price.
-const estimatedUsage = (requestCharacters: number, replyCharacters = 0): PiUsage => ({
+const estimatedUsage = (requestCharacters: number, outputLimit: number, replyCharacters = 0): PiUsage => ({
   inputTokens: Math.max(ESTIMATED_PROMPT_TOKENS, Math.ceil(requestCharacters / 3)), cachedTokens: 0,
   // Encrypted reasoning and JSON framing can be much larger than the generated tokens.
-  outputTokens: Math.min(maxOutputTokens, Math.ceil(replyCharacters / 3)), estimatedInput: true,
+  outputTokens: Math.min(outputLimit, Math.ceil(replyCharacters / 3)), estimatedInput: true,
 });
 
 function composedInstructions({ instructions, skills = [] }: PiBrainInstructions): string {
@@ -155,25 +155,34 @@ export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport
   const fetcher = options.fetcher ?? fetch;
   const requestTimeoutMs = options.requestTimeoutMs ?? 120_000;
 
-  /** One request. `billable` marks a failed one the service may still have processed. */
-  async function post(body: string, request: PiBrainRequest, total: PiUsage | undefined, onHeaders: () => void): Promise<Posted> {
+  /** One request. Include an estimate for a failed one the service may still have processed. */
+  async function post(encode: (limit: number) => string, request: PiBrainRequest, total: PiUsage | undefined, onHeaders: () => void): Promise<Posted> {
     const { signal, authorizeContinuation, holdsLease } = request;
     let token: string;
     try { token = await options.getToken(FOUNDRY_AGENT_SCOPE, signal); }
     catch (error) {
       return {
         error: signal.aborted ? error : new PiGatewayError('pi_unavailable', 'sign_in_failed', { cause: error, detail: 'token_unavailable' }),
-        billable: false,
       };
     }
     signal.throwIfAborted();
+    let limit = maxOutputTokens;
+    let body = encode(limit);
     if (authorizeContinuation) {
       // The exact payload includes the instructions, every tool, previous calls,
       // encrypted reasoning and tool outputs. Bound framing and the failure estimate too.
       const inputTokens = Math.max(ESTIMATED_PROMPT_TOKENS, Buffer.byteLength(body, 'utf8') + 256);
       const observed = total ?? { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
-      if (!await authorizeContinuation({ ...observed }, { inputTokens, outputTokens: maxOutputTokens })) {
-        throw new PiGatewayError('pi_budget_exhausted', 'allowance_used', { detail: 'background_budget_reservation' });
+      const grant = await authorizeContinuation({ ...observed }, { inputTokens, outputTokens: limit });
+      if (grant !== true) {
+        if (!grant || !Number.isSafeInteger(grant.outputTokens) || grant.outputTokens < 1 || grant.outputTokens >= limit) {
+          throw new PiGatewayError('pi_budget_exhausted', 'allowance_used', { detail: 'background_budget_reservation' });
+        }
+        limit = grant.outputTokens;
+        body = encode(limit);
+        if (Buffer.byteLength(body, 'utf8') + 256 > inputTokens) {
+          throw new PiGatewayError('pi_budget_exhausted', 'allowance_used', { detail: 'background_budget_reservation' });
+        }
       }
     }
     signal.throwIfAborted();
@@ -181,6 +190,7 @@ export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport
     signal.throwIfAborted();
     const timeout = AbortSignal.timeout(requestTimeoutMs);
     const both = AbortSignal.any([signal, timeout]);
+    const estimate = estimatedUsage(body.length, limit);
     let response: Response;
     try {
       response = await fetcher(url, {
@@ -188,29 +198,31 @@ export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json' },
       });
     } catch (error) {
-      if (signal.aborted) return { error, billable: true };
+      if (signal.aborted) return { error, usage: estimate };
       if (timeout.aborted) {
-        return { error: new PiGatewayError('pi_timeout', 'no_answer_in_time', { cause: error, detail: 'connect_timeout' }), billable: true };
+        return { error: new PiGatewayError('pi_timeout', 'no_answer_in_time', { cause: error, detail: 'connect_timeout' }), usage: estimate };
       }
       return {
         error: new PiGatewayError('pi_unavailable', 'unreachable', { cause: error, detail: 'connect_failed' }),
-        billable: mayHaveBeenSent(error),
+        usage: mayHaveBeenSent(error) ? estimate : undefined,
       };
     }
     onHeaders();
     if (!response.ok) {
       void response.body?.cancel().catch(() => undefined);
-      return { error: httpFailure(response.status), billable: response.status === 408 || response.status >= 500 };
+      return { error: httpFailure(response.status), usage: response.status === 408 || response.status >= 500 ? estimate : undefined };
     }
     try {
-      return { reply: await readFoundryObject(response, both) };
+      const reply = await readFoundryObject(response, both);
+      return { reply, usage: responseUsage(reply.usage) ??
+        estimatedUsage(body.length, limit, JSON.stringify(Array.isArray(reply.output) ? reply.output : []).length) };
     } catch (error) {
-      if (signal.aborted) return { error, billable: true };
+      if (signal.aborted) return { error, usage: estimate };
       return {
         error: timeout.aborted
           ? new PiGatewayError('pi_timeout', 'took_too_long', { cause: error, detail: 'connect_timeout' })
           : new PiGatewayError('pi_failed', 'cut_off', { cause: error, detail: 'malformed_response' }),
-        billable: true,
+        usage: estimate,
       };
     }
   }
@@ -254,19 +266,18 @@ export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport
       let answered = 0;
       for (let round = 1; ; round += 1) {
         signal.throwIfAborted();
-        const body = JSON.stringify({
+        const encode = (limit: number) => JSON.stringify({
           model: selection.model, instructions, input, tools, store: false, include: ['reasoning.encrypted_content'],
-          reasoning: { effort: selection.effort }, max_output_tokens: maxOutputTokens,
+          reasoning: { effort: selection.effort }, max_output_tokens: limit,
         });
         onStage?.('response_headers', round);
-        const posted = await post(body, request, total, () => onStage?.('response_body', round));
+        const posted = await post(encode, request, total, () => onStage?.('response_body', round));
         if (!('reply' in posted)) {
-          if (posted.billable) yield { kind: 'round_done', usage: estimatedUsage(body.length) };
+          if (posted.usage) yield { kind: 'round_done', usage: posted.usage };
           throw posted.error;
         }
-        const { reply } = posted;
+        const { reply, usage } = posted;
         const output: readonly unknown[] = Array.isArray(reply.output) ? reply.output : [];
-        const usage = responseUsage(reply.usage) ?? estimatedUsage(body.length, JSON.stringify(output).length);
         total = addResponseUsage(total, usage);
         const served = servedSelectedModel(selection, reply.model);
         // Another model's tokens are never counted as PI's. Only an unfinished reply may leave its model out.

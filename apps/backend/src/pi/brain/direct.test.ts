@@ -1512,6 +1512,67 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       expect(t.toDan()).toHaveLength(0);
     });
 
+    it('finishes a paid Luna turn with a smaller fully covered response and no repeated call', async () => {
+      const t = await dormantPath([
+        () => onLuna([say(JSON.stringify({ scores: [{ ref: 0, score: 85, reasons: ['policy_match'] }] }))]),
+        () => onLuna([{ type: 'reasoning', encrypted_content: 'A'.repeat(40_000) }, call('find_tools', { query: 'probe' })]),
+        body => onLuna([say(quietText(JSON.stringify(body.input)))]),
+      ], { catalogue: withLuna });
+      await saveModel(t, luna);
+      await t.background.refresh();
+      await t.proactive.settings.patch({ monthlyBudgetDkk: 2 });
+      const reserve = t.queue.reserveBatch.bind(t.queue);
+      let competing = 0;
+      const admission = vi.spyOn(t.queue, 'reserveBatch').mockImplementation(input => {
+        // A competing hold leaves the second response 0.20 DKK short of the full output allowance.
+        if (!competing && input.continuationObservedDkk) competing = 2 - input.worstCaseDkk + 0.20;
+        return reserve({ ...input, fallbackSpentDkkForMonth: async month => competing + await t.proactive.spend.monthTotal(month) });
+      });
+      expect((await (await t.start()).tick(signal())).outcome).toBe('done');
+      expect(t.sent.slice(1).map(request => request.body.max_output_tokens)).toEqual([16000, 6000]);
+      expect(t.brainLines).toContainEqual(expect.objectContaining({ reason: 'response_budget_reduced' }));
+      const [full, smaller] = admission.mock.calls.slice(-2).map(([row]) => row);
+      expect(smaller).toMatchObject({ batchId: full!.batchId, continuationObservedDkk: 0.001 });
+      expect(full!.worstCaseDkk - smaller!.worstCaseDkk).toBeCloseTo(0.335, 4);
+      const inputTokens = Math.max(18000, Buffer.byteLength(JSON.stringify(t.sent[2]!.body)) + 256);
+      expect(smaller!.worstCaseDkk).toBeGreaterThanOrEqual(conservativeUnverifiedPiCapDkk({ inputTokens, outputTokens: 6000 }));
+      expect(await t.queue.explain({ limit: 1 })).toMatchObject([{ attempts: 1, outcome: 'background_outreach:quiet:unchanged' }]);
+      expect(t.toDan()).toHaveLength(0);
+    });
+
+    it('rests a paid Luna change across restart when neither response fits and still admits fresh critical work', async () => {
+      const score = () => onLuna([say(JSON.stringify({ scores: [{ ref: 0, score: 85, reasons: ['policy_match'] }] }))]);
+      const finish: Reply = body => onLuna([say(quietText(JSON.stringify(body.input)))]);
+      const t = await dormantPath([
+        score, () => onLuna([{ type: 'reasoning', encrypted_content: '大'.repeat(90_000) }, call('find_tools', { query: 'probe' })]),
+        score, finish, finish,
+      ], { catalogue: withLuna });
+      await saveModel(t, luna);
+      await t.background.refresh();
+      await t.proactive.settings.patch({ monthlyBudgetDkk: 2 });
+      expect((await (await t.start()).tick(signal())).outcome).toBe('failed');
+      const due = new Date('2026-11-16T13:00:00Z'); // the next Copenhagen digest
+      expect(await t.queue.nextDueAt()).toEqual(due);
+      expect(await t.queue.explain({ limit: 1 })).toMatchObject([{ attempts: 0, processedAt: null, outcome: 'assessment failed' }]);
+      t.advance(MIN_WAKE_GAP_MS);
+      const restarted = await t.start();
+      expect((await restarted.tick(signal())).outcome).toBe('idle');
+      restarted.wake();
+      expect((await restarted.tick(signal())).outcome).toBe('empty');
+      expect(t.sent).toHaveLength(2);
+      await t.queue.enqueue({
+        source: 'calendar', kind: 'event.moved', dedupeKey: 'calendar:urgent', summary: 'Meeting moved',
+        occurredAt: t.now(), signals: { importance: 'critical', subjectAt: new Date(t.now().getTime() + MIN_WAKE_GAP_MS) },
+      }, t.now());
+      await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
+      expect(await t.queue.nextDueAt()).toEqual(due);
+      t.advance(due.getTime() - t.now().getTime());
+      await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
+      expect(await t.queue.nextDueAt()).toBeNull();
+      expect(t.sent).toHaveLength(5);
+      expect(t.toDan()).toHaveLength(0);
+    });
+
     it.each(['first', 'continuation', 'ample', 'mismatch'] as const)('covers unverified exposure before every Luna dispatch (%s)', async mode => {
       const history = mode === 'first' || mode === 'continuation' ? '大'.repeat(90_000) : '';
       const t = await dormantPath([

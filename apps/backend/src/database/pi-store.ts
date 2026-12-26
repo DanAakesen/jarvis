@@ -302,8 +302,9 @@ export function createPiStore(pool: sql.ConnectionPool, readSettings?: () => Pro
         ORDER BY receipt.at DESC, receipt.id DESC;`, signal);
       return result.recordset.map(row => ({ at: row.at, text: row.text }));
     },
-    async latestProactiveMessageFeedback(owner, signal) {
+    async latestProactiveMessageFeedback(owner, signal, sources) {
       const result = await query<PiProactiveMessageFeedback>(databaseReadRequest(pool)
+        .input('sources', sql.NVarChar(sql.MAX), JSON.stringify(sources ?? []))
         .input('owner', sql.UniqueIdentifier, owner),
       `SELECT TOP (1) CONVERT(varchar(19), receipt.message_id) AS messageId, receipt.message_text AS text, feedback.rating
         FROM dbo.pi_message AS receipt
@@ -311,7 +312,11 @@ export function createPiStore(pool: sql.ConnectionPool, readSettings?: () => Pro
         ${messageVoteApplySql}
         WHERE receipt.owner_object_id = @owner AND receipt.message_text IS NOT NULL
           AND feedback.rated_at IS NOT NULL AND feedback.rating IN (N'useful', N'wrong')
-        ORDER BY feedback.rated_at DESC, receipt.id DESC;`, signal);
+        ORDER BY CASE WHEN EXISTS (
+          SELECT 1 FROM OPENJSON(CASE WHEN @sources <> N'[]' AND ISJSON(receipt.evidence_json) = 1 THEN receipt.evidence_json END)
+            WITH (source nvarchar(64) '$.source') AS evidence
+          INNER JOIN OPENJSON(@sources) AS wanted ON wanted.value = evidence.source
+        ) THEN 0 ELSE 1 END, feedback.rated_at DESC, receipt.id DESC;`, signal);
       return result.recordset[0];
     },
     async recordLook(watch, runId, at, signal) {
