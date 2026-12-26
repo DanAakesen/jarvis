@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-26 · Protect Gmail sends and Calendar bookings on retry ([#2831](https://github.com/DanAakesen/jarvis/pull/2831))
+
+Claim each write in SQL before calling Google. An identical retry on the same stored message reuses the recorded outcome across restarts. A fresh spoken turn creates a new message, so repeating the words can repeat the action. If confirmation is lost, check Sent or Calendar before trying again. Keep confirmed, failed, uncertain and untouched bookings distinct. Never replay a Google write to repair its receipt or resume a stopped batch as individual bookings.
+
 ### 2026-12-26 · Refresh connected devices after a Health goal save ([#2830](https://github.com/DanAakesen/jarvis/pull/2830))
 
 Publish one empty refresh event after an authorized training, sleep or nutrition goal write succeeds. Connected clients read the saved goal from its existing store. Health values stay out of the event stream. Route tests verify that reads, invalid requests and failed writes stay silent.
