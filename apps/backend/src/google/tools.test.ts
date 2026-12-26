@@ -3662,6 +3662,7 @@ describe('iCloud in the owner Calendar API', () => {
     ]);
     const state = { stored: undefined as Account | undefined, password: pair.appPassword, missingStatus: 404,
       beforeCreate: undefined as undefined | ((text: string) => Promise<void>),
+      beforeUpdate: undefined as undefined | (() => Promise<void>),
       normalize: undefined as undefined | ((text: string) => string),
       down: false, slow: false, race: false, discoveryDelay: 0, discoveries: 0, elapsed: 0,
       fault: undefined as undefined | ((method: string, name: string) => 'refused' | 'lost' | undefined) };
@@ -3730,6 +3731,7 @@ describe('iCloud in the owner Calendar API', () => {
       // Check and commit atomically like a conditional PUT, even with multiple clients.
       const text = await request.text();
       if (request.headers.has('if-none-match')) await state.beforeCreate?.(text);
+      if (request.headers.has('if-match')) await state.beforeUpdate?.();
       writes.push(request.method);
       if (state.race || (files.has(name) ? request.headers.get('if-match') !== etagOf(name) : request.headers.get('if-none-match') !== '*')) {
         return new Response(null, { status: 412 });
@@ -3741,7 +3743,15 @@ describe('iCloud in the owner Calendar API', () => {
       return new Response(null, { status: request.headers.has('if-none-match') ? 201 : 204, headers: { etag: etagOf(name) } });
     };
     const clock = () => new Date(now().getTime() + state.elapsed);
-    const worker = () => new ICloudCalendar(store ?? { read: async () => state.stored }, 'Europe/Copenhagen', clock, server);
+    const claims = new Map<string, string>();
+    const worker = () => new ICloudCalendar(store ?? { read: async () => state.stored }, 'Europe/Copenhagen', clock, server, {
+      readInternal: async key => claims.get(key),
+      async compareAndWriteInternal(key, expected, value) {
+        if (claims.get(key) !== expected) return { ok: false, current: claims.get(key) };
+        claims.set(key, value);
+        return { ok: true };
+      },
+    });
     const iCloud = worker();
     const module = createGoogleModule({ ...google.client, calendarProviders: [iCloud] },
       { timeZone: 'Europe/Copenhagen', now: clock, iCloud });
@@ -4504,6 +4514,114 @@ describe('iCloud in the owner Calendar API', () => {
     }
   });
 
+  it('counts earlier dates only once when an interval edit carries the current master count', async ({ onTestFinished }) => {
+    const fx = fixture();
+    onTestFinished(() => fx.app.close());
+    fx.files.set('swim', hold('Swim', 'DTSTART:20260316T150000Z\nDTEND:20260316T160000Z\nRRULE:FREQ=WEEKLY;COUNT=8'));
+    const page = await open(fx);
+    const date = await page.row('2026-03-30T15:00:00.000Z');
+    const result = await page.save(date.id!, { scope: 'following', recurrence: ['RRULE:FREQ=WEEKLY;INTERVAL=2;COUNT=8'] });
+    expect(result.statusCode).toBe(204);
+    expect(fx.files.get(page.added()[0]!)).toContain('RRULE:FREQ=WEEKLY;INTERVAL=2;COUNT=6');
+    const range = await fx.worker().range(page.family.id, {
+      from: new Date('2026-03-15'), to: new Date('2026-07-01'), seriesCapable: true,
+    });
+    expect(range.events.filter(item => item.subject === 'Swim')).toHaveLength(8);
+  });
+
+  it.each(['date', 'series'])('refuses an ordinary %s edit while the replacement create is in flight', async (kind) => {
+    const fx = fixture();
+    try {
+      fx.files.set('swim', swim);
+      const page = await open(fx);
+      const date = await page.row('2026-04-06T15:00:00.000Z');
+      const split = await page.prepare(date.id!, { scope: 'following', subject: 'Club' });
+      const edit = await page.prepare(kind === 'date' ? date.id! : date.recurringEventId!, { location: 'Pool' });
+      const reached = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      fx.state.beforeCreate = () => { reached.resolve(); return release.promise; };
+      const saving = split().then(result => result.statusCode);
+      await reached.promise;
+      const competing = await edit().finally(() => release.resolve());
+      const status = await saving;
+      expect(competing.statusCode).toBe(409);
+      expect(status).toBe(204);
+      expect(await page.list()).toHaveLength(5);
+      expect(fx.writes).toEqual(['PUT', 'PUT']);
+    } finally { await fx.app.close(); }
+  });
+
+  it('lets an earlier ordinary edit finish and rejects a reordered stale split without creating a copy', async ({ onTestFinished }) => {
+    const fx = fixture();
+    onTestFinished(() => fx.app.close());
+    fx.files.set('swim', swim);
+    const page = await open(fx);
+    const date = await page.row('2026-04-06T15:00:00.000Z');
+    const split = await page.prepare(date.id!, { scope: 'following', subject: 'Club' });
+    const edit = await page.prepare(date.id!, { location: 'Pool' });
+    const reached = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    fx.state.beforeUpdate = () => { reached.resolve(); return release.promise; };
+    const saving = edit().then(result => result.statusCode);
+    await reached.promise;
+    const competing = await split().finally(() => release.resolve());
+    expect(await saving).toBe(204);
+    expect(competing.statusCode).toBe(409);
+    expect((await split()).statusCode).toBe(409);
+    expect(page.added()).toHaveLength(0);
+    expect(fx.files.get('swim')).toContain('LOCATION:Pool');
+    expect(fx.writes).toEqual(['PUT']);
+  });
+
+  it('protects a pending split against subsequent writes from a restarted worker', async ({ onTestFinished }) => {
+    const fx = fixture();
+    onTestFinished(() => fx.app.close());
+    fx.files.set('swim', swim);
+    const page = await open(fx);
+    const date = await page.row('2026-04-06T15:00:00.000Z');
+    const normal = { subject: 'Swim', allDay: false, start: date.start!, end: date.end! };
+    const attempt = () => fx.worker().write(page.family.id, date.id!, { ...normal, scope: 'following', subject: 'Club' }, date.etag, true, true);
+    let lost = false;
+    fx.state.fault = method => {
+      if (method === 'PUT') { lost = true; return 'lost'; }
+      if (lost) return 'refused';
+    };
+    await expect(attempt()).rejects.toMatchObject({ status: 503 });
+    fx.state.fault = undefined;
+    fx.state.elapsed += 86400000;
+    const edit = (id: string, version: string) => fx.worker().write(page.family.id, id, { ...normal, location: 'Pool' }, version, false, true);
+    await expect(edit(date.id!, date.etag!)).rejects.toMatchObject({ status: 409 });
+    const copy = (await page.list()).find(item => item.subject === 'Club') as Record<string, string>;
+    await expect(edit(copy.id!, copy.etag!)).rejects.toMatchObject({ status: 409 });
+    await attempt();
+    expect(await page.list()).toHaveLength(5);
+    await edit(copy.id!, copy.etag!);
+    expect(fx.writes).toEqual(['PUT', 'PUT', 'PUT']);
+  });
+
+  it('verifies the replacement again after shortening and blocks another cut on an unresolved original', async ({ onTestFinished }) => {
+    const fx = fixture();
+    onTestFinished(() => fx.app.close());
+    fx.files.set('swim', hold('Swim', 'DTSTART:20260316T150000Z\nDTEND:20260316T160000Z\nRRULE:FREQ=WEEKLY;COUNT=5'));
+    const page = await open(fx);
+    const date = await page.row('2026-03-30T15:00:00.000Z');
+    const send = await page.prepare(date.id!, { scope: 'following', subject: 'Club' });
+    fx.state.fault = (method, name) => {
+      if (method === 'PUT' && name === 'swim') {
+        const file = page.added()[0]!;
+        fx.change(file, fx.files.get(file)!.replace('COUNT=3', 'COUNT=1'));
+      }
+    };
+    expect((await send()).json()).toMatchObject({ code: 'series_partly_changed' });
+    fx.state.fault = undefined;
+    expect(await page.list()).toHaveLength(3);
+    const earlier = await page.row('2026-03-23T15:00:00.000Z');
+    expect((await page.save(earlier.id!, { scope: 'following', subject: 'Another' })).statusCode).toBe(409);
+    expect((await send()).statusCode).toBe(409);
+    expect(page.added()).toHaveLength(1);
+    expect(fx.files.get(page.added()[0]!)).toContain('COUNT=1');
+    expect(fx.writes).toEqual(['PUT', 'PUT']);
+  });
+
   it.each([2, 3])('serializes competing workers when date index %i wins the replacement', async (winner) => {
     const fx = fixture();
     try {
@@ -4516,18 +4634,18 @@ describe('iCloud in the owner Calendar API', () => {
           subject: 'Change ' + index, start: row.start!, end: row.end!, allDay: false, scope: 'following',
         }, row.etag, true, true);
       };
-      // Both workers have read the original and observed no replacement. Pause one PUT
-      // until the other worker has finished. The late worker must not leave a second copy.
+      // Pause the winning worker before creation. Another worker must not create
+      // a replacement while the same original is reserved.
       const arrived = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
       fx.state.beforeCreate = async text => {
-        if (!text.includes('SUMMARY:Change ' + winner)) { arrived.resolve(); await release.promise; }
+        if (text.includes('SUMMARY:Change ' + winner)) { arrived.resolve(); await release.promise; }
       };
       const loser = 5 - winner;
-      const late = attempt(loser).catch((error: unknown) => error);
+      const saving = attempt(winner);
       await arrived.promise;
-      try { await attempt(winner); } finally { release.resolve(); }
-      const failure = await late;
+      const failure = await attempt(loser).catch((error: unknown) => error).finally(() => release.resolve());
+      await saving;
       expect(page.added()).toHaveLength(1);
       expect(failure).toMatchObject({ status: 409 });
       const writes = fx.writes.length;
@@ -4728,6 +4846,20 @@ describe('iCloud in the owner Calendar API', () => {
     expect(raced.files.get('swim')).toBe(elsewhere);
     expect(raced.added()).toHaveLength(1);
     expect(raced.writes).not.toContain('DELETE');
+    raced.state.fault = undefined;
+    const fresh = await raced.prepare(raced.target.id!, { scope: 'following', subject: 'Another cut' });
+    expect((await fresh()).statusCode).toBe(409);
+    expect(raced.added()).toHaveLength(1);
+    expect(raced.files.get('swim')).toBe(elsewhere);
+
+    // A native client removed the replacement after the failed second write.
+    // The durable reservation must not be used to recreate it on a later retry.
+    const missing = await split((method, name) => method === 'PUT' && name === 'swim' ? 'refused' : undefined);
+    missing.state.fault = undefined;
+    missing.files.delete(missing.added()[0]!);
+    expect((await missing.send()).json()).toMatchObject({ code: 'series_partly_changed' });
+    expect(missing.files.get('swim')).toBe(swim);
+    expect(missing.writes).toEqual(['PUT']);
   });
 
   it('keeps legacy clients read-only and rejects PATCH query scope on masters and occurrences', async ({ onTestFinished }) => {

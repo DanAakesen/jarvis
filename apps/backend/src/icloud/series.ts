@@ -426,8 +426,11 @@ export function splitSeries(series: Series, selected: string, input: Change, now
   const newClock = sameDay && clock(next.start) !== clock(at.rid);
   const shift = (value: Time) => newClock ? atClock(value, next.start) : value;
   const count = /(?:^|;)COUNT=(\d+)/iu.exec(series.rule)?.[1];
-  const rule = requested ?? (count ? withEnd(series.rule, `COUNT=${Number(count) - at.index}`)
-    : newClock ? retimedRule(series, next.start) : series.rule);
+  // An interval-only change echoes the master's total. The new resource contains
+  // just the suffix, so dates retained on the original already consume that count.
+  const sameCount = count && (requested === undefined || /(?:^|;)COUNT=(\d+)/iu.exec(requested)?.[1] === count);
+  const rule = sameCount ? withEnd(requested ?? series.rule, `COUNT=${Number(count) - at.index}`)
+    : requested ?? (newClock ? retimedRule(series, next.start) : series.rule);
   if (!sameDay || requested) startsOn(rule, next.start);
   const tzid = tzidOf(series.kind);
 

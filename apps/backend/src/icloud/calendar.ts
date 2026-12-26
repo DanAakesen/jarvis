@@ -7,6 +7,7 @@ import { CalendarError, type ConnectionState, type ICloudCredentials } from './c
 import { checkWritable, readEvents, serialize } from './events.js';
 import { editOccurrence, editSeries, recurringSeries, repeats, splitSeries } from './series.js';
 import { eventBlocks } from './ics.js';
+import { withWriteClaim, type ClaimStore, type WriteGuard } from './write-claims.js';
 
 export const calendarPattern = (google: string) => `(?!icloud_)(?:${google})|^${cloudCalendarPattern}$`;
 const disconnected = () => new CalendarError(409, 'Connect iCloud Calendar first.', 'not_connected');
@@ -67,7 +68,7 @@ function splitIdentity(url: URL, calendarId: string, occurrence: string, tag: st
   const uid = (before: string, after: string) =>
     slot + '-' + digest([slot, occurrence, fields, contents(before), contents(after)]);
   return {
-    slot, url: new URL(slot + '.ics', url),
+    slot, request: digest([slot, occurrence, fields]), url: new URL(slot + '.ics', url),
     mark(before: string, after: string) {
       const value = uid(before, after);
       return after.replace(/^UID:[^\r\n]+/gmu, line => line === 'UID:' + slot ? 'UID:' + value : line);
@@ -106,6 +107,7 @@ export class ICloudCalendar implements CalendarProvider {
     private readonly timeZone: string,
     private readonly now: () => Date,
     private readonly fetcher: typeof fetch = fetch,
+    private readonly claims?: ClaimStore,
   ) {}
 
   private async observe<T>(stage: Stage, action: () => Promise<T>, report = true) {
@@ -321,12 +323,19 @@ export class ICloudCalendar implements CalendarProvider {
       if (!input || following || occurrence || input.scope || input.recurrence !== undefined) {
         throw new CalendarError(400, 'Jarvis can’t create repeating iCloud events yet.');
       }
-      return this.observe('write', () =>
-        client.write(url, serialize(input, file, this.now(), this.timeZone), undefined, signal));
+      return this.observe('write', () => withWriteClaim(this.claims, calendar.id, file, undefined, this.now, () =>
+        client.write(url, serialize(input, file, this.now(), this.timeZone), undefined, signal)));
     }
-    const current = await this.observe('read', () => client.get(url, signal));
     const identity = seriesCapable && occurrence && input?.scope === 'following'
       ? splitIdentity(url, calendar.id, occurrence, tag, input) : undefined;
+    return withWriteClaim(this.claims, calendar.id, file, identity, this.now, guard =>
+      this.updateEvent(client, url, file, occurrence, input, tag, following, signal, seriesCapable, identity, guard));
+  }
+
+  private async updateEvent(client: CalDav, url: URL, file: string, occurrence: string | undefined, input: Change | undefined,
+    tag: string, following: boolean, signal: AbortSignal, seriesCapable: boolean,
+    identity: ReturnType<typeof splitIdentity> | undefined, guard: WriteGuard) {
+    const current = await this.observe('read', () => client.get(url, signal));
     if (!strongTag.test(tag) || tag !== current.etag) {
       if (identity && strongTag.test(tag) && strongTag.test(current.etag ?? '')) {
         const copy = await this.readReplacement(client, identity.url, signal);
@@ -365,7 +374,7 @@ export class ICloudCalendar implements CalendarProvider {
       const split = splitSeries(series, occurrence, input, this.now(), this.timeZone, identity.slot);
       if (split.next === undefined) return client.write(url, split.text, tag, signal);
       await this.writeSplit(client, { url, text: split.text, tag },
-        { url: identity.url, text: identity.mark(split.text, split.next) }, signal);
+        { url: identity.url, text: identity.mark(split.text, split.next) }, signal, guard);
     });
   }
 
@@ -383,18 +392,22 @@ export class ICloudCalendar implements CalendarProvider {
   // Never compensate with DELETE. Even a matching preimage can change between GET and DELETE,
   // e.g. a concurrent retry may have just shortened the original. Resume from the fixed UID.
   private async writeSplit(client: CalDav, old: { url: URL; text: string; tag: string },
-    next: { url: URL; text: string }, signal: AbortSignal) {
+    next: { url: URL; text: string }, signal: AbortSignal, guard: WriteGuard) {
     let copy = await this.readReplacement(client, next.url, signal);
     if (!copy) {
+      // An acknowledged or ambiguous create followed by a missing copy could be
+      // a deletion in Apple Calendar. Never recreate it on a guess.
+      if (guard.resuming) throw new PartlyChangedSeries();
+      await guard.reserve();
       let failed: unknown;
       try { await client.write(next.url, next.text, undefined, signal); }
       catch (error) {
-        if (error instanceof CalendarError && [401, 403].includes(error.appleStatus ?? 0)) throw error;
+        if (error instanceof CalendarError && [401, 403].includes(error.appleStatus ?? 0)) { guard.absent(); throw error; }
         failed = error;
       }
       copy = await this.readReplacement(client, next.url, AbortSignal.timeout(4000));
       if (!copy) {
-        if (failed instanceof CalendarError && failed.appleStatus) throw failed;
+        if (failed instanceof CalendarError && failed.appleStatus) { guard.absent(); throw failed; }
         throw new PartlyChangedSeries();
       }
       if (contents(copy.text) !== contents(next.text) && !(failed instanceof CalendarError && failed.status === 409)) {
@@ -404,16 +417,16 @@ export class ICloudCalendar implements CalendarProvider {
     if (contents(copy.text) !== contents(next.text)) {
       throw new CalendarError(409, 'The following events differ. Check the series in Apple Calendar.');
     }
-    try { await client.write(old.url, old.text, old.tag, signal); }
-    catch {
-      const check = AbortSignal.timeout(4000);
-      const earlier = await client.get(old.url, check).catch(() => undefined);
-      if (earlier && strongTag.test(earlier.etag ?? '') && contents(earlier.text) === contents(old.text)) {
-        const later = await this.readReplacement(client, next.url, check);
-        if (later && later.etag === copy.etag && contents(later.text) === contents(next.text)) return;
-      }
-      throw new PartlyChangedSeries();
-    }
+    await guard.reserve();
+    // Even an acknowledged PUT says nothing about a native client's concurrent edit
+    // to the other resource. Confirm both halves before releasing the reservation.
+    await client.write(old.url, old.text, old.tag, signal).catch(() => undefined);
+    const check = AbortSignal.timeout(4000);
+    const [earlier, later] = await Promise.all([
+      this.readReplacement(client, old.url, check), this.readReplacement(client, next.url, check),
+    ]);
+    if (!earlier || !later || later.etag !== copy.etag || contents(earlier.text) !== contents(old.text) ||
+        contents(later.text) !== contents(next.text)) throw new PartlyChangedSeries();
   }
 }
 
