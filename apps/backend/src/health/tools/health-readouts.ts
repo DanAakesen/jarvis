@@ -22,7 +22,11 @@ function nutrients(row: Row, language: ReadoutLanguage): string[] {
   const say = (field: 'energy_kcal' | 'protein_grams', unit: string, unknown: string) => {
     const value = row[field];
     if (!finite(value)) return unknown;
-    return `${partial.includes(field) ? `${words[language].atLeast} ` : ''}${number(value, language)} ${unit}`;
+    if (partial.includes(field)) {
+      const exact = new Intl.NumberFormat(language === 'da' ? 'da-DK' : 'en-GB', { maximumSignificantDigits: 17 }).format(value);
+      return `${words[language].atLeast} ${exact} ${unit}`;
+    }
+    return `${number(value, language)} ${unit}`;
   };
   return [say('energy_kcal', 'kcal', words[language].energy), say('protein_grams', 'g protein', words[language].protein)];
 }
@@ -43,13 +47,22 @@ const meals = (dated: boolean) => listReadout({
   describe: (row, language) => [row.meal_name, dated ? spokenDay(row.meal_date, language) : undefined, ...nutrients(row, language)],
 });
 
+const danishActivities = new Map([
+  ['Traditional strength training', 'Traditionel styrketræning'], ['Functional strength training', 'Funktionel styrketræning'],
+  ['Running', 'Løb'], ['Walking', 'Gang'], ['Cycling', 'Cykling'], ['Swimming', 'Svømning'], ['Hiking', 'Vandring'],
+  ['Rowing', 'Roning'], ['Core training', 'Coretræning'], ['High intensity interval training', 'Intensiv intervaltræning'],
+  ['Elliptical', 'Crosstrainer'], ['Workout', 'Træning'],
+]);
+const activityName = (name: unknown, language: ReadoutLanguage) =>
+  language === 'da' && typeof name === 'string' ? danishActivities.get(name) ?? name : name;
+
 // Jarvis's own gym log is not in these rows, so the noun says where they come from.
 const workouts = (dated: boolean) => listReadout({
   items: 'items',
   noun: { en: { one: 'Apple Health workout', many: 'Apple Health workouts' }, da: { one: 'træningspas fra Apple Health', many: 'træningspas fra Apple Health' } },
   describe: (row, language) => [
     // Rows carry a code such as `traditional_strength_training`; say the name the Health screen shows.
-    appleName(row as Parameters<typeof appleName>[0]),
+    activityName(appleName(row as Parameters<typeof appleName>[0]), language),
     dated ? spokenDay(row.workout_date, language) : undefined,
     finite(row.duration_seconds) ? `${number(row.duration_seconds / 60, language)} min` : undefined,
   ],
@@ -132,25 +145,38 @@ export const healthQueryReadout: Readout = (result, input, language = 'en') => {
 
 export const nutritionHistoryReadout: Readout = (result, input, language = 'en') => {
   if (!isRecord(result) || !isRecord(input) || input.operation !== 'get_nutrition_history' || input.continuation !== undefined) return undefined;
-  return withPeriod(meals(!isOneDay(result.period)), result, mealRows(result.meals), result.hasMore === true, language);
+  const { period, requestedPeriod, coverage } = result;
+  const morePages = result.hasMore === true;
+  const told = withPeriod(meals(!isOneDay(period)), result, mealRows(result.meals), morePages, language);
+  if (!told) return undefined;
+  // A page can end inside a window, and a complete window need not cover the requested dates.
+  const narrower = isRecord(period) && isRecord(requestedPeriod) &&
+    (period.startDate !== requestedPeriod.startDate || period.endDate !== requestedPeriod.endDate);
+  if (!narrower && (morePages || !isRecord(coverage) || coverage.hasMore !== true)) return told;
+  return language === 'da' ? `${told} Jeg har ikke undersøgt resten af den ønskede periode.`
+    : `${told} I haven't checked the rest of the requested period.`;
 };
 
 const sessions = listReadout({
   items: 'items',
   noun: { en: { one: 'training session', many: 'training sessions' }, da: { one: 'træningspas', many: 'træningspas' } },
   describe: (session, language) => [
-    session.name,
+    activityName(session.name, language),
     spokenDay(session.date, language),
     finite(session.durationMinutes) ? `${number(session.durationMinutes, language)} min` : undefined,
   ],
 });
 
-/** Only this week's sessions: the summary holds much more, so this is told as part of the answer (see `searchEvidence`). */
+/** Only this week's sessions: the summary holds much more, so this is told as part of the answer. */
 export const healthSummaryReadout: Readout = (result, input, language = 'en') => {
   if (!isRecord(result) || !isRecord(input) || input.operation !== 'get_health_summary' || !isRecord(result.thisWeek)) return undefined;
   const { startDate, sessions: items } = result.thisWeek;
   const from = spokenDay(startDate, language);
   const told = Array.isArray(items) ? sessions({ items }, {}, language) : undefined;
   if (!from || !told) return undefined;
-  return `${language === 'da' ? `Denne uge, fra ${from} til i dag:` : `This week, from ${from} to today:`} ${told}`;
+  const { gymSessions, runs } = result.thisWeek;
+  const counts = !finite(gymSessions) || !finite(runs) ? '' : language === 'da'
+    ? ` Til ugemålene tæller ${gymSessions} styrketræningspas og ${runs} ${runs === 1 ? 'løbetur' : 'løbeture'}.`
+    : ` Towards your weekly goals: ${gymSessions} gym ${gymSessions === 1 ? 'session' : 'sessions'} and ${runs} ${runs === 1 ? 'run' : 'runs'}.`;
+  return `${language === 'da' ? `Denne uge, fra ${from} til i dag:` : `This week, from ${from} to today:`} ${told}${counts}`;
 };

@@ -464,18 +464,58 @@ describe('the list readouts the real tools declare', () => {
     expect(factoryTaskReadout({ ...task, state: 'Unknown' }, {}, 'en')).toBeUndefined();
     const project = { name: 'Jarvis' };
     const run = { status: 'completed', conclusion: 'failure', updatedAt: '2026-11-21T10:00:00Z' };
-    expect(deploymentReadout({ project, deployment: run }, {}, 'en')).toBe('The latest deploy of Jarvis failed on Saturday 21 November.');
-    expect(deploymentReadout({ project, deployment: { ...run, status: 'in_progress' } }, {}, 'en')).toBe('The latest deploy of Jarvis has not finished yet.');
+    expect(deploymentReadout({ project, deployment: run }, {}, 'en')).toBe('The latest Deploy workflow for Jarvis failed on Saturday 21 November.');
+    expect(deploymentReadout({ project, deployment: { ...run, status: 'in_progress' } }, {}, 'en')).toBe('The latest Deploy workflow for Jarvis has not finished yet.');
     expect(deploymentReadout({ project, deployment: null }, {}, 'da')).toBe('Jeg fandt ingen deploy-kørsel for Jarvis.');
     const pull = {
       title: 'Add search', state: 'open', merged: false, mergeable: false, body: 'BODY-SECRET',
       checks: { total: 3, failing: 1, pending: 0, names: ['CHECK-SECRET'], truncated: true },
     };
     expect(pullRequestReadout(pull, {}, 'en')).toBe(
-      'The pull request “Add search” is open. 1 of 3 checks are failing. Not every check could be read. It has merge conflicts.',
+      'The pull request “Add search” is open. I saw 3 checks, 1 failing and 0 pending. The checks or workflow list was incomplete, so the overall status is unknown. It has merge conflicts.',
     );
     expect(pullRequestReadout({ ...pull, state: 'closed', merged: true, checks: { total: 3, failing: 0, pending: 0 } }, {}, 'en'))
       .toBe('The pull request “Add search” is merged. All 3 checks are done and none failed.');
     expect(pullRequestReadout({ ...pull, checks: {} }, {}, 'en')).toBeUndefined();
+  });
+
+  it.each(['en', 'da'] as const)('reports only the observed checks and the workflow outcome (%s)', language => {
+    const da = language === 'da';
+    for (const total of [0, 3]) {
+      const result = pullRequestReadout({ state: 'open', title: 'Search', checks: { total, pending: 0, failing: 0, truncated: true } }, {}, language);
+      expect(result).toContain(da ? `Jeg så ${total} checks` : `I saw ${total} checks`);
+      expect(result).toContain(da ? 'samlede status er ukendt' : 'overall status is unknown');
+      expect(result).not.toMatch(/All |Alle |No checks|Ingen checks/u);
+    }
+    const workflow = (conclusion: string | null) => deploymentReadout({
+      project: { name: 'Jarvis' }, deployment: { status: 'completed', conclusion, updatedAt: '2026-11-21T10:00:00Z' },
+    }, {}, language);
+    for (const conclusion of [null, 'new_conclusion']) expect(workflow(conclusion)).toContain(da ? 'ukendt' : 'unknown');
+    expect(workflow('skipped')).toContain(da ? 'sprunget over' : 'skipped');
+    expect(workflow('success')).toContain(da ? 'bekræfter ikke' : 'does not confirm');
+  });
+
+  it.each(['en', 'da'] as const)('keeps lower bounds, page and date coverage, and workout names accurate (%s)', language => {
+    const da = language === 'da';
+    const period = { startDate: '2026-11-21', endDate: '2026-11-21' };
+    const row = { meal_count: 2, protein_grams: 18.6, partial_nutrients: ['protein_grams'] };
+    expect(healthQueryReadout({ source: 'daily.nutrition.days', period, items: [row] }, {}, language))
+      .toContain(da ? 'mindst 18,6 g protein' : 'at least 18.6 g protein');
+    const meals = [{ meal_name: 'Skyr', meal_date: period.startDate }];
+    const history = (items: unknown[], more: boolean, later: boolean) => nutritionHistoryReadout({
+      period, requestedPeriod: later ? { ...period, endDate: '2026-11-30' } : period,
+      meals: items, hasMore: more, coverage: { hasMore: more || later, continuation: 'PRIVATE' },
+    }, { operation: 'get_nutrition_history' }, language);
+    for (const items of [[], meals]) {
+      const first = history(items, false, true);
+      expect(first).toContain(da ? '21. november' : '21 November');
+      expect(first).toContain(da ? 'resten af den ønskede periode' : 'rest of the requested period');
+      expect(first).not.toMatch(/PRIVATE|cut off|afkortet/u);
+    }
+    expect(history(meals, true, false)).toContain(da ? '1 registreret måltid' : 'cut off at 1 logged meal');
+    const workout = (name: string) => healthQueryReadout({ source: 'daily.health.workouts', period, items: [{ workout_type: name }] }, {}, language);
+    expect(workout('traditional_strength_training')).toContain(da ? 'Traditionel styrketræning' : 'Traditional strength training');
+    expect(workout('running')).toContain(da ? 'Løb' : 'Running');
+    expect(workout('custom_sport')).toContain('Custom sport');
   });
 });

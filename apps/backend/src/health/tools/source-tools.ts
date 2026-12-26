@@ -598,7 +598,7 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
           { operation: 'get_health_history', tool: healthHistoryTool }]),
       // The summary holds much more than the week's sessions, so its readout is told as part of an answer, never all of it.
       readout: healthSummaryReadout,
-      searchEvidence: () => true,
+      partialReadout: true,
     },
     {
       ...grouped('health_nutrition_history',

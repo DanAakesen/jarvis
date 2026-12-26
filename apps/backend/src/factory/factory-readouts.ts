@@ -129,6 +129,7 @@ export const factoryTaskReadout: NonNullable<JarvisTool['readout']> = (result, _
 
 const runOutcomes: Words = {
   success: { en: 'succeeded', da: 'lykkedes' },
+  skipped: { en: 'was skipped', da: 'blev sprunget over' },
   failure: { en: 'failed', da: 'fejlede' },
   timed_out: { en: 'failed', da: 'fejlede' },
   startup_failure: { en: 'failed', da: 'fejlede' },
@@ -143,11 +144,15 @@ export const deploymentReadout: NonNullable<JarvisTool['readout']> = (result, _i
   const da = language === 'da';
   if (run === null) return da ? `Jeg fandt ingen deploy-kørsel for ${name}.` : `I found no deploy run for ${name}.`;
   if (!isRecord(run) || typeof run.status !== 'string') return undefined;
-  if (run.status !== 'completed') return da ? `Den seneste deploy af ${name} er ikke færdig endnu.` : `The latest deploy of ${name} has not finished yet.`;
+  const workflow = da ? `Den seneste Deploy-kørsel for ${name}` : `The latest Deploy workflow for ${name}`;
+  if (run.status !== 'completed') return da ? `${workflow} er ikke færdig endnu.` : `${workflow} has not finished yet.`;
   const day = spokenInstantDay(run.updatedAt, language);
-  if (!day) return undefined;
-  const outcome = word(runOutcomes, run.conclusion, language) ?? (da ? 'blev ikke gennemført' : 'did not complete successfully');
-  return da ? `Den seneste deploy af ${name} ${outcome} ${day}.` : `The latest deploy of ${name} ${outcome} on ${day}.`;
+  const outcome = word(runOutcomes, run.conclusion, language);
+  if (!outcome) return da ? `${workflow} er afsluttet med ukendt resultat.` : `${workflow} finished with an unknown result.`;
+  const when = day ? (da ? ` ${day}` : ` on ${day}`) : '';
+  const scope = run.conclusion !== 'success' ? '' : da
+    ? ' Det bekræfter ikke, at backend er opdateret.' : ' This does not confirm that the backend was deployed.';
+  return `${workflow} ${outcome}${when}.${scope}`;
 };
 
 const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -155,11 +160,13 @@ const count = (value: unknown): value is number => typeof value === 'number' && 
 function checksSentence(checks: unknown, da: boolean): string | undefined {
   if (!isRecord(checks) || !count(checks.total) || !count(checks.failing) || !count(checks.pending)) return undefined;
   const { total, failing, pending } = checks;
-  const said = failing > 0 ? (da ? `${failing} af ${total} checks fejler.` : `${failing} of ${total} checks are failing.`)
+  if (checks.truncated === true) return da
+    ? `Jeg så ${total} checks, ${failing} med fejl og ${pending} uafsluttede. Listen over checks eller workflows var ufuldstændig, så den samlede status er ukendt.`
+    : `I saw ${total} checks, ${failing} failing and ${pending} pending. The checks or workflow list was incomplete, so the overall status is unknown.`;
+  return failing > 0 ? (da ? `${failing} af ${total} checks fejler.` : `${failing} of ${total} checks are failing.`)
     : pending > 0 ? (da ? `${pending} af ${total} checks kører stadig.` : `${pending} of ${total} checks are still running.`)
       : total === 0 ? (da ? 'Ingen checks er kørt.' : 'No checks have run.')
         : da ? `Alle ${total} checks er færdige, og ingen fejlede.` : `All ${total} checks are done and none failed.`;
-  return checks.truncated === true ? `${said} ${da ? 'Ikke alle checks kunne læses.' : 'Not every check could be read.'}` : said;
 }
 
 /** Where one pull request stands, by title. Its description and the names of its checks stay out. */
