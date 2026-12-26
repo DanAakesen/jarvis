@@ -203,13 +203,14 @@ struct JarvisSynapseStage: View {
     }
 
     var body: some View {
+        // Each layout is its own view type (#2454): inside one type they made it too large to build on the phone.
         Group {
             if typeSize.isAccessibilitySize || typeSize >= .xxLarge {
-                accessibleStage
+                accessibleStage.jarvisTypeBoundary()
             } else if call == nil && height > SynapseDesign.maximumChatHeight {
-                ScrollView { stage }.frame(height: SynapseDesign.maximumChatHeight)
+                ScrollView { stage.jarvisTypeBoundary() }.frame(height: SynapseDesign.maximumChatHeight)
             } else {
-                stage
+                stage.jarvisTypeBoundary()
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
@@ -229,7 +230,8 @@ struct JarvisSynapseStage: View {
                 ForEach(Array(SynapseSource.allCases.enumerated()), id: \.element) { index, source in
                     let rect = layout.node(index)
                     let away = !cards.isEmpty && !cards.contains(source)
-                    node(source, side: cards.isEmpty, right: index >= 4, limit: cards.isEmpty ? 2 : lines)
+                    JarvisSynapseNode(source: source, turn: turn, side: cards.isEmpty, right: index >= 4,
+                                      limit: cards.isEmpty ? 2 : lines, lineHeight: lineHeight)
                         .frame(width: rect.width, height: rect.height, alignment: .top)
                         .position(x: rect.midX, y: rect.midY)
                         .opacity(away ? 0 : 1)
@@ -237,7 +239,7 @@ struct JarvisSynapseStage: View {
                 }
                 ForEach(Array(actions.enumerated()), id: \.element.id) { index, item in
                     let rect = layout.action(index)
-                    action(item).frame(width: rect.width, height: rect.height)
+                    JarvisSynapseActionTile(item: item).frame(width: rect.width, height: rect.height)
                         .position(x: rect.midX, y: rect.midY)
                 }
                 runLine
@@ -256,9 +258,10 @@ struct JarvisSynapseStage: View {
                 runLine
                 orb(diameter: SynapseDesign.preview)
                 ForEach(turn.sources.isEmpty ? SynapseSource.allCases : turn.sources, id: \.self) { source in
-                    node(source, side: false, right: false, limit: nil)
+                    JarvisSynapseNode(source: source, turn: turn, side: false, right: false, limit: nil,
+                                      lineHeight: lineHeight)
                 }
-                ForEach(actions) { action($0) }
+                ForEach(actions) { JarvisSynapseActionTile(item: $0) }
             }
             .padding(.horizontal, theme.spacing.large)
         }
@@ -307,79 +310,6 @@ struct JarvisSynapseStage: View {
         }
     }
 
-    private func node(_ source: SynapseSource, side: Bool, right: Bool, limit: Int?) -> some View {
-        let use = turn.uses(source)
-        let isRight = side && right
-        let palette = design.palette
-        let shape = RoundedRectangle(cornerRadius: theme.radius.card, style: .continuous)
-        let info = use.details
-        return VStack(alignment: isRight ? .trailing : .leading, spacing: 0) {
-            HStack(spacing: theme.spacing.compact) {
-                if isRight { Spacer(minLength: 0) }
-                if !isRight { icon(source, running: use.current != nil) }
-                Text(source.rawValue).font(JarvisFont.font(size: SynapseDesign.title, weight: .medium))
-                if isRight { icon(source, running: use.current != nil) }
-                if !isRight { Spacer(minLength: 0) }
-                if !side, let duration = use.duration {
-                    Text(seconds(duration)).font(JarvisFont.font(size: SynapseDesign.line)).monospacedDigit()
-                        .foregroundStyle(palette.inkFaint)
-                }
-            }
-            .frame(minHeight: lineHeight + 5)
-            .foregroundStyle(use.steps.isEmpty ? palette.inkFaint : palette.ink)
-            ForEach(Array(info.prefix(limit ?? info.count).enumerated()), id: \.offset) { _, line in
-                Text(verbatim: line)
-                    .font(JarvisFont.font(size: SynapseDesign.line))
-                    .foregroundStyle(use.notes.contains(line) ? palette.caution : palette.inkMuted)
-                    .lineLimit(limit == nil ? nil : 1)
-            }
-        }
-        .lineLimit(limit == nil ? nil : 1)
-        .padding(.horizontal, side ? theme.spacing.compact : theme.spacing.small)
-        .padding(.vertical, side ? 0 : theme.spacing.compact)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isRight ? .topTrailing : .topLeading)
-        .background {
-            if !side {
-                JarvisPanelBackground(shape: shape, showsGlow: false)
-                    .overlay { shape.strokeBorder(use.current == nil ? palette.line : palette.accent, lineWidth: 1) }
-            }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(([source.rawValue] + info).joined(separator: ", "))
-    }
-
-    private func icon(_ source: SynapseSource, running: Bool) -> some View {
-        JarvisIcon(systemName: source.symbol)
-            .font(JarvisFont.font(.bodySmall))
-            .foregroundStyle(running ? design.palette.accentInk : (turn.sources.contains(source) ? design.palette.ink : design.palette.inkFaint))
-    }
-
-    private func action(_ item: SynapseAction) -> some View {
-        let shape = RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous)
-        return JarvisRowButton(identifier: "voice.reach.\(item.id)", action: { item.action?() }) {
-            HStack(spacing: theme.spacing.compact) {
-                JarvisIcon(systemName: item.symbol)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: theme.spacing.compact) {
-                        Text(item.id)
-                        Text(item.status).foregroundStyle(design.palette.inkMuted)
-                    }.fixedSize()
-                    VStack(spacing: 0) {
-                        Text(item.id)
-                        Text(item.status).foregroundStyle(design.palette.inkMuted)
-                    }
-                }
-            }
-            .font(JarvisFont.font(size: SynapseDesign.title, weight: .medium))
-            .foregroundStyle(item.active ? design.palette.accentInk : design.palette.ink)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background { JarvisPanelBackground(shape: shape, showsGlow: false) }
-            .overlay { shape.strokeBorder(item.active ? design.palette.accent : design.palette.line, lineWidth: 1) }
-        }
-        .disabled(item.action == nil)
-        .accessibilityLabel("\(item.id), \(item.status)")
-    }
-
     private func wires(_ layout: SynapseLayout) -> some View {
         let duration = theme.motion.duration(SynapseDesign.flow, reduceMotion: reduceMotion)
         let animate = duration != nil && phase == .active && !paused && !ProcessInfo.processInfo.isLowPowerModeEnabled &&
@@ -424,5 +354,98 @@ struct JarvisSynapseStage: View {
             context.fill(dot, with: .color(used ? (active ? palette.accent : palette.inkFaint) : palette.page))
             context.stroke(dot, with: .color(color), lineWidth: 1)
         }
+    }
+}
+
+/// One source beside the orb, or one row of the large-text list. A named view, so its layout is not part of the
+/// stage's view type (#2454).
+struct JarvisSynapseNode: View {
+    let source: SynapseSource
+    let turn: SynapseTurn
+    let side: Bool
+    let right: Bool
+    let limit: Int?
+    let lineHeight: CGFloat
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
+        let use = turn.uses(source)
+        let isRight = side && right
+        let palette = design.palette
+        let shape = RoundedRectangle(cornerRadius: theme.radius.card, style: .continuous)
+        let info = use.details
+        return VStack(alignment: isRight ? .trailing : .leading, spacing: 0) {
+            HStack(spacing: theme.spacing.compact) {
+                if isRight { Spacer(minLength: 0) }
+                if !isRight { icon(running: use.current != nil) }
+                Text(source.rawValue).font(JarvisFont.font(size: SynapseDesign.title, weight: .medium))
+                if isRight { icon(running: use.current != nil) }
+                if !isRight { Spacer(minLength: 0) }
+                if !side, let duration = use.duration {
+                    Text(seconds(duration)).font(JarvisFont.font(size: SynapseDesign.line)).monospacedDigit()
+                        .foregroundStyle(palette.inkFaint)
+                }
+            }
+            .frame(minHeight: lineHeight + 5)
+            .foregroundStyle(use.steps.isEmpty ? palette.inkFaint : palette.ink)
+            ForEach(Array(info.prefix(limit ?? info.count).enumerated()), id: \.offset) { _, line in
+                Text(verbatim: line)
+                    .font(JarvisFont.font(size: SynapseDesign.line))
+                    .foregroundStyle(use.notes.contains(line) ? palette.caution : palette.inkMuted)
+                    .lineLimit(limit == nil ? nil : 1)
+            }
+        }
+        .lineLimit(limit == nil ? nil : 1)
+        .padding(.horizontal, side ? theme.spacing.compact : theme.spacing.small)
+        .padding(.vertical, side ? 0 : theme.spacing.compact)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isRight ? .topTrailing : .topLeading)
+        .background {
+            if !side {
+                JarvisPanelBackground(shape: shape, showsGlow: false)
+                    .overlay { shape.strokeBorder(use.current == nil ? palette.line : palette.accent, lineWidth: 1) }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(([source.rawValue] + info).joined(separator: ", "))
+    }
+
+    private func icon(running: Bool) -> some View {
+        JarvisIcon(systemName: source.symbol)
+            .font(JarvisFont.font(.bodySmall))
+            .foregroundStyle(running ? design.palette.accentInk : (turn.sources.contains(source) ? design.palette.ink : design.palette.inkFaint))
+    }
+}
+
+/// One reach control under the orb, or one button of the large-text list.
+struct JarvisSynapseActionTile: View {
+    let item: SynapseAction
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous)
+        return JarvisRowButton(identifier: "voice.reach.\(item.id)", action: { item.action?() }) {
+            HStack(spacing: theme.spacing.compact) {
+                JarvisIcon(systemName: item.symbol)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: theme.spacing.compact) {
+                        Text(item.id)
+                        Text(item.status).foregroundStyle(design.palette.inkMuted)
+                    }.fixedSize()
+                    VStack(spacing: 0) {
+                        Text(item.id)
+                        Text(item.status).foregroundStyle(design.palette.inkMuted)
+                    }
+                }
+            }
+            .font(JarvisFont.font(size: SynapseDesign.title, weight: .medium))
+            .foregroundStyle(item.active ? design.palette.accentInk : design.palette.ink)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background { JarvisPanelBackground(shape: shape, showsGlow: false) }
+            .overlay { shape.strokeBorder(item.active ? design.palette.accent : design.palette.line, lineWidth: 1) }
+        }
+        .disabled(item.action == nil)
+        .accessibilityLabel("\(item.id), \(item.status)")
     }
 }
