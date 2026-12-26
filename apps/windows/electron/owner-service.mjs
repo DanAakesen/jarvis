@@ -23,6 +23,7 @@ const tenant = "802efa29-17f2-4a79-8f5f-38f087aed96a";
 const clientId = "36dc1d0c-5c0d-43bc-825d-5a14a610a386";
 const scope = "api://9f751b64-ea0f-484f-bf09-f08276a69e2f/access_as_user";
 import {createHash} from "node:crypto";
+import {validGoalReport,confirmsTargets} from "../shared/goal-reports.mjs";
 import {offlineStore,cachedReads} from "./offline-store.mjs";
 import {mailboxStore} from "./mailbox-blobs.mjs";
 import {readQueue} from "./read-queue.mjs";
@@ -46,7 +47,11 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
   // Six reads at a time: a page that asks for twenty at once is served in turn instead of timing out.
   const reads=readQueue({limit:6});
   const cache=offlineStore(userData,safeStorage,()=>session);
-  let sleepRevision=0;
+  const targets=new Map([
+    ["/health/sleep-target",{kind:"sleep",read:0,write:0}],
+    ["/health/training-targets",{kind:"training",read:0,write:0}],
+    ["/health/nutrition-targets",{kind:"nutrition",read:0,write:0}]
+  ]);
   const mailbox=mailboxStore(userData,safeStorage,()=>session);
   let transition;
   let micUntil=0, cameraUntil=0;
@@ -447,7 +452,9 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
       : operation==="cancelReminder" ? [400,404,409,503] : operation==="saveXAllowance" ? [400,404,409,422,503] : operation==="saveProactive" ? [400,404,409,422,503]
       // Only a 503 that says the linked write failed or a 409 that carries the linked message is an answer; anything else stays the generic failure below.
       : linkedFeedbackOperations.has(operation) ? [409,503] : operation==="runProactive" ? [409,503] : null;
-    const sleepRead=operation==="sleepTarget"?++sleepRevision:undefined;
+    const goal=targets.get(path);
+    const goalWrite=goal&&method==="PATCH";
+    const version=goal&&(goalWrite?++goal.write:++goal.read);
     const remember=method==="GET"&&cachedReads.has(operation)&&!input?.fresh&&!input?.query&&!input?.before&&!(operation==="history"&&input?.limit===1);
     let response;
     try{
@@ -491,10 +498,19 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
       return {url:artifacts.image(bytes,type)};
     }
     const value=response.status===204?null:await response.json();
-    // Do not queue a pre-save GET behind the confirmed goal in the encrypted offline store.
-    if(operation==="saveSleepTarget"&&session?.token===owner.token)sleepRevision++;
-    const currentRead=remember&&(sleepRead===undefined||sleepRead===sleepRevision);
-    if(currentRead||operation==="saveSleepTarget")void cache.save(owner.token,path,value).catch(()=>send("owner:offline-error",null));
+    // A fresh verification bypasses offline fallback, but its validated response is
+    // authoritative for the next offline visit. Fence older reads and out-of-order saves.
+    const saveCopy=()=>cache.save(owner.token,path,value).catch(()=>send("owner:offline-error",null));
+    if(goal){
+      if(session?.token!==owner.token)throw Error("The signed-in account changed.");
+      if(!validGoalReport(goal.kind,value))throw Error("Jarvis returned an incomplete goal report.");
+      if(goalWrite){
+        if(version===goal.write&&confirmsTargets(value,input)){
+          goal.read++;
+          await saveCopy();
+        }
+      }else if(version===goal.read)await saveCopy();
+    }else if(remember)void saveCopy();
     return value;
   });
   // The sealed Backdrop picture is kept only while it is the picture saved to the account. It is deleted when the account no longer

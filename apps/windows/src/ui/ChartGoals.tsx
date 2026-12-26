@@ -119,16 +119,16 @@ function SleepField({account}:{account:string|null}){
     let shared:number|null;
     try{shared=await readSleepGoal(api);}
     catch{throw new Error("Not saved. Jarvis's sleep goal is unavailable right now; try again.");}
-    if(!reads.sleepSaved)return; // The signed-in account changed during the preflight read.
+    if(!reads.goalSaved)return; // The signed-in account changed during the preflight read.
     // A goal set elsewhere in the meantime is replaced only after the owner has read about it and pressed Enter.
     if(sleepGoalConflict(seen.current,shared,value)&&!(enter&&warned.current===shared)){
       warned.current=shared;
-      reads.sleepSaved(shared);
+      reads.goalSaved(shared);
       throw new Error("Jarvis now has "+shared+" h, set elsewhere. Press Enter to replace it.");
     }
     // Already stored, such as an unconfirmed save that did arrive: nothing to send.
-    const {hours,message}=shared===value?{hours:value,message:undefined}:await saveSleepGoal(api,value);
-    if(hours!==undefined)reads.sleepSaved?.(hours);
+    const {hours,message}=shared===value?{hours:value,message:undefined}:await saveSleepGoal(api,value,()=>!!reads.goalSaved);
+    if(hours!==undefined)reads.goalSaved?.(hours);
     if(message)throw new Error(message);
     // The owner service keeps the shared goal encrypted. Never offer it as a different account’s local draft.
     seen.current=hours!;

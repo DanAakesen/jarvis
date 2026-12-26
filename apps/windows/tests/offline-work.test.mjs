@@ -4,6 +4,8 @@ import {registerHooks} from "node:module";
 import {mkdtemp,rm,writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
+import {saveSleepGoal} from "../src/health/health-math.mjs";
+import {saveTargets,targetFields} from "../shared/goal-reports.mjs";
 import {offlineStore} from "../electron/offline-store.mjs";
 import {gymSession,readLifts} from "../src/library/gym-note.ts";
 import {mapLink} from "../shared/map-link.mjs";
@@ -37,7 +39,7 @@ test("Apple links preserve exact selected places and reject other origins",()=>{
   assert.equal(new URL(mapLink("search","coffee","55,12")).searchParams.get("center"),"55,12");
 });
 
-test("a late sleep read cannot overwrite the saved goal used on the next offline visit",async()=>{
+test("verified goals survive late reads and offline visits",async t=>{
   const dir=await mkdtemp(join(tmpdir(),"sleep-goal-"));
   const ipc=globalThis.__sleepIpc={handlers:new Map(),online:true};
   const hook=registerHooks({resolve(name,context,next){
@@ -50,7 +52,8 @@ test("a late sleep read cannot overwrite the saved goal used on the next offline
   try{
     await writeFile(join(dir,"owner-session.dat"),JSON.stringify({name:"fixture",token:"test-owner"}));
     const {registerOwnerService}=await import("../electron/owner-service.mjs");
-    registerOwnerService({owns:()=>true,userData:dir,send(){},artifacts:{clear(){}}});
+    const restart=()=>registerOwnerService({owns:()=>true,userData:dir,send(){},artifacts:{clear(){}}});
+    restart();
     const workspace=(op,input={})=>ipc.handlers.get("owner:workspace")({},op,input);
     const goal=sleepHours=>({targets:{sleepHours}});
     const started=Promise.withResolvers(),old=Promise.withResolvers();
@@ -71,6 +74,64 @@ test("a late sleep read cannot overwrite the saved goal used on the next offline
     await workspace("sleepTarget");
     ipc.online=false;
     assert.deepEqual(await workspace("sleepTarget"),goal(8));
+    await t.test("one lost PATCH reply, verified once, stays saved offline and after restart",async()=>{
+      ipc.online=true;
+      let patches=0,reads=0;
+      const slow=Promise.withResolvers(),started=Promise.withResolvers();
+      globalThis.fetch=async(_,init)=>{
+        if(init.method==="PATCH"){patches++;throw Error("lost receipt");}
+        if(++reads===1){started.resolve();return slow.promise;}
+        return Response.json(goal(9));
+      };
+      const prior=workspace("sleepTarget",{fresh:true});
+      await started.promise;
+      assert.deepEqual(await saveSleepGoal({workspace},9),{hours:9});
+      slow.resolve(Response.json(goal(7)));await prior;
+      assert.deepEqual([patches,reads],[1,2]);
+      ipc.online=false;
+      assert.deepEqual(await workspace("sleepTarget"),goal(9));
+      restart();
+      assert.deepEqual(await workspace("sleepTarget"),goal(9));
+      await assert.rejects(workspace("sleepTarget",{fresh:true}));
+    });
+    await t.test("a stale or malformed readback cannot become the saved copy",async()=>{
+      for(const report of [{...goal(8),stale:true},goal(26),goal("9"),{}]){
+        ipc.online=true;
+        globalThis.fetch=async()=>Response.json(report);
+        await assert.rejects(workspace("sleepTarget",{fresh:true}),/incomplete/);
+        ipc.online=false;
+        assert.deepEqual(await workspace("sleepTarget"),goal(9));
+      }
+    });
+    for(const kind of ["training","nutrition"])await t.test(kind+" preserves acknowledged and verified goals only",async()=>{
+      const keys=targetFields[kind], field=keys[0];
+      const bounds=Object.fromEntries(keys.map(k=>[k,{label:k,min:0,max:3000,unit:"unit"}]));
+      const shared=value=>({targets:Object.fromEntries(keys.map(k=>[k,k===field?value:null])),bounds});
+      const op=kind+"Targets",original=kind==="training"?2:1600;
+      let confirmed=original,patches=0;
+      ipc.online=true;
+      globalThis.fetch=async(_,init)=>{
+        if(init.method==="PATCH"){
+          confirmed=JSON.parse(init.body)[field];
+          if(++patches===2)throw Error("lost receipt");
+        }
+        return Response.json(shared(confirmed));
+      };
+      await workspace(op);
+      for(const changed of [original+1,original+2]){
+        ipc.online=true;
+        assert.deepEqual(await saveTargets({workspace},kind,{[field]:changed},()=>true),shared(changed));
+        ipc.online=false;
+        restart();
+        assert.deepEqual(await workspace(op),shared(changed));
+      }
+      assert.equal(patches,2);
+      ipc.online=true;
+      globalThis.fetch=async()=>Response.json({...shared(original),bounds:{}});
+      await assert.rejects(workspace(op,{fresh:true}),/incomplete/);
+      ipc.online=false;
+      assert.deepEqual(await workspace(op),shared(original+2));
+    });
   }finally{
     globalThis.fetch=realFetch;
     hook.deregister();

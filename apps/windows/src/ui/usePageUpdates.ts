@@ -1,10 +1,10 @@
-import { useEffect } from "react";
+import { useLayoutEffect } from "react";
 import type { PageReads } from "./page-reads";
 
 /** The workspace feed stays open when a page closes. Expire hidden snapshots immediately, then
  * let the mounted readers share one refresh after a burst (a save and its server echo, for example). */
 export function usePageUpdates(reads: PageReads) {
-  useEffect(() => {
+  useLayoutEffect(() => {
     let timer: number | undefined, disconnected = false;
     const health = (event?: Event) => {
       reads.health.invalidate();
@@ -32,11 +32,13 @@ export function usePageUpdates(reads: PageReads) {
     window.addEventListener("jarvis-factory-changed", factory);
     window.addEventListener("jarvis-health-changed", health);
     // A field may close during the save. Deliver its result only while its account is active.
-    reads.sleepSaved = hours => window.dispatchEvent(new CustomEvent("sleep-goal", { detail: hours }));
+    reads.goalSaved = hours => window.dispatchEvent(hours === undefined
+      ? new Event("jarvis-health-changed") : new CustomEvent("sleep-goal", { detail: hours }));
     window.addEventListener("sleep-goal", health);
     return () => {
-      reads.sleepSaved = undefined;
-      reads.health.discard();
+      // Invalidate before the next account can issue requests. In particular, an old
+      // Floor list must not start dependent status checks under the new session.
+      reads.endSession();
       unsubscribe?.();
       clearTimeout(timer);
       window.removeEventListener("online", reconnect);

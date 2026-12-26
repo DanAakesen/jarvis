@@ -1,10 +1,11 @@
+import { saveTargets, targetFields, validGoalReport } from "../../shared/goal-reports.mjs";
 import { Loading } from "../design/Loading";
-import { useCallback,useLayoutEffect,useRef,useState,useSyncExternalStore } from "react";
+import { useCallback,useContext,useLayoutEffect,useRef,useState,useSyncExternalStore } from "react";
 import { ArrowsClockwise, Check, WarningCircle } from "@phosphor-icons/react";
 import { Pane, rangeText, Row, Section } from "../settings/parts";
-import { useWorkspaceRead } from "./useWorkspaceRead";
+import { PageReadContext, useWorkspaceRead } from "./useWorkspaceRead";
 type Target={targets:Record<string,number|null>;bounds:Record<string,{label:string;min:number;max:number;unit:string}>};
-const keys={training:["gymSessionsPerWeek","runSessionsPerWeek","dailySteps"],nutrition:["restingKcal","deficitKcal","proteinGrams"]};
+
 const preview:Record<string,Target>={
   training:{targets:{gymSessionsPerWeek:3,runSessionsPerWeek:null,dailySteps:8000},bounds:{gymSessionsPerWeek:{label:"Gym sessions per week",min:0,max:14,unit:"sessions"},runSessionsPerWeek:{label:"Runs per week",min:0,max:14,unit:"runs"},dailySteps:{label:"Daily steps",min:0,max:100000,unit:"steps"}}},
   nutrition:{targets:{restingKcal:null,deficitKcal:null,proteinGrams:null},bounds:{restingKcal:{label:"Resting energy",min:0,max:10000,unit:"kcal"},deficitKcal:{label:"Energy deficit",min:0,max:5000,unit:"kcal"},proteinGrams:{label:"Daily protein",min:0,max:500,unit:"g"}}}
@@ -13,11 +14,10 @@ type Draft=ReturnType<typeof import("./useAppearance").useAppearance>["drafts"][
 const value=(text:string)=>text===""?null:Number(text);
 
 export function HealthTargets({account,training,draft}:{account:string|null;training:boolean;draft:Draft}){
-  const kind=training?"training":"nutrition",list=keys[kind];
+  const reads=useContext(PageReadContext);
+  const kind=training?"training":"nutrition",list=targetFields[kind];
   const sample=useCallback(()=>preview[kind],[kind]);
-  const validate=useCallback((r:Target)=>!!r?.targets&&!!r.bounds&&list.every(k=>
-    (r.targets[k]===null||Number.isSafeInteger(r.targets[k]))&&
-    Number.isFinite(r.bounds[k]?.min)&&Number.isFinite(r.bounds[k]?.max)),[list]);
+  const validate=useCallback((r:Target)=>validGoalReport(kind,r),[kind]);
   const read=useWorkspaceRead(account,kind+"Targets",{},sample,validate);
   const edits=useSyncExternalStore(draft.subscribe,draft.get);
   const [saved,setSaved]=useState<Target|null>(null),[error,setError]=useState(""),[busy,setBusy]=useState(false);
@@ -43,7 +43,7 @@ export function HealthTargets({account,training,draft}:{account:string|null;trai
     setBusy(true);setError("");
     try{
       const api=window.jarvisWindow;
-      const shared=api?await api.workspace<Target>(kind+"Targets",{}):sample();
+      const shared=api?await api.workspace<Target>(kind+"Targets",{fresh:true}):sample();
       if(!mounted.current||draft.get()!==edits)return;
       if(!validate(shared))throw Error("Could not check the shared targets. Your edits are still here.");
       setSaved(shared);
@@ -51,10 +51,10 @@ export function HealthTargets({account,training,draft}:{account:string|null;trai
       const updates=Object.fromEntries(changed.filter(k=>value(edits[k].text)!==shared.targets[k])
         .map(k=>[k,value(edits[k].text)]));
       if(!Object.keys(updates).length){draft.saved(edits);return;}
-      const result=api?await api.workspace<Target>(training?"saveTrainingTargets":"saveNutritionTargets",updates)
+      const result:Target=api?await saveTargets(api,kind,updates,()=>!!reads.goalSaved)
         :(preview[kind]={...shared,targets:{...shared.targets,...updates}});
       if(!validate(result))throw Error("Could not verify the save. Your edits are still here.");
-      window.dispatchEvent(new Event("jarvis-health-changed"));
+      reads.goalSaved?.();
       setSaved(result);
       const remaining=changed.filter(k=>result.targets[k]!==value(edits[k].text));
       if(draft.get()===edits)draft.set(Object.fromEntries(remaining.map(k=>[k,edits[k]])));

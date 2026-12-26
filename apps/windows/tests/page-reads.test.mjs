@@ -239,3 +239,18 @@ test("only the current settled delivery can fail its Floor row, regardless of co
     assert.equal(status(),3);
   }
 });
+
+test("ending a session retires pending Floor lists before dependent status checks and invalidates clean-up actions",async()=>{
+  const reads=new PageReads("first");
+  const cleanup=reads.key("first","factoryCleanup",'{"project":"a"}');
+  const data=await reads.read(cleanup,async()=>({items:[]}),Boolean);
+  assert.ok(reads.isCurrent(cleanup,data));
+  const revision=reads.factoryRevision, pending=Promise.withResolvers();
+  const lists=reads.read(reads.key("first","factoryTasks","a"),()=>pending.promise,Array.isArray);
+  reads.endSession();
+  pending.resolve(["31","32"]);
+  const ids=await lists;
+  assert.deepEqual(revision===reads.factoryRevision?ids:[],[]);
+  assert.equal(reads.isCurrent(cleanup,data),false);
+  assert.equal(reads.recent(reads.key("first","factoryTasks","a"),Array.isArray),undefined);
+});

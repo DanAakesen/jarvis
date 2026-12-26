@@ -16,8 +16,8 @@ const facts: Record<string, string> = { complete: "Done", current: "Now", blocke
 export const tone = (state: string | null | undefined) => /^(pass|succe|complete|released|verified|merged)/.test(state ?? "") ? "positive" : /^(fail|blocked|cancel|timed|startup|closed)/.test(state ?? "") ? "critical" : "idle";
 
 /** The delivery rail of one task: its stages from queued to merged, what the selected stage says, and the pull request actions. */
-/** onStatus hears the report once it is read, or null when it could not be read. decision says the task waits on Dan. */
-export function FactoryDelivery({ account, id, decision, onStatus }: { account: string | null; id: string; decision?: boolean; onStatus?: (status: Delivery | null) => void }) {
+/** onStatus receives undefined while checking and null on failure. decision says the task waits on Dan. */
+export function FactoryDelivery({ account, id, decision, onStatus }: { account: string | null; id: string; decision?: boolean; onStatus?: (status: Delivery | null | undefined) => void }) {
   const [selected, setSelected] = useState(""), [evidence, setEvidence] = useState<"diff" | "reviews" | "log" | null>(null), [error, setError] = useState(""), [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState<PullAction | null>(null);
   const armed = useRef<PullAction | null>(null);
@@ -30,16 +30,19 @@ export function FactoryDelivery({ account, id, decision, onStatus }: { account: 
   const verified = useSyncExternalStore(reads.subscribeStatus, currentStatus);
   const available = !read.loading && !read.error ? verified : undefined;
   const clear = () => { armed.current = null; setConfirm(null); };
-  const refresh = () => { clear(); read.refresh(); };
+  const actionable = useRef<Delivery | undefined>(undefined);
+  const isCurrent = () => !!available && actionable.current === available && currentStatus() === available;
+  const refresh = () => { actionable.current = undefined; clear(); read.refresh(); };
   useFactoryRefresh(refresh);
   // Even an identical answer after a refresh requires a new confirmation. Disarm callbacks
   // synchronously on dismissal, while loading, and when leaving this task.
   useLayoutEffect(() => {
     clear();
-    return () => { armed.current = null; };
+    actionable.current = available;
+    return () => { actionable.current = undefined; armed.current = null; };
   }, [account, id, available]);
   useEffect(() => {
-    if (!read.loading) onStatus?.(available ?? null);
+    onStatus?.(read.loading ? undefined : available ?? null);
   }, [available, read.loading]);
   const status = verified ?? read.data, stages = status?.flowStages?.length ? status.flowStages : fallbackStages(status?.flowStep ?? "queued");
   const unread = !available;
@@ -49,13 +52,13 @@ export function FactoryDelivery({ account, id, decision, onStatus }: { account: 
   const inspect = active?.id === "pull_request" || active?.id === "checks" || active?.id === "review" || active?.id === "merge_queue";
   const failedRun = pull?.checkRuns.find(c => c.state === "failed" && c.runId)?.runId;
   function ask(kind: PullAction["kind"]) {
-    if (busy || !available || currentStatus() !== available) return;
+    if (busy || !isCurrent()) return;
     const action = pullAction(available, id, kind);
     if (!action) return;
     setError(""); armed.current = action; setConfirm(action);
   }
   async function act(action: PullAction) {
-    if (busy || armed.current !== action || !available || currentStatus() !== available || !canConfirm(action, available, id)) return;
+    if (busy || armed.current !== action || !isCurrent() || !canConfirm(action, available, id)) return;
     clear();
     setBusy(true); setError("");
     try {
@@ -100,12 +103,12 @@ export function FactoryDelivery({ account, id, decision, onStatus }: { account: 
         {error && <p className="jv-fac-note is-bad" role="alert">{error}</p>}
         {pull && inspect && evidence && <FactoryEvidence key={`${id}-${pull.number}-${evidence}-${failedRun ?? ""}`} account={account} id={id} view={evidence} runId={evidence === "log" ? failedRun ?? undefined : undefined} />}
       </div>
-      {(status.issue || status.branch) && <div className="jv-fac-stage" role="group" aria-label="On GitHub">
+      {(status.issue || status.branch || (pull && knownActions(status.githubActions).some(kind => kind.endsWith("pull_request")))) && <div className="jv-fac-stage" role="group" aria-label="On GitHub">
         <div className="jv-row jv-wrap"><strong>On GitHub</strong>
           {status.issue && <span className="jv-sub">Issue #{status.issue.number} {status.issue.state === "closed" ? (status.issue.stateReason === "not_planned" ? "closed as not planned" : "closed") : status.issue.state ?? "state unknown"}</span>}
           {pull && <span className="jv-sub">Pull request #{pull.number} {pull.state ?? "state unknown"}</span>}
           {status.branch && <span className="jv-sub">Branch <code className="jv-mono">{status.branch.name}</code> {status.branch.exists === null ? "state unknown" : status.branch.exists ? "exists" : "deleted"}</span>}</div>
-        <GitHubActions taskId={id} actions={knownActions(status.githubActions)} target={{ issue: status.issue?.number ?? null, pull: pull?.number ?? null, branch: status.branch?.name ?? null }}
+        <GitHubActions taskId={id} evidence={available} isCurrent={isCurrent} actions={knownActions(status.githubActions)} target={{ issue: status.issue?.number ?? null, pull: pull?.number ?? null, branch: status.branch?.name ?? null }}
           onDone={() => { window.dispatchEvent(new Event("jarvis-factory-changed")); }} />
       </div>}
     </>}

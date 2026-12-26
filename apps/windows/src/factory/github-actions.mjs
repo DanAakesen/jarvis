@@ -30,6 +30,15 @@ export function actionLabel(kind, target) {
   return (kind.startsWith("reopen") ? "Reopen " : "Close ") + what;
 }
 
+/** A confirmation belongs to one verified report and the exact operation the owner saw.
+ * @typedef {{taskId:string,kind:GitHubAction,label:string,evidence:object}} Confirmation
+ * @param {Confirmation} ask @param {string} taskId @param {object|undefined} evidence
+ * @param {GitHubAction[]} actions @param {ActionTarget} target */
+export function stillOffered(ask, taskId, evidence, actions, target) {
+  return !!evidence && ask.evidence === evidence && ask.taskId === taskId && actions.includes(ask.kind) &&
+    !!ask.label && ask.label === actionLabel(ask.kind, target);
+}
+
 /** The question asked before the action runs. @param {GitHubAction} kind @param {ActionTarget} target */
 export function actionAsk(kind, target) {
   const what = subject(kind, target);

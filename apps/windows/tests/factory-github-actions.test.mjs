@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { workspaceRequest } from "../electron/workspace-request.mjs";
-import { actionAsk, actionDone, actionLabel, knownActions, validActionResult } from "../src/factory/github-actions.mjs";
+import { actionAsk, actionDone, actionLabel, knownActions, stillOffered, validActionResult } from "../src/factory/github-actions.mjs";
 
 test("a GitHub action on a Factory task is sent only when confirmed and names what it touches", () => {
   assert.deepEqual(workspaceRequest("factoryGithubAction", { id: "42", kind: "delete_branch", confirmed: true }),
@@ -34,4 +34,17 @@ test("several tasks at once: one button and one question that names every target
   const ask = bulkAsk("delete_branch", [{ issue: 1, pull: null, branch: "factory/a" }, { issue: 2, pull: null, branch: "factory/b" }]);
   assert.match(ask, /^Delete 2 branches on GitHub: factory\/a, factory\/b\? This cannot be undone/);
   assert.equal(bulkAsk("close_issue_done", [{ issue: 7, pull: null, branch: null }]), "Close 1 issue as done on GitHub: #7?");
+});
+
+test("a confirmation belongs to an offered action, target, task and verified report",()=>{
+  const evidence={},target={issue:77,pull:12,branch:"factory/test"};
+  for(const kind of ["reopen_issue","close_issue_done","close_issue_not_planned","close_pull_request","reopen_pull_request","delete_branch"]){
+    const ask={kind,evidence,taskId:"31",label:actionLabel(kind,target)};
+    assert.ok(stillOffered(ask,"31",evidence,[kind],target));
+    assert.ok(!stillOffered(ask,"31",undefined,[kind],target),"pending or failed");
+    assert.ok(!stillOffered(ask,"31",{},[kind],target),"replacement evidence");
+    assert.ok(!stillOffered(ask,"32",evidence,[kind],target),"another task");
+    assert.ok(!stillOffered(ask,"31",evidence,[],target),"withdrawn action");
+    assert.ok(!stillOffered(ask,"31",evidence,[kind],{issue:78,pull:13,branch:"factory/other"}));
+  }
 });

@@ -1,6 +1,6 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useContext, useLayoutEffect, useRef, useState } from "react";
 import { Broom, Check } from "@phosphor-icons/react";
-import { useWorkspaceRead } from "../ui/useWorkspaceRead";
+import { PageReadContext, useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { FactoryState, useFactoryRefresh, useTick } from "../chat/FactoryReadStatus";
 import { refreshDim, refreshLine } from "../design/Loading";
 import type { Project } from "../chat/factory-data";
@@ -32,19 +32,30 @@ export function CleanupView({ account, project, tick, onOpen }: { account: strin
   const read = useWorkspaceRead(account, "factoryCleanup", { project: project.id }, sample, valid);
   useFactoryRefresh(read.refresh);
   useTick(tick, read.refresh);
-  const data = read.data;
+  const data = read.data, reads = useContext(PageReadContext);
+  const slot = reads.key(account, "factoryCleanup", JSON.stringify({ project: project.id }));
+  const evidence = read.loading || read.error || data?.stale ? undefined : data;
+  const isCurrent = () => !!evidence && (!window.jarvisWindow || reads.isCurrent(slot, evidence));
   // Several at once: the tasks ticked, one question for all of them, then the same single action run on each in turn.
   const [chosen, setChosen] = useState<string[]>([]), [ask, setAsk] = useState<GitHubAction | null>(null), [busy, setBusy] = useState(false), [result, setResult] = useState<{ text: string; bad: boolean } | null>(null);
   const hold = useRef(false);
+  const armed = useRef<GitHubAction | null>(null);
+  useLayoutEffect(() => {
+    setAsk(null);
+    return () => { armed.current = null; };
+  }, [evidence, chosen]);
   const items = data?.items ?? [], picked = items.filter(item => chosen.includes(item.taskId));
   const offered = (kind: GitHubAction) => picked.filter(item => knownActions(item.githubActions).includes(kind) && actionLabel(kind, targetOf(item)));
   const toggle = (id: string) => { setResult(null); setAsk(null); setChosen(now => now.includes(id) ? now.filter(other => other !== id) : [...now, id]); };
   async function run(kind: GitHubAction) {
-    if (hold.current) return;
+    if (hold.current || !isCurrent() || ask !== kind || armed.current !== kind) return;
+    armed.current = null;
+    const session = reads.sessionRevision;
     hold.current = true; setBusy(true); setResult(null);
     const list = offered(kind), failed: string[] = [];
     let done = 0;
     for (const item of list) {
+      if (session !== reads.sessionRevision) return;
       const name = item.issue ? "#" + item.issue.number : item.title;
       try {
         const answer = window.jarvisWindow ? await window.jarvisWindow.workspace<ActionResult | Refused>("factoryGithubAction", { id: item.taskId, kind, confirmed: true }) : { action: kind, status: "sample", changed: false };
@@ -73,12 +84,12 @@ export function CleanupView({ account, project, tick, onOpen }: { account: strin
           <button type="button" className="jv-check" role="checkbox" aria-checked={picked.length === items.length} aria-label="Select every task" disabled={busy}
             onClick={() => { setResult(null); setAsk(null); setChosen(picked.length === items.length ? [] : items.map(item => item.taskId)); }}><Check size={12} weight="bold" aria-hidden="true" /></button>
           <span className="jv-sub">{picked.length ? picked.length + " selected" : "Select tasks to clean up several at once"}</span><span className="jv-grow" />
-          {bulkKinds.map(kind => { const count = offered(kind).length; return count > 0 && <button type="button" key={kind} className={"jv-btn jv-btn--sm" + (kind === "delete_branch" ? " jv-btn--danger" : "")} disabled={busy || !!ask}
-            onClick={() => { setResult(null); setAsk(kind); }}>{bulkLabel(kind, count)}</button>; })}
+          {bulkKinds.map(kind => { const count = offered(kind).length; return count > 0 && <button type="button" key={kind} className={"jv-btn jv-btn--sm" + (kind === "delete_branch" ? " jv-btn--danger" : "")} disabled={!evidence || busy || !!ask}
+            onClick={() => { if (isCurrent()) { setResult(null); armed.current = kind; setAsk(kind); } }}>{bulkLabel(kind, count)}</button>; })}
         </div>}
-        {ask && <div className="jv-confirm" role="group" aria-label={"Confirm: " + bulkLabel(ask, offered(ask).length)}><p>{bulkAsk(ask, offered(ask).map(targetOf))}</p>
+        {ask && evidence && <div className="jv-confirm" role="group" aria-label={"Confirm: " + bulkLabel(ask, offered(ask).length)}><p>{bulkAsk(ask, offered(ask).map(targetOf))}</p>
           <button type="button" className={"jv-btn jv-btn--sm " + (ask === "delete_branch" ? "jv-btn--danger" : "jv-btn--primary")} disabled={busy} onClick={() => void run(ask)}>{busy ? "Working…" : bulkLabel(ask, offered(ask).length)}</button>
-          <button type="button" className="jv-btn jv-btn--sm" disabled={busy} onClick={() => setAsk(null)}>Go back</button></div>}
+          <button type="button" className="jv-btn jv-btn--sm" disabled={busy} onClick={() => { armed.current = null; setAsk(null); }}>Go back</button></div>}
         {result && <p className={"jv-fac-note" + (result.bad ? " is-bad" : "")} role={result.bad ? "alert" : "status"}>{result.text}</p>}
       </div>}
       {data.items.map(item => <article key={item.taskId} className={"jv-clean__row" + (chosen.includes(item.taskId) ? " is-picked" : "")} aria-label={item.title}>
@@ -88,7 +99,7 @@ export function CleanupView({ account, project, tick, onOpen }: { account: strin
           {item.issueOpen && item.issue && <span className="jv-status jv-status--caution"><i className="jv-led" />Issue #{item.issue.number} open</span>}
           {item.pullRequestOpen && item.pullRequest && <span className="jv-status jv-status--caution"><i className="jv-led" />Pull request #{item.pullRequest.number} open</span>}
           {item.branchExists && item.branch && <span className="jv-status jv-status--caution"><i className="jv-led" />Branch <code className="jv-mono">{item.branch}</code> exists</span>}</div>
-        <GitHubActions taskId={item.taskId} actions={knownActions(item.githubActions)} target={targetOf(item)}
+        <GitHubActions taskId={item.taskId} evidence={evidence} isCurrent={isCurrent} actions={knownActions(item.githubActions)} target={targetOf(item)}
           onDone={() => { window.dispatchEvent(new Event("jarvis-factory-changed")); }} />
       </article>)}
       {!data.items.length && <div className="jv-empty"><Broom aria-hidden="true" /><strong>{data.partial ? "Nothing found in what could be checked" : "Nothing to clean up"}</strong><span>A stopped task shows here while its issue or pull request is open or its branch exists.</span></div>}

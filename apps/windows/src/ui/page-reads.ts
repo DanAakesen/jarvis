@@ -19,6 +19,7 @@ type Entry={started:number;failed?:boolean;data?:unknown;at:number;flight?:Promi
 export class PageReads {
   readonly health: HealthStore;
   factoryRevision=0;
+  sessionRevision=0;
   sequence=0;
   private entries=new Map<string,Entry>();
   private held=new Map<string,unknown>();
@@ -51,6 +52,10 @@ export class PageReads {
     const value=row.data as T;
     return valid(value)?value:undefined;
   }
+  isCurrent(key:string,data:unknown){
+    const row=this.current(key);
+    return !!row&&!row.flight&&Number.isFinite(row.at)&&row.data===data;
+  }
   private statusListeners=new Set<(slot:string)=>void>();
   subscribeStatus=(listener:(slot:string)=>void)=>{
     this.statusListeners.add(listener);
@@ -58,6 +63,12 @@ export class PageReads {
   };
   private notifyStatus(key:string){
     if(key.startsWith("factoryTaskStatus:"))for(const listener of this.statusListeners)listener(key);
+  }
+  endSession(){
+    this.sessionRevision++;
+    this.goalSaved=undefined;
+    this.invalidateFactory();
+    this.health.discard();
   }
   invalidateFactory(){
     this.factoryRevision++;
@@ -67,7 +78,7 @@ export class PageReads {
       this.notifyStatus(key);
     }
   }
-  sleepSaved?: (hours:number|null)=>void;
+  goalSaved?: (sleepHours?:number|null)=>void;
   sleepRevision=0;
   private sleepListeners=new Set<()=>void>();
   subscribeSleep=(listener:()=>void)=>{
