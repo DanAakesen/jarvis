@@ -90,6 +90,7 @@ export async function switchBrainRoute(
     return await write(raw, from, checked.guards) ? { outcome: 'resumed', pin: from } : { outcome: 'conflict' };
   }
 
+  if (!Number.isSafeInteger(from.epoch + 1)) return refused('route_unreadable');
   let identity: string | undefined;
   let guards: Parameters<typeof settingsStore.compareAndWriteInternal>[3] = [];
   if (to === 'direct') {

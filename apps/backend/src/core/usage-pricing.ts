@@ -19,6 +19,8 @@ export const terraRates = { cacheRead: 0.34, cacheWrite: 8.39, input: 6.7, outpu
 export interface InputCache {
   cachedTokens: number;
   cacheWriteTokens?: number;
+  /** A known subtotal for pricing only. Never present it as a complete write count. */
+  partialCacheWriteTokens?: number;
 }
 
 // Responses and Chat Completions report inclusive input. Missing cache information is distinct from zero hits.
@@ -141,7 +143,7 @@ export function foundryTokenCosts(
   let input = inputTokens * rates.input;
   if (rates === terraRates && cache) {
     const reads = validCount(cache.cachedTokens);
-    const writes = validCount(cache.cacheWriteTokens);
+    const writes = validCount(cache.cacheWriteTokens ?? cache.partialCacheWriteTokens);
     if (reads === null || writes === null || reads + writes > inputTokens) return null;
     // Both are subsets of total input. No premium for writes unless the provider reported them.
     input = (inputTokens - reads - writes) * rates.input + reads * terraRates.cacheRead + writes * terraRates.cacheWrite;

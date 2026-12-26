@@ -1159,8 +1159,8 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
                 WHERE owner_object_id = @owner AND urgent_bypass_key = @urgentBypassKey
             ) THEN 1 ELSE 0 END;
             DECLARE @applyUrgentBypass bit = CASE WHEN @isSpaced = 1 AND @urgentBypassKey IS NOT NULL AND @urgentBypassUsed = 0 THEN 1 ELSE 0 END;
-            DECLARE @spent decimal(19,4) = (
-              SELECT ISNULL(SUM(COALESCE(b.actual_dkk, s.estimated_dkk)), 0)
+            DECLARE @spent decimal(19,6) = (
+              SELECT ISNULL(SUM(COALESCE(b.actual_dkk, s.cap_charge_dkk, s.estimated_dkk)), 0)
               FROM dbo.proactive_spend s WITH (UPDLOCK, HOLDLOCK)
               LEFT JOIN dbo.proactive_event_batches b WITH (UPDLOCK, HOLDLOCK)
                 ON b.owner_object_id = s.owner_object_id AND b.id = s.run_id

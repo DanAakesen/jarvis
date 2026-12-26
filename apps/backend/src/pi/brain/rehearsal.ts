@@ -107,14 +107,18 @@ export interface RehearsedWake {
   readonly activationSource: string;
   readonly events: number;
   readonly body: string;
-  /** What the hosted agent did, when the wake was run. */
+  readonly route: 'legacy' | 'direct';
+  /** Actual wake evidence, absent during a preview. */
   readonly run?: {
     readonly ok: boolean;
     readonly outcome: string;
     readonly error?: string | undefined;
     readonly rounds?: number | undefined;
     readonly inputTokens: number;
-    readonly cachedTokens: number;
+    readonly cachedTokens?: number;
+    readonly cacheWriteTokens?: number;
+    readonly capAccountedDkk: number;
+    readonly costStatus: 'verified' | 'unverified';
     readonly outputTokens: number;
     readonly costDkk: number;
     readonly estimated: boolean;
@@ -141,6 +145,7 @@ export interface RehearsalReport {
   /** Counts and codes the brain and the screening logged; never content. */
   readonly notes: readonly string[];
   readonly costDkk: number;
+  readonly capAccountedDkk: number;
 }
 
 const notRun = (runId: string): PiBrainRunResult => ({
@@ -181,16 +186,18 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   const notes: string[] = [];
   const note = (message: string) => (data: LogFields) => { notes.push(describeNote(message, data)); };
   let costDkk = 0;
+  let capAccountedDkk = 0;
   const spend: RehearsalOptions['proactive']['spend'] = {
     monthTotal: (month, view) => options.proactive.spend.monthTotal(month, view),
     monthTotalOfKind: (month, kind) => options.proactive.spend.monthTotalOfKind(month, kind),
     dayTotals: (month, dayStart) => options.proactive.spend.dayTotals(month, dayStart),
     async record(entry) {
       // Only what reached a model is stored, always as rehearsal spend in the current month.
-      if (entry.estimatedDkk <= 0 && entry.inputTokens + entry.outputTokens === 0) return;
+      if ((entry.capAccountedDkk ?? entry.estimatedDkk) <= 0 && entry.inputTokens + entry.outputTokens === 0) return;
       const at = wallClock();
       await options.proactive.spend.record({ ...entry, kind: 'rehearsal', month: monthKey(at), createdAt: at });
       costDkk += entry.estimatedDkk;
+      capAccountedDkk += entry.capAccountedDkk ?? entry.estimatedDkk;
     },
   };
   // Neither run rows nor the worker lease of a synthetic look belong in production.
@@ -216,7 +223,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
     ...(options.brainSelection ? { brainSelection: options.brainSelection } : {}),
     ...(options.activePricingModel ? { activePricingModel: options.activePricingModel } : {}),
     async runBrain(input, signal) {
-      wake = { activationType: input.activationType ?? 'event', activationSource: input.activationSource ?? 'event', body: toRecordedIds(input.body) };
+      wake = { route: input.route ?? 'legacy', activationType: input.activationType ?? 'event', activationSource: input.activationSource ?? 'event', body: toRecordedIds(input.body) };
       result = options.wake ? await options.wake(input, signal) : undefined;
       return result ?? notRun(input.runId);
     },
@@ -332,13 +339,16 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
       ...wake, events: decisions[0]?.events.length ?? 0,
       ...(result ? { run: {
         ok: result.ok, outcome: result.outcome, error: result.error?.code, rounds: result.rounds,
-        inputTokens: result.usage.inputTokens, cachedTokens: result.usage.cachedTokens, outputTokens: result.usage.outputTokens,
+        inputTokens: result.usage.inputTokens, outputTokens: result.usage.outputTokens,
+        ...(result.usage.cacheUnknown || result.usage.estimatedInput ? {} : { cachedTokens: result.usage.cachedTokens }),
+        ...(result.usage.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: result.usage.cacheWriteTokens }),
+        capAccountedDkk: result.capAccountedDkk ?? result.costDkk, costStatus: result.costStatus ?? 'verified',
         costDkk: result.costDkk, estimated: result.estimated, statement: toRecordedIds(result.text),
         calls: log?.calls ?? [], refusalCodes: result.run.refusalCodes ?? [],
       } } : {}),
     } : undefined,
     messages: [...fromWake, ...fromTick, ...fromHeld],
-    costDkk,
+    costDkk, capAccountedDkk,
   };
 }
 
@@ -385,7 +395,9 @@ export function formatRehearsal(report: RehearsalReport, options: { readonly sho
     add(`   ${report.wake.activationType}/${report.wake.activationSource} with ${report.wake.events} events and a ${report.wake.body.length}-character message${options.showWake ? ':' : ' (--show-wake prints it).'}`);
     if (options.showWake) add(report.wake.body.split('\n').map((line) => `   | ${line}`).join('\n'));
     if (run) {
-      add(`   Ran on the hosted agent: ${run.ok ? 'ok' : `failed (${run.error ?? run.outcome})`}, ${run.rounds ?? '?'} rounds, ${run.inputTokens} input tokens (${run.cachedTokens} cached), ${run.outputTokens} output tokens, ${run.costDkk.toFixed(4)} DKK${run.estimated ? ' (estimated)' : ''}.`);
+      const price = run.costStatus === 'unverified' ? 'unverified cost' : run.costDkk.toFixed(6) + ' DKK';
+      const outcome = run.ok ? 'ok' : `failed (${run.error ?? run.outcome})`;
+      add(`   ${report.wake.route} PI wake, ${outcome}, ${run.rounds ?? '?'} rounds, ${run.inputTokens} input tokens (${run.cachedTokens ?? 'unknown'} cached, ${run.cacheWriteTokens ?? 'unknown'} cache writes), ${run.outputTokens} output tokens, ${price}${run.estimated ? ' (estimated)' : ''}, ${run.capAccountedDkk.toFixed(6)} DKK against cap.`);
       if (run.calls.length === 0) add('   No tool calls.');
       for (const call of run.calls) {
         const label = call.handling === 'stubbed' ? 'STUBBED' : call.handling === 'message' ? 'MESSAGE' : 'ran';
@@ -416,7 +428,7 @@ export function formatRehearsal(report: RehearsalReport, options: { readonly sho
       ? '   Push: none'
       : `   Push: ${message.pushTitle ?? ''} / ${message.pushBody ?? '(by the watch\'s own delivery choice)'}`);
   }
-  add(`Cost: ${report.costDkk.toFixed(4)} DKK, stored as spend of kind rehearsal.`);
+  add(`Reported rehearsal spend ${report.costDkk.toFixed(6)} DKK. Total against cap ${report.capAccountedDkk.toFixed(6)} DKK.`);
   add();
   add('Events (oldest first): id | source:kind | production outcome | rehearsal score | rehearsal outcome | summary | content');
   for (const event of report.events) {

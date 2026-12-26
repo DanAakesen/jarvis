@@ -115,6 +115,19 @@ async function homeGenerationScenario() {
     };
   };
 
+  // Unpriced rehearsal has no batch. Its cap reserve survives a retry without becoming reported spend.
+  const rehearsal = await fresh(1);
+  const spend = rehearsal.proactive.spend;
+  const entry = { runId: randomUUID(), month: '2026-11', kind: 'rehearsal' as const, inputTokens: 1000, outputTokens: 100,
+    createdAt: at, estimatedDkk: 0, capAccountedDkk: 0.01005 };
+  await spend.record(entry);
+  await spend.record({ ...entry, capAccountedDkk: 0.6 });
+  expect(await spend.monthTotal('2026-11')).toBeCloseTo(0.01005, 7);
+  expect(await spend.monthTotal('2026-11', 'reported')).toBe(0);
+  expect(await spend.monthTotalOfKind('2026-11', 'rehearsal')).toBe(0);
+  expect((await spend.dayTotals('2026-11', dayStart)).day).toBe(0);
+  expect((await rehearsal.claim(randomUUID(), 0.995)).ok).toBe(false);
+
   // Home holds the cap, then PI is refused; once Home settles below the cap PI is admitted and then holds the cap against Home.
   const sequential = await fresh(1);
   const firstRun = randomUUID();
@@ -1401,6 +1414,7 @@ describe('real SQL Server migration contract', () => {
       await pool.request().batch(proactiveSchema);
       await pool.request().batch(foundationSchema);
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0166_pi_cache_usage.sql', import.meta.url), 'utf8'));
+      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0168_pi_spend_cap.sql', import.meta.url), 'utf8'));
       await pool.request().batch(preferencesSchema);
       await pool.request().batch(eventsSchema);
       await pool.request().batch(schema);

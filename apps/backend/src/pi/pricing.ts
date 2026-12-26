@@ -5,6 +5,7 @@ export interface PiUsage {
   readonly inputTokens: number;
   readonly cachedTokens: number;
   readonly cacheWriteTokens?: number;
+  readonly partialCacheWriteTokens?: number;
   /** Provider returned input usage without a usable hit count. */
   readonly cacheUnknown?: boolean;
   /** Failed in-flight requests retain the existing conservative cap estimate. */

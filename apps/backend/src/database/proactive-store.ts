@@ -249,8 +249,8 @@ export async function readDayTotals(request: sql.Request, owner: string, month: 
     .input('month', sql.Char(7), month)
     .input('dayStart', sql.DateTime2, dayStart)
     .query<{ before_day: number | null; day: number | null; reported: number | null }>(`SELECT
-        SUM(CASE WHEN s.created_at < @dayStart THEN COALESCE(b.actual_dkk, s.estimated_dkk) END) AS before_day,
-        SUM(CASE WHEN s.created_at >= @dayStart AND s.kind IN ('turn', 'scoring') THEN COALESCE(b.actual_dkk, s.estimated_dkk) END) AS day,
+        SUM(CASE WHEN s.created_at < @dayStart THEN COALESCE(b.actual_dkk, s.cap_charge_dkk, s.estimated_dkk) END) AS before_day,
+        SUM(CASE WHEN s.created_at >= @dayStart AND s.kind IN ('turn', 'scoring') THEN COALESCE(b.actual_dkk, s.cap_charge_dkk, s.estimated_dkk) END) AS day,
         SUM(CASE WHEN s.created_at >= @dayStart AND s.kind IN ('turn', 'scoring') THEN s.estimated_dkk END) AS reported
       FROM dbo.proactive_spend s
       LEFT JOIN dbo.proactive_event_batches b ON b.owner_object_id = s.owner_object_id AND b.id = s.run_id
@@ -1034,7 +1034,8 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             .input('inputTokens', sql.Int, input.inputTokens)
             .input('outputTokens', sql.Int, input.outputTokens)
             .input('estimated', sql.Decimal(9, 4), input.estimatedDkk)
-            .input('capCharge', sql.Decimal(9, 4), input.capAccountedDkk ?? input.estimatedDkk)
+            .input('capCharge', sql.Decimal(12, 6), input.capAccountedDkk ?? input.estimatedDkk)
+            .input('capOverride', sql.Decimal(12, 6), input.capAccountedDkk !== input.estimatedDkk ? input.capAccountedDkk ?? null : null)
             .input('createdAt', sql.DateTime2, input.createdAt)
             .input('kind', sql.VarChar(16), input.kind ?? 'turn')
             .input('wake', sql.NVarChar(sql.MAX), input.wake ? JSON.stringify(input.wake) : null)
@@ -1062,9 +1063,9 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
               )
                 INSERT dbo.proactive_spend (
                   id, owner_object_id, run_id, month_key, input_tokens, output_tokens, estimated_dkk, created_at, kind,
-                  cached_tokens, cache_write_tokens, estimated_input
+                  cached_tokens, cache_write_tokens, estimated_input, cap_charge_dkk
                 ) VALUES (@id, @owner, @run, @month, @inputTokens, @outputTokens, @estimated, @createdAt, @kind,
-                  @cached, @cacheWrites, @estimatedInput);
+                  @cached, @cacheWrites, @estimatedInput, @capOverride);
               SELECT id FROM dbo.proactive_event_batches WITH (UPDLOCK, HOLDLOCK)
                 WHERE owner_object_id = @owner AND id = @run;
 
@@ -1088,7 +1089,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             ? `SELECT SUM(estimated_dkk) AS total FROM dbo.proactive_spend
                 WHERE owner_object_id = @owner AND month_key = @month
                   AND NOT (kind = 'home' AND input_tokens = 0 AND output_tokens = 0);`
-            : `SELECT SUM(COALESCE(b.actual_dkk, s.estimated_dkk)) AS total FROM dbo.proactive_spend s
+            : `SELECT SUM(COALESCE(b.actual_dkk, s.cap_charge_dkk, s.estimated_dkk)) AS total FROM dbo.proactive_spend s
                 LEFT JOIN dbo.proactive_event_batches b ON b.owner_object_id = s.owner_object_id AND b.id = s.run_id
                 WHERE s.owner_object_id = @owner AND s.month_key = @month;`);
         return recordset[0]?.total ?? 0;

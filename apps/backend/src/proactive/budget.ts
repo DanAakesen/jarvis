@@ -32,6 +32,15 @@ export function estimateUsageCost(usage: {
   return estimateCost(usage.pricingUnverified ? 'unknown' : usage.model, usage.inputTokens, usage.outputTokens, usage.cache);
 }
 
+// Per-call prices include known cache activity. Totals describe only counters present on every call.
+export function judgmentCache(usage: readonly { readonly cache?: InputCache }[]) {
+  if (!usage.length || usage.some(item => !item.cache)) return {};
+  const cachedTokens = usage.reduce((sum, item) => sum + item.cache!.cachedTokens, 0);
+  const complete = usage.every(item => item.cache!.cacheWriteTokens !== undefined);
+  const writes = usage.reduce((sum, item) => sum + (item.cache!.cacheWriteTokens ?? 0), 0);
+  return { cache: { cachedTokens, ...(complete ? { cacheWriteTokens: writes } : {}) } };
+}
+
 export function budgetState(monthlyLimitDkk: number, estimatedSpendDkk: number): BudgetState {
   if (!Number.isFinite(monthlyLimitDkk) || monthlyLimitDkk < 0 ||
       !Number.isFinite(estimatedSpendDkk) || estimatedSpendDkk < 0) {

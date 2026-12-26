@@ -416,10 +416,11 @@ function createSpendTracker() {
     },
     estimate(): PiUsage | undefined {
       if (!started) return completed;
+      const writes = completed?.cacheWriteTokens ?? completed?.partialCacheWriteTokens;
       return {
         estimatedInput: true,
         ...(completed?.cacheUnknown ? { cacheUnknown: true } : {}),
-        ...(completed?.cacheWriteTokens !== undefined ? { cacheWriteTokens: completed.cacheWriteTokens } : {}),
+        ...(writes ? { partialCacheWriteTokens: writes } : {}),
         inputTokens: (completed?.inputTokens ?? 0) + ESTIMATED_PROMPT_TOKENS, cachedTokens: completed?.cachedTokens ?? 0,
         outputTokens: (completed?.outputTokens ?? 0) + Math.ceil(characters / 3),
       };
@@ -439,12 +440,14 @@ function untouched(error: unknown, phase: StreamPhase, grant: PiTurnGrant | unde
 const monthStart = (now: Date) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
 // Each response.completed ends one request. The gateway's final done already contains this sum.
 export function addResponseUsage(previous: PiUsage | undefined, next: PiUsage): PiUsage {
-  const writes = (previous?.cacheWriteTokens ?? 0) + (next.cacheWriteTokens ?? 0);
+  const writes = (previous?.cacheWriteTokens ?? previous?.partialCacheWriteTokens ?? 0)
+    + (next.cacheWriteTokens ?? next.partialCacheWriteTokens ?? 0);
+  const complete = (!previous || previous.cacheWriteTokens !== undefined) && next.cacheWriteTokens !== undefined;
   return {
     inputTokens: (previous?.inputTokens ?? 0) + next.inputTokens,
     cachedTokens: (previous?.cachedTokens ?? 0) + next.cachedTokens,
     outputTokens: (previous?.outputTokens ?? 0) + next.outputTokens,
-    ...(previous?.cacheWriteTokens !== undefined || next.cacheWriteTokens !== undefined ? { cacheWriteTokens: writes } : {}),
+    ...(complete ? { cacheWriteTokens: writes } : writes ? { partialCacheWriteTokens: writes } : {}),
     ...(previous?.cacheUnknown || next.cacheUnknown ? { cacheUnknown: true } : {}),
     ...(previous?.estimatedInput || next.estimatedInput ? { estimatedInput: true } : {}),
   };
@@ -1455,10 +1458,10 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let next: readonly unknown[] = [{ role: 'user', content: input }];
     let answered = 0;
     const resolved = new Set<string>();
-    let total: PiUsage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
+    let total: PiUsage | undefined;
     type RoundResult = ReturnType<typeof respondRound> extends AsyncGenerator<unknown, infer Result> ? Result : never;
     for (let round = 1; ; round += 1) {
-      if (round > 1 && authorizeContinuation && !await authorizeContinuation({ ...total })) {
+      if (total && authorizeContinuation && !await authorizeContinuation({ ...total })) {
         throw new PiGatewayError('pi_budget_exhausted', 'allowance_used', { detail: 'background_budget_reservation' });
       }
       // A correction rides in the follow-up request, under the turn's own reference, so it keeps the turn's grant and origin. It is
@@ -1627,6 +1630,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         ...(usage.cacheUnknown || usage.estimatedInput ? {} : { cache: {
           cachedTokens: usage.cachedTokens,
           ...(usage.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: usage.cacheWriteTokens }),
+          ...(usage.partialCacheWriteTokens ? { partialCacheWriteTokens: usage.partialCacheWriteTokens } : {}),
         } }),
         eventId,
         ...(!costVerified ? { pricingUnverified: true } : {}),

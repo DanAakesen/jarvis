@@ -187,7 +187,7 @@ import { createInboxStatusRoute } from './inbox/status.js';
 import { createMissedCaptureAudit } from './inbox/audit.js';
 import { NUDGE_STYLE_KEY } from './inbox/ops.js';
 import { createInboxOpsStore } from './database/inbox-ops-store.js';
-import { estimateCost, estimateUsageCost } from './proactive/budget.js';
+import { estimateCost, estimateUsageCost, judgmentCache } from './proactive/budget.js';
 import { dayKey, monthKey } from './proactive/time.js';
 import { effectiveDailyOutreachLimit, proactiveSettingsRevision } from './proactive/preferences.js';
 import { createInboxCapture } from './inbox/capture.js';
@@ -2491,7 +2491,7 @@ try {
           const estimatedDkk = attempted && !usage.length ? reservedDkk :
             usage.reduce((sum, item) => sum + estimateUsageCost(item).estimatedDkk, 0);
           await proactiveStore.spend.record({
-            runId, wake, month: spendMonth, inputTokens: usage.reduce((sum, item) => sum + item.inputTokens, 0),
+            runId, wake, month: spendMonth, ...judgmentCache(usage), inputTokens: usage.reduce((sum, item) => sum + item.inputTokens, 0),
             outputTokens: usage.reduce((sum, item) => sum + item.outputTokens, 0),
             estimatedDkk, createdAt: new Date(),
           }).then(() => slots.reconcile(runId)).catch(() => logger.warn({ reason: 'spend_record_failed' }, 'pi.reflection'));

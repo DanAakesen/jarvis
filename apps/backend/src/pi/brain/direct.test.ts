@@ -167,6 +167,22 @@ describe('the direct background route', () => {
     expect(t.runtime).not.toHaveBeenCalled();
   });
 
+  it.each([[true, 0], [false, 0], [true, 100], [false, 100]] as const)(
+    'keeps a partial write count out of reported totals (known first %s, writes %i)', async (first, writes) => {
+      const known = { cached_tokens: 0, cache_write_tokens: writes };
+      const missing = { cached_tokens: 200 };
+      const usage = (details: object) => ({ usage: { input_tokens: 1000, input_tokens_details: details, output_tokens: 100 } });
+      const t = await setup([
+        () => answered([call('find_tools', { query: 'probe' })], usage(first ? known : missing)),
+        () => answered([say('Quiet.')], usage(first ? missing : known)),
+      ]);
+      const result = await t.wake({ runId: 'mixed-counters' });
+      expect(result.usage.cachedTokens).toBe(200);
+      expect(result.usage.cacheWriteTokens).toBeUndefined();
+      expect(t.usage[0]?.cache?.cacheWriteTokens).toBeUndefined();
+      expect(result.costDkk).toBeCloseTo(0.018828 + writes * 0.00000169, 7);
+    });
+
   it('keeps every door check: a model-written turn, a switched-off source and a lost claim change nothing', async () => {
     const chatTurn = { value: '' };
     const t = await setup([
@@ -949,6 +965,14 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       await t.settingsStore.compareAndWriteInternal(BRAIN_ROUTE_KEY, undefined, '{broken');
       await expect(moveTo(t, 'legacy')).resolves.toEqual({ outcome: 'refused', reason: 'route_unreadable' });
       expect(await t.routeRaw()).toBe('{broken');
+    });
+
+    it('never pauses or mutates a route when the next epoch cannot be represented', async () => {
+      const t = await dormantPath([], { route: { route: 'legacy', epoch: Number.MAX_SAFE_INTEGER } });
+      const write = vi.spyOn(t.settingsStore, 'compareAndWriteInternal');
+      await expect(moveTo(t, 'direct')).resolves.toEqual({ outcome: 'refused', reason: 'route_unreadable' });
+      expect(write).not.toHaveBeenCalled();
+      expect(await t.routeRaw()).toContain(String(Number.MAX_SAFE_INTEGER));
     });
 
     const narrow: ModelCatalogue = { ...catalogue, deployments: [

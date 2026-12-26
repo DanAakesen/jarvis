@@ -140,7 +140,7 @@ export function createInboxNudgeHook(options: {
           try {
             await options.store.spend.record({
               // The shared ledger charges one row per ID. The parent PI wake already has its own row.
-              runId: usage.eventId, month, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
+              runId: usage.eventId, month, ...(usage.cache ? { cache: usage.cache } : {}), inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
               estimatedDkk: cost.estimatedDkk, createdAt: options.now(),
             });
           } catch { log({ outcome: 'spend_not_recorded' }); }

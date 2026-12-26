@@ -118,6 +118,41 @@ describe('PI rehearsal', () => {
     expect(await live.peekDue(at, 10)).toHaveLength(2);
   });
 
+  it('keeps an unpriced direct rehearsal out of reported spend and charges the cap once', async () => {
+    const proactive = createMemoryProactiveStore(owner);
+    const piStore = createMemoryPiStore(() => at);
+    await piStore.writeBrainSwitch(owner, true, at, AbortSignal.timeout(1000));
+    const morning = new Date('2026-11-16T06:00:00Z');
+    const live = createMemoryEventQueueStore();
+    const slots = createPiBackgroundSlotService({ queue: live, proactive, now: () => morning });
+    const recorded = vi.spyOn(proactive.spend, 'record');
+    const report = await rehearse({
+      recorded: [], at: morning, look: true, owner, timeZone: 'Europe/Copenhagen', proactive, piStore, rankingContext: sampleRanking,
+      scorer: createFakeScorer(), policies: createMemoryPriorityPolicyStore(), slotStatus: () => slots.status(),
+      outcomeStats: since => live.outcomeStats(since), wallClock: () => morning,
+      route: { claimable: async () => ({ pin: { route: 'direct', epoch: 5 } }), holds: async () => true },
+      brainSelection: () => ({ model: 'pi-deployment', underlyingModel: 'gpt-6.1-terra', effort: 'low' }),
+      async wake(input) {
+        return {
+          ok: true, text: JSON.stringify({ message: 'Invented check-in' }), outcome: 'ok', estimated: false,
+          usage: { inputTokens: 1000, cachedTokens: 0, cacheUnknown: true, outputTokens: 100 },
+          costDkk: 0, capAccountedDkk: 0.01005, costStatus: 'unverified', firstTextMs: 1, totalMs: 1, toolResults: [],
+          run: { runId: input.runId, sent: [], actions: [], wrote: [], looked: [] },
+        };
+      },
+    });
+    const format = formatRehearsal(report);
+    expect(format).toContain('direct');
+    expect(format).toContain('unverified');
+    expect(format).toContain('unknown cached');
+    expect(format).toContain('0.010050');
+    expect(report.wake?.run?.cachedTokens).toBeUndefined();
+    expect(recorded).toHaveBeenCalledOnce();
+    await proactive.spend.record(recorded.mock.calls[0]![0]);
+    expect(await proactive.spend.monthTotal(monthKey(morning))).toBeCloseTo(0.01005, 7);
+    expect(await proactive.spend.monthTotal(monthKey(morning), 'reported')).toBe(0);
+  });
+
   it.each(['legacy', 'direct'] as const)('rehearses a scheduled %s look without writing a run row, turn or Chat message', async route => {
     const proactive = createMemoryProactiveStore(owner);
     const piStore = createMemoryPiStore(() => at);

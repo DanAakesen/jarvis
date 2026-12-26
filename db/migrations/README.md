@@ -274,3 +274,5 @@ The follow-up [0143_reminder_actions.sql](0143_reminder_actions.sql) extends bot
 `0166_pi_cache_usage.sql` preserves reported cache reads and writes in the proactive spend ledger and marks estimated input. Missing counters stay null. Retain the accounting on route rollback.
 
 `0167_pi_inbox_review_claim.sql` keeps the original scheduled or catch-up trigger and adds a unique claim token. Only that token can recover the same take response or finish the review. A claimed row or an earlier 0165 started row remains uncertain across a restart. Known pre-execution failures release only the same claim and keep its trigger. Three deferrals leave a visible held row. Check route status after drain. Do not retry the callback automatically.
+
+`0168_pi_spend_cap.sql` keeps a separate charge against the shared monthly cap on the spend row. A batch actual takes precedence, followed by this charge and finally the reported estimate. Do not remove the column on route rollback.

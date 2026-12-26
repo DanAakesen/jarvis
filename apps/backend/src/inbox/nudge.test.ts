@@ -390,6 +390,19 @@ describe('inbox nudge hook', () => {
     await expect(hook(context)).resolves.toBe(expected);
   });
 
+  it('forwards actual cache counters on the Inbox judgment', async () => {
+    const { store, spend, context } = proactive();
+    const usage: FoundryModelUsage[] = [];
+    const cache = { cachedTokens: 600, cacheWriteTokens: 100 };
+    const run = async () => {
+      usage.push({ role: 'chat', model: 'gpt-6.1-terra', inputTokens: 1000, outputTokens: 100, cache, eventId: 'u1' });
+      return { status: 'done', nudged: null, rewrites: 0 };
+    };
+    await createInboxNudgeHook({ pass: () => ({ run }) as never, store: store as never,
+      takeUsage: () => usage.splice(0), now: () => now })(context);
+    expect(spend).toMatchObject([{ cache, estimatedDkk: expect.closeTo(0.006403, 7) }]);
+  });
+
   it('counts a judgment another model answered at the highest verified rate', async () => {
     const { store, spend, context } = proactive();
     const usage: FoundryModelUsage[] = [];
