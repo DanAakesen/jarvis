@@ -37,6 +37,7 @@ import { findChatReflexReplay } from './reflex.js';
 import {
   isWindowsActionsBlockedForMessage,
   isWindowsScopeUnboundForMessage,
+  movesOwnerScreen,
   scrollStopCue,
   scrollStopCueForMessage,
   sharedVoiceTab,
@@ -240,6 +241,7 @@ export const coreModule: BackendModule = {
         ...(tool.bodyLimit ? { bodyLimit: tool.bodyLimit } : {}),
         schema: { body: tool.inputSchema },
         preValidation: async (request, reply) => {
+          if (toolCancel.getStore()?.aborted) return reply.code(408).send({ error: 'Turn ended before dispatch' });
           // Fastify otherwise silently removes unknown root properties.
           const error = unexpectedToolArgument(request.body, tool.inputSchema) ??
             (tool.validateInput?.(request.body) === false
@@ -356,7 +358,8 @@ export const coreModule: BackendModule = {
         };
         request.raw.once('aborted', abortOnRequest);
         reply.raw.once('close', abortOnClose);
-        const cancel = toolCancel.getStore();
+        // Only screen controls follow turn cancellation once execution has started.
+        const cancel = movesOwnerScreen(tool) ? toolCancel.getStore() : undefined;
         if (cancel?.aborted) controller.abort();
         else cancel?.addEventListener('abort', abortOnRequest, { once: true });
         const isVoiceTurn = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' && validMessageId;

@@ -124,6 +124,46 @@ const initialize = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo
 const live = () => new AbortController().signal;
 
 describe('PI MCP server', () => {
+  it.each(['read', 'action'] as const)('closes the inner %s request once if the turn expires before its body is read', async effect => {
+    const deadline = new AbortController();
+    const execute = vi.fn(async () => ({ done: true }));
+    const name = 'probe_pending';
+    const { app, registry, tool, recorded } = setup([], {
+      tools: [{ ...probe, name, execution: { defaultEffect: effect }, execute }],
+    });
+    const responses: number[] = [];
+    app.addHook('preParsing', async (request, reply, payload) => {
+      if (request.url === `/tools/${name}`) {
+        reply.raw.on('finish', () => responses.push(reply.statusCode));
+        deadline.abort(new DOMException('Turn expired', 'TimeoutError'));
+      }
+      return payload;
+    });
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: deadline.signal });
+    grant.discovered.add(name);
+    const result = await tool('call_tool', { turn: grant.turn, name, arguments: { text: 'test' } });
+    expect(deadline.signal.aborted).toBe(true);
+    expect(result).toMatchObject({ status: 200, isError: true, body: { outcome: 'error' } });
+    expect(execute).not.toHaveBeenCalled();
+    expect(recorded).toEqual([]);
+    expect(responses).toEqual([408]);
+  });
+
+  it.each([['pc_probe', true], ['probe_pending', false]] as const)(
+    'keeps in-flight turn cancellation scoped to screen controls (%s)', async (name, cancelled) => {
+      const deadline = new AbortController();
+      const execute = vi.fn<JarvisTool['execute']>(async (_input, _request, signal) => {
+        deadline.abort();
+        return { cancelled: signal.aborted };
+      });
+      const { registry, tool } = setup([], { tools: [{ ...probe, name, execution: { defaultEffect: 'read' }, execute }] });
+      const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: deadline.signal });
+      grant.discovered.add(name);
+      const result = await tool('call_tool', { turn: grant.turn, name, arguments: { text: 'test' } });
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(result.body).toMatchObject({ outcome: 'ok', result: { cancelled } });
+    });
+
   it('discovers the SQL PI note reader in interactive turns and wakes', async () => {
     const area = { list: async () => [], read: async () => null };
     const { registry, tool } = setup([], {
