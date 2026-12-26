@@ -37,7 +37,7 @@ import { registerNowRoutes } from '../core/now.js';
 import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
 import type { ReflexClassifier } from '../core/reflex.js';
 import { registerWindowsBrowserReceipt, type WindowsBrowserFrame } from '../core/windows-browser.js';
-import { isWindowsScopeUnboundForMessage, toolCancel, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { windowsOriginForMessage, isWindowsScopeUnboundForMessage, toolCancel, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { createLogger } from '../logging.js';
 import { PiGatewayError } from '../pi/errors.js';
 import type { BriefingTurn } from '../home/briefing.js';
@@ -6670,6 +6670,60 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       },
     };
   };
+
+  it.each(['typed', 'spoken', 'changed during speech', 'wrong account'])('Live selected Mail pins the verified item, then expires it on clear (%s)', async mode => {
+    const { device, windows, provider, service, sessionId } = await startTrialCall({
+      scope: 'windows', windowsApp: { commands: [] },
+      beforeDial: app => { app.mailService = { google: {} as never }; },
+    });
+    expect(device.of('jarvis.live.entry')[0]).toMatchObject({ windowsMail: true });
+    const selection = { accountId: 'account', threadId: 'thread', messageId: 'message', revision: 'r1' };
+    const update = async (revision: number, mailSelection: typeof selection | null, count: number) => {
+      device.sendRaw(JSON.stringify({
+        type: 'jarvis.live.windows.context', revision, windowsOrigin: windows!.context.windowsOrigin, mailSelection,
+      }));
+      const frames = () => device.of('jarvis.live.windows.context.result');
+      await device.waitFor(() => frames().length === count, 'Mail update');
+      return frames().at(-1)?.applied;
+    };
+    expect(await update(2, selection, 1)).toBe(true);
+    expect(await update(1, null, 2)).toBe(false);
+    if (mode === 'wrong account') {
+      device.sendRaw(JSON.stringify({
+        type: TYPED, clientMessageId: typedId(1), text: 'Read this email.', mailSelection: { ...selection, accountId: 'other' },
+      }));
+      await device.waitFor(() => device.closedWith() !== undefined, 'refusal');
+      expect(device.closedWith()?.code).toBe(1008);
+      expect(provider.runs).toHaveLength(0);
+      return;
+    }
+    if (mode === 'typed') {
+      device.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: 'Read this email.', mailSelection: selection }));
+    } else {
+      const live = speaker(service, sessionId);
+      live.dan('Read this email.', 1000);
+      live.handoff(1, 2000);
+      if (mode === 'changed during speech') {
+        await quiet(200);
+        expect(await update(3, { ...selection, revision: 'r2' }, 3)).toBe(true);
+        live.toolCall(1);
+        await until(() => JSON.stringify(service.received(sessionId)).includes('selected email changed'), 'stale Mail refusal');
+        expect(provider.runs).toHaveLength(0);
+        return;
+      }
+      live.toolCall(1);
+    }
+    await until(() => provider.runs.length === 1, 'Mail question at PI');
+    const run = provider.runs[0]!;
+    const mail = windowsOriginForMessage(ownerId, run.messageId)?.mail;
+    expect(mail?.selection).toEqual(selection);
+    expect(mail?.active()).toBe(true);
+    expect(await update(3, null, 3)).toBe(true);
+    expect(mail?.active()).toBe(false);
+    expect(await update(4, selection, 4)).toBe(true);
+    expect(mail?.active()).toBe(false);
+    run.finish('Done.');
+  });
 
   it.each(['End', 'hangup'])('keeps the sentence Dan is still saying as one message when %s comes after a quiet spell', async how => {
     const { service, store, device, sessionId, clock } = await startTrialCall();

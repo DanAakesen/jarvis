@@ -7,6 +7,7 @@ import type { VisualContext } from '../core/visual-context.js';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
 import type { StopMotion } from '../core/work-context.js';
 import type { LiveTypedVisualTurn } from './live-typed-visual.js';
+import type { MailSnapshot } from '../google/mail-selection.js';
 import type { LiveTypedSend } from './live-spoken-words.js';
 import { hasMixedReceipt, lookupEnd, type LiveAnswerHold, type LiveContextOutcome, type LiveLifecycleEvent, type LiveTransport } from './live-webrtc.js';
 import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolRun, type VoiceToolSettlement } from './tool-contract.js';
@@ -70,8 +71,7 @@ import { whenAborted } from './tool-policy.js';
  *     second argument (a receipt: the epoch its turn was accepted in; ready: the new epoch). The epoch alone is not enough: it counts
  *     per transport, so two calls of one Jarvis session both have an epoch 1, and the grant tells them apart. A device host stamps what
  *     it receives with the binding its socket was opened under and drops what another call's binding owns (iPhone c41045da2, 55194c686).
- *  T10 `windowsOrigin`, `windowsTabGrant` and `mailSelection` are on the frame that binds the call only (Windows 04b44a9ce). This
- *     module does not know which frame that is; `bindContext` is the host's and a refusal closes the socket.
+ *  T10 The host verifies Windows context, including a press naming an already bound Mail selection. A refusal closes the socket.
  *  T11 A typed turn answered through the existing Jarvis turn is `ask_jarvis` with `typed: true` on the transport's one ask lane (W14),
  *     text only: the frame's Windows origin and Mail selection are bound by the host's `bindContext` and are never forwarded. The
  *     turn's Windows origin is the one the host verified for the call (`createLiveTypedWorkspace`).
@@ -1140,6 +1140,7 @@ export function answeredFromTransport(options: {
 export const typedCallId = (messageId: string): string => `typed_${messageId}`;
 
 interface TypedSend {
+  readonly mail?: MailSnapshot;
   /** Absent without a verified Windows origin: the turn then only has to be cancellable. */
   readonly origin?: WindowsTurnOrigin;
   readonly expectedMotion?: StopMotion | null;
@@ -1172,6 +1173,7 @@ export function createLiveTypedWorkspace(options: {
   readonly signal: AbortSignal;
   /** The origin a spoken ask of this call would carry now. */
   readonly origin: () => WindowsTurnOrigin | undefined;
+  readonly mail?: () => MailSnapshot | undefined;
   readonly isRevoked: (grant: string) => boolean;
   /** Whether this grant and epoch are still the live call. */
   readonly isCurrent: (grantId: string, epoch: number) => boolean;
@@ -1231,11 +1233,13 @@ export function createLiveTypedWorkspace(options: {
   };
 
   // What the turn is dispatched with, decided when its lookup runs; `null` when it is not dispatched at all.
-  const bind = (run: VoiceToolRun): VoiceToolRun | null | Promise<VoiceToolRun | null> => {
-    const send = run.request.typed ? sends.get(run.request.turnId) : undefined;
-    if (!send) return run;
+  const bind = (incoming: VoiceToolRun): VoiceToolRun | null | Promise<VoiceToolRun | null> => {
+    const send = incoming.request.typed ? sends.get(incoming.request.turnId) : undefined;
+    if (!send) return incoming;
     const bound = (): VoiceToolRun | null => {
       if (send.cancelled) return null;
+      // Keep even an expired snapshot on this request so it cannot become an unscoped lookup.
+      const run = send.mail ? { ...incoming, request: { ...incoming.request, mail: send.mail } } : incoming;
       const { origin, expectedMotion, call } = send;
       if (!origin) return run;
       const held = () => inCall(send) && !shareEnded(send);
@@ -1248,9 +1252,9 @@ export function createLiveTypedWorkspace(options: {
       return { ...seen, request: { ...seen.request, windowsOrigin, ...(expectedMotion !== undefined ? { expectedMotion } : {}) } };
     };
     if (!send.decision) return bound();
-    const aborting = whenAborted(run.signal);
+    const aborting = whenAborted(incoming.signal);
     return Promise.race([send.decision, aborting.aborted]).finally(aborting.stop)
-      .then(() => (run.signal.aborted || send.reply !== undefined ? null : bound()));
+      .then(() => (incoming.signal.aborted || send.reply !== undefined ? null : bound()));
   };
 
   return {
@@ -1259,7 +1263,8 @@ export function createLiveTypedWorkspace(options: {
       if (turn.joins !== undefined) return inner(turn);
       const origin = options.origin();
       const expectedMotion = origin && options.request ? scrollMotionAtCue(options.request, origin) : undefined;
-      sends.set(turn.clientMessageId, { ...(origin ? { origin } : {}), ...(expectedMotion !== undefined ? { expectedMotion } : {}) });
+      const mail = options.mail?.();
+      sends.set(turn.clientMessageId, { ...(mail ? { mail } : {}), ...(origin ? { origin } : {}), ...(expectedMotion !== undefined ? { expectedMotion } : {}) });
       return inner(turn);
     },
     answered: inner => ({

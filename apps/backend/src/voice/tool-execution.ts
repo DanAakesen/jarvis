@@ -623,6 +623,9 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // so every Windows action is refused as it is when access ends during the run.
       const windowsOrigin = dispatchOrigin?.held?.() === false ? undefined : dispatchOrigin;
       const visualContext = run.resolveVisual ? typedVisual : dispatchOrigin ? windowsOrigin && windowsCapture : iphoneCapture?.context;
+      if (request.mail && (!windowsOrigin || !request.mail.active())) {
+        return output({ ok: false, status: 'refused', message: 'The selected email changed. Select it again.' });
+      }
       const screenNote = windowsOrigin ? app.workspaceCommands.windowsScreen(windowsOrigin) : undefined;
       const turnOrigin = voiceTurnOrigin(host, { windowsOrigin: dispatchOrigin, carPlay: request.carPlay });
       // The last synchronous look before the handoff: Dan may have stopped sharing while the awaits above ran.

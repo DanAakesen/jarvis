@@ -15,6 +15,7 @@ import {
   type VoicePressContext,
 } from '../core/voice-press.js';
 import { linkWindowsStopsToLive } from '../core/windows-live-effect.js';
+import type { MailSnapshot } from '../google/mail-selection.js';
 import { isWindowsClientId, isWindowsOriginInput, withVoiceTab, type WindowsOriginInput, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import type { RequestPin, RequestView, WorkContext } from '../core/work-context.js';
 import type { HomeBriefingService } from '../home/briefing.js';
@@ -202,7 +203,7 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * the same context or say nothing, never change or add one. The bound origin reaches the join owner as `bindContext.windowsOrigin()`
  * (the trial puts it on Dan's spoken words, where `resolveOwnerWords` stamps the call's name on it); a grant that has been revoked since
  * is left off it, and the grant is revoked when the call ends however it ends, as a Realtime connection's close does. The iPhone origin
- * needs no frame: the shared executor derives it server-side. Not carried, so unproven rather than assumed: the Mail selection, screenshots,
+ * needs no frame: the shared executor derives it server-side. Mail arrives separately on revisioned Windows updates. Unproven: screenshots,
  * UI navigation and draft context. A typed press gets the same verified origin, read at Send and dropped whole if the share is revoked or the epoch is
  * replaced before its turn runs (`createLiveTypedWorkspace`). Its motions are named `typed_<messageId>` in the epoch it was sent
  * on, so a device receipt joins its lookup and Dan's Live Stop reaches them; the Windows app is sent no frame to confirm, as it
@@ -337,6 +338,7 @@ export interface LiveEntryBindContext {
    * it was at an earlier moment, such as when Dan's words began. The shared tab's grant is on it only on that very tab and is dropped once
    * revoked. Undefined for a call that named none, so a request is then `windowsScopeUnbound`. A typed turn gets it from the host at Send, never from its frame.
    */
+  readonly mail?: () => MailSnapshot | undefined;
   readonly windowsOrigin?: (at?: WindowsTurnOrigin) => WindowsTurnOrigin | undefined;
   /** Whether Dan is sharing this source right now (camera or screen), read from the transport's own record and never from a frame. False before the transport exists. */
   readonly sharing: (source: LiveShareSource) => boolean;
@@ -712,6 +714,30 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // Where the latest context update says Dan is; its origin is undefined when that update did not verify.
     let here: { readonly origin: WindowsTurnOrigin | undefined } | undefined;
     let contextRevision = 0;
+    const windowsMail = scope === 'windows' && !!options.windowsOrigin && !!connection.request?.server.mailService;
+    let mail: MailSnapshot | undefined;
+    // A later epoch can take a new turn on this socket, but cannot renew the old turn's access.
+    const mailForTurn = (): MailSnapshot | undefined => {
+      const current = mail;
+      if (!current) return undefined;
+      const epoch = transport?.snapshot().epoch;
+      return {
+        selection: current.selection,
+        active: () => {
+          const view = transport?.snapshot();
+          return !!view && !view.revoked && view.epoch === epoch &&
+            (view.phase === 'live' || view.phase === 'degraded') && current.active();
+        },
+      };
+    };
+    // A typed press can name the current selection, never install or replace it.
+    const bindsMail = (value: unknown) => {
+      const parsed = mailSelectionSchema.safeParse(value);
+      const selected = mail?.selection;
+      return parsed.success && selected && mail?.active() &&
+        parsed.data.accountId === selected.accountId && parsed.data.threadId === selected.threadId &&
+        parsed.data.messageId === selected.messageId && parsed.data.revision === selected.revision;
+    };
     // The shared-tab grants the host verified for this entry's offers (one, or more when an offer was refused after it checked out), kept
     // only so `unshare` can end them. Never a client's word and never sent back.
     const sharedTabs = new Set<string>();
@@ -1251,6 +1277,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           anchorRequest,
           request: connection.request,
           windowsOrigin: windowsOriginNow,
+          mail: mailForTurn,
           sharing: source => transport?.snapshot().sharing.includes(source) ?? false,
           ...(named ? { homeBriefing: { ref: named.briefing.ref, port: named.port, report: reportBriefing } } : {}),
         });
@@ -1334,6 +1361,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           ownerId: ownerObjectId,
           signal: abort.signal,
           origin: windowsOriginNow,
+          mail: mailForTurn,
           isRevoked: grant => options.windowsOrigin?.isRevoked(grant) === true,
           isCurrent: (grantId, epoch) => answeredTurn.grantId() === grantId && answeredTurn.epoch() === epoch,
           named: (origin, { grantId, epoch, messageId }) =>
@@ -1456,7 +1484,9 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           },
           close: (code, reason) => { finish('typed', { code, reason }); },
           onSent: epoch => typedMessageSent?.(epoch),
-          bindContext: options.bindContext ?? refuseWindowsContext,
+          bindContext: options.bindContext ?? (context =>
+            context.windowsOrigin === undefined && context.windowsTabGrant === undefined && bindsMail(context.mailSelection)
+              ? undefined : refuseWindowsContext()),
           ...(typedMode === 'answered' ? { answered: typedWorkspace.answered(answered) } : {}),
           // What happened to a stored answer's reply-aloud append, and what the provider's transcript showed after it: fixed words and the
           // epoch only, never the text. It records and changes nothing, so a missing row means nothing was observed.
@@ -1639,7 +1669,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         const view = id === undefined ? undefined : acceptRequest();
         accepting = id !== undefined && view !== undefined ? { id, view } : undefined;
         try {
-          typed.receive(frame);
+          // Keep the verified selection in the press identity even for a normal composer Send.
+          typed.receive(mail && frame.mailSelection === undefined ? { ...frame, mailSelection: mail.selection } : frame);
         } finally {
           accepting = undefined;
         }
@@ -1685,8 +1716,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // Dan moved to another surface or tab. The place is verified as the first offer's was, and must be in the same app runtime; one that is
     // not leaves the call with no origin rather than the old one.
     const moveContext = (frame: Readonly<Record<string, unknown>>) => {
-      const { revision, windowsOrigin: input } = frame;
-      if (scope !== 'windows' || !options.windowsOrigin || !hasOnlyKeys(frame, ['type', 'revision', 'windowsOrigin']) ||
+      const { revision, windowsOrigin: input, mailSelection } = frame;
+      const selection = mailSelection == null ? undefined : mailSelectionSchema.safeParse(mailSelection);
+      if (scope !== 'windows' || !options.windowsOrigin || !hasOnlyKeys(frame, ['type', 'revision', 'windowsOrigin', 'mailSelection']) ||
+        (mailSelection !== undefined && (!windowsMail || briefing !== undefined || selection?.success === false)) ||
         typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1 || !isWindowsOriginInput(input)) {
         finish('invalid');
         return;
@@ -1702,6 +1735,19 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           moved = undefined;
         }
         applied = moved !== undefined && moved.clientId === bound.clientId && moved.ownerId.toLowerCase() === ownerKey;
+        mail = undefined;
+        if (applied && selection?.success) {
+          const snapshot: MailSnapshot = {
+            selection: selection.data,
+            active: () => mail === snapshot && !finished &&
+              !!connection.request?.server.workspaceCommands.resolveWindowsContextUpdate(bound, input),
+          };
+          mail = snapshot;
+          if (!snapshot.active()) {
+            mail = undefined;
+            applied = false;
+          }
+        }
         here = { origin: applied ? moved : undefined };
         log.info({ scope, outcome: applied ? 'moved' : 'unverified' }, 'voice.live_entry.windows_context');
       }
@@ -1764,7 +1810,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       experimental: true,
       scope,
       maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS,
-      ...(scope === 'windows' && options.windowsOrigin ? { windowsContext: true, windowsUnshare: true, windowsContextUpdates: true } : {}),
+      ...(scope === 'windows' && options.windowsOrigin ? { windowsContext: true, windowsUnshare: true, windowsContextUpdates: true, ...(windowsMail ? { windowsMail: true } : {}) } : {}),
       ...(options.homeBriefing?.() ? { homeBriefingVersion: 1 } : {}),
       shares: ['camera', 'screen'],
       reserveVideo: true,

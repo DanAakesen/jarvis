@@ -59,9 +59,8 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  *    here. The iPhone's origin needs no frame: the executor derives it on the server (`phoneVoiceOrigin`).
  *    The one exception is a typed Send that names the picture Dan's client uploaded at that moment (`input_text.visual`,
  *    `live-typed-visual.ts`): it is captioned once, for that message only, when the host has `vision`. Speech still gets no picture.
- *  - A Mail selection on any request: it needs a revisioned update frame that does not exist yet. It stays absent; a request that
- *    needs it is marked unbound, never guessed.
  *
+ * A Windows Mail selection comes from the revisioned call context. Capture it with the first speech cue, never at dispatch.
  * What IS carried from the first offer: a Windows origin on a SPOKEN request is the one the offer named and the host verified
  * (`LiveEntryBindContext.windowsOrigin`), re-read per request so a revoked shared-tab grant is gone. A TYPED request gets the same
  * origin from the host (`createLiveTypedWorkspace`), with the `liveWork` name `typed_<messageId>`. A call whose offer named none gets
@@ -338,7 +337,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   };
   const makeCues = (epoch: number) => createLiveSpeechCues(wordsIn(epoch), () => {
     const origin = context.windowsOrigin?.();
-    return { origin, motion: origin ? scrollMotionAtCue(request, origin) : undefined };
+    return { origin, mail: context.mail?.(), motion: origin ? scrollMotionAtCue(request, origin) : undefined };
   });
   const cues = new Map<number, ReturnType<typeof makeCues>>();
   const cuesIn = (epoch: number) => {
@@ -578,6 +577,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
           turnId, text: words.text, messageId: words.messageId, sessionId: context.grant.jarvisSessionId, carPlay: false, typed: false,
           wholeWords: () => wordsIn(call.epoch).readOn(delegationId),
           ...(windowsOrigin ? { windowsOrigin } : {}),
+          ...(cue?.mail ? { mail: cue.mail } : {}),
           ...(expectedMotion !== undefined ? { expectedMotion } : {}),
         },
       };
