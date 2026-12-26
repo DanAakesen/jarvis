@@ -6,7 +6,7 @@
 
 [Project priorities](p0.md) guide delivery. Current work includes [Windows vision-first control](https://github.com/DanAakesen/jarvis/pull/2819), [PI migration](https://github.com/DanAakesen/jarvis/issues/2821), [proactive outreach](https://github.com/DanAakesen/jarvis/issues/2182), [Synapse Chat](https://github.com/DanAakesen/jarvis/issues/2822) and [daily tool parity](https://github.com/DanAakesen/jarvis/issues/2661) across Chat and Voice.
 
-**Synapse Chat.** The [backend for sources and timing](https://github.com/DanAakesen/jarvis/pull/2859) merged at b6e010669. On Windows and iPhone, compare a result in Chat or Voice with the same result after reopening History. Missing titles must leave the original outcome visible without repeating the action.
+**Synapse Chat.** [Deploy 1291](https://github.com/DanAakesen/jarvis/actions/runs/52013364620) shipped the [backend for sources and timing](https://github.com/DanAakesen/jarvis/pull/2859) at b6e010669. Healthy revision 0001107 served the matching image at 100% traffic. On Windows and iPhone, compare a result in Chat or Voice with the same result after reopening History. Missing titles must leave the original outcome visible without repeating the action.
 
 **Factory.** The [board sync](https://github.com/DanAakesen/jarvis/pull/2857) now keeps explicitly active issues in progress on the board and in this plan even when no worker is assigned.
 
