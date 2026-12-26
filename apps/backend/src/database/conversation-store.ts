@@ -760,7 +760,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           .input('dayStart', sql.DateTime2, input.dayStart)
           .input('sessionId', sql.BigInt, BigInt(input.sessionId))
           .input('readLimit', sql.Bit, input.dailyLimitFromSettings === true)
-          .input('toldSince', sql.DateTime2, input.toldCheck?.since ?? null);
+          .input('checkDelivery', sql.Bit, !!input.toldCheck);
         const existing = await activeRequest.query<MessageRow>(`DECLARE @lockResult int;
           DECLARE @resource nvarchar(255) =
             CONCAT(N'jarvis.pi.message:', LOWER(CONVERT(nvarchar(36), @owner)));
@@ -789,9 +789,9 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           SELECT daily_outreach_limit FROM dbo.proactive_settings WITH (UPDLOCK, HOLDLOCK)
           WHERE owner_object_id = @owner AND @readLimit = 1;
 
-          SELECT TOP (200) CONVERT(varchar(20), message_id) AS message_id, run_id, message_text, evidence_json
+          SELECT CONVERT(varchar(20), message_id) AS message_id, run_id, message_text, evidence_json
           FROM dbo.pi_message
-          WHERE owner_object_id = @owner AND @toldSince IS NOT NULL AND at >= @toldSince
+          WHERE owner_object_id = @owner AND @checkDelivery = 1 AND text_hash = @hash
             AND action_receipt = 0 AND message_text IS NOT NULL
           ORDER BY at DESC, message_id DESC;`);
         const existingRecord = existing.recordsets[0] as MessageRow[] | undefined;
@@ -817,16 +817,16 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           await transaction.commit();
           return { status: 'session_missing', message: null };
         }
-        if ((counts?.duplicate_today ?? 0) === 1) {
-          input.signal?.throwIfAborted();
-          await transaction.commit();
-          return { status: 'duplicate', message: null };
-        }
         const earlier = input.toldCheck?.covers(((existing.recordsets[4] ?? []) as unknown as ToldRow[]).map(toldFromRow));
         if (earlier) {
           input.signal?.throwIfAborted();
           await transaction.commit();
           return { status: 'already_told', message: null, earlier };
+        }
+        if ((counts?.duplicate_today ?? 0) === 1) {
+          input.signal?.throwIfAborted();
+          await transaction.commit();
+          return { status: 'duplicate', message: null };
         }
         if (!input.actionReceipt && Number(counts?.sent_today ?? 0) >= effectiveMax) {
           input.signal?.throwIfAborted();

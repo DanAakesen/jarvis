@@ -1,4 +1,5 @@
 import sql from 'mssql';
+import { fencePiCommit } from './pi-worker.js';
 
 /**
  * `confirmed`: the tool's own result showed the change. `reported`: a remote server said it succeeded and Jarvis cannot verify it.
@@ -24,12 +25,8 @@ export interface PiActionReceipt {
 
 /** An earlier attempt at the same work: what it showed or could not show. */
 export interface EarlierPiAction extends Pick<PiActionReceipt, 'certainty' | 'confirmation'> {
-  /**
-   * `same`: this exact operation on the same work. `unlinked`: this operation, on work that cannot be matched.
-   * `similar`: the same tool on the same work with other arguments.
-   */
   readonly legacyEvents?: readonly string[];
-  readonly match?: 'same' | 'unlinked' | 'similar' | 'legacy';
+  readonly match?: 'same' | 'legacy';
   /** Every matching receipt, this one first, so a refusal can name them. */
   readonly all?: readonly { readonly id: string; readonly confirmation: string }[];
 }
@@ -38,8 +35,6 @@ export interface EarlierPiAction extends Pick<PiActionReceipt, 'certainty' | 'co
 export interface PiActionCheck {
   /** Each successful call is a new effect (`additiveTools`). */
   readonly additive: boolean;
-  /** Earlier receipts the caller says this action differs from. Never overrides `same`. */
-  readonly separateFrom: readonly string[];
   /** Receipts of the current attempt. */
   readonly except: readonly string[];
 }
@@ -123,9 +118,6 @@ const matchQuery = `SELECT CONVERT(varchar(36), id) AS id, certainty, confirmati
   SELECT id, certainty, confirmation, created_at, legacy_refs, CASE
       WHEN operation_key IS NULL AND (run_id = @run OR legacy_refs <> N'[]') THEN 'legacy'
       WHEN operation_key = @operation AND linked = 1 THEN 'same'
-      WHEN @additive = 1 AND declared_other = 0 AND operation_key = @operation AND (@sourceless = 1 OR source_events IS NULL)
-        AND created_at > DATEADD(hour, -20, SYSUTCDATETIME()) THEN 'unlinked'
-      WHEN @additive = 1 AND declared_other = 0 AND linked = 1 AND ISNULL(operation_key, '') <> @operation THEN 'similar'
     END AS match_kind
   FROM (
     SELECT id, run_id, certainty, confirmation, created_at, operation_key, source_events,
@@ -141,8 +133,9 @@ const matchQuery = `SELECT CONVERT(varchar(36), id) AS id, certainty, confirmati
         FOR JSON PATH
       ) END AS legacy_refs,
       CASE WHEN run_id = @run OR EXISTS (SELECT 1 FROM OPENJSON(source_events) AS stored
-        INNER JOIN OPENJSON(@sources) AS wanted ON wanted.value = stored.value) THEN 1 ELSE 0 END AS linked,
-      CASE WHEN id IN (SELECT TRY_CONVERT(uniqueidentifier, value) FROM OPENJSON(@separate)) THEN 1 ELSE 0 END AS declared_other
+        INNER JOIN OPENJSON(@sources) AS wanted ON wanted.value = stored.value
+        WHERE LEN(stored.value) = 64 OR NOT EXISTS (SELECT 1 FROM OPENJSON(source_events) WHERE LEN(value) = 64)
+          OR NOT EXISTS (SELECT 1 FROM OPENJSON(@sources) WHERE LEN(value) = 64)) THEN 1 ELSE 0 END AS linked
     FROM dbo.pi_action_receipts AS receipt
     WHERE owner_object_id = @owner AND tool = @tool AND certainty <> 'failed'
       AND id NOT IN (SELECT TRY_CONVERT(uniqueidentifier, value) FROM OPENJSON(@except))
@@ -193,17 +186,14 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
     .input('run', sql.Char(36), canonical(query.runId))
     .input('operation', sql.Char(64), query.operationKey)
     .input('sources', sql.NVarChar(sql.MAX), JSON.stringify(query.sources.map(canonical)))
-    .input('sourceless', sql.Bit, query.sources.length === 0)
-    .input('additive', sql.Bit, query.additive)
-    .input('except', sql.NVarChar(sql.MAX), JSON.stringify(query.except.map(canonical)))
-    .input('separate', sql.NVarChar(sql.MAX), JSON.stringify(query.separateFrom.map(canonical)));
+    .input('except', sql.NVarChar(sql.MAX), JSON.stringify(query.except.map(canonical)));
   return {
     async record(action) {
       const check = action.check;
       if (!validUuid(action.id) || !validRunId(action.runId) || !/^[a-z][a-z0-9_]{0,127}$/u.test(action.tool) ||
           !certainties.includes(action.certainty) || !validConfirmation(action.confirmation) ||
           (action.operationKey !== undefined && !validOperationKey(action.operationKey)) || action.sources?.every(validSource) === false ||
-          (check && (action.operationKey === undefined || !check.except.every(validUuid) || !check.separateFrom.every(validUuid)))) {
+          (check && (action.operationKey === undefined || !check.except.every(validUuid)))) {
         throw new TypeError('Invalid PI action receipt');
       }
       if (!check) {
@@ -216,6 +206,7 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
         const found = await matchRequest(new sql.Request(transaction), { ...check, operationKey: action.operationKey!,
           runId: action.runId, tool: action.tool, sources: action.sources ?? [] }).query<MatchRow>(`${ownerLock}\n${matchQuery}`);
         if (!found.recordset?.length) await insert(new sql.Request(transaction), action);
+        await fencePiCommit(transaction, owner);
         await transaction.commit();
         return earlierMatch(found.recordset);
       } catch (error) {
@@ -225,7 +216,7 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
     },
     async earlierAttempt(ownerInput, operationKey, sources, except, check) {
       if (canonical(ownerInput) !== ownerId || !validOperationKey(operationKey) || !sources.every(validSource) ||
-          !except.every(validUuid) || (check && (!validRunId(check.runId) || !check.separateFrom.every(validUuid)))) {
+          !except.every(validUuid) || (check && !validRunId(check.runId))) {
         throw new TypeError('Invalid PI action receipt lookup');
       }
       if (check) {

@@ -70,19 +70,16 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
     check: Omit<PiActionCheck, 'except'> & { readonly tool: string; readonly runId: string }): EarlierPiAction | undefined => {
     const wanted = new Set(sources.map(lower));
     const skip = new Set(except.map(lower));
-    const declaredOther = new Set(check.separateFrom.map(lower));
-    const recent = clock().getTime() - 20 * 60 * 60_000;
     const candidates = (row: Row) => [...wanted].filter(id => id.length === 36 && (row.eventRef
       ? lower(row.eventRef) === id : (!received || (received.has(id) && received.get(id)! <= row.createdAt))
         && (!notBefore?.has(id) || notBefore.get(id)! <= row.createdAt || digests?.has(id))));
     const kind = (row: Row): EarlierPiAction['match'] => {
-      const linked = row.runId === lower(check.runId) || row.sources?.some(source => wanted.has(lower(source))) === true;
+      const linked = row.runId === lower(check.runId) || row.sources?.some(source => wanted.has(lower(source)) &&
+        (source.length === 64 || !row.sources?.some(value => value.length === 64) || !sources.some(value => value.length === 64))) === true;
       // Without event timestamps in this twin, simulate a retained source for an unlinked old receipt.
       if (!row.operationKey && (linked || candidates(row).length > 0)) return 'legacy';
       if (row.operationKey === operationKey && linked) return 'same';
-      if (!check.additive || declaredOther.has(row.id)) return undefined;
-      if (row.operationKey !== operationKey) return linked ? 'similar' : undefined;
-      return (wanted.size === 0 || !row.sources?.length) && row.createdAt.getTime() > recent ? 'unlinked' : undefined;
+      return undefined;
     };
     const unsure = (row: Row) => Number(row.certainty === 'unconfirmed');
     const found = [...rows.values()]
@@ -285,16 +282,14 @@ export function memoryConversations(options: {
     const today = [...proactiveReceipts.values()].filter((receipt) =>
       receipt.ownerObjectId.toLowerCase() === input.ownerObjectId.toLowerCase() &&
       receipt.at >= input.dayStart);
+    const earlier = input.toldCheck?.covers([...proactiveReceipts.values()]
+      .filter(receipt => receipt.ownerObjectId.toLowerCase() === input.ownerObjectId.toLowerCase() &&
+        !receipt.actionReceipt && receipt.textHash === input.textHash)
+      .sort((left, right) => right.at.getTime() - left.at.getTime() || Number(right.messageId) - Number(left.messageId)));
+    if (earlier) return { status: 'already_told' as const, message: null, earlier };
     if (today.some((receipt) => receipt.textHash === input.textHash)) {
       return { status: 'duplicate' as const, message: null };
     }
-    const since = input.toldCheck?.since;
-    const earlier = since && input.toldCheck?.covers([...proactiveReceipts.values()]
-      .filter(receipt => receipt.ownerObjectId.toLowerCase() === input.ownerObjectId.toLowerCase() &&
-        !receipt.actionReceipt && receipt.at >= since)
-      .sort((left, right) => right.at.getTime() - left.at.getTime() || Number(right.messageId) - Number(left.messageId))
-      .slice(0, 200));
-    if (earlier) return { status: 'already_told' as const, message: null, earlier };
     if (!input.actionReceipt && !input.runId.startsWith('azure-cost:') && !input.runId.startsWith('tibo-reset:')
       && !input.runId.startsWith('legacy-tasks:')
       && today.filter(receipt => !receipt.actionReceipt && !receipt.runId.startsWith('azure-cost:') && !receipt.runId.startsWith('tibo-reset:')

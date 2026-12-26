@@ -1,3 +1,4 @@
+import type { WakeWorkStore, WorkReference } from './work.js';
 import { estimateUsageCost } from '../../proactive/budget.js';
 import { createMemoryProfileReflectionCursorStore } from '../../database/profile-reflection-store.js';
 import { createProactiveNudgeDelivery } from '../../inbox/proactive-hook.js';
@@ -64,6 +65,8 @@ const outputs = (body: Body) => body.input.filter((item) => item.type === 'funct
 async function setup(replies: Reply[] = [], options: {
   selection?: PiBrainSelection | undefined; transport?: boolean; fallback?: Reply; token?: () => Promise<string>;
   now?: () => Date; actionReceipts?: PiActionReceiptStore;
+  work?: WakeWorkStore;
+  beforeEffect?: () => void;
   /** Takes the transport and its tool door from the backend composition instead. */
   compose?: (fetcher: typeof fetch, turns: ReturnType<typeof createMemoryPiStore>) => PiBrainComposition;
 } = {}) {
@@ -78,8 +81,8 @@ async function setup(replies: Reply[] = [], options: {
   const probes: JarvisTool[] = ['list_projects', 'create_issue'].map((name) => ({
     name, description: `Probe ${name}. Keyword: probe.`,
     ...(name === 'create_issue' ? { receipt: { intent: () => 'create a probe issue', changed: () => 'I created a probe issue.' } } : {}),
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-    execute: async (_input, request) => { ran.push(`${name}:${String(request.headers['x-jarvis-message-id'])}`); return { ok: true }; },
+    inputSchema: { type: 'object', properties: { title: { type: 'string' } }, additionalProperties: false },
+    execute: async (_input, request) => { options.beforeEffect?.(); ran.push(`${name}:${String(request.headers['x-jarvis-message-id'])}`); return { ok: true }; },
   }));
   const sent: Array<{ url: string; body: Body }> = [];
   const modelFetch = vi.fn(async (url: string, init: RequestInit) => {
@@ -106,6 +109,7 @@ async function setup(replies: Reply[] = [], options: {
   const logs: Array<[string, Record<string, unknown>]> = [];
   const runtime = vi.fn();
   const gateway: PiGateway = createPiGateway({
+    ...(options.work ? { wakeWorkStore: options.work } : {}),
     owner, now, registry, activations: createPiActivationService({ registry, situation }),
     projectEndpoint: project, agentName: 'jarvis-pi', monthlyCapDkk: 20, timeZone: 'Europe/Copenhagen', store,
     context: async () => 'Soul', getToken: async () => 'token', fetcher: chatFetch as unknown as typeof fetch,
@@ -132,6 +136,81 @@ async function setup(replies: Reply[] = [], options: {
   const brainLog = () => logs.find(([event]) => event === 'pi.brain_run')?.[1];
   return { gateway, registry, proactive, store, ran, sent, modelFetch, chatFetch, usage, runtime, wake, brainLog };
 }
+
+describe('durable wake identity', () => {
+  const change = (id: string, version: string) => ({
+    id, kind: 'event.created', source: 'calendar', identity: id, dedupeKey: id, summary: 'Review',
+    materialHash: version, attempts: 1, occurredAt: new Date(), receivedAt: new Date(), detail: {},
+  });
+  const issue = (title: string) => call('call_tool', { name: 'create_issue', arguments: { title } });
+  const find = () => answered([call('find_tools', { query: 'probe' })]);
+  function journal() {
+    const rows: WorkReference[] = [];
+    const work: WakeWorkStore = {
+      async read(keys) { return structuredClone(rows.filter(row => keys.includes(row.key))); },
+      async plan(keys, run, _writer, operations) {
+        for (const key of keys) for (const operation of operations) rows.push({ key, run, operation, finished: false });
+      },
+      async delivery() { throw new Error('unexpected delivery'); },
+      async finish() { for (const row of rows) row.finished = true; },
+    };
+    return { rows, work };
+  }
+
+  it('keeps only references before the first write, splits and regroups after interruption without a second judgment', async () => {
+    const { rows, work } = journal();
+    const actionReceipts = memoryActionReceipts(owner);
+    const [a, b, c] = [change(randomUUID(), '1'), change(randomUUID(), '2'), change(randomUUID(), '3')] as const;
+    const sentinel = 'Blue paper crane on the desk';
+    let snapshot = '';
+    const t = await setup([find, () => answered([issue(sentinel), issue('Second issue'),
+      call('call_tool', { name: 'message_dan', arguments: { text: sentinel } })])],
+    { work, actionReceipts, beforeEffect: () => { snapshot = JSON.stringify(rows); } });
+    const first = await t.wake({ changes: [a, b], holdsLease: async () => !t.ran.length });
+    expect(t.ran).toHaveLength(1);
+    expect(snapshot).toEqual(JSON.stringify(rows));
+    expect(rows).toHaveLength(6);
+    expect(snapshot).not.toContain(sentinel);
+    expect(rows.every(row => !row.finished && row.run === first.run.runId)).toBe(true);
+    const restart = await setup([find, () => answered([issue('Rephrased under a fresh call id')]),
+      () => answered([say('done')])], { work, actionReceipts });
+    const regrouped = await restart.wake({ changes: [a, c], route: 'legacy' });
+    expect([...regrouped.run.recovered!.keys()]).toEqual([a.id]);
+    expect((await restart.wake({ changes: [b] })).run.recovered?.get(b.id)).toHaveLength(3);
+    expect(restart.chatFetch).not.toHaveBeenCalled();
+    expect(restart.sent).toHaveLength(0);
+    expect(restart.ran).toHaveLength(0);
+    expect((await restart.wake({ changes: [c] })).ok).toBe(true);
+    expect(restart.ran).toHaveLength(1);
+  }, 20_000);
+
+  it('retains both distinct creates in one judgment and permits the next version', async () => {
+    const { rows, work } = journal();
+    const actionReceipts = memoryActionReceipts(owner);
+    const a = change(randomUUID(), '1');
+    const t = await setup([find, () => answered([issue('A'), issue('B')]), () => answered([say('done')]),
+      find, () => answered([issue('A')]), () => answered([say('done')])], { actionReceipts, work });
+    expect((await t.wake({ changes: [a] })).ok).toBe(true);
+    expect(t.ran).toHaveLength(2);
+    expect(rows).toHaveLength(2);
+    expect(rows.every(row => row.finished)).toBe(true);
+    await t.wake({ changes: [{ ...a, materialHash: '2' }] });
+    expect(t.ran).toHaveLength(3);
+  }, 20_000);
+
+  it('keeps an errored operation unresolved after dispatch and before final judgment across slot aliases', async () => {
+    const { rows, work } = journal();
+    const t = await setup([find, () => answered([issue('One')]), () => { throw new Error('interrupted'); }],
+      { work, actionReceipts: memoryActionReceipts(owner), beforeEffect: () => { throw new Error('unanswered'); } });
+    expect((await t.wake({ slotKey: '2026-11-16T18:00' })).ok).toBe(false);
+    expect(rows).toMatchObject([{ finished: false }]);
+    const next = await setup([], { work });
+    expect((await next.wake({ slotKey: '2026-11-16#even' })).run.recovered?.get('slot')).toEqual(rows);
+    expect(next.sent).toHaveLength(0);
+    expect((await next.wake({ slotKey: '2026-11-17#even' })).run.recovered).toBeUndefined();
+    expect(next.sent.length).toBeGreaterThan(0);
+  }, 20_000);
+});
 
 describe('the direct background route', () => {
   it('runs a wake on PI’s own deployment through the tool door, with no agent, conversation or Chat model', async () => {

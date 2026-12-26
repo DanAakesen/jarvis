@@ -212,7 +212,7 @@ export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport
     // The turn is the wake's own: a value the model wrote is never used.
     return door.call(call.name, { ...args, turn }, call.call_id).catch(() => {
       signal.throwIfAborted();
-      return { text: 'The tool request failed, so check before repeating it.', isError: true };
+      return { text: 'The tool request failed. Its outcome is unknown.', isError: true };
     });
   }
 
@@ -301,6 +301,7 @@ export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport
         for (const call of owned) yield { kind: 'tool', server: PI_MCP_SERVER_LABEL, id: call.call_id };
         yield { kind: 'round_done', usage };
         onStage?.('client_calls', round);
+        await request.progress?.prepare(owned);
         input.push(...output);
         for (const call of owned) {
           signal.throwIfAborted();

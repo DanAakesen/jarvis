@@ -1,3 +1,4 @@
+import { askedOf } from './brain/work.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger, FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { toNodeHandler } from '@modelcontextprotocol/node';
@@ -56,8 +57,6 @@ const callSchema = z.object({
   turn,
   name: z.string().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/u),
   arguments: z.record(z.string(), z.unknown()),
-  separateFrom: z.array(z.string().uuid()).optional()
-    .describe('Only after a refusal that names earlier actions: their ids, to say this is a different action.'),
 }).strict();
 
 type Outcome = PiToolAnswer['outcome'];
@@ -388,34 +387,16 @@ const turnHash = (reference: string) => sha256(reference).slice(0, 8);
 const answerBytes = (reply: CallToolResult) =>
   reply.content.reduce((total, part) => total + (part.type === 'text' ? Buffer.byteLength(part.text) : 0), 0);
 
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (value !== null && typeof value === 'object') {
-    const record = value as Record<string, unknown>;
-    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
-  }
-  return JSON.stringify(value);
-}
-
-/** A tool name never contains `{`, so the name and the canonical arguments cannot run into each other. */
-const askedOf = (tool: string, question: unknown) => sha256(tool + canonicalJson(question));
-
 /** A wake's action between its first check and its answer. */
 interface Reservation {
   /** Its receipt's id. */
   readonly id: string;
   /** The receipts of this wake, which are no earlier attempt. */
   readonly except: () => string[];
-  readonly earlier: readonly string[];
   readonly release: () => void;
 }
 
-const stillRunning = 'An identical call of this wake is still running; wait for its result. Nothing was done.';
-
-const listed = (actions: readonly { readonly id: string; readonly confirmation: string }[]) =>
-  actions.map(({ id, confirmation }) => `${id}: ${confirmation.slice(0, 200)}`).join(' | ');
-
-const distinctOnly = 'Only if this is a different action, call call_tool again with separateFrom set to their ids.';
+const stillRunning = 'An identical call of this wake is still running. Nothing was repeated.';
 
 function markLegacyEffects(brain: PiBrainRun, earlier: EarlierPiAction): void {
   for (const id of earlier.legacyEvents ?? []) (brain.reconciliationRequired ??= new Set()).add(id);
@@ -424,18 +405,10 @@ function markLegacyEffects(brain: PiBrainRun, earlier: EarlierPiAction): void {
 /** What to tell the model about an earlier attempt that stands in the way. */
 function earlierRefusal(earlier: EarlierPiAction): string {
   if (earlier.match === 'legacy') {
-    return 'An earlier worker may already have made this change. Its operation identity is missing. Nothing was repeated. Check the original system before resuming this work.';
-  }
-  if (earlier.match === 'similar') {
-    return `Changes of this kind were already made for this work: ${listed(earlier.all ?? [])} Nothing was done. ` +
-      `Check with a read if unsure. ${distinctOnly}`;
-  }
-  if (earlier.match === 'unlinked') {
-    return `An identical action was made recently and may be the same work: ${listed(earlier.all ?? [])} Nothing was done. ` +
-      `Check with a read if unsure. ${distinctOnly}`;
+    return 'An earlier worker may already have made this change. Its operation identity is missing. Nothing was repeated.';
   }
   return earlier.certainty === 'unconfirmed'
-    ? `An earlier attempt at this work may already have done this (${earlier.confirmation}) Nothing was done now. Check with a read, do not repeat it, and tell Dan if it did not happen.`
+    ? `An earlier attempt at this work may already have done this (${earlier.confirmation}) Nothing was repeated.`
     : `An earlier attempt at this work already did this (${earlier.confirmation}) Nothing was done again.`;
 }
 
@@ -536,22 +509,18 @@ export function createPiMcpRoutes(options: {
 }): FastifyPluginAsync {
   const { registry, auth } = options;
   const bridges = options.bridges ?? [];
-  type PendingCall = { tool: string; id: string };
-  const inFlight = new WeakMap<PiBrainRun, Map<string, PendingCall>>();
+  const inFlight = new WeakMap<PiBrainRun, Map<string, string>>();
 
   /** Undefined while an identical call of this wake runs: the check and the claim are one step, so two cannot both start. */
-  const reserve = (brain: PiBrainRun, tool: string, asked: string): Reservation | undefined => {
-    const calls = inFlight.get(brain) ?? new Map<string, PendingCall>();
+  const reserve = (brain: PiBrainRun, asked: string): Reservation | undefined => {
+    const calls = inFlight.get(brain) ?? new Map<string, string>();
     inFlight.set(brain, calls);
     if (calls.has(asked)) return undefined;
     const id = randomUUID();
-    // Snapshot predecessors synchronously. Two simultaneous reservations cannot both pass or both block each other.
-    const earlier = [...calls.values()].filter(call => call.tool === tool).map(call => call.id);
-    calls.set(asked, { tool, id });
+    calls.set(asked, id);
     return {
       id,
-      except: () => [...(brain.actions ?? []).map(action => action.id), ...[...calls.values()].map(call => call.id)],
-      earlier,
+      except: () => [...(brain.actions ?? []).map(action => action.id), ...calls.values()],
       release: () => { calls.delete(asked); },
     };
   };
@@ -643,7 +612,7 @@ export function createPiMcpRoutes(options: {
         if (check?.additive) {
           // Without this record another worker could make the same new thing, so nothing is sent.
           await withdraw(id);
-          return { refusal: 'This action could not be recorded first, so nothing was done. Try once more.' };
+          return { refusal: 'This action could not be recorded first, so nothing was done.' };
         }
         // Other tools can still deliver the in-memory receipt at wake finalization.
       }
@@ -741,27 +710,13 @@ export function createPiMcpRoutes(options: {
     return refused(grant, tool, 'This background wake no longer holds its work, so a later wake handles it. Nothing was done.');
   };
 
-  /**
-   * What this wake already did stands in the way of a new effect: an exact repeat, and another additive change of the same kind
-   * unless the model explicitly distinguishes it from earlier reservations and receipts.
-   */
-  const repeatedInWake = (grant: PiTurnGrant, tool: string, asked: string, separateFrom: readonly string[],
-    reservation: Reservation): PiToolAnswer | undefined => {
-    const made = (grant.brain!.actions ?? []).filter(action => action.tool === tool && action.certainty !== 'failed');
-    const same = made.find(action => action.asked === asked);
-    if (same) {
-      return refused(grant, tool, same.certainty === 'unconfirmed'
-        ? `This wake may already have done this (${same.confirmation}) Nothing was done now. Check with a read, do not repeat it, and tell Dan if it did not happen.`
-        : `This wake already did this (${same.confirmation}) Nothing was done again.`);
-    }
-    const declaredOther = new Set(separateFrom.map(id => id.toLowerCase()));
-    const overlapping = made.filter(action => !declaredOther.has(action.id));
-    const pending = reservation.earlier.filter(id => !declaredOther.has(id) && !made.some(action => action.id === id));
-    if (!overlapping.length && !pending.length) return undefined;
-    const actions = [...overlapping, ...pending.map(id => ({ id, confirmation: 'In progress' }))];
-    return refused(grant, tool,
-      `An earlier call of this wake may already have made a change of this kind: ${listed(actions)} Nothing was done. ` +
-      `Check with a read. ${distinctOnly}`);
+  /** A changed transport call ID does not change the operation. */
+  const repeatedInWake = (grant: PiTurnGrant, tool: string, asked: string): PiToolAnswer | undefined => {
+    const same = grant.brain!.actions?.find(action => action.tool === tool && action.asked === asked && action.certainty !== 'failed');
+    const ambiguous = grant.brain!.actions?.find(action => action.tool === tool && action.certainty === 'unconfirmed' &&
+      action.asked && !inFlight.get(grant.brain!)?.has(action.asked) && !grant.brain!.work?.together(action.asked, asked));
+    const earlier = same ?? ambiguous;
+    return earlier && refused(grant, tool, earlierRefusal(earlier));
   };
 
   /**
@@ -769,8 +724,8 @@ export function createPiMcpRoutes(options: {
    * written ahead of the write, says so. Only this operation is refused; the wake handles everything else as usual.
    */
   const alreadyTried = async (grant: PiTurnGrant, tool: string, asked: string,
-    check: PiActionCheck, reservation: Reservation): Promise<PiToolAnswer | undefined> => {
-    const inWake = check.additive ? repeatedInWake(grant, tool, asked, check.separateFrom, reservation) : undefined;
+    check: PiActionCheck): Promise<PiToolAnswer | undefined> => {
+    const inWake = check.additive ? repeatedInWake(grant, tool, asked) : undefined;
     if (inWake) return inWake;
     const brain = grant.brain;
     const store = options.actionReceipts;
@@ -779,10 +734,10 @@ export function createPiMcpRoutes(options: {
     let earlier: EarlierPiAction | undefined;
     try {
       earlier = await store.earlierAttempt(grant.ownerObjectId, asked, sources, check.except,
-        { tool, runId: brain.runId, additive: check.additive, separateFrom: check.separateFrom });
+        { tool, runId: brain.runId, additive: check.additive });
     } catch {
       if (!sources.length && !check.additive) return undefined;
-      return refused(grant, tool, 'Could not check whether an earlier attempt already did this, so nothing was done. Try once more.');
+      return refused(grant, tool, 'Could not check whether an earlier attempt already did this, so nothing was done.');
     }
     if (earlier?.match === 'legacy') markLegacyEffects(brain, earlier);
     return earlier && refused(grant, tool, earlierRefusal(earlier));
@@ -792,14 +747,14 @@ export function createPiMcpRoutes(options: {
   const alone = async (grant: PiTurnGrant, brain: PiBrainRun | undefined, tool: string, asked: string,
     work: (reservation: Reservation | undefined) => Promise<PiToolAnswer>): Promise<PiToolAnswer> => {
     if (!brain) return work(undefined);
-    const reservation = reserve(brain, tool, asked);
+    const reservation = reserve(brain, asked);
     if (!reservation) return refused(grant, tool, stillRunning);
     try { return await work(reservation); }
     finally { reservation.release(); }
   };
 
   async function callRemote(bridge: RemoteMcpBridge, name: string, args: Record<string, unknown>,
-    separateFrom: readonly string[], door: Door, signal: AbortSignal): Promise<Settled> {
+    door: Door, signal: AbortSignal): Promise<Settled> {
     const grant = door.grant!;
     if (grant.smoke === true && !smokeMayCall(name, args)) {
       grant.results.push({ tool: name, outcome: 'refused' });
@@ -825,8 +780,8 @@ export function createPiMcpRoutes(options: {
     };
     const send = async (reservation: Reservation | undefined): Promise<PiToolAnswer> => {
       // What a remote server does with a repeat is unknown, so every write there counts as a new thing.
-      const check = (): PiActionCheck | undefined => reservation && { additive: true, separateFrom, except: [] };
-      const tried = reservation ? await alreadyTried(grant, name, door.asked, check()!, reservation) : undefined;
+      const check = (): PiActionCheck | undefined => reservation && { additive: true, except: [] };
+      const tried = reservation ? await alreadyTried(grant, name, door.asked, check()!) : undefined;
       if (tried) return tried;
       const written = grant.brain && remoteEffect !== 'read'
         ? await writeAhead(grant.brain, grant.ownerObjectId, name, remoteReceipt, args, door.asked,
@@ -949,7 +904,9 @@ export function createPiMcpRoutes(options: {
         const identity = requestIdentity(ctx.mcpReq._meta);
         const request = { grant, asked, identity, replayCheck: grant ? noteRequest(grant, identity, asked) : undefined };
         door = request;
-        settled = await withGrantWorker(grant, () => run(input, ctx, request));
+        const execute = () => run(input, ctx, request);
+        settled = await withGrantWorker(grant, () => grant?.brain?.work
+          ? grant.brain.work.observe(tool, question, asked, execute) : execute());
         if (grant) grant.requests.completed += 1;
         return settled.reply;
       } finally {
@@ -1098,7 +1055,7 @@ export function createPiMcpRoutes(options: {
       if (azureRequested) grant.azure.attempts += 1;
       const bridge = bridges.find((candidate) => input.name.startsWith(candidate.prefix));
       if (bridge && grant.discovered.has(input.name)) {
-        return callRemote(bridge, input.name, input.arguments, input.separateFrom ?? [], door,
+        return callRemote(bridge, input.name, input.arguments, door,
           AbortSignal.any([signal, grant.signal, ctx.mcpReq.signal]));
       }
       const tool = app.jarvisTools.get(input.name);
@@ -1164,9 +1121,8 @@ export function createPiMcpRoutes(options: {
         // A wake job brings its own duplicate protection, and a repeatable tool finishes what an earlier attempt started.
         const judged = job || tool.wakeRepeatable ? undefined : reservation;
         const additive = additiveTools.has(tool.name);
-        const separateFrom = input.separateFrom ?? [];
-        const check = (): PiActionCheck | undefined => judged && { additive, separateFrom, except: additive ? [] : judged.except() };
-        const tried = judged ? await alreadyTried(grant, tool.name, door.asked, check()!, judged) : undefined;
+        const check = (): PiActionCheck | undefined => judged && { additive, except: additive ? [] : judged.except() };
+        const tried = judged ? await alreadyTried(grant, tool.name, door.asked, check()!) : undefined;
         if (tried) return tried;
         let actionReceiptId: string | undefined;
         // Recorded before the write, so a crash or a lost answer cannot lose a change that did happen.

@@ -1,3 +1,4 @@
+import { isMorningSlotKey } from '../proactive/time.js';
 import { inputCache, type InputCache } from '../core/usage-pricing.js';
 import { OWNER_CONTEXT_ALOUD } from '../core/owner-context-aloud.js';
 import { changeBasis, isWatchChange } from './watch/picture.js';
@@ -30,6 +31,7 @@ import { azureToolPrefix } from './remote-mcp.js';
 import {
   allTurnKinds, chatTurnKinds, piTurnCostStatus, type PiProactiveEvidence, type PiSpendSummary, type PiStore, type PiStoredTurn, type PiTurnKind, type PiTurnRecord,
 } from './store.js';
+import { wakeWork, type WakeProgress, type WakeWorkStore } from './brain/work.js';
 import { actionSources, briefingInstruction } from './brain/wake.js';
 import { BriefingEvidence } from '../home/briefing-evidence.js';
 import { BriefingTurnError, type BriefingAssessment, type HomeBriefingService } from '../home/briefing.js';
@@ -215,6 +217,7 @@ export interface PiGatewayOptions {
   };
   /** Runs a wake on the background route, on PI's own model. Without it a direct wake fails and Chat's agent is never used. */
   readonly directBrain?: PiBrainTransport | undefined;
+  readonly wakeWorkStore?: WakeWorkStore;
 }
 
 /** `model` is the deployment a request names; `underlyingModel` is what it serves and is priced as. */
@@ -225,6 +228,7 @@ export interface PiBrainSelection {
 }
 
 export interface PiBrainRequest {
+  readonly progress?: WakeProgress | undefined;
   /** The wake's message, opening with its turn line, as the managed agent receives it. */
   readonly message: string;
   readonly turn: string;
@@ -2210,7 +2214,6 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       if (!hasVerifiedPiPricing(turnSelection.underlyingModel)) {
         throw new PiGatewayError('pi_unavailable', 'unreachable', { detail: 'unverified_model_pricing' });
       }
-      if (!direct) conversationId = await createConversation(deadline, input.runId);
       trace.stage = 'context';
       const context = await options.context(deadline);
       trace.stage = 'activation';
@@ -2227,48 +2230,58 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         signal: deadline,
       });
       grant = activation.grant;
-      trace.stage = 'prepare';
-      if (!rehearsal && input.briefing) {
-        const briefing = input.briefing;
-        const readSignal = AbortSignal.any([deadline, AbortSignal.timeout(2000)]);
-        const changed = !!input.changes?.length || input.dueWatch === true || input.activationSource === 'watch';
-        const evidence = input.briefingEvidence ?? BriefingEvidence.fromText(input.body);
-        evidence.include(input.changes ?? [], input.evidence ?? []);
-        assessment = await untilAborted(() => briefing.prepare(activation.situation, changed, readSignal, evidence), readSignal).catch(() => {
-          log('pi.home_briefing_unavailable', { stage: 'prepare' });
-          return undefined;
-        });
-        if (assessment) run.stageBriefing = assessment.stage;
-      }
-      const note = direct ? capabilityNote?.().text : overviewFor(conversationId!)?.text;
-      const message = formatTurn({
-        context: [context, activation.context].filter(Boolean).join('\n\n'),
-        turn: grant.turn, now: now(), timeZone: options.timeZone, text: assessment ? input.body + '\n\n' + briefingInstruction(assessment.prompt) : input.body,
-        ...(note ? { notes: [note] } : {}),
-      });
-      const events = directBrain
-        ? directBrain.respond({
-            message, turn: grant.turn, selection: turnSelection, signal: deadline, authorizeContinuation: input.authorizeContinuation,
-            onStage: (stage, round) => {
-              trace.stage = stage;
-              trace.round = round;
-              if (stage === 'response_body') trace.headersReceived = true;
-            },
-          })
-        : respond(conversationId!, message, deadline,
-          responseTurn(grant, started + timeoutMs, grant.activation?.id ?? input.runId, trace), input.authorizeContinuation);
-      for await (const event of events) {
-        spend.note(event);
-        if (event.kind === 'tool' || event.kind === 'tool_done' || event.kind === 'delta' || event.kind === 'done') trace.sawModelActivity = true;
-        if (event.kind === 'delta') {
-          firstTextMs ??= Math.round(performance.now() - started);
-          text += event.text;
-        } else if (event.kind === 'done') { usage = event.usage; rounds = event.rounds; servedModel = event.servedModel; }
-        else if (event.kind === 'round_done') {
-          if (event.otherModel) otherModel = { name: event.otherModel, usage: event.usage };
-          else matchedUsage = addResponseUsage(matchedUsage, event.usage);
-          if (event.servedModel) servedModel = event.servedModel; // a rejected answer's, for the log
+      const progress = !rehearsal && options.wakeWorkStore
+        ? await wakeWork(options.wakeWorkStore, input, grant) : undefined;
+      if (progress?.recovered.size) run.recovered = progress.recovered;
+      // A morning briefing is a separate final-answer delivery. Its original
+      // run id and comms receipt still govern it after an interrupted action.
+      if (!run.recovered || isMorningSlotKey(input.slotKey)) {
+        if (progress) run.work = progress;
+        if (!direct) conversationId = await createConversation(deadline, input.runId);
+        trace.stage = 'prepare';
+        if (!rehearsal && input.briefing) {
+          const briefing = input.briefing;
+          const readSignal = AbortSignal.any([deadline, AbortSignal.timeout(2000)]);
+          const changed = !!input.changes?.length || input.dueWatch === true || input.activationSource === 'watch';
+          const evidence = input.briefingEvidence ?? BriefingEvidence.fromText(input.body);
+          evidence.include(input.changes ?? [], input.evidence ?? []);
+          assessment = await untilAborted(() => briefing.prepare(activation.situation, changed, readSignal, evidence), readSignal).catch(() => {
+            log('pi.home_briefing_unavailable', { stage: 'prepare' });
+            return undefined;
+          });
+          if (assessment) run.stageBriefing = assessment.stage;
         }
+        const note = direct ? capabilityNote?.().text : overviewFor(conversationId!)?.text;
+        const message = formatTurn({
+          context: [context, activation.context].filter(Boolean).join('\n\n'),
+          turn: grant.turn, now: now(), timeZone: options.timeZone, text: assessment ? input.body + '\n\n' + briefingInstruction(assessment.prompt) : input.body,
+          ...(note ? { notes: [note] } : {}),
+        });
+        const events = directBrain
+          ? directBrain.respond({
+              message, progress, turn: grant.turn, selection: turnSelection, signal: deadline, authorizeContinuation: input.authorizeContinuation,
+              onStage: (stage, round) => {
+                trace.stage = stage;
+                trace.round = round;
+                if (stage === 'response_body') trace.headersReceived = true;
+              },
+            })
+          : respond(conversationId!, message, deadline,
+            responseTurn(grant, started + timeoutMs, grant.activation?.id ?? input.runId, trace), input.authorizeContinuation);
+        for await (const event of events) {
+          spend.note(event);
+          if (event.kind === 'tool' || event.kind === 'tool_done' || event.kind === 'delta' || event.kind === 'done') trace.sawModelActivity = true;
+          if (event.kind === 'delta') {
+            firstTextMs ??= Math.round(performance.now() - started);
+            text += event.text;
+          } else if (event.kind === 'done') { usage = event.usage; rounds = event.rounds; servedModel = event.servedModel; }
+          else if (event.kind === 'round_done') {
+            if (event.otherModel) otherModel = { name: event.otherModel, usage: event.usage };
+            else matchedUsage = addResponseUsage(matchedUsage, event.usage);
+            if (event.servedModel) servedModel = event.servedModel; // a rejected answer's, for the log
+          }
+        }
+        await progress?.finish();
       }
       trace.stage = 'complete';
       outcome = 'ok';
@@ -2286,6 +2299,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       totalMs = Math.round(performance.now() - started);
       if (grant) options.registry.close(grant.turn);
       delete run.stageBriefing;
+      delete run.work;
       if (conversationId) await cleanupScratchConversation(conversationId, 'brain');
     }
     const toolResults = grant ? [...grant.results] : [];

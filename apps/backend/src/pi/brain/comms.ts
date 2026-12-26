@@ -266,6 +266,7 @@ export function createBrainComms(options: BrainCommsOptions) {
       const configuredDailyLimit = options.dailyOutreachLimit
         ? effectiveDailyOutreachLimit({ dailyOutreachLimit: await options.dailyOutreachLimit() })
         : MAX_BRAIN_MESSAGES_PER_DAY;
+      await run.work?.delivery(runId, textHash);
       const saveInput = {
         ...(input.reviewAfter ? { reviewAfter: input.reviewAfter } : {}),
         signal,
@@ -332,10 +333,7 @@ export function createBrainComms(options: BrainCommsOptions) {
         throw new BrainCommsRefusal('Dan was already told exactly this today. Nothing was sent; send a message only if it says something new.', 'duplicate');
       }
       if (atomic.status === 'already_told') {
-        const { ids, text: told } = atomic.earlier;
-        const clipped = Array.from(told).length > 240 ? `${Array.from(told).slice(0, 239).join('')}…` : told;
-        throw new BrainCommsRefusal(`Dan was already told this in message ${ids.join(', ')}: ${JSON.stringify(clipped)} Nothing was sent. ` +
-          `Only if this is a different finding he has not heard, send it again with separateFrom ${JSON.stringify(ids)}.`, 'covered');
+        throw new BrainCommsRefusal(`Message ${atomic.earlier.ids[0]} was already delivered. Nothing was repeated.`, 'covered');
       }
       if (atomic.status === 'session_missing') {
         throw new BrainCommsRefusal('The chat session could not be found. Nothing was sent.');

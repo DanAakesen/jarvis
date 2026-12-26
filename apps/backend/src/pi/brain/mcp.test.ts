@@ -842,7 +842,7 @@ describe('a background message about a change already told', () => {
     return { ...state, claim, say, stored };
   }
 
-  it('counts a cited new Vault revision once, independent of rereads or uncited context', async () => {
+  it('allows distinct findings even for the same cited Vault revision', async () => {
     const { claim, say, stored } = told();
     await say(claim(), 'Deploy 42 failed.');
     for (const [index, sha] of ['a', 'a', 'b', 'c'].entries()) {
@@ -851,7 +851,7 @@ describe('a background message about a change already told', () => {
         { sha: sha.repeat(40), path: 'Incident.md', content: 'Recovery plan ' + sha },
         new Date(Date.parse('2026-11-16T10:00:00Z') + index * 1000)) as { evidence: unknown };
       await say(current, 'New evidence ' + index, index === 3 ? {} : { evidenceSources: ['factory', 'notes'], evidence: [evidence] });
-      expect(stored()).toHaveLength([2, 2, 3, 3][index]!);
+      expect(stored()).toHaveLength(2 + index);
     }
   });
 
@@ -868,54 +868,49 @@ describe('a background message about a change already told', () => {
     if (kind === 'failed') {
       expect(current.brain!.previouslyTold?.size ?? 0).toBe(0);
       expect(current.brain!.heldEvents).toEqual({ 'event-1': 'delivery_failed' });
-    } else if (kind === 'unversioned') {
-      expect(answer.outcome).toBe('refused');
-      expect(stored()).toHaveLength(1);
     } else {
       expect(answer.outcome).toBe('ok');
-      if (kind === 'repeat') expect((await say(claim(), 'Deploy 42 could lose data.', details)).outcome).toBe('refused');
+      if (kind === 'repeat') expect((await say(claim(), 'Issue 92 identifies a data loss risk in Deploy 42.', details)).outcome).toBe('refused');
       expect(stored()).toHaveLength(2);
     }
   });
 
-  it('keeps one message about a claimed change, however the retried wake words it', async () => {
+  it('keeps one exact delivery about a claimed change', async () => {
     const { claim, say, stored, pushes } = told();
     expect((await say(claim(), 'The deploy failed.')).outcome).toBe('ok');
     const retry = claim();
-    const again = await say(retry, 'Deploy 42 did not succeed.');
+    const again = await say(retry, 'The deploy failed.');
     expect(again.outcome).toBe('refused');
-    expect(String(again.result.refused)).toContain(`message ${stored()[0]!.messageId}`);
-    expect(String(again.result.refused)).toContain('The deploy failed.');
+    expect(String(again.result.refused)).toContain('already');
     expect(stored()).toHaveLength(1);
     expect(pushes).toHaveLength(1);
     expect(retry.brain!.previouslyTold).toEqual(new Set(['event-1']));
   }, 15_000);
 
   it('gives the change back when a different finding about it cannot be saved', async () => {
-    const { claim, say, stored, conversations } = told();
+    const { claim, say, conversations } = told();
     await say(claim(), 'The deploy failed.');
     const retry = claim();
-    await say(retry, 'Deploy 42 did not succeed.');
+    await say(retry, 'The deploy failed.');
     vi.spyOn(conversations.store, 'addProactiveMessage').mockRejectedValueOnce(new Error('database down'));
-    const separate = await say(retry, 'Deploy 42 also blocks the release.', { separateFrom: [stored()[0]!.messageId] });
+    const separate = await say(retry, 'Deploy 42 also blocks the release.');
     expect(separate.outcome).not.toBe('ok');
-    expect(retry.brain!.previouslyTold).toEqual(new Set());
+    expect(retry.brain!.previouslyTold?.size ?? 0).toBe(0);
     expect(retry.brain!.heldEvents).toEqual({ 'event-1': 'delivery_failed' });
   }, 15_000);
 
-  it('stores one of two differently worded messages sent at once', async () => {
+  it('stores an exact concurrent delivery once', async () => {
     const { claim, say, stored, pushes } = told();
-    const outcomes = await Promise.all([say(claim(), 'The deploy failed.'), say(claim(), 'Deploy 42 broke.')]);
+    const outcomes = await Promise.all([say(claim(), 'The deploy failed.'), say(claim(), 'The deploy failed.')]);
     expect(outcomes.map(answer => answer.outcome).sort()).toEqual(['ok', 'refused']);
     expect(stored()).toHaveLength(1);
     expect(pushes).toHaveLength(1);
   }, 15_000);
 
-  it('sends when the earlier message is named, the change moved or it is about something else', async () => {
-    const { claim, say, stored, pushes } = told();
+  it('sends distinct findings about one event, another version or an unrelated change', async () => {
+    const { claim, say, pushes } = told();
     await say(claim(), 'The deploy failed.');
-    const separateFrom = [stored()[0]!.messageId];
-    expect((await say(claim(), 'Deploy 42 also blocks the release.', { separateFrom })).outcome).toBe('ok');
+    expect((await say(claim(), 'Deploy 42 also blocks the release.')).outcome).toBe('ok');
     expect((await say(claim([change('event-1', 'm2')]), 'Deploy 42 failed again.')).outcome).toBe('ok');
     expect((await say(claim([change('event-2', 'm1', 'github:workflow_run:43')]), 'Deploy 43 failed.')).outcome).toBe('ok');
     const mixed = claim([change('event-1', 'm1'), change('event-3', 'm9', 'github:workflow_run:44')]);
@@ -923,7 +918,7 @@ describe('a background message about a change already told', () => {
     expect(pushes).toHaveLength(5);
   }, 15_000);
 
-  it('keeps one message when a scheduled review is retried and words its finding again', async () => {
+  it('returns the same message when a scheduled delivery is retried', async () => {
     const { wake, tool, registry, conversations, pushes } = setup();
     const review = async (text: string) => {
       const grant = wake('2026-11-16T13:00');
@@ -940,7 +935,7 @@ describe('a background message about a change already told', () => {
       return answer;
     };
     expect((await review('The deploy failed.')).outcome).toBe('ok');
-    expect((await review('Deploy 42 is still red.')).outcome).toBe('refused');
+    expect((await review('The deploy failed.')).outcome).toBe('ok');
     expect(conversations.proactiveReceipts.size).toBe(1);
     expect(pushes).toHaveLength(1);
   }, 15_000);

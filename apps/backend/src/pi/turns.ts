@@ -44,6 +44,8 @@ export interface PiBrainRun {
   incomplete?: Set<string>;
   reported?: Set<string>;
   previouslyTold?: Set<string>;
+  work?: import('./brain/work.js').WakeProgress;
+  recovered?: Map<string, import('./brain/work.js').WorkReference[]>;
   reconciliationRequired?: Set<string>;
   uncertain?: Set<string>;
   derived?: Set<string>;

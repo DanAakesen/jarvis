@@ -142,6 +142,7 @@ import { createInboxRoutes } from './inbox/routes.js';
 import { createInboxMcpRoutes } from './inbox/mcp.js';
 import { createPiAuth } from './auth/pi-credential.js';
 import { createPiStore } from './database/pi-store.js';
+import { createWakeWorkStore } from './database/pi-wake-work.js';
 import { createPiActionReceiptStore } from './database/pi-action-receipts.js';
 import { createPiSituationStore } from './database/pi-situation-store.js';
 import { createVaultPiContext, gateVaultReadOnNotesSource } from './pi/vault-context.js';
@@ -817,6 +818,7 @@ try {
       resolveMonthlyCapDkk: (signal) => piBudgetSettings.read(signal),
       timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       store: piStore, registry: piRegistry, activations: piActivations,
+      ...(database ? { wakeWorkStore: createWakeWorkStore(database.pool, config.auth.ownerObjectId) } : {}),
       ...(piSettings ? { activeSelection: () => piSettings.activeSelection() } : {}),
       ...(piBrain.directBrain ? { directBrain: piBrain.directBrain } : {}),
       getToken: async (scope, signal) => {

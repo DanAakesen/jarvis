@@ -1,3 +1,5 @@
+import { createWakeWorkStore } from './pi-wake-work.js';
+import { piWorker } from '../proactive/worker-context.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { defaultTiboResetWatch, type XWatch } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
@@ -1507,12 +1509,46 @@ describe('real SQL Server migration contract', () => {
         '0169_pi_run_review.sql',
         '0170_pi_spend_pending.sql',
         '0171_pi_inbox_spend.sql',
+        '0172_pi_wake_work.sql',
       ];
       for (const file of piMigrations) await pool.request().batch(await readMigration(file));
       const signal = new AbortController().signal;
       const store = createPiStore(pool);
       const owner = randomUUID();
       try {
+        const work = createWakeWorkStore(pool, owner);
+        const key = 'b'.repeat(64);
+        const op = 'c'.repeat(64);
+        const original = randomUUID();
+        const writers = [randomUUID(), randomUUID()];
+        const attempts = await Promise.allSettled(writers.map(id => work.plan([key], original, id, [op])));
+        expect(attempts.filter(a => a.status === 'fulfilled')).toHaveLength(1);
+        const winner = writers[attempts.findIndex(a => a.status === 'fulfilled')]!;
+        await work.plan([key], original, winner, [op]);
+        await work.delivery(winner, op, original, 'd'.repeat(64));
+        await expect(piWorker.run({ owner, token: randomUUID(), signal, current: () => true }, () => work.finish(winner)))
+          .rejects.toThrow(/worker lease lost/);
+        expect(await createWakeWorkStore(pool, owner).read([key])).toMatchObject([{ run: original, operation: op, finished: false }]);
+        const receipt = randomUUID();
+        const other = 'e'.repeat(64);
+        await work.plan([key], original, winner, [other]);
+        await pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.Char(36), original)
+          .input('receipt', sql.UniqueIdentifier, receipt).query(`
+            INSERT dbo.pi_action_receipts(id, owner_object_id, run_id, tool, certainty, confirmation, operation_key, source_events)
+              VALUES (@receipt, @owner, @run, 'create_issue', 'unconfirmed', 'Uncertain', REPLICATE('e',64), N'[]');
+            INSERT dbo.pi_message(owner_object_id, run_id, session_id, message_id, text_hash)
+              VALUES (@owner, @run, 1, 23, REPLICATE('d',64));`);
+        const recovered = await createWakeWorkStore(pool, owner).read([key]);
+        expect(recovered.find(row => row.operation === other)?.receipt?.toLowerCase()).toBe(receipt);
+        expect(recovered.find(row => row.operation === other)?.certainty).toBe('unconfirmed');
+        expect(String(recovered.find(row => row.operation === op)?.message)).toBe('23');
+        await work.finish(winner);
+        expect((await work.read([key])).every(row => row.finished)).toBe(true);
+        await pool.request().input('owner', sql.UniqueIdentifier, owner).query(`
+          DELETE FROM dbo.pi_message WHERE owner_object_id = @owner;
+          DELETE FROM dbo.pi_action_receipts WHERE owner_object_id = @owner;`);
+        await expect(pool.request().batch(await readMigration('down/0172_pi_wake_work.sql'))).rejects.toThrow(/Reconcile/);
+        await pool.request().input('owner', sql.UniqueIdentifier, owner).query('DELETE FROM dbo.pi_wake_work WHERE owner_object_id = @owner');
         expect(await store.getConversation(owner, signal)).toBeNull();
         const first = await store.bindConversation(owner, 'jarvis-pi', 'conv_1', signal);
         expect(first).toMatchObject({ agentName: 'jarvis-pi', conversationId: 'conv_1', warmedAt: null, contextHash: null });

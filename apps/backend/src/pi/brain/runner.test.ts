@@ -1081,6 +1081,21 @@ describe('autonomous durable action receipts', () => {
     }
   });
 
+  it('reports an interrupted judgment once across split claims without consuming unrelated work', async () => {
+    const t = setup({ decide: async ({ run }) => {
+      const ids = run.evidence!.map(item => item.ref!);
+      run.recovered = new Map(ids.slice(0, 2).map(id => [id, [{ key: id, operation: 'a'.repeat(64), run: uuid(51), finished: false }]]));
+      return { text: '' };
+    } });
+    for (const n of [901, 902, 903]) await t.enqueue(event(n));
+    await t.tick();
+    const rows = await t.queue.explain({ limit: 3 });
+    expect(rows.filter(row => row.outcome === 'unfinished review:owner notified')).toHaveLength(2);
+    expect(rows.filter(row => !row.processedAt)).toHaveLength(1);
+    expect(sentToDan(t)).toHaveLength(1);
+    expect(t.pushes).toHaveLength(1);
+  });
+
   it('keeps every receipt when the chat write fails and sends one message and one push once the store recovers', async () => {
     const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
     let down = true;

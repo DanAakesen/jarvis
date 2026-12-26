@@ -2448,19 +2448,12 @@ describe('one effect per intended wake action', () => {
     expect(grant.brain?.actions).toHaveLength(1);
   }, 15_000);
 
-  it('challenges a reworded create for the same change and lets it through once the earlier action is named', async () => {
+  it('allows independent actions on one source across judgments', async () => {
     const { write, wake, create } = door();
-    const first = wake(['event-1']);
-    await create(first, 'Fix login', 'a');
-    const earlier = first.brain!.actions![0]!.id;
-    const retry = wake(['event-1']);
-    const challenged = await create(retry, 'Sign-in is broken', 'b');
-    expect(challenged.body?.outcome).toBe('refused');
-    expect(challenged.body?.result?.refused).toContain(earlier);
-    expect(write.runs.count).toBe(1);
-    expect((await create(retry, 'Sign-in is broken', 'c', { separateFrom: [earlier] })).body?.outcome).toBe('ok');
+    await create(wake(['event-1']), 'Fix login', 'a');
+    expect((await create(wake(['event-1']), 'Rotate key', 'b')).body?.outcome).toBe('ok');
     expect(write.runs.count).toBe(2);
-  }, 15_000);
+  });
 
   it('never sends an action whose outcome is unknown again, however it is worded', async () => {
     const { write, wake, create } = door(() => { throw new ToolFailure('No answer.', { outcomeUnknown: true }); });
@@ -2471,17 +2464,12 @@ describe('one effect per intended wake action', () => {
     expect(write.runs.count).toBe(1);
   }, 15_000);
 
-  it('holds back an identical create from a retry that cannot name the change', async () => {
+  it('uses the run identity for a retry without a source and permits a later independent request', async () => {
     const { write, wake, create } = door();
     const runId = randomUUID();
     await create(wake(undefined, runId), 'Fix login', 'a');
     expect((await create(wake(undefined, runId), 'Fix login', 'b')).body?.outcome).toBe('refused');
-    const lone = wake();
-    const unlinked = await create(lone, 'Fix login', 'c');
-    expect(unlinked.body?.outcome).toBe('refused');
-    expect(write.runs.count).toBe(1);
-    const named = String(unlinked.body?.result?.refused).match(/[0-9a-f]{8}-[0-9a-f-]{27}/giu)!;
-    expect((await create(lone, 'Fix login', 'd', { separateFrom: named })).body?.outcome).toBe('ok');
+    expect((await create(wake(), 'Fix login', 'c')).body?.outcome).toBe('ok');
     expect(write.runs.count).toBe(2);
   }, 15_000);
 
@@ -2494,7 +2482,7 @@ describe('one effect per intended wake action', () => {
     receipts.cover(config.auth.ownerObjectId, prior.runId, [prior.id], '41');
     expect(receipts.pending()).toEqual([]);
     const grant = wake([source, randomUUID()]);
-    expect((await create(grant, 'Fix login', 'a', { separateFrom: [prior.id] })).body?.outcome).toBe('refused');
+    expect((await create(grant, 'Fix login', 'a')).body?.outcome).toBe('refused');
     expect(grant.brain!.reconciliationRequired).toEqual(new Set([source]));
     expect(write.runs.count).toBe(0);
     expect((await create(wake([randomUUID()]), 'Fix login', 'b')).body?.outcome).toBe('ok');
@@ -2518,48 +2506,38 @@ describe('one effect per intended wake action', () => {
     expect(write.runs.count).toBe(2);
   }, 15_000);
 
-  it('requires a separate intent for a reworded create even in one wake, and rejects an exact bypass', async () => {
+  it('allows a different intent without overriding exact replay in one wake', async () => {
     const { write, wake, create } = door();
     const grant = wake(['event-1']);
     await create(grant, 'Fix login for case #73', 'a');
-    const earlier = grant.brain!.actions![0]!.id;
-    const other = { separateFrom: [earlier] };
-    expect((await create(grant, 'Repair sign-in for case #73', 'b')).body?.outcome).toBe('refused');
-    expect((await create(grant, 'Fix login for case #73', 'c', other)).body?.outcome).toBe('refused');
+    expect((await create(grant, 'Fix login for case #73', 'c')).body?.outcome).toBe('refused');
     expect(write.runs.count).toBe(1);
-    expect((await create(grant, 'Rotate the key', 'd', other)).body?.outcome).toBe('ok');
+    expect((await create(grant, 'Rotate the key', 'd')).body?.outcome).toBe('ok');
     expect(write.runs.count).toBe(2);
   }, 15_000);
 
-  it('distinguishes a twelfth create using only IDs returned by the tool', async () => {
+  it('permits twelve different creates without model annotations', async () => {
     const { write, wake, create } = door();
     const grant = wake(['event-1']);
     for (let i = 0; i < 12; i++) {
       const title = 'Case ' + i;
       const response = await create(grant, title, 'try-' + i);
-      if (!i) { expect(response.body?.outcome).toBe('ok'); continue; }
-      const ids = String(response.body?.result?.refused).match(/[0-9a-f-]{36}(?=: )/gi);
-      expect(ids).toHaveLength(i);
-      expect((await create(grant, title, 'retry-' + i, { separateFrom: ids })).body?.outcome).toBe('ok');
+      expect(response.body?.outcome).toBe('ok');
     }
     expect(write.runs.count).toBe(12);
   });
 
-  it('lets a distinct concurrent create proceed after naming the first reservation', async () => {
+  it('lets a distinct concurrent create proceed independently', async () => {
     const { gate, state } = busy();
     const grant = state.wake(['event-1']);
     const first = state.create(grant, 'Fix login', 'a');
     await vi.waitFor(() => expect(state.write.runs.count).toBe(1));
     const other = 'Rotate the key';
-    const conflict = await state.create(grant, other, 'b');
-    expect(conflict.body?.outcome).toBe('refused');
-    const refusal = String(conflict.body?.result?.refused);
-    const earlier = refusal.match(/[0-9a-f-]{36}(?=: )/i)?.[0];
+    const second = state.create(grant, other, 'b');
+    await vi.waitFor(() => expect(state.write.runs.count).toBe(2));
     gate.resolve();
     expect((await first).body?.outcome).toBe('ok');
-    expect(earlier, refusal).toBeDefined();
-    expect(state.write.runs.count).toBe(1);
-    expect((await state.create(grant, other, 'c', { separateFrom: [earlier] })).body?.outcome).toBe('ok');
+    expect((await second).body?.outcome).toBe('ok');
     expect(state.write.runs.count).toBe(2);
   }, 15_000);
 

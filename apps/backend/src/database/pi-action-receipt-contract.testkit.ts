@@ -282,8 +282,8 @@ export function describePiActionReceiptContract(
       const operation = 'd'.repeat(64);
       const attempt = (key: string, sources: string[] = [source], runId: string = randomUUID()): PiActionReceipt =>
         ({ ...t.action(runId, 'atomic'), certainty: 'unconfirmed', operationKey: key, ...(sources.length ? { sources } : {}) });
-      const write = (item: PiActionReceipt, check: { additive?: boolean; separateFrom?: string[]; except?: string[] } = {}) =>
-        t.world.open().receipts.record({ ...item, check: { additive: true, separateFrom: [], except: [], ...check } });
+      const write = (item: PiActionReceipt, check: { additive?: boolean; except?: string[] } = {}) =>
+        t.world.open().receipts.record({ ...item, check: { additive: true, except: [], ...check } });
 
       const racers = [attempt(operation), attempt(operation)];
       const results = await Promise.all(racers.map(item => write(item)));
@@ -292,13 +292,11 @@ export function describePiActionReceiptContract(
       const winner = racers[results.indexOf(undefined)]!;
       expect(await t.receipts.earlierAttempt!(t.owner, operation, [source], [winner.id])).toBeUndefined();
 
-      // The same run is the same work even on another source, and naming the earlier effect cannot override an identical one.
-      expect(await write(attempt(operation, [randomUUID()], winner.runId), { separateFrom: [winner.id] }))
+      // The same run is the same work even on another source, even when the transport call id changes.
+      expect(await write(attempt(operation, [randomUUID()], winner.runId)))
         .toMatchObject({ match: 'same' });
 
-      // Another operation on the same source is only held back for effects that add something, until it is declared different.
-      expect(await write(attempt('e'.repeat(64)))).toMatchObject({ match: 'similar', all: [{ id: winner.id }] });
-      expect(await write(attempt('e'.repeat(64)), { separateFrom: [winner.id.toUpperCase()] })).toBeUndefined();
+      expect(await write(attempt('e'.repeat(64)))).toBeUndefined();
       expect(await write(attempt('f'.repeat(64)), { additive: false })).toBeUndefined();
 
       const failed: PiActionReceipt = { ...attempt('1'.repeat(64), [randomUUID()]), certainty: 'failed' };
@@ -308,11 +306,9 @@ export function describePiActionReceiptContract(
       await t.receipts.record(own);
       expect(await write(attempt('2'.repeat(64), [...own.sources!]), { except: [own.id] })).toBeUndefined();
 
-      // Without sources nothing links two attempts, so the recent one stands in the way until it is declared different.
-      const unsourced = attempt('3'.repeat(64), []);
-      expect(await write(unsourced)).toBeUndefined();
-      expect(await write(attempt('3'.repeat(64), []))).toMatchObject({ match: 'unlinked' });
-      expect(await write(attempt('3'.repeat(64), []), { separateFrom: [unsourced.id] })).toBeUndefined();
+      // Independent runs without a shared source do not suppress each other.
+      expect(await write(attempt('3'.repeat(64), []))).toBeUndefined();
+      expect(await write(attempt('3'.repeat(64), []))).toBeUndefined();
 
       // Different sources are different work, even for the same arguments.
       expect(await write(attempt('4'.repeat(64), [randomUUID()]))).toBeUndefined();

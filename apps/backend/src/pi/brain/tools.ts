@@ -33,7 +33,7 @@ import { isCorrectableHold, outreachRefusalReason, type OutreachRefusalCode } fr
 import { PiSituationError, type PiSituationService } from '../situation.js';
 import type { PiProactiveEvidence } from '../store.js';
 import { shouldRedact } from '../../vault/index.js';
-import { MAX_TOLD_IDS, toldCheck } from './told.js';
+import { toldCheck } from './told.js';
 import { MAX_WAKE_EVENTS } from './wake.js';
 import type { createXFindingDelivery } from '../../proactive/x-watch-delivery.js';
 import { picturePath } from '../watch/picture.js';
@@ -167,7 +167,6 @@ export function createBrainTools(options: {
       'For wake evidence, pass the IDs printed next to the events in eventIds, even for just one event. The server supplies their sources and timestamps. For additional evidence from a source lookup, supply its verified situation tuple in evidence. List all contributing sources in evidenceSources.',
       'When the message asks something of Dan, set needs to decision, action, or unsure (you did not act because you were not sure); any other value counts as not set.',
       'There is a daily limit and exact repeats are refused; the result says so. Report success only from the result.',
-      'Dan is told each change once: a message about something already sent is refused and names the earlier message. Set separateFrom to those message ids only when this is a different finding he has not heard.',
     ].join(' '),
     execution: { defaultEffect: 'action' },
     inputSchema: {
@@ -214,12 +213,6 @@ export function createBrainTools(options: {
           maxItems: 8,
           uniqueItems: true,
           items: { type: 'string', minLength: 1, maxLength: 120, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]*$' },
-        },
-        separateFrom: {
-          type: 'array',
-          maxItems: MAX_TOLD_IDS,
-          uniqueItems: true,
-          items: { type: 'string', pattern: '^[1-9][0-9]{0,18}$' },
         },
       },
       required: ['text', 'category', 'suggestionScope', 'evidenceSources'],
@@ -281,9 +274,6 @@ export function createBrainTools(options: {
         : [];
       const followUpIds = isRecord(input) && Array.isArray(input.followUpIds)
         ? input.followUpIds.filter((value): value is string => typeof value === 'string')
-        : [];
-      const separateFrom = isRecord(input) && Array.isArray(input.separateFrom)
-        ? input.separateFrom.filter((value): value is string => typeof value === 'string')
         : [];
       const eventIds = isRecord(input) && Array.isArray(input.eventIds) ? [...input.eventIds] : [];
       // Only recorded on the run, for counting; it changes no check and no delivery. Unknown or empty counts as not given.
@@ -616,8 +606,6 @@ export function createBrainTools(options: {
           evidence: canonicalEvidence,
           claimed: new Set(brain.sources ?? []),
           ...(grant.activation?.type === 'scheduled' ? { scheduledRunId: brain.runId } : {}),
-          separateFrom,
-          now,
         });
         const sent = await comms.send({
           text: body,

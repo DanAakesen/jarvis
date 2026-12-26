@@ -677,6 +677,23 @@ export function createBrain(options: BrainOptions) {
    * back to the queue, without costing an attempt, for the route that is active now.
    * `direct`: a wake without an answer from PI's own model leaves its changes queued, and unjudged ones are never closed.
    */
+  // A missing reference cannot be reconstructed from language. Use the existing
+  // unfinished-action receipt (one per original run, even across split batches).
+  async function reportRecovery(rows: readonly import('./work.js').WorkReference[], held: () => Promise<boolean>) {
+    if (!rows.length) return false;
+    if (rows.every(row => row.finished && (row.message || (row.receipt && row.certainty !== 'failed')))) return true;
+    if (!await held()) return false;
+    try {
+      await options.comms.send({
+        text: 'I could not finish a background review. Some actions or messages may already have gone through. I did not repeat them.',
+        unfinishedAction: true, notificationTitle: 'Unfinished review', notificationBody: 'Open Chat for details.',
+      }, { runId: rows[0]!.run, sent: [], wrote: [], looked: [], holdsLease: held }, AbortSignal.timeout(15_000));
+      return true;
+    } catch (error) {
+      return error instanceof BrainCommsRefusal && error.reason === 'duplicate';
+    }
+  }
+
   async function settleWake(events: readonly QueuedEvent[], outcome: PiBrainRunResult, runId: string, at: Date, succeeded = outcome.ok,
     routeLost = false, direct = false, interrupted = false) {
     // A claim that ran out during the wake stays lost, and what PI left undecided under it is judged again.
@@ -706,6 +723,20 @@ export function createBrain(options: BrainOptions) {
       (events.length === 1 || isCorrectableHold(held.reason)) ? held : undefined;
     for (const event of events) {
       const { id } = event;
+      if (run.recovered) {
+        const rows = run.recovered.get(id);
+        if (!rows || interrupted || !verified || routeLost || !queue.held([event], now())) released.push(id);
+        else if (!await reportRecovery(rows, () => stillHeld([event]))) {
+          const retryAt = new Date(at.getTime() + HOUR_MS);
+          await queue.retryLater([id], retryAt, undefined, 'action notice pending', runId);
+          wake(retryAt);
+        } else {
+          const resolved = rows.every(row => row.finished && (row.message || (row.receipt && row.certainty !== 'failed')));
+          settled.push({ id, outcome: resolved ? 'prior receipts retained' : 'unfinished review:owner notified',
+            batchId: runId, reopenable: false });
+        }
+        continue;
+      }
       // The dispatcher may already have closed this exact handle, including on a known refusal.
       if (event.kind === 'action.resume' && run.reconciledHandles?.has(id)) continue;
       const digest = isDigestChange(event);
@@ -1843,7 +1874,10 @@ export function createBrain(options: BrainOptions) {
     const at = now();
     let morningFailure: BrainLogReason | undefined;
     let morningMessageSent = false;
-    if (morningCheckIn && outcome.run.sent.length === 1) {
+    const recoveredSlot = outcome.run.recovered?.get('slot');
+    if (recoveredSlot && !await reportRecovery(recoveredSlot, holdsLease)) {
+      morningFailure = 'failed';
+    } else if (morningCheckIn && outcome.run.sent.length === 1) {
       // message_dan is refused for the 07:00 slot; keep this guard to prevent accidental double delivery if that changes.
     } else if (morningCheckIn && outcome.run.sent.length > 1) {
       morningFailure = 'morning_delivery_failed';

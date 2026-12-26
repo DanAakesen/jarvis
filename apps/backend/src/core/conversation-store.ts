@@ -56,8 +56,7 @@ export interface ToldProactiveMessage {
 
 /** Whether Dan was already told what a new proactive message is about. Read and checked in the message's own transaction. */
 export interface ProactiveToldCheck {
-  /** Messages stored from this time on are read, newest first, action receipts left out. */
-  readonly since: Date;
+  /** Only messages with the same delivery hash are read. */
   covers(messages: readonly ToldProactiveMessage[]): { readonly ids: readonly string[]; readonly text: string } | undefined;
 }
 
