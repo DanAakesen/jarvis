@@ -51,8 +51,13 @@ export function buildPiContext(settings: Settings, environment = ''): string {
   ].join('\n');
 }
 
+// Keep the exact sanitized profile alongside the text. Recall can read a different settings revision.
+export function buildPiContextSnapshot(settings: Settings, environment = '') {
+  return { text: buildPiContext(settings, environment), profile: trustedContextText(settings.aboutMe.text) };
+}
+
 /** Profile and response preferences shared by Chat, Voice and background PI wakes. */
-export function buildPiOwnerContext(settings: Settings): string {
+function buildPiOwnerContext(settings: Settings): string {
   const { personality } = settings;
   const aboutMe = trustedContextText(settings.aboutMe.text);
   const modeGuidance = trustedContextText(personality.modeInstructions.present) || builtInModeInstructions.present;
@@ -108,7 +113,7 @@ export async function readFusedRecallContext(
     embeddingModel?: string;
     recordUsage?: (inputTokens: number, model: string) => Promise<void>;
   } = {},
-): Promise<{ count: number; context: string; status: 'matched' | 'empty' | 'unavailable' | 'skipped' }> {
+): Promise<{ count: number; context: string; profile: string; matchesOnly: string; status: 'matched' | 'empty' | 'unavailable' | 'skipped' }> {
   const profile = trustedContextText(aboutMe);
   const currentText = trustedContextText(text).slice(0, 2_000);
   const recentTurns = (options.recentTurns ?? []).slice(0, 4).map(part => trustedContextText(part).slice(0, 600));
@@ -168,7 +173,7 @@ export async function readFusedRecallContext(
   ].filter(Boolean).join('\n');
   return {
     count: matches.length,
-    context,
+    context, profile, matchesOnly: recallContext,
     status: matches.length ? 'matched' : retrievalFailed ? 'unavailable' : terms.length || semanticAttempted ? 'empty' : 'skipped',
   };
 }

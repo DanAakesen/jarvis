@@ -23,7 +23,7 @@
  * The model's speech does not show that Dan's sentence ended: it says "mm-hm" inside it and talks over its start. So a sentence the
  * transcriber began with a capital or a number and did not end is taken whole when it carries on within a short pause
  * (`liveSentenceStart`): "Do not", "Mm-hm.", "delete it." is one request. It carries on in lower case, with a comma, a number or
- * "I", or with anything after a comma. For `ask_jarvis`, which gets the words once, the same goes for words that start after
+ * "I", or with anything after a comma. For `ask_jarvis` and `control_windows` the same goes for words that start after
  * `offset_ms` and have arrived by the read ("Slet den", handoff, ", ikke"). It never reaches back past a delegation or over words
  * already passed on, so nothing PI was asked is asked again. A lone "not." or "ikke." that arrives just after a request was passed
  * on is left out of the next delegation's when a new sentence follows it (History keeps it); alone it is that delegation's words.
@@ -37,8 +37,8 @@
  * Known limits (#2755), where the words stay cut: a delegation between the two halves that is not, or not yet known to be, only a
  * report; a half that the transcriber ended with a full stop, or carried on with a capital (a name) and no comma before it; a longer
  * pause; a sentence Jarvis talked over to its end, or a report followed by no words before the ask, both left `uncorrelated`; a word
- * delivered after the request was read, which no second dispatch adds; and, for PC control and screen tools, a word after
- * `offset_ms` except where PI is handed the rest (`readOn`). That real Live transcripts are punctuated and capitalised like this is
+ * delivered after the request was read, which no second dispatch adds; and, for shared-view tools, a word after
+ * `offset_ms`. A control handed to PI can still take more words (`readOn`). That real Live transcripts are punctuated and capitalised like this is
  * unverified: without a capital or a number at its start nothing is carried, an answered sentence written without its full stop
  * would be taken again with a follow-on in lower case, a number or "I", and any other words that arrive too late for their request
  * stay in front of the next one. With no earlier delegation, a reply whose transcript arrives after a later read is still no

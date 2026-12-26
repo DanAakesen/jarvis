@@ -670,7 +670,11 @@ describe('Foundry Live adapter against the real Voice tool executor', () => {
       voiceScope: scope,
       piTurns: options.piTurns ?? { run: (turn: PiVoiceTurn) => { piRuns.push(turn); return Promise.resolve(okTurn); }, start: vi.fn(), cancel: vi.fn(), warm: vi.fn() },
       windowsControlTiming: { beginAttempt: () => undefined },
-      iphoneVision: options.capture ? { capture: (_turnId: string, _text: string, signal: AbortSignal) => options.capture!(signal) } : undefined,
+      // No screen is being shared, so there is no screen turn to wait for after an empty capture.
+      iphoneVision: (options.capture ? {
+        capture: (_turnId: string, _text: string, signal: AbortSignal) => options.capture!(signal),
+        prepareScreenTurn: () => undefined,
+      } : undefined) satisfies VoiceToolHost['iphoneVision'],
       captureWindowsScreen: (signal: AbortSignal) => options.capture?.(signal),
       getActiveUiNavSession: () => undefined,
       emitToolState: vi.fn(),
