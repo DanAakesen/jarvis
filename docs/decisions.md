@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-26 · Recover interrupted PI checks ([#2855](https://github.com/DanAakesen/jarvis/pull/2855))
+
+Keep the spending limit and conservative pricing intact. When a paid check cannot reserve 16,000 output tokens for the next reply, try 6,000 with the full input cost. If neither fits, defer unchanged ordinary events across restarts. Preserve urgent retries and independent reports for actions already taken. Record budget warnings and exhaustion separately once per month. Prefer feedback on the sources under review.
+
 ### 2026-12-26 · Move background PI to direct inference ([#2839](https://github.com/DanAakesen/jarvis/pull/2839))
 
 Use one worker across all background work, including reflection and Inbox. Pause new claims and drain existing work before changing routes. Retain the action receipts, versioned event assessments and spend ledger across recovery. The legacy route stays available for rollback on the compatible image. Never restart a pre-migration worker.
