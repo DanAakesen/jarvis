@@ -199,10 +199,15 @@ public static class CommandPolicy
         return virtualKey != 0;
     }
 
-    private static bool HasEditFields(JsonElement arguments, string[] fields) =>
-        arguments.TryGetProperty("replaceSelection", out var replace)
-            ? replace.ValueKind == JsonValueKind.True && HasOnly(arguments, [.. fields, "replaceSelection"])
-            : HasOnly(arguments, fields);
+    private static bool HasValueFields(JsonElement arguments, string[] fields)
+    {
+        if (!arguments.TryGetProperty("replace", out var replace)) return HasOnly(arguments, fields);
+        if (replace.ValueKind == JsonValueKind.False) return HasOnly(arguments, [.. fields, "replace"]);
+        return replace.ValueKind == JsonValueKind.True &&
+            HasOnly(arguments, [.. fields, "replace", "expectedValueHash"]) &&
+            arguments.TryGetProperty("expectedValueHash", out var hash) && hash.ValueKind == JsonValueKind.String &&
+            hash.GetString() is { Length: 64 } digest && digest.All(char.IsAsciiHexDigit);
+    }
 
     private static bool IsUiAutomationAction(JsonElement arguments)
     {
@@ -219,7 +224,7 @@ public static class CommandPolicy
         if (actionName == "keys")
         {
             var commonKeys = new[] { "snapshotId", "action", "keys", "confirmed", "closeIntent" };
-            return HasEditFields(arguments, commonKeys) &&
+            return HasOnly(arguments, commonKeys) &&
                 HasBoolean(arguments, "confirmed") &&
                 HasBoolean(arguments, "closeIntent") &&
                 IsValidKeyboardSequence(arguments.GetProperty("keys")) &&
@@ -228,7 +233,7 @@ public static class CommandPolicy
         if (actionName == "type_focused")
         {
             var commonType = new[] { "snapshotId", "action", "text" };
-            return HasEditFields(arguments, commonType) &&
+            return HasOnly(arguments, commonType) &&
                 HasBoundedString(arguments, "text", 4_096) &&
                 UiAutomationPolicy.IsSafeText(arguments.GetProperty("text").GetString()!);
         }
@@ -242,12 +247,8 @@ public static class CommandPolicy
             "click" => HasOnly(arguments, common.Append("confirmed").ToArray()) &&
                 arguments.TryGetProperty("confirmed", out var confirmed) &&
                 (confirmed.ValueKind is JsonValueKind.True or JsonValueKind.False),
-            // Line breaks pass here; the executor takes them only into a new document's own editor. `replace`
-            // is the only thing that lets a value go over text already there; an approval never does.
-            "type" => HasOnly(arguments, arguments.TryGetProperty("replace", out var replace)
-                    ? [.. common, "text", "confirmed", "replace"]
-                    : [.. common, "text", "confirmed"]) &&
-                (replace.ValueKind is JsonValueKind.Undefined or JsonValueKind.True or JsonValueKind.False) &&
+            // Old senders cannot authorize a whole-value write with a flag alone.
+            "type" => HasValueFields(arguments, [.. common, "text", "confirmed"]) &&
                 arguments.TryGetProperty("confirmed", out var confirmed) &&
                 (confirmed.ValueKind is JsonValueKind.True or JsonValueKind.False) &&
                 HasBoundedString(arguments, "text", 4_096, lineBreaks: true) &&

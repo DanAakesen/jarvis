@@ -243,6 +243,26 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         }
     }
 
+    // Compare the exact value SetValue would replace. Neither the value nor its digest leaves this process.
+    public bool HasExactValue(UiAutomationControl control, string expectedHash)
+    {
+        try
+        {
+            if (control.NativeElement is not AutomationElement element ||
+                element.Current.ControlType != ControlType.Document || !element.Current.HasKeyboardFocus ||
+                !element.TryGetCurrentPattern(ValuePattern.Pattern, out var value) ||
+                ((ValuePattern)value).Current.IsReadOnly || HasSelection()) return false;
+            var text = ((ValuePattern)value).Current.Value;
+            if (text.Length is 0 or > 4096) return false;
+            var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text));
+            return string.Equals(Convert.ToHexString(hash), expectedHash, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ElementNotAvailableException or COMException)
+        {
+            return false;
+        }
+    }
+
     public bool HoldsText(UiAutomationControl control) =>
         control.NativeElement is AutomationElement element &&
         element.Current.ControlType == ControlType.Document && !IsEmptyEditor(element);
@@ -277,7 +297,7 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
 
             controls.Add(new UiAutomationControl(
                 ControlIdOf(element),
-                Role(current.ControlType),
+                canType && current.ControlType == ControlType.Document ? "edit" : Role(current.ControlType),
                 name,
                 current.IsEnabled,
                 current.IsOffscreen,

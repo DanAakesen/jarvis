@@ -52,6 +52,7 @@ public interface IUiAutomationProvider
     // Whether the control is an editor that already has text, which setting its value would replace.
     bool HoldsText(UiAutomationControl control) => false;
     bool HasSelection() => true;
+    bool HasExactValue(UiAutomationControl control, string expectedHash) => false;
 
     // Acts only while the target window is still in front. stillTargeted runs right before the effect and throws
     // when the window no longer shows what was named.
@@ -262,7 +263,8 @@ public sealed class UiAutomationExecutor
         CancellationToken cancellationToken,
         Action? stillTargeted = null,
         bool lineBreaks = false,
-        bool replace = false)
+        bool replace = false,
+        string? expectedValueHash = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var snapshot = _snapshot;
@@ -280,7 +282,7 @@ public sealed class UiAutomationExecutor
         }
 
         var selected = snapshot.Controls[index];
-        if (TryVerifyControl(snapshotId, selected, action, cancellationToken, out var current) !=
+        if (TryVerifyControl(snapshotId, selected, action, cancellationToken, out var current, requireUniqueRuntimeId: replace) !=
             UiAutomationFreshness.Current || current is null)
         {
             throw new UiAutomationRefusedException("stale");
@@ -294,7 +296,19 @@ public sealed class UiAutomationExecutor
         var atInput = stillTargeted;
         // Text Dan has in Notepad is only replaced when the command says to, whatever named the editor. An
         // approval, such as one for its name, never implies that.
-        if (action == UiAutomationAction.Type && !replace && snapshot.View.Application == "notepad")
+        if (replace)
+        {
+            if (action != UiAutomationAction.Type || snapshot.View.Application != "notepad" ||
+                expectedValueHash is null || current.Role != "edit" || !confirmed)
+                throw new UiAutomationRefusedException("has_text");
+            atInput = () =>
+            {
+                if (!_provider.HasExactValue(current, expectedValueHash))
+                    throw new UiAutomationRefusedException("has_text");
+                stillTargeted?.Invoke();
+            };
+        }
+        else if (action == UiAutomationAction.Type && snapshot.View.Application == "notepad")
             atInput = () =>
             {
                 stillTargeted?.Invoke();

@@ -523,7 +523,7 @@ public sealed class ExternalWindowControlProjectorTests
     [InlineData("notepad", false, false, false, null)]
     // An approval, such as one for a risky-sounding name, never allows replacing what is there.
     [InlineData("notepad", true, true, false, "has_text")]
-    [InlineData("notepad", false, true, true, null)]
+    [InlineData("notepad", false, true, true, "has_text")]
     [InlineData("vscode", false, true, false, null)]
     public void LegacyUiAutomationExecutor_KeepsNotepadTextUnlessOverwritingWasAsked(
         string application, bool confirmed, bool holdsText, bool replace, string? refusal)

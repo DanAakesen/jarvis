@@ -2484,12 +2484,12 @@ public sealed partial class WindowSwitcherTests
     }
 
     [Theory]
-    [InlineData("type", "true", true)]
+    [InlineData("type", "true", false)]
     [InlineData("type", "false", true)]
     [InlineData("type", "\"yes\"", false)]
     [InlineData("click", "true", false)]
     [InlineData("type_focused", "true", false)]
-    public void ReplacingTextIsAYesOrNoOnAValueThatIsSetWhole(string action, string replace, bool valid)
+    public void ReplaceFlagAloneCannotSetAWholeValue(string action, string replace, bool valid)
     {
         var id = Guid.NewGuid().ToString("D");
         var rest = action switch
@@ -2606,6 +2606,9 @@ public sealed partial class WindowSwitcherTests
         public bool Dense { get; init; }
         public bool Selection { get; set; }
         public bool HasSelection() => Selection;
+        public string CurrentText { get; set; } = "";
+        public bool HasExactValue(UiAutomationControl control, string expectedHash) =>
+            !Selection && HashOf(CurrentText) == expectedHash;
         public bool ExistingText { get; set; }
         public bool HoldsText(UiAutomationControl control) => ExistingText || Selection;
         public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false)
@@ -2658,10 +2661,50 @@ public sealed partial class WindowSwitcherTests
         Assert.Equal(allowed ? 1 : 0, sent);
     }
 
+    private static string HashOf(string value) => Convert.ToHexString(
+        System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
+
+    [Theory]
+    [InlineData("first", false, true)]
+    [InlineData("first ", false, false)]
+    [InlineData("before first after", false, false)]
+    [InlineData("first first", false, false)]
+    [InlineData("second", false, false)]
+    [InlineData("first", true, false)]
+    public async Task Notepad_OnlyTheExactUnselectedValueAtInputCanBeReplaced(string now, bool selected, bool allowed)
+    {
+        _desktop.Foreground = _desktop.Add(7, "Notes", "notepad", processId: 70);
+        SyntheticInput? input = null;
+        input = new SyntheticInput(_desktop, () =>
+        {
+            input!.CurrentText = now;
+            input.Selection = selected;
+            return false;
+        }, () => { }) { Application = "notepad", CurrentText = "first", ExistingText = true };
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input);
+        Task<object> Run(string command, object args) => executor.ExecuteAsync(
+            new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(args)), CancellationToken.None);
+        var snapshotId = JsonSerializer.SerializeToElement(await Run("uia_snapshot", new { })).GetProperty("SnapshotId").GetString();
+        Task<object> Write() => Run("uia_act", new { snapshotId, elementIndex = 0, action = "type",
+            text = "next", confirmed = true, replace = true, expectedValueHash = HashOf("first") });
+        if (allowed)
+        {
+            await Write();
+            Assert.Equal("next", Assert.Single(input.Values));
+            await Assert.ThrowsAsync<UiAutomationRefusedException>(Write);
+            Assert.Single(input.Values);
+        }
+        else
+        {
+            Assert.Equal("has_text", (await Assert.ThrowsAsync<UiAutomationRefusedException>(Write)).Code);
+            Assert.Empty(input.Values);
+        }
+    }
+
     [Theory]
     [InlineData("type_focused", false, false, true)]
     [InlineData("type_focused", true, false, false)]
-    [InlineData("type_focused", true, true, true)]
+    [InlineData("type_focused", true, true, false)]
     [InlineData("Delete", true, false, false)]
     [InlineData("Backspace", false, false, false)]
     [InlineData("Ctrl+X", true, false, false)]
@@ -2682,7 +2725,8 @@ public sealed partial class WindowSwitcherTests
             ? new { snapshotId, action = "keys", keys = action.Split(','), confirmed = true, closeIntent = false }
             : replace ? new { snapshotId, action, text = "hello", replaceSelection = true }
             : new { snapshotId, action, text = "hello" };
-        if (allowed) await Run("uia_act", request);
+        if (replace) await Assert.ThrowsAsync<CommandRefusedException>(() => Run("uia_act", request));
+        else if (allowed) await Run("uia_act", request);
         else Assert.Equal("has_text", (await Assert.ThrowsAsync<UiAutomationRefusedException>(() => Run("uia_act", request))).Code);
         Assert.Equal(allowed ? 1 : 0, sent);
     }

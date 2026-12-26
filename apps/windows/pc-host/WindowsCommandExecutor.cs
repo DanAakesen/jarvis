@@ -615,7 +615,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 if (actionName == "keys" && ChangesNoText(arguments.GetProperty("keys"))) StillTargeted();
                 else
                 {
-                    if (newDocument is null && !arguments.TryGetProperty("replaceSelection", out _))
+                    if (newDocument is null)
                         _uiAutomation.RequireInsertion(snapshotId, actionName == "keys" && MayErase(arguments.GetProperty("keys")));
                     Write(null);
                 }
@@ -647,7 +647,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             action == UiAutomationAction.Type ? () => Write(target) : StillTargeted,
             lineBreaks: newDocument is not null,
             replace: action == UiAutomationAction.Type &&
-                arguments.TryGetProperty("replace", out var replace) && replace.GetBoolean());
+                arguments.TryGetProperty("replace", out var replace) && replace.GetBoolean(),
+            expectedValueHash: arguments.TryGetProperty("expectedValueHash", out var hash) ? hash.GetString() : null);
         return !acted
             ? new
             {
