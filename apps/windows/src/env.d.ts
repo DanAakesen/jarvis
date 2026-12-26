@@ -48,7 +48,7 @@ interface Window {
     onPcWake:(callback:(at:string)=>void)=>()=>void;
     stopVoice:()=>Promise<void>;
     voiceFrame:(frame:Record<string,unknown>)=>void;
-    sendVoiceText:(clientMessageId:string,text:string,signal?:{microphoneSuspended:true})=>Promise<{status:"accepted";messageId:string}|{status:"rejected";reason:"invalid"|"not_ready"|"busy"|"unavailable"|"conflict"}|{status:"unconfirmed"}>;
+    sendVoiceText:(clientMessageId:string,text:string,signal?:{microphoneSuspended?:true;expectedMail?:import("./mail/mail-types").Selection})=>Promise<{status:"accepted";messageId:string}|{status:"rejected";reason:"invalid"|"not_ready"|"busy"|"unavailable"|"conflict"}|{status:"unconfirmed"}>;
     onVoiceEvent:(callback:(event:Record<string,unknown>)=>void)=>()=>void;
     stopVoiceWork:(callId:string,responseId:string)=>Promise<{status:"stopped"|"not_running"|"unconfirmed"}|{status:"rejected";reason:"not_ready"|"invalid"}>;
     readBrowserBookmarks:()=>Promise<import("./chat/BrowserBookmarks").BookmarkSnapshot>;

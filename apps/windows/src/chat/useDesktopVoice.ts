@@ -248,7 +248,7 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
     sink.current.patch({muted:value});sink.current.status(value?"Microphone muted":"Listening");
   }
   /** Types into the running call over its own socket. It never starts a Chat turn and never touches the microphone. */
-  async function sendText(clientMessageId:string,text:string):Promise<VoiceTextResult>{
+  async function sendText(clientMessageId:string,text:string,expectedMail?:import("../mail/mail-types").Selection):Promise<VoiceTextResult>{
     const run=active.current;
     const refused=(message:string):VoiceTextResult=>({status:"refused",message});
     if(!api||!run)return refused(refusals.idle);
@@ -263,7 +263,8 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
     const suspended=run.micSent&&!run.muted&&run.audio.captureSuspended()===true;
     const session=run.session;
     try{
-      const result=await (suspended?api.sendVoiceText(clientMessageId,text,{microphoneSuspended:true}):api.sendVoiceText(clientMessageId,text));
+      const signal={...(suspended?{microphoneSuspended:true as const}:{}),...(expectedMail?{expectedMail}:{})};
+      const result=await (suspended||expectedMail?api.sendVoiceText(clientMessageId,text,signal):api.sendVoiceText(clientMessageId,text));
       // The call ended or the account changed while it waited: nothing here may claim the message arrived.
       if(active.current!==run)return session?{status:"unconfirmed",stale:true,sessionId:session}:{status:"unconfirmed",stale:true};
       if(result.status==="accepted"&&run.interrupt)run.retire(earlier);

@@ -1,9 +1,8 @@
-/* A temporary pointer to the actual data. It never takes focus, captures a click or changes layout. */
-.jv-notes-page .body-field { position: relative; }
+/* A temporary pointer to the actual data: the editor marks the changed blocks. It never takes focus, captures a click or changes layout. */
 .jv-note-change {
-  position: absolute; inset-inline: 0; pointer-events: none; border-radius: var(--jv-r-control);
+  border-radius: var(--jv-r-control);
   background: color-mix(in srgb, var(--accent) 16%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 16%, transparent), 0 0 0 5px color-mix(in srgb, var(--accent) 55%, transparent);
 }
 @media (prefers-reduced-motion: no-preference) {
   html:not([data-motion=reduced]) .jv-note-change { animation: jv-guide-fade 4s ease both; }

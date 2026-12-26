@@ -33,15 +33,15 @@ export function useNoteMenu() {
   return { target, close, bind, visible, hide: (id: string) => setRemoved(old => new Set(old).add(id)) };
 }
 
-/** The menu of a note row (Edit, Delete) and the confirmation Delete asks first. */
-export function NoteContextMenu({ menu, library, onEdit, onDeleted }: {
-  menu: ReturnType<typeof useNoteMenu>; library: Library; onEdit: (note: MenuNote) => void; onDeleted?: (note: MenuNote) => void;
+/** The menu of a note row (Open, Delete) and the confirmation Delete asks first. */
+export function NoteContextMenu({ menu, library, onOpen, onDeleted }: {
+  menu: ReturnType<typeof useNoteMenu>; library: Library; onOpen: (note: MenuNote) => void; onDeleted?: (note: MenuNote) => void;
 }) {
   const { target, close } = menu;
   const [ask, setAsk] = useState<Target | null>(null);
   return <>
     {target && <Menu anchor={target.anchor} point={target.point} width={152} label={"Actions for " + (target.note.title || "Untitled note")} onClose={close}>
-      <MenuRow icon={<PencilSimple size={15} aria-hidden="true" />} onSelect={() => { close(); onEdit(target.note); }}>Edit</MenuRow>
+      <MenuRow icon={<PencilSimple size={15} aria-hidden="true" />} onSelect={() => { close(); onOpen(target.note); }}>Open</MenuRow>
       <MenuRow icon={<Trash size={15} aria-hidden="true" />} onSelect={() => { close(); setAsk(target); }}>Delete</MenuRow>
     </Menu>}
     {ask && <ConfirmDelete target={ask} library={library} onCancel={() => setAsk(null)}

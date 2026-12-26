@@ -3,7 +3,7 @@
 The widget's Notes and Tasks, following Dan's rule for the phone (2026-12-08): no separate edit pages, all changes in place.
 
 - **Notes, list:** folder chips, Pinned and Recent, search. "New note" at the bottom starts a note in the list's place.
-- **A note:** opens in the widget and is written in place. Only the line you are on shows its markdown; the rest stays rendered. A small bar adds a task line, heading, list, link and bold. It saves as you write.
+- **A note:** opens in the widget as the same always-editable document as the Notes page: headings, rich text, lists, tasks and tables show as they read, with the formatting toolbar at the foot (it wraps when the widget is narrow). There is no Read switch. With the Vault connected, edits wait for Save or Discard; a new note has Cancel and Save. The browser preview runs on sample data, where edits apply at once and nothing reaches a Vault. Not yet approved by Dan: this editor and its redrawn note screen (#2694).
 - **Tasks:** All, Work, Personal; Overdue, Today, Upcoming. Tapping a task opens it inside the list with due, repeat, priority and the note it came from; "Done" only closes it. A new task is written in plain words at the bottom, as on the phone.
 
 Not drawn: note search results, the folder view, a note's More menu, delete with Undo (same pattern as the phone), drag to reorder.

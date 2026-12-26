@@ -10,6 +10,6 @@ Notes on iPhone, built to be used in place of Apple Notes: create, read, change 
 - **Back, pin and More** are not at the top. While reading they sit in a bar above the navigation; while writing, Done on the keyboard bar brings that bar back. See the card "iPhone: an open note".
 - **Graph:** see the card "iPhone: Graph". It is the sphere now.
 
-Guesses, not from Dan: the folder chips, what each tool writes is taken to be the same as in Obsidian (the page icon as "embed a note", the percent mark as a comment), and the wrench's list is not drawn, the contents of More. The desktop Notes design still has a switch between reading and raw markdown; it should follow this page.
+Guesses, not from Dan: the folder chips, what each tool writes is taken to be the same as in Obsidian (the page icon as "embed a note", the percent mark as a comment), and the wrench's list is not drawn, the contents of More. The desktop Notes design no longer has a switch between reading and raw markdown: it is one always-editable formatted document (see `ScreenNotesDesktop`), so it differs from this page's line-by-line raw view on purpose.
 
 All content is made up.

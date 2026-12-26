@@ -153,7 +153,7 @@ Keep one conversation and one draft across full Chat and Chat beside a page. Ful
 
 In Manual mode, keep the orb out of the conversation thread and put tool outcomes in the expandable Activity summary. While a call is active, show one set of voice controls and keep the text draft across mode switches.
 
-In Notes, keep the title and body in one scroll area and the formatting tools at the bottom. Preserve the draft and reading position across linked notes. In Tasks, pair scope names with icons and keep calendar dates aligned. Both panes reflect the same confirmed completion state.
+In Notes, keep the title and body in one scroll area and the formatting tools at the bottom. The body is one document the owner reads and types in at once: no Edit / Read switch and no Markdown to work with, with headings, rich text, lists, task boxes, links and real tables drawn as they read. In a table a small + appears where a row or column boundary is hovered or focused, and Tab and Shift+Tab move between cells; text that was not edited is saved exactly as written. Ticking a task box goes to the Vault like the Tasks list, so a repeating task continues and the unsaved edits, the cursor and the task list stay as they were. Preserve the draft and reading position across linked notes. In Tasks, pair scope names with icons and keep calendar dates aligned. Both panes reflect the same confirmed completion state.
 
 In the Chat browser pane, place Dan’s bookmarks bar below the address field. Folders and All bookmarks expand above the webpage. Selecting a bookmark opens it in the current embedded tab.
 
