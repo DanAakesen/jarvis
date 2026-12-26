@@ -1642,6 +1642,62 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       expect(t.toDan()).toHaveLength(0);
     });
 
+    const cutOff = () => answered([say('Half')], { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } });
+    const twoScores = () => answered([say(JSON.stringify({ scores: [0, 1].map(ref => ({ ref, score: 85, reasons: ['policy_match'] })) }))]);
+    const minutes = (value: number) => new Date(Date.parse('2026-11-16T10:00:00Z') + value * 60_000);
+    const flight = (t: Path, due: Date) => t.queue.enqueue({ source: 'calendar', kind: 'event.moved', dedupeKey: 'calendar:flight',
+      summary: 'Flight moved', occurredAt: t.now(), signals: { importance: 'critical', subjectAt: due } }, t.now());
+
+    it('keeps one last try before a deadline that the backoff would pass, also across a restart', async () => {
+      const t: Path = await dormantPath([twoScores, cutOff, cutOff, cutOff]);
+      await flight(t, minutes(24));
+      const brain = await t.start();
+      expect((await brain.tick(signal())).outcome).toBe('failed');
+      t.advance(MIN_WAKE_GAP_MS);
+      brain.wake();
+      expect((await brain.tick(signal())).outcome).toBe('failed');
+      expect(await t.queue.nextDueAt()).toEqual(minutes(19)); // the backoff alone would say 10:20
+      t.advance(MIN_WAKE_GAP_MS);
+      expect((await (await t.start()).tick(signal())).outcome).toBe('failed');
+      expect(await t.queue.nextDueAt()).toEqual(minutes(180)); // the digest
+      t.advance(60 * 60_000);
+      expect((await (await t.start()).tick(signal())).outcome).toBe('idle');
+      expect(t.sent).toHaveLength(4);
+    });
+
+    it('never schedules the first prompt retry past a deadline', async () => {
+      const t: Path = await dormantPath([twoScores, cutOff]);
+      await flight(t, minutes(3));
+      expect((await (await t.start()).tick(signal())).outcome).toBe('failed');
+      expect(await t.queue.nextDueAt()).toEqual(minutes(1));
+    });
+
+    it.each([
+      ['a refusal', () => answered([{ type: 'message', content: [{ type: 'refusal', refusal: 'no' }] }]), undefined],
+      ['an empty answer', () => answered([]), undefined],
+      ['a filtered answer', () => answered([], { status: 'incomplete', incomplete_details: { reason: 'content_filter' } }), undefined],
+      ['a tool call without an id', () => answered([{ type: 'function_call', name: 'find_tools', arguments: '{}' }]), undefined],
+      ['an already held change', cutOff, 'watch unread'],
+    ] as const)('gives %s one prompt retry, then rests the change across restart', async (_name, failed, held) => {
+      const t: Path = await dormantPath([twoScores, failed, failed]);
+      await t.queue.enqueue({ source: 'followup', kind: 'commitment.due', dedupeKey: 'trip', summary: 'Check the trip',
+        occurredAt: t.now(), notBeforeAt: t.now(), detail: { evidenceSources: ['mail'] } }, t.now());
+      const followUp = async () => (await t.queue.peekDue(t.now(), 5)).find(event => event.source === 'followup');
+      if (held) {
+        const { id } = (await followUp())!;
+        const [claimed] = await t.queue.claimIds(t.now(), [id], 60_000);
+        await t.queue.retryLater([id], t.now(), undefined, held, undefined, new Map([[id, claimed!.claimId ?? null]]), t.now());
+      }
+      expect((await (await t.start()).tick(signal())).outcome).toBe('failed');
+      t.advance(MIN_WAKE_GAP_MS);
+      expect(await followUp()).toMatchObject({ heldOutreach: held ?? 'assessment failed after paid work' });
+      expect((await (await t.start()).tick(signal())).outcome).toBe('failed');
+      expect(await t.queue.nextDueAt()).toEqual(minutes(180));
+      t.advance(60 * 60_000);
+      expect((await (await t.start()).tick(signal())).outcome).toBe('idle');
+      expect(t.sent).toHaveLength(3);
+    });
+
     it.each(['first', 'continuation', 'ample', 'mismatch'] as const)('covers unverified exposure before every Luna dispatch (%s)', async mode => {
       const history = mode === 'first' || mode === 'continuation' ? '大'.repeat(90_000) : '';
       const t = await dormantPath([
