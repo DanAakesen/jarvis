@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-27 · Keep the selected Windows item across Chat and Voice ([#2861](https://github.com/DanAakesen/jarvis/pull/2861))
+
+Keep the same conversation and selected item when switching between Chat and Voice. Show tool names and sources from the selected turn. Reopening its history must never replay an action. Preserve unsent drafts, undated tasks and existing editor text.
+
 ### 2026-12-27 · Preserve the selected PI alert and Voice context ([#2863](https://github.com/DanAakesen/jarvis/pull/2863))
 
 Keep the opened finding or message primary. Include the latest delivery and earlier pending work beside a valid finding, with their action receipts. Compare newer deliveries with the selected message's send time. Reading unchanged evidence again preserves the selection. Report changed or unavailable selections explicitly. Optional receipts can be missing when lookups fail or exceed their limits.
