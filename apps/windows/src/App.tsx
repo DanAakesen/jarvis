@@ -1080,6 +1080,14 @@ export function App() {
         )}
         {fullApp && (
           <FullChatApp
+            discussAlert={id=>{
+              const now=latestReply.current;
+              if(!account||now.account!==account)return;
+              const target=id?replyToastAction({toastAccount:account,account:now.account,owner:now.owner,messages:now.messages,id})?.target:null;
+              now.open("chat");
+              setReplyTarget(target??null);
+              if(id&&!target)notifyReply("Alert selected for Chat and Voice. The original is outside loaded history.");
+            }}
             appearance={appearance}
             chat={chat}
             library={library}

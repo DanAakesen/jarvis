@@ -66,7 +66,7 @@ const outreachReason=(reason:string|null|undefined)=>{
   return outcome==="held"&&hold&&Object.hasOwn(reasons,hold)?`Delivery held. ${reasons[hold]}`:undefined;
 };
 
-type ProactiveProps={account:string|null;openNote:(path:string)=>void;editing:(path:string)=>boolean;discuss:()=>void};
+type ProactiveProps={account:string|null;openNote:(path:string)=>void;editing:(path:string)=>boolean;discuss:(messageId?:string)=>void};
 function InboxSection(props:ProactiveProps){
   const [mode,setMode]=usePageState("inboxMode","Notes");
   return <section className="pi-inbox">
@@ -85,7 +85,7 @@ const validRuns=(v:ReturnType<typeof demoRuns>)=>Array.isArray(v?.runs);
 const when=(at:string)=>localTime(at)||"—";
 const goneNotice="Jarvis is not showing a running check. The panels were refreshed.";
 /** What the background brain did last and what it has spent, with the recent checks and Check now. */
-function StatusBlock({account,live,stale,adjust,bump}:{account:string|null;live:Status|undefined;stale:boolean;adjust?:()=>void;bump:(source?:string)=>void}){
+function StatusBlock({account,live,stale,adjust,bump,discuss}:{discuss:(messageId?:string)=>void;account:string|null;live:Status|undefined;stale:boolean;adjust?:()=>void;bump:(source?:string)=>void}){
   const page=useWorkspaceRead(account,"proactiveRuns",{},demoRuns,validRuns);
   useEpochRefresh(page.refresh);
   // Why the last check was quiet comes from the brain's own diagnostic. A server without one shows nothing here.
@@ -197,7 +197,7 @@ function StatusBlock({account,live,stale,adjust,bump}:{account:string|null;live:
     <div className="jv-seg" role="group" aria-label="Check history" data-control="choice">
       {["PI activity","Outreach","Checks","Sources"].map(name=><button key={name} aria-pressed={tab===name} onClick={()=>setTab(name)}>{name}</button>)}
     </div>
-    {tab==="PI activity"?<WakeLog account={account}/>:tab==="Outreach"?<OutreachLog account={account}/>:tab==="Sources"?<Sources items={live?.sources}/>:<>
+    {tab==="PI activity"?<WakeLog account={account}/>:tab==="Outreach"?<OutreachLog account={account} discuss={discuss}/>:tab==="Sources"?<Sources items={live?.sources}/>:<>
       <div className="jv-proactive__runs">
         {page.data?.runs.map(r=><Row plain key={r.id} label={new Date(r.startedAt).toLocaleString()} help={outreachReason(r.reason)??r.findingCount+" findings"}>
           <span className="jv-status">{r.status==="done"?"Completed":label(r.status)}</span>
@@ -237,7 +237,7 @@ export function DesktopProactive(props:ProactiveProps){
     {view==="Overview"&&<div className="jv-page__body">
       {status.error&&<p className="jv-setalert" role="alert"><WarningCircle/>{status.error}</p>}
       <PanelGrid layout={layout} className="jv-proactive-page__body">
-        <PanelSlot title="Checks" w={6}><div><h4>Checks</h4><StatusBlock bump={bump} adjust={layout.editing?undefined:()=>{
+        <PanelSlot title="Checks" w={6}><div><h4>Checks</h4><StatusBlock discuss={props.discuss} bump={bump} adjust={layout.editing?undefined:()=>{
           setVisited(prev=>new Set(prev).add("Preferences"));setView("Preferences");
         }} account={account} live={status.data} stale={!!status.error&&!!status.data}/></div></PanelSlot>
         <PanelSlot title="Inbox" w={6}><InboxSection {...props}/></PanelSlot>

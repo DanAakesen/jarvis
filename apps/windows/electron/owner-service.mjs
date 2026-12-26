@@ -511,6 +511,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
       return {url:artifacts.image(bytes,type)};
     }
     const value=response.status===204?null:await response.json();
+    if((operation==="discussOutreach"||operation==="discussFinding")&&session?.token!==owner.token)throw Error("The signed-in account changed.");
     // A fresh verification bypasses offline fallback, but its validated response is
     // authoritative for the next offline visit. Fence older reads and out-of-order saves.
     const saveCopy=()=>cache.save(owner.token,path,value).catch(()=>send("owner:offline-error",null));

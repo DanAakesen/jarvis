@@ -232,6 +232,12 @@ export function workspaceRequest(operation, input={}) {
       if(typeof input.id!=="string"||!uuid.test(input.id))throw Error("Invalid suggestion ID.");
       return operation==="finding"?{method:"GET",path:"/proactive/items/"+input.id}:
         {method:"POST",path:"/proactive/items/"+input.id+"/conversation"};
+    case "discussOutreach": {
+      const {id,messageId}=input;
+      if(typeof id!=="string"||!uuid.test(id)||typeof messageId!=="string"||
+          !/^[1-9][0-9]{0,18}$/.test(messageId)||BigInt(messageId)>9223372036854775807n)throw Error("Invalid message.");
+      return {method:"POST",path:"/proactive/messages/"+messageId+"/conversation",body:{outreachId:id}};
+    }
     case "rateOutreach": {
       const {id,rating,note,expectedRevision}=input;
       // A note is sent as text ("" clears it) or left out; JSON null is never sent. A vote always carries the revision it was read at: there is no unguarded

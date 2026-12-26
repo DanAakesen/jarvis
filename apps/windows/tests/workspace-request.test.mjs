@@ -448,3 +448,11 @@ test("Voice settings use dedicated /settings/voice?scope=windows GET and PATCH r
     assert.throws(()=>workspaceRequest("saveVoiceSettings",invalid),/Invalid voice settings/);
   }
 });
+
+test("PI conversation selection keeps the requested message and Outreach row together",()=>{
+  const select=messageId=>workspaceRequest("discussOutreach",{id:artifactId,messageId});
+  assert.equal(select("32").path,"/proactive/messages/32/conversation");
+  assert.deepEqual(select("31"),{method:"POST",path:"/proactive/messages/31/conversation",body:{outreachId:artifactId}});
+  for(const id of ["31/other","0",31,"9223372036854775808"])assert.throws(()=>select(id));
+  assert.throws(()=>workspaceRequest("discussOutreach",{id:"bad",messageId:"31"}));
+});

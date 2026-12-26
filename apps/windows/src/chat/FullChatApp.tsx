@@ -111,7 +111,7 @@ export default function FullChatApp({
   appearance,
   library,
   chat,
-  desktopPage, openDestination, workspace, panelTabs, attention,
+  desktopPage, openDestination, workspace, panelTabs, attention, discussAlert,
   reduced,
   onReturn,
   children,
@@ -122,6 +122,7 @@ export default function FullChatApp({
   chat: PreviewChat;
   desktopPage: DesktopPage | null;
   openDestination: (id: Destination) => void;
+  discussAlert: (messageId?: string) => void;
   workspace: WorkspaceDisplay;
   panelTabs: PanelTabs;
   attention: ReturnType<typeof useActivity>;
@@ -251,7 +252,7 @@ export default function FullChatApp({
       case "usage": return <DesktopUsage initialPeriod={usagePeriod} initialView={usageView} key={(account??"preview")+(usageView?usageView+usageLink:"")} account={account} openTask={location=>{attention.setFactory(location);attention.navigate();}}/>;
       case "status": return <DesktopStatus account={account}/>;
       case "mail": return <DesktopMail key={account??"preview"} account={account}/>;
-      case "proactive": return <DesktopProactive key={account??"preview"} account={account} openNote={inspectNote} editing={path=>library.notes.edits.has(path)} discuss={()=>openDestination("chat")}/>;
+      case "proactive": return <DesktopProactive key={account??"preview"} account={account} openNote={inspectNote} editing={path=>library.notes.edits.has(path)} discuss={discussAlert}/>;
       case "calendar": return <DesktopCalendar incoming={linkedEvent} consumed={()=>setLinkedEvent(undefined)} account={account} library={library} openTask={inspectTask} createTask={date=>createRecord("tasks",date)}/>;
       case "home": return <HomeView beside={beside} key={account??"preview"} account={account} appearance={appearance} library={library} chat={chat} reduced={reduced}
         records={{inspectNote,inspectTask,createRecord}} navigate={id=>{if(id==="chat")workspace.setPanel(false);openDestination(id);}}
