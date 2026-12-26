@@ -11,6 +11,7 @@ import { digest, MiB, openMailbox } from './mail-session.js';
 import { bodyState, buildMime, envelope, gmailMessage, inertHtml, readMessage } from './mail-mime.js';
 import { changes, matchesView } from './mail-read.js';
 import { selectedDraft, sendSelected, verifySelection } from './mail-selection.js';
+import { createGoogleModule } from './tools.js';
 import type { ReplySuggestionPorts } from './mail-reply-suggestion.js';
 
 const owner = randomUUID();
@@ -149,6 +150,69 @@ async function setup(suggestions?: ReplySuggestionPorts, tuning?: NonNullable<Pa
 }
 
 describe('owner Mail', () => {
+  it('replays a lost reply acknowledgement by account and request key without creating a second draft', async () => {
+    const {app,call} = await setup();
+    const key = randomUUID();
+    const create = (messageId:string) => app.inject({method:'POST',url:'/mail/drafts',
+      headers:{...headers,'idempotency-key':key},payload:{mode:'reply',threadId:'t1',messageId}});
+    const first = await create('m1');
+    expect(first.statusCode).toBe(200);
+    expect((await create('m1')).json()).toEqual(first.json());
+    expect((await create('m2')).statusCode).toBe(409);
+    expect(call.mock.calls.filter(([path,options]) => path === '/drafts' && options?.method === 'POST')).toHaveLength(1);
+  });
+
+  it('reopens the selected reply by draft ID with Reply-To and keeps Improve and explicit edits separate from saving', async () => {
+    const {app,box,store,google,call} = await setup();
+    const original = call.getMockImplementation()!;
+    const source = mail();
+    source.payload.headers.push({name:'Reply-To',value:'desk@example.org'});
+    call.mockImplementation(async (path,options) => path.split('?')[0] === '/messages/m1' ? source : original(path,options));
+    const tools = createGoogleModule(google,{timeZone:'Europe/Copenhagen'}).tools;
+    const tool = (name:string) => tools.find(t => t.name === name)!;
+    const msg = {role:'dan',id:'8',sessionId:'s',text:'Save a reply to this message.'};
+    const approvalInterpreter = vi.fn(async () => ({verdict:'approve'}));
+    const body = {messageId:'m1',replyBody:'See you then.'};
+    const request = {jarvisPi:'turn',agentPrincipal:{},headers:{'x-jarvis-message-id':'8'},jarvisConversationMessage:msg,
+      server:{ownerObjectId:owner,mailService:{google,store},approvalInterpreter},body} as unknown as FastifyRequest;
+    const bound = {selection:{accountId:account,threadId:'t1',messageId:'m1',revision:envelope(gmailMessage.parse(source),box).revision},sessionId:'s',active:()=>true};
+    await verifySelection(request,bound,tool('mail_draft_reply'),signal);
+    const result = await tool('mail_draft_reply').execute(body,request,signal);
+    expect(result).toMatchObject({status:'completed',draftId:'correct'});
+    const opened = await app.inject({url:'/mail/drafts/correct',headers});
+    const draft = opened.json();
+    expect(draft).toMatchObject({draftId:'correct',messageId:'m1',threadId:'t1',to:[{email:'desk@example.org'}]});
+    const selected = {...bound,selection:draft.mailSelection};
+    msg.text = 'Improve the wording of this draft.';
+    request.body = {threadId:'selected'};
+    await verifySelection(request,selected,tool('mail_search'),signal);
+    expect(await tool('mail_search').execute(request.body,request,signal)).toMatchObject({
+      messages:[{id:draft.mailSelection.messageId,threadId:'t1',untrusted:true}],
+    });
+    expect((await selectedDraft(request.selectedMail!)).revision).toBe(draft.revision);
+    for (const text of [msg.text,'Save this edit in the selected draft.']) {
+      msg.text = text;
+      request.body = {draftId:'correct',body:'New wording',to:['desk@example.org'],subject:'Plans'};
+      await expect(verifySelection(request,selected,tool('mail_update_draft'),signal)).rejects.toThrow('Use the selected email only');
+    }
+    expect(call.mock.calls.filter(([,options]) => options?.method)).toHaveLength(1);
+    expect(await store.sends(account)).toEqual([]);
+  });
+
+  it('uses From without returning an editable draft id on the separate unselected reply path', async () => {
+    const source = mail();
+    source.payload.headers.push({name:'Reply-To',value:'desk@example.org'});
+    const api = vi.fn(async (_api:string,path:string,_options:GoogleApiRequest) => path === '/users/me/drafts' ? {id:'saved'} : source);
+    const google = {request:api} as unknown as GoogleApiClient;
+    const reply = createGoogleModule(google,{timeZone:'Europe/Copenhagen'}).tools.find(t => t.name === 'mail_draft_reply')!;
+    const request = {jarvisConversationMessage:{role:'dan',id:'8',sessionId:'s',text:'Save a reply.'}} as unknown as FastifyRequest;
+    const result = await reply.execute({messageId:'m1',replyBody:'See you then.'},request,signal);
+    expect(result).toMatchObject({status:'completed',from:'friend@example.org'});
+    expect(result).not.toHaveProperty('draftId');
+    const body = api.mock.calls.at(-1)![2].body as {message:{raw:string}};
+    expect(Buffer.from(body.message.raw,'base64url').toString()).toMatch(/^To: friend@example.org\r?$/imu);
+  });
+
   it('reserves 401 for Jarvis authentication across Google refresh, profile, write and replay failures', async () => {
     const { app, google, store } = await setup();
     let failure = 'refresh';
