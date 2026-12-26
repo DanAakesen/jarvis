@@ -67,7 +67,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions) {
     if (stopped || releases.closing) return;
     const claim: RunClaim | null = await options.store.runs.claim({
       trigger: age < 5 * 60_000 ? 'scheduled' : 'catchup',
-      slot: slot.key,
+      slot: slot.key, preparing: true,
       now,
     });
     // Only a read and a claim that were answered settle the slot. One that threw is tried again on the next tick, until the slot is 12 hours old.

@@ -278,6 +278,41 @@ describe('the brain route fence', () => {
     }
   });
 
+  it('does not trust an event lease acquired after route selection when the route is now unreadable', async () => {
+    let unavailable = false;
+    const route = createBrainRouteGate({ readInternal: async () => {
+      if (unavailable) throw new Error('route moved, database unreachable');
+      return undefined;
+    } }, ['legacy']);
+    const t = setup({ route });
+    const claim = t.queue.claimIds.bind(t.queue);
+    vi.spyOn(t.queue, 'claimIds').mockImplementationOnce(async (...args) => {
+      unavailable = true;
+      return claim(...args);
+    });
+    await t.enqueue(failedReminder);
+    expect(await t.tick()).toMatchObject({ outcome: 'route_blocked' });
+    expect(t.gateway.wakes).toHaveLength(0);
+    expect(await t.queue.claim(t.now(), 1, 60_000)).toMatchObject([{ attempts: 1 }]);
+  });
+
+  it('keeps an explicit route loss terminal even when the next stored value matches', async () => {
+    let stored: string | undefined;
+    const route = createBrainRouteGate({ readInternal: async () => stored }, ['legacy']);
+    const checks: boolean[] = [];
+    const t = setup({ route, decide: async ({ run }) => {
+      stored = moved('direct', 1);
+      checks.push(await run.holdsLease!());
+      stored = undefined;
+      checks.push(await run.holdsLease!());
+      return { text: '{}' };
+    } });
+    await t.enqueue(failedReminder);
+    await t.tick();
+    expect(checks).toEqual([false, false]);
+    expect(await t.queue.claim(t.now(), 1, 60_000)).toMatchObject([{ attempts: 1 }]);
+  });
+
   /** The scheduler over the real brain held as production composes it, at the 18:00 slot; `readRoute` is the stored route. */
   function looks(readRoute: (read: number) => string | undefined) {
     let reads = 0;
@@ -306,6 +341,27 @@ describe('the brain route fence', () => {
     const [first, second, afterRestart] = await Promise.all(claim.mock.results.map((result) => result.value));
     expect(second).toMatchObject({ run: { id: first!.run.id }, generation: first!.generation + 1 });
     expect(afterRestart).toBeNull();
+  });
+
+  it.each(['restart', 'expiry'])('recovers the first failed route read after %s without the old retry queue', async cause => {
+    const { t, scheduler } = looks(secondReadFails);
+    await t.ready;
+    const finish = vi.spyOn(t.proactive.runs, 'finish').mockRejectedValue(new Error('database unavailable'));
+    const first = scheduler();
+    await first.tick();
+    await vi.waitFor(() => expect(finish).toHaveBeenCalledTimes(2));
+    await first.stop();
+    const [id, generation] = finish.mock.calls[0]!;
+    expect(finish.mock.calls.every(args => args[0] === id && args[1] === generation && args[6] === true)).toBe(true);
+    finish.mockRestore();
+    t.advance(11 * 60_000);
+    const second = scheduler();
+    if (cause === 'restart') await t.proactive.runs.markInterruptedOnStartup(t.now());
+    await vi.waitFor(async () => { await second.tick(); expect(await t.proactive.runs.latest()).toMatchObject({ id, status: 'done' }); });
+    expect(await t.proactive.runs.finish(id, generation, 'skipped', 'route_blocked', 0, t.now(), true)).toBe(false);
+    await second.tick();
+    expect(t.gateway.wakes).toHaveLength(1);
+    await second.stop();
   });
 
   it('writes a release still pending when it stops, so the next process runs the slot', async () => {

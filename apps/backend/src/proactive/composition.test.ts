@@ -206,7 +206,7 @@ describe('proactive composition: a release the database did not take', () => {
     recover();
     expect((await checkNow()).json()).toMatchObject({ error: 'already_running', run: { id: successor.run.id } });
     expect(await manualRuns()).toEqual(expect.arrayContaining([
-      expect.objectContaining({ id: refused.id, status: 'failed', reason: 'lease_lost' }),
+      expect.objectContaining({ id: refused.id, status: 'skipped', reason: 'route_blocked' }),
       expect.objectContaining({ id: successor.run.id, status: 'running' }),
     ]));
     await app.close();

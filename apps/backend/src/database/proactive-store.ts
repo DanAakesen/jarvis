@@ -168,7 +168,7 @@ function mapRun(row: RunRow): RunSummary {
     trigger: row.trigger,
     slot: row.slot_key,
     status: row.status,
-    reason: row.reason,
+    reason: row.status === 'running' ? null : row.reason,
     startedAt: iso(row.started_at)!,
     finishedAt: iso(row.finished_at),
     findingCount: row.finding_count,
@@ -747,7 +747,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
       },
     },
     runs: {
-      async claim({ trigger, slot, now }) {
+      async claim({ trigger, slot, now, preparing = false }) {
         const transaction = new sql.Transaction(pool);
         await transaction.begin();
         try {
@@ -756,6 +756,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             .input('owner', sql.UniqueIdentifier, owner)
             .input('slot', sql.NVarChar(16), slot)
             .input('slotAlt', sql.NVarChar(16), slotAlt)
+            .input('phase', sql.NVarChar(64), preparing && slot ? 'preparing' : null)
             .input('trigger', sql.NVarChar(16), trigger)
             .input('id', sql.UniqueIdentifier, randomUUID())
             .input('now', sql.DateTime2, now)
@@ -767,11 +768,15 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             EXEC @lockResult = sys.sp_getapplock @Resource = @lockResource, @LockMode = 'Exclusive',
               @LockOwner = 'Transaction', @LockTimeout = 10000;
             IF @lockResult < 0 THROW 51001, 'Could not acquire proactive run claim lock', 1;
+            DECLARE @expired TABLE (slot_key nvarchar(16), reason nvarchar(64));
             UPDATE dbo.proactive_runs WITH (UPDLOCK, HOLDLOCK)
-              SET status = N'failed', reason = N'lease_lost', finished_at = @now,
+              SET status = IIF(reason = N'preparing', N'skipped', N'failed'),
+                reason = IIF(reason = N'preparing', @released, N'lease_lost'), finished_at = @now,
                 claim_generation = claim_generation + 1
+              OUTPUT inserted.slot_key, inserted.reason INTO @expired
               WHERE owner_object_id = @owner AND status = N'running' AND lease_until <= @now;
-            IF EXISTS (SELECT 1 FROM dbo.proactive_runs WITH (UPDLOCK, HOLDLOCK)
+            IF EXISTS (SELECT 1 FROM @expired WHERE reason = @released AND slot_key = @slot)
+              OR EXISTS (SELECT 1 FROM dbo.proactive_runs WITH (UPDLOCK, HOLDLOCK)
               WHERE owner_object_id = @owner AND status = N'running' AND lease_until > @now)
               SELECT CAST(NULL AS uniqueidentifier) AS id, CAST(NULL AS nvarchar(16)) AS [trigger],
                 CAST(NULL AS nvarchar(16)) AS slot_key, CAST(NULL AS nvarchar(16)) AS status,
@@ -789,7 +794,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             -- Only released rows are left for this slot: write one again, because a slot has one row for good.
             ELSE IF @slot IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.proactive_runs WITH (UPDLOCK, HOLDLOCK)
               WHERE owner_object_id = @owner AND (slot_key = @slot OR (@slotAlt IS NOT NULL AND slot_key = @slotAlt)))
-              UPDATE TOP (1) dbo.proactive_runs SET [trigger] = @trigger, status = N'running', reason = NULL,
+              UPDATE TOP (1) dbo.proactive_runs SET [trigger] = @trigger, status = N'running', reason = @phase,
                 started_at = @now, finished_at = NULL, finding_count = 0, lease_until = @lease,
                 claim_generation = claim_generation + 1
               OUTPUT inserted.id, inserted.[trigger], inserted.slot_key, inserted.status, inserted.reason,
@@ -809,10 +814,10 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
                 CAST(NULL AS bigint) AS claim_generation;
             ELSE
               INSERT dbo.proactive_runs
-                (id, owner_object_id, [trigger], slot_key, status, started_at, finding_count, lease_until, claim_generation)
+                (id, owner_object_id, [trigger], slot_key, status, reason, started_at, finding_count, lease_until, claim_generation)
               OUTPUT inserted.id, inserted.[trigger], inserted.slot_key, inserted.status, inserted.reason,
                 inserted.started_at, inserted.finished_at, inserted.finding_count, inserted.claim_generation
-              VALUES (@id, @owner, @trigger, @slot, N'running', @now, 0, @lease, 1);`);
+              VALUES (@id, @owner, @trigger, @slot, N'running', @phase, @now, 0, @lease, 1);`);
           await transaction.commit();
           const row = recordset[0];
           return row?.id ? { run: mapRun(row), generation: Number(row.claim_generation) } : null;
@@ -820,6 +825,17 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           try { await transaction.rollback(); } catch { /* Preserve the store failure. */ }
           throw error;
         }
+      },
+      async beginWake(id, generation, now) {
+        const { rowsAffected } = await pool.request()
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('id', sql.UniqueIdentifier, id)
+          .input('generation', sql.BigInt, generation)
+          .input('now', sql.DateTime2, now)
+          .query(`UPDATE dbo.proactive_runs SET reason = NULL
+            WHERE owner_object_id = @owner AND id = @id AND status = N'running' AND claim_generation = @generation
+              AND lease_until > @now;`);
+        return rowsAffected[0] === 1;
       },
       async heartbeat(id, generation, now) {
         const { rowsAffected } = await pool.request()
@@ -895,7 +911,9 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
         const { rowsAffected } = await pool.request()
           .input('owner', sql.UniqueIdentifier, owner)
           .input('now', sql.DateTime2, now)
-          .query(`UPDATE dbo.proactive_runs SET status = N'failed', reason = N'interrupted_by_restart',
+          .input('released', sql.NVarChar(64), RELEASED_RUN_REASON)
+          .query(`UPDATE dbo.proactive_runs SET status = IIF(reason = N'preparing', N'skipped', N'failed'),
+            reason = IIF(reason = N'preparing', @released, N'interrupted_by_restart'),
             finished_at = @now, claim_generation = claim_generation + 1
             WHERE owner_object_id = @owner AND status = N'running' AND lease_until <= @now;`);
         return rowsAffected[0] ?? 0;

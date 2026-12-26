@@ -124,7 +124,9 @@ export interface ProactiveItemsStore {
   renameEvidenceTaskPaths?(moves: readonly { readonly from: string; readonly to: string }[]): Promise<number>;
 }
 export interface ProactiveRunsStore {
-  claim(input: { trigger: RunSummary['trigger']; slot: string | null; now: Date }): Promise<{ run: RunSummary; generation: number } | null>;
+  claim(input: { trigger: RunSummary['trigger']; slot: string | null; now: Date; preparing?: boolean }): Promise<{ run: RunSummary; generation: number } | null>;
+  /** Commits the boundary after which a crash must not automatically replay the work. */
+  beginWake(id: string, generation: number, now: Date): Promise<boolean>;
   /** Extends a live lease only. An expired run counts as finished everywhere, so its holder cannot revive it. */
   heartbeat(id: string, generation: number, now: Date): Promise<boolean>;
   /**
@@ -196,7 +198,7 @@ function runSummary(run: RunSummary & { generation: number; leaseUntil: number }
     trigger: run.trigger,
     slot: run.slot,
     status: run.status,
-    reason: run.reason,
+    reason: run.status === 'running' ? null : run.reason,
     startedAt: run.startedAt,
     finishedAt: run.finishedAt,
     findingCount: run.findingCount,
@@ -456,12 +458,16 @@ export function createMemoryProactiveStore(
       },
     },
     runs: {
-      async claim({ trigger, slot, now }) {
+      async claim({ trigger, slot, now, preparing = false }) {
+        let releasedHere = false;
+        const reason = preparing && slot ? 'preparing' : null;
         for (const run of runs) {
           if (run.status === 'running' && run.leaseUntil <= now.getTime()) {
+            const untouched = run.reason === 'preparing';
+            releasedHere ||= untouched && slot === run.slot;
             Object.assign(run, {
-              status: 'failed',
-              reason: 'lease_lost',
+              status: untouched ? 'skipped' : 'failed',
+              reason: untouched ? RELEASED_RUN_REASON : 'lease_lost',
               finishedAt: now.toISOString(),
               generation: run.generation + 1,
             });
@@ -470,7 +476,7 @@ export function createMemoryProactiveStore(
         const active = runs.some((run) => run.status === 'running' && run.leaseUntil > now.getTime());
         const slotKeys = slot === null ? null : new Set(briefingSlotAliases(slot));
         const slotRuns = slotKeys === null ? [] : runs.filter((run) => run.slot !== null && slotKeys.has(run.slot));
-        if (active || slotRuns.some((run) => !isReleased(run))) return null;
+        if (releasedHere || active || slotRuns.some((run) => !isReleased(run))) return null;
         if (trigger === 'manual') {
           const manual = runs.filter((run) => run.trigger === 'manual' && !isReleased(run));
           if (manual.some((run) => Date.parse(run.startedAt) > now.getTime() - 5 * 60_000) ||
@@ -482,7 +488,7 @@ export function createMemoryProactiveStore(
         const reopened = slotRuns[0];
         if (reopened) {
           Object.assign(reopened, {
-            trigger, status: 'running', reason: null, startedAt, finishedAt: null, findingCount: 0,
+            trigger, status: 'running', reason, startedAt, finishedAt: null, findingCount: 0,
             generation: reopened.generation + 1, leaseUntil,
           });
           return { run: runSummary(reopened), generation: reopened.generation };
@@ -492,7 +498,7 @@ export function createMemoryProactiveStore(
           trigger,
           slot,
           status: 'running',
-          reason: null,
+          reason,
           startedAt,
           finishedAt: null,
           findingCount: 0,
@@ -501,6 +507,13 @@ export function createMemoryProactiveStore(
         };
         runs.push(run);
         return { run: runSummary(run), generation: run.generation };
+      },
+      async beginWake(id, generation, now) {
+        const run = runs.find(entry => entry.id === id && entry.generation === generation &&
+          entry.status === 'running' && entry.leaseUntil > now.getTime());
+        if (!run) return false;
+        run.reason = null;
+        return true;
       },
       async heartbeat(id, generation, now) {
         const run = runs.find((entry) => entry.id === id && entry.status === 'running' && entry.generation === generation &&
@@ -542,7 +555,8 @@ export function createMemoryProactiveStore(
         for (const run of runs) {
           if (run.status !== 'running' || run.leaseUntil > now.getTime()) continue;
           Object.assign(run, {
-            status: 'failed', reason: 'interrupted_by_restart', finishedAt: now.toISOString(),
+            status: run.reason === 'preparing' ? 'skipped' : 'failed',
+            reason: run.reason === 'preparing' ? RELEASED_RUN_REASON : 'interrupted_by_restart', finishedAt: now.toISOString(),
             generation: run.generation + 1,
           });
           changed++;

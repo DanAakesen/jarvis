@@ -639,8 +639,15 @@ describe('real SQL Server migration contract', () => {
       const at = new Date('2026-11-17T06:00:00.000Z');
       const after = (minutes: number) => new Date(at.getTime() + minutes * 60_000);
       const runs = createProactiveStore(pool, randomUUID()).runs;
-      const slow = (await runs.claim({ trigger: 'scheduled', slot: '2026-11-17T07:00', now: at }))!;
-      expect(await runs.finish(slow.run.id, slow.generation, 'done', null, 0, after(11))).toBe(false);
+      const input = { trigger: 'scheduled' as const, slot: '2026-11-17T07:00', now: at, preparing: true };
+      const preparing = (await runs.claim(input))!;
+      await runs.markInterruptedOnStartup(after(11));
+      const slow = (await runs.claim({ ...input, now: after(11) }))!;
+      expect(slow.run.id).toBe(preparing.run.id);
+      expect(await runs.beginWake(preparing.run.id, preparing.generation, after(11))).toBe(false);
+      expect(await runs.finish(preparing.run.id, preparing.generation, 'skipped', 'route_blocked', 0, after(11), true)).toBe(false);
+      expect(await runs.beginWake(slow.run.id, slow.generation, after(11))).toBe(true);
+      expect(await runs.finish(slow.run.id, slow.generation, 'done', null, 0, after(22))).toBe(false);
       expect(await runs.latest()).toMatchObject({ id: slow.run.id, status: 'failed', reason: 'claim_lost' });
 
       const lost = (await runs.claim({ trigger: 'scheduled', slot: '2026-11-17T18:00', now: after(11) }))!;
