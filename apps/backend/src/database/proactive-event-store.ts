@@ -994,21 +994,28 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
     // The SQL spend store updates actual_dkk and releases this reservation in its write transaction.
     async reconcileBatch() { /* SQL reconciles reservations in spend.record. */ },
 
-    async releaseBatch(batchId) {
+    async releaseBatch(batchId, generation) {
       const transaction = new sql.Transaction(pool);
       try {
         await transaction.begin();
         await new sql.Request(transaction)
           .input('owner', sql.UniqueIdentifier, owner)
           .input('id', sql.UniqueIdentifier, batchId)
+          .input('generation', sql.BigInt, generation ?? null)
           .query(`DECLARE @lockResult int;
             DECLARE @resource nvarchar(255) =
               CONCAT(N'jarvis.pi.background:', LOWER(CONVERT(nvarchar(36), @owner)));
             EXEC @lockResult = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive',
               @LockOwner = 'Transaction', @LockTimeout = 10000;
             IF @lockResult < 0 THROW 51001, 'Could not acquire PI background slot lock', 1;
+            IF @generation IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM dbo.proactive_runs WITH (UPDLOCK, HOLDLOCK)
+              WHERE owner_object_id = @owner AND id = @id AND claim_generation = @generation AND status = N'running'
+            ) RETURN;
             DELETE FROM dbo.proactive_event_batches
-              WHERE owner_object_id = @owner AND id = @id AND month_key IS NOT NULL AND actual_dkk IS NULL;`);
+              WHERE owner_object_id = @owner AND id = @id AND month_key IS NOT NULL AND actual_dkk IS NULL
+                AND (@generation IS NOT NULL OR activation_type <> 'scheduled'
+                  OR NOT EXISTS (SELECT 1 FROM dbo.proactive_runs WHERE owner_object_id = @owner AND id = @id));`);
         await transaction.commit();
       } catch (error) {
         try { await transaction.rollback(); } catch { /* Preserve the release error. */ }
@@ -1059,6 +1066,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         const { recordset } = await new sql.Request(transaction)
           .input('owner', sql.UniqueIdentifier, owner)
           .input('id', sql.UniqueIdentifier, input.batchId)
+          .input('generation', sql.BigInt, input.generation ?? null)
           .input('at', sql.DateTime2, sampled.at)
           .input('dayStart', sql.DateTime2, sampled.dayStart)
           .input('count', sql.Int, input.eventCount)
@@ -1094,6 +1102,23 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             activation_type: 'event' | 'scheduled' | null;
           }>(`IF @allowedTurns < 1 SET @allowedTurns = @fallbackAllowed;
             IF @allowedTurns > @fallbackAllowed SET @allowedTurns = @fallbackAllowed;
+
+            -- Under the slot lock, hold the live run generation until commit. A preparing
+            -- successor can return only its own unused reservation before full re-admission.
+            IF @generation IS NOT NULL
+            BEGIN
+              DECLARE @preparing bit;
+              SELECT @preparing = IIF(reason = N'preparing', 1, 0)
+                FROM dbo.proactive_runs WITH (UPDLOCK, HOLDLOCK)
+                WHERE owner_object_id = @owner AND id = @id AND claim_generation = @generation
+                  AND status = N'running' AND lease_until > @at;
+              IF @preparing IS NULL SET @policyMatches = 0;
+              ELSE IF @preparing = 1 AND @generation > 1 AND @continuation = 0
+                DELETE FROM dbo.proactive_event_batches
+                  WHERE owner_object_id = @owner AND id = @id AND activation_type = 'scheduled'
+                    AND month_key IS NOT NULL AND actual_dkk IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM dbo.proactive_spend WHERE owner_object_id = @owner AND run_id = @id);
+            END;
 
             DECLARE @used int = (
               SELECT COUNT(*) FROM dbo.proactive_event_batches WITH (UPDLOCK, HOLDLOCK)

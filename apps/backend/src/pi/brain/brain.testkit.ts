@@ -83,11 +83,14 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
     const found = [...rows.values()]
       .filter(row => row.tool === check.tool && row.certainty !== 'failed' && !skip.has(row.id))
       .flatMap(row => { const match = kind(row); return match ? [{ row, match }] : []; })
-      .sort((a, b) => Number(a.match !== 'same') - Number(b.match !== 'same') || unsure(a.row) - unsure(b.row) ||
+      .sort((a, b) => Number(b.match === 'legacy') - Number(a.match === 'legacy') ||
+        Number(a.match !== 'same') - Number(b.match !== 'same') || unsure(a.row) - unsure(b.row) ||
         b.row.createdAt.getTime() - a.row.createdAt.getTime() || b.row.created - a.row.created)
       .slice(0, 10);
     const first = found[0];
     return first && { certainty: first.row.certainty, confirmation: first.row.confirmation, match: first.match,
+      ...(first.match === 'legacy' ? { legacyEvents: found.flatMap(({ row, match }) => match !== 'legacy' ? []
+        : row.eventRef ? [lower(row.eventRef)] : [...wanted].filter(id => id.length === 36)) } : {}),
       all: found.map(({ row }) => ({ id: row.id, confirmation: row.confirmation })) };
   };
   return {
@@ -112,7 +115,7 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
     async settle(ownerInput, id, outcome) {
       own(ownerInput);
       const row = rows.get(lower(id));
-      if (row && row.messageId === null) Object.assign(row, { certainty: outcome.certainty, confirmation: outcome.confirmation, updated: clock() });
+      if (row && row.messageId === null) Object.assign(row, { eventRef: outcome.eventRef, certainty: outcome.certainty, confirmation: outcome.confirmation, updated: clock() });
     },
     async discard(ownerInput, id, claimToken) {
       own(ownerInput);

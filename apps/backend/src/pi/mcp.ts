@@ -417,6 +417,10 @@ const listed = (actions: readonly { readonly id: string; readonly confirmation: 
 
 const distinctOnly = 'Only if this is a different action, call call_tool again with separateFrom set to their ids.';
 
+function markLegacyEffects(brain: PiBrainRun, earlier: EarlierPiAction): void {
+  for (const id of earlier.legacyEvents ?? []) (brain.reconciliationRequired ??= new Set()).add(id);
+}
+
 /** What to tell the model about an earlier attempt that stands in the way. */
 function earlierRefusal(earlier: EarlierPiAction): string {
   if (earlier.match === 'legacy') {
@@ -631,7 +635,7 @@ export function createPiMcpRoutes(options: {
     if (store) {
       try {
         const earlier = await store.record(check ? { ...action, check } : action);
-        if (earlier?.match === 'legacy') brain.reconciliationRequired = true;
+        if (earlier?.match === 'legacy') markLegacyEffects(brain, earlier);
         if (earlier) return { refusal: earlierRefusal(earlier) };
         persisted = true;
       } catch (error) {
@@ -780,7 +784,7 @@ export function createPiMcpRoutes(options: {
       if (!sources.length && !check.additive) return undefined;
       return refused(grant, tool, 'Could not check whether an earlier attempt already did this, so nothing was done. Try once more.');
     }
-    if (earlier?.match === 'legacy') brain.reconciliationRequired = true;
+    if (earlier?.match === 'legacy') markLegacyEffects(brain, earlier);
     return earlier && refused(grant, tool, earlierRefusal(earlier));
   };
 

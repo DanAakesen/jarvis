@@ -241,6 +241,7 @@ export interface EventBatchReservation {
 }
 
 export interface EventBatchReserveInput {
+  readonly generation?: number;
   readonly batchId: string;
   /** Called by the store after it has acquired the exact owner reservation lock. */
   readonly sampleTime: () => {
@@ -340,7 +341,7 @@ export interface EventQueueStore extends PriorityQueueStore {
    */
   renewClaims(now: Date, leaseMs: number, held: ReadonlyMap<string, string>): Promise<Map<string, Date | null>>;
   /** Gives back the reservation of a model call that was never made, so it counts against no limit. */
-  releaseBatch(batchId: string): Promise<void>;
+  releaseBatch(batchId: string, generation?: number): Promise<void>;
   /** Records a model call before it is made; every call counts toward the daily limit, whatever its outcome. */
   startBatch(
     batchId: string,
@@ -471,6 +472,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
   const usedUrgentBypassKeys = new Set<string>();
   let latestUrgentBypass: { at: Date; reason: UrgentSpacingBypassReason } | null = null;
   const reservedDkk = new Map<string, { amount: number; month: string }>();
+  const generations = new Map<string, number>();
   const undoReservation = new Map<string, () => void>();
   let continuationReservationInFlight = false;
   let reserveTail: Promise<void> = Promise.resolve();
@@ -755,14 +757,22 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       return renewed;
     },
     async reconcileBatch(batchId) { reservedDkk.delete(batchId); undoReservation.delete(batchId); },
-    async releaseBatch(batchId) {
+    async releaseBatch(batchId, generation) {
       await withReserveLock(async () => {
+        if (generations.get(batchId) !== generation) return;
         if (reservedDkk.has(batchId)) undoReservation.get(batchId)?.();
         undoReservation.delete(batchId);
       });
     },
     async reserveBatch(input) {
       return withReserveLock(async () => {
+        const previous = generations.get(input.batchId);
+        const transfer = previous !== undefined && input.generation !== undefined && input.generation > previous &&
+          input.continuationObservedDkk === undefined && reservedDkk.has(input.batchId);
+        if (transfer) {
+          undoReservation.get(input.batchId)?.();
+          undoReservation.delete(input.batchId);
+        }
         const existing = batchIds.get(input.batchId);
         const last = batches.at(-1) ?? null;
         const sampled = input.sampleTime();
@@ -773,6 +783,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
           reason,
           status: { used, allowed: input.fallbackAllowed, last },
         });
+        if (previous !== undefined && !transfer && (existing || (input.generation ?? 0) < previous) && previous !== input.generation) return denied('policy_changed');
         if (existing) {
           if (input.continuationObservedDkk !== undefined) {
             if (continuationReservationInFlight) return denied('budget_exhausted');
@@ -860,6 +871,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
           ...(input.xWatchPromptWake ? { xWatchPromptWake: true } : {}),
         } as const;
         batches.push(reservation);
+        if (input.generation !== undefined) generations.set(input.batchId, input.generation);
         batchIds.set(input.batchId, reservation);
         reservedDkk.set(input.batchId, { amount: input.worstCaseDkk, month: monthKey(at) });
         if (input.digestWindow) digestWindows.add(input.digestWindow);

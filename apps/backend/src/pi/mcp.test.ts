@@ -2493,11 +2493,22 @@ describe('one effect per intended wake action', () => {
     await receipts.record(prior);
     receipts.cover(config.auth.ownerObjectId, prior.runId, [prior.id], '41');
     expect(receipts.pending()).toEqual([]);
-    const grant = wake([source]);
+    const grant = wake([source, randomUUID()]);
     expect((await create(grant, 'Fix login', 'a', { separateFrom: [prior.id] })).body?.outcome).toBe('refused');
-    expect(grant.brain!.reconciliationRequired).toBe(true);
+    expect(grant.brain!.reconciliationRequired).toEqual(new Set([source]));
     expect(write.runs.count).toBe(0);
     expect((await create(wake([randomUUID()]), 'Fix login', 'b')).body?.outcome).toBe('ok');
+  });
+
+  it('keeps possible legacy sources when no event was identified and never mistakes a version hash for an event', async () => {
+    const { receipts, write, wake, create } = door();
+    await receipts.record({ id: randomUUID(), runId: randomUUID(), tool: 'create_issue',
+      certainty: 'unconfirmed', confirmation: 'Could not verify the write.' });
+    const retained = [randomUUID(), randomUUID()];
+    const grant = wake([...retained, 'a'.repeat(64)]);
+    expect((await create(grant, 'Fix login', 'a')).body?.outcome).toBe('refused');
+    expect(grant.brain!.reconciliationRequired).toEqual(new Set(retained));
+    expect(write.runs.count).toBe(0);
   });
 
   it('runs the same create again for a different change', async () => {

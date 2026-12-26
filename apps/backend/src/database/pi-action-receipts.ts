@@ -28,6 +28,7 @@ export interface EarlierPiAction extends Pick<PiActionReceipt, 'certainty' | 'co
    * `same`: this exact operation on the same work. `unlinked`: this operation, on work that cannot be matched.
    * `similar`: the same tool on the same work with other arguments.
    */
+  readonly legacyEvents?: readonly string[];
   readonly match?: 'same' | 'unlinked' | 'similar' | 'legacy';
   /** Every matching receipt, this one first, so a refusal can name them. */
   readonly all?: readonly { readonly id: string; readonly confirmation: string }[];
@@ -118,24 +119,25 @@ const ownerLock = `DECLARE @lockResult int;
   IF @lockResult < 0 THROW 51001, 'Could not acquire PI action receipt lock', 1;`;
 
 /** Effects that stand in the way of one with @operation on @sources; same rules as the memory twin in brain.testkit. */
-const matchQuery = `SELECT TOP (10) CONVERT(varchar(36), id) AS id, certainty, confirmation, match_kind FROM (
-  SELECT id, certainty, confirmation, created_at, CASE
-      WHEN operation_key IS NULL AND legacy_overlap = 1 THEN 'legacy'
+const matchQuery = `SELECT TOP (10) CONVERT(varchar(36), id) AS id, certainty, confirmation, match_kind, legacy_refs FROM (
+  SELECT id, certainty, confirmation, created_at, legacy_refs, CASE
+      WHEN operation_key IS NULL AND (run_id = @run OR legacy_refs <> N'[]') THEN 'legacy'
       WHEN operation_key = @operation AND linked = 1 THEN 'same'
       WHEN @additive = 1 AND declared_other = 0 AND operation_key = @operation AND (@sourceless = 1 OR source_events IS NULL)
         AND created_at > DATEADD(hour, -20, SYSUTCDATETIME()) THEN 'unlinked'
       WHEN @additive = 1 AND declared_other = 0 AND linked = 1 AND ISNULL(operation_key, '') <> @operation THEN 'similar'
     END AS match_kind
   FROM (
-    SELECT id, certainty, confirmation, created_at, operation_key, source_events,
+    SELECT id, run_id, certainty, confirmation, created_at, operation_key, source_events,
       -- A receipt delivered to Chat still describes an effect. Old binaries had no operation key.
       -- Include deferred rows (attempts can be zero) but never hold a newer event for an old unrelated write.
-      CASE WHEN operation_key IS NULL AND (run_id = @run OR EXISTS (
-        SELECT 1 FROM OPENJSON(@sources) AS wanted
+      CASE WHEN operation_key IS NULL THEN (
+        SELECT LOWER(CONVERT(varchar(36), e.id)) AS id FROM OPENJSON(@sources) AS wanted
         INNER JOIN dbo.proactive_events AS e ON e.id = TRY_CONVERT(uniqueidentifier, wanted.value)
         WHERE e.owner_object_id = @owner AND e.processed_at IS NULL
           AND (e.id = receipt.source_event_id OR (receipt.source_event_id IS NULL AND e.received_at <= receipt.created_at))
-      )) THEN 1 ELSE 0 END AS legacy_overlap,
+        FOR JSON PATH
+      ) END AS legacy_refs,
       CASE WHEN run_id = @run OR EXISTS (SELECT 1 FROM OPENJSON(source_events) AS stored
         INNER JOIN OPENJSON(@sources) AS wanted ON wanted.value = stored.value) THEN 1 ELSE 0 END AS linked,
       CASE WHEN id IN (SELECT TRY_CONVERT(uniqueidentifier, value) FROM OPENJSON(@separate)) THEN 1 ELSE 0 END AS declared_other
@@ -149,12 +151,15 @@ ORDER BY CASE WHEN match_kind = 'legacy' THEN -1 WHEN match_kind = 'same' THEN 0
   created_at DESC, id DESC;`;
 
 interface MatchRow {
+  legacy_refs?: string | null;
   id: string; certainty: PiActionCertainty; confirmation: string; match_kind: NonNullable<EarlierPiAction['match']>;
 }
 
 const earlierMatch = (rows: readonly MatchRow[] | undefined): EarlierPiAction | undefined => {
   const first = rows?.[0];
   return first && { certainty: first.certainty, confirmation: first.confirmation, match: first.match_kind,
+    ...(first.match_kind === 'legacy' ? { legacyEvents: rows!.flatMap(row =>
+      (JSON.parse(row.legacy_refs ?? '[]') as { id: string }[]).map(event => event.id)) } : {}),
     all: rows!.map(row => ({ id: canonical(row.id), confirmation: row.confirmation })) };
 };
 

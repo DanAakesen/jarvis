@@ -242,9 +242,10 @@ export interface PiBackgroundSlotService {
   status(): Promise<PiBackgroundSlotStatus>;
   reconcile(runId: string): Promise<void>;
   /** Gives back a turn reserved for a wake that never reached a model. */
-  release(runId: string): Promise<void>;
+  release(runId: string, generation?: number): Promise<void>;
   reserve(input: {
     readonly runId: string;
+    readonly generation?: number;
     readonly eventCount: number;
     readonly activationType: 'event' | 'scheduled';
     readonly allowQuiet?: boolean;
@@ -310,7 +311,7 @@ export function createPiBackgroundSlotService(options: {
   return {
     status,
     async reconcile(runId) { await options.queue.reconcileBatch(runId); },
-    async release(runId) { await options.queue.releaseBatch(runId); },
+    async release(runId, generation) { await options.queue.releaseBatch(runId, generation); },
     async reserve(input) {
       const current = await status();
       const settings = await options.proactive.settings.read();
@@ -328,6 +329,7 @@ export function createPiBackgroundSlotService(options: {
       const roundUpDkk = (amount: number) => Math.ceil(amount * 10_000 - 1e-8) / 10_000;
       const reservation = await options.queue.reserveBatch({
         batchId: input.runId,
+        ...(input.generation !== undefined ? { generation: input.generation } : {}),
         sampleTime: () => {
           const sampledAt = options.now();
           reservedAt = sampledAt;

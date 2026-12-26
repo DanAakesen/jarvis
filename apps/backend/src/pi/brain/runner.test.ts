@@ -296,6 +296,34 @@ describe('the brain route fence', () => {
     expect(await t.queue.claim(t.now(), 1, 60_000)).toMatchObject([{ attempts: 1 }]);
   });
 
+  it.each([true, false])('does not send or settle exhausted notices on an obsolete route (scheduled %s)', async scheduled => {
+    let stored: string | undefined;
+    const route = createBrainRouteGate({ readInternal: async () => stored }, ['legacy', 'direct']);
+    const t = setup({ start: '2026-11-16T06:00:00Z', route });
+    await t.ready;
+    const { id } = await t.queue.enqueue({ source: 'action', kind: 'action.resume', dedupeKey: 'action:example',
+      summary: 'Check the destination', detail: { evidenceSources: ['mail', 'calendar'], tool: 'calendar_create_event' },
+      occurredAt: t.now() }, t.now());
+    for (let n = 0; n < 2; n++) {
+      const holder = holdingClaims(t.queue);
+      await holder.claim(t.now(), 1, 360_000);
+      await holder.retryLater([id], t.now());
+    }
+    const take = t.queue.claimIds.bind(t.queue);
+    vi.spyOn(t.queue, 'claimIds').mockImplementationOnce(async (...args) => {
+      stored = moved('direct', 1);
+      return take(...args);
+    });
+    t.brain.wake();
+    if (scheduled) {
+      const claim = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now(), preparing: true });
+      await t.brain.runScheduled(claim!, signal());
+    } else await t.tick();
+    expect(sentToDan(t)).toHaveLength(0);
+    expect(t.gateway.wakes).toHaveLength(0);
+    expect(await t.queue.explain({ eventId: id, limit: 1 })).toMatchObject([{ processedAt: null, attempts: 2 }]);
+  });
+
   it('keeps an explicit route loss terminal even when the next stored value matches', async () => {
     let stored: string | undefined;
     const route = createBrainRouteGate({ readInternal: async () => stored }, ['legacy']);
@@ -882,6 +910,34 @@ describe('autonomous durable action receipts', () => {
     await afterRestart.brain.start();
     expect(afterRestart.pushes).toHaveLength(0);
     expect(sentToDan(t)).toHaveLength(1);
+  });
+
+  it('quarantines only an ambiguous old effect and never pays to retry it across restarts', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    const t = setup({ receipts, failBeforeCommit: () => true, decide: async ({ run }) => {
+      const [a, b, c] = run.evidence!.map(item => item.ref!);
+      run.reconciliationRequired = new Set([a!]);
+      run.sent.push({ title: null, eventRefs: [b!], text: 'Reported B', messageId: '23' });
+      const action = receiptFor(61, 42, { runId: run.runId, confirmation: 'Updated C.' });
+      await receipts.record(action);
+      run.actions!.push({ eventRef: c!, id: action.id, tool: action.tool, certainty: 'confirmed', confirmation: action.confirmation, receiptPersisted: true });
+      return { text: '{}' };
+    } });
+    for (const n of [904, 905, 906]) await t.enqueue(event(n));
+    await t.tick();
+    const rows = await t.queue.explain({ limit: 3 });
+    expect(rows.map(row => row.outcome)).toEqual(expect.arrayContaining([
+      'legacy effect needs reconciliation', 'report pending', expect.stringContaining('sent'),
+    ]));
+    expect(rows.every(row => row.processedAt && row.attempts === 1)).toBe(true);
+    for (const hours of [1, 25]) {
+      const other = setup({ queue: t.queue, proactive: t.proactive, conversations: t.conversations, receipts,
+        start: new Date(t.now().getTime() + hours * 3_600_000).toISOString() });
+      await other.ready;
+      other.brain.wake();
+      await other.tick();
+      expect(other.gateway.wakes).toHaveLength(0);
+    }
   });
 
   it('keeps every receipt when the chat write fails and sends one message and one push once the store recovers', async () => {
@@ -4117,6 +4173,44 @@ describe('a 07:00 check-in whose claim or delivery cannot be confirmed for a mom
     };
     return { t, receipts, reviewed, look, delivered };
   }
+
+  it('transfers the final unused turn and fences late release while the next worker is in the gateway', async () => {
+    const { t } = morning(false);
+    await t.ready;
+    const allowed = (await t.brain.status()).allowed;
+    for (let i = 1; i < allowed; i++) await t.queue.startBatch(randomUUID(), new Date(t.now().getTime() - 3_600_000), 1);
+    const runs = t.proactive.runs;
+    const claim = () => runs.claim({ trigger: 'scheduled', slot: LOOK, now: t.now(), preparing: true });
+    const first = await claim();
+    const begin = runs.beginWake.bind(runs);
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    let second!: ReturnType<typeof morning>;
+    let next!: Promise<unknown>;
+    vi.spyOn(runs, 'beginWake').mockImplementationOnce(async (...args) => {
+      t.advance(11 * 60_000);
+      await runs.markInterruptedOnStartup(t.now());
+      const winner = await claim();
+      second = morning(false, { start: t.now().toISOString(), proactive: t.proactive, queue: t.queue });
+      await second.t.ready;
+      const run = second.t.gateway.runBrain.bind(second.t.gateway);
+      vi.spyOn(second.t.gateway, 'runBrain').mockImplementationOnce(async (...params) => {
+        entered.resolve();
+        await gate.promise;
+        return run(...params);
+      });
+      next = second.t.brain.runScheduled(winner!, signal());
+      await Promise.race([next, entered.promise]);
+      return begin(...args);
+    });
+    await t.brain.runScheduled(first!, signal());
+    expect((await second.t.brain.status()).used).toBe(allowed);
+    gate.resolve();
+    await next;
+    expect(t.gateway.wakes).toHaveLength(0);
+    await second.delivered();
+    expect(await claim()).toBeNull();
+  });
 
   const failHeartbeat = (t: ReturnType<typeof setup>, when: () => boolean) => {
     const heartbeat = t.proactive.runs.heartbeat;

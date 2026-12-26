@@ -43,7 +43,7 @@ export interface PiBrainRun {
   incomplete?: Set<string>;
   reported?: Set<string>;
   previouslyTold?: Set<string>;
-  reconciliationRequired?: boolean;
+  reconciliationRequired?: Set<string>;
   uncertain?: Set<string>;
   derived?: Set<string>;
   readonly runId: string;
