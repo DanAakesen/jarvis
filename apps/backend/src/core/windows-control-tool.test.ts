@@ -3419,6 +3419,266 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       if (x === 105) expect(reply).toMatchObject({ output: { ok: false, status: 'refused' } });
     });
 
+    it.each(['Kan du klikke på 7?', 'Klicke auf 7', 'Activate 7', 'Click Enter'])('RECHECK no wrong digit for %s', async words => {
+      const label = words === 'Click Enter' ? 'Enter' : '7';
+      const { h, reply } = await clickDemo('Chat', {
+        words, goal: words, capture: 'unavailable',
+        painted: { application: 'vscode', labels: [[label, 10, 10], ['3', 100, 10]], after: demoStarted },
+        listed: { vscode: [['button', 'File'], ['button', 'Edit'], ['button', 'Help']] },
+        planner: scriptedPcAct([{ operation: 'click', target: 'none', times: 'once', completes: 'yes' }]),
+        points: { next: vi.fn<PcPointModel['next']>().mockResolvedValueOnce({ kind: 'click', target: label, x: 105, y: 20 })
+          .mockResolvedValue({ kind: 'done' }) },
+      });
+      expect.soft(h.pc.clicked).toEqual([]);
+      expect(reply).not.toContain('Done.');
+    });
+
+    it('RECHECK keyboard before click', async () => {
+      const words = 'Press Ctrl+A then click 7';
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+        points: { next: async () => ({ kind: 'other' }) },
+        planner: scriptedPcAct([{ operation: 'keys', key_sequence: 'keys_5', completes: 'no' },
+          { operation: 'click', target: 'element_0', completes: 'yes' }, { operation: 'done' }]),
+      });
+      expect(sent('uia_act').map(c => c.arguments.keys ?? c.arguments.elementIndex)).toEqual([['Ctrl+A'], 0]);
+    });
+
+    it('RECHECK separate matching labels', async () => {
+      const words = 'Click the left 7 then the right 7';
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: { application: 'vscode', labels: [['7', 10, 10], ['7', 100, 10]],
+          after: clicked => [['7', 10, 10], ['7', 100, 10], [String(clicked.length), 50, 150]] },
+        points: { next: vi.fn<PcPointModel['next']>()
+          .mockResolvedValueOnce({ kind: 'click', target: '7', plan: ['7', '7'], step: 1, x: 15, y: 20 })
+          .mockResolvedValueOnce({ kind: 'click', target: '7', step: 2, x: 105, y: 20 })
+          .mockResolvedValue({ kind: 'done' }) },
+        planner: scriptedPcAct([{ operation: 'click', target: 'element_0', times: 'once', completes: 'no' },
+          { operation: 'click', target: 'element_1', times: 'once', completes: 'yes' }]),
+      });
+      expect(sent('click_point').map(c => c.arguments.x)).toEqual([15, 105]);
+    });
+
+    it.each(['none', 'takeover', 'ok'])('RECHECK second call %s', async kind => {
+      const results: unknown[] = [];
+      const h = pcHarness({
+        pcPointModel: { next: vi.fn<PcPointModel['next']>()
+          .mockResolvedValueOnce({ kind: 'click', target: '7', plan: ['7', '8'], step: 1, x: 15, y: 20 })
+          .mockResolvedValueOnce({ kind: 'done' })
+          .mockResolvedValueOnce(kind === 'none' ? { kind: 'none' } : { kind: 'click', target: '8', step: 2, x: 205, y: 20 })
+          .mockResolvedValue({ kind: 'done' }) },
+        pcActPlanner: scriptedPcAct([{ operation: 'click', target: 'element_0', times: 'once', completes: 'no' },
+          { operation: 'click', target: 'element_2', times: 'once', completes: 'yes' }]),
+        async *piStream(_input, { callTool }) {
+          results.push((await callTool('pc_act', { goal: 'Click 7' })).body);
+          if (kind === 'takeover') h.pc.takenOver = true;
+          results.push((await callTool('pc_act', { goal: 'Click 8' })).body);
+          yield 'Done.';
+        },
+      });
+      h.pc.switchTo('vscode');
+      h.pc.painted = paintedKeys;
+      const reply = await h.sendChat('Click 7 then 8');
+      expect(h.pc.clicked).toEqual(kind === 'ok' ? ['7', '8'] : ['7']);
+      if (kind !== 'ok') {
+        expect(reply.body).not.toContain('Done.');
+        expect(h.messages.at(-1)?.text).toContain('1 of 2');
+      } else expect(reply.body).toContain('Done.');
+    });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'RECHECK fresh Notepad write once without replacement through %s', async channel => {
+        const words = 'Skriv "hej Dan" i Notesblok';
+        const editor = { text: 'first', selected: false };
+        const verifyReplacement = vi.fn(async () => 'first');
+        const { h, sent } = await clickDemo(channel, {
+          words, goal: words, front: 'notepad', editor,
+          planner: { ...scriptedPcAct([{ operation: 'done' }]), verifyReplacement },
+        });
+        expect(sent('open_app').map(row => row.arguments)).toEqual([{ app: 'Notepad', newDocument: true }]);
+        expect(sent('uia_act').map(row => row.arguments)).toMatchObject([{ action: 'type_focused', text: 'hej Dan' }]);
+        expect(h.pc.typed).toEqual(['hej Dan']);
+        expect(editor.text).toBe('first');
+        expect(verifyReplacement).not.toHaveBeenCalled();
+      });
+
+    const exactEdit = {
+      win_app_single_action: '1', win_app_explicit_save: '0', win_app_control_action: 'replace',
+      win_app_control_target: 't_0', win_app_match_source: 'quote_0', win_app_text_span: 'quote_1',
+    };
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'RECHECK exact replacement and changed selection on %s', async channel => {
+        for (const selected of [false, true]) {
+          const words = 'Replace "first" with "hej Dan" in Notepad';
+          const editor = { text: 'first', selected };
+          const { sent, reply } = await clickDemo(channel, {
+            words, goal: words, front: 'notepad', editor, replaceText: true,
+            planner: scriptedPcAct([
+              { operation: 'type', target: 'element_0', text_value: 'value_1' }, exactEdit, { operation: 'done' },
+            ]),
+          });
+          expect(sent('open_app')).toEqual([]);
+          expect(sent('uia_act').map(({ arguments: args }) => args))
+            .toMatchObject([{ action: 'type', text: 'hej Dan', confirmed: true, replace: true }]);
+          expect(editor.text).toBe(selected ? 'first' : 'hej Dan');
+          if (selected) expect(JSON.stringify(reply)).not.toContain('Done.');
+        }
+      });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'RECHECK edit boundaries on %s', async channel => {
+        for (const action of ['none', 'ambiguous', 'unsupported', 'append']) {
+          const words = 'Type "second" in Notepad, do not overwrite "first"';
+          const editor = { text: 'first', selected: false };
+          const { sent, reply } = await clickDemo(channel, {
+            words, goal: 'Replace with "second"', front: 'notepad', editor, replaceText: true,
+            planner: scriptedPcAct([
+              { operation: 'type', target: 'element_0', text_value: 'value_0' },
+              { ...exactEdit, win_app_control_action: action }, { operation: 'done' },
+            ]),
+          });
+          expect(sent('uia_act')).toHaveLength(0);
+          expect(editor.text).toBe('first');
+          expect(JSON.stringify(reply)).not.toContain('Done.');
+        }
+      });
+
+    it.each([350, 105])('RECHECK independent icon evidence at %i', async x => {
+      const words = 'Press the gear';
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: paintedKeys,
+        planner: scriptedPcAct([{ operation: 'click', target: 'none', written_name: 'none', completes: 'yes' }]),
+        points: { next: vi.fn<PcPointModel['next']>().mockResolvedValueOnce({ kind: 'click', target: 'gear', x, y: 20 })
+          .mockResolvedValue({ kind: 'done' }) },
+        vision: { locateElements: async () => [{ index: 0, role: 'button', name: 'gear',
+          bounds: { x: 0.26, y: 0.01, width: 0.05, height: 0.04 } }] },
+      });
+      expect(sent('click_point').map(row => row.arguments.x)).toEqual(x === 350 ? [350] : []);
+    });
+
+    it.each(['Chat', 'Live ask_jarvis'] as const)(
+      'RECHECK keeps a verified receipt after duplicate refusal or done in %s', async channel => {
+        for (const kind of ['none', 'done'] as const) {
+          const words = 'Click 7';
+          const { sent, reply } = await clickDemo(channel, {
+            words, goal: words, painted: paintedKeys, calls: 2,
+            planner: scriptedPcAct([{ operation: 'click', target: 'element_0', times: 'once', completes: 'yes' }]),
+            points: { next: vi.fn<PcPointModel['next']>()
+              .mockResolvedValueOnce({ kind: 'click', target: '7', x: 15, y: 20, completes: true })
+              .mockResolvedValueOnce({ kind: 'done' })
+              .mockResolvedValue({ kind }) },
+          });
+          expect(sent('click_point')).toHaveLength(1);
+          expect(JSON.stringify(reply)).toContain('Done.');
+          expect(JSON.stringify(reply)).not.toContain('unverified');
+        }
+      });
+
+    it('RECHECK first flag against explicit no overwrite', async () => {
+      const h = pcHarness({
+        pcPointModel: { next: async () => ({ kind: 'other' }) },
+        pcActPlanner: scriptedPcAct([{ operation: 'type', target: 'element_0', text_value: 'value_0' }, { operation: 'done' }]),
+        async *piStream(input, { callTool }) {
+          await callTool('pc_act', { goal: input.text, replaceText: true });
+          yield 'Done.';
+        },
+      });
+      h.pc.switchTo('notepad');
+      h.pc.editor = { text: 'first', selected: false };
+      await h.sendChat('Type "second" in Notepad, do not overwrite');
+      expect(h.pc.editor.text).toBe('first');
+    });
+
+
+
+    it.each([
+      ['Click Type', 'Type'], ['Click "Type"', 'Type'], ['Click Paste', 'Paste'], ['Click "Paste"', 'Paste'],
+      ['Klik på Indsæt', 'Indsæt'], ['Klik på "Indsæt"', 'Indsæt'], ['Hit 7', '7'], ['Use the 7 button', '7'],
+      ['Haz clic en 7', '7'], ['Klicke auf 7', '7'], ['klik på 7', '7'],
+    ])('RECHECK refuses a shortcut substituted for %s', async (words, label) => {
+      const planner = scriptedPcAct([{ operation: 'keys', key_sequence: 'keys_5' }, { operation: 'done' }]);
+      const { sent, reply } = await clickDemo('Chat', {
+        words, goal: words, planner, painted: { application: 'vscode', labels: [[label, 10, 10]] },
+        points: { next: async () => ({ kind: 'other' }) },
+      });
+      expect(sent('click_point')).toHaveLength(0);
+      expect(sent('uia_act')).toHaveLength(0);
+      expect(reply).not.toContain('Done.');
+    });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'RECHECK binds the second fallback action on %s', async path => {
+        for (const correct of [false, true]) {
+          const words = 'Click 7 then press Ctrl+A';
+          const { sent, reply } = await clickDemo(path, {
+            words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+            points: { next: async () => ({ kind: 'other' }) },
+            planner: scriptedPcAct([{ operation: 'click', target: 'element_0', completes: 'no' },
+              correct ? { operation: 'keys', key_sequence: 'keys_5', completes: 'yes' }
+                : { operation: 'click', target: 'element_1', completes: 'yes' }, { operation: 'done' }]),
+          });
+          expect(sent('uia_act').map(c => c.arguments.keys ?? c.arguments.elementIndex)).toEqual(correct ? [0, ['Ctrl+A']] : [0]);
+          if (!correct) expect(JSON.stringify(reply)).not.toContain('Done.');
+        }
+      });
+
+    it.each([['Press Ctrl+A', 'Ctrl+A', 'keys_5', 'Ctrl+A'], ['Press Escape', 'Escape', 'keys_10', 'Escape']])(
+      'RECHECK a visible name does not override explicit %s', async (words, name, key, chord) => {
+        const { sent } = await clickDemo('Chat', {
+          words, goal: words, painted: { application: 'vscode', labels: [[name, 10, 10]] },
+          points: { next: async () => ({ kind: 'other' }) },
+          planner: scriptedPcAct([{ operation: 'keys', key_sequence: key }, { operation: 'done' }]),
+        });
+        expect(sent('uia_act').map(c => c.arguments.keys)).toEqual([[chord]]);
+      });
+
+    it('RECHECK allows an independently chosen keyboard operation even with All on screen', async () => {
+      const words = 'Select all';
+      const keys = { operation: 'keys', key_sequence: 'keys_5', completes: 'yes' };
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: { application: 'vscode', labels: [['All', 10, 10]] },
+        points: { next: async () => ({ kind: 'other' }) },
+        planner: scriptedPcAct([keys, keys, { operation: 'done' }]),
+      });
+      expect(sent('uia_act').map(c => c.arguments.keys)).toEqual([['Ctrl+A']]);
+    });
+
+    it('RECHECK other cannot turn a quoted button name into text', async () => {
+      const words = 'Click "Type"';
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: { application: 'vscode', labels: [['Type', 10, 10]] },
+        points: { next: async () => ({ kind: 'other' }) },
+        planner: scriptedPcAct([{ operation: 'type_focused', text_value: 'value_0' }, { operation: 'done' }]),
+      });
+      expect(sent('uia_act')).toHaveLength(0);
+    });
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'RECHECK switches from a verified painted button to a named shortcut through %s', async channel => {
+        const words = 'Click 7 then press Ctrl+A';
+        const { sent } = await clickDemo(channel, {
+          words, goal: words, painted: paintedKeys,
+          points: { next: vi.fn<PcPointModel['next']>()
+            .mockResolvedValueOnce({ kind: 'click', target: '7', plan: ['7'], x: 15, y: 20, completes: true })
+            .mockResolvedValue({ kind: 'other' }) },
+          planner: scriptedPcAct([{ operation: 'click', target: 'element_0', completes: 'no' },
+            { operation: 'keys', key_sequence: 'keys_5', completes: 'yes' }, { operation: 'done' }]),
+        });
+        expect(sent('click_point').map(row => row.arguments.x)).toEqual([15]);
+        expect(sent('uia_act').map(row => row.arguments.keys)).toEqual([['Ctrl+A']]);
+      });
+
+    it('RECHECK scroll before click', async () => {
+      const words = 'Scroll down then click 7';
+      const { sent } = await clickDemo('Chat', {
+        words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+        points: { next: async () => ({ kind: 'other' }) },
+        planner: scriptedPcAct([{ operation: 'scroll_down', target: 'element_0' },
+          { operation: 'click', target: 'element_0', completes: 'yes' }, { operation: 'done' }]),
+      });
+      expect(sent('uia_act').map(c => c.arguments.action)).toEqual(['scroll_down', 'click']);
+    });
+
     const sequencePoints = (second: '3' | '8'): PcPointModel => ({
       next: vi.fn<PcPointModel['next']>()
         .mockResolvedValueOnce({ kind: 'click', x: 15, y: 20, target: '7', plan: ['7', second], step: 1 })

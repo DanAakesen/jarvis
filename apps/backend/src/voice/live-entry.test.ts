@@ -8236,12 +8236,34 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       });
 
       it.each(paths)('presses a key twice through %s when the request asks for it twice', async (through) => {
-        const { pc, ask, decide } = await calculatorCall(presser(undefined, [['5', '+', '5']]), [
+        const { pc, ask, decide, receipt } = await calculatorCall(presser(undefined, [['5', '+', '5']]), [
           { targetIndex: 2, times: 2, completes: false }, { targetIndex: 3, times: 1, completes: false },
         ]);
         await ask(1, 'Press 5 + 5.', through);
         expect(pc.clicked).toEqual(['5', '+', '5']);
         expect(decide).toHaveBeenCalledTimes(2);
+        expect(receipt(0)).toMatchObject({ ok: true });
+        expect(receipt(0)).not.toHaveProperty('uncertainEffect', true);
+      });
+
+      it.each(['none', 'takeover'])('retains the partial click receipt through PI after %s', async why => {
+        const queue: Point[] = [
+          { kind: 'click', plan: ['7', '3'], target: '7', step: 1, x: 15, y: 20 },
+          { kind: 'done' }, { kind: 'none' },
+        ];
+        const call = await calculatorCall({ next: async () => queue.shift()! });
+        call.say(1, 1_000, 'Press 7 then 3', 'ask_jarvis');
+        const run = await call.piTurn(1);
+        await call.tool(run, 'pc_act', { goal: 'Press 7' });
+        if (why === 'takeover') call.pc.takenOver = true;
+        await call.tool(run, 'pc_act', { goal: 'Press 3' });
+        run.finish('Done.');
+        await until(() => call.outputs().length === 1, 'partial receipt', 10_000);
+        expect(call.pc.clicked).toEqual(['7']);
+        expect(call.receipt(0)).toMatchObject({
+          status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true,
+        });
+        expect(JSON.stringify(call.receipt(0))).toContain('1 of 2');
       });
 
       it.each(paths)('rejects seven threes before any input for one seven through %s', async (through) => {
