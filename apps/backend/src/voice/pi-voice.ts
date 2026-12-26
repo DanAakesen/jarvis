@@ -472,6 +472,10 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
               const active = inFlight.get(controller);
               if (active) active.booking = read;
             },
+            onBookingAnswer(kind: 'partial_change' | 'mixed_change') {
+              itemizedBooking = true;
+              retainedResult = kind;
+            },
           } : {}),
           onTurnDeadline(text) {
             if (timeoutSpoken || options.signal.aborted || controller.signal.aborted) return;

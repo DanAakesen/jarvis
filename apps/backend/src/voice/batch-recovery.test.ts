@@ -28,6 +28,7 @@ type Fault = 'rejected' | 'uncertain' | 'none';
 type Order = 'read first' | 'booking first';
 
 interface Scenario {
+  completion?: string;
   silent?: boolean;
   lateTranscript?: string;
   replay?: 'same' | 'changed';
@@ -122,11 +123,22 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
       return add(input);
     };
   }
-  world.foundry.enqueue({ steps: [...script, { say: 'Begge aftaler er oprettet.' }],
-    failWith: scenario.silent || scenario.save ? 'server_error' : 'rate_limit_exceeded' });
+  const completion = scenario.completion;
+  const stream = completion && order === 'booking first'
+    ? [...batch, { say: 'Begge aftaler er oprettet.' }, ...summary] : script;
+  world.foundry.enqueue({ steps: [...stream, { say: completion ?? 'Begge aftaler er oprettet.' }],
+    ...(completion ? {} : { failWith: scenario.silent || scenario.save ? 'server_error' : 'rate_limit_exceeded' }) });
+  let delivered: string | undefined;
   if (mode === 'chat') {
     const turn = await world.chat.turn(request);
-    await world.chat.reattach(turn.sessionId, world.store.messages[0]!.id);
+    const again = await world.chat.reattach(turn.sessionId, world.store.messages[0]!.id);
+    if (completion) {
+      delivered = turn.events.filter(event => event.name === 'delta').map(event => event.data.text).join('');
+      for (const result of [turn, again]) {
+        expect(result.events.filter(event => event.name === 'done').map(event => event.data.text)).toEqual([delivered]);
+        expect(result.events.some(event => event.name === 'error')).toBe(false);
+      }
+    }
   } else if (mode === 'voice' || mode === 'voice typed') {
     const voice = await world.openVoice({ scope });
     const say = mode === 'voice' ? voice.say(request) : undefined;
@@ -141,6 +153,7 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
       await voice.end();
     }
     expect(voice.commentary()).toHaveLength(1);
+    delivered = voice.commentary()[0]!.content;
   } else {
     const live = await world.openLive(scope);
     const { device } = live;
@@ -173,6 +186,7 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
       await liveTurn(world, live, 1);
       live.redeliver(id);
       const { output } = live.outputs()[0]!;
+      delivered = output.answer as string;
       expect(output).toMatchObject({ ok: false, outcome: 'failed' });
       if (fault !== 'none') expect(output.doNotRetry).toBe(true);
       if (fault === 'uncertain') expect(output.uncertainEffect).toBe(true);
@@ -194,7 +208,7 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
   }
   expect(posts).toBe(fault === 'none' ? 1 : 2);
   expect(world.foundry.requests.filter(r => r.kind !== 'warmup')).toHaveLength(1);
-  expect(world.piStore.turns.filter(t => t.kind === 'chat')).toEqual([expect.objectContaining({ outcome: 'failed', actionCount: 0 })]);
+  expect(world.piStore.turns.filter(t => t.kind === 'chat')).toEqual([expect.objectContaining({ outcome: completion ? 'ok' : 'failed', actionCount: 0 })]);
   const calls = world.foundry.mcp.filter(c => c.tool === 'call_tool');
   expect(calls.map(c => c.args.name)).toEqual(script.flatMap(s => 'name' in s.mcp.args ? [s.mcp.args.name] : []));
   expect(calls.find(c => c.args.name === 'calendar_create_events')!.outcome.body).toMatchObject({
@@ -236,6 +250,16 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
   }
   expect(messages).toHaveLength(2);
   const answer = messages[1]!.text;
+  if (completion) {
+    expect(messages[1]!.replyToTurnId).toBe(messages[0]!.id);
+    expect(world.taps.flatMap(tap => tap.chunks)).toEqual([answer]);
+    if (mode !== 'typed') expect(delivered).toBe(answer);
+    const source = mode === 'chat' ? 'chat' : 'voice';
+    const search = await world.app.inject({ method: 'GET', url: '/conversation/search?q=Middag&source=' + source,
+      headers: { authorization: 'Bearer a.b.c' } });
+    expect(search.json().results.filter((hit: { role: string }) => hit.role === 'jarvis'))
+      .toMatchObject([{ messageId: messages[1]!.id, sessionId: messages[0]!.sessionId }]);
+  }
   if (scenario.closeDuringSave) {
     const search = await world.app.inject({ method: 'GET', url: '/conversation/search?q=Middag&source=voice',
       headers: { authorization: 'Bearer a.b.c' } });
@@ -259,7 +283,7 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
     }
     expect(messages[1]!.model).toBe('pi');
   }
-  if (scenario.replay) {
+  if (scenario.replay || (completion && !order)) {
     expect(answer).not.toContain('ændret');
     expect(answer).not.toContain('Det virkede ikke.');
     expect(answer.split('Tjek kalenderen')).toHaveLength(fault === 'uncertain' ? 2 : 1);
@@ -272,7 +296,7 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
     expect(calls.find(c => c.args.name === 'health_summary')!.outcome.body).toMatchObject({ outcome: 'ok' });
     expect(answer).toContain('Denne uge, fra');
     expect(answer).toContain('Til ugemålene tæller');
-    expect(answer).toContain('Jeg nåede ikke at skrive svaret færdigt.');
+    expect(answer.includes('Jeg nåede ikke at skrive svaret færdigt.')).toBe(!completion);
     expect(answer.indexOf('Træning')).toBeLessThan(answer.indexOf('Denne uge, fra'));
     expect(answer.includes('Tjek kalenderen')).toBe(fault === 'uncertain');
   }
@@ -281,7 +305,61 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
   if (mode === 'typed' || mode === 'spoken') expect(messages[1]!.replyToTurnId).toBe(messages[0]!.id);
 }
 
+it('keeps the original streamed answer for a fully confirmed batch', async () => {
+  let posts = 0;
+  const world = await createParityWorld({
+    google: async (_api, _path, method) => method === 'POST' ? { id: 'booked-' + ++posts } : {},
+  });
+  const answer = 'Jeg har oprettet træning klokken tre og middag klokken seks.';
+  world.foundry.enqueue({ steps: [...batch, { say: answer }] });
+  const turn = await world.chat.turn(book);
+  expect(posts).toBe(2);
+  expect(turn.events.filter(event => event.name === 'delta').map(event => event.data.text).join('')).toBe(answer);
+  expect(turn.events.filter(event => event.name === 'done').map(event => event.data.text)).toEqual([answer]);
+  expect(world.store.messages.map(message => message.text)).toEqual([book, answer]);
+}, 90_000);
+
+it('keeps a separate task write in the same itemized booking answer without replaying either action', async () => {
+  const { world, posts } = await pendingBookingWorld();
+  world.foundry.enqueue({ steps: [
+    ...batch,
+    { mcp: { tool: 'find_tools', args: { query: 'create task' } } },
+    { mcp: { tool: 'call_tool', args: { name: 'vault_task_create', arguments: { text: 'Call the dentist' } } } },
+    { say: 'Both appointments and the task are confirmed.' },
+  ] });
+  const turn = await world.chat.turn('Please book Træning at three and Middag at six, then add a task to call the dentist.');
+  const [request, answer] = world.store.messages;
+  await world.chat.reattach(turn.sessionId, request!.id);
+  expect(posts()).toBe(2);
+  expect(world.daily.vault.writes).toHaveLength(1);
+  expect(world.store.messages).toHaveLength(2);
+  expect(answer!.replyToTurnId).toBe(request!.id);
+  expect(answer!.text).toContain('Call the dentist');
+  expect(answer!.text).toContain('Træning');
+  expect(answer!.text).toContain('Middag');
+  expect(world.taps.flatMap(tap => tap.chunks)).toEqual([answer!.text]);
+}, 90_000);
+
+it('withholds partial booking claims before Stop and ignores a late completion', async () => {
+  const { world, posts } = await pendingBookingWorld();
+  world.foundry.enqueue({ steps: [...batch, { say: 'Both appointments' }, { hold: 'before-final' }, { say: ' were created.' }] });
+  const started = await world.chat.start(book);
+  try {
+    await world.foundry.reached('before-final');
+    expect(world.taps.flatMap(tap => tap.chunks)).toEqual([]);
+    expect(await world.chat.cancel(started.sessionId, world.store.messages[0]!.id)).toBe(200);
+  } finally { world.foundry.release('before-final'); }
+  const turn = await started.ended;
+  expect(posts()).toBe(2);
+  expect(turn.events.filter(event => event.name === 'delta')).toEqual([]);
+  expect(world.store.messages.map(message => message.text).join(' ')).not.toMatch(/Both appointments|were created/u);
+}, 90_000);
+
 for (const mode of modes) {
+  it(mode + ' replaces a misleading completion with the verified itemized booking', () =>
+    exercise(mode, 'uncertain', 'windows', undefined, { completion: 'Begge aftaler er oprettet.' }), 90_000);
+  it(mode + ' keeps the other result alongside a truthful partial booking completion', () =>
+    exercise(mode, 'rejected', 'iphone', 'booking first', { completion: 'Kun Træning blev oprettet. Middag mislykkedes.' }), 90_000);
   if (mode !== 'voice typed') {
     it.each(['rejected', 'uncertain', 'none'] as const)(`${mode} keeps proven bookings after a failed stream (%s)`, fault =>
       exercise(mode, fault, mode === 'spoken' ? 'iphone' : 'windows'), 90_000);
@@ -296,6 +374,8 @@ for (const mode of modes) {
 }
 
 for (const mode of ['voice', 'voice typed'] as const) {
+  it(mode + ' keeps the itemization after a misleading completion with no transcript', () =>
+    exercise(mode, 'uncertain', 'iphone', undefined, { silent: true, completion: 'Everything is booked.' }), 90_000);
   it.each(['rejected', 'uncertain', 'none'] as const)(mode + ' silent result (%s)', fault =>
     exercise(mode, fault, 'windows', undefined, { silent: true }), 90_000);
   it(mode + ' immediate End', () => exercise(mode, 'uncertain', 'iphone', undefined, { silent: true, immediate: true }), 90_000);

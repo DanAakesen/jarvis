@@ -117,6 +117,8 @@ export interface RecoveryEvidence {
   readonly unverified: boolean;
   /** Anything the turn did could have changed something, from the server's own ledger. */
   readonly effects: boolean;
+  /** A completed reply is being grounded in the booking results, not recovered after a stream failure. */
+  readonly completedBooking?: boolean;
 }
 
 export interface Recovery {
@@ -136,6 +138,9 @@ export interface Recovery {
 }
 
 const unique = (items: string[]): string[] => items.filter((item, at) => items.indexOf(item) === at);
+
+export const hasItemizedBooking = (receipts: RecoveryEvidence['receipts']): boolean =>
+  receipts.some(receipt => receipt.action && receipt.partialChange && receipt.answer);
 
 interface Telling { readonly text: string; readonly link?: string | undefined }
 
@@ -203,7 +208,7 @@ export function recoveryWords(evidence: RecoveryEvidence): Recovery {
     retainedResult = 'partial_readout';
   }
   const rest: string[] = [];
-  if (!complete && (told.length > 0 || (readSucceeded && !uncertain))) rest.push(recoveryCopy.replyNotWritten[language]);
+  if (!evidence.completedBooking && !complete && (told.length > 0 || (readSucceeded && !uncertain))) rest.push(recoveryCopy.replyNotWritten[language]);
   if (receipts.some(receipt => receipt.failed && !receipt.unresolved && !receipt.partialChange)) rest.push(recoveryCopy.generic[language]);
   rest.push(...unresolved);
   if (unresolved.length === 0 && evidence.unverified) rest.push(recoveryCopy.unsure[language]);
@@ -214,7 +219,7 @@ export function recoveryWords(evidence: RecoveryEvidence): Recovery {
     told: told.length > 0,
     answered: complete && !failed && unresolved.length === 0 && !evidence.unverified,
     ...(retainedResult ? { retainedResult } : {}),
-    ...(receipts.some(receipt => receipt.action && receipt.partialChange && receipt.answer) ? { itemizedBooking: true } : {}),
+    ...(hasItemizedBooking(receipts) ? { itemizedBooking: true } : {}),
     readSucceeded,
   };
 }

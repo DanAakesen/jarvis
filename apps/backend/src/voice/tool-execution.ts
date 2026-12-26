@@ -730,9 +730,11 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // every other failure goes out as a failure with its words as they are.
       const recovered = (result.outcome === 'failed' || result.outcome === 'timeout') && result.answeredFromResult === true &&
         (result.reply ?? '').trim() !== '' && draftCommitOutcome === undefined && !result.writeReceipts?.length;
+      // PI can complete successfully while only part of a booking was confirmed.
+      const outcome = recovered ? 'ok' : result.itemizedBooking && result.outcome === 'ok' ? 'failed' : result.outcome;
       const settlement = output({
-        ok: result.outcome === 'ok' || recovered,
-        outcome: recovered ? 'ok' : result.outcome,
+        ok: outcome === 'ok',
+        outcome,
         ...(result.visualShown ? { visual: 'shown' } : { answer: result.reply }),
         ...(launchProblem ? { appLaunchProblem: launchProblem } : {}),
         ...(draftCommitOutcome ? { draftCommitOutcome } : {}),
