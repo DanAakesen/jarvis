@@ -7,6 +7,7 @@ import {performance} from "node:perf_hooks";
 import {mailboxStore} from "../electron/mailbox-blobs.mjs";
 import {createFixture} from "../src/mail/fixture.ts";
 import {createAdapter} from "../src/mail/adapter.ts";
+import {createComposer} from "../src/mail/compose.ts";
 import {createDurable} from "../src/mail/durable.ts";
 import {bridgeBlobs} from "../src/mail/mailbox.ts";
 import {createMailStore} from "../src/mail/mail-store.ts";
@@ -497,6 +498,42 @@ test("durable: a downloaded attachment is reused only when its size is the decla
     assert.equal(r.calls("mailSyncAttachment")+r.calls("mailAttachment"),1);
     await mail.download(message.messageId,"att-y");await mail.download(message.messageId,"att-y");
     assert.equal(r.calls("mailSyncAttachment")+r.calls("mailAttachment"),3);
+  }finally{await r.done();}
+});
+
+test("durable: a replayed create needs the current draft before Review, even when the stale receipt is cached",async()=>{
+  const r=await rig({sync:false});
+  try{
+    const durable=r.open();
+    await durable.adapterFor(null).status();
+    const mail=durable.adapterFor("acct-a");
+    const {threadId,messageId,revision}=(await mail.detail("t01")).messages[0];
+    const editor=createComposer({adapter:mail,accountId:"acct-a"});
+    r.fx.controls.loseReply.add("mailDraftCreate");
+    await editor.create({mode:"reply",threadId,messageId,revision,suggest:true});
+    assert.equal(editor.state.phase,"failed");
+    const [id]=r.fx.state.drafts.keys();
+    const original=await mail.getDraft(id);
+    r.fx.touchDraft(id,{text:"Edited elsewhere"});
+    r.fx.controls.fail.set("mailDraftGet",{status:503});
+    assert.equal((await mail.getDraft(id)).revision,original.revision,"ordinary offline reading still works");
+    await editor.retry();
+    assert.equal(editor.state.phase,"failed","a cached create receipt cannot enable Review");
+    assert.equal(editor.state.selection,null);
+    assert.equal(await editor.startReview(),false);
+    assert.equal(editor.state.reviewing,null);
+    assert.equal(r.calls("mailReplySuggestion"),0);
+    r.fx.controls.fail.delete("mailDraftGet");
+    await editor.retry();
+    await wait();
+    assert.equal(editor.state.draft.draftId,id);
+    assert.notEqual(editor.state.draft.revision,original.revision);
+    assert.equal(await editor.startReview(),true);
+    assert.equal(editor.state.reviewing.text,"Edited elsewhere");
+    assert.equal(editor.state.reviewing.revision,editor.state.draft.revision);
+    assert.equal(r.calls("mailDraftCreate"),2,"after receipt recovery only the GET is retried");
+    assert.equal(r.fx.state.drafts.size,1);
+    assert.equal(r.calls("mailSend"),0);
   }finally{await r.done();}
 });
 

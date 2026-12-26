@@ -31,10 +31,10 @@ export function useMailStore(account: string | null) {
   return { runtime, store, state, status: hub };
 }
 
-export type Writing = { composer: Composer; mode: DraftMode; threadId?: string; messageId?: string; touched: boolean; inline: boolean; source?: { threadId: string; messageId: string; revision: string } };
+export type Writing = { composer: Composer; mode: DraftMode; threadId?: string; messageId?: string; revision?: string; touched: boolean; inline: boolean; source?: { threadId: string; messageId: string; revision: string } };
 
 /** Whether this writing holds anything worth keeping: the person typed, or Jarvis's suggestion or a rewrite is in the body. An untouched, empty reply is the only thing that is dropped. */
-export const kept = (w: Writing) => w.touched || w.composer.state.suggested > 0 || !!w.composer.state.alternative;
+export const kept = (w: Writing) => w.touched || w.composer.resumed || w.composer.state.suggested > 0 || !!w.composer.state.alternative;
 
 /** One message being written at a time: a new message, or a reply, reply-all or forward under a conversation. */
 export function useWriting(store: ReturnType<typeof createMailStore>, accountId: string | null) {
@@ -53,18 +53,19 @@ export function useWriting(store: ReturnType<typeof createMailStore>, accountId:
   }, []);
 
   /** `suggest` names the one message a reply is for (ids and its own revision, frozen by the caller): the editor opens at once and the suggestion fills in when it arrives. */
-  async function begin(next: { mode: DraftMode; threadId?: string; messageId?: string; draftId?: string; inline?: boolean; to?: { email: string; name?: string }[]; signature?: string; suggest?: { threadId: string; messageId: string; revision: string } }) {
+  async function begin(next: { mode: DraftMode; threadId?: string; messageId?: string; revision?: string; draftId?: string; inline?: boolean; to?: { email: string; name?: string }[]; signature?: string; suggest?: { threadId: string; messageId: string; revision: string } }) {
     if (!accountId) return null;
     const sends = runtime.hub.sends ?? (await runtime.hub.refresh().then(() => runtime.hub.sends).catch(() => null));
-    if (!sends) return null;
+    if (!sends || store.state.accountId !== accountId) return null;
     writing?.composer.dispose();
-    const made = createComposer({ adapter: store.adapter, accountId, sends, schedule: timer, autosaveMs: 1500 });
-    setWriting({ composer: made, mode: next.mode, threadId: next.threadId, messageId: next.messageId, source: next.suggest, touched: !!next.draftId, inline: next.inline ?? (!next.draftId && next.mode !== "compose") });
+    const made = createComposer({ adapter: store.adapter, accountId, sends, schedule: timer, autosaveMs: 1500,
+      currentSource: source => store.state.accountId === accountId && store.state.openId === source.threadId &&
+        !!store.state.detail?.messages.some(m => m.threadId === source.threadId && m.messageId === source.messageId && m.revision === source.revision),
+    });
+    const revision = next.suggest?.revision ?? next.revision;
+    setWriting({ composer: made, mode: next.mode, threadId: next.threadId, messageId: next.messageId, revision, source: next.suggest, touched: !!next.draftId, inline: next.inline ?? (!next.draftId && next.mode !== "compose") });
     if (next.draftId) await made.open(next.draftId);
-    else {
-      await made.create(next);
-      if (next.suggest && made.state.phase === "ready") void made.suggest(next.suggest);
-    }
+    else await made.create({ ...next, revision, suggest: !!next.suggest });
     return made;
   }
 
