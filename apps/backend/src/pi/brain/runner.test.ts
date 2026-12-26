@@ -2987,6 +2987,44 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     if (calls) expect(review).toHaveBeenCalledWith(expect.objectContaining({ runId: claim!.run.id, trigger: 'scheduled' }));
   });
 
+  it.each(['scheduled', 'catchup', 'manual'] as const)('recovers a deferred %s review without replaying a wake or greeting', async trigger => {
+    const review = vi.fn(async (): Promise<'done' | 'deferred'> => 'done').mockResolvedValueOnce('deferred');
+    const t = setup({ start: '2026-11-16T17:00:00Z', afterScheduledWake: review });
+    await t.ready;
+    const claim = (await t.proactive.runs.claim({ trigger, slot: trigger === 'manual' ? null : '2026-11-16T18:00', now: t.now() }))!;
+    await t.brain.runScheduled(claim, signal());
+    expect(review).toHaveBeenCalledTimes(1);
+    expect(sentToDan(t)).toHaveLength(0);
+    for (const minute of [11, 41]) {
+      const next = setup({ start: `2026-11-16T17:${minute}:00Z`, proactive: t.proactive, queue: t.queue,
+        conversations: t.conversations, afterScheduledWake: review });
+      await next.ready;
+      await next.brain.start();
+      await next.tick();
+      expect(next.gateway.wakes).toHaveLength(0);
+    }
+    expect(review).toHaveBeenCalledTimes(2);
+    expect(review).toHaveBeenLastCalledWith(expect.objectContaining({ trigger, runId: claim.run.id }));
+    expect(sentToDan(t)).toHaveLength(0);
+  });
+
+  it('keeps the original review identity after a lost finish response and competing recovery', async () => {
+    const { runs } = createMemoryProactiveStore(owner);
+    const now = new Date();
+    const claim = (await runs.claim({ trigger: 'manual', slot: null, now }))!;
+    const finish = () => runs.finish(claim.run.id, claim.generation, 'done', null, 0, now, false, true);
+    expect(await finish()).toBe(true);
+    expect(await finish()).toBe(false);
+    const [a, b] = await Promise.all([runs.takeReview('a'), runs.takeReview('b')]);
+    expect(a).toEqual({ runId: claim.run.id, trigger: 'manual' });
+    expect(b).toBeUndefined();
+    expect(await runs.takeReview('a')).toEqual(a);
+    await runs.finishReview('b', claim.run.id, false);
+    expect(await runs.takeReview('c')).toBeUndefined();
+    await runs.finishReview('a', claim.run.id, false);
+    expect(await runs.takeReview('a')).toBeUndefined();
+  });
+
   it('does not let a scheduled morning run consume the evening sweep', async () => {
     const t = setup();
     await t.ready;

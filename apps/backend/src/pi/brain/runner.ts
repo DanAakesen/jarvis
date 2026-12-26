@@ -1648,33 +1648,45 @@ export function createBrain(options: BrainOptions) {
   }
 
   let reviewDueAt = Infinity;
+  let preferRunReview = false;
   async function reviewInbox(signal: AbortSignal, claim?: SweepClaim, storedGreeting = false) {
     if (signal.aborted || !options.afterScheduledWake) return;
-    const durable = (!claim || storedGreeting) && !!options.comms.takeReview;
+    // A greeting owns its review from message commit. Other successful looks own it from
+    // run finish. A lost take reply must retry only the same store and token.
+    let greeting = (claim ? storedGreeting : !preferRunReview) && !!options.comms.takeReview;
+    let alternate = !claim && !!options.comms.takeReview;
     const token = randomUUID();
     const take = async () => {
       for (let attempt = 1; ; attempt += 1) {
         signal.throwIfAborted();
-        try { return await options.comms.takeReview!(token, claim?.run.id); }
-        catch (error) {
+        try {
+          const read = () => greeting ? options.comms.takeReview!(token, claim?.run.id) : proactive.runs.takeReview(token, claim?.run.id);
+          const review = await read();
+          if (review || !alternate) return review;
+          alternate = false;
+          greeting = !greeting;
+          return await read();
+        } catch (error) {
           if (attempt > RECHECKS || signal.aborted) throw error;
           await pause(attempt);
         }
       }
     };
     try {
-      const pending = durable ? await take() : claim && { runId: claim.run.id, trigger: claim.run.trigger };
+      const pending = await take();
       // Only a scan of all pending reviews can clear the startup scan.
       if (!pending) { if (!claim) reviewDueAt = Infinity; return; }
       signal.throwIfAborted();
+      // Alternate the two sources so one temporarily unavailable judgment cannot
+      // exhaust all its deferrals while a different successful look is still owed.
+      preferRunReview = greeting;
       const result = await options.afterScheduledWake({ ...pending, now: now(), signal, facts: [], sources: [], findings: [] });
       if (result === 'uncertain') throw new Error('Inbox outcome unknown');
-      if (durable) {
-        const deferred = result === 'deferred';
-        await options.comms.finishReview!(token, pending.runId, deferred);
-        const next = now().getTime() + (deferred ? RETRY_MS : 0);
-        reviewDueAt = claim ? Math.min(reviewDueAt, next) : next;
-      }
+      const deferred = result === 'deferred';
+      if (greeting) await options.comms.finishReview!(token, pending.runId, deferred);
+      else await proactive.runs.finishReview(token, pending.runId, deferred);
+      const next = now().getTime() + (deferred ? RETRY_MS : 0);
+      reviewDueAt = claim ? Math.min(reviewDueAt, next) : next;
     } catch {
       // Never replay a callback that may have started. Route status exposes its outstanding claim.
       const retryAt = now().getTime() + RETRY_MS;
@@ -1992,9 +2004,13 @@ export function createBrain(options: BrainOptions) {
     }
     await flushLogs(signal);
     const storedOutreach = succeeded && !folded.some(isDigestChange) ? outreachResult(outcome, morningMessageSent) : null;
+    const greetingReview = morningMessageSent && claim.run.trigger !== 'manual' && !!options.comms.takeReview;
+    const oweReview = succeeded && !!options.afterScheduledWake;
+    // Keep recovery scheduled even if the successful finish response is lost.
+    if (oweReview) reviewDueAt = Math.min(reviewDueAt, now().getTime() + RETRY_MS);
     const finished = await proactive.runs.finish(claim.run.id, claim.generation, succeeded ? 'done' : 'failed',
-      succeeded ? storedOutreach : failedReason, 0, now());
-    if (finished && succeeded) await reviewInbox(signal, claim, morningMessageSent && claim.run.trigger !== 'manual');
+      succeeded ? storedOutreach : failedReason, 0, now(), false, oweReview && !greetingReview);
+    if (finished && oweReview) await reviewInbox(signal, claim, greetingReview);
     // A look that outlived its run is stored as failed: whoever holds the run now does the rest.
     const lapsed = succeeded && !finished;
     log(succeeded && !lapsed ? 'info' : 'warn', {
@@ -2114,7 +2130,7 @@ export function createBrain(options: BrainOptions) {
     async status() { return slots.status(); },
     /** Reads the queue once at startup, so work left by a restart is picked up, and says whether the owner's switch is on. */
     async start(): Promise<void> {
-      if (options.afterScheduledWake && options.comms.takeReview) reviewDueAt = now().getTime();
+      if (options.afterScheduledWake) reviewDueAt = now().getTime();
       await logState();
       await flushReadyActionReceipts();
       const due = await queue.nextDueAt();

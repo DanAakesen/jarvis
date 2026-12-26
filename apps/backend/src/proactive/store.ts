@@ -143,7 +143,9 @@ export interface ProactiveRunsStore {
    * Ends a running claim. `done` once the lease has run out is stored as `failed`/`claim_lost` and returns false.
    * `freeReclaimed`: the run did nothing, so its release also lands after another process closed the run-out lease.
    */
-  finish(id: string, generation: number, status: Exclude<RunSummary['status'], 'running'>, reason: string | null, findingCount: number, finishedAt: Date, freeReclaimed?: boolean): Promise<boolean>;
+  finish(id: string, generation: number, status: Exclude<RunSummary['status'], 'running'>, reason: string | null, findingCount: number, finishedAt: Date, freeReclaimed?: boolean, review?: boolean): Promise<boolean>;
+  takeReview(token: string, runId?: string): Promise<{ runId: string; trigger: RunSummary['trigger'] } | undefined>;
+  finishReview(token: string, runId: string, deferred: boolean): Promise<void>;
   latest(): Promise<RunSummary | null>;
   running(now: Date): Promise<RunSummary | null>;
   list(limit: number): Promise<RunSummary[]>;
@@ -228,7 +230,7 @@ export function createMemoryProactiveStore(
   const findings = new Map<string, string>();
   const materials = new Map<string, string>();
   let worker: { token: string; until: number } | undefined;
-  const runs: (RunSummary & { generation: number; leaseUntil: number })[] = [];
+  const runs: (RunSummary & { generation: number; leaseUntil: number; review?: { deferrals: number; token?: string } })[] = [];
   const sources = new Map<SourceId, SourceStatus>();
   const spend: {
     capAccountedDkk: number; month: string; estimatedDkk: number; runId: string; kind: ProactiveSpendKind; createdAt: Date;
@@ -553,7 +555,7 @@ export function createMemoryProactiveStore(
         run.leaseUntil = now.getTime() + RUN_LEASE_MS;
         return true;
       },
-      async finish(id, generation, status, reason, findingCount, finishedAt, freeReclaimed = false) {
+      async finish(id, generation, status, reason, findingCount, finishedAt, freeReclaimed = false, review = false) {
         const free = freeReclaimed && status === 'skipped' && reason === RELEASED_RUN_REASON;
         const run = runs.find((entry) => entry.id === id && (
           (entry.status === 'running' && entry.generation === generation) ||
@@ -565,7 +567,22 @@ export function createMemoryProactiveStore(
           status: lapsed ? 'failed' : status, reason: lapsed ? 'claim_lost' : reason,
           findingCount, finishedAt: finishedAt.toISOString(),
         });
+        if (review && !lapsed && status === 'done') run.review = { deferrals: 0 };
         return !lapsed;
+      },
+      async takeReview(token, runId) {
+        const run = runs.find(row => row.review?.token === token) ?? runs
+          .filter(row => row.review && row.review.deferrals < 3 && !row.review.token && (!runId || row.id === runId))
+          .sort((a, b) => a.review!.deferrals - b.review!.deferrals)[0];
+        if (!run?.review || (runId && run.id !== runId)) return;
+        run.review.token = token;
+        return { runId: run.id, trigger: run.trigger };
+      },
+      async finishReview(token, runId, deferred) {
+        const run = runs.find(row => row.id === runId);
+        if (run?.review?.token !== token) return;
+        if (deferred) run.review = { deferrals: run.review.deferrals + 1 };
+        else delete run.review;
       },
       async latest() {
         const run = [...runs].sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];

@@ -1,4 +1,4 @@
-import { fencePiCommit } from './pi-worker.js';
+import { fencePiCommit, fencedPiStatement } from './pi-worker.js';
 import { storedFeeds, updateFeeds } from '../proactive/source-priority.js';
 import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
@@ -891,8 +891,8 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
               AND lease_until > @now;`);
         return (rowsAffected[0] ?? 0) === 1;
       },
-      async finish(id, generation, status, reason, findingCount, finishedAt, freeReclaimed = false) {
-        const { recordset } = await pool.request()
+      async finish(id, generation, status, reason, findingCount, finishedAt, freeReclaimed = false, review = false) {
+        const request = pool.request()
           .input('owner', sql.UniqueIdentifier, owner)
           .input('id', sql.UniqueIdentifier, id)
           .input('generation', sql.BigInt, generation)
@@ -901,15 +901,37 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           .input('findingCount', sql.Int, findingCount)
           .input('finishedAt', sql.DateTime2, finishedAt)
           .input('free', sql.Bit, freeReclaimed && status === 'skipped' && reason === RELEASED_RUN_REASON)
-          .query<{ status: string }>(`UPDATE dbo.proactive_runs SET
+          .input('review', sql.Bit, review && status === 'done');
+        const statement = `UPDATE dbo.proactive_runs SET
+              inbox_review_deferrals = CASE WHEN @review = 1 AND lease_until > @finishedAt THEN 0 END,
               status = CASE WHEN @status = N'done' AND lease_until <= @finishedAt THEN N'failed' ELSE @status END,
               reason = CASE WHEN @status = N'done' AND lease_until <= @finishedAt THEN N'claim_lost' ELSE @reason END,
               finding_count = @findingCount, finished_at = @finishedAt
             OUTPUT inserted.status
             WHERE owner_object_id = @owner AND id = @id AND ((status = N'running' AND claim_generation = @generation)
               OR (@free = 1 AND status = N'failed' AND reason IN (N'lease_lost', N'interrupted_by_restart')
-                AND claim_generation = @generation + 1));`);
+                AND claim_generation = @generation + 1));`;
+        const { recordset } = await request.query<{ status: string }>(review ? fencedPiStatement(request, statement, owner) : statement);
         return recordset[0]?.status === status;
+      },
+      async takeReview(token, runId) {
+        const request = pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.UniqueIdentifier, runId ?? null)
+          .input('token', sql.UniqueIdentifier, token);
+        const result = await request.query<{ runId: string; trigger: RunSummary['trigger'] }>(fencedPiStatement(request, `
+          ;WITH pending AS (SELECT TOP (1) * FROM dbo.proactive_runs WITH (UPDLOCK, HOLDLOCK)
+            WHERE owner_object_id = @owner AND status = 'done' AND inbox_review_deferrals < 3
+              AND (inbox_review_claim IS NULL OR inbox_review_claim = @token) AND (@run IS NULL OR id = @run)
+            ORDER BY CASE WHEN inbox_review_claim = @token THEN 0 ELSE 1 END, inbox_review_deferrals, finished_at, id)
+          UPDATE pending SET inbox_review_claim = @token
+          OUTPUT LOWER(CONVERT(char(36), inserted.id)) AS runId, inserted.[trigger];`, owner));
+        return result.recordset[0];
+      },
+      async finishReview(token, runId, deferred) {
+        const request = pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.UniqueIdentifier, runId)
+          .input('token', sql.UniqueIdentifier, token).input('deferred', sql.Bit, deferred);
+        await request.query(fencedPiStatement(request, `UPDATE dbo.proactive_runs SET inbox_review_claim = NULL,
+            inbox_review_deferrals = CASE WHEN @deferred = 1 THEN inbox_review_deferrals + 1 END
+          WHERE owner_object_id = @owner AND id = @run AND inbox_review_claim = @token;`, owner));
       },
       async latest() {
         const { recordset } = await databaseReadRequest(pool)

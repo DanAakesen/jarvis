@@ -1413,6 +1413,7 @@ describe('real SQL Server migration contract', () => {
       const priorityDown = await readFile(new URL('../../../../db/migrations/down/0131_pi_event_priority.sql', import.meta.url), 'utf8');
       await pool.request().batch(proactiveSchema);
       await pool.request().batch(foundationSchema);
+      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0169_pi_run_review.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0166_pi_cache_usage.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0168_pi_spend_cap.sql', import.meta.url), 'utf8'));
       await pool.request().batch(preferencesSchema);
