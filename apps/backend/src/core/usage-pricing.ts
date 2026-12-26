@@ -189,8 +189,19 @@ export function jsonReservationDkk(model: string, body: string, limit: number): 
 /** SQL settlement and Home holds use decimal(9,4). Keep exact fits exact. */
 export function settlementCeiling(amount: number): number {
   if (!Number.isFinite(amount) || amount < 0) throw new RangeError('Invalid cost bound');
-  const units = Math.round(amount * 10_000);
-  return (units / 10_000 >= amount ? units : units + 1) / 10_000;
+  return ceilingUnits(amount, 10_000);
+}
+
+/** Standalone spend uses decimal(12,6). Multiplication can move an exact amount
+ * just above an integer, so compare against the original decimal instead. */
+export function spendCeiling(amount: number): number {
+  if (!Number.isFinite(amount) || amount < 0) throw new RangeError('Invalid cost bound');
+  return ceilingUnits(amount, 1_000_000);
+}
+
+function ceilingUnits(amount: number, scale: number) {
+  const units = Math.round(amount * scale);
+  return (units / scale >= amount ? units : units + 1) / scale;
 }
 
 export function highestFoundryTokenCosts(inputTokens: number, outputTokens: number) {

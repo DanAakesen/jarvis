@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import sql from 'mssql';
+import { settlementCeiling } from '../core/usage-pricing.js';
 import { BRAIN_ROUTE_KEY, parseBrainRoute } from '../pi/brain/route.js';
 import { currentPiWorker } from '../proactive/worker-context.js';
 import { databaseReadRequest } from './wake-retry.js';
@@ -1133,14 +1134,14 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('policyMatches', sql.Bit, policyMatches)
           .input('policyRevision', sql.Char(64), input.expectedPolicyRevision)
           .input('budgetLimit', sql.Decimal(9, 4), budgetLimit)
-          .input('worstCase', sql.Decimal(9, 4), input.worstCaseDkk)
+          .input('worstCase', sql.Decimal(9, 4), settlementCeiling(input.worstCaseDkk))
           .input('monthKey', sql.Char(7), monthKey(sampled.at))
           .input('digestWindow', sql.NVarChar(16), input.digestWindow ?? null)
           .input('digestWindowAlt', sql.NVarChar(16), input.digestWindow
             ? digestWindowAliases(input.digestWindow).find((alias) => alias !== input.digestWindow) ?? null
             : null)
           .input('continuation', sql.Bit, input.continuationObservedDkk !== undefined)
-          .input('observedDkk', sql.Decimal(9, 4), input.continuationObservedDkk ?? 0)
+          .input('observedDkk', sql.Decimal(9, 4), settlementCeiling(input.continuationObservedDkk ?? 0))
           .query<{
             allowed: boolean;
             reason: EventBatchReserveResult['reason'] | null;

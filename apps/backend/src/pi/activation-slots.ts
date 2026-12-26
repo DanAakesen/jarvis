@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { settlementCeiling } from '../core/usage-pricing.js';
 import { backgroundTurnAllowance, type UrgentSpacingBypassReason } from '@jarvis/contracts';
 import type { EventQueueStore } from '../proactive/events/event-queue.js';
 import {
@@ -326,7 +327,6 @@ export function createPiBackgroundSlotService(options: {
       if (continuation !== undefined && (!Number.isFinite(continuation) || continuation < 0)) {
         throw new RangeError('PI continuation cost is invalid');
       }
-      const roundUpDkk = (amount: number) => Math.ceil(amount * 10_000 - 1e-8) / 10_000;
       const reservation = await options.queue.reserveBatch({
         batchId: input.runId,
         ...(input.generation !== undefined ? { generation: input.generation } : {}),
@@ -352,13 +352,13 @@ export function createPiBackgroundSlotService(options: {
         minimumGapMs: MIN_WAKE_GAP_MS,
         fallbackAllowed: Math.min(backgroundTurnAllowance.maximum, settings.backgroundTurnsPerDay),
         expectedPolicyRevision: policyRevision,
-        worstCaseDkk: input.worstCaseDkk ?? 0,
+        worstCaseDkk: settlementCeiling(input.worstCaseDkk ?? 0),
         fallbackBudgetDkk: effectiveProactiveBudget(settings.monthlyBudgetDkk),
         ...(options.proactive.spend ? {
           fallbackSpentDkkForMonth: (month: string) => options.proactive.spend!.monthTotal(month),
           fallbackDayTotals: (month: string, dayStart: Date) => options.proactive.spend!.dayTotals(month, dayStart),
         } : {}),
-        ...(continuation === undefined ? {} : { continuationObservedDkk: roundUpDkk(continuation) }),
+        ...(continuation === undefined ? {} : { continuationObservedDkk: settlementCeiling(continuation) }),
         ...(input.digestWindow ? { digestWindow: input.digestWindow } : {}),
       });
       if (!reservation.allowed) {

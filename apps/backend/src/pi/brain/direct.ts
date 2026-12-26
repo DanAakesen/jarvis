@@ -79,7 +79,8 @@ export function responseUsage(value: unknown): PiUsage | undefined {
 // Unknown usage is never zero: the whole request is charged at full input price.
 const estimatedUsage = (requestCharacters: number, replyCharacters = 0): PiUsage => ({
   inputTokens: Math.max(ESTIMATED_PROMPT_TOKENS, Math.ceil(requestCharacters / 3)), cachedTokens: 0,
-  outputTokens: Math.ceil(replyCharacters / 3), estimatedInput: true,
+  // Encrypted reasoning and JSON framing can be much larger than the generated tokens.
+  outputTokens: Math.min(maxOutputTokens, Math.ceil(replyCharacters / 3)), estimatedInput: true,
 });
 
 function composedInstructions({ instructions, skills = [] }: PiBrainInstructions): string {
@@ -155,7 +156,8 @@ export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport
   const requestTimeoutMs = options.requestTimeoutMs ?? 120_000;
 
   /** One request. `billable` marks a failed one the service may still have processed. */
-  async function post(body: string, signal: AbortSignal, onHeaders: () => void): Promise<Posted> {
+  async function post(body: string, request: PiBrainRequest, total: PiUsage | undefined, onHeaders: () => void): Promise<Posted> {
+    const { signal, authorizeContinuation, holdsLease } = request;
     let token: string;
     try { token = await options.getToken(FOUNDRY_AGENT_SCOPE, signal); }
     catch (error) {
@@ -164,6 +166,19 @@ export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport
         billable: false,
       };
     }
+    signal.throwIfAborted();
+    if (authorizeContinuation) {
+      // The exact payload includes the instructions, every tool, previous calls,
+      // encrypted reasoning and tool outputs. Bound framing and the failure estimate too.
+      const inputTokens = Math.max(ESTIMATED_PROMPT_TOKENS, Buffer.byteLength(body, 'utf8') + 256);
+      const observed = total ?? { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
+      if (!await authorizeContinuation({ ...observed }, { inputTokens, outputTokens: maxOutputTokens })) {
+        throw new PiGatewayError('pi_budget_exhausted', 'allowance_used', { detail: 'background_budget_reservation' });
+      }
+    }
+    signal.throwIfAborted();
+    if (holdsLease && !await holdsLease()) throw new Error('PI dispatch no longer owned');
+    signal.throwIfAborted();
     const timeout = AbortSignal.timeout(requestTimeoutMs);
     const both = AbortSignal.any([signal, timeout]);
     let response: Response;
@@ -239,15 +254,12 @@ export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport
       let answered = 0;
       for (let round = 1; ; round += 1) {
         signal.throwIfAborted();
-        if (total && request.authorizeContinuation && !await request.authorizeContinuation({ ...total })) {
-          throw new PiGatewayError('pi_budget_exhausted', 'allowance_used', { detail: 'background_budget_reservation' });
-        }
         const body = JSON.stringify({
           model: selection.model, instructions, input, tools, store: false, include: ['reasoning.encrypted_content'],
           reasoning: { effort: selection.effort }, max_output_tokens: maxOutputTokens,
         });
         onStage?.('response_headers', round);
-        const posted = await post(body, signal, () => onStage?.('response_body', round));
+        const posted = await post(body, request, total, () => onStage?.('response_body', round));
         if (!('reply' in posted)) {
           if (posted.billable) yield { kind: 'round_done', usage: estimatedUsage(body.length) };
           throw posted.error;

@@ -1,4 +1,5 @@
 import sql from 'mssql';
+import { spendCeiling } from '../core/usage-pricing.js';
 import type { ProactiveSpendStore, StandaloneSpend } from '../proactive/store.js';
 
 // Same lock and order as live batch admission, Home and settlement.
@@ -28,7 +29,7 @@ export function standaloneSpend(pool: sql.ConnectionPool, owner: string) {
     if (!Number.isFinite(input.amount) || input.amount < 0 || !Number.isFinite(input.limit) || input.limit <= 0) return false;
     return locked(pool, owner, input.runId, async req => {
       const result = await req.input('month', sql.Char(7), input.month).input('kind', sql.VarChar(16), input.kind)
-        .input('amount', sql.Decimal(12, 6), Math.ceil(input.amount * 1e6) / 1e6).input('limit', sql.Decimal(12, 6), input.limit)
+        .input('amount', sql.Decimal(12, 6), spendCeiling(input.amount)).input('limit', sql.Decimal(12, 6), input.limit)
         .input('at', sql.DateTime2, input.createdAt)
         .query<{ allowed: number }>(`${lock}
           DECLARE @spent decimal(19,6) = (

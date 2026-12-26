@@ -20,7 +20,7 @@ import { createPiActivationService } from '../activation.js';
 import { createPiArea } from '../area.js';
 import { PI_BACKGROUND_MODEL_KEY } from '../background-settings.js';
 import { createPiGateway, type PiBrainSelection, type PiGateway } from '../gateway.js';
-import { conservativeUnverifiedPiCapDkk, verifiedPiWakePreflightDkk } from '../pricing.js';
+import { conservativeUnverifiedPiCapDkk, verifiedPiWakePreflightDkk, type PiUsage } from '../pricing.js';
 import { createPiRoutes } from '../routes.js';
 import { createMemoryPiSituationStore, createPiSituationService } from '../situation.js';
 import { createMemoryPiStore } from '../store.js';
@@ -293,13 +293,15 @@ describe('the direct background route', () => {
     const chat = t.registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '41', signal: new AbortController().signal });
     chatTurn.value = chat.turn;
     await t.proactive.settings.patch({ sources: { factory: false } });
-    const result = await t.wake({ holdsLease: async () => false });
-    expect(result.ok).toBe(true);
+    // The first three requests own the lease. Lose it during the action, before a fourth request.
+    const result = await t.wake({ holdsLease: async () => t.sent.length < 3 });
+    expect(result.ok).toBe(false);
+    expect(t.sent).toHaveLength(3);
     expect(t.ran).toEqual([]);
-    const [refused, found, lost] = outputs(t.sent[3]!.body);
+    const [refused, found] = outputs(t.sent[2]!.body);
     expect(refused).toContain('disabled in Proactive settings');
     expect(found).toContain('create_issue');
-    expect(lost).toContain('no longer holds its work');
+    expect(result.toolResults.at(-1)).toMatchObject({ tool: 'create_issue', outcome: 'refused' });
     expect(chat.results).toEqual([]);
     expect([...chat.discovered]).toEqual([]);
   });
@@ -402,6 +404,32 @@ describe('the direct background route', () => {
     expect((await setup([], { transport: false })).gateway.brainSelection?.()).toBeUndefined();
   });
 
+  it('refuses the first serialized request before fetch and prices all UTF-8 bytes at the real response limit', async () => {
+    const t = await setup();
+    const authorize = vi.fn(async () => false);
+    const result = await t.wake({ body: '🌍'.repeat(10_000), authorizeContinuation: authorize });
+    expect(result.error?.code).toBe('pi_budget_exhausted');
+    expect(result.costDkk).toBe(0);
+    expect(t.sent).toHaveLength(0);
+    expect(authorize).toHaveBeenCalledWith({ inputTokens: 0, cachedTokens: 0, outputTokens: 0 },
+      { inputTokens: expect.toSatisfy((n: number) => n > 40_256), outputTokens: 16_000 });
+  });
+
+  it.each([429, 500])('prices encrypted history and tool output before dispatch and accounts a %i once', async status => {
+    const reasoning = { type: 'reasoning', encrypted_content: 'A'.repeat(310_000) };
+    const t = await setup([() => answered([reasoning, call('find_tools', { query: 'probe' })]), () => new Response(null, { status })]);
+    const authorize = vi.fn(async () => true);
+    const result = await t.wake({ authorizeContinuation: authorize });
+    expect(t.sent).toHaveLength(2);
+    const body = JSON.stringify(t.sent[1]!.body);
+    expect(body).toContain(reasoning.encrypted_content);
+    expect(outputs(t.sent[1]!.body)[0]).toContain('create_issue');
+    expect(authorize).toHaveBeenNthCalledWith(2, expect.objectContaining({ inputTokens: 1000, outputTokens: 100 }),
+      { inputTokens: Buffer.byteLength(body) + 256, outputTokens: 16_000 });
+    expect(result.usage.inputTokens).toBe(1000 + (status === 500 ? Math.ceil(body.length / 3) : 0));
+    expect(result.usage.outputTokens).toBe(100);
+  });
+
   it('stops a model that keeps calling tools, and stops at the allowance between requests', async () => {
     const looping = await setup([], { fallback: () => answered([call('find_tools', { query: 'probe' })]) });
     const limited = await looping.wake();
@@ -409,11 +437,15 @@ describe('the direct background route', () => {
     expect(looping.sent).toHaveLength(24);
 
     const capped = await setup([() => answered([call('find_tools', { query: 'probe' })])]);
-    const authorize = vi.fn(async () => false);
+    const authorize = vi.fn(async (observed: PiUsage) => observed.inputTokens === 0);
     const stopped = await capped.wake({ authorizeContinuation: authorize });
     expect(stopped.error?.code).toBe('pi_budget_exhausted');
     expect(capped.sent).toHaveLength(1);
-    expect(authorize).toHaveBeenCalledWith(expect.objectContaining({ inputTokens: 1000, outputTokens: 100 }));
+    expect(authorize).toHaveBeenCalledTimes(2);
+    expect(authorize).toHaveBeenNthCalledWith(1, { inputTokens: 0, cachedTokens: 0, outputTokens: 0 },
+      { inputTokens: Math.max(18_000, Buffer.byteLength(JSON.stringify(capped.sent[0]!.body)) + 256), outputTokens: 16_000 });
+    expect(authorize).toHaveBeenNthCalledWith(2, expect.objectContaining({ inputTokens: 1000, outputTokens: 100 }),
+      expect.objectContaining({ outputTokens: 16_000 }));
   });
 });
 
@@ -706,6 +738,31 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     expect(t.toDan()).toHaveLength(1);
   });
 
+  it.each(['first', 'later'] as const)('leaves work pending at a denied %s dispatch and settles only completed rounds', async when => {
+    const t = await dormantPath([scored, () => answered([call('find_tools', { query: 'probe' })]),
+      () => answered([{ type: 'reasoning', encrypted_content: 'A'.repeat(300_000) },
+        call('call_tool', { name: 'create_issue', arguments: { title: 'Check the upload' } })])]);
+    if (when === 'first') t.serving.mockResolvedValue({ version: '8', instructions: 'A'.repeat(300_000), skills: definition.skills });
+    await t.proactive.settings.patch({ monthlyBudgetDkk: 2 });
+    const admission = vi.spyOn(t.queue, 'reserveBatch');
+    const ledger = vi.spyOn(t.proactive.spend, 'record');
+    const gateway = vi.spyOn(t.gateway, 'runBrain');
+    await (await t.start()).tick(signal());
+    const result = await gateway.mock.results[0]!.value;
+    expect(result.error?.code).toBe('pi_budget_exhausted');
+    expect(t.sent).toHaveLength(when === 'first' ? 1 : 3); // includes screening
+    expect(t.ran).toHaveLength(when === 'first' ? 0 : 1);
+    expect(t.toDan()).toEqual(when === 'first' ? [] : [expect.stringContaining('I created a probe issue.')]);
+    expect(new Set(admission.mock.calls.map(([r]) => r.batchId)).size).toBe(1);
+    expect(admission.mock.calls.filter(([r]) => r.continuationObservedDkk === undefined)).toHaveLength(1);
+    expect(admission.mock.calls.at(-1)![0].worstCaseDkk).toBeGreaterThan(2);
+    expect(ledger.mock.calls.at(-1)![0]).toMatchObject({
+      inputTokens: when === 'first' ? 0 : 2000, outputTokens: when === 'first' ? 0 : 200,
+      estimatedDkk: when === 'first' ? 0 : 0.0201,
+    });
+    expect(await t.queue.explain({ limit: 10 })).toEqual([expect.objectContaining({ processedAt: null })]);
+  });
+
   it('does not repeat a change a failed wake already made when it judges the retained change again', async () => {
     const t = await dormantPath([
       scored,
@@ -736,8 +793,11 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       () => answered([say('Raised it.')]),
     ]);
     moveRoute = () => t.moveRoute({ route: 'legacy', epoch: 2 });
+    const wake = vi.spyOn(t.gateway, 'runBrain');
     await (await t.start()).tick(signal());
-    expect(outputs(t.sent[3]!.body).at(-1)).toContain('no longer holds its work');
+    // The refusal is recorded at the door. Sending it back to the model would spend on the old route.
+    expect((await wake.mock.results[0]!.value).toolResults.at(-1)).toMatchObject({ tool: 'create_issue', outcome: 'refused' });
+    expect(t.sent).toHaveLength(3);
     expect(t.ran).toEqual([]);
     expect(t.recordAction).not.toHaveBeenCalled();
     expect(t.toDan()).toEqual([]);

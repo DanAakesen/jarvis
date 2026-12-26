@@ -43,6 +43,7 @@ import { clipGraphemes } from '../../core/tool-receipt.js';
 import { claimsUnbackedAction, unconfirmedActionNote } from '../claim-check.js';
 import { shouldRedact } from '../../vault/index.js';
 import { safeProactiveNotificationBody } from '../../push/reply-notifications.js';
+import { foundryReservationDkk } from '../../core/usage-pricing.js';
 import { inspectWork, type WorkReference, type WakeWorkStore } from './work.js';
 import type { BrainWakeInput, PiBrainRunResult, PiGateway } from '../gateway.js';
 import type { PiProactiveEvidence, PiStore } from '../store.js';
@@ -1077,9 +1078,11 @@ export function createBrain(options: BrainOptions) {
     settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
     pricingModel: string | null | undefined,
   ) {
-    return async (observed: PiUsage): Promise<boolean> => {
+    return async (observed: PiUsage, bound?: { inputTokens: number; outputTokens: number }): Promise<boolean> => {
       const observedDkk = verifiedPiCostDkk(observed, pricingModel);
-      const worstCaseDkk = verifiedPiWakePreflightDkk(pricingModel);
+      const worstCaseDkk = bound && pricingModel
+        ? foundryReservationDkk(pricingModel, bound.inputTokens, bound.outputTokens)
+        : verifiedPiWakePreflightDkk(pricingModel);
       if (observedDkk === null || worstCaseDkk === null) {
         log('info', { reason: 'unverified_model_pricing', continuation: true });
         return false;

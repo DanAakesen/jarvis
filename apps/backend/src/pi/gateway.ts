@@ -235,7 +235,8 @@ export interface PiBrainRequest {
   /** Read once when the wake starts, so a setting changed during the wake cannot change its model or price. */
   readonly selection: PiBrainSelection;
   readonly signal: AbortSignal;
-  readonly authorizeContinuation?: ((observed: PiUsage) => Promise<boolean>) | undefined;
+  readonly authorizeContinuation?: BrainWakeInput['authorizeContinuation'];
+  readonly holdsLease?: PiBrainRun['holdsLease'];
   readonly onStage?: (stage: BrainGatewayStage, round: number) => void;
 }
 
@@ -337,8 +338,8 @@ export interface BrainWakeInput {
   readonly activationSource?: string | null;
   readonly slotKey?: string | null;
   readonly evidence?: readonly PiProactiveEvidence[] | undefined;
-  /** Background-only admission for another model response, based on completed response usage. */
-  readonly authorizeContinuation?: (observed: PiUsage) => Promise<boolean>;
+  /** Reprice the same reservation. Direct supplies the serialized request bound from round one. */
+  readonly authorizeContinuation?: (observed: PiUsage, bound?: { inputTokens: number; outputTokens: number }) => Promise<boolean>;
   /** The route the wake was claimed under; `direct` never uses Chat's agent, conversation or model. */
   readonly route?: BrainRoute | undefined;
   /** PI's deployment as the caller priced a direct wake, so a save during the wake does not move it. */
@@ -2281,6 +2282,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         const events = directBrain
           ? directBrain.respond({
               message, progress, turn: grant.turn, selection: turnSelection, signal: deadline, authorizeContinuation: input.authorizeContinuation,
+              holdsLease: input.holdsLease,
               onStage: (stage, round) => {
                 trace.stage = stage;
                 trace.round = round;

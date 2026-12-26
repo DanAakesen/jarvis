@@ -185,6 +185,27 @@ async function homeGenerationScenario() {
     await held.proactive.spend.releaseSpend!(review.runId);
   }
 
+  for (const other of ['pi', 'home']) for (const first of [true, false]) for (const amount of [0.2503, 0.250301]) {
+    const t = await fresh(1);
+    const id = randomUUID();
+    const standalone = () => t.proactive.spend.reserveSpend!({ ...review, runId: id, amount });
+    const competing = async () => other === 'pi' ? (await t.pi(0.7497)).allowed : (await t.claim(randomUUID(), 0.7497)).ok;
+    expect(await (first ? standalone() : competing())).toBe(true);
+    expect(await (first ? competing() : standalone())).toBe(amount === 0.2503);
+    expect(await t.held() + await t.proactive.spend.monthTotal(review.month)).toBeLessThanOrEqual(1);
+    await t.proactive.spend.releaseSpend!(id);
+  }
+  for (const piFirst of [true, false]) {
+    const t = await fresh(1);
+    const batch = async () => (await t.pi(0.749701)).allowed;
+    const id = randomUUID();
+    const standalone = () => t.proactive.spend.reserveSpend!({ ...review, runId: id, amount: 0.2503 });
+    expect(await (piFirst ? batch() : standalone())).toBe(true);
+    expect(await (piFirst ? standalone() : batch())).toBe(false);
+    expect(await t.held()).toBe(piFirst ? 0.7498 : 0);
+    await t.proactive.spend.releaseSpend!(id);
+  }
+
   // Exercise the real decimal(9,4) writer with a quote between stored units, in both lock orders.
   for (const amount of [0.8829, 0.882901, 0.882924]) {
     const allowed = amount === 0.8829;

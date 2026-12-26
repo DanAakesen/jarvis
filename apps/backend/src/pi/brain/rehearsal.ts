@@ -295,7 +295,9 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
       async reserve(input) {
         const status = await slotStatus();
         if (options.wake && spend.reserveSpend) {
-          if (input.continuationObservedDkk !== undefined) continued.add(input.runId);
+          // Round one reprices an existing provisional hold with zero observed usage.
+          // It can still be released on a pre-transport refusal or a rejected request.
+          if ((input.continuationObservedDkk ?? 0) > 0) continued.add(input.runId);
           const amount = (input.continuationObservedDkk ?? 0) + (input.worstCaseDkk ?? 0);
           const limit = effectiveProactiveBudget((await proactive.settings.read()).monthlyBudgetDkk);
           try {
