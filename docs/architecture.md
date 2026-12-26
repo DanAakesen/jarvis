@@ -439,6 +439,8 @@ Cutover gates still open in the code, to close before activation:
 
 ## Reply push and reminders
 
+Finding details and conversation selection are backend routes independent of browser push. The backend can start, schedule reminders and deliver through APNs without `STATIC_WEB_APP_ORIGIN`. When set, the HTTPS site origin also enables browser access and Web Push with the push switch on. Without it, saved browser subscriptions do not count as recipients.
+
 The delivery ticker saves each due task reminder and its everyday Chat message in one SQL transaction. The finding ID identifies the occurrence across retries and links the message to its task details. A committed message wakes connected chat clients. APNs and web push retain their existing delivery receipts.
 
 Successful task writes and external vault pushes both wake the same reminder planner. It reads eligible task files, coalesces changes, and deduplicates schedules in SQL. At delivery the ticker re-reads the task and includes its exact reference when the match is unique.
