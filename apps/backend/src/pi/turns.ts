@@ -217,6 +217,13 @@ export interface PiTurnGrant {
     readonly link?: string;
     /** An action that may have changed something the server could not confirm. `intent` completes "I tried to …" when the tool declares one. */
     readonly unresolved?: { readonly intent?: string };
+    /** A failed batch still proved that specific items completed. The entire action never counts as successful. */
+    readonly partialChange?: true;
+    /** A Calendar batch stopped without a confirmed item. This is evidence of failure, never of a change. */
+    readonly bookingFailure?: true;
+    /** Ordered calendar write targets scoped to this request. A replay carries no new effect. */
+    readonly bookingTargets?: string;
+    readonly bookingReplay?: true;
     /** The door saw a positive sign that this action changed something. An `answer` alone is not that proof. */
     readonly changed?: boolean;
     /** The module the tool belongs to, so a read can be told apart from a change in another module. Absent when the tool has none. */
@@ -265,6 +272,10 @@ export interface PiTurnGrant {
    * that asked; it must not throw or wait.
    */
   onToolRun?: (state: 'started' | 'finished', id: string) => void;
+  /** Live speech provenance only. Independent of audit storage, reply delivery and cancellation. */
+  onIncompleteCalendarBatch?: () => void;
+  /** Called once per dispatched batch. The returned observer ends the pending interval at the provider outcome. */
+  onCalendarBatchDispatch?: () => (confirmed: boolean) => void;
   /** Told whenever the MCP server records a structured tool outcome on this turn. Must not throw or wait. */
   onWriteOutcome?: (outcome: PiTurnWriteOutcome) => void;
   /** The language of the owner's words this turn, for the fixed words of a read's readout. Unset means English. Set by the gateway. */

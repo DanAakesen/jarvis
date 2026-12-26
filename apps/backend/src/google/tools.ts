@@ -36,6 +36,7 @@ import { googleWriteLedger, googleWriteTurn, GoogleWriteNotRecorded, type Google
 import type { SettingsStore } from '../core/settings.js';
 import type { BackendModule } from '../modules.js';
 import { GoogleApiError, GoogleWriteNotStarted, type GoogleApiClient } from './api-client.js';
+import { toolCancel } from '../core/windows-origin.js';
 import { gmailMessageContent } from './message-content.js';
 import { registerCalendarEdits, eventExtras } from './calendar-edit-routes.js';
 import {
@@ -803,7 +804,7 @@ function stageNativeCalendarEntries(
   incompleteReason?: string,
 ): void {
   if (entries.length === 0) return;
-  const options: CalendarFallbackOptions & { readonly incompleteReason?: string } = {
+  const options: CalendarFallbackOptions = {
     title, totalDisplayed: entries.length, ...(incompleteReason ? { incompleteReason } : {}),
   };
   stageVerifiedCalendarEvents(
@@ -1208,6 +1209,12 @@ function confirmationResult(
     });
 }
 
+// Stop withdraws authority for the next Calendar insert. The request already sent keeps its own signal and result.
+function calendarDispatchSignal(signal: AbortSignal): AbortSignal {
+  const turn = toolCancel.getStore();
+  return turn ? AbortSignal.any([signal, turn]) : signal;
+}
+
 export function createGoogleModule(
   google: GoogleApiClient,
   { timeZone, now = () => new Date(), pendingActions = new PendingGoogleActions(), settingsStore, iCloud }: GoogleOptions,
@@ -1538,10 +1545,11 @@ export function createGoogleModule(
                 }
               }
               let created: Record<string, unknown> = {};
+              const dispatchSignal = calendarDispatchSignal(signal);
               const post = async (): Promise<Record<string, unknown>> => {
                 created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
                   method: 'POST',
-                  signal,
+                  signal, dispatchSignal,
                   body,
                 });
                 const eventId = typeof created.id === 'string' && created.id.trim().length > 0 ? created.id : undefined;
@@ -1558,7 +1566,7 @@ export function createGoogleModule(
               // A wake has its own duplicate checks above.
               if (wake) saved = await post();
               else {
-                const write = await once(eventWrite(source, event), post, signal, request.log);
+                const write = await once(eventWrite(source, event), post, dispatchSignal, request.log);
                 if (write.kind === 'conflict') {
                   if (write.blockedBatch) throw new ToolRefusal('This event was not attempted because an earlier batch for this request stopped or is still running. Check Google Calendar before asking again.');
                   if (!write.completed) return { ...unknownEvent, replayed: true };
@@ -1910,7 +1918,35 @@ export function createGoogleModule(
             let written = 0;
             let earlier = 0;
             const writes = events.map(event => eventWrite(source, event));
+            // PI carries the original interactive grant through dispatch. Notify only this
+            // call, synchronously, before the write ledger or tool audit can block.
+            const turn = googleWriteTurn.getStore();
+            let notify = turn?.onIncompleteCalendarBatch;
+            let settled: ((confirmed: boolean) => void) | undefined;
+            const settle = (complete: boolean) => {
+              const observe = settled;
+              settled = undefined;
+              try { observe?.(complete); } catch { /* Observation cannot change a write. */ }
+            };
+            const incomplete = () => {
+              const observe = notify;
+              notify = undefined;
+              try { observe?.(); } catch { /* Speech provenance cannot change a Calendar write. */ }
+            };
+            const dispatchSignal = calendarDispatchSignal(signal);
             const batch = await beginBatch(writes, request.log);
+            // Stop can be acknowledged while a POST, its ledger write or the next token
+            // is pending. Only the provider handoff proves dispatch. An event id proves
+            // completion before the ledger settles, as does a durable earlier result.
+            let dispatched = false;
+            let confirmed = 0;
+            const confirm = () => {
+              confirmed += 1;
+              if (confirmed === events.length) settle(true);
+            };
+            const stopped = () => {
+              if ((dispatched || confirmed > 0) && confirmed < events.length) incomplete();
+            };
             let claimError = false;
             const createdNativeEvents: StagedCalendarEntry[] = [];
             for (const [index, event] of events.entries()) {
@@ -1922,10 +1958,11 @@ export function createGoogleModule(
                 if (item.status === 'failed') item.detail = 'Google did not create this event.';
                 continue;
               }
-              if (signal.aborted) {
+              if (dispatchSignal.aborted) {
                 item.detail = 'Execution was cancelled before this event was attempted.';
                 break;
               }
+              dispatchSignal.addEventListener('abort', stopped, { once: true });
               try {
                 const optedOut = event.workMirror === false;
                 const baseBody: Record<string, unknown> = optedOut
@@ -1949,10 +1986,22 @@ export function createGoogleModule(
                   batchToken: batch.token,
                   together: writes.filter(other => other.effect === writes[index]!.effect).map(other => other.content),
                 }, async () => {
-                  created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
-                    method: 'POST', signal, body: writeBody,
-                  });
+                  try {
+                    created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
+                      method: 'POST', signal, dispatchSignal, body: writeBody,
+                      onDispatch: () => {
+                        if (dispatched) return;
+                        dispatched = true;
+                        settled = turn?.onCalendarBatchDispatch?.();
+                      },
+                    });
+                  } catch (error) {
+                    if (!(error instanceof GoogleWriteNotStarted && dispatchSignal.aborted)) incomplete();
+                    throw error;
+                  }
                   const eventId = typeof created.id === 'string' && created.id.trim() ? created.id : undefined;
+                  if (eventId) confirm();
+                  else incomplete();
                   return {
                     ...(eventId
                       ? { status: 'completed', detail: eventCreated, eventId }
@@ -1960,7 +2009,7 @@ export function createGoogleModule(
                     ...(shouldMirror ? { workCalendarMirrored: true } : {}),
                     ...(optedOut ? { workCalendarOptedOut: true } : {}),
                   };
-                }, signal, request.log);
+                }, dispatchSignal, request.log);
                 if (write.kind === 'conflict') {
                   item.status = write.completed ? 'not_attempted' : 'unverified';
                   item.detail = eventConflict(write);
@@ -1974,6 +2023,7 @@ export function createGoogleModule(
                   item.detail = String(saved.detail);
                   break;
                 }
+                if (write.kind === 'earlier') confirm();
                 if (saved.workCalendarMirrored === true) mirroredCount += 1;
                 if (saved.workCalendarOptedOut === true) optedOutCount += 1;
                 const verified = write.kind === 'written'
@@ -1984,6 +2034,10 @@ export function createGoogleModule(
                   ? 'This event was already added for this request.'
                   : 'The event was created in Google Calendar.';
               } catch (error) {
+                if (error instanceof GoogleWriteNotStarted && dispatchSignal.aborted) {
+                  item.detail = 'Execution was cancelled before this event was attempted.';
+                  break;
+                }
                 if (error instanceof GoogleWriteNotRecorded) {
                   claimError = true;
                   item.status = 'failed';
@@ -2001,8 +2055,14 @@ export function createGoogleModule(
                   : 'Google did not create this event. Resolve the failure before trying again.';
                 if (error instanceof GoogleApiError && !uncertain) item.detail = googleFailureReason(error);
                 break;
+              } finally {
+                dispatchSignal.removeEventListener('abort', stopped);
               }
             }
+            // Include prior results, conflicts and cancellation after a confirmed insert.
+            // A wholly skipped request supplies no booking evidence.
+            if (items.some(item => item.status !== 'completed') && items.some(item => item.status !== 'not_attempted')) incomplete();
+            settle(false);
             await batch.finish?.(items, claimError);
             const completed = items.filter(item => item.status === 'completed').length;
             const unknown = items.filter(item => item.status === 'unverified').length;
@@ -2011,9 +2071,11 @@ export function createGoogleModule(
             const complete = completed === items.length;
             const title = [`${completed} of ${items.length} calendar events confirmed.`, unknown && `${unknown} unverified.`,
               failed && `${failed} failed.`, skipped && `${skipped} not attempted.`].filter(Boolean).join(' ');
+            const retryAdvice = 'Check Google Calendar before retrying.';
             const detail = complete ? `${completed} of ${items.length} calendar events were created. The requested events are complete.`
-              : unknown ? `${title} Check Google Calendar before retrying.` : title;
-            stageNativeCalendarEntries(createdNativeEvents, title, complete ? undefined : detail);
+              : unknown ? `${title} ${retryAdvice}` : title;
+            const reason = complete ? undefined : unknown ? retryAdvice : 'Only confirmed events are shown.';
+            stageNativeCalendarEntries(createdNativeEvents, title, reason);
             return {
               status: complete ? 'completed' : 'partial',
               detail,

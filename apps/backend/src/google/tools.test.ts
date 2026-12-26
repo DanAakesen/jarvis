@@ -12,6 +12,7 @@ import { readWakeSources } from '../pi/brain/wake-sources.js';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { coreModule } from '../core/index.js';
+import { toolCancel } from '../core/windows-origin.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import * as nativeResults from '../core/native-results.js';
 import { receiptOutcome } from '../pi/action-outcome.js';
@@ -31,6 +32,7 @@ import {
 import { matchesReplacement } from './calendar-series.js';
 import { createGoogleModule, travelLegIds } from './tools.js';
 import { PendingGoogleActions } from './pending-actions.js';
+import { googleWriteTurn } from './write-ledger.js';
 import type { InternalSettingGuard, SettingsStore } from '../core/settings.js';
 
 type Json = Record<string, unknown>;
@@ -1005,12 +1007,145 @@ describe('repeating a write', () => {
       },
     } as unknown as SettingsStore;
   };
+  it.each(['rejected', 'uncertain', 'missing id', 'complete'] as const)(
+    'reports an incomplete Calendar batch before saving its first result (%s)', async outcome => {
+      const order: string[] = [];
+      const shared = sqlStore();
+      const { call, calls } = tools({
+        onRequest(request) { if (request.method === 'POST') order.push('sent'); },
+        fail: () => outcome === 'rejected' ? new GoogleApiError('rejected', 400)
+          : outcome === 'uncertain' ? new GoogleApiError('uncertain', 503) : undefined,
+        ...(outcome === 'missing id' ? { normalizeCalendarWrite: () => ({}) } : {}),
+      }, {
+        ...shared,
+        async compareAndWriteInternal(key, expected, value, guards) {
+          if (order.length && (key.startsWith('google.write.') || key.startsWith('google.batch.'))) order.push('store');
+          return shared.compareAndWriteInternal!(key, expected, value, guards);
+        },
+      });
+      const observe = vi.fn(() => {
+        order.push('observed');
+        throw new Error('an observer cannot change the result');
+      });
+      const answer = await googleWriteTurn.run({ onIncompleteCalendarBatch: observe }, () => call('calendar_create_events', batch));
+      const complete = outcome === 'complete';
+      expect(observe.mock.calls).toEqual(complete ? [] : [[]]);
+      expect(order.slice(0, complete ? 2 : 3)).toEqual(complete ? ['sent', 'store'] : ['sent', 'observed', 'store']);
+      expect(answer.result).toMatchObject({ status: complete ? 'completed' : 'partial', items: [
+        { status: complete ? 'completed' : outcome === 'rejected' ? 'failed' : 'unverified' },
+        { status: complete ? 'completed' : 'not_attempted' },
+      ] });
+      expect(writes(calls)).toHaveLength(complete ? 2 : 1);
+    },
+  );
   const lunch = { to: ['maria.jensen@example.com'], subject: 'Lunch', body: 'See you at one.' };
   const effects = [
     { name: 'mail_send', input: lunch, reworded: { ...lunch, body: 'See you at 13:00.' }, place: 'Check Gmail Sent' },
     { name: 'calendar_create_event', input: create, reworded: { ...create, subject: 'Dentist appointment' }, place: 'Check Google Calendar' },
   ];
   const nextMessage = { ...danMessage, id: '102' };
+
+  it.each([
+    'token1', 'send1', 'ledger1', 'token2', 'earlier then token', 'send2', 'send2 rejected', 'send2 uncertain', 'ledger2',
+  ] as const)('marks incomplete Live speech synchronously at Calendar Stop (%s)', async when => {
+    const shared = sqlStore();
+    const earlier = when === 'earlier then token';
+    if (earlier) {
+      const saved = await tools({}, shared).call('calendar_create_event', batch.events[0]!);
+      expect(saved.result).toMatchObject({ status: 'completed' });
+    }
+    const stop = new AbortController();
+    const observe = vi.fn();
+    const settled = vi.fn();
+    const dispatch = vi.fn(() => settled);
+    const handoffs: number[][] = [];
+    let atStop: number | undefined;
+    const stopNow = () => {
+      stop.abort();
+      atStop = observe.mock.calls.length;
+    };
+    let tokens = 0;
+    let posts = 0;
+    const signals: AbortSignal[] = [];
+    const provider = createGoogleApiClient({
+      tokens: { getToken: async () => {
+        tokens++;
+        if (when === 'token' + tokens || earlier) stopNow();
+        return 'fixture';
+      } },
+      fetch: async (_url, init) => {
+        posts++;
+        handoffs.push([dispatch.mock.calls.length, settled.mock.calls.length]);
+        signals.push(init!.signal!);
+        if (when.startsWith('send' + posts)) stopNow();
+        if (posts === 2 && when === 'send2 rejected') return Response.json({}, { status: 400 });
+        if (posts === 2 && when === 'send2 uncertain') return Response.json({}, { status: 503 });
+        return Response.json({ id: 'confirmed' + posts });
+      },
+    });
+    const worker = tools({}, { ...shared, async compareAndWriteInternal(key, expected, value, guards) {
+      if (key.startsWith('google.write.') && value.includes('"result"') && when === 'ledger' + posts) stopNow();
+      return shared.compareAndWriteInternal!(key, expected, value, guards);
+    } }, undefined, provider);
+    const { result } = await googleWriteTurn.run({ onIncompleteCalendarBatch: observe, onCalendarBatchDispatch: dispatch }, () =>
+      toolCancel.run(stop.signal, () => worker.call('calendar_create_events', batch)));
+    const risky = when !== 'token1' && when !== 'ledger2';
+    expect(atStop).toBe(risky ? 1 : 0);
+    expect(observe.mock.calls).toEqual(risky ? [[]] : []);
+    expect(posts).toBe(when === 'token1' || earlier ? 0 : when.startsWith('send2') || when === 'ledger2' ? 2 : 1);
+    expect(signals.every(signal => !signal.aborted)).toBe(true);
+    const second = posts < 2 ? 'not_attempted' : when === 'send2 rejected' ? 'failed' :
+      when === 'send2 uncertain' ? 'unverified' : 'completed';
+    expect(handoffs).toEqual(Array(posts).fill([1, 0]));
+    expect(dispatch).toHaveBeenCalledTimes(posts ? 1 : 0);
+    expect(settled.mock.calls).toEqual(posts ? [[second === 'completed']] : []);
+    expect(result).toMatchObject({ items: [
+      { status: when === 'token1' ? 'not_attempted' : 'completed' }, { status: second },
+    ] });
+  });
+
+  it.each(['expired', 'first claim', 'second claim', 'token', 'in flight'] as const)(
+    'honors turn Stop at the Calendar dispatch boundary (%s)', async when => {
+      const stop = new AbortController();
+      const values = new Map<string, string>();
+      const shared = sqlStore(undefined, values);
+      let claims = 0;
+      let posts = 0;
+      const provider = createGoogleApiClient({
+        tokens: { getToken: async () => {
+          if (when === 'token') stop.abort();
+          return 'fixture';
+        } },
+        fetch: async (_url, init) => {
+          posts++;
+          if (when === 'in flight') stop.abort();
+          expect(init?.signal?.aborted).toBe(false);
+          return Response.json({ id: 'booked' });
+        },
+      });
+      const worker = tools({}, { ...shared, async compareAndWriteInternal(key, expected, value, guards) {
+        const result = await shared.compareAndWriteInternal!(key, expected, value, guards);
+        if (result.ok && key.startsWith('google.write.') && value.includes('"owner"')) {
+          claims++;
+          if ((when === 'first claim' && claims === 1) || (when === 'second claim' && claims === 2)) stop.abort();
+        }
+        return result;
+      } }, undefined, provider);
+      if (when === 'expired') stop.abort();
+      const { result } = await toolCancel.run(stop.signal, () => worker.call('calendar_create_events', batch));
+      const firstDone = when === 'second claim' || when === 'in flight';
+      expect(stop.signal.aborted).toBe(true);
+      expect(posts).toBe(firstDone ? 1 : 0);
+      expect(result).toMatchObject({ items: [{ status: firstDone ? 'completed' : 'not_attempted' }, { status: 'not_attempted' }] });
+      expect(result).not.toHaveProperty('outcomeUnknown');
+      for (const [key, value] of values) if (key.startsWith('google.write.')) expect(value).not.toContain('"owner"');
+      const retry = tools({}, shared);
+      await retry.call('calendar_create_events', batch);
+      expect(writes(retry.calls)).toHaveLength(firstDone ? 0 : 2);
+      const replay = tools({}, shared);
+      await replay.call('calendar_create_events', batch);
+      expect(writes(replay.calls)).toHaveLength(0);
+    });
 
   it.each([
     { fault: 'rejected', title: '1 of 2 calendar events confirmed. 1 failed.' },
@@ -1024,16 +1159,42 @@ describe('repeating a write', () => {
     const context: nativeResults.NativeResultTurnContext = { ownerId: 'owner', turnId: '101', staged: [], deletedCalendarEvents: [] };
     const input = { events: batch.events.map(event => ({ ...event, attendees: ['fixture@example.com'] })) };
     const { result } = await nativeResults.nativeResultTurn.run(context, () => worker.call('calendar_create_events', input));
-    const card = new nativeResults.NativeResultBuffer().recordToolResult({
+    const buffer = new nativeResults.NativeResultBuffer();
+    const card = buffer.recordToolResult({
       ownerId: context.ownerId, turnId: context.turnId, toolName: 'calendar_create_events', toolInput: input, result, staged: context.staged,
     }).calendarResult;
     expect(card?.fallbackView.title).toBe(title);
     expect(card?.exactIndexAlignment).toBe(true);
     const confirmed = fault === 'none' ? 2 : 1;
+    const reason = fault === 'uncertain' ? 'Check Google Calendar before retrying.' : 'Only confirmed events are shown.';
+    const detail = fault === 'uncertain' ? title + ' ' + reason : title;
+    expect(result).toMatchObject(fault === 'none'
+      ? { status: 'completed', detail: '2 of 2 calendar events were created. The requested events are complete.' }
+      : { status: 'partial', detail, error: detail });
+    if (fault === 'uncertain') expect(result).toHaveProperty('outcomeUnknown', true);
+    else expect(result).not.toHaveProperty('outcomeUnknown');
     expect(staged.mock.calls[0]?.[1]).toEqual({
-      title, totalDisplayed: confirmed,
-      ...(fault === 'none' ? {} : { incompleteReason: fault === 'uncertain' ? title + ' Check Google Calendar before retrying.' : title }),
+      title, totalDisplayed: confirmed, ...(fault === 'none' ? {} : { incompleteReason: reason }),
     });
+    const reply = buffer.finalizeChatReply({ ownerId: context.ownerId, turnId: context.turnId, blocks: [] });
+    expect(reply.blocks).toHaveLength(1);
+    const block = reply.blocks[0]!;
+    expect(block.title).toBe(title);
+    expect(reply.nativeResults).toMatchObject([{ ...card!.payload, blockId: block.id }]);
+    expect(block.summary).toContain('Train to Aarhus');
+    if (fault === 'none') {
+      expect(card?.fallbackView.source.status).toBe('complete');
+      expect(card?.fallbackView.source).not.toHaveProperty('reason');
+      expect(block.source).not.toHaveProperty('reason');
+      expect(block.summary).toContain('Dinner with Lars');
+    } else {
+      const source = { status: 'partial', reason };
+      expect(block).toMatchObject({ source, data: { view: { title, source } } });
+      expect(block.summary).toMatch(/^Confirmed events include Train to Aarhus/u);
+      expect(block.summary).not.toContain('Dinner with Lars');
+      expect(block.summary).not.toContain(reason);
+      expect(block.summary).not.toContain(title);
+    }
     expect(card?.payload).toEqual({ kind: 'calendar', events: Array.from({ length: confirmed }, (_, index) =>
       ({ calendarId: 'primary', eventId: 'created-' + (index + 1), readOnly: false })) });
     expect(card?.fallbackView.data.items).toHaveLength(confirmed);

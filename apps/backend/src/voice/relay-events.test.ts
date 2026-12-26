@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
 import { buildApp, type BuildAppOptions } from '../app.js';
 import { loadConfig } from '../config.js';
@@ -59,7 +59,7 @@ import {
 } from '../core/conversation-submissions.js';
 import { saveVoicePress, voicePressContext } from '../core/voice-press.js';
 import { createLogger } from '../logging.js';
-import type { PiVoiceAgent } from './pi-voice.js';
+import { PI_VOICE_TURN_DEADLINE_MS, type PiVoiceAgent } from './pi-voice.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL, type VoiceWorkControl, type VoiceWorkControlHost } from './relay.js';
 import { VOICE_SETTINGS_STORAGE_KEY } from './settings.js';
 import type { VoiceToolIdentity, VoiceToolRequest, VoiceToolSettlement } from './tool-contract.js';
@@ -2356,17 +2356,20 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       const ops: Array<{ op: 'add' | 'update'; role: string; text: string }> = [];
       const rows = new Map<string, { role: string; text: string }>();
       let seq = 0;
+      let answerOwner: string | undefined;
       const store = {
         createSession: async () => ({ id: '3004', channel: 'voice', language: 'en', startedAt: new Date(), endedAt: null }),
         endSession: async () => true,
-        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => {
+        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null; replyToTurnId?: string }) => {
+          if (input.role === 'jarvis') answerOwner = input.replyToTurnId;
           seq += 1;
           const id = `3004-${seq}`;
           ops.push({ op: 'add', role: input.role, text: input.text });
           rows.set(id, { role: input.role, text: input.text });
           return { id, sessionId: input.sessionId, role: input.role, text: input.text, model: input.model, at: new Date() };
         },
-        updateMessage: async (input: { messageId: string; sessionId: string; role: string; text: string }) => {
+        updateMessage: async (input: { messageId: string; sessionId: string; role: string; text: string; replyToTurnId?: string }) => {
+          if (input.role === 'jarvis' && input.replyToTurnId) answerOwner = input.replyToTurnId;
           ops.push({ op: 'update', role: input.role, text: input.text });
           rows.set(input.messageId, { role: input.role, text: input.text });
           return { id: input.messageId, sessionId: input.sessionId, role: input.role, text: input.text, model: null, at: new Date() };
@@ -2393,6 +2396,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       const jarvisTexts = ops.filter(o => o.role === 'jarvis').map(o => o.text);
       expect(jarvisTexts.at(-1)).toBe('I like the blue one.');
       expect([...rows.values()].filter(r => r.role === 'jarvis')).toEqual([{ role: 'jarvis', text: 'I like the blue one.' }]);
+      expect(answerOwner).toBe('3004-1');
     });
 
     it('never splits output responses or writes duplicate SQL rows across >600ms speech pauses', async () => {
@@ -6361,6 +6365,32 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
     // ends sooner makes app.close() drain the same connection and re-report its already handled storage failure.
     const callOver = (relay: Relay) => until(() => relay.app.shutdownConnections.size === 0, 'call over');
 
+    it.each(['conflict', 'End'] as const)('bounds %s while a press is locked and never dispatches the late commit', async cause => {
+      const ledger = pressLedger();
+      let release!: () => void;
+      ledger.state.gate = new Promise<void>(resolve => { release = resolve; });
+      const relay = await connect(ledger, '9019');
+      const id = inputTextId();
+      sendTyped(relay, id, 'Save only this');
+      await until(() => ledger.state.attempts === 1, 'press save started');
+      const closed = new Promise<number>(resolve => relay.browser.once('close', code => resolve(code)));
+      const closeCode = cause === 'conflict' ? 1008 : 1011;
+      try {
+        if (cause === 'conflict') sendTyped(relay, id, 'Conflicting wording');
+        else relay.browser.send(JSON.stringify({ type: 'jarvis.session.end' }));
+        await callOver(relay);
+        expect(await closed).toBe(closeCode);
+        expect(ledger.messages).toEqual([]);
+      } finally { release(); }
+      await until(() => ledger.state.recorded === 1, 'late press recorded as undispatched');
+      expect(ledger.state).toMatchObject({ attempts: 1, marks: 1, answers: 0 });
+      expect(ledger.messages.map(m => m.text)).toEqual(['Save only this']);
+      expect(typedItems(relay)).toEqual([]);
+      expect(receipts(relay)).toEqual([]);
+      expect(relay.received.filter(e => e.type === 'jarvis.session.failed' || e.type === 'jarvis.session.ended'))
+        .toEqual([{ type: 'jarvis.session.failed', closeCode, retryable: cause === 'End' }]);
+    });
+
     it('stores the press first, then dispatches it once and pins the stop in view with the stored id', async () => {
       const ledger = pressLedger();
       let release!: () => void;
@@ -7374,7 +7404,7 @@ describe('a verified read when the model wrote no final text', () => {
   const gatewayThat = (
     recorded: (grant: PiTurnGrant, request: number) => void | Promise<void>,
     options: {
-      hang?: (request: number) => boolean; timeoutMs?: number; closing?: string; finalOnly?: string;
+      hang?: (request: number) => boolean; closing?: string; finalOnly?: string;
       registry?: ReturnType<typeof createPiTurnRegistry>;
     } = {},
   ): PiVoiceAgent => {
@@ -7447,7 +7477,7 @@ describe('a verified read when the model wrote no final text', () => {
       projectEndpoint: 'https://acct.services.ai.azure.com/api/projects/proj', agentName: 'jarvis-pi', owner: '11111111-1111-4111-8111-111111111111',
       monthlyCapDkk: 1, timeZone: 'Europe/Copenhagen', store: createMemoryPiStore(() => new Date('2026-11-15T16:00:00Z')), registry, activations,
       fetcher, getToken: async () => 'token', context: async () => 'CONTEXT BLOCK', recordUsage: async () => {},
-      now: () => new Date('2026-11-15T16:00:00Z'), streamRetryDelayMs: 0, ...(options.timeoutMs ? { turnTimeoutMs: options.timeoutMs } : {}),
+      now: () => new Date('2026-11-15T16:00:00Z'), streamRetryDelayMs: 0,
     });
     return { stream: (input, authorization, signal) => gateway.stream(input, authorization, signal) };
   };
@@ -7578,11 +7608,30 @@ describe('a verified read when the model wrote no final text', () => {
     expect(outputOf(relay, 'rd2b')).toMatchObject({ ok: false, outcome: 'failed' });
   });
 
+  // Only release the Voice deadline at the boundary under test. The gateway and HTTP requests keep their own clocks.
+  const controlVoiceDeadline = () => {
+    const deadline = new AbortController();
+    const realTimeout = AbortSignal.timeout;
+    const timer = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms =>
+      ms === PI_VOICE_TURN_DEADLINE_MS ? deadline.signal : realTimeout(ms));
+    onTestFinished(() => timer.mockRestore());
+    return () => {
+      const expired = realTimeout(0);
+      expired.addEventListener('abort', () => deadline.abort(expired.reason), { once: true });
+    };
+  };
+
   it('says the verified words as an ordinary result when the turn timed out after the read, and still reports a timeout in its log', async () => {
     const logs: string[] = [];
-    const relay = await startRelay(storeFor('rd3'), gatewayThat(readOf('zz_unseen_tool_7', 'The thing is at 42 percent and holding.'), { hang: () => true, timeoutMs: 20 }), logs);
+    const expire = controlVoiceDeadline();
+    let recorded = false;
+    const relay = await startRelay(storeFor('rd3'), gatewayThat(readOf('zz_unseen_tool_7', 'The thing is at 42 percent and holding.'), {
+      hang: () => { recorded = true; return true; },
+    }), logs);
     relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
     await ask(relay, 'rd3');
+    await until(() => recorded, 'read recorded');
+    expire();
     await until(() => outputOf(relay, 'rd3') !== undefined, 'timeout handed over');
 
     expect(outputOf(relay, 'rd3')).toEqual({ ok: true, outcome: 'ok', answer: 'The thing is at 42 percent and holding.' });
@@ -7922,14 +7971,16 @@ describe('a verified read when the model wrote no final text', () => {
     /** The real door on the relay's own app and the real gateway on a scripted provider; `run` makes the calls the model would make. */
     const start = async (
       run: (call: (name: string) => Promise<void>, request: number) => Promise<void>,
-      options: { hang?: (request: number) => boolean; timeoutMs?: number } = {}, logs?: string[], work?: ReturnType<typeof workHost>,
+      options: { hang?: (request: number) => boolean } = {}, logs?: string[], work?: ReturnType<typeof workHost>,
     ) => {
       const registry = createPiTurnRegistry();
       const auth = createPiAuth(config.auth.tenantId, doorSecret);
       const texts: string[] = [];
+      let current: PiTurnGrant | undefined;
       const hosted: { app?: Awaited<ReturnType<typeof startRelay>>['app'] } = {};
       let sent = 0;
       const callFor = (grant: PiTurnGrant) => async (name: string) => {
+        current = grant;
         grant.discovered.add(name);
         sent += 1;
         const response = await hosted.app!.inject({
@@ -7969,7 +8020,7 @@ describe('a verified read when the model wrote no final text', () => {
       });
       hosted.app = relay.app;
       relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
-      return { relay, texts };
+      return { relay, texts, receipts: () => current?.receipts };
     };
 
     it.each([
@@ -8020,18 +8071,63 @@ describe('a verified read when the model wrote no final text', () => {
       expect(piTurnLogs(logs)[0]).not.toHaveProperty('answeredFromResult', true);
     });
 
-    it('delivers the verified words when the turn timed out after the read, and says it may not have worked when a write was uncertain', async () => {
+    it('delivers the verified words when the turn timed out after the read', async () => {
+      const expire = controlVoiceDeadline();
       const logs: string[] = [];
-      const told = await start(async call => call('notes_open_count'), { hang: () => true, timeoutMs: 20 }, logs);
+      const told = await start(async call => call('notes_open_count'), { hang: () => true }, logs);
       await ask(told.relay, 'dr4', 'How many notes are open?');
+      await until(() => told.texts.length === 1, 'read returned through MCP');
+      expect(told.receipts()).toMatchObject([{ action: false, answer: 'You have 3 open notes.' }]);
+      expire();
       await until(() => outputOf(told.relay, 'dr4') !== undefined, 'timeout handed over');
       expect(outputOf(told.relay, 'dr4')).toEqual({ ok: true, outcome: 'ok', answer: 'You have 3 open notes.' });
       expect(piTurnLogs(logs)).toMatchObject([{ outcome: 'timeout', answeredFromResult: true }]);
+      expect(functionOutputs(told.relay.upstreamEvents)).toHaveLength(1);
+    });
 
-      const unsure = await start(async call => call('notes_save'), { hang: () => true, timeoutMs: 20 });
+    it('keeps an uncertain write unconfirmed when the turn timed out after the write', async () => {
+      const expire = controlVoiceDeadline();
+      const logs: string[] = [];
+      const unsure = await start(async call => call('notes_save'), { hang: () => true }, logs);
       await ask(unsure.relay, 'dr5', 'Save the note.');
+      await until(() => unsure.texts.length === 1, 'uncertain save returned through MCP');
+      expect(unsure.texts[0]).toContain('outcomeUnknown');
+      expect(unsure.receipts()).toMatchObject([{ action: true, unresolved: expect.anything() }]);
+      expire();
       await until(() => outputOf(unsure.relay, 'dr5') !== undefined, 'timeout handed over');
       expect(outputOf(unsure.relay, 'dr5')).toMatchObject({ ok: false, outcome: 'timeout', answer: expect.stringMatching(/couldn't confirm whether that went through/u) });
+      expect(piTurnLogs(logs)).toMatchObject([{ outcome: 'timeout' }]);
+      expect(piTurnLogs(logs)[0]).not.toHaveProperty('answeredFromResult', true);
+      expect(functionOutputs(unsure.relay.upstreamEvents)).toHaveLength(1);
+    });
+
+    it('never promotes a read that returned after the turn timed out to a verified answer', async () => {
+      const expire = controlVoiceDeadline();
+      const logs: string[] = [];
+      const release = Promise.withResolvers<void>();
+      const read = vi.spyOn(tools.notes_open_count!, 'execute').mockImplementationOnce(async () => {
+        expire();
+        await release.promise;
+        return { open: 3 };
+      });
+      onTestFinished(() => read.mockRestore());
+      const { relay, texts, receipts } = await start(async call => call('notes_open_count'), { hang: () => true }, logs);
+      await ask(relay, 'late', 'How many notes are open?');
+      try {
+        await until(() => outputOf(relay, 'late') !== undefined, 'timeout before read returned');
+        expect(texts).toEqual([]);
+        expect(receipts()).toEqual([]);
+      } finally {
+        release.resolve();
+      }
+      await until(() => texts.length === 1, 'late MCP response drained');
+      await settle(liveSockets);
+      expect(receipts()).toMatchObject([{ action: false, answer: 'You have 3 open notes.' }]);
+      expect(outputOf(relay, 'late')).toMatchObject({ ok: false, outcome: 'timeout' });
+      expect(functionOutputs(relay.upstreamEvents)).toHaveLength(1);
+      expect(JSON.stringify(relay.upstreamEvents)).not.toContain('3 open notes');
+      expect(piTurnLogs(logs)[0]).not.toHaveProperty('answeredFromResult', true);
+      expect(read).toHaveBeenCalledTimes(1);
     });
 
     it('gives Dan\'s next question its own answer when he spoke while an earlier read was still running', async () => {

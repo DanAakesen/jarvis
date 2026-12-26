@@ -16,6 +16,7 @@ import type {
   ConversationChannel,
   ConversationHistoryMessage,
   ConversationHistoryPage,
+  LiveSpeechRow,
   ConversationSearchInput,
   ConversationLanguage,
   ConversationMessage,
@@ -30,7 +31,7 @@ import type {
   UndispatchedResult,
   ToldProactiveMessage,
 } from '../core/conversation-store.js';
-import { InvalidConversationAttachmentsError } from '../core/conversation-store.js';
+import { InvalidConversationAttachmentsError, isRealtimeBookingAnswer, isStoredVoiceAnswer, liveTranscriptQuote, liveTranscriptText } from '../core/conversation-store.js';
 import {
   chatBlockLimits, filterNativeResultsForBlocks, isChatBlock, isNativeResults,
   type ChatBlock, type NativeResult,
@@ -86,11 +87,27 @@ interface MessageRow {
 }
 
 interface HistoryRow extends MessageRow {
+  source_item_id: string | null;
+  live_transcript: boolean;
   channel: ConversationChannel;
   language: ConversationLanguage;
   interrupted: boolean;
   voice_minutes: number | null;
 }
+
+// Older Live rows have only the server's speech key. Look up the partial action in the same session,
+// independently of the page or search terms. It establishes risk, never ownership of these words.
+const transcriptProjection = `CAST(CASE WHEN s.channel = N'voice' AND m.role = N'jarvis'
+  AND m.source_item_id LIKE N'live-speech:%' AND m.source_item_id NOT LIKE N'live-speech:ordinary:%' AND (
+    m.source_item_id LIKE N'live-speech:unverified:%' OR EXISTS (
+      SELECT 1 FROM dbo.messages AS owner_message
+      JOIN dbo.tool_calls AS tc ON tc.message_id = owner_message.id
+      WHERE owner_message.jarvis_session_id = m.jarvis_session_id AND owner_message.role = N'dan'
+        AND owner_message.id < m.id AND tc.tool = N'calendar_create_events'
+        AND COALESCE(JSON_VALUE(CASE WHEN ISJSON(tc.result) = 1 THEN tc.result END, '$.activityStatus'),
+          JSON_VALUE(CASE WHEN ISJSON(tc.result) = 1 THEN tc.result END, '$.status')) = N'partial'
+    )
+  ) THEN 1 ELSE 0 END AS bit) AS live_transcript`;
 
 interface ToolCallRow {
   id: string;
@@ -99,6 +116,7 @@ interface ToolCallRow {
   outcome: 'ok' | 'refused' | 'error';
   task_id: string | null;
   artifact_id: string | null;
+  outcome_unknown: boolean;
   status: string | null;
 }
 
@@ -647,6 +665,35 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         .input('sourceItemId', sql.NVarChar(128), input.sourceItemId ?? null)
         .input('allowEndedSession', sql.Bit, input.allowEndedSession ?? false)
         .input('metadata', sql.NVarChar(sql.MAX), messageMetadata(input));
+      const realtime = input.sourceItemId?.startsWith('realtime-answer:');
+      if (input.role === 'jarvis' && (realtime || input.sourceItemId?.startsWith('live-answer:'))) {
+        if (!validReplyToTurnId(input.replyToTurnId) || input.interrupted || !input.text.trim()) return null;
+        if (realtime ? input.sourceItemId !== `realtime-answer:${input.replyToTurnId}` || !input.model : input.model !== 'pi') return null;
+        request.input('requestId', sql.BigInt, BigInt(input.replyToTurnId));
+        // A retry can race a late first commit. Lock the key range in the insert itself, then return only an exact match.
+        // Never treat a row with a different role, request or payload as the acknowledgement of this write.
+        const save = () => request.query<MessageRow & { source_item_id: string; interrupted: boolean }>(`
+          INSERT INTO dbo.messages (jarvis_session_id, role, text, model, language, interrupted, source_item_id, metadata)
+          SELECT s.id, @role, @text, @model, @language, 0, @sourceItemId, @metadata
+          FROM dbo.jarvis_sessions s
+          JOIN dbo.messages d ON d.id = @requestId AND d.jarvis_session_id = s.id AND d.role = N'dan'
+          WHERE s.id = @sessionId AND s.ended_at IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM dbo.messages WITH (UPDLOCK, HOLDLOCK)
+              WHERE source_item_id = @sourceItemId AND jarvis_session_id = @sessionId
+            );
+          SELECT TOP (2) CONVERT(varchar(20), m.id) AS id, CONVERT(varchar(20), m.jarvis_session_id) AS session_id,
+            m.role, m.text, m.model, m.at, m.metadata, m.source_item_id, m.interrupted
+          FROM dbo.messages m
+          JOIN dbo.messages d ON d.id = @requestId AND d.jarvis_session_id = m.jarvis_session_id AND d.role = N'dan'
+          WHERE m.source_item_id = @sourceItemId AND m.jarvis_session_id = @sessionId;`);
+        const saved = input.signal ? await execute(request, input.signal, save) : await save();
+        const row = saved.recordset[0];
+        if (saved.recordset.length !== 1 || !row || row.source_item_id !== input.sourceItemId || row.role !== input.role ||
+            row.session_id !== input.sessionId || row.model !== input.model || row.text !== input.text || row.interrupted) return null;
+        const message = messageFromRow(row);
+        return message.replyToTurnId === input.replyToTurnId ? message : null;
+      }
       const write = () => request.query<MessageRow>(`INSERT INTO dbo.messages
             (jarvis_session_id, role, text, model, language, interrupted, source_item_id, metadata)
           OUTPUT CONVERT(varchar(20), INSERTED.id) AS id,
@@ -1044,18 +1091,25 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       return result.rowsAffected[0] === 1;
     },
 
-    async updateMessage({ messageId, sessionId, role, text }) {
+    async updateMessage({ messageId, sessionId, role, text, replyToTurnId }) {
+      if (replyToTurnId !== undefined && (role !== 'jarvis' || !validReplyToTurnId(replyToTurnId))) return null;
       const result = await pool.request()
+        .input('replyToTurnId', sql.NVarChar(20), replyToTurnId ?? null)
         .input('messageId', sql.BigInt, BigInt(messageId))
         .input('sessionId', sql.BigInt, BigInt(sessionId))
         .input('role', sql.NVarChar(16), role)
         .input('text', sql.NVarChar(sql.MAX), text)
         .query<MessageRow>(`UPDATE dbo.messages
-          SET text = @text
+          SET text = @text,
+            metadata = CASE WHEN @replyToTurnId IS NULL THEN metadata
+              ELSE JSON_MODIFY(COALESCE(metadata, N'{}'), '$.replyToTurnId', @replyToTurnId) END
           OUTPUT CONVERT(varchar(20), INSERTED.id) AS id,
             CONVERT(varchar(20), INSERTED.jarvis_session_id) AS session_id,
             INSERTED.role, INSERTED.text, INSERTED.model, INSERTED.at, INSERTED.metadata
-          WHERE id = @messageId AND jarvis_session_id = @sessionId AND role = @role;`);
+          WHERE id = @messageId AND jarvis_session_id = @sessionId AND role = @role
+            AND (@replyToTurnId IS NULL OR (COALESCE(JSON_VALUE(metadata, '$.replyToTurnId'), @replyToTurnId) = @replyToTurnId
+              AND EXISTS (SELECT 1 FROM dbo.messages AS origin WHERE origin.jarvis_session_id = @sessionId
+                AND origin.role = N'dan' AND origin.id = TRY_CONVERT(bigint, @replyToTurnId))));`);
       const row = result.recordset[0];
       return row ? messageFromRow(row) : null;
     },
@@ -1141,13 +1195,14 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       return result.recordset.map((row) => row.text);
     },
 
-    async getHistory({ limit, before, sessionId, excludeRuntimeTests = false, submissionOwner }) {
+    async getHistory({ limit, before, sessionId, excludeRuntimeTests = false, excludeLiveTranscripts = false, submissionOwner }) {
       if (sessionId !== undefined) validateRuntimeSessionId(sessionId);
       const result = await databaseReadRequest(pool)
         .input('take', sql.Int, limit + 1)
         .input('beforeId', sql.BigInt, before === undefined ? null : BigInt(before))
         .input('sessionId', sql.BigInt, sessionId === undefined ? null : BigInt(sessionId))
         .input('excludeRuntimeTests', sql.Bit, excludeRuntimeTests)
+        .input('excludeLiveTranscripts', sql.Bit, excludeLiveTranscripts)
         .input('submissionOwner', sql.UniqueIdentifier, submissionOwner ?? null)
         .query<HistoryRow>(`DECLARE @history TABLE (
             id bigint NOT NULL PRIMARY KEY,
@@ -1155,6 +1210,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             channel nvarchar(16) NOT NULL,
             language nvarchar(8) NOT NULL,
             role nvarchar(16) NOT NULL,
+            live_transcript bit NOT NULL,
+            source_item_id nvarchar(128) NULL,
             text nvarchar(max) NOT NULL,
             model nvarchar(100) NULL,
             interrupted bit NOT NULL,
@@ -1162,18 +1219,20 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             metadata nvarchar(max) NULL,
             at datetime2(7) NOT NULL
           );
-          INSERT INTO @history (id, session_id, channel, language, role, text, model, interrupted, voice_minutes, metadata, at)
+          INSERT INTO @history (id, session_id, channel, language, role, live_transcript, source_item_id, text, model, interrupted, voice_minutes, metadata, at)
           SELECT TOP (@take) m.id, m.jarvis_session_id, s.channel, COALESCE(m.language, s.language) AS language,
-            m.role, m.text, m.model, m.interrupted,
+            m.role, provenance.live_transcript, m.source_item_id, m.text, m.model, m.interrupted,
             voice_usage.voice_minutes, m.metadata, m.at
           FROM dbo.messages AS m
           INNER JOIN dbo.jarvis_sessions AS s ON s.id = m.jarvis_session_id
+          CROSS APPLY (SELECT ${transcriptProjection}) AS provenance
           OUTER APPLY (
             SELECT SUM(u.quantity) AS voice_minutes
             FROM dbo.usage AS u
             WHERE u.jarvis_session_id = s.id AND u.source = N'voice' AND u.metric = N'minutes'
           ) AS voice_usage
           WHERE (@beforeId IS NULL OR m.id < @beforeId)
+            AND (@excludeLiveTranscripts = 0 OR provenance.live_transcript = 0)
             AND ((@sessionId IS NOT NULL AND s.id = @sessionId) OR
               (@sessionId IS NULL AND (@excludeRuntimeTests = 0 OR NOT EXISTS (
                 SELECT 1 FROM dbo.session_runtime_tests r WHERE r.jarvis_session_id = s.id))))
@@ -1181,19 +1240,27 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
 
           SELECT CONVERT(varchar(20), h.id) AS id,
             CONVERT(varchar(20), session_id) AS session_id, channel, language, role, text, model,
-            interrupted, voice_minutes, metadata, at
+            interrupted, voice_minutes, metadata, at, live_transcript, source_item_id
           FROM @history AS h
           ORDER BY h.id;
 
           SELECT CONVERT(varchar(20), tc.id) AS id,
             CONVERT(varchar(20), tc.message_id) AS message_id, tc.tool, tc.outcome,
             CONVERT(varchar(20), tc.task_id) AS task_id,
+            CAST(CASE WHEN tc.outcome IN (N'error', N'ok') AND EXISTS (
+              SELECT 1 FROM OPENJSON(CASE WHEN ISJSON(tc.result) = 1 THEN tc.result ELSE N'{}' END)
+              WHERE [key] = N'outcomeUnknown' AND [type] = 3 AND [value] = N'true'
+            ) THEN 1 ELSE 0 END AS bit) AS outcome_unknown,
             CASE WHEN tc.tool = N'image_generation' AND tc.outcome = N'ok'
               THEN TRY_CONVERT(varchar(36), TRY_CONVERT(uniqueidentifier, JSON_VALUE(tc.result, '$.artifactId')))
               ELSE NULL END AS artifact_id,
             CASE WHEN tc.tool IN (N'browser_do', N'browser_do_shared', N'pc_open') AND tc.outcome = N'ok'
               AND JSON_VALUE(tc.result, '$.status') = N'opened_unverified'
               THEN N'opened_unverified'
+              WHEN tc.outcome IN (N'ok', N'error') AND ISJSON(tc.result) = 1 THEN
+                CASE COALESCE(JSON_VALUE(tc.result, '$.activityStatus'),
+                  CASE WHEN JSON_VALUE(tc.result, '$.redacted') = N'true' THEN JSON_VALUE(tc.result, '$.status') END)
+                  WHEN N'partial' THEN N'partial' WHEN N'not_completed' THEN N'not_completed' END
               ELSE NULL END AS status
           FROM dbo.tool_calls AS tc
           INNER JOIN @history AS h ON h.id = tc.message_id
@@ -1217,7 +1284,24 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             CAST(CASE WHEN c.undispatched_at IS NULL THEN 0 ELSE 1 END AS bit) AS undispatched
           FROM dbo.conversation_submissions AS c
           INNER JOIN @history AS h ON h.id = c.message_id AND h.role = N'dan'
-          WHERE c.owner_object_id = @submissionOwner;`);
+          WHERE c.owner_object_id = @submissionOwner;
+
+          -- Automatic continuity only. Keep the same indexed session scope and round trip as the authoritative page.
+          IF @excludeLiveTranscripts = 1
+            SELECT TOP (2) CONVERT(varchar(20), speech.id) AS id,
+              CONVERT(varchar(20), owners.session_id) AS sessionId, speech.at, speech.text, speech.source_item_id AS sourceItemId
+            FROM (SELECT session_id, id, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY id) AS ordinal
+              FROM @history WHERE channel = N'voice' AND role = N'dan') AS owners
+            CROSS APPLY (
+              SELECT TOP (2) m.id, m.at, m.text, m.source_item_id FROM dbo.messages AS m
+              WHERE m.jarvis_session_id = owners.session_id AND m.id > owners.id
+                AND (@beforeId IS NULL OR m.id < @beforeId)
+                AND m.role = N'jarvis' AND m.source_item_id LIKE N'live-speech:%'
+                AND JSON_VALUE(CASE WHEN ISJSON(m.metadata) = 1 THEN m.metadata END, '$.replyToTurnId') IS NULL
+              ORDER BY m.id DESC
+            ) AS speech
+            WHERE owners.ordinal = 2
+            ORDER BY speech.id DESC;`);
       const messageRows = (result.recordsets[0] ?? []) as HistoryRow[];
       const toolCallRows = (result.recordsets[1] ?? []) as ToolCallRow[];
       const attachmentRows = (result.recordsets[2] ?? []) as HistoryAttachmentRow[];
@@ -1226,6 +1310,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         message_id: string; submission_id: string; kind: SubmissionKind; turn_id: string; undispatched: boolean;
       }>;
       const receiptsByMessage = new Map(receiptRows.map((receipt) => [receipt.message_id, receipt]));
+      const quotes = ((result.recordsets[5] ?? []) as LiveSpeechRow[]).flatMap(liveTranscriptQuote);
       const hasMore = messageRows.length > limit;
       const pageRows = hasMore ? messageRows.slice(1) : messageRows;
       const callsByMessage = new Map<string, ConversationToolCall[]>();
@@ -1239,15 +1324,23 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           tool: call.tool,
           outcome: call.outcome,
           taskId: call.task_id,
+          ...(call.outcome_unknown ? { outcomeUnknown: true } : {}),
           ...(artifactId === undefined ? {} : { artifactId }),
-          ...(call.status === 'opened_unverified' ? { status: 'opened_unverified' as const } : {}),
+          ...(call.status === 'opened_unverified' || call.status === 'not_completed' ||
+            call.status === 'partial' ? { status: call.status } : {}),
         });
         callsByMessage.set(call.message_id, calls);
       }
       const messages: ConversationHistoryMessage[] = pageRows.map((row) => {
         const receipt = receiptsByMessage.get(row.id);
+        const message = messageFromRow(row);
         return {
-          ...messageFromRow(row),
+          ...message,
+          ...(excludeLiveTranscripts && row.channel === 'voice' && isStoredVoiceAnswer(message, row.source_item_id)
+            ? { liveAnswer: true as const } : {}),
+          ...(excludeLiveTranscripts && row.channel === 'voice' && isRealtimeBookingAnswer(message, row.source_item_id)
+            ? { realtimeAnswer: true as const } : {}),
+          ...(row.live_transcript ? { provenance: 'live_transcript' as const, text: liveTranscriptText(row.text, row.language) } : {}),
           channel: row.channel,
           language: row.language,
           interrupted: row.interrupted,
@@ -1263,6 +1356,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       });
       return {
         messages,
+        ...(excludeLiveTranscripts && quotes.length ? { liveTranscriptQuotes: quotes.reverse() } : {}),
         nextCursor: hasMore ? messages[0]?.id ?? null : null,
       } satisfies ConversationHistoryPage;
     },
@@ -1307,8 +1401,11 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         role: ConversationRole;
         at: Date;
         snippet: string;
+        language: ConversationLanguage;
+        live_transcript: boolean;
       }>(`WITH candidates AS (
-          SELECT TOP (@take) m.id, m.jarvis_session_id, s.channel, m.role, m.at, m.text, ${rank} AS search_rank
+          SELECT TOP (@take) m.id, m.jarvis_session_id, s.channel, m.role, m.at, m.text, ${rank} AS search_rank,
+            ${transcriptProjection}, COALESCE(m.language, s.language) AS language
           ${matching}
           WHERE (@source IS NULL OR s.channel = @source)
             AND (@from IS NULL OR m.at >= @from)
@@ -1318,7 +1415,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         )
         SELECT CONVERT(varchar(20), m.id) AS message_id,
           CONVERT(varchar(20), m.jarvis_session_id) AS session_id,
-          m.channel AS source, m.role, m.at,
+          m.channel AS source, m.role, m.at, m.language, m.live_transcript,
           CASE WHEN position.match_at = 0 THEN LEFT(m.text, 240)
             ELSE SUBSTRING(m.text, CASE WHEN position.match_at > 80 THEN position.match_at - 80 ELSE 1 END, 240)
           END AS snippet
@@ -1333,7 +1430,9 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           source: row.source,
           role: row.role,
           at: row.at.toISOString(),
-          snippet: row.snippet,
+          ...(row.live_transcript
+            ? { provenance: 'live_transcript' as const, snippet: liveTranscriptText(row.snippet, row.language).slice(0, 240) }
+            : { snippet: row.snippet }),
         })),
         hasMore,
       };

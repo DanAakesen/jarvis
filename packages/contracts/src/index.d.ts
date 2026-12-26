@@ -1558,7 +1558,7 @@ export interface UsageReport {
 export type JarvisActivitySource = 'chat' | 'voice';
 export type JarvisActivityOutcome = 'ok' | 'refused' | 'error';
 
-export type JarvisToolCallStatus = 'opened_unverified';
+export type JarvisToolCallStatus = 'opened_unverified' | 'partial' | 'not_completed';
 export const jarvisWorkActivityKinds: readonly [
   'vault_search', 'repo_read', 'repo_search', 'web_search', 'task', 'other',
 ];
@@ -1594,6 +1594,7 @@ export type JarvisActivityEvent =
     messageId?: string;
     outcome: JarvisActivityOutcome;
     status?: JarvisToolCallStatus;
+    outcomeUnknown?: true;
   };
 
 export function isJarvisActivityEvent(value: unknown): value is JarvisActivityEvent;
@@ -2041,7 +2042,10 @@ export interface PhoneCallHistoryEntry {
   outcome: PhoneCallOutcome;
 }
 export type ConversationSearchSource = 'chat' | 'voice' | 'phone';
+/** Speech without a verified link to an action. History text and search snippets already include the localized label. */
+export type ConversationProvenance = 'live_transcript';
 export interface ConversationSearchHit {
+  provenance?: ConversationProvenance;
   messageId: string;
   sessionId: string;
   source: ConversationSearchSource;

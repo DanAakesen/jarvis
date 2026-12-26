@@ -1,3 +1,4 @@
+import type { RetainedResult } from './tool-telling.js';
 import { failureCopy, type FailureKind } from '@jarvis/contracts';
 
 export type PiErrorCode =
@@ -21,12 +22,15 @@ export class PiGatewayError extends Error {
   readonly receipt: string | undefined;
   /** The receipt is the answer: a verified read told from its own result, with nothing changed and no step of the turn unverified. */
   readonly answered: boolean;
+  /** The ledger supports a change receipt or partial readout. The model still failed to finish its reply. */
+  readonly itemizedBooking: boolean;
+  readonly retainedResult: RetainedResult | undefined;
   /**
    * `detail` names the technical cause for the log and is never shown: the provider's own short error code, an HTTP answer as
    * `http_<status>`, or one of the gateway's own stream reasons (letters, digits and `_.:-` only).
    */
   constructor(readonly code: PiErrorCode, readonly kind: FailureKind, options?: ErrorOptions & {
-    readonly detail?: string | undefined; readonly receipt?: string; readonly answered?: boolean; readonly words?: string;
+    readonly detail?: string | undefined; readonly receipt?: string; readonly answered?: boolean; readonly retainedResult?: RetainedResult; readonly itemizedBooking?: true; readonly words?: string;
   }) {
     super(`PI gateway failed (${code}${options?.detail ? `: ${options.detail}` : ''})`, options);
     this.name = 'PiGatewayError';
@@ -34,6 +38,8 @@ export class PiGatewayError extends Error {
     this.spokenMessage = options?.receipt ?? options?.words ?? failureCopy[kind].voice;
     this.detail = options?.detail;
     this.receipt = options?.receipt;
+    this.itemizedBooking = !!this.receipt?.trim() && options?.itemizedBooking === true;
+    this.retainedResult = this.receipt?.trim() ? options?.retainedResult : undefined;
     this.answered = options?.answered === true && options.receipt !== undefined;
   }
 }
