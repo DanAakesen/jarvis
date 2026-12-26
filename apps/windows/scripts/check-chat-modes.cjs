@@ -163,4 +163,6 @@ run({name:"chat-modes",seed,shots:process.env.CHAT_SHOTS,timeout:420000},async h
   await h.reload();
   if(!await ev(`!!document.querySelector(".jv-dock textarea")`))await h.openChat();
   await expect("Chat opens in the one layout after a reload and Voice stays off",async()=>({mode:await p("mode"),voice:await p("voice")}),s=>s.mode==="synapse"&&!s.voice);
+  await expect("the result saved with an earlier reply is back once, with its data, after the follow-up and reload",()=>ev(`[...document.querySelectorAll(".jv-chatscroll .inline-result")].map(e=>({name:e.getAttribute("aria-label"),data:["Calendar","Notes"].every(t=>e.textContent.includes(t))}))`),
+    r=>r.length===1&&r[0].name==="Release checks"&&r[0].data,10000);
 });
