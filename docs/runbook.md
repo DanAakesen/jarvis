@@ -82,10 +82,10 @@ If an unhealthy revision is serving and the known-good revision is compatible, u
 
 **Chat message selection** ([migration 0174](../db/migrations/0174_pi_message_selection.sql)). Drain revisions from before 0174 before enabling clients that select messages: their finding feedback fails on a selected message (`item_id` is NULL). Prefer a forward fix. An image from before 0174 cannot start while 0174 is in the ledger. To go back:
 
-1. While the current revision still serves, Dan opens a current finding. This replaces the message selection. With no finding to open, stay on the compatible revision and fix forward. Never edit or delete the row.
+1. If a message is selected, Dan opens a current finding while the compatible revision still serves. This replaces the message selection. If no valid finding is available, keep the compatible revision and fix forward. Never edit or delete the row manually.
 2. Deactivate every revision that accepts message selections, including zero-traffic ones, and verify zero replicas. Keep them stopped: a restart applies 0174 again.
 3. Run `SELECT COUNT_BIG(*) FROM dbo.proactive_conversation_context WHERE item_id IS NULL;`. If it is not 0, a message was selected before the drain. Restart the compatible revision and repeat.
-4. A code revert that keeps the migration files can now start. For an image from before 0174, first revert 0174 with `revertMigration` (backup and Dan's approval; there is no packaged command). Its down batch refuses a remaining message selection and changes nothing.
+4. A code revert that retains the applied migration files can now start. For an image from before 0174, confirm that 0174 is the last applied migration and the remaining ledger matches the target image. Otherwise fix forward. With a backup and Dan's approval, use `revertMigration` to reverse 0174 before starting the older image. There is no packaged command. The down batch refuses any remaining message selection and leaves the ledger and data intact.
 5. Verify the serving revision, then open a finding and ask about it in Chat.
 
 ### PI worker handover and route rollback
