@@ -144,6 +144,25 @@ describe('proactive conversation context', () => {
     expect(await restarted.openedFinding?.(owner)).toBeUndefined();
   });
 
+  it('keeps an opened finding when its evidence is only re-read, and drops it when the evidence changes', async () => {
+    let stored: ConversationSelection | undefined;
+    const evidence = { source: 'calendar' as const, label: 'Flight', observedAt: now.toISOString(),
+      task: { path: 'Tasks.md', version: '1' } };
+    let item: Item = { ...makeFinding(findingA, 'Flight check-in'), evidence: [evidence] };
+    const ctx = createProactiveConversationContext(owner, { async get() { return item; } }, {
+      async read() { return stored; },
+      async select(selection: ConversationSelection, snapshot?: string) {
+        stored = { ...selection, snapshot } as ConversationSelection;
+        return true;
+      },
+    }, undefined, () => now);
+    expect(await ctx.select(owner, findingA)).toBe(true);
+    item = { ...item, evidence: [{ ...evidence, observedAt: new Date(now.getTime() + 60_000).toISOString() }] };
+    expect(await ctx.read(owner)).toContain('"openedFinding":{"id"');
+    item = { ...item, evidence: [{ ...evidence, task: { path: 'Tasks.md', version: '2' } }] };
+    expect(await ctx.read(owner)).toContain('changed_or_unavailable');
+  });
+
   it('guides single-shot verified task completion on explicit owner confirmation with strict negative boundaries (#2584)', async () => {
     const context = createProactiveConversationContext(
       owner,

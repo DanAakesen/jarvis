@@ -75,8 +75,10 @@ export function createProactiveConversationContext(
   let opening = 0;
   // This digest protects conversation display across replicas. It is not
   // an in-process feedback grant and never replaces open-time authorization.
+  // A re-check that only refreshes when the same evidence was read is not a change.
   const snapshot = (item: Item) => createHash('sha256')
-    .update(JSON.stringify([findingMaterial(item), item.evidence])).digest('hex');
+    .update(JSON.stringify([findingMaterial(item),
+      item.evidence.map(entry => ({ ...entry, observedAt: undefined, verifiedAt: undefined }))])).digest('hex');
   const exact = async (target: MessageTarget) => {
     const delivery = await selections.message?.(target);
     if (!delivery?.text || !owned(delivery.ownerObjectId) || delivery.messageId !== target.messageId ||
