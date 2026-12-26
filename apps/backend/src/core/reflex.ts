@@ -268,6 +268,21 @@ const appNamePunctuation = /^[.,;:!?"'()[\]{}…«»“”‘’]+|[.,;:!?"'()[\
 /** The longest message whose app can also be named for an open or close that is all it asks for. */
 const appActionMaxWords = 40;
 
+/**
+ * Jev's confidence in a choice falls with the number of choices, and the spans starting at one word share their
+ * probability. A name is therefore also taken when Jev is sure that one starts there (the standard of every other app
+ * gate) and gives this ending at least this much, so no other ending gets more than a third of it.
+ */
+const appNameEndShare = 0.75;
+
+/** How sure Jev is that any of the offered names starts at a word, and that the one it chose is the name. */
+function appNameShares(given: Record<string, unknown> | undefined): { starts: number; chosen: number } | undefined {
+  const probabilities = record(given?.probabilities);
+  const none = probabilities?.none;
+  const chosen = probabilities?.[String(given?.choice)];
+  return validProbability(none) && validProbability(chosen) ? { starts: 1 - none, chosen } : undefined;
+}
+
 /** Whether writing Dan's own words into one new document is all he asks. */
 const literalWriteQuestion = 'Looking only at state.text, apart from opening one app, is the only thing Dan asks to have words he gives verbatim in the message typed into a new, empty document there? Answer 0 if any of that text has to be composed, translated, looked up, calculated, chosen or changed, or if he asks for anything else, such as saving, sending, formatting or another app. Telling what not to do, such as not to save, asks for nothing else.';
 
@@ -352,7 +367,7 @@ function buildAppOpenQuestions(text: string, maxChoices: number, maxBytes: numbe
     const { criteria, names } = appNameChoices(spans, 'No such name starts there.');
     const question = {
       type: 'choice',
-      instructions: `Looking only at state.text: if the full name of an app or installed browser Dan asks to have opened now on this PC begins at word ${start + 1} (${JSON.stringify(words[start]![0])}), choose it; otherwise none, also when that opening is negated, conditional or later.`,
+      instructions: `Looking only at state.text: if the full name of an app or installed browser Dan asks to have opened now on this PC begins at word ${start + 1} (${JSON.stringify(words[start]![0])}), choose it; otherwise none, also when that opening is negated, conditional or later. The name has no words that only join it to the next one or say what to do with it.`,
       criteria,
     };
     bytes += Buffer.byteLength(JSON.stringify({ [key]: question }), 'utf8');
@@ -689,6 +704,8 @@ export interface AppOpenGate {
   /** Apps named with enough confidence, and names it chose with too little. */
   readonly appsNamed: number;
   readonly appsUnsure: number;
+  /** The unsure names Jev was sure start where it said; only their ending was split. */
+  readonly appsSplit: number;
   /** Named apps Jarvis does not start itself, and the steps the started ones run in. */
   readonly appsHeld?: number;
   readonly appSteps?: number;
@@ -1985,12 +2002,20 @@ export function createJevReflexClassifier(
         let newDocumentApp: string | undefined;
         let covered = 0;
         let unsure = 0;
+        let split = 0;
         for (const { key, start, names: offered } of appOpenQuestions.positions) {
           if (start < covered) continue;
-          const app = offered.get(confidentChoice(key) ?? '');
+          const given = answer(answers, key, 'choice');
+          const chosen = offered.get(String(given?.choice));
+          const shares = appNameShares(given);
+          const starts = shares !== undefined && shares.starts >= reflexCompleteCommandThreshold;
+          const app = confidentChoice(key) !== undefined || starts && shares.chosen >= appNameEndShare
+            ? chosen : undefined;
           if (!app) {
-            const given = answer(answers, key, 'choice')?.choice;
-            if (typeof given === 'string' && offered.has(given)) unsure += 1;
+            if (chosen) {
+              unsure += 1;
+              if (starts) split += 1;
+            }
             continue;
           }
           covered = start + app.split(/\s+/u).length;
@@ -2012,6 +2037,7 @@ export function createJevReflexClassifier(
           ...(rawCount === undefined ? {} : { appsCounted: Number(rawCount) }),
           appsNamed: names.length,
           appsUnsure: unsure,
+          appsSplit: split,
         };
         if (confidently('independent_app_open') && addressed >= reflexAddressedThreshold && intent === 'action' &&
             intentAnswer.confidence >= jevChoiceConfidenceThreshold &&
