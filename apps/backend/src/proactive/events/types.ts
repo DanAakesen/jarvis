@@ -205,7 +205,8 @@ export interface QueuedEvent {
   priorityProtected?: boolean | undefined;
   /** The receipt of the wake that held a message about this event and gave it back to wait (`returnedHold` reads it). */
   heldOutreach?: string | undefined;
-  /** Set by `claim` and `claimIds`: the lease end that claim wrote. A later claim writes a later one, so a stale holder is told apart. */
+  /** Fresh for each acquisition, stable across renewals. Only the deadline below changes. */
+  claimId?: string | undefined;
   leaseToken?: Date | undefined;
 }
 

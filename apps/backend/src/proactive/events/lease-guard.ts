@@ -21,33 +21,19 @@ export interface HeldClaims extends EventQueueStore {
  * Use one per run: a call that lands after its run ended must not learn a later run's claims.
  */
 export function holdingClaims(queue: EventQueueStore): HeldClaims {
-  const tokens = new Map<string, Date>();
-  const taken = new Set<string>();
+  const owners = new Map<string, string>();
+  const deadlines = new Map<string, Date>();
   const closed = new Set<string>();
-  // Names a renewal that never answered may have given a claim. The row holds one of them or the name known before.
-  const doubted = new Map<string, Date[]>();
-  const remember = (events: QueuedEvent[]) => {
-    for (const event of events) if (event.leaseToken) tokens.set(event.id, event.leaseToken);
+  const lost = new Set<string>();
+  const claimed = (events: QueuedEvent[]) => {
+    for (const event of events) {
+      if (!event.claimId || !event.leaseToken) throw new Error('Missing event claim identity');
+      owners.set(event.id, event.claimId);
+      deadlines.set(event.id, event.leaseToken);
+    }
     return events;
   };
-  const claimed = (events: QueuedEvent[]) => {
-    for (const event of events) taken.add(event.id);
-    return remember(events);
-  };
-  const leases = (ids: readonly string[]) => new Map(ids.flatMap(id => tokens.has(id) ? [[id, tokens.get(id)!] as const] : []));
-  /** Writes under the known names, then again under each doubted one: the store changes a row only for the name it holds. */
-  const named = async (ids: readonly string[], write: (some: readonly string[], names: ReadonlyMap<string, Date>) => Promise<void>) => {
-    await write(ids, leases(ids));
-    for (let round = 0; ; round += 1) {
-      const names = new Map(ids.flatMap(id => {
-        const name = doubted.get(id)?.[round];
-        return name ? [[id, name] as const] : [];
-      }));
-      if (names.size === 0) return;
-      await write([...names.keys()], names);
-    }
-  };
-  // A renewal changes the name of a claim, so it never runs beside a settle or retry that uses the old one.
+  // Serialize writes so that a late renewal cannot replace a newer deadline.
   let tail: Promise<unknown> = Promise.resolve();
   const inTurn = <T>(work: () => Promise<T>): Promise<T> => {
     const result = tail.then(work);
@@ -58,45 +44,28 @@ export function holdingClaims(queue: EventQueueStore): HeldClaims {
   const guarded: Pick<HeldClaims, Guarded> = {
     peekDue: async (...args) => {
       const events = await queue.peekDue(...args);
-      // Reading never replaces the name of a claim this worker took itself.
-      remember(events.filter(event => !tokens.has(event.id)));
+      for (const event of events) if (event.claimId && !owners.has(event.id)) owners.set(event.id, event.claimId);
       return events;
     },
     claim: async (...args) => claimed(await queue.claim(...args)),
     claimIds: async (...args) => claimed(await queue.claimIds(...args)),
-    settle: (settlements, now, given) => inTurn(() => given ? queue.settle(settlements, now, given)
-      : named(settlements.map(({ id }) => id),
-        (some, names) => queue.settle(settlements.filter(({ id }) => some.includes(id)), now, names))),
-    retryLater: (ids, retryAt, reason, receipt, noticeWakeId, given, now) => inTurn(() => given
-      ? queue.retryLater(ids, retryAt, reason, receipt, noticeWakeId, given, now)
-      : named(ids, (some, names) => queue.retryLater(some, retryAt, reason, receipt, noticeWakeId, names, now))),
+    settle: (settlements, now, given) => inTurn(() => queue.settle(settlements, now, given ?? owners)),
+    retryLater: (ids, retryAt, reason, receipt, noticeWakeId, given, now) => inTurn(() =>
+      queue.retryLater(ids, retryAt, reason, receipt, noticeWakeId, given ?? owners, now)),
     renew: (now, leaseMs) => inTurn(async () => {
-      let asked = new Map([...taken].flatMap(id => closed.has(id) ? [] : [[id, tokens.get(id)!] as const]));
-      for (let round = 0; asked.size > 0; round += 1) {
-        const renewed = await queue.renewClaims(now, leaseMs, asked).catch((error: unknown) => {
-          // It may have renamed any of these claims before its answer was lost.
-          const name = new Date(now.getTime() + leaseMs);
-          for (const id of asked.keys()) doubted.set(id, [...(doubted.get(id) ?? []), name]);
-          throw error;
-        });
-        const again = new Map<string, Date>();
-        for (const [id, token] of asked) {
-          const next = renewed.get(id);
-          if (next === undefined) {
-            const name = doubted.get(id)?.[round];
-            if (name) again.set(id, name);
-            continue;
-          }
-          doubted.delete(id);
-          if (next) tokens.set(id, next);
-          // Processed while the claim still held, by this worker or a newer version of the event, so nobody else took it.
-          else if (token > now) closed.add(id);
-        }
-        asked = again;
+      const asked = new Map([...deadlines.keys()].filter(id => !closed.has(id) && !lost.has(id)).map(id => [id, owners.get(id)!]));
+      if (!asked.size) return;
+      // A lost reply leaves the same owner and the last confirmed deadline. Retry by owner, never by a predicted date.
+      const renewed = await queue.renewClaims(now, leaseMs, asked);
+      for (const id of asked.keys()) {
+        const next = renewed.get(id);
+        if (next === undefined) lost.add(id);
+        else if (next === null) closed.add(id);
+        else deadlines.set(id, next);
       }
     }),
-    held: (events, now) => claimsHeld(
-      events.flatMap(event => closed.has(event.id) ? [] : [{ leaseToken: tokens.get(event.id) ?? event.leaseToken }]), now),
+    held: (events, now) => events.every(event => !lost.has(event.id) && (closed.has(event.id) ||
+      claimsHeld([{ leaseToken: deadlines.get(event.id) ?? event.leaseToken }], now))),
   };
   // Every other method stays the store's own.
   return Object.assign(Object.create(queue) as EventQueueStore, guarded) as HeldClaims;

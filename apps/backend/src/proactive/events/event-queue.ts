@@ -322,23 +322,23 @@ export interface EventQueueStore extends PriorityQueueStore {
   /** A scheduled wake can also claim only digest changes due by its next collection window. */
   claim(now: Date, limit: number, leaseMs: number, digestBefore?: Date): Promise<QueuedEvent[]>;
   /**
-   * A claimed event is changed only for a caller that names its claim (its `leaseToken`) in `leases`, so neither a stale
+   * A claimed event is changed only for a caller that names its claim (its `claimId`) in `leases`, so neither a stale
    * worker nor one that only read the event can close or release another's work. Without a name (absent or `null`) only an
    * event no live claim holds is changed.
    */
-  settle(settlements: readonly EventSettlement[], now: Date, leases?: ReadonlyMap<string, Date | null>): Promise<void>;
+  settle(settlements: readonly EventSettlement[], now: Date, leases?: ReadonlyMap<string, string | null>): Promise<void>;
   /**
    * Gives claimed events back until `retryAt`. `held`, the receipt of a wake that held a message about them, stays on the
    * waiting row. It names claims as `settle` does. Without a name it changes only an event no live claim holds at `now`, the
    * actual current time and never `retryAt`; without `now`, only an unclaimed one.
    */
   retryLater(ids: readonly string[], retryAt: Date, reason?: 'deferred', held?: string, noticeWakeId?: string,
-    leases?: ReadonlyMap<string, Date | null>, now?: Date): Promise<void>;
+    leases?: ReadonlyMap<string, string | null>, now?: Date): Promise<void>;
   /**
-   * Extends claims the caller still holds, given by event id and claim token. A renewed event maps to its new token and an
+   * Extends claims the caller still holds, given by event id and claim token. A renewed event maps to its new deadline and an
    * already processed one to null. One whose claim ran out or moved is left out, and is never revived.
    */
-  renewClaims(now: Date, leaseMs: number, held: ReadonlyMap<string, Date>): Promise<Map<string, Date | null>>;
+  renewClaims(now: Date, leaseMs: number, held: ReadonlyMap<string, string>): Promise<Map<string, Date | null>>;
   /** Gives back the reservation of a model call that was never made, so it counts against no limit. */
   releaseBatch(batchId: string): Promise<void>;
   /** Records a model call before it is made; every call counts toward the daily limit, whatever its outcome. */
@@ -501,10 +501,10 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
     (!digestBefore || row.detail.digest === true) &&
     (row.notBeforeAt == null || row.notBeforeAt <= (digestBefore ?? now)) &&
     (row.retryAt === null || row.retryAt <= now) && (row.claimedUntil === null || row.claimedUntil <= now);
-  const claimedView = (row: MemoryRow): QueuedEvent => ({ ...view(row), leaseToken: row.claimedUntil! });
+  const claimedView = (row: MemoryRow): QueuedEvent => ({ ...view(row), claimId: row.claimId, leaseToken: row.claimedUntil! });
   /** True when the caller names a claim that no longer holds the row, or names none while one does. */
-  const lostLease = (row: MemoryRow, token: Date | null | undefined, now?: Date) => token
-    ? row.claimedUntil?.getTime() !== token.getTime()
+  const lostLease = (row: MemoryRow, token: string | null | undefined, now?: Date) => token
+    ? row.claimId !== token || !row.claimedUntil
     : row.claimedUntil !== null && (!now || row.claimedUntil > now);
   return {
     /** Memory only: marks a row as protected, as SQL marks rows waiting before migration 0131. The PI rehearsal copies the flag. */
@@ -625,6 +625,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       const claimed = [...rows.values()].filter((row) => due(row, now, digestBefore))
         .sort(compareEventsForClaim).slice(0, limit);
       for (const row of claimed) {
+        row.claimId = randomUUID();
         row.claimedUntil = new Date(now.getTime() + leaseMs);
         row.attempts += 1;
       }
@@ -666,6 +667,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       for (const id of ids) {
         const row = rows.get(id);
         if (!row || !due(row, now)) continue;
+        row.claimId = randomUUID();
         row.claimedUntil = new Date(now.getTime() + leaseMs);
         row.attempts += 1;
         claimed.push(row);
@@ -722,6 +724,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
         if (reason === 'deferred' && row.claimedUntil) row.attempts = Math.max(0, row.attempts - 1);
         if (held !== undefined) row.outcome = held.slice(0, 400);
         row.claimedUntil = null;
+        row.claimId = undefined;
         row.retryAt = retryAt;
       }
     },
@@ -738,9 +741,9 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       const renewed = new Map<string, Date | null>();
       for (const [id, token] of held) {
         const row = rows.get(id);
-        if (!row) continue;
+        if (!row || row.claimId !== token) continue;
         if (row.processedAt !== null) { renewed.set(id, null); continue; }
-        if (row.claimedUntil?.getTime() !== token.getTime() || token <= now) continue;
+        if (!row.claimedUntil || row.claimedUntil <= now) continue;
         row.claimedUntil = new Date(now.getTime() + leaseMs);
         renewed.set(id, row.claimedUntil);
       }
