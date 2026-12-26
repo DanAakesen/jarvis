@@ -11,7 +11,12 @@ export interface StoredPushSubscription extends PushSubscriptionInput {
 
 export type ProactiveItem = Item;
 
-export interface PushStore {
+export interface ItemDeliveryStore {
+  updateItemDelivery(id: string, state: 'accepted' | 'failed', statusCode: number | null): Promise<void>;
+  readItem(ownerObjectId: string, id: string): Promise<ProactiveItem | undefined>;
+}
+
+export interface PushStore extends ItemDeliveryStore {
   readVapidKey(): Promise<VapidKeyPair | undefined>;
   insertVapidKey(keys: VapidKeyPair): Promise<void>;
   upsertSubscription(ownerObjectId: string, subscription: PushSubscriptionInput): Promise<void>;
@@ -20,8 +25,6 @@ export interface PushStore {
   removeSubscription(id: string): Promise<void>;
   recordSubscriptionResult(id: string, accepted: boolean): Promise<void>;
   createTestItem(ownerObjectId: string): Promise<ProactiveItem>;
-  updateItemDelivery(id: string, state: 'accepted' | 'failed', statusCode: number | null): Promise<void>;
-  readItem(ownerObjectId: string, id: string): Promise<ProactiveItem | undefined>;
 }
 
 interface ItemRow {
@@ -75,8 +78,33 @@ function mapItem(row: ItemRow): ProactiveItem {
   };
 }
 
-export function createPushStore(pool: sql.ConnectionPool, webPushEnabled = true): PushStore {
+export function createItemDeliveryStore(pool: sql.ConnectionPool): ItemDeliveryStore {
   return {
+    async updateItemDelivery(id, state, statusCode) {
+      await pool.request()
+        .input('id', sql.UniqueIdentifier, id)
+        .input('state', sql.NVarChar(20), state)
+        .input('statusCode', sql.Int, statusCode)
+        .query(`UPDATE dbo.proactive_items
+          SET delivery_state = @state, delivery_status_code = @statusCode, delivered_at = NULL
+          WHERE id = @id;`);
+    },
+    async readItem(ownerObjectId, id) {
+      const { recordset } = await pool.request()
+        .input('owner', sql.UniqueIdentifier, ownerObjectId)
+        .input('id', sql.UniqueIdentifier, id)
+        .query<ItemRow>(`UPDATE dbo.proactive_items
+          SET opened_at = COALESCE(opened_at, SYSUTCDATETIME())
+          OUTPUT ${itemColumns.map((column) => `inserted.${column}`).join(', ')}
+          WHERE id = @id AND owner_object_id = @owner;`);
+      return recordset[0] ? mapItem(recordset[0]) : undefined;
+    },
+  };
+}
+
+export function createPushStore(pool: sql.ConnectionPool, items = createItemDeliveryStore(pool)): PushStore {
+  return {
+    ...items,
     async readVapidKey() {
       const { recordset } = await databaseReadRequest(pool).query<VapidKeyPair>(
         'SELECT public_key AS publicKey, private_key AS privateKey FROM dbo.push_vapid_keys WHERE id = 1');
@@ -142,8 +170,6 @@ export function createPushStore(pool: sql.ConnectionPool, webPushEnabled = true)
         .query('DELETE FROM dbo.push_subscriptions WHERE owner_object_id = @owner AND endpoint_hash = @endpointHash;');
     },
     async listSubscriptions(ownerObjectId) {
-      // Old browser registrations must not count as recipients on a native-only deployment.
-      if (!webPushEnabled) return [];
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, ownerObjectId)
         .query<StoredPushSubscription>(`SELECT TOP (10) id, endpoint, p256dh, auth
@@ -179,25 +205,6 @@ export function createPushStore(pool: sql.ConnectionPool, webPushEnabled = true)
           VALUES (@id, @owner, N'test', @title, @body, N'queued');`);
       if (!recordset[0]) throw new Error('Proactive test item was not saved');
       return mapItem(recordset[0]);
-    },
-    async updateItemDelivery(id, state, statusCode) {
-      await pool.request()
-        .input('id', sql.UniqueIdentifier, id)
-        .input('state', sql.NVarChar(20), state)
-        .input('statusCode', sql.Int, statusCode)
-        .query(`UPDATE dbo.proactive_items
-          SET delivery_state = @state, delivery_status_code = @statusCode, delivered_at = NULL
-          WHERE id = @id;`);
-    },
-    async readItem(ownerObjectId, id) {
-      const { recordset } = await pool.request()
-        .input('owner', sql.UniqueIdentifier, ownerObjectId)
-        .input('id', sql.UniqueIdentifier, id)
-        .query<ItemRow>(`UPDATE dbo.proactive_items
-          SET opened_at = COALESCE(opened_at, SYSUTCDATETIME())
-          OUTPUT ${itemColumns.map((column) => `inserted.${column}`).join(', ')}
-          WHERE id = @id AND owner_object_id = @owner;`);
-      return recordset[0] ? mapItem(recordset[0]) : undefined;
     },
   };
 }
