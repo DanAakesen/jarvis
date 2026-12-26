@@ -525,6 +525,63 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expect(voice.turns[1]!.reply).not.toContain('\uFFFD');
       expectParity(rows);
     }, 120_000);
+
+    it('S30 the model writes nothing after a food read: both say what is logged, once, and the follow-up after a reconnect replays nothing', async () => {
+      const day = '2026-11-21';
+      const logged = 'Logged for Saturday 21 November: 1 meal, 420 kcal, 18 g protein.';
+      const side = { chat: false };
+      const { rows, chat, voice, chatWorld, voiceWorld } = await runBoth({
+        title: 'S30 Food read with no model answer, then a follow-up after a reconnect',
+        setup: world => world.daily.nutrition.store.seedMeal({
+          key: 'seed-breakfast', name: 'Porridge', type: 'breakfast', occurredAt: `${day}T07:00:00.000Z`, energyKcal: 420, proteinGrams: 18,
+        }),
+        script: [
+          { steps: [find('health query nutrition'), call('health_query', { source: 'daily.nutrition.days', startDate: day, endDate: day })] },
+          { steps: [{ say: 'Yes, that was breakfast.' }] },
+        ],
+        async chat(world) {
+          const first = await world.chat.turn('What have I eaten today?');
+          const owner = world.store.messages.find(message => message.role === 'dan')!;
+          const again = await world.chat.reattach(first.sessionId, owner.id);
+          side.chat = isDeepStrictEqual(again.events.filter(event => event.name === 'done'), first.events.filter(event => event.name === 'done'));
+          return [first, await world.chat.turn('Was that breakfast?')];
+        },
+        async voice(world, voice) {
+          voice.say('What have I eaten today?');
+          await voiceTurn(world, voice, 1);
+          await voice.end();
+          const reconnected = await world.openVoice();
+          reconnected.say('Was that breakfast?');
+          await voiceTurn(world, reconnected, 2);
+          return [voice, reconnected];
+        },
+        rules: {
+          'Foundry: warm-up requests': rule('a voice session warms PI when it opens, and again when it reconnects',
+            ((chat: number, voice: number) => chat === 0 && voice >= 1) as never),
+          'ledger: warm-up rows': rule('the warm-ups are billed as warm turns', ((chat: number, voice: number) => chat === 0 && voice >= 1) as never),
+          'stored session channel': rule('chat turns live in one chat session; a reconnect starts a second voice session',
+            ((chat: string[], voice: string[]) => chat.every(value => value === 'chat') && voice.every(value => value === 'voice') && chat.length === voice.length) as never),
+          // An empty model answer is counted as a failed turn, so the conversation is not marked warm after it.
+          'blocks delivered over the conversation (persona, situation, capability)': rule('after the empty answer chat sends the context blocks again; the voice warm-up had already delivered them',
+            ((chat: number[], voice: number[]) => voice.every(value => value === 1) && chat.every(value => value >= 1)) as never, true),
+          'pi.turn logs: context attached to turn': rule('chat attaches the context to both turns; voice got it from the warm-up',
+            ((chat: boolean[], voice: boolean[]) => chat.every(Boolean) && voice.every(value => !value)) as never, true),
+          'grant: ended with the turn': rule('ending a voice session aborts the grant of a turn counted as failed; chat has no session to end',
+            ((chat: [number, boolean[]], voice: [number, boolean[]]) => chat[0] === 0 && voice[0] === 0 && chat[1].every(value => !value) && voice[1].at(-1) === false) as never, true),
+        },
+      });
+      expect(side.chat).toBe(true);
+      for (const observation of [chat, voice]) expect(observation.turns[0]!.reply).toContain(logged);
+      expect(voice.turns[0]!.reply).toBe(chat.turns[0]!.reply);
+      for (const world of [chatWorld, voiceWorld]) {
+        expect(world.store.messages.map(message => message.role)).toEqual(['dan', 'jarvis', 'dan', 'jarvis']);
+        expect(world.store.messages.at(-1)!.text).toBe('Yes, that was breakfast.');
+        expect(executed(world)).toEqual(['health_query:ok']);
+        expect(world.foundry.requests.filter(request => request.kind !== 'warmup').map(request => request.kind)).toEqual(['turn', 'turn']);
+        expect(world.foundry.conversations()).toBe(1);
+      }
+      expectParity(rows);
+    }, 90_000);
   });
 
   describe('stopping, binding, replay, context, budget and errors', () => {
