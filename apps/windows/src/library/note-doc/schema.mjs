@@ -3,6 +3,7 @@
 // as its original source, so only what someone edited is ever rewritten.
 import { Schema } from "prosemirror-model";
 import { tableNodes } from "prosemirror-tables";
+import { imageLabel } from "./markdown.mjs";
 
 const keep = { src: { default: null }, sig: { default: null }, gap: { default: null } };
 const bookkeeping = new Set(["src", "sig", "gap"]);
@@ -19,10 +20,14 @@ const cells = tableNodes({
 
 // Copy, cut and paste go through the editor's own HTML, so what the Markdown depends on is written there and read back.
 function taskOfItem(li) {
-  const own = li.getAttribute("data-task");
-  if (own != null && /^[ xX]$/.test(own)) return own;
   const box = li.querySelector(":scope > input[type=checkbox], :scope > p:first-child > input[type=checkbox]:first-child");
-  return box ? box.hasAttribute("checked") ? "x" : " " : null;
+  if (!box || box.closest("[hidden]")) return null;
+  for (let node = box; node && node !== li; node = node.parentElement) {
+    if (node.style.display === "none" || node.style.visibility === "hidden") return null;
+  }
+  // The checkbox determines completion. The editor's attribute only preserves a capital X.
+  if (!box.checked) return " ";
+  return li.getAttribute("data-task") === "X" ? "X" : "x";
 }
 
 function startOfList(ol) {
@@ -37,7 +42,7 @@ function languageOfCode(pre) {
 
 function inlineLabel(raw, kind) {
   if (kind === "embed") return raw.slice(3, -2).split("|")[0];
-  if (kind === "image") return /^!\[([^\]]*)\]/.exec(raw)?.[1] || "Image";
+  if (kind === "image") return imageLabel(raw);
   return raw;
 }
 
@@ -46,7 +51,6 @@ function copiedInline(dom) {
   const raw = dom.getAttribute("data-raw"), kind = dom.getAttribute("data-kind");
   if (!raw || dom.childElementCount || dom.title !== raw || dom.textContent !== inlineLabel(raw, kind)) return false;
   if (kind === "embed" && !/^!\[\[[^[\]\n]+\]\]$/.test(raw)) return false;
-  if (kind === "image" && !(raw.startsWith("![") && raw.endsWith(")"))) return false;
   return { raw, kind };
 }
 
@@ -122,7 +126,7 @@ export const schema = new Schema({
       parseDOM: [{ tag: "span.jv-inline-raw[data-raw][data-kind]", getAttrs: copiedInline }],
       toDOM(node) {
         const { raw, kind } = node.attrs;
-        return ["span", { class: "jv-inline-raw", "data-kind": kind, "data-raw": raw, title: raw }, inlineLabel(raw, kind)];
+        return ["span", { class: "jv-inline-raw", "data-kind": kind, "data-raw": raw, title: raw }, inlineLabel(raw, kind) ?? raw];
       },
     },
   },

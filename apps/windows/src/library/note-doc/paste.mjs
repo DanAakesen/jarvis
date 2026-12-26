@@ -70,16 +70,22 @@ function unmerge(table) {
   });
 }
 
-/** Tables copied from web pages, mail or a spreadsheet, rewritten so that each cell is one line of text. Needs a browser. */
-export function tidyPastedTables(html) {
-  if (!/<table[\s>]/i.test(html)) return html;
+/** Keep visible clipboard content and fit pasted tables to Markdown. Needs a browser. */
+export function preparePastedHtml(html) {
+  if (!/<table[\s>]|data-pm-slice/i.test(html)) return html;
   const parsed = new DOMParser().parseFromString(html, "text/html");
   let changed = false;
+  // ProseMirror can restore omitted ancestors from JSON after DOM parsing. They can supply a task without
+  // a checkbox or even a different Markdown source. Keep slice depths only for fully represented content.
+  for (const node of parsed.querySelectorAll("[data-pm-slice]")) {
+    if (/^\d+ \d+(?: -\d+)? \[\]$/.test(node.getAttribute("data-pm-slice"))) continue;
+    node.removeAttribute("data-pm-slice");
+    changed = true;
+  }
   for (const table of [...parsed.querySelectorAll("table")].reverse()) {
     const cells = [...table.rows].flatMap(row => [...row.cells]);
     for (const cell of cells) if (cell.querySelector(blocks)) { flattenCell(cell); changed = true; }
     if (cells.some(cell => cell.colSpan !== 1 || cell.rowSpan !== 1)) { unmerge(table); changed = true; }
   }
-  // The editor's own copies need neither, so they stay exactly as copied.
   return changed ? parsed.body.innerHTML : html;
 }

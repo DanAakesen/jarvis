@@ -15,6 +15,7 @@ import { NoteContextMenu, useNoteMenu } from "./NoteMenu";
 import { FolderContextMenu, useFolderMenu } from "./FolderMenu";
 import { useControl, useControlPart, useVisibleKeys } from "../control/useWorkspaceControl";
 import { useGuidedNote, useNoteCommands } from "../control/useNoteCommands";
+import { isNoteDraftDirty } from "../control/note-commands.mjs";
 import { isRowVisibleInBox, isSelectedNoteRow, noteControlItems, noteControlState, noteListSignature } from "./notes-control.mjs";
 import "../design/library.css";
 
@@ -87,7 +88,7 @@ export function NoteDetail({ library, note, existing, pane, onFocusChange }: { l
     notes.change({ ...note, title: next, parts: { ...note.parts, head }, body });
   }
   const pinned = library.remote ? library.prefs.pinnedNotePaths.includes(note.id) : note.pinned;
-  const changed = existing && library.remote && (note.title !== anchor?.title || note.body !== anchor?.body || note.folder !== anchor?.folder);
+  const changed = existing && library.remote && isNoteDraftDirty(note, anchor);
   const unsaved = !existing || notes.edits.has(note.id);
   // The list is the vault's own record of the tasks in this note. Ticking one here or in the text goes the same way, see tickInNote.
   const tasks = library.tasks.items.filter(task => task.noteId === note.id);
