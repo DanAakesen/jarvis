@@ -110,6 +110,17 @@ test("ticking a monthly task in a note with unsaved table edits continues the re
   assert.equal(merged.replace(/\|[^\n]*\n/g, "").replace(/\n- \[[ x]\] Pay rent[^\n]*/g, ""), draft.body.replace(/\|[^\n]*\n/g, "").replace(/\n- \[[ x]\] Pay rent[^\n]*/g, ""));
 });
 
+test("a repeat updates the task revision without rolling back draft properties or accepting a competing edit", () => {
+  const saved = noteOf(content);
+  const draft = { ...saved, parts: { ...saved.parts, head: saved.parts.head.replace("travel", "rail") } };
+  const { fresh, rebased, fileLine } = tickInOpenNote({ saved, draft, state: stateOf(draft.body), text: "Pay rent" });
+  assert.equal(fileOf(rebased.anchor), fileOf(fresh));
+  assert.equal(fileOf(rebased.draft), fileOf(fresh).replace("tags: [travel]", "tags: [rail]"));
+  assert.equal(rebased.draft.sha, fresh.sha);
+  const other = noteOf(fileOf(fresh).replace("tags: [travel]", "tags: [air]"));
+  assert.equal(rebaseTick({ saved, edited: draft, fresh: other, ...planTick(saved, draft, fileLine) }), null);
+});
+
 test("the editor takes the vault's change in place: the edits, the cursor and the undo steps stay", () => {
   const saved = noteOf(content);
   const { state, draft } = editedDraft(saved);

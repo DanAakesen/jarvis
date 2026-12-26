@@ -25,6 +25,64 @@ const tablePos = state => { let at = -1; state.doc.forEach((node, pos) => { if (
 const table = markdown => markdown.split("\n").filter(line => line.startsWith("|"));
 const widths = lines => lines.map(line => line.split(/(?<!\\)\|/).length);
 
+test("a trailing backslash cannot escape a compact table separator on save or reopen", () => {
+  for (const row of ["Oslo|Norway", "|Oslo|Norway|", "Norway|Oslo|"]) {
+    const source = "City|Country\n---|---\n" + row + "\nParis|France\n";
+    const start = place(stateOf(source), "Oslo", 4);
+    const saved = serializeNote(start.apply(start.tr.insertText("\\")).doc);
+    const reopened = parseNote(saved);
+    assert.deepEqual(reopened.firstChild.child(1).content.content.map(cell => cell.textContent),
+      row.startsWith("Norway") ? ["Norway", "Oslo\\"] : ["Oslo\\", "Norway"]);
+    assert.equal(saved, source.replace("Oslo|", "Oslo\\ |"), "pad only the separator after the backslash");
+    assert.equal(serializeNote(reopened), saved);
+  }
+});
+
+test("clearing an outer cell leaves an explicit empty column for both table readers", () => {
+  for (const [row, expected] of [["Oslo|Norway", "||Norway"], ["Norway|Oslo", "Norway||"]]) {
+    const source = "City|Country\n---|---\n" + row + "\nParis|France\n";
+    const start = select(stateOf(source), "Oslo");
+    const saved = serializeNote(start.apply(start.tr.deleteSelection()).doc);
+    assert.equal(saved, source.replace(row, expected));
+    const reopened = parseNote(saved);
+    assert.deepEqual(reopened.firstChild.child(1).content.content.map(cell => cell.textContent), row.replace("Oslo", "").split("|"));
+    assert.equal(serializeNote(reopened), saved);
+  }
+});
+
+test("a table rewritten with LF on iPhone keeps its own line endings inside a CRLF note", () => {
+  const source = "Trips\r\n\r\n| City | Country |\n| --- | --- |\n| Oslo | Norway |\r\n\r\nAfter\r\n";
+  const start = place(stateOf(source), "Oslo", 4);
+  const saved = serializeNote(start.apply(start.tr.insertText(" station")).doc);
+  assert.equal(saved, source.replace("Oslo", "Oslo station"));
+  assert.equal(serializeNote(parseNote(saved)), saved);
+});
+
+test("editing a table cell preserves its leading, repeated and trailing line breaks", () => {
+  const source = "A|B\n---|---\n<br><br/>Oslo<br />|Norway\n";
+  const start = place(stateOf(source), "Oslo", 4);
+  const saved = serializeNote(start.apply(start.tr.insertText(" station")).doc);
+  assert.equal(saved, source.replace("Oslo", "Oslo station"));
+  const reopened = parseNote(saved);
+  assert.deepEqual(reopened.firstChild.child(1).firstChild.content.content.map(n => n.type.name),
+    ["hard_break", "hard_break", "text", "hard_break"]);
+  assert.equal(serializeNote(reopened), saved);
+});
+
+test("nested lists have signatures bounded by their content and still detect deep edits", () => {
+  for (const depth of [8, 32]) {
+    const source = Array.from({ length: depth }, (_, i) => "  ".repeat(i) + "- item " + i).join("\n");
+    const start = stateOf(source);
+    const list = start.doc.content.content.find(node => node.type === schema.nodes.bullet_list);
+    assert.ok(list.attrs.sig.length < 50 * source.length, "each descendant contributes only once to the signature");
+    const last = "item " + (depth - 1);
+    const selected = select(start, last);
+    const edited = selected.apply(selected.tr.insertText("changed"));
+    assert.equal(serializeNote(edited.doc), source.replace(last, "changed"));
+    assert.equal(serializeNote(run(edited, undo).doc), source);
+  }
+});
+
 test("a row inserted between the header and the first row keeps the table valid, and undo restores every byte", () => {
   const start = stateOf(note);
   const after = run(start, edit.insertRowAt(tablePos(start), 1));

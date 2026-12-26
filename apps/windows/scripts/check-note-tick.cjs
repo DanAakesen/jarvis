@@ -85,6 +85,7 @@ void app.whenReady().then(async()=>{
            case "note":check(input.path===PATH,"the note path is the note's own");return {path:PATH,content:v.file,sha:"v"+v.rev};
            case "saveNote":
              if(input.sha!=="v"+v.rev)return {conflict:{currentSha:"v"+v.rev,content:v.file,error:"This note changed on another device."}};
+             if(input.destination)PATH=input.destination;
              v.file=input.content;v.rev++;v.saves.push(input.content);return {path:PATH,commit:"c"+v.rev};
            case "createNote":PATH=input.path;v.file=input.content;v.rev++;v.creates.push(input);return {path:PATH,commit:"c"+v.rev};
            case "noteTree":return {directories:[PATH.split("/").slice(0,-1).join("/")]};
@@ -100,8 +101,8 @@ void app.whenReady().then(async()=>{
    }
 
    // The real components, mounted with the real hook.
-   const mount=async(kind,tracked=true,file=original,taskCount=2)=>{
-     PATH=tracked?TRACKED:UNTRACKED;
+   const mount=async(kind,tracked=true,file=original,taskCount=2,path=tracked?TRACKED:UNTRACKED)=>{
+     PATH=path;
      const v=makeVault(tracked,file);install(v);
      const host=document.createElement("div");
      host.style.cssText="width:1000px;height:800px;position:relative";
@@ -424,6 +425,26 @@ void app.whenReady().then(async()=>{
      check(ctx.v.creates[0].content.includes("Hamburg-Altona"),"the copy has the table edit");
      ctx.unmount();
    }
+   // A task changes the saved revision, but the unsaved gym time still determines both the front matter and the move.
+   {
+     const path="Personal/Health/Gym log/2026-03-15-1000-legs.md";
+     const file=["---","type: gym-log","session: legs","date: 2026-03-15","time: 10:00","---","# Gym log: Legs","",
+       "- Session: Legs","- Date: 2026-03-15 10:00","",flights,""].join("\n");
+     const ctx=await mount("page",true,file,1,path);
+     ctx.host.querySelector('button[aria-label="15 hours"]').click();
+     await wait(()=>draft(ctx).includes("15:00"),"the session time is edited");
+     tick(ctx,"Book flights",false);
+     await wait(()=>ctx.v.completes.length===1&&draft(ctx).includes("[x] Book flights"),"the tick reaches the draft");
+     await settled(ctx);
+     check(ctx.l.notes.draft.parts.head.includes("time: 15:00")&&ctx.l.notes.anchor.parts.head.includes("time: 10:00"),"the tick keeps the edited time separate from the saved time");
+     ctx.l.saveNote();
+     await wait(()=>ctx.v.saves.length===1,"the session is saved");
+     await settled(ctx);
+     check(ctx.v.file===file.replaceAll("10:00","15:00").replace("[ ]","[x]")&&PATH===path.replace("1000","1500"),"metadata, body, task and destination agree");
+     await wait(()=>ctx.l.notes.anchor?.id===PATH&&taskBox(ctx,"Book flights",true),"the renamed gym log reopens");
+     check(ctx.host.querySelector('input[aria-label="Performed, time"]').value==="15:00"&&!ctx.l.notes.edits.has(PATH),"the reopened log has the new time and no unsaved changes");
+     ctx.unmount();
+   }
    // Copy and paste go through the editor's own HTML and must write the same Markdown; a table from elsewhere stays one table.
    {
      say("--- copy and paste ---");
@@ -444,12 +465,19 @@ void app.whenReady().then(async()=>{
      const all=ctx=>{ctx.dom.focus();key(ctx,"a",{ctrlKey:true});};
      const source=["## Trip","",rent,"- [x] Book hotel","","One line","wrapped here","","<details><summary>More</summary>","Hidden","</details>","",
        "\x60\x60\x60js","let a = 1;","\x60\x60\x60","","3. third","4. fourth","","See https://example.com/a and [[Hotel]].","",
-       "| Place | City |","| --- | --- |","| Louvre<br>wing | Paris |"].join("\n");
+       "Photo ![[trip.jpg|300]] and ![view](view.png)","","| Place | City |","| --- | --- |","| Louvre<br>wing | Paris |"].join("\n");
      let ctx=await editor(source);all(ctx);
      const copied=clip(ctx,"copy");ctx.unmount();
      ctx=await editor("");all(ctx);
      clip(ctx,"paste",{"text/html":copied.getData("text/html"),"text/plain":copied.getData("text/plain")});
      check(ctx.md()===source,"a whole note copied and pasted writes the same Markdown: "+JSON.stringify(ctx.md()));
+     ctx.unmount();
+     ctx=await editor("");all(ctx);
+     clip(ctx,"paste",{"text/html":'<span data-raw="irrelevant">visible words</span> <span class="jv-inline-raw" data-kind="html" data-raw="hidden"><b>more</b></span>'});
+     const pasted=ctx.md();
+     ctx.unmount();
+     ctx=await editor(pasted);
+     check(pasted==="visible words **more**"&&text(ctx)==="visible words more","external HTML keeps visible text and formatting on reopen: "+JSON.stringify(pasted));
      ctx.unmount();
      const end=(ctx,word)=>{
        const node=cellOf(ctx,word).firstChild;

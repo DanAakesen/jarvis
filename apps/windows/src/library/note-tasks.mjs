@@ -68,7 +68,10 @@ export function rebaseTick({ saved, edited, fresh, savedLine, editedLine }) {
   if (!sameStart || !sameEnd) return null;
   const body = [...mine.slice(0, editedLine), ...after.slice(savedLine, savedLine + added), ...mine.slice(editedLine + 1)].join("\n");
   const anchor = { ...fresh, pinned: saved.pinned };
-  return { anchor, draft: { ...edited, body, parts: anchor.parts, sha: anchor.sha } };
+  // The new revision supplies the saved body, but the draft may have a pending front matter edit (e.g. gym time).
+  const head = edited.parts?.head ?? sp.head;
+  const parts = head === sp.head ? fp : { ...fp, head };
+  return { anchor, draft: { ...edited, body, parts, sha: anchor.sha } };
 }
 
 /** The line of the file that an edited body line stands for, or -1 when the line was edited, so the vault cannot be pointed at it. */
