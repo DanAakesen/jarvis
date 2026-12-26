@@ -21,6 +21,14 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-26 · Keep returned sources with the original result ([#2859](https://github.com/DanAakesen/jarvis/pull/2859))
+
+Attach optional titles and timing to the original owner message and tool attempt. Chat, Voice and History use the recorded outcome even when those details are missing. Keep presentation data out of model context and keep sensitive audit entries redacted.
+
+### 2026-12-26 · Separate active work from assignment ([#2857](https://github.com/DanAakesen/jarvis/pull/2857))
+
+Preserve an open issue’s explicit `status: in progress` during board and plan sync. Worker labels determine assignment independently.
+
 ### 2026-12-26 · Recover interrupted PI checks ([#2855](https://github.com/DanAakesen/jarvis/pull/2855))
 
 Keep the spending limit and conservative pricing intact. When a paid check cannot reserve 16,000 output tokens for the next reply, try 6,000 with the full input cost. If neither fits, defer unchanged ordinary events across restarts. Preserve urgent retries and independent reports for actions already taken. Record budget warnings and exhaustion separately once per month. Prefer feedback on the sources under review.

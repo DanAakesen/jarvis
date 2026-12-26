@@ -6,6 +6,10 @@
 
 [Project priorities](p0.md) guide delivery. Current work includes [Windows vision-first control](https://github.com/DanAakesen/jarvis/pull/2819), [PI migration](https://github.com/DanAakesen/jarvis/issues/2821), [proactive outreach](https://github.com/DanAakesen/jarvis/issues/2182), [Synapse Chat](https://github.com/DanAakesen/jarvis/issues/2822) and [daily tool parity](https://github.com/DanAakesen/jarvis/issues/2661) across Chat and Voice.
 
+**Synapse Chat.** The [backend for sources and timing](https://github.com/DanAakesen/jarvis/pull/2859) merged at b6e010669. On Windows and iPhone, compare a result in Chat or Voice with the same result after reopening History. Missing titles must leave the original outcome visible without repeating the action.
+
+**Factory.** The [board sync](https://github.com/DanAakesen/jarvis/pull/2857) now keeps explicitly active issues in progress on the board and in this plan even when no worker is assigned.
+
 **Windows control.** The [vision backend](https://github.com/DanAakesen/jarvis/pull/2842) merged at 2014f74bb. [Deploy 1287](https://github.com/DanAakesen/jarvis/actions/runs/51965893629) passed readiness. Healthy Azure revision 0001101 served the matching image at 100% traffic. The installed Windows build 9d121c1fb includes Synapse Chat, conversation History and the matching PC host. In Voice, verify that Calculator presses 7 once, then open a blank Notepad document and ask for “hej dan” separately. Check the text appears once and manual input stops automation. The Windows round awaits Dan's feedback.
 
 **Website retirement.** The [compatible backend](https://github.com/DanAakesen/jarvis/pull/2853) merged at 5627b7541. [Deploy 1288](https://github.com/DanAakesen/jarvis/actions/runs/51984808541) passed readiness and the matching image served all traffic on healthy revision 0001102. Keep the website configured until native sign-in, a locked-phone reminder, reopening the same finding on Windows and native wake are verified. Track the remaining client and release work in [the retirement issue](https://github.com/DanAakesen/jarvis/issues/2851).
