@@ -367,6 +367,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       for (const world of [chatWorld, voiceWorld, liveWorld!]) {
         expect(await meals(world)).toEqual([expect.objectContaining({ energy_kcal: 330, protein_grams: 62 })]);
         expect(world.daily.nutrition.reviews).toEqual(['log_estimate', 'confirm_estimate']);
+        expect(world.daily.nutrition.writes).toEqual(['resolveEstimate']);
         expect(executed(world)).toEqual([
           'health_food_review:ok', 'health_food_review:ok',
           'health_query:ok', 'health_nutrition_targets:ok', 'health_query:ok', 'health_nutrition_targets:ok',
