@@ -932,18 +932,36 @@ describe('autonomous durable action receipts', () => {
     expect(sentToDan(t)).toHaveLength(1);
   });
 
-  it.each(['cancel', 'supersede', 'lost replies', 'offline', 'unknown', 'one reply', 'normal'])(
+  it.each(['cancel', 'supersede', 'lost replies', 'offline', 'unknown', 'one reply', 'normal',
+    'during route', 'route retry', 'decision retry', 'decision lost', 'decision unknown'])(
     'checks current authority after write-ahead (%s)', async mode => {
       const receipts = memoryActionReceipts(owner);
       const write = vi.fn();
       const door = await durableDoor(receipts, write);
-      const allowed = mode === 'normal' || mode === 'one reply';
-      const t = setup({ receipts, decide: async ({ run }) => {
+      const allowed = mode === 'normal' || mode === 'one reply' || mode === 'decision retry';
+      const route = createBrainRouteGate({ readInternal: async () => undefined }, ['legacy']);
+      const t = setup({ route, receipts, decide: async ({ run }) => {
         const save = receipts.record.bind(receipts);
         vi.spyOn(receipts, 'record').mockImplementationOnce(async input => {
           const result = await save(input);
           t.advance(5);
-          if (mode === 'supersede') await t.queue.enqueue({ ...failedReminder, summary: 'Superseded' }, t.now());
+          if (mode === 'during route' || mode === 'route retry') {
+            vi.spyOn(route, 'holds').mockImplementationOnce(async () => {
+              await t.queue.cancel(failedReminder.dedupeKey, t.now(), 'cancelled');
+              if (mode === 'route retry') throw new Error('dropped route read');
+              return true;
+            });
+          } else if (mode.startsWith('decision ')) {
+            const authorize = t.queue.authorizeDispatch.bind(t.queue);
+            let attempts = 0;
+            vi.spyOn(t.queue, 'authorizeDispatch').mockImplementation(async input => {
+              const result = await authorize(input);
+              attempts++;
+              if (attempts === 1 && mode === 'decision lost') await t.queue.cancel(failedReminder.dedupeKey, t.now(), 'cancelled');
+              if (attempts === 1 || (mode === 'decision unknown' && attempts <= 3)) throw new Error('decision reply lost');
+              return result;
+            });
+          } else if (mode === 'supersede') await t.queue.enqueue({ ...failedReminder, summary: 'Superseded' }, t.now());
           else if (!allowed && mode !== 'unknown') await t.queue.cancel(failedReminder.dedupeKey, t.now(), 'cancelled');
           const renew = t.queue.renewClaims.bind(t.queue);
           let calls = 0;
@@ -972,20 +990,41 @@ describe('autonomous durable action receipts', () => {
       } finally { await door.close(); }
     });
 
-  it.each([true, false])('only holds possible sources of an unlinked old write (B deferred at write time: %s)', async deferred => {
+  it.each([false, true])('cancellation during the final route read stops a scheduled greeting (lost reply %s)', async lost => {
+    const route = createBrainRouteGate({ readInternal: async () => undefined }, ['legacy']);
+    const t = setup({ start: '2026-11-16T06:00:00Z', route, decide: async () => {
+      vi.spyOn(route, 'holds').mockResolvedValueOnce(true).mockImplementationOnce(async () => {
+        await t.queue.cancel(failedReminder.dedupeKey, t.now(), 'cancelled');
+        if (lost) throw new Error('lost route read');
+        return true;
+      });
+      return { text: JSON.stringify({ message: 'Good morning.' }) };
+    } });
+    await t.enqueue(failedReminder);
+    const claim = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now(), preparing: true });
+    await t.brain.runScheduled(claim!, signal());
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(sentToDan(t)).toHaveLength(0);
+  });
+
+  it.each(['ordinary', 'deferred', 'early digest'])('only holds possible sources of an unlinked old write (B %s)', async mode => {
+    const deferred = mode !== 'ordinary';
+    const digest = mode === 'early digest';
     const at = (offset: number) => new Date(Date.parse('2026-11-16T10:00:00Z') + offset);
     const queue = createMemoryEventQueueStore();
     const proactive = createMemoryProactiveStore(owner);
-    const input = { ...event(905), ...(deferred ? { notBeforeAt: at(-1000) } : {}) };
+    const input = { ...event(905), ...(digest ? { detail: { ...event(905).detail, digest: true } } : {}), ...(deferred ? { notBeforeAt: at(-1000) } : {}) };
     const a = (await queue.enqueue(event(904), at(-120000))).id;
     const b = (await queue.enqueue(input, at(-119000))).id;
     const claims = holdingClaims(queue);
     const possible = (await claims.claim(at(-61000), 10, 360000)).map(row => row.id);
-    expect(new Set(possible)).toEqual(new Set(deferred ? [a] : [a, b]));
+    if (digest) possible.push(...(await claims.claim(at(-61000), 10, 360000, at(0))).map(row => row.id));
+    expect(new Set(possible)).toEqual(new Set(mode === 'deferred' ? [a] : [a, b]));
     await claims.retryLater(possible, at(-500), 'deferred');
     const received = new Map([[a, at(-120000)], [b, at(-119000)]]);
     let clock = at(-60000);
-    const receipts = memoryActionReceipts(owner, () => clock, received, deferred ? new Map([[b, at(-1000)]]) : undefined);
+    const receipts = memoryActionReceipts(owner, () => clock, received, deferred ? new Map([[b, at(-1000)]]) : undefined,
+      digest ? new Set([b]) : undefined);
     const old = receiptFor(88, 89, { tool: 'calendar_update_event', certainty: 'unconfirmed', confirmation: 'Could not verify the rename.' });
     await receipts.record(old);
     await receipts.ready(owner, old.runId);
@@ -1007,7 +1046,7 @@ describe('autonomous durable action receipts', () => {
         if (hours === 25) expect(t.gateway.wakes).toHaveLength(0);
         expect((await queue.enqueue(input, clock)).inserted).toBe(false);
       }
-      expect(write).toHaveBeenCalledTimes(deferred ? 1 : 0);
+      expect(write).toHaveBeenCalledTimes(mode === 'deferred' ? 1 : 0);
       const rows = await queue.explain({ limit: 2 });
       expect(new Set(rows.filter(row => row.outcome === 'legacy effect needs reconciliation').map(row => row.id))).toEqual(new Set(possible));
       expect(rows.every(row => row.processedAt)).toBe(true);

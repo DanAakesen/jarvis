@@ -7,6 +7,7 @@ export const piWorker = new AsyncLocalStorage<{
   token: string;
   signal: AbortSignal;
   current: () => boolean;
+  refresh?: () => Promise<boolean>;
 }>();
 
 export function currentPiWorker() {

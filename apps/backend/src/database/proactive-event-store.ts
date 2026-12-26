@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import sql from 'mssql';
+import { BRAIN_ROUTE_KEY, parseBrainRoute } from '../pi/brain/route.js';
+import { currentPiWorker } from '../proactive/worker-context.js';
 import { databaseReadRequest } from './wake-retry.js';
 import { messageVoteApplySql } from './proactive-message-vote.js';
 import {
@@ -957,6 +959,51 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL
               AND ((claim_id = @lease AND claimed_until IS NOT NULL) OR (@lease IS NULL AND (claimed_until IS NULL OR claimed_until <= @now)));`);
       }
+    },
+
+    async authorizeDispatch({ pin, events, now, run }) {
+      const worker = currentPiWorker();
+      if (!worker || worker.owner.toLowerCase() !== owner) return 'lost';
+      // Commit orders dispatch against cancellation and takeover. A lost reply
+      // authorizes nothing. The caller must repeat the entire decision.
+      const { recordset } = await pool.request()
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('token', sql.UniqueIdentifier, worker.token)
+        .input('routeKey', sql.NVarChar(128), BRAIN_ROUTE_KEY)
+        .input('run', sql.UniqueIdentifier, run?.id ?? null)
+        .input('generation', sql.BigInt, run?.generation ?? null)
+        .input('now', sql.DateTime2, now)
+        .input('claims', sql.NVarChar(sql.MAX), JSON.stringify(events.map(({ id, claimId }) => ({ id, claimId }))))
+        .query<{ stored: string | null; held: number }>(`SET XACT_ABORT ON;
+          BEGIN TRY
+            BEGIN TRANSACTION;
+            DECLARE @stored nvarchar(max), @held int = 0;
+            SELECT @stored = value FROM dbo.settings WITH (HOLDLOCK) WHERE scope = N'global' AND [key] = @routeKey;
+            IF (@run IS NULL OR EXISTS (
+                SELECT 1 FROM dbo.proactive_runs WITH (HOLDLOCK)
+                WHERE owner_object_id = @owner AND id = @run AND status = N'running'
+                  AND claim_generation = @generation AND lease_until > @now))
+              AND NOT EXISTS (
+                SELECT 1 FROM OPENJSON(@claims) WITH (id uniqueidentifier, claimId uniqueidentifier) c
+                WHERE NOT EXISTS (
+                  SELECT 1 FROM dbo.proactive_events e WITH (HOLDLOCK)
+                  WHERE e.owner_object_id = @owner AND e.id = c.id AND e.claim_id = c.claimId
+                    AND (e.processed_at IS NOT NULL OR e.claimed_until > @now)))
+              AND EXISTS (SELECT 1 FROM dbo.pi_worker WITH (HOLDLOCK)
+                WHERE owner_object_id = @owner AND token = @token AND lease_until > SYSUTCDATETIME())
+              SET @held = 1;
+            COMMIT TRANSACTION;
+            SELECT @stored AS stored, @held AS held;
+          END TRY
+          BEGIN CATCH
+            IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+            THROW;
+          END CATCH;`);
+      const result = recordset[0];
+      if (!result) throw new Error('Missing dispatch decision');
+      const route = parseBrainRoute(result.stored ?? undefined);
+      if (route?.route !== pin.route || route.epoch !== pin.epoch) return 'route_changed';
+      return result.held === 1 ? 'held' : 'lost';
     },
 
     async renewClaims(now, leaseMs, held) {

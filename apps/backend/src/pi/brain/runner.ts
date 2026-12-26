@@ -1,4 +1,4 @@
-import { piWorker } from '../../proactive/worker-context.js';
+import { currentPiWorker, piWorker } from '../../proactive/worker-context.js';
 import { BriefingEvidence } from '../../home/briefing-evidence.js';
 import { jobQueue } from './job.js';
 import { isWatchChange, picturePath, type WatchPicture } from '../watch/picture.js';
@@ -407,8 +407,14 @@ export function createBrain(options: BrainOptions) {
 
   /** A claim that ran out belongs to a later worker, which does that work itself. */
   let serverRoute: () => Promise<boolean> = async () => false;
-  function pinEffects(pin: BrainRoutePin, signal: AbortSignal) {
-    const onRoute = holding(() => route.holds(pin), signal);
+  let serverDispatch: (events: readonly QueuedEvent[]) => Promise<boolean> = async () => false;
+  function pinEffects(pin: BrainRoutePin, signal: AbortSignal, claim?: SweepClaim) {
+    let moved = false;
+    const sameRoute = async () => {
+      if (!moved && !await route.holds(pin)) moved = true;
+      return !moved;
+    };
+    const onRoute = holding(sameRoute, signal);
     serverRoute = onRoute;
     const claims = queue;
     const settle = claims.settle;
@@ -419,16 +425,28 @@ export function createBrain(options: BrainOptions) {
       if (!leases) await claims.retryLater(rows.map(row => row.id), now(), 'deferred');
       wake(now());
     };
-    return onRoute;
+    const dispatch = (events: readonly QueuedEvent[], hold?: RunHold) => holding(async () => {
+      const worker = currentPiWorker();
+      if (worker?.refresh && !await worker.refresh()) return false;
+      // Renewal is preparation only. A cancellation may commit even during the route read.
+      if (hold && claim && !await hold.beat().catch(() => proactive.runs.ownsRun(claim.run.id, claim.generation, now()))) return false;
+      await claims.renew(now(), LEASE_MS);
+      if (!claims.held(events, now()) || !await sameRoute()) return false;
+      const decision = await claims.authorizeDispatch({
+        pin, events, now: now(),
+        ...(claim ? { run: { id: claim.run.id, generation: claim.generation,
+          held: () => proactive.runs.ownsRun(claim.run.id, claim.generation, now()) } } : {}),
+      });
+      if (decision === 'route_changed') moved = true;
+      currentPiWorker();
+      return decision === 'held' && !moved && claims.held(events, now()) &&
+        (!hold || hold.until() - CLAIM_MARGIN_MS > now().getTime());
+    }, signal);
+    serverDispatch = events => dispatch(events)();
+    return { onRoute, dispatch };
   }
   const stillHeld = async (events: readonly QueuedEvent[]) => {
-    const claims = queue;
-    if (!await serverRoute()) return false;
-    const renew = holding(async () => {
-      await claims.renew(now(), LEASE_MS);
-      return claims.held(events, now());
-    }, AbortSignal.timeout(diagnosticReadMs));
-    const held = await renew() && await serverRoute() && claims.held(events, now());
+    const held = await serverDispatch(events);
     if (!held) log('warn', { reason: 'claim_lost', events: events.length });
     return held;
   };
@@ -1296,7 +1314,6 @@ export function createBrain(options: BrainOptions) {
   }
 
   async function runTick(signal: AbortSignal): Promise<RanTick> {
-    const claims = queue;
     const current = now();
     const reflectionReady = reflectionDue(current);
     if (reflectionReady) reflectionRetryAfter = current.getTime() + MIN_WAKE_GAP_MS;
@@ -1314,7 +1331,7 @@ export function createBrain(options: BrainOptions) {
       return result('route_blocked');
     }
     const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
-    const onRoute = pinEffects(pin, signal);
+    const { onRoute, dispatch } = pinEffects(pin, signal);
     if (reviewDueAt <= now().getTime()) {
       if (!await onRoute()) return result('route_blocked');
       await reviewInbox(signal);
@@ -1497,13 +1514,10 @@ export function createBrain(options: BrainOptions) {
         : { snoozedIdentities: reserveSnoozed })
       : null;
     // From here the wake answers to its claims: one that lost them before the model starts gives everything back.
-    const lease = holding(async () => {
-      await claims.renew(now(), LEASE_MS);
-      return claims.held(survivors, now());
-    }, signal);
+    const lease = dispatch(survivors);
     let interrupted = false;
     const holdsLease = async () => {
-      const current = await lease() && await onRoute() && claims.held(survivors, now());
+      const current = await lease();
       if (!current) interrupted = true;
       return current;
     };
@@ -1670,7 +1684,6 @@ export function createBrain(options: BrainOptions) {
   }
 
   async function runScheduledOnce(claim: SweepClaim, signal: AbortSignal, hold: RunHold): Promise<ScheduledRunResult> {
-    const claims = queue;
     const state = await options.piStore.readBrainSwitch(options.owner, signal);
     if (!state.enabled) { await finishWithoutWake(claim, 'skipped', 'background_off'); return; }
     const settings = await options.proactive.settings.read();
@@ -1688,7 +1701,7 @@ export function createBrain(options: BrainOptions) {
       return RELEASED_RUN_REASON;
     };
     if (!pin) return releaseUntouched();
-    const onRoute = pinEffects(pin, signal);
+    const { onRoute, dispatch } = pinEffects(pin, signal, claim);
     const slot = await slots.status();
     // A preparing successor may already own the final unused turn. The locked reservation
     // returns that turn and repeats all admission checks at the current time and price.
@@ -1727,16 +1740,10 @@ export function createBrain(options: BrainOptions) {
     const morningCheckIn = isMorningSlotKey(claim.run.slot);
     const folded = sweep ? await claimSweepDigest(current, settings, screened, pin.route === 'direct') : [];
     // Each effect also renews this look's run and claims; once either is gone, this one starts nothing more.
-    const provable = () => hold.until() - CLAIM_MARGIN_MS > now().getTime() && claims.held(folded, now());
-    const lease = holding(async () => {
-      // A lost heartbeat can be checked independently by generation. Still renew every folded event.
-      if (!await hold.beat().catch(() => proactive.runs.ownsRun(claim.run.id, claim.generation, now()))) return false;
-      await claims.renew(now(), LEASE_MS);
-      return claims.held(folded, now());
-    }, signal);
+    const lease = dispatch(folded, hold);
     let interrupted = false;
     const holdsLease = async () => {
-      const current = await lease() && await onRoute() && provable();
+      const current = await lease();
       if (!current) interrupted = true;
       return current;
     };
@@ -2020,7 +2027,9 @@ export function createBrain(options: BrainOptions) {
     const revoked = new AbortController();
     const owned = AbortSignal.any([signal, revoked.signal]);
     let expiry: ReturnType<typeof setTimeout>;
+    let renewedAt = at;
     const arm = (start: Date) => {
+      renewedAt = start;
       clearTimeout(expiry);
       const remaining = start.getTime() + RUN_LEASE_MS - CLAIM_MARGIN_MS - now().getTime();
       if (remaining <= 0) revoked.abort();
@@ -2030,15 +2039,17 @@ export function createBrain(options: BrainOptions) {
       }
     };
     arm(at);
+    const renew = async () => {
+      if (owned.aborted) return false;
+      const start = now();
+      if (!await runs.renewWorker(token, start)) { revoked.abort(); return false; }
+      if (!owned.aborted && start >= renewedAt) arm(start);
+      return !owned.aborted;
+    };
     try {
-      return await keeping(async () => {
-        if (owned.aborted) return false;
-        const start = now();
-        if (!await runs.renewWorker(token, start)) { revoked.abort(); return false; }
-        if (!owned.aborted) arm(start);
-        return !owned.aborted;
-      }, () => piWorker.run({
+      return await keeping(renew, () => piWorker.run({
         owner: options.owner, token, signal: owned,
+        refresh: async () => now().getTime() - renewedAt.getTime() < RUN_LEASE_MS / 2 || renew(),
         current: () => runs.ownsWorker?.(token, now()) ?? true,
       }, work, owned));
     } finally {

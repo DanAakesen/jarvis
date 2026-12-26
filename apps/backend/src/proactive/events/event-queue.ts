@@ -303,6 +303,13 @@ export interface EventBatchReserveResult {
 
 /** The queue is a table read by the existing ticker. State is derived from columns, never an enum. */
 export interface EventQueueStore extends PriorityQueueStore {
+  /** Final dispatch decision. SQL reads the route, worker, optional run and every claim under one lock boundary. */
+  authorizeDispatch(input: {
+    pin: import('../../pi/brain/route.js').BrainRoutePin;
+    events: readonly QueuedEvent[];
+    now: Date;
+    run?: { id: string; generation: number; held: () => Promise<boolean> };
+  }): Promise<'held' | 'lost' | 'route_changed'>;
   readonly supportsSituationOutbox: boolean;
   reconcileSituationOutbox(at: Date, signal: AbortSignal): Promise<{
     readonly changed: boolean;
@@ -744,6 +751,13 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       } as const;
       batches.push(reservation);
       batchIds.set(batchId, reservation);
+    },
+    async authorizeDispatch({ events, now, run }) {
+      if (run && !await run.held()) return 'lost';
+      return events.every(({ id, claimId }) => {
+        const row = rows.get(id);
+        return claimId && row?.claimId === claimId && (row.processedAt !== null || (row.claimedUntil && row.claimedUntil > now));
+      }) ? 'held' : 'lost';
     },
     async renewClaims(now, leaseMs, held) {
       const renewed = new Map<string, Date | null>();

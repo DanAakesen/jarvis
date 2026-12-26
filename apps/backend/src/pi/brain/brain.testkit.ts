@@ -51,7 +51,8 @@ export interface MemoryActionReceipts extends PiActionReceiptStore {
 }
 
 export function memoryActionReceipts(owner: string, clock: () => Date = () => new Date(),
-  received?: ReadonlyMap<string, Date>, notBefore?: ReadonlyMap<string, Date>): MemoryActionReceipts {
+  received?: ReadonlyMap<string, Date>, notBefore?: ReadonlyMap<string, Date>,
+  digests?: ReadonlySet<string>): MemoryActionReceipts {
   interface Row extends PiActionReceipt {
     ready: Date | null; created: number; createdAt: Date; updated: Date; messageId: string | null; leaseOwner: string | null; leaseUntil: Date | null;
     attempts: number; retryAfter: Date | null; abandoned: boolean;
@@ -73,7 +74,7 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
     const recent = clock().getTime() - 20 * 60 * 60_000;
     const candidates = (row: Row) => [...wanted].filter(id => id.length === 36 && (row.eventRef
       ? lower(row.eventRef) === id : (!received || (received.has(id) && received.get(id)! <= row.createdAt))
-        && (!notBefore?.has(id) || notBefore.get(id)! <= row.createdAt)));
+        && (!notBefore?.has(id) || notBefore.get(id)! <= row.createdAt || digests?.has(id))));
     const kind = (row: Row): EarlierPiAction['match'] => {
       const linked = row.runId === lower(check.runId) || row.sources?.some(source => wanted.has(lower(source))) === true;
       // Without event timestamps in this twin, simulate a retained source for an unlinked old receipt.

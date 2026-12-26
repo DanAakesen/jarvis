@@ -202,7 +202,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   };
   // Neither run rows nor the worker lease of a synthetic look belong in production.
   const proactive = { ...options.proactive, spend, runs: { ...createMemoryProactiveStore(options.owner).runs,
-    async finish() { return true; }, async heartbeat() { return true; }, async beginWake() { return true; } } };
+    async finish() { return true; }, async ownsRun() { return true; }, async heartbeat() { return true; }, async beginWake() { return true; } } };
 
   let screening: ScreenResult | undefined;
   const service = createPriorityService({

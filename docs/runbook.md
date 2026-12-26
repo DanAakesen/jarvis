@@ -104,11 +104,12 @@ WHERE certainty <> 'failed' AND (message_id IS NULL OR certainty = 'unconfirmed'
   SELECT 1 FROM dbo.proactive_events e WHERE e.owner_object_id = r.owner_object_id
     AND e.processed_at IS NULL AND (e.id = r.source_event_id
       OR (r.source_event_id IS NULL AND e.received_at <= r.created_at
-        AND (e.not_before_at IS NULL OR e.not_before_at <= r.created_at)))))
+        AND (e.not_before_at IS NULL OR e.not_before_at <= r.created_at
+          OR JSON_VALUE(CASE WHEN ISJSON(e.detail_json) = 1 THEN e.detail_json ELSE N'{}' END, '$.digest') = N'true')))))
 GROUP BY certainty, IIF(message_id IS NULL, 0, 1);
 ```
 
-3. Match all retained work, including deferred zero-attempt rows, against prior confirmed, reported and unconfirmed effects. Check the original system for each unresolved effect, including delivered receipts, missing source IDs and interrupted work with no receipt. A delivered message proves only delivery. Preserve the existing report outbox and history. If the effect happened, reconcile only that work as complete. If absence is proved, authorize a single corrected retry tied to that source. If unsure, keep the work isolated and visible for reconciliation. Never clear a lease or classify ambiguity as failure to force replay. Any repair of stored production data is a separate authorized operation.
+3. Match all retained work, including deferred zero-attempt rows, against prior confirmed, reported and unconfirmed effects. A scheduled sweep can take a digest before its deadline. Include digests received before or at the receipt time even if their deadline is later. For ordinary events a future eligibility time still excludes an unlinked receipt. Check the original system for each unresolved effect, including delivered receipts, missing source IDs and interrupted work with no receipt. A delivered message proves only delivery. Preserve the existing report outbox and history. If the effect happened, reconcile only that work as complete. If absence is proved, authorize a single corrected retry tied to that source. If unsure, keep the work isolated and visible for reconciliation. Never clear a lease or classify ambiguity as failure to force replay. Any repair of stored production data is a separate authorized operation.
 4. Only after verifying cessation, apply the new image with PI disabled, verify the migration ledger through 0168 and run the counts again. Verify the 0164 check is enabled and trusted, and no PI worker is live. Confirm the role of any previous route setting before enabling the one compatible PI worker. Preserve every existing model, instruction, agent resource, conversation and receipt. Confirm the worker actually runs legacy first. Check for overdue scheduled work and verify the next due briefing instead of manually replaying a time slot.
 
 ```sql
