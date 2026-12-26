@@ -18,6 +18,8 @@
 
 **[Live 1.2 costs](https://github.com/DanAakesen/jarvis/issues/2749).** The [backend](https://github.com/DanAakesen/jarvis/pull/2836) estimates call cost from provider seconds. In the [client preview](https://github.com/DanAakesen/jarvis/pull/2832), compare the estimate with posted Azure charges for the same month and billing scope. Never add the two. Check that missing charges stay unknown on both devices.
 
+**[iCloud Calendar](https://github.com/DanAakesen/jarvis/issues/2583).** The [backend](https://github.com/DanAakesen/jarvis/pull/2833) supports editing one occurrence, this and future occurrences or the whole series. Verify rollout and retirement of older writers before testing the clients. Check the saved dates after reopening on both devices. A lost response must preserve the draft and avoid duplicate events. Only simulated CalDAV has been tested.
+
 **Health.** [Windows Health and Home](https://github.com/DanAakesen/jarvis/pull/2795) and [the integrated TestFlight 332 changes](https://github.com/DanAakesen/jarvis/pull/2816) are on main. Check the same training day on both devices. A strength workout counts once, muscle entries only update frequency and a run counts separately. Check a Cardio entry without a title. [Goal refresh](https://github.com/DanAakesen/jarvis/pull/2830) is live. Verify a goal saved on one device appears on the other without a manual refresh. [Windows and TestFlight 333 acceptance](https://github.com/DanAakesen/jarvis/issues/2824) remains open.
 
 **Factory** ([#2688](https://github.com/DanAakesen/jarvis/issues/2688)). Compare the same item in Factory, Chat and Voice after refresh. A partial read must not leave Merge available for an old revision. Verify that the selected task and the board agree.

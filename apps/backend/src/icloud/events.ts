@@ -1,33 +1,14 @@
 import ICAL from 'ical.js';
-import { calendarLocalTime, localDateTimeUtc } from '../calendar-time.js';
+import { calendarLocalTime } from '../calendar-time.js';
 import { attachVerifiedCalendarIdentity } from '../core/native-results.js';
 import type { Appointment } from '../google/calendar-edit-routes.js';
 import { eventKey, strongTag, unavailable, type CalDav, type Collection } from './caldav.js';
 import { CalendarError } from './credentials.js';
+import { eventBlocks, instant, patchBlock, unsafeEdit, writeTime, zoneOf, type Time } from './ics.js';
+import { recurringSeries } from './series.js';
 
-type Time = InstanceType<typeof ICAL.Time>;
 type Event = InstanceType<typeof ICAL.Event>;
 type Resource = { file: string; text: string; etag: string | undefined };
-
-function zoneOf(event: Event, field: string, value: Time, fallback: string) {
-  if (value.zone === ICAL.Timezone.utcTimezone) return 'UTC';
-  const zone = event.component.getFirstProperty(field)?.getParameter('tzid');
-  return typeof zone === 'string' ? zone : fallback;
-}
-
-function instant(value: Time, zone: string, disambiguation?: 'earlier') {
-  if (value.zone === ICAL.Timezone.utcTimezone) return value.toJSDate();
-  const local = value.toString() + (value.isDate ? 'T00:00:00' : '');
-  try {
-    const date = localDateTimeUtc(local, zone, disambiguation ? { disambiguation } : undefined);
-    if (!date) throw unavailable();
-    return date;
-  } catch (error) {
-    // ICAL resolves VTIMEZONE against this resource only, including non-IANA names.
-    if (error instanceof RangeError && value.zone.component && value.zone.tzid === zone) return value.toJSDate();
-    throw error;
-  }
-}
 
 function parse(text: string) {
   const root = new ICAL.Component(ICAL.parse(text));
@@ -42,16 +23,19 @@ function parse(text: string) {
 }
 
 export function readEvents(resource: Resource, calendar: Collection, timeZone: string,
-  window?: { from: Date; to: Date; query?: string | undefined }, occurrence?: string, personal?: Pick<CalDav, 'matches'>) {
+  window?: { from: Date; to: Date; query?: string | undefined }, occurrence?: string, personal?: Pick<CalDav, 'matches'>,
+  seriesCapable = false) {
   const { master, blocked } = parse(resource.text);
   const etag = strongTag.test(resource.etag ?? '') ? resource.etag : undefined;
   const events: Record<string, unknown>[] = [];
-  const seriesZone = zoneOf(master, 'dtstart', master.startDate, timeZone);
+  const seriesZone = zoneOf(master.component, 'dtstart', master.startDate, timeZone);
+  const series = seriesCapable && master.isRecurring() && !calendar.readOnly && etag ? recurringSeries(resource.text) : undefined;
+  const readOnly = calendar.readOnly || !etag || (blocked && !series);
   function add(item: Event, startDate: Time, endDate: Time, original?: Time) {
     if (item.component.getFirstPropertyValue('status') === 'CANCELLED') return;
-    const zone = zoneOf(item, 'dtstart', startDate, timeZone);
+    const zone = zoneOf(item.component, 'dtstart', startDate, timeZone);
     const start = instant(startDate, zone, 'earlier');
-    const endZone = zoneOf(item, 'dtend', endDate, zone);
+    const endZone = zoneOf(item.component, 'dtend', endDate, zone);
     const end = instant(endDate, endZone, 'earlier');
     const allDay = startDate.isDate;
     const malformed = allDay !== endDate.isDate || end < start || !Number.isFinite(+start) || !Number.isFinite(+end) ||
@@ -96,14 +80,16 @@ export function readEvents(resource: Resource, calendar: Collection, timeZone: s
       attachVerifiedCalendarIdentity(personalEvent, {
         calendarId: calendar.id,
         eventId: eventKey(calendar.id, resource.file, original?.toICALString()),
-        readOnly: calendar.readOnly || blocked || !etag,
+        readOnly,
       });
       events.push(personalEvent);
       return;
     }
     const id = eventKey(calendar.id, resource.file, original?.toICALString());
     events.push({
-      id, source: 'icloud', calendarId: calendar.id, readOnly: calendar.readOnly || blocked || !etag,
+      id, source: 'icloud', calendarId: calendar.id, readOnly,
+      // Recurring deletion stays with Apple Calendar.
+      ...(series ? { editScopes: original ? ['this', 'following', 'series'] : ['series'], canDelete: false } : {}),
       subject: item.summary || '(No title)', allDay, etag,
       start: allDay ? startDate.toString() : start.toISOString(),
       end: allDay ? endDate.toString() : end.toISOString(),
@@ -113,8 +99,10 @@ export function readEvents(resource: Resource, calendar: Collection, timeZone: s
       ...(original ? { recurringEventId: eventKey(calendar.id, resource.file), originalStartTime } : {}),
       ...(!window ? {
         ...(item.description ? { description: item.description } : {}),
-        ...(!original && master.isRecurring() ? { recurrence: master.component.getAllProperties()
-          .filter((p) => ['rrule', 'exdate', 'rdate', 'exrule'].includes(p.name)).map((p) => p.toICALString()) } : {}),
+        // An editable series keeps its removed dates server-side, so only the rule goes to the editor.
+        ...(!original && master.isRecurring() ? { recurrence: series ? [`RRULE:${series.rule}`] : master.component
+          .getAllProperties().filter((p) => ['rrule', 'exdate', 'rdate', 'exrule'].includes(p.name))
+          .map((p) => p.toICALString()) } : {}),
         timeZone: zone,
       } : {}),
     });
@@ -160,56 +148,10 @@ export function checkWritable(text: string) {
   return { ...data, text };
 }
 
-function writeTime(input: string, allDay: boolean, zone: string, previous?: Time) {
-  if (allDay) return ICAL.Time.fromDateString(input);
-  const date = new Date(input);
-  if (!Number.isFinite(date.getTime()) || date.getUTCMilliseconds()) throw new CalendarError(400, 'Use whole seconds in iCloud.');
-  if (zone === 'UTC') return ICAL.Time.fromJSDate(date, true);
-  let local: string;
-  try {
-    local = new Intl.DateTimeFormat('sv-SE', {
-      timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
-    }).format(date).replace(' ', 'T');
-  } catch (error) {
-    if (error instanceof RangeError && previous?.zone.component && previous.zone.tzid === zone) {
-      const value = ICAL.Time.fromJSDate(date, true).convertToZone(previous.zone);
-      if (value.toJSDate().getTime() === date.getTime()) return value;
-    }
-    throw new CalendarError(400, 'Cannot preserve this event’s time zone.');
-  }
-  if (localDateTimeUtc(local, zone)?.getTime() !== date.getTime() ||
-      localDateTimeUtc(local, zone, { disambiguation: 'earlier' })?.getTime() !== date.getTime() ||
-      localDateTimeUtc(local, zone, { disambiguation: 'later' })?.getTime() !== date.getTime()) {
-    throw new CalendarError(400, 'Choose an unambiguous local time.');
-  }
-  return ICAL.Time.fromDateTimeString(local);
-}
-
-// Re-emitting a full VCALENDAR through ICAL changes escaping, parameters and folding.
-// Only splice complete logical lines inside the one validated, childless VEVENT.
 function patchEvent(original: string, changes: Map<string, string>) {
-  const refuse = () => new CalendarError(400, 'Cannot safely preserve this iCloud event’s properties.');
-  const begin = /(?<=\n)BEGIN:VEVENT\r?\n/giu;
-  const end = /(?<=\n)END:VEVENT(?=\r?\n)/giu;
-  const first = begin.exec(original);
-  const last = end.exec(original);
-  if (!first || !last || first.index >= last.index || begin.test(original) || end.test(original)) throw refuse();
-  const offset = first.index + first[0].length;
-  const eol = first[0].endsWith('\r\n') ? '\r\n' : '\n';
-  const lines = original.slice(offset, last.index).split(/(?<=\n)(?![ \t])/u);
-  const seen = new Set<string>();
-  const body = lines.map((line) => {
-    if (!line) return '';
-    const key = /^([a-z0-9-]+)[:;]/iu.exec(line)?.[1]?.toLowerCase();
-    if (!key || key === 'begin' || key === 'end') throw refuse();
-    if (!changes.has(key)) return line;
-    if (seen.has(key) && key !== 'x-apple-structured-location') throw refuse();
-    seen.add(key);
-    const replacement = changes.get(key)!;
-    return replacement ? replacement + eol : '';
-  });
-  for (const [key, line] of changes) if (!seen.has(key) && line) body.push(line + eol);
-  return original.slice(0, offset) + body.join('') + original.slice(last.index);
+  const [block, ...rest] = eventBlocks(original);
+  if (!block || rest.length) throw unsafeEdit();
+  return original.slice(0, block.start) + patchBlock(block.text, changes) + original.slice(block.end);
 }
 
 export function serialize(input: Appointment, uid: string, now: Date, timeZone: string, existing?: ReturnType<typeof checkWritable>) {
@@ -230,7 +172,7 @@ export function serialize(input: Appointment, uid: string, now: Date, timeZone: 
   for (const key of ['dtstart', 'dtend']) {
     const current = part.getFirstProperty(key);
     const old = current?.getFirstValue() ?? (existing && key === 'dtend' ? event.endDate : undefined);
-    const zone = old instanceof ICAL.Time && !old.isDate ? zoneOf(event, key, old, timeZone) : 'UTC';
+    const zone = old instanceof ICAL.Time && !old.isDate ? zoneOf(event.component, key, old, timeZone) : 'UTC';
     const requested = key === 'dtstart' ? input.start : input.end;
     if (old instanceof ICAL.Time && old.isDate === input.allDay &&
       (old.isDate ? old.toString() === requested : instant(old, zone, 'earlier').getTime() === Date.parse(requested))) continue;

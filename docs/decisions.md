@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-26 · Recover interrupted iCloud series edits ([#2833](https://github.com/DanAakesen/jarvis/pull/2833))
+
+Use the original occurrence and strong revision to protect edits. Coordinate ordinary edits and splits through shared SQL claims for the original and replacement resources. Preserve interrupted splits for identical retries. Verify both CalDAV resources before reporting completion. Do not automatically delete a replacement or change PI write permissions.
+
+Use a lower-case hexadecimal digest of the calendar ID in the settings key. Check that the worker still holds the claim before a provider write. When a replacement is missing after an interrupted split, allow the owner to keep the unchanged original only when the durable reservation proves dispatch never began. Verify the recovery token, exact request, original revision and absence of the replacement. Record the owner's choice so a paused retry cannot reopen that split. If dispatch may have begun, a missing copy cannot rule out a late write. Keep the reservation and reconcile a matching copy instead. This operation releases the reservation without writing to Apple.
+
 ### 2026-12-26 · Separate Live 1.2 estimates from posted charges ([#2836](https://github.com/DanAakesen/jarvis/pull/2836))
 
 Estimate call costs at read time from provider-reported seconds and dated list prices. Keep the active estimate and standby comparison outside the usage ledger. Show the billing owner the posted Azure total separately for the matching scope and calendar period. That total cannot establish a single call’s price. Preserve missing and partial data.
