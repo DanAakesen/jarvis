@@ -156,6 +156,8 @@ struct JarvisHealthArea: View {
     @State private var goals = JarvisHealthGoals.load()
     @State private var sharedSleep: JarvisSharedSleepGoal?
     @State private var refreshVersion = 0
+    @State private var loadedVersion = 0
+    @State private var pendingRefresh = false
     @State private var pendingMeal: JarvisManualMeal?
     @State private var mealSheetPresented = false
     /// A quick action from Home (#2523) waiting for this page; cleared once acted on or when the page is left.
@@ -264,7 +266,15 @@ struct JarvisHealthArea: View {
         .onDisappear { if quickAction == .scanMeal { quickAction = nil } }
         .environment(\.locale, language.locale)
         .task(id: "\(periodPreset.rawValue)-\(refreshVersion)") {
-            await loadDashboard(force: refreshVersion > 0)
+            let version = refreshVersion
+            await loadDashboard(force: version != loadedVersion)
+            if !Task.isCancelled, version == refreshVersion { loadedVersion = version }
+        }
+        // A commit can arrive halfway through a dashboard load. Check once after the last such event.
+        .task(id: pendingRefresh && !isLoading && !isRefreshingFromPull) {
+            guard pendingRefresh, !isLoading, !isRefreshingFromPull, !Task.isCancelled else { return }
+            pendingRefresh = false
+            refreshVersion += 1
         }
         // Waits for a load in flight, which may have read some values before the upload.
         .task(id: "\(energyRevision)-\(isLoading)") {
@@ -357,8 +367,8 @@ struct JarvisHealthArea: View {
             guard observeRefreshEvents, let client else { return }
             do {
                 for try await _ in client.refreshEvents() {
-                    guard !Task.isCancelled, !isLoading, !isRefreshingFromPull else { continue }
-                    refreshVersion += 1
+                    guard !Task.isCancelled else { return }
+                    pendingRefresh = true
                 }
             } catch is CancellationError {
             } catch {

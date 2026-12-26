@@ -29,6 +29,9 @@ public struct JarvisCalendarRecurrenceDraft: Equatable, Sendable, Codable {
     private var intervalEdited = false
     public private(set) var endEdited = false
 
+    // Older restored drafts can contain an interval edit rebased against an empty occurrence rule.
+    var implicitRemoval: Bool { choice == .never && wasEdited && !frequencyEdited }
+
     public var unitName: String {
         switch choice {
         case .daily: "day"
@@ -140,6 +143,16 @@ public struct JarvisCalendarRecurrenceDraft: Equatable, Sendable, Codable {
         count = min(999, max(1, value))
         endEdited = true
         wasEdited = true
+    }
+
+    /// Once the write succeeds only changes made during that write are still local.
+    /// In particular, keeping a newer interval must not also keep an already-saved end.
+    mutating func keepChanges(after sent: Self) {
+        frequencyEdited = frequencyEdited && choice != sent.choice
+        intervalEdited = intervalEdited && interval != sent.interval
+        weekdaysEdited = weekdaysEdited && (weekdays != sent.weekdays || hasCustomWeekdayClauses != sent.hasCustomWeekdayClauses)
+        endEdited = endEdited && (end != sent.end || until != sent.until || count != sent.count)
+        wasEdited = frequencyEdited || intervalEdited || weekdaysEdited || endEdited
     }
 
     /// Rebase an edited draft on the provider's latest rule while retaining only fields the owner changed.

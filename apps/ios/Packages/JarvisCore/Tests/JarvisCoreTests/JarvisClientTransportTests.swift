@@ -633,6 +633,7 @@ final class JarvisClientTransportTests: XCTestCase {
             "id": "e1", "subject": "Planning", "start": "2026-12-07T09:00:00.000Z", "end": "2026-12-07T10:00:00.000Z",
             "allDay": false, "etag": "\"1\"", "calendarId": "team#group@example.invalid", "readOnly": true,
             "transparency": "free", "reminders": ["useDefault": false, "minutes": [10, 1440]], "noteId": "note-1",
+            "canDelete": false,
         ]
         let transport = FakeHTTPTransport([
             .response(jsonResponse(status: 200, body: [
@@ -645,6 +646,8 @@ final class JarvisClientTransportTests: XCTestCase {
             .response(jsonResponse(status: 200, body: ["id": "series-2"])),
             .response(jsonResponse(status: 400, body: ["error": "This series has guests."])),
             .response(HTTPResponse(statusCode: 204)),
+            .response(jsonResponse(status: 503, body: ["error": "Only partly changed.", "code": "series_partly_changed"])),
+            .response(jsonResponse(status: 503, body: ["error": "iCloud Calendar is unavailable."])),
         ])
         let source = JarvisBackendCalendarSource(client: try makeClient(transport: transport))
         let list = try await source.calendars()
@@ -662,6 +665,7 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(entry.transparency, "free")
         XCTAssertEqual(entry.reminders, JarvisCalendarReminders(useDefault: false, minutes: [10, 1440]))
         XCTAssertEqual(entry.noteId, "note-1")
+        XCTAssertEqual(CalendarEventDraft(entry).canDelete, false)
 
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
@@ -679,6 +683,25 @@ final class JarvisClientTransportTests: XCTestCase {
         }
         try await source.delete(id: "e1", version: "\"1\"", calendarId: "team#group@example.invalid")
 
+        // A partly saved series change carries the server's sentence; any other 503 stays an outage.
+        func saveSeries() async throws {
+            _ = try await source.save(
+                id: "e1", title: "Planning", start: entry.start, end: entry.end, allDay: false, calendar: calendar,
+                version: "\"1\"", location: nil, description: nil, recurrence: nil, following: true
+            )
+        }
+        do {
+            try await saveSeries()
+            XCTFail("Expected the partial change")
+        } catch {
+            XCTAssertEqual(error as? JarvisCalendarSourceError, .partlyChanged("Only partly changed."))
+        }
+        do {
+            try await saveSeries()
+            XCTFail("Expected the outage")
+        } catch {
+            XCTAssertEqual(error as? JarvisClientError, .serviceUnavailable)
+        }
         let requests = await transport.recordedRequests()
         let query = try XCTUnwrap(URLComponents(url: requests[1].url, resolvingAgainstBaseURL: false)?.percentEncodedQuery)
         XCTAssertTrue(query.contains("calendarIds=primary,team%23group@example.invalid,a%2Bb@example.invalid"))
@@ -694,6 +717,407 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertTrue(following.contains("scope=following"))
         let plain = try XCTUnwrap(URLComponents(url: requests[4].url, resolvingAgainstBaseURL: false)?.percentEncodedQuery)
         XCTAssertFalse(plain.contains("scope"))
+    }
+
+    @MainActor
+    func testICloudSplitSurvivesPartialConflictAndMissingOldOccurrenceUntilVerified() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = JarvisDraftStore(directory: directory, account: "a")
+        let calendarId = "icloud:aaaaaaaaaaaaaaaa"
+        let occurrence = "icloud_aaaaaaaaaaaaaaaa_20260406T170000_swim"
+        let series = "icloud_aaaaaaaaaaaaaaaa__swim"
+        func event(_ id: String) -> HTTPResponse {
+            var value: [String: Any] = [
+                "id": id, "calendarId": calendarId, "etag": "\"v1\"", "subject": "Swim", "canDelete": false,
+                "start": "2026-04-06T15:00:00Z", "end": "2026-04-06T16:00:00Z", "allDay": false,
+            ]
+            if id == series { value["recurrence"] = ["RRULE:FREQ=WEEKLY;COUNT=5"] }
+            else { value["recurringEventId"] = series }
+            return jsonResponse(status: 200, body: ["event": value, "timeZone": "Europe/Copenhagen"])
+        }
+        let transport = FakeHTTPTransport([
+            .response(event(occurrence)), .response(event(series)),
+            .response(jsonResponse(status: 503, body: ["error": "Check the series.", "code": "series_partly_changed"])),
+            .response(HTTPResponse(statusCode: 409)), .response(HTTPResponse(statusCode: 404)),
+            .response(HTTPResponse(statusCode: 404)), .response(HTTPResponse(statusCode: 204)),
+        ])
+        let source = JarvisBackendCalendarSource(client: try makeClient(transport: transport))
+        let start = Date(timeIntervalSince1970: 1_775_487_600)
+        let draft = CalendarEventDraft(JarvisTodayCalendarEntry(
+            id: occurrence, title: "Swim", start: start, end: start.addingTimeInterval(3600),
+            recurringEventId: series, etag: "\"v1\"", calendarId: calendarId
+        ))
+        func open() -> JarvisCalendarEditSession {
+            JarvisCalendarEditSession(draft: draft, source: source, calendar: Calendar(identifier: .gregorian),
+                                      readOnly: false, calendarName: nil, drafts: store, onSaved: {}, onDeleted: { _ in })
+        }
+        let session = open()
+        await session.load()
+        await session.choose(.following)
+        session.update { $0.title = "Swim club" }
+        let first = await session.save()
+        XCTAssertFalse(first)
+        XCTAssertEqual(session.failure, "Check the series.")
+        let retry = await session.save()
+        XCTAssertFalse(retry)
+        XCTAssertFalse(session.deletedOnServer)
+        XCTAssertTrue(session.draftStored)
+        XCTAssertTrue(session.canSave)
+        let reopened = open()
+        await reopened.load()
+        XCTAssertEqual(reopened.scope, .following)
+        XCTAssertEqual(reopened.active.title, "Swim club")
+        XCTAssertFalse(reopened.deletedOnServer)
+        XCTAssertTrue(reopened.canSave)
+        let confirmed = await reopened.finish(confirmed: true)
+        XCTAssertTrue(confirmed)
+        XCTAssertTrue(reopened.isSplit)
+        XCTAssertTrue(store.all(.event).isEmpty)
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.method), [.get, .get, .patch, .patch, .get, .get, .patch])
+        for request in requests {
+            XCTAssertEqual(request.headers["X-Jarvis-iCloud-Series"], "1")
+            guard request.method == .patch else { continue }
+            XCTAssertEqual(request.headers["If-Match"], "\"v1\"")
+            XCTAssertEqual(request.url.path, "/api/calendar/events/\(occurrence)")
+            let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(request.body)) as? [String: Any])
+            XCTAssertEqual(body["subject"] as? String, "Swim club")
+            XCTAssertEqual(body["scope"] as? String, "following")
+        }
+    }
+
+    @MainActor
+    func testICloudRereadKeepsWindowsTitleAndLocalTypingWithTheSameRevision() async throws {
+        let calendarId = "icloud:aaaaaaaaaaaaaaaa"
+        let id = "icloud_aaaaaaaaaaaaaaaa_20260406T170000_swim"
+        func event(_ title: String, _ tag: String, _ place: String) -> HTTPResponse {
+            jsonResponse(status: 200, body: ["timeZone": "Europe/Copenhagen", "event": [
+                "id": id, "calendarId": calendarId, "recurringEventId": "icloud_aaaaaaaaaaaaaaaa__swim",
+                "subject": title, "etag": tag, "location": place, "start": "2026-04-06T15:00:00Z",
+                "end": "2026-04-06T16:00:00Z", "allDay": false, "canDelete": false,
+            ] as [String: Any]])
+        }
+        let transport = FakeHTTPTransport([.response(event("Swim", "\"v1\"", "Hall")), .response(HTTPResponse(statusCode: 204))])
+        let source = JarvisBackendCalendarSource(client: try makeClient(transport: transport))
+        let start = Date(timeIntervalSince1970: 1_775_487_600)
+        let session = JarvisCalendarEditSession(
+            draft: CalendarEventDraft(JarvisTodayCalendarEntry(
+                id: id, title: "Swim", start: start, end: start.addingTimeInterval(3600), calendarId: calendarId
+            )), source: source, calendar: Calendar(identifier: .gregorian), readOnly: false,
+            calendarName: nil, onSaved: {}, onDeleted: { _ in }
+        )
+        await session.load()
+        session.update { $0.title = "iPhone title" }
+        let reread = event("Windows title", "\"v3\"", "Hall")
+        await transport.append([
+            .duringRead { @MainActor in
+                session.update { $0.location = "Pool" }
+                return reread
+            },
+            .response(HTTPResponse(statusCode: 204)), .response(event("Windows title", "\"v4\"", "Pool")),
+        ])
+        let finished = await session.finish(confirmed: true)
+        XCTAssertTrue(finished)
+        XCTAssertEqual(session.active.title, "Windows title")
+        XCTAssertEqual(session.active.location, "Pool")
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.method), [.get, .patch, .get, .patch, .get])
+        let sent = try XCTUnwrap(requests.last(where: { $0.method == .patch }))
+        XCTAssertEqual(sent.headers["If-Match"], "\"v3\"")
+        let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(sent.body)) as? [String: Any])
+        XCTAssertEqual(body["subject"] as? String, "Windows title")
+        XCTAssertEqual(body["location"] as? String, "Pool")
+    }
+
+    @MainActor
+    func testKeepOriginalUsesOnlyTheOfferedSplitAndRetainsDraft() async throws {
+        let calendarId = "icloud:aaaaaaaaaaaaaaaa"
+        let occurrence = "icloud_aaaaaaaaaaaaaaaa_20260406T170000_swim"
+        let series = "icloud_aaaaaaaaaaaaaaaa__swim"
+        let token = String(repeating: "a1", count: 16)
+        func event(_ id: String) -> HTTPResponse {
+            var value: [String: Any] = [
+                "id": id, "calendarId": calendarId, "etag": "\"v1\"", "subject": "Swim", "canDelete": false,
+                "start": "2026-04-06T15:00:00Z", "end": "2026-04-06T16:00:00Z", "allDay": false,
+            ]
+            if id == series { value["recurrence"] = ["RRULE:FREQ=WEEKLY;COUNT=5"] }
+            else { value["recurringEventId"] = series }
+            return jsonResponse(status: 200, body: ["event": value, "timeZone": "Europe/Copenhagen"])
+        }
+        for scenario in ["keep", "edit", "restart", "stale", "permission", "account", "legacy", "badReply"] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let store = JarvisDraftStore(directory: directory, account: "a")
+            let tokens = FakeTokenStore(token: "session.one")
+            let transport = FakeHTTPTransport([
+                .response(event(occurrence)), .response(event(series)),
+                .response(jsonResponse(status: 503, body: ["code": "series_partly_changed", "error": "Check the series.",
+                    "keepOriginalToken": scenario == "legacy" ? "invalid" : token])),
+            ])
+            let source = JarvisBackendCalendarSource(client: try makeClient(transport: transport, tokenStore: tokens))
+            let start = Date(timeIntervalSince1970: 1_775_487_600)
+            func open() -> JarvisCalendarEditSession {
+                JarvisCalendarEditSession(draft: CalendarEventDraft(JarvisTodayCalendarEntry(
+                    id: occurrence, title: "Swim", start: start, end: start.addingTimeInterval(3600),
+                    recurringEventId: series, calendarId: calendarId
+                )), source: source, calendar: Calendar(identifier: .gregorian), readOnly: false,
+                calendarName: nil, drafts: store, onSaved: {}, onDeleted: { _ in })
+            }
+            var session = open()
+            await session.load()
+            await session.choose(.following)
+            session.update { $0.title = "Club"; $0.location = "Pool" }
+            let saved = await session.finish(confirmed: true)
+            XCTAssertFalse(saved)
+            XCTAssertEqual(session.canKeepOriginal, scenario != "legacy")
+            let before = await transport.recordedRequests()
+            XCTAssertEqual(before.map(\.method), [.get, .get, .patch])
+            let persisted = try XCTUnwrap(store.read(.event, key: occurrence))
+            XCTAssertFalse(String(decoding: persisted.payload, as: UTF8.self).contains(token))
+            switch scenario {
+            case "edit": session.update { $0.title = "New" }
+            case "account": try await tokens.write("session.two")
+            case "restart":
+                await transport.append([.response(event(occurrence))])
+                session = open()
+                await session.load()
+            case "legacy": XCTAssertEqual(session.failure, "Check the series.")
+            case "permission": await transport.append([.response(HTTPResponse(statusCode: 403))])
+            case "stale": await transport.append([.response(HTTPResponse(statusCode: 409))])
+            case "badReply": await transport.append([.response(HTTPResponse(statusCode: 204))])
+            default:
+                await transport.append([.response(jsonResponse(status: 200, body: ["resolution": "original_kept"])),
+                                        .response(event(occurrence))])
+            }
+            await session.keepOriginal()
+            await session.keepOriginal()
+            XCTAssertFalse(session.canKeepOriginal)
+            XCTAssertFalse(session.isSplit)
+            XCTAssertTrue(session.draftStored)
+            XCTAssertEqual(session.scope, .following)
+            XCTAssertEqual(session.active.title, scenario == "edit" ? "New" : "Club")
+            XCTAssertEqual(session.active.location, "Pool")
+            XCTAssertEqual(session.recoveryNotice?.contains("not applied") == true, scenario == "keep")
+            let requests = await transport.recordedRequests()
+            let posts = requests.filter { $0.method == .post }
+            XCTAssertEqual(posts.count, ["keep", "stale", "permission", "badReply"].contains(scenario) ? 1 : 0)
+            if let post = posts.first {
+                XCTAssertEqual(post.url.path, "/api/calendar/events/\(occurrence)/keep-original")
+                XCTAssertEqual(post.headers["If-Match"], "\"v1\"")
+                XCTAssertEqual(post.headers["X-Jarvis-iCloud-Series"], "1")
+                XCTAssertEqual(post.headers["X-Jarvis-Recovery"], token)
+                XCTAssertEqual(post.body, before.last?.body)
+            }
+            if scenario == "keep" { XCTAssertEqual(requests.map(\.method), [.get, .get, .patch, .post, .get]) }
+            session.discardDraft()
+        }
+    }
+
+    @MainActor
+    func testReadOnlyICloudFollowingDraftSurvivesTwoRestartsUntilSavedOrDiscarded() async throws {
+        let calendarId = "icloud:aaaaaaaaaaaaaaaa"
+        let master = "icloud_aaaaaaaaaaaaaaaa__swim"
+        let occurrence = "icloud_aaaaaaaaaaaaaaaa_20260406T170000_swim"
+        func read(_ id: String) -> HTTPResponse {
+            var value: [String: Any] = [
+                "id": id, "calendarId": calendarId, "etag": "\"v1\"", "subject": "Weekly", "location": "Hall",
+                "start": "2026-04-06T15:00:00Z", "end": "2026-04-06T16:00:00Z", "allDay": false,
+            ]
+            if id == master { value["recurrence"] = ["RRULE:FREQ=WEEKLY;COUNT=8"] }
+            else { value["recurringEventId"] = master }
+            return jsonResponse(status: 200, body: ["event": value, "timeZone": "Europe/Copenhagen"])
+        }
+        for discard in [false, true] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let transport = FakeHTTPTransport([
+                .response(read(occurrence)), .response(read(master)), .response(HTTPResponse(statusCode: 403)),
+                .response(read(occurrence)), .response(read(occurrence)), .response(read(occurrence)),
+                .response(HTTPResponse(statusCode: 204))
+            ])
+            let source = JarvisBackendCalendarSource(client: try makeClient(transport: transport))
+            let start = Date(timeIntervalSince1970: 1_775_487_600)
+            func store() -> JarvisDraftStore { JarvisDraftStore(directory: directory, account: "a") }
+            func open(readOnly: Bool) async -> JarvisCalendarEditSession {
+                let session = JarvisCalendarEditSession(draft: CalendarEventDraft(JarvisTodayCalendarEntry(
+                    id: occurrence, title: "Weekly", start: start, end: start.addingTimeInterval(3600),
+                    recurringEventId: master, calendarId: calendarId
+                )), source: source, calendar: Calendar(identifier: .gregorian), readOnly: readOnly,
+                calendarName: nil, drafts: store(), onSaved: {}, onDeleted: { _ in })
+                await session.load()
+                return session
+            }
+            var session = await open(readOnly: false)
+            await session.choose(.following)
+            session.update { $0.title = "Pending title"; $0.location = "Pool" }
+            let denied = await session.finish(confirmed: true)
+            XCTAssertFalse(denied)
+            for _ in 0..<2 {
+                session = await open(readOnly: true)
+                XCTAssertFalse(session.canSave)
+                XCTAssertEqual(session.scope, .following)
+                XCTAssertEqual(session.active.title, "Pending title")
+                XCTAssertEqual(session.active.location, "Pool")
+                XCTAssertTrue(session.keepDraft())
+                XCTAssertTrue(session.persistDraft())
+                XCTAssertNotNil(store().read(.event, key: occurrence))
+            }
+            if discard {
+                session.discardDraft()
+                XCTAssertTrue(session.persistDraft())
+            } else {
+                session = await open(readOnly: false)
+                XCTAssertEqual(session.scope, .following)
+                let saved = await session.finish(confirmed: true)
+                XCTAssertTrue(saved)
+            }
+            XCTAssertNil(store().read(.event, key: occurrence))
+            let requests = await transport.recordedRequests().filter { $0.method == .patch }
+            XCTAssertEqual(requests.count, discard ? 1 : 2)
+            let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(requests.last?.body)) as? [String: Any])
+            XCTAssertEqual(body["subject"] as? String, "Pending title")
+            XCTAssertEqual(body["location"] as? String, "Pool")
+            XCTAssertEqual(body["scope"] as? String, "following")
+        }
+    }
+
+    @MainActor
+    func testICloudFollowingIntervalConflictUsesMatchingMasterOnRetryAndRestore() async throws {
+        let calendarId = "icloud:aaaaaaaaaaaaaaaa"
+        let master = "icloud_aaaaaaaaaaaaaaaa__swim"
+        let occurrence = "icloud_aaaaaaaaaaaaaaaa_20260406T170000_swim"
+        func event(_ id: String, _ revision: String, _ end: String) -> HTTPResponse {
+            var value: [String: Any] = [
+                "id": id, "calendarId": calendarId, "etag": revision, "subject": "Swim", "canDelete": false,
+                "start": "2026-04-06T15:00:00Z", "end": "2026-04-06T16:00:00Z", "allDay": false,
+            ]
+            if id == master { value["recurrence"] = ["RRULE:FREQ=WEEKLY;" + end] }
+            else { value["recurringEventId"] = master }
+            return jsonResponse(status: 200, body: ["event": value, "timeZone": "Europe/Copenhagen"])
+        }
+        for end in ["COUNT=8", "UNTIL=20260511T145959Z", "COUNT=9"] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let store = JarvisDraftStore(directory: directory, account: "a")
+            let transport = FakeHTTPTransport([
+                .response(event(occurrence, "\"v1\"", "COUNT=5")), .response(event(master, "\"v1\"", "COUNT=5")),
+                .response(HTTPResponse(statusCode: 409)), .response(event(occurrence, "\"v2\"", end)),
+                .response(event(master, end == "COUNT=9" ? "\"v3\"" : "\"v2\"", end)),
+            ])
+            let source = JarvisBackendCalendarSource(client: try makeClient(transport: transport))
+            let start = Date(timeIntervalSince1970: 1_775_487_600)
+            func open() -> JarvisCalendarEditSession {
+                JarvisCalendarEditSession(draft: CalendarEventDraft(JarvisTodayCalendarEntry(
+                    id: occurrence, title: "Swim", start: start, end: start.addingTimeInterval(3600),
+                    recurringEventId: master, calendarId: calendarId
+                )), source: source, calendar: Calendar(identifier: .gregorian), readOnly: false,
+                calendarName: nil, drafts: store, onSaved: {}, onDeleted: { _ in })
+            }
+            var session = open()
+            await session.load()
+            await session.choose(.following)
+            session.updateRepeat { rule, _, _ in rule.setInterval(2) }
+            let saved = await session.save()
+            XCTAssertFalse(saved)
+            if end == "COUNT=9" {
+                XCTAssertNil(session.conflict)
+                XCTAssertNotNil(session.failure)
+                XCTAssertTrue(session.draftStored)
+                XCTAssertEqual(session.active.version, "\"v1\"")
+                XCTAssertEqual(session.repeatRule.interval, 2)
+                await transport.append([
+                    .response(HTTPResponse(statusCode: 409)), .response(event(occurrence, "\"v2\"", end)),
+                    .response(event(master, "\"v2\"", end)),
+                ])
+                let retry = await session.save()
+                XCTAssertFalse(retry)
+            }
+            XCTAssertNotNil(session.conflict)
+            if end.hasPrefix("UNTIL") {
+                await transport.append([.response(event(occurrence, "\"v2\"", end)), .response(event(master, "\"v2\"", end))])
+                session = open()
+                await session.load()
+                XCTAssertNotNil(session.conflict)
+            }
+            session.keepMyChanges()
+            XCTAssertEqual(session.repeatRule.choice, .weekly)
+            await transport.append([.response(HTTPResponse(statusCode: 204))])
+            let retry = await session.finish(confirmed: true)
+            XCTAssertTrue(retry)
+            let requests = await transport.recordedRequests()
+            let sent = try XCTUnwrap(requests.last(where: { $0.method == .patch }))
+            XCTAssertEqual(sent.headers["If-Match"], "\"v2\"")
+            XCTAssertEqual(sent.url.path, "/api/calendar/events/\(occurrence)")
+            let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(sent.body)) as? [String: Any])
+            XCTAssertEqual(body["scope"] as? String, "following")
+            XCTAssertEqual(body["recurrence"] as? [String], ["RRULE:FREQ=WEEKLY;INTERVAL=2;" + end])
+        }
+    }
+
+    @MainActor
+    func testICloudPendingIntervalNeverRestoresAnOlderSeriesEnd() async throws {
+        let calendarId = "icloud:aaaaaaaaaaaaaaaa"
+        let master = "icloud_aaaaaaaaaaaaaaaa__swim"
+        let occurrence = "icloud_aaaaaaaaaaaaaaaa_20260406T170000_swim"
+        let original = "COUNT=5"
+        for (end, sentCount) in [(original, nil), ("COUNT=8", nil), ("UNTIL=20260420T145959Z", nil), ("COUNT=8", 6)] {
+            func event(_ id: String, _ revision: String, _ rule: String, _ location: String) -> HTTPResponse {
+                var item: [String: Any] = [
+                    "id": id, "calendarId": calendarId, "etag": revision, "location": location, "subject": "Swim",
+                    "start": "2026-04-06T15:00:00Z", "end": "2026-04-06T16:00:00Z", "allDay": false, "canDelete": false,
+                ]
+                if id == master { item["recurrence"] = ["RRULE:FREQ=WEEKLY;" + rule] }
+                else { item["recurringEventId"] = master }
+                return jsonResponse(status: 200, body: ["timeZone": "Europe/Copenhagen", "event": item])
+            }
+            let transport = FakeHTTPTransport([
+                .response(event(occurrence, "\"v1\"", original, "Hall")),
+                .response(event(master, "\"v1\"", original, "Hall")), .response(HTTPResponse(statusCode: 204)),
+            ])
+            let source = JarvisBackendCalendarSource(client: try makeClient(transport: transport))
+            let start = Date(timeIntervalSince1970: 1_775_487_600)
+            let session = JarvisCalendarEditSession(
+                draft: CalendarEventDraft(JarvisTodayCalendarEntry(
+                    id: occurrence, title: "Swim", start: start, end: start.addingTimeInterval(3600),
+                    recurringEventId: master, calendarId: calendarId
+                )), source: source, calendar: Calendar(identifier: .gregorian), readOnly: false,
+                calendarName: nil, onSaved: {}, onDeleted: { _ in }
+            )
+            await session.load()
+            await session.choose(.all)
+            session.update { $0.location = "Pool" }
+            if let sentCount { session.updateRepeat { rule, _, _ in rule.setCount(sentCount) } }
+            let latest = event(master, "\"v3\"", end, "Pool")
+            await transport.append([
+                .duringRead { @MainActor in
+                    session.updateRepeat { rule, _, _ in rule.setInterval(2) }
+                    return latest
+                },
+                .response(HTTPResponse(statusCode: 204)), .response(event(master, "\"v4\"", "INTERVAL=2;" + end, "Pool")),
+            ])
+            let first = await session.finish(confirmed: true)
+            XCTAssertEqual(first, end == original, end)
+            if end != original {
+                XCTAssertEqual(session.conflict?.version, "\"v3\"", end)
+                XCTAssertEqual(session.repeatRule.interval, 2)
+                let blocked = await session.save()
+                XCTAssertFalse(blocked)
+                let prior = await transport.recordedRequests()
+                XCTAssertEqual(prior.filter { $0.method == .patch }.count, 1)
+                session.keepMyChanges()
+                let saved = await session.finish(confirmed: true)
+                XCTAssertTrue(saved)
+            }
+            let requests = await transport.recordedRequests()
+            let edits = requests.filter { $0.method == .patch }
+            XCTAssertEqual(edits.count, 2)
+            let sent = try XCTUnwrap(edits.last)
+            XCTAssertEqual(sent.headers["If-Match"], "\"v3\"")
+            let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(sent.body)) as? [String: Any])
+            XCTAssertEqual(body["recurrence"] as? [String], ["RRULE:FREQ=WEEKLY;INTERVAL=2;" + end])
+            XCTAssertFalse(session.hasUnsavedChanges)
+        }
     }
 
     @MainActor
@@ -2048,6 +2472,7 @@ final class JarvisClientTransportTests: XCTestCase {
 private actor FakeHTTPTransport: HTTPTransport {
     enum Stub: Sendable {
         case response(HTTPResponse)
+        case duringRead(@MainActor @Sendable () -> HTTPResponse)
         case failure(HTTPTransportFailure)
         case suspend
     }
@@ -2061,6 +2486,8 @@ private actor FakeHTTPTransport: HTTPTransport {
         self.stubs = stubs
     }
 
+    func append(_ more: [Stub]) { stubs.append(contentsOf: more) }
+
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
         requests.append(request)
         hasStarted = true
@@ -2068,6 +2495,8 @@ private actor FakeHTTPTransport: HTTPTransport {
         startWaiters.removeAll()
         guard !stubs.isEmpty else { return HTTPResponse(statusCode: 200, body: Data("[]".utf8)) }
         switch stubs.removeFirst() {
+        case .duringRead(let read):
+            return await read()
         case .response(let response):
             return response
         case .failure(let failure):

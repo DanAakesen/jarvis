@@ -24,12 +24,15 @@ public struct JarvisTodayCalendarEntry: Codable, Equatable, Identifiable, Sendab
     /// The work calendar mirror (#2443): true when the event is or will be on the work calendar, false when it is
     /// kept off or shows as free, nil when the mirror is not set up or the event can never be mirrored.
     public let workMirror: Bool?
+    /// False when the provider lets this event be edited but not deleted here.
+    public let canDelete: Bool?
 
     public init(id: String, title: String, start: Date, end: Date, location: String? = nil,
                 description: String? = nil, recurrence: [String]? = nil, recurringEventId: String? = nil,
                 timeZone: String? = nil, allDay: Bool? = nil, etag: String? = nil,
                 calendarId: String? = nil, readOnly: Bool? = nil, transparency: String? = nil,
-                reminders: JarvisCalendarReminders? = nil, noteId: String? = nil, workMirror: Bool? = nil) {
+                reminders: JarvisCalendarReminders? = nil, noteId: String? = nil, workMirror: Bool? = nil,
+                canDelete: Bool? = nil) {
         self.id = id
         self.title = title
         self.start = start
@@ -47,6 +50,7 @@ public struct JarvisTodayCalendarEntry: Codable, Equatable, Identifiable, Sendab
         self.reminders = reminders
         self.noteId = noteId
         self.workMirror = workMirror
+        self.canDelete = canDelete
     }
 }
 

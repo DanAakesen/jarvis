@@ -1,5 +1,10 @@
 import Foundation
 
+// Only the live editor holds this closure. The token stays out of error text and stored drafts.
+struct CalendarRecoveryOffer: Error, Sendable {
+    let keepOriginal: @Sendable () async throws -> Void
+}
+
 public enum JarvisCalendarSourceError: Error, Equatable, Sendable {
     case conflict
     case failed
@@ -9,6 +14,8 @@ public enum JarvisCalendarSourceError: Error, Equatable, Sendable {
     case notFound
     /// The backend refused the change and said why (a series with guests, or a later moved occurrence).
     case refused(String)
+    /// Only part of a repeating change was saved; the server's sentence says how to finish it.
+    case partlyChanged(String)
     /// The event is not where the owner saw it, so a move that was worked out from that place is not sent.
     case changed
 }
@@ -37,6 +44,7 @@ public enum JarvisCalendarNoteLink: Equatable, Sendable {
 public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
     /// The most calendars one read may name.
     public static let maximumCalendarIds = 20
+    private static let seriesHeaders = ["X-Jarvis-iCloud-Series": "1"]
     private let client: JarvisClient
 
     public init(client: JarvisClient) {
@@ -90,7 +98,7 @@ public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
         let response: HTTPResponse
         do {
             response = try await client.performAuthenticatedRequest(
-                method: .get, path: ["calendar", "events"], queryItems: items, idempotent: true
+                method: .get, path: ["calendar", "events"], queryItems: items, headers: Self.seriesHeaders, idempotent: true
             )
         } catch let error as JarvisClientError {
             if error == .networkFailure || error == .timedOut { throw JarvisTodayDataError.offline }
@@ -114,7 +122,8 @@ public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
         do {
             response = try await client.performAuthenticatedRequest(
                 method: .get, path: ["calendar", "events", id],
-                queryItems: Self.calendarQuery(calendarId), idempotent: true
+                queryItems: Self.calendarQuery(calendarId), headers: Self.seriesHeaders, idempotent: true,
+                additionalSuccessStatuses: [404]
             )
         } catch let error as JarvisClientError {
             if error == .networkFailure || error == .timedOut { throw JarvisTodayDataError.offline }
@@ -170,6 +179,7 @@ public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
         let reminders: JarvisCalendarReminders?
         let noteId: String?
         let workMirror: Bool?
+        let canDelete: Bool?
 
         func entry(timeZone: String?) -> JarvisTodayCalendarEntry? {
             let range: (Date, Date)?
@@ -199,7 +209,8 @@ public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
                 transparency: transparency,
                 reminders: reminders,
                 noteId: noteId,
-                workMirror: workMirror
+                workMirror: workMirror,
+                canDelete: canDelete
             )
         }
 
@@ -289,17 +300,37 @@ extension JarvisBackendCalendarSource {
                             calendarId: calendarId?.isEmpty == false ? calendarId : nil,
                             reminders: reminders, transparency: transparency, noteLink: noteLink,
                             workMirror: workMirror, scope: following && version != nil ? "following" : nil)
+        var headers = version.map { ["If-Match": $0] } ?? [:]
+        if calendarId?.hasPrefix("icloud:") == true { headers.merge(Self.seriesHeaders) { _, value in value } }
         let response: HTTPResponse
         do {
-            response = try await client.performAuthenticatedRequest(
-                method: version == nil ? .post : .patch,
-                path: version == nil ? ["calendar", "events"] : ["calendar", "events", id],
-                headers: version.map { ["If-Match": $0] } ?? [:], body: try JSONEncoder().encode(fields),
-                idempotent: false,
-                // A create that meets its own id again (409) is a retry of one that already landed; the session reads
-                // the event back instead of sending a second one.
-                additionalSuccessStatuses: version == nil ? [400, 404, 409] : [400, 404, 409, 412]
-            )
+            let prefix = "icloud_" + String((calendarId ?? "").dropFirst(7)) + "_"
+            if calendarId?.hasPrefix("icloud:") == true, following, version != nil,
+               id.hasPrefix(prefix), !id.dropFirst(prefix.count).hasPrefix("_") {
+                let (reply, followUp) = try await client.conditionalPatch(
+                    path: ["calendar", "events", id], headers: headers, body: try JSONEncoder().encode(fields),
+                    additionalSuccessStatuses: [400, 404, 409, 412, 503])
+                response = reply
+                struct Offer: Decodable { let code, keepOriginalToken: String }
+                if reply.statusCode == 503, let offer = try? JSONDecoder().decode(Offer.self, from: reply.body),
+                   offer.code == "series_partly_changed", offer.keepOriginalToken.utf8.count == 32,
+                   offer.keepOriginalToken.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil {
+                    throw CalendarRecoveryOffer {
+                        let result = try await followUp("keep-original", ["X-Jarvis-Recovery": offer.keepOriginalToken])
+                        struct Resolution: Decodable { let resolution: String }
+                        guard result.statusCode == 200,
+                              try JSONDecoder().decode(Resolution.self, from: result.body).resolution == "original_kept"
+                        else { throw JarvisCalendarSourceError.failed }
+                    }
+                }
+            } else {
+                response = try await client.performAuthenticatedRequest(
+                    method: version == nil ? .post : .patch,
+                    path: version == nil ? ["calendar", "events"] : ["calendar", "events", id],
+                    headers: headers, body: try JSONEncoder().encode(fields), idempotent: false,
+                    additionalSuccessStatuses: version == nil ? [400, 404, 409] : [400, 404, 409, 412, 503]
+                )
+            }
         } catch JarvisClientError.notOwner {
             throw JarvisCalendarSourceError.readOnly
         }
@@ -383,6 +414,13 @@ extension JarvisBackendCalendarSource {
                 throw JarvisCalendarSourceError.refused(String(reason.prefix(300)))
             }
             throw JarvisCalendarSourceError.failed
+        case 503:
+            struct Partial: Decodable { let error: String; let code: String }
+            if let partial = try? JSONDecoder().decode(Partial.self, from: response.body),
+               partial.code == "series_partly_changed" {
+                throw JarvisCalendarSourceError.partlyChanged(String(partial.error.prefix(300)))
+            }
+            throw JarvisClientError.serviceUnavailable
         default: throw JarvisCalendarSourceError.failed
         }
     }
