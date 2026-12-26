@@ -10,7 +10,7 @@
 | **P1** | Keep [proactive outreach](https://github.com/DanAakesen/jarvis/issues/2182) useful, timely and traceable to its source. |
 | **P2** | Polish and everything else. |
 
-**Windows control.** The [vision backend](https://github.com/DanAakesen/jarvis/pull/2842) merged at 2014f74bb. Check [Deploy 1287](https://github.com/DanAakesen/jarvis/actions/runs/51965893629) before device acceptance. The installed Windows build 9d121c1fb includes Synapse Chat, conversation History and the matching PC host. In Voice, verify that Calculator presses 7 once, then open a blank Notepad document and ask for “hej dan” separately. Check the text appears once and manual input stops automation. The Windows round awaits Dan's feedback.
+**Windows control.** The [vision backend](https://github.com/DanAakesen/jarvis/pull/2842) merged at 2014f74bb. [Deploy 1287](https://github.com/DanAakesen/jarvis/actions/runs/51965893629) passed readiness. Healthy Azure revision 0001101 served the matching image at 100% traffic. The installed Windows build 9d121c1fb includes Synapse Chat, conversation History and the matching PC host. In Voice, verify that Calculator presses 7 once, then open a blank Notepad document and ask for “hej dan” separately. Check the text appears once and manual input stops automation. The Windows round awaits Dan's feedback.
 
 **PI migration.** [Phase 1](https://github.com/DanAakesen/jarvis/pull/2818) stages direct Foundry inference. Only the existing worker runs in production. Before switching, prove that a stale worker cannot act, retries preserve the morning briefing, all workers drain and model settings work across clients. After the approved switch, disable the old worker and retain it for rollback until Dan agrees to removal.
 
