@@ -60,6 +60,15 @@ export interface DeliveredPiActionReceipt {
 }
 
 /**
+ * What a receipt repeats: the same job, or else the same exact operation. Another booking can fail in the same words,
+ * so wording never makes two actions one.
+ */
+export function deliveredActionKey(action: { readonly tool: string; readonly jobKey?: string; readonly operationKey?: string }): string {
+  const identity = action.jobKey ?? action.operationKey;
+  return identity ? `${action.tool}\n${identity}` : action.tool;
+}
+
+/**
  * A receipt is written ahead of the external write (`record`, certainty `unconfirmed`) and then settled (`settle`) or removed
  * (`discard`) when the write is known to have changed or not changed anything. A crash in between leaves the `unconfirmed` row, which
  * is delivered honestly as an action that may have happened.
@@ -87,6 +96,7 @@ export interface PiActionReceiptStore {
    */
   earlierAttempt?(owner: string, operationKey: string, sources: readonly string[], except: readonly string[],
     check?: Omit<PiActionCheck, 'except'> & { readonly tool: string; readonly runId: string }): Promise<EarlierPiAction | undefined>;
+  /** The newest delivered receipt of each recent action of these tools, keyed by `deliveredActionKey`. */
   latestDelivered?(owner: string, tools: readonly string[]): Promise<ReadonlyMap<string, DeliveredPiActionReceipt>>;
   hasRecentSucceeded?(owner: string, since: Date): Promise<boolean>;
   wasTaskAdded?(jobKey: string, digest?: string): Promise<boolean>;
@@ -94,7 +104,12 @@ export interface PiActionReceiptStore {
 
 interface ActionRow {
   id: string; run_id: string; tool: string; certainty: PiActionCertainty; confirmation: string; delivery_attempts: number;
+  job_key?: string | null; operation_key?: string | null;
 }
+
+const identityOf = (row: Pick<ActionRow, 'job_key' | 'operation_key'>) => ({
+  ...(row.job_key ? { jobKey: row.job_key } : {}), ...(row.operation_key ? { operationKey: row.operation_key } : {}),
+});
 
 const certainties: readonly PiActionCertainty[] = ['confirmed', 'reported', 'unconfirmed', 'failed'];
 const validUuid = (value: string): boolean =>
@@ -271,17 +286,21 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
         request.input(`tool${index}`, sql.VarChar(128), tool);
         return `@tool${index}`;
       });
-      const result = await request.query<Pick<ActionRow, 'tool' | 'certainty' | 'confirmation'> & { created_at: Date | string }>(`WITH latest AS (
-        SELECT tool, certainty, confirmation, created_at,
-          ROW_NUMBER() OVER (PARTITION BY tool ORDER BY created_at DESC, id DESC) AS rn
+      // Only recent rows matter to the 24-hour merge, so the per-action list stays bounded.
+      const result = await request.query<Pick<ActionRow, 'tool' | 'certainty' | 'confirmation' | 'job_key' | 'operation_key'> &
+        { created_at: Date | string }>(`WITH latest AS (
+        SELECT tool, job_key, operation_key, certainty, confirmation, created_at,
+          ROW_NUMBER() OVER (PARTITION BY tool, COALESCE(job_key, operation_key) ORDER BY created_at DESC, id DESC) AS rn
         FROM dbo.pi_action_receipts
         WHERE owner_object_id = @owner AND message_id IS NOT NULL AND tool IN (${placeholders.join(', ')})
+          AND created_at > DATEADD(hour, -48, SYSUTCDATETIME())
       )
-      SELECT tool, certainty, confirmation, created_at FROM latest WHERE rn = 1;`);
+      SELECT tool, job_key, operation_key, certainty, confirmation, created_at FROM latest WHERE rn = 1;`);
       const out = new Map<string, DeliveredPiActionReceipt>();
       for (const row of result.recordset ?? []) {
         const createdAt = row.created_at instanceof Date ? row.created_at : new Date(row.created_at);
-        out.set(row.tool, { certainty: row.certainty, confirmation: row.confirmation, createdAt });
+        out.set(deliveredActionKey({ tool: row.tool, ...identityOf(row) }),
+          { certainty: row.certainty, confirmation: row.confirmation, createdAt });
       }
       return out;
     },
@@ -344,7 +363,7 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
             UPDATE dbo.pi_action_receipts SET lease_owner = @claim, lease_until = @lease
             WHERE owner_object_id = @owner AND run_id = @run AND message_id IS NULL AND abandoned_at IS NULL
               AND (lease_until IS NULL OR lease_until <= @now);
-            SELECT CONVERT(varchar(36), id) AS id, run_id, tool, certainty, confirmation, delivery_attempts
+            SELECT CONVERT(varchar(36), id) AS id, run_id, tool, certainty, confirmation, delivery_attempts, job_key, operation_key
             FROM dbo.pi_action_receipts WHERE owner_object_id = @owner AND run_id = @run
               AND message_id IS NULL AND lease_owner = @claim ORDER BY created_at, id;
           END`);
@@ -354,7 +373,7 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
         return { runId: canonical(rows[0]!.run_id.trim()), claimToken,
           attempts: Math.max(...rows.map(row => row.delivery_attempts)),
           actions: rows.map(row => ({ id: canonical(row.id), runId: canonical(row.run_id.trim()), tool: row.tool,
-            certainty: row.certainty, confirmation: row.confirmation })) };
+            certainty: row.certainty, confirmation: row.confirmation, ...identityOf(row) })) };
       } catch (error) {
         await transaction.rollback().catch(() => undefined);
         throw error;

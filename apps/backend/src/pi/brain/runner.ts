@@ -50,7 +50,7 @@ import {
   BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, RECENT_ACTION_WINDOW_MS, actionReceiptText, citedFacts, reconcileWakeActions,
   type BrainComms, type BrainCommsSend, type BrainCommsSent, type DeliveredActionSnapshot,
 } from './comms.js';
-import type { PiActionCertainty, PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
+import { deliveredActionKey, type PiActionCertainty, type PiActionReceipt, type PiActionReceiptStore } from '../../database/pi-action-receipts.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
 import { refusedBy, type BrainLogReason, type BrainTickOutcome, type WakeRefusal } from './outcomes.js';
 import { legacyRouteGate, type BrainRoute, type BrainRouteBlock, type BrainRouteGate, type BrainRoutePin } from './route.js';
@@ -672,6 +672,18 @@ export function createBrain(options: BrainOptions) {
     return { reason: outreachHeld ?? 'delivery_error', ...(holdCode ? { code: holdCode } : {}) };
   }
 
+  /**
+   * `covered` ends a resumed job only when this wake also reread it: the original, where a direct read can identify it,
+   * and the destination. That rests on the server's read records, not on the model's word.
+   */
+  function rereadResumed(event: QueuedEvent, outcome: PiBrainRunResult) {
+    const reads = event.detail.tool === 'vault_task_create' ? ['vault_search', 'vault_read'] : ['calendar_list_events'];
+    const original = event.detail.ref;
+    return outcome.toolResults.some(read => read.outcome === 'ok' && reads.includes(read.tool)) &&
+      (typeof original !== 'string' || !/^(?:thread|gmail-message|calendar-event):/u.test(original) ||
+        outcome.run.basis?.has(original) === true);
+  }
+
   const reachedOwner = (outcome: PiBrainRunResult, finalMessageSent = false) =>
     outcome.run.sent.length > 0 || Boolean(outcome.run.reported?.size) || finalMessageSent;
 
@@ -891,7 +903,8 @@ export function createBrain(options: BrainOptions) {
         const retryAt = refusal ? nextCopenhagenDayStart(at) : directRetryAt(at);
         await queue.retryLater([id], retryAt, 'deferred', event.heldOutreach ?? ASSESSMENT_FAILED);
         wake(retryAt);
-      } else if (event.kind === 'action.resume' && (run.incomplete?.has(id) || refusal || reason !== 'covered')) {
+      } else if (event.kind === 'action.resume' &&
+        (run.incomplete?.has(id) || refusal || reason !== 'covered' || !rereadResumed(event, outcome))) {
         if (reviewExhausted(event, at)) await finishUnresolved(event, at, runId);
         else {
           const retryAt = new Date(at.getTime() + HOUR_MS);
@@ -1192,21 +1205,21 @@ export function createBrain(options: BrainOptions) {
   // A failure that stays the same is logged once, not on every 30 s tick.
   let receiptStoreDown = false;
   let receiptPolicyDown = false;
-  // Last delivered receipt per tool in this process (supplements the persistent receipt store when it is absent or unreadable).
-  const lastDeliveredByTool = new Map<string, DeliveredActionSnapshot>();
+  // Last delivered receipt per action in this process (supplements the persistent receipt store when it is absent or unreadable).
+  const lastDelivered = new Map<string, DeliveredActionSnapshot>();
 
   async function priorDeliveredFor(
     actions: readonly { readonly tool: string; readonly certainty: PiActionCertainty }[],
   ): Promise<ReadonlyMap<string, DeliveredActionSnapshot>> {
-    const merged = new Map<string, DeliveredActionSnapshot>(lastDeliveredByTool);
+    const merged = new Map<string, DeliveredActionSnapshot>(lastDelivered);
     const failedTools = [...new Set(actions.filter(action => action.certainty === 'failed').map(action => action.tool))];
     if (failedTools.length && options.actionReceipts?.latestDelivered) {
       const stored = await options.actionReceipts.latestDelivered(options.owner, failedTools).catch(() => undefined);
       if (stored) {
-        for (const [tool, snapshot] of stored) {
-          const existing = merged.get(tool);
+        for (const [key, snapshot] of stored) {
+          const existing = merged.get(key);
           if (!existing || snapshot.createdAt.getTime() >= existing.createdAt.getTime()) {
-            merged.set(tool, snapshot);
+            merged.set(key, snapshot);
           }
         }
       }
@@ -1215,17 +1228,18 @@ export function createBrain(options: BrainOptions) {
   }
 
   function rememberDelivered(
-    actions: readonly { readonly tool: string; readonly certainty: PiActionCertainty; readonly confirmation: string }[],
+    actions: readonly { readonly tool: string; readonly certainty: PiActionCertainty; readonly confirmation: string;
+      readonly jobKey?: string; readonly operationKey?: string }[],
     at: Date = now(),
   ): void {
     for (const action of actions) {
-      lastDeliveredByTool.set(action.tool, { certainty: action.certainty, confirmation: action.confirmation, createdAt: at });
+      lastDelivered.set(deliveredActionKey(action), { certainty: action.certainty, confirmation: action.confirmation, createdAt: at });
     }
   }
 
   async function hasRecentDeliveredSuccess(at: Date): Promise<boolean> {
     const since = new Date(at.getTime() - RECENT_ACTION_WINDOW_MS);
-    for (const entry of lastDeliveredByTool.values()) {
+    for (const entry of lastDelivered.values()) {
       if ((entry.certainty === 'confirmed' || entry.certainty === 'reported') && entry.createdAt.getTime() > since.getTime()) {
         return true;
       }

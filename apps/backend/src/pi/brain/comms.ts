@@ -7,7 +7,7 @@ import { contentOf } from '../../proactive/events/content.js';
 import { effectiveDailyOutreachLimit } from '../../proactive/preferences.js';
 import { shouldRedact } from '../../vault/index.js';
 import type { MessageNeed, PiBrainRun } from '../turns.js';
-import type { PiActionCertainty } from '../../database/pi-action-receipts.js';
+import { deliveredActionKey, type PiActionCertainty } from '../../database/pi-action-receipts.js';
 import { isTransientSqlTransactionError } from '../../database/sql-error.js';
 import { boundedConfirmation } from '../action-outcome.js';
 import { safeProactiveNotificationBody, safeProactiveNotificationTitle } from '../../push/reply-notifications.js';
@@ -84,34 +84,36 @@ export interface DeliveredActionSnapshot {
 
 /**
  * Reconciles wake action receipts before delivering them:
- * Merges repeating identical `failed` receipts for the same tool (within the wake or continuing from a delivered receipt
- * less than 24 hours old) so the owner is told once until the failure changes, recovers, or ages past 24 hours.
+ * Merges a `failed` receipt that repeats the same action in the same words (within the wake or continuing from a delivered
+ * receipt less than 24 hours old) so the owner is told once until the failure changes, recovers, or ages past 24 hours.
  */
-export function reconcileWakeActions<T extends { readonly tool: string; readonly certainty: PiActionCertainty; readonly confirmation: string }>(
+export function reconcileWakeActions<T extends { readonly tool: string; readonly certainty: PiActionCertainty;
+  readonly confirmation: string; readonly jobKey?: string; readonly operationKey?: string }>(
   actions: readonly T[],
-  priorByTool?: ReadonlyMap<string, DeliveredActionSnapshot>,
+  prior?: ReadonlyMap<string, DeliveredActionSnapshot>,
   now: Date = new Date(),
 ): { readonly kept: T[]; readonly dropped: T[] } {
   const seen = new Map<string, DeliveredActionSnapshot>();
-  if (priorByTool) {
-    for (const [tool, snapshot] of priorByTool) {
+  if (prior) {
+    for (const [key, snapshot] of prior) {
       if (now.getTime() - snapshot.createdAt.getTime() < RECENT_ACTION_WINDOW_MS) {
-        seen.set(tool, snapshot);
+        seen.set(key, snapshot);
       }
     }
   }
   const kept: T[] = [];
   const dropped: T[] = [];
   for (const action of actions) {
+    const key = deliveredActionKey(action);
     if (action.certainty === 'failed') {
-      const previous = seen.get(action.tool);
+      const previous = seen.get(key);
       if (previous?.certainty === 'failed' && previous.confirmation === action.confirmation) {
         dropped.push(action);
         continue;
       }
     }
     kept.push(action);
-    seen.set(action.tool, { certainty: action.certainty, confirmation: action.confirmation, createdAt: now });
+    seen.set(key, { certainty: action.certainty, confirmation: action.confirmation, createdAt: now });
   }
   return { kept, dropped };
 }

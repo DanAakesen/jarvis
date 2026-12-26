@@ -11,6 +11,7 @@ import type { PiVault } from '../area.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
 import { piCostDkk } from '../pricing.js';
 import { actionSources } from './wake.js';
+import { deliveredActionKey } from '../../database/pi-action-receipts.js';
 import type { PiBrainRun } from '../turns.js';
 
 /** A vault in memory with the same version rules as the real one: a write needs the current sha, a creation needs none. */
@@ -65,7 +66,9 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
     if (lower(value) !== ownerId) throw new TypeError('Invalid PI action receipt owner');
   };
   const pendingRows = () => [...rows.values()].filter(row => row.messageId === null && !row.abandoned);
-  const plain = ({ id, runId, tool, certainty, confirmation }: Row): PiActionReceipt => ({ id, runId, tool, certainty, confirmation });
+  const plain = ({ id, runId, tool, certainty, confirmation, jobKey, operationKey }: Row): PiActionReceipt => ({
+    id, runId, tool, certainty, confirmation, ...(jobKey ? { jobKey } : {}), ...(operationKey ? { operationKey } : {}),
+  });
   const matches = (operationKey: string, sources: readonly string[], except: readonly string[],
     check: Omit<PiActionCheck, 'except'> & { readonly tool: string; readonly runId: string }): EarlierPiAction | undefined => {
     const wanted = new Set(sources.map(lower));
@@ -143,16 +146,17 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
       const latest = new Map<string, { created: number; receipt: DeliveredPiActionReceipt }>();
       for (const row of rows.values()) {
         if (row.messageId === null || !wanted.has(row.tool)) continue;
-        const current = latest.get(row.tool);
+        const key = deliveredActionKey(plain(row));
+        const current = latest.get(key);
         if (!current || row.createdAt.getTime() > current.receipt.createdAt.getTime() ||
             (row.createdAt.getTime() === current.receipt.createdAt.getTime() && row.created > current.created)) {
-          latest.set(row.tool, {
+          latest.set(key, {
             created: row.created,
             receipt: { certainty: row.certainty, confirmation: row.confirmation, createdAt: row.createdAt },
           });
         }
       }
-      return new Map([...latest.entries()].map(([tool, entry]) => [tool, entry.receipt]));
+      return new Map([...latest.entries()].map(([key, entry]) => [key, entry.receipt]));
     },
     async hasRecentSucceeded(ownerInput, since) {
       own(ownerInput);
