@@ -1,7 +1,7 @@
-import { openedUnverified, type Group, type Outcome, type ToolCall } from "./tool-activity.ts";
+import { displayOutcome, openedUnverified, unsettledOf, type ActivityPlacement, type Group, type Outcome, type ToolCall } from "./tool-activity.ts";
 
 export type InsightKind = "commentary" | "acknowledgment" | "progress" | "tool" | "error" | "stopped";
-export type InsightStatus = "running" | "ok" | "error" | "refused" | "unverified" | "info";
+export type InsightStatus = "running" | "ok" | "error" | "refused" | "unverified" | "unconfirmed" | "partial" | "partialUnknown" | "info";
 export type InsightIcon = "search" | "calendar" | "mail" | "note" | "task" | "browser" | "health" | "code" | "spark" | "tool" | "warn";
 
 export type InsightEntry = {
@@ -94,12 +94,9 @@ function upsertTurn(store: InsightsStore, turnKey: string, update: (existing: Tu
   };
 }
 
-function statusFromTool(call: { tool: string; outcome?: Outcome; status?: "opened_unverified" }, active: boolean): InsightStatus {
+function statusFromTool(call: Omit<ToolCall, "id">, active: boolean): InsightStatus {
   if (openedUnverified({ id: "", tool: call.tool, outcome: call.outcome, status: call.status })) return "unverified";
-  if (call.outcome === "ok") return "ok";
-  if (call.outcome === "refused") return "refused";
-  if (call.outcome === "error") return "error";
-  return active ? "running" : "info";
+  return displayOutcome(call) ?? (active ? "running" : "info");
 }
 
 export function startInsightTurn(store: InsightsStore, userMessageId: string): InsightsStore {
@@ -177,7 +174,8 @@ export function recordToolInsight(
     {
       tool: toolName,
       outcome: resolvedOutcome,
-      status: status === "opened_unverified" ? "opened_unverified" : undefined,
+      outcomeUnknown: finished && event.outcomeUnknown === true,
+      status: finished && (status === "opened_unverified" || status === "partial" || status === "not_completed") ? status : undefined,
     },
     !finished,
   );
@@ -191,8 +189,12 @@ export function recordToolInsight(
       const label = formatToolLabel(toolName);
       if (idx >= 0) {
         const current = turn.items[idx];
+        const splitEvidence = (current.status === "partial" && resolvedStatus === "unconfirmed") ||
+          (current.status === "unconfirmed" && resolvedStatus === "partial");
         // Never regress a finished tool back to running on out-of-order events.
-        if (current.status !== "running" && resolvedStatus === "running") {
+        if ((current.status !== "running" && resolvedStatus === "running") ||
+            current.status === "partialUnknown" || (!splitEvidence && resolvedStatus !== "partialUnknown" &&
+              (current.status === "partial" || (current.status === "unconfirmed" && resolvedStatus !== "partial")))) {
           return turn;
         }
         const updated: InsightEntry = {
@@ -200,7 +202,7 @@ export function recordToolInsight(
           text: label,
           toolName,
           toolId: activityId,
-          status: resolvedStatus,
+          status: splitEvidence ? "partialUnknown" : resolvedStatus,
           icon,
           at: finished ? now : current.at,
         };
@@ -305,6 +307,13 @@ export function completeInsightTurn(
   );
 }
 
+/** Shared by compact, Manual and Interactive Chat. A moved request has no second timeline of its own. */
+export function resolveRowInsights(store: InsightsStore, placement: ActivityPlacement, rowId: string, busy: boolean) {
+  return resolveTurnInsights(store, {
+    owners: placement.owners.get(rowId) ?? [], group: placement.groups.get(rowId), busy,
+  });
+}
+
 /**
  * Resolves the complete ordered Insights timeline for a turn by merging in-memory live insights
  * (public commentary, acknowledgment, progress, live tool_activity) with reconciled persisted
@@ -314,6 +323,7 @@ export function resolveTurnInsights(
   store: InsightsStore,
   options: {
     userMessageId?: string;
+    owners?: string[];
     replyMessageId?: string;
     group?: Group;
     busy: boolean;
@@ -326,12 +336,13 @@ export function resolveTurnInsights(
   } else if (replyMessageId) {
     turn = Object.values(store.turns).find((candidate) => candidate.replyId === replyMessageId);
   }
-  if (!turn && busy && store.activeTurnKey && store.turns[store.activeTurnKey] && !userMessageId && !replyMessageId) {
+  if (!options.owners && !turn && busy && store.activeTurnKey && store.turns[store.activeTurnKey] && !userMessageId && !replyMessageId) {
     turn = store.turns[store.activeTurnKey];
   }
 
-  const baseItems: InsightEntry[] = turn ? turn.items.map((item) => ({ ...item })) : [];
-  const active = Boolean(group?.active || (busy && turn?.active));
+  const turns = options.owners ? options.owners.flatMap(id => store.turns[id] ?? []) : turn ? [turn] : [];
+  const baseItems = turns.flatMap(t => t.items.map(item => ({ ...item })));
+  const active = Boolean(group?.active || (busy && turns.some(t => t.active)));
 
   const persistedCalls: ToolCall[] = group?.calls ?? [];
   if (!persistedCalls.length) {
@@ -343,8 +354,13 @@ export function resolveTurnInsights(
   const matchedBaseToolIndexes = new Set<number>();
   const appended: InsightEntry[] = [];
   const unsettled = (status: InsightStatus) => status === "running" || status === "info";
+  const uncertain = (status: InsightStatus) => status === "unconfirmed" || status === "partial" || status === "partialUnknown";
+  const refines = (previous: InsightStatus, next: InsightStatus) =>
+    (unsettled(previous) && next !== "running") ||
+    (uncertain(next) && (previous === "error" || previous === "ok" || (previous === "unconfirmed" && next === "partial") ||
+      (next === "partialUnknown" && uncertain(previous))));
 
-  // Unanswered turns in one conversation share a group, so it can carry another turn's calls. Every exact id match is
+  // A steered turn can carry several requests. Every exact id match is
   // claimed first, so a same-named step from an earlier turn cannot take this turn's row and leave it repeated below it.
   const exactMatches = new Map<number, number>();
   persistedCalls.forEach((call, callIndex) => {
@@ -358,7 +374,7 @@ export function resolveTurnInsights(
   });
   const shownInOtherTurns = new Set<string>();
   for (const other of Object.values(store.turns)) {
-    if (other === turn) continue;
+    if (turns.includes(other)) continue;
     for (const item of other.items) if (item.toolId) shownInOtherTurns.add(item.toolId);
   }
 
@@ -367,7 +383,7 @@ export function resolveTurnInsights(
     const icon: InsightIcon = status === "error" || status === "refused" ? "warn" : classifyToolIcon(call.tool);
     const exactIndex = exactMatches.get(callIndex);
     if (exactIndex !== undefined) {
-      if (unsettled(baseItems[exactIndex].status) && status !== "running") {
+      if (refines(baseItems[exactIndex].status, status)) {
         baseItems[exactIndex] = { ...baseItems[exactIndex], status, icon };
       }
       continue;
@@ -376,16 +392,18 @@ export function resolveTurnInsights(
     if (shownInOtherTurns.has(call.id)) continue;
 
     // Fallback match by same tool name + outcome (handles history IDs that differ from transient activity IDs).
-    const fuzzyIndex = baseItems.findIndex(
-      (item, idx) =>
-        !matchedBaseToolIndexes.has(idx) &&
-        item.kind === "tool" &&
-        item.toolName === call.tool &&
-        (item.status === status || (unsettled(item.status) && status !== "running")),
-    );
+    const available = (item: InsightEntry, index: number) =>
+      !matchedBaseToolIndexes.has(index) && item.kind === "tool" && item.toolName === call.tool;
+    // A definite failure and an uncertain result can arrive in either order. Match like
+    // statuses before refining an older activity event which carried only "error".
+    let fuzzyIndex = baseItems.findIndex((item, index) => available(item, index) && item.status === status);
+    if (fuzzyIndex < 0 && status !== "running") {
+      fuzzyIndex = baseItems.findIndex((item, index) => available(item, index) &&
+        (refines(item.status, status) || refines(status, item.status)));
+    }
     if (fuzzyIndex >= 0) {
       matchedBaseToolIndexes.add(fuzzyIndex);
-      if (unsettled(baseItems[fuzzyIndex].status) && status !== "running") {
+      if (refines(baseItems[fuzzyIndex].status, status)) {
         baseItems[fuzzyIndex] = { ...baseItems[fuzzyIndex], status, icon };
       }
       continue;
@@ -416,6 +434,11 @@ export function resolveTurnInsights(
 export function failedCount(items: InsightEntry[]): number {
   const steps = items.filter((item) => item.kind === "tool" && (item.status === "error" || item.status === "refused")).length;
   return steps || (items.some((item) => item.kind === "error") ? 1 : 0);
+}
+
+/** The write a folded header must still flag: its receipt is unconfirmed or only partial. */
+export function unsettledReceipt(items: InsightEntry[]): InsightEntry | undefined {
+  return unsettledOf(items, (item) => item.status);
 }
 
 /** What the Voice server has reported during this call: tool steps running now and started so far. */

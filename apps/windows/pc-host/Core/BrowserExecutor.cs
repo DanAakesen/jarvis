@@ -80,7 +80,8 @@ public sealed class BrowserExecutor : IDisposable
         }
     }
 
-    public async Task<object> ExecuteAsync(BridgeCommand command, CancellationToken cancellationToken)
+    public async Task<object> ExecuteAsync(
+        BridgeCommand command, CancellationToken cancellationToken, Action? beforeInput = null)
     {
         if (!_isEnabled()) throw new BrowserActionRefusedException("browser_off");
         if (!CommandPolicy.IsValid(command.Command, command.Arguments))
@@ -93,7 +94,7 @@ public sealed class BrowserExecutor : IDisposable
                 cancellationToken).ConfigureAwait(false),
             "browser_snapshot" => await TakeSnapshotAsync(
                 command.Arguments.GetProperty("tabId").GetString()!, cancellationToken).ConfigureAwait(false),
-            "browser_act" => await ActAsync(command.Arguments, cancellationToken).ConfigureAwait(false),
+            "browser_act" => await ActAsync(command.Arguments, cancellationToken, beforeInput).ConfigureAwait(false),
             _ => throw new BrowserActionRefusedException("not_allowed"),
         };
     }
@@ -249,7 +250,8 @@ public sealed class BrowserExecutor : IDisposable
                 index, item.Role, item.Name, item.Value)).ToArray());
     }
 
-    private async Task<object> ActAsync(JsonElement arguments, CancellationToken cancellationToken)
+    private async Task<object> ActAsync(
+        JsonElement arguments, CancellationToken cancellationToken, Action? beforeInput)
     {
         var tabId = arguments.GetProperty("tabId").GetString()!;
         var snapshotId = arguments.GetProperty("snapshotId").GetString()!;
@@ -279,8 +281,12 @@ public sealed class BrowserExecutor : IDisposable
                     await FrontTabIdAsync(cancellationToken).ConfigureAwait(false) != tabId)
                     throw new BrowserActionRefusedException("blocked");
                 // Asked again after the provider's slow field check: a tab switch keeps the same window.
-                return _keyboardExecutor.Execute(action, arguments, window, cancellationToken,
-                    () => FrontTabIdAsync(cancellationToken).GetAwaiter().GetResult() == tabId);
+                return _keyboardExecutor.Execute(action, arguments, window, cancellationToken, () =>
+                {
+                    var shown = FrontTabIdAsync(cancellationToken).GetAwaiter().GetResult() == tabId;
+                    beforeInput?.Invoke();
+                    return shown;
+                });
             }
 
             var observed = snapshot.Elements[index];
@@ -295,6 +301,7 @@ public sealed class BrowserExecutor : IDisposable
                 await Task.Delay(waitMs, cancellationToken).ConfigureAwait(false);
             }
             if (!_isEnabled()) throw new BrowserActionRefusedException("browser_off");
+            beforeInput?.Invoke();
 
             using var response = await session.SendAsync("Runtime.callFunctionOn", new
             {

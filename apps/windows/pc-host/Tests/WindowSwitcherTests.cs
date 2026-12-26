@@ -1,3 +1,6 @@
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Jarvis.PcHost.Core;
 using Xunit;
@@ -239,6 +242,113 @@ public sealed partial class WindowSwitcherTests
         }
         Assert.Empty(_desktop.Activations);
     }
+
+    [Fact]
+    public async Task PreviousWindow_IsTheOneDanLeftForJarvis()
+    {
+        var (executor, jarvis, mail, editor) = InFrontOfJarvis();
+        var from = await ActiveWindow(executor);
+
+        // Mail is higher in the stacking order; the editor is where Dan was.
+        var previous = await Run(executor, "previous_window", new { from });
+
+        Assert.Equal("editor", previous.GetProperty("application").GetString());
+        var windowId = previous.GetProperty("windowId").GetString();
+        Assert.True((await Run(executor, "focus_window", new { windowId, from })).GetProperty("activated").GetBoolean());
+        Assert.Equal(editor, _desktop.Foreground);
+        // Asking again while already there raises nothing.
+        await Run(executor, "focus_window", new { windowId, from });
+        Assert.Equal([editor], _desktop.Activations);
+
+        _desktop.Foreground = jarvis;
+        _desktop.NotWork.Add(editor);
+        // One he can no longer work in is not swapped for an older one.
+        Assert.Equal("not_found", await Refused(executor, "previous_window", new { from }));
+        Assert.Equal("taken", await Refused(executor, "previous_window", new { from = windowId }));
+        Assert.Equal("not_allowed", await Refused(executor, "previous_window", new { }));
+    }
+
+    [Theory]
+    [InlineData("closed")]
+    [InlineData("untitled")]
+    [InlineData("reused")]
+    public async Task PreviousWindow_TakesNoOlderOneForTheOneThatIsGone(string gone)
+    {
+        var (executor, _, mail, editor) = InFrontOfJarvis();
+        var from = await ActiveWindow(executor);
+        if (gone == "closed") _desktop.Close(editor);
+        // The real host describes no window without a title.
+        else if (gone == "untitled") _desktop.Unseen.Add(editor);
+        else _desktop.Add(5, "Other", "other", processId: 77);
+        var looked = new List<IntPtr>();
+        _desktop.Described = window => looked.Add(window.Identity.Handle);
+
+        Assert.Equal("not_found", await Refused(executor, "previous_window", new { from }));
+
+        Assert.DoesNotContain(mail, looked);
+        Assert.Empty(_desktop.Activations);
+    }
+
+    [Theory]
+    [InlineData("before the window is picked")]
+    [InlineData("before it is raised")]
+    [InlineData("while it is being raised")]
+    public async Task PreviousWindow_TakesNothingBackOnceDanMovesOn(string moved)
+    {
+        var (executor, _, mail, editor) = InFrontOfJarvis();
+        var from = await ActiveWindow(executor);
+        if (moved == "before the window is picked")
+        {
+            _desktop.Foreground = mail;
+            Assert.Equal("taken", await Refused(executor, "previous_window", new { from }));
+            Assert.Empty(_desktop.Activations);
+            return;
+        }
+        var windowId = (await Run(executor, "previous_window", new { from })).GetProperty("windowId").GetString();
+        if (moved == "before it is raised") _desktop.Foreground = mail;
+        // Windows gives Dan's own switch the foreground while the raise is retried.
+        else _desktop.Activated = _ => _desktop.Foreground = mail;
+
+        Assert.Equal("taken", await Refused(executor, "focus_window", new { windowId, from }));
+
+        Assert.Equal(mail, _desktop.Foreground);
+        Assert.Equal(moved == "before it is raised" ? [] : [editor], _desktop.Activations);
+    }
+
+    [Fact]
+    public async Task PreviousWindow_IsUnknownBeforeDanHasBeenAnywhereElse()
+    {
+        var jarvis = _desktop.Add(3, "Jarvis", "jarvis", processId: 50);
+        _desktop.Add(5, "Draft - Editor", "editor");
+        _desktop.Foreground = jarvis;
+        var executor = new WindowsCommandExecutor(null, null, _desktop);
+        executor.NoteForeground(jarvis);
+
+        Assert.Equal("not_found",
+            await Refused(executor, "previous_window", new { from = await ActiveWindow(executor) }));
+    }
+
+    // Dan was in the editor and is now in Jarvis; mail lies above the editor behind Jarvis.
+    private (WindowsCommandExecutor, IntPtr Jarvis, IntPtr Mail, IntPtr Editor) InFrontOfJarvis()
+    {
+        var jarvis = _desktop.Add(3, "Jarvis", "jarvis", processId: 50);
+        var mail = _desktop.Add(4, "Inbox", "mail");
+        var editor = _desktop.Add(5, "Draft - Editor", "editor");
+        _desktop.Foreground = jarvis;
+        var executor = new WindowsCommandExecutor(null, null, _desktop);
+        foreach (var window in new[] { mail, editor, jarvis }) executor.NoteForeground(window);
+        return (executor, jarvis, mail, editor);
+    }
+
+    private static async Task<JsonElement> Run(WindowsCommandExecutor executor, string command, object arguments) =>
+        JsonSerializer.SerializeToElement(await executor.ExecuteAsync(new BridgeCommand("1", "command", command,
+            JsonSerializer.SerializeToElement(arguments), true), CancellationToken.None));
+
+    private static async Task<string> Refused(WindowsCommandExecutor executor, string command, object arguments) =>
+        (await Assert.ThrowsAsync<CommandRefusedException>(() => Run(executor, command, arguments))).Code;
+
+    private static async Task<string> ActiveWindow(WindowsCommandExecutor executor) =>
+        (await Run(executor, "active_window", new { })).GetProperty("windowId").GetString()!;
 
     [Fact]
     public async Task Observe_BoundToAWindow_IsRefusedWhenItLosesTheForeground()
@@ -811,6 +921,16 @@ public sealed partial class WindowSwitcherTests
     }
 
     [Fact]
+    public void DanishNotepadName_FindsNotepadAndNothingElse()
+    {
+        InstalledApp notepad = new("Notepad", "Microsoft.WindowsNotepad_x!App", true);
+        InstalledApp[] installed = [new("Notepad++", "Notepad++.lnk"), notepad];
+
+        Assert.Equal(notepad, Assert.Single(InstalledAppMatcher.FindBestMatches("Notesblok", installed)));
+        Assert.Empty(InstalledAppMatcher.FindBestMatches("Notesblok", [new("Notes", "Notes.lnk")]));
+    }
+
+    [Fact]
     public async Task ShortNames_CalcAndSnipStillMeanTheWindowsApps()
     {
         InstalledApp snipping = new("Snipping Tool", "Microsoft.ScreenSketch_x!App", true);
@@ -1288,6 +1408,53 @@ public sealed partial class WindowSwitcherTests
     }
 
     [Fact]
+    public void WindowPicture_IsDrawnByTheWindowAndItsPopupsNeverByWhatElseCoversThem()
+    {
+        var desktop = new FakePointDesktop();
+        desktop.Owners[80] = 7;
+        desktop.Owners[81] = 80;
+        desktop.Owners[82] = 7;
+        desktop.Classes[90] = desktop.Classes[91] = "#32768";
+        desktop.Threads[7] = desktop.Threads[90] = desktop.Threads[51] = 1;
+        desktop.Threads[91] = 2;
+        desktop.Places[80] = (110, 210, 20, 20);
+        desktop.Places[81] = (120, 220, 20, 20);
+        desktop.Places[82] = (2000, 2000, 20, 20);
+        desktop.Places[90] = (880, 790, 40, 30);
+        // From the top: a notification, another program's menu and another window, all over the target.
+        IntPtr[] windows = [50, 91, 51, 81, 90, 80, 82, 7, 40];
+        var colors = new Dictionary<IntPtr, Color>
+            { [7] = Color.White, [80] = Color.Red, [81] = Color.Lime, [90] = Color.Blue };
+        var asked = new List<IntPtr>();
+        Bitmap? Draw(IntPtr window, Size size)
+        {
+            asked.Add(window);
+            var drawing = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppArgb);
+            using var graphics = Graphics.FromImage(drawing);
+            graphics.Clear(colors.GetValueOrDefault(window, Color.Black));
+            return drawing;
+        }
+        var bounds = new Rectangle(100, 200, 800, 600);
+
+        using var picture = WindowPicture.Take(7, bounds, windows, desktop, Draw)!;
+
+        Assert.Equal([7, 80, 90, 81], asked);
+        Assert.Equal(Color.White.ToArgb(), picture.GetPixel(400, 300).ToArgb());
+        Assert.Equal(Color.Red.ToArgb(), picture.GetPixel(15, 15).ToArgb());
+        Assert.Equal(Color.Lime.ToArgb(), picture.GetPixel(25, 25).ToArgb());
+        Assert.Equal(Color.Blue.ToArgb(), picture.GetPixel(790, 595).ToArgb());
+        // A word the notification covers can be read, but no click goes through to it.
+        desktop.Hit = () => 50;
+        Assert.Equal("stale", desktop.Refusal(CancellationToken.None));
+
+        // Nothing is read when the window cannot draw itself; a popup that cannot is blanked.
+        Assert.Null(WindowPicture.Take(7, bounds, windows, desktop, (_, _) => null));
+        using var blanked = WindowPicture.Take(7, bounds, windows, desktop,
+            (window, size) => window == 81 ? null : Draw(window, size))!;
+        Assert.Equal(Color.Gray.ToArgb(), blanked.GetPixel(25, 25).ToArgb());
+    }
+
+    [Fact]
     public void PointInput_IsRefusedWhenThePointerWasMovedAway()
     {
         var desktop = new FakePointDesktop();
@@ -1320,6 +1487,7 @@ public sealed partial class WindowSwitcherTests
         public Dictionary<IntPtr, IntPtr> Owners { get; } = [];
         public Dictionary<IntPtr, string> Classes { get; } = [];
         public Dictionary<IntPtr, uint> Threads { get; } = [];
+        public Dictionary<IntPtr, (int Left, int Top, int Width, int Height)> Places { get; } = [];
 
         public void Send(CancellationToken cancellationToken) => WindowCaptureExecutor.SendAt(
             new WindowCaptureFrame("notepad", "7", 100, 200, 800, 600, 400, 300, [], Target),
@@ -1329,7 +1497,8 @@ public sealed partial class WindowSwitcherTests
             Assert.Throws<WindowCaptureRefusedException>(() => Send(cancellationToken)).Code;
 
         public WindowIdentity? Identify(IntPtr handle) => Target;
-        public (int Left, int Top, int Width, int Height)? Bounds(IntPtr handle) => (100, 200, 800, 600);
+        public (int Left, int Top, int Width, int Height)? Bounds(IntPtr handle) =>
+            Places.TryGetValue(handle, out var place) ? place : (100, 200, 800, 600);
 
         public bool MoveCursor(int x, int y)
         {
@@ -1349,6 +1518,7 @@ public sealed partial class WindowSwitcherTests
         public IntPtr Owner(IntPtr handle) => Owners.GetValueOrDefault(handle);
         public string ClassName(IntPtr handle) => Classes.GetValueOrDefault(handle, "Window");
         public uint Thread(IntPtr handle) => Threads.GetValueOrDefault(handle);
+        public uint LastInput { get; set; }
     }
 
     [Fact]
@@ -1878,7 +2048,19 @@ public sealed partial class WindowSwitcherTests
         public Action? Pressed { get; init; }
         public string Text { get; set; } = "";
         public string ControlId { get; set; } = "";
-        public bool Focused { get; set; }
+        // How many readings still find no focus, as with a tab just opened.
+        public int UnfocusedReadings { get; set; }
+        private bool _focused;
+        public bool Focused
+        {
+            get
+            {
+                if (UnfocusedReadings == 0) return _focused;
+                UnfocusedReadings--;
+                return false;
+            }
+            set => _focused = value;
+        }
         public string Id { get; } = Guid.NewGuid().ToString();
         public int Read { get; private set; }
 
@@ -1905,6 +2087,7 @@ public sealed partial class WindowSwitcherTests
         public void Press(Element element) => element.Pressed!();
         public bool IsEmpty(Element element) => element.Text.Length == 0;
         public bool HasFocus(Element element) => element.Focused;
+        public string? Text(Element element) => element.Text;
         public string ControlId(Element element) => element.ControlId;
         public bool IsChromium { get; init; }
         public bool OutOfTime { get; init; }
@@ -1976,6 +2159,10 @@ public sealed partial class WindowSwitcherTests
         var input = new SyntheticInput(_desktop, sensitive ?? (() => false), send ?? (() => { }))
         {
             Application = "notepad",
+        };
+        input.Typed = (window, text) =>
+        {
+            if (editor(window) is { } typedInto) typedInto.Editor.Text = text;
         };
         provided?.Invoke(input);
         var keyboard = new KeyboardExecutor(new WindowsKeyboardProvider(() => _desktop.Foreground,
@@ -2132,6 +2319,69 @@ public sealed partial class WindowSwitcherTests
         Assert.Equal(writes ? 1 : 0, sent);
     }
 
+    [Theory]
+    // The editor takes the text whole. One the reading cannot set takes keystrokes. Both are read back.
+    [InlineData("type", "1", "mere tekst", true)]
+    [InlineData("type", "1", "mere ttttt", false)]
+    [InlineData("type_focused", "1", "mere tekst", true)]
+    [InlineData("type_focused", "1", "mere ttttt", false)]
+    [InlineData("type_focused", "9", "mere tekst", true)]
+    [InlineData("type_focused", "9", "mere ttttt", false)]
+    public async Task NewDocument_SaysWrittenOnlyWhenItsEditorShowsTheText(
+        string action, string editorId, string arrives, bool written)
+    {
+        AddNotepad(7);
+        _desktop.Foreground = _chat;
+        TabbedEditor editor = new("Dan's text");
+        editor.Editor.ControlId = editorId;
+        var sent = 0;
+        SyntheticInput input = null!;
+        var (_, run) = NotepadHost(_ => editor, () => { }, () =>
+        {
+            sent++;
+            editor.Editor.Text = arrives;
+        }, provided: made => input = made);
+        var windowId = (await run("open_app", new { app = "Notepad", newDocument = true }))
+            .GetProperty("windowId").GetString()!;
+        var snapshotId = (await run("uia_snapshot", new { windowId })).GetProperty("SnapshotId").GetString();
+        object arguments = action == "type"
+            ? new { snapshotId, action, elementIndex = 0, text = "mere tekst", confirmed = false }
+            : new { snapshotId, action, text = "mere tekst" };
+
+        var result = await run("uia_act", arguments);
+
+        Assert.Equal(
+            written
+                ? $$"""{"acted":true,"action":"{{action}}"}"""
+                : $$"""{"acted":true,"action":"{{action}}","written":false}""",
+            result.GetRawText());
+        Assert.Equal((1, editorId == "1" ? 1 : 0), (sent, input.Values.Count));
+        // Whatever arrived, nothing is added to it.
+        Assert.Equal("stale", await Refusal(await Write(run, windowId, action)));
+        Assert.Equal(1, sent);
+    }
+
+    [Theory]
+    [InlineData(3, true)]
+    [InlineData(100, false)]
+    public async Task NewDocument_WaitsShortlyForItsNewTabToTakeTheFocus(int readings, bool writes)
+    {
+        AddNotepad(7);
+        _desktop.Foreground = _chat;
+        TabbedEditor editor = new("Dan's text");
+        var sent = 0;
+        var (_, run) = NotepadHost(_ => editor, () => { }, () => sent++);
+        var windowId = (await run("open_app", new { app = "Notepad", newDocument = true }))
+            .GetProperty("windowId").GetString()!;
+        var write = await Write(run, windowId, "type_focused");
+        editor.Editor.UnfocusedReadings = readings;
+
+        if (writes) await write();
+        else Assert.Equal("stale", await Refusal(write));
+
+        Assert.Equal(writes ? 1 : 0, sent);
+    }
+
     [Fact]
     public async Task NewDocument_TakesOneWriteOnly_AndItsDialogsAreLeftAlone()
     {
@@ -2233,6 +2483,27 @@ public sealed partial class WindowSwitcherTests
         Assert.Equal(valid, CommandPolicy.IsValid("uia_act", JsonSerializer.SerializeToElement(arguments)));
     }
 
+    [Theory]
+    [InlineData("type", "true", false)]
+    [InlineData("type", "false", true)]
+    [InlineData("type", "\"yes\"", false)]
+    [InlineData("click", "true", false)]
+    [InlineData("type_focused", "true", false)]
+    public void ReplaceFlagAloneCannotSetAWholeValue(string action, string replace, bool valid)
+    {
+        var id = Guid.NewGuid().ToString("D");
+        var rest = action switch
+        {
+            "type" => "\"elementIndex\":0,\"text\":\"hi\",\"confirmed\":false,",
+            "click" => "\"elementIndex\":0,\"confirmed\":false,",
+            _ => "\"text\":\"hi\",",
+        };
+        using var arguments = JsonDocument.Parse(
+            $"{{\"snapshotId\":\"{id}\",\"action\":\"{action}\",{rest}\"replace\":{replace}}}");
+
+        Assert.Equal(valid, CommandPolicy.IsValid("uia_act", arguments.RootElement));
+    }
+
     // The code the bridge answers with.
     private static async Task<string?> Refusal(Func<Task> act) => await Record.ExceptionAsync(act) switch
     {
@@ -2290,6 +2561,8 @@ public sealed partial class WindowSwitcherTests
 
         public List<string?> Values { get; } = [];
 
+        public Action<IntPtr, string>? Typed { get; set; }
+
         // The window a reading binds to; the real providers take whichever is in front at that moment.
         public WindowIdentity Seen { get; set; } = Editor;
 
@@ -2322,17 +2595,526 @@ public sealed partial class WindowSwitcherTests
             InputGuard.Run(target, () => desktop.Foreground, handle => desktop.Describe(handle)?.Identity, () =>
             {
                 Values.Add(value);
+                if (action == UiAutomationAction.Type) Typed?.Invoke(target.Handle, value!);
                 send();
             }, cancellationToken, stillTargeted);
         }
 
-        public WindowCaptureFrame? Capture(CancellationToken cancellationToken) => new(
-            Application, "7", 100, 200, 800, 600, 400, 300, [137, 80, 78, 71, 13, 10, 26, 10], Seen,
-            WindowCaptureExecutor.PictureWithTabs(() => HoldTabs(cancellationToken), WhilePictured));
+        public Color Icon { get; set; } = Color.Green;
+        public Color Clock { get; set; } = Color.Blue;
+        public bool DuplicateLabels { get; init; }
+        public bool Dense { get; init; }
+        public bool Selection { get; set; }
+        public bool HasSelection() => Selection;
+        public string CurrentText { get; set; } = "";
+        public bool HasExactValue(UiAutomationControl control, string expectedHash) =>
+            !Selection && HashOf(CurrentText) == expectedHash;
+        public bool ExistingText { get; set; }
+        public bool HoldsText(UiAutomationControl control) => ExistingText || Selection;
+        public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false)
+        {
+            using var picture = new Bitmap(400, 300);
+            using var png = new MemoryStream();
+            picture.SetPixel(12, 21, Icon);
+            picture.SetPixel(399, 299, Icon);
+            picture.SetPixel(320, 55, Clock);
+            picture.Save(png, ImageFormat.Png);
+            return new WindowCaptureFrame(Application, "7", 100, 200, 800, 600, 400, 300, png.ToArray(), Seen,
+                WindowCaptureExecutor.PictureWithTabs(() => HoldTabs(cancellationToken), WhilePictured), _pointer.LastInput,
+                withText && Dense ? [.. Enumerable.Range(0, 100).Select(i => new WindowTextWord("X", i, 230, i, 5, 1)),
+                    new("7", 100, 5, 15, 10, 10), new("3", 101, 45, 15, 10, 10)] :
+                withText && DuplicateLabels ? [new("7", 0, 5, 15, 10, 10), new("7", 1, 45, 15, 10, 10)] : null);
+        }
 
         public void ActAt(WindowCaptureFrame frame, int x, int y, WindowPointAction action,
             CancellationToken cancellationToken, Action? stillTargeted = null) => WindowCaptureExecutor.SendAt(
             frame, x, y, sensitive, _pointer, send, cancellationToken, stillTargeted);
+
+        // Dan's mouse and keyboard, as the pointer checks read them.
+        public void UseMouse() => _pointer.LastInput++;
+
+        public (WindowCaptureFrame Frame, IReadOnlyList<WindowTextWord> Words)? ReadText(
+            CancellationToken cancellationToken) => (new WindowCaptureFrame(
+                Application, "7", 100, 200, 800, 600, 400, 300, [], Seen,
+                WindowCaptureExecutor.PictureWithTabs(() => HoldTabs(cancellationToken), WhilePictured),
+                _pointer.LastInput),
+            [new WindowTextWord("Gem", 0, 40, 20, 30, 10), new WindowTextWord(new string('x', 80), 1, 0, 40, 200, 10)]);
+    }
+
+    [Theory]
+    [InlineData(10, true)]
+    [InlineData(50, false)]
+    public async Task LabelOutsidePreview_IsCheckedAgainstTheSameImage(int x, bool allowed)
+    {
+        _desktop.Foreground = _desktop.Add(7, "Editor", "editor", processId: 70);
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++) { Dense = true };
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input);
+        Task<object> Run(string command, object arguments) => executor.ExecuteAsync(
+            new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(arguments)), CancellationToken.None);
+        var frame = JsonSerializer.SerializeToElement(await Run("window_capture", new { withText = true }));
+        var snapshotId = frame.GetProperty("SnapshotId").GetString();
+        Assert.Equal(100, frame.GetProperty("Words").GetArrayLength());
+        Task<object> Click() => Run("click_point", new { snapshotId, x, y = 20, confirmed = false, expectedLabel = "7" });
+        if (allowed) await Click();
+        else Assert.Equal("stale", (await Assert.ThrowsAsync<WindowCaptureRefusedException>(Click)).Code);
+        Assert.Equal(allowed ? 1 : 0, sent);
+    }
+
+    private static string HashOf(string value) => Convert.ToHexString(
+        System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void Notepad_DifferentFocusOrSelectionDuringValueReadRefusesTheOriginalEditor(bool move, bool select)
+    {
+        var focusedControl = 1;
+        var selected = false;
+        var matched = WindowsUiAutomationProvider.MatchesEditor(HashOf("first"),
+            () => focusedControl == 1, () => !selected, () =>
+            {
+                if (move) focusedControl = 2;  // A second editor in the same foreground window.
+                selected = select;
+                return "first";
+            });
+        Assert.False(matched);
+    }
+
+    [Theory]
+    [InlineData("first", false, true)]
+    [InlineData("first ", false, false)]
+    [InlineData("before first after", false, false)]
+    [InlineData("first first", false, false)]
+    [InlineData("second", false, false)]
+    [InlineData("first", true, false)]
+    public async Task Notepad_OnlyTheExactUnselectedValueAtInputCanBeReplaced(string now, bool selected, bool allowed)
+    {
+        _desktop.Foreground = _desktop.Add(7, "Notes", "notepad", processId: 70);
+        SyntheticInput? input = null;
+        input = new SyntheticInput(_desktop, () =>
+        {
+            input!.CurrentText = now;
+            input.Selection = selected;
+            return false;
+        }, () => { }) { Application = "notepad", CurrentText = "first", ExistingText = true };
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input);
+        Task<object> Run(string command, object args) => executor.ExecuteAsync(
+            new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(args)), CancellationToken.None);
+        var snapshotId = JsonSerializer.SerializeToElement(await Run("uia_snapshot", new { })).GetProperty("SnapshotId").GetString();
+        Task<object> Write() => Run("uia_act", new { snapshotId, elementIndex = 0, action = "type",
+            text = "next", confirmed = true, replace = true, expectedValueHash = HashOf("first") });
+        if (allowed)
+        {
+            await Write();
+            Assert.Equal("next", Assert.Single(input.Values));
+            await Assert.ThrowsAsync<UiAutomationRefusedException>(Write);
+            Assert.Single(input.Values);
+        }
+        else
+        {
+            Assert.Equal("has_text", (await Assert.ThrowsAsync<UiAutomationRefusedException>(Write)).Code);
+            Assert.Empty(input.Values);
+        }
+    }
+
+    [Theory]
+    [InlineData("type_focused", false, false, true)]
+    [InlineData("type_focused", true, false, false)]
+    [InlineData("type_focused", true, true, false)]
+    [InlineData("Delete", true, false, false)]
+    [InlineData("Backspace", false, false, false)]
+    [InlineData("Ctrl+X", true, false, false)]
+    [InlineData("Ctrl+A", false, false, true)]
+    [InlineData("Ctrl+A,Delete", false, false, false)]
+    public async Task Notepad_SelectionAtDispatchControlsReplacement(string action, bool selection, bool replace, bool allowed)
+    {
+        _desktop.Foreground = _desktop.Add(7, "Notes", "notepad", processId: 70);
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++) { Application = "notepad" };
+        var keyboard = new WindowsKeyboardProvider(() => _desktop.Foreground, h => _desktop.Describe(h)?.Identity,
+            () => { input.Selection = selection; return false; }, events => { sent++; return (uint)events.Length; });
+        var executor = new WindowsCommandExecutor(new KeyboardExecutor(keyboard), null, _desktop, uiAutomation: input);
+        Task<object> Run(string command, object args) => executor.ExecuteAsync(
+            new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(args)), CancellationToken.None);
+        var snapshotId = JsonSerializer.SerializeToElement(await Run("uia_snapshot", new { })).GetProperty("SnapshotId").GetString();
+        object request = action != "type_focused"
+            ? new { snapshotId, action = "keys", keys = action.Split(','), confirmed = true, closeIntent = false }
+            : replace ? new { snapshotId, action, text = "hello", replaceSelection = true }
+            : new { snapshotId, action, text = "hello" };
+        if (replace) await Assert.ThrowsAsync<CommandRefusedException>(() => Run("uia_act", request));
+        else if (allowed) await Run("uia_act", request);
+        else Assert.Equal("has_text", (await Assert.ThrowsAsync<UiAutomationRefusedException>(() => Run("uia_act", request))).Code);
+        Assert.Equal(allowed ? 1 : 0, sent);
+    }
+
+    [Fact]
+    public async Task Notepad_ChangingInputMethodsCannotReplaceTheFirstWrite()
+    {
+        _desktop.Foreground = _desktop.Add(7, "Draft", "notepad", processId: 70);
+        var presses = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => { }) { Application = "notepad" };
+        var keyboard = new WindowsKeyboardProvider(() => _desktop.Foreground, h => _desktop.Describe(h)?.Identity,
+            input.Sensitive, events => { presses++; input.Selection = true; return (uint)events.Length; });
+        var executor = new WindowsCommandExecutor(new KeyboardExecutor(keyboard), null, _desktop, uiAutomation: input);
+        Task<object> Run(string command, object args) => executor.ExecuteAsync(
+            new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(args)), CancellationToken.None);
+        async Task<string> Snapshot() =>
+            JsonSerializer.SerializeToElement(await Run("uia_snapshot", new { })).GetProperty("SnapshotId").GetString()!;
+        await Run("uia_act", new { snapshotId = await Snapshot(), action = "type", text = "first", elementIndex = 0, confirmed = false });
+        input.ExistingText = true;
+        var attempt = new { snapshotId = await Snapshot(), action = "type", text = "second", elementIndex = 0, confirmed = true };
+        Assert.Equal("has_text", (await Assert.ThrowsAsync<UiAutomationRefusedException>(() => Run("uia_act", attempt))).Code);
+        await Run("uia_act", new { snapshotId = await Snapshot(), action = "keys", keys = new[] { "Ctrl+A" }, confirmed = true, closeIntent = false });
+        var focused = new { snapshotId = await Snapshot(), action = "type_focused", text = "second" };
+        Assert.Equal("has_text", (await Assert.ThrowsAsync<UiAutomationRefusedException>(() => Run("uia_act", focused))).Code);
+        Assert.Equal("first", Assert.Single(input.Values));
+        Assert.Equal(1, presses);
+    }
+
+    [Fact]
+    public async Task LegacyCaptureKeepsItsShapeWhilePairedCaptureReportsUnavailableText()
+    {
+        _desktop.Foreground = _desktop.Add(7, "Editor", "editor", processId: 70);
+        var input = new SyntheticInput(_desktop, () => false, () => { });
+        var executor = new WindowsCommandExecutor(null, null, _desktop, capture: input);
+        async Task<JsonElement> Capture(object args)
+        {
+            var id = Guid.NewGuid().ToString();
+            var cmd = new BridgeCommand(id, "command", "window_capture", JsonSerializer.SerializeToElement(args));
+            var answer = await executor.ExecuteAsync(cmd, CancellationToken.None);
+            using var body = JsonDocument.Parse(BridgeProtocol.Success(id, answer));
+            Assert.False(body.RootElement.TryGetProperty("userInput", out _));
+            return body.RootElement.GetProperty("result").Clone();
+        }
+        var legacy = await Capture(new { });
+        Assert.Equal(5, legacy.EnumerateObject().Count());
+        Assert.False(legacy.TryGetProperty("words", out _));
+        var paired = await Capture(new { withText = true });
+        Assert.Equal("unavailable", paired.GetProperty("ocr").GetString());
+        Assert.Empty(paired.GetProperty("words").EnumerateArray());
+    }
+
+    [Fact]
+    public void VisionCapture_MaximumPictureAndEscapedWordsFitTheBridge()
+    {
+        var png = new byte[750_000];
+        Array.Fill(png, (byte)0xfb);
+        var words = Enumerable.Repeat(new WindowTextWord(new string('ø', 64), 1999, 1279, 719, 1, 1), 100).ToArray();
+        var frame = new WindowCaptureResult(Guid.NewGuid().ToString(), "editor", 1280, 720, png, words);
+        using var reply = JsonDocument.Parse(BridgeProtocol.Success(Guid.NewGuid().ToString(), frame));
+        var result = reply.RootElement.GetProperty("result");
+        Assert.Equal(png, result.GetProperty("png").GetBytesFromBase64());
+        Assert.Equal(100, result.GetProperty("words").GetArrayLength());
+    }
+
+    [Theory]
+    [InlineData("icons")]
+    [InlineData("edge swapped")]
+    [InlineData("edge unchanged")]
+    [InlineData("identical names")]
+    [InlineData("mouse")]
+    [InlineData("tab")]
+    [InlineData("unchanged")]
+    [InlineData("clock")]
+    public async Task VisionClick_KeepsTheOriginalPixelsInputAndTab(string change)
+    {
+        _desktop.Foreground = _desktop.Add(7, "Editor", "editor", processId: 70);
+        Element first = new() { IsTab = true, Selected = true }, second = new() { IsTab = true };
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++)
+        {
+            Tabs = new(children: [first, second]), Application = "chrome", DuplicateLabels = change == "identical names",
+        };
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input);
+        Task<object> Run(string command, object arguments) => executor.ExecuteAsync(
+            new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(arguments)), CancellationToken.None);
+        var frame = JsonSerializer.SerializeToElement(await Run("window_capture", new { withText = true }));
+        var snapshotId = frame.GetProperty("SnapshotId").GetString();
+        Assert.Equal(input.DuplicateLabels ? 2 : 0, frame.GetProperty("Words").GetArrayLength());
+        var edge = change.StartsWith("edge", StringComparison.Ordinal);
+        Task<object> Click() => Run("click_point", new { snapshotId, x = edge ? 399 : 10, y = edge ? 299 : 20, confirmed = false });
+        if (change == "clock") input.Clock = Color.Red;
+        if (change is "unchanged" or "edge unchanged" or "clock")
+        {
+            await Click();
+            Assert.Equal(1, sent);
+            return;
+        }
+        if (change == "tab") (first.Selected, second.Selected) = (false, true);
+        else if (change == "mouse") input.UseMouse();
+        else input.Icon = Color.Red;
+        Assert.Equal("stale", (await Assert.ThrowsAsync<WindowCaptureRefusedException>(Click)).Code);
+        Assert.Equal(0, sent);
+    }
+
+    [Fact]
+    public async Task WindowText_ClicksAWordThroughThePointChecksUnlessDanUsedTheInput()
+    {
+        _desktop.Foreground = _desktop.Add(7, "Draft - Editor", "editor", processId: 70);
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++);
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input);
+        async Task<JsonElement> Run(string command, object arguments) => JsonSerializer.SerializeToElement(
+            await executor.ExecuteAsync(new BridgeCommand("1", "command", command,
+                JsonSerializer.SerializeToElement(arguments)), CancellationToken.None));
+        Task<JsonElement> Click(string snapshotId) =>
+            Run("click_point", new { snapshotId, x = 55, y = 25, confirmed = false });
+
+        var read = await Run("window_text", new { });
+        var words = read.GetProperty("Words").EnumerateArray().ToList();
+        Assert.Equal("Gem", words[0].GetProperty("Text").GetString());
+        Assert.Equal(64, words[1].GetProperty("Text").GetString()!.Length);
+
+        await Click(read.GetProperty("SnapshotId").GetString()!);
+        Assert.Equal(1, sent);
+
+        // Dan scrolled or moved the mouse after the picture, so what was seen there may be gone.
+        var again = await Run("window_text", new { });
+        input.UseMouse();
+        Assert.Equal("stale", (await Assert.ThrowsAsync<WindowCaptureRefusedException>(
+            () => Click(again.GetProperty("SnapshotId").GetString()!))).Code);
+        Assert.Equal(1, sent);
+    }
+
+    [Fact]
+    public void UserInput_CountsDanButNotWhatProgramsSendOrARestingMouse()
+    {
+        var counter = new UserInputCounter();
+        counter.PlacePointer(100, 100);
+        var start = counter.Generation;
+
+        Press(counter, injected: true);
+        Point(counter, 0x200, 500, 500, injected: true);
+        Point(counter, 0x201, 100, 100, injected: true);
+        Point(counter, 0x200, 103, 97);
+        Hooked(data => counter.Keyboard(0x101, data), 65, 30, 0x80);
+        // Jarvis puts the pointer somewhere, which Windows can report like Dan's own move.
+        counter.PlacePointer(700, 400);
+        Point(counter, 0x200, 701, 400);
+        Assert.Equal(start, counter.Generation);
+
+        foreach (var used in new Action[]
+        {
+            () => Press(counter), () => Point(counter, 0x200, 720, 400), () => Point(counter, 0x201, 720, 400),
+            () => Point(counter, 0x204, 720, 400), () => Point(counter, 0x20A, 720, 400),
+        })
+        {
+            var before = counter.Generation;
+            used();
+            Assert.NotEqual(before, counter.Generation);
+        }
+    }
+
+    [Theory]
+    [InlineData("key", "gap")]
+    [InlineData("mouse", "gap")]
+    [InlineData("wheel", "gap")]
+    [InlineData("key", "captured")]
+    [InlineData("mouse", "captured")]
+    [InlineData("key", "checks")]
+    [InlineData("mouse", "checks")]
+    [InlineData("stop", "checks")]
+    public async Task PointInput_IsRefusedOnceDanUsesThePcSinceTheRequestBegan(string device, string when)
+    {
+        _desktop.Foreground = _desktop.Add(7, "Draft - Editor", "editor", processId: 70);
+        var counter = new UserInputCounter();
+        counter.PlacePointer(100, 100);
+        using var stop = new CancellationTokenSource();
+        void Dan()
+        {
+            if (device == "key") Press(counter);
+            else if (device == "mouse") Point(counter, 0x200, 300, 300);
+            else if (device == "wheel") Point(counter, 0x20A, 100, 100);
+            else stop.Cancel();
+        }
+        var sent = 0;
+        var checks = () => { };
+        var input = new SyntheticInput(_desktop, () => { checks(); return false; }, () =>
+        {
+            // What Jarvis's own input looks like to the hooks.
+            counter.PlacePointer(500, 500);
+            Point(counter, 0x200, 500, 500);
+            Point(counter, 0x201, 500, 500, injected: true);
+            Press(counter, injected: true);
+            sent++;
+        });
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input,
+            userInput: counter);
+        async Task<string> Capture() => JsonSerializer.SerializeToElement(await executor.ExecuteAsync(
+            new BridgeCommand("1", "command", "window_capture", JsonSerializer.SerializeToElement(new { })),
+            CancellationToken.None)).GetProperty("SnapshotId").GetString()!;
+        Task<object> Click(string snapshotId, long since) => executor.ExecuteAsync(new BridgeCommand(
+            "1", "command", "click_point",
+            JsonSerializer.SerializeToElement(new { snapshotId, x = 10, y = 20, confirmed = false }),
+            InputSince: since), stop.Token);
+
+        var since = counter.Generation;
+        await Click(await Capture(), since);
+        await Click(await Capture(), since);
+        Assert.Equal(2, sent);
+
+        if (when == "gap") Dan();
+        var snapshotId = await Capture();
+        if (when == "captured") Dan();
+        if (when == "checks") checks = Dan;
+        if (device == "stop")
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Click(snapshotId, since));
+        else
+            Assert.Equal("user_input",
+                (await Assert.ThrowsAsync<CommandRefusedException>(() => Click(snapshotId, since))).Code);
+        Assert.Equal(2, sent);
+
+        // What Dan asks next starts from what the PC has counted by then.
+        if (device == "stop") return;
+        checks = () => { };
+        await Click(await Capture(), counter.Generation);
+        Assert.Equal(3, sent);
+    }
+
+    [Theory]
+    [InlineData("type")]
+    [InlineData("type_focused")]
+    [InlineData("keys")]
+    public async Task ControlInput_IsRefusedWhenDanTakesOverDuringTheLastChecks(string action)
+    {
+        _desktop.Foreground = _desktop.Add(7, "Draft - Editor", "editor", processId: 70);
+        var counter = new UserInputCounter();
+        var sent = 0;
+        var checks = () => { };
+        var input = new SyntheticInput(_desktop, () => { checks(); return false; }, () => sent++);
+        var executor = new WindowsCommandExecutor(
+            new KeyboardExecutor(new WindowsKeyboardProvider(() => _desktop.Foreground,
+                handle => _desktop.Describe(handle)?.Identity, input.Sensitive,
+                events => { sent++; return (uint)events.Length; })),
+            null, _desktop, uiAutomation: input, capture: input, userInput: counter);
+        async Task<JsonElement> Run(string command, object arguments, long? since = null) =>
+            JsonSerializer.SerializeToElement(await executor.ExecuteAsync(new BridgeCommand("1", "command", command,
+                JsonSerializer.SerializeToElement(arguments), InputSince: since), CancellationToken.None));
+        async Task Act(long since)
+        {
+            var snapshotId = (await Run("uia_snapshot", new { })).GetProperty("SnapshotId").GetString()!;
+            await Run("uia_act", action switch
+            {
+                "type" => new { snapshotId, action, elementIndex = 0, text = "hi", confirmed = false },
+                "type_focused" => new { snapshotId, action, text = "hi" },
+                _ => (object)new { snapshotId, action, keys = new[] { "Enter" }, closeIntent = false, confirmed = false },
+            }, since);
+        }
+
+        var since = counter.Generation;
+        await Act(since);
+        Assert.Equal(1, sent);
+
+        checks = () => Press(counter);
+        Assert.Equal("user_input", (await Assert.ThrowsAsync<CommandRefusedException>(() => Act(since))).Code);
+        Assert.Equal(1, sent);
+    }
+
+    [Theory]
+    [InlineData("focus_window")]
+    [InlineData("close_app")]
+    [InlineData("open_app")]
+    public async Task WindowCommands_AreRefusedOnceDanUsesThePc(string command)
+    {
+        var editor = _desktop.Add(2, "Untitled - Notepad", "notepad");
+        var counter = new UserInputCounter();
+        var started = 0;
+        var whileListed = () => { };
+        IReadOnlyList<InstalledApp> Listed()
+        {
+            whileListed();
+            return [new InstalledApp("Notepad", @"C:\jarvis-test-missing\notepad.lnk")];
+        }
+        var executor = new WindowsCommandExecutor(null, null, _desktop, Listed,
+            startApp: _ => started++, userInput: counter);
+        var since = counter.Generation;
+        Task<object> Run(WindowsCommandExecutor on) => on.ExecuteAsync(new BridgeCommand("1", "command", command,
+            JsonSerializer.SerializeToElement(command == "focus_window"
+                ? new { title = "Untitled - Notepad" }
+                : (object)new { app = "Notepad" }), WindowIdentity: true, InputSince: since), CancellationToken.None);
+        async Task Refused(WindowsCommandExecutor on) => Assert.Equal("user_input",
+            (await Assert.ThrowsAsync<CommandRefusedException>(() => Run(on))).Code);
+
+        // While the installed apps are read, when the command reads them at all.
+        whileListed = () => Press(counter);
+        if (command == "focus_window") Press(counter);
+        await Refused(executor);
+        // A PC app that could not watch for Dan's input refuses what was sent with a count.
+        await Refused(new WindowsCommandExecutor(null, null, _desktop, Listed, startApp: _ => started++));
+
+        Assert.Equal(0, started);
+        Assert.Empty(_desktop.CloseRequests);
+        Assert.Empty(_desktop.Activations);
+        Assert.NotEqual(editor, _desktop.Foreground);
+    }
+
+    // As the low-level hooks report input: a structure whose flags say whether a program sent it.
+    private static void Hooked(Action<IntPtr> report, params int[] fields)
+    {
+        var data = Marshal.AllocHGlobal(32);
+        try
+        {
+            for (var at = 0; at < 8; at++) Marshal.WriteInt32(data, at * 4, at < fields.Length ? fields[at] : 0);
+            report(data);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(data);
+        }
+    }
+
+    private static void Press(UserInputCounter counter, bool injected = false) =>
+        Hooked(data => counter.Keyboard(0x100, data), 65, 30, injected ? 0x10 : 0);
+
+    private static void Point(UserInputCounter counter, int message, int x, int y, bool injected = false) =>
+        Hooked(data => counter.Mouse(message, data), x, y, 0, injected ? 0x1 : 0);
+
+    // Windows' own recognition on a drawn picture: no window, screen or network is involved.
+    [Fact]
+    public void WindowText_ReadsDrawnLabelsAtTheirPlacesAndLeavesOutSecrets()
+    {
+        using var picture = new Bitmap(1600, 900, PixelFormat.Format32bppArgb);
+        using (var graphics = Graphics.FromImage(picture))
+        using (var font = new Font("Segoe UI", 34, GraphicsUnit.Pixel))
+        {
+            graphics.Clear(Color.White);
+            graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            graphics.DrawString("Gem kladde", font, Brushes.Black, 900, 600);
+            graphics.DrawString("Password: hunter two", font, Brushes.Black, 100, 100);
+            graphics.DrawString("Order 48213377 shipped", font, Brushes.Black, 100, 300);
+        }
+
+        var words = WindowsTextRecognizer.Read(picture, 800, 450, CancellationToken.None);
+
+        var save = Assert.Single(words, word => word.Text == "Gem");
+        Assert.InRange(save.X, 445, 465);
+        Assert.InRange(save.Y, 295, 320);
+        Assert.Contains(words, word => word.Text == "kladde" && word.Line == save.Line);
+        Assert.Contains(words, word => word.Text == "shipped");
+        Assert.DoesNotContain(words, word => word.Text.Contains("hunter") || word.Text.Any(char.IsDigit));
+    }
+
+    [Fact]
+    public void WindowText_LeavesOutTheTitleBar()
+    {
+        // A 31 pixel title bar of a 900 pixel window is the top 15.5 rows of its 450 pixel picture.
+        WindowTextWord[] words = [new("Demo", 0, 8, 2, 40, 10), new("Start", 1, 8, 12, 40, 10)];
+
+        Assert.Equal(["Start"], TitleBar.Without(words, 31, 900, 450).Select(word => word.Text));
+        Assert.Equal(2, TitleBar.Without(words, 0, 900, 450).Count);
+    }
+
+    [Fact]
+    public void WindowText_IsAskedForAndPausedLikeAPicture()
+    {
+        static bool Valid(object arguments) =>
+            CommandPolicy.IsValid("window_text", JsonSerializer.SerializeToElement(arguments));
+
+        Assert.True(Valid(new { }));
+        Assert.True(Valid(new { windowId = Guid.NewGuid().ToString("D") }));
+        Assert.False(Valid(new { x = 1 }));
+        Assert.True(CommandPolicy.IsControlAction("window_text"));
     }
 
     [Fact]
@@ -2619,6 +3401,10 @@ public sealed partial class WindowSwitcherTests
         public void After(int milliseconds, Action run) => _events.Add((Now + milliseconds, run));
 
         public IntPtr RootOwner(IntPtr handle) => Owners.GetValueOrDefault(handle, handle);
+        public HashSet<IntPtr> NotWork { get; } = [];
+        public bool IsWorkWindow(IntPtr handle) => !NotWork.Contains(handle);
+        // Windows that are there but cannot be described, such as one without a title.
+        public HashSet<IntPtr> Unseen { get; } = [];
 
         public IReadOnlyList<IntPtr> Windows()
         {
@@ -2628,7 +3414,7 @@ public sealed partial class WindowSwitcherTests
 
         public DesktopWindow? Describe(IntPtr handle)
         {
-            var window = _windows.GetValueOrDefault(handle);
+            var window = Unseen.Contains(handle) ? null : _windows.GetValueOrDefault(handle);
             if (window is not null) Described?.Invoke(window);
             return window;
         }

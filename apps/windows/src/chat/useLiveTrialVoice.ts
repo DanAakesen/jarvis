@@ -145,7 +145,7 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
     // After the call is down, so releasing a capture tells the host nothing more.
     stopAllCaptures();
   }
-  if(!controller)return {...realtime,start,stop,controls:null,starting};
+  if(!controller)return {...realtime,start,stop,controls:null,starting,sendText:(id,text)=>realtime.sendText(id,text)};
   const {control}=controller;
   return {
     ...realtime,

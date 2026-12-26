@@ -95,6 +95,7 @@ import { join } from "node:path";
 import { lineDecoder, startBrowserHost } from "../electron/browser-host.mjs";
 import { registerPanelBrowser } from "../electron/panel-browser.mjs";
 import { workspaceFeed } from "../electron/workspace-feed.mjs";
+import { refusals } from "../shared/voice-text-wire.mjs";
 
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(done => setImmediate(done)); };
 /** Main's share path as `main.mjs` and `owner-service.mjs` wire it: the real panel over a stand-in WebView2 helper, the
@@ -1214,6 +1215,135 @@ test("an email cleared while the first typed message is taken is revoked by an u
     socket.receive(accepted(next.id));
     assert.equal((await again).status, "accepted");
   } finally { voice.reset(); }
+});
+
+test("a typed question pressed right after another email opens goes after that selection, and not at all if it changes meanwhile", async () => {
+  const { socket, voice, open } = boundCall(true);
+  const other = { ...sel, messageId: "m9", revision: "msg-rev-9" };
+  try {
+    voice.selectMail(sel);
+    await open();
+    const first = typed();
+    const bound = voice.sendText(first.id, first.text);
+    socket.receive(accepted(first.id));
+    await bound; await settle();
+    const before = socket.sent.length;
+
+    voice.selectMail(other);
+    const next = typed(2);
+    const result = voice.sendText(next.id, next.text);
+    await settle();
+    assert.deepEqual(socket.sent.slice(before).map(frame => [frame.type, frame.mailSelection?.messageId]),
+      [["jarvis.voice.windows.context", "m9"], ["jarvis.voice.input_text", undefined]], "the server holds the new email before the words about it");
+    socket.receive(accepted(next.id));
+    assert.equal((await result).status, "accepted");
+
+    voice.selectMail(sel);
+    const late = typed(3);
+    const moved = voice.sendText(late.id, late.text);
+    voice.selectMail(null);
+    await assert.rejects(moved, new Error(refusals.mail));
+    assert.equal(textFrames(socket).some(frame => frame.clientMessageId === late.id), false);
+  } finally { voice.reset(); }
+});
+
+test("only an explicit retry after a Mail context timeout offers a new revision and waits for its own acknowledgement", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { socket, voice, open } = boundCall(true);
+  const press = n => voice.sendText(typed(n).id, "Improve the wording of this draft.", { expectedMail: sel });
+  const answer = (revision, applied = true) => socket.receive({ type: "jarvis.voice.windows.context.result", revision, applied });
+  try {
+    await open();
+    const first = voice.sendText(typed(1).id, "Hello");
+    socket.receive(accepted(typed(1).id));
+    await first; await settle();
+    voice.selectMail(sel);
+    const lost = press(2);
+    await settle();
+    const old = contextFrames(socket).at(-1).revision, before = contextFrames(socket).length;
+    t.mock.timers.tick(500);
+    await assert.rejects(lost, new Error(refusals.mail));
+    answer(old);
+    await voice.refresh();
+    await settle();
+    assert.equal(contextFrames(socket).length, before, "no automatic retry");
+    assert.equal(textFrames(socket).length, 1);
+    const retry = press(3);
+    await settle();
+    const fresh = contextFrames(socket).at(-1);
+    assert.ok(fresh.revision > old, "timeout must expire the offered revision");
+    assert.deepEqual(fresh.mailSelection, sel);
+    answer(old, false); answer(old);
+    await settle();
+    assert.equal(textFrames(socket).length, 1);
+    answer(fresh.revision); answer(fresh.revision);
+    await settle();
+    assert.deepEqual(textFrames(socket).map(x => x.clientMessageId), [typed(1).id, typed(3).id]);
+    socket.receive(accepted(typed(3).id));
+    assert.equal((await retry).status, "accepted");
+    voice.selectMail({ ...sel, revision: "edited" });
+    const interrupted = voice.sendText(typed(4).id, "Improve again", { expectedMail: { ...sel, revision: "edited" } });
+    await settle();
+    const last = contextFrames(socket).at(-1).revision;
+    socket.close();
+    answer(last);
+    await assert.rejects(interrupted, new Error(refusals.mail));
+    assert.equal(textFrames(socket).length, 2, "a closed socket's acknowledgement cannot submit");
+  } finally { voice.reset(); }
+});
+
+test("an explicit Mail assist waits for the selected revision, never follows a later selection or a refusal", async () => {
+  const { socket, voice, open } = boundCall(true);
+  const draft = { ...sel, messageId: "draftB" };
+  try {
+    voice.selectMail(sel);
+    await open();
+    const first = typed(1), sent = voice.sendText(first.id, first.text);
+    socket.receive(accepted(first.id));
+    await sent; await settle();
+    const press = i => voice.sendText(typed(i).id, "Improve the wording of this draft.", { expectedMail: draft });
+    assert.throws(() => press(2), new Error(refusals.mail));
+    voice.selectMail(draft);
+    const moved = press(2);
+    await settle();
+    assert.equal(textFrames(socket).length, 1);
+    voice.selectMail({ ...draft, revision: "C" });
+    await assert.rejects(moved, new Error(refusals.mail));
+    await settle();
+    voice.selectMail(draft);
+    const refused = press(3);
+    await settle();
+    const answer = applied => socket.receive({ type: "jarvis.voice.windows.context.result", revision: contextFrames(socket).at(-1).revision, applied });
+    answer(false);
+    await assert.rejects(refused, new Error(refusals.mail));
+    const retry = press(4);
+    await settle();
+    assert.deepEqual(contextFrames(socket).at(-1).mailSelection, draft);
+    assert.equal(textFrames(socket).length, 1);
+    answer(true);
+    await settle();
+    assert.deepEqual(textFrames(socket).map(frame => frame.clientMessageId), [first.id, typed(4).id]);
+    socket.receive(accepted(typed(4).id));
+    assert.equal((await retry).status, "accepted");
+  } finally { voice.reset(); }
+});
+
+test("a new surface or a refused update sends the selected email again, because the server dropped it", async () => {
+  const c = await sharingCall();
+  const selection = { accountId: "a1", threadId: "t1", messageId: "m2", revision: "msg-rev-3" };
+  const context = revision => ({ type: "jarvis.voice.windows.context", revision, windowsOrigin: c.origin(c.B), mailSelection: selection });
+  try {
+    c.voice.selectMail(selection);
+    await c.voice.start(c.feed.captureOrigin());
+    const [socket] = c.sockets;
+    socket.receive({ type: "jarvis.session.ready", sessionId: "voice", windowsVoiceContextUpdates: true });
+    c.voice.send(mic); c.voice.send(audio);
+    await c.focus(c.B);
+    assert.deepEqual(socket.sent.at(-1), context(1));
+    socket.receive({ type: "jarvis.voice.windows.context.result", revision: 1, applied: false });
+    await c.focus(c.B);
+    assert.deepEqual(socket.sent.at(-1), context(2));
+  } finally { await c.close(); }
 });
 
 test("the interrupt capability is passed on only as exactly true, and only from a well-formed ready", async () => {

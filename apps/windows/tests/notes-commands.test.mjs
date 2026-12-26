@@ -640,15 +640,15 @@ describe("useGuidedNote pure path validation and resolver", () => {
 
   it("checks DOM visibility and aria-label match strictly inside .jv-notes-page", () => {
     const makeSheet = ({ label = "Sample Plan", inert = false, value = "Hello", connected = true, rect = { left: 10, top: 10, right: 300, bottom: 400, width: 290, height: 390 } } = {}) => {
-      const textarea = { value };
+      const editor = { noteMarkdown: value };
       const sheet = {
         isConnected: connected,
         parentElement: null,
         getAttribute: name => (name === "aria-label" ? label : null),
         hasAttribute: name => (name === "inert" ? inert : false),
         getBoundingClientRect: () => rect,
-        contains: node => node === sheet || node === textarea,
-        querySelector: sel => (sel === "textarea.jv-area" ? textarea : null),
+        contains: node => node === sheet || node === editor,
+        querySelector: sel => (sel === ".jv-note-editor" ? editor : null),
       };
       return sheet;
     };

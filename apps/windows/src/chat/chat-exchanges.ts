@@ -1,18 +1,23 @@
 /** A question and everything Jarvis said in answer to it. Interactive Chat reads one exchange at a time. */
-export type ExchangeMessage = { id: string; role: string; at?: string };
+export type ExchangeMessage = {
+  id: string; role: string; at?: string; sessionId?: string; channel?: string;
+  replyToTurnId?: string; sourceTurnId?: string; reminderItemId?: string;
+};
 export type Exchange<T extends ExchangeMessage = ExchangeMessage> = { id: string; question?: T; replies: T[]; messages: T[] };
 
 /** Two Jarvis messages further apart than this are separate exchanges (for example a proactive message after an answer). */
 export const EXCHANGE_GAP_MS = 15 * 60 * 1000;
 
 /**
- * Groups the thread without changing it. Every message lands in exactly one exchange, in order: a user message opens one, and
- * Jarvis messages follow it. A Jarvis message with no question before it, or one that arrives long after the previous
- * Jarvis message, stands as its own exchange.
+ * Questions stay in transcript order. Explicit answers follow their own question,
+ * even when a later question arrived first. Unlinked notifications stand alone.
  */
 export function groupExchanges<T extends ExchangeMessage>(messages: readonly T[]): Exchange<T>[] {
   const groups: Exchange<T>[] = [];
   let current: Exchange<T> | null = null;
+  const questions = new Map<string, Exchange<T>>();
+  const stream = (row: T) => (row.channel ?? "chat") + ":" + (row.sessionId ?? "");
+  const linked = new Set(messages.flatMap(row => row.replyToTurnId ? [row.replyToTurnId] : []));
   const time = (message?: T) => {
     const value = message?.at ? Date.parse(message.at) : NaN;
     return Number.isNaN(value) ? null : value;
@@ -21,11 +26,24 @@ export function groupExchanges<T extends ExchangeMessage>(messages: readonly T[]
     if (message.role === "user") {
       current = { id: message.id, question: message, replies: [], messages: [message] };
       groups.push(current);
+      questions.set(stream(message) + ":" + message.id, current);
+      continue;
+    }
+    if (message.replyToTurnId) {
+      const owner = questions.get(stream(message) + ":" + message.replyToTurnId);
+      if (owner) {
+        owner.replies.push(message);
+        owner.messages.push(message);
+      } else {
+        groups.push({ id: message.id, replies: [message], messages: [message] });
+      }
       continue;
     }
     const previous = current?.replies.at(-1);
     const gap = time(message) !== null && time(previous) !== null ? time(message)! - time(previous)! : 0;
-    if (!current || (current.replies.length > 0 && gap > EXCHANGE_GAP_MS)) {
+    if (!current || message.reminderItemId || stream(current.messages[0]) !== stream(message) ||
+        (current.question && linked.has(current.question.id) && message.id !== "streaming") ||
+        (current.replies.length > 0 && gap > EXCHANGE_GAP_MS)) {
       current = { id: message.id, replies: [], messages: [] };
       groups.push(current);
     }

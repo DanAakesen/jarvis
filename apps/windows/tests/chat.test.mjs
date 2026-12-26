@@ -15,6 +15,16 @@ import {
 } from "../shared/chat.mjs";
 import { replyUnavailableNotice } from "../shared/voice-text-wire.mjs";
 
+test("a weaker history refresh preserves a marked receipt only on the same attempt", () => {
+  const request = { id: "5", role: "user", text: "Send", at: "2026-12-01T10:00:00Z" };
+  const failed = { id: "10", tool: "mail_send", outcome: "error" };
+  const refresh = (state, toolCalls) => step(state, { type: "native-history", messages: [{ ...request, toolCalls }] });
+  const marked = { ...failed, outcomeUnknown: true };
+  const next = { ...failed, id: "11" };
+  const first = refresh(initialChat, [marked]);
+  assert.deepEqual(refresh(first, [next, failed]).messages[0].toolCalls, [next, marked]);
+});
+
 test("progress moves a streamed prefix out of the reply without removing answer text or history", () => {
   const saved = { id: "5", role: "assistant", text: "Checking.", historical: true };
   const initial = { ...initialChat, phase: "working", messages: [saved] };
