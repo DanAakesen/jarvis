@@ -1,3 +1,4 @@
+import { withWakeReadEvidence } from './read-evidence.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../../app.js';
 import { createPiAuth } from '../../auth/pi-credential.js';
@@ -840,6 +841,19 @@ describe('a background message about a change already told', () => {
     const stored = () => [...state.conversations.proactiveReceipts.values()];
     return { ...state, claim, say, stored };
   }
+
+  it('counts a cited new Vault revision once, independent of rereads or uncited context', async () => {
+    const { claim, say, stored } = told();
+    await say(claim(), 'Deploy 42 failed.');
+    for (const [index, sha] of ['a', 'a', 'b', 'c'].entries()) {
+      const current = claim();
+      const { evidence } = withWakeReadEvidence(current.brain!, 'vault_read',
+        { sha: sha.repeat(40), path: 'Incident.md', content: 'Recovery plan ' + sha },
+        new Date(Date.parse('2026-11-16T10:00:00Z') + index * 1000)) as { evidence: unknown };
+      await say(current, 'New evidence ' + index, index === 3 ? {} : { evidenceSources: ['factory', 'notes'], evidence: [evidence] });
+      expect(stored()).toHaveLength([2, 2, 3, 3][index]!);
+    }
+  });
 
   it.each(['new', 'repeat', 'unversioned', 'failed'])('checks the material evidence behind the same trigger (%s)', async kind => {
     const { claim, say, stored, setSituationRefs, conversations } = told();

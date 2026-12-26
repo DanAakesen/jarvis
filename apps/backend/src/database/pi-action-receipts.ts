@@ -119,7 +119,7 @@ const ownerLock = `DECLARE @lockResult int;
   IF @lockResult < 0 THROW 51001, 'Could not acquire PI action receipt lock', 1;`;
 
 /** Effects that stand in the way of one with @operation on @sources; same rules as the memory twin in brain.testkit. */
-const matchQuery = `SELECT TOP (10) CONVERT(varchar(36), id) AS id, certainty, confirmation, match_kind, legacy_refs FROM (
+const matchQuery = `SELECT CONVERT(varchar(36), id) AS id, certainty, confirmation, match_kind, legacy_refs FROM (
   SELECT id, certainty, confirmation, created_at, legacy_refs, CASE
       WHEN operation_key IS NULL AND (run_id = @run OR legacy_refs <> N'[]') THEN 'legacy'
       WHEN operation_key = @operation AND linked = 1 THEN 'same'

@@ -2531,6 +2531,20 @@ describe('one effect per intended wake action', () => {
     expect(write.runs.count).toBe(2);
   }, 15_000);
 
+  it('distinguishes a twelfth create using only IDs returned by the tool', async () => {
+    const { write, wake, create } = door();
+    const grant = wake(['event-1']);
+    for (let i = 0; i < 12; i++) {
+      const title = 'Case ' + i;
+      const response = await create(grant, title, 'try-' + i);
+      if (!i) { expect(response.body?.outcome).toBe('ok'); continue; }
+      const ids = String(response.body?.result?.refused).match(/[0-9a-f-]{36}(?=: )/gi);
+      expect(ids).toHaveLength(i);
+      expect((await create(grant, title, 'retry-' + i, { separateFrom: ids })).body?.outcome).toBe('ok');
+    }
+    expect(write.runs.count).toBe(12);
+  });
+
   it('lets a distinct concurrent create proceed after naming the first reservation', async () => {
     const { gate, state } = busy();
     const grant = state.wake(['event-1']);

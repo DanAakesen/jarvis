@@ -50,7 +50,8 @@ export interface MemoryActionReceipts extends PiActionReceiptStore {
   abandoned(): readonly PiActionReceipt[];
 }
 
-export function memoryActionReceipts(owner: string, clock: () => Date = () => new Date()): MemoryActionReceipts {
+export function memoryActionReceipts(owner: string, clock: () => Date = () => new Date(),
+  received?: ReadonlyMap<string, Date>): MemoryActionReceipts {
   interface Row extends PiActionReceipt {
     ready: Date | null; created: number; createdAt: Date; updated: Date; messageId: string | null; leaseOwner: string | null; leaseUntil: Date | null;
     attempts: number; retryAfter: Date | null; abandoned: boolean;
@@ -70,10 +71,12 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
     const skip = new Set(except.map(lower));
     const declaredOther = new Set(check.separateFrom.map(lower));
     const recent = clock().getTime() - 20 * 60 * 60_000;
+    const candidates = (row: Row) => [...wanted].filter(id => id.length === 36 && (row.eventRef
+      ? lower(row.eventRef) === id : !received || (received.has(id) && received.get(id)! <= row.createdAt)));
     const kind = (row: Row): EarlierPiAction['match'] => {
       const linked = row.runId === lower(check.runId) || row.sources?.some(source => wanted.has(lower(source))) === true;
       // Without event timestamps in this twin, simulate a retained source for an unlinked old receipt.
-      if (!row.operationKey && (linked || (row.eventRef ? wanted.has(lower(row.eventRef)) : wanted.size > 0))) return 'legacy';
+      if (!row.operationKey && (linked || candidates(row).length > 0)) return 'legacy';
       if (row.operationKey === operationKey && linked) return 'same';
       if (!check.additive || declaredOther.has(row.id)) return undefined;
       if (row.operationKey !== operationKey) return linked ? 'similar' : undefined;
@@ -85,12 +88,11 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
       .flatMap(row => { const match = kind(row); return match ? [{ row, match }] : []; })
       .sort((a, b) => Number(b.match === 'legacy') - Number(a.match === 'legacy') ||
         Number(a.match !== 'same') - Number(b.match !== 'same') || unsure(a.row) - unsure(b.row) ||
-        b.row.createdAt.getTime() - a.row.createdAt.getTime() || b.row.created - a.row.created)
-      .slice(0, 10);
+        b.row.createdAt.getTime() - a.row.createdAt.getTime() || b.row.created - a.row.created);
     const first = found[0];
     return first && { certainty: first.row.certainty, confirmation: first.row.confirmation, match: first.match,
       ...(first.match === 'legacy' ? { legacyEvents: found.flatMap(({ row, match }) => match !== 'legacy' ? []
-        : row.eventRef ? [lower(row.eventRef)] : [...wanted].filter(id => id.length === 36)) } : {}),
+        : candidates(row)) } : {}),
       all: found.map(({ row }) => ({ id: row.id, confirmation: row.confirmation })) };
   };
   return {

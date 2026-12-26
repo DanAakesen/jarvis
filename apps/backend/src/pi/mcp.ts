@@ -56,7 +56,7 @@ const callSchema = z.object({
   turn,
   name: z.string().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/u),
   arguments: z.record(z.string(), z.unknown()),
-  separateFrom: z.array(z.string().uuid()).max(10).optional()
+  separateFrom: z.array(z.string().uuid()).optional()
     .describe('Only after a refusal that names earlier actions: their ids, to say this is a different action.'),
 }).strict();
 
