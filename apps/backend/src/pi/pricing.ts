@@ -62,9 +62,8 @@ export function piCostDkk(usage: PiUsage, model: string = PI_MODEL): number {
 }
 
 /**
- * Conservative cap-accounting reserve for interactive turns whose pricing could not be verified.
- * Uses the highest verified token rate without cache discounts solely to protect the monthly cap;
- * never reported as verified spend or used to admit autonomous wakes.
+ * Cap charge when pricing could not be verified. No cache discount is assumed.
+ * A direct request must be able to cover this fallback even if the selected model is cheaper.
  */
 export function conservativeUnverifiedPiCapDkk(
   usage: Pick<PiUsage, 'inputTokens' | 'outputTokens'>,
@@ -72,6 +71,14 @@ export function conservativeUnverifiedPiCapDkk(
   if (usage.inputTokens <= 0 && usage.outputTokens <= 0) return 0;
   const highest = highestFoundryTokenCosts(usage.inputTokens, usage.outputTokens);
   return Number((highest.inputDkk + highest.outputDkk).toFixed(6));
+}
+
+/** Only the upcoming direct request can still land on another model or lose cache details. */
+export function directRequestBoundDkk(model: string, bound: Pick<PiUsage, 'inputTokens' | 'outputTokens'>) {
+  return Math.max(
+    foundryReservationDkk(model, bound.inputTokens, bound.outputTokens),
+    conservativeUnverifiedPiCapDkk(bound),
+  );
 }
 
 export function verifiedPiWakePreflightDkk(model: string | null | undefined = PI_MODEL): number | null {

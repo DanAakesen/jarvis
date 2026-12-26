@@ -62,7 +62,7 @@ export type PiEvent =
   /** Calls already answered by the harness. PI normally has its built-ins disabled. */
   | { readonly kind: 'round_calls'; readonly native: number }
   /**
-   * One response of the turn completed, with its own usage; `done` carries the sum, so only a failed turn needs these.
+   * One response completed with its own usage. Direct settlement prices each separately. `done` carries the token sum.
    * `otherModel` names a model other than the selected one that served it, so its tokens are not priced as that one's.
    */
   | { readonly kind: 'round_done'; readonly usage: PiUsage; readonly servedModel?: string; readonly otherModel?: string }
@@ -251,7 +251,9 @@ export interface PiBrainRunResult {
   readonly text: string;
   readonly usage: PiUsage;
   readonly costDkk: number;
-  /** Only for budget admission. An unverified turn has no reportable cost. */
+  /** Reportable subtotal of priced direct requests when the whole turn cannot be priced. */
+  readonly pricedSubtotalDkk?: number;
+  /** Only for budget admission. An unverified turn has no verified total. */
   readonly capAccountedDkk: number;
   readonly costStatus: 'verified' | 'unverified';
   /** True when the provider never reported usage and the cost is the conservative estimate. */
@@ -339,7 +341,7 @@ export interface BrainWakeInput {
   readonly slotKey?: string | null;
   readonly evidence?: readonly PiProactiveEvidence[] | undefined;
   /** Reprice the same reservation. Direct supplies the serialized request bound from round one. */
-  readonly authorizeContinuation?: (observed: PiUsage, bound?: { inputTokens: number; outputTokens: number }) => Promise<boolean>;
+  readonly authorizeContinuation?: (observed: PiUsage & { capAccountedDkk?: number }, bound?: { inputTokens: number; outputTokens: number }) => Promise<boolean>;
   /** The route the wake was claimed under; `direct` never uses Chat's agent, conversation or model. */
   readonly route?: BrainRoute | undefined;
   /** PI's deployment as the caller priced a direct wake, so a save during the wake does not move it. */
@@ -2195,6 +2197,12 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let usage: PiUsage | undefined;
     // A round another model answered is recorded under that model, apart from PI's own.
     let matchedUsage: PiUsage | undefined;
+    // Keep billed requests in integer micro-DKK. A later unknown reply cannot revoke
+    // earlier cache discounts or make another model's tokens look like PI usage.
+    let pricedMicros = 0;
+    let fallbackMicros = 0;
+    let unpricedUsage: PiUsage | undefined;
+    const directCharge = () => (pricedMicros + fallbackMicros) / 1_000_000;
     let otherModel: { readonly name: string; readonly usage: PiUsage } | undefined;
     let rounds: number | undefined;
     let firstTextMs: number | null = null;
@@ -2281,7 +2289,10 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         });
         const events = directBrain
           ? directBrain.respond({
-              message, progress, turn: grant.turn, selection: turnSelection, signal: deadline, authorizeContinuation: input.authorizeContinuation,
+              message, progress, turn: grant.turn, selection: turnSelection, signal: deadline,
+              authorizeContinuation: input.authorizeContinuation && ((observed, bound) =>
+                input.authorizeContinuation!(matchedUsage || unpricedUsage
+                  ? { ...observed, capAccountedDkk: directCharge() } : observed, bound)),
               holdsLease: input.holdsLease,
               onStage: (stage, round) => {
                 trace.stage = stage;
@@ -2300,7 +2311,16 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
           } else if (event.kind === 'done') { usage = event.usage; rounds = event.rounds; servedModel = event.servedModel; }
           else if (event.kind === 'round_done') {
             if (event.otherModel) otherModel = { name: event.otherModel, usage: event.usage };
-            else matchedUsage = addResponseUsage(matchedUsage, event.usage);
+            if (direct) {
+              const price = event.otherModel ? null : verifiedPiCostDkk(event.usage, turnSelection.underlyingModel);
+              if (price === null) {
+                fallbackMicros += Math.round(conservativeUnverifiedPiCapDkk(event.usage) * 1_000_000);
+                if (!event.otherModel) unpricedUsage = addResponseUsage(unpricedUsage, event.usage);
+              } else {
+                pricedMicros += Math.round(price * 1_000_000);
+                matchedUsage = addResponseUsage(matchedUsage, event.usage);
+              }
+            } else if (!event.otherModel) matchedUsage = addResponseUsage(matchedUsage, event.usage);
             if (event.servedModel) servedModel = event.servedModel; // a rejected answer's, for the log
           }
         }
@@ -2333,7 +2353,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     // As for chat: a wake that reached the model without a usage report is charged at an estimate, so the stop cannot be dodged.
     const billed = usage ?? spend.estimate();
     const estimated = billed !== undefined && (usage === undefined || billed.estimatedInput === true);
-    const verifiedCost = billed ? (otherModel ? null : verifiedPiCostDkk(billed, turnSelection.underlyingModel)) : 0;
+    const perRequest = direct && !!(matchedUsage || unpricedUsage || otherModel);
+    const verifiedCost = perRequest ? (otherModel || unpricedUsage ? null : directCharge())
+      : billed ? (otherModel ? null : verifiedPiCostDkk(billed, turnSelection.underlyingModel)) : 0;
     const costVerified = verifiedCost !== null;
     const costDkk = verifiedCost ?? 0;
     if (assessment && grant && outcome === 'ok') {
@@ -2363,8 +2385,15 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
             : grant.actions.count > 0 ? 'action' : 'silence'
           : 'failed',
       } : {}),
-    }, otherModel ? matchedUsage : billed, `pi:brain:${input.runId}`, turnSelection.underlyingModel ?? null,
-    otherModel ? matchedUsage !== undefined && verifiedPiCostDkk(matchedUsage, turnSelection.underlyingModel) !== null : costVerified);
+    }, perRequest || otherModel ? matchedUsage : billed, `pi:brain:${input.runId}`, turnSelection.underlyingModel ?? null,
+    perRequest || otherModel ? matchedUsage !== undefined && verifiedPiCostDkk(matchedUsage, turnSelection.underlyingModel) !== null : costVerified);
+    if (!rehearsal && unpricedUsage) {
+      await options.recordUsage?.({
+        model: turnSelection.underlyingModel ?? turnSelection.model,
+        inputTokens: unpricedUsage.inputTokens, outputTokens: unpricedUsage.outputTokens,
+        eventId: `pi:brain:${input.runId}${matchedUsage ? ':unpriced' : ''}`, pricingUnverified: true,
+      }).catch(() => log('pi.usage_record_failed', { kind: 'brain' }));
+    }
     if (!rehearsal && otherModel) {
       await options.recordUsage?.({
         model: otherModel.name, inputTokens: otherModel.usage.inputTokens, outputTokens: otherModel.usage.outputTokens,
@@ -2397,7 +2426,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     if (!rehearsal && !direct) reportRuntime('chat', outcome, 'brain');
     return {
       ok: outcome === 'ok', text: text.trim(), usage: billed ?? { inputTokens: 0, cachedTokens: 0, outputTokens: 0 }, costDkk,
-      capAccountedDkk: verifiedCost ?? (billed ? conservativeUnverifiedPiCapDkk(billed) : 0),
+      ...(perRequest && !costVerified ? { pricedSubtotalDkk: pricedMicros / 1_000_000 } : {}),
+      capAccountedDkk: perRequest ? directCharge() : verifiedCost ?? (billed ? conservativeUnverifiedPiCapDkk(billed) : 0),
       costStatus: costVerified ? 'verified' : 'unverified',
       estimated, outcome, firstTextMs, totalMs, toolResults, run, rounds,
       ...(failure ? { error: failure } : {}),

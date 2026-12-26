@@ -291,6 +291,8 @@ export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport
           }
           onStage?.('stream', round);
           yield { kind: 'delta', text };
+          // Price this request with its own evidence. The final done remains the token total.
+          yield { kind: 'round_done', usage };
           yield {
             kind: 'done', usage: total, responseId: typeof reply.id === 'string' ? reply.id : null, rounds: round, answered,
             ...(typeof reply.model === 'string' ? { servedModel: reply.model } : {}),

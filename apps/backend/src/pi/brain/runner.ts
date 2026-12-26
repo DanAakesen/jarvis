@@ -35,7 +35,7 @@ import {
 } from '../../proactive/types.js';
 import { effectiveDailyXWatchChecksLimit, proactiveSettingsRevision } from '../../proactive/preferences.js';
 import {
-  piUsageDetails, verifiedPiCostDkk, verifiedPiWakePreflightDkk, type PiUsage,
+  directRequestBoundDkk, piUsageDetails, verifiedPiCostDkk, verifiedPiWakePreflightDkk, type PiUsage,
 } from '../pricing.js';
 import type { PiBrainRun } from '../turns.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
@@ -43,7 +43,6 @@ import { clipGraphemes } from '../../core/tool-receipt.js';
 import { claimsUnbackedAction, unconfirmedActionNote } from '../claim-check.js';
 import { shouldRedact } from '../../vault/index.js';
 import { safeProactiveNotificationBody } from '../../push/reply-notifications.js';
-import { foundryReservationDkk } from '../../core/usage-pricing.js';
 import { inspectWork, type WorkReference, type WakeWorkStore } from './work.js';
 import type { BrainWakeInput, PiBrainRunResult, PiGateway } from '../gateway.js';
 import type { PiProactiveEvidence, PiStore } from '../store.js';
@@ -1105,10 +1104,10 @@ export function createBrain(options: BrainOptions) {
     settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
     pricingModel: string | null | undefined,
   ) {
-    return async (observed: PiUsage, bound?: { inputTokens: number; outputTokens: number }): Promise<boolean> => {
-      const observedDkk = verifiedPiCostDkk(observed, pricingModel);
+    return async (observed: PiUsage & { capAccountedDkk?: number }, bound?: { inputTokens: number; outputTokens: number }): Promise<boolean> => {
+      const observedDkk = observed.capAccountedDkk ?? verifiedPiCostDkk(observed, pricingModel);
       const worstCaseDkk = bound && pricingModel
-        ? foundryReservationDkk(pricingModel, bound.inputTokens, bound.outputTokens)
+        ? directRequestBoundDkk(pricingModel, bound)
         : verifiedPiWakePreflightDkk(pricingModel);
       if (observedDkk === null || worstCaseDkk === null) {
         log('info', { reason: 'unverified_model_pricing', continuation: true });
@@ -1762,7 +1761,7 @@ export function createBrain(options: BrainOptions) {
     await proactive.spend.record({
       runId, month: reservationMonth, inputTokens: outcome.usage.inputTokens, outputTokens: outcome.usage.outputTokens,
       wake: wakeFacts(trigger, outcome.ok, outcome.run, survivors.length),
-      ...piUsageDetails(outcome.usage), estimatedDkk: outcome.costDkk, capAccountedDkk: outcome.capAccountedDkk, createdAt: at,
+      ...piUsageDetails(outcome.usage), estimatedDkk: outcome.pricedSubtotalDkk ?? outcome.costDkk, capAccountedDkk: outcome.capAccountedDkk, createdAt: at,
     }).then(() => slots.reconcile(runId)).catch(() => log('warn', { reason: 'spend_record_failed' }));
     const routeLost = !await onRoute();
     if (!routeLost && await holdsLease()) await watches?.afterRun({ runId, costDkk: outcome.costDkk, events: survivors.length, run: outcome.run, due: extra.due }, signal)
@@ -2148,7 +2147,7 @@ export function createBrain(options: BrainOptions) {
       month: reservationMonth,
       inputTokens: outcome.usage.inputTokens,
       outputTokens: outcome.usage.outputTokens,
-      ...piUsageDetails(outcome.usage), estimatedDkk: outcome.costDkk, capAccountedDkk: outcome.capAccountedDkk,
+      ...piUsageDetails(outcome.usage), estimatedDkk: outcome.pricedSubtotalDkk ?? outcome.costDkk, capAccountedDkk: outcome.capAccountedDkk,
       createdAt: at,
     }).then(() => slots.reconcile(claim.run.id)).catch(() => log('warn', { reason: 'spend_record_failed' }));
     // A look that lost its claim leaves the watches to the worker that holds them now.

@@ -717,6 +717,58 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     expect(t.chatFetch).not.toHaveBeenCalled();
   });
 
+  it.each(['known', 'missing', 'mismatch'] as const)('settles only the final request at fallback after cached history (%s)', async mode => {
+    const t = await dormantPath([
+      scored,
+      () => answered([call('find_tools', { query: 'probe' })], { usage: {
+        input_tokens: 8000, output_tokens: 100, input_tokens_details: { cached_tokens: 6500, cache_write_tokens: 500 },
+      } }),
+      body => answered([say(quietText(JSON.stringify(body.input)))], {
+        ...(mode === 'mismatch' ? { model: 'gpt-6-luna' } : {}),
+        usage: { input_tokens: 8600, output_tokens: 15000,
+          ...(mode === 'missing' ? {} : { input_tokens_details: { cached_tokens: 0 } }) },
+      }),
+    ]);
+    const ledger = vi.spyOn(t.proactive.spend, 'record');
+    const admission = vi.spyOn(t.queue, 'reserveBatch');
+    const gateway = vi.spyOn(t.gateway, 'runBrain');
+    await (await t.start()).tick(signal());
+    const result = await gateway.mock.results[0]!.value;
+    // 1,000 normal + 6,500 hits + 500 writes + 100 output, then 8,600 full-rate + 15,000 output.
+    expect(result).toMatchObject({ ok: mode !== 'mismatch', costStatus: mode === 'known' ? 'verified' : 'unverified',
+      costDkk: mode === 'known' ? 0.576575 : 0, capAccountedDkk: 0.576575 });
+    expect(ledger.mock.calls.at(-1)![0]).toMatchObject({
+      inputTokens: 16600, outputTokens: 15100, estimatedDkk: mode === 'known' ? 0.576575 : 0.016455,
+      capAccountedDkk: 0.576575,
+    });
+    expect(admission.mock.calls.at(-1)![0].continuationObservedDkk).toBe(0.0165);
+    if (mode !== 'known') {
+      expect(t.usage).toMatchObject([
+        { inputTokens: 8000, cache: { cachedTokens: 6500, cacheWriteTokens: 500 } },
+        { inputTokens: 8600, pricingUnverified: true },
+      ]);
+      expect(t.usage[0]).not.toHaveProperty('pricingUnverified');
+      expect(t.usage[0]!.eventId).not.toBe(t.usage[1]!.eventId);
+    }
+  });
+
+  it('carries unpriced middle requests through later admission without forfeiting earlier cache hits', async () => {
+    const t = await dormantPath([
+      scored,
+      () => answered([call('find_tools', { query: 'probe' })], { usage: {
+        input_tokens: 10000, output_tokens: 100, input_tokens_details: { cached_tokens: 10000 },
+      } }),
+      () => answered([call('find_tools', { query: 'other' })], { usage: { input_tokens: 7000, output_tokens: 100 } }),
+      quiet,
+    ]);
+    const admission = vi.spyOn(t.queue, 'reserveBatch');
+    const ledger = vi.spyOn(t.proactive.spend, 'record');
+    await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'done' });
+    expect(admission.mock.calls.at(-1)![0].continuationObservedDkk).toBe(0.057);
+    expect(new Set(admission.mock.calls.map(([r]) => r.batchId)).size).toBe(1);
+    expect(ledger.mock.calls.at(-1)![0]).toMatchObject({ estimatedDkk: 0.0168, capAccountedDkk: 0.06705 });
+  });
+
   it('screens with PI’s saved model, changes through the tool door and tells Dan once in his existing Chat', async () => {
     const t = await dormantPath([
       scored,
@@ -1349,11 +1401,81 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       expect([t.legacy.wakes.length, t.sent.length]).toEqual([1, 2]);
     });
 
+    const withLuna: ModelCatalogue = { ...catalogue, deployments: [...catalogue.deployments, {
+      name: luna, model: luna, version: '1', sku: 'GlobalStandard', capacity: 10,
+      capabilities: ['chat', 'responses'], reasoningEfforts: ['low', 'medium'],
+    }] };
+
+    it('assesses a deferred Luna change once when the competing hold settles, without repeating screening', async () => {
+      const t = await dormantPath([
+        () => onLuna([say(JSON.stringify({ scores: [{ ref: 0, score: 85, reasons: ['policy_match'] }] }))]),
+        () => onLuna([call('find_tools', { query: 'probe' })]),
+        body => onLuna([say(quietText(JSON.stringify(body.input)))]),
+      ], { catalogue: withLuna });
+      await saveModel(t, luna);
+      await t.background.refresh();
+      await t.proactive.settings.patch({ monthlyBudgetDkk: 2 });
+      // Home's pending claim is visible at admission only. It is not a paid turn or a budget warning.
+      const reserve = t.queue.reserveBatch.bind(t.queue);
+      let competing = 1.858;
+      vi.spyOn(t.queue, 'reserveBatch').mockImplementation(input => reserve({
+        ...input, fallbackSpentDkkForMonth: async month => competing + await t.proactive.spend.monthTotal(month),
+      }));
+      const ledger = vi.spyOn(t.proactive.spend, 'record');
+      const brain = await t.start();
+      expect((await brain.tick(signal())).outcome).toBe('failed');
+      expect(t.sent).toHaveLength(1); // screening only
+      expect(await t.queue.explain({ limit: 1 })).toMatchObject([{ attempts: 0, processedAt: null, outcome: 'assessment failed' }]);
+      competing = 0.1681;
+      t.advance(MIN_WAKE_GAP_MS);
+      brain.wake();
+      expect((await brain.tick(signal())).outcome).toBe('done');
+      t.advance(MIN_WAKE_GAP_MS);
+      brain.wake();
+      expect((await brain.tick(signal())).outcome).toBe('empty');
+      expect(t.sent).toHaveLength(3);
+      expect(ledger.mock.calls.map(([r]) => r.kind ?? 'turn')).toEqual(['scoring', 'turn', 'turn']);
+      expect(ledger.mock.calls[1]![0].capAccountedDkk).toBe(0);
+      expect(await t.queue.explain({ limit: 1 })).toMatchObject([{ attempts: 1, outcome: 'background_outreach:quiet:unchanged' }]);
+      expect(t.toDan()).toHaveLength(0);
+    });
+
+    it.each(['first', 'continuation', 'ample', 'mismatch'] as const)('covers unverified exposure before every Luna dispatch (%s)', async mode => {
+      const history = mode === 'first' || mode === 'continuation' ? '大'.repeat(90_000) : '';
+      const t = await dormantPath([
+        () => onLuna([say(JSON.stringify({ scores: [{ ref: 0, score: 85, reasons: ['policy_match'] }] }))]),
+        () => onLuna([{ type: 'reasoning', encrypted_content: history }, call('find_tools', { query: 'probe' })]),
+        body => answered([say(quietText(JSON.stringify(body.input)))], {
+          model: mode === 'mismatch' ? 'gpt-6.1-terra' : luna,
+        }),
+      ], { catalogue: withLuna });
+      await saveModel(t, luna);
+      await t.background.refresh();
+      if (mode === 'first') t.serving.mockResolvedValue({ version: '9', instructions: history, skills: definition.skills });
+      await t.proactive.settings.patch({ monthlyBudgetDkk: 2 });
+      const admission = vi.spyOn(t.queue, 'reserveBatch');
+      const ledger = vi.spyOn(t.proactive.spend, 'record');
+      const tick = await (await t.start()).tick(signal());
+      expect(tick.outcome).toBe(mode === 'ample' ? 'done' : 'failed');
+      expect(t.sent).toHaveLength(mode === 'first' ? 1 : mode === 'continuation' ? 2 : 3);
+      const holds = admission.mock.calls.slice(1).map(([row]) => row);
+      expect(holds[0]!.continuationObservedDkk).toBe(0);
+      for (const [index, request] of t.sent.slice(1).entries()) {
+        const inputTokens = Math.max(18000, Buffer.byteLength(JSON.stringify(request.body)) + 256);
+        const fallback = conservativeUnverifiedPiCapDkk({ inputTokens, outputTokens: 16000 });
+        expect(holds[index]!.worstCaseDkk).toBe(Math.ceil(fallback * 10000) / 10000);
+      }
+      const spend = ledger.mock.calls.at(-1)![0];
+      if (mode === 'first' || mode === 'continuation') {
+        expect(holds.at(-1)!.worstCaseDkk).toBeGreaterThan(2);
+        expect(spend.capAccountedDkk).toBe(mode === 'first' ? 0 : 0.000987);
+      } else {
+        expect(spend.estimatedDkk).toBe(mode === 'ample' ? 0.001974 : 0.000987);
+        expect(spend.capAccountedDkk).toBe(mode === 'ample' ? 0.001974 : 0.011037);
+      }
+    });
+
     it('prices and runs each wake on the model it started with, whatever Chat uses', async () => {
-      const twoModels: ModelCatalogue = { ...catalogue, deployments: [...catalogue.deployments, {
-        name: luna, model: luna, version: '1', sku: 'GlobalStandard', capacity: 10,
-        capabilities: ['chat', 'responses'], reasoningEfforts: ['low', 'medium'],
-      }] };
       const t = await dormantPath([
         scored,
         () => answered([call('find_tools', { query: 'probe' })]),
@@ -1361,7 +1483,7 @@ describe('the whole dormant path, from a queued change to Dan', () => {
         () => onLuna([say(JSON.stringify({ scores: [{ ref: 0, score: 85, reasons: ['policy_match'] }] }))]),
         (body) => onLuna([say(quietText(JSON.stringify(body.input)))]),
         () => onLuna([say('Nothing needs you.')]),
-      ], { catalogue: twoModels });
+      ], { catalogue: withLuna });
       t.chat.model = 'gpt-unpriced';
       // Each reservation is made after the wake's model was priced, so a save here lands mid-wake.
       const reserve = t.queue.reserveBatch.bind(t.queue);
