@@ -80,6 +80,14 @@ If an unhealthy revision is serving and the known-good revision is compatible, u
 
 **Task reminder snoozes** ([migration 0143](../db/migrations/0143_reminder_actions.sql)). Keep the schema in place. Older workers skip automatic reminders in the `snoozed` state. Roll forward promptly to a compatible worker. If the rollback lasts beyond 24 hours after the task deadline, the worker marks the snooze expired on roll-forward. The reminder never fires even though the owner received `moved`.
 
+**Chat message selection** ([migration 0174](../db/migrations/0174_pi_message_selection.sql)). Drain revisions from before 0174 before enabling clients that select messages: their finding feedback fails on a selected message (`item_id` is NULL). Prefer a forward fix. An image from before 0174 cannot start while 0174 is in the ledger. To go back:
+
+1. While the current revision still serves, Dan opens a current finding. This replaces the message selection. With no finding to open, stay on the compatible revision and fix forward. Never edit or delete the row.
+2. Deactivate every revision that accepts message selections, including zero-traffic ones, and verify zero replicas. Keep them stopped: a restart applies 0174 again.
+3. Run `SELECT COUNT_BIG(*) FROM dbo.proactive_conversation_context WHERE item_id IS NULL;`. If it is not 0, a message was selected before the drain. Restart the compatible revision and repeat.
+4. A code revert that keeps the migration files can now start. For an image from before 0174, first revert 0174 with `revertMigration` (backup and Dan's approval; there is no packaged command). Its down batch refuses a remaining message selection and changes nothing.
+5. Verify the serving revision, then open a finding and ask about it in Chat.
+
 ### PI worker handover and route rollback
 
 **First image change, before migrations 0161–0173.** The binary format and the active route are separate decisions. The new image can keep running the legacy route. A process started from the old image ignores route pauses and the worker token, even with no ingress. Migration 0164 can reject its deadline-only writes immediately. Matching deadlines and foreign closures can still pass that check. A cold start of the older image rejects the longer migration ledger. Ordinary overlapping revision deployment is unsafe for this first change.
