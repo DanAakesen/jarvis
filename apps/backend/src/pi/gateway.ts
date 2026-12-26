@@ -31,7 +31,7 @@ import { azureToolPrefix } from './remote-mcp.js';
 import {
   allTurnKinds, chatTurnKinds, piTurnCostStatus, type PiProactiveEvidence, type PiSpendSummary, type PiStore, type PiStoredTurn, type PiTurnKind, type PiTurnRecord,
 } from './store.js';
-import { wakeWork, type WakeProgress, type WakeWorkStore } from './brain/work.js';
+import { inspectWork, wakeWork, type WakeProgress, type WakeWorkStore } from './brain/work.js';
 import { actionSources, briefingInstruction } from './brain/wake.js';
 import { BriefingEvidence } from '../home/briefing-evidence.js';
 import { BriefingTurnError, type BriefingAssessment, type HomeBriefingService } from '../home/briefing.js';
@@ -320,6 +320,9 @@ interface PiTurnInput extends ConversationAgentInput {
 }
 
 export interface BrainWakeInput {
+  /** Rebuild the wake if another writer left work between admission and dispatch. */
+  readonly freshInput?: (events: NonNullable<BrainWakeInput['changes']>, excluded: ReadonlySet<string>) => BrainWakeInput;
+  readonly excludedWatches?: ReadonlySet<string> | undefined;
   readonly briefing?: HomeBriefingService | undefined;
   readonly briefingEvidence?: BriefingEvidence | undefined;
   readonly dueWatch?: boolean;
@@ -343,6 +346,7 @@ export interface BrainWakeInput {
 }
 
 export interface PiGateway extends ConversationAgent {
+  readonly wakeWorkStore?: WakeWorkStore;
   stream(input: PiTurnInput, authorization: string, signal: AbortSignal): AsyncIterable<ConversationAgentChunk>;
   /** True when `stream` honours `input.continuation`; a caller that cannot rely on it must not promise a correction is carried. */
   readonly takesCorrections?: true;
@@ -2168,13 +2172,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const timeoutMs = options.brainTimeoutMs ?? 240_000;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     let assessment: BriefingAssessment | undefined;
-    const sources = actionSources(input.changes ?? [], input.evidence);
-    const run: PiBrainRun = {
+    const makeRun = (input: BrainWakeInput): PiBrainRun => ({
+      sources: actionSources(input.changes ?? [], input.evidence),
       reviewWatches: input.reviewWatches === true,
+      excludedWatches: input.excludedWatches,
       mailContext: input.mailContext === true,
       startJob: input.startJob,
       holdsLease: input.holdsLease,
-      ...(sources.length ? { sources } : {}),
       watchChanges: input.changes?.filter(isWatchChange) ?? [],
       basis: new Map(input.changes?.flatMap(e => changeBasis(e).slice(0, 1).map(b => [e.id, b] as const))),
       runId: input.runId,
@@ -2184,7 +2188,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       looked: [],
       evidence: input.evidence ? [...input.evidence] : [],
       ...(rehearsal ? { rehearsal } : {}),
-    };
+    });
+    let run = makeRun(input);
     let grant: PiTurnGrant | undefined;
     let usage: PiUsage | undefined;
     // A round another model answered is recorded under that model, apart from PI's own.
@@ -2214,6 +2219,23 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       if (!hasVerifiedPiPricing(turnSelection.underlyingModel)) {
         throw new PiGatewayError('pi_unavailable', 'unreachable', { detail: 'unverified_model_pricing' });
       }
+      const store = !rehearsal ? options.wakeWorkStore : undefined;
+      const snapshot = store ? await inspectWork(store, input) : undefined;
+      let assess = true;
+      if (snapshot?.recovered.size) {
+        const { recovered } = snapshot;
+        const fresh = input.changes?.filter(e => !recovered.has(e.id)) ?? [];
+        const scheduled = input.activationType === 'scheduled' && !recovered.has('slot');
+        const watch = [...snapshot.refs.keys()].some(id => id.startsWith('watch:') && !recovered.has(id));
+        if (input.freshInput) {
+          const excluded = new Set([...recovered.keys()].filter(id => id.startsWith('watch:')).map(id => id.slice(6)));
+          input = input.freshInput(fresh, excluded);
+          run = makeRun(input);
+          assess = fresh.length > 0 || scheduled || watch || isMorningSlotKey(input.slotKey);
+        } else assess = isMorningSlotKey(input.slotKey);
+        run.recovered = recovered;
+        if (store?.notified) run.markNotified = store.notified;
+      }
       trace.stage = 'context';
       const context = await options.context(deadline);
       trace.stage = 'activation';
@@ -2230,12 +2252,10 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         signal: deadline,
       });
       grant = activation.grant;
-      const progress = !rehearsal && options.wakeWorkStore
-        ? await wakeWork(options.wakeWorkStore, input, grant) : undefined;
-      if (progress?.recovered.size) run.recovered = progress.recovered;
+      const progress = store ? await wakeWork(store, input, grant, snapshot) : undefined;
       // A morning briefing is a separate final-answer delivery. Its original
       // run id and comms receipt still govern it after an interrupted action.
-      if (!run.recovered || isMorningSlotKey(input.slotKey)) {
+      if (assess) {
         if (progress) run.work = progress;
         if (!direct) conversationId = await createConversation(deadline, input.runId);
         deadline.throwIfAborted();
@@ -2282,7 +2302,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
             if (event.servedModel) servedModel = event.servedModel; // a rejected answer's, for the log
           }
         }
-        await progress?.finish();
+        await progress?.finish(text);
       }
       trace.stage = 'complete';
       outcome = 'ok';
@@ -2437,6 +2457,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
 
   return {
     stream, warm, status, runBrain, rehearseBrain, takesCorrections: true,
+    ...(options.wakeWorkStore ? { wakeWorkStore: options.wakeWorkStore } : {}),
     activeModel: () => activeSelection().model,
     activePricingModel: () => activeSelection().underlyingModel,
     brainSelection: () => options.directBrain?.selection(),

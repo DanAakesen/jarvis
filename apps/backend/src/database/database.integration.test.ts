@@ -1531,6 +1531,7 @@ describe('real SQL Server migration contract', () => {
         '0170_pi_spend_pending.sql',
         '0171_pi_inbox_spend.sql',
         '0172_pi_wake_work.sql',
+        '0173_pi_wake_assessment.sql',
       ];
       for (const file of piMigrations) await pool.request().batch(await readMigration(file));
       const signal = new AbortController().signal;
@@ -1565,6 +1566,25 @@ describe('real SQL Server migration contract', () => {
         expect(String(recovered.find(row => row.operation === op)?.message)).toBe('23');
         await work.finish(winner);
         expect((await work.read([key])).every(row => row.finished)).toBe(true);
+        // All links guard against replay, even across a lost commit reply. Only A was actually cited.
+        const firstKey = '1'.repeat(64), secondKey = '2'.repeat(64), deliveryRun = randomUUID(), deliveryWriter = randomUUID();
+        const delivery = '3'.repeat(64);
+        await work.plan([firstKey, secondKey], deliveryRun, deliveryWriter, [delivery], { messages: [delivery], prior: [] });
+        await work.delivery(deliveryWriter, delivery, original, 'd'.repeat(64), [firstKey]);
+        const siblings = await work.read([firstKey, secondKey]);
+        expect(siblings.find(row => row.key === firstKey)?.assessment).toBe('sent');
+        expect(siblings.find(row => row.key === secondKey)?.assessment).toBeNull();
+        await work.finish(deliveryWriter, { [firstKey]: 'sent' });
+        const stale = await work.read([secondKey]);
+        const retried = randomUUID(), nextOp = '4'.repeat(64);
+        await work.plan([secondKey], randomUUID(), retried, [nextOp], { messages: [nextOp], prior: stale });
+        await expect(work.plan([secondKey], randomUUID(), randomUUID(), [op], { messages: [], prior: stale }))
+          .rejects.toThrow(/already started/);
+        await work.finish(retried, { [secondKey]: 'quiet' });
+        expect((await work.read([secondKey])).find(row => row.operation === nextOp)?.assessment).toBe('quiet');
+        await expect(work.plan([secondKey], randomUUID(), randomUUID(), [op], { messages: [], prior: await work.read([secondKey]) }))
+          .rejects.toThrow(/already started/);
+        await expect(pool.request().batch(await readMigration('down/0173_pi_wake_assessment.sql'))).rejects.toThrow(/Reconcile/);
         await pool.request().input('owner', sql.UniqueIdentifier, owner).query(`
           DELETE FROM dbo.pi_message WHERE owner_object_id = @owner;
           DELETE FROM dbo.pi_action_receipts WHERE owner_object_id = @owner;`);

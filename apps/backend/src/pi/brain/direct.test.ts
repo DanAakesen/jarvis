@@ -184,6 +184,26 @@ describe('durable wake identity', () => {
     expect(restart.ran).toHaveLength(1);
   }, 20_000);
 
+  it.each(['watch', 'resume'])('blocks reworded ancillary effects for the same %s handle but allows the next one', async source => {
+    const { work } = journal();
+    const ref = randomUUID();
+    const input = (item: number) => source === 'watch'
+      ? { dueWatch: true, changes: [], evidence: [{ source: 'notes', ref: 'watch:build', origin: 'event' as const,
+          label: 'Build', observedAt: new Date(item * 3600000).toISOString(), verifiedAt: new Date().toISOString() }] }
+      : { changes: [{ ...change(randomUUID(), '1'), kind: 'action.resume', source: 'action',
+          detail: { tool: 'vault_task_create', ref, item } }] };
+    const actionReceipts = memoryActionReceipts(owner);
+    const first = await setup([find, () => answered([issue('Track failed build')]), () => { throw new Error('interrupted'); }], { actionReceipts, work });
+    expect((await first.wake(input(1))).ok).toBe(false);
+    expect(first.ran).toHaveLength(1);
+    const restart = await setup([find, () => answered([issue('Track the failed build')]), () => answered([say('done')])], { actionReceipts, work });
+    expect((await restart.wake(input(1))).run.recovered?.size).toBe(1);
+    expect(restart.sent).toHaveLength(0);
+    expect(restart.ran).toHaveLength(0);
+    expect((await restart.wake(input(2))).ok).toBe(true);
+    expect(restart.ran).toHaveLength(1);
+  }, 20_000);
+
   it('retains both distinct creates in one judgment and permits the next version', async () => {
     const { rows, work } = journal();
     const actionReceipts = memoryActionReceipts(owner);

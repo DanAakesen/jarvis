@@ -48,6 +48,9 @@ import { receiptOutcome } from '../action-outcome.js';
 import type { FastifyRequest } from 'fastify';
 import type { PiActionReceipt } from '../../database/pi-action-receipts.js';
 
+import { workKeys } from './work.js';
+import { createWatches } from '../watch/store.js';
+
 const owner = '00000000-0000-4000-8000-000000000001';
 const signal = () => new AbortController().signal;
 
@@ -1081,6 +1084,60 @@ describe('autonomous durable action receipts', () => {
     }
   });
 
+  it.each([false, true])('filters a recovered occurrence before rendering, grant and watch advancement, scheduled=%s', async scheduled => {
+    const current = new Date('2026-11-16T10:00:00Z');
+    const due = new Date(current.getTime() + 3600000);
+    const watches = createWatches({ area: createPiArea({ vault: memoryVault() }), store: createMemoryPiStore(() => current), now: () => current });
+    for (const title of ['BlockedOne', 'FreshTwo']) {
+      await watches.create({ title, text: title + ' context', nextLook: due }, signal());
+    }
+    const t = setup({ start: due.toISOString(), extras: watches });
+    current.setTime(due.getTime());
+    const snapshot = await watches.sections(due, signal());
+    const key = workKeys({ runId: uuid(51), dueWatch: true, evidence: snapshot.evidence }).get('watch:BlockedOne');
+    expect(key).toBeTruthy();
+    Object.assign(t.gateway, { wakeWorkStore: { read: async () => [{ key, operation: 'a'.repeat(64), run: uuid(51), finished: false }] } });
+    await t.enqueue(event(972, 'calendar', due.toISOString()));
+    const [fresh] = await t.queue.peekDue(due, 1);
+    if (scheduled) {
+      await t.ready;
+      const claim = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now() });
+      await t.brain.runScheduled(claim!, signal());
+    } else await t.tick();
+    expect(t.gateway.wakes).toHaveLength(1);
+    const { body, run } = t.gateway.wakes[0]!;
+    expect(body).toContain(fresh!.id);
+    expect(body).toContain('Watch due now: FreshTwo');
+    expect(body).not.toContain('BlockedOne');
+    expect(run.evidence?.map(e => e.ref)).toEqual([fresh!.id, 'watch:FreshTwo']);
+    expect((await watches.list(signal())).find(w => w.name === 'BlockedOne')?.nextLook).toBe(due.toISOString());
+  });
+
+  it.each([false, true])('admits only fresh work while six action notices are blocked, scheduled=%s', async scheduled => {
+    const t = setup();
+    await t.ready;
+    await t.proactive.settings.patch({ dailyOutreachLimit: 0 });
+    for (let n = 0; n < 7; n++) await t.enqueue(event(900 + n));
+    const due = await t.queue.peekDue(t.now(), 7);
+    const keys = workKeys({ changes: due, runId: uuid(51) });
+    const blocked = due.slice(0, 6);
+    const fresh = due[6]!;
+    Object.assign(t.gateway, { wakeWorkStore: {
+      read: async () => blocked.map(({ id }, index) => ({ key: keys.get(id), operation: 'a'.repeat(64), run: uuid(index + 1), finished: false })),
+    } });
+    t.comms.send = async () => { throw new Error('notice unavailable'); };
+    if (scheduled) {
+      const claim = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now() });
+      await t.brain.runScheduled(claim!, signal());
+    } else await t.tick();
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(t.gateway.wakes[0]!.body).toContain(fresh.id);
+    for (const event of blocked) expect(t.gateway.wakes[0]!.body).not.toContain(event.id);
+    const rows = await t.queue.explain({ limit: 7 });
+    expect(rows.filter(row => row.outcome === 'action notice pending' && !row.processedAt && row.attempts === 0)).toHaveLength(6);
+    expect(rows.find(row => row.id === fresh.id)?.processedAt).toBeTruthy();
+  });
+
   it('reports an interrupted judgment once across split claims without consuming unrelated work', async () => {
     const t = setup({ decide: async ({ run }) => {
       const ids = run.evidence!.map(item => item.ref!);
@@ -1090,8 +1147,9 @@ describe('autonomous durable action receipts', () => {
     for (const n of [901, 902, 903]) await t.enqueue(event(n));
     await t.tick();
     const rows = await t.queue.explain({ limit: 3 });
-    expect(rows.filter(row => row.outcome === 'unfinished review:owner notified')).toHaveLength(2);
-    expect(rows.filter(row => !row.processedAt)).toHaveLength(1);
+    expect(rows.filter(row => row.outcome === 'review pending')).toHaveLength(3);
+    expect(rows.filter(row => !row.processedAt)).toHaveLength(3);
+    expect(rows.filter(row => row.attempts === 0)).toHaveLength(2);
     expect(sentToDan(t)).toHaveLength(1);
     expect(t.pushes).toHaveLength(1);
   });

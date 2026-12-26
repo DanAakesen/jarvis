@@ -266,7 +266,7 @@ export function createBrainComms(options: BrainCommsOptions) {
       const configuredDailyLimit = options.dailyOutreachLimit
         ? effectiveDailyOutreachLimit({ dailyOutreachLimit: await options.dailyOutreachLimit() })
         : MAX_BRAIN_MESSAGES_PER_DAY;
-      await run.work?.delivery(runId, textHash);
+      await run.work?.delivery(runId, textHash, evidence.flatMap(e => e.origin === 'event' && e.ref ? [e.ref] : []));
       const saveInput = {
         ...(input.reviewAfter ? { reviewAfter: input.reviewAfter } : {}),
         signal,
@@ -313,12 +313,16 @@ export function createBrainComms(options: BrainCommsOptions) {
       let atomic: Awaited<ReturnType<Save>>;
       for (let attempt = 1; ; attempt++) {
         try {
+          if (attempt > 1 && run.holdsLease && !await run.holdsLease()) throw new Error('PI delivery no longer owned');
           atomic = await options.conversations.addProactiveMessage(saveInput);
           break;
         } catch (error) {
           const refusal = storeRefusal(error);
           if (refusal) throw refusal;
-          if (attempt >= MESSAGE_SAVE_ATTEMPTS || signal.aborted || !isTransientSqlTransactionError(error)) throw error;
+          // A journalled send still has the finding in memory. Give an unknown admission
+          // reply one same-receipt lookup/retry before falling back to delivery_failed.
+          const retryAdmission = run.work && attempt === 1;
+          if (attempt >= MESSAGE_SAVE_ATTEMPTS || signal.aborted || (!retryAdmission && !isTransientSqlTransactionError(error))) throw error;
           await pause(MESSAGE_SAVE_PAUSE_MS[attempt - 1] ?? MESSAGE_SAVE_PAUSE_MS.at(-1)!, signal);
         }
       }

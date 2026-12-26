@@ -1011,6 +1011,34 @@ describe('background delivery after durable actions', () => {
     expect(lines).toEqual([`• ${generic}`, `• ${generic}`, `• ${generic}`]);
   }, 15_000);
 
+  it.each(['unconfirmed', 'failed'] as const)('reports mixed action outcomes without claiming both succeeded (%s)', async certainty => {
+    const { tool, wake, conversations } = setup();
+    const grant = wake();
+    grant.brain!.evidence = [{
+      source: 'factory', ref: 'event-action-1', identity: 'github:workflow_run:42', label: 'Deploy 42',
+      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
+    }];
+    grant.brain!.actions = [
+      { id: 'action-1', tool: 'create_issue', certainty: 'confirmed', confirmation: 'I created issue A.' },
+      { id: 'action-2', tool: 'create_issue', certainty, confirmation: 'I could not confirm issue B.' },
+    ];
+    grant.discovered.add('message_dan');
+    const send = (text: string) => tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text, title: text, category: 'status', suggestionScope: 'unknown',
+        evidenceSources: ['factory'], eventIds: ['event-action-1'],
+      },
+    });
+    expect((await send('I created both issues.')).outcome).toBe('ok');
+    const message = conversations.messages.at(-1)?.text;
+    expect(message).toContain('I created issue A.');
+    expect(message).toContain('I could not confirm issue B.');
+    expect(message).not.toContain('both');
+    expect(JSON.stringify(conversations.addMessageInputs.at(-1)?.replyNotification)).not.toContain('both');
+    expect((await send('The deploy finished.')).outcome).toBe('ok');
+    expect(conversations.messages.at(-1)?.text).toBe('The deploy finished.');
+  });
+
   it('appends the changes after the policy checks, so they cannot change the category or cause a refusal, and keeps them off the lock screen', async () => {
     const { tool, wake, conversations } = setup();
     const grant = wake();

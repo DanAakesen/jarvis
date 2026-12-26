@@ -6,9 +6,15 @@ import { createHash, randomUUID } from 'node:crypto';
 import { additiveTools } from '../../core/tool-effects.js';
 import type { PiTurnGrant } from '../turns.js';
 import type { BrainWakeInput } from '../gateway.js';
-import { changeBasis } from '../watch/picture.js';
+import { wakeDecisions } from './wake.js';
+import { changeBasis, isWatchChange } from '../watch/picture.js';
 
+type Assessment = 'sent' | 'inbox' | 'quiet' | 'action';
 export interface WorkReference {
+  writer?: string;
+  isMessage?: boolean;
+  assessment?: Assessment;
+  notified?: boolean;
   key: string;
   operation: string;
   run: string;
@@ -19,9 +25,11 @@ export interface WorkReference {
 }
 export interface WakeWorkStore {
   read(keys: string[]): Promise<WorkReference[]>;
-  plan(keys: string[], run: string, writer: string, operations: string[]): Promise<void>;
-  delivery(writer: string, operation: string, run: string, hash: string): Promise<void>;
-  finish(writer: string): Promise<void>;
+  plan(keys: string[], run: string, writer: string, operations: string[],
+    options?: { messages: string[]; prior: WorkReference[] }): Promise<void>;
+  delivery(writer: string, operation: string, run: string, hash: string, cited?: string[]): Promise<void>;
+  finish(writer: string, assessments?: Record<string, Assessment>): Promise<void>;
+  notified?(key: string, run: string): Promise<void>;
 }
 export interface ResponseCall { readonly name: string; readonly arguments: string }
 
@@ -50,12 +58,22 @@ function tracked(grant: PiTurnGrant, name: string, args: unknown): boolean {
   return name === 'message_dan' || additiveTools.has(name);
 }
 
-export function workKeys(input: BrainWakeInput) {
+type WorkInput = Pick<BrainWakeInput, 'runId' | 'changes' | 'slotKey' | 'activationType' | 'evidence' | 'dueWatch'>;
+export function workKeys(input: WorkInput) {
   const keys = new Map<string, string>();
   for (const event of input.changes ?? []) {
-    if (event.kind === 'action.resume') continue;
+    if (event.kind === 'action.resume') {
+      const { tool, ref, item } = event.detail;
+      keys.set(event.id, hash(canonicalJson(['resume', tool, ref ?? event.dedupeKey, item ?? null])));
+      continue;
+    }
     const versions = changeBasis(event).map(b => JSON.stringify([b.source, b.identity, b.version])).sort();
     keys.set(event.id, hash(JSON.stringify(['event', event.id, event.materialHash, versions])));
+  }
+  if (input.dueWatch) for (const entry of input.evidence ?? []) {
+    if (entry.ref?.startsWith('watch:') && entry.observedAt) {
+      keys.set(entry.ref, hash(JSON.stringify(['due', entry.ref, entry.observedAt])));
+    }
   }
   if (input.activationType === 'scheduled' || input.slotKey) {
     keys.set('slot', hash(JSON.stringify(['slot', canonicalBriefingSlotIdentity(input.slotKey) ?? input.slotKey ?? input.runId])));
@@ -64,17 +82,27 @@ export function workKeys(input: BrainWakeInput) {
   return keys;
 }
 
-/** A plan is evidence of observed work, never permission to replay it. */
-export async function wakeWork(store: WakeWorkStore, input: BrainWakeInput, grant: PiTurnGrant) {
+export async function inspectWork(store: WakeWorkStore, input: WorkInput) {
   const refs = workKeys(input);
-  const keys = [...refs.values()];
-  if (!keys.length) return;
-  const prior = await store.read(keys);
+  const prior = refs.size ? await store.read([...refs.values()]) : [];
   const recovered = new Map<string, WorkReference[]>();
   for (const [id, key] of refs) {
     const records = prior.filter(row => row.key === key);
-    if (records.length) recovered.set(id, records);
+    // A prepared message is not a write. Reconsider missing deliveries and unaddressed
+    // siblings, but never model-replay an interrupted action in lieu of reconciliation.
+    if (records.some(row => row.assessment || (!row.isMessage && !row.notified))) recovered.set(id, records);
   }
+  return { refs, prior, recovered };
+}
+
+/** A plan is evidence of observed work, never permission to replay it. */
+export async function wakeWork(store: WakeWorkStore, input: BrainWakeInput, grant: PiTurnGrant,
+  snapshot?: Awaited<ReturnType<typeof inspectWork>>) {
+  const { refs, prior, recovered } = snapshot ?? await inspectWork(store, input);
+  const keys = [...refs].filter(([id]) => !recovered.has(id)).map(([, key]) => key);
+  if (!refs.size) return;
+  const previous = prior.filter(row => keys.includes(row.key));
+  const messages = new Set<string>();
   const writer = randomUUID();
   const recorded = new Set<string>();
   const check = async () => {
@@ -84,9 +112,9 @@ export async function wakeWork(store: WakeWorkStore, input: BrainWakeInput, gran
   const plan = async (operations: string[]) => {
     const fresh = [...new Set(operations)].filter(op => !recorded.has(op));
     if (!fresh.length) return;
-    if (recovered.size) throw new Error('PI work requires reconciliation');
+    if (!keys.length) throw new Error('PI work requires reconciliation');
     await check();
-    await store.plan(keys, input.runId, writer, fresh);
+    await store.plan(keys, input.runId, writer, fresh, { messages: fresh.filter(op => messages.has(op)), prior: previous });
     for (const op of fresh) recorded.add(op);
   };
   let round = new Set<string>();
@@ -99,7 +127,10 @@ export async function wakeWork(store: WakeWorkStore, input: BrainWakeInput, gran
         let action;
         try { action = JSON.parse(call.arguments); } catch { continue; }
         if (typeof action?.name === 'string' && tracked(grant, action.name, action.arguments)) {
-          round.add(askedOf(action.name, action.arguments));
+          if (action.name !== 'message_dan' && previous.some(row => !row.isMessage)) continue;
+          const operation = askedOf(action.name, action.arguments);
+          round.add(operation);
+          if (action.name === 'message_dan') messages.add(operation);
         }
       }
       await plan([...round]);
@@ -107,18 +138,43 @@ export async function wakeWork(store: WakeWorkStore, input: BrainWakeInput, gran
     together(first: string, second: string) { return round.has(first) && round.has(second); },
     async observe<T>(tool: string, question: unknown, asked: string, execute: () => Promise<T>) {
       if (!tracked(grant, tool, question)) return execute();
+      if (tool === 'message_dan') messages.add(asked);
+      else if (previous.some(row => !row.isMessage)) throw new Error('PI prior action requires reconciliation');
       await plan([asked]); // Hosted calls are observed individually.
       await check();
       return current.run(asked, execute);
     },
-    async delivery(run: string, textHash: string) {
+    async delivery(run: string, textHash: string, ids: string[]) {
       const op = current.getStore();
-      if (op && recorded.has(op)) await store.delivery(writer, op, run, textHash);
+      const cited = ids.flatMap(id => refs.get(id) ?? []);
+      if (op && recorded.has(op)) await store.delivery(writer, op, run, textHash, cited);
     },
-    async finish() {
-      if (!recorded.size) return;
+    async finish(text: string) {
+      const brain = grant.brain;
+      if (!brain || !keys.length) return;
+      const { quiet } = wakeDecisions(text);
+      const sent = new Set(brain.sent.flatMap(message => message.eventRefs ?? []));
+      const assessments: Record<string, Assessment> = {};
+      for (const event of input.changes ?? []) {
+        const { id } = event;
+        const key = refs.get(id);
+        if (!key || !keys.includes(key) || brain.incomplete?.has(id)) continue;
+        if (brain.inboxEventIds?.includes(id)) assessments[key] = 'inbox';
+        else if (brain.actions?.some(a => a.eventRef === id && a.certainty === 'confirmed')) assessments[key] = 'action';
+        else if (!isWatchChange(event) || brain.readChanges?.has(id)) {
+          if (sent.has(id)) assessments[key] = 'sent';
+          else if (quiet.has(id) && event.kind !== 'action.resume' && !event.heldOutreach &&
+            !brain.heldEvents?.[id] && !brain.heldEventIds?.includes(id)) assessments[key] = 'quiet';
+        }
+      }
+      if (!recorded.size) {
+        const judged = Object.keys(assessments);
+        if (!judged.length) return;
+        await check();
+        await store.plan(judged, input.runId, writer, [hash('assessment:' + writer)], { messages: [], prior: previous });
+      }
       await check();
-      await store.finish(writer);
+      await store.finish(writer, assessments);
     },
   };
 }

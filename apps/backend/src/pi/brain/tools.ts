@@ -567,7 +567,14 @@ export function createBrainTools(options: {
             request.log.warn({ surface: 'message_dan', noteAppended }, 'pi.unbacked_action_claim');
           }
           body = baseText;
-          if (activePending.length && baseText) {
+          const partial = pendingActions.some(action => action.certainty === 'failed' || action.certainty === 'unconfirmed');
+          if (partial && (claimsUnbackedAction(trimmed) || claimsUnbackedAction(notificationTitle ?? ''))) {
+            // A successful sibling cannot vouch for a mixed outcome, even on the lock screen.
+            coveredActions = activePending.length ? activePending : pendingActions;
+            body = actionReceiptText(coveredActions);
+            deliveryTitle = 'Action update';
+            notificationBody = 'Open Chat for details.';
+          } else if (activePending.length && baseText) {
             // Added last, after every category, policy and evidence check, so a receipt can neither change them nor cause a refusal.
             // The model's text is never clipped to make room: when the changes do not fit, the end-of-wake receipt message tells Dan instead.
             const combined = `${baseText}\n\n${actionReceiptText(activePending)}`;

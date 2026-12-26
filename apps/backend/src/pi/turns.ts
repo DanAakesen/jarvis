@@ -33,6 +33,7 @@ export interface PiBrainRun {
    */
   readonly sources?: readonly string[];
   readonly reviewWatches?: boolean;
+  readonly excludedWatches?: ReadonlySet<string> | undefined;
   readonly mailContext?: boolean;
   taskConflicts?: Map<string, { source: string; complete: () => Promise<string> }>;
   reconciledHandles?: Set<string>;
@@ -45,6 +46,7 @@ export interface PiBrainRun {
   reported?: Set<string>;
   previouslyTold?: Set<string>;
   work?: import('./brain/work.js').WakeProgress;
+  markNotified?: import('./brain/work.js').WakeWorkStore['notified'];
   recovered?: Map<string, import('./brain/work.js').WorkReference[]>;
   reconciliationRequired?: Set<string>;
   uncertain?: Set<string>;

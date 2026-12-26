@@ -275,6 +275,26 @@ describe('the brain\'s chat message', () => {
     expect(pushes).toHaveLength(committed ? 0 : 1);
   });
 
+  it.each([true, false])('retries the same journalled finding once after a lost reply, committed=%s', async committed => {
+    const { comms, conversations, pushes } = setup();
+    const save = conversations.store.addProactiveMessage;
+    const ids: string[] = [];
+    conversations.store.addProactiveMessage = async input => {
+      ids.push(input.runId + input.textHash);
+      if (ids.length > 1) return save(input);
+      if (committed) await save(input);
+      throw new Error('lost admission reply');
+    };
+    const finding = 'Train at nine now leaves from platform 4.';
+    const result = await comms.send({ text: finding }, {
+      ...run(), work: { delivery: async () => {} } as never, holdsLease: async () => true,
+    }, signal);
+    expect(result.delivery).toBe(committed ? 'existing' : 'queued');
+    expect(ids).toEqual([ids[0], ids[0]]);
+    expect(conversations.messages.filter(m => m.text === finding)).toHaveLength(1);
+    expect(pushes).toHaveLength(committed ? 0 : 1);
+  });
+
   it('stops after three runs of the save when the database keeps refusing it', async () => {
     const deadlock = Object.assign(new Error('deadlocked'), { number: 1205 });
     const { comms, conversations, pauses } = setup({ failBeforeCommit: () => deadlock });
