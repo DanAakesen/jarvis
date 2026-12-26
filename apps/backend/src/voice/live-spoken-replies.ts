@@ -23,7 +23,8 @@
  * something always does. Where the request's words begin cuts his open message only between two sentences (the transcriber ended
  * one and began the next): G1 may start them where Jarvis's speech ended, and speech over him must not split his sentence in History.
  *
- * Nothing links speech to a PI answer, so a message counts as that answer said aloud only when all of it repeats the answer word for
+ * Live transcript fragments have no response id. Booking handoffs can separate speech segments but cannot identify which
+ * request owns the words. A message counts as a PI answer said aloud only when all of it repeats the answer word for
  * word, from three words on, or as the next words of a reading already under way. It may instead be the reply to something Dan has
  * said since: after one word from him (an "mm-hmm") only three words or more still count, and after two or more nothing does. A
  * paraphrase, or speech joined to something else, is handed over as ordinary speech: a second copy is visible, a dropped camera
@@ -33,6 +34,7 @@ import {
   BEGINS_SENTENCE, ENDS_SENTENCE, createLiveViewReports, liveSentenceStart, readLiveFragment, type LiveFragment,
 } from './live-spoken-words.js';
 import type { LiveClock, LiveLifecycleEvent } from './live-webrtc.js';
+import { liveSpeechSource, type LiveBookingState } from './live-booking-speech.js';
 
 export const LIVE_SPEECH_QUIET_MS = 3_000;
 export const LIVE_SPEECH_GAP_MS = 2_000;
@@ -50,13 +52,19 @@ const HEARD_KEPT = 8;
 // Lower case words between single spaces, with a space at each end so a match starts and ends on a whole word.
 const wordsOf = (text: string) => ` ${text.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()} `;
 
+type SpeechPart = LiveFragment & { readonly booking?: LiveBookingState };
+
 export interface LiveSpeech {
   readonly text: string;
+  readonly source: string;
   /** Present when this repeats a PI answer: resolves true when that answer is itself in History. */
   readonly voices?: Promise<boolean>;
 }
 
+type BookingHandoff = { delegationId: string } | { eventId: string };
+
 export interface LiveSpokenReplies {
+  bookingReadback(handoff: BookingHandoff): void;
   /** Every sideband event of the grant's session, in delivery order. */
   observe(event: Readonly<Record<string, unknown>>): void;
   /**
@@ -81,17 +89,18 @@ export interface LiveSpokenReplies {
 export function createLiveSpokenReplies(options: {
   readonly clock: LiveClock;
   readonly emit: (speech: LiveSpeech) => void;
+  readonly bookingState?: () => LiveBookingState | undefined;
   /** Stores a message of Dan's and resolves with its id. */
   readonly heard: (text: string) => Promise<string | undefined>;
 }): LiveSpokenReplies {
-  let open: { start: number; end: number; readonly since: number; readonly parts: LiveFragment[] } | undefined;
+  let open: { start: number; end: number; readonly since: number; readonly parts: SpeechPart[] } | undefined;
   // Where on the timeline Jarvis has spoken, whichever of its messages that speech is in.
   const jarvisSaid: LiveFragment[] = [];
   let cancelQuiet: (() => void) | undefined;
   // `read` is where the last repeated piece of the answer ended. Dan's words that start after `from` on the timeline are new to it.
   const answers: Array<{ readonly words: string; readonly stored: Promise<boolean>; until: number; read: number; from: number }> = [];
   // Dan's latest fragments, held only to tell whether he said something before a piece of speech began.
-  const danWords: Array<{ readonly start: number; readonly text: string }> = [];
+  const danWords: LiveFragment[] = [];
   let danStart = -1;
   // The message Dan is saying now, and when its latest fragment arrived.
   let dan: LiveFragment[] = [];
@@ -102,6 +111,7 @@ export function createLiveSpokenReplies(options: {
   const heard: Array<{ readonly text: string; readonly said: readonly LiveFragment[]; claimed?: boolean; stored?: Promise<string | undefined> }> = [];
   // Where on the timeline Dan's latest handoffs to the backend were made and by which delegation, in order.
   const handoffs: Array<{ readonly at: number; readonly by: string }> = [];
+  let booking: { from: number; eventId?: string } | undefined;
   const reports = createLiveViewReports();
   // Messages that have ended, waiting until nothing that started before them is still being said.
   const held: Array<{ readonly start: number; readonly write: () => void }> = [];
@@ -207,7 +217,7 @@ export function createLiveSpokenReplies(options: {
   };
 
   // Hands over one of Jarvis's messages, with what Dan said before speech of Jarvis's alone, which is cut off first.
-  const finish = (parts: readonly LiveFragment[], since: number): void => {
+  const finish = (parts: readonly SpeechPart[], since: number): void => {
     const text = parts.map(part => part.text).join('').trim();
     if (!text) return;
     const start = parts[0]!.start;
@@ -220,7 +230,9 @@ export function createLiveSpokenReplies(options: {
       } else closeDan(alone);
     }
     const voices = repeatOf(text, start, since);
-    held.push({ start, write: () => { options.emit({ text, ...(voices ? { voices } : {}) }); } });
+    if (booking && start >= booking.from) booking = undefined;
+    const source = liveSpeechSource(parts);
+    held.push({ start, write: () => { options.emit({ text, source, ...(voices ? { voices } : {}) }); } });
   };
 
   const close = (): void => {
@@ -233,9 +245,9 @@ export function createLiveSpokenReplies(options: {
   };
 
   // Dan's words that began in a pause of Jarvis's end its message there, also when they are transcribed after what it said next.
-  const divide = (at: number): void => {
+  const divide = (at: number, inclusive = false): void => {
     if (!open) return;
-    const next = open.parts.findIndex(part => part.start > at);
+    const next = open.parts.findIndex(part => inclusive ? part.start >= at : part.start > at);
     if (next < 1 || open.parts[next - 1]!.end > at) return;
     const before = open.parts.splice(0, next);
     open.start = open.parts[0]!.start;
@@ -245,16 +257,36 @@ export function createLiveSpokenReplies(options: {
 
   const flush = (): void => {
     close();
+    booking = undefined;
     closeDan();
     release(Infinity);
   };
 
   return {
+    bookingReadback: handoff => {
+      const latest = handoffs.at(-1);
+      if ('delegationId' in handoff && latest?.by !== handoff.delegationId) return;
+      close();
+      const from = 'delegationId' in handoff ? latest!.at : Math.max(danStart + 1, jarvisSaid.at(-1)?.end ?? 0);
+      booking = { from,
+        ...('eventId' in handoff ? { eventId: handoff.eventId } : {}) };
+    },
     observe: event => {
       reports.observe(event);
+      if (event.type === 'session.thinking.appended' && booking?.eventId && event.client_event_id === booking.eventId &&
+          typeof event.start_ms === 'number' && Number.isFinite(event.start_ms)) {
+        booking.from = Math.max(booking.from, event.start_ms);
+        // The acknowledgement can arrive after both speech fragments. Split the
+        // still-open transcript at the same boundary as an on-time acknowledgement.
+        divide(booking.from, true);
+      }
       if (event.type === 'session.delegation.created') {
         const at = event.offset_ms;
         if (typeof at === 'number' && !handoffs.some(handoff => handoff.at === at)) {
+          if (booking && at >= booking.from) {
+            close();
+            booking = undefined;
+          }
           handoffs.push({ at, by: String((event.delegation as { id?: unknown } | undefined)?.id ?? '') });
           handoffs.sort((left, right) => left.at - right.at);
           if (handoffs.length > HEARD_KEPT) handoffs.shift();
@@ -280,24 +312,43 @@ export function createLiveSpokenReplies(options: {
       if (seen.has(key)) return;
       seen.add(key);
       if (!jarvis) {
+        let nextSpeech: number | undefined;
         if (fragment.text.trim()) {
           danStart = Math.max(danStart, fragment.start);
-          danWords.push({ start: fragment.start, text: fragment.text });
+          danWords.push(fragment);
           if (danWords.length > DAN_FRAGMENTS_KEPT) danWords.shift();
           // Words that overlap Jarvis's (an "mm-hmm", a barge-in) do not cut its sentence.
           if (open && fragment.start >= open.end) close();
-          else divide(fragment.start);
+          else if (open && booking && open.start >= booking.from && fragment.start > open.start) {
+            // The input transcript may arrive after both outputs. Only split at a fragment boundary.
+            const previous = open.start;
+            divide(fragment.end, true);
+            if (open.start !== previous) nextSpeech = open.start;
+          } else divide(fragment.start);
         }
         hear(fragment);
+        if (nextSpeech !== undefined) { closeDan(nextSpeech); release(); }
         return;
       }
-      if (open && (fragment.start - open.end >= LIVE_SPEECH_GAP_MS || danBegan(open.end, fragment.start)
+      // Dan can start the next question while the readback is still playing.
+      // Its answer follows his words, even if he started before the last output ended.
+      const start = open?.start;
+      if (booking && start !== undefined && start >= booking.from &&
+          danWords.some(word => word.start > start && word.end <= fragment.start)) {
+        close();
+        closeDan(fragment.start);
+        release();
+      }
+      if (open && ((booking && open.start < booking.from && fragment.start >= booking.from)
+        || fragment.start - open.end >= LIVE_SPEECH_GAP_MS || danBegan(open.end, fragment.start)
         || open.parts.reduce((total, part) => total + part.text.length, fragment.text.length) > LIVE_SPEECH_MAX_CHARACTERS)) close();
       if (!open) {
         if (!fragment.text.trim()) return;
         open = { start: fragment.start, end: fragment.end, since: options.clock.now(), parts: [] };
       }
-      open.parts.push(fragment);
+      // Quiet timers, later splits and delayed SQL writes must preserve the state at arrival.
+      const state = options.bookingState?.();
+      open.parts.push(state ? { ...fragment, booking: state } : fragment);
       open.end = Math.max(open.end, fragment.end);
       jarvisSaid.push(fragment);
       if (jarvisSaid.length > JARVIS_FRAGMENTS_KEPT) jarvisSaid.shift();
@@ -306,6 +357,7 @@ export function createLiveSpokenReplies(options: {
     },
     answered: (answer, store, toModel = true) => {
       close();
+      booking = undefined;
       // Words Dan finished a while ago go before the answer; a sentence he is still saying stays whole and follows it.
       if (options.clock.now() - heardAt >= LIVE_SPEECH_GAP_MS) closeDan();
       release(Infinity);
@@ -334,8 +386,10 @@ export function createLiveSpokenReplies(options: {
     lifecycle: event => {
       if (ended) return;
       // A hangup is followed by `end`, where the sentence he is saying waits for its last words.
-      if (event.kind === 'degraded' || (event.kind === 'ended' && event.reason === 'hangup')) close();
-      else if (event.kind === 'ended') {
+      if (event.kind === 'degraded' || (event.kind === 'ended' && event.reason === 'hangup')) {
+        close();
+        booking = undefined;
+      } else if (event.kind === 'ended') {
         flush();
         // The next provider session starts its own timeline. `seen` stays: a replaced session can send a fragment again.
         danStart = -1;
@@ -388,6 +442,9 @@ export function createLiveSpokenHistory(options: Parameters<typeof createLiveSpo
   };
   return {
     observe: (event: Readonly<Record<string, unknown>>, epoch: number): void => { of(epoch).observe(event); },
+    bookingReadback: (epoch: number, handoff: BookingHandoff): void => {
+      if (epoch === current && !ended) of(epoch).bookingReadback(handoff);
+    },
     /** `asked` is the epoch of the model's ask, or nothing for a typed one, whose answer is the current session's. */
     answered: (asked: number | undefined, answer: string, store: () => Promise<boolean>): void => {
       // A replaced session's answer is kept in History but no model is given it.

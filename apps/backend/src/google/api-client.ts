@@ -23,6 +23,10 @@ export interface GoogleApiRequest {
   readonly method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   readonly body?: unknown;
   readonly signal: AbortSignal;
+  /** Checked after token acquisition, never forwarded to an already dispatched write. */
+  readonly dispatchSignal?: AbortSignal;
+  /** Synchronous handoff observation after token acquisition and the final abort checks. */
+  readonly onDispatch?: () => void;
   /** A larger JSON answer than the default 1 MiB, for a call that returns a file's content as base64. */
   readonly maxResponseBytes?: number;
 }
@@ -237,13 +241,14 @@ export function createGoogleApiClient({
       signal.throwIfAborted();
       token = boundToken ?? await accessToken(signal);
       signal.throwIfAborted();
+      options.dispatchSignal?.throwIfAborted();
     } catch (error) {
       if (!write || (error instanceof GoogleApiError && error.kind === 'credentials-expired')) throw error;
       throw new GoogleWriteNotStarted();
     }
     let response: Response;
     try {
-      response = await fetcher(url, {
+      const init: RequestInit = {
         method,
         headers: {
           Authorization: 'Bearer ' + token,
@@ -254,7 +259,9 @@ export function createGoogleApiClient({
         ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
         redirect: 'error',
         signal,
-      });
+      };
+      try { options.onDispatch?.(); } catch { /* Observation cannot change a request. */ }
+      response = await fetcher(url, init);
     } catch {
       throw new GoogleApiError(write ? 'uncertain' : 'unavailable');
     }

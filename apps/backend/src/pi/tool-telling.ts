@@ -1,4 +1,6 @@
 import { recoveryCopy } from '@jarvis/contracts';
+import { hasCredentialMarker } from '../core/memory-policy.js';
+import { isRecord, receiptName } from '../core/tool-receipt.js';
 import { withoutRouteNotes } from '../core/native-results.js';
 import { isStockConfirmation } from '../core/tool-calls.js';
 import type { PiTurnGrant } from './turns.js';
@@ -6,8 +8,12 @@ import type { PiTurnGrant } from './turns.js';
 type Language = 'da' | 'en';
 type Receipt = PiTurnGrant['receipts'][number];
 
+export type BookingResult = 'partial_change' | 'mixed_change' | 'failed_booking' | 'unverified_booking';
+export type RetainedResult = 'confirmed_change' | BookingResult | 'partial_readout';
+
 export interface CallFacts {
   readonly tool: string;
+  readonly calendarBatch?: { readonly replayed?: boolean; readonly items: unknown; readonly events: unknown };
   readonly readOnly: boolean;
   readonly outcome: 'ok' | 'refused' | 'error';
   /** The tool answered at the transport level and reported in its own `status` that it did not do the work. */
@@ -26,16 +32,63 @@ export interface CallFacts {
   readonly language: Language;
 }
 
+// The producer returns one status in request order. Its summaries include attendees, times and internal instructions.
+// Only the requested subjects identify events here. A missing or sensitive subject uses its position instead.
+function bookingReceipt(batch: NonNullable<CallFacts['calendarBatch']>, language: Language, unknown: boolean) {
+  const { items, events } = batch;
+  if (!Array.isArray(items) || !Array.isArray(events) || items.length !== events.length || items.length < 2 || items.length > 10) return;
+  const groups = { completed: [] as string[], failed: [] as string[], unverified: [] as string[], not_attempted: [] as string[] };
+  for (const [index, item] of items.entries()) {
+    const event: unknown = events[index];
+    if (!isRecord(item) || !isRecord(event)) return;
+    const { status } = item;
+    if (status !== 'completed' && status !== 'failed' && status !== 'unverified' && status !== 'not_attempted') return;
+    const title = typeof event.subject === 'string' && !hasCredentialMarker(event.subject) ? receiptName(event.subject, 60) : undefined;
+    groups[status].push(title ?? `#${index + 1}`);
+  }
+  const { completed, failed, unverified, not_attempted: skipped } = groups;
+  if (completed.length === items.length || unknown !== (unverified.length > 0)) return;
+  // The producer stops on its first failed or uncertain insert. An all-skipped replay supplies no new evidence.
+  if (!completed.length && (skipped.length !== items.length - 1 || items[0].status === 'not_attempted')) return;
+  const da = language === 'da';
+  const line = (names: string[], label: string) => names.length ? `${names.length} ${label} (${names.join(', ')}).` : '';
+  const count = da ? `af ${items.length} aftaler er bekræftet` : `of ${items.length} events confirmed`;
+  const answer = [
+    completed.length ? line(completed, count) : `0 ${count}.`,
+    line(failed, da ? 'mislykkedes' : 'failed'),
+    line(unverified, da ? 'er uafklaret' : 'unverified'),
+    line(skipped, da ? 'blev ikke forsøgt' : 'not attempted'),
+  ].filter(Boolean).join(' ');
+  return { answer, confirmed: completed.length > 0 };
+}
+
 /**
  * What one finished call can say for itself, decided from its recorded outcome and result alone, so a tool registered tomorrow is
- * covered without a line of its own. A failure is marked and carries no words. A read tells its own `readout`, else the dispatcher's
+ * covered without a line of its own. Failed Calendar batches carry their recorded item statuses. Other failures carry no words.
+ * A read tells its own `readout`, else the dispatcher's
  * sentence when that is specific (a partial answer). A write tells its confirmed receipt, "Done." when the door saw a change and the
  * dispatcher had nothing more specific, and is unresolved when the door could not say whether it changed anything (including a call
  * that failed after it could have started). `changed` is set only when the door saw that positive sign, so a specific sentence from a
  * write the door could not prove never counts as a change. A stock sentence ("Looked it up.", "<tool> answered.") is never told, so no
  * tool name or placeholder reaches the owner.
  */
-export function toldBy(facts: CallFacts): Pick<Receipt, 'failed' | 'answer' | 'partial' | 'unresolved' | 'changed'> {
+export function toldBy(facts: CallFacts): Pick<Receipt,
+  'failed' | 'answer' | 'partial' | 'unresolved' | 'changed' | 'partialChange' | 'bookingFailure' | 'bookingTargets' | 'bookingReplay'> {
+  if (facts.outcome === 'error' && !facts.readOnly && facts.calendarBatch) {
+    const booking = bookingReceipt(facts.calendarBatch, facts.language, facts.outcomeUnknown);
+    const { events, replayed } = facts.calendarBatch;
+    // The calendar ledger identifies each requested slot by its start, independent of subject or formatting.
+    const slots = Array.isArray(events) ? events.map((event: unknown) => {
+      if (!isRecord(event)) return;
+      if (typeof event.startDate === 'string') return event.startDate;
+      if (typeof event.startDateTime === 'string' && Number.isFinite(Date.parse(event.startDateTime))) return Date.parse(event.startDateTime);
+    }) : [];
+    const targets = slots.length >= 2 && slots.every(slot => slot !== undefined) ? { bookingTargets: JSON.stringify(slots) } : {};
+    const identity = { ...targets, ...(replayed ? { bookingReplay: true as const } : {}) };
+    if (booking) return { ...identity, failed: true, ...(booking.confirmed ? { partialChange: true as const } : { bookingFailure: true as const }),
+      answer: booking.answer, ...(facts.outcomeUnknown ? { unresolved: {} } : {}) };
+    if (replayed) return { ...identity, failed: true, ...(facts.outcomeUnknown ? { unresolved: facts.intent ? { intent: facts.intent } : {} } : {}) };
+  }
   if (facts.outcome === 'error' && facts.outcomeUnknown && !facts.readOnly) {
     return { failed: true, unresolved: facts.intent === undefined ? {} : { intent: facts.intent } };
   }
@@ -59,6 +112,7 @@ export function unresolvedReceipt(confirmation: string, intent?: string): Receip
 
 /** `I tried to <intent>` is English only, so any other language says the fixed line. */
 function unresolvedSentence(receipt: Receipt, language: Language): string {
+  if (receipt.partialChange || receipt.bookingFailure) return language === 'da' ? 'Tjek kalenderen, før du prøver igen.' : 'Check the calendar before retrying.';
   const intent = receipt.unresolved?.intent?.trim();
   return language === 'en' && intent ? `I tried to ${intent}, but I couldn't confirm it went through.` : recoveryCopy.unsure[language];
 }
@@ -70,6 +124,8 @@ export interface RecoveryEvidence {
   readonly unverified: boolean;
   /** Anything the turn did could have changed something, from the server's own ledger. */
   readonly effects: boolean;
+  /** A completed reply is being grounded in the booking results, not recovered after a stream failure. */
+  readonly completedBooking?: boolean;
 }
 
 export interface Recovery {
@@ -81,11 +137,17 @@ export interface Recovery {
   readonly told: boolean;
   /** The message is the complete answer to a read: every call is in words and nothing failed or is unconfirmed. */
   readonly answered: boolean;
+  /** Facts worth retaining in History even when the model did not finish. A mixed change includes an explicit warning. */
+  readonly retainedResult?: RetainedResult;
+  readonly itemizedBooking?: true;
   /** At least one read finished successfully, so a turn with no model answer is a reply that was not written, not a failed lookup. */
   readonly readSucceeded: boolean;
 }
 
 const unique = (items: string[]): string[] => items.filter((item, at) => items.indexOf(item) === at);
+
+export const hasItemizedBooking = (receipts: RecoveryEvidence['receipts']): boolean =>
+  receipts.some(receipt => receipt.action && (receipt.partialChange || receipt.bookingFailure) && receipt.answer);
 
 interface Telling { readonly text: string; readonly link?: string | undefined }
 
@@ -102,9 +164,14 @@ interface Telling { readonly text: string; readonly link?: string | undefined }
  * told that the reply was not finished, because a successful write is never the whole answer.
  */
 export function recoveryWords(evidence: RecoveryEvidence): Recovery {
-  const { receipts, language } = evidence;
+  const { language } = evidence;
+  // A rephrased replay can return only skipped slots. Keep the original itemization, including its uncertainty.
+  const receipts = evidence.receipts.filter((receipt, index, all) =>
+    !receipt.bookingReplay || !receipt.bookingTargets || !all.slice(0, index).some(earlier =>
+      (earlier.partialChange || earlier.bookingFailure) && earlier.bookingTargets === receipt.bookingTargets && (!receipt.unresolved || earlier.unresolved)));
   const confirmed = (receipt: Receipt) => receipt.action && receipt.changed === true && !receipt.presentationOnly && !receipt.failed && !receipt.unresolved;
-  const changeAfter = receipts.map((_, at) => receipts.slice(at + 1).filter(confirmed));
+  const hasChange = (receipt: Receipt) => confirmed(receipt) || (receipt.action && !!receipt.partialChange);
+  const changeAfter = receipts.map((_, at) => receipts.slice(at + 1).filter(hasChange));
   // Only a module known on both sides proves a later change did not touch what the read described.
   const mayBeSuperseded = (receipt: Receipt, at: number) =>
     changeAfter[at]!.some(change => receipt.area === undefined || change.area === undefined || change.area === receipt.area);
@@ -112,7 +179,7 @@ export function recoveryWords(evidence: RecoveryEvidence): Recovery {
   const entries = receipts.map((receipt, at) => ({ receipt, earlier: !receipt.action && mayBeSuperseded(receipt, at) }))
     .filter(({ receipt }) => receipt.action || !receipt.visual);
   const group = ({ receipt, earlier }: { receipt: Receipt; earlier: boolean }) =>
-    confirmed(receipt) ? 0 : receipt.action ? 1 : earlier ? 3 : 2;
+    hasChange(receipt) ? 0 : receipt.action ? 1 : earlier ? 3 : 2;
   const ordered = [0, 1, 2, 3].flatMap(rank => entries.filter(entry => group(entry) === rank));
   const tellings = (words: (receipt: Receipt) => string | undefined): (Telling & { earlier: boolean })[] =>
     ordered.reduce<(Telling & { earlier: boolean })[]>((all, { receipt, earlier }) => {
@@ -138,9 +205,20 @@ export function recoveryWords(evidence: RecoveryEvidence): Recovery {
   // A read that finished and left nothing to tell is a reply that was not written, never the sentence for a failed lookup.
   const readSucceeded = succeeded.some(receipt => !receipt.action);
   const uncertain = unresolved.length > 0 || evidence.unverified;
+  // The write ledger takes precedence in either order. A scoped readout alone is eligible only on a verified read-only turn.
+  let retainedResult: RetainedResult | undefined;
+  if (receipts.some(receipt => hasChange(receipt) && receipt.answer?.trim())) {
+    const incomplete = receipts.some(receipt => receipt.action && (receipt.partialChange || receipt.failed));
+    retainedResult = uncertain ? 'mixed_change' : incomplete ? 'partial_change' : 'confirmed_change';
+  } else if (receipts.some(receipt => receipt.action && receipt.bookingFailure && receipt.answer)) {
+    retainedResult = uncertain ? 'unverified_booking' : 'failed_booking';
+  } else if (!uncertain && !failed && !evidence.effects && receipts.some(receipt => receipt.partialReadout) &&
+    receipts.every(receipt => !receipt.action && !receipt.visual && receipt.answer?.trim())) {
+    retainedResult = 'partial_readout';
+  }
   const rest: string[] = [];
-  if (!complete && (told.length > 0 || (readSucceeded && !uncertain))) rest.push(recoveryCopy.replyNotWritten[language]);
-  if (failed) rest.push(recoveryCopy.generic[language]);
+  if (!evidence.completedBooking && !complete && (told.length > 0 || (readSucceeded && !uncertain))) rest.push(recoveryCopy.replyNotWritten[language]);
+  if (receipts.some(receipt => receipt.failed && !receipt.unresolved && !receipt.partialChange && !receipt.bookingFailure)) rest.push(recoveryCopy.generic[language]);
   rest.push(...unresolved);
   if (unresolved.length === 0 && evidence.unverified) rest.push(recoveryCopy.unsure[language]);
   if (told.length === 0 && rest.length === 0) rest.push(evidence.effects ? recoveryCopy.unsure[language] : recoveryCopy.generic[language]);
@@ -149,6 +227,8 @@ export function recoveryWords(evidence: RecoveryEvidence): Recovery {
     spoken: unique([...lines.map(item => item.text), ...rest]).join(' '),
     told: told.length > 0,
     answered: complete && !failed && unresolved.length === 0 && !evidence.unverified,
+    ...(retainedResult ? { retainedResult } : {}),
+    ...(hasItemizedBooking(receipts) ? { itemizedBooking: true } : {}),
     readSucceeded,
   };
 }

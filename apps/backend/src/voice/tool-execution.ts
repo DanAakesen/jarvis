@@ -83,7 +83,7 @@ export function voiceTurnOrigin(
 // What a tool body decides; execute() puts the request's identity on it.
 type Outcome = Omit<VoiceToolOutputSettlement, 'identity'> | typeof abandoned;
 
-const output = (value: VoiceToolOutput, visualAnswer = false): Outcome => ({
+const output = (value: VoiceToolOutput, visualAnswer = false): Omit<VoiceToolOutputSettlement, 'identity'> => ({
   kind: 'output',
   output: value,
   visualAnswer,
@@ -732,28 +732,36 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // `answeredFromResult` (a complete, confirmed, read-only turn). It also needs words, no write receipt and no draft save in
       // the turn at all, whatever its outcome. Provenance stays in `answeredFromResult` and the turn's own log and health record;
       // every other failure goes out as a failure with its words as they are.
-      const recovered = (result.outcome === 'failed' || result.outcome === 'timeout') && result.answeredFromResult === true &&
+      const recovered = !result.itemizedBooking && (result.outcome === 'failed' || result.outcome === 'timeout') &&
+        result.answeredFromResult === true &&
         (result.reply ?? '').trim() !== '' && draftCommitOutcome === undefined && !result.writeReceipts?.length;
       // An unsupported "done" can contradict even an unverified receipt. Keep the PC's own account
       // unless another outcome also needs to reach Dan.
-      const usePcReceipt = !launchProblem && !draftCommitOutcome && !result.visualShown && !result.writeReceipts?.length;
+      const usePcReceipt = !launchProblem && !draftCommitOutcome && !result.visualShown &&
+        !result.writeReceipts?.length && !result.retainedResult && !result.itemizedBooking;
       if (usePcReceipt && pcTurn.refusal && !pcTurn.unconfirmed)
         return output({
           ok: false, message: pcTurn.refusal, doNotRetry: true,
           ...(pcTurn.refusal !== pcNotOriginComputer ? { status: 'refused' } : {}),
         });
       const answer = usePcReceipt && pcTurn.unverifiedResult ? pcTurn.unverifiedResult : result.reply;
-      return output({
-        ok: result.outcome === 'ok' || recovered,
-        outcome: recovered ? 'ok' : result.outcome,
+      // PI can complete successfully even when some or all appointments remain unconfirmed.
+      const outcome = recovered ? 'ok' : result.itemizedBooking && result.outcome === 'ok' ? 'failed' : result.outcome;
+      const settlement = output({
+        ok: outcome === 'ok',
+        outcome,
         ...(result.visualShown ? { visual: 'shown' } : { answer }),
         ...(launchProblem ? { appLaunchProblem: launchProblem } : {}),
         ...(draftCommitOutcome ? { draftCommitOutcome } : {}),
-        ...(draftCommitOutcome === 'uncertain' ? { uncertainEffect: true, doNotRetry: true } : {}),
+        ...(draftCommitOutcome === 'uncertain' || result.retainedResult === 'mixed_change' || result.retainedResult === 'unverified_booking'
+          ? { uncertainEffect: true, doNotRetry: true }
+          : result.retainedResult === 'partial_change' || result.retainedResult === 'failed_booking' ? { doNotRetry: true } : {}),
         // A successful tool call can still describe an unverified effect.
         ...(pcTurn.unconfirmed
           ? { status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } : {}),
       }, result.visualShown === true && result.outcome === 'ok' && !launchProblem);
+      return result.retainedResult && draftCommitOutcome === undefined && !result.visualShown
+        ? { ...settlement, retainedResult: result.retainedResult, ...(result.itemizedBooking ? { itemizedBooking: true } : {}) } : settlement;
     } finally {
       signal.removeEventListener('abort', stopPiTurn);
       if (draftCommitToken && !draftCommitSettled) {

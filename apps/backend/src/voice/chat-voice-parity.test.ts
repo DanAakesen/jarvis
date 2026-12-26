@@ -12,7 +12,7 @@ import {
 } from './parity-report.testkit.js';
 import { liveTurn, voiceTurn } from './parity-turns.testkit.js';
 import {
-  closeParityWorlds, createParityWorld, parityOwner, sleep, until, type ChatTurn, type LiveCall, type ParityWorld, type VoiceCall, type WorldOptions,
+  closeParityWorlds, createParityWorld, parityOwner, savePressReplies, sleep, until, type ChatTurn, type LiveCall, type ParityWorld, type VoiceCall, type WorldOptions,
 } from './parity-world.testkit.js';
 
 /**
@@ -1183,6 +1183,336 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       }
       expectParity(rows);
     }, 60_000);
+
+    it.each(['lost acknowledgement', 'rejected once', 'disabled'] as const)('S18f Live spoken answer with %s stays linked or unavailable, never a second transcript', async failure => {
+      const world = await createParityWorld({ live: true });
+      try {
+        const add = world.store.addMessage.bind(world.store);
+        const keys: string[] = [];
+        world.store.addMessage = async input => {
+          if (input.role !== 'jarvis' || !input.replyToTurnId) return add(input);
+          keys.push(input.sourceItemId!);
+          if (failure === 'disabled') return null;
+          if (failure === 'rejected once' && keys.length === 1) throw new Error('Rejected before commit');
+          const message = await add(input);
+          if (failure === 'lost acknowledgement' && keys.length === 1) throw new Error('Committed before acknowledgement failed');
+          return message;
+        };
+        const live = await world.openLive();
+        const request = 'Complete the Pay rent task.';
+        world.foundry.enqueue({ steps: [...completeTask, { say: 'Unfinished model text' }], failWith: 'rate_limit_exceeded' });
+        const delegation = live.say(request);
+        await liveTurn(world, live, 1);
+        const { output } = live.outputs()[0]!;
+        expect(output).toMatchObject({ ok: false, outcome: 'failed', answer: savedReceipt(failureCopy.reply_not_written.voice) });
+        live.redeliver(delegation);
+        live.transcript(String(output.answer));
+        await live.end();
+        const history = (await world.store.getHistory({ limit: 10 })).messages;
+        expect(history.map(m => m.text)).toEqual(failure === 'disabled' ? [request] : [request, output.answer]);
+        if (failure !== 'disabled') expect(history[1]).toMatchObject({ replyToTurnId: history[0]!.id, model: 'pi', sessionId: live.sessionId });
+        expect(keys).toHaveLength(failure === 'disabled' ? 1 : 2);
+        expect(world.logs.filter(log => log.msg === 'voice.live_entry.answer_stored').map(log => log.outcome))
+          .toEqual([failure === 'disabled' ? 'failed' : 'stored']);
+        expect(new Set(keys).size).toBe(1);
+        expect(world.daily.vault.writes).toHaveLength(1);
+        expect(executed(world)).toEqual(['vault_search:ok', 'vault_task_complete:ok']);
+        expect(world.foundry.requests.filter(r => r.kind !== 'warmup')).toHaveLength(1);
+      } finally { await world.close(); }
+    }, 90_000);
+
+    it.each(['other key', 'wrong link', 'wrong text'] as const)('S18f Live never acknowledges a lookalike row (%s)', async conflict => {
+      const world = await createParityWorld({ live: true });
+      try {
+        const add = world.store.addMessage.bind(world.store);
+        let attempts = 0;
+        world.store.addMessage = async input => {
+          if (input.sourceItemId?.startsWith('live-answer:') && ++attempts === 1) {
+            const other = await add({ sessionId: input.sessionId, role: 'dan', text: 'Older question', model: null });
+            await add({ ...input, ...(conflict === 'other key' ? { sourceItemId: 'live-speech:lookalike' }
+              : conflict === 'wrong link' ? { replyToTurnId: other!.id } : { text: 'A prior answer.' }) });
+            throw new Error('Rejected');
+          }
+          return add(input);
+        };
+        const live = await world.openLive();
+        const text = 'The meeting starts at ten.';
+        world.foundry.enqueue({ steps: [{ say: text }] });
+        live.say('What time is the meeting?');
+        await liveTurn(world, live, 1);
+        live.transcript(text);
+        await live.end();
+        const stored = world.store.messages.filter(m => m.role === 'jarvis');
+        expect(attempts).toBe(2);
+        expect(stored).toHaveLength(conflict === 'other key' ? 2 : 1);
+        expect(stored[0]!.text).toBe(conflict === 'wrong text' ? 'A prior answer.' : text);
+        expect(stored[0]!.replyToTurnId).toBe(world.store.messages[conflict === 'wrong link' ? 1 : 0]!.id);
+        expect(world.logs.filter(log => log.msg === 'voice.live_entry.answer_stored').map(log => log.outcome))
+          .toEqual([conflict === 'other key' ? 'stored' : 'failed']);
+      } finally { await world.close(); }
+    }, 90_000);
+
+    it.each(['stop', 'end'] as const)('S18f Live %s during lost acknowledgement never replays work or detaches late speech', async how => {
+      const world = await createParityWorld({ live: true });
+      let release!: () => void;
+      const wait = new Promise<void>(resolve => { release = resolve; });
+      try {
+        const add = world.store.addMessage.bind(world.store);
+        let attempts = 0;
+        world.store.addMessage = async input => {
+          const message = await add(input);
+          if (input.sourceItemId?.startsWith('live-answer:') && ++attempts === 1) {
+            await wait;
+            throw new Error('Lost acknowledgement');
+          }
+          return message;
+        };
+        const live = await world.openLive();
+        world.foundry.enqueue({ steps: completeTask, failWith: 'rate_limit_exceeded' });
+        const delegationId = live.say('Complete the Pay rent task.');
+        await liveTurn(world, live, 1);
+        expect(attempts).toBe(1);
+        live.transcript(String(live.outputs()[0]!.output.answer));
+        if (how === 'end') {
+          live.device.end();
+          await until(() => world.logs.some(log => log.msg === 'voice.live_entry.ended'), 'grant ended');
+        } else {
+          // The executor already settled. A late Stop finds no work and cannot undo the committed answer.
+          const id = live.device.control('jarvis.live.stop', { target: { kind: 'work', delegationId } });
+          await live.device.waitFor(() => live.device.results.has(id), 'late Stop');
+          expect(live.device.results.get(id)!.result).toMatchObject({ status: 'nothing_running' });
+        }
+        release();
+        await until(() => world.logs.some(log => log.msg === 'voice.live_entry.answer_stored'), 'answer settled');
+        await live.end();
+        expect(attempts).toBe(how === 'end' ? 1 : 2);
+        expect(world.store.messages).toHaveLength(2);
+        expect(world.store.messages[1]).toMatchObject({ role: 'jarvis', model: 'pi', replyToTurnId: world.store.messages[0]!.id });
+        expect(world.daily.vault.writes).toHaveLength(1);
+        expect(world.foundry.requests.filter(r => r.kind !== 'warmup')).toHaveLength(1);
+      } finally { release(); await world.close(); }
+    }, 90_000);
+
+    it('S18f Live keeps identical answers to separate spoken requests, and independent speech, after lost acknowledgements', async () => {
+      const world = await createParityWorld({ live: true });
+      try {
+        const add = world.store.addMessage.bind(world.store);
+        world.store.addMessage = async input => {
+          const message = await add(input);
+          if (input.replyToTurnId) throw new Error('Lost acknowledgement');
+          return message;
+        };
+        const live = await world.openLive('windows');
+        const answer = 'Your next meeting starts at ten.';
+        const questions = ['When is my meeting?', 'Please repeat that time.'];
+        for (const [i, question] of questions.entries()) {
+          world.foundry.enqueue({ steps: [{ say: answer }] });
+          live.say(question);
+          await liveTurn(world, live, i + 1);
+          live.transcript(answer);
+        }
+        world.foundry.enqueue({ steps: [{ say: 'The screen is visible.' }] });
+        live.say('What else is in view?');
+        await liveTurn(world, live, 3);
+        live.transcript('A yellow bus is passing.');
+        await live.end();
+        const history = (await world.store.getHistory({ limit: 10 })).messages;
+        const requests = history.filter(m => m.role === 'dan');
+        expect(history.filter(m => m.text === answer).map(m => m.replyToTurnId)).toEqual(requests.slice(0, 2).map(m => m.id));
+        expect(history.filter(m => m.text === 'A yellow bus is passing.')).toHaveLength(1);
+      } finally { await world.close(); }
+    }, 90_000);
+
+    it.each(['spoken', 'typed'] as const)('S18f Live %s Stop after a task write keeps the effect but suppresses any late answer', async mode => {
+      const world = await createParityWorld({ live: true });
+      try {
+        savePressReplies(world);
+        const live = await world.openLive();
+        const { device } = live;
+        world.foundry.enqueue({ steps: [...completeTask, { hold: 'after-write' }], failWith: 'rate_limit_exceeded' });
+        await device.waitFor(() => device.typed.view().ready, 'typing enabled');
+        if (mode === 'typed') device.sendTyped('Complete the Pay rent task.');
+        else live.say('Complete the Pay rent task.');
+        await world.foundry.reached('after-write');
+        const { callId, epoch, delegationId } = device.of('jarvis.live.work.started')[0]!;
+        device.control('jarvis.live.stop', { target: mode === 'typed' ? { kind: 'retained_work', callId, epoch } : { kind: 'work', delegationId } });
+        await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'stopped lookup');
+        expect(device.of('jarvis.live.work.finished')[0]).toMatchObject({ callId, outcome: 'stopped' });
+        world.foundry.release('after-write');
+        await live.end();
+        expect(world.daily.vault.writes).toHaveLength(1);
+        expect(world.store.messages.map(m => m.role)).toEqual(['dan']);
+        expect(live.sideband().some(f => String(f.content).includes('Completed task: Pay rent.'))).toBe(false);
+      } finally { world.foundry.release('after-write'); await world.close(); }
+    }, 60_000);
+
+    for (const scope of ['windows', 'iphone'] as const) {
+      it.each(['spoken', 'typed'] as const)(`S18f Live ${scope} %s keeps one confirmed fact and the uncertainty on a failed lookup`, async mode => {
+        const world = await createParityWorld({ live: true });
+        try {
+          savePressReplies(world);
+          world.daily.vault.loseWriteAckAt = 2;
+          const live = await world.openLive(scope);
+          const { device } = live;
+          const text = 'Complete Pay rent and create a task to call the dentist.';
+          world.foundry.enqueue({ steps: [...completeTask, find('create task'), call('vault_task_create', { text: 'Call the dentist' })],
+            failWith: 'rate_limit_exceeded' });
+          if (mode === 'spoken') {
+            const delegation = live.say(text);
+            await liveTurn(world, live, 1);
+            expect(live.outputs()[0]!.output).toMatchObject({ ok: false, outcome: 'failed', uncertainEffect: true, doNotRetry: true });
+            live.redeliver(delegation);
+          } else {
+            await device.waitFor(() => device.typed.view().ready, 'typing enabled');
+            device.sendTyped(text);
+            await until(() => device.of('jarvis.live.work.finished').length > 0, 'typed lookup settled');
+          }
+          await live.end();
+          // Spoken 'answered' means the model got its failed tool output. Only a host lookup reports 'failed' directly.
+          expect(device.of('jarvis.live.work.finished').map(event => event.outcome)).toEqual([mode === 'typed' ? 'failed' : 'answered']);
+          const { messages } = await world.store.getHistory({ limit: 10 });
+          expect(messages).toHaveLength(2);
+          expect(messages[1]).toMatchObject({ role: 'jarvis', replyToTurnId: messages[0]!.id, sessionId: live.sessionId });
+          expect(messages[1]!.text).toContain('Completed task: Pay rent.');
+          expect(messages[1]!.text).toMatch(/couldn.t confirm|not sure|may have|can.t confirm|could not confirm/iu);
+          expect(world.daily.vault.writes).toHaveLength(2);
+          expect(world.piStore.turns.filter(turn => turn.kind === 'chat')).toEqual([expect.objectContaining({ outcome: 'failed' })]);
+          expect(world.foundry.requests.filter(r => r.kind !== 'warmup')).toHaveLength(1);
+        } finally { await world.close(); }
+      }, 90_000);
+
+      it.each(['stored', 'rejected', 'lost_ack'] as const)(`S18f Live ${scope} orders the typed receipt, result and delayed answer save (%s)`, async save => {
+        const world = await createParityWorld({ live: true });
+        const press = Promise.withResolvers<void>();
+        const reply = Promise.withResolvers<void>();
+        const pressed = Promise.withResolvers<void>();
+        const saving = Promise.withResolvers<void>();
+        try {
+          savePressReplies(world);
+          const add = world.store.addMessage.bind(world.store);
+          const answer = world.store.addTypedAnswer!;
+          world.store.addMessage = async input => {
+            const message = await add(input);
+            if (input.role === 'dan') { pressed.resolve(); await press.promise; }
+            return message;
+          };
+          world.store.addTypedAnswer = async input => {
+            saving.resolve();
+            await reply.promise;
+            if (save === 'rejected') throw new Error('Rejected before commit');
+            const result = await answer(input);
+            if (save === 'lost_ack') throw new Error('Lost acknowledgement');
+            return result;
+          };
+          const live = await world.openLive(scope);
+          const { device } = live;
+          const frames = () => device.frames.filter(f => ['jarvis.voice.input_text.receipt', 'jarvis.live.work.started',
+            'jarvis.live.work.finished', 'jarvis.voice.reply.unavailable'].includes(String(f.type)));
+          const voiceRequests = () => live.sideband().filter(f => f.type === 'session.thinking.append' && String(f.content).includes('Completed task: Pay rent.'));
+          world.foundry.enqueue({ steps: [...completeTask, { say: 'Unfinished model text' }], failWith: 'rate_limit_exceeded' });
+          await device.waitFor(() => device.typed.view().ready, 'typing enabled');
+          const send = JSON.stringify({ type: 'jarvis.voice.input_text', clientMessageId: '11111111-2222-4333-8444-555555555555', text: 'Complete the Pay rent task.' });
+          device.sendRaw(send);
+          await pressed.promise;
+          expect(frames()).toEqual([]);
+          expect(executed(world)).toEqual([]);
+          press.resolve();
+          await saving.promise;
+          await device.waitFor(() => frames().length >= 3, 'result before the answer store acknowledges');
+          const messageId = world.store.messages[0]!.id;
+          const callId = `typed_${messageId}`;
+          expect(frames()).toMatchObject([
+            { type: 'jarvis.voice.input_text.receipt', status: 'accepted', messageId },
+            { type: 'jarvis.live.work.started', callId },
+            { type: 'jarvis.live.work.finished', callId, outcome: 'answered' },
+          ]);
+          expect(voiceRequests()).toHaveLength(0);
+          reply.resolve();
+          if (save === 'stored') await until(() => voiceRequests().length === 1, 'speech requested after storage');
+          else await device.waitFor(() => frames().length === 4, 'one ambiguous store notice');
+          device.sendRaw(send);
+          await device.waitFor(() => device.of('jarvis.voice.input_text.receipt').length === 2, 'same press acknowledged');
+          await live.end();
+          expect(device.of('jarvis.live.work.finished').map(event => event.outcome)).toEqual(['answered']);
+          expect(device.of('jarvis.voice.reply.unavailable')).toMatchObject(save === 'stored' ? [] : [{ messageId, reason: 'ambiguous' }]);
+          expect(voiceRequests()).toHaveLength(save === 'stored' ? 1 : 0);
+          expect(world.store.messages.filter(m => m.role === 'jarvis').map(m => m.replyToTurnId)).toEqual(save === 'rejected' ? [] : [messageId]);
+          expect(world.daily.vault.writes).toHaveLength(1);
+          expect(executed(world)).toEqual(['vault_search:ok', 'vault_task_complete:ok']);
+        } finally { press.resolve(); reply.resolve(); await world.close(); }
+      }, 90_000);
+
+      it.each(['spoken', 'typed'] as const)(`S18f Realtime ${scope} %s keeps the receipt when the provider fails`, async mode => {
+        const world = await createParityWorld({ iphoneVoice: scope === 'iphone' });
+        try {
+          savePressReplies(world);
+          const voice = await world.openVoice({ scope });
+          world.foundry.enqueue({ steps: [...completeTask, { say: 'Unfinished model text' }], failWith: 'rate_limit_exceeded' });
+          const text = 'Complete the Pay rent task.';
+          if (mode === 'typed') voice.type(text);
+          else voice.say(text);
+          await voiceTurn(world, voice, 1);
+          await voice.end();
+          expect(world.store.messages.map(m => m.text)).toEqual([text, savedReceipt(failureCopy.reply_not_written.voice)]);
+          expect(world.daily.vault.writes).toHaveLength(1);
+          expect(executed(world)).toEqual(['vault_search:ok', 'vault_task_complete:ok']);
+        } finally { await world.close(); }
+      }, 90_000);
+
+      it.each(['spoken', 'typed'] as const)(`S18f Live ${scope} %s keeps one confirmed change after a provider failure and reconnect`, async mode => {
+        const world = await createParityWorld({ live: true });
+        try {
+          savePressReplies(world);
+          const first = await world.openLive(scope);
+          const { device } = first;
+          const text = 'Complete the Pay rent task.';
+          const press = JSON.stringify({ type: 'jarvis.voice.input_text', clientMessageId: '11111111-2222-4333-8444-555555555555', text });
+          world.foundry.enqueue({ steps: [...completeTask, { say: 'Unfinished model text' }], failWith: 'rate_limit_exceeded' });
+          if (mode === 'spoken') {
+            const delegation = first.say(text);
+            await liveTurn(world, first, 1);
+            expect(first.outputs().map(item => item.output.answer)).toEqual([savedReceipt(failureCopy.reply_not_written.voice)]);
+            expect(first.outputs()[0]!.output).toMatchObject({ ok: false, outcome: 'failed' });
+            expect(first.outputs()[0]!.output).not.toHaveProperty('retainedResult');
+            first.redeliver(delegation);
+            if (scope === 'windows') first.transcript(String(first.outputs()[0]!.output.answer));
+          } else {
+            await device.waitFor(() => device.typed.view().ready, 'typing enabled');
+            device.sendRaw(press);
+            await until(() => device.of('jarvis.live.work.finished').length > 0, 'typed lookup settled');
+            expect(device.of('jarvis.live.work.finished').map(event => event.outcome)).toEqual(['answered']);
+            device.sendRaw(press);
+          }
+          await first.end();
+          const again = await world.openLive(scope);
+          const history = (await world.store.getHistory({ limit: 10 })).messages;
+          expect(history.map(m => m.text)).toEqual([text, savedReceipt(failureCopy.reply_not_written.voice)]);
+          expect(world.store.messages[1]).toMatchObject({ replyToTurnId: world.store.messages[0]!.id, sessionId: first.sessionId });
+          expect(device.of('jarvis.voice.reply.unavailable')).toEqual([]);
+          expect(world.piStore.turns.filter(turn => turn.kind === 'chat')).toEqual([expect.objectContaining({ outcome: 'failed', actionCount: 1 })]);
+          world.foundry.enqueue({ steps: [{ say: 'It was the rent task.' }] });
+          again.say('Which one was that?');
+          await liveTurn(world, again, 1);
+          expect(again.outputs().map(item => item.output.answer)).toEqual(['It was the rent task.']);
+          expect(world.foundry.conversations()).toBe(1);
+          // A failure in a different turn cannot borrow the earlier task's receipt.
+          world.foundry.enqueue({ steps: [{ say: 'Unfinished weather reply' }], failWith: 'rate_limit_exceeded' });
+          again.say('Is it raining?');
+          await liveTurn(world, again, 2);
+          expect(again.outputs()[1]!.output.ok).toBe(false);
+          expect(world.store.messages.filter(m => m.role === 'jarvis').map(m => m.text))
+            .toEqual([savedReceipt(failureCopy.reply_not_written.voice), 'It was the rent task.']);
+          expect(world.daily.vault.files.get('Personal/Personal tasks.md')?.content).toContain('- [x] Pay rent');
+          expect(world.daily.vault.writes).toHaveLength(1);
+          expect(executed(world)).toEqual(['vault_search:ok', 'vault_task_complete:ok']);
+          const observation = 'A cat just walked across the screen.';
+          again.transcript(observation);
+          await again.end();
+          expect(world.store.messages.filter(m => m.role === 'jarvis').map(m => m.text))
+            .toEqual([savedReceipt(failureCopy.reply_not_written.voice), 'It was the rent task.', observation]);
+        } finally { await world.close(); }
+      }, 90_000);
+    }
 
     it('S18g still gives the saved receipt if the rate limit outlasts both retries of round two', async () => {
       const { rows, chat, voice, chatWorld, voiceWorld } = await runBoth({

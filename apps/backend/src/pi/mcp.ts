@@ -9,7 +9,7 @@ import { ChatTravel, chatTravel } from '../core/chat-travel.js';
 import { googleWriteTurn } from '../google/write-ledger.js';
 import { pcTurn } from '../pc/pc-tools.js';
 import { readOnlyTools } from '../core/tool-effects.js';
-import { movesOwnerScreen, toolCancel } from '../core/windows-origin.js';
+import { toolCancel } from '../core/windows-origin.js';
 import {
   declaredEffectOf, effectOf, isCurrentAssistantTool, isSituationActivationTool, isWakeTool,
   type RegisteredTool, type ToolRegistry,
@@ -1030,7 +1030,8 @@ export function createPiMcpRoutes(options: {
         }
         try {
           const travel = ['chat', 'voice'].includes(channelOf(grant)) ? (grant.chatTravel ??= new ChatTravel()) : undefined;
-          const response = await toolCancel.run(movesOwnerScreen(tool) ? abort : undefined,
+          // Aborting inject while Fastify parses the body can send two replies. Let the route check before dispatch.
+          const response = await toolCancel.run(abort,
             () => calendarDiscovery.run(grant.calendarDiscovery, () => pcTurn.run(grant.pcTurn ??= {}, () => chatTravel.run(travel, async () => app.inject({
             method: 'POST',
             url: `/tools/${tool.name}`,
@@ -1047,7 +1048,6 @@ export function createPiMcpRoutes(options: {
               ...(grant.activation ? { 'x-jarvis-activation': grant.activation.id } : {}),
             },
             payload: JSON.stringify(input.arguments),
-            signal: abort,
           })))));
           // A 4xx or the 503 for a missing store answers before the tool starts; any other status can come after it ran.
           if (response.statusCode !== 200) {
@@ -1112,6 +1112,10 @@ export function createPiMcpRoutes(options: {
             const readout = outcome === 'ok' && readOnly && !notDone ? readoutOf(tool, parsed.result, input.arguments, grant.language) : undefined;
             const told = toldBy({
               tool: tool.name, readOnly, outcome, notDone, confirmation,
+              ...(tool.name === 'calendar_create_events' && isRecord(parsed.result) && parsed.result.status === 'partial' &&
+                isRecord(input.arguments) ? { calendarBatch: {
+                  items: parsed.result.items, events: input.arguments.events, replayed: parsed.result.replayed === true,
+                } } : {}),
               readout: readout?.words, searchEvidence: readout?.evidence === true,
               changed: observed.changed === true, outcomeUnknown: observed.outcomeUnknown === true || outcomeUnknown,
               intent: tool.receipt ? intentOf(tool.receipt, input.arguments) : undefined,

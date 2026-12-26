@@ -505,7 +505,8 @@ describe('typed handoff wired to the real broker (offline, loopback)', () => {
     expect(rig.conversation).toEqual(['Only the red one.']);
 
     rig.releaseStore.open();
-    await until(() => rig.appended().length === 1, 'the answer to be written to the session');
+    await until(() => rig.host.snapshot().turns[0]?.reply === 'stored', 'stored reply');
+    expect(rig.appended()).toEqual([]);
     expect(rig.started.map(entry => entry.callId)).toEqual(['typed_message-1']);
     expect(rig.stored).toHaveLength(1);
     expect(rig.conversation).toEqual(['Only the red one.', 'Red it is.']);
@@ -1018,7 +1019,8 @@ describe('a lookup Dan typed is listed and stoppable by its own call id (offline
     expect(rig.started[0]!.signal.aborted).toBe(false);
 
     rig.releaseStore.open();
-    await until(() => rig.appended().length === 1, 'the answer to be written to the session');
+    await until(() => rig.host.snapshot().turns[0]?.reply === 'stored', 'stored reply');
+    expect(rig.appended()).toEqual([]);
     expect(rig.stored).toHaveLength(1);
     expect(finishedFrames(rig)).toMatchObject([{ callId: TYPED_CALL, outcome: 'answered' }]);
   });

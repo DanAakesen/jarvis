@@ -21,7 +21,12 @@ export interface GoogleWrite {
 }
 
 /** The authenticated interactive grant, never a provider id or a model argument. */
-export const googleWriteTurn = new AsyncLocalStorage<object>();
+export const googleWriteTurn = new AsyncLocalStorage<{
+  /** The grant itself remains the write identity. No event content crosses this boundary. */
+  readonly onIncompleteCalendarBatch?: () => void;
+  /** Called once per dispatched batch. The returned observer ends the pending interval at the provider outcome. */
+  readonly onCalendarBatchDispatch?: () => (confirmed: boolean) => void;
+}>();
 
 export type GoogleWriteOutcome =
   | { readonly kind: 'written'; readonly result: Record<string, unknown> }

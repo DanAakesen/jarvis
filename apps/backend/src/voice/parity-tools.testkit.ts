@@ -26,6 +26,7 @@ import type { MemoryConversationStore } from './parity-memory-store.testkit.js';
  */
 
 export interface FakeVault {
+  loseWriteAckAt?: number;
   readonly files: Map<string, { content: string; sha: string }>;
   readonly writes: Array<{ path: string; expectedSha: string | undefined }>;
 }
@@ -38,12 +39,15 @@ function createFakeVault(today: string): { vault: FakeVault; client: unknown; in
   const put = (path: string, content: string) => { const sha = shaOf(content); files.set(path, { content, sha }); return sha; };
   put('Personal/Personal tasks.md', `# Personal tasks\n\n- [ ] Pay rent 📅 ${today}\n`);
   put('Personal/Ideas.md', '# Ideas\n\nA reading list for the winter.\n');
+  const vault: FakeVault = { files, writes };
   const client = {
     async read(path: string) { const file = files.get(path); return file ? { path, sha: file.sha, content: file.content } : null; },
     async write(path: string, content: string, _message: string, expectedSha: string | undefined) {
       writes.push({ path, expectedSha });
       if (files.get(path)?.sha !== expectedSha) throw new VaultWriteConflictError();
-      return put(path, content);
+      const sha = put(path, content);
+      if (vault.loseWriteAckAt === writes.length) throw new Error('Vault acknowledgement lost');
+      return sha;
     },
     async tree() { return [...files].map(([path, file]) => ({ path, sha: file.sha, size: Buffer.byteLength(file.content) })); },
   };
@@ -63,7 +67,7 @@ function createFakeVault(today: string): { vault: FakeVault; client: unknown; in
     // Reads the vault directly, so a note saved a moment ago is found without waiting for the background index.
     async searchByTerms(terms: readonly string[], limit: number) { return hits(terms, limit); },
   } as unknown as VaultIndexStore;
-  return { vault: { files, writes }, client, indexStore };
+  return { vault, client, indexStore };
 }
 
 export interface FakeGym {
