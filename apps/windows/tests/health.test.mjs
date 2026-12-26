@@ -5,22 +5,47 @@ import {GoalEdits} from "../src/ui/goal-edits.ts";
 
 test("Enter and blur submit one goal, the next edit waits and a refused save can be retried", async () => {
   const edits = new GoalEdits(), gate = Promise.withResolvers(), sent = [], shown = [];
-  const save = n => edits.save(async () => { sent.push(n); await gate.promise; }, () => shown.push(n), assert.fail);
+  const save = (n, trigger = "enter") => edits.save(trigger, async () => { sent.push(n); await gate.promise; }, () => shown.push(n), assert.fail);
   const enter = save(9);
-  assert.equal(save(9), enter);
+  assert.equal(save(9, "blur"), enter);
   await Promise.resolve();
   edits.changed();
   const next = save(8);
-  assert.equal(save(8), next);
+  assert.equal(save(8, "blur"), next);
   assert.deepEqual(sent, [9]);
   gate.resolve();
   await next;
   assert.deepEqual(sent, [9, 8]);
   assert.deepEqual(shown, [8]);
   edits.changed();
-  await edits.save(() => { throw Error("offline"); }, assert.fail, e => shown.push(e.message));
+  await edits.save("enter", () => { throw Error("offline"); }, assert.fail, e => shown.push(e.message));
   await save(7);
   assert.deepEqual(shown, [8, "offline", 7]);
+});
+
+test("a failed goal waits for Enter or a real edit, including when blur attempted the first save", async () => {
+  for (const trigger of ["enter", "blur"]) {
+    const edits = new GoalEdits(), feedback = [], sent = [];
+    const submit = (how, value = 9) => edits.save(how, async () => {
+      sent.push(value);
+      if (sent.length < 3) throw Error("Press Enter to retry.");
+    }, () => feedback.push("saved"), e => feedback.push(e.message));
+    await submit(trigger);
+    await submit("blur");
+    await submit("blur");
+    assert.deepEqual(sent, [9]);
+    assert.deepEqual(feedback, ["Press Enter to retry."]);
+    const retry = submit("enter");
+    assert.equal(submit("enter"), retry);
+    assert.equal(submit("blur"), retry);
+    await retry;
+    await submit("blur");
+    assert.deepEqual(sent, [9, 9]);
+    edits.changed();
+    await submit("blur", 8);
+    assert.deepEqual(sent, [9, 9, 8]);
+    assert.deepEqual(feedback, ["Press Enter to retry.", "Press Enter to retry.", "saved"]);
+  }
 });
 
 test("the calorie budget follows the Nutrition targets and is unknown when one is unset", () => {

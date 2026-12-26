@@ -77,7 +77,7 @@ function GoalInput({goal,current,note,unsaved,write,clear,begin,invalid,empty="U
       return;
     }
     if(value===null){setError(invalid??"Use a positive number up to "+number(spec[goal].max)+".");return;}
-    void edits.save(()=>write(value,enter),()=>{setDraft(null);setError("");},e=>{
+    void edits.save(enter?"enter":"blur",()=>write(value,enter),()=>{setDraft(null);setError("");},e=>{
       setDraft(typed);setError(e instanceof Error?e.message:"Could not save this goal.");
     });
   }
