@@ -16,6 +16,7 @@ import { groupKey } from '../proactive/events/priority/signals.js';
 import { createPriorityService, SCREEN_WINDOW } from '../proactive/events/priority/service.js';
 import { rankingPrefix, scoreStamp } from '../proactive/events/priority/stamp.js';
 import { createEventPipeline } from '../proactive/events/pipeline.js';
+import { holdingClaims } from '../proactive/events/lease-guard.js';
 import { createMemoryProactiveStore } from '../proactive/store.js';
 
 const configuration = loadDatabaseConfig();
@@ -191,7 +192,7 @@ describe('proactive event queue on SQL Server', () => {
   });
 
   it('can read pending context before admission and defers a held turn without spending a retry', async () => {
-    const isolated = createProactiveEventStore(pool, randomUUID());
+    const isolated = holdingClaims(createProactiveEventStore(pool, randomUUID()));
     const { id } = await isolated.enqueue(event('deferred-change'), now);
     expect(await isolated.peekDue(now, 1)).toMatchObject([{ id, attempts: 0 }]);
     expect(await isolated.claim(now, 1, 60_000)).toMatchObject([{ id, attempts: 1 }]);
@@ -218,7 +219,7 @@ describe('proactive event queue on SQL Server', () => {
 
   it('keeps one daily cost crossing after settlement across replicas and changing estimates', async () => {
     const costOwner = randomUUID();
-    const first = createProactiveEventStore(pool, costOwner);
+    const first = holdingClaims(createProactiveEventStore(pool, costOwner));
     const cost = { source: 'cost', kind: 'spike.daily', dedupeKey: 'cost:spike:2026-11-15',
       summary: 'Spend crossed threshold', detail: { todayDkk: 50 }, occurredAt: now };
     const original = await first.enqueue(cost, now);
@@ -235,18 +236,79 @@ describe('proactive event queue on SQL Server', () => {
   it('leases claimed events, lets two workers claim disjoint events, and releases them on retry', async () => {
     await pool.request().query('DELETE dbo.proactive_events');
     for (let index = 0; index < 4; index += 1) await queue.enqueue(event(`lease-${index}`), new Date(now.getTime() + index));
-    const [first, second] = await Promise.all([queue.claim(now, 2, 60_000), queue.claim(now, 2, 60_000)]);
+    const claims = holdingClaims(queue);
+    const [first, second] = await Promise.all([claims.claim(now, 2, 60_000), claims.claim(now, 2, 60_000)]);
     const ids = [...first!, ...second!].map(({ id }) => id);
     expect(new Set(ids).size).toBe(ids.length);
     expect(ids).toHaveLength(4);
     expect(first![0]).toMatchObject({ source: 'github', kind: 'workflow_run.failure', attempts: 1, detail: { repository: 'DanAakesen/jarvis' } });
     expect(await queue.claim(now, 10, 60_000)).toEqual([]);
     const retryAt = new Date(now.getTime() + 300_000);
-    await queue.retryLater([ids[0]!], retryAt);
+    await claims.retryLater([ids[0]!], retryAt);
     expect(await queue.nextDueAt()).not.toBeNull();
     expect(await queue.claim(now, 10, 60_000)).toEqual([]);
     const later = await queue.claim(new Date(retryAt.getTime() + 1), 10, 60_000);
     expect(later.find(({ id }) => id === ids[0])).toMatchObject({ attempts: 2 });
+  });
+
+  it('refuses the settle and release of a worker whose claim another replica took over', async () => {
+    await pool.request().query('DELETE dbo.proactive_events');
+    const { id } = await queue.enqueue(event('fenced'), now);
+    const stale = holdingClaims(queue);
+    await stale.claim(now, 1, 60_000);
+    const later = new Date(now.getTime() + 61_000);
+    const successor = holdingClaims(createProactiveEventStore(pool, owner));
+    expect(await successor.claim(later, 1, 60_000)).toHaveLength(1);
+    await stale.settle([{ id, outcome: 'quiet' }], later);
+    await stale.retryLater([id], later);
+    // A caller that only read the row, as priority screening does, closes nothing a claim holds.
+    await queue.settle([{ id, outcome: 'screened' }], later, new Map([[id, null]]));
+    const row = async (of = id) => (await pool.request().input('id', sql.UniqueIdentifier, of)
+      .query<{ processed_at: Date | null; claimed_until: Date | null }>(
+        'SELECT processed_at, claimed_until FROM dbo.proactive_events WHERE id = @id;')).recordset[0];
+    expect(await row()).toEqual({ processed_at: null, claimed_until: new Date(later.getTime() + 60_000) });
+    await successor.settle([{ id, outcome: 'quiet' }], later);
+    expect((await row())?.processed_at).not.toBeNull();
+
+    // A claim taken by id returns its lease too, so a batch claimed that way is fenced alike.
+    const byId = await queue.enqueue(event('fenced-by-id'), later);
+    const first = holdingClaims(createProactiveEventStore(pool, owner));
+    expect(await first.claimIds(later, [byId.id], 60_000)).toMatchObject([{ leaseToken: new Date(later.getTime() + 60_000) }]);
+    const latest = new Date(later.getTime() + 61_000);
+    expect(await holdingClaims(createProactiveEventStore(pool, owner)).claimIds(latest, [byId.id], 60_000)).toHaveLength(1);
+    await first.settle([{ id: byId.id, outcome: 'quiet' }], latest);
+    await first.retryLater([byId.id], latest);
+    // An update that names no claim changes a row only while no claim holds it.
+    await queue.settle([{ id: byId.id, outcome: 'unnamed' }], latest);
+    await queue.retryLater([byId.id], latest);
+    expect(await row(byId.id)).toEqual({ processed_at: null, claimed_until: new Date(latest.getTime() + 60_000) });
+    // A reader of a run-out claim names it, so it may still put the row off.
+    const reader = holdingClaims(createProactiveEventStore(pool, owner));
+    const expired = new Date(latest.getTime() + 61_000);
+    await reader.peekDue(expired, 10);
+    await reader.retryLater([byId.id], new Date(expired.getTime() + 300_000));
+    expect(await row(byId.id)).toEqual({ processed_at: null, claimed_until: null });
+  });
+
+  it('lets no unheld write from a read before another replica’s claim release or close that claim', async () => {
+    await pool.request().query('DELETE dbo.proactive_events');
+    const { id } = await queue.enqueue(event('peeked-then-claimed'), now);
+    expect(await queue.peekDue(now, 1)).toMatchObject([{ id }]);
+    const successor = holdingClaims(createProactiveEventStore(pool, owner));
+    expect(await successor.claim(now, 1, 60_000)).toHaveLength(1);
+    const unheld = new Map([[id, null]]);
+    const later = new Date(now.getTime() + 1_000);
+    await queue.retryLater([id], new Date(now.getTime() + 300_000), undefined, undefined, undefined, unheld, later);
+    await queue.settle([{ id, outcome: 'source changed' }], later, unheld);
+    const row = async () => (await pool.request().input('id', sql.UniqueIdentifier, id)
+      .query<{ processed_at: Date | null; claimed_until: Date | null; retry_at: Date | null }>(
+        'SELECT processed_at, claimed_until, retry_at FROM dbo.proactive_events WHERE id = @id;')).recordset[0];
+    expect(await row()).toEqual({ processed_at: null, claimed_until: new Date(now.getTime() + 60_000), retry_at: null });
+    // Once that claim has run out, the same write lands.
+    const expired = new Date(now.getTime() + 61_000);
+    const retryAt = new Date(expired.getTime() + 300_000);
+    await queue.retryLater([id], retryAt, undefined, undefined, undefined, unheld, expired);
+    expect(await row()).toEqual({ processed_at: null, claimed_until: null, retry_at: retryAt });
   });
 
   it('claims owner-class events before background ones, each in arrival order, and peeks in the same order', async () => {
@@ -286,10 +348,11 @@ describe('proactive event queue on SQL Server', () => {
     const a = await queue.enqueue(event('settle-a'), now);
     const b = await queue.enqueue({ ...event('settle-b'), source: 'mail', kind: 'message.new' }, now);
     const batch = randomUUID();
-    await queue.claim(now, 10, 60_000);
+    const claims = holdingClaims(queue);
+    await claims.claim(now, 10, 60_000);
     await queue.startBatch(batch, now, 1, { activationType: 'scheduled' });
     await queue.startBatch(randomUUID(), new Date(now.getTime() + 1), 1, { activationType: 'event' });
-    await queue.settle([{ id: a.id, outcome: 'outreach x (medium)', batchId: batch }, { id: b.id, outcome: 'rule: stale' }], now);
+    await claims.settle([{ id: a.id, outcome: 'outreach x (medium)', batchId: batch }, { id: b.id, outcome: 'rule: stale' }], now);
     expect(await queue.hasWork(new Date(now.getTime() + 3_600_000))).toBe(false);
     const since = new Date(now.getTime() - 60_000);
     // A call that settled nothing still counts.
@@ -378,9 +441,10 @@ describe('proactive event queue on SQL Server', () => {
     };
     const first = await queue.enqueue(original, now);
     const changedRow = await queue.enqueue(changed, now);
-    const changedClaim = await queue.claim(now, 10, 60_000);
+    const claims = holdingClaims(queue);
+    const changedClaim = await claims.claim(now, 10, 60_000);
     expect(changedClaim).toMatchObject([{ id: changedRow.id }]);
-    await queue.settle([{ id: changedRow.id, outcome: 'brain wake delivered' }], now);
+    await claims.settle([{ id: changedRow.id, outcome: 'brain wake delivered' }], now);
     const reopened = await queue.enqueue(original, new Date(now.getTime() + 1_000));
     expect(reopened).toMatchObject({ inserted: true });
     expect(reopened.id).not.toBe(first.id);

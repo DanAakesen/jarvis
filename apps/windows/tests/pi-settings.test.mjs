@@ -2,12 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildPiSavePayload,
+  describePiHealth,
   effectivePiSelection,
   effortsForPiModel,
   friendlyPiError,
   isPiConflict,
   isPiSettings,
   modelsForPi,
+  readPiBackgroundSettings,
   reconcilePiReadback,
   saveReceiptMatches,
   stagePiEffort,
@@ -135,4 +137,57 @@ test("saveReceiptMatches and reconcilePiReadback handle verified, unchanged, and
   assert.match(moved.error, /changed on the server to gemini-4\.0-fast · Low/);
 
   assert.match(friendlyPiError(new Error("Jarvis returned HTTP 404."), "fallback"), /not available on this server yet/);
+  assert.match(friendlyPiError(new Error("Jarvis returned HTTP 404."), "fallback", "Chat"), /^Chat model settings/);
+  assert.equal(buildPiSavePayload(sampleState, { model: "unknown.model" }, "Chat").reason,
+    "Choose an available Chat model before saving.");
+});
+
+const background = {
+  available: true,
+  model: "claude-opus-5.5",
+  reasoningEffort: "medium",
+  version: "rev-1.e1",
+  models: ["claude-opus-5.5"],
+  reasoningEffortsByModel: { "claude-opus-5.5": ["low", "medium"] },
+  health: { status: "ok", consecutiveFailures: 0, lastSuccessAt: "2026-12-25T06:00:00.000Z", lastFailureAt: null },
+};
+
+test("PI's own model shows only when the server offers one, and rejects a partial answer", () => {
+  assert.equal(readPiBackgroundSettings({ available: false }), null);
+  const read = readPiBackgroundSettings(background);
+  assert.equal(read.model, "claude-opus-5.5");
+  assert.equal(read.health, background.health);
+
+  const unchosen = readPiBackgroundSettings({ ...background, model: null, reasoningEffort: null });
+  assert.equal(unchosen.model, "");
+  assert.equal(unchosen.reasoningEffort, "");
+  const staged = stagePiModel(unchosen, {}, "claude-opus-5.5");
+  assert.deepEqual(buildPiSavePayload(unchosen, stagePiEffort(unchosen, staged, "low"), "PI").payload,
+    { model: "claude-opus-5.5", reasoningEffort: "low", expectedVersion: "rev-1.e1" });
+
+  for (const invalid of [
+    null,
+    { ...background, available: undefined },
+    { ...background, model: "" },
+    { ...background, version: "" },
+    { ...background, health: undefined },
+    { ...background, health: { ...background.health, status: "fine" } },
+    { ...background, health: { ...background.health, lastSuccessAt: 1 } },
+  ]) {
+    assert.throws(() => readPiBackgroundSettings(invalid), /incomplete PI settings response/);
+  }
+});
+
+test("PI's health says why checks wait and never that quiet means working", () => {
+  const time = () => "then";
+  const text = (health, model = "claude-opus-5.5") =>
+    describePiHealth({ ...background, model, health: { ...background.health, ...health } }, time);
+  assert.equal(text({}), "Last answer then.");
+  assert.match(text({ status: "degraded", reason: "no_model" }, ""), /No model chosen yet/);
+  assert.match(text({ status: "degraded", reason: "no_model" }), /not offered now/);
+  assert.match(text({ status: "degraded", reason: "model_not_priced" }), /no verified price/);
+  assert.equal(text({ status: "degraded", reason: "failures", consecutiveFailures: 1, lastFailureAt: "x" }),
+    "1 attempt has failed. Waiting changes are kept. Last failure then.");
+  assert.match(text({ status: "degraded", reason: "failures", consecutiveFailures: 3 }), /^3 attempts in a row have failed/);
+  assert.equal(text({ status: "unknown", lastSuccessAt: null }), "No answer from this model yet.");
 });

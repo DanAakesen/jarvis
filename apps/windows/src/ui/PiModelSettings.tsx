@@ -5,6 +5,7 @@ import { Row, Section } from "../settings/parts";
 import type { settingsDraft } from "./settingsDraft";
 import {
   buildPiSavePayload,
+  describePiHealth,
   effectivePiSelection,
   effortsForPiModel,
   formatPiEffort,
@@ -14,6 +15,7 @@ import {
   isPiConflict,
   isPiSettings,
   modelsForPi,
+  readPiBackgroundSettings,
   reconcilePiReadback,
   saveReceiptMatches,
   stagePiEffort,
@@ -31,17 +33,62 @@ type ConflictNotice = {
   refreshed: PiSettingsState;
 };
 
+/** Which selection a section edits: the Foundry agent behind Chat, or PI's own model on its direct route. */
+type PiRole = {
+  read: "piSettings" | "piBackgroundSettings";
+  save: "savePiSettings" | "savePiBackgroundSettings";
+  field: "pi" | "pi-background";
+  /** Null means this server has no such selection. */
+  parse: (value: unknown) => PiSettingsState | null;
+};
+
+const AGENT_ROLE: PiRole = {
+  read: "piSettings",
+  save: "savePiSettings",
+  field: "pi",
+  parse: value => {
+    if (isPiSettings(value)) return value;
+    throw new Error("Jarvis returned an incomplete PI settings response. Refresh to try again.");
+  },
+};
+
+const BACKGROUND_ROLE: PiRole = {
+  read: "piBackgroundSettings",
+  save: "savePiBackgroundSettings",
+  field: "pi-background",
+  parse: readPiBackgroundSettings,
+};
+
 const PI_NOTE = "Primary. Handles Chat, Voice handoffs and proactive checks. Model and reasoning save together.";
+const CHAT_NOTE = "Primary. Handles Chat and Voice handoffs. Model and reasoning save together.";
+const BACKGROUND_NOTE = "Runs proactive checks in the background on its own model. Model and reasoning save together.";
+const HEALTH_LABEL = { ok: "Working", degraded: "Needs attention", unknown: "Not checked yet", inactive: "Off" };
+const DROPPED_NOTICE = "PI has no model of its own right now, so your change is not in use.";
+const when = (iso: string) => new Date(iso).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 
 export function PiModelSettings({
   account,
   draft,
   refreshToken,
+  background = false,
+  split = false,
+  chatRead = false,
+  onRead,
 }: {
   account: string | null;
   draft: PiDraftStore;
   refreshToken: number;
+  /** PI's own model. Shows nothing while this server has none. */
+  background?: boolean;
+  /** PI has its own model, so the first section is Chat's alone. */
+  split?: boolean;
+  /** Chat's selection loaded, so an unreadable PI model is worth saying. */
+  chatRead?: boolean;
+  onRead?: (present: boolean) => void;
 }) {
+  const role = background ? BACKGROUND_ROLE : AGENT_ROLE;
+  const name = split && !background ? "Chat" : "PI";
+  const note = background ? BACKGROUND_NOTE : split ? CHAT_NOTE : PI_NOTE;
   const staged = useSyncExternalStore(draft.subscribe, draft.get);
   const [state, setState] = useState<PiSettingsState | null>(null);
   const [initialLoading, setInitialLoading] = useState<boolean>(() => !!window.jarvisWindow && !!account);
@@ -50,10 +97,28 @@ export function PiModelSettings({
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
   const [conflict, setConflict] = useState<ConflictNotice | null>(null);
+  const [notice, setNotice] = useState("");
   const sequence = useRef(0);
   const hasStateRef = useRef(false);
   const busyRef = useRef(busy);
   busyRef.current = busy;
+  const onReadRef = useRef(onRead);
+  onReadRef.current = onRead;
+  const nameRef = useRef(name);
+  nameRef.current = name;
+
+  // The server has no such selection: the current route, an older server or a rollback.
+  const drop = useCallback(() => {
+    if (Object.keys(draft.get()).length) setNotice(DROPPED_NOTICE);
+    setState(null);
+    hasStateRef.current = false;
+    setLoadError("");
+    setError("");
+    setStatus("");
+    setConflict(null);
+    draft.set({});
+    onReadRef.current?.(false);
+  }, [draft]);
 
   const loadPi = useCallback(
     async (fresh: boolean) => {
@@ -70,13 +135,17 @@ export function PiModelSettings({
       else setBusy("refreshing");
       setLoadError("");
       try {
-        const result = await api.workspace<unknown>("piSettings", fresh ? { fresh: true } : {});
+        const answer = await api.workspace<unknown>(role.read, fresh ? { fresh: true } : {});
         if (run !== sequence.current) return;
-        if (!isPiSettings(result)) {
-          throw new Error("Jarvis returned an incomplete PI settings response. Refresh to try again.");
+        const result = role.parse(answer);
+        if (!result) {
+          drop();
+          return;
         }
         setState(result);
         hasStateRef.current = true;
+        setNotice("");
+        onReadRef.current?.(true);
         const currentDraft = draft.get();
         if (currentDraft.baseVersion && currentDraft.baseVersion !== result.version) {
           if (currentDraft.model === result.model && currentDraft.reasoningEffort === result.reasoningEffort) {
@@ -92,7 +161,11 @@ export function PiModelSettings({
         }
       } catch (err) {
         if (run !== sequence.current) return;
-        const message = friendlyPiError(err, "Could not load PI model settings.");
+        if (background && isHttp404Error(err)) {
+          drop();
+          return;
+        }
+        const message = friendlyPiError(err, `Could not load ${nameRef.current} model settings.`, nameRef.current);
         if (!hasStateRef.current) setLoadError(message);
         else setError(message);
       } finally {
@@ -102,7 +175,7 @@ export function PiModelSettings({
         }
       }
     },
-    [account, draft]
+    [account, draft, role, background, drop]
   );
 
   useEffect(() => {
@@ -111,6 +184,7 @@ export function PiModelSettings({
     setError("");
     setStatus("");
     setConflict(null);
+    setNotice("");
     setLoadError("");
     void loadPi(false);
   }, [account, loadPi]);
@@ -127,8 +201,8 @@ export function PiModelSettings({
   }, [refreshToken, draft, loadPi]);
 
   if (!window.jarvisWindow) {
-    return (
-      <Section title="PI" note={PI_NOTE} className="pi-settings">
+    return background ? null : (
+      <Section title={name} note={note} className="pi-settings">
         <Row
           plain
           label="PI model settings"
@@ -141,17 +215,20 @@ export function PiModelSettings({
   }
 
   if (initialLoading && !state) {
-    return (
-      <Section title="PI" note={PI_NOTE} className="pi-settings">
+    return background ? null : (
+      <Section title={name} note={note} className="pi-settings">
         <Loading shape="form" rows={3} bare />
       </Section>
     );
   }
 
   if (!state) {
+    if (background && (!chatRead || !loadError)) {
+      return notice ? <p className="jv-setnote pi-status" role="status">{notice}</p> : null;
+    }
     return (
-      <div className="jv-setsec" data-pi-settings="unavailable">
-        <Section title="PI" note={PI_NOTE} className="pi-settings">
+      <div className="jv-setsec" data-pi-settings={background ? undefined : "unavailable"} data-pi-background={background ? "unavailable" : undefined}>
+        <Section title={name} note={note} className="pi-settings">
           <Row
             plain
             label="Model and reasoning"
@@ -175,10 +252,10 @@ export function PiModelSettings({
   const selection = effectivePiSelection(state, staged);
   const models = modelsForPi(state);
   const availableEfforts = effortsForPiModel(state, selection.model);
-  const validation = buildPiSavePayload(state, staged);
+  const validation = buildPiSavePayload(state, staged, name);
   const hasDraft = Object.keys(staged).length > 0;
   const saveReady = !busy && !!validation.payload;
-  const currentModelUnavailable = !models.includes(state.model);
+  const currentModelUnavailable = !!state.model && !models.includes(state.model);
   const currentEffortUnavailable =
     availableEfforts.length > 0 &&
     selection.model === state.model &&
@@ -215,9 +292,10 @@ export function PiModelSettings({
     if (!api) return;
     setBusy("verifying");
     try {
-      const latest = await api.workspace<unknown>("piSettings", { fresh: true });
-      if (!isPiSettings(latest)) {
-        throw new Error("Incomplete PI settings response during refresh.");
+      const latest = role.parse(await api.workspace<unknown>(role.read, { fresh: true }));
+      if (!latest) {
+        drop();
+        return;
       }
       setState(latest);
       hasStateRef.current = true;
@@ -227,8 +305,12 @@ export function PiModelSettings({
         attemptedEffort: attempted.reasoningEffort,
         refreshed: latest,
       });
-    } catch {
-      setError("PI settings changed elsewhere, and Jarvis could not refresh the latest values. Refresh before trying again.");
+    } catch (err) {
+      if (background && isHttp404Error(err)) {
+        drop();
+        return;
+      }
+      setError(`${name} settings changed elsewhere, and Jarvis could not refresh the latest values. Refresh before trying again.`);
     }
   }
 
@@ -242,24 +324,27 @@ export function PiModelSettings({
     if (!api) return;
     setBusy("verifying");
     try {
-      const latest = await api.workspace<unknown>("piSettings", { fresh: true });
-      if (!isPiSettings(latest)) {
-        throw new Error("Incomplete PI settings response during readback.");
+      const latest = role.parse(await api.workspace<unknown>(role.read, { fresh: true }));
+      if (!latest) {
+        drop();
+        return;
       }
       setState(latest);
       hasStateRef.current = true;
-      const outcome = reconcilePiReadback(previous, attempted, latest, originalMessage);
+      const outcome = reconcilePiReadback(previous, attempted, latest, originalMessage, name);
       draft.set(outcome.nextDraft);
       setStatus(outcome.status);
       setError(outcome.error);
     } catch (readbackError) {
-      if (isHttp404Error(originalError) || isHttp404Error(readbackError)) {
-        setError("PI model settings are not available on this server yet. No PI changes were saved.");
+      if (background && isHttp404Error(readbackError)) {
+        drop();
+      } else if (isHttp404Error(originalError) || isHttp404Error(readbackError)) {
+        setError(`${name} model settings are not available on this server yet. No ${name} changes were saved.`);
       } else {
         const readbackReason =
           readbackError instanceof Error && readbackError.message
             ? readbackError.message
-            : "Could not read back current PI settings.";
+            : `Could not read back current ${name} settings.`;
         setError(`${originalMessage} Readback also failed (${readbackReason}). Refresh before trying again.`);
       }
     }
@@ -269,9 +354,9 @@ export function PiModelSettings({
     if (!state || busy) return;
     const api = window.jarvisWindow;
     if (!api) return;
-    const checked = buildPiSavePayload(state, staged);
+    const checked = buildPiSavePayload(state, staged, name);
     if (!checked.payload) {
-      setError(checked.reason ?? "Choose a valid PI model and reasoning effort before saving.");
+      setError(checked.reason ?? `Choose a valid ${name} model and reasoning effort before saving.`);
       return;
     }
     const previous = state;
@@ -282,16 +367,17 @@ export function PiModelSettings({
     setStatus("");
     setConflict(null);
     try {
-      const response = await api.workspace<unknown>("savePiSettings", payload);
+      const response = await api.workspace<unknown>(role.save, payload);
       if (isPiConflict(response)) {
         await refreshAfterConflict(payload);
         return;
       }
       if (saveReceiptMatches(response, payload)) {
-        setState(response);
+        // A background receipt carries availability and health, so it is read like any other answer.
+        setState(role.parse(response));
         hasStateRef.current = true;
         draft.saved(submittedDraft);
-        setStatus("PI settings saved.");
+        setStatus(`${name} settings saved.`);
         return;
       }
       await readbackAfterUncertain(
@@ -304,7 +390,7 @@ export function PiModelSettings({
       if (isHttp409Error(err)) {
         await refreshAfterConflict(payload);
       } else {
-        const message = friendlyPiError(err, "Could not confirm whether PI settings were saved.");
+        const message = friendlyPiError(err, `Could not confirm whether ${name} settings were saved.`, name);
         await readbackAfterUncertain(previous, payload, err, message);
       }
     } finally {
@@ -312,24 +398,29 @@ export function PiModelSettings({
     }
   }
 
-  const effortHelp = !availableEfforts.length
-    ? `No reasoning efforts are available for ${selection.model}.`
-    : !selection.reasoningEffort
-      ? `Choose a reasoning effort supported by ${selection.model} before saving.`
-      : `Choices are limited to what ${selection.model} supports.`;
+  const effortHelp = !selection.model
+    ? "Choose a model first."
+    : !availableEfforts.length
+      ? `No reasoning efforts are available for ${selection.model}.`
+      : !selection.reasoningEffort
+        ? `Choose a reasoning effort supported by ${selection.model} before saving.`
+        : `Choices are limited to what ${selection.model} supports.`;
 
+  const nothingSaved = !state.model && !selection.dirty;
   const actionLabel =
     busy === "saving"
-      ? "Saving PI settings…"
+      ? `Saving ${name} settings…`
       : busy === "verifying"
-        ? "Verifying PI setting…"
+        ? `Verifying ${name} setting…`
         : busy === "refreshing"
-          ? "Refreshing PI setting…"
+          ? `Refreshing ${name} setting…`
           : selection.dirty
             ? validation.payload
-              ? "Unsaved PI change"
+              ? `Unsaved ${name} change`
               : "Selection incomplete"
-            : "Saved";
+            : nothingSaved
+              ? "Not chosen"
+              : "Saved";
 
   const actionHelp =
     busy !== null
@@ -338,27 +429,36 @@ export function PiModelSettings({
         ? validation.payload
           ? "Saves model and reasoning effort together."
           : validation.reason
-        : "Matches the verified PI setting.";
+        : nothingSaved
+          ? "Nothing saved yet."
+          : `Matches the verified ${name} setting.`;
+
+  const health = state.health;
 
   return (
-    <div className="jv-setsec" data-pi-settings="ready">
-      <Section title="PI" note={PI_NOTE} className="pi-settings">
+    <div className="jv-setsec" data-pi-settings={background ? undefined : "ready"} data-pi-background={background ? "ready" : undefined}>
+      <Section title={name} note={note} className="pi-settings">
         <Row
           plain
-          label="PI"
-          help={models.length ? effortHelp : "The server lists no PI models. The saved choice is kept."}
+          label={name}
+          help={models.length ? effortHelp : `The server lists no ${name} models. The saved choice is kept.`}
           dirty={selection.model !== state.model || selection.reasoningEffort !== state.reasoningEffort}
         >
           {models.length ? (
             <label className="jv-setpick">
-              <span className="jv-sr">PI model</span>
+              <span className="jv-sr">{name} model</span>
               <select
                 className="jv-select"
-                name="pi.model"
+                name={`${role.field}.model`}
                 value={selection.model}
                 disabled={busy !== null}
                 onChange={e => handleModelChange(e.target.value)}
               >
+                {selection.model === "" && (
+                  <option value="" disabled>
+                    Choose a model
+                  </option>
+                )}
                 {currentModelUnavailable && (
                   <option value={state.model} disabled>
                     {state.model} (not offered now)
@@ -372,14 +472,14 @@ export function PiModelSettings({
               </select>
             </label>
           ) : (
-            <span className="jv-mono" data-pi-saved="model">{state.model}</span>
+            <span className="jv-mono" data-pi-saved="model">{state.model || "Not chosen"}</span>
           )}
           {availableEfforts.length ? (
             <label className="jv-setpick">
-              <span className="jv-sr">PI reasoning effort</span>
+              <span className="jv-sr">{name} reasoning effort</span>
               <select
                 className="jv-select"
-                name="pi.reasoningEffort"
+                name={`${role.field}.reasoningEffort`}
                 value={selection.reasoningEffort}
                 disabled={busy !== null}
                 onChange={e => handleEffortChange(e.target.value)}
@@ -401,10 +501,18 @@ export function PiModelSettings({
                 ))}
               </select>
             </label>
-          ) : (
+          ) : selection.model ? (
             <span className="jv-unit2">{selection.reasoningEffort ? formatPiEffort(selection.reasoningEffort) : "No reasoning setting"}</span>
-          )}
+          ) : null}
         </Row>
+        {health && (
+          <Row plain label="Background checks" help={describePiHealth(state, when)}>
+            <span className={health.status === "degraded" ? "jv-status jv-status--caution" : "jv-status"}>
+              <i className="jv-dot" />
+              {HEALTH_LABEL[health.status]}
+            </span>
+          </Row>
+        )}
         <Row plain label={actionLabel} help={actionHelp}>
           <button
             type="button"
@@ -435,18 +543,18 @@ export function PiModelSettings({
             onClick={() => void handleSave()}
           >
             <Check />
-            {busy === "saving" ? "Saving…" : "Save PI settings"}
+            {busy === "saving" ? "Saving…" : `Save ${name} settings`}
           </button>
         </Row>
       </Section>
 
       {conflict && (
-        <section className="jv-conflict pi-conflict" role="alert" aria-label="PI settings conflict">
+        <section className="jv-conflict pi-conflict" role="alert" aria-label={`${name} settings conflict`}>
           <ArrowsClockwise />
           <span className="jv-grow">
-            <b>PI settings changed elsewhere</b>
+            <b>{name} settings changed elsewhere</b>
             <small>
-              Refreshed to {conflict.refreshed.model} · {formatPiEffort(conflict.refreshed.reasoningEffort)}.
+              Refreshed to {conflict.refreshed.model ? `${conflict.refreshed.model} · ${formatPiEffort(conflict.refreshed.reasoningEffort)}` : "no model"}.
               {conflict.attemptedModel &&
                 ` Your change (${conflict.attemptedModel}${conflict.attemptedEffort ? " · " + formatPiEffort(conflict.attemptedEffort) : ""}) was not saved.`}
             </small>

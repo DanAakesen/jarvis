@@ -1051,7 +1051,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     } else if (input.msg === 'pi.brain') {
       if (typeof input.reason === 'string' && piBrainReasons.has(input.reason)) fields.reason = input.reason;
       if (input.trigger === 'scheduled' || input.trigger === 'catchup' || input.trigger === 'manual') fields.trigger = input.trigger;
-      for (const key of ['events', 'sent', 'tools', 'pending', 'mail', 'needs', 'derived']) if (count(input[key], 1_000_000)) fields[key] = input[key];
+      for (const key of ['events', 'sent', 'tools', 'pending', 'mail', 'needs', 'derived', 'retried']) if (count(input[key], 1_000_000)) fields[key] = input[key];
       if (count(input.actions, 10_000)) fields.actions = input.actions;
       if (typeof input.notification === 'string' && piBrainNotificationStates.has(input.notification)) fields.notification = input.notification;
       if (amount(input.costDkk, 1_000)) fields.costDkk = input.costDkk;
@@ -1066,7 +1066,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
         for (const key of ['headersReceived', 'sawModelActivity', 'cancelConfirmed']) if (typeof input[key] === 'boolean') fields[key] = input[key];
         if (count(input.firstEventMs, 3_600_000)) fields.firstEventMs = input.firstEventMs;
         for (const key of ['mcpRequests', 'mcpCompleted']) if (count(input[key], 10_000)) fields[key] = input[key];
-        if (count(input.round, 8)) fields.round = input.round;
+        if (count(input.round, 32)) fields.round = input.round;
         if (count(input.attempt, 3)) fields.attempt = input.attempt;
       }
       for (const key of ['firstTextMs', 'totalMs']) if (amount(input[key], 3_600_000)) fields[key] = input[key];
@@ -1094,6 +1094,10 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       if (typeof input.configuredEffort === 'string' &&
           (reasoningEfforts as readonly string[]).includes(input.configuredEffort)) {
         fields.configuredEffort = input.configuredEffort;
+      }
+      // The model the service reports it served, which only a background wake knows.
+      if (!historical && typeof input.servedModel === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(input.servedModel)) {
+        fields.servedModel = input.servedModel;
       }
     }
     return fields;

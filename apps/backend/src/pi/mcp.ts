@@ -6,11 +6,12 @@ import { z } from 'zod';
 import { piMcpPath, type PiAuth } from '../auth/pi-credential.js';
 import { calendarDiscovery } from '../proactive/sources/calendar-reader.js';
 import { ChatTravel, chatTravel } from '../core/chat-travel.js';
+import { googleWriteTurn } from '../google/write-ledger.js';
 import { pcTurn } from '../pc/pc-tools.js';
 import { readOnlyTools } from '../core/tool-effects.js';
 import { movesOwnerScreen, toolCancel } from '../core/windows-origin.js';
 import {
-  effectOf, isCurrentAssistantTool, isSituationActivationTool, isWakeTool,
+  declaredEffectOf, effectOf, isCurrentAssistantTool, isSituationActivationTool, isWakeTool,
   type RegisteredTool, type ToolRegistry,
 } from '../core/tool-registry.js';
 import { azureToolPrefix, githubToolPrefix, type RemoteMcpBridge } from './remote-mcp.js';
@@ -46,7 +47,7 @@ const maxDoorBodyBytes = 2 * 1024 * 1024 + 16 * 1024;
 const notFound = 'Unknown tool, or not looked up yet. Call find_tools first, then call_tool. Nothing was done.';
 const unknownTurn = 'This turn is not active, so nothing was done. Use the exact turn reference from the current message.';
 /** Where the reference is, said by the tools themselves on every request, not only by the Foundry-owned instructions. */
-const turnWhere = 'Pass the jt- token from the latest message’s first line as turn.';
+export const turnWhere = 'Pass the jt- token from the latest message’s first line as turn.';
 
 const turn = z.string().regex(piTurnPattern, 'The turn reference is the jt- value of the [Turn jt-... | local time] line that opens the latest message.');
 const findSchema = z.object({ turn, query: z.string().min(2).max(100) }).strict();
@@ -488,6 +489,8 @@ export function createPiMcpRoutes(options: {
   readonly situation?: PiSituationService | undefined;
   readonly bridges?: readonly RemoteMcpBridge[] | undefined;
   readonly actionReceipts?: Pick<PiActionReceiptStore, 'record' | 'settle' | 'discard' | 'touch'> | undefined;
+  /** Hands a same-process caller this door, so it gets the grants, effect checks and receipts of the HTTP route. */
+  readonly onDoor?: ((door: (signal: AbortSignal) => McpServer) => void) | undefined;
 }): FastifyPluginAsync {
   const { registry, auth } = options;
   const bridges = options.bridges ?? [];
@@ -650,6 +653,15 @@ export function createPiMcpRoutes(options: {
     return new Set(current.disabledSources);
   };
 
+  /** A background wake that lost its claimed work starts no effect: another worker handles that work now. */
+  const claimLost = async (grant: PiTurnGrant, tool: string): Promise<PiToolAnswer | undefined> => {
+    const holds = grant.brain?.holdsLease;
+    if (!holds || await holds().catch(() => false)) return undefined;
+    grant.results.push({ tool, outcome: 'refused' });
+    return { outcome: 'refused', isError: true, truncated: false, text: JSON.stringify({ tool, outcome: 'refused',
+      result: { refused: 'This background wake no longer holds its work, so a later wake handles it. Nothing was done.' } }) };
+  };
+
   async function callRemote(bridge: RemoteMcpBridge, name: string, args: Record<string, unknown>, door: Door, signal: AbortSignal): Promise<Settled> {
     const grant = door.grant!;
     if (grant.smoke === true && !smokeMayCall(name, args)) {
@@ -675,6 +687,8 @@ export function createPiMcpRoutes(options: {
         : { data: value, actionReceiptId };
     };
     const run = async (): Promise<PiToolAnswer> => {
+      const lost = remoteEffect !== 'read' ? await claimLost(grant, name) : undefined;
+      if (lost) return lost;
       const ahead = grant.brain && remoteEffect !== 'read'
         ? await writeAhead(grant.brain, grant.ownerObjectId, name, remoteReceipt, args, door.asked)
         : undefined;
@@ -993,6 +1007,8 @@ export function createPiMcpRoutes(options: {
         return say({ tool: tool.name, outcome: 'refused', result: { refused: job } }, true);
       }
       const run = async (): Promise<PiToolAnswer> => {
+        const lost = declaredEffectOf(tool, input.arguments) !== 'read' ? await claimLost(grant, tool.name) : undefined;
+        if (lost) return lost;
         let actionReceiptId: string | undefined;
         // Recorded before the write, so a crash or a lost answer cannot lose a change that did happen.
         let complete: (() => Promise<string>) | undefined;
@@ -1108,6 +1124,7 @@ export function createPiMcpRoutes(options: {
                 action: effect === 'action',
                 area: tool.moduleId,
                 ...told,
+                ...(tool.partialReadout && told.answer !== undefined ? { partialReadout: true } : {}),
                 ...(readout?.link && told.answer !== undefined ? { link: readout.link } : {}),
                 ...(outcome === 'ok' && parsed.visual === true ? { visual: true } : {}),
                 ...(tool.presentationOnly ? { presentationOnly: true } : {}),
@@ -1130,8 +1147,10 @@ export function createPiMcpRoutes(options: {
         }
       };
       // An action is run through the replay check; anything that reads, or whose effect is not classified, simply runs.
+      const interactiveGoogle = !grant.brain && !grant.smoke &&
+        (tool.name === 'mail_send' || tool.name === 'calendar_create_event' || tool.name === 'calendar_create_events');
       const { answer, duplicate, repeat } = effect === 'action'
-        ? await runAction(grant, door, run)
+        ? await runAction(grant, door, interactiveGoogle ? () => googleWriteTurn.run(grant, run) : run)
         : { answer: await run(), duplicate: false, repeat: false };
       if (rehearsal) {
         const note = answer.outcome === 'ok' ? undefined : rehearsalNote(answer.text);
@@ -1149,6 +1168,7 @@ export function createPiMcpRoutes(options: {
   }
 
   return async (app) => {
+    options.onDoor?.((signal) => buildServer(app, signal, app.log));
     app.route({
       method: ['POST', 'GET', 'DELETE'], url: piMcpPath,
       bodyLimit: maxDoorBodyBytes,

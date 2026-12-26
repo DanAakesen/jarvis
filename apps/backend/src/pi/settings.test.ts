@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
-import { isPiSettings, isPiSettingsUpdate } from '@jarvis/contracts';
+import { isPiBackgroundSettings, isPiSettings, isPiSettingsUpdate } from '@jarvis/contracts';
 import type { ModelCatalogue } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
@@ -9,6 +9,7 @@ import type { ModelCatalogueService } from '../core/model-catalog.js';
 import { piModelOptions } from '../core/model-catalog.js';
 import { registerSettingsRoutes, type SettingsStore } from '../core/settings.js';
 import { PI_MODEL, PI_REASONING_EFFORT } from './definition.js';
+import { BRAIN_ROUTE_KEY } from './brain/route.js';
 import { createPiGateway } from './gateway.js';
 import type { PiActivationService } from './activation.js';
 import { createMemoryPiStore } from './store.js';
@@ -27,6 +28,8 @@ import {
   createPiSettingsService,
   handlePiFoundryActivation,
 } from './settings.js';
+import { createPiBackgroundSettings, type PiBackgroundSettingsService } from './background-settings.js';
+import { composePiBrain } from './brain/composition.js';
 
 const FOUNDRY_PROJECT_ENDPOINT = 'https://demo.services.ai.azure.com/api/projects/demo';
 
@@ -1240,6 +1243,45 @@ describe('HTTP /settings/pi contract, auth, fresh catalogue, and wire compatibil
     await app.close();
   });
 
+  it('refuses a version read before a route switch or rollback, even when the serving agent version did not change', async () => {
+    const ownerObjectId = 'owner-oid-1';
+    const { fetchImpl, state } = createFakeFoundry({ pinnedVersion: '4' });
+    const catalogue = makeCatalogueService(armCatalogue());
+    let route: string | undefined;
+    const app = Fastify();
+    app.decorate('ownerObjectId', ownerObjectId);
+    app.decorate('modelCatalogue', catalogue);
+    app.decorate('settingsStore', { ...createMemorySettingsStore(), readInternal: async (key: string) => key === BRAIN_ROUTE_KEY ? route : undefined });
+    app.decorate('piSettings', createPiSettingsService({
+      projectEndpoint: FOUNDRY_PROJECT_ENDPOINT, agentName: 'jarvis-pi', getToken: async () => 'token-1',
+      modelCatalogue: catalogue, fetch: fetchImpl, sleep: async () => {},
+    }));
+    app.addHook('preHandler', async (req) => { req.principal = { objectId: ownerObjectId, name: 'Test', issuer: 'test', scopes: [] }; });
+    registerSettingsRoutes(app);
+    const read = async () => (await app.inject({ method: 'GET', url: '/settings/pi' })).json() as { version: string };
+    const save = async (expectedVersion: string) => app.inject({
+      method: 'PATCH', url: '/settings/pi', payload: { model: 'gpt-6-luna', reasoningEffort: 'medium', expectedVersion },
+    });
+
+    const before = await read();
+    expect(before.version).toBe('4');
+    // A switch to direct and its rollback: the route is legacy again, at a newer epoch.
+    route = JSON.stringify({ route: 'legacy', epoch: 2 });
+    expect((await save(before.version)).statusCode).toBe(409);
+    expect(state.requests.filter((request) => request.method !== 'GET')).toHaveLength(0);
+
+    const after = await read();
+    expect(after.version).toBe('4.e2');
+    expect(isPiSettings(after)).toBe(true);
+    const saved = await save(after.version);
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json()).toMatchObject({ model: 'gpt-6-luna', version: '5.e2' });
+
+    route = 'not a route';
+    expect((await save('5.e2')).statusCode).toBe(503);
+    await app.close();
+  });
+
   it('returns truthful 503 when piSettings is not configured', async () => {
     const ownerObjectId = 'owner-oid-1';
     const app = Fastify();
@@ -1363,6 +1405,151 @@ describe('HTTP /settings/pi contract, auth, fresh catalogue, and wire compatibil
       await readLoop;
       await app.close();
     }
+  });
+});
+
+describe('PI keeps a model of its own apart from Chat', () => {
+  const owner = 'owner-oid-1';
+  const background = '/settings/pi/background';
+
+  function routedStore() {
+    const values = new Map<string, string>();
+    let route: string | undefined;
+    return {
+      values,
+      switchTo(next: 'legacy' | 'direct', epoch: number) { route = JSON.stringify({ route: next, epoch }); },
+      store: {
+        ...createMemorySettingsStore(),
+        readInternal: async (key: string) => key === BRAIN_ROUTE_KEY ? route : values.get(key),
+        compareAndWriteInternal: async (key: string, expected: string | undefined, value: string,
+          guards: readonly { readonly key: string; readonly expected: string | undefined }[] = []) => {
+          const stored = (name: string) => name === BRAIN_ROUTE_KEY ? route : values.get(name);
+          if (stored(key) !== expected || guards.some((guard) => stored(guard.key) !== guard.expected)) {
+            return { ok: false as const, current: stored(key) };
+          }
+          values.set(key, value);
+          return { ok: true as const };
+        },
+      } satisfies SettingsStore,
+    };
+  }
+
+  function serve(settings: ReturnType<typeof routedStore>, foundry = createFakeFoundry({ pinnedVersion: '4' }),
+    catalogue = makeCatalogueService(armCatalogue()), controls?: PiBackgroundSettingsService | null) {
+    const own = controls === undefined
+      ? createPiBackgroundSettings({ settingsStore: settings.store, modelCatalogue: catalogue }) : controls;
+    const app = Fastify();
+    app.decorate('ownerObjectId', owner);
+    app.decorate('modelCatalogue', catalogue);
+    app.decorate('settingsStore', settings.store);
+    app.decorate('piSettings', createPiSettingsService({
+      projectEndpoint: FOUNDRY_PROJECT_ENDPOINT, agentName: 'jarvis-pi', getToken: async () => 'token-1',
+      modelCatalogue: catalogue, fetch: foundry.fetchImpl, sleep: async () => {},
+    }));
+    app.decorate('piBackgroundSettings', own);
+    app.addHook('preHandler', async (req) => {
+      const oid = req.headers['x-test-oid'];
+      req.principal = { objectId: typeof oid === 'string' ? oid : owner, name: 'Test', issuer: 'test', scopes: [] };
+    });
+    registerSettingsRoutes(app);
+    const get = async (url: string) => (await app.inject({ method: 'GET', url })).json();
+    const patch = (url: string, model: string, reasoningEffort: string, expectedVersion: string) =>
+      app.inject({ method: 'PATCH', url, payload: { model, reasoningEffort, expectedVersion } });
+    return { app, own: own!, get, patch };
+  }
+
+  it('offers PI no model of its own while the current route serves, and writes nothing', async () => {
+    const settings = routedStore();
+    const { app, get, patch } = serve(settings);
+    expect(await get(background)).toEqual({ available: false });
+    expect((await patch(background, 'gpt-6-luna', 'low', 'x')).statusCode).toBe(409);
+    expect((await app.inject({ method: 'GET', url: background, headers: { 'x-test-oid': 'someone-else' } })).statusCode).toBe(403);
+    expect(settings.values.size).toBe(0);
+    await app.close();
+  });
+
+  it('keeps each role on its own model through changes to either one and a restart', async () => {
+    const settings = routedStore();
+    settings.switchTo('direct', 1);
+    const foundry = createFakeFoundry({ pinnedVersion: '4' });
+    let api = serve(settings, foundry);
+
+    const empty = await api.get(background);
+    expect(isPiBackgroundSettings(empty)).toBe(true);
+    expect(empty).toMatchObject({ available: true, model: null, health: { status: 'degraded', reason: 'no_model' } });
+    // Only deployments with a verified price can run PI.
+    expect(empty.models).toEqual(['gpt-6-luna', 'gpt-6.1-terra', 'pi-luna-alias']);
+    expect(api.own.selection()).toBeUndefined();
+    expect((await api.patch(background, 'gpt-6.2-sol', 'low', empty.version)).statusCode).toBe(400);
+
+    const saved = await api.patch(background, 'gpt-6-luna', 'medium', empty.version);
+    expect(saved.statusCode).toBe(200);
+    expect(await api.get('/settings/pi')).toMatchObject({ model: 'gpt-6.1-terra', reasoningEffort: 'low', version: '4.e1' });
+    expect(api.own.selection()).toEqual({ model: 'gpt-6-luna', underlyingModel: 'gpt-6-luna', effort: 'medium' });
+    expect(foundry.state.requests.filter((request) => request.method !== 'GET')).toHaveLength(0);
+
+    const chat = await api.get('/settings/pi');
+    expect((await api.patch('/settings/pi', 'gpt-6.2-sol', 'high', chat.version)).statusCode).toBe(200);
+    expect(await api.get(background)).toMatchObject({ model: 'gpt-6-luna', reasoningEffort: 'medium', version: saved.json().version });
+
+    // A restart reads both back from where each is stored, never from the other.
+    await api.app.close();
+    api = serve(settings, foundry);
+    expect(api.own.selection()).toBeUndefined();
+    expect(await api.own.refresh()).toMatchObject({ model: 'gpt-6-luna', effort: 'medium' });
+    expect(await api.get('/settings/pi')).toMatchObject({ model: 'gpt-6.2-sol', reasoningEffort: 'high' });
+
+    const before = await api.get(background);
+    expect((await api.patch(background, 'gpt-6.1-terra', 'high', before.version)).statusCode).toBe(200);
+    expect(await api.get('/settings/pi')).toMatchObject({ model: 'gpt-6.2-sol', reasoningEffort: 'high' });
+    expect(api.own.selection()).toMatchObject({ model: 'gpt-6.1-terra' });
+    await api.app.close();
+  });
+
+  it('refuses a version read before a switch or rollback, or before another device saved', async () => {
+    const settings = routedStore();
+    settings.switchTo('direct', 1);
+    const { app, get, patch } = serve(settings);
+    const saved = (await patch(background, 'gpt-6-luna', 'low', (await get(background)).version)).json();
+    // Rolled back and switched again: the saved model is unchanged, the epoch is not.
+    settings.switchTo('legacy', 2);
+    expect((await patch(background, 'gpt-6.1-terra', 'low', saved.version)).statusCode).toBe(409);
+    settings.switchTo('direct', 3);
+    expect((await patch(background, 'gpt-6.1-terra', 'low', saved.version)).statusCode).toBe(409);
+    const current = await get(background);
+    expect(current.model).toBe('gpt-6-luna');
+    expect((await patch(background, 'gpt-6.1-terra', 'low', current.version)).statusCode).toBe(200);
+    expect((await patch(background, 'pi-luna-alias', 'low', current.version)).statusCode).toBe(409);
+    await app.close();
+  });
+
+  it('saves nothing when the route moves on while the live catalogue is read', async () => {
+    const settings = routedStore();
+    settings.switchTo('direct', 1);
+    const catalogue = makeCatalogueService(async (options) => {
+      if (options?.fresh) settings.switchTo('direct', 2);
+      return armCatalogue();
+    });
+    const { app, get, patch } = serve(settings, undefined, catalogue);
+    const { version } = await get(background);
+    expect((await patch(background, 'gpt-6-luna', 'low', version)).statusCode).toBe(409);
+    expect(settings.values.size).toBe(0);
+    await app.close();
+  });
+
+  it('enables no controls for a stored direct route in a build that runs no direct worker', async () => {
+    const settings = routedStore();
+    settings.switchTo('direct', 1);
+    const catalogue = makeCatalogueService(armCatalogue());
+    const composed = composePiBrain({
+      supported: ['legacy'], settingsStore: settings.store, modelCatalogue: catalogue, projectEndpoint: FOUNDRY_PROJECT_ENDPOINT,
+      getToken: async () => 'token-1', piSettings: { readServingInstructions: vi.fn() },
+    });
+    const { app, get, patch } = serve(settings, undefined, catalogue, composed.background ?? null);
+    expect(await get(background)).toEqual({ error: 'PI settings are unavailable.' });
+    expect((await patch(background, 'gpt-6-luna', 'low', 'x.e1')).statusCode).toBe(503);
+    expect(settings.values.size).toBe(0);
+    await app.close();
   });
 });
 

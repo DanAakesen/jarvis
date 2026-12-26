@@ -21,6 +21,22 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-25 · Stage direct inference for background PI ([#2818](https://github.com/DanAakesen/jarvis/pull/2818))
+
+Keep the existing worker as the sole production owner during Phase 1. The staged backend path prepares context and uses a separately selected PI model through Foundry Responses. It remains inactive. Every substantive assessment requires inference, including a decision to stay silent. Chat keeps its Copilot harness. The approved Phase 2 switch disables the previous worker and preserves its code and data for rollback. Removal needs a separate discussion.
+
+### 2026-12-25 · Count workouts and muscle days separately ([#2795](https://github.com/DanAakesen/jarvis/pull/2795), [#2811](https://github.com/DanAakesen/jarvis/pull/2811), [#2812](https://github.com/DanAakesen/jarvis/pull/2812))
+
+Only Apple Health Traditional Strength Training (HealthKit type 50) counts toward the gym goal. Keep unverified types visible. Associate muscles automatically by Copenhagen calendar day and count each muscle once per day. Muscle logs never add sessions. Runs count separately. The untitled Cardio regression test protects this rule without changing runtime behaviour. Qualify the combined tree through normal CI and automatic deployment.
+
+### 2026-12-24 · Keep ordered app launches and literal writes together ([#2810](https://github.com/DanAakesen/jarvis/pull/2810), [#2799](https://github.com/DanAakesen/jarvis/pull/2799))
+
+Chat and Voice share one app-control instruction. Execution order determines scheduling and does not by itself transfer the request away from Jev. Restore focus only to a target named in the current request. A verified fresh tab and original message ID allow one exact literal write without another model decision. Composing text still requires the relevant context.
+
+### 2026-12-24 · Preserve adjusted trips in Chat and Voice ([#2802](https://github.com/DanAakesen/jarvis/pull/2802))
+
+Extend the Chat flows from [#2526](https://github.com/DanAakesen/jarvis/pull/2526) and [#2548](https://github.com/DanAakesen/jarvis/pull/2548) to Voice. Return route and place details, including nearby and numbered choices. Use one speaker for the result. Preserve the owner’s adjusted departure when adding a matching travel buffer.
+
 ### 2026-12-23 · Share delivery evidence across Factory, Chat and Voice ([#2732](https://github.com/DanAakesen/jarvis/pull/2732))
 
 Use the same in-memory record of GitHub results for the board and spoken or written status. A partial read can hide a newer change. Keep the last confirmed merge and any running or failed deployment visible without treating an older success as proof that the newer change shipped. Refresh the evidence when GitHub recovers.

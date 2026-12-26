@@ -526,9 +526,9 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             return try encode(try await WatchDashboardReader.boundedRead { try await reader.note(path: path, page: page) })
         case .nutrition:
             let reader = WatchDashboardReader(client: client)
-            let goals = explicitNutritionGoals()
+            let goals = JarvisHealthGoals.load()
             return try encode(try await WatchDashboardReader.boundedRead {
-                try await reader.nutrition(carbsGoalGrams: goals.carbs, fatGoalGrams: goals.fat, proteinGoalGrams: goals.protein)
+                try await reader.nutrition(carbsGoalGrams: goals.carbsGrams, fatGoalGrams: goals.fatGrams)
             })
         case .history:
             let chat = JarvisChatClient(client: client)
@@ -1017,21 +1017,13 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
     }
     private func dashboard(client: JarvisClient) async throws -> WatchDashboardSnapshot {
         let reader = WatchDashboardReader(client: client)
-        let goals = explicitNutritionGoals()
-        return try await reader.dashboard(carbsGoalGrams: goals.carbs, fatGoalGrams: goals.fat, proteinGoalGrams: goals.protein)
+        let goals = JarvisHealthGoals.load()
+        return try await reader.dashboard(carbsGoalGrams: goals.carbsGrams, fatGoalGrams: goals.fatGrams)
     }
     private func dashboardPage(_ request: WatchRequest) throws -> WatchPageRequest {
         guard let data = request.data else { return .init() }
         guard let page = try? JSONDecoder().decode(WatchPageRequest.self, from: data), page.isValid else { throw WatchFailure.invalidRequest }
         return page
-    }
-    private func explicitNutritionGoals() -> (carbs: Double?, fat: Double?, protein: Double?) {
-        func read(_ key: JarvisHealthGoals.Key) -> Double? {
-            guard let value = UserDefaults.standard.object(forKey: key.rawValue) as? NSNumber else { return nil }
-            let number = value.doubleValue
-            return number.isFinite && number > 0 ? number : nil
-        }
-        return (read(.carbsGrams), read(.fatGrams), read(.proteinGrams))
     }
     private func publishContext(health: Data? = nil, dashboard: Data? = nil) {
         var context = WCSession.default.applicationContext

@@ -57,6 +57,8 @@ export interface PlanOptions {
   readonly allowXWatchPromptWake?: boolean | undefined;
   /** Owner's proactive schedule for computing the first scheduled look deadline. */
   readonly schedule?: ProactiveSchedule | undefined;
+  /** The background route: only the model's own score closes an event, so age alone never does and bursts never fold. */
+  readonly judgedOnly?: boolean | undefined;
 }
 
 /** Decayed score first. Equal scores, and events with no signals at the fallback base, keep the claim order: owner class, then arrival. */
@@ -195,15 +197,18 @@ export function planQueue(events: readonly QueuedEvent[], policy: PlanPolicy, no
   });
   for (const event of scored) effective.set(event.id, effectiveScore(event as QueuedEvent & { priority: NonNullable<QueuedEvent['priority']> }, now, policy));
 
+  const judged = options.judgedOnly === true;
   const closed: QueueClosure[] = [];
   const survivors: QueuedEvent[] = [];
   for (const event of scored) {
-    if (allowClose && shouldClose(event, effective.get(event.id)!, policy, now, unsaved, options.schedule)) closed.push({ id: event.id, outcome: PRIORITY_FLOOR_OUTCOME });
+    // The model's own score decides on the background route, so waiting in line never closes what it kept.
+    const closing = judged ? event.priority!.score : effective.get(event.id)!;
+    if (allowClose && shouldClose(event, closing, policy, now, unsaved, options.schedule)) closed.push({ id: event.id, outcome: PRIORITY_FLOOR_OUTCOME });
     else survivors.push(event);
   }
 
   const groups = new Map<string, QueuedEvent[]>();
-  if (allowClose) {
+  if (allowClose && !judged) {
     for (const event of survivors) {
       const group = event.signals?.group;
       if (isPromptXWatchEvent(event) || !group || effective.get(event.id)! >= policy.burstCeilingScore) continue;

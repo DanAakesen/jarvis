@@ -1,0 +1,146 @@
+namespace Jarvis.PcHost.Core;
+
+internal enum TabElement
+{
+    Other,
+    Document,
+    TabList,
+    Tab,
+}
+
+internal interface ITabbedWindow<T>
+{
+    // Chrome, Edge and the apps built like them.
+    bool IsChromium { get; }
+    string Title { get; }
+    bool OutOfTime { get; }
+    IEnumerable<T> Children(T element);
+    TabElement Kind(T element);
+    bool IsSelected(T element);
+    string Identify(T element);
+}
+
+// Another tab keeps the window's handle and can keep its title, so what shows is held until the input.
+internal static class ShownTab
+{
+    private const int MaxSearched = 500;
+
+    // The returned check is false once something else shows. Null when the window has no tabs.
+    public static Func<bool>? Hold<T>(ITabbedWindow<T> window, T root, CancellationToken cancellationToken)
+    {
+        // Chromium keeps the shown tab's page apart from its tab strip and identifies each tab's page, so the page
+        // is found and checked at the same cost for any number of tabs. The strip leaves out tabs that do not fit,
+        // which can be the shown one.
+        if (window.IsChromium)
+        {
+            var pages = Search(window, root, readTabLists: false, cancellationToken).Pages;
+            if (pages.Count > 0) return HoldPages(window, pages);
+        }
+        // Chromium prepares a page for reading on first use, so this second search can find it.
+        var found = Search(window, root, readTabLists: true, cancellationToken);
+        return window.IsChromium && found.Pages.Count > 0
+            ? HoldPages(window, found.Pages)
+            : HoldSelection(window, found.Tabs, found.Partial);
+    }
+
+    private static (List<(T Element, bool Selected)> Tabs, List<(T Page, T Parent, string Id)> Pages, bool Partial)
+        Search<T>(ITabbedWindow<T> window, T root, bool readTabLists, CancellationToken cancellationToken)
+    {
+        var tabs = new List<(T, bool)>();
+        var pages = new List<(T, T, string)>();
+        var queue = new Queue<(T Element, T Parent, int Depth)>([(root, root, 0)]);
+        var queued = 1;
+        var partial = false;
+        while (queue.TryDequeue(out var item))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (window.OutOfTime) return (tabs, pages, true);
+            try
+            {
+                var kind = window.Kind(item.Element);
+                if (kind == TabElement.Tab) tabs.Add((item.Element, window.IsSelected(item.Element)));
+                else if (kind == TabElement.Document)
+                {
+                    // Directly under the window are the documents of tabs that are not showing.
+                    if (item.Depth > 1) pages.Add((item.Element, item.Parent, window.Identify(item.Element)));
+                }
+                else if (kind != TabElement.TabList || readTabLists)
+                {
+                    foreach (var child in window.Children(item.Element))
+                    {
+                        if (queued == MaxSearched || window.OutOfTime)
+                        {
+                            partial = true;
+                            break;
+                        }
+                        queue.Enqueue((child, item.Element, item.Depth + 1));
+                        queued++;
+                    }
+                }
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                // An element that vanished during the search has nothing to hold.
+            }
+        }
+        return (tabs, pages, partial);
+    }
+
+    private static Func<bool> HoldPages<T>(ITabbedWindow<T> window, List<(T Page, T Parent, string Id)> pages)
+    {
+        // Tabs that were never prepared for reading share one empty page, so then the title is held as well.
+        var title = pages.TrueForAll(page => HasContent(window, page.Page)) ? null : window.Title;
+        return () =>
+        {
+            try
+            {
+                return Titled(window, title) && pages.TrueForAll(page => window.Children(page.Parent).Any(child =>
+                    window.Kind(child) == TabElement.Document && window.Identify(child) == page.Id));
+            }
+            catch
+            {
+                return false;
+            }
+        };
+    }
+
+    private static bool Titled<T>(ITabbedWindow<T> window, string? title)
+    {
+        try
+        {
+            return title is null || window.Title == title;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool HasContent<T>(ITabbedWindow<T> window, T page)
+    {
+        try
+        {
+            return window.Children(page).Any();
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    // A switch unselects the tab that was showing, and adding another to a multi-selection shows the added one.
+    private static Func<bool>? HoldSelection<T>(
+        ITabbedWindow<T> window, List<(T Element, bool Selected)> tabs, bool partial)
+    {
+        if (tabs.Count == 0 && !partial) return null;
+        // Which tab shows is unknown when some were not read or none says it is selected. The title is what
+        // still tells most tabs apart then.
+        var title = partial || !tabs.Exists(tab => tab.Selected) ? window.Title : null;
+        return () => Titled(window, title) && tabs.TrueForAll(tab =>
+        {
+            try { return window.IsSelected(tab.Element) == tab.Selected; }
+            // A tab closed behind the one that shows is gone without changing what shows.
+            catch { return !tab.Selected; }
+        });
+    }
+}

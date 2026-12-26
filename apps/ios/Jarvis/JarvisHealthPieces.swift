@@ -95,13 +95,3 @@ struct JarvisHealthReadStatus: View {
         }
     }
 }
-
-/// A figure that is not available yet, said honestly instead of drawn from nothing.
-struct JarvisHealthUnavailable: View {
-    let title: String
-    let message: String
-
-    var body: some View {
-        JarvisEmptyState(title: title, message: message)
-    }
-}

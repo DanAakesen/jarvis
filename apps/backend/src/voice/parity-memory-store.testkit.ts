@@ -3,6 +3,8 @@ import type {
   ConversationSession, ConversationStore,
 } from '../core/conversation-store.js';
 import type { ToolCallRecord } from '../core/tool-calls.js';
+import { ConversationSubmissionConflictError, ConversationSubmissionReceivedError } from '../core/conversation-store.js';
+import { decideSubmission, type SubmissionReceipt } from '../core/conversation-submissions.js';
 
 /** One stored message with the facts the parity report compares; `replyNotification` is the chat-only durable push. */
 export interface StoredMessage extends ConversationMessage {
@@ -33,6 +35,7 @@ export function createMemoryConversationStore(messageClock?: () => Date): Memory
   const sessions: ConversationSession[] = [];
   const messages: StoredMessage[] = [];
   const toolCalls: ToolCallRecord[] = [];
+  const receipts = new Map<string, SubmissionReceipt>();
   const endedUsage: MemoryConversationStore['endedUsage'] = [];
   let nextSession = 7;
   let nextMessage = 100;
@@ -71,9 +74,19 @@ export function createMemoryConversationStore(messageClock?: () => Date): Memory
       }
       return true;
     },
+    async readSubmission(owner, id) { return receipts.get(owner + ':' + id) ?? null; },
     async addMessage(input) {
       const session = sessions.find(candidate => candidate.id === input.sessionId);
       if (!session || (session.endedAt !== null && input.allowEndedSession !== true)) return null;
+      // The SQL store decides under lock and commits both rows together. Keep this section synchronous.
+      const { submission } = input;
+      if (submission) {
+        const existing = receipts.get(submission.owner + ':' + submission.id);
+        const decision = decideSubmission(existing, submission.payloadHash, submission.kind === 'voice'
+          ? { sessionId: input.sessionId, ...(submission.turnId ? { joins: submission.turnId } : {}) } : undefined);
+        if ('replay' in decision) throw new ConversationSubmissionReceivedError(decision.replay);
+        if ('conflict' in decision) throw new ConversationSubmissionConflictError(decision.reason);
+      }
       const message: StoredMessage = {
         id: String(nextMessage), sessionId: input.sessionId, role: input.role, text: input.text, model: input.model,
         at: messageClock?.() ?? new Date(baseTime + nextMessage * 1_000),
@@ -84,6 +97,10 @@ export function createMemoryConversationStore(messageClock?: () => Date): Memory
       };
       nextMessage += 1;
       messages.push(message);
+      if (submission) receipts.set(submission.owner + ':' + submission.id, {
+        kind: submission.kind, payloadHash: submission.payloadHash, sessionId: input.sessionId,
+        messageId: message.id, turnId: submission.turnId ?? message.id,
+      });
       return message;
     },
     async updateMessage(input) {

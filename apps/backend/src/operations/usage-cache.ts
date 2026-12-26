@@ -317,8 +317,9 @@ export function createUsageCache(options: UsageCacheOptions) {
         }
       }
       if (entry.restoring) await entry.restoring;
-      // A warm refusal or cooldown must not hide a later authorized reading on another replica.
-      else if (!entry.good && !entry.refresh && (entry.notConnected || entry.failure) && denied(key)) {
+      // Neither a cached-only miss nor a warm refusal may hide a later authorized reading on another replica.
+      else if (!entry.good && !entry.refresh && !closed &&
+          (mode === 'cached' || ((entry.notConnected || entry.failure) && denied(key)))) {
         await restore(key, entry, lifetime.signal);
       }
       const at = now();

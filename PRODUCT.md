@@ -19,7 +19,7 @@ Dan, 21 November 2026 (excerpt; P1 is tracked in [#2182](https://github.com/DanA
 1. **Jarvis project** — issues, PRs, workers and releases.
 2. **Notes** — find, read, create and edit notes.
 3. **Tasks** — find, create, complete and follow up on tasks.
-4. **Workouts** — read sessions and gym history, and log workouts and lifts.
+4. **Workouts** — read sessions and gym history, and log muscles trained and lifts.
 5. **Nutrition** when logging food — kcal logged and left today, and protein still needed.
 6. **Banking** — later; ask Dan before anything that moves money.
 

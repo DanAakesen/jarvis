@@ -63,6 +63,13 @@ export interface PiLiveServingState {
   readonly pinned: boolean;
 }
 
+export interface PiServingInstructions {
+  readonly version: string;
+  readonly instructions: string;
+  /** Names of the skills the served version references. */
+  readonly skills: readonly string[];
+}
+
 export interface PiSettingsReadOptions {
   readonly fresh?: boolean;
   readonly signal?: AbortSignal;
@@ -76,6 +83,8 @@ export interface PiSettingsService {
   read(signalOrOptions?: AbortSignal | PiSettingsReadOptions): Promise<PiSettings>;
   update(input: PiSettingsUpdate, signal?: AbortSignal): Promise<PiSettings>;
   readLiveServing(signal?: AbortSignal): Promise<PiLiveServingState>;
+  /** The served version's own instructions, read without changing the active selection. */
+  readServingInstructions(signal?: AbortSignal): Promise<PiServingInstructions>;
   activeSelection(): PiActiveSelection;
   observeActiveSelection(selection: PiActiveSelectionObservation): void;
   invalidateForResync?(hint?: { readonly model?: string }): void;
@@ -438,6 +447,25 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
     return serving;
   }
 
+  async function readServingInstructions(callerSignal?: AbortSignal): Promise<PiServingInstructions> {
+    const signal = boundSignal(callerSignal);
+    const token = await acquireToken(signal);
+    const state = readFoundrySelection(await request(token, basePath, signal));
+    if (!state.servingVersion) {
+      throw new PiSettingsError(503, 'unavailable', 'PI uses split or unknown serving traffic in Foundry.');
+    }
+    const definition = fields((await readVersion(token, state.servingVersion, signal)).definition);
+    const instructions = typeof definition.instructions === 'string' ? definition.instructions : '';
+    if (definition.kind !== 'prompt' || !instructions.trim()) {
+      throw new PiSettingsError(503, 'unavailable', 'PI serving version has no readable instructions.');
+    }
+    readProtectedBlockStrict(instructions);
+    const skills = (Array.isArray(definition.skills) ? definition.skills : [])
+      .map((skill) => fields(skill).name)
+      .filter((name): name is string => typeof name === 'string');
+    return { version: state.servingVersion, instructions, skills };
+  }
+
   async function read(signalOrOptions?: AbortSignal | PiSettingsReadOptions): Promise<PiSettings> {
     const startEpoch = selectionEpoch;
     const isSignal = signalOrOptions instanceof AbortSignal;
@@ -708,6 +736,7 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
     read,
     update,
     readLiveServing,
+    readServingInstructions,
     activeSelection: () => active,
     observeActiveSelection,
     invalidateForResync,

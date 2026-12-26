@@ -34,7 +34,7 @@ import "../design/shell.css";
 import { WindowTitleBar } from "./WindowTitleBar";
 import { JarvisOrb } from "../orb/JarvisOrb";
 import { rememberWindow, windowMemory } from "../ui/window-memory";
-import { Backdrop, useBackdrop } from "../ui/useBackdrop";
+import { Backdrop, backdropFrame, useBackdrop } from "../ui/useBackdrop";
 import { Button, IconButton } from "../design/Buttons";
 import { CallComposer } from "./CallComposer";
 import { desktopCallBar } from "../../shared/chat.mjs";
@@ -139,6 +139,9 @@ export default function FullChatApp({
   const wanted=typeof chosen==="boolean"?chosen&&appearance.profile?.effective.motion!=="reduced":undefined;
   const shownBackdrop=appearance.profile?.effective??null, savedPicture=shownBackdrop?.["backdrop-image"];
   const backdrop=useBackdrop(shownBackdrop,typeof savedPicture==="string"?savedPicture:null);
+  // A colour or picture lies under the whole window, title bar and navigation too; the dotted page stays behind the pages only.
+  const framed=backdrop.kind!=="dots", frame=backdropFrame(backdrop);
+  const backdropLayer=<Backdrop kind={backdrop.kind} look={backdrop.look} picture={backdrop.picture.url} veil={backdrop.veil}/>;
   useEffect(()=>{if(typeof wanted==="boolean")try{localStorage.setItem(openingKey,String(wanted));}catch{/* The opening screen then shows until the account answers. */}},[wanted]);
   // Its beats: 0 the orb arrives and gathers, 1 it works, 2 it grows and dissolves while the app comes into focus behind it, 3 over.
   const [beat,setBeat]=useState(()=>!opened&&!reduced&&openingWanted()?0:3);
@@ -268,11 +271,15 @@ export default function FullChatApp({
       data-interactive
       aria-label="Jarvis desktop"
       data-reduced={reduced}
+      data-frame-backdrop={framed?backdrop.kind:undefined}
+      data-frame-base={frame?.base}
+      style={frame?.style}
       initial={{ opacity: 0.78 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0, scale: reduced ? 1 : 0.98 }}
       transition={{ duration: reduced ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
     >
+      {framed&&backdropLayer}
       <WindowTitleBar
         commands={<DesktopCommands key={account} sideChat={beside} toggleChat={available?()=>setSideChat(open=>!open):undefined} wide={navWide} setWide={setNavWide} page={desktopPage??section} go={openDestination} library={library} browse={()=>{openDestination("chat");panelTabs.newTab();workspace.setPanel(true);}}/>}
         maximized={maximized}
@@ -282,8 +289,8 @@ export default function FullChatApp({
       <div className="full-app-body">
         <DesktopNavigation wide={navWide} current={desktopPage??section} onOpen={openDestination}/>
         <div className="desktop-stage" data-call={call}>
-        {/* The page behind every page and the call composer: the dotted page of the design, or the colour or picture chosen in Appearance. It holds no content, so its tokens reach nothing else. */}
-        <Backdrop kind={backdrop.kind} look={backdrop.look} picture={backdrop.picture.url} veil={backdrop.veil}/>
+        {/* The page behind every page and the call composer: the dotted page of the design. A chosen colour or picture is drawn behind the whole frame above. It holds no content, so its tokens reach nothing else. */}
+        {!framed&&backdropLayer}
         <div className="desktop-columns">
         <ResultNavigation.Provider value={{
           task:(link,change)=>{

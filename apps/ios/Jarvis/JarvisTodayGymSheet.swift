@@ -25,7 +25,6 @@ struct JarvisTodayGymSheet: View {
     let kind: Kind
 
     @State private var groups: [JarvisMuscleGroup] = []
-    @State private var minutes = ""
     @State private var liftName = ""
     @State private var weight = ""
     @State private var reps = ""
@@ -54,18 +53,6 @@ struct JarvisTodayGymSheet: View {
 
     private var trimmedName: String { liftName.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    /// The workout minutes: empty is fine, anything else must be a whole number the server accepts.
-    private var parsedMinutes: (isValid: Bool, value: Int?) {
-        let text = minutes.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.isEmpty { return (true, nil) }
-        guard case .success(let value) = JarvisNumberInput.integer(text, in: JarvisTrainingLimits.minutes) else { return (false, nil) }
-        return (true, value)
-    }
-
-    private var minutesMessage: String? {
-        parsedMinutes.isValid ? nil : "Minutes must be a whole number from 1 to \(JarvisTrainingLimits.minutes.upperBound)."
-    }
-
     private var liftNumbers: Result<JarvisLiftNumbers, JarvisLiftNumbers.Problem> {
         JarvisLiftNumbers.parse(weight: weight, reps: reps, sets: sets)
     }
@@ -90,7 +77,7 @@ struct JarvisTodayGymSheet: View {
         default: break
         }
         switch kind {
-        case .workout: return !groups.isEmpty && parsedMinutes.isValid
+        case .workout: return !groups.isEmpty
         case .lift: return liftDraft() != nil
         }
     }
@@ -159,8 +146,8 @@ struct JarvisTodayGymSheet: View {
 
     private var workoutFields: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Muscle groups trained").font(JarvisFont.font(.heading))
-            Text("Tap every group you trained in this workout. Pick at least one.")
+            Text("Muscles trained").font(JarvisFont.font(.heading))
+            Text("Pick at least one.")
                 .font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
             LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: dynamicTypeSize.isAccessibilitySize ? 1 : 2), alignment: .leading) {
                 ForEach(JarvisMuscleGroup.allCases) { group in
@@ -177,9 +164,6 @@ struct JarvisTodayGymSheet: View {
                     }
                 }
             }
-            Divider()
-            numberField("Minutes (optional)", text: $minutes, keyboard: .numberPad, id: "minutes", prefix: "today.workout")
-            if let minutesMessage { problemText(minutesMessage, id: "today.workout.minutes.problem") }
         }
         .padding()
         .jarvisDashboardSurface()
@@ -257,7 +241,7 @@ struct JarvisTodayGymSheet: View {
                 .accessibilityLabel(title)
                 .accessibilityIdentifier("\(prefix).\(id)")
                 .onChange(of: text.wrappedValue) {
-                    if id != "minutes", !(valuesFromPrefill && text.wrappedValue == fillValue(id)) { valuesFromPrefill = false }
+                    if !(valuesFromPrefill && text.wrappedValue == fillValue(id)) { valuesFromPrefill = false }
                     resetStatus()
                 }
         }
@@ -328,7 +312,7 @@ struct JarvisTodayGymSheet: View {
         let payload: JarvisPendingTraining.Payload
         switch kind {
         case .workout:
-            payload = .workout(muscleGroups: groups, durationMinutes: parsedMinutes.value, startedAt: moment(on: date))
+            payload = .workout(muscleGroups: groups, durationMinutes: nil, startedAt: moment(on: date))
         case .lift:
             guard let draft = liftDraft() else { return }
             payload = .lift(

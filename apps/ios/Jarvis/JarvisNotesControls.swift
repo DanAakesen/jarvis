@@ -111,7 +111,7 @@ struct JarvisEditorAccessory<Tools: View>: View {
             .accessibilityIdentifier("editor.save")
         }
         .jarvisPadding(.horizontal, .small)
-        .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
+        .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface, isFloating: true)
         .jarvisPadding(.horizontal, .large)
         .jarvisPadding(.vertical, .compact)
     }
@@ -138,7 +138,7 @@ struct JarvisInlineBanner<Actions: View>: View {
         }
         .jarvisPadding(.medium)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
+        .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface, isFloating: true)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(identifier)
     }

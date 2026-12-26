@@ -489,6 +489,31 @@ public struct JarvisSettingsClient: Sendable {
         return response
     }
 
+    /// PI's own model on its direct route (`GET /settings/pi/background`). `.notFound` while the server has none.
+    public func loadPiBackgroundSettings() async throws -> JarvisPiSettingsResponse {
+        let response: JarvisPiBackgroundSettingsResponse = try await sendWithStructuredErrors(
+            .get,
+            path: ["settings", "pi", "background"],
+            idempotent: true,
+            additionalSuccessStatuses: [400, 404, 405, 409, 422, 501]
+        )
+        return try JarvisPiSettingsLogic.backgroundSelection(response)
+    }
+
+    /// `PATCH /settings/pi/background`. Never auto-retried (`idempotent: false`).
+    public func savePiBackgroundSettings(_ patch: JarvisPiSettingsPatch) async throws -> JarvisPiSettingsResponse {
+        try JarvisPiSettingsLogic.validatePatch(patch)
+        let body = try JSONEncoder().encode(patch)
+        let response: JarvisPiBackgroundSettingsResponse = try await sendWithStructuredErrors(
+            .patch,
+            path: ["settings", "pi", "background"],
+            body: body,
+            idempotent: false,
+            additionalSuccessStatuses: [400, 404, 405, 409, 422, 501, 503]
+        )
+        return try JarvisPiSettingsLogic.backgroundSelection(response)
+    }
+
     public func loadProfileHistory() async throws -> [JarvisProfileHistoryEntry] {
         struct Response: Decodable { let entries: [JarvisProfileHistoryEntry] }
         let response: Response = try await send(.get, path: ["settings", "profile-history"], idempotent: true)
@@ -731,6 +756,37 @@ public struct JarvisSettingsClient: Sendable {
         guard JarvisSettingsLogic.validCredentialName(name) else { throw JarvisSettingsClientError.invalidRequest }
         let response: CredentialResponse = try await send(.post, path: ["settings", "credentials", name, "renew"])
         return response.credential
+    }
+
+    /// The shared sleep goal Home and Health read. `.notFound` means a server that does not share one yet.
+    public func loadSleepTarget() async throws -> JarvisSleepTarget {
+        try await mappingHealthErrors { try await JarvisHealthClient(client: client).sleepTarget() }
+    }
+
+    @discardableResult
+    public func saveSleepTarget(_ hours: Double) async throws -> JarvisSleepTarget {
+        do {
+            return try await mappingHealthErrors { try await JarvisHealthClient(client: client).saveSleepTarget(hours) }
+        } catch JarvisSettingsClientError.unavailable {
+            // A 503 can follow a write that went through, so read the goal before anyone writes it again.
+            let current = try await loadSleepTarget()
+            guard current.targets.sleepHours == hours else { throw JarvisSettingsClientError.unavailable }
+            return current
+        }
+    }
+
+    private func mappingHealthErrors<Value>(_ work: () async throws -> Value) async throws -> Value {
+        do {
+            return try await work()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch is JarvisHealthClientError {
+            throw JarvisSettingsClientError.invalidResponse
+        } catch {
+            throw Self.map(error)
+        }
     }
 
     public func loadTrainingTargets() async throws -> JarvisTargetValues {

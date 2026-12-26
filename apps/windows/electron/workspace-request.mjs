@@ -9,7 +9,7 @@ const simpleReads = new Map([
   ["draft","/conversation/draft"],["preferences","/notes/preferences"],
   ["noteTree","/notes/tree"],["folderOrder","/notes/folder-order"],
   ["graph","/knowledge/graph"],["homeBrief","/home/brief"],["homeBriefing","/home/briefing"],["homeBriefingStatus","/home/briefing/status"],["activity","/now"],
-  ["models","/models"],["owner","/me"],["trainingTargets","/health/training-targets"],["nutritionTargets","/health/nutrition-targets"],["uploadCredential","/api/health/upload-credential"],["xUsage","/settings/x-usage"],["status","/status"],["settings","/settings"],["piSettings","/settings/pi"],["profileHistory","/settings/profile-history"],["factoryProjects","/factory/projects"]
+  ["models","/models"],["owner","/me"],["trainingTargets","/health/training-targets"],["nutritionTargets","/health/nutrition-targets"],["uploadCredential","/api/health/upload-credential"],["xUsage","/settings/x-usage"],["status","/status"],["settings","/settings"],["piSettings","/settings/pi"],["piBackgroundSettings","/settings/pi/background"],["profileHistory","/settings/profile-history"],["factoryProjects","/factory/projects"]
 ]);
 function factoryId(id) {
   if (typeof id!=="string"||! /^[1-9][0-9]{0,18}$/.test(id)||BigInt(id)>9223372036854775807n) throw new Error("Invalid Factory ID.");
@@ -92,7 +92,7 @@ export function workspaceRequest(operation, input={}) {
     if(Object.keys(input).some(k=>k!=="fresh"))throw new Error("Invalid ranked settings request.");
     return {method:"GET",path:"/settings?watchPriorities=1",headers:{"Cache-Control":"no-cache"}};
   }
-  if(input.fresh===true&&(operation==="settings"||operation==="models"||operation==="piSettings"))
+  if(input.fresh===true&&(operation==="settings"||operation==="models"||operation==="piSettings"||operation==="piBackgroundSettings"))
     return {method:"GET",path:simpleReads.get(operation),headers:{"Cache-Control":"no-cache"}};
   if(simpleReads.has(operation)) return {method:"GET",path:simpleReads.get(operation)};
   switch(operation) {
@@ -348,7 +348,8 @@ export function workspaceRequest(operation, input={}) {
       if(Object.keys(input).sort().join()!=="expectedXDailyPostCap,xDailyPostCap"||!whole(input.xDailyPostCap)||!whole(input.expectedXDailyPostCap))throw new Error("Invalid X post allowance.");
       return {method:"PATCH",path:"/proactive/settings",body:{xDailyPostCap:input.xDailyPostCap,expectedXDailyPostCap:input.expectedXDailyPostCap}};
     }
-    case "savePiSettings": {
+    case "savePiSettings":
+    case "savePiBackgroundSettings": {
       const keys = Object.keys(input);
       const { model, reasoningEffort, expectedVersion } = input;
       const validText = (value, max) => typeof value === "string" && value.length > 0 && value.length <= max && value.trim() === value && !/[\x00-\x1f]/.test(value);
@@ -356,7 +357,8 @@ export function workspaceRequest(operation, input={}) {
           !validText(model, 200) || !validText(reasoningEffort, 64) || !validText(expectedVersion, 256)) {
         throw new Error("Invalid PI model settings.");
       }
-      return { method: "PATCH", path: "/settings/pi", body: { model, reasoningEffort, expectedVersion } };
+      const path = operation === "savePiSettings" ? "/settings/pi" : "/settings/pi/background";
+      return { method: "PATCH", path, body: { model, reasoningEffort, expectedVersion } };
     }
     case "saveVoiceSettings": {
       const keys = Object.keys(input);

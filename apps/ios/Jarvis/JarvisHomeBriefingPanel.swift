@@ -8,6 +8,7 @@ struct JarvisHomeBriefingPanel: View {
     let store: JarvisHomeBriefingStore
     let language: JarvisAppLanguage
     let onRetry: () -> Void
+    let openHealth: () -> Void
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -21,7 +22,7 @@ struct JarvisHomeBriefingPanel: View {
     /// top right corner, with the text wrapping around them and then using the full width. The notice sits under the
     /// message, so nothing but the message's own first lines is ever beside the buttons.
     var body: some View {
-        JarvisPanel {
+        JarvisPanel(accessory: { EmptyView() }, content: {
             content
             if let notice = store.notice {
                 JarvisStatusBanner(
@@ -30,7 +31,11 @@ struct JarvisHomeBriefingPanel: View {
                 )
                 .accessibilityIdentifier("today.briefing.notice")
             }
-        }
+        }, foot: {
+            Spacer(minLength: 0)
+            JarvisLabelledButton(title: copy(.openHealthBriefing), trailingSystemImage: "chevron.right",
+                                 identifier: "today.briefing.openHealth", isCompact: true, action: openHealth)
+        })
         .overlay(alignment: .topTrailing) { overlayActions }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(copy(.panelBriefing))

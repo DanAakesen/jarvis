@@ -31,6 +31,14 @@ enum JarvisViewTypeProbe {
     static let lengthLimit = 8_000
     static let depthLimit = 90
     static let stackLimit = 256 * 1024
+    /// Every view that reads the design holds it by value, so its size multiplies through a view tree. With both colour
+    /// sets inline it was over 2 KB, and building the delivery counts overflowed the phone's stack.
+    static let designSizeLimit = 256
+
+    static var oversizedValues: [String] {
+        let size = MemoryLayout<JarvisDesign>.size
+        return size > designSizeLimit ? ["JarvisDesign value is \(size) bytes"] : []
+    }
 
     private static let stackSize = 8 * 1024 * 1024
     private static let paint: Int32 = 0xA5
@@ -156,8 +164,8 @@ struct JarvisViewTypeProbeView: View {
         VStack(alignment: .leading) {
             if let measurements {
                 let worst = measurements.sorted { $0.length > $1.length }.prefix(40)
-                let failures = JarvisViewTypeProbe.failures(measurements)
-                Text(failures.isEmpty ? "none" : failures.map(\.name).joined(separator: ", "))
+                let failures = JarvisViewTypeProbe.failures(measurements).map(\.name) + JarvisViewTypeProbe.oversizedValues
+                Text(failures.isEmpty ? "none" : failures.joined(separator: ", "))
                     .accessibilityIdentifier("viewTypes.failures")
                 Text(
                     "\(measurements.count) body types; limits: \(JarvisViewTypeProbe.stackLimit / 1024) KB stack, "
@@ -176,8 +184,8 @@ struct JarvisViewTypeProbeView: View {
             for entry in measured.sorted(by: { $0.length > $1.length }) {
                 print("[view-types] \(entry.name) stack=\(entry.stackBytes / 1024)KB depth=\(entry.depth) length=\(entry.length)")
             }
-            let failures = JarvisViewTypeProbe.failures(measured)
-            let failureSummary = failures.isEmpty ? "none" : failures.map(\.name).joined(separator: ",")
+            let failures = JarvisViewTypeProbe.failures(measured).map(\.name) + JarvisViewTypeProbe.oversizedValues
+            let failureSummary = failures.isEmpty ? "none" : failures.joined(separator: ",")
             print("[view-types] summary count=\(measured.count) failures=\(failureSummary)")
             fflush(stdout)
             if ProcessInfo.processInfo.arguments.contains("--view-types-exit") {

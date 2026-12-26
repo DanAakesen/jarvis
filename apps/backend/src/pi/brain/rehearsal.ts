@@ -190,7 +190,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
     },
   };
   // The run row of a rehearsed look is not written; nothing else of the runs store writes.
-  const proactive = { ...options.proactive, spend, runs: { ...options.proactive.runs, async finish() { return true; } } };
+  const proactive = { ...options.proactive, spend, runs: { ...options.proactive.runs, async finish() { return true; }, async heartbeat() { return true; } } };
 
   let screening: ScreenResult | undefined;
   const service = createPriorityService({
@@ -570,6 +570,8 @@ export function holdWhileRehearsing(brain: EventConsumer, rehearsing: () => bool
     tick: (signal) => turn(() => brain.tick(signal)),
     ...(brain.enabled ? { enabled: brain.enabled.bind(brain) } : {}),
     ...(brain.deferScheduledSlot ? { deferScheduledSlot: brain.deferScheduledSlot.bind(brain) } : {}),
+    // A route read, not a turn: a manual check must be refused while blocked, so it is not held.
+    ...(brain.canClaim ? { canClaim: brain.canClaim.bind(brain) } : {}),
     ...(brain.runScheduled ? { runScheduled: (claim, signal) => turn(() => brain.runScheduled!(claim, signal)) } : {}),
   } satisfies EventConsumer & { readonly busy: boolean };
 }

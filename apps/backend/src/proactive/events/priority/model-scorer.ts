@@ -41,10 +41,20 @@ export function buildScorerPrompt(context: string, inputs: readonly ScoreInput[]
   return `Current context (untrusted data):\n${context || '{}'}\n\nEvents:\n${JSON.stringify(inputs)}`;
 }
 
-export function scorerWorstCaseDkk(count: number, contextBytes: number, model: string = PRIORITY_SCORER_MODEL): number {
+/** Room for the answer itself: one short entry per event. */
+export function scorerAnswerTokens(count: number): number {
+  return count * PER_EVENT_OUTPUT_TOKENS + FRAMING_TOKENS;
+}
+
+export function scorerWorstCaseDkk(
+  count: number,
+  contextBytes: number,
+  model: string = PRIORITY_SCORER_MODEL,
+  outputTokens: number = scorerAnswerTokens(count),
+): number {
   const input = Buffer.byteLength(SCORER_SYSTEM_PROMPT) + contextBytes +
     count * PER_EVENT_INPUT_BYTES + FRAMING_TOKENS;
-  return estimateCost(model, input, count * PER_EVENT_OUTPUT_TOKENS + FRAMING_TOKENS).estimatedDkk;
+  return estimateCost(model, input, outputTokens).estimatedDkk;
 }
 
 function object(value: unknown): Record<string, unknown> {
@@ -102,7 +112,7 @@ export function createFoundryPriorityScorer(options: FoundryPriorityScorerOption
         const body = JSON.stringify({
           model: PRIORITY_SCORER_MODEL, ...effort,
           response_format: { type: 'json_object' },
-          max_completion_tokens: inputs.length * PER_EVENT_OUTPUT_TOKENS + FRAMING_TOKENS,
+          max_completion_tokens: scorerAnswerTokens(inputs.length),
           messages: [
             { role: 'system', content: SCORER_SYSTEM_PROMPT },
             { role: 'user', content: buildScorerPrompt(context, inputs) },

@@ -130,14 +130,15 @@ final class TrainingLogTests: XCTestCase {
             others: [StaticGymLogStore(items: [walk, syncedStrength, run])]
         )
         let all = try await combined.entries(since: morningWalk.addingTimeInterval(-3600))
-        // Raw walk stays in entries, while manual+HealthKit strength merges once without double counting.
-        XCTAssertEqual(all.count, 3)
+        // Raw walk and the muscle log stay in entries; the log is never a session of its own.
+        XCTAssertEqual(all.count, 4)
         let counted = JarvisTodayActivity.countedEntriesInRange(all, range: .week, now: now, calendar: calendar)
         XCTAssertEqual(counted.count, 2)
         XCTAssertEqual(Set(counted.map { calendar.startOfDay(for: $0.performedAt) }).count, 1)
         let counts = JarvisTodayActivity.workoutCounts(all, range: .week, now: now, calendar: calendar)
-        XCTAssertEqual(counts[.chest], 1)
+        XCTAssertEqual(counts[.strength], 1)
         XCTAssertEqual(counts[.cardio], 1)
+        XCTAssertNil(counts[.chest])
         XCTAssertNil(counts[.other])
 
         // Non-workout activities never merge across manual and HealthKit by time, while same-healthKitID rows still match.
@@ -176,6 +177,52 @@ final class TrainingLogTests: XCTestCase {
         XCTAssertEqual(mergedRun.first?.title, "Morning run")
     }
 
+    func testMuscleLogsJoinWorkoutsByCopenhagenDayAndNeverAddCredit() async throws {
+        let formatter = ISO8601DateFormatter()
+        func date(_ value: String) throws -> Date { try XCTUnwrap(formatter.date(from: value)) }
+        // 23:30 on 28 October in Copenhagen.
+        let watch = JarvisGymLogEntry(
+            performedAt: try date("2026-10-28T22:30:00Z"), session: .strength, durationMinutes: 48,
+            activeKilocalories: 310, healthKitID: "hk-strength", healthActivity: "traditional_strength_training"
+        )
+        func log(_ id: String, _ value: String, _ groups: [JarvisMuscleGroup]) throws -> JarvisGymLogEntry {
+            .init(performedAt: try date(value), session: .chest, muscleGroups: groups, manualWorkoutID: id)
+        }
+        let logs = try [
+            log("morning", "2026-10-28T06:00:00Z", [.chest]),
+            log("again", "2026-10-28T07:00:00Z", [.chest, .back]),
+            // 35 minutes after the workout, but already 29 October in Copenhagen.
+            log("next", "2026-10-28T23:05:00Z", [.core]),
+        ]
+        let entries = try await JarvisCombinedGymLogStore.training(
+            saved: StaticGymLogStore(items: logs), device: StaticGymLogStore(items: [watch]),
+            synced: StaticGymLogStore(items: [watch])
+        ).entries(since: try date("2026-10-27T23:00:00Z"))
+
+        XCTAssertEqual(entries.count, 4)
+        let counted = entries.filter(\.isCountedWorkout)
+        XCTAssertEqual(counted.map(\.healthKitID), ["hk-strength"])
+        XCTAssertEqual(entries.map(\.durationMinutes).reduce(0, +), 48)
+        XCTAssertEqual(entries.map(\.activeKilocalories).reduce(0, +), 310)
+
+        let days = JarvisMuscleDays(entries)
+        XCTAssertEqual(days.groups(for: watch), [.chest, .back])
+        XCTAssertEqual(days.groups(on: "2026-10-29"), [.core])
+        XCTAssertEqual(days.dayCounts(), [.chest: 1, .back: 1, .core: 1])
+        let first = try XCTUnwrap(JarvisHealthPeriod(startDate: "2026-10-26", endDate: "2026-10-28"))
+        XCTAssertEqual(days.dayCounts(in: first), [.chest: 1, .back: 1])
+
+        // 23:30 Sunday and 00:30 Monday in Copenhagen, on the night after the clocks went back.
+        let weekend = try JarvisMuscleDays([
+            log("sunday", "2026-10-25T22:30:00Z", [.quads]),
+            log("monday", "2026-10-25T23:30:00Z", [.calves]),
+        ])
+        let ending = try XCTUnwrap(JarvisHealthPeriod(startDate: "2026-10-19", endDate: "2026-10-25"))
+        let starting = try XCTUnwrap(JarvisHealthPeriod(startDate: "2026-10-26", endDate: "2026-11-01"))
+        XCTAssertEqual(weekend.dayCounts(in: ending), [.quads: 1])
+        XCTAssertEqual(weekend.dayCounts(in: starting), [.calves: 1])
+    }
+
     func testEmptiedMinutesSendNullAndAnUntouchedFieldSendsNothing() throws {
         func object(_ edit: JarvisWorkoutEdit) throws -> [String: Any] {
             try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(edit)) as? [String: Any])
@@ -192,7 +239,7 @@ final class TrainingLogTests: XCTestCase {
 
     func testSavedWorkoutsSayFromWhenTheListIsCompleteWhenTheServerCutsIt() throws {
         func workout(_ index: Int, day: Int) throws -> JarvisWorkoutEntry {
-            let json = #"{"id":"w\#(index)","sessionType":"other","muscleGroups":["Core"],"title":null,"startedAt":"2026-03-\#(String(format: "%02d", day))T10:00:00.000Z","durationMinutes":20,"note":null,"vault":"synced"}"#
+            let json = #"{"id":"w\#(index)","sessionType":"other","muscleGroups":["Core"],"title":null,"startedAt":"2026-03-\#(String(format: "%02d", day))T10:00:00.000Z","durationMinutes":20,"note":null,"vault":"synced","appleWorkoutId":"hk-old"}"#
             return try JSONDecoder().decode(JarvisWorkoutEntry.self, from: Data(json.utf8))
         }
         let since = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-03-01T00:00:00Z"))
@@ -206,6 +253,9 @@ final class TrainingLogTests: XCTestCase {
         XCTAssertEqual(more.completeFrom, oldest)
         XCTAssertEqual(more.entries.first?.session, .strength)
         XCTAssertEqual(more.entries.first?.manualDurationMinutes, 20)
+        // A muscle log carries no minutes and ignores a link stored by an earlier version.
+        XCTAssertEqual(more.entries.first?.durationMinutes, 0)
+        XCTAssertNil(more.entries.first?.healthKitID)
 
         let whole = try JarvisManualWorkoutSource.saved(
             from: JarvisWorkoutPage(items: items, hasMore: false), since: since, coverStart: before, limit: 500)

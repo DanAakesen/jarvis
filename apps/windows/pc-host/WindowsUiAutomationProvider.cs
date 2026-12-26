@@ -12,6 +12,7 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
     private const int MaxVisitedElements = 1_000;
     private const int MaxTreeDepth = 12;
     private static readonly TimeSpan ObservationLimit = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan TabSearchLimit = TimeSpan.FromMilliseconds(500);
     private static readonly TreeWalker Walker = TreeWalker.ControlViewWalker;
 
     public static bool IsSensitiveControlFocused()
@@ -28,9 +29,96 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         }
     }
 
-    public UiAutomationView? Observe(CancellationToken cancellationToken)
+    public UiAutomationView? Observe(CancellationToken cancellationToken) => Read(cancellationToken, holdTabs: false);
+
+    public UiAutomationView? ObserveForInput(CancellationToken cancellationToken) =>
+        Read(cancellationToken, holdTabs: true);
+
+    internal static Func<bool>? HoldShownTab(IntPtr window, CancellationToken cancellationToken)
     {
-        var started = Stopwatch.StartNew();
+        try
+        {
+            return HoldShownTab(AutomationElement.FromHandle(window), cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            // A window UI Automation cannot read can still be pictured and clicked.
+            return null;
+        }
+    }
+
+    private static Func<bool>? HoldShownTab(AutomationElement window, CancellationToken cancellationToken) =>
+        ShownTab.Hold(new TabbedWindow(window), window, cancellationToken);
+
+    internal static async Task<BlankTab> OpenBlankTabAsync(IntPtr window, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var root = AutomationElement.FromHandle(window);
+            return await BlankTabs.OpenAsync(() => new TabbedWindow(root), root,
+                token => Task.Delay(TimeSpan.FromMilliseconds(100), token), cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            // Whether the button was pressed is unknown, so nothing else is tried.
+            return new(true);
+        }
+    }
+
+    private sealed class TabbedWindow(AutomationElement window) : IDocumentWindow<AutomationElement>
+    {
+        private readonly Stopwatch _started = Stopwatch.StartNew();
+
+        public bool IsShown(AutomationElement element) => !element.Current.IsOffscreen;
+
+        // The automation id of a XAML tab strip's button, which unlike its name is the same in every language.
+        public bool IsAddTabButton(AutomationElement element) =>
+            element.Current.ControlType == ControlType.Button && element.Current.AutomationId == "AddButton";
+
+        public void Press(AutomationElement element) =>
+            ((InvokePattern)element.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+
+        public bool IsEmpty(AutomationElement element)
+        {
+            // An empty rich text editor still reports its last paragraph mark.
+            if (element.TryGetCurrentPattern(TextPattern.Pattern, out var text))
+                return ((TextPattern)text).DocumentRange.GetText(3) is "" or "\r" or "\n" or "\r\n";
+            return element.TryGetCurrentPattern(ValuePattern.Pattern, out var value) &&
+                ((ValuePattern)value).Current.Value.Length == 0;
+        }
+
+        public bool HasFocus(AutomationElement element) => element.Current.HasKeyboardFocus;
+
+        public string ControlId(AutomationElement element) => ControlIdOf(element);
+
+        public bool IsChromium => window.Current.ClassName.StartsWith("Chrome_WidgetWin_", StringComparison.Ordinal);
+        public string Title => window.Current.Name;
+        public bool OutOfTime => _started.Elapsed >= TabSearchLimit;
+
+        // Not limited by the search's time: the check before input reads the same children later.
+        public IEnumerable<AutomationElement> Children(AutomationElement element)
+        {
+            for (var child = Walker.GetFirstChild(element); child is not null; child = Walker.GetNextSibling(child))
+                yield return child;
+        }
+
+        public TabElement Kind(AutomationElement element)
+        {
+            var type = element.Current.ControlType;
+            if (type == ControlType.Document) return TabElement.Document;
+            if (type == ControlType.Tab) return TabElement.TabList;
+            return type == ControlType.TabItem ? TabElement.Tab : TabElement.Other;
+        }
+
+        public bool IsSelected(AutomationElement element) =>
+            element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var selection) &&
+            ((SelectionItemPattern)selection).Current.IsSelected;
+
+        public string Identify(AutomationElement element) => string.Join('.', element.GetRuntimeId());
+    }
+
+    private UiAutomationView? Read(CancellationToken cancellationToken, bool holdTabs)
+    {
         cancellationToken.ThrowIfCancellationRequested();
         var handle = GetForegroundWindow();
         if (handle == IntPtr.Zero) return null;
@@ -44,6 +132,9 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
             "explorer" => "explorer",
             _ => processName,
         };
+        // Held before the controls are read, so a tab switch during the reading fails the check as well.
+        var sameTabs = holdTabs ? HoldShownTab(root, cancellationToken) : null;
+        var started = Stopwatch.StartNew();
         var controls = new List<UiAutomationControl>();
         var queue = new Queue<(AutomationElement Element, int Depth)>();
         queue.Enqueue((root, 0));
@@ -72,28 +163,32 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
             }
         }
 
-        return new UiAutomationView(application, handle.ToInt64().ToString(), controls);
+        return new UiAutomationView(application, handle.ToInt64().ToString(), controls,
+            WindowsCommandExecutor.Identify(handle) ?? default, sameTabs);
     }
 
     public void Act(
         UiAutomationControl control,
         UiAutomationAction action,
         string? value,
-        CancellationToken cancellationToken)
+        WindowIdentity target,
+        CancellationToken cancellationToken,
+        Action? stillTargeted = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (control.NativeElement is not AutomationElement element)
             throw new CommandRefusedException("stale");
 
+        Action effect;
         switch (action)
         {
             case UiAutomationAction.Click:
                 if (element.TryGetCurrentPattern(InvokePattern.Pattern, out var invoke))
-                    ((InvokePattern)invoke).Invoke();
+                    effect = ((InvokePattern)invoke).Invoke;
                 else if (element.TryGetCurrentPattern(TogglePattern.Pattern, out var toggle))
-                    ((TogglePattern)toggle).Toggle();
+                    effect = ((TogglePattern)toggle).Toggle;
                 else if (element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var selection))
-                    ((SelectionItemPattern)selection).Select();
+                    effect = ((SelectionItemPattern)selection).Select;
                 else
                     throw new CommandRefusedException("blocked");
                 break;
@@ -102,20 +197,22 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
                     throw new CommandRefusedException("blocked");
                 var valuePattern = (ValuePattern)pattern;
                 if (valuePattern.Current.IsReadOnly) throw new CommandRefusedException("blocked");
-                valuePattern.SetValue(value);
+                effect = () => valuePattern.SetValue(value);
                 break;
             case UiAutomationAction.ScrollUp:
             case UiAutomationAction.ScrollDown:
                 if (!element.TryGetCurrentPattern(ScrollPattern.Pattern, out var scroll))
                     throw new CommandRefusedException("blocked");
-                ((ScrollPattern)scroll).ScrollVertical(action == UiAutomationAction.ScrollUp
+                effect = () => ((ScrollPattern)scroll).ScrollVertical(action == UiAutomationAction.ScrollUp
                     ? ScrollAmount.SmallDecrement
                     : ScrollAmount.SmallIncrement);
                 break;
             default:
                 throw new CommandRefusedException("not_allowed");
         }
-        cancellationToken.ThrowIfCancellationRequested();
+        // Finding the pattern calls into the app, so the window and the cancellation are checked after it.
+        InputGuard.Run(target, GetForegroundWindow, WindowsCommandExecutor.Identify, effect, cancellationToken,
+            stillTargeted);
     }
 
     private void AddControl(AutomationElement element, ICollection<UiAutomationControl> controls)
@@ -137,9 +234,8 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
             var canScroll = HasPattern(element, ScrollPattern.Pattern);
             if (!canClick && !canType && !canScroll) return;
 
-            var runtimeId = string.Join("-", element.GetRuntimeId());
             controls.Add(new UiAutomationControl(
-                runtimeId,
+                ControlIdOf(element),
                 Role(current.ControlType),
                 name,
                 current.IsEnabled,
@@ -185,6 +281,8 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
 
         return null;
     }
+
+    private static string ControlIdOf(AutomationElement element) => string.Join("-", element.GetRuntimeId());
 
     private static bool HasPattern(AutomationElement element, AutomationPattern pattern) =>
         element.TryGetCurrentPattern(pattern, out _);

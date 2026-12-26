@@ -36,7 +36,11 @@ export function trainingTargetsRoutes(access: TrainingTargetsAccess): FastifyPlu
     app.patch('/health/training-targets', { bodyLimit: 1024, onRequest: guard }, async (request, reply) => {
       const parsed = parseTrainingTargetsPatch(request.body);
       if (!parsed.ok) return reply.code(400).send({ error: parsed.reason });
-      return bounded(request, reply, async signal => presentTrainingTargets(await access(request).write(parsed.patch, signal)));
+      return bounded(request, reply, async signal => {
+        const saved = await access(request).write(parsed.patch, signal);
+        app.nowEventHub.publish({ type: 'refresh' });
+        return presentTrainingTargets(saved);
+      });
     });
   };
 }

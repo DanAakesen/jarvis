@@ -118,27 +118,21 @@ struct FactoryDeliveryCounts: View {
     }
 
     var body: some View {
+        let tags = FactoryDeliveryTag.counts(
+            needsDan: needsDan, tests: tests, working: working, queued: queued, done: done
+        )
         if wraps {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: theme.spacing.compact) {
-                    needs
-                    flow
-                }
-                VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-                    HStack(spacing: theme.spacing.compact) { needs }
-                    HStack(spacing: theme.spacing.compact) { flow }
-                }
-                VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-                    total
-                    HStack(spacing: theme.spacing.compact) { parts }
-                    HStack(spacing: theme.spacing.compact) { flow }
-                }
+            FactoryDeliveryTagFlow(
+                parts: tags.filter { $0.kind == .tests || $0.kind == .decisions }.count,
+                spacing: theme.spacing.compact,
+                lineSpacing: theme.spacing.xSmall
+            ) {
+                ForEach(tags) { status($0) }
             }
         } else {
             ScrollView(.horizontal) {
                 HStack(spacing: theme.spacing.compact) {
-                    needs
-                    flow
+                    ForEach(tags) { status($0) }
                 }
             }
             .scrollIndicators(.hidden)
@@ -147,32 +141,64 @@ struct FactoryDeliveryCounts: View {
         }
     }
 
-    @ViewBuilder private var needs: some View {
-        total
-        parts
+    private func status(_ tag: FactoryDeliveryTag) -> JarvisStatusTag {
+        JarvisStatusTag(tone: tag.role.map(JarvisStatusDot.Tone.factory) ?? .off, title: tag.title)
+    }
+}
+
+/// Places one set of tags on as many lines as they need. Keep this a `Layout`: `ViewThatFits` built three copies of
+/// every tag inside one body, which overflowed the phone's stack on the way back to Home.
+private struct FactoryDeliveryTagFlow: Layout {
+    var parts: Int
+    var spacing: CGFloat
+    var lineSpacing: CGFloat
+
+    private struct Line {
+        var items: [(index: Int, size: CGSize)]
+        var width: CGFloat
+        var height: CGFloat
     }
 
-    @ViewBuilder private var total: some View {
-        let tone = JarvisNeedsYouTone(decisions: needsDan, tests: tests)
-        JarvisStatusTag(
-            tone: tone == .decision ? .factory(.decision) : tone == .test ? .factory(.test) : .off,
-            title: JarvisWidgetPhrase.needsYou(needsDan + tests, language: .default)
+    private func lines(_ subviews: Subviews, available: CGFloat) -> [Line] {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        let breaks = FactoryDeliveryTag.lines(
+            widths: sizes.map { Double($0.width) }, parts: parts, spacing: Double(spacing),
+            available: Double(available)
         )
-    }
-
-    @ViewBuilder private var parts: some View {
-        if needsDan + tests > 0 {
-            JarvisStatusTag(tone: tests > 0 ? .factory(.test) : .off, title: FactoryAwaitingTest.tests(tests))
-            JarvisStatusTag(
-                tone: needsDan > 0 ? .factory(.decision) : .off, title: FactoryAwaitingTest.decisions(needsDan)
+        return breaks.map { indices -> Line in
+            let items = indices.map { index in
+                (index: index, size: CGSize(width: min(sizes[index].width, available), height: sizes[index].height))
+            }
+            return Line(
+                items: items,
+                width: items.reduce(spacing * CGFloat(items.count - 1)) { $0 + $1.size.width },
+                height: items.map(\.size.height).max() ?? 0
             )
         }
     }
 
-    @ViewBuilder private var flow: some View {
-        JarvisStatusTag(tone: .factory(.working), title: "\(working) working")
-        JarvisStatusTag(tone: .factory(.queued), title: "\(queued) queued")
-        JarvisStatusTag(tone: .factory(.done), title: "\(done) done")
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let all = lines(subviews, available: proposal.width ?? .infinity)
+        return CGSize(
+            width: all.map(\.width).max() ?? 0,
+            height: all.reduce(lineSpacing * CGFloat(max(all.count - 1, 0))) { $0 + $1.height }
+        )
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for line in lines(subviews, available: bounds.width) {
+            var x = bounds.minX
+            for item in line.items {
+                subviews[item.index].place(
+                    at: CGPoint(x: x, y: y + (line.height - item.size.height) / 2),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(item.size)
+                )
+                x += item.size.width + spacing
+            }
+            y += line.height + lineSpacing
+        }
     }
 }
 

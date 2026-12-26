@@ -10,8 +10,8 @@ enum JarvisSettingsLayout {
     static let sliderMinimum: CGFloat = 100
     /// The least width a filling control gets beside the label.
     static let fillingMinimum: CGFloat = 140
-    static let hueHeight: CGFloat = 8
-    static let hueThumb: CGFloat = 20
+    static let pickerSwatch: CGFloat = 30
+    static let pickerRing: CGFloat = 38
     static let hexWidth: CGFloat = 96
     static let swatch: CGFloat = 20
     static let editorMinimum: CGFloat = 96
@@ -45,14 +45,12 @@ struct JarvisSettingsRow<Trailing: View>: View {
     var error: String?
     var trailingFills = false
     var showsDivider = true
-    /// Keeps the control below the label, for a row whose note can change while the control is being dragged.
-    var stacksControl = false
     @ViewBuilder let trailing: () -> Trailing
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
             JarvisSettingsRowLayout(
-                stacksAlways: stacksControl || dynamicTypeSize.isAccessibilitySize,
+                stacksAlways: dynamicTypeSize.isAccessibilitySize,
                 trailingFills: trailingFills,
                 spacing: theme.spacing.medium,
                 stackSpacing: theme.spacing.xSmall,
@@ -300,6 +298,8 @@ struct JarvisSettingsDropdownRow: View {
     var note: String?
     let options: [Option]
     let selection: String
+    /// Shown while nothing is selected.
+    var placeholder: String?
     var isUnsaved = false
     var isDisabled = false
     var showsDivider = true
@@ -309,7 +309,7 @@ struct JarvisSettingsDropdownRow: View {
     let onSelect: (String) -> Void
 
     private var selectedTitle: String {
-        options.first { $0.id == selection }?.title ?? selection
+        options.first { $0.id == selection }?.title ?? (selection.isEmpty ? placeholder ?? selection : selection)
     }
 
     var body: some View {
@@ -777,103 +777,222 @@ struct JarvisSettingsStatusLine: View {
     }
 }
 
-/// A hue strip with a thumb (the Custom theme's colour pickers): dragging changes the hue and keeps the colour's
-/// saturation and brightness.
-struct JarvisSettingsHueStrip: View {
+/// One colour, as a row that opens its picker in place, so the page it colours stays in view: direct swatches
+/// (black, white and greys first), hue, saturation and brightness, and the exact hex value. `drawn` says what a
+/// readability rule draws instead, without changing the stored choice.
+struct JarvisSettingsColourPicker: View {
+    struct Drawn {
+        let mode: JarvisThemeMode
+        let hex: String
+    }
+
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let title: String
     let hex: String
+    var isUnset = false
+    var note: String?
+    var role: JarvisFactoryColorRole?
+    var isUnsaved = false
     var isDisabled = false
-    let onChange: (String) -> Void
+    let identifier: String
+    var drawn: ((String) -> [Drawn])?
+    /// `delayed` is true for a released slider, so quick adjustments save once.
+    let onChange: (_ hex: String, _ delayed: Bool) -> Void
 
-    @GestureState private var isDragging = false
-    @State private var live: Double?
-    @State private var intent = DragIntent.undecided
+    @State private var isOpen = false
+    // Held so black, white and grey keep the hue and saturation that led to them.
+    @State private var held: JarvisHSB?
+    @State private var live: JarvisHSB?
 
-    private enum DragIntent { case undecided, slide, scroll }
-
-    private static let stops: [Color] = stride(from: 0.0, through: 1.0, by: 1.0 / 6.0).map {
-        Color(hue: $0, saturation: 0.85, brightness: 1)
+    private static let rainbow: [Color] = stride(from: 0.0, through: 1.0, by: 1.0 / 6.0).map {
+        Color(hue: $0, saturation: 1, brightness: 1)
     }
 
-    private var hsb: (h: Double, s: Double, b: Double) {
-        guard let rgba = JarvisRGBA(hex: hex) else { return (0.1, 0.64, 1) }
-        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        UIColor(rgba.color).getHue(&h, saturation: &s, brightness: &b, alpha: &a)
-        return (Double(h), Double(s), Double(b))
+    private var current: String { hex.uppercased() }
+
+    private var shown: JarvisHSB {
+        if let live { return live }
+        if let held, held.hex == current { return held }
+        return JarvisHSB(hex: current) ?? JarvisHSB(hue: 0, saturation: 0, brightness: 0)
     }
 
-    static func hex(hue: Double, saturation: Double, brightness: Double) -> String {
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        UIColor(hue: CGFloat(hue), saturation: CGFloat(saturation), brightness: CGFloat(brightness), alpha: 1)
-            .getRed(&r, green: &g, blue: &b, alpha: &a)
-        return String(format: "#%02X%02X%02X", Int((r * 255).rounded()), Int((g * 255).rounded()), Int((b * 255).rounded()))
-    }
+    private var shownHex: String { live?.hex ?? current }
 
     var body: some View {
-        let palette = design.palette
-        let current = hsb
-        let shownHue = live ?? current.h
-        let shownHex = live.map { Self.hex(hue: $0, saturation: max(current.s, 0.35), brightness: max(current.b, 0.6)) } ?? hex
-        GeometryReader { proxy in
-            let width = max(1, proxy.size.width - JarvisSettingsLayout.hueThumb)
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(LinearGradient(colors: Self.stops, startPoint: .leading, endPoint: .trailing))
-                    .frame(height: JarvisSettingsLayout.hueHeight)
-                Circle()
-                    .fill(JarvisRGBA(hex: shownHex)?.color ?? palette.accent)
-                    .overlay { Circle().strokeBorder(palette.ink, lineWidth: JarvisSettingsLayout.insetOutline) }
-                    .frame(width: JarvisSettingsLayout.hueThumb, height: JarvisSettingsLayout.hueThumb)
-                    .offset(x: width * shownHue)
+        VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+            header
+            if isOpen && !isDisabled {
+                panel.jarvisTypeBoundary()
+            } else if let note {
+                caption(note)
             }
-            .frame(maxHeight: .infinity)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(identifier)
+    }
+
+    private var header: some View {
+        let value = isUnset && live == nil ? JarvisSettingsCopy.colourDefault : shownHex
+        return Button { isOpen.toggle() } label: {
+            adaptiveLine {
+                HStack(spacing: theme.spacing.xSmall) {
+                    if let role {
+                        JarvisStatusTag(tone: .factory(role), title: title)
+                    } else {
+                        Text(title)
+                            .font(JarvisFont.font(size: 14, weight: .medium))
+                            .foregroundStyle(design.palette.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if isUnsaved { JarvisSettingsDot() }
+                }
+            } trailing: {
+                HStack(spacing: theme.spacing.xSmall) {
+                    dot(shownHex, size: JarvisSettingsLayout.swatch)
+                    Text(value)
+                        .font(JarvisFont.font(size: 13, weight: .medium, mono: true))
+                        .foregroundStyle(design.palette.inkMuted)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.5)
+                    JarvisIcon(isOpen && !isDisabled ? .chevronUp : .chevronDown)
+                        .font(JarvisFont.font(.micro))
+                        .foregroundStyle(design.palette.inkFaint)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
             .contentShape(Rectangle())
-            // A touch while scrolling changes nothing: it takes a real horizontal drag, and the colour is
-            // committed on release.
-            .gesture(
-                DragGesture(minimumDistance: 8)
-                    .updating($isDragging) { _, state, _ in state = true }
-                    .onChanged { drag in
-                        if intent == .undecided {
-                            intent = abs(drag.translation.width) > abs(drag.translation.height) ? .slide : .scroll
-                        }
-                        guard intent == .slide else { return }
-                        let fraction = min(1, max(0, (drag.location.x - JarvisSettingsLayout.hueThumb / 2) / width))
-                        live = fraction
-                    }
-                    .onEnded { drag in
-                        // The one real release commits. A cancelled drag never reaches here.
-                        defer {
-                            intent = .undecided
-                            live = nil
-                        }
-                        guard intent == .slide else { return }
-                        let fraction = min(1, max(0, (drag.location.x - JarvisSettingsLayout.hueThumb / 2) / width))
-                        onChange(Self.hex(hue: fraction, saturation: max(current.s, 0.35), brightness: max(current.b, 0.6)))
-                    }
-            )
         }
-        .frame(height: theme.size.touchTarget)
-        .frame(minWidth: JarvisSettingsLayout.sliderMinimum)
-        // A cancelled drag (the system or a scroll view takes the touch) skips .onEnded: wait one turn so a real
-        // release has finished, then drop the live colour so the old one shows again.
-        .onChange(of: isDragging) { _, dragging in
-            guard !dragging else { return }
-            Task { @MainActor in
-                intent = .undecided
-                live = nil
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .accessibilityLabel(title)
+        .accessibilityValue(isUnsaved ? "\(value), \(JarvisSettingsCopy.notSaved)" : value)
+        .accessibilityHint(isOpen ? JarvisSettingsCopy.colourClose : JarvisSettingsCopy.colourOpen)
+    }
+
+    private var panel: some View {
+        let colour = shown
+        let adjusted = (drawn?(current) ?? []).filter { $0.hex.uppercased() != current }
+        return VStack(alignment: .leading, spacing: theme.spacing.small) {
+            swatches(JarvisColourChoice.neutrals).jarvisTypeBoundary()
+            swatches(JarvisColourChoice.colours).jarvisTypeBoundary()
+            slider("Hue", \.hue, 0...360, unit: "°", accessibilityStep: 10, track: Self.rainbow).jarvisTypeBoundary()
+            slider("Saturation", \.saturation, 0...100, unit: "%", accessibilityStep: 5, track: [
+                JarvisHSB(hue: colour.hue, saturation: 0, brightness: colour.brightness).hex,
+                JarvisHSB(hue: colour.hue, saturation: 100, brightness: colour.brightness).hex,
+            ].map { swiftColor($0) }).jarvisTypeBoundary()
+            slider("Brightness", \.brightness, 0...100, unit: "%", accessibilityStep: 5, track: [
+                "#000000", JarvisHSB(hue: colour.hue, saturation: colour.saturation, brightness: 100).hex,
+            ].map { swiftColor($0) }).jarvisTypeBoundary()
+            adaptiveLine {
+                Text(JarvisSettingsCopy.colourHex)
+                    .font(JarvisFont.font(size: 13))
+                    .foregroundStyle(design.palette.inkMuted)
+            } trailing: {
+                JarvisSettingsHexField(title: "\(title) \(JarvisSettingsCopy.colourHex)",
+                                       hex: isUnset && live == nil ? "" : shownHex) { onChange($0, false) }
+            }
+            if !adjusted.isEmpty {
+                caption(JarvisSettingsCopy.colourAdjusted)
+                ForEach(adjusted, id: \.mode) { item in
+                    HStack(spacing: theme.spacing.xSmall) {
+                        dot(item.hex, size: JarvisSettingsLayout.swatch)
+                        caption(JarvisSettingsCopy.colourShows(item.mode, item.hex))
+                    }
+                    .accessibilityElement(children: .combine)
+                }
             }
         }
-        .disabled(isDisabled)
-        .accessibilityElement()
-        .accessibilityLabel(title)
-        .accessibilityValue(hex)
-        .accessibilityAdjustableAction { direction in
-            let step = direction == .increment ? 0.05 : -0.05
-            let next = (current.h + step).truncatingRemainder(dividingBy: 1)
-            onChange(Self.hex(hue: next < 0 ? next + 1 : next, saturation: max(current.s, 0.35), brightness: max(current.b, 0.6)))
+        .padding(.bottom, theme.spacing.xSmall)
+    }
+
+    /// A label and its value on one line, the value below when both do not fit (always at accessibility sizes).
+    private func adaptiveLine<Label: View, Trailing: View>(
+        @ViewBuilder _ label: () -> Label, @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        JarvisSettingsRowLayout(
+            stacksAlways: dynamicTypeSize.isAccessibilitySize, trailingFills: false, spacing: theme.spacing.medium,
+            stackSpacing: theme.spacing.xxSmall, glyphWidth: theme.size.touchTarget
+        ) {
+            label()
+            trailing()
+        }
+    }
+
+    private func swiftColor(_ hex: String) -> Color { JarvisRGBA(hex: hex)?.color ?? design.palette.track }
+
+    private func dot(_ hex: String, size: CGFloat) -> some View {
+        Circle()
+            .fill(swiftColor(hex))
+            .overlay { Circle().strokeBorder(design.palette.lineStrong, lineWidth: 1) }
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+
+    private func caption(_ text: String) -> some View {
+        Text(text)
+            .font(JarvisFont.font(size: 12))
+            .foregroundStyle(design.palette.inkMuted)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func swatches(_ choices: [JarvisColourChoice.Swatch]) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: theme.size.touchTarget), spacing: theme.spacing.xSmall)],
+                  alignment: .leading, spacing: theme.spacing.xSmall) {
+            ForEach(choices, id: \.hex) { choice in
+                let isSelected = !isUnset && choice.hex == current
+                Button {
+                    held = JarvisHSB(hex: choice.hex)
+                    onChange(choice.hex, false)
+                } label: {
+                    ZStack {
+                        dot(choice.hex, size: JarvisSettingsLayout.pickerSwatch)
+                        if isSelected {
+                            Circle()
+                                .strokeBorder(design.palette.ink, lineWidth: JarvisSettingsLayout.insetOutline)
+                                .frame(width: JarvisSettingsLayout.pickerRing, height: JarvisSettingsLayout.pickerRing)
+                        }
+                    }
+                    .frame(minWidth: theme.size.touchTarget, minHeight: theme.size.touchTarget)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(choice.name)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+    }
+
+    private func slider(_ name: String, _ part: WritableKeyPath<JarvisHSB, Double>, _ range: ClosedRange<Double>,
+                        unit: String, accessibilityStep: Double, track: [Color]) -> some View {
+        let text = "\(Int(shown[keyPath: part].rounded()))\(unit)"
+        let value = Binding(get: { shown[keyPath: part] }, set: { new in
+            var next = shown
+            next[keyPath: part] = new
+            live = next
+        })
+        return VStack(alignment: .leading, spacing: 0) {
+            adaptiveLine {
+                Text(name).foregroundStyle(design.palette.inkMuted)
+            } trailing: {
+                Text(text).monospacedDigit().foregroundStyle(design.palette.ink)
+            }
+            .font(JarvisFont.font(size: 13))
+            .accessibilityHidden(true)
+            JarvisSlider(
+                title: "\(title) \(name.lowercased())", value: value, range: range, step: 1,
+                identifier: "\(identifier).\(name.lowercased())",
+                onEnded: { end in
+                    var next = shown
+                    next[keyPath: part] = end
+                    held = next
+                    live = nil
+                    onChange(next.hex, true)
+                },
+                onCancelled: { live = nil },
+                trackColors: track, setsOnTap: true, valueText: text, adjustmentStep: accessibilityStep
+            )
         }
     }
 }

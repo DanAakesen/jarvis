@@ -60,7 +60,8 @@ export function createWorkspaceControl({ id = randomToken } = {}) {
   // offered: nothing behind it can be reached by hand either.
   const lists = () => {
     const screen = parts.get(screenPart), found = screen?.items ?? [], modal = !!screen?.state?.modal;
-    const rail = modal || surface === "widget" ? [] : (parts.get("rail")?.items ?? []).filter(item => item.key !== "rail:" + railSurface(surface)).slice(0, maxTargets);
+    const rail = modal || surface === "widget" ? [] : [...(parts.get("rail")?.items ?? []).filter(item => item.key !== "rail:" + railSurface(surface)),
+      ...(parts.get("back")?.items ?? [])].slice(0, maxTargets);
     const extra = surface === "home" ? parts.get("layoutCommands") : surface === "notes" ? parts.get("noteCommands") : undefined;
     // A widget can expose several actions on one ref. Never truncate a set of sibling actions.
     const candidates = modal ? [] : [...(extra?.items ?? []), ...(parts.get(surface)?.items ?? [])];
@@ -211,8 +212,26 @@ export function railItems(current, open) {
   return railPages.filter(([id]) => id !== active).map(([id, name]) => ({
     key: "rail:" + id, label: "Go to " + name + " page in Jarvis", action: "select",
     run: () => open(id),
-    check: state => railSurface(state.surface) === id && id in state.parts && (id !== "chat" || !state.parts.chat?.beside),
+    check: state => pageDrawn(id, state),
   }));
+}
+/** Whether that page is the one in view; a page the rail offers must also have drawn its own part (Chat as the full page). */
+function pageDrawn(/** @type {string} */ page, /** @type {ControlState} */ state) {
+  const id = railSurface(page);
+  return railSurface(state.surface) === id && (!railPages.some(([rail]) => rail === id) || id in state.parts) &&
+    (id !== "chat" || !state.parts.chat?.beside);
+}
+/**
+ * The title bar's Back as a choice, through its own handler, so "go back" has something to pick. Kept in the rail's
+ * slots after its pages, and refused like them while an edit is unfinished.
+ * @param {string|undefined} page the page in view before this one @param {string|undefined} name its shown name
+ * @param {() => void} back @returns {ControlItem[]}
+ */
+export function backItems(page, name, back) {
+  if (!page || !name) return [];
+  const shown = railPages.find(([id]) => id === railSurface(page))?.[1] ?? name;
+  return [{ key: "rail:back", label: "Back to " + shown + " page in Jarvis", action: "select",
+    run: back, check: state => pageDrawn(page, state) }];
 }
 
 /**

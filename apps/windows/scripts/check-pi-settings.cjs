@@ -36,6 +36,14 @@ void app.whenReady().then(async()=>{
    const piWrites=[];
    let legacyChatModel="legacy-chat-a";
    const generalWrites=[];
+   let backgroundState={available:false};
+   const backgroundWrites=[];
+   const makeBackground=(model,reasoningEffort,version)=>({
+     available:true,model,reasoningEffort,version,
+     models:["claude-opus-5.5","gemini-4.0-fast"],
+     reasoningEffortsByModel:{"claude-opus-5.5":["low","medium"],"gemini-4.0-fast":["low","high"]},
+     health:{status:model?"unknown":"degraded",...(model?{}:{reason:"no_model"}),consecutiveFailures:0,lastSuccessAt:null,lastFailureAt:null},
+   });
 
    const settingsReport=()=>({
      settings:{jarvis:{model:legacyChatModel,reasoning:"medium"}},
@@ -78,13 +86,20 @@ void app.whenReady().then(async()=>{
        }
        throw Error("Unexpected save mode "+piSaveMode);
      }
+     if(op==="piBackgroundSettings")return structuredClone(backgroundState);
+     if(op==="savePiBackgroundSettings"){
+       backgroundWrites.push(input);
+       if(!backgroundState.available)return {conflict:{error:"PI has no model of its own while the current route serves."}};
+       backgroundState=makeBackground(input.model,input.reasoningEffort,"rev-b"+(backgroundWrites.length+1)+".e1");
+       return structuredClone(backgroundState);
+     }
      throw Error("Unexpected workspace op: "+op);
    }};
 
    const controller={
      account:{name:"sample"},
      settingsBaseline:{},
-     drafts:{settings:settingsDraft({}),pi:settingsDraft({})},
+     drafts:{settings:settingsDraft({}),pi:settingsDraft({}),piBackground:settingsDraft({})},
    };
    const host=document.createElement("div");
    host.style.cssText="position:fixed;inset:0;display:flex;background:#191b1e;z-index:10000";
@@ -211,9 +226,41 @@ void app.whenReady().then(async()=>{
    await press("Models");
    await wait(()=>find('[data-pi-settings="unavailable"] [role="alert"]')?.textContent?.includes("incomplete PI settings response"));
 
+   // 8. Direct route: PI has a model of its own, nothing chosen yet, and Chat and PI are told apart.
+   piReadMode="ok";
+   piSaveMode="ok";
+   backgroundState=makeBackground(null,null,"rev-b1.e1");
+   await remount(4);
+   await press("Models");
+   await wait(()=>find('[data-pi-background="ready"]')&&find('[data-pi-settings="ready"]')?.textContent?.includes("Handles Chat and Voice handoffs."));
+   if(!host.textContent.includes("Chat is primary.")||host.textContent.includes("PI is primary."))throw Error("Page note still calls PI primary");
+   const chat=find('[data-pi-settings="ready"]'),own=find('[data-pi-background="ready"]');
+   if(chat.textContent.includes("proactive checks")||!button("Save Chat settings",true))throw Error("Chat card still claims PI's work");
+   if(!own.textContent.includes("No model chosen yet")||!own.textContent.includes("Needs attention"))throw Error("Unchosen PI model not reported: "+own.textContent);
+   if(!button("Save PI settings",true).disabled)throw Error("Save enabled with nothing chosen");
+   const chatWrites=piWrites.length;
+   selectByName("pi-background.model","claude-opus-5.5");
+   await wait(()=>find('select[name="pi-background.reasoningEffort"]'));
+   selectByName("pi-background.reasoningEffort","low");
+   await press("Save PI settings");
+   await wait(()=>backgroundWrites.length===1&&own.textContent.includes("PI settings saved."));
+   if(JSON.stringify(backgroundWrites[0])!==JSON.stringify({model:"claude-opus-5.5",reasoningEffort:"low",expectedVersion:"rev-b1.e1"}))
+     throw Error("Unexpected PI model payload: "+JSON.stringify(backgroundWrites[0]));
+   if(piWrites.length!==chatWrites)throw Error("Saving PI's model also wrote Chat's");
+
+   // 9. The route rolls back while a change is staged: nothing is saved and the one card says PI again.
+   selectByName("pi-background.model","gemini-4.0-fast");
+   await wait(()=>button("Save PI settings"));
+   backgroundState={available:false};
+   await press("Save PI settings");
+   await wait(()=>!find('[data-pi-background]')&&host.textContent.includes("your change is not in use"));
+   await wait(()=>find('[data-pi-settings="ready"]').textContent.includes("proactive checks"));
+   if(!host.textContent.includes("PI is primary."))throw Error("Page note not restored after rollback");
+   if(Object.keys(controller.drafts.piBackground.get()).length!==0)throw Error("Rollback left a stale PI draft");
+
    window.closeFixture=()=>root.unmount();
  })()`);
  await wc.executeJavaScript("window.closeFixture()");
- console.log("PI selector, model-restricted efforts, paired save, 409 refresh, failed/uncertain readback, missing backend isolation and Legacy Chat distinction passed.");
+ console.log("PI selector, model-restricted efforts, paired save, 409 refresh, failed/uncertain readback, missing backend isolation, Legacy Chat distinction, PI's own model and route rollback passed.");
  clearTimeout(deadline);app.exit(0);
 }).catch(e=>{console.error(e);app.exit(1)});

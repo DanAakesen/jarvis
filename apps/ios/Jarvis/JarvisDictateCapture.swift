@@ -138,7 +138,7 @@ struct JarvisDictateStatus: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
                 JarvisPanelBackground(shape: RoundedRectangle(cornerRadius: theme.radius.card, style: .continuous),
-                                      showsGlow: false)
+                                      showsGlow: false, isFloating: true)
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("today.capture.status")

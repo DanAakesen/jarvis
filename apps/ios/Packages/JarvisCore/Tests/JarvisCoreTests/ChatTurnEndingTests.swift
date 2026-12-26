@@ -521,7 +521,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(ledger.undispatchedRetry, "refused text")
     }
 
-    func testSteeringIsExplicitForTheShownReplyAndNeverTurnsIntoANewSend() {
+    func testSendDuringAReplySteersOnlyTextOfItsOwnAndNeverTurnsIntoANewSend() {
         // The refused request was restored to the composer after the 409 kept it recoverable.
         var composer = ComposerDraft(text: "Book the dentist for Monday")
         let refusedText = composer.consume()
@@ -535,40 +535,30 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
             )
         }
         func availability(
-            shown: String = "turn-1", active: String? = "turn-1", text: Bool = true,
             refused: Bool = false, attachments: Bool = false
         ) -> ChatSteeringContinuationPolicy.SteerAvailability {
             ChatSteeringContinuationPolicy.steerAvailability(
-                shownTurnMessageID: shown, activeTurnMessageID: active, hasText: text,
                 composerCarriesRefusedRequest: refused, hasPendingAttachments: attachments
             )
         }
 
-        // The exact reply that was shown is steered, whether this device or another started it: the policy takes no
-        // owner, so the two cases cannot differ.
-        XCTAssertEqual(availability(), .steer(turnMessageID: "turn-1"))
-        // A reply that replaced the shown one, or one that already ended, is a race the button was drawn before: nothing
-        // is posted and the draft stays, so a stale tap is never a Send.
-        XCTAssertEqual(availability(active: "turn-2"), .replyChanged)
-        XCTAssertEqual(availability(active: nil), .replyChanged)
-        XCTAssertEqual(availability(active: "turn-2", text: false, refused: true, attachments: true), .replyChanged)
-        // Steering needs text of its own, never the refused request still in the composer (Retry would then send the
-        // same words a second time), and never attachments, which a steer cannot carry.
-        XCTAssertEqual(availability(text: false), .needsOwnText)
+        // The policy takes no owner, so a reply started on another device is steered the same way.
+        XCTAssertEqual(availability(), .steer)
+        // Never the refused request still in the composer (Retry would then send the same words a second time), and
+        // never attachments, which a steer cannot carry.
         XCTAssertEqual(availability(refused: true), .needsOwnText)
         XCTAssertEqual(availability(attachments: true), .needsTextOnly)
         // The restored request is the refused text only while it is untouched; the same words typed later are new.
         composer.replace(with: "Make it Tuesday")
         XCTAssertFalse(carriesRefused())
-        XCTAssertEqual(availability(refused: carriesRefused()), .steer(turnMessageID: "turn-1"))
+        XCTAssertEqual(availability(refused: carriesRefused()), .steer)
         _ = composer.consume()
         composer.replace(with: refusedText)
         XCTAssertTrue(carriesRefused(restored: composer.revision))
         XCTAssertEqual(availability(refused: carriesRefused(restored: composer.revision)), .needsOwnText)
         XCTAssertFalse(carriesRefused(restored: nil))
 
-        // Only the steer the owner chose is bound to its reply: when it posts nothing it goes back to the composer, and
-        // only a whole request may start a turn of its own.
+        // A steer that posts nothing goes back to the composer; only a whole request may start a turn of its own.
         XCTAssertFalse(ChatSteeringContinuationPolicy.FollowUpIntent.steerRunningTurn.mayStartAsNewRequest)
         XCTAssertTrue(ChatSteeringContinuationPolicy.FollowUpIntent.newTurnAfterRunningTurn.mayStartAsNewRequest)
 

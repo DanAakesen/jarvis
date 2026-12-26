@@ -8,7 +8,7 @@ import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from 
 import { capabilityIndex } from './capability-index.js';
 import {
   appearanceBuiltInThemeAccents, appearanceBuiltInThemeIds, appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
-  calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isBackdropSelection, isCodexReasoningEffort, isModelCatalogue, isPiSettings, isPiSettingsUpdate, isValidAppearanceThemeId, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
+  calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isBackdropSelection, isCodexReasoningEffort, isModelCatalogue, isPiBackgroundSettings, isPiSettings, isPiSettingsUpdate, isValidAppearanceThemeId, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
   memorySettingsBounds, memorySettingsSchema,
   timeoutSettingsBounds, timeoutSettingsSchema,
 } from '@jarvis/contracts';
@@ -16,6 +16,7 @@ import type {
   AppearancePreferences, CalendarSettings, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, TimeoutSettings,
 } from '@jarvis/contracts';
 import { PiSettingsError } from '../pi/settings.js';
+import { readBrainRoute } from '../pi/brain/route.js';
 import { planWorkMirrorDefaultsWithoutBackfill, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
 import {
   defaultRoleModels, fallbackModelCatalogue, isCompatibleVoiceDeployment, isDecisionDeployment, isRoleModelSupported,
@@ -165,8 +166,12 @@ export interface SettingsStore {
   write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[], profileChange?: ProfileChange, internalWrites?: readonly InternalSettingWrite[]): Promise<void>;
   readInternal?(key: string): Promise<string | undefined>;
   writeInternal?(key: string, value: string): Promise<void>;
-  /** Transactional compare-and-set on the stored raw value; `expected` undefined means the key must be absent. */
-  compareAndWriteInternal?(key: string, expected: string | undefined, value: string): Promise<InternalCompareResult>;
+  /**
+   * Transactional compare-and-set on the stored raw value; `expected` undefined means the key must be absent. Every guard
+   * must also still match. Any guarded replacements commit in the same transaction.
+   */
+  compareAndWriteInternal?(key: string, expected: string | undefined, value: string,
+    guards?: readonly InternalSettingGuard[]): Promise<InternalCompareResult>;
   readProfileHistory?(): Promise<ProfileHistoryEntry[]>;
   readXUsage?(month: string): Promise<{ id: string; postReads: number; estimatedUsd: number }[]>;
 }
@@ -176,6 +181,13 @@ export interface ProfileHistoryEntry { readonly field: 'soul' | 'about_me'; read
 
 export class XWatchlistConflict extends Error {}
 
+/** Another stored value a compare-and-set also requires; `expected` undefined means the key must be absent. */
+export interface InternalSettingGuard {
+  readonly key: string;
+  readonly expected: string | undefined;
+  /** Omit for a read-only guard. */
+  readonly replaceWith?: string;
+}
 export type InternalCompareResult = { readonly ok: true } | { readonly ok: false; readonly current: string | undefined };
 /** With `expected` set (null: key must be absent) the write commits only if the stored raw value still matches. */
 export interface InternalSettingWrite { readonly key: string; readonly value: string; readonly expected?: string | null }
@@ -1411,6 +1423,15 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     return { month, watches: await app.settingsStore.readXUsage(month) };
   });
 
+  /**
+   * A route switch or rollback starts a new write epoch, so a version read before it must not change anything. Empty while the
+   * route has never changed (versions stay as they were); undefined when the route cannot be read.
+   */
+  async function routeVersionSuffix(): Promise<string | undefined> {
+    const pin = await readBrainRoute(app.settingsStore);
+    return pin && (pin.epoch > 0 ? `.e${pin.epoch}` : '');
+  }
+
   app.get('/settings/pi', async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
     if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
@@ -1420,11 +1441,12 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       return reply.code(503).send({ error: 'PI settings are unavailable.' });
     }
     try {
+      const suffix = await routeVersionSuffix() ?? '';
       const payload = await app.piSettings.read({ fresh: wantsFreshModelCatalogue(request) });
       if (!isPiSettings(payload)) {
         return reply.code(503).send({ error: 'PI settings are unavailable.' });
       }
-      return payload;
+      return suffix ? { ...payload, version: payload.version + suffix } : payload;
     } catch (error) {
       if (error instanceof PiSettingsError) {
         return reply.code(error.statusCode).send({ error: error.message });
@@ -1446,15 +1468,74 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       return reply.code(400).send({ error: 'Provide model, reasoningEffort, and expectedVersion.' });
     }
     try {
-      const payload = await app.piSettings.update(request.body);
+      const suffix = await routeVersionSuffix();
+      if (suffix === undefined) return reply.code(503).send({ error: 'PI settings are unavailable.' });
+      const { expectedVersion } = request.body;
+      if (!expectedVersion.endsWith(suffix)) {
+        return reply.code(409).send({ error: 'PI serving version changed. Refresh and try again.' });
+      }
+      const payload = await app.piSettings.update(
+        suffix ? { ...request.body, expectedVersion: expectedVersion.slice(0, -suffix.length) } : request.body,
+      );
       if (!isPiSettings(payload)) {
         return reply.code(503).send({ error: 'PI settings verification failed.' });
       }
-      return payload;
+      return suffix ? { ...payload, version: payload.version + suffix } : payload;
     } catch (error) {
       if (error instanceof PiSettingsError) {
         return reply.code(error.statusCode).send({ error: error.message });
       }
+      request.log.warn('pi.settings_update_failed');
+      return reply.code(503).send({ error: 'PI settings update failed.' });
+    }
+  });
+
+  // PI's own model. It exists only while PI judges on the direct route, so the current route's clients see nothing new.
+  app.get('/settings/pi/background', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    try {
+      const pin = await readBrainRoute(app.settingsStore);
+      if (pin && pin.route !== 'direct') return { available: false as const };
+      if (!pin || !app.piBackgroundSettings) return reply.code(503).send({ error: 'PI settings are unavailable.' });
+      const payload = await app.piBackgroundSettings.read({ fresh: wantsFreshModelCatalogue(request) });
+      if (!isPiBackgroundSettings(payload)) return reply.code(503).send({ error: 'PI settings are unavailable.' });
+      return { ...payload, version: `${payload.version}.e${pin.epoch}` };
+    } catch (error) {
+      if (error instanceof PiSettingsError) return reply.code(error.statusCode).send({ error: error.message });
+      request.log.warn('pi.settings_read_failed');
+      return reply.code(503).send({ error: 'PI settings are unavailable.' });
+    }
+  });
+
+  app.patch('/settings/pi/background', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    if (!isPiSettingsUpdate(request.body)) {
+      return reply.code(400).send({ error: 'Provide model, reasoningEffort, and expectedVersion.' });
+    }
+    try {
+      const pin = await readBrainRoute(app.settingsStore);
+      if (pin && pin.route !== 'direct') {
+        return reply.code(409).send({ error: 'PI has no model of its own while the current route serves.' });
+      }
+      if (!pin || !app.piBackgroundSettings) return reply.code(503).send({ error: 'PI settings are unavailable.' });
+      // A version from before a switch or rollback carries an older epoch, even when the saved model did not change.
+      const suffix = `.e${pin.epoch}`;
+      const { expectedVersion } = request.body;
+      if (!expectedVersion.endsWith(suffix)) {
+        return reply.code(409).send({ error: 'PI serving version changed. Refresh and try again.' });
+      }
+      const payload = await app.piBackgroundSettings.update({
+        ...request.body, expectedVersion: expectedVersion.slice(0, -suffix.length),
+      }, pin);
+      return { ...payload, version: payload.version + suffix };
+    } catch (error) {
+      if (error instanceof PiSettingsError) return reply.code(error.statusCode).send({ error: error.message });
       request.log.warn('pi.settings_update_failed');
       return reply.code(503).send({ error: 'PI settings update failed.' });
     }

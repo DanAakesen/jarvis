@@ -4,6 +4,7 @@ import { microsoftDecisionDeployment } from './decision-provider.js';
 import type { RuntimeModelAssignments, SettingsStore } from './settings.js';
 import { isPiCall } from './pi-authority.js';
 import { readSettings } from './settings.js';
+import { PI_BACKGROUND_MODEL_KEY, parsePiBackgroundSelection } from '../pi/background-settings.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { listReadout } from './list-readout.js';
 import {
@@ -1483,6 +1484,14 @@ async function readDeploymentUsage(
   const effectiveDecision = runtimeAssignments?.decision?.trim() ||
     (effective.decisions.provider === 'microsoft' ? microsoftDecisionDeployment : undefined);
   if (effectiveDecision) recordActiveRole(effectiveDecision, 'decision');
+  let background: string | undefined;
+  try {
+    background = await settingsStore.readInternal?.(PI_BACKGROUND_MODEL_KEY);
+  } catch {
+    throw new ModelDeploymentError(503, 'PI model settings are unavailable.', 'unavailable');
+  }
+  const backgroundModel = parsePiBackgroundSelection(background)?.model;
+  if (backgroundModel) recordActiveRole(backgroundModel, 'pi-background');
   let piRoleUnavailable = false;
   if (readActivePiModel) {
     let activePiModel: string | null = null;

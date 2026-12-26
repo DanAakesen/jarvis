@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, useSyncExternalStore, type CSSProperties } from "react";
-import { backdropLook, displayMode } from "../design/backdrop.mjs";
+import { backdropFrameColors, backdropLook, displayMode } from "../design/backdrop.mjs";
 import { useBackdropVeil, type Veil } from "./backdropVeil";
 
 // At most a few pictures are held, each a data URL of up to 7 MB; the saved one is kept sealed on disk by the app itself.
@@ -68,6 +68,13 @@ export function useBackdrop(values: AppearanceValues | null, savedRevision?: str
   const unusable = look.kind === "image" && (picture.failed || veil.state === "failed");
   const kind = unusable ? "dots" : look.kind;
   return { kind, look, mode, picture, veil, failed: unusable };
+}
+
+/** The colours the app frame takes from a colour or picture backdrop. None for the dotted page, which keeps the design's own. */
+export function backdropFrame({ kind, look, mode, veil }: ReturnType<typeof useBackdrop>): { base: string; style: CSSProperties } | null {
+  if (kind === "dots") return null;
+  const { base, surface, raised, sunken } = backdropFrameColors(kind === "color" ? look.color : veil.tint, mode);
+  return { base, style: { "--jv-frame-surface": surface, "--jv-frame-raised": raised, "--jv-frame-sunken": sunken } as CSSProperties };
 }
 
 type BackdropLook = ReturnType<typeof backdropLook>;

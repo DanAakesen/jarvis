@@ -40,6 +40,23 @@ public enum JarvisHealthFailure: Error, Equatable, Sendable {
     }
 }
 
+/// How one Health pass reads: `cacheOnly` paints cached data without any request, `force` asks the server even for a
+/// value that is still fresh.
+public struct JarvisHealthLoadMode: Equatable, Sendable {
+    public var cacheOnly: Bool
+    public var force: Bool
+
+    public init(cacheOnly: Bool = false, force: Bool = false) {
+        self.cacheOnly = cacheOnly
+        self.force = force
+    }
+
+    /// Targets, the budget and progress follow Settings on any device, so every network pass asks for them again.
+    public var forSharedGoals: JarvisHealthLoadMode {
+        cacheOnly ? self : JarvisHealthLoadMode(force: true)
+    }
+}
+
 /// What one repository answer means for a Health read.
 public enum JarvisHealthAnswer<Value> {
     /// A value to show, cached or fresh, with the refresh failure beside it when the refresh did not succeed.

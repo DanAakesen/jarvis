@@ -8,6 +8,8 @@ type Props = {
   text: string; voiceStarting?: boolean; busy: boolean; live: boolean; dictating: boolean;
   /** During Ask Jarvis dictation the trailing button is Send: it finishes the dictation and sends the final text. */
   dictationSend?: boolean; slot: "stop" | "send" | "voice"; sendLabel: string;
+  /** A reply runs and the field has text: Stop stays beside Send. */
+  stopBeside?: boolean;
   more: boolean; setMore: (open: boolean) => void; plus: RefObject<HTMLButtonElement | null>; menu: RefObject<HTMLDivElement | null>;
   menuItems: { label: string; Icon: ComponentType<{ size?: number }>; disabled?: boolean }[]; choose: (label: string) => void; menuDisabled: boolean;
   /** A heading when the menu asks one question, such as which screen to share. */
@@ -189,6 +191,7 @@ export function ComposerDock(p: Props) {
         aria-label={p.dictating ? "Use dictation text" : p.live ? "Start dictation" : "Start dictation preview"}
         title={p.busy ? "Stop the reply before dictating" : p.dictating ? "Stop dictation and review the text" : "Dictate a message"} onClick={p.toggleDictation}>
         {p.dictating ? <StopCircle size={18} aria-hidden="true" /> : <Microphone size={18} aria-hidden="true" />}</button>}
+      {p.stopBeside && <ComposerGo slot="stop" label="Stop reply" title="Stop reply" onClick={p.stop} />}
       {((!p.inlineVoice && !p.voiceActive) || p.slot !== "voice") && <ComposerGo slot={p.slot} label={label} title={p.slot === "voice" ? (p.live ? "Start voice" : "Start voice preview") : p.slot === "send" && p.sendBlocked ? label + ": " + p.sendBlocked : p.dictationSend ? "Finish dictation and send" : label}
         disabled={(p.dictating && p.slot !== "stop" && !p.dictationSend) || (p.slot === "send" && !!p.sendBlocked)} onClick={p.slot === "stop" ? p.stop : p.slot === "voice" ? p.voice : undefined} />}
       {p.inlineVoice && <div className="jv-ic-voice-controls">{p.inlineVoice}</div>}

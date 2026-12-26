@@ -151,6 +151,28 @@ public struct JarvisColorTokens: Equatable, Sendable {
     }
 }
 
+/// A theme's dark and light colours behind one reference. A view that reads the design holds the palette by value,
+/// and with both sets inline that took over 2 KB of stack in each view, down to every status tag.
+struct JarvisColorModes: Sendable {
+    private final class Storage: Sendable {
+        let dark, light: JarvisColorTokens
+
+        init(dark: JarvisColorTokens, light: JarvisColorTokens) {
+            self.dark = dark
+            self.light = light
+        }
+    }
+
+    private let storage: Storage
+
+    var dark: JarvisColorTokens { storage.dark }
+    var light: JarvisColorTokens { storage.light }
+
+    init(_ selection: JarvisThemeSelection) {
+        storage = Storage(dark: selection.colors(.dark), light: selection.colors(.light))
+    }
+}
+
 /// The theme in use: which theme, and the two stored colours it came from.
 public struct JarvisThemeSelection: Hashable, Codable, Sendable {
     public let id: JarvisThemeID

@@ -24,7 +24,8 @@ export type Group = { calls: ToolCall[]; active: boolean };
 const outcomes = new Set<string>(["ok", "refused", "error"]);
 
 export function openedUnverified(call: ToolCall): boolean {
-  return (call.tool === "browser_do" || call.tool === "browser_do_shared") && call.status === "opened_unverified";
+  return (call.tool === "browser_do" || call.tool === "browser_do_shared" || call.tool === "pc_open") &&
+    call.status === "opened_unverified";
 }
 
 export function mergeActivity(previous: ToolCall[], event: Record<string, unknown>): ToolCall[] {

@@ -74,7 +74,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
         if(!net.isOnline())throw Error("Offline");
         const result=await fetch(new URL(path, origin), {
           method, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(stream ? 30 * 60_000 : path === "/now/workspace/maps/nearest" || path === "/mail/reply-suggestion" ? 50000 : locationLookup||path === "/status" ? 35000 : 25000),...(signal?[signal]:[])]),
-          ...(locationLookup||["/status","/settings","/settings/pi","/settings/voice","/models","/models/deployment-options","/home/briefing","/home/briefing/status","/home/briefing/settings"].includes(path.split("?")[0]) ? { cache: "no-store" } : {}),
+          ...(locationLookup||["/status","/settings","/settings/pi","/settings/pi/background","/settings/voice","/models","/models/deployment-options","/home/briefing","/home/briefing/status","/home/briefing/settings"].includes(path.split("?")[0]) ? { cache: "no-store" } : {}),
           headers: { Authorization: "Bearer " + token, ...(body && !(body instanceof FormData) ? {"Content-Type":"application/json"} : {}), ...headers },
           ...(body ? { body: body instanceof FormData ? body : JSON.stringify(body) } : {})
         });
@@ -177,15 +177,18 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
   handle("pc-settings-change",patch=>pcHost.change(patch));
   const voice=createVoiceTransport({origin,owner:current,request:ownerRequest,origins:feed,revokeShare:(id,grant)=>{revokeShare?.(id,grant);feed.pruneStops();},emit:event=>send("owner:voice-event",event)});
   // The optional Live trial (electron/live-trial-main.mjs) exists only when main injects it; it gets the session, the one-shot media intent and the shipped Voice path
-  // as ports, so its token, account key and grant stay in this process. `windows` is the Windows context of the press and is only for a tab Dan explicitly shared: `shared` names that tab, and
-  // `resolve` returns the same origin and the same explicitly shared tab grant that Realtime resolves for its own call (`voice-transport.mjs` `contextOf`), released the same way when the call ends.
-  // The trial names it on the first offer only when the host's entry frame advertised `windowsContext` and `windowsUnshare` (live-trial.mjs). `holds` is how the trial learns that Dan took the tab back: the panel
+  // as ports, so its token, account key and grant stay in this process. `windows` is the Windows context of the press: `shared` names a tab Dan explicitly shared, and
+  // `resolve` returns the same origin and, for a share, the same tab grant that Realtime resolves for its own call (`voice-transport.mjs` `contextOf`), released the same way when the call ends.
+  // The trial names it on the first offer only when the host's entry frame advertised `windowsContext`, and a grant only with `windowsUnshare` too (live-trial.mjs). `holds` is how the trial learns that Dan took the tab back: the panel
   // no longer shares that tab under that grant (its Share was turned off or started again, or the tab closed), which `voiceContextChanged` below reports to the open call.
+  // `follow` is where the same Windows app is now, without a grant; each workspace snapshot asks the open call to look again. `place` is that place read at once, which a typed message is held to.
   const live=liveTrial?.({
     ipcMain,owns,send,origin,
     windows:{
       shared:captured=>captured?.share?{tabId:captured.tabId,title:captured.share.sharedWindowTitle}:undefined,
       resolve:async captured=>({origin:await feed.resolveOrigin(captured),grant:feed.liveGrant(captured)}),
+      follow:async captured=>{const now=feed.captureOrigin();return now.lease===captured.lease?await feed.resolveOrigin(now):undefined;},
+      place:captured=>{try{const now=feed.captureOrigin();return now.lease===captured.lease?JSON.stringify([now.surface,now.tabId??null]):null;}catch{return null;}},
       revoke:(id,grant)=>{revokeShare?.(id,grant);feed.pruneStops();},
       holds:(id,grant)=>sharedTab?.(id,grant)?.windowsTab?.grant===grant
     },
@@ -200,6 +203,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     history:async()=>{const{method,path}=workspaceRequest("history",{limit:100});return(await ownerRequest(method,path)).json();},
     // One press by its own id, as the owner: a refusal comes back as a response, and the session token is only compared, never read.
     lookup:path=>ownerRequest("GET",path,undefined,undefined,[404,409,503]),
+    frames:(body,signal)=>ownerRequest("POST","/screen/frames",body,undefined,[429],false,signal),
     epoch:()=>session?.token??null,
   });
   let choices=[], selectedDisplay, displayUntil=0, selectionEpoch=0;
@@ -258,7 +262,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
   handle("workspace-connect",async lease=>{if(!await current())throw Error("Sign in to connect your workspace.");await pcHost?.start();feed.start(lease);});
   handle("workspace-disconnect",lease=>feed.stop(lease));
   // A live call revokes a grant Dan moved away from at once, and tells its server where he is once this snapshot reached it.
-  handle("workspace-snapshot",async(...snapshot)=>{const published=feed.publish(...snapshot);void voice.refresh();await published;});
+  handle("workspace-snapshot",async(...snapshot)=>{const published=feed.publish(...snapshot);void voice.refresh();await published;live?.contextChanged?.();});
   handle("workspace-receipt",feed.ack);
   handle("ui-navigation-context",feed.publishUi);
   handle("ui-navigation-receipt",feed.receiptUi);
@@ -424,7 +428,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
       return operation==="loadLocal"?cache.load(owner.token,input.key):cache.save(owner.token,input.key,input.value);
     }
     const {method, path, body, headers}=workspaceRequest(operation,input);
-    const expectedConflict = ["writeDraft","factoryControl","writePreferences","createNote","saveNote","savePiSettings","saveVoiceSettings"].includes(operation);
+    const expectedConflict = ["writeDraft","factoryControl","writePreferences","createNote","saveNote","savePiSettings","savePiBackgroundSettings","saveVoiceSettings"].includes(operation);
     // A refused folder change says why (too large, a fixed folder, a count that changed); the page shows that reason as it is.
     const folderChange = operation==="renameFolder"||operation==="deleteFolder";
     // So does a refused GitHub action on a Factory task: a missing permission, a guard, a rate limit or GitHub being away.

@@ -301,10 +301,73 @@ void app.whenReady().then(async () => {
     assert.equal(shown.kind, "dots", name + " did not fall back to the dotted page");
     lines.push(("picture " + name).padEnd(22) + "falls back to dots");
   }
+  await frame();
   console.log(lines.join("\n"));
   console.log("Backdrop check passed.");
   clearTimeout(deadline);
   app.exit(0);
+
+  // The whole app: a colour lies under the title bar and navigation as well as the pages, and the dotted page stays as designed.
+  async function frame() {
+    win.setContentSize(1280, 800);
+    await win.loadURL("http://127.0.0.1:" + (process.env.JARVIS_PREVIEW_PORT || 5178) + "/");
+    const evaluate = (fn, arg) => wc.executeJavaScript("(" + fn.toString() + ")(" + JSON.stringify(arg ?? null) + ")");
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const click = async label => {
+      for (let i = 0; i < 100; i++) {
+        if (await evaluate(name => { const button = [...document.querySelectorAll("button")].find(x => x.getAttribute("aria-label") === name || x.textContent.trim() === name); button?.click(); return Boolean(button); }, label)) return;
+        await sleep(50);
+      }
+      throw Error("Missing button " + label);
+    };
+    await sleep(800);
+    await evaluate(() => localStorage.setItem("jarvis.windows.opening-screen.v1", "false"));
+    await click("Open Chat"); await sleep(600);
+    await click("Expand to full app"); await sleep(900);
+    const look = async values => {
+      await evaluate(async values => {
+        const section = document.querySelector(".full-chat-app");
+        let fiber = section[Object.keys(section).find(key => key.startsWith("__reactFiber$"))];
+        while (fiber && !fiber.memoizedProps?.appearance?.save) fiber = fiber.return;
+        await fiber.memoizedProps.appearance.save(values);
+      }, values);
+      await click("Settings"); await sleep(500);
+      const settings = await evaluate(() => {
+        const section = document.querySelector(".full-chat-app");
+        const paint = selector => getComputedStyle(document.querySelector(selector)).backgroundColor;
+        const layers = [...section.querySelectorAll(".jv-window-backdrop")];
+        const box = layers[0].getBoundingClientRect(), all = section.getBoundingClientRect();
+        return { layers: layers.length, frame: layers[0].parentElement === section, covers: Math.abs(box.top - all.top) <= 1 && Math.abs(box.height - all.height) <= 2,
+          title: paint(".window-titlebar.jv"), rail: paint(".jv-rail"), card: paint(".jv-setlist") };
+      });
+      await click("Chat"); await sleep(700);
+      // The scene behind Chat fades out on the left, over the chosen colour and not over a layer of the page colour.
+      settings.sceneAlpha = await evaluate(() => {
+        const canvas = document.querySelector(".jv-ic-field__sky");
+        return canvas.getContext("2d").getImageData(2, canvas.height - 3, 1, 1).data[3];
+      });
+      return settings;
+    };
+    const opaque = colour => !/\/ 0\.\d+\)$|^rgba\(/.test(colour);
+    const dots = await look({ theme: "dark", backdrop: "dots" });
+    assert.ok(!dots.frame && dots.layers === 1, "The dotted page must stay behind the pages only");
+    assert.ok(opaque(dots.title) && opaque(dots.rail) && dots.sceneAlpha === 255, "Dots changed the designed frame: " + JSON.stringify(dots));
+    const colour = await look({ theme: "dark", backdrop: "color", "backdrop-color": "#3D1C17" });
+    assert.ok(colour.frame && colour.covers && colour.layers === 1, "One backdrop must cover the whole window: " + JSON.stringify(colour));
+    assert.ok(!opaque(colour.title) && !opaque(colour.rail), "The title bar and navigation must let the backdrop through: " + JSON.stringify(colour));
+    assert.notEqual(colour.card, dots.card, "Cards must take their shade from the backdrop");
+    assert.ok(colour.sceneAlpha < 64, "The scene behind Chat covers the backdrop: alpha " + colour.sceneAlpha);
+    const solid = await evaluate(() => {
+      const root = document.documentElement, was = root.dataset.transparency;
+      root.dataset.transparency = "solid";
+      const rail = getComputedStyle(document.querySelector(".jv-rail")).backgroundColor;
+      root.dataset.transparency = was;
+      return rail;
+    });
+    assert.ok(opaque(solid) && solid !== dots.rail, "Solid surfaces must be opaque shades of the backdrop: " + solid);
+    assert.deepEqual(await look({ backdrop: "dots" }), dots, "Going back to Dots must restore the designed frame");
+    lines.push("app frame         colour under title bar and navigation, Dots restored");
+  }
 }).catch(error => {
   console.error(error);
   app.exit(1);

@@ -95,6 +95,19 @@ describe('the floor', () => {
   });
 });
 
+describe('the background route', () => {
+  it('closes only on the model\'s own score, so waiting never closes what it kept, and never folds a burst', () => {
+    const waited = scored(40, { receivedAt: longAgo });
+    const low = scored(9, { receivedAt: minutesBefore(5) });
+    const burst = Array.from({ length: 8 }, (_, index) =>
+      scored(25, { receivedAt: minutesBefore(30 - index), source: 'todos', kind: 'observation.changed', signals: { group: 'g' } }));
+    const plan = planQueue([waited, low, ...burst], policy, NOW, { judgedOnly: true });
+    expect(plan.closed).toEqual([{ id: low.id, outcome: 'below priority floor' }]);
+    expect(plan.collapsed).toEqual([]);
+    expect(plan.ordered).toHaveLength(9);
+  });
+});
+
 describe('burst collapsing', () => {
   const burst = (count: number, score = 25, source = 'todos', kind = 'observation.changed', group: string | null = 'one') =>
     Array.from({ length: count }, (_, index) =>
