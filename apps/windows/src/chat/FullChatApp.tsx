@@ -345,8 +345,8 @@ export default function FullChatApp({
         {call&&<CallComposer chat={chat} reduced={reduced} backgroundMotion={appearance.profile?.effective["background-motion"]!==false}/>}
         </div>
       </div>
-      <Feedback feed={attention} alerts={attention.alerts} key={account} library={library}/>
-      <SendBar key={account} account={account} openMail={()=>openDestination("mail")}/>
+      <Feedback feed={attention} alerts={attention.alerts} key={`feedback:${account}`} library={library}/>
+      <SendBar key={`send:${account}`} account={account} openMail={()=>openDestination("mail")}/>
       {beat<3&&<div className={"jv jv-opening"+(beat===2?" is-leaving":"")} aria-hidden="true">
         <span className="jv-opening__orb"><JarvisOrb reduced={false} activity={beat===0?"connecting":beat===1?"thinking":"idle"}/></span>
         <b>{[..."Jarvis"].map((letter,i)=><i key={i} style={{animationDelay:.55+i*.07+"s"}}>{letter}</i>)}</b>

@@ -33,10 +33,10 @@ const voiceProfile=()=>({scope:"windows",revision:"1".repeat(64),voice:"marin",t
     voiceModels:[{id:"realtime",available:true},{id:"live",available:true}]},appliesTo:"next_session",voiceModel:voiceModel.value});
 // The report `usage` answers, by fixture case name; null until the Usage step, so nothing earlier reads it. `hold` keeps the next read unanswered until `held` is run.
 const usageState={name:null,reads:[],hold:false,held:[]};
-// The Azure bill `azureBill` answers: unavailable, or a bill whose last refresh failed (one stale part, as Azure reports a 429).
-const azureState={stale:false,reads:[]};
-const staleBill=input=>({period:input.period,groupBy:input.groupBy,timeZone:"Europe/Copenhagen",today:"2026-07-14",
-  bill:{status:"ok",fetchedAt:"2026-07-14T10:00:00.000Z",stale:true,refreshError:"Azure returned 429",currency:"DKK",from:"2026-07-01",to:"2026-07-14",total:100,billedThrough:"2026-07-13",
+// A 429 leaves the last bill visible. A successful manual refresh starts a new episode.
+const azureState={status:"unavailable",reads:[]};
+const azureBill=(input,stale)=>({period:input.period,groupBy:input.groupBy,timeZone:"Europe/Copenhagen",today:"2026-07-14",
+  bill:{status:"ok",fetchedAt:"2026-07-14T10:00:00.000Z",stale,refreshError:stale?"Azure returned 429":null,currency:"DKK",from:"2026-07-01",to:"2026-07-14",total:100,billedThrough:"2026-07-13",
     series:["Compute"],groups:[{name:"Compute",cost:100}],groupCount:1,daily:[{date:"2026-07-13",complete:true,total:100,costs:[100]}],previousAvailable:false,partial:false,delayed:false}});
 const longName="reconcile_calendar_travel_and_mail_commitments_this_week";
 const dockControls=".jv-dock .jv-ic-voice-controls";
@@ -255,7 +255,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
   // The Usage page opens on the Azure bill: it is answered as unavailable unless the call-end steps ask for a stale bill.
   if(usageState.name&&op==="azureBill"){
     azureState.reads.push({period:input.period,groupBy:input.groupBy});
-    return azureState.stale?staleBill(input):{period:input.period,groupBy:input.groupBy,timeZone:"Europe/Copenhagen",today:"2026-07-14",bill:{status:"unavailable",reason:"Not used by this check.",checkedAt:"2026-07-14T12:00:00.000Z"}};
+    return azureState.status!=="unavailable"?azureBill(input,azureState.status==="stale"):{period:input.period,groupBy:input.groupBy,timeZone:"Europe/Copenhagen",today:"2026-07-14",bill:{status:"unavailable",reason:"Not used by this check.",checkedAt:"2026-07-14T12:00:00.000Z"}};
   }
   return undefined;
 },handlers:()=>({
@@ -864,7 +864,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
   const release=()=>usageState.held.splice(0).forEach(answer=>answer());
 
   await step("Usage open when a Live call ends: the report is read again, and a read still in flight at the end never replaces it",async()=>{
-    azureState.stale=false;
+    azureState.status="unavailable";
     usageState.name="endedUnconfirmed";
     await startLiveCall();
     await press("Usage",".jv-rail");
@@ -886,7 +886,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
   });
 
   await step("Azure bill open when a Live call ends: one refresh warning that End neither repeats nor answers again, and Jarvis estimates are read fresh afterwards",async()=>{
-    azureState.stale=true;
+    azureState.status="stale";
     usageState.name="endedUnconfirmed";
     await startLiveCall();
     await press("Usage",".jv-rail");
@@ -902,6 +902,9 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     await sleep(700);
     await is("End left the very same warning in place: still one, not announced again, and the bill was not read again",
       {toasts:await lv("toasts"),azure:azureState.reads.length-azure,usage:readsAt30().length-before},s=>s.toasts.length===1&&s.toasts[0].kept&&s.azure===0&&s.usage===0);
+    await expect("the last Azure cost stays visible after End",
+      ()=>wc.executeJavaScript(`document.querySelector('section[aria-label="Cost"] .jv-kpi__value')?.innerText`),
+      text=>/^100[.,]00\s*DKK$/.test(text??""));
     // The report read before the end is not what Usage shows on opening again, not even while the fresh read is still in flight.
     usageState.hold=true;
     await openEstimates();
@@ -915,11 +918,24 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     await press("Azure bill",usageViews);
     await sleep(700);
     await is("a failure that lasts is not told a second time on opening Azure again, and the header still says stale",{toasts:await lv("toasts"),chip:await lv("chip")},s=>s.toasts.length===0&&/^Azure · stale · read /.test(s.chip??""));
-    azureState.stale=false;
+    const refresh=async(status,fromNotice=false)=>{
+      const before=azureState.reads.length;
+      azureState.status=status;
+      if(fromNotice)await press("Refresh",".jv-feedback-stack");
+      else await press("Refresh Azure cost",".jv-pagehead");
+      await expect("manual Refresh from "+(fromNotice?"the notice":"the header")+" reads once and shows a "+status+" bill",
+        async()=>({reads:azureState.reads.length-before,toasts:await lv("toasts"),chip:await lv("chip")}),
+        s=>s.reads===1&&(status==="stale"
+          ? /^Azure · stale · read /.test(s.chip??"")&&s.toasts.length===1&&s.toasts[0].actions.join()==="Refresh"
+          : /^Azure · read /.test(s.chip??"")&&s.toasts.length===0));
+    };
+    await refresh("fresh");
+    await refresh("stale");
+    await refresh("fresh",true);
   });
 
   await step("Usage open when a Realtime 2.1 call ends: the report is read again once, exactly as for a Live call, and no Live call is involved",async()=>{
-    azureState.stale=false;
+    azureState.status="unavailable";
     usageState.name="providerConfirmed";
     voiceModel.value="realtime";
     try{
