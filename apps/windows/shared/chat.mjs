@@ -182,8 +182,13 @@ export function chatTransition(state, event) {
         if(m.toolCalls?.length && stored.toolCalls?.length){
           merged.toolCalls=stored.toolCalls.map(call=>{
             const prior=m.toolCalls.find(old=>old.id===call.id && old.tool===call.tool && old.outcome===call.outcome);
-            if(!prior)return call;
-            return {...call,...(prior.outcomeUnknown===true?{outcomeUnknown:true}:{}),
+            if(!prior || prior.activityId && call.activityId && prior.activityId!==call.activityId)return call;
+            return {...call,
+              ...(prior.activityId && !call.activityId ? {activityId:prior.activityId} : {}),
+              ...(prior.itemNames && !call.itemNames ? {itemNames:prior.itemNames} : {}),
+              ...(prior.incomplete ? {incomplete:true} : {}),
+              ...(prior.startedAt !== undefined && call.startedAt === undefined ? {startedAt:prior.startedAt} : {}),
+              ...(prior.endedAt !== undefined && call.endedAt === undefined ? {endedAt:prior.endedAt} : {}),...(prior.outcomeUnknown===true?{outcomeUnknown:true}:{}),
               ...(prior.status && !call.status?{status:prior.status}:{})};
           });
         }

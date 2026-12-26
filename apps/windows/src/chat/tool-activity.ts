@@ -1,3 +1,5 @@
+import { resultEvidence } from "../../shared/tool-step.mjs";
+
 export type Outcome = "ok" | "refused" | "error" | "unconfirmed" | "partial" | "partialUnknown";
 export type ToolCall = {
   id: string;
@@ -6,6 +8,11 @@ export type ToolCall = {
   outcomeUnknown?: boolean;
   status?: "opened_unverified" | "partial" | "not_completed";
   messageId?: string;
+  activityId?: string;
+  itemNames?: string[];
+  incomplete?: boolean;
+  startedAt?: number;
+  endedAt?: number;
 };
 export type ActivityMessage = {
   reminderItemId?: string;
@@ -53,7 +60,7 @@ export function mergeActivity(previous: ToolCall[], event: Record<string, unknow
     id,
     tool,
     messageId,
-    ...(type === "tool-call-finished" ? { outcome: outcome as Outcome } : {}),
+    ...(type === "tool-call-finished" ? { outcome: outcome as Outcome, ...resultEvidence(event) } : {}),
   };
   if ((call.outcome === "error" || call.outcome === "ok") && event.outcomeUnknown === true) call.outcomeUnknown = true;
   if ((call.outcome === "ok" || call.outcome === "error") && (event.status === "partial" || event.status === "not_completed")) call.status = event.status;
@@ -66,7 +73,11 @@ export function mergeActivity(previous: ToolCall[], event: Record<string, unknow
 }
 
 function mergeSameCall(base: ToolCall, incoming: ToolCall): ToolCall {
-  const chosen = !base.outcome && incoming.outcome ? incoming : base;
+  let chosen = !base.outcome && incoming.outcome ? incoming : base;
+  if ((base.activityId ?? base.id) === (incoming.activityId ?? incoming.id) && base.tool === incoming.tool) {
+    if (!chosen.itemNames?.length && incoming.itemNames?.length) chosen = { ...chosen, itemNames: incoming.itemNames };
+    if (incoming.incomplete && !chosen.incomplete) chosen = { ...chosen, incomplete: true };
+  }
   if (base.status === "partial" || incoming.status === "partial") {
     return { ...chosen, status: "partial", ...(base.outcomeUnknown || incoming.outcomeUnknown ? { outcomeUnknown: true } : {}) };
   }
@@ -80,8 +91,9 @@ function dedupById(calls: ToolCall[]): ToolCall[] {
   const byId = new Map<string, ToolCall>();
   for (const call of calls) {
     if (typeof call?.tool !== "string" || typeof call.id !== "string") continue;
-    const existing = byId.get(call.id);
-    byId.set(call.id, existing ? mergeSameCall(existing, call) : call);
+    const key = call.activityId ?? call.id;
+    const existing = byId.get(key);
+    if (!existing || existing.tool === call.tool) byId.set(key, existing ? mergeSameCall(existing, call) : call);
   }
   return [...byId.values()];
 }
@@ -101,7 +113,7 @@ function reconcileRequest(persistedRaw: ToolCall[], liveRaw: ToolCall[], finaliz
   const matchedLive = new Array<boolean>(live.length).fill(false);
 
   for (let li = 0; li < live.length; li++) {
-    const pi = reconciled.findIndex((call, index) => !usedPersisted[index] && call.id === live[li].id);
+    const pi = reconciled.findIndex((call, index) => !usedPersisted[index] && (call.activityId ?? call.id) === live[li].id && call.tool === live[li].tool);
     if (pi >= 0) {
       reconciled[pi] = mergeSameCall(reconciled[pi], live[li]);
       usedPersisted[pi] = true;
@@ -114,7 +126,7 @@ function reconcileRequest(persistedRaw: ToolCall[], liveRaw: ToolCall[], finaliz
     const liveUnverified = openedUnverified(live[li]);
     const pi = reconciled.findIndex(
       (call, index) =>
-        !usedPersisted[index] &&
+        !usedPersisted[index] && !call.activityId &&
         call.tool === live[li].tool &&
         call.outcome === live[li].outcome &&
         displayOutcome(call) === displayOutcome(live[li]) && openedUnverified(call) === liveUnverified
@@ -129,7 +141,7 @@ function reconcileRequest(persistedRaw: ToolCall[], liveRaw: ToolCall[], finaliz
     if (matchedLive[li] || !live[li].outcome) continue;
     const pi = reconciled.findIndex(
       (call, index) =>
-        !usedPersisted[index] &&
+        !usedPersisted[index] && !call.activityId &&
         call.tool === live[li].tool &&
         call.outcome === live[li].outcome
     );
@@ -145,7 +157,7 @@ function reconcileRequest(persistedRaw: ToolCall[], liveRaw: ToolCall[], finaliz
   if (!busy) {
     for (let li = 0; li < live.length; li++) {
       if (matchedLive[li] || live[li].outcome) continue;
-      const pi = reconciled.findIndex((call, index) => !usedPersisted[index] && call.tool === live[li].tool);
+      const pi = reconciled.findIndex((call, index) => !usedPersisted[index] && !call.activityId && call.tool === live[li].tool);
       if (pi >= 0) {
         usedPersisted[pi] = true;
         matchedLive[li] = true;
@@ -209,7 +221,8 @@ export function placeActivity(messages: ActivityMessage[], live: ToolCall[], bus
       (Array.isArray(msg.toolCalls) || msg.historical === true);
     const ids = msg.role === "user" ? requests : [...requests, msg.id];
     const calls = dedupById(ids.flatMap(id =>
-      reconcileRequest(byId.get(id)?.toolCalls ?? [], byRequest.get(id) ?? [], finalized, running)
+      reconcileRequest((byId.get(id)?.toolCalls ?? []).map(call =>
+        call.activityId ? { ...call, messageId: id } : call), byRequest.get(id) ?? [], finalized, running)
     )).map(call => ({ ...call, outcome: displayOutcome(call) }));
     if (!calls.length) continue;
     const active = running && (msg.role === "user" ? byRequest.has(msg.id) : calls.some(c => !c.outcome && byRequest.has(c.messageId ?? "")));

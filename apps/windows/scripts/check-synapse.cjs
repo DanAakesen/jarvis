@@ -54,6 +54,7 @@ run({name:"synapse",width:1360,height:900,seed,live:true,timeout:420000,shots:pr
       sources:all(".jv-syn-mod[data-on=true]").map(e=>e.dataset.source),
       running:all(".jv-syn-mod[data-run=true]").map(e=>e.dataset.source),
       status:Object.fromEntries(all(".jv-syn-mod[data-on=true]").map(e=>[e.dataset.source,e.querySelector(".jv-syn-mod__status")?.textContent??""])),
+      named:all(".jv-syn-mod .jv-syn-item").map(e=>[e.closest("[data-source]").dataset.source,e.textContent].join(":")),
       items:all(".jv-syn-mod[data-source=notes] .jv-syn-item").map(e=>e.textContent),
       // The label also carries the spoken-only ", running" for screen readers.
       lines:all(".jv-syn-line:not([data-past])").map(e=>e.dataset.state+":"+e.querySelector(".jv-syn-line__label").textContent.trim().replace(/, running$/,"")),
@@ -77,7 +78,7 @@ run({name:"synapse",width:1360,height:900,seed,live:true,timeout:420000,shots:pr
     return rows.at(-1).id;
   }
   function answer(userId,text,toolCalls){
-    rows.find(r=>r.id===userId).toolCalls=toolCalls.map(([tool,outcome="ok"],i)=>({id:userId+"0"+i,tool,outcome,taskId:null}));
+    rows.find(r=>r.id===userId).toolCalls=toolCalls.map(([tool,outcome="ok",extra],i)=>({id:userId+"0"+i,tool,outcome,taskId:null,...extra}));
     const reply=make("jarvis",text);rows.push(reply);h.send("done",reply);h.close();
   }
 
@@ -88,16 +89,22 @@ run({name:"synapse",width:1360,height:900,seed,live:true,timeout:420000,shots:pr
   await shot("01-idle-dark-1360");
 
   // Typed question: the stream and the account's activity feed report the same calls, which are drawn once.
-  const first=await ask("What did Anna say about the cabin?");
+  const first=await ask("What did Anna say about the cabin? Put the key pickup in my calendar.");
+  const mail={activityId:uuid(1),itemNames:["Cabin key collection"]};
+  const appointment={activityId:uuid(2),itemNames:["Collect the keys"]};
   h.send("tool_activity",started(1,"mail_search",first));
   feedStep(started(1,"mail_search",first));
-  h.send("tool_activity",started(2,"calendar_search",first));
-  await expect("A running call lights its source and is one line, even when two channels report it",state,
-    s=>s.sources.join()==="calendar,mail"&&s.running.length===2&&s.lines.join()==="running:Mail search,running:Calendar search");
+  await expect("The stream and activity feed show the mail read once, without a guessed title",state,
+    s=>s.sources.join()==="mail"&&s.lines.join()==="running:Mail search"&&!s.named.length);
+  h.send("tool_activity",{...finished(1,"mail_search",first),...mail});
+  feedStep({...finished(1,"mail_search",first),...mail});
+  h.send("tool_activity",started(2,"calendar_create_event",first));
+  await expect("The returned mail subject stays visible while the event is being created",state,
+    s=>s.sources.join()==="calendar,mail"&&s.named.join()==="mail:Cabin key collection"&&s.lines.join()==="ok:Mail search,running:Calendar create event");
   await shot("02-running-dark-1360");
-  h.send("tool_activity",finished(1,"mail_search",first));feedStep(finished(1,"mail_search",first));
-  h.send("tool_activity",finished(2,"calendar_search",first));
-  await expect("Finished calls stay as one done line each",state,s=>s.lines.join()==="ok:Mail search,ok:Calendar search"&&!s.running.length&&s.status.mail==="Done");
+  h.send("tool_activity",{...finished(2,"calendar_create_event",first),...appointment});
+  const both=s=>s.named.join()==="calendar:Collect the keys,mail:Cabin key collection"&&s.lines.join()==="ok:Mail search,ok:Calendar create event";
+  await expect("Finished calls stay as one named line each",state,s=>both(s)&&!s.running.length&&s.status.mail==="Done");
   h.send("delta",{text:"Anna wrote that the cabin is free from Friday."});
   workspace({type:"ready"});
   result("cmd-cabin","view-cabin","Cabin dates","Friday to Sunday is free.");
@@ -105,9 +112,9 @@ run({name:"synapse",width:1360,height:900,seed,live:true,timeout:420000,shots:pr
     s=>s.windows.join()==="Cabin dates"&&s.receipts===1);
   // The same delivery twice is acknowledged again and still drawn once.
   result("cmd-cabin","view-cabin","Cabin dates","Friday to Sunday is free.");
-  answer(first,"Anna wrote that the cabin is free from Friday, and nothing on your calendar clashes.",[["mail_search"],["calendar_search"]]);
+  answer(first,"Anna wrote that the cabin is free from Friday, and I added the key pickup.",[["mail_search","ok",mail],["calendar_create_event","ok",appointment]]);
   await sleep(600);
-  await expect("Answered: the reply is in the thread, its result once, its sources still lit",async()=>({...await state(),receipts:receipts.length,text:await p("text","nothing on your calendar clashes")}),
+  await expect("Answered: the reply is in the thread, its result once, its sources still lit",async()=>({...await state(),receipts:receipts.length,text:await p("text","I added the key pickup")}),
     s=>s.windows.length===1&&s.sources.join()==="calendar,mail"&&s.text>0&&s.receipts===2&&receipts.every(r=>r.applied===true));
   const delivered=receipts.length;
   await shot("03-answered-dark-1360");
@@ -166,6 +173,10 @@ run({name:"synapse",width:1360,height:900,seed,live:true,timeout:420000,shots:pr
   await js(`document.querySelector('.jv-syn-divider[data-side=right]').dispatchEvent(new MouseEvent("dblclick",{bubbles:true}))`);
   await expect("Enter and double click reset a column",widths,w=>w[0]===before[0]&&w[1]===before[1]);
   await expect("After a reload the saved exchange still shows its sources and calls",state,s=>s.sources.join()==="calendar"&&s.lines.join()==="ok:Calendar search");
+  await h.pickExchange(1);
+  await expect("History reopens the exact mail and event without another send",state,s=>both(s)&&calls.send===2);
+  await h.pickExchange(0);
+  await expect("Returning to the latest question drops both earlier titles",state,s=>!s.named.length&&s.lines.join()==="ok:Calendar search");
 
   // Widths and themes.
   await h.resize(1024,768);
@@ -204,7 +215,9 @@ run({name:"synapse",width:1360,height:900,seed,live:true,timeout:420000,shots:pr
   await expect("The orb starts one call",async()=>calls.start,n=>n===1,8000);
   voiceEvent("jarvis.session.ready");
   await expect("The call shows Voice as live on the left",state,s=>s.sources.includes("voice")&&s.status.voice==="Live");
-  const spoken=(type,extra)=>feedStep({type,activityId:uuid(20),source:"voice",toolName:"mail_search",...extra});
+  const spokenQuestion=make("dan","Did Anna mention the keys?",{channel:"voice",sessionId:"901"});
+  rows.push(spokenQuestion);
+  const spoken=(type,extra)=>feedStep({type,activityId:uuid(20),source:"voice",messageId:spokenQuestion.id,toolName:"mail_search",...extra});
   spoken("tool-call-started");
   await expect("Spoken work lights its source by name",state,s=>s.running.includes("mail")&&s.lines.includes("running:Mail search"));
   spoken("tool-call-finished",{outcome:"ok"});spoken("tool-call-finished",{outcome:"ok"});
@@ -249,25 +262,37 @@ run({name:"synapse",width:1360,height:900,seed,live:true,timeout:420000,shots:pr
   await sleep(500);
   const work=(phase,fields)=>wc.send("owner:live-event",{type:"live.work",phase,...fields});
   work("started",{callId:"call_ask",delegationId:"del_1",tool:"ask_jarvis"});
-  feedStep({type:"tool-call-started",activityId:uuid(30),source:"voice",toolName:"vault_search"});
-  workspace({type:"work_item",activityId:uuid(30),label:"cabin"});
-  feedStep({type:"tool-call-started",activityId:uuid(31),source:"voice",toolName:"vault_read"});
-  workspace({type:"work_item",activityId:uuid(31),label:"Family/Cabin trip.md"});
+  const voiceQuestion=make("dan","Find the cabin note",{channel:"voice",sessionId:"902"});
+  rows.push(voiceQuestion);
+  const noteStep=(type,n,toolName,extra)=>feedStep({type,activityId:uuid(n),source:"voice",messageId:voiceQuestion.id,toolName,...extra});
+  noteStep("tool-call-started",30,"vault_search");
+  noteStep("tool-call-started",31,"vault_read");
   await expect("A Live call shows its own work once, beside the conversation with its stop, and lights the source of what Jarvis looks up",state,
     s=>s.running.includes("notes")&&s.liveRows.join()==="ask_jarvis:running:stop"&&!s.threadLive&&!s.lines.some(l=>l.includes("Ask jarvis"))&&s.lines.includes("running:Vault search"));
-  await expect("The source names the search and the note the backend reported for the spoken steps",state,s=>s.items.join("|")==="“cabin”|Cabin trip");
+  noteStep("tool-call-finished",31,"vault_read",{outcome:"ok",itemNames:["Cabin trip"]});
+  await expect("The actual note appears while a second step is running",state,s=>s.running.includes("notes")&&s.items.join("|")==="Cabin trip");
   await shot("17-live-call");
-  feedStep({type:"tool-call-finished",activityId:uuid(30),source:"voice",toolName:"vault_search",outcome:"ok"});
-  feedStep({type:"tool-call-finished",activityId:uuid(31),source:"voice",toolName:"vault_read",outcome:"ok"});
+  noteStep("tool-call-finished",30,"vault_search",{outcome:"ok",itemNames:["Cabin trip"]});
   work("finished",{callId:"call_ask",delegationId:"del_1",outcome:"answered"});
   await expect("Finished Live work stops reading as running",state,s=>!s.running.includes("notes")&&!s.lines.some(l=>l.startsWith("running:"))&&!s.liveRows.some(r=>r.includes(":running:")));
   await js(`document.querySelector(".jv-syn-orb__button").click()`);
   await expect("The orb ends the Live call",async()=>live.stops,n=>n>=1,8000);
+  const remote=make("dan","Read the cabin update on my phone",{channel:"voice",sessionId:"903"});
+  rows.push(remote);
+  const read={activityId:uuid(32),source:"voice",messageId:remote.id,toolName:"mail_search"};
+  feedStep({...read,type:"tool-call-started"});
+  await expect("An iPhone call lights its own mail step while Windows has no call",state,
+    s=>s.running.join()==="mail"&&!s.sources.includes("voice")&&s.named.length===0);
+  feedStep({...read,type:"tool-call-finished",outcome:"ok",itemNames:["Cabin update"]});
+  await expect("Windows shows the title returned to iPhone without starting a call",state,
+    s=>s.named.join()==="mail:Cabin update"&&s.lines.join()==="ok:Mail search");
   await expect("No duplicate sends, deliveries or call starts across the whole journey",async()=>({send:calls.send,steer:calls.steer,receipts:receipts.length,start:calls.start,live:live.starts}),
     s=>s.send===2&&s.steer===0&&s.receipts===delivered&&s.start===1&&s.live===1,0);
 
   // Reopened after a reload, saved partial bookings keep their receipt in the columns and in the earlier reply's folded header.
   const booked=(id,extra)=>[{id:id+"90",tool:"calendar_create_event",outcome:"error",status:"partial",...extra},{id:id+"91",tool:"calendar_search",outcome:"ok"}];
+  // Reopen the original two typed questions from an independent history snapshot.
+  rows.splice(rows.indexOf(spokenQuestion));
   rows.find(r=>r.id===first).toolCalls=booked(first,{outcomeUnknown:true});
   rows.find(r=>r.id===second).toolCalls=booked(second);
   // A note from another stream stands alone in the transcript; the question's saved work stays in the columns.

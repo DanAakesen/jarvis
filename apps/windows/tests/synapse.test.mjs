@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { COLUMNS, columnWidths, leavingResults, observeLiveRows, observeStep, persistedSteps, readShares, rememberItem, resizedShares, senseStatus, settleSteps, sourceFor,
+import { COLUMNS, columnWidths, leavingResults, observeLiveRows, observeStep, persistedSteps, readShares, belongsToQuestion, resizedShares, senseStatus, settleSteps, sourceFor,
   sourceUse, stepDuration, stepNote, turnOf, turnSteps, widthRange, writeShares } from "../src/chat/synapse-model.ts";
-import { toolStepEvent, workItemEvent } from "../shared/tool-step.mjs";
+import { toolStepEvent } from "../shared/tool-step.mjs";
 import { groupExchanges } from "../src/chat/chat-exchanges.ts";
-import { displayOutcome, placeActivity, savedCalls } from "../src/chat/tool-activity.ts";
+import { displayOutcome, mergeActivity, placeActivity, savedCalls } from "../src/chat/tool-activity.ts";
 
 const started = (activityId, toolName, extra = {}) => ({ type: "tool-call-started", activityId, toolName, ...extra });
 const finished = (activityId, toolName, outcome, extra = {}) => ({ type: "tool-call-finished", activityId, toolName, outcome, ...extra });
@@ -142,20 +142,80 @@ test("camera and screen say when they are actually sent", () => {
   assert.equal(senseStatus(true, { inCall: false, liveCall: false, shared: false }), "Per message");
 });
 
-test("a spoken step is named by the note or the search the backend reported, and by nothing else", () => {
-  const event = { type: "work-started", activityId: "a", kind: "vault_search", text: "Reading your vault note Family/Cabin.md", target: { label: "Family/Cabin.md" } };
-  assert.deepEqual(workItemEvent(event), { activityId: "a", label: "Family/Cabin.md" });
-  assert.equal(workItemEvent({ ...event, target: undefined }), null);
-  assert.equal(workItemEvent({ ...event, type: "work-finished" }), null);
-  assert.equal(workItemEvent({ ...event, target: { label: "x".repeat(81) } }), null);
+test("typed and spoken mail to Calendar show the same authorised results once, even offline from the PC", () => {
+  for (const channel of ["chat", "voice"]) {
+    const row = { id: "72", channel, sessionId: "8", role: "user", historical: true };
+    const mail = { source: channel, messageId: row.id, itemNames: ["Viewing on Thursday"], incomplete: true,
+      target: { label: "request" }, arguments: { query: "private" }, result: "private" };
+    const event = { source: channel, messageId: row.id, itemNames: ["Viewing"] };
+    const mailId = "11111111-1111-4111-8111-111111111111", eventId = "22222222-2222-4222-8222-222222222222";
+    const seen = [started(mailId, "mail_search", mail), finished(mailId, "mail_search", "ok", mail),
+      started(eventId, "calendar_create_event", event), finished(eventId, "calendar_create_event", "ok", event)];
+    const feed = seen.map(data => toolStepEvent(data)).map(({ step, ...rest }) => ({ ...rest, type: step }));
+    assert.ok(feed.every(step => belongsToQuestion(step, [row])));
+    assert.ok(!JSON.stringify(feed).includes("private") && !JSON.stringify(feed).includes("request"));
+    assert.equal(feed[0].itemNames, undefined);
+    let steps = [];
+    for (const [i, step] of feed.entries()) {
+      steps = observeStep(steps, step, "feed", 1000 + i * 500);
+      if (channel === "chat") steps = observeStep(steps, seen[i], "stream", 1000 + i * 500);
+      if (i === 2) {
+        const used = sourceUse(turnSteps(steps, [], turnOf([row])));
+        assert.deepEqual(used.get("mail").items, mail.itemNames);
+        assert.equal(stepNote(used.get("mail")), "Incomplete results");
+        assert.ok(used.get("calendar").running);
+        assert.deepEqual(used.get("calendar").items, []);
+      }
+    }
+    const rows = [
+      { ...row, toolCalls: [
+        { id: "31", activityId: mailId, tool: "mail_search", itemNames: mail.itemNames, incomplete: true, outcome: "ok", startedAt: 1000, endedAt: 1500 },
+        { id: "32", activityId: eventId, tool: "calendar_create_event", itemNames: event.itemNames, outcome: "ok" },
+      ] },
+      { ...row, id: "73", role: "assistant", replyToTurnId: "72" },
+      { ...row, id: "74", role: "user" },
+    ];
+    for (const live of [steps, []]) {
+      const tools = live.length ? seen.reduce(mergeActivity, []) : [];
+      const saved = savedCalls(placeActivity(rows, tools, false), [row]);
+      const reopened = turnSteps(live, saved, turnOf(rows, "72"));
+      assert.deepEqual(reopened.map(step => step.id), [mailId, eventId]);
+      assert.equal(stepDuration(reopened[0]), "0.5 s");
+      assert.deepEqual([...sourceUse(reopened).values()].map(use => use.items), [mail.itemNames, event.itemNames]);
+      assert.deepEqual(turnSteps(live, [], turnOf(rows)), []);
+    }
+  }
+});
 
-  const steps = ["vault_read", "vault_search", "mail_read"].reduce((all, tool, at) => observeStep(all, started(String(at), tool), "feed", at), []);
-  const used = sourceUse(steps, new Map([["0", "Family/Cabin.md"], ["1", "cabin"]]));
-  assert.deepEqual(used.get("notes").items, ["Cabin", "“cabin”"]);
-  assert.deepEqual(used.get("mail").items, []);
-  let items = new Map();
-  for (let at = 0; at <= 60; at++) items = rememberItem(items, "s" + at, "x");
-  assert.deepEqual([items.size, items.has("s0"), items.has("s60")], [60, false, true]);
+test("the PC can observe iPhone activity without a local call, and a missing finish stays unknown", () => {
+  const spoken = { id: "72", channel: "voice", sessionId: "8", role: "user" };
+  const pending = observeStep([], started("a", "mail_search", { source: "voice", messageId: "72" }), "feed", 1);
+  assert.equal(settleSteps(pending, { busy: false, inCall: false }, 2), pending);
+  const reply = { ...spoken, id: "73", role: "assistant", replyToTurnId: "72" };
+  const inspect = row => turnSteps(pending, [], turnOf([spoken, row]))[0].state;
+  assert.equal(inspect({ ...reply, sessionId: "9" }), "running");
+  assert.equal(inspect({ ...reply, interrupted: true }), "running");
+  assert.equal(inspect(reply), "unknown");
+});
+
+test("wrong message, source, tool or stale running step cannot supply names to a follow-up", () => {
+  const request = { id: "2", role: "user", sessionId: "9", channel: "chat" };
+  const owner = { source: "chat", messageId: "2" };
+  const first = started("a", "mail_search", owner);
+  const steps = observeStep([], first, "stream", 1000);
+  assert.equal(belongsToQuestion(first, [{ ...request, channel: "voice" }]), false);
+  assert.equal(belongsToQuestion(first, [{ ...request, role: "assistant" }]), false);
+  for (const bad of [{ messageId: "1" }, { source: "voice" }, { toolName: "calendar_create_event" }]) {
+    const result = finished("a", "mail_search", "ok", { ...owner, itemNames: ["Other"], ...bad });
+    assert.equal(observeStep(steps, result, "feed", 1500), steps);
+  }
+  assert.deepEqual(turnSteps(steps, [], turnOf([request, { ...request, id: "3" }])), []);
+  assert.equal(toolStepEvent({ type: "work-started", activityId: "a", target: { label: "term" } }), null);
+  const result = finished("a", "mail_search", "ok", { ...owner, itemNames: ["Good", "x".repeat(101), "bad\nline", "fourth"] });
+  assert.deepEqual(toolStepEvent(result).itemNames, ["Good"]);
+  assert.equal(toolStepEvent(result).incomplete, true);
+  assert.equal(toolStepEvent({ ...result, messageId: undefined }).itemNames, undefined);
+  assert.equal(toolStepEvent({ ...result, outcome: "refused" }).itemNames, undefined);
 });
 
 test("a tool step carries no content across to the page", () => {

@@ -207,7 +207,11 @@ export function ChatView({
   const [quoteSelection, setQuoteSelection] = useState<{ text: string; top: number; left: number } | null>(null);
   // The exchange being read, measured from the scroll position. -1 until the first measurement means the newest.
   const [readIndex,setReadIndex]=useState(-1);
-  const currentIndex=exchanges.length?Math.min(readIndex<0?exchanges.length-1:readIndex,exchanges.length-1):-1;
+  // Near the bottom two exchanges can share a scroll offset. Keep an explicit History choice by ID until
+  // the reader moves, chooses another exchange or returns to the live turn.
+  const [picked,setPicked]=useState<string|null>(null);
+  const pickedIndex=picked===null?-1:exchanges.findIndex(group=>group.id===picked);
+  const currentIndex=pickedIndex>=0?pickedIndex:exchanges.length?Math.min(readIndex<0?exchanges.length-1:readIndex,exchanges.length-1):-1;
   const [historyOpen,setHistoryOpen]=useState(false);
   // A navigation scroll owns the position until it ends, the reader takes over or the timer runs out.
   const navLock=useRef<{timer:number;returning?:boolean;resized?:boolean;again?:()=>void}|null>(null);
@@ -323,6 +327,7 @@ export function ChatView({
     const row=element.querySelector<HTMLElement>('[data-message="'+CSS.escape(replyTarget)+'"]');
     if(!row)return;
     if(!synapse)setFirstId(threadMessages[start]?.id??null);
+    setPicked(null);
     setFollow(false);
     row.focus({preventScroll:true});
     // Scroll the transcript itself: scrollIntoView would also move the page and take the header away.
@@ -361,6 +366,7 @@ export function ChatView({
     return ()=>resize.disconnect();
   },[follow,state.voice,replyTarget,threadMessages.at(-1)?.id,ready,synapse,browserOpen]);
   const latest=(scroll=true)=>{
+    setPicked(null);
     anchor.current=null;
     reading.id=undefined;
     reading.first=undefined;
@@ -415,7 +421,8 @@ export function ChatView({
     const moved=lastTop.current===null||Math.abs(el.scrollTop-lastTop.current)>=1;
     lastTop.current=el.scrollTop;
     if(follow&&!moved){syncRead(el);return;}
-    const bottom=maxTop(el)-el.scrollTop<FOLLOW_SLACK;
+    if(moved&&!navLock.current)setPicked(null);
+    const bottom=maxTop(el)-el.scrollTop<FOLLOW_SLACK && !(picked && navLock.current);
     // The line being read is remembered, so loading older turns or changing width lands on the same place.
     if(bottom){reading.id=undefined;reading.first=undefined;}
     else if(!anchor.current){
@@ -508,9 +515,11 @@ export function ChatView({
     ()=>browserOpen&&compactActivityId?resolveRowInsights(chat.insights,placement,compactActivityId,turnBusy):{items:[],active:false},
     [browserOpen,chat.insights,compactActivityId,placement,turnBusy],
   );
-  // What the newest turn did: seen here live, or recorded on its saved replies. A reply that also answered
-  // the newest question (a steered turn) carries its calls even though it is listed under the earlier one.
-  const current=columnsShown?turnSteps(chat.steps,savedCalls(placement,turnExchanges.flatMap(group=>group.messages)),turnOf(state.messages)):[];
+  // History navigation and scrollback inspect the exchange being read. Jump to latest resumes the live one.
+  const selected=follow?turnExchanges[0]:summaryGroup;
+  const selectedTurn=turnOf(threadMessages,selected?.question?.id ?? (follow?undefined:selected?.id));
+  const owners=[...selectedTurn.questions].map(id=>({id}));
+  const current=columnsShown?turnSteps(chat.steps,savedCalls(placement,[...owners,...(selected?.messages??[])]),selectedTurn):[];
   const currentIds=new Set(current.map(step=>step.id));
   // The thread and composer of the Jarvis design system, in the full window and in the widget. The page header belongs to
   // the full window. Desktop Voice shares this thread.
@@ -542,6 +551,9 @@ export function ChatView({
     anchor.current=null;
     if(navLock.current)clearTimeout(navLock.current.timer);
     navLock.current={timer:window.setTimeout(()=>releaseNavLater.current(),smooth?1600:200),again:()=>{if(mark.isConnected)el.scrollTop=target();}};
+    const newest=index===exchanges.length-1;
+    setPicked(newest?null:group.id);
+    setFollow(newest);
     setReadIndex(index);
     el.scrollTo({top,behavior:smooth?"smooth":"auto"});
   };
@@ -721,7 +733,7 @@ export function ChatView({
     </div>
     {studioPane}
     </div>
-    {actionsShown&&<SynapseActions steps={chat.steps} current={current} workspace={workspace!} results={resultOpen} account={account} onNote={onNote} drawer={narrow}
+    {actionsShown&&<SynapseActions steps={follow?chat.steps:[]} current={current} workspace={workspace!} results={resultOpen} account={account} onNote={onNote} drawer={narrow}
       live={actionsColumn&&voiceInline&&chat.liveControls?{node:<LiveWork chat={chat}/>,keys:liveWorkKeys(chat)}:undefined}/>}
     {columnsShown&&!narrow&&!studio&&<SynapseDivider side="right" layout={layout}/>}
     {columnsShown&&<SynapseWires root={frame} still={still}/>}

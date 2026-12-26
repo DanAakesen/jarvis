@@ -1,4 +1,5 @@
 // Synapse, the full Chat's three columns. Everything shown comes from real events: no titles, items or counts are made up.
+import { resultEvidence } from "../../shared/tool-step.mjs";
 import { displayOutcome, openedUnverified, unsettledOf, type ToolCall } from "./tool-activity.ts";
 
 export type KnowledgeSource = "calendar" | "mail" | "notes" | "memory" | "tasks" | "health" | "github" | "web";
@@ -47,12 +48,13 @@ export type Step = {
   liveKey?: string;
   startedAt?: number;
   endedAt?: number;
+  itemNames?: string[];
+  incomplete?: boolean;
 };
-export type StepData = { activityId?: unknown; toolName?: unknown; messageId?: unknown; type?: unknown; outcome?: unknown; status?: unknown; outcomeUnknown?: unknown; source?: unknown };
+export type StepData = { activityId?: unknown; toolName?: unknown; messageId?: unknown; type?: unknown; outcome?: unknown; status?: unknown; outcomeUnknown?: unknown; source?: unknown; itemNames?: unknown; incomplete?: unknown };
 export type LiveRow = { key: string; tool: string; phase: "running" | "unknown" };
 
 const STEP_LIMIT = 60;
-const SPOKEN_GRACE = 4000;
 const DECIDED = new Set<StepState>(["ok", "refused", "error", "unverified", "partial", "partialUnknown", "unconfirmed"]);
 const LIVE_PREFIX = "live:";
 
@@ -75,18 +77,36 @@ export function observeStep(steps: readonly Step[], data: StepData, via: "stream
   if (typeof id !== "string" || !id || !(started || finished)) return steps;
   const messageId = typeof data.messageId === "string" && data.messageId ? data.messageId : undefined;
   const found = steps.find(step => step.id === id);
+  const evidence = type === "tool-call-finished" ? resultEvidence(data) : {};
   if (found) {
-    if (started || DECIDED.has(found.state)) return steps;
-    return steps.map(step => step === found ? { ...step, state: finalState(step.tool, data), endedAt: now } : step);
+    if (tool !== undefined && tool !== found.tool ||
+        messageId && found.messageId && messageId !== found.messageId ||
+        data.source !== undefined && (data.source === "voice") !== !!found.spoken) return steps;
+    if (started) {
+      // If the feed won the race, the typed stream still owns settlement on Stop.
+      return via === "stream" && found.via === "feed" && found.state === "running"
+        ? steps.map(step => step === found ? { ...step, via } : step) : steps;
+    }
+    const state = finalState(found.tool, data);
+    if (DECIDED.has(found.state)) {
+      // A replay can add the item projection or qualify a receipt. It cannot turn a failure into success.
+      const qualified = unsettledOf([found.state, state], value => value) ??
+        (found.state === "ok" && state === "unverified" ? state : found.state);
+      if (qualified === found.state && !(evidence.itemNames && !found.itemNames) &&
+          !(evidence.incomplete && !found.incomplete)) return steps;
+      if (state !== qualified && qualified === found.state) return steps;
+      return steps.map(step => step === found ? { ...step, ...evidence, state: qualified } : step);
+    }
+    return steps.map(step => step === found ? { ...step, ...evidence, state, endedAt: now } : step);
   }
   if (typeof tool !== "string" || !tool) return steps;
   // A Live call's work row may have announced this call first; the activity id takes its place.
-  const announced = steps.find(step => step.id.startsWith(LIVE_PREFIX) && step.tool === tool &&
+  const announced = data.source === "voice" && steps.find(step => step.id.startsWith(LIVE_PREFIX) && step.tool === tool &&
     (step.state === "running" || finished && step.state === "ended"));
   const base: Step = announced
     ? { ...announced, id, ...(messageId ? { messageId } : {}) }
     : { id, tool, via, state: "running", ...(messageId ? { messageId } : {}), ...(data.source === "voice" ? { spoken: true } : {}), ...(started ? { startedAt: now } : {}) };
-  const next: Step = finished ? { ...base, state: finalState(tool, data), endedAt: now } : base;
+  const next: Step = finished ? { ...base, ...evidence, state: finalState(tool, data), endedAt: now } : base;
   return trim(announced ? steps.map(step => step === announced ? next : step) : [...steps, next]);
 }
 
@@ -115,67 +135,92 @@ export function observeLiveRows(steps: readonly Step[], rows: readonly LiveRow[]
 
 /** A turn or call that is over can no longer finish its open steps here, so they stop reading as running. A later result still wins. */
 export function settleSteps(steps: readonly Step[], { busy, inCall }: { busy: boolean; inCall: boolean }, now: number): readonly Step[] {
-  const open = (step: Step) => step.state === "running" && (step.spoken ? !inCall : step.via === "stream" && !busy);
+  // An idle Windows microphone says nothing about a question spoken on iPhone.
+  const open = (step: Step) => step.state === "running" && (step.spoken
+    ? !inCall && (step.via !== "feed" || !!step.liveKey || !step.messageId)
+    : step.via === "stream" && !busy);
   return steps.some(open) ? steps.map(step => open(step) ? { ...step, state: "unknown", endedAt: now } : step) : steps;
 }
 
-export type TurnMessage = { id: string; role: string; at?: string };
-export type Turn = { id?: string; earlier: ReadonlySet<string>; since?: number };
+export type TurnMessage = {
+  id: string; role: string; sourceTurnId?: string; channel?: string; sessionId?: string;
+  replyToTurnId?: string; interrupted?: boolean;
+};
+export type Turn = { questions: ReadonlySet<string>; channel?: string; latest: boolean; answered?: boolean };
 
-/** The newest exchange: everything before its question belongs to earlier turns. */
-export function turnOf(messages: readonly TurnMessage[]): Turn {
-  let index = -1;
-  for (let at = messages.length - 1; at >= 0; at--) if (messages[at].role === "user") { index = at; break; }
-  if (index < 0) return { earlier: new Set() };
-  const since = Date.parse(messages[index].at ?? "");
-  return { id: messages[index].id, earlier: new Set(messages.slice(0, index).map(message => message.id)), ...(Number.isFinite(since) ? { since } : {}) };
+export function belongsToQuestion(data: StepData, messages: readonly TurnMessage[]): boolean {
+  return typeof data.messageId === "string" && messages.some(message =>
+    message.id === data.messageId && message.role === "user" && (message.channel ?? "chat") === data.source);
 }
 
-/** Persisted calls have no timing and no running state: one without an outcome is simply unknown. */
+/** A chosen question and its steers share a root, session and channel. Timestamps never select a question. */
+export function turnOf(messages: readonly TurnMessage[], selectedId?: string): Turn {
+  const users = messages.filter(message => message.role === "user");
+  const latest = users.at(-1);
+  const question = selectedId === undefined ? latest : users.find(message => message.id === selectedId);
+  if (!question) return { questions: new Set(), latest: selectedId === undefined };
+  const id = question.sourceTurnId ?? question.id;
+  const channel = question.channel ?? "chat";
+  const questions = new Set(users.filter(row => row.sessionId === question.sessionId &&
+    (row.channel ?? "chat") === channel && (row.sourceTurnId ?? row.id) === id).map(row => row.id));
+  const answered = messages.some(row => row.role === "assistant" && !row.interrupted && row.replyToTurnId === id &&
+    row.sessionId === question.sessionId && (row.channel ?? "chat") === channel);
+  return { questions, channel, latest: !!latest && questions.has(latest.id), answered };
+}
+
+/** The SQL receipt ID is retained in history. Its activity UUID joins the two live transports to that receipt. */
 export function persistedSteps(calls: readonly ToolCall[]): Step[] {
-  return calls.map(call => ({ id: call.id, tool: call.tool, via: "stream" as const, ...(call.messageId ? { messageId: call.messageId } : {}),
-    state: call.outcome ? finalState(call.tool, call as StepData) : "unknown" as const }));
+  return calls.map(call => ({
+    id: call.activityId ?? call.id, tool: call.tool, via: "stream", ...(call.messageId ? { messageId: call.messageId } : {}),
+    state: call.outcome ? finalState(call.tool, call) : "unknown",
+    ...resultEvidence(call),
+    ...(Number.isFinite(call.startedAt) ? { startedAt: call.startedAt } : {}),
+    ...(Number.isFinite(call.endedAt) ? { endedAt: call.endedAt } : {}),
+  }));
 }
 
-/** What the newest exchange did: what was seen here, or else what its saved replies record. */
+/** Include a quick finish, a still-running sibling and saved results once each, even if they arrive out of order. */
 export function turnSteps(steps: readonly Step[], saved: readonly ToolCall[], turn: Turn): readonly Step[] {
-  // A spoken question can be saved moments after the work it started, so that work gets a short grace.
-  const current = steps.filter(step => step.state === "running" || (step.messageId
-    ? !turn.earlier.has(step.messageId)
-    : turn.since === undefined || (step.endedAt ?? step.startedAt ?? 0) >= turn.since - (step.spoken ? SPOKEN_GRACE : 0)));
-  return current.length ? current : persistedSteps(saved);
+  const selected = steps.filter(step => step.messageId
+    ? turn.questions.has(step.messageId) && !!step.spoken === (turn.channel === "voice")
+    : turn.latest && step.via === "live" && step.state === "running");
+  const remaining = new Map(selected.map(step => [step.id, step]));
+  const result = persistedSteps(saved).map((stored, index) => {
+    const seen = remaining.get(stored.id);
+    if (seen && seen.tool === stored.tool) {
+      remaining.delete(seen.id);
+      if (!saved[index].outcome) return seen;
+      const state = unsettledOf([seen.state, stored.state], value => value) ??
+        (stored.state === "ok" && seen.state === "unverified" ? seen.state : stored.state);
+      return { ...seen, ...stored, state };
+    }
+    if (!saved[index].activityId && !saved[index].messageId) {
+      // Older history: consume one matching attempt, without assigning a name to another call.
+      const legacy = [...remaining.values()].find(step => step.tool === stored.tool && step.state === stored.state);
+      if (legacy) { remaining.delete(legacy.id); return legacy; }
+    }
+    return stored;
+  });
+  const combined = [...result, ...remaining.values()];
+  return turn.answered ? combined.map(step => step.state === "running" && step.messageId
+    ? { ...step, state: "unknown" } : step) : combined;
 }
 
-/** The names the backend gave spoken steps, by activity id. Memory only. */
-export function rememberItem(items: ReadonlyMap<string, string>, id: string, label: string): ReadonlyMap<string, string> {
-  const next = new Map(items).set(id, label);
-  if (next.size > STEP_LIMIT) next.delete(next.keys().next().value!);
-  return next;
-}
+export type SourceUse = { running: boolean; state: StepState; tools: string[]; items: string[]; incomplete?: boolean };
 
-/** A note is named by its title and a search by its words; anything else stays as the backend named it. */
-export function itemText(tool: string, label: string): string {
-  if (/_read$/.test(tool) && /\.md$/i.test(label)) return label.slice(label.lastIndexOf("/") + 1, -3) || label;
-  if (/_search$|^search_/.test(tool)) return "“" + label + "”";
-  if (/_task$/.test(tool) && /^\d+$/.test(label)) return "Task " + label;
-  return label;
-}
-
-export type SourceUse = { running: boolean; state: StepState; tools: string[]; items: string[] };
-
-export function sourceUse(steps: readonly Step[], items: ReadonlyMap<string, string> = new Map()): ReadonlyMap<KnowledgeSource, SourceUse> {
+export function sourceUse(steps: readonly Step[]): ReadonlyMap<KnowledgeSource, SourceUse> {
   const used = new Map<KnowledgeSource, SourceUse>();
   for (const step of steps) {
     const key = sourceFor(step.tool);
     if (!key) continue;
-    const use = used.get(key) ?? { running: false, state: step.state, tools: [], items: [] };
+    const use: SourceUse = used.get(key) ?? { running: false, state: step.state, tools: [], items: [] };
     use.running ||= step.state === "running";
     // The header folds the source's steps, so a later lookup never turns an unsettled write into "Done".
-    use.state = unsettledOf([use.state, step.state], state => state) ?? step.state;
+    use.state = unsettledOf([use.state, step.state], state => state) ??
+      (["ok", "running"].includes(use.state) ? step.state : use.state);
     use.tools = [...use.tools.filter(tool => tool !== step.tool), step.tool].slice(-2);
-    const label = items.get(step.id);
-    if (label) {
-      const item = itemText(step.tool, label);
+    if (step.incomplete) use.incomplete = true;
+    for (const item of step.itemNames ?? []) {
       use.items = [...use.items.filter(known => known !== item), item].slice(-3);
     }
     used.set(key, use);
@@ -188,7 +233,7 @@ const STATE_WORDS: Record<StepState, string> = {
   partial: "Partially completed", partialUnknown: "Partially completed · Some unconfirmed", unconfirmed: "Outcome unconfirmed",
   stopped: "Stopped", unknown: "Outcome unknown", ended: "Ended",
 };
-export const stepNote = (step: Pick<Step, "state">) => STATE_WORDS[step.state];
+export const stepNote = (step: Pick<Step, "state" | "incomplete">) => STATE_WORDS[step.state] || (step.incomplete ? "Incomplete results" : "");
 
 /** A time is shown only when both ends were seen apart; a replayed start and finish has no honest duration. */
 export function stepDuration(step: Step): string | null {
@@ -238,6 +283,7 @@ export function writeShares(shares: Shares, storage?: Pick<Storage, "setItem">) 
   try { (storage ?? globalThis.localStorage).setItem(COLUMN_STORAGE_KEY, JSON.stringify(shares)); } catch { /* Widths stay for this run. */ }
 }
 
+const SPOKEN_GRACE = 4000;
 export type ShownResult = { id: string; minimised: boolean; pinned: boolean };
 
 /**

@@ -365,7 +365,7 @@ export function resolveTurnInsights(
   const exactMatches = new Map<number, number>();
   persistedCalls.forEach((call, callIndex) => {
     const index = baseItems.findIndex(
-      (item, idx) => !matchedBaseToolIndexes.has(idx) && item.kind === "tool" && item.toolId === call.id,
+      (item, idx) => !matchedBaseToolIndexes.has(idx) && item.kind === "tool" && item.toolId === (call.activityId ?? call.id),
     );
     if (index >= 0) {
       matchedBaseToolIndexes.add(index);
@@ -389,11 +389,11 @@ export function resolveTurnInsights(
       continue;
     }
     // A step another turn already shows is not repeated in this one.
-    if (shownInOtherTurns.has(call.id)) continue;
+    if (shownInOtherTurns.has(call.activityId ?? call.id)) continue;
 
     // Fallback match by same tool name + outcome (handles history IDs that differ from transient activity IDs).
     const available = (item: InsightEntry, index: number) =>
-      !matchedBaseToolIndexes.has(index) && item.kind === "tool" && item.toolName === call.tool;
+      !call.activityId && !matchedBaseToolIndexes.has(index) && item.kind === "tool" && item.toolName === call.tool;
     // A definite failure and an uncertain result can arrive in either order. Match like
     // statuses before refining an older activity event which carried only "error".
     let fuzzyIndex = baseItems.findIndex((item, index) => available(item, index) && item.status === status);
@@ -410,11 +410,11 @@ export function resolveTurnInsights(
     }
 
     appended.push({
-      id: `tool:${call.id}`,
+      id: `tool:${call.activityId ?? call.id}`,
       kind: "tool",
       text: formatToolLabel(call.tool),
       toolName: call.tool,
-      toolId: call.id,
+      toolId: call.activityId ?? call.id,
       status,
       icon,
       at: 0,

@@ -11,7 +11,7 @@ import type { JarvisOrbState } from "../orb/orb-state";
 import { localDate, type Task } from "../library/useLibrary";
 
 import { mergeActivity, type ToolCall } from "./ToolActivity";
-import { observeLiveRows, observeStep, rememberItem, settleSteps, type Step, type StepData } from "./synapse-model";
+import { belongsToQuestion, observeLiveRows, observeStep, settleSteps, type Step, type StepData } from "./synapse-model";
 import { mailToolFinished, mailTurnSubmitted } from "../mail/useMailBackground";
 import { getMailDraft, getMailSelection, type DraftTarget, type MailAsk } from "../mail/assist";
 import { followUpRef, followUpSelection, forgetFollowUp, forgetFollowUpOf } from "../home/briefing-store.mjs";
@@ -118,8 +118,6 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   const [tools,setTools]=useState<ToolCall[]>([]);
   // Every tool step seen on this device, timed as it arrived, for the full Chat's sources and actions.
   const [steps,setSteps]=useState<readonly Step[]>([]);
-  // What a spoken step is reading, as the backend named it. Kept in memory only.
-  const [items,setItems]=useState<ReadonlyMap<string,string>>(()=>new Map());
   // Account activity whose message is not loaded yet; it is taken when that message arrives.
   const earlySteps=useRef<StepData[]>([]);
   const [insights,setInsights]=useState<InsightsStore>(emptyInsightsStore);
@@ -192,14 +190,17 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   // The account's activity feed also carries other chats and devices, so only work of this call or of a loaded message is kept.
   const takeStep=(data:StepData)=>{
     const current=conversation.current;
-    const known=typeof data.messageId==="string"&&current.messages.some((m:{id:string})=>m.id===data.messageId);
-    if(known||data.source==="voice"&&current.voice)setSteps(prev=>observeStep(prev,data,"feed",Date.now()));
-    else if(typeof data.messageId==="string")earlySteps.current=[...earlySteps.current,data].slice(-20);
+    const known=belongsToQuestion(data,current.messages);
+    if(known || data.type==="failed" && !data.messageId)setSteps(prev=>observeStep(prev,data,"feed",Date.now()));
+    else if(typeof data.messageId==="string"){
+      earlySteps.current=[...earlySteps.current,data].slice(-60);
+      return true;
+    }
+    return false;
   };
   useEffect(()=>{
     if(!earlySteps.current.length)return;
-    const ids=new Set<unknown>(state.messages.map((m:{id:string})=>m.id));
-    const ready=earlySteps.current.filter(data=>ids.has(data.messageId));
+    const ready=earlySteps.current.filter(data=>belongsToQuestion(data,state.messages));
     if(!ready.length)return;
     earlySteps.current=earlySteps.current.filter(data=>!ready.includes(data));
     setSteps(prev=>ready.reduce((next,data)=>observeStep(next,data,"feed",Date.now()),prev));
@@ -245,7 +246,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     if(!api)return;
     again.current=loaded.current=reading.current=false;turn.current=null;markActive(null);checkpoint.current=null;
     queued.current=null;lastPress.current="";
-    reduce({type:"native-reset",owner});forgetFollowUp();acceptedTurn.current=null;presses.clear();askedAt.current.clear();unsent.current=null;live.current=null;held.current=[];record.current=0;latest.current=0;setHeldCount(0);setStopping(false);voiceSending.current=false;setTools([]);setSteps([]);setItems(new Map());earlySteps.current=[];setInsights(emptyInsightsStore());setActivity("");setError("");setHistoryError("");setNext(null);pending.current=null;setRecovery("");
+    reduce({type:"native-reset",owner});forgetFollowUp();acceptedTurn.current=null;presses.clear();askedAt.current.clear();unsent.current=null;live.current=null;held.current=[];record.current=0;latest.current=0;setHeldCount(0);setStopping(false);voiceSending.current=false;setTools([]);setSteps([]);earlySteps.current=[];setInsights(emptyInsightsStore());setActivity("");setError("");setHistoryError("");setNext(null);pending.current=null;setRecovery("");
     if(!owner)return;
     let active=true;
     let lost=false, retryTimer=0, attempts=0, recovering=false;
@@ -372,8 +373,16 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       },180);
     };
     const off=api.onWorkspaceEvent(event=>{
-      if(event.type==="tool_step"){takeStep({...event,type:event.step});return;}
-      if(event.type==="work_item"){const {activityId,label}=event;if(activityId&&label)setItems(prev=>rememberItem(prev,activityId,label));return;}
+      if(event.type==="disconnected"){
+        // Losing the feed cannot settle an action. Leave stream-owned work to its own transport.
+        setSteps(prev=>prev.map(step=>step.via==="feed"&&step.state==="running"?{...step,state:"unknown"}:step));
+        earlySteps.current=[];
+        return;
+      }
+      if(event.type==="tool_step"){
+        if(takeStep({...event,type:event.step}))sync();
+        return;
+      }
       if(event.type==="conversation"||event.type==="ready"||event.type==="now"){
         attach ||= !!event.started || event.type==="ready";
         sync();
@@ -977,6 +986,6 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       :!files?"Its files are no longer attached here.":"";
     return {id:mine.id,kind:mine.kind,text:keptExcerpt(mine.raw),files:mine.names??[],context:mine.brief?"Home message":mine.mail?"Mail message":null,canRetry:!!api&&!why,why};
   }):[];
-  return { state, dispatch, sendMail, voiceStarting:voice.starting, voiceSince, dictationText:dictatedText(state.draft,state.transcript,selection.current).text,dictationResult, attachments, busy, turnBusy, foreignTurn:turnBusy&&running&&!running.own?running.id:null, runningTurn:turnBusy?running:null, stopping, steerReply, retryHeld, dismissHeld, kept, held:heldCount, voiceWork, retrySync, levels:voice.levels, sharedTab:voice.sharedTab, stopSharing:voice.stopSharing, lookups:voice.lookups, stopLookup:voice.stopLookup, liveControls:state.liveCall?voice.controls:null, orbState, status:activity || status, error:recovery||statusError, conflict:shared.conflict, chooseDraft:shared.choose, tools, steps, items, insights, insightPulse, live:!!api, more:next&&!cursorBusy?()=>void history(next):null };
+  return { state, dispatch, sendMail, voiceStarting:voice.starting, voiceSince, dictationText:dictatedText(state.draft,state.transcript,selection.current).text,dictationResult, attachments, busy, turnBusy, foreignTurn:turnBusy&&running&&!running.own?running.id:null, runningTurn:turnBusy?running:null, stopping, steerReply, retryHeld, dismissHeld, kept, held:heldCount, voiceWork, retrySync, levels:voice.levels, sharedTab:voice.sharedTab, stopSharing:voice.stopSharing, lookups:voice.lookups, stopLookup:voice.stopLookup, liveControls:state.liveCall?voice.controls:null, orbState, status:activity || status, error:recovery||statusError, conflict:shared.conflict, chooseDraft:shared.choose, tools, steps, insights, insightPulse, live:!!api, more:next&&!cursorBusy?()=>void history(next):null };
 }
 export type PreviewChat = ReturnType<typeof usePreviewChat>;

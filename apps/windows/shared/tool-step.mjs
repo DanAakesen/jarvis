@@ -1,8 +1,8 @@
 const text = value => typeof value === "string" && /^[^\s]{1,200}$/u.test(value);
 
 /**
- * A tool step on the `/now/events` activity stream, for the Chat's sources and actions. Only which tool ran, for which message and
- * how it ended cross to the page: arguments, results, receipts and every other field are never read. Null for anything else.
+ * A tool step on the `/now/events` activity stream, for the Chat's sources and actions. Only the tool, identity, outcome and bounded
+ * result names cross to the page. Never forward arguments, raw results, work targets or private receipts. Null for anything else.
  */
 export function toolStepEvent(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
@@ -13,6 +13,7 @@ export function toolStepEvent(data) {
   if (messageId !== undefined && !text(messageId)) return null;
   return {
     step: type, activityId, source,
+    ...(type === "tool-call-finished" ? resultEvidence(data) : {}),
     ...(type === "failed" ? {} : { toolName }),
     ...(messageId === undefined ? {} : { messageId }),
     ...(type === "tool-call-finished" && ["ok", "refused", "error"].includes(outcome) ? { outcome } : {}),
@@ -21,13 +22,15 @@ export function toolStepEvent(data) {
   };
 }
 
-/**
- * The item the backend names while a spoken step runs: a note path or what is being searched for. Only that short label crosses
- * to the page, which keeps it in memory and never stores or logs it. Typed Chat has no such event. Null for anything else.
- */
-export function workItemEvent(data) {
-  if (!data || typeof data !== "object" || data.type !== "work-started" || !text(data.activityId)) return null;
-  const label = data.target?.label;
-  if (typeof label !== "string" || !label.trim() || label.length > 80) return null;
-  return { activityId: data.activityId, label: label.trim() };
+/** Shared projection for owner activity, typed SSE and the saved receipt. Names never come from the request. */
+export function resultEvidence(data) {
+  if (!text(data.activityId) || !text(data.messageId)) return {};
+  if (data.outcome !== "ok" && data.status !== "partial") return {};
+  const names = Array.isArray(data.itemNames) ? data.itemNames : [];
+  const itemNames = names.slice(0, 3).filter(name =>
+    typeof name === "string" && name.length <= 100 && name.trim() && !/[\u0000-\u001f\u007f\ud800-\udfff]/u.test(name));
+  return {
+    ...(itemNames.length ? { itemNames } : {}),
+    ...(data.incomplete === true || names.length > 3 ? { incomplete: true } : {}),
+  };
 }

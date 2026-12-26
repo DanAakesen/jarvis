@@ -8,7 +8,7 @@ import { browserReason } from "./browser-reasons.mjs";
 import { mailSendEvent, mailToolEvent } from "../shared/mail-routes.mjs";
 import { windowsUiRoutes } from "../shared/ui-navigation-routes.mjs";
 import { commandDelivery } from "../shared/html-delivery.mjs";
-import { toolStepEvent, workItemEvent } from "../shared/tool-step.mjs";
+import { toolStepEvent } from "../shared/tool-step.mjs";
 
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const uiContextRepeat=45_000;
@@ -248,8 +248,6 @@ export function workspaceFeed(request,emit,runBrowser,sharedTab,pc,readPassage) 
         // Which tool ran and how it ended, for the Chat's sources and actions; the event's other handling below is unchanged.
         const step=name==="jarvis-activity"?toolStepEvent(data):null;
         if(step)emit({type:"tool_step",...step});
-        const item=name==="jarvis-activity"?workItemEvent(data):null;
-        if(item)emit({type:"work_item",...item});
         if(name==="workspace-ready"){
           if(!uuid.test(data?.sessionId))throw Error("Invalid workspace connection.");
           invalidate(c);

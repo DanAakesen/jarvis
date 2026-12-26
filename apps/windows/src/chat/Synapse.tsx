@@ -52,7 +52,7 @@ type Row = { key: SourceKey; name: string; status: string; on: boolean; running:
 export function SynapseSources({ chat, steps, drawer }: { chat: PreviewChat; steps: readonly Step[]; drawer?: boolean }) {
   const { feed, sent } = useVisualFeed();
   const { state } = chat;
-  const used = sourceUse(steps, chat.items);
+  const used = sourceUse(steps);
   const picture = feed?.kind === "camera" ? "camera" : feed ? "screen" : null;
   const flags = { inCall: state.voice, liveCall: !!state.liveCall, shared: sent === "Shared live with Jarvis" };
   const rows: Row[] = SOURCES.map(({ key, name }) => {
