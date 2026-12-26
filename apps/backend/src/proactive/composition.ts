@@ -33,7 +33,7 @@ import type { OutreachStore } from './events/outreach-store.js';
 import type { EventQueueStore } from './events/event-queue.js';
 import type { ProactiveEventSink } from './events/types.js';
 import type { BrainControl } from '../pi/brain/control.js';
-import type { FindingsStoredContext } from './types.js';
+import type { FindingsStoredContext, InboxReviewResult } from './types.js';
 import { PI_WAKE_PREFLIGHT_DKK } from '../pi/pricing.js';
 import { createProactiveAlertHook } from './alerts.js';
 import { compareAndWriteXDailyPostCap, publishSettingsChanged, readSettings } from '../core/settings.js';
@@ -85,8 +85,8 @@ export interface ProactiveCompositionOptions extends ContextDependencies {
   eventsEnabled?: boolean;
   rankingContext?: EventPathOptions['rankingContext'];
   /** The PI brain as the reader of the event queue, built once the queue exists. Cannot be combined with `eventsEnabled`. */
-  brain?: (queue: EventQueueStore, afterScheduledWake?: (context: FindingsStoredContext) => Promise<void>) => EventConsumer;
-  reviewInbox?: (context: FindingsStoredContext) => Promise<void>;
+  brain?: (queue: EventQueueStore, afterScheduledWake?: (context: FindingsStoredContext) => Promise<InboxReviewResult | void>) => EventConsumer;
+  reviewInbox?: (context: FindingsStoredContext) => Promise<InboxReviewResult | void>;
   /** Writes a card to the Now feed; the low tier needs it. */
   nowCardFeed?: { record(alert: ActivityAlert): Promise<boolean> };
   /** Hands producers outside this module (webhook, alerts) the queue's entrance. */
@@ -140,8 +140,9 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     : undefined;
   const { brain, reviewInbox } = options;
   const afterScheduledWake = reviewInbox && (async (context: FindingsStoredContext) => {
-    await reviewInbox(context);
+    const result = await reviewInbox(context);
     if (context.findings.length) await alertHook?.(context);
+    return result;
   });
   const events = createEventPath({
     rankingContext: options.rankingContext,

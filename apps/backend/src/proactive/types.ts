@@ -152,6 +152,8 @@ export interface ProactiveSource {
   read(context: SourceContext): Promise<SourceResult>;
 }
 
+export type InboxReviewResult = 'done' | 'empty' | 'deferred' | 'uncertain';
+
 /** Evidence shared by Inbox review and alert delivery for a claimed PI review slot. */
 export interface FindingsStoredContext {
   runId: string;

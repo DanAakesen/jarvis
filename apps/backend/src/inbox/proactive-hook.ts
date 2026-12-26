@@ -2,7 +2,7 @@ import type { FoundryModelUsage } from '../core/usage.js';
 import {
   budgetState, canRunWithinBudget, effectiveProactiveBudget, estimateUsageCost,
 } from '../proactive/budget.js';
-import type { FindingsStoredContext } from '../proactive/types.js';
+import type { FindingsStoredContext, InboxReviewResult } from '../proactive/types.js';
 import type { ProactiveStore } from '../proactive/store.js';
 import { dayKey, monthKey } from '../proactive/time.js';
 import { highestFoundryTokenCosts } from '../core/usage-pricing.js';
@@ -98,13 +98,13 @@ export function createInboxNudgeHook(options: {
   let spentToday = 0;
   const log = options.log ?? (() => {});
 
-  return async function onFindingsStored(context: FindingsStoredContext): Promise<void> {
+  return async function onFindingsStored(context: FindingsStoredContext): Promise<InboxReviewResult> {
     const at = options.now();
     const signal = context.signal;
     const settings = await options.store.settings.read();
     if (settings.paused || !settings.sources.notes) {
       log({ outcome: 'disabled' });
-      return;
+      return 'deferred';
     }
     const today = dayKey(at);
     if (today !== spendDay) { spendDay = today; spentToday = 0; }
@@ -159,22 +159,25 @@ export function createInboxNudgeHook(options: {
       outcome?.status === 'done' || outcome?.reason === 'nothing_to_review';
 
     const slot = await stage('review', () => options.pass(context).run(signal, 'slot'));
-    if (!slot.ok) return;
+    if (slot.value?.status === 'uncertain') return 'uncertain';
+    if (!slot.ok || !finished(slot.value)) return 'deferred';
+    const result = slot.value?.status === 'done' ? 'done' : 'empty';
     const nudgedThisRun = slot.value?.status === 'done' && slot.value.nudged !== null;
-    if (budgetState(effectiveProactiveBudget(settings.monthlyBudgetDkk), spentMonth) !== 'ok' || !options.ops) return;
+    if (budgetState(effectiveProactiveBudget(settings.monthlyBudgetDkk), spentMonth) !== 'ok' || !options.ops) return result;
 
     const { hour, sunday } = copenhagenHourAndWeekday(at);
     if (options.audit && hour >= 18 && await options.ops.getState(AUDIT_DAY_KEY, signal).catch(() => today) !== today) {
       const audit = await stage('audit', () => options.audit!.run(signal));
-      if (!audit.ok) return;
+      if (!audit.ok) return result;
       if (finished(audit.value)) await options.ops.setState(AUDIT_DAY_KEY, today, signal).catch(() => undefined);
     }
-    if (budgetState(effectiveProactiveBudget(settings.monthlyBudgetDkk), spentMonth) !== 'ok') return;
+    if (budgetState(effectiveProactiveBudget(settings.monthlyBudgetDkk), spentMonth) !== 'ok') return result;
     if (sunday && await options.ops.getState(WEEKLY_WEEK_KEY, signal).catch(() => today) !== today) {
       // One nudge per run: if the slot review already reached Dan, the weekly review only tidies and learns.
       const weekly = await stage('weekly', () => options.pass(context).run(signal, 'weekly', { nudge: !nudgedThisRun }));
-      if (!weekly.ok) return;
+      if (!weekly.ok) return result;
       if (finished(weekly.value)) await options.ops.setState(WEEKLY_WEEK_KEY, today, signal).catch(() => undefined);
     }
+    return result;
   };
 }

@@ -387,8 +387,9 @@ export function createBrainComms(options: BrainCommsOptions) {
   }
   return {
     ...(options.conversations.takeInboxReview && options.conversations.finishInboxReview ? {
-      takeReview: (runId?: string) => options.conversations.takeInboxReview!(options.ownerObjectId, runId),
-      finishReview: (runId: string) => options.conversations.finishInboxReview!(options.ownerObjectId, runId),
+      takeReview: (token: string, runId?: string) => options.conversations.takeInboxReview!(options.ownerObjectId, token, runId),
+      finishReview: (token: string, runId: string, deferred = false) =>
+        options.conversations.finishInboxReview!(options.ownerObjectId, token, runId, deferred),
     } : {}),
     send(input: BrainCommsSend, run: PiBrainRun, signal: AbortSignal): Promise<BrainCommsSent> {
       const turn = admission.then(() => admit(input, run, signal), () => admit(input, run, signal));

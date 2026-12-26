@@ -2678,7 +2678,7 @@ try {
     } : {}),
     ...(piSituationService ? { situation: piSituationService } : {}),
     ...(brainControl ? { background: brainControl } : {}),
-    ...(inboxNudgeHook ? { reviewInbox: piBrain.judgmentWork(inboxNudgeHook, undefined) } : {}),
+    ...(inboxNudgeHook ? { reviewInbox: piBrain.judgmentWork(inboxNudgeHook, 'deferred') } : {}),
     healthEnabled: config.healthEnabled === true,
     ...(nativeProactive ? { hasNativeRecipients: nativeProactive.hasRecipients } : {}),
     ...(memoryStore ? { memoryStore } : {}),

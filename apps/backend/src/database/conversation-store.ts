@@ -660,20 +660,29 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       return row ? messageFromRow(row) : null;
     },
 
-    async takeInboxReview(owner, runId) {
-      const request = pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.Char(36), runId ?? null);
+    async takeInboxReview(owner, token, runId) {
+      const request = pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.Char(36), runId ?? null)
+        .input('token', sql.UniqueIdentifier, token);
+      // A retry after a lost reply must find the same review before considering another pending row.
       const result = await request.query<{ runId: string; trigger: 'scheduled' | 'catchup' }>(fencedPiStatement(request, `
-        ;WITH pending AS (SELECT TOP (1) * FROM dbo.pi_message WITH (UPDLOCK, ROWLOCK)
+        ;WITH pending AS (SELECT TOP (1) * FROM dbo.pi_message WITH (UPDLOCK, HOLDLOCK)
           WHERE owner_object_id = @owner AND inbox_review IN ('scheduled', 'catchup')
-            AND (@run IS NULL OR run_id = @run) ORDER BY id)
-        UPDATE pending SET inbox_review = 'started'
-        OUTPUT RTRIM(inserted.run_id) AS runId, deleted.inbox_review AS [trigger];`, owner));
+            AND (inbox_review_claim IS NULL OR inbox_review_claim = @token)
+            AND ISNULL(inbox_review_deferrals, 0) < 3
+            AND (@run IS NULL OR run_id = @run)
+          ORDER BY CASE WHEN inbox_review_claim = @token THEN 0 ELSE 1 END, ISNULL(inbox_review_deferrals, 0), id)
+        UPDATE pending SET inbox_review_claim = @token
+        OUTPUT RTRIM(inserted.run_id) AS runId, inserted.inbox_review AS [trigger];`, owner));
       return result.recordset[0];
     },
-    async finishInboxReview(owner, runId) {
-      const request = pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.Char(36), runId);
-      await request.query(fencedPiStatement(request, `UPDATE dbo.pi_message SET inbox_review = NULL
-        WHERE owner_object_id = @owner AND run_id = @run AND inbox_review = 'started';`, owner));
+    async finishInboxReview(owner, token, runId, deferred = false) {
+      const request = pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.Char(36), runId)
+        .input('token', sql.UniqueIdentifier, token);
+      request.input('deferred', sql.Bit, deferred);
+      await request.query(fencedPiStatement(request, `UPDATE dbo.pi_message SET inbox_review_claim = NULL,
+          inbox_review = CASE WHEN @deferred = 1 THEN inbox_review END,
+          inbox_review_deferrals = CASE WHEN @deferred = 1 THEN ISNULL(inbox_review_deferrals, 0) + 1 END
+        WHERE owner_object_id = @owner AND run_id = @run AND inbox_review_claim = @token;`, owner));
     },
     async addProactiveMessage(input): Promise<AddProactiveMessageResult> {
       input.signal?.throwIfAborted();

@@ -30,7 +30,7 @@ import {
 } from '../../proactive/time.js';
 import type { ProactiveSchedule } from '../../proactive/types.js';
 import {
-  RELEASED_RUN_REASON, RUN_LEASE_MS, sourceIds, type FindingsStoredContext, type RunClaim, type ScheduledRunResult,
+  RELEASED_RUN_REASON, RUN_LEASE_MS, sourceIds, type FindingsStoredContext, type InboxReviewResult, type RunClaim, type ScheduledRunResult,
   type SourceId,
 } from '../../proactive/types.js';
 import { effectiveDailyXWatchChecksLimit, proactiveSettingsRevision } from '../../proactive/preferences.js';
@@ -314,7 +314,7 @@ export interface BrainOptions {
     /** After a wake: what it cost, and what woke it, so each watch looked at can be given its share. */
     afterRun(input: { runId: string; costDkk: number; events: number; run: PiBrainRun; due: readonly string[] }, signal: AbortSignal): Promise<void>;
   } | undefined;
-  readonly afterScheduledWake?: ((context: FindingsStoredContext) => Promise<void>) | undefined;
+  readonly afterScheduledWake?: ((context: FindingsStoredContext) => Promise<InboxReviewResult | void>) | undefined;
   readonly slots?: PiBackgroundSlotService | undefined;
   /** Scores, closes, folds and orders the waiting events before a wake claims them. Without it the queue's own order applies. */
   readonly priority?: Pick<PriorityService, 'screen'> | undefined;
@@ -1637,18 +1637,34 @@ export function createBrain(options: BrainOptions) {
   async function reviewInbox(signal: AbortSignal, claim?: SweepClaim, storedGreeting = false) {
     if (signal.aborted || !options.afterScheduledWake) return;
     const durable = (!claim || storedGreeting) && !!options.comms.takeReview;
+    const token = randomUUID();
+    const take = async () => {
+      for (let attempt = 1; ; attempt += 1) {
+        signal.throwIfAborted();
+        try { return await options.comms.takeReview!(token, claim?.run.id); }
+        catch (error) {
+          if (attempt > RECHECKS || signal.aborted) throw error;
+          await pause(attempt);
+        }
+      }
+    };
     try {
-      const pending = durable ? await options.comms.takeReview!(claim?.run.id)
-        : claim && { runId: claim.run.id, trigger: claim.run.trigger };
-      if (!pending) { reviewDueAt = Infinity; return; }
+      const pending = durable ? await take() : claim && { runId: claim.run.id, trigger: claim.run.trigger };
+      // Only a scan of all pending reviews can clear the startup scan.
+      if (!pending) { if (!claim) reviewDueAt = Infinity; return; }
       signal.throwIfAborted();
-      await options.afterScheduledWake({ ...pending, now: now(), signal, facts: [], sources: [], findings: [] });
-      if (durable) await options.comms.finishReview!(pending.runId);
-      reviewDueAt = claim ? Infinity : now().getTime();
+      const result = await options.afterScheduledWake({ ...pending, now: now(), signal, facts: [], sources: [], findings: [] });
+      if (result === 'uncertain') throw new Error('Inbox outcome unknown');
+      if (durable) {
+        const deferred = result === 'deferred';
+        await options.comms.finishReview!(token, pending.runId, deferred);
+        const next = now().getTime() + (deferred ? RETRY_MS : 0);
+        reviewDueAt = claim ? Math.min(reviewDueAt, next) : next;
+      }
     } catch {
-      // A failure before claim leaves a pending review. After claim the result is
-      // uncertain, retained as started for reconciliation, never blindly repeated.
-      reviewDueAt = now().getTime() + RETRY_MS;
+      // Never replay a callback that may have started. Route status exposes its outstanding claim.
+      const retryAt = now().getTime() + RETRY_MS;
+      reviewDueAt = claim ? Math.min(reviewDueAt, retryAt) : retryAt;
       log('warn', { reason: 'inbox_review_failed' });
     }
   }
@@ -1859,7 +1875,7 @@ export function createBrain(options: BrainOptions) {
         );
         const morningEvidence = [...activationEvidence(cited), ...citedWatchEvidence];
         const reviewAfter = options.afterScheduledWake && claim.run.trigger !== 'manual' ? claim.run.trigger : undefined;
-        if (reviewAfter) reviewDueAt = now().getTime() + RETRY_MS;
+        if (reviewAfter) reviewDueAt = Math.min(reviewDueAt, now().getTime() + RETRY_MS);
         const baseMessage = { ...message, ...(reviewAfter ? { reviewAfter } : {}), text: baseText, ...(morningEvidence.length ? { evidence: morningEvidence } : {}) };
         const told = actions.length ? `${baseText}\n\n${actionReceiptText(actions)}` : '';
         const withActions = told && Array.from(told).length <= MAX_BRAIN_MESSAGE_CHARACTERS

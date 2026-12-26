@@ -1409,6 +1409,7 @@ describe('real SQL Server migration contract', () => {
       await pool.request().batch(situationSchema);
       await pool.request().batch(integritySchema);
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0165_pi_inbox_review.sql', import.meta.url), 'utf8'));
+      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0167_pi_inbox_review_claim.sql', import.meta.url), 'utf8'));
       await pool.request().batch(outboxSchema);
       await pool.request().batch(reviewSchema);
       await pool.request().batch(generationSchema);
@@ -2867,6 +2868,7 @@ describe('real SQL Server migration contract', () => {
         await rollback('0100', generationDown);
         await rollback('0099', reviewDown);
         await rollback('0098', outboxDown);
+        await pool.request().batch(await readFile(new URL('../../../../db/migrations/down/0167_pi_inbox_review_claim.sql', import.meta.url), 'utf8'));
         await pool.request().batch(await readFile(new URL('../../../../db/migrations/down/0165_pi_inbox_review.sql', import.meta.url), 'utf8'));
         await rollback('0097', integrityDown);
         await rollback('0090', situationDown);

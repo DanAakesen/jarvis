@@ -376,6 +376,20 @@ describe('inbox nudge hook', () => {
     expect((spend[0] as { estimatedDkk: number }).estimatedDkk).toBeGreaterThan(0);
   });
 
+  it.each([
+    [{ status: 'skipped', reason: 'nothing_to_review' }, 'empty'],
+    [{ status: 'skipped', reason: 'model_unavailable' }, 'deferred'],
+    [{ status: 'skipped', reason: 'invalid_model_output' }, 'deferred'],
+    [{ status: 'skipped', reason: 'inbox_unavailable' }, 'deferred'],
+    [{ status: 'uncertain' }, 'uncertain'],
+    [{ status: 'done', nudged: null, rewrites: 0 }, 'done'],
+  ] as const)('reports the review outcome for %o', async (value, expected) => {
+    const { store, context } = proactive();
+    const hook = createInboxNudgeHook({ pass: () => ({ run: async () => value }) as never,
+      store: store as never, takeUsage: () => [], now: () => now });
+    await expect(hook(context)).resolves.toBe(expected);
+  });
+
   it('counts a judgment another model answered at the highest verified rate', async () => {
     const { store, spend, context } = proactive();
     const usage: FoundryModelUsage[] = [];

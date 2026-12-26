@@ -4276,6 +4276,81 @@ describe('a 07:00 check-in whose claim or delivery cannot be confirmed for a mom
     return { t, receipts, reviewed, look, delivered };
   }
 
+  it('reuses the exact review claim when its acknowledgement is lost before the callback', async () => {
+    const { t, look, delivered, reviewed } = morning(false);
+    const take = t.comms.takeReview!;
+    const calls = vi.spyOn(t.comms, 'takeReview').mockImplementationOnce(async (...args) => {
+      await take(...args);
+      throw new Error('Review claim reply lost');
+    });
+    await look();
+    await delivered();
+    expect(calls.mock.calls[0]).toEqual(calls.mock.calls[1]);
+    await t.brain.start();
+    await t.tick();
+    expect(reviewed).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps startup recovery due when an unrelated scheduled review runs first', async () => {
+    const first = morning(false);
+    vi.spyOn(first.t.comms, 'takeReview').mockRejectedValue(new Error('Offline before claiming'));
+    await first.look();
+    expect(first.reviewed).not.toHaveBeenCalled();
+    const previous = first.t.gateway.wakes[0]!.runId;
+    const second = morning(false, { start: '2026-11-16T17:00:00Z', proactive: first.t.proactive,
+      conversations: first.t.conversations, queue: first.t.queue, receipts: first.receipts });
+    const { t, reviewed } = second;
+    await t.ready;
+    await t.brain.start();
+    const evening = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now() });
+    await t.brain.runScheduled(evening!, signal());
+    expect(reviewed).toHaveBeenCalledTimes(1);
+    await t.tick();
+    await t.tick();
+    expect(reviewed).toHaveBeenCalledTimes(2);
+    expect(reviewed).toHaveBeenLastCalledWith(expect.objectContaining({ runId: previous }));
+    expect(sentToDan(t)).toHaveLength(1);
+    expect(t.gateway.wakes).toHaveLength(1);
+  });
+
+  it.each(['done', 'empty', 'deferred', 'uncertain'] as const)('bounds review retries across restarts (%s)', async result => {
+    const review = vi.fn(async () => result);
+    const first = morning(false, { afterScheduledWake: review });
+    await first.look();
+    for (let i = 1; i <= 5; i++) {
+      const next = morning(false, { start: new Date(Date.parse(START) + i * 300000).toISOString(),
+        afterScheduledWake: review, proactive: first.t.proactive, conversations: first.t.conversations, queue: first.t.queue });
+      await next.t.ready;
+      await next.t.brain.start();
+      await next.t.tick();
+      expect(next.t.gateway.wakes).toHaveLength(0);
+    }
+    expect(review).toHaveBeenCalledTimes(result === 'deferred' ? 3 : 1);
+    expect(sentToDan(first.t)).toHaveLength(1);
+  });
+
+  it('recovers only the review when a held judgment becomes available', async () => {
+    const review = vi.fn(async (): Promise<'done' | 'deferred'> => 'done').mockResolvedValueOnce('deferred');
+    const { t, look } = morning(false, { afterScheduledWake: review });
+    await look();
+    t.advance(300000);
+    await t.tick();
+    await t.tick();
+    expect(review).toHaveBeenCalledTimes(2);
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(sentToDan(t)).toHaveLength(1);
+  });
+
+  it('never retries a review after the callback may have made a change', async () => {
+    const { t, reviewed, look } = morning(false);
+    reviewed.mockRejectedValueOnce(new Error('Outcome unknown'));
+    await look();
+    await t.brain.start();
+    await t.tick();
+    expect(reviewed).toHaveBeenCalledTimes(1);
+    expect(sentToDan(t)).toHaveLength(1);
+  });
+
   it('transfers the final unused turn and fences late release while the next worker is in the gateway', async () => {
     const { t } = morning(false);
     await t.ready;

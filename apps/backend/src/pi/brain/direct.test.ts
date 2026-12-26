@@ -492,7 +492,7 @@ describe('the whole dormant path, from a queued change to Dan', () => {
         timeZone: 'Europe/Copenhagen', decisionLog: createDecisionLog({ area: createPiArea({ vault }) }),
         logger: { info: logLine, warn: logLine }, route: composed!.route,
         ...(options.reflect ? { runReflection: composed!.judgmentWork(options.reflect, 'deferred') } : {}),
-        ...(options.reviewInbox ? { afterScheduledWake: composed!.judgmentWork(options.reviewInbox, undefined) } : {}),
+        ...(options.reviewInbox ? { afterScheduledWake: composed!.judgmentWork(options.reviewInbox, 'deferred') } : {}),
         priority: createPriorityService({
           queue, policies: t.proactive.priorities, spend: t.proactive.spend, scorer: { worstCaseDkk: () => 0, score: legacyScore },
           pi: composed!.priority,

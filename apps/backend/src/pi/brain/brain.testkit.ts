@@ -264,7 +264,9 @@ export function memoryConversations(options: {
   } as unknown as Pick<ConversationStore, 'getHistory' | 'getSession' | 'createSession' | 'addMessage'> & {
     addProactiveMessage: NonNullable<ConversationStore['addProactiveMessage']>;
   };
-  const reviews = new Map<string, 'scheduled' | 'catchup' | 'started'>();
+  const reviews = new Map<string, 'scheduled' | 'catchup'>();
+  const reviewClaims = new Map<string, string>();
+  const deferrals = new Map<string, number>();
   const atomic = async (input: Parameters<NonNullable<ConversationStore['addProactiveMessage']>>[0]) => {
     const key = `${input.ownerObjectId.toLowerCase()}:${input.runId}:${input.textHash}`;
     const cover = (messageId: string) => {
@@ -365,15 +367,22 @@ export function memoryConversations(options: {
     ).length;
   Object.assign(store, {
     addProactiveMessage: atomic, countProactiveMessagesSince,
-    async takeInboxReview(_owner: string, runId?: string) {
-      for (const [id, trigger] of reviews) {
-        if (trigger === 'started' || (runId && id !== runId)) continue;
-        reviews.set(id, 'started');
+    async takeInboxReview(_owner: string, token: string, runId?: string) {
+      const existing = [...reviewClaims].find(([, claimed]) => claimed === token);
+      if (existing) return { runId: existing[0], trigger: reviews.get(existing[0])! };
+      for (const [id, trigger] of [...reviews].sort(([a], [b]) => (deferrals.get(a) ?? 0) - (deferrals.get(b) ?? 0))) {
+        if ((deferrals.get(id) ?? 0) >= 3 || reviewClaims.has(id) || (runId && id !== runId)) continue;
+        reviewClaims.set(id, token);
         return { runId: id, trigger };
       }
       return undefined;
     },
-    async finishInboxReview(_owner: string, runId: string) { reviews.delete(runId); },
+    async finishInboxReview(_owner: string, token: string, runId: string, deferred = false) {
+      if (reviewClaims.get(runId) !== token) return;
+      if (deferred) deferrals.set(runId, (deferrals.get(runId) ?? 0) + 1);
+      else reviews.delete(runId);
+      reviewClaims.delete(runId);
+    },
   });
   return { store, messages, sessions, addMessageInputs, proactiveReceipts, outreach };
 }

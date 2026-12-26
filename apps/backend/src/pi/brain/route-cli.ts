@@ -39,7 +39,14 @@ async function main(args: string[]) {
       if (!route) throw new Error('Route unavailable');
       const model = parsePiBackgroundSelection(await settings.readInternal!(PI_BACKGROUND_MODEL_KEY));
       const { leased, pending } = await queue.recovery(at);
-      return { route, savedPI: model ?? null, leased, pending,
+      const reviews = await pool.request().input('owner', sql.UniqueIdentifier, owner)
+        .query<{ pending: number; started: number; held: number }>(`SELECT
+          COUNT(CASE WHEN inbox_review IN ('scheduled', 'catchup') AND inbox_review_claim IS NULL
+            AND ISNULL(inbox_review_deferrals, 0) < 3 THEN 1 END) AS pending,
+          COUNT(CASE WHEN inbox_review_deferrals >= 3 THEN 1 END) AS held,
+          COUNT(CASE WHEN inbox_review = 'started' OR inbox_review_claim IS NOT NULL THEN 1 END) AS started
+          FROM dbo.pi_message WHERE owner_object_id = @owner AND inbox_review IS NOT NULL;`);
+      return { route, savedPI: model ?? null, leased, pending, inboxReviews: reviews.recordset[0],
         workerBusy: await runs.workerBusy(at), runActive: !!await runs.running(at) };
     };
     if (command === 'status') { console.log(JSON.stringify(await status())); return; }

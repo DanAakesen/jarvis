@@ -165,8 +165,12 @@ export function composePiBrain(sources: PiBrainCompositionSources): PiBrainCompo
     judgmentWork: (run, held) => {
       judges = true;
       return async (...args) => {
-        const selected = await piDeployment();
-        return selected === null || (selected && await completionModel(selected)) ? run(...args) : held;
+        try {
+          const selected = await piDeployment();
+          if (selected !== null && (!selected || !await completionModel(selected))) return held;
+        } catch { return held; }
+        // Once entered, a thrown callback may already have applied a change.
+        return run(...args);
       };
     },
     canJudge: async (deployment, expected) => !expected && !judges ||
