@@ -73,6 +73,14 @@ export function createPiBackgroundSettings(input: {
   const canJudge = input.canJudge ?? (async () => true);
   const now = input.now ?? (() => new Date());
   let cached: PiBrainSelection | undefined;
+  // Reads finish in any order, so one that started before an already applied read must not change what PI runs.
+  let started = 0;
+  let applied = 0;
+  const apply = (order: number, selection: PiBrainSelection | undefined) => {
+    if (order < applied) return;
+    applied = order;
+    cached = selection;
+  };
 
   async function readRaw(key = PI_BACKGROUND_MODEL_KEY): Promise<string | undefined> {
     if (!settingsStore.readInternal) throw unavailable('PI settings are unavailable.');
@@ -95,14 +103,15 @@ export function createPiBackgroundSettings(input: {
   }
 
   async function load(fresh = false) {
+    const order = ++started;
     try {
       const raw = await readRaw();
       const options = await readOptions(fresh);
       const stored = parsePiBackgroundSelection(raw);
-      cached = resolve(stored, options);
+      apply(order, resolve(stored, options));
       return { raw, stored, options };
     } catch (error) {
-      cached = undefined;
+      apply(order, undefined);
       throw error;
     }
   }
