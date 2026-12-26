@@ -780,7 +780,7 @@ describe('typed input host', () => {
       r.host.receive(input(ID(1).toUpperCase(), 'fix that'));
       expect(r.receipts()).toEqual([accepted(ID(1), 'm-8'), accepted(ID(1), 'm-8'), accepted(ID(1).toUpperCase(), 'm-8')]);
       expect(r.saves).toHaveLength(1);
-      expect(r.asks).toHaveLength(1);
+      expect(r.asks).toEqual([]);
       expect(r.closes).toEqual([]);
     });
 
@@ -802,27 +802,29 @@ describe('typed input host', () => {
         expect(settled.receipts()).toEqual([accepted(ID(1), 'm-8'), rejected(ID(1), 'conflict')]);
         expect(settled.closes).toEqual([]);
         expect(settled.saves).toHaveLength(1);
-        expect(settled.asks).toHaveLength(1);
+        expect(settled.asks).toHaveLength('joins' in first ? 0 : 1);
       }
     });
 
-    it('stores the reply to a correction as an ordinary message that names the join, while the Jarvis turn is the same one a root press gets', async () => {
-      const r = joined();
+    it.each(['windows', 'iphone'] as const)('leaves a consumed %s correction on the named root without a second request or answer', async scope => {
+      const r = joined({}, scope);
       r.host.lifecycle(ready(1));
       r.host.receive(input(ID(1), 'the first'));
       r.host.receive(input(ID(2), 'no, the red one', { joins: '7' }));
-      r.saves[0]!.resolve('m-1');
-      r.saves[1]!.resolve('m-2');
+      r.saves[0]!.resolve('7');
+      r.saves[1]!.resolve('8');
       await settle();
+      expect(r.receipts()).toEqual([accepted(ID(1), '7'), accepted(ID(2), '8')]);
       expect(r.asks.map(ask => ask.request)).toEqual([
-        { clientMessageId: ID(1), messageId: 'm-1', text: 'the first', jarvisSessionId: 'js-1', epoch: 1, grantId: 'grant-1' },
-        { clientMessageId: ID(2), messageId: 'm-2', text: 'no, the red one', jarvisSessionId: 'js-1', epoch: 1, grantId: 'grant-1' },
+        { clientMessageId: ID(1), messageId: '7', text: 'the first', jarvisSessionId: 'js-1', epoch: 1, grantId: 'grant-1' },
       ]);
-      r.asks[0]!.resolve({ status: 'text', text: 'First.' });
-      r.asks[1]!.resolve({ status: 'text', text: 'Red.' });
+      r.asks[0]!.dispatch();
+      r.asks[0]!.resolve({ status: 'text', text: 'Red.' });
       await settle();
-      expect(r.stored.map(reply => [reply.messageId, 'joins' in reply ? reply.joins : 'none'])).toEqual([['m-1', 'none'], ['m-2', '7']]);
-      expect(r.spoken.map(entry => entry.text)).toEqual([liveTypedReplyAloud('the first', 'First.'), liveTypedReplyAloud('no, the red one', 'Red.')]);
+      expect(r.stored.map(reply => reply.messageId)).toEqual(['7']);
+      expect(r.spoken.map(entry => entry.text)).toEqual([liveTypedReplyAloud('the first', 'Red.')]);
+      r.host.closeSocket();
+      expect(r.undispatched).toEqual([]);
     });
 
     describe('refused by the store', () => {
@@ -1063,7 +1065,7 @@ describe('typed input host', () => {
       expect(r.undispatched).toHaveLength(1);
     });
 
-    it('names a correction on its own message, with the root it joined, and never the root', async () => {
+    it('never marks a correction undispatched when the consumer took it before the socket closed but resolved later', async () => {
       const r = rig({ options: { acceptsJoins: true } });
       r.host.lifecycle(ready(1));
       late(r, 1);
@@ -1071,7 +1073,8 @@ describe('typed input host', () => {
       r.host.closeSocket();
       r.saves[1]!.resolve('m-8');
       await settle();
-      expect(r.undispatched).toEqual([{ clientMessageId: ID(2), messageId: 'm-8', joins: '7', jarvisSessionId: 'js-1', epoch: 1, grantId: 'grant-1' }]);
+      expect(r.undispatched).toEqual([]);
+      expect(r.asks).toEqual([]);
     });
 
     it('is named once even when two client ids resolve to the same new message', async () => {

@@ -3,10 +3,21 @@ import type { ProactiveItemsStore } from './store.js';
 import type { Item } from './types.js';
 import type { PiProactiveMessageContext, PiStore } from '../pi/store.js';
 
-export interface ConversationSelection {
+export type MessageTarget = { messageId: string; sessionId?: string; outreachId?: string };
+export type SelectedDelivery = PiProactiveMessageContext & {
+  readonly actions?: readonly { receiptId: string; sourceEventId?: string; ref?: string; threadId?: string; eventId?: string }[];
+};
+type FindingSelection = {
+  readonly snapshot?: string;
   readonly itemId: string;
   readonly selectedAt: Date;
-}
+};
+export type ConversationSelection = FindingSelection | {
+  readonly messageId: string;
+  readonly sessionId: string;
+  readonly material: string;
+  readonly selectedAt: Date;
+};
 export interface OpenedFindingSnapshot {
   readonly itemId: string;
   readonly selectedAt: Date;
@@ -14,10 +25,12 @@ export interface OpenedFindingSnapshot {
   readonly material?: string | undefined;
 }
 export interface ConversationSelectionStore {
+  message?(target: MessageTarget): Promise<SelectedDelivery | undefined>;
   read(): Promise<ConversationSelection | undefined>;
-  select(selection: ConversationSelection): Promise<boolean>;
+  select(selection: ConversationSelection, findingSnapshot?: string): Promise<boolean>;
 }
 export interface ProactiveConversationContext {
+  selectMessage?(owner: string, target: MessageTarget): Promise<{ sessionId: string; messageId: string } | undefined>;
   select(owner: string, itemId: string): Promise<boolean>;
   read(owner: string): Promise<string | undefined>;
   openedFinding?(owner: string): Promise<OpenedFindingSnapshot | undefined>;
@@ -31,13 +44,14 @@ export function findingMaterial(item: Pick<Item, 'title' | 'body' | 'dueAt' | 'u
   return createHash('sha256').update(JSON.stringify([item.title, item.body, item.dueAt, item.urgency])).digest('hex');
 }
 
-function serializeOutgoingMessage(delivery: PiProactiveMessageContext) {
+function serializeOutgoingMessage(delivery: SelectedDelivery) {
   return {
     runId: delivery.runId,
     sessionId: delivery.sessionId,
     messageId: delivery.messageId,
     text: delivery.text,
     evidence: delivery.evidence,
+    ...(delivery.actions?.length ? { actions: delivery.actions } : {}),
     pendingFollowUpIds: delivery.followUpIds,
     sentAt: delivery.at.toISOString(),
   };
@@ -58,17 +72,46 @@ export function createProactiveConversationContext(
   const listeners = new Set<() => Promise<void>>();
   const owned = (owner: string) => owner.toLowerCase() === ownerObjectId.toLowerCase();
   let lastOpened: OpenedFindingSnapshot | undefined;
-  const sameSelection = (snapshot: OpenedFindingSnapshot | undefined, selection: ConversationSelection): snapshot is OpenedFindingSnapshot =>
+  let opening = 0;
+  // This digest protects conversation display across replicas. It is not
+  // an in-process feedback grant and never replaces open-time authorization.
+  // A re-check that only refreshes when the same evidence was read is not a change.
+  const snapshot = (item: Item) => createHash('sha256')
+    .update(JSON.stringify([findingMaterial(item),
+      item.evidence.map(entry => ({ ...entry, observedAt: undefined, verifiedAt: undefined }))])).digest('hex');
+  const exact = async (target: MessageTarget) => {
+    const delivery = await selections.message?.(target);
+    if (!delivery?.text || !owned(delivery.ownerObjectId) || delivery.messageId !== target.messageId ||
+        (target.sessionId && delivery.sessionId !== target.sessionId)) return;
+    const outgoing = serializeOutgoingMessage(delivery);
+    const payload = JSON.stringify({ outgoingProactiveMessage: outgoing });
+    if (payload.length > 32_000) return;
+    return { delivery, material: createHash('sha256').update(payload).digest('hex') };
+  };
+  const sameSelection = (snapshot: OpenedFindingSnapshot | undefined, selection: FindingSelection): snapshot is OpenedFindingSnapshot =>
     snapshot !== undefined &&
     snapshot.itemId.toLowerCase() === selection.itemId.toLowerCase() &&
     snapshot.selectedAt.getTime() === selection.selectedAt.getTime();
   return {
+    async selectMessage(owner, target) {
+      if (!owned(owner)) return;
+      const request = ++opening;
+      const selectedAt = now();
+      const found = await exact(target);
+      if (!found || request !== opening) return;
+      const { sessionId, messageId } = found.delivery;
+      if (!await selections.select({ sessionId, messageId, material: found.material, selectedAt }) || request !== opening) return;
+      lastOpened = undefined;
+      await Promise.all([...listeners].map(listener => listener()));
+      return { sessionId, messageId };
+    },
     async select(owner, itemId) {
       if (!owned(owner) || !uuid.test(itemId)) return false;
-      const item = await items.get(itemId, true);
-      if (!item || item.kind !== 'finding') return false;
+      const request = ++opening;
       const selectedAt = now();
-      if (!await selections.select({ itemId: item.id, selectedAt })) return false;
+      const item = await items.get(itemId, true);
+      if (!item || item.kind !== 'finding' || request !== opening) return false;
+      if (!await selections.select({ itemId: item.id, selectedAt }, snapshot(item)) || request !== opening) return false;
       lastOpened = { itemId: item.id, selectedAt, material: findingMaterial(item) };
       // Refresh an already-running voice session without creating a response or history row.
       await Promise.all([...listeners].map(listener => listener()));
@@ -87,48 +130,81 @@ export function createProactiveConversationContext(
         const latest = await deliveries.latestProactiveMessage(owner, since, signal);
         return latest ? [latest] : [];
       };
-      const [selection, recentDeliveries] = await Promise.all([
-        selections.read().catch(() => undefined),
-        readDeliveries().catch(() => [] as readonly PiProactiveMessageContext[]),
-      ]);
+      // An explicit selection supersedes recency. A missing or changed selection must
+      // never silently substitute another message for the one that was opened.
+      const selection = await selections.read().catch(() => null);
+      if (selection === null) return JSON.stringify({ proactiveSelection: { status: 'unavailable' } });
+      const age = selection ? at.getTime() - selection.selectedAt.getTime() : Infinity;
+      const active = selection && age >= 0 && age < lifetimeMs ? selection : undefined;
+      const listed = readDeliveries().catch(() => [] as readonly PiProactiveMessageContext[]);
+      let selected: SelectedDelivery | undefined;
       let opened: Record<string, unknown> | undefined;
-      if (selection) {
-        const age = at.getTime() - selection.selectedAt.getTime();
-        if (Number.isFinite(age) && age >= 0 && age < lifetimeMs) {
-          const item = await items.get(selection.itemId).catch(() => undefined);
-          if (item?.kind === 'finding') {
-            opened = {
-              id: item.id, title: item.title, body: item.body, category: item.category,
-              urgency: item.urgency, dueAt: item.dueAt, state: item.state,
-              createdAt: item.createdAt, openedAt: selection.selectedAt.toISOString(),
-              evidence: item.evidence, feedback: item.feedback, todoAdded: item.todoAdded,
-            };
-          }
+      let unavailable: Record<string, unknown> | undefined;
+      if (active && 'messageId' in active) {
+        const match = await exact(active).catch(() => undefined);
+        if (match && match.material === active.material) selected = match.delivery;
+        else unavailable = { openedProactiveMessage: { messageId: active.messageId, status: 'changed_or_unavailable' } };
+      } else if (active) {
+        const item = await items.get(active.itemId).catch(() => undefined);
+        if (item?.kind === 'finding' && (!active.snapshot || active.snapshot === snapshot(item)) && (!sameSelection(lastOpened, active) ||
+            lastOpened.material === findingMaterial(item))) {
+          opened = {
+            id: item.id, title: item.title, body: item.body, category: item.category,
+            urgency: item.urgency, dueAt: item.dueAt, state: item.state,
+            createdAt: item.createdAt, openedAt: active.selectedAt.toISOString(),
+            evidence: item.evidence, feedback: item.feedback, todoAdded: item.todoAdded,
+          };
+        } else {
+          unavailable = { openedFinding: { id: active.itemId, status: 'changed_or_unavailable' } };
         }
       }
-      const validDeliveries = recentDeliveries.filter((delivery) => {
+      const validDeliveries = (await listed).filter((delivery) => {
         if (!delivery.text || delivery.ownerObjectId.toLowerCase() !== owner.toLowerCase()) return false;
         const age = at.getTime() - delivery.at.getTime();
         return Number.isFinite(age) && age < lifetimeMs;
       });
-      const latestDelivery = validDeliveries[0];
-      const outgoing = latestDelivery ? serializeOutgoingMessage(latestDelivery) : undefined;
-      const earlierPendingDelivery = latestDelivery && !hasActionableTaskOrFollowUp(latestDelivery)
+      // The delivery list carries no action receipts; the validated lookup adds them and their source events.
+      const lookup = (delivery: PiProactiveMessageContext) =>
+        exact({ messageId: delivery.messageId, sessionId: delivery.sessionId }).catch(() => undefined);
+      // A selected message, or a finding that changed, is joined only by the newest delivery sent after that message
+      // (after the open when it cannot be read), so a newer action stays referable. It never replaces the selection.
+      const sentAfter = active && !opened && validDeliveries.find(delivery => delivery.at > (selected?.at ?? active.selectedAt) &&
+        !('messageId' in active && delivery.messageId === active.messageId) && delivery.textHash !== selected?.textHash);
+      let newer: Record<string, unknown> | undefined;
+      if (sentAfter) {
+        const match = await lookup(sentAfter);
+        newer = match ? serializeOutgoingMessage(match.delivery) : { messageId: sentAfter.messageId, status: 'unavailable' };
+      }
+      if (unavailable && !newer) return JSON.stringify(unavailable);
+      // Without a selection, and beside an opened finding, the latest delivery and an earlier open task stay in view,
+      // whether they were sent before or after the open.
+      const recent = !active || opened !== undefined;
+      const latestDelivery = recent ? validDeliveries[0] : selected;
+      const earlierPendingDelivery = recent && latestDelivery && !hasActionableTaskOrFollowUp(latestDelivery)
         ? validDeliveries.slice(1).find(hasActionableTaskOrFollowUp)
         : undefined;
-      let earlierPending = earlierPendingDelivery ? serializeOutgoingMessage(earlierPendingDelivery) : undefined;
-      if (!opened && !outgoing) return undefined;
-      let json = JSON.stringify({
+      const serialize = async (delivery: PiProactiveMessageContext) =>
+        serializeOutgoingMessage(opened ? (await lookup(delivery))?.delivery ?? delivery : delivery);
+      let outgoing = latestDelivery ? await serialize(latestDelivery) : undefined;
+      let earlierPending = earlierPendingDelivery ? await serialize(earlierPendingDelivery) : undefined;
+      if (!opened && !outgoing && !unavailable) return undefined;
+      const compose = (extra: Record<string, unknown>) => JSON.stringify({
+        ...unavailable,
         ...(opened ? { openedFinding: opened } : {}),
         ...(outgoing ? { outgoingProactiveMessage: outgoing } : {}),
-        ...(earlierPending ? { earlierPendingProactiveMessage: earlierPending } : {}),
+        ...extra,
       });
-      if (json.length > 32_000 && earlierPending) {
+      let json = compose({
+        ...(earlierPending ? { earlierPendingProactiveMessage: earlierPending } : {}),
+        ...(newer ? { newerProactiveMessage: newer } : {}),
+      });
+      if (json.length > 32_000 && (earlierPending || newer)) {
         earlierPending = undefined;
-        json = JSON.stringify({
-          ...(opened ? { openedFinding: opened } : {}),
-          ...(outgoing ? { outgoingProactiveMessage: outgoing } : {}),
-        });
+        json = compose({});
+      }
+      if (json.length > 32_000 && opened) {
+        outgoing = undefined;
+        json = compose({});
       }
       if (json.length > 32_000) throw new RangeError('Notification context exceeds its bound');
       return [
@@ -150,7 +226,7 @@ export function createProactiveConversationContext(
     async openedFinding(owner) {
       if (!owned(owner)) return undefined;
       const selection = await selections.read();
-      if (!selection) return undefined;
+      if (!selection || 'messageId' in selection) return undefined;
       const age = now().getTime() - selection.selectedAt.getTime();
       if (!Number.isFinite(age) || age < 0 || age >= lifetimeMs) return undefined;
       if (sameSelection(lastOpened, selection)) return lastOpened;

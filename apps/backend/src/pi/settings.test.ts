@@ -4,6 +4,11 @@ import { isPiBackgroundSettings, isPiSettings, isPiSettingsUpdate } from '@jarvi
 import type { ModelCatalogue } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
+import { setJarvisModelTool } from '../core/model-tools.js';
+import { getSettingsTool, updateSettingsTool } from '../core/settings-tools.js';
+import { createOwnerInteractionsFake, createSettingsFake } from './conformance/groups/core-stubs.testkit.js';
+import { createEventHub } from '../core/event-hub.js';
+import type { NowFeedUpdate } from '../core/now.js';
 import { coreModule } from '../core/index.js';
 import type { ModelCatalogueService } from '../core/model-catalog.js';
 import { piModelOptions } from '../core/model-catalog.js';
@@ -23,6 +28,7 @@ import {
   verifiedPiWakePreflightDkk,
 } from './pricing.js';
 import {
+  PiSettingsError,
   PI_SETTINGS_POLL_TIMEOUT_MS,
   PI_SETTINGS_TOTAL_TIMEOUT_MS,
   createPiSettingsService,
@@ -1457,6 +1463,150 @@ describe('PI keeps a model of its own apart from Chat', () => {
       app.inject({ method: 'PATCH', url, payload: { model, reasoningEffort, expectedVersion } });
     return { app, own: own!, get, patch };
   }
+
+  it('changes the serving assignment through both Chat tools without overwriting Advanced or background PI', async () => {
+    const settings = routedStore();
+    settings.switchTo('direct', 1);
+    const { app, get } = serve(settings);
+    app.decorate('ownerInteractions', createOwnerInteractionsFake(owner));
+    const request = { server: app, principal: { objectId: owner } } as unknown as import('fastify').FastifyRequest;
+    const signal = new AbortController().signal;
+    try {
+      const current = await get('/settings/pi');
+      expect(await setJarvisModelTool.execute({ model: 'gpt-6-luna' }, request, signal)).toMatchObject({
+        model: 'gpt-6-luna', reasoning: current.reasoningEffort,
+      });
+      const result = await updateSettingsTool.execute({ settings: { roles: { chat: { reasoningEffort: 'medium' } } } }, request, signal);
+      expect(result).toMatchObject({ settings: { jarvis: { model: 'gpt-6-luna', reasoning: 'medium' } } });
+      expect(await get('/settings/pi')).toMatchObject({ model: 'gpt-6-luna', reasoningEffort: 'medium' });
+      expect(await getSettingsTool.execute({ area: 'roles' }, request, signal)).toMatchObject({
+        settings: { roles: { chat: { model: 'gpt-6-luna', reasoningEffort: 'medium' } } },
+      });
+      expect((await get(background)).model).toBeNull();
+      expect(settings.values.size).toBe(0);
+      expect(await settings.store.read()).toEqual(new Map());
+    } finally { await app.close(); }
+  });
+
+  it('saves Chat reasoning and calendar alerts once without writing the legacy model', async () => {
+    const settings = routedStore();
+    Object.assign(settings.store, createSettingsFake());
+    const { app, get } = serve(settings);
+    const hub = createEventHub<NowFeedUpdate>();
+    app.decorate('nowEventHub', hub);
+    const publish = vi.spyOn(hub, 'publish');
+    const interactions = createOwnerInteractionsFake(owner);
+    app.decorate('ownerInteractions', interactions);
+    const request = { server: app, principal: { objectId: owner } } as unknown as import('fastify').FastifyRequest;
+    const run = vi.spyOn(interactions, 'runRequested');
+    const write = vi.spyOn(settings.store, 'write');
+    const update = vi.spyOn(app.piSettings!, 'update');
+    try {
+      const result = await updateSettingsTool.execute({ settings: { jarvis: { reasoning: 'medium' }, calendar: { eventAlerts: true } } },
+        request, new AbortController().signal);
+      expect(result).toMatchObject({ settings: {
+        jarvis: { reasoning: 'medium' }, roles: { chat: { reasoningEffort: 'medium' } }, calendar: { eventAlerts: true },
+      } });
+      expect(await get('/settings/pi')).toMatchObject({ reasoningEffort: 'medium' });
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(publish).toHaveBeenCalledWith({ type: 'settings_changed' });
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(write.mock.calls[0]?.[0]).toEqual({ calendar: { eventAlerts: true } });
+      expect(await settings.store.read()).toMatchObject({ 'calendar.event_alerts': 'true' });
+    } finally { await app.close(); }
+  });
+
+  it.each([
+    ['before commit', 'Different now: calendar.eventAlerts. Matches now: Chat model, Chat reasoning'],
+    ['lost receipt', 'Matches now: Chat model, Chat reasoning, calendar.eventAlerts'],
+    ['read unavailable', 'Unverified: calendar.eventAlerts. Matches now: Chat model, Chat reasoning'],
+  ])('reads back each field after a settings failure without replay (%s)', async (mode, expected) => {
+    const settings = routedStore();
+    const store = createSettingsFake();
+    Object.assign(settings.store, store);
+    const { app, get } = serve(settings);
+    app.decorate('ownerInteractions', createOwnerInteractionsFake(owner));
+    const request = { server: app, principal: { objectId: owner } } as unknown as import('fastify').FastifyRequest;
+    const update = vi.spyOn(app.piSettings!, 'update');
+    const write = vi.spyOn(settings.store, 'write').mockImplementationOnce(async patch => {
+      if (mode === 'lost receipt') await store.write(patch);
+      if (mode === 'read unavailable') vi.spyOn(settings.store, 'read').mockRejectedValueOnce(new Error('offline'));
+      throw new Error('private storage detail');
+    });
+    try {
+      const result = updateSettingsTool.execute({ settings: {
+        roles: { chat: { model: 'gpt-6-luna', reasoningEffort: 'medium' } }, calendar: { eventAlerts: true },
+      } }, request, new AbortController().signal);
+      await expect(result).rejects.toMatchObject({
+        outcomeUnknown: true,
+        message: expect.stringContaining(expected),
+      });
+      expect(await get('/settings/pi')).toMatchObject({ model: 'gpt-6-luna', reasoningEffort: 'medium' });
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(write).toHaveBeenCalledTimes(1);
+    } finally { await app.close(); }
+  });
+
+  it('refuses invalid mixed settings, stale versions and wakes, and never retries an unverified write', async () => {
+    const settings = routedStore();
+    const { app, get } = serve(settings);
+    app.decorate('ownerInteractions', createOwnerInteractionsFake(owner));
+    const request = { server: app, principal: { objectId: owner } } as unknown as import('fastify').FastifyRequest;
+    const signal = new AbortController().signal;
+    try {
+      const current = await get('/settings/pi');
+      const update = vi.spyOn(app.piSettings!, 'update');
+      await expect(updateSettingsTool.execute({ settings: { jarvis: { reasoning: 'medium' }, calendar: { eventAlerts: 'yes' } } },
+        request, signal)).rejects.toThrow();
+      await expect(updateSettingsTool.execute({ settings: { roles: { chat: { model: 'not-offered' } }, calendar: { eventAlerts: true } } },
+        request, signal)).rejects.toThrow('offered');
+      request.jarvisPi = 'wake';
+      await expect(setJarvisModelTool.execute({ reasoning: 'medium' }, request, signal)).rejects.toThrow('owner');
+      delete request.jarvisPi;
+      expect(update).not.toHaveBeenCalled();
+      update.mockRejectedValueOnce(new PiSettingsError(409, 'conflict', 'Serving assignment changed.'));
+      const write = vi.spyOn(settings.store, 'write');
+      await expect(updateSettingsTool.execute({ settings: { jarvis: { reasoning: 'medium' }, calendar: { eventAlerts: true } } },
+        request, signal)).rejects.toThrow('Serving assignment changed');
+      expect(write).not.toHaveBeenCalled();
+      update.mockResolvedValueOnce(current);
+      await expect(setJarvisModelTool.execute({ reasoning: 'medium' }, request, signal)).rejects.toMatchObject({ outcomeUnknown: true });
+      expect(update).toHaveBeenCalledTimes(2);
+      expect(await settings.store.read()).toEqual(new Map());
+    } finally { await app.close(); }
+  });
+
+  it.each([false, true])('keeps a verified new assignment when an earlier background read finishes late (failure %s)', async fail => {
+    const settings = routedStore();
+    settings.switchTo('direct', 1);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let started!: () => void;
+    const pending = new Promise<void>(resolve => { started = resolve; });
+    let delay = false;
+    const catalogue = makeCatalogueService(async () => {
+      if (delay) {
+        delay = false;
+        started();
+        await gate;
+        if (fail) throw new Error('Earlier read failed');
+      }
+      return armCatalogue();
+    });
+    const { app, get, own, patch } = serve(settings, undefined, catalogue);
+    try {
+      const first = (await patch(background, 'gpt-6-luna', 'low', (await get(background)).version)).json();
+      delay = true;
+      const previous = own.refresh();
+      await pending;
+      const next = await patch(background, 'gpt-6.1-terra', 'high', first.version);
+      release();
+      await previous;
+      expect(next.statusCode).toBe(200);
+      expect(own.selection()).toMatchObject({ model: 'gpt-6.1-terra', effort: 'high' });
+    } finally { release(); await app.close(); }
+  });
 
   it('offers PI no model of its own while the current route serves, and writes nothing', async () => {
     const settings = routedStore();

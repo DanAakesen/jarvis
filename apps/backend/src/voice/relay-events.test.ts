@@ -1309,11 +1309,17 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       expect(JSON.stringify(winRelay.upstreamEvents)).not.toContain(connection.sessionId);
     });
 
-    it.each(['bound', 'stale', 'unavailable', 'late dismissal'])('Home Voice validates before the first PI turn and uses the MAI final (%s)', async status => {
+    it.each(['bound', 'stop', 'stale', 'unavailable', 'late dismissal'])('Home Voice validates before the first PI turn and uses the MAI final (%s)', async status => {
       const inputs: ConversationAgentInput[] = [];
       const logs: string[] = [];
       const warm = vi.fn(async () => {});
-      const relay = await startRelay(storeFor('721'), { warm, async *stream(input) {
+      let stopped = false;
+      const relay = await startRelay(storeFor('721'), { warm, async *stream(input, _instructions, signal) {
+        if (status === 'stop') {
+          await input.homeBriefing!.resolve(AbortSignal.timeout(1000));
+          await new Promise<void>(resolve => signal.addEventListener('abort', () => { stopped = true; resolve(); }, { once: true }));
+          return;
+        }
         if (input.homeBriefing) expect(await input.homeBriefing.resolve(AbortSignal.timeout(1000))).toEqual(item);
         inputs.push(input);
         yield 'Done.';
@@ -1344,7 +1350,18 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         relay.sendUpstream(completedToolResponse(id, VOICE_TOOL_ASK_JARVIS, { request: 'Paraphrase' }));
       };
       await ask('first');
-      if (status === 'bound') {
+      if (status === 'stop') {
+        const ids = { callId: 'first', responseId: 'resp_first' };
+        await until(() => relay.received.some(e => e.type === 'jarvis.voice.work.active'), 'Home work');
+        const results = () => relay.received.filter(e => e.type === 'jarvis.voice.work.stop.result');
+        relay.browser.send(JSON.stringify({ type: 'jarvis.voice.work.stop', ...ids, responseId: 'resp_wrong' }));
+        await until(() => results().length === 1, 'stale Stop');
+        expect(results()[0]?.status).toBe('not_running');
+        expect(stopped).toBe(false);
+        relay.browser.send(JSON.stringify({ type: 'jarvis.voice.work.stop', ...ids }));
+        await until(() => results().length === 2 && stopped, 'targeted Stop');
+        expect(results()[1]).toMatchObject({ ...ids, status: 'stopped' });
+      } else if (status === 'bound') {
         await until(() => inputs.length === 1, 'PI');
         expect(inputs[0]).toMatchObject({ text: 'Tell me more first' });
         expect(JSON.stringify(inputs[0])).not.toContain(item.headline);
@@ -1352,20 +1369,23 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         await ask('second');
         await until(() => inputs.length === 2, 'next PI');
         expect(inputs[1]?.homeBriefing).toBeUndefined();
-        // The briefing turn is over and nothing else on this call changed: its binding stays and no typed or stop control appears.
+        for (const type of ['jarvis.voice.input_text.ready', 'jarvis.voice.control.ready']) {
+          expect(relay.received.filter(e => e.type === type)).toHaveLength(1);
+        }
+        expect(relay.received.find(e => e.type === 'jarvis.voice.work.active')?.work).toEqual([{ callId: 'first', responseId: 'resp_first' }]);
         const typedId = crypto.randomUUID();
         relay.browser.send(JSON.stringify({ type: 'jarvis.voice.input_text', clientMessageId: typedId, text: 'Hello' }));
-        await until(() => relay.received.some(e => e.type === 'jarvis.voice.input_text.receipt'), 'typed refused after the briefing');
-        expect(relay.received.find(e => e.type === 'jarvis.voice.input_text.receipt')).toEqual({
-          type: 'jarvis.voice.input_text.receipt', clientMessageId: typedId, status: 'rejected', reason: 'unavailable',
+        await until(() => relay.received.some(e => e.type === 'jarvis.voice.input_text.receipt'), 'typed after the briefing');
+        expect(relay.received.find(e => e.type === 'jarvis.voice.input_text.receipt')).toMatchObject({
+          clientMessageId: typedId, status: 'accepted',
         });
-        expect(relay.received.filter(e => ['jarvis.voice.input_text.ready', 'jarvis.voice.control.ready', 'jarvis.voice.work.active'].includes(e.type as string))).toEqual([]);
       } else {
         await until(() => received(status === 'late dismissal' ? 'stale' : status), 'stopped follow-up');
+        expect(relay.received.some(e => e.type === 'jarvis.voice.input_text.ready' || e.type === 'jarvis.voice.control.ready')).toBe(false);
         expect(inputs).toEqual([]);
       }
       expect(warm).not.toHaveBeenCalled();
-      expect(reads).toBe(status === 'bound' || status === 'late dismissal' ? 3 : 2);
+      expect(reads).toBe(status === 'bound' || status === 'stop' || status === 'late dismissal' ? 3 : 2);
       const wire = JSON.stringify([logs, relay.upstreamEvents, relay.maiEvents]);
       expect(wire).not.toContain(homeBriefingRef.id);
       expect(wire).not.toContain(item.headline);
@@ -9206,7 +9226,7 @@ describe('work that keeps running when Dan interrupts the audio', () => {
       onTheWire(relay);
     });
 
-    it('offers no typed or work control on a Home briefing call and keeps an ordinary call opened afterwards fully working', async () => {
+    it('offers no typed or work control before Home validation and keeps an ordinary call opened afterwards fully working', async () => {
       const home = await startRelay(storeFor('wk31'), lookups({}).agent, undefined, {
         headers: { ...windowsHeaders, 'x-jarvis-home-briefing': '1' },
       });
@@ -9219,7 +9239,7 @@ describe('work that keeps running when Dan interrupts the audio', () => {
       expect(voiceInputTextReceiptSchema.parse(sent(home, 'jarvis.voice.input_text.receipt')[0])).toEqual({
         type: 'jarvis.voice.input_text.receipt', clientMessageId: typedFrame.clientMessageId, status: 'rejected', reason: 'unavailable',
       });
-      // The capability is the whole call's, not the briefing turn's: it does not return when the briefing has been spoken.
+      // Before the first verified turn a Stop frame is still unsupported.
       const closed = new Promise<number>(resolve => home.browser.once('close', code => resolve(code)));
       stop(home, { callId: 'call_any' });
       expect(await closed).toBe(1008);
