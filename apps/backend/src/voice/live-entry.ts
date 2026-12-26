@@ -307,7 +307,7 @@ LiveTransportOptions,
   /** Called as a typed message of that epoch is accepted; the returned handle is told how its turn ended. */
   readonly typedMessageSent?: (epoch: number) => LiveTypedSend | undefined;
   /** Called once a typed answer is written, or queued, to that epoch's model as append `eventId`, before any later provider event. */
-  readonly typedAnswerHandedOff?: (epoch: number, eventId: string) => void;
+  readonly typedAnswerHandedOff?: (epoch: number, eventId: string, itemizedBooking?: true) => void;
 };
 
 export interface LiveEntryBindContext {
@@ -1425,11 +1425,11 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         const answered: typeof answeredTurn = {
           ...answeredTurn,
           ...(visuals ? { visual: visuals.resolve, confirmVisual: visuals.confirm } : {}),
-          speak: (content, eventId) => {
+          speak: (content, eventId, itemizedBooking) => {
             const epoch = answeredTurn.epoch();
             const outcome = answeredTurn.speak(content, eventId);
             if (epoch !== undefined && (outcome === 'sent' || outcome === 'queued')) {
-              try { typedAnswerHandedOff?.(epoch, eventId); } catch (error) { log.warn({ where: 'typed_handed_off', failure: safeFailure(error) }, 'voice.live_entry.error'); }
+              try { typedAnswerHandedOff?.(epoch, eventId, itemizedBooking); } catch (error) { log.warn({ where: 'typed_handed_off', failure: safeFailure(error) }, 'voice.live_entry.error'); }
             }
             return outcome;
           },

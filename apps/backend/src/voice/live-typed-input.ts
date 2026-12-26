@@ -465,7 +465,7 @@ export interface LiveTypedInputOptions {
      */
     readonly store: (reply: LiveTypedStoredReply) => Promise<LiveTypedStoreResult>;
     /** `broker.appendContext` with `liveTypedReplyAloud`: it asks Live to say the answer (T12). Never "heard". */
-    readonly speak: (content: string, eventId: string) => LiveContextOutcome;
+    readonly speak: (content: string, eventId: string, itemizedBooking?: true) => LiveContextOutcome;
     /** Reads the picture a message named (T21). Never rejects. Only with it does `ready` carry `acceptsVisualFrame` and `visual` pass. */
     readonly visual?: (turn: LiveTypedVisualTurn) => Promise<VisualContext>;
     /** The last look at what `visual` resolved, at the handoff to the Jarvis turn. */
@@ -632,7 +632,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
 
   // Hands one STORED answer to the live session it was asked in, once, and only to that session: live or degraded, the epoch and the
   // grant the turn was accepted under. Whatever the outcome, it is not retried and not replayed: the answer is in the conversation.
-  const deliver = (turn: Turn, text: string) => {
+  const deliver = (turn: Turn, text: string, itemizedBooking?: true) => {
     if (!answered) return;
     const epoch = answered.epoch();
     if (epoch === undefined) return notDelivered(turn, 'not_live');
@@ -644,7 +644,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
     const eventId = answered.newEventId();
     let outcome: LiveContextOutcome;
     try {
-      outcome = answered.speak(content, eventId);
+      outcome = itemizedBooking ? answered.speak(content, eventId, true) : answered.speak(content, eventId);
     } catch (error) {
       options.onError?.(error);
       return notDelivered(turn, 'unavailable');
@@ -699,7 +699,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
         turn.replyMessageId = result.messageId;
         // The one reply this press already has: it is in History, so it is neither written nor spoken again, and it is not a failure.
         turn.replySave = result.existing === true ? 'existing' : 'new';
-        if (result.existing !== true && !stopped?.()) deliver(turn, text);
+        if (result.existing !== true && !stopped?.()) deliver(turn, text, itemizedBooking);
       },
       (error: unknown) => {
         turn.reply = 'store_failed';

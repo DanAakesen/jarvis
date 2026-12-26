@@ -95,7 +95,7 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  * What was SAID (`live-spoken-replies.ts`): the provider's transcripts of both sides are stored as messages, in the order they started:
  * Dan's as his messages whether or not they ask for anything, the model's as Jarvis messages with the Live deployment as `model`, as
  * Realtime stores its spoken turns. Jarvis's is what the provider generated, never proof Dan heard it, so it is never marked heard or
- * interrupted. Speech that repeats a PI answer word for word is not stored a second time; anything else is kept. Storing speech starts
+ * interrupted. Exact repeats and the first readback of an itemized booking are kept as the PI answer alone. Storing speech starts
  * no PI turn and no action and sends no push. No audio, video or picture is stored, and no instruction changes.
  * Joins stay off and Realtime stays separate. The Foundry credential scope is the one Microsoft Learn names for GPT-Live
  * (`https://cognitiveservices.azure.com/.default`), not Realtime's; it, the endpoint shape (T1, T2), the account host derived from
@@ -309,8 +309,12 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
           // Dan's: one he stopped, one a newer turn replaced and one whose grant ended (the signal covers all three) has no answer to keep.
           if (answer.trim() && run.isCurrent() && !run.signal.aborted) {
             // A typed answer reaches the model only once the host has stored it.
-            replies.answered(turnEpochs.get(asked.turnId), answer, asked.typed ? () => Promise.resolve(true)
+            const epoch = turnEpochs.get(asked.turnId);
+            replies.answered(epoch, answer, asked.typed ? () => Promise.resolve(true)
               : () => storeAnswer(asked, answer, settlement.itemizedBooking, run.replyStopped));
+            if (settlement.itemizedBooking && epoch !== undefined && asked.delegationId) {
+              replies.bookingReadback(epoch, { delegationId: asked.delegationId });
+            }
           }
         }
       }
@@ -530,7 +534,10 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       app.log.info({ outcome: lag === undefined ? 'no_audio' : 'audio', epoch, ...(lag === undefined ? {} : { lagMs: lag }) }, 'voice.live_entry.typed_boundary');
       return sent;
     },
-    typedAnswerHandedOff: (epoch, eventId) => { wordsIn(epoch).typedAnswerHandedOff(eventId); },
+    typedAnswerHandedOff: (epoch, eventId, itemizedBooking) => {
+      wordsIn(epoch).typedAnswerHandedOff(eventId);
+      if (itemizedBooking) replies.bookingReadback(epoch, { eventId });
+    },
     resolveOwnerWords: async call => {
       const { delegationId } = call.identity;
       const turnId = liveTurnId(call.epoch, delegationId);

@@ -96,6 +96,7 @@ export interface WorldOptions {
   /** Withhold the first provider reply entirely, or end it without a transcript and optionally deliver that transcript late. */
   readonly firstReplyWithoutTranscript?: 'completed' | 'cancelled' | 'pending';
   readonly lateTranscript?: string;
+  readonly firstReplyTranscript?: string;
   /** How long GPT-Realtime 2.1 takes to speak a tool output once the relay has sent it (default none); the stub echoes it as the output transcript that much later. */
   readonly speechLagMs?: (text: string) => number;
   readonly onGatewayTurn?: (channel: 'chat' | 'voice') => void;
@@ -492,7 +493,8 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
         if (noTranscript === 'pending') return;
         const frames = [
           JSON.stringify({ type: 'response.created', event_id: `created-${spoken}`, response: { id: responseId } }),
-          ...(noTranscript ? [] : [JSON.stringify({ type: 'response.output_audio_transcript.delta', event_id: `spoken-${spoken}`, response_id: responseId, delta: content })]),
+          ...(noTranscript ? [] : [JSON.stringify({ type: 'response.output_audio_transcript.delta', event_id: `spoken-${spoken}`, response_id: responseId,
+            delta: spoken === 1 ? options.firstReplyTranscript ?? content : content })]),
           JSON.stringify({ type: 'response.done', event_id: `done-${spoken}`, response: { id: responseId, status: noTranscript ?? 'completed', output: [] } }),
           ...(noTranscript && options.lateTranscript ? [JSON.stringify({
             type: 'response.output_audio_transcript.done', event_id: 'late', response_id: responseId, transcript: options.lateTranscript,

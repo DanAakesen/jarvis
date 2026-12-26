@@ -31,6 +31,7 @@ interface Scenario {
   completion?: string;
   silent?: boolean;
   lateTranscript?: string;
+  readback?: string;
   replay?: 'same' | 'changed';
   save?: 'before' | 'after' | 'hold';
   immediate?: boolean;
@@ -78,6 +79,7 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
   const world = await createParityWorld({
     ...(scenario.silent ? { firstReplyWithoutTranscript: scenario.immediate ? 'pending' as const : 'completed' as const } : {}),
     ...(scenario.lateTranscript ? { lateTranscript: scenario.lateTranscript } : {}),
+    ...(scenario.readback ? { firstReplyTranscript: scenario.readback } : {}),
     live: mode === 'spoken' || mode === 'typed', iphoneVoice: scope === 'iphone',
     ...(order ? { modules: store => [composeHealthModule(contextOver(store)).module] } : {}),
     google: async (_api, _path, method) => {
@@ -143,8 +145,8 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
     const voice = await world.openVoice({ scope });
     const say = mode === 'voice' ? voice.say(request) : undefined;
     if (!say) voice.type(request, press);
-    await voiceTurn(world, voice, 1, !scenario.silent);
-    if (scenario.silent) await until(() => voice.commentary().length > 0, 'PI result handed off');
+    await voiceTurn(world, voice, 1, !scenario.silent && !scenario.readback);
+    if (scenario.silent || scenario.readback) await until(() => voice.commentary().length > 0, 'PI result handed off');
     if (scenario.immediate) await voice.end();
     else {
       if (say) say.replay();
@@ -153,6 +155,9 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
       await voice.end();
     }
     expect(voice.commentary()).toHaveLength(1);
+    if (scenario.readback || scenario.lateTranscript) {
+      expect(voice.received.filter(event => event.type === 'jarvis.voice.output_transcript.delta')).toEqual([]);
+    }
     delivered = voice.commentary()[0]!.content;
   } else {
     const live = await world.openLive(scope);
@@ -200,6 +205,7 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
       device.sendRaw(frame);
       await device.waitFor(() => device.of('jarvis.voice.input_text.receipt').length === 2, 'same press acknowledged');
     }
+    if (scenario.readback) live.transcript(scenario.readback);
     if (scenario.save !== 'hold' && !scenario.closeDuringSave) {
       await live.end();
       await until(() => !!world.store.sessions[0]?.endedAt, 'session closed');
@@ -255,10 +261,12 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
     expect(world.taps.flatMap(tap => tap.chunks)).toEqual([answer]);
     if (mode !== 'typed') expect(delivered).toBe(answer);
     const source = mode === 'chat' ? 'chat' : 'voice';
-    const search = await world.app.inject({ method: 'GET', url: '/conversation/search?q=Middag&source=' + source,
-      headers: { authorization: 'Bearer a.b.c' } });
-    expect(search.json().results.filter((hit: { role: string }) => hit.role === 'jarvis'))
-      .toMatchObject([{ messageId: messages[1]!.id, sessionId: messages[0]!.sessionId }]);
+    for (const title of ['Træning', 'Middag']) {
+      const search = await world.app.inject({ method: 'GET', url: '/conversation/search?q=' + encodeURIComponent(title) + '&source=' + source,
+        headers: { authorization: 'Bearer a.b.c' } });
+      expect(search.json().results.filter((hit: { role: string; messageId: string }) => hit.role === 'jarvis' && !windows.some(card => card.id === hit.messageId)))
+        .toMatchObject([{ messageId: messages[1]!.id, sessionId: messages[0]!.sessionId }]);
+    }
   }
   if (scenario.closeDuringSave) {
     const search = await world.app.inject({ method: 'GET', url: '/conversation/search?q=Middag&source=voice',
@@ -275,13 +283,9 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
       : { requestMessageId: messages[0]!.id };
     expect(attempts[0]).toMatchObject({ ...link, sessionId: messages[0]!.sessionId, text: answer });
   }
-  if (scenario.silent) {
+  if (scenario.silent || scenario.readback) {
     expect(messages[1]!.replyToTurnId).toBe(messages[0]!.id);
-    if (scenario.lateTranscript) {
-      expect(answer).toBe(scenario.lateTranscript);
-      return;
-    }
-    expect(messages[1]!.model).toBe('pi');
+    expect(messages[1]!.model).toBe(mode === 'typed' ? null : 'pi');
   }
   if (scenario.replay || (completion && !order)) {
     expect(answer).not.toContain('ændret');
@@ -373,14 +377,20 @@ for (const mode of modes) {
   }
 }
 
+for (const mode of ['voice', 'voice typed', 'spoken', 'typed'] as const) {
+  it(mode + ' keeps both booking titles searchable after a misleading readback', () =>
+    exercise(mode, 'uncertain', 'windows', undefined, { completion: 'Done.', readback: 'Begge aftaler er oprettet.' }), 90_000);
+}
 for (const mode of ['voice', 'voice typed'] as const) {
   it(mode + ' keeps the itemization after a misleading completion with no transcript', () =>
     exercise(mode, 'uncertain', 'iphone', undefined, { silent: true, completion: 'Everything is booked.' }), 90_000);
   it.each(['rejected', 'uncertain', 'none'] as const)(mode + ' silent result (%s)', fault =>
     exercise(mode, fault, 'windows', undefined, { silent: true }), 90_000);
   it(mode + ' immediate End', () => exercise(mode, 'uncertain', 'iphone', undefined, { silent: true, immediate: true }), 90_000);
-  it(mode + ' late transcript wins', () => exercise(mode, 'rejected', 'iphone', undefined,
+  it(mode + ' a late transcript cannot replace itemized outcomes', () => exercise(mode, 'rejected', 'iphone', undefined,
     { silent: true, lateTranscript: 'Kun træning blev oprettet.' }), 90_000);
+  it(mode + ' ignores a contradictory late transcript for the same response', () => exercise(mode, 'uncertain', 'windows', undefined,
+    { silent: true, completion: 'Done.', lateTranscript: 'Both were created.' }), 90_000);
 }
 for (const mode of ['chat', 'spoken', 'typed'] as const) {
   for (const replay of ['same', 'changed'] as const) {

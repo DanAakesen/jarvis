@@ -215,6 +215,8 @@ interface OutputGroup {
   readonly startedAt: number;
   lastDeltaAt: number;
   readonly answers?: InputGroup;
+  /** Only a single-owner tool resume can stand for this verified action answer. */
+  readonly booking?: string;
   messageId?: string;
   /** The latest text a write was requested for, so an unchanged text is not written again. */
   requestedText: string;
@@ -1197,17 +1199,22 @@ function registerVoiceRoute(
       pendingAnnouncementTimer = undefined;
     };
 
+    const rememberCompletedOutput = (id: string) => {
+      if (completedOutputResponseIds.size >= MAX_PROVIDER_EVENT_IDS) {
+        const oldest = completedOutputResponseIds.values().next().value;
+        if (oldest) completedOutputResponseIds.delete(oldest);
+      }
+      completedOutputResponseIds.add(id);
+    };
+
     const finishOutputGroup = (group: OutputGroup, terminal: 'completed' | 'cancelled' = 'completed', finalReply = false) => {
       if (group.completed) return;
       group.completed = true;
       if (terminal === 'completed' && finalReply) group.finalReply = true;
-      if (group.providerResponseId) {
-        if (completedOutputResponseIds.size >= MAX_PROVIDER_EVENT_IDS) {
-          const oldest = completedOutputResponseIds.values().next().value;
-          if (oldest) completedOutputResponseIds.delete(oldest);
-        }
-        completedOutputResponseIds.add(group.providerResponseId);
-      }
+      // The speaker can paraphrase or contradict PI. Never label PI's facts as a transcript.
+      // A silent, interrupted or unfinished response still has its original End fallback.
+      if (group.booking) group.text = group.finalReply && group.text.trim() ? group.booking : '';
+      if (group.providerResponseId) rememberCompletedOutput(group.providerResponseId);
       if (activeOutput === group) activeOutput = undefined;
       // Only this reply leaves the ledger: a cancel names one reply, and another reply's queued audio is still owed a cut.
       if (terminal === 'cancelled') {
@@ -1228,7 +1235,7 @@ function registerVoiceRoute(
           responseId: group.id,
         });
       }
-      if (group.toolCallId === null) {
+      if (group.toolCallId === null && !group.booking) {
         const renderedGreeting = group.announcementSource === 'greeting' && sessionId && group.text.trim()
           ? startupGreeting.onRenderedSpeech(sessionId, group.text, terminal)
           : false;
@@ -1247,14 +1254,13 @@ function registerVoiceRoute(
 
     // Every output write in flight, so session end stores them before it closes the session.
     const pendingOutputWrites = new Set<Promise<void>>();
-    // Only PI's structured batch recovery qualifies. Keep it separate from speech, and give the
-    // provider's own completed reply (including a late final transcript) precedence until End.
-    const bookingAnswers = new Map<InputGroup, { facts: string; silentResponse?: string; transcript?: string }>();
+    // The verified answer stays with the original request until a linked write succeeds.
+    const bookingAnswers = new Map<InputGroup, { facts: string }>();
     // Every typed press save in flight, with the never-dispatched record it may owe, so session end waits for both.
     const pendingPressWrites = new Set<Promise<void>>();
 
     const persistOutput = (group: OutputGroup): Promise<void> => {
-      if (!group.text.trim() || (group.requestedText === group.text && (!group.spokenAnswer || group.linked))) {
+      if ((group.booking && !group.finalReply) || !group.text.trim() || (group.requestedText === group.text && (!group.spokenAnswer || group.linked))) {
         return group.persisting ?? Promise.resolve();
       }
       group.requestedText = group.text;
@@ -1281,6 +1287,7 @@ function registerVoiceRoute(
               throw new Error('Voice transcript limit reached');
             }
             const press = group.answers;
+            const model = group.booking ? 'pi' : GPT_REALTIME_DEPLOYMENT;
             // A typed press has one stored answer, derived from its stored message: a second write for it, from a retry or another
             // adapter, finds that answer instead of adding one. Only a reply the provider ended as completed with no tool call can be
             // it: a spoken preamble before a lookup, a partial one, a cancelled or disconnected one and a wall-clock close are earlier
@@ -1292,7 +1299,7 @@ function registerVoiceRoute(
                 sessionId,
                 requestMessageId: press.persisted.id,
                 text,
-                model: GPT_REALTIME_DEPLOYMENT,
+                model,
                 language,
               })
               : undefined;
@@ -1304,8 +1311,8 @@ function registerVoiceRoute(
               sessionId,
               role: 'jarvis',
               text,
-              model: GPT_REALTIME_DEPLOYMENT,
-              sourceItemId: group.id,
+              model,
+              sourceItemId: group.booking && replyToTurnId ? `realtime-answer:${replyToTurnId}` : group.id,
               ...(replyToTurnId ? { replyToTurnId } : {}),
             });
             if (!message) throw new Error('Voice transcript was not stored');
@@ -1370,7 +1377,10 @@ function registerVoiceRoute(
         ? existingBinding?.owner
         : (announcementSource === null && toolCallId === null ? shiftNextUnansweredInput(bargeInEpoch) : undefined);
       const owner = announcementSource !== null ? undefined : boundOwner;
+      const booking = owner && existingBinding?.kind === 'tool_resume' && !existingBinding.covers?.some(batch => batch.owner !== owner)
+        ? bookingAnswers.get(owner)?.facts : undefined;
       const group: OutputGroup = {
+        ...(booking ? { booking } : {}),
         id: `voice_${randomUUID().replaceAll('-', '')}`,
         ...(effectiveResponseId ? { providerResponseId: effectiveResponseId } : {}),
         toolCallId,
@@ -3499,6 +3509,7 @@ function registerVoiceRoute(
           closeSession(1009, 'Voice output transcript too large');
           return;
         }
+        if (group.booking) return;
         sendClient({
           type: 'jarvis.voice.output_transcript.delta',
           responseId: group.id,
@@ -3521,17 +3532,11 @@ function registerVoiceRoute(
             closeSession(1009, 'Voice output transcript too large');
             return;
           }
-          const responseId = extractResponseId(event);
-          const binding = responseId ? responseBindings.get(responseId) : undefined;
-          const pending = binding?.owner && bookingAnswers.get(binding.owner);
-          if (binding && pending && pending.silentResponse === binding.responseId) {
-            if (!binding.cancelled && binding.epoch === bargeInEpoch) pending.transcript ??= event.transcript;
-            return;
-          }
-          const group = ensureOutputGroup(responseId);
+          const group = ensureOutputGroup(extractResponseId(event));
           if (!group) return;
           if (!group.text.trim()) {
             group.text = event.transcript;
+            if (group.booking) return;
             sendClient({
               type: 'jarvis.voice.output_transcript.delta',
               responseId: group.id,
@@ -3615,12 +3620,12 @@ function registerVoiceRoute(
         const staleOrCancelledDone = Boolean(
           doneBinding && (doneBinding.cancelled || doneBinding.epoch !== bargeInEpoch),
         );
-        const pending = doneBinding?.owner && bookingAnswers.get(doneBinding.owner);
-        if (doneBinding && pending && doneBinding.kind === 'tool_resume' && terminal === 'completed' && !staleOrCancelledDone &&
+        // Even a completely silent resume is finished. A late delta or transcript.done
+        // for its id must not open another output group or take over the next turn.
+        if (doneBinding?.kind === 'tool_resume' && doneBinding.owner && bookingAnswers.has(doneBinding.owner) &&
             !doneBinding.covers?.some(batch => batch.owner !== doneBinding.owner) &&
-            extractCompletedResponseFunctionCalls(event).calls.length === 0 &&
-            !(activeOutput?.providerResponseId === doneBinding.responseId && activeOutput.text.trim())) {
-          pending.silentResponse = doneBinding.responseId;
+            activeOutput?.providerResponseId !== doneBinding.responseId) {
+          rememberCompletedOutput(doneBinding.responseId);
         }
         const spokeAudio = activeOutput !== undefined && activeOutput.hasAudio &&
           (!doneResponseId || !activeOutput.providerResponseId || activeOutput.providerResponseId === doneResponseId);
@@ -3732,11 +3737,10 @@ function registerVoiceRoute(
       !sessionRevoked && browser.readyState === WebSocket.OPEN && ownerObjectId.toLowerCase() === app.ownerObjectId.toLowerCase();
 
     const saveBookingAnswers = async () => {
-      for (const [owner, { facts, transcript }] of bookingAnswers) {
+      for (const [owner, { facts: text }] of bookingAnswers) {
         const request = owner.persisted;
         if (!request || !sessionId || request.sessionId !== sessionId || owner.answerSaved) continue;
-        const text = transcript ?? facts;
-        const model = transcript ? GPT_REALTIME_DEPLOYMENT : 'pi';
+        const model = 'pi';
         const answer = { sessionId, text, model, language };
         // SQL locks the existing press key or the spoken request key. A lost acknowledgement and
         // a rejected insert get the identical write, never a new message or another PI turn.

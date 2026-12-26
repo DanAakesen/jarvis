@@ -10128,6 +10128,41 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     ]);
   });
 
+  it('limits a partial booking readback to its own handoff and preserves overlapping and later speech', () => {
+    const clock = manualClock();
+    const said: string[] = [];
+    const replies = createLiveSpokenReplies({ clock, emit: speech => said.push(speech.text), heard: async () => 'his' });
+    const fragment = (side: 'input' | 'output', delta: string, start_ms: number) =>
+      replies.observe({ type: `session.${side}_transcript.delta`, delta, start_ms, end_ms: start_ms + 100 });
+    const handoff = (id: string, offset_ms: number) =>
+      replies.observe({ type: 'session.delegation.created', delegation: { id }, offset_ms });
+    handoff('first', 500);
+    fragment('output', 'Checking.', 550);
+    replies.answered('One confirmed, one unverified.', async () => true);
+    replies.bookingReadback({ delegationId: 'first' });
+    fragment('output', 'Both ', 700);
+    fragment('output', 'booked.', 800);
+    fragment('input', 'Next question?', 950);
+    fragment('output', 'Next answer.', 1_100);
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+    handoff('second', 1_300);
+    replies.bookingReadback({ delegationId: 'first' });
+    fragment('output', 'Different handoff.', 1_400);
+    replies.flush();
+    replies.bookingReadback({ eventId: 'append' });
+    replies.observe({ type: 'session.thinking.appended', client_event_id: 'append', start_ms: 2_000 });
+    fragment('output', 'Earlier speech.', 1_700);
+    fragment('output', 'Typed misstatement.', 2_100);
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+    fragment('output', 'Separate speech.', 4_500);
+    replies.flush();
+    replies.bookingReadback({ eventId: 'silent' });
+    clock.advance(LIVE_SPEECH_VOICING_MS + 1);
+    fragment('output', 'After expiry.', 23_000);
+    replies.end();
+    expect(said).toEqual(['Checking.', 'Next answer.', 'Different handoff.', 'Earlier speech.', 'Separate speech.', 'After expiry.']);
+  });
+
   it('takes speech after new words from Dan as a reply to him: after one word only three still repeat PI, after more none do', async () => {
     const clock = manualClock();
     const said: Array<[string, boolean]> = [];
