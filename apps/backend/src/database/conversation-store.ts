@@ -14,6 +14,7 @@ import type {
   ConversationChannel,
   ConversationHistoryMessage,
   ConversationHistoryPage,
+  LiveTranscriptQuote,
   ConversationSearchInput,
   ConversationLanguage,
   ConversationMessage,
@@ -27,7 +28,7 @@ import type {
   TypedAnswerResult,
   UndispatchedResult,
 } from '../core/conversation-store.js';
-import { InvalidConversationAttachmentsError, liveTranscriptText } from '../core/conversation-store.js';
+import { InvalidConversationAttachmentsError, isStoredVoiceAnswer, liveTranscriptText } from '../core/conversation-store.js';
 import {
   chatBlockLimits, filterNativeResultsForBlocks, isChatBlock, isNativeResults,
   type ChatBlock, type NativeResult,
@@ -83,6 +84,7 @@ interface MessageRow {
 }
 
 interface HistoryRow extends MessageRow {
+  source_item_id: string | null;
   live_transcript: boolean;
   channel: ConversationChannel;
   language: ConversationLanguage;
@@ -1143,6 +1145,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             language nvarchar(8) NOT NULL,
             role nvarchar(16) NOT NULL,
             live_transcript bit NOT NULL,
+            source_item_id nvarchar(128) NULL,
             text nvarchar(max) NOT NULL,
             model nvarchar(100) NULL,
             interrupted bit NOT NULL,
@@ -1150,9 +1153,9 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             metadata nvarchar(max) NULL,
             at datetime2(7) NOT NULL
           );
-          INSERT INTO @history (id, session_id, channel, language, role, live_transcript, text, model, interrupted, voice_minutes, metadata, at)
+          INSERT INTO @history (id, session_id, channel, language, role, live_transcript, source_item_id, text, model, interrupted, voice_minutes, metadata, at)
           SELECT TOP (@take) m.id, m.jarvis_session_id, s.channel, COALESCE(m.language, s.language) AS language,
-            m.role, provenance.live_transcript, m.text, m.model, m.interrupted,
+            m.role, provenance.live_transcript, m.source_item_id, m.text, m.model, m.interrupted,
             voice_usage.voice_minutes, m.metadata, m.at
           FROM dbo.messages AS m
           INNER JOIN dbo.jarvis_sessions AS s ON s.id = m.jarvis_session_id
@@ -1171,7 +1174,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
 
           SELECT CONVERT(varchar(20), h.id) AS id,
             CONVERT(varchar(20), session_id) AS session_id, channel, language, role, text, model,
-            interrupted, voice_minutes, metadata, at, live_transcript
+            interrupted, voice_minutes, metadata, at, live_transcript, source_item_id
           FROM @history AS h
           ORDER BY h.id;
 
@@ -1215,7 +1218,24 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             CAST(CASE WHEN c.undispatched_at IS NULL THEN 0 ELSE 1 END AS bit) AS undispatched
           FROM dbo.conversation_submissions AS c
           INNER JOIN @history AS h ON h.id = c.message_id AND h.role = N'dan'
-          WHERE c.owner_object_id = @submissionOwner;`);
+          WHERE c.owner_object_id = @submissionOwner;
+
+          -- Automatic continuity only. Keep the same indexed session scope and round trip as the authoritative page.
+          IF @excludeLiveTranscripts = 1
+            SELECT TOP (2) CONVERT(varchar(20), speech.id) AS id,
+              CONVERT(varchar(20), owners.session_id) AS sessionId, speech.at, speech.text
+            FROM (SELECT session_id, id, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY id) AS ordinal
+              FROM @history WHERE channel = N'voice' AND role = N'dan') AS owners
+            CROSS APPLY (
+              SELECT TOP (2) m.id, m.at, m.text FROM dbo.messages AS m
+              WHERE m.jarvis_session_id = owners.session_id AND m.id > owners.id
+                AND (@beforeId IS NULL OR m.id < @beforeId)
+                AND m.role = N'jarvis' AND m.source_item_id LIKE N'live-speech:%'
+                AND JSON_VALUE(CASE WHEN ISJSON(m.metadata) = 1 THEN m.metadata END, '$.replyToTurnId') IS NULL
+              ORDER BY m.id DESC
+            ) AS speech
+            WHERE owners.ordinal = 2
+            ORDER BY speech.id DESC;`);
       const messageRows = (result.recordsets[0] ?? []) as HistoryRow[];
       const toolCallRows = (result.recordsets[1] ?? []) as ToolCallRow[];
       const attachmentRows = (result.recordsets[2] ?? []) as HistoryAttachmentRow[];
@@ -1224,6 +1244,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         message_id: string; submission_id: string; kind: SubmissionKind; turn_id: string; undispatched: boolean;
       }>;
       const receiptsByMessage = new Map(receiptRows.map((receipt) => [receipt.message_id, receipt]));
+      const quotes = (result.recordsets[5] ?? []) as LiveTranscriptQuote[];
       const hasMore = messageRows.length > limit;
       const pageRows = hasMore ? messageRows.slice(1) : messageRows;
       const callsByMessage = new Map<string, ConversationToolCall[]>();
@@ -1246,8 +1267,11 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       }
       const messages: ConversationHistoryMessage[] = pageRows.map((row) => {
         const receipt = receiptsByMessage.get(row.id);
+        const message = messageFromRow(row);
         return {
-          ...messageFromRow(row),
+          ...message,
+          ...(excludeLiveTranscripts && row.channel === 'voice' && isStoredVoiceAnswer(message, row.source_item_id)
+            ? { liveAnswer: true as const } : {}),
           ...(row.live_transcript ? { provenance: 'live_transcript' as const, text: liveTranscriptText(row.text, row.language) } : {}),
           channel: row.channel,
           language: row.language,
@@ -1264,6 +1288,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       });
       return {
         messages,
+        ...(excludeLiveTranscripts && quotes.length ? { liveTranscriptQuotes: quotes.reverse() } : {}),
         nextCursor: hasMore ? messages[0]?.id ?? null : null,
       } satisfies ConversationHistoryPage;
     },

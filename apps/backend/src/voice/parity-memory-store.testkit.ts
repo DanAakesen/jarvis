@@ -3,7 +3,7 @@ import type {
   ConversationSession, ConversationStore,
 } from '../core/conversation-store.js';
 import type { ToolCallRecord } from '../core/tool-calls.js';
-import { ConversationSubmissionConflictError, ConversationSubmissionReceivedError, liveTranscriptText } from '../core/conversation-store.js';
+import { ConversationSubmissionConflictError, ConversationSubmissionReceivedError, isStoredVoiceAnswer, liveTranscriptText } from '../core/conversation-store.js';
 import { decideSubmission, type SubmissionReceipt } from '../core/conversation-submissions.js';
 
 /** One stored message with the facts the parity report compares; `replyNotification` is the chat-only durable push. */
@@ -151,8 +151,14 @@ export function createMemoryConversationStore(messageClock?: () => Date): Memory
       const eligible = messages.filter(message =>
         (!excludeLiveTranscripts || !transcript(message)) &&
         (before === undefined || BigInt(message.id) < BigInt(before)) && (sessionId === undefined || message.sessionId === sessionId));
-      const page = eligible.slice(-limit).map(history);
-      return { messages: page, nextCursor: eligible.length > limit ? page[0]?.id ?? null : null };
+      const page = eligible.slice(-limit).map(m => excludeLiveTranscripts && m.channel === 'voice' && isStoredVoiceAnswer(m, m.sourceItemId)
+        ? { ...history(m), liveAnswer: true as const } : history(m));
+      const quotes = excludeLiveTranscripts ? messages.filter(m => !m.replyToTurnId && transcript(m) &&
+        (before === undefined || BigInt(m.id) < BigInt(before)) &&
+        page.filter(owner => owner.sessionId === m.sessionId && owner.role === 'dan' && BigInt(owner.id) < BigInt(m.id)).length >= 2)
+        .slice(-2).map(({ id, sessionId, at, text }) => ({ id, sessionId, at, text })) : [];
+      return { messages: page, nextCursor: eligible.length > limit ? page[0]?.id ?? null : null,
+        ...(quotes.length ? { liveTranscriptQuotes: quotes } : {}) };
     },
     async getDanMessagesAfter({ sessionId, after, limit }) {
       return messages.filter(message => message.sessionId === sessionId && message.role === 'dan' && BigInt(message.id) > BigInt(after))

@@ -1,7 +1,7 @@
 import { hasCredentialMarker } from '../core/memory-policy.js';
 import { OWNER_CONTEXT_ALOUD } from '../core/owner-context-aloud.js';
 import type {
-  ConversationChannel, ConversationHistoryMessage, ConversationLanguage, ConversationStore,
+  ConversationChannel, ConversationHistoryMessage, ConversationLanguage, ConversationStore, LiveTranscriptQuote,
 } from '../core/conversation-store.js';
 import type { NowFeedSnapshot, NowFeedStore } from '../core/now.js';
 import type { SourceId } from '../proactive/types.js';
@@ -83,6 +83,7 @@ export interface GreetingRenderedEvidence {
 export interface PiContinuityLocalState {
   readonly nowFeed: NowFeedSnapshot | null;
   readonly history: readonly ConversationHistoryMessage[];
+  readonly liveTranscriptQuotes?: readonly LiveTranscriptQuote[];
 }
 
 export interface PiTurnContinuityInput {
@@ -1020,6 +1021,32 @@ function summarizeToolCalls(message: ConversationHistoryMessage): string {
   return ` [tools already run: ${summary}]`;
 }
 
+function partialBooking(message: ConversationHistoryMessage): boolean {
+  return message.channel === 'voice' && message.role === 'dan' &&
+    message.toolCalls?.some(call => call.tool === 'calendar_create_events' && call.status === 'partial');
+}
+
+/** A late counts card can take the fourth slot from its own itemized answer. Keep every other slot and the stored order. */
+function preferBookingReceipts(
+  history: readonly ConversationHistoryMessage[], recent: readonly ConversationHistoryMessage[], quoted: ReadonlySet<string>,
+): readonly ConversationHistoryMessage[] {
+  const selected = new Set(recent);
+  for (const card of recent) {
+    if (card.channel !== 'voice' || card.role !== 'jarvis' || !card.replyToTurnId || quoted.has(card.id) ||
+        !card.blocks?.some(block => block.type === 'voice-window' && block.source.status === 'partial' &&
+          card.nativeResults?.some(result => result.kind === 'calendar' && result.blockId === block.id))) continue;
+    if (!history.some(m => m.id === card.replyToTurnId && m.sessionId === card.sessionId && partialBooking(m))) continue;
+    const answers = history.filter(m => m.liveAnswer && m.sessionId === card.sessionId && m.replyToTurnId === card.replyToTurnId);
+    const answer = answers[0];
+    if (!answer || answers.length !== 1 || selected.has(answer) || quoted.has(answer.id)) continue;
+    const clean = sanitizePlainText(answer.text);
+    if (!clean || clean.length > MAX_NOTE_MESSAGE_CHARS || hasCredentialMarker(clean) || CREDENTIAL_ALOUD_PATTERN.test(clean)) continue;
+    selected.delete(card);
+    selected.add(answer);
+  }
+  return history.filter(m => selected.has(m));
+}
+
 function channelLabel(channel: ConversationChannel, model: string | null): string {
   if (channel === 'voice' && model === GPT_REALTIME_DEPLOYMENT) return `voice direct / ${GPT_REALTIME_DEPLOYMENT}`;
   return channel;
@@ -1114,6 +1141,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
     return {
       nowFeed,
       history: historyPage?.messages ?? [],
+      ...(historyPage?.liveTranscriptQuotes ? { liveTranscriptQuotes: historyPage.liveTranscriptQuotes } : {}),
     };
   };
 
@@ -1196,8 +1224,10 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
       ];
       // Left out by stored message, never by matching words: a phrase Dan really said twice is two turns.
       const quotedIds = new Set(input.spokenTurns?.messageIds);
+      const dialogue = preferBookingReceipts(priorHistory, recentTurns, quotedIds);
+      const included = new Set<string>();
       let leftOut = false;
-      for (const message of recentTurns) {
+      for (const message of dialogue) {
         const clean = sanitizePlainText(message.text);
         if (!clean || hasCredentialMarker(clean) || CREDENTIAL_ALOUD_PATTERN.test(clean)) continue;
         const speaker = message.role === 'jarvis'
@@ -1210,6 +1240,22 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
           continue;
         }
         lines.push(`- ${speaker}: ${JSON.stringify(clean.slice(0, MAX_NOTE_MESSAGE_CHARS))}${summarizeToolCalls(message)}`);
+        if (clean.length <= MAX_NOTE_MESSAGE_CHARS) included.add(message.id);
+      }
+      // Quote only alongside a complete, visible receipt and a later owner turn in this session. The later
+      // turn makes speech eligible for context, never a reply to it. Keep it out of all turn and greeting decisions.
+      for (const quote of local.liveTranscriptQuotes?.slice(-2) ?? []) {
+        if (quotedIds.has(quote.id) || nowMs - quote.at.getTime() > CONTINUITY_WINDOW_MS) continue;
+        const owner = [...priorHistory].reverse().find(m => m.sessionId === quote.sessionId && partialBooking(m));
+        if (!owner) continue;
+        const receipt = dialogue.find(m => included.has(m.id) && m.liveAnswer &&
+          m.sessionId === quote.sessionId && m.replyToTurnId === owner.id);
+        if (!receipt || !dialogue.some(m => included.has(m.id) && m.role === 'dan' && m.sessionId === quote.sessionId &&
+          BigInt(m.id) > BigInt(receipt.id) && BigInt(m.id) < BigInt(quote.id))) continue;
+        const clean = sanitizePlainText(quote.text);
+        if (!clean || hasCredentialMarker(clean) || CREDENTIAL_ALOUD_PATTERN.test(clean)) continue;
+        lines.push(`- Unverified Live transcript: ${JSON.stringify(clean.slice(0, MAX_NOTE_MESSAGE_CHARS))}`);
+        quotedIds.add(quote.id);
       }
       if (includeLiveVoice && recentDirectVoice) {
         const directClean = sanitizePlainText(recentDirectVoice.text).slice(0, MAX_NOTE_MESSAGE_CHARS);

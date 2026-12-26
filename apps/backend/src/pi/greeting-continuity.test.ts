@@ -162,6 +162,69 @@ function makeHistoryMessage(
 }
 
 describe('owner shared greeting and continuity', () => {
+  it('uses the same partial booking receipt when its late Calendar card alone would displace it', () => {
+    const continuity = createOwnerGreetingContinuity({ now: () => NOW });
+    const voice = { sessionId: '7', channel: 'voice' as const, at: NOW };
+    const request = (id: string) => makeHistoryMessage({ ...voice, id, role: 'dan', text: 'Book meetings ' + id,
+      toolCalls: [{ id, taskId: null, tool: 'calendar_create_events', outcome: 'error', status: 'partial' }] });
+    const receipt = (id: string, owner: string) => makeHistoryMessage({ ...voice, id, role: 'jarvis',
+      text: 'Receipt ' + owner, replyToTurnId: owner, liveAnswer: true });
+    const card = (id: string, owner: string) => makeHistoryMessage({ ...voice, id, role: 'jarvis', text: 'Counts ' + owner,
+      replyToTurnId: owner, blocks: [{ type: 'voice-window', id, version: 1, title: 'Calendar', summary: 'Partial',
+        source: { status: 'partial', label: 'Calendar', issuedAt: NOW.toISOString() },
+        data: { view: { version: 1, renderer: 'list', title: 'Calendar', source: { id: 'now', status: 'partial' },
+          data: { items: [{ title: 'Aurora' }] } } } }],
+      nativeResults: [{ version: 1, kind: 'calendar', blockId: id, events: [{ eventId: 'booked', calendarId: 'primary', readOnly: false }] }] });
+    const question = makeHistoryMessage({ ...voice, id: '8', role: 'dan', text: 'What colour?' });
+    const other = makeHistoryMessage({ id: '5', at: NOW, role: 'jarvis', text: 'Other answer.' });
+    const latest = makeHistoryMessage({ id: '9', at: NOW, role: 'jarvis', text: 'Latest answer.' });
+    const build = (history: ConversationHistoryMessage[]) => continuity.buildPiTurnNotes({
+      messageId: '99', channel: 'chat', situation: null, includeRecentDialogue: true, localState: { nowFeed: null, history },
+    }).notes.join('\n').split('\n').filter(line => line.startsWith('- '));
+    const paired = build([request('1'), receipt('2', '1'), request('3'), receipt('4', '3'),
+      other, card('6', '3'), card('7', '1'), question]);
+    expect(paired).toEqual(['- Jarvis (voice): "Receipt 1"', '- Jarvis (voice): "Receipt 3"',
+      '- Jarvis (chat): "Other answer."', '- Dan (voice): "What colour?"']);
+    const reversed = build([request('1'), card('2', '1'), receipt('3', '1'), other, question, latest]);
+    expect(reversed).toEqual([paired[0], paired[2], paired[3], '- Jarvis (chat): "Latest answer."']);
+    for (const prefix of [
+      [request('1')], [request('1'), receipt('2', '3')], [request('1'), { ...receipt('2', '1'), sessionId: '8' }],
+      [request('1'), makeHistoryMessage({ ...voice, id: '2', role: 'jarvis', text: 'Receipt 1', replyToTurnId: '1' })],
+      [{ ...request('1'), toolCalls: [] }, receipt('2', '1')],
+      [request('1'), receipt('2', '1'), receipt('3', '1')],
+    ]) expect(build([...prefix, other, card('6', '1'), question, latest])[1]).toBe('- Jarvis (voice): "Counts 1"');
+  });
+
+  it('quotes unbound Live words only beside the full receipt and a later same-session question', () => {
+    const continuity = createOwnerGreetingContinuity({ now: () => NOW });
+    const voice = { sessionId: '7', channel: 'voice' as const, at: NOW };
+    const request = makeHistoryMessage({ ...voice, id: '1', role: 'dan', text: 'Book both meetings.',
+      toolCalls: [{ id: '1', taskId: null, tool: 'calendar_create_events', outcome: 'error', status: 'partial' }] });
+    const receipt = makeHistoryMessage({ ...voice, id: '2', role: 'jarvis', text: 'Only Aurora confirmed. Harbor unverified.', replyToTurnId: '1', liveAnswer: true });
+    const question = makeHistoryMessage({ ...voice, id: '4', role: 'dan', text: 'What colour is my suitcase?' });
+    const history = [request, receipt, question];
+    const detail = { id: '5', sessionId: '7', at: NOW, text: 'Petrol blue.' };
+    const delayed = { ...detail, id: '6', text: 'Both events booked.' };
+    const build = (quotes = [detail, delayed], turns = history, messageIds: string[] = []) =>
+      continuity.buildPiTurnNotes({ messageId: '99', channel: 'chat', situation: null, includeRecentDialogue: true,
+        spokenTurns: { text: '', messageIds }, localState: { nowFeed: null, history: turns, liveTranscriptQuotes: quotes } });
+    const projected = build();
+    const note = projected.notes.join('\n');
+    expect(note).toContain('- Jarvis (voice): "Only Aurora confirmed. Harbor unverified."');
+    expect(note).toContain('- Unverified Live transcript: "Petrol blue."');
+    expect(note).toContain('- Unverified Live transcript: "Both events booked."');
+    expect(note).not.toContain('Jarvis (voice): "Both events booked."');
+    expect(projected.freshness).toEqual(build([]).freshness);
+    expect(build([detail, detail]).notes.join('\n').split(detail.text)).toHaveLength(2);
+    for (const result of [
+      build([detail], history, [detail.id]), build([detail], history, [receipt.id]), build([detail], [request, question]),
+      build([detail], [request, { ...receipt, text: 'x'.repeat(261) }, question]),
+      build([detail], [request, receipt, { ...question, sessionId: '8' }]),
+      build([{ ...detail, id: '3' }, { ...detail, sessionId: '8' }]),
+      build([{ ...detail, at: new Date(NOW.getTime() - 3_600_000) }, { ...delayed, text: 'Use OTP 849201' }]),
+    ]) expect(result.notes.join('\n')).not.toContain('Unverified Live transcript');
+  });
+
   it('parses real createVaultPiContext p0.md output as owner context that ranks and answers direct questions but is never a greeting candidate in Chat or Voice', async () => {
     const vault = createVaultPiContext({
       mapFiles: async () => [{ path: 'p0.md', blobSha: 'sha1', title: 'P0', updatedAt: NOW }],

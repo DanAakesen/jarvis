@@ -80,6 +80,8 @@ export interface ConversationAttachmentReference {
 
 export interface ConversationHistoryMessage extends ConversationMessage {
   readonly provenance?: ConversationProvenance;
+  /** Internal continuity marker from the server's answer key, never the model's words. */
+  readonly liveAnswer?: true;
   readonly channel: ConversationChannel;
   readonly language: ConversationLanguage;
   readonly interrupted: boolean;
@@ -110,8 +112,17 @@ export interface ConversationSteeringMessage {
   readonly text: string;
 }
 
+/** Internal continuity data only. Speech has no known speaker turn, tool outcome or reply owner. */
+export type LiveTranscriptQuote = Pick<ConversationMessage, 'id' | 'sessionId' | 'at' | 'text'>;
+
+export function isStoredVoiceAnswer(message: ConversationMessage, source: string | null): boolean {
+  return message.role === 'jarvis' && !!message.replyToTurnId && !message.blocks?.length &&
+    (source === `typed-answer:${message.replyToTurnId}` || (message.model === 'pi' && /^live-answer:[a-f0-9]{64}$/u.test(source ?? '')));
+}
+
 export interface ConversationHistoryPage {
   readonly messages: readonly ConversationHistoryMessage[];
+  readonly liveTranscriptQuotes?: readonly LiveTranscriptQuote[];
   readonly nextCursor: string | null;
 }
 

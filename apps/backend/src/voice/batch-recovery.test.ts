@@ -459,6 +459,30 @@ it.each(['spoken', 'typed'] as const)('keeps the %s Live receipt in Chat after m
   expect(posts).toBe(2);
 }, 90_000);
 
+it.each(['typed', 'spoken'] as const)('reloads %s Live speech as quotes without creating a reply link', async mode => {
+  const store = createMemoryConversationStore();
+  const { id: sessionId } = await store.createSession({ channel: 'voice', language: 'da' });
+  const request = await store.addMessage({ sessionId, role: 'dan', model: null, text: book });
+  store.toolCalls.push({ messageId: request!.id, tool: 'calendar_create_events', outcome: 'error', arguments: {},
+    result: { redacted: true, status: 'partial' } });
+  const receipt = await store.addMessage({
+    sessionId, role: 'jarvis', text: 'Træning er bekræftet. Middag er uafklaret.', replyToTurnId: request!.id,
+    model: mode === 'typed' ? null : 'pi', sourceItemId: mode === 'typed' ? 'typed-answer:' + request!.id : 'live-answer:' + 'a'.repeat(64),
+  });
+  await store.addMessage({ sessionId, role: 'dan', model: null, text: 'Hvilken farve har kufferten?' });
+  const speech = await store.addMessage({ sessionId, role: 'jarvis', model: null, text: 'Petrolblå.', sourceItemId: 'live-speech:old' });
+  const owner = createOwnerGreetingContinuity({ conversationStore: store, now: () => speech!.at });
+  const localState = await owner.readLocalState(new AbortController().signal);
+  const notes = owner.buildPiTurnNotes({ messageId: '9999', channel: 'chat', situation: null, localState }).notes.join('\n');
+  expect(notes).toContain(receipt!.text);
+  expect(notes).toContain('- Unverified Live transcript: "Petrolblå."');
+  expect(localState.history.map(m => m.id)).not.toContain(speech!.id);
+  const page = await store.getHistory({ limit: 10 });
+  expect(page).not.toHaveProperty('liveTranscriptQuotes');
+  expect(page.messages.at(-1)).not.toHaveProperty('replyToTurnId');
+  expect(page.messages.at(-1)?.text).toBe('Talt svar (ubekræftet) · Petrolblå.');
+});
+
 it('labels only Live speech with partial Calendar evidence, once and in the stored language', async () => {
   const store = createMemoryConversationStore();
   const { id: sessionId } = await store.createSession({ channel: 'voice', language: 'da' });
