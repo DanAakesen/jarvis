@@ -932,6 +932,72 @@ final class JarvisProactiveWakesTests: XCTestCase {
     }
 
     @MainActor
+    func testASavedBudgetIsNotReportedAsChangedElsewhereWhenTheFieldWritesItBack() async throws {
+        let server = FakeProactiveSettingsServer(config: makeConfig(
+            revision: String(repeating: "1", count: 64), monthlyBudgetDkk: 150, monthlyBudgetMaxDkk: 1000,
+            enabledSources: [.mail]))
+        let model = JarvisProactiveSettingsModel(
+            loadSettings: { try await server.load() }, saveSettings: { try await server.save($0) }, sleep: { _ in })
+        await model.load(force: true)
+        await server.hold()
+
+        model.stageBudgetText("170")
+        XCTAssertEqual(model.commitStagedBudget(), .submitted(170))
+        // The text field writes its text back as Save takes its focus, and may do so again after the reply.
+        model.stageBudgetText("170")
+        await server.waitForSave(1)
+        await server.release()
+        await model.settle()
+        XCTAssertFalse(model.isBudgetStale)
+        model.stageBudgetText("170")
+
+        XCTAssertFalse(model.isBudgetStale)
+        XCTAssertNil(model.stagedBudgetText)
+        XCTAssertEqual(model.displayedBudgetText, "170")
+        let patches = await server.patches
+        XCTAssertEqual(patches.count, 1)
+    }
+
+    @MainActor
+    func testABudgetTypedDuringASaveStaysEditableAndOnlyADifferentLimitElsewhereStalesIt() async throws {
+        let server = FakeProactiveSettingsServer(config: makeConfig(
+            revision: String(repeating: "1", count: 64), monthlyBudgetDkk: 150, monthlyBudgetMaxDkk: 1000,
+            enabledSources: [.mail]))
+        let model = JarvisProactiveSettingsModel(
+            loadSettings: { try await server.load() }, saveSettings: { try await server.save($0) }, sleep: { _ in })
+        await model.load(force: true)
+        await server.hold()
+
+        model.stageBudgetText("170")
+        XCTAssertEqual(model.commitStagedBudget(), .submitted(170))
+        model.stageBudgetText("180")
+        await server.waitForSave(1)
+        await server.release()
+        await model.settle()
+        XCTAssertFalse(model.isBudgetStale, "our own save is not a change elsewhere")
+        XCTAssertEqual(model.displayedBudgetText, "180")
+        XCTAssertTrue(model.canCommitStagedBudget)
+
+        await server.setServerConfig(makeConfig(
+            revision: String(repeating: "3", count: 64), monthlyBudgetDkk: 200, monthlyBudgetMaxDkk: 1000,
+            enabledSources: [.mail]))
+        await model.load(force: true)
+        XCTAssertTrue(model.isBudgetStale)
+        XCTAssertEqual(model.commitStagedBudget(), .staleRevision)
+        XCTAssertEqual(model.displayedBudgetText, "180")
+
+        await server.setServerConfig(makeConfig(
+            revision: String(repeating: "4", count: 64), monthlyBudgetDkk: 180, monthlyBudgetMaxDkk: 1000,
+            enabledSources: [.mail]))
+        await model.load(force: true)
+        XCTAssertFalse(model.isBudgetStale)
+        XCTAssertNil(model.stagedBudgetText)
+        XCTAssertEqual(model.displayedBudgetText, "180")
+        let patches = await server.patches
+        XCTAssertEqual(patches.count, 1)
+    }
+
+    @MainActor
     func testBudgetBoundsHonorLegacyDefault100Advertised1000AndZeroMax() async throws {
         XCTAssertEqual(JarvisProactiveSettingsDraft.parseWholeBudget("73", max: 100), 73)
         XCTAssertNil(JarvisProactiveSettingsDraft.parseWholeBudget("101", max: 100))
