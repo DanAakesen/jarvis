@@ -42,21 +42,30 @@ export const fakeBrowserTextModel: BrowserTextModel = {
 /**
  * Jev for Windows apps. A goal that asks to enter a quoted prompt and submit it (what `codex_prompt` writes) types the prompt into
  * the first edit field and presses the control named like "send"; any other goal clicks the control it names. Then "done".
+ * Like the real planner, it judges an input it proposes against the owner options it is offered, and only those.
  */
 export function createFakePcActPlanner(): PcActPlanner {
   return {
     async decide(input): Promise<PcActDecision> {
-      const { goal, previousActions, snapshot } = input;
+      const { goal, previousActions, snapshot, ownerOptions } = input;
       const prompt = /enter the exact prompt/iu.test(goal) ? quotedValue(goal) : undefined;
       const edit = snapshot.elements.find((element) => element.role === 'edit');
       if (prompt !== undefined && edit) {
-        if (previousActions.length === 0) return { operation: 'type', confidence: confident, targetIndex: edit.index, text: prompt };
+        if (previousActions.length === 0) {
+          return { operation: 'type', confidence: confident, targetIndex: edit.index, text: prompt, intent: ownerOptions?.text };
+        }
         const submit = snapshot.elements.find((element) => /send|submit/iu.test(element.name));
         if (previousActions.length === 1 && submit) return { operation: 'click', confidence: confident, targetIndex: submit.index };
         return { operation: 'done', confidence: confident };
       }
       const target = pickElement(goal, snapshot.elements);
-      if (previousActions.length === 0 && target) return { operation: 'click', confidence: confident, targetIndex: target.index };
+      if (previousActions.length === 0 && target) {
+        const ordered = ownerOptions?.ordered;
+        const asksByName = ordered?.kind === 'order' &&
+          ordered.requested.some((span) => span.value === target.name.toLowerCase());
+        return { operation: 'click', confidence: confident, targetIndex: target.index,
+          intent: asksByName ? ordered : ownerOptions?.description };
+      }
       return { operation: 'done', confidence: confident };
     },
   };

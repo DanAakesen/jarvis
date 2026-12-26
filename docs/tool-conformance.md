@@ -171,7 +171,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `navigate_jarvis_ui` | core | chat and voice | action | ok | "navigate Jarvis UI and open the second visible item" (en, #1) | ok | 600 |  |
 | `owner_reminders` | notes | chat and voice | unclassified | ok | "remind me in 20 minutes to call mum" (en, #1) | ok (6 calls, 1 typed refusals or failures proven) | 1305 |  |
 | `pause_task` | factory | chat and voice | action | ok | "pause task 5" (en, #1) | ok | 39 |  |
-| `pc_act` | pc | chat and voice | action | ok | "click the Run button in VS Code" (en, #2) | ok (2 calls) | 35 |  |
+| `pc_act` | pc | chat and voice | action | ok | "click the Run button in VS Code" (en, #2) | ok (2 calls) | 64 |  |
 | `pc_active_window` | pc | chat and voice | unclassified | ok | "what is the active window on my pc" (en, #1) | ok | 16 |  |
 | `pc_browser_act` | pc | chat and voice | action | ok | "click the search button in chrome" (en, #1) | ok (8 calls) | 281 |  |
 | `pc_browser_snapshot` | pc | chat and voice | unclassified | ok | "Take a fresh snapshot of visible actionable controls in one listed ex…" (derived, #1) | ok (2 calls) | 35 |  |
