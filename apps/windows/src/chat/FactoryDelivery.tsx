@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ArrowClockwise, ArrowSquareOut, Check, GitMerge, Warning } from "@phosphor-icons/react";
-import { useWorkspaceRead } from "../ui/useWorkspaceRead";
-import { calm, fallbackStages, previewDelivery, validStatus, type Delivery } from "../factory/delivery";
+import { FloorVisit, PageReadContext, useWorkspaceRead } from "../ui/useWorkspaceRead";
+import { canConfirm, pullAction, type PullAction, calm, fallbackStages, previewDelivery, validStatus, type Delivery } from "../factory/delivery";
 import { clockTime } from "../factory/overview";
 import { FactoryState, useFactoryRefresh, useLastAvailable } from "./FactoryReadStatus";
 import { Loading } from "../design/Loading";
@@ -19,27 +19,49 @@ export const tone = (state: string | null | undefined) => /^(pass|succe|complete
 /** onStatus hears the report once it is read, or null when it could not be read. decision says the task waits on Dan. */
 export function FactoryDelivery({ account, id, decision, onStatus }: { account: string | null; id: string; decision?: boolean; onStatus?: (status: Delivery | null) => void }) {
   const [selected, setSelected] = useState(""), [evidence, setEvidence] = useState<"diff" | "reviews" | "log" | null>(null), [error, setError] = useState(""), [busy, setBusy] = useState(false);
-  const [confirm, setConfirm] = useState<{ kind: "merge" | "rerun"; headSha: string; runId?: number } | null>(null);
+  const [confirm, setConfirm] = useState<PullAction | null>(null);
+  const armed = useRef<PullAction | null>(null);
+  const reads = useContext(PageReadContext), visit = useContext(FloorVisit) ?? 0;
+  const slot = reads.key(account, "factoryTaskStatus", JSON.stringify({ id }));
   const preview = useCallback(() => previewDelivery(id), [id]);
   const valid = useCallback((value: Delivery) => validStatus(value) && value.taskId === id, [id]);
   const read = useLastAvailable(useWorkspaceRead<Delivery>(account, "factoryTaskStatus", { id }, preview, valid));
-  useFactoryRefresh(read.refresh);
-  useEffect(() => { if (read.data || read.error) onStatus?.(read.data ?? null); }, [read.data, read.error]);
-  const status = read.data, stages = status?.flowStages?.length ? status.flowStages : fallbackStages(status?.flowStep ?? "queued");
-  // A kept copy that has not been read again on this visit, or could not be, is shown but not acted on.
-  const unread = read.loading || !!read.error;
+  const currentStatus = () => reads.statusSince(slot, valid, visit);
+  const verified = useSyncExternalStore(reads.subscribeStatus, currentStatus);
+  const available = !read.loading && !read.error ? verified : undefined;
+  const clear = () => { armed.current = null; setConfirm(null); };
+  const refresh = () => { clear(); read.refresh(); };
+  useFactoryRefresh(refresh);
+  // Even an identical answer after a refresh requires a new confirmation. Disarm callbacks
+  // synchronously on dismissal, while loading, and when leaving this task.
+  useLayoutEffect(() => {
+    clear();
+    return () => { armed.current = null; };
+  }, [account, id, available]);
+  useEffect(() => {
+    if (!read.loading) onStatus?.(available ?? null);
+  }, [available, read.loading]);
+  const status = verified ?? read.data, stages = status?.flowStages?.length ? status.flowStages : fallbackStages(status?.flowStep ?? "queued");
+  const unread = !available;
   const current = stages.find(s => s.id === status?.flowStep) ?? stages.find(s => s.state === "current") ?? stages[0];
   const active = stages.find(s => s.id === selected) ?? current;
   const pull = status?.pullRequest;
   const inspect = active?.id === "pull_request" || active?.id === "checks" || active?.id === "review" || active?.id === "merge_queue";
   const failedRun = pull?.checkRuns.find(c => c.state === "failed" && c.runId)?.runId;
-  async function act(kind: "merge" | "rerun") {
-    if (busy || !confirm || !pull?.headSha || confirm.headSha !== pull.headSha || kind !== confirm.kind) return;
+  function ask(kind: PullAction["kind"]) {
+    if (busy || !available || currentStatus() !== available) return;
+    const action = pullAction(available, id, kind);
+    if (!action) return;
+    setError(""); armed.current = action; setConfirm(action);
+  }
+  async function act(action: PullAction) {
+    if (busy || armed.current !== action || !available || currentStatus() !== available || !canConfirm(action, available, id)) return;
+    clear();
     setBusy(true); setError("");
     try {
-      await window.jarvisWindow!.workspace("factoryPullRequestAction", { id, kind, headSha: confirm.headSha, confirmed: true, ...(kind === "rerun" ? { runId: confirm.runId } : {}) });
-      setConfirm(null); window.dispatchEvent(new Event("jarvis-factory-changed"));
-    } catch (e) { setError(message(e)); read.refresh(); }
+      await window.jarvisWindow!.workspace("factoryPullRequestAction", { id, kind: action.kind, headSha: action.headSha, confirmed: true, ...(action.kind === "rerun" ? { runId: action.runId } : {}) });
+      window.dispatchEvent(new Event("jarvis-factory-changed"));
+    } catch (e) { setError(message(e)); refresh(); }
     finally { setBusy(false); }
   }
   const link = pull && safePullUrl(pull.url, pull.number);
@@ -49,9 +71,9 @@ export function FactoryDelivery({ account, id, decision, onStatus }: { account: 
       {status?.baseBranch && <span className="jv-sub">Target: {status.baseBranch}</span>}
       {status?.rulesVerified !== undefined && <span className="jv-sub">Repository rules {status.rulesVerified ? "verified" : "not verified"}</span>}
       {status && <span className={"jv-fresh" + (read.error ? " is-stale" : "")}>{window.jarvisWindow ? (read.error ? "Last available · " : "GitHub ") + clockTime(status.checkedAt) : "Local preview sample"}</span>}
-      <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Refresh status" title="Refresh status" onClick={read.refresh}><ArrowClockwise size={14} aria-hidden="true" /></button>
+      <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Refresh status" title="Refresh status" onClick={refresh}><ArrowClockwise size={14} aria-hidden="true" /></button>
     </header>
-    <FactoryState read={read} what="the delivery status" />
+    <FactoryState read={{ ...read, refresh }} what="the delivery status" />
     {status && <>
       <p className="jv-delivery__headline">{status.headline}</p>
       <ol className="jv-rail-steps" aria-label="Factory delivery stages">{stages.map(stage => <li key={stage.id} className={"jv-step is-" + stage.state} data-state={stage.state}>
@@ -68,13 +90,13 @@ export function FactoryDelivery({ account, id, decision, onStatus }: { account: 
         {(pull && inspect || window.jarvisWindow && pull?.headSha && (status.canMerge || status.canRerun && failedRun)) && <div className="jv-row jv-wrap">
           {pull && inspect && (["diff", "reviews", ...(failedRun ? ["log"] : [])] as ("diff" | "reviews" | "log")[]).map(item => <button type="button" key={item} className="jv-btn jv-btn--sm" aria-pressed={evidence === item} onClick={() => setEvidence(evidence === item ? null : item)}>{item === "diff" ? "View diff" : item === "reviews" ? "View reviews" : "Failed check log"}</button>)}
           {pull && inspect && link && window.jarvisWindow && <button type="button" className="jv-btn jv-btn--sm" onClick={() => void window.jarvisWindow!.openWebLink(link).catch(e => setError(message(e)))}><ArrowSquareOut size={14} aria-hidden="true" />Open PR</button>}
-          {window.jarvisWindow && pull?.headSha && status.canMerge && <button type="button" className="jv-btn jv-btn--sm jv-btn--primary" disabled={busy || unread} onClick={() => { setError(""); setConfirm({ kind: "merge", headSha: pull.headSha! }); }}><GitMerge size={14} aria-hidden="true" />Merge pull request</button>}
-          {window.jarvisWindow && pull?.headSha && status.canRerun && failedRun && <button type="button" className="jv-btn jv-btn--sm" disabled={busy || unread} onClick={() => { setError(""); setConfirm({ kind: "rerun", headSha: pull.headSha!, runId: failedRun }); }}><ArrowClockwise size={14} aria-hidden="true" />Rerun failed checks</button>}
+          {window.jarvisWindow && pullAction(status, id, "merge") && <button type="button" className="jv-btn jv-btn--sm jv-btn--primary" disabled={busy || unread} onClick={() => ask("merge")}><GitMerge size={14} aria-hidden="true" />Merge pull request</button>}
+          {window.jarvisWindow && pullAction(status, id, "rerun") && <button type="button" className="jv-btn jv-btn--sm" disabled={busy || unread} onClick={() => ask("rerun")}><ArrowClockwise size={14} aria-hidden="true" />Rerun failed checks</button>}
         </div>}
-        {confirm && <div className="jv-confirm" role="group" aria-label={`Confirm ${confirm.kind}`}>
-          <p>{confirm.headSha !== pull?.headSha ? "The pull request head changed. Refresh status before confirming." : <>Confirm {confirm.kind} for pull request #{pull?.number} at head <code className="jv-mono">{confirm.headSha.slice(0, 12)}</code>.</>}</p>
-          {confirm.headSha === pull?.headSha && <button type="button" className="jv-btn jv-btn--sm jv-btn--primary" disabled={busy || unread} onClick={() => void act(confirm.kind)}>Confirm {confirm.kind}</button>}
-          <button type="button" className="jv-btn jv-btn--sm" disabled={busy} onClick={() => setConfirm(null)}>Cancel</button></div>}
+        {confirm && canConfirm(confirm, available, id) && <div className="jv-confirm" role="group" aria-label={`Confirm ${confirm.kind}`}>
+          <p>Confirm {confirm.kind} for pull request #{confirm.number} at head <code className="jv-mono">{confirm.headSha.slice(0, 12)}</code>.</p>
+          <button type="button" className="jv-btn jv-btn--sm jv-btn--primary" disabled={busy} onClick={() => void act(confirm)}>Confirm {confirm.kind}</button>
+          <button type="button" className="jv-btn jv-btn--sm" disabled={busy} onClick={clear}>Cancel</button></div>}
         {error && <p className="jv-fac-note is-bad" role="alert">{error}</p>}
         {pull && inspect && evidence && <FactoryEvidence key={`${id}-${pull.number}-${evidence}-${failedRun ?? ""}`} account={account} id={id} view={evidence} runId={evidence === "log" ? failedRun ?? undefined : undefined} />}
       </div>

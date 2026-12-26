@@ -171,3 +171,25 @@ test("Floor and selected task share a status started this visit, never a delayed
   assert.equal(reads.statusSince(key,valid,visit),2);
   assert.equal(reads.statusSince(key,valid,reads.sequence),undefined);
 });
+
+test("a Floor subscriber gets the selected status without a second read, ignoring another project and late responses",async()=>{
+  const reads=new PageReads("owner");
+  const key=reads.key("owner","factoryTaskStatus",'{"id":"31"}');
+  const other=reads.key("owner","factoryTaskStatus",'{"id":"32"}');
+  const shown=[];
+  const unsubscribe=reads.subscribeStatus(slot=>{
+    if(slot===key)shown.push(reads.statusSince(slot,valid,0));
+  });
+  const slow=Promise.withResolvers();
+  await reads.read(key,async()=>1,valid);
+  const old=reads.read(key,()=>slow.promise,valid);
+  await reads.read(other,async()=>4,valid);
+  await reads.read(key,async()=>3,valid,true);
+  slow.resolve(2);await old;
+  assert.deepEqual(shown.filter(Boolean),[1,3]);
+  reads.invalidateFactory();
+  assert.equal(reads.statusSince(key,valid,0),undefined);
+  unsubscribe();
+  await reads.read(key,async()=>5,valid);
+  assert.deepEqual(shown.filter(Boolean),[1,3]);
+});

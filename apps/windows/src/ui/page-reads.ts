@@ -50,11 +50,20 @@ export class PageReads {
     const value=row.data as T;
     return valid(value)?value:undefined;
   }
+  private statusListeners=new Set<(slot:string)=>void>();
+  subscribeStatus=(listener:(slot:string)=>void)=>{
+    this.statusListeners.add(listener);
+    return ()=>{this.statusListeners.delete(listener);};
+  };
+  private notifyStatus(key:string){
+    if(key.startsWith("factoryTaskStatus:"))for(const listener of this.statusListeners)listener(key);
+  }
   invalidateFactory(){
     this.factoryRevision++;
     for(const [key,row] of this.entries)if(key.startsWith("factory")){
       // Detach old flights: they cannot settle this revision, even if the page is closed.
       this.entries.set(key,{started:row.started,data:row.data,at:-Infinity,calls:row.calls});
+      this.notifyStatus(key);
     }
   }
   invalidateSleep(){
@@ -87,8 +96,12 @@ export class PageReads {
       if(valid(value)){row.data=value;row.at=this.now();}
       else forget();
       return value;
-    }).catch(error=>{forget();throw error;}).finally(()=>{row.flight=undefined;});
+    }).catch(error=>{forget();throw error;}).finally(()=>{
+      row.flight=undefined;
+      if(this.entries.get(key)===row)this.notifyStatus(key);
+    });
     row.flight=flight;
+    this.notifyStatus(key);
     return flight;
   }
 }

@@ -31,8 +31,7 @@ export function usePageUpdates(reads: PageReads) {
     window.addEventListener("jarvis-workspace-update", update);
     window.addEventListener("jarvis-factory-changed", factory);
     window.addEventListener("jarvis-health-changed", health);
-    const goal = () => { reads.health.invalidate(); reads.invalidateSleep(); reads.health.checkVisible(); };
-    window.addEventListener("sleep-goal", goal);
+    window.addEventListener("sleep-goal", health);
     return () => {
       reads.health.discard();
       unsubscribe?.();
@@ -41,7 +40,7 @@ export function usePageUpdates(reads: PageReads) {
       window.removeEventListener("jarvis-workspace-update", update);
       window.removeEventListener("jarvis-factory-changed", factory);
       window.removeEventListener("jarvis-health-changed", health);
-      window.removeEventListener("sleep-goal", goal);
+      window.removeEventListener("sleep-goal", health);
     };
   }, [reads]);
 }

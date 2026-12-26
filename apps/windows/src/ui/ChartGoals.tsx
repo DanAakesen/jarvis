@@ -38,7 +38,8 @@ function useSavedSleepGoal(account:string|null){
   const [written,setWritten]=useState<number>(),refresh=useRef(read.refresh);
   refresh.current=read.refresh;
   useEffect(()=>{
-    const saved=(e:Event)=>{setWritten((e as CustomEvent<number>).detail);refresh.current();};
+    // Show the saved value immediately. The page listener groups the save and its server echo into one check.
+    const saved=(e:Event)=>setWritten((e as CustomEvent<number>).detail);
     // Another device may have changed the goal, so it is read again on focus and on a page's Refresh.
     const again=()=>refresh.current();
     window.addEventListener("sleep-goal",saved);

@@ -35,6 +35,18 @@ function useFloor(account: string | null, projectId: string) {
   const [version, setVersion] = useState(0);
   const since = useMemo(() => reads.sequence, [reads, key, version]);
   const [floor, setFloor] = useState<Floor>(() => kept.floor ?? blank);
+  // The selected task rechecks its delivery on every visit. Share that result with the line
+  // and its retained snapshot, without issuing another request or renewing the task list.
+  useEffect(() => reads.subscribeStatus(slot => {
+    const next = reads.statusSince(slot, validStatus, visit);
+    const previous = kept.floor;
+    if (!next || previous?.key !== key || previous.statuses[next.taskId] === next) return;
+    const task = previous.tasks?.find(t => t.id === next.taskId && t.projectId === projectId);
+    if (!task || slot !== reads.key(account, "factoryTaskStatus", JSON.stringify({ id: task.id }))) return;
+    kept.reports[task.id] = { at: Date.now(), signature: signature(task), value: next };
+    kept.floor = { ...previous, statuses: { ...previous.statuses, [task.id]: next } };
+    setFloor(kept.floor);
+  }), [reads, visit, kept, key, account, projectId]);
   useEffect(() => {
     const revision = reads.factoryRevision;
     const age = Date.now() - (kept.floor?.at ?? -Infinity);
@@ -69,14 +81,16 @@ function useFloor(account: string | null, projectId: string) {
       if (!wanted.length) return;
       await Promise.all(wanted.map(async task => {
         let value: Delivery | null = null;
+        const params = { id: task.id };
+        const valid = (v: Delivery) => validStatus(v) && v.taskId === task.id;
+        const slot = reads.key(account, "factoryTaskStatus", JSON.stringify(params));
         try {
-          const params = { id: task.id };
-          const valid = (v: Delivery) => validStatus(v) && v.taskId === task.id;
-          const slot = reads.key(account, "factoryTaskStatus", JSON.stringify(params));
           const report = reads.statusSince(slot, valid, since) ??
             await read<Delivery>("factoryTaskStatus", params, () => previewDelivery(task.id), valid, false);
           if (validStatus(report) && report.taskId === task.id) value = report;
         } catch { /* The row falls back to what the task record says. */ }
+        // A newer detail check may have finished while this row was waiting.
+        if (api) value = reads.statusSince(slot, valid, visit) ?? null;
         if (latest()) reports[task.id] = { at: now, signature: signature(task), value };
       }));
       if (!latest()) return;
