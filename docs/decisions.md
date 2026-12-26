@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-26 · Separate Live 1.2 estimates from posted charges ([#2836](https://github.com/DanAakesen/jarvis/pull/2836))
+
+Estimate call costs at read time from provider-reported seconds and dated list prices. Keep the active estimate and standby comparison outside the usage ledger. Show the billing owner the posted Azure total separately for the matching scope and calendar period. That total cannot establish a single call’s price. Preserve missing and partial data.
+
 ### 2026-12-26 · Protect Gmail sends and Calendar bookings on retry ([#2831](https://github.com/DanAakesen/jarvis/pull/2831))
 
 Claim each write in SQL before calling Google. An identical retry on the same stored message reuses the recorded outcome across restarts. A fresh spoken turn creates a new message, so repeating the words can repeat the action. If confirmation is lost, check Sent or Calendar before trying again. Keep confirmed, failed, uncertain and untouched bookings distinct. Never replay a Google write to repair its receipt or resume a stopped batch as individual bookings.

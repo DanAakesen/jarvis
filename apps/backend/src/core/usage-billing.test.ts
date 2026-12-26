@@ -218,7 +218,7 @@ describe('Azure scope reconciliation', () => {
     for (const response of responses) fetcher.mockResolvedValueOnce(response);
     const azure = createAzureCostReader({ billScope, timeZone: 'Europe/Copenhagen', getToken: async () => 'fixture-token', fetcher });
     const usage = createUsageBilling({ azure, github: {} as GitHubBillingReader, timeZone: 'Europe/Copenhagen', now });
-    return { usage, fetcher };
+    return { usage, fetcher, reader: azure };
   }
   function cost(dimensions: string[], rows: unknown[][]) {
     const columns = ['PreTaxCost', 'UsageDate', ...dimensions, 'Currency'].map(name => ({ name }));
@@ -271,6 +271,52 @@ describe('Azure scope reconciliation', () => {
         { type: 'Dimension', name: 'ResourceId' }, { type: 'Dimension', name: 'Meter' },
       ]);
     } finally { await app.close(); await usage.close(); }
+  });
+
+  it('reads the GPT-Live bill lines from the stored detail only, keeping standby apart and reporting no line as unknown', async () => {
+    const account = billScope + '/providers/Microsoft.CognitiveServices/accounts/fixture';
+    const detail = ['ResourceId', 'Meter'];
+    const previous = () => Response.json({ properties: {
+      columns: ['PreTaxCost', 'ServiceName', 'Currency'].map(name => ({ name })), rows: [[9, 'AI', 'DKK']],
+    } });
+    const { usage, fetcher } = fixture(
+      cost(['ServiceName'], [[12.5, 'AI']]), cost([], [[12.5]]),
+      cost(detail, [
+        [6, account, 'gpt-live-12 Gl Unit'], [1.5, account, 'gpt-live-12 standby Gl Unit'], [1.75, account, 'GPT-6.1 Terra Input'],
+        [0.25, account, 'gpt-live-12 mini Gl Unit'], [3, billScope + '/providers/Microsoft.Sql/servers/sql', 'Compute'],
+      ]),
+      previous(),
+    );
+    const without = fixture(cost(['ServiceName'], [[5, 'AI']]), cost([], [[5]]),
+      cost(detail, [[5, account, 'GPT Realtime Audio']]), previous());
+    const old = fixture(cost(['ServiceName'], [[6, 'AI']]), cost([], [[6]]),
+      cost(detail, [[6, account, 'gpt-live-12 Gl Unit']]), previous());
+    try {
+      expect(await usage.liveMeters!('current_month')).toBeNull();
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(await usage.azure('current_month', 'service')).toMatchObject({
+        bill: { breakdown: { status: 'ok', categories: expect.arrayContaining([{ key: 'voice', cost: 7.75 }, { key: 'models', cost: 1.75 }]) } },
+      });
+      expect(await usage.liveMeters!('current_month')).toEqual({
+        from: '2026-12-01', to: '2026-12-18', currency: 'DKK', billedThrough: '2026-12-17', fetchedAt: now().toISOString(), stale: false,
+        total: 7.5, standby: 1.5, scope: 'rg-jarvis', partial: true, delayed: false,
+      });
+      expect(await usage.liveMeters!('30d')).toBeNull();
+      expect(fetcher).toHaveBeenCalledTimes(4);
+
+      await without.usage.azure('current_month', 'service');
+      expect(await without.usage.liveMeters!('current_month')).toMatchObject({ total: null, standby: null });
+
+      // A reading stored before the Live lines were read never looked for them, so it says nothing about them.
+      const earlier = createUsageBilling({
+        azure: { ...old.reader, detail: async (...args) => ({ ...await old.reader.detail(...args), liveMeters: undefined }) },
+        github: {} as GitHubBillingReader, timeZone: 'Europe/Copenhagen', now,
+      });
+      try {
+        await earlier.azure('current_month', 'service');
+        expect(await earlier.liveMeters!('current_month')).toBeNull();
+      } finally { await earlier.close(); }
+    } finally { await usage.close(); await without.usage.close(); }
   });
 
   it('recovers the iOS 30d service view after shared 429s and retains both stale figures on relapse', async () => {
