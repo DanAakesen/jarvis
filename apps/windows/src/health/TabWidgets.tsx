@@ -27,21 +27,33 @@ const sleepHours = (row: Row) => row.total_sleep_hours ?? row.asleep_hours;
 // Training
 
 export function TrainingTime() {
-  const { today } = useHealth(), training = useTraining(), weeks = mondays(today, 26);
-  const inWeek = (monday: string, kind: string) => sum(training.sessions.filter(s => s.kind === kind && s.day >= monday && s.day < addDays(monday, 7)).map(s => s.minutes));
-  const recent = training.sessions.filter(s => s.day >= weeks[0]), count = (kind: string) => recent.filter(s => s.kind === kind).length;
-  const series = (["gym", "run"] as const).map((kind, i) => ({ name: kindName[kind], colour: tone([1, 2, 6][i]), values: weeks.map(monday => inWeek(monday, kind) || null) })).filter(s => known(s.values).length);
-  return <Panel title="Training time" sub="per week · 26 weeks" w={8} reads={training.reads}>{() => !recent.length
-    ? <Empty icon={<Barbell aria-hidden="true" />} title="No training in 26 weeks" />
+  const training = useTraining(), view = useWindow();
+  const recent = training.sessions.filter(s => s.day >= view.from && s.day <= view.to);
+  const series = (["gym", "run"] as const).map((kind, i) => {
+    const byDay = new Map<string, number>();
+    for (const session of recent) if (session.kind === kind && session.minutes !== null) {
+      byDay.set(session.day, (byDay.get(session.day) ?? 0) + session.minutes);
+    }
+    const values = view.groups.map(group => {
+      const minutes = group.flatMap(index => byDay.get(view.year[index]) ?? []);
+      return minutes.length ? sum(minutes) : null;
+    });
+    return { name: kindName[kind], colour: tone(i + 1), values };
+  }).filter(s => known(s.values).length);
+  const minutes = known(recent.map(s => s.minutes));
+  return <Panel title="Training time" sub={view.text} w={8} reads={training.reads}>{() => !recent.length
+    ? <Empty icon={<Barbell aria-hidden="true" />} title={"No training " + view.inPeriod} />
     : <>
       <Stats>
         <Stat label="Sessions" value={recent.length} />
-        <Stat label="Gym a week" tone={standing(count("gym") / 26, training.gymTarget)} value={one(count("gym") / 26)} unit={training.gymTarget === null ? undefined : "/ " + training.gymTarget} />
-        <Stat label="Runs a week" tone={standing(count("run") / 26, training.runTarget)} value={one(count("run") / 26)} unit={training.runTarget === null ? undefined : "/ " + training.runTarget} />
-        <Stat label="Training time" value={whole(sum(recent.map(s => s.minutes)) / 60)} unit="h" />
+        <Stat label="Gym" value={recent.filter(s => s.kind === "gym").length} />
+        <Stat label="Runs" value={recent.filter(s => s.kind === "run").length} />
+        <Stat label="Training time" value={minutes.length ? whole(sum(minutes)) : null} unit="min" />
       </Stats>
-      <Legend items={series.map(s => ({ name: s.name, colour: s.colour, value: whole(sum(s.values) / 26) + " min a week" }))} />
-      <Chart label="Training minutes per week" unit="min" labels={weeks.map(monday => "Week of " + dayText(monday))} axis={weeks.map(monday => dayText(monday))} layers={[{ kind: "bars", series }]} />
+      {series.length > 0 && <>
+        <Legend items={series.map(s => ({ name: s.name, colour: s.colour, value: whole(sum(s.values)) + " min" }))} />
+        <Chart label={"Training minutes per " + view.per} unit="min" labels={view.labels} axis={view.axis} layers={[{ kind: "bars", series }]} />
+      </>}
     </>}</Panel>;
 }
 
@@ -90,19 +102,19 @@ export function SessionsTable({ selected, onSelect, edit, filter: controlledFilt
 const each = (lifts: Lift[], cell: (lift: Lift) => ReactNode) => lifts.map(lift => <div key={lift.id} className="jv-hl-line">{cell(lift)}</div>);
 
 export function Runs() {
-  const { today } = useHealth(), training = useTraining();
-  const runs = training.sessions.filter(s => s.kind === "run" && s.km !== null && s.km > 0 && s.minutes !== null).slice(-20);
-  const pace = runs.map(run => run.minutes! / run.km!), month = runs.filter(run => run.day >= addDays(today, -29));
+  const view = useWindow(), training = useTraining();
+  const runs = training.sessions.filter(s => s.kind === "run" && s.day >= view.from && s.day <= view.to && s.km !== null && s.km > 0 && s.minutes !== null);
+  const pace = runs.map(run => run.minutes! / run.km!);
   const paceText = (value: number) => Math.floor(value) + ":" + String(Math.round((value % 1) * 60) % 60).padStart(2, "0");
   if (!pending(training.workouts) && !training.workouts.error && !runs.length) return null;
-  return <Panel title="Runs" sub={"last " + runs.length + " runs with a distance"} w={5} reads={training.reads}>{() => <>
+  return <Panel title="Runs" sub={view.text} w={5} reads={training.reads}>{() => <>
     <Stats>
-      <Stat label="Distance, 30 days" value={one(sum(month.map(run => run.km)))} unit="km" />
+      <Stat label="Distance" value={one(sum(runs.map(run => run.km)))} unit="km" />
       <Stat label="Longest" value={one(Math.max(...runs.map(run => run.km!)))} unit="km" />
       <Stat label="Average pace" value={paceText(sum(runs.map(run => run.minutes)) / sum(runs.map(run => run.km)))} unit="/km" />
       {average(runs.map(run => run.avg)) !== null && <Stat label="Average heart rate" value={whole(average(runs.map(run => run.avg))!)} unit="bpm" />}
     </Stats>
-    <Chart label="Pace of the last runs, minutes per kilometre" unit="min/km" format={paceText} min="auto" labels={runs.map(run => dayText(run.day, true) + " · " + two(run.km!) + " km")} axis={runs.map(run => dayText(run.day))}
+    <Chart label="Pace of runs, minutes per kilometre" unit="min/km" format={paceText} min="auto" labels={runs.map(run => dayText(run.day, true) + " · " + two(run.km!) + " km")} axis={runs.map(run => dayText(run.day))}
       layers={[{ kind: "line", name: "Pace", colour: tone(2), values: pace }]} />
   </>}</Panel>;
 }
@@ -161,7 +173,7 @@ export function EveryDay() {
   const best = list.length ? values.indexOf(Math.max(...list)) : -1;
   const todayAt = view.year.indexOf(today), todaySteps = todayAt >= 0 ? year[todayAt] : null;
   // Today is still open, so it cannot break a run of days on target.
-  const judged = target === null ? [] : view.year.map((day, i) => day === today && (year[i] ?? 0) < target ? null : (year[i] ?? 0) >= target).filter((v): v is boolean => v !== null), run = streaks(judged);
+  const judged = target === null ? [] : view.days.map((day, i) => day === today && (values[i] ?? 0) < target ? null : (values[i] ?? 0) >= target).filter((v): v is boolean => v !== null), run = streaks(judged);
   return <Panel title="Every day" sub={view.text + (view.weekly ? " · weekly average" : "")} w={8} reads={[steps, targets]}>{() => !list.length
     ? <Empty icon={<Footprints aria-hidden="true" />} title={"No steps synced " + view.inPeriod} />
     : <>
@@ -290,15 +302,15 @@ export function Goals({ metric }: { metric: "sleep" | "nutrition" }) {
 // Nutrition
 
 export function LoggedYear() {
-  const { today } = useHealth(), energy = useEnergy(), logged = energy.eaten.map(v => v === null ? null : 1), count = known(logged).length;
+  const { today } = useHealth(), energy = useEnergy(), view = useWindow(), eaten = view.cut(energy.eaten), logged = eaten.map(v => v === null ? null : 1), count = known(logged).length;
   const run = streaks(logged.map(v => v !== null)), stretches = logged.filter((v, i) => v !== null && (logged[i - 1] ?? null) === null).length;
-  const lastAt = lastKnown(logged), last = lastAt < 0 ? null : energy.year[lastAt], week = energy.year.filter((day, i) => day >= weekStart(today) && logged[i]).length;
-  return <Panel title="Logged days" sub="53 weeks · a day without a log is empty, never zero" w={12} reads={energy.reads}
+  const lastAt = lastKnown(logged), last = lastAt < 0 ? null : view.days[lastAt], week = energy.year.filter((day, i) => day >= weekStart(today) && energy.eaten[i] !== null).length;
+  return <Panel title="Logged days" sub={view.text} w={12} reads={energy.reads}
     fresh={count > 0 && (last === null || last < addDays(today, -7)) ? <span className="jv-status jv-status--idle"><i className="jv-hl-ring" />Not logging now</span> : undefined}>{() => !count
-    ? <Empty icon={<BowlFood aria-hidden="true" />} title="No nutrition logged in the last year">Log a meal and the day appears here.</Empty>
+    ? <Empty icon={<BowlFood aria-hidden="true" />} title={"No nutrition logged " + view.inPeriod}>Log a meal and the day appears here.</Empty>
     : <>
-      <DayGrid days={energy.year} values={logged} today={today} label="Days with a nutrition log, last year" describe={i => dayText(energy.year[i], true) + (logged[i] ? " · " + whole(energy.eaten[i]!) + " kcal eaten" : " · not logged")} />
-      <Stats><Stat label="Logged days" value={count} unit={"of " + energy.year.length} /><Stat label="Stretches" value={stretches} /><Stat label="Longest stretch" value={run.longest} unit="days" />
+      <DayGrid days={view.days} values={logged} today={today} label={"Days with a nutrition log " + view.inPeriod} describe={i => dayText(view.days[i], true) + (logged[i] ? " · " + whole(eaten[i]!) + " kcal eaten" : " · not logged")} />
+      <Stats><Stat label="Logged days" value={count} unit={"of " + view.days.length} /><Stat label="Stretches" value={stretches} /><Stat label="Longest stretch" value={run.longest} unit="days" />
         <Stat label="Last log" value={last ? dayText(last) : null} /><Stat label="Logged this week" value={week} unit="days" /></Stats>
     </>}</Panel>;
 }

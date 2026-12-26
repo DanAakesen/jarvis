@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useSyncExternalStore } from "react";
+import { historyStart } from "./guided-health.mjs";
 import { addDays, daysBetween } from "../home/home-data.mjs";
 import { listReport, sampleLifts, sampleWorkouts, type Lift, type QueryPage, type Row, type Workout } from "../chat/health-data";
 
@@ -9,17 +10,17 @@ export const pending = (read: Read<unknown>) => read.loading && !read.quiet;
 export type Rows = { items: Row[]; synced: string | null; partial: boolean; from?: string; to?: string };
 export type WorkoutLogReport = { items: Workout[]; hasMore?: boolean };
 type Page = QueryPage<Row> & { freshness?: { sourceProcessedCommittedAt?: string | null } };
-export type Span = "day" | "week" | "month" | 7 | 30 | 90 | 365 | "last_month";
+export type Span = "day" | "week" | "month" | "year" | "last_month";
 export type HealthScope = { store: HealthStore; account: string | null; today: string; span: Span; /** The day "day" shows; today when absent. */ day?: string };
 export const HealthContext = createContext<HealthScope | null>(null);
 export const useHealth = () => useContext(HealthContext)!;
-/** The last 365 days, oldest first. One request may span at most 366 days. */
-export const yearOf = (today: string) => daysBetween(addDays(today, -364), today);
+/** At least the last 365 days, oldest first. One request may span at most 366 days. */
+export const yearOf = (today: string) => daysBetween(historyStart(today), today);
 
 /** Stable store key for a `useRows` query so callers can inspect live read state without triggering extra fetches. */
 export function rowsKey(account: string | null, today: string, source: string, extra: Record<string, string | boolean> = {}, wide = true) {
   const dated = source !== "daily.health.lifts";
-  const parameters = { source, ...extra, ...(dated ? { startDate: addDays(today, -364), endDate: today } : {}) };
+  const parameters = { source, ...extra, ...(dated ? { startDate: historyStart(today), endDate: today } : {}) };
   return reportKey(account, "healthQuery", { ...parameters, limit: wide ? 500 : 100 }, today);
 }
 export const WORKOUT_LOG_PARAMS = { limit: "500" } as const;
@@ -37,7 +38,7 @@ export type Stored<T> = ReturnType<typeof useStored<T>>;
 export function useRows(source: string, extra: Record<string, string | boolean> = {}, wide = true): Stored<Rows> {
   const { account, today } = useHealth();
   const dated = source !== "daily.health.lifts";
-  const from = dated ? addDays(today, -364) : undefined;
+  const from = dated ? historyStart(today) : undefined;
   const to = dated ? today : undefined;
   const parameters = { source, ...extra, ...(dated ? { startDate: from!, endDate: to! } : {}) };
   const validRow = (row: Row) => row && typeof row === "object" && !Array.isArray(row) &&
