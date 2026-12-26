@@ -30,7 +30,7 @@ import { azureToolPrefix } from './remote-mcp.js';
 import {
   allTurnKinds, chatTurnKinds, piTurnCostStatus, type PiProactiveEvidence, type PiSpendSummary, type PiStore, type PiStoredTurn, type PiTurnKind, type PiTurnRecord,
 } from './store.js';
-import { briefingInstruction } from './brain/wake.js';
+import { actionSources, briefingInstruction } from './brain/wake.js';
 import { BriefingEvidence } from '../home/briefing-evidence.js';
 import { BriefingTurnError, type BriefingAssessment, type HomeBriefingService } from '../home/briefing.js';
 import type { PiBrainRun, PiRehearsalLog, PiTurnGrant, PiTurnRegistry } from './turns.js';
@@ -2160,12 +2160,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const timeoutMs = options.brainTimeoutMs ?? 240_000;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     let assessment: BriefingAssessment | undefined;
+    const sources = actionSources(input.changes ?? [], input.evidence);
     const run: PiBrainRun = {
       reviewWatches: input.reviewWatches === true,
       mailContext: input.mailContext === true,
       startJob: input.startJob,
       holdsLease: input.holdsLease,
-      ...(input.changes?.length ? { sources: input.changes.map(change => change.id) } : {}),
+      ...(sources.length ? { sources } : {}),
       watchChanges: input.changes?.filter(isWatchChange) ?? [],
       basis: new Map(input.changes?.flatMap(e => changeBasis(e).slice(0, 1).map(b => [e.id, b] as const))),
       runId: input.runId,

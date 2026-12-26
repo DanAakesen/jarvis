@@ -17,6 +17,10 @@ Use the [architecture map](../architecture.md) for current routing and [the plan
 
 Watch and web follow the same PI route. Camera and screen sharing in web Voice return `not_supported`. Old harness code remains for isolated runtime tests, not as a normal fallback.
 
+## Direct brain route gate
+
+Before the route switches to `direct`, or back, the serving revision has [migration 0161](../../db/migrations/0161_pi_action_operation.sql) and no older replica is serving, and the work already retried has drained as in the [runbook](../runbook.md#backend-container-apps-revision). Without that, a retained event can repeat a change. Roll the route back with the switch on the same revision.
+
 ## Retirement gates
 
 Broader retirement is **not approved**. The completed backend dead-code cleanup ([#1972](https://github.com/DanAakesen/jarvis/issues/1972)) does not authorise removing the parked runtime.

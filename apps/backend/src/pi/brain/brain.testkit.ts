@@ -3,11 +3,14 @@ import type {
   ConversationMessage, ConversationSession, ConversationStore, ProactiveConversationEvidence,
 } from '../../core/conversation-store.js';
 import { changeBasis } from '../watch/picture.js';
-import type { DeliveredPiActionReceipt, PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
+import type {
+  DeliveredPiActionReceipt, EarlierPiAction, PiActionCheck, PiActionReceipt, PiActionReceiptStore,
+} from '../../database/pi-action-receipts.js';
 import { VaultWriteConflictError } from '../../vault/github-client.js';
 import type { PiVault } from '../area.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
 import { piCostDkk } from '../pricing.js';
+import { actionSources } from './wake.js';
 import type { PiBrainRun } from '../turns.js';
 
 /** A vault in memory with the same version rules as the real one: a write needs the current sha, a creation needs none. */
@@ -61,13 +64,44 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
   };
   const pendingRows = () => [...rows.values()].filter(row => row.messageId === null && !row.abandoned);
   const plain = ({ id, runId, tool, certainty, confirmation }: Row): PiActionReceipt => ({ id, runId, tool, certainty, confirmation });
+  const matches = (operationKey: string, sources: readonly string[], except: readonly string[],
+    check: Omit<PiActionCheck, 'except'> & { readonly tool: string; readonly runId: string }): EarlierPiAction | undefined => {
+    const wanted = new Set(sources.map(lower));
+    const skip = new Set(except.map(lower));
+    const declaredOther = new Set(check.separateFrom.map(lower));
+    const recent = clock().getTime() - 20 * 60 * 60_000;
+    const kind = (row: Row): EarlierPiAction['match'] => {
+      const linked = row.runId === lower(check.runId) || row.sources?.some(source => wanted.has(lower(source))) === true;
+      if (row.operationKey === operationKey && linked) return 'same';
+      if (!check.additive || declaredOther.has(row.id)) return undefined;
+      if (row.operationKey !== operationKey) return linked ? 'similar' : undefined;
+      return (wanted.size === 0 || !row.sources?.length) && row.createdAt.getTime() > recent ? 'unlinked' : undefined;
+    };
+    const unsure = (row: Row) => Number(row.certainty === 'unconfirmed');
+    const found = [...rows.values()]
+      .filter(row => row.tool === check.tool && row.certainty !== 'failed' && !skip.has(row.id))
+      .flatMap(row => { const match = kind(row); return match ? [{ row, match }] : []; })
+      .sort((a, b) => Number(a.match !== 'same') - Number(b.match !== 'same') || unsure(a.row) - unsure(b.row) ||
+        b.row.createdAt.getTime() - a.row.createdAt.getTime() || b.row.created - a.row.created)
+      .slice(0, 10);
+    const first = found[0];
+    return first && { certainty: first.row.certainty, confirmation: first.row.confirmation, match: first.match,
+      all: found.map(({ row }) => ({ id: row.id, confirmation: row.confirmation })) };
+  };
   return {
     async record(action) {
-      const id = lower(action.id);
-      if (rows.has(id)) return;
+      const { check, ...receipt } = action;
+      const id = lower(receipt.id);
+      if (rows.has(id)) return undefined;
+      // Checked and written without yielding, like the SQL store's locked transaction.
+      const earlier = check && receipt.operationKey !== undefined
+        ? matches(receipt.operationKey, receipt.sources ?? [], check.except, { ...check, tool: receipt.tool, runId: receipt.runId })
+        : undefined;
+      if (earlier) return earlier;
       const at = clock();
-      rows.set(id, { ...action, id, runId: lower(action.runId), ready: null, created: sequence += 1, createdAt: at, updated: at,
+      rows.set(id, { ...receipt, id, runId: lower(receipt.runId), ready: null, created: sequence += 1, createdAt: at, updated: at,
         messageId: null, leaseOwner: null, leaseUntil: null, attempts: 0, retryAfter: null, abandoned: false });
+      return undefined;
     },
     async wasTaskAdded(jobKey, digest) {
       return [...rows.values()].some(row => row.tool === 'vault_task_create' && row.certainty === 'confirmed' &&
@@ -85,8 +119,9 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
         (claimToken ? row.leaseOwner === lower(claimToken) : row.leaseOwner === null);
       if (allowed) rows.delete(row.id);
     },
-    async earlierAttempt(ownerInput, operationKey, sources, except) {
+    async earlierAttempt(ownerInput, operationKey, sources, except, check) {
       own(ownerInput);
+      if (check) return matches(operationKey, sources, except, check);
       const wanted = new Set(sources.map(lower));
       const skip = new Set(except.map(lower));
       const unsure = (row: Row) => Number(row.certainty === 'unconfirmed');
@@ -241,6 +276,13 @@ export function memoryConversations(options: {
     if (today.some((receipt) => receipt.textHash === input.textHash)) {
       return { status: 'duplicate' as const, message: null };
     }
+    const since = input.toldCheck?.since;
+    const earlier = since && input.toldCheck?.covers([...proactiveReceipts.values()]
+      .filter(receipt => receipt.ownerObjectId.toLowerCase() === input.ownerObjectId.toLowerCase() &&
+        !receipt.actionReceipt && receipt.at >= since)
+      .sort((left, right) => right.at.getTime() - left.at.getTime() || Number(right.messageId) - Number(left.messageId))
+      .slice(0, 200));
+    if (earlier) return { status: 'already_told' as const, message: null, earlier };
     if (!input.actionReceipt && !input.runId.startsWith('azure-cost:') && !input.runId.startsWith('tibo-reset:')
       && !input.runId.startsWith('legacy-tasks:')
       && today.filter(receipt => !receipt.actionReceipt && !receipt.runId.startsWith('azure-cost:') && !receipt.runId.startsWith('tibo-reset:')
@@ -335,9 +377,10 @@ export function scriptedGateway(
   return {
     wakes,
     async runBrain(input) {
+      const sources = actionSources(input.changes ?? [], input.evidence);
       const run: PiBrainRun = {
         runId: input.runId, sent: [], actions: [], wrote: [], looked: [], startJob: input.startJob, holdsLease: input.holdsLease,
-        ...(input.changes?.length ? { sources: input.changes.map(change => change.id) } : {}),
+        ...(sources.length ? { sources } : {}),
         basis: new Map(input.changes?.flatMap(e => changeBasis(e).slice(0, 1).map(b => [e.id, b] as const))),
         evidence: input.evidence ? [...input.evidence] : [],
       };

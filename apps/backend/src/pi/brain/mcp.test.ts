@@ -816,6 +816,99 @@ describe('07:00 morning delivery', () => {
   });
 });
 
+describe('a background message about a change already told', () => {
+  const change = (ref: string, materialHash: string, identity = 'github:workflow_run:42') => ({
+    source: 'factory' as const, ref, identity, materialHash, label: 'Deploy', origin: 'event' as const,
+    observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z',
+  });
+  function told() {
+    const state = setup();
+    let run = 0;
+    const claim = (entries = [change('event-1', 'm1')]) => {
+      const grant = state.wake();
+      // Each wake is its own run; a tool call finds its wake by run id.
+      Object.assign(grant.brain!, { runId: `run-${run += 1}`, sources: entries.map(entry => entry.ref) });
+      grant.brain!.evidence = entries;
+      grant.discovered.add('message_dan');
+      return grant;
+    };
+    const say = (grant: ReturnType<typeof claim>, text: string, extra: Record<string, unknown> = {}) => state.tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text, category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: grant.brain!.sources, ...extra,
+      },
+    });
+    const stored = () => [...state.conversations.proactiveReceipts.values()];
+    return { ...state, claim, say, stored };
+  }
+
+  it('keeps one message about a claimed change, however the retried wake words it', async () => {
+    const { claim, say, stored, pushes } = told();
+    expect((await say(claim(), 'The deploy failed.')).outcome).toBe('ok');
+    const retry = claim();
+    const again = await say(retry, 'Deploy 42 did not succeed.');
+    expect(again.outcome).toBe('refused');
+    expect(String(again.result.refused)).toContain(`message ${stored()[0]!.messageId}`);
+    expect(String(again.result.refused)).toContain('The deploy failed.');
+    expect(stored()).toHaveLength(1);
+    expect(pushes).toHaveLength(1);
+    expect(retry.brain!.previouslyTold).toEqual(new Set(['event-1']));
+  }, 15_000);
+
+  it('gives the change back when a different finding about it cannot be saved', async () => {
+    const { claim, say, stored, conversations } = told();
+    await say(claim(), 'The deploy failed.');
+    const retry = claim();
+    await say(retry, 'Deploy 42 did not succeed.');
+    vi.spyOn(conversations.store, 'addProactiveMessage').mockRejectedValueOnce(new Error('database down'));
+    const separate = await say(retry, 'Deploy 42 also blocks the release.', { separateFrom: [stored()[0]!.messageId] });
+    expect(separate.outcome).not.toBe('ok');
+    expect(retry.brain!.previouslyTold).toEqual(new Set());
+    expect(retry.brain!.heldEvents).toEqual({ 'event-1': 'delivery_failed' });
+  }, 15_000);
+
+  it('stores one of two differently worded messages sent at once', async () => {
+    const { claim, say, stored, pushes } = told();
+    const outcomes = await Promise.all([say(claim(), 'The deploy failed.'), say(claim(), 'Deploy 42 broke.')]);
+    expect(outcomes.map(answer => answer.outcome).sort()).toEqual(['ok', 'refused']);
+    expect(stored()).toHaveLength(1);
+    expect(pushes).toHaveLength(1);
+  }, 15_000);
+
+  it('sends when the earlier message is named, the change moved or it is about something else', async () => {
+    const { claim, say, stored, pushes } = told();
+    await say(claim(), 'The deploy failed.');
+    const separateFrom = [stored()[0]!.messageId];
+    expect((await say(claim(), 'Deploy 42 also blocks the release.', { separateFrom })).outcome).toBe('ok');
+    expect((await say(claim([change('event-1', 'm2')]), 'Deploy 42 failed again.')).outcome).toBe('ok');
+    expect((await say(claim([change('event-2', 'm1', 'github:workflow_run:43')]), 'Deploy 43 failed.')).outcome).toBe('ok');
+    const mixed = claim([change('event-1', 'm1'), change('event-3', 'm9', 'github:workflow_run:44')]);
+    expect((await say(mixed, 'Deploys 42 and 44 failed.')).outcome).toBe('ok');
+    expect(pushes).toHaveLength(5);
+  }, 15_000);
+
+  it('keeps one message when a scheduled review is retried and words its finding again', async () => {
+    const { wake, tool, registry, conversations, pushes } = setup();
+    const review = async (text: string) => {
+      const grant = wake('2026-11-16T13:00');
+      grant.discovered.add('message_dan');
+      const answer = await tool('call_tool', {
+        turn: grant.turn, name: 'message_dan', arguments: {
+          text, category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'],
+          evidence: [{ source: 'factory', ref: 'github:workflow_run:42', identity: 'github:workflow_run:42',
+            label: 'Deploy 42', observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z' }],
+        },
+      });
+      // The retry keeps the scheduled run id after its first attempt ended.
+      registry.close(grant.turn);
+      return answer;
+    };
+    expect((await review('The deploy failed.')).outcome).toBe('ok');
+    expect((await review('Deploy 42 is still red.')).outcome).toBe('refused');
+    expect(conversations.proactiveReceipts.size).toBe(1);
+    expect(pushes).toHaveLength(1);
+  }, 15_000);
+});
+
 describe('background delivery after durable actions', () => {
   it('delivers through POST /tools/message_dan whatever needs holds, and records only a known value (#2412)', async () => {
     const { tool, wake, pushes } = setup();

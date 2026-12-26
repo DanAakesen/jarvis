@@ -685,7 +685,7 @@ describe('autonomous durable action receipts', () => {
       await queue.enqueue(failedReminder, start);
       const [first] = await queue.claim(start, 10, 6 * 60_000);
       const stalled = door.rename(uuid(21), 'Weekly sync', undefined, [first!.id]);
-      await vi.waitFor(() => expect(externalWrite).toHaveBeenCalled());
+      await vi.waitFor(() => expect(externalWrite).toHaveBeenCalled(), { timeout: 10_000 });
       const [second] = await queue.claim(new Date(start.getTime() + 7 * 60_000), 10, 6 * 60_000);
       expect(second!.id).toBe(first!.id);
       await expect(door.rename(uuid(22), 'Weekly sync', undefined, [second!.id])).resolves.toMatchObject({

@@ -276,6 +276,49 @@ export function describePiActionReceiptContract(
       expect(await find([source], [], 'c'.repeat(64))).toBeUndefined();
     });
 
+    it('checks and writes in one step, so of two writers of the same effect only one is let through', async () => {
+      const t = await start();
+      const source = randomUUID();
+      const operation = 'd'.repeat(64);
+      const attempt = (key: string, sources: string[] = [source], runId: string = randomUUID()): PiActionReceipt =>
+        ({ ...t.action(runId, 'atomic'), certainty: 'unconfirmed', operationKey: key, ...(sources.length ? { sources } : {}) });
+      const write = (item: PiActionReceipt, check: { additive?: boolean; separateFrom?: string[]; except?: string[] } = {}) =>
+        t.world.open().receipts.record({ ...item, check: { additive: true, separateFrom: [], except: [], ...check } });
+
+      const racers = [attempt(operation), attempt(operation)];
+      const results = await Promise.all(racers.map(item => write(item)));
+      expect(results.filter(result => result === undefined)).toHaveLength(1);
+      expect(results.find(result => result)).toMatchObject({ match: 'same', certainty: 'unconfirmed' });
+      const winner = racers[results.indexOf(undefined)]!;
+      expect(await t.receipts.earlierAttempt!(t.owner, operation, [source], [winner.id])).toBeUndefined();
+
+      // The same run is the same work even on another source, and naming the earlier effect cannot override an identical one.
+      expect(await write(attempt(operation, [randomUUID()], winner.runId), { separateFrom: [winner.id] }))
+        .toMatchObject({ match: 'same' });
+
+      // Another operation on the same source is only held back for effects that add something, until it is declared different.
+      expect(await write(attempt('e'.repeat(64)))).toMatchObject({ match: 'similar', all: [{ id: winner.id }] });
+      expect(await write(attempt('e'.repeat(64)), { separateFrom: [winner.id.toUpperCase()] })).toBeUndefined();
+      expect(await write(attempt('f'.repeat(64)), { additive: false })).toBeUndefined();
+
+      const failed: PiActionReceipt = { ...attempt('1'.repeat(64), [randomUUID()]), certainty: 'failed' };
+      await t.receipts.record(failed);
+      expect(await write(attempt('1'.repeat(64), [...failed.sources!]))).toBeUndefined();
+      const own = attempt('2'.repeat(64), [randomUUID()]);
+      await t.receipts.record(own);
+      expect(await write(attempt('2'.repeat(64), [...own.sources!]), { except: [own.id] })).toBeUndefined();
+
+      // Without sources nothing links two attempts, so the recent one stands in the way until it is declared different.
+      const unsourced = attempt('3'.repeat(64), []);
+      expect(await write(unsourced)).toBeUndefined();
+      expect(await write(attempt('3'.repeat(64), []))).toMatchObject({ match: 'unlinked' });
+      expect(await write(attempt('3'.repeat(64), []), { separateFrom: [unsourced.id] })).toBeUndefined();
+
+      // Different sources are different work, even for the same arguments.
+      expect(await write(attempt('4'.repeat(64), [randomUUID()]))).toBeUndefined();
+      expect(await write(attempt('4'.repeat(64), [randomUUID()]))).toBeUndefined();
+    });
+
     it('reports latest delivered receipts with createdAt and detects recent delivered successes', async () => {
       const t = await start();
       const before = new Date(Date.now() - minutes(5));

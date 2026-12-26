@@ -33,6 +33,7 @@ import { isCorrectableHold, outreachRefusalReason, type OutreachRefusalCode } fr
 import { PiSituationError, type PiSituationService } from '../situation.js';
 import type { PiProactiveEvidence } from '../store.js';
 import { shouldRedact } from '../../vault/index.js';
+import { MAX_TOLD_IDS, toldCheck } from './told.js';
 import { MAX_WAKE_EVENTS } from './wake.js';
 import type { createXFindingDelivery } from '../../proactive/x-watch-delivery.js';
 import { picturePath } from '../watch/picture.js';
@@ -166,6 +167,7 @@ export function createBrainTools(options: {
       'For wake evidence, pass the IDs printed next to the events in eventIds, even for just one event. The server supplies their sources and timestamps. For additional evidence from a source lookup, supply its verified situation tuple in evidence. List all contributing sources in evidenceSources.',
       'When the message asks something of Dan, set needs to decision, action, or unsure (you did not act because you were not sure); any other value counts as not set.',
       'There is a daily limit and exact repeats are refused; the result says so. Report success only from the result.',
+      'Dan is told each change once: a message about something already sent is refused and names the earlier message. Set separateFrom to those message ids only when this is a different finding he has not heard.',
     ].join(' '),
     execution: { defaultEffect: 'action' },
     inputSchema: {
@@ -213,6 +215,12 @@ export function createBrainTools(options: {
           uniqueItems: true,
           items: { type: 'string', minLength: 1, maxLength: 120, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]*$' },
         },
+        separateFrom: {
+          type: 'array',
+          maxItems: MAX_TOLD_IDS,
+          uniqueItems: true,
+          items: { type: 'string', pattern: '^[1-9][0-9]{0,18}$' },
+        },
       },
       required: ['text', 'category', 'suggestionScope', 'evidenceSources'],
       additionalProperties: false,
@@ -242,6 +250,8 @@ export function createBrainTools(options: {
         for (const id of concerned) {
           if (isCorrectableHold(outreachRefusalReason(code)) || outreachRefusalReason(code) === 'message_limit') (brain.heldEvents ??= {})[id] = code;
           else delete brain.heldEvents?.[id];
+          // Something else to say about the change failed, so an earlier "already told" no longer closes it.
+          if (outreachRefusalReason(code) !== 'repeat') brain.previouslyTold?.delete(id);
         }
         const seen = (brain.refusalCodes ??= []);
         if (seen.length < 16) seen.push(code);
@@ -271,6 +281,9 @@ export function createBrainTools(options: {
         : [];
       const followUpIds = isRecord(input) && Array.isArray(input.followUpIds)
         ? input.followUpIds.filter((value): value is string => typeof value === 'string')
+        : [];
+      const separateFrom = isRecord(input) && Array.isArray(input.separateFrom)
+        ? input.separateFrom.filter((value): value is string => typeof value === 'string')
         : [];
       const eventIds = isRecord(input) && Array.isArray(input.eventIds) ? [...input.eventIds] : [];
       // Only recorded on the run, for counting; it changes no check and no delivery. Unknown or empty counts as not given.
@@ -598,12 +611,21 @@ export function createBrainTools(options: {
         // The chat message and the coverage of the receipts it tells Dan about commit together, so a failure between them cannot
         // leave a delivered message with receipts still pending (a second, duplicate notice at the end of the wake).
         await stillOwned();
+        // A message that only repeats what Dan has is refused: listed changes, a watch's post and an open doubt are new to him.
+        const repeat = coveredActions.length || watches.length || needs === 'unsure' ? undefined : toldCheck({
+          evidence: canonicalEvidence,
+          claimed: new Set(brain.sources ?? []),
+          ...(grant.activation?.type === 'scheduled' ? { scheduledRunId: brain.runId } : {}),
+          separateFrom,
+          now,
+        });
         const sent = await comms.send({
           text: body,
           ...(coveredActions.length ? { actionIds: coveredActions.map(action => action.id) } : {}),
           ...(deliveryTitle === undefined ? {} : { notificationTitle: deliveryTitle }),
           ...(notificationBody === undefined ? {} : { notificationBody }),
           ...(needs ? { needs } : {}),
+          ...(repeat ? { toldCheck: repeat } : {}),
           evidence: canonicalEvidence,
           followUpIds,
           notificationEvidence: {
@@ -631,7 +653,9 @@ export function createBrainTools(options: {
         };
       } catch (error) {
         if (error instanceof BrainCommsRefusal) {
-          hold(error.reason === 'daily_limit' ? 'daily_limit' : error.reason === 'duplicate' ? 'duplicate_text' : 'delivery_refused');
+          if (error.reason === 'covered') for (const id of concerned) (brain.previouslyTold ??= new Set()).add(id);
+          hold(error.reason === 'daily_limit' ? 'daily_limit'
+            : error.reason === 'duplicate' || error.reason === 'covered' ? 'duplicate_text' : 'delivery_refused');
         } else if (!brain.holdCode) {
           hold('delivery_failed');
         }

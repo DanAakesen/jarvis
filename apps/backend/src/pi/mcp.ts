@@ -7,7 +7,7 @@ import { piMcpPath, type PiAuth } from '../auth/pi-credential.js';
 import { calendarDiscovery } from '../proactive/sources/calendar-reader.js';
 import { ChatTravel, chatTravel } from '../core/chat-travel.js';
 import { pcTurn } from '../pc/pc-tools.js';
-import { readOnlyTools } from '../core/tool-effects.js';
+import { additiveTools, readOnlyTools } from '../core/tool-effects.js';
 import { movesOwnerScreen, toolCancel } from '../core/windows-origin.js';
 import {
   declaredEffectOf, effectOf, isCurrentAssistantTool, isSituationActivationTool, isWakeTool,
@@ -17,13 +17,14 @@ import { azureToolPrefix, githubToolPrefix, type RemoteMcpBridge } from './remot
 import { compactLargeSchema } from './compact-schema.js';
 import { asksToReadRepositoryFile, providersNamedBy, searchJarvisTools, shortenToolDescription } from './tool-search.js';
 import {
-  noteRequest, piTurnPattern, type PiActionRun, type PiReplayCheck, type PiToolAnswer, type PiTurnGrant, type PiTurnRegistry, type PiTurnWriteOutcome,
+  noteRequest, piTurnPattern, type PiActionRun, type PiBrainRun, type PiReplayCheck, type PiToolAnswer, type PiTurnGrant,
+  type PiTurnRegistry, type PiTurnWriteOutcome,
 } from './turns.js';
 import type { PiSituationService } from './situation.js';
 import { withWakeReadEvidence } from './brain/read-evidence.js';
 import type { SourceId } from '../proactive/types.js';
 import { jobFor, reconcileJob, type WakeJob } from './brain/job.js';
-import type { EarlierPiAction, PiActionCertainty, PiActionReceiptStore } from '../database/pi-action-receipts.js';
+import type { EarlierPiAction, PiActionCertainty, PiActionCheck, PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { isBrainOnlyTool } from './brain/policy.js';
 import { safeActionConfirmation } from './brain/comms.js';
 import { persistedDraftWrite } from '../ui-navigation/draft-write-bindings.js';
@@ -54,6 +55,8 @@ const callSchema = z.object({
   turn,
   name: z.string().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/u),
   arguments: z.record(z.string(), z.unknown()),
+  separateFrom: z.array(z.string().uuid()).max(10).optional()
+    .describe('Only after a refusal that names earlier actions: their ids, to say this is a different action.'),
 }).strict();
 
 type Outcome = PiToolAnswer['outcome'];
@@ -396,6 +399,38 @@ function canonicalJson(value: unknown): string {
 /** A tool name never contains `{`, so the name and the canonical arguments cannot run into each other. */
 const askedOf = (tool: string, question: unknown) => sha256(tool + canonicalJson(question));
 
+/** A wake's action between its first check and its answer. */
+interface Reservation {
+  /** Its receipt's id. */
+  readonly id: string;
+  /** The receipts of this wake, which are no earlier attempt. */
+  readonly except: () => string[];
+  readonly running: (asked: string | undefined, id: string) => boolean;
+  readonly release: () => void;
+}
+
+const stillRunning = 'An identical call of this wake is still running; wait for its result. Nothing was done.';
+
+const listed = (actions: readonly { readonly id: string; readonly confirmation: string }[]) =>
+  actions.map(({ id, confirmation }) => `${id}: ${confirmation.slice(0, 200)}`).join(' | ');
+
+const distinctOnly = 'Only if this is a different action, call call_tool again with separateFrom set to their ids.';
+
+/** What to tell the model about an earlier attempt that stands in the way. */
+function earlierRefusal(earlier: EarlierPiAction): string {
+  if (earlier.match === 'similar') {
+    return `Changes of this kind were already made for this work: ${listed(earlier.all ?? [])} Nothing was done. ` +
+      `Check with a read if unsure. ${distinctOnly}`;
+  }
+  if (earlier.match === 'unlinked') {
+    return `An identical action was made recently and may be the same work: ${listed(earlier.all ?? [])} Nothing was done. ` +
+      `Check with a read if unsure. ${distinctOnly}`;
+  }
+  return earlier.certainty === 'unconfirmed'
+    ? `An earlier attempt at this work may already have done this (${earlier.confirmation}) Nothing was done now. Check with a read, do not repeat it, and tell Dan if it did not happen.`
+    : `An earlier attempt at this work already did this (${earlier.confirmation}) Nothing was done again.`;
+}
+
 /** The harness's own name for one tool call, if it sends one in the request's `_meta` (`call_id`, `callId`, `tool_call_id`). */
 const callIdKey = /call[_-]?id$/iu;
 
@@ -493,6 +528,22 @@ export function createPiMcpRoutes(options: {
 }): FastifyPluginAsync {
   const { registry, auth } = options;
   const bridges = options.bridges ?? [];
+  const inFlight = new WeakMap<PiBrainRun, Map<string, string>>();
+
+  /** Undefined while an identical call of this wake runs: the check and the claim are one step, so two cannot both start. */
+  const reserve = (brain: PiBrainRun, asked: string): Reservation | undefined => {
+    const calls = inFlight.get(brain) ?? new Map<string, string>();
+    inFlight.set(brain, calls);
+    if (calls.has(asked)) return undefined;
+    const id = randomUUID();
+    calls.set(asked, id);
+    return {
+      id,
+      except: () => [...(brain.actions ?? []).map(action => action.id), ...calls.values()],
+      running: (other, otherId) => other !== undefined && calls.get(other) === otherId,
+      release: () => { calls.delete(asked); },
+    };
+  };
 
   const errorReason = (result: unknown): string | undefined =>
     isRecord(result) && typeof result.error === 'string' ? result.error : undefined;
@@ -504,10 +555,13 @@ export function createPiMcpRoutes(options: {
    *
    * When a wake retries an identical call whose earlier write-ahead receipt is still unsettled (`unconfirmed` and uncovered), we
    * reuse that receipt instead of writing a second one and never discard it if the retry sees an already-applied or failed result.
+   * A call that would make a new effect never gets this far (`repeatedInWake`). With `check`, the store refuses the record when an
+   * earlier attempt stands in the way, and the refusal is returned instead of a receipt.
    */
   async function writeAhead(
     brain: NonNullable<PiTurnGrant['brain']>, owner: string, tool: string, receipt: ToolReceipt,
-    args: Record<string, unknown>, asked: string, job?: WakeJob,
+    args: Record<string, unknown>, asked: string,
+    { job, id: reserved, check }: { readonly job?: WakeJob | undefined; readonly id?: string | undefined; readonly check?: PiActionCheck | undefined } = {},
   ) {
     const store = options.actionReceipts;
     const line = (certainty: PiActionCertainty, confirmation: string) =>
@@ -557,7 +611,7 @@ export function createPiMcpRoutes(options: {
         async discard(): Promise<void> { /* keep the earlier unconfirmed receipt */ },
       };
     }
-    const id = randomUUID();
+    const id = reserved ?? randomUUID();
     const action = {
       id, runId: brain.runId, tool, certainty: 'unconfirmed' as const,
       operationKey: asked,
@@ -568,9 +622,17 @@ export function createPiMcpRoutes(options: {
     };
     let persisted = false;
     if (store) {
-      try { await store.record(action); persisted = true; }
-      catch (error) {
+      try {
+        const earlier = await store.record(check ? { ...action, check } : action);
+        if (earlier) return { refusal: earlierRefusal(earlier) };
+        persisted = true;
+      } catch (error) {
         if (job) throw error;
+        if (check?.additive) {
+          // Without this record another worker could make the same new thing, so nothing is sent.
+          await withdraw(id);
+          return { refusal: 'This action could not be recorded first, so nothing was done. Try once more.' };
+        }
         // Other tools can still deliver the in-memory receipt at wake finalization.
       }
     }
@@ -668,26 +730,61 @@ export function createPiMcpRoutes(options: {
   };
 
   /**
-   * An earlier wake that judged the same claimed events may already have made this change before it crashed or failed, and its
-   * receipt, written ahead of the write, says so. Only this operation is refused; the wake handles everything else as usual.
+   * What this wake already did stands in the way of a new effect: an exact repeat, and another change of the same kind while the
+   * outcome of an earlier one is unknown, unless the model says it is a different action.
    */
-  const alreadyTried = async (grant: PiTurnGrant, tool: string, asked: string): Promise<PiToolAnswer | undefined> => {
-    const brain = grant.brain;
-    const store = options.actionReceipts;
-    if (!brain?.sources?.length || !store?.earlierAttempt) return undefined;
-    let earlier: EarlierPiAction | undefined;
-    try {
-      earlier = await store.earlierAttempt(grant.ownerObjectId, asked, brain.sources, (brain.actions ?? []).map(action => action.id));
-    } catch {
-      return refused(grant, tool, 'Could not check whether an earlier attempt already did this, so nothing was done. Try once more.');
+  const repeatedInWake = (grant: PiTurnGrant, tool: string, asked: string, separateFrom: readonly string[],
+    reservation: Reservation): PiToolAnswer | undefined => {
+    const made = (grant.brain!.actions ?? []).filter(action => action.tool === tool && action.certainty !== 'failed');
+    const same = made.find(action => action.asked === asked);
+    if (same) {
+      return refused(grant, tool, same.certainty === 'unconfirmed'
+        ? `This wake may already have done this (${same.confirmation}) Nothing was done now. Check with a read, do not repeat it, and tell Dan if it did not happen.`
+        : `This wake already did this (${same.confirmation}) Nothing was done again.`);
     }
-    if (!earlier) return undefined;
-    return refused(grant, tool, earlier.certainty === 'unconfirmed'
-      ? `An earlier attempt at this work may already have done this (${earlier.confirmation}) Nothing was done now. Check with a read, do not repeat it, and tell Dan if it did not happen.`
-      : `An earlier attempt at this work already did this (${earlier.confirmation}) Nothing was done again.`);
+    const declaredOther = new Set(separateFrom.map(id => id.toLowerCase()));
+    const unsure = made.filter(action => action.certainty === 'unconfirmed' && !declaredOther.has(action.id) &&
+      !reservation.running(action.asked, action.id));
+    return unsure.length === 0 ? undefined : refused(grant, tool,
+      `An earlier call of this wake may already have made a change of this kind: ${listed(unsure)} Nothing was done. ` +
+      `Check with a read. ${distinctOnly}`);
   };
 
-  async function callRemote(bridge: RemoteMcpBridge, name: string, args: Record<string, unknown>, door: Door, signal: AbortSignal): Promise<Settled> {
+  /**
+   * An earlier wake that judged the same work may already have made this change before it crashed or failed, and its receipt,
+   * written ahead of the write, says so. Only this operation is refused; the wake handles everything else as usual.
+   */
+  const alreadyTried = async (grant: PiTurnGrant, tool: string, asked: string,
+    check: PiActionCheck, reservation: Reservation): Promise<PiToolAnswer | undefined> => {
+    const inWake = check.additive ? repeatedInWake(grant, tool, asked, check.separateFrom, reservation) : undefined;
+    if (inWake) return inWake;
+    const brain = grant.brain;
+    const store = options.actionReceipts;
+    if (!brain || !store?.earlierAttempt) return undefined;
+    const sources = brain.sources ?? [];
+    let earlier: EarlierPiAction | undefined;
+    try {
+      earlier = await store.earlierAttempt(grant.ownerObjectId, asked, sources, check.except,
+        { tool, runId: brain.runId, additive: check.additive, separateFrom: check.separateFrom });
+    } catch {
+      if (!sources.length && !check.additive) return undefined;
+      return refused(grant, tool, 'Could not check whether an earlier attempt already did this, so nothing was done. Try once more.');
+    }
+    return earlier && refused(grant, tool, earlierRefusal(earlier));
+  };
+
+  /** One identical call of a wake at a time; different calls run at once. */
+  const alone = async (grant: PiTurnGrant, brain: PiBrainRun | undefined, tool: string, asked: string,
+    work: (reservation: Reservation | undefined) => Promise<PiToolAnswer>): Promise<PiToolAnswer> => {
+    if (!brain) return work(undefined);
+    const reservation = reserve(brain, asked);
+    if (!reservation) return refused(grant, tool, stillRunning);
+    try { return await work(reservation); }
+    finally { reservation.release(); }
+  };
+
+  async function callRemote(bridge: RemoteMcpBridge, name: string, args: Record<string, unknown>,
+    separateFrom: readonly string[], door: Door, signal: AbortSignal): Promise<Settled> {
     const grant = door.grant!;
     if (grant.smoke === true && !smokeMayCall(name, args)) {
       grant.results.push({ tool: name, outcome: 'refused' });
@@ -711,14 +808,17 @@ export function createPiMcpRoutes(options: {
         ? { ...(value as Record<string, unknown>), actionReceiptId }
         : { data: value, actionReceiptId };
     };
-    const run = async (): Promise<PiToolAnswer> => {
-      const lost = remoteEffect !== 'read' ? await claimLost(grant, name) : undefined;
-      if (lost) return lost;
-      const tried = remoteEffect !== 'read' ? await alreadyTried(grant, name, door.asked) : undefined;
+    const send = async (reservation: Reservation | undefined): Promise<PiToolAnswer> => {
+      // What a remote server does with a repeat is unknown, so every write there counts as a new thing.
+      const check = (): PiActionCheck | undefined => reservation && { additive: true, separateFrom, except: reservation.except() };
+      const tried = reservation ? await alreadyTried(grant, name, door.asked, check()!, reservation) : undefined;
       if (tried) return tried;
-      const ahead = grant.brain && remoteEffect !== 'read'
-        ? await writeAhead(grant.brain, grant.ownerObjectId, name, remoteReceipt, args, door.asked)
+      const written = grant.brain && remoteEffect !== 'read'
+        ? await writeAhead(grant.brain, grant.ownerObjectId, name, remoteReceipt, args, door.asked,
+          { id: reservation?.id, check: check() })
         : undefined;
+      if (written && 'refusal' in written) return refused(grant, name, written.refusal);
+      const ahead = written;
       // Storing the write-ahead takes time, so the claim is checked again before anything is sent.
       const moved = ahead ? await claimLost(grant, name) : undefined;
       if (moved) {
@@ -789,6 +889,10 @@ export function createPiMcpRoutes(options: {
         text: JSON.stringify({ tool: name, outcome: done.outcome, result: shortened ?? result }),
         ...(done.outcomeUnknown ? { outcomeUnknown: true } : {}),
       };
+    };
+    const run = async (): Promise<PiToolAnswer> => {
+      if (remoteEffect === 'read') return send(undefined);
+      return await claimLost(grant, name) ?? alone(grant, grant.brain, name, door.asked, send);
     };
     const { answer, duplicate, repeat } = remoteEffect !== 'read'
       ? await runAction(grant, door, run)
@@ -978,7 +1082,8 @@ export function createPiMcpRoutes(options: {
       if (azureRequested) grant.azure.attempts += 1;
       const bridge = bridges.find((candidate) => input.name.startsWith(candidate.prefix));
       if (bridge && grant.discovered.has(input.name)) {
-        return callRemote(bridge, input.name, input.arguments, door, AbortSignal.any([signal, grant.signal, ctx.mcpReq.signal]));
+        return callRemote(bridge, input.name, input.arguments, input.separateFrom ?? [], door,
+          AbortSignal.any([signal, grant.signal, ctx.mcpReq.signal]));
       }
       const tool = app.jarvisTools.get(input.name);
       const visible = tool && (tool.name !== 'navigate_jarvis_ui' || hasBoundUiNavigationSession(grant)) && (grant.brain
@@ -1039,26 +1144,31 @@ export function createPiMcpRoutes(options: {
         grant.results.push({ tool: tool.name, outcome: 'refused' });
         return say({ tool: tool.name, outcome: 'refused', result: { refused: job } }, true);
       }
-      const run = async (): Promise<PiToolAnswer> => {
-        const lost = declaredEffectOf(tool, input.arguments) !== 'read' ? await claimLost(grant, tool.name) : undefined;
-        if (lost) return lost;
+      const dispatch = async (reservation: Reservation | undefined): Promise<PiToolAnswer> => {
         // A wake job brings its own duplicate protection, and a repeatable tool finishes what an earlier attempt started.
-        const tried = declared && !job && !tool.wakeRepeatable ? await alreadyTried(grant, tool.name, door.asked) : undefined;
+        const judged = job || tool.wakeRepeatable ? undefined : reservation;
+        const additive = additiveTools.has(tool.name);
+        const separateFrom = input.separateFrom ?? [];
+        const check = (): PiActionCheck | undefined => judged && { additive, separateFrom, except: judged.except() };
+        const tried = judged ? await alreadyTried(grant, tool.name, door.asked, check()!, judged) : undefined;
         if (tried) return tried;
         let actionReceiptId: string | undefined;
         // Recorded before the write, so a crash or a lost answer cannot lose a change that did happen.
         let complete: (() => Promise<string>) | undefined;
-        let ahead;
+        let written: Awaited<ReturnType<typeof writeAhead>> | undefined;
         try {
           if (job && grant.brain) {
             if (!grant.brain.startJob || !options.actionReceipts) return failed(false);
             complete = await grant.brain.startJob(job);
             if (job.eventRef) (grant.brain.incomplete ??= new Set()).add(job.eventRef);
           }
-          ahead = declared && grant.brain
-            ? await writeAhead(grant.brain, grant.ownerObjectId, tool.name, declared, input.arguments, door.asked, job)
+          written = declared && grant.brain
+            ? await writeAhead(grant.brain, grant.ownerObjectId, tool.name, declared, input.arguments, door.asked,
+              { job, id: reservation?.id, check: check() })
             : undefined;
         } catch { return failed(false); }
+        if (written && 'refusal' in written) return refused(grant, tool.name, written.refusal);
+        const ahead = written;
         // Storing the write-ahead takes time, so the claim is checked again before dispatch. A job keeps its resume handle.
         const moved = ahead ? await claimLost(grant, tool.name) : undefined;
         if (moved) {
@@ -1186,6 +1296,10 @@ export function createPiMcpRoutes(options: {
         } catch {
           return failed(true, ahead?.id);
         }
+      };
+      const run = async (): Promise<PiToolAnswer> => {
+        const lost = declaredEffectOf(tool, input.arguments) !== 'read' ? await claimLost(grant, tool.name) : undefined;
+        return lost ?? alone(grant, declared ? grant.brain : undefined, tool.name, door.asked, dispatch);
       };
       // An action is run through the replay check; anything that reads, or whose effect is not classified, simply runs.
       const { answer, duplicate, repeat } = effect === 'action'

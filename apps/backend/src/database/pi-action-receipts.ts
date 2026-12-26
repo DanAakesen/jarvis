@@ -18,12 +18,30 @@ export interface PiActionReceipt {
   readonly confirmation: string;
   /** SHA-256 of the tool and its exact arguments: what an autonomous wake set out to do. */
   readonly operationKey?: string;
-  /** The claimed events that wake was judging. */
+  /** What that wake was judging: claimed event ids and stable source hashes. */
   readonly sources?: readonly string[];
 }
 
 /** An earlier attempt at the same work: what it showed or could not show. */
-export type EarlierPiAction = Pick<PiActionReceipt, 'certainty' | 'confirmation'>;
+export interface EarlierPiAction extends Pick<PiActionReceipt, 'certainty' | 'confirmation'> {
+  /**
+   * `same`: this exact operation on the same work. `unlinked`: this operation, on work that cannot be matched.
+   * `similar`: the same tool on the same work with other arguments.
+   */
+  readonly match?: 'same' | 'unlinked' | 'similar';
+  /** Every matching receipt, this one first, so a refusal can name them. */
+  readonly all?: readonly { readonly id: string; readonly confirmation: string }[];
+}
+
+/** How to judge an action against earlier ones. */
+export interface PiActionCheck {
+  /** Each successful call is a new effect (`additiveTools`). */
+  readonly additive: boolean;
+  /** Earlier receipts the caller says this action differs from. Never overrides `same`. */
+  readonly separateFrom: readonly string[];
+  /** Receipts of the current attempt. */
+  readonly except: readonly string[];
+}
 
 export interface ClaimedPiActionReceiptGroup {
   readonly runId: string;
@@ -55,7 +73,11 @@ export interface DeliveredPiActionReceipt {
  * there is no state in which a notification went out but the receipt still looks undelivered.
  */
 export interface PiActionReceiptStore {
-  record(action: PiActionReceipt): Promise<void>;
+  /**
+   * Writes the intent ahead of the external write. With `check`, an earlier effect on the same work is returned instead and
+   * nothing is written; the check and the write are one step, so two workers cannot both pass it.
+   */
+  record(action: PiActionReceipt & { readonly check?: PiActionCheck }): Promise<EarlierPiAction | undefined>;
   settle(owner: string, id: string, outcome: Pick<PiActionReceipt, 'certainty' | 'confirmation' | 'eventRef'>): Promise<void>;
   discard(owner: string, id: string, claimToken?: string): Promise<void>;
   ready(owner: string, runId: string): Promise<void>;
@@ -63,10 +85,12 @@ export interface PiActionReceiptStore {
   claimReady(owner: string, now: Date, claimToken: string, leaseUntil: Date): Promise<ClaimedPiActionReceiptGroup | null>;
   release(owner: string, runId: string, claimToken: string, failure?: PiActionReceiptFailure): Promise<void>;
   /**
-   * An earlier attempt at this operation on any of these events that changed something or may have, delivered or not. `except` are
-   * the receipts of the current attempt. A confirmed or reported attempt wins over an unconfirmed one.
+   * An earlier attempt at this operation on any of these sources that changed something or may have, delivered or not.
+   * `except` are the receipts of the current attempt. A confirmed or reported attempt wins over an unconfirmed one. With
+   * `check`, matches are those `record` would refuse.
    */
-  earlierAttempt?(owner: string, operationKey: string, sources: readonly string[], except: readonly string[]): Promise<EarlierPiAction | undefined>;
+  earlierAttempt?(owner: string, operationKey: string, sources: readonly string[], except: readonly string[],
+    check?: Omit<PiActionCheck, 'except'> & { readonly tool: string; readonly runId: string }): Promise<EarlierPiAction | undefined>;
   latestDelivered?(owner: string, tools: readonly string[]): Promise<ReadonlyMap<string, DeliveredPiActionReceipt>>;
   hasRecentSucceeded?(owner: string, since: Date): Promise<boolean>;
   wasTaskAdded?(jobKey: string, digest?: string): Promise<boolean>;
@@ -81,9 +105,49 @@ const validUuid = (value: string): boolean =>
   /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(value);
 const validRunId = (value: string): boolean => validUuid(value);
 const validOperationKey = (value: string): boolean => /^[0-9a-f]{64}$/u.test(value);
+const validSource = (value: string): boolean => validUuid(value) || validOperationKey(value);
 const validConfirmation = (value: string): boolean => value.trim().length > 0 && value.length <= 1500;
 /** SQL Server prints a uniqueidentifier in uppercase, the domain uses lowercase. Every UUID crosses the store boundary normalised. */
 const canonical = (value: string): string => value.toLowerCase();
+
+/** Serialises the owner's receipt claims and checked writes. */
+const ownerLock = `DECLARE @lockResult int;
+  DECLARE @resource nvarchar(255) = CONCAT(N'jarvis.pi.action-receipts:', LOWER(CONVERT(nvarchar(36), @owner)));
+  EXEC @lockResult = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive',
+    @LockOwner = 'Transaction', @LockTimeout = 10000;
+  IF @lockResult < 0 THROW 51001, 'Could not acquire PI action receipt lock', 1;`;
+
+/** Effects that stand in the way of one with @operation on @sources; same rules as the memory twin in brain.testkit. */
+const matchQuery = `SELECT TOP (10) CONVERT(varchar(36), id) AS id, certainty, confirmation, match_kind FROM (
+  SELECT id, certainty, confirmation, created_at, CASE
+      WHEN operation_key = @operation AND linked = 1 THEN 'same'
+      WHEN @additive = 1 AND declared_other = 0 AND operation_key = @operation AND (@sourceless = 1 OR source_events IS NULL)
+        AND created_at > DATEADD(hour, -20, SYSUTCDATETIME()) THEN 'unlinked'
+      WHEN @additive = 1 AND declared_other = 0 AND linked = 1 AND ISNULL(operation_key, '') <> @operation THEN 'similar'
+    END AS match_kind
+  FROM (
+    SELECT id, certainty, confirmation, created_at, operation_key, source_events,
+      CASE WHEN run_id = @run OR EXISTS (SELECT 1 FROM OPENJSON(source_events) AS stored
+        INNER JOIN OPENJSON(@sources) AS wanted ON wanted.value = stored.value) THEN 1 ELSE 0 END AS linked,
+      CASE WHEN id IN (SELECT TRY_CONVERT(uniqueidentifier, value) FROM OPENJSON(@separate)) THEN 1 ELSE 0 END AS declared_other
+    FROM dbo.pi_action_receipts
+    WHERE owner_object_id = @owner AND tool = @tool AND certainty <> 'failed'
+      AND id NOT IN (SELECT TRY_CONVERT(uniqueidentifier, value) FROM OPENJSON(@except))
+  ) AS candidates
+) AS matches
+WHERE match_kind IS NOT NULL
+ORDER BY CASE WHEN match_kind = 'same' THEN 0 ELSE 1 END, CASE WHEN certainty = 'unconfirmed' THEN 1 ELSE 0 END,
+  created_at DESC, id DESC;`;
+
+interface MatchRow {
+  id: string; certainty: PiActionCertainty; confirmation: string; match_kind: NonNullable<EarlierPiAction['match']>;
+}
+
+const earlierMatch = (rows: readonly MatchRow[] | undefined): EarlierPiAction | undefined => {
+  const first = rows?.[0];
+  return first && { certainty: first.certainty, confirmation: first.confirmation, match: first.match_kind,
+    all: rows!.map(row => ({ id: canonical(row.id), confirmation: row.confirmation })) };
+};
 
 export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: string): PiActionReceiptStore {
   if (!validUuid(owner)) throw new TypeError('Invalid PI action receipt owner');
@@ -91,32 +155,66 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
   const ownReceipt = (ownerInput: string, id: string) => {
     if (canonical(ownerInput) !== ownerId || !validUuid(id)) throw new TypeError('Invalid PI action receipt');
   };
+  const insert = (request: sql.Request, action: PiActionReceipt) => request
+    .input('id', sql.UniqueIdentifier, canonical(action.id))
+    .input('owner', sql.UniqueIdentifier, ownerId)
+    .input('run', sql.Char(36), canonical(action.runId))
+    .input('tool', sql.VarChar(128), action.tool)
+    .input('certainty', sql.VarChar(12), action.certainty)
+    .input('job', sql.Char(64), action.jobKey ?? null)
+    .input('digest', sql.Char(64), action.taskDigest ?? null)
+    .input('confirmation', sql.NVarChar(1500), action.confirmation)
+    .input('operation', sql.Char(64), action.operationKey ?? null)
+    .input('sources', sql.NVarChar(sql.MAX), action.sources?.length ? JSON.stringify(action.sources.map(canonical)) : null)
+    .query(`IF NOT EXISTS (SELECT 1 FROM dbo.pi_action_receipts WITH (UPDLOCK, HOLDLOCK) WHERE id = @id)
+      INSERT dbo.pi_action_receipts (id, owner_object_id, run_id, tool, certainty, confirmation, job_key, task_digest,
+        operation_key, source_events)
+      VALUES (@id, @owner, @run, @tool, @certainty, @confirmation, @job, @digest, @operation, @sources);`);
+  const matchRequest = (request: sql.Request, query: { operationKey: string; runId: string; tool: string;
+    sources: readonly string[] } & PiActionCheck) => request
+    .input('owner', sql.UniqueIdentifier, ownerId)
+    .input('tool', sql.VarChar(128), query.tool)
+    .input('run', sql.Char(36), canonical(query.runId))
+    .input('operation', sql.Char(64), query.operationKey)
+    .input('sources', sql.NVarChar(sql.MAX), JSON.stringify(query.sources.map(canonical)))
+    .input('sourceless', sql.Bit, query.sources.length === 0)
+    .input('additive', sql.Bit, query.additive)
+    .input('except', sql.NVarChar(sql.MAX), JSON.stringify(query.except.map(canonical)))
+    .input('separate', sql.NVarChar(sql.MAX), JSON.stringify(query.separateFrom.map(canonical)));
   return {
     async record(action) {
+      const check = action.check;
       if (!validUuid(action.id) || !validRunId(action.runId) || !/^[a-z][a-z0-9_]{0,127}$/u.test(action.tool) ||
           !certainties.includes(action.certainty) || !validConfirmation(action.confirmation) ||
-          (action.operationKey !== undefined && !validOperationKey(action.operationKey)) || action.sources?.every(validUuid) === false) {
+          (action.operationKey !== undefined && !validOperationKey(action.operationKey)) || action.sources?.every(validSource) === false ||
+          (check && (action.operationKey === undefined || !check.except.every(validUuid) || !check.separateFrom.every(validUuid)))) {
         throw new TypeError('Invalid PI action receipt');
       }
-      await pool.request()
-        .input('id', sql.UniqueIdentifier, canonical(action.id))
-        .input('owner', sql.UniqueIdentifier, ownerId)
-        .input('run', sql.Char(36), canonical(action.runId))
-        .input('tool', sql.VarChar(128), action.tool)
-        .input('certainty', sql.VarChar(12), action.certainty)
-        .input('job', sql.Char(64), action.jobKey ?? null)
-        .input('digest', sql.Char(64), action.taskDigest ?? null)
-        .input('confirmation', sql.NVarChar(1500), action.confirmation)
-        .input('operation', sql.Char(64), action.operationKey ?? null)
-        .input('sources', sql.NVarChar(sql.MAX), action.sources?.length ? JSON.stringify(action.sources.map(canonical)) : null)
-        .query(`IF NOT EXISTS (SELECT 1 FROM dbo.pi_action_receipts WITH (UPDLOCK, HOLDLOCK) WHERE id = @id)
-          INSERT dbo.pi_action_receipts (id, owner_object_id, run_id, tool, certainty, confirmation, job_key, task_digest,
-            operation_key, source_events)
-          VALUES (@id, @owner, @run, @tool, @certainty, @confirmation, @job, @digest, @operation, @sources);`);
+      if (!check) {
+        await insert(pool.request(), action);
+        return undefined;
+      }
+      const transaction = new sql.Transaction(pool);
+      await transaction.begin(sql.ISOLATION_LEVEL.READ_COMMITTED);
+      try {
+        const found = await matchRequest(new sql.Request(transaction), { ...check, operationKey: action.operationKey!,
+          runId: action.runId, tool: action.tool, sources: action.sources ?? [] }).query<MatchRow>(`${ownerLock}\n${matchQuery}`);
+        if (!found.recordset?.length) await insert(new sql.Request(transaction), action);
+        await transaction.commit();
+        return earlierMatch(found.recordset);
+      } catch (error) {
+        await transaction.rollback().catch(() => undefined);
+        throw error;
+      }
     },
-    async earlierAttempt(ownerInput, operationKey, sources, except) {
-      if (canonical(ownerInput) !== ownerId || !validOperationKey(operationKey) || !sources.every(validUuid) || !except.every(validUuid)) {
+    async earlierAttempt(ownerInput, operationKey, sources, except, check) {
+      if (canonical(ownerInput) !== ownerId || !validOperationKey(operationKey) || !sources.every(validSource) ||
+          !except.every(validUuid) || (check && (!validRunId(check.runId) || !check.separateFrom.every(validUuid)))) {
         throw new TypeError('Invalid PI action receipt lookup');
+      }
+      if (check) {
+        const found = await matchRequest(pool.request(), { ...check, operationKey, sources, except }).query<MatchRow>(matchQuery);
+        return earlierMatch(found.recordset);
       }
       if (sources.length === 0) return undefined;
       const result = await pool.request()
@@ -227,11 +325,7 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
           .input('claim', sql.UniqueIdentifier, canonical(claimToken))
           .input('lease', sql.DateTime2, leaseUntil);
         const result = await request.query<{ run_id: string } & ActionRow>(`DECLARE @run char(36);
-          DECLARE @lockResult int;
-          DECLARE @resource nvarchar(255) = CONCAT(N'jarvis.pi.action-receipts:', LOWER(CONVERT(nvarchar(36), @owner)));
-          EXEC @lockResult = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive',
-            @LockOwner = 'Transaction', @LockTimeout = 10000;
-          IF @lockResult < 0 THROW 51001, 'Could not acquire PI action receipt lock', 1;
+          ${ownerLock}
           SELECT TOP (1) @run = run_id FROM dbo.pi_action_receipts WITH (UPDLOCK, READPAST, ROWLOCK)
           WHERE owner_object_id = @owner AND message_id IS NULL AND abandoned_at IS NULL
             AND (retry_after IS NULL OR retry_after <= @now)

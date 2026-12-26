@@ -26,7 +26,10 @@ export interface PiBrainRun {
   readonly startJob?: ReturnType<typeof import('./brain/job.js').jobQueue> | undefined;
   /** False once the wake no longer holds its claimed work: it then starts no effect and publishes nothing. */
   readonly holdsLease?: (() => Promise<boolean>) | undefined;
-  /** Ids of the claimed events this wake judges. An action records them, so a later wake judging them again does not repeat it. */
+  /**
+   * What this wake judges: claimed row ids and stable hashes of their source versions and due watches (`actionSources`).
+   * An action records them, so a later wake judging the same thing does not repeat it.
+   */
   readonly sources?: readonly string[];
   readonly reviewWatches?: boolean;
   readonly mailContext?: boolean;

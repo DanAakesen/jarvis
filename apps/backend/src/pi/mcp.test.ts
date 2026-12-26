@@ -27,6 +27,7 @@ import { createPiTurnRegistry } from './turns.js';
 import { createRemoteMcpBridge, type RemoteMcpBridge } from './remote-mcp.js';
 import type { PiSituationService } from './situation.js';
 import { brainOnlyTools } from './brain/policy.js';
+import { memoryActionReceipts } from './brain/brain.testkit.js';
 import { createBrainTools } from './brain/tools.js';
 import { createSituationTools } from './situation-tools.js';
 import { createWatchTools } from './watch/tools.js';
@@ -2375,6 +2376,139 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(mixed.words).not.toMatch(/ROW-SECRET/u);
     expect(grant.receipts.filter(receipt => receipt.action)).toHaveLength(1);
   });
+});
+
+describe('one effect per intended wake action', () => {
+  const issueReceipt: ToolReceipt = {
+    intent: input => `create ${about('issue', input.text)}`,
+    changed: (result, input) => (result.saved === true ? `I created ${about('issue', input.text)}.` : undefined),
+  };
+  /** A door with one additive tool; wakes opened on it share the receipt store, as two processes share SQL. */
+  function door(work: () => unknown = () => ({ saved: true }), receipts = memoryActionReceipts(config.auth.ownerObjectId)) {
+    const write = counting('create_issue', { defaultEffect: 'action' }, work, issueReceipt);
+    const { registry, tool } = setup([], { tools: [write.tool], actionReceipts: receipts });
+    const wake = (sources?: string[], runId: string = randomUUID()) => {
+      const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '', signal: live(), brain: {
+        runId, sent: [], wrote: [], looked: [], actions: [], ...(sources ? { sources } : {}),
+      } });
+      grant.discovered.add('create_issue');
+      return grant;
+    };
+    const create = (grant: ReturnType<typeof wake>, text: string, callId: string, extra: Record<string, unknown> = {}) =>
+      tool('call_tool', { turn: grant.turn, name: 'create_issue', arguments: { text }, ...extra }, { meta: { tool_call_id: callId } });
+    return { write, receipts, wake, create };
+  }
+  /** Sends two calls at once while the tool is busy, and releases it once every call has run or been answered. */
+  async function atOnce(state: ReturnType<typeof door>, gate: PromiseWithResolvers<void>, calls: Array<() => ReturnType<ReturnType<typeof door>['create']>>) {
+    let answered = 0;
+    const sent = calls.map(send => send().then(answer => { answered += 1; return answer; }));
+    await vi.waitFor(() => expect(state.write.runs.count + answered).toBeGreaterThanOrEqual(calls.length));
+    gate.resolve();
+    return (await Promise.all(sent)).map(answer => answer.body?.outcome).sort();
+  }
+  const busy = () => {
+    const gate = Promise.withResolvers<void>();
+    return { gate, state: door(() => gate.promise.then(() => ({ saved: true }))) };
+  };
+
+  it('runs two identical calls of one wake that arrive at once only once', async () => {
+    const { gate, state } = busy();
+    const grant = state.wake(['event-1']);
+    const outcomes = await atOnce(state, gate, [() => state.create(grant, 'Fix login', 'a'), () => state.create(grant, 'Fix login', 'b')]);
+    expect(state.write.runs.count).toBe(1);
+    expect(outcomes).toEqual(['ok', 'refused']);
+    expect(grant.brain?.actions).toHaveLength(1);
+  }, 15_000);
+
+  it('runs one create when two wakes for the same change race each other', async () => {
+    const { gate, state } = busy();
+    const [one, two] = [state.wake(['event-1']), state.wake(['event-1'])];
+    // Both wakes look for an earlier attempt before either has recorded one, as two processes would.
+    const look = state.receipts.earlierAttempt.bind(state.receipts);
+    const both = Promise.withResolvers<void>();
+    let looked = 0;
+    vi.spyOn(state.receipts, 'earlierAttempt').mockImplementation(async (...args) => {
+      const found = await look(...args);
+      if (++looked === 2) both.resolve();
+      await both.promise;
+      return found;
+    });
+    const outcomes = await atOnce(state, gate, [() => state.create(one, 'Fix login', 'a'), () => state.create(two, 'Fix login', 'b')]);
+    expect(state.write.runs.count).toBe(1);
+    expect(outcomes).toEqual(['ok', 'refused']);
+  }, 15_000);
+
+  it('does not create the same issue twice in a later round of the wake', async () => {
+    const { write, wake, create } = door();
+    const grant = wake(['event-1']);
+    await create(grant, 'Fix login', 'round-1');
+    const again = await create(grant, 'Fix login', 'round-2');
+    expect(again.body).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('already') } });
+    expect(write.runs.count).toBe(1);
+    expect(grant.brain?.actions).toHaveLength(1);
+  }, 15_000);
+
+  it('challenges a reworded create for the same change and lets it through once the earlier action is named', async () => {
+    const { write, wake, create } = door();
+    const first = wake(['event-1']);
+    await create(first, 'Fix login', 'a');
+    const earlier = first.brain!.actions![0]!.id;
+    const retry = wake(['event-1']);
+    const challenged = await create(retry, 'Sign-in is broken', 'b');
+    expect(challenged.body?.outcome).toBe('refused');
+    expect(challenged.body?.result?.refused).toContain(earlier);
+    expect(write.runs.count).toBe(1);
+    expect((await create(retry, 'Sign-in is broken', 'c', { separateFrom: [earlier] })).body?.outcome).toBe('ok');
+    expect(write.runs.count).toBe(2);
+  }, 15_000);
+
+  it('never sends an action whose outcome is unknown again, however it is worded', async () => {
+    const { write, wake, create } = door(() => { throw new ToolFailure('No answer.', { outcomeUnknown: true }); });
+    const grant = wake(['event-1']);
+    await create(grant, 'Fix login', 'a');
+    expect((await create(grant, 'Fix login', 'b')).body?.outcome).toBe('refused');
+    expect((await create(grant, 'Sign-in is broken', 'c')).body?.outcome).toBe('refused');
+    expect(write.runs.count).toBe(1);
+  }, 15_000);
+
+  it('holds back an identical create from a retry that cannot name the change', async () => {
+    const { write, wake, create } = door();
+    const runId = randomUUID();
+    await create(wake(undefined, runId), 'Fix login', 'a');
+    expect((await create(wake(undefined, runId), 'Fix login', 'b')).body?.outcome).toBe('refused');
+    const lone = wake();
+    const unlinked = await create(lone, 'Fix login', 'c');
+    expect(unlinked.body?.outcome).toBe('refused');
+    expect(write.runs.count).toBe(1);
+    const named = String(unlinked.body?.result?.refused).match(/[0-9a-f]{8}-[0-9a-f-]{27}/giu)!;
+    expect((await create(lone, 'Fix login', 'd', { separateFrom: named })).body?.outcome).toBe('ok');
+    expect(write.runs.count).toBe(2);
+  }, 15_000);
+
+  it('runs the same create again for a different change', async () => {
+    const { write, wake, create } = door();
+    await create(wake(['event-1']), 'Fix login', 'a');
+    expect((await create(wake(['event-2']), 'Fix login', 'b')).body?.outcome).toBe('ok');
+    expect(write.runs.count).toBe(2);
+  }, 15_000);
+
+  it('runs distinct creates of one wake at once', async () => {
+    const { gate, state } = busy();
+    const grant = state.wake(['event-1']);
+    const outcomes = await atOnce(state, gate, [() => state.create(grant, 'Fix login', 'a'), () => state.create(grant, 'Rotate the key', 'b')]);
+    expect(outcomes).toEqual(['ok', 'ok']);
+    expect(state.write.runs.count).toBe(2);
+  }, 15_000);
+
+  it('dispatches nothing when the action cannot be reserved first', async () => {
+    const receipts = memoryActionReceipts(config.auth.ownerObjectId);
+    vi.spyOn(receipts, 'record').mockRejectedValue(new Error('store is down'));
+    const { write, wake, create } = door(undefined, receipts);
+    const grant = wake(['event-1']);
+    expect((await create(grant, 'Fix login', 'a')).body?.outcome).toBe('refused');
+    expect(write.runs.count).toBe(0);
+    expect(grant.brain?.actions).toEqual([]);
+  }, 15_000);
 });
 
 describe('what the door records for an action that only presents something', () => {

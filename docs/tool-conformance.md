@@ -52,8 +52,8 @@ and when this file no longer matches the registry.
 | 10 | `apple_maps` | 536 | 536 | 960 |
 | 11 | `health_show` | 498 | 498 | 1106 |
 | 12 | `health_saved_food` | 489 | 489 | 686 |
-| 13 | `health_nutrition_history` | 447 | 447 | 686 |
-| 14 | `message_dan` | 444 | 444 | 880 |
+| 13 | `message_dan` | 475 | 475 | 962 |
+| 14 | `health_nutrition_history` | 447 | 447 | 686 |
 | 15 | `health_query` | 391 | 391 | 1209 |
 
 Schemas above the ceiling, each with a ratchet (they may not grow):
@@ -167,7 +167,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `memory_list` | notes | chat and voice | read | ok | "List up to 25 current saved memories with their original source messa…" (derived, #1) | ok (2 calls) | 29 |  |
 | `memory_remember` | notes | chat and voice | action | ok | "remember that I prefer my coffee black" (en, #1) | ok (3 calls) | 85 |  |
 | `memory_search` | notes | chat and voice | read | ok | "what do you remember about my sister" (en, #2) | ok (2 calls) | 35 |  |
-| `message_dan` | pi | background wake | action | ok | "The server attaches the source link and routes it to the selected Inb…" (derived, #1) | ok | 444 |  |
+| `message_dan` | pi | background wake | action | ok | "The server attaches the source link and routes it to the selected Inb…" (derived, #1) | ok | 475 |  |
 | `navigate_jarvis_ui` | core | chat and voice | action | ok | "navigate Jarvis UI and open the second visible item" (en, #1) | ok | 600 |  |
 | `owner_reminders` | notes | chat and voice | unclassified | ok | "remind me in 20 minutes to call mum" (en, #1) | ok (6 calls, 1 typed refusals or failures proven) | 1305 |  |
 | `pause_task` | factory | chat and voice | action | ok | "pause task 5" (en, #1) | ok | 39 |  |

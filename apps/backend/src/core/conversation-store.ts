@@ -46,9 +46,25 @@ export interface ProactiveConversationEvidence {
   readonly materialHash?: string | null;
 }
 
+/** A stored PI message that a new one may repeat. */
+export interface ToldProactiveMessage {
+  readonly messageId: string;
+  readonly runId: string;
+  readonly text: string;
+  readonly evidence: readonly ProactiveConversationEvidence[];
+}
+
+/** Whether Dan was already told what a new proactive message is about. Read and checked in the message's own transaction. */
+export interface ProactiveToldCheck {
+  /** Messages stored from this time on are read, newest first, action receipts left out. */
+  readonly since: Date;
+  covers(messages: readonly ToldProactiveMessage[]): { readonly ids: readonly string[]; readonly text: string } | undefined;
+}
+
 export type AddProactiveMessageResult =
   | { readonly status: 'stored'; readonly message: ConversationMessage; readonly pushDeliveries?: number; readonly outreachId?: string }
   | { readonly status: 'existing'; readonly message: ConversationMessage }
+  | { readonly status: 'already_told'; readonly message: null; readonly earlier: { readonly ids: readonly string[]; readonly text: string } }
   | { readonly status: 'daily_limit'; readonly message: null; readonly limit?: number }
   | { readonly status: 'duplicate' | 'session_missing'; readonly message: null };
 
@@ -344,6 +360,8 @@ export interface ConversationStore {
     };
     /** The message is a receipt for an autonomous action: it does not count toward the daily proactive message limit. */
     readonly actionReceipt?: boolean;
+    /** Refuses a message about something Dan was already told, with status `covered`. */
+    readonly toldCheck?: ProactiveToldCheck;
     readonly at: Date;
     readonly dayStart: Date;
     readonly maxMessages: number;

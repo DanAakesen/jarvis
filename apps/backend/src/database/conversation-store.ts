@@ -5,6 +5,7 @@ import sql from 'mssql';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { databaseReadRequest } from './wake-retry.js';
+import { proactiveEvidence } from './pi-store.js';
 import { defaultProactiveSettings } from '../proactive/store.js';
 import { effectiveDailyOutreachLimit } from '../proactive/preferences.js';
 import { consumeDraft, readDraft, writeDraft } from './conversation-drafts.js';
@@ -26,6 +27,7 @@ import type {
   AddProactiveMessageResult,
   TypedAnswerResult,
   UndispatchedResult,
+  ToldProactiveMessage,
 } from '../core/conversation-store.js';
 import { InvalidConversationAttachmentsError } from '../core/conversation-store.js';
 import {
@@ -165,6 +167,24 @@ function messageFromRow(row: MessageRow): ConversationMessage {
 
 interface HistoryAttachmentRow extends ConversationAttachmentReference {
   message_id: string;
+}
+
+interface ToldRow {
+  message_id: string;
+  run_id: string;
+  message_text: string;
+  evidence_json: string;
+}
+
+function toldFromRow(row: ToldRow): ToldProactiveMessage {
+  let evidence: unknown = [];
+  try { evidence = JSON.parse(row.evidence_json); } catch { /* Unreadable evidence tells nothing. */ }
+  return {
+    messageId: String(row.message_id),
+    runId: row.run_id.trim(),
+    text: row.message_text,
+    evidence: Array.isArray(evidence) ? evidence.filter(proactiveEvidence) : [],
+  };
 }
 
 async function addComposerMessage(
@@ -714,7 +734,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           .input('hash', sql.Char(64), input.textHash)
           .input('dayStart', sql.DateTime2, input.dayStart)
           .input('sessionId', sql.BigInt, BigInt(input.sessionId))
-          .input('readLimit', sql.Bit, input.dailyLimitFromSettings === true);
+          .input('readLimit', sql.Bit, input.dailyLimitFromSettings === true)
+          .input('toldSince', sql.DateTime2, input.toldCheck?.since ?? null);
         const existing = await activeRequest.query<MessageRow>(`DECLARE @lockResult int;
           DECLARE @resource nvarchar(255) =
             CONCAT(N'jarvis.pi.message:', LOWER(CONVERT(nvarchar(36), @owner)));
@@ -741,7 +762,13 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           ) THEN 1 ELSE 0 END) AS session_exists;
 
           SELECT daily_outreach_limit FROM dbo.proactive_settings WITH (UPDLOCK, HOLDLOCK)
-          WHERE owner_object_id = @owner AND @readLimit = 1;`);
+          WHERE owner_object_id = @owner AND @readLimit = 1;
+
+          SELECT TOP (200) CONVERT(varchar(20), message_id) AS message_id, run_id, message_text, evidence_json
+          FROM dbo.pi_message
+          WHERE owner_object_id = @owner AND @toldSince IS NOT NULL AND at >= @toldSince
+            AND action_receipt = 0 AND message_text IS NOT NULL
+          ORDER BY at DESC, message_id DESC;`);
         const existingRecord = existing.recordsets[0] as MessageRow[] | undefined;
         if (existingRecord?.[0]) {
           await coverActionReceipts(existingRecord[0].id);
@@ -768,6 +795,12 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           input.signal?.throwIfAborted();
           await transaction.commit();
           return { status: 'duplicate', message: null };
+        }
+        const earlier = input.toldCheck?.covers(((existing.recordsets[4] ?? []) as unknown as ToldRow[]).map(toldFromRow));
+        if (earlier) {
+          input.signal?.throwIfAborted();
+          await transaction.commit();
+          return { status: 'already_told', message: null, earlier };
         }
         if (!input.actionReceipt && Number(counts?.sent_today ?? 0) >= effectiveMax) {
           input.signal?.throwIfAborted();

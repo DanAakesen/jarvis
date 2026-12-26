@@ -72,6 +72,14 @@ If an unhealthy revision is serving and the known-good revision is compatible, u
 
 **Task reminder snoozes** ([migration 0143](../db/migrations/0143_reminder_actions.sql)). Keep the schema in place. Older workers skip automatic reminders in the `snoozed` state. Roll forward promptly to a compatible worker. If the rollback lasts beyond 24 hours after the task deadline, the worker marks the snooze expired on roll-forward. The reminder never fires even though the owner received `moved`.
 
+**PI action operations** ([migration 0161](../db/migrations/0161_pi_action_operation.sql)). Keep the columns. A revision from before 0161 neither records nor checks what a wake set out to do, so it can repeat a change an earlier wake made, and a newer revision cannot see what an older one did. Old and new replicas overlap during a release. Before the first release with 0161, and before rolling back past it:
+
+1. With PI still on, wait until no run is `running` and no unprocessed `dbo.proactive_events` row has `attempts > 0` (nothing is mid-retry; a held event can take hours).
+2. Away from the 07:00 and 18:00 looks (a look due while PI is off is skipped; events wait), turn off **Proactive suggestions** (a settings change, so with Dan's go-ahead), release or copy the revision, confirm that only it serves, then turn PI on again.
+3. If you cannot wait for step 1, keep PI off after the release until each retried event whose change already happened is closed, checking the `unconfirmed` receipts too. Closing an event writes production data and needs Dan's go-ahead.
+
+Change a `direct` brain route back to `legacy` only through the route switch on a revision that has 0161, never by deploying an older image.
+
 **GPT-Live 1.2 usage** ([migration 0158](../db/migrations/0158_live_voice_calls.sql)). Keep the table in place: its rows are the only record of the seconds the provider reported and of whether each session was confirmed closed, and the down script refuses (error 51158) while any exists. A revision from before 0158 ignores the table and records no Live calls, so those calls are missing from the Usage report until you roll forward. Rolling forward needs nothing else: the new revision applies any pending migration before it listens. If the Live table cannot be read at runtime, `GET /usage` still answers with everything else and `liveUsageUnavailable: true`, and `usage.live_unavailable` is logged; that is unknown Live usage, not zero.
 
 ### Coding runner rollout and rollback

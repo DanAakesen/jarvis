@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import { reviewReasons } from '../../proactive/events/event-queue.js';
-import { isWatchChange } from '../watch/picture.js';
+import { changeBasis, isWatchChange } from '../watch/picture.js';
 import { defaultBrainInstructions } from '../../proactive/brain-instructions.js';
 import { trimQuotedPostText } from '../../proactive/x-live-context.js';
 import { ESTIMATED_PROMPT_TOKENS } from '../pricing.js';
@@ -21,6 +22,19 @@ export function briefingInstruction(data: string): string {
 }
 
 export const MAX_WAKE_EVENTS = 30;
+
+/**
+ * What a wake's actions are about, by ids that survive a re-read: the claimed rows, the source version each carries and a
+ * due watch. A later wake judging the same thing, even as another row, then finds what was already done about it.
+ */
+export function actionSources(changes: readonly QueuedEvent[], evidence: readonly PiProactiveEvidence[] = []): string[] {
+  const stable = (parts: readonly (string | null)[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+  return [...new Set([
+    ...changes.map(change => change.id),
+    ...changes.flatMap(change => changeBasis(change).map(basis => stable(['basis', basis.source, basis.identity, basis.version]))),
+    ...evidence.filter(item => item.ref?.startsWith('watch:')).map(item => stable(['due', item.ref, item.observedAt])),
+  ])];
+}
 
 /** Other names the wake prints for an event: the `ref` and `identity` of its detail (a mail event prints the record's own `ref`). */
 function otherNames(event: QueuedEvent, ...known: Array<string | null>): readonly string[] {

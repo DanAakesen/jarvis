@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as pauseFor } from 'node:timers/promises';
-import type { ConversationStore } from '../../core/conversation-store.js';
+import type { ConversationStore, ProactiveToldCheck } from '../../core/conversation-store.js';
 import type { PiProactiveEvidence } from '../store.js';
 import { copenhagenDayStart } from '../../proactive/time.js';
 import { effectiveDailyOutreachLimit } from '../../proactive/preferences.js';
@@ -19,8 +19,11 @@ export const MESSAGE_SAVE_ATTEMPTS = 3;
 const MESSAGE_SAVE_PAUSE_MS = [100, 400] as const;
 
 export class BrainCommsRefusal extends Error {
-  /** `duplicate`: Dan already has exactly this today. Anything else is a refusal that may pass later. */
-  constructor(message: string, readonly reason: 'duplicate' | 'daily_limit' | 'other' = 'other') {
+  /**
+   * `duplicate`: Dan already has exactly this today. `covered`: he was already told what it is about. Anything else is a refusal
+   * that may pass later.
+   */
+  constructor(message: string, readonly reason: 'duplicate' | 'covered' | 'daily_limit' | 'other' = 'other') {
     super(message);
     this.name = 'BrainCommsRefusal';
   }
@@ -170,6 +173,8 @@ export interface BrainCommsSend {
   readonly delivery?: { readonly push: boolean };
   /** What the message asks of Dan, recorded on the run so a wake's messages can be counted by it (#2412). */
   readonly needs?: MessageNeed;
+  /** Refuses the message when Dan was already told what it is about. */
+  readonly toldCheck?: ProactiveToldCheck;
 }
 
 export interface BrainCommsSent {
@@ -282,6 +287,7 @@ export function createBrainComms(options: BrainCommsOptions) {
           },
         } : {}),
         ...(input.actionReceipt ? { actionReceipt: true } : {}),
+        ...(input.toldCheck ? { toldCheck: input.toldCheck } : {}),
         ...(options.dailyOutreachLimit && !(subscription || legacyNotice || input.actionReceipt)
           ? { dailyLimitFromSettings: true } : {}),
         ...(input.actionReceipt ? {} : {
@@ -320,6 +326,12 @@ export function createBrainComms(options: BrainCommsOptions) {
       }
       if (atomic.status === 'duplicate') {
         throw new BrainCommsRefusal('Dan was already told exactly this today. Nothing was sent; send a message only if it says something new.', 'duplicate');
+      }
+      if (atomic.status === 'already_told') {
+        const { ids, text: told } = atomic.earlier;
+        const clipped = Array.from(told).length > 240 ? `${Array.from(told).slice(0, 239).join('')}…` : told;
+        throw new BrainCommsRefusal(`Dan was already told this in message ${ids.join(', ')}: ${JSON.stringify(clipped)} Nothing was sent. ` +
+          `Only if this is a different finding he has not heard, send it again with separateFrom ${JSON.stringify(ids)}.`, 'covered');
       }
       if (atomic.status === 'session_missing') {
         throw new BrainCommsRefusal('The chat session could not be found. Nothing was sent.');
