@@ -134,15 +134,14 @@ export function createProactiveConversationContext(
       if (selection === null) return JSON.stringify({ proactiveSelection: { status: 'unavailable' } });
       const age = selection ? at.getTime() - selection.selectedAt.getTime() : Infinity;
       const active = selection && age >= 0 && age < lifetimeMs ? selection : undefined;
-      let recentDeliveries: readonly PiProactiveMessageContext[] = [];
+      const listed = readDeliveries().catch(() => [] as readonly PiProactiveMessageContext[]);
       let selected: SelectedDelivery | undefined;
       let opened: Record<string, unknown> | undefined;
+      let unavailable: Record<string, unknown> | undefined;
       if (active && 'messageId' in active) {
         const match = await exact(active).catch(() => undefined);
-        if (!match || match.material !== active.material) {
-          return JSON.stringify({ openedProactiveMessage: { messageId: active.messageId, status: 'changed_or_unavailable' } });
-        }
-        selected = match.delivery;
+        if (match && match.material === active.material) selected = match.delivery;
+        else unavailable = { openedProactiveMessage: { messageId: active.messageId, status: 'changed_or_unavailable' } };
       } else if (active) {
         const item = await items.get(active.itemId).catch(() => undefined);
         if (item?.kind === 'finding' && (!active.snapshot || active.snapshot === snapshot(item)) && (!sameSelection(lastOpened, active) ||
@@ -154,34 +153,44 @@ export function createProactiveConversationContext(
             evidence: item.evidence, feedback: item.feedback, todoAdded: item.todoAdded,
           };
         } else {
-          return JSON.stringify({ openedFinding: { id: active.itemId, status: 'changed_or_unavailable' } });
+          unavailable = { openedFinding: { id: active.itemId, status: 'changed_or_unavailable' } };
         }
-      } else {
-        recentDeliveries = await readDeliveries().catch(() => []);
       }
-      const validDeliveries = recentDeliveries.filter((delivery) => {
+      const validDeliveries = (await listed).filter((delivery) => {
         if (!delivery.text || delivery.ownerObjectId.toLowerCase() !== owner.toLowerCase()) return false;
         const age = at.getTime() - delivery.at.getTime();
         return Number.isFinite(age) && age < lifetimeMs;
       });
-      const latestDelivery = selected ?? validDeliveries[0];
+      // The newest delivery sent after the selection is added beside it, with its receipts from the validated
+      // lookup, so a newer action stays referable. It never replaces the selection.
+      const sentAfter = active && validDeliveries.find(delivery => delivery.at > active.selectedAt &&
+        !('messageId' in active && delivery.messageId === active.messageId) && delivery.textHash !== selected?.textHash);
+      let newer: Record<string, unknown> | undefined;
+      if (sentAfter) {
+        const match = await exact({ messageId: sentAfter.messageId, sessionId: sentAfter.sessionId }).catch(() => undefined);
+        newer = match ? serializeOutgoingMessage(match.delivery) : { messageId: sentAfter.messageId, status: 'unavailable' };
+      }
+      if (unavailable && !newer) return JSON.stringify(unavailable);
+      const latestDelivery = active ? selected : validDeliveries[0];
       const outgoing = latestDelivery ? serializeOutgoingMessage(latestDelivery) : undefined;
-      const earlierPendingDelivery = latestDelivery && !hasActionableTaskOrFollowUp(latestDelivery)
+      const earlierPendingDelivery = !active && latestDelivery && !hasActionableTaskOrFollowUp(latestDelivery)
         ? validDeliveries.slice(1).find(hasActionableTaskOrFollowUp)
         : undefined;
       let earlierPending = earlierPendingDelivery ? serializeOutgoingMessage(earlierPendingDelivery) : undefined;
-      if (!opened && !outgoing) return undefined;
-      let json = JSON.stringify({
+      if (!opened && !outgoing && !unavailable) return undefined;
+      const compose = (extra: Record<string, unknown>) => JSON.stringify({
+        ...unavailable,
         ...(opened ? { openedFinding: opened } : {}),
         ...(outgoing ? { outgoingProactiveMessage: outgoing } : {}),
-        ...(earlierPending ? { earlierPendingProactiveMessage: earlierPending } : {}),
+        ...extra,
       });
-      if (json.length > 32_000 && earlierPending) {
+      let json = compose({
+        ...(earlierPending ? { earlierPendingProactiveMessage: earlierPending } : {}),
+        ...(newer ? { newerProactiveMessage: newer } : {}),
+      });
+      if (json.length > 32_000 && (earlierPending || newer)) {
         earlierPending = undefined;
-        json = JSON.stringify({
-          ...(opened ? { openedFinding: opened } : {}),
-          ...(outgoing ? { outgoingProactiveMessage: outgoing } : {}),
-        });
+        json = compose({});
       }
       if (json.length > 32_000) throw new RangeError('Notification context exceeds its bound');
       return [

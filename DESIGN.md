@@ -70,7 +70,7 @@ A picture in a note (#2530, `ScreenPhoneNoteEmbed`): a line that holds only a pi
 
 ## Proactive and notification opening
 
-- **Discuss in Chat** selects the exact Outreach message for Chat and Voice on both devices. A tapped iPhone PI reply does the same after unlock. A newer delivery alone does not replace the selection. Show a changed or unavailable target explicitly. Opening never sends a turn or starts Voice.
+- **Discuss in Chat** selects the exact Outreach message for Chat and Voice on both devices. A tapped iPhone PI reply does the same after unlock. A newer delivery alone does not replace the selection; Jarvis still sees it as separate newer context, so Dan can refer to it. Show a changed or unavailable target explicitly. Opening never sends a turn or starts Voice.
 
 - Keep **Findings** and the owner **Inbox** as separate sections inside Proactive. Inbox lists open notes and provides an accessible All, Work and Personal scope filter on iPhone, Windows desktop and web. Legacy notes without an explicit scope remain unclassified and appear only in All. The scope is returned separately from note text and never appears in excerpts. On iPhone a search field filters the loaded Open or Closed notes by title, excerpt and path, and says when only the first 200 notes were searched.
 - On iPhone, the **People and topics on X** card below Findings opens **X updates**. Add from the header. Each row previews the handle or topic and its priority (when the server ranks watches) and its delivery or pause state. Long matching instructions open in the editor. **Monthly X usage** shows post reads and estimated spend for each entry.

@@ -15,6 +15,8 @@ import { createPiStore } from './pi-store.js';
 import { createProactiveEventStore } from './proactive-event-store.js';
 import { createProactiveOutreachStore } from './proactive-outreach-store.js';
 import { createProactiveStore } from './proactive-store.js';
+import { createSqlConversationSelectionStore } from './proactive-conversation-context.js';
+import { createProactiveConversationContext } from '../proactive/conversation-context.js';
 import { OutreachRatingConflictError } from '../proactive/events/outreach-store.js';
 import { describePiActionReceiptContract, type PiActionReceiptConversations } from './pi-action-receipt-contract.testkit.js';
 
@@ -1477,4 +1479,41 @@ it('selects an action report vote for the source of the change it acted on, not 
   expect(await read(['todos'])).toMatchObject({ messageId: factoryReport, matchedSources: ['todos'] });
   expect(await vote(mailReport, 'useful')).toBe(true);
   expect(await read(['mail', 'calendar'])).toMatchObject({ messageId: mailReport, rating: 'useful', matchedSources: ['mail'] });
+});
+
+it('keeps an opened finding and adds a later action report with its receipt, read through the real stores (#2255)', async () => {
+  const owner = randomUUID();
+  const at = new Date();
+  let clock = new Date(at.getTime() - 4 * 3_600_000);
+  const { items } = createProactiveStore(pool, owner);
+  const finding = await items.upsertFinding({
+    dedupeKey: `opened:${randomUUID()}`, title: 'Synthetic flight check', body: 'Synthetic finding', category: 'status',
+    suggestionScope: 'unknown', urgency: 'normal', dueAt: null, evidence: [], runId: null,
+  });
+  const context = () => createProactiveConversationContext(owner, items, createSqlConversationSelectionStore(pool, owner),
+    createPiStore(pool), () => clock);
+  expect(await context().select(owner, finding.id)).toBe(true);
+
+  const mail = (await createProactiveEventStore(pool, owner).enqueue(
+    { source: 'mail', kind: 'message.new', dedupeKey: `mail:${randomUUID()}`, summary: 'Synthetic change', occurredAt: at }, at)).id;
+  const runId = randomUUID();
+  const actionId = randomUUID();
+  const receipts = createPiActionReceiptStore(pool, owner);
+  await receipts.record({ id: actionId, runId, tool: 'calendar_create_event', certainty: 'unconfirmed', confirmation: 'Synthetic action.' });
+  await receipts.settle(owner, actionId, { certainty: 'confirmed', confirmation: 'Synthetic action.', eventRef: mail });
+  const conversations = createConversationStore(pool);
+  const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+  const stored = await conversations.addProactiveMessage!({
+    sessionId: session.id, text: 'Synthetic travel added.', model: 'pi', language: 'en', ownerObjectId: owner, runId,
+    textHash: randomBytes(32).toString('hex'), evidence: [], followUpIds: [], at, dayStart: new Date(at.getTime() - 86_400_000),
+    maxMessages: 100, actionReceipts: { actionIds: [actionId] }, actionReceipt: true,
+  });
+  if (stored.status !== 'stored') throw new Error(stored.status);
+
+  clock = new Date(at.getTime() + 1_000);
+  const read = (await context().read(owner))!;
+  expect(JSON.parse(read.slice(read.lastIndexOf('\n') + 1))).toMatchObject({
+    openedFinding: { id: finding.id },
+    newerProactiveMessage: { messageId: stored.message.id, actions: [{ receiptId: actionId, sourceEventId: mail }] },
+  });
 });
