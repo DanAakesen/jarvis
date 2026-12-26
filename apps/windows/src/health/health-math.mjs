@@ -1,3 +1,4 @@
+import {validGoalReport} from "../../shared/goal-reports.mjs";
 // Figures the Health page derives from synced and logged records. Nothing here invents a value:
 // a day without a reading stays null and is never counted as zero.
 import { dayKey, muscleDays, sessionsOf } from "../home/home-data.mjs";
@@ -133,16 +134,25 @@ export function parseSleepGoal(text) {
 
 /** The goal Jarvis holds right now. `fresh` keeps the offline copy from standing in for it.
  * @param {{workspace:(operation:string,input:Record<string,unknown>)=>Promise<any>}} api @returns {Promise<number|null>} */
-export const readSleepGoal = async api => (await api.workspace("sleepTarget", { fresh: true })).targets.sleepHours;
+export const readSleepGoal = async api => {
+  const report = await api.workspace("sleepTarget", { fresh: true });
+  if (!validGoalReport("sleep", report)) throw Error("Could not verify the sleep goal.");
+  return report.targets.sleepHours;
+};
 
 /** Sends the shared sleep goal. A write that was not confirmed is read back and never repeated here. No `message` means
  *  `hours` is stored; `hours` is absent when what Jarvis holds could not be read.
- * @param {{workspace:(operation:string,input:Record<string,unknown>)=>Promise<any>}} api @param {number} value
+ * @param {{workspace:(operation:string,input:Record<string,unknown>)=>Promise<any>}} api @param {number} value @param {()=>boolean} [active]
  * @returns {Promise<{hours?:number|null,message?:string}>} */
-export async function saveSleepGoal(api, value) {
-  try { return { hours: (await api.workspace("saveSleepTarget", { sleepHours: value })).targets.sleepHours }; }
+export async function saveSleepGoal(api, value, active = () => true) {
+  try {
+    const saved = await api.workspace("saveSleepTarget", { sleepHours: value });
+    if (!validGoalReport("sleep", saved) || saved.targets.sleepHours !== value) throw Error("Could not confirm the sleep goal.");
+    return { hours: value };
+  }
   catch (error) {
     const reason = error instanceof Error ? error.message : "Try again.";
+    if (!active()) return { message: "The signed-in account changed." };
     if (/HTTP 404/.test(reason)) return { message: "Not saved. Jarvis's sleep goal is unavailable." };
     let hours;
     try { hours = await readSleepGoal(api); }

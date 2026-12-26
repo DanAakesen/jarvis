@@ -1,3 +1,4 @@
+import {usePageUpdates} from "../ui/usePageUpdates";
 import {PageReadContext} from "../ui/useWorkspaceRead";
 import {PageReads} from "../ui/page-reads";
 import { ResultNavigation } from "./NativeResult";
@@ -174,6 +175,7 @@ export default function FullChatApp({
   const account=appearance.account?.name??null;
   useMailBackground(account);
   const pageReads=useMemo(()=>new PageReads(account),[account]);
+  usePageUpdates(pageReads);
   const page=desktopPage??section, history=usePageHistory(account);
   const reading=useMemo(()=>({}),[account]);
   const [topic,describe]=useState(""), [sideChat,setSideChat]=useState(false), [searchDetail,setSearchDetail]=useState(false);
