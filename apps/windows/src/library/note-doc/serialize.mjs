@@ -78,11 +78,8 @@ function linkKinds(kids) {
   return kinds;
 }
 
-function inlineText(parent, tier, kind, eol) {
+function inlineText(kids, tier, kind, eol) {
   const cell = kind === "cell", heading = kind === "heading";
-  const kids = children(parent);
-  while (kids.length && isBreak(kids[0])) kids.shift();
-  while (kids.length && isBreak(kids[kids.length - 1])) kids.pop();
   const kinds = linkKinds(kids);
   const active = [];
   let out = "", trailing = "";
@@ -127,7 +124,8 @@ function inlineText(parent, tier, kind, eol) {
       case "hard_break": {
         if (heading) { out += " "; return; }
         const raw = node.attrs.raw;
-        out += cell ? "<br>" : raw && !/^<br/i.test(raw) ? raw : "\\" + eol;
+        if (cell) out += /^<br\s*\/?>$/i.test(raw) ? raw : "<br>";
+        else out += raw && !/^<br/i.test(raw) ? raw : "\\" + eol;
         return;
       }
       case "soft_break": out += cell || heading ? " " : eol; return;
@@ -218,10 +216,13 @@ function textblock(node, kind, ctx, level = 0) {
   let text = per.get(key);
   if (text !== undefined) return text;
   const want = children(node);
-  while (want.length && isBreak(want[0])) want.shift();
-  while (want.length && isBreak(want[want.length - 1])) want.pop();
+  // Unlike paragraph boundaries, explicit <br> elements at either end of a cell carry content.
+  if (kind !== "cell") {
+    while (want.length && isBreak(want[0])) want.shift();
+    while (want.length && isBreak(want[want.length - 1])) want.pop();
+  }
   for (const tier of [0, 1]) {
-    text = inlineText(node, tier, kind, ctx.eol);
+    text = inlineText(want, tier, kind, ctx.eol);
     if (kind === "cell") text = text.replace(/(\\*)\|/g, (match, slashes) => slashes.length % 2 ? match : slashes + "\\|");
     const read = readInline(text, kind, level);
     if (read && inlineSig(read, kind) === inlineSig(want, kind)) break;
@@ -251,7 +252,13 @@ function rowText(row, ctx) {
     let text = a.src;
     for (let i = cells.length - 1; i >= 0; i--) {
       if (reusable(cells[i])) continue;
-      text = text.slice(0, cells[i].attrs.from) + textblock(cells[i], "cell", ctx) + text.slice(cells[i].attrs.to);
+      const { from, to } = cells[i].attrs;
+      let value = textblock(cells[i], "cell", ctx);
+      // An empty outer cell needs an outer pipe, or the separator becomes the edge of the row.
+      if (!value && (i === 0 && !text.slice(0, from).trim() || i === cells.length - 1 && !text.slice(to).trim())) value = "|";
+      // Separate a literal backslash from a compact row's delimiter, just as in a padded row.
+      const pad = value.endsWith("\\") && text[to] === "|" ? " " : "";
+      text = text.slice(0, from) + value + pad + text.slice(to);
     }
     return text;
   }
@@ -264,7 +271,9 @@ function tableText(table, ctx) {
   let divider = table.attrs.div;
   const kept = divider != null && (() => { const cells = splitCells(divider); return cells.length === aligns.length && cells.every((cell, i) => alignOf(cell) === aligns[i]); })();
   if (ctx.force || !kept) divider = "| " + aligns.map(a => a === "left" ? ":---" : a === "center" ? ":---:" : a === "right" ? "---:" : "---").join(" | ") + " |";
-  return [rowText(rows[0], ctx), divider, ...rows.slice(1).map(row => rowText(row, ctx))].join(ctx.eol);
+  // An iPhone edit writes LF inside the table even when the surrounding note uses CRLF.
+  const eol = table.attrs.src?.match(/\r?\n/)?.[0] ?? ctx.eol;
+  return [rowText(rows[0], ctx), divider, ...rows.slice(1).map(row => rowText(row, ctx))].join(eol);
 }
 
 // The spaces a block starts after on its own line. A list item is padded from where it is written, not where it was read,

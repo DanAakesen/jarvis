@@ -35,6 +35,21 @@ function languageOfCode(pre) {
   return /[`\n]/.test(own) ? "" : own;
 }
 
+function inlineLabel(raw, kind) {
+  if (kind === "embed") return raw.slice(3, -2).split("|")[0];
+  if (kind === "image") return /^!\[([^\]]*)\]/.exec(raw)?.[1] || "Image";
+  return raw;
+}
+
+// An unrelated page can use data-raw too. Only restore an atom when its label agrees with what was copied.
+function copiedInline(dom) {
+  const raw = dom.getAttribute("data-raw"), kind = dom.getAttribute("data-kind");
+  if (!raw || dom.childElementCount || dom.title !== raw || dom.textContent !== inlineLabel(raw, kind)) return false;
+  if (kind === "embed" && !/^!\[\[[^[\]\n]+\]\]$/.test(raw)) return false;
+  if (kind === "image" && !(raw.startsWith("![") && raw.endsWith(")"))) return false;
+  return { raw, kind };
+}
+
 function cellSpec(spec, tag) {
   return {
     ...spec,
@@ -104,11 +119,10 @@ export const schema = new Schema({
     raw_inline: {
       group: "inline", inline: true, atom: true, selectable: true,
       attrs: { raw: { default: "" }, kind: { default: "html" } },
-      parseDOM: [{ tag: "span[data-raw]", getAttrs: dom => ({ raw: dom.getAttribute("data-raw"), kind: dom.getAttribute("data-kind") || "html" }) }],
+      parseDOM: [{ tag: "span.jv-inline-raw[data-raw][data-kind]", getAttrs: copiedInline }],
       toDOM(node) {
         const { raw, kind } = node.attrs;
-        const label = kind === "embed" ? raw.slice(3, -2).split("|")[0] : kind === "image" ? (/^!\[([^\]]*)\]/.exec(raw)?.[1] || "Image") : raw;
-        return ["span", { class: "jv-inline-raw", "data-kind": kind, "data-raw": raw, title: raw }, label];
+        return ["span", { class: "jv-inline-raw", "data-kind": kind, "data-raw": raw, title: raw }, inlineLabel(raw, kind)];
       },
     },
   },
@@ -138,10 +152,10 @@ export function sigOf(node) {
   if (known !== undefined) return known;
   const attrs = {};
   for (const key in node.attrs) if (!bookkeeping.has(key)) attrs[key] = node.attrs[key];
-  let body = null;
-  if (node.isText) body = [node.text, node.marks.map(mark => [mark.type.name, mark.attrs])];
-  else if (!node.isLeaf) { body = []; node.forEach(child => body.push(sigOf(child))); }
-  const sig = JSON.stringify([node.type.name, attrs, body]);
+  // Children are already JSON. Quoting them again doubles the escaping at every level of a list or quote.
+  const marks = node.marks.map(mark => [mark.type.name, mark.attrs]);
+  const local = JSON.stringify([node.type.name, attrs, node.text, marks]);
+  const sig = node.isLeaf ? local : "[" + local + ",[" + node.content.content.map(sigOf).join(",") + "]]";
   sigs.set(node, sig);
   return sig;
 }
