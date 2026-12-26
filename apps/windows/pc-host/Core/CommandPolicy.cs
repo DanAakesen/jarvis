@@ -109,7 +109,9 @@ public static class CommandPolicy
         var common = new[] { "snapshotId", "x", "y" };
         if (action == "click")
         {
-            return HasOnly(arguments, common.Append("confirmed").ToArray()) &&
+            var named = arguments.TryGetProperty("expectedLabel", out _);
+            return HasOnly(arguments, named ? [.. common, "confirmed", "expectedLabel"] : [.. common, "confirmed"]) &&
+                (!named || HasBoundedString(arguments, "expectedLabel", 128, allowEmpty: true)) &&
                 arguments.TryGetProperty("confirmed", out var confirmed) &&
                 (confirmed.ValueKind is JsonValueKind.True or JsonValueKind.False);
         }
@@ -197,6 +199,11 @@ public static class CommandPolicy
         return virtualKey != 0;
     }
 
+    private static bool HasEditFields(JsonElement arguments, string[] fields) =>
+        arguments.TryGetProperty("replaceSelection", out var replace)
+            ? replace.ValueKind == JsonValueKind.True && HasOnly(arguments, [.. fields, "replaceSelection"])
+            : HasOnly(arguments, fields);
+
     private static bool IsUiAutomationAction(JsonElement arguments)
     {
         if (!arguments.TryGetProperty("snapshotId", out var snapshotId) ||
@@ -212,7 +219,7 @@ public static class CommandPolicy
         if (actionName == "keys")
         {
             var commonKeys = new[] { "snapshotId", "action", "keys", "confirmed", "closeIntent" };
-            return HasOnly(arguments, commonKeys) &&
+            return HasEditFields(arguments, commonKeys) &&
                 HasBoolean(arguments, "confirmed") &&
                 HasBoolean(arguments, "closeIntent") &&
                 IsValidKeyboardSequence(arguments.GetProperty("keys")) &&
@@ -221,7 +228,7 @@ public static class CommandPolicy
         if (actionName == "type_focused")
         {
             var commonType = new[] { "snapshotId", "action", "text" };
-            return HasOnly(arguments, commonType) &&
+            return HasEditFields(arguments, commonType) &&
                 HasBoundedString(arguments, "text", 4_096) &&
                 UiAutomationPolicy.IsSafeText(arguments.GetProperty("text").GetString()!);
         }

@@ -20,6 +20,7 @@ import {
   isSaveKeySequence,
   keySequenceChoiceOptions,
   keySequenceFromChoice,
+  changesNoText,
   keySequencesFor,
   type KeySequence,
 } from '../core/keyboard-actions.js';
@@ -29,6 +30,7 @@ import {
   labelKey,
   maxPcRepeats,
   nameEdges,
+  planKey,
   PcInputLedger,
   type PcInput,
   type PcInputClaim,
@@ -97,7 +99,7 @@ export interface PcActDecision {
   /** How often the request asks for this input; once when absent. */
   readonly times?: number;
   /** Nothing more of the request is left after this input, so no further input follows it. */
-  readonly completes?: true;
+  readonly completes?: boolean;
 }
 
 export interface PcActDecisionInput {
@@ -135,6 +137,7 @@ export interface PcActBridge {
     readonly y: number;
     readonly action: 'click' | 'scroll_up' | 'scroll_down';
     readonly confirmed?: boolean;
+    readonly expectedLabel?: string;
   }, signal: AbortSignal): Promise<unknown>;
 }
 
@@ -154,10 +157,12 @@ export type PcActBridgeAction =
     readonly keys: KeySequence;
     readonly confirmed: boolean;
     readonly closeIntent: boolean;
+    readonly replaceSelection?: true;
   }
   | {
     readonly snapshotId: string;
     readonly action: 'type_focused';
+    readonly replaceSelection?: true;
     readonly text: string;
   };
 
@@ -513,10 +518,11 @@ export interface PcActCapture {
   readonly height: number;
   readonly image: Buffer;
   readonly text?: PcActText;
+  readonly ocr?: 'complete' | 'truncated' | 'unavailable';
 }
 
 export function readCapture(value: unknown): PcActCapture | undefined {
-  if (!isRecord(value) || Object.keys(value).length !== ('words' in value ? 6 : 5) ||
+  if (!isRecord(value) || Object.keys(value).length !== ('words' in value ? ('ocr' in value ? 7 : 6) : 5) ||
       typeof value.snapshotId !== 'string' ||
       !/^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(value.snapshotId) ||
       !isObservedApplication(value.application) ||
@@ -543,11 +549,14 @@ export function readCapture(value: unknown): PcActCapture | undefined {
     height: value.height as number,
     image,
     ...(text ? { text } : {}),
+    ...(value.ocr === 'complete' || value.ocr === 'truncated' || value.ocr === 'unavailable' ? { ocr: value.ocr } : {}),
   };
 }
 
 export function captureText(value: Record<string, unknown>): PcActText | undefined {
   const { snapshotId, application, width, height, words } = value;
+  if ('ocr' in value && value.ocr !== 'complete' && value.ocr !== 'truncated' && value.ocr !== 'unavailable')
+    return undefined;
   return Array.isArray(words) && words.length <= 100
     ? readWindowText({ snapshotId, application, width, height, words }) : undefined;
 }
@@ -649,6 +658,15 @@ function quotedClickName(goal: string): string | undefined {
   const verb = words.findIndex((word) => pointerVerbs.has(word));
   return !others.length && verb >= 0 && words.slice(verb + 1).every((word) => requestWords.has(word))
     ? name : undefined;
+}
+
+/** Preserve the original named control when localization returns "other" or the tool goal is rewritten. */
+export function namedControls(request: string, text: PcActText, snapshot: PcActSnapshot): ReadonlySet<string> | undefined {
+  if (!asksToClick(request)) return undefined;
+  const names = new Set(writtenNames(request).map(planKey));
+  const visible = new Set([...screenLabels(text), ...snapshot.elements].map(item => planKey(item.name))
+    .filter(name => names.has(name)));
+  return visible.size ? visible : undefined;
 }
 
 /** What a click goal may call the control, for Decision to choose from: quoted names kept whole, or runs of its words. */
@@ -1135,9 +1153,10 @@ export function createJevPcActPlanner(
         return read && read.confidence >= jevChoiceConfidenceThreshold ? read.choice : undefined;
       };
       const times = Math.min(countChoices.indexOf(sureChoice(answers.times) ?? 'once') + 1, maxPcRepeats);
+      const completion = sureChoice(answers.completes);
       const extent = {
         ...(times > 1 ? { times } : {}),
-        ...(sureChoice(answers.completes) === 'yes' ? { completes: true as const } : {}),
+        ...(completion === 'yes' || completion === 'no' ? { completes: completion === 'yes' } : {}),
       };
       if (selected === 'keys') {
         const keysChoice = readChoice(answers.key_sequence);
@@ -1431,7 +1450,8 @@ export async function runPcAct(
       const decide = async (from: PcActSnapshot): Promise<PcActDecision | null> => {
         const startedAt = performance.now();
         const result = await options.planner.decide({
-          goal, step, previousActions, snapshot: from, ...asked, ...(options.newDocument ? { newDocument: true } : {}),
+          goal: ledger.namedControls && options.ownerMessage ? options.ownerMessage : goal,
+          step, previousActions, snapshot: from, ...asked, ...(options.newDocument ? { newDocument: true } : {}),
         }, deadline);
         if (isJevFailure(result)) {
           logJevFailure(request, reflexSourceForRequest(request), startedAt, result.failure, result.provider);
@@ -1534,7 +1554,19 @@ export async function runPcAct(
       }
       // One requested input has one effect, so it is claimed before it can leave.
       const effect = pcInput(operation, snapshot, target, decision, typed);
-      if (effect?.kind === 'text' && !ledger.sameEdit(effect.app, replaces))
+      // Localization cannot turn a requested click into a keyboard shortcut.
+      const listed = ledger.planned(goal, options.ownerMessage !== undefined);
+      const firstNames = !ledger.hasClicks && ledger.namedControls;
+      if (!ledger.sealed && ((listed && operation !== 'click') ||
+          (firstNames && (operation !== 'click' || !target || !firstNames.has(planKey(target.name))))))
+        throw new ToolRefusal('The proposed input does not match the original PC request. Jarvis stopped.');
+      if (effect?.kind === 'keys' && effect.app === 'notepad' && ledger.refusedInsertion(effect.app))
+        throw new ToolRefusal('The retry changed how to enter text. Jarvis left the text alone.');
+      if (effect && snapshot.application === 'notepad' && (effect.kind === 'keys' || effect.kind === 'text')) {
+        if (!ledger.sameEdit(effect.app, replaces) || (!replaces && ledger.selectedAll(effect.app) &&
+            (effect.kind === 'text' || !changesNoText(decision.keys!))))
+          throw new ToolRefusal('Jarvis left the existing text alone. Replacing it was not requested.');
+      } else if (effect?.kind === 'text' && !ledger.sameEdit(effect.app, replaces))
         throw new ToolRefusal('The retry changed whether to replace existing text. Jarvis left the text alone.');
       let claim: PcInputClaim | undefined;
       if (effect) {
@@ -1593,12 +1625,14 @@ export async function runPcAct(
             keys: decision.keys!,
             confirmed,
             closeIntent: closeIntentFor(goal),
+            ...(replaces ? { replaceSelection: true as const } : {}),
           }, deadline)
           : operation === 'type_focused'
             ? bridge.act({
               snapshotId: snapshot.snapshotId,
               action: 'type_focused',
               text: decision.text!,
+              ...(replaces ? { replaceSelection: true as const } : {}),
             }, deadline)
             : bridge.act({
               snapshotId: snapshot.snapshotId,

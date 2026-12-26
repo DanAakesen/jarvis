@@ -340,9 +340,9 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             var frame = FrontFrame(handle, rect, targetWidth, targetHeight, png, lastInput, sameTabs);
             if (!withText) return frame;
             // Read the same source bitmap, using the final dimensions after any PNG size reduction.
-            var words = TitleBar.Without(WindowsTextRecognizer.Read(picture, targetWidth, targetHeight, cancellationToken, optional: true),
-                TitleBarHeight(handle), rect.Bottom - rect.Top, targetHeight);
-            return frame with { Words = words };
+            var words = WindowsTextRecognizer.ReadOptional(picture, targetWidth, targetHeight, cancellationToken);
+            return frame with { Words = words is null ? null : TitleBar.Without(words,
+                TitleBarHeight(handle), rect.Bottom - rect.Top, targetHeight) };
         }
         catch
         {
@@ -521,7 +521,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             {
                 RequireStillNamed(_capturedWindow);
                 RequireNoUserInput(since);
-            });
+            }, arguments.TryGetProperty("expectedLabel", out var expected) ? expected.GetString() : null);
         var actionName = action switch
         {
             WindowPointAction.Click => "click",
@@ -539,6 +539,12 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         (key.ToLowerInvariant() is "escape" or "esc" or "home" or "end" or "pageup" or "pagedown" or
                 "arrowup" or "arrowdown" or "arrowleft" or "arrowright" ||
             (modifiers.Contains("Ctrl") && key.ToLowerInvariant() is "a" or "c" or "s")));
+
+    // A nonempty selection or a selection created earlier in this same batch can turn typing into replacement.
+    private static bool MayErase(JsonElement keys) => keys.GetArrayLength() > 1 || keys.EnumerateArray().Any(chord =>
+        !CommandPolicy.TryParseKeyboardChord(chord.GetString()!, out var modifiers, out var key) ||
+        key.ToLowerInvariant() is "backspace" or "delete" or "insert" ||
+        modifiers.Contains("Ctrl") && key.ToLowerInvariant() is "x" or "z" or "y");
 
     private sealed class NewDocument(BlankEditor editor)
     {
@@ -607,7 +613,12 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             var sent = _keyboard.Execute(actionName, arguments, window, cancellationToken, () =>
             {
                 if (actionName == "keys" && ChangesNoText(arguments.GetProperty("keys"))) StillTargeted();
-                else Write(null);
+                else
+                {
+                    if (newDocument is null && !arguments.TryGetProperty("replaceSelection", out _))
+                        _uiAutomation.RequireInsertion(snapshotId, actionName == "keys" && MayErase(arguments.GetProperty("keys")));
+                    Write(null);
+                }
                 return true;
             });
             return typed is null ? sent : Written(typed);

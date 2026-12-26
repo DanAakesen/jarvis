@@ -153,8 +153,8 @@ const forgottenOpen = 'Jarvis no longer knows which window this request opened, 
 export type PcTurn = {
   target?: TurnTarget; used?: PcWindowUse; acted?: true; overtaken?: () => boolean; wrote?: PcWritten;
   opening?: PcOpening; after?: readonly Promise<PcOpening | undefined>[]; onCall?: () => void; unconfirmed?: true;
-  /** The PC refused the first proposed click. A later successful point supersedes that refusal. */
-  refusedPoint?: string;
+  /** Factual PC outcome shared across all entry points. A verified correction replaces a refusal. */
+  refusal?: string;
   unverifiedResult?: string;
 };
 // `verified`: what the open proved it landed on, if anything. `refused`: nothing opened. `newDocumentOf`: the app it
@@ -276,7 +276,7 @@ export type PcCommand =
   | { name: 'window_text'; arguments: Record<string, never> | { windowId: string } }
   | {
     name: 'click_point';
-    arguments: { snapshotId: string; x: number; y: number; confirmed: boolean };
+    arguments: { snapshotId: string; x: number; y: number; confirmed: boolean; expectedLabel?: string };
   }
   | {
     name: 'scroll_point';
@@ -527,7 +527,8 @@ export class PcDispatcher {
     if (isRecord(reply)) {
       if (typeof reply.userInput === 'number' && Number.isSafeInteger(reply.userInput) && reply.userInput >= 0)
         ledger?.observeUserInput(reply.userInput);
-      else if (ledger?.userInputSince !== undefined) ledger.stop();
+      else if (ledger?.userInputSince !== undefined ||
+          (command.name === 'window_capture' && command.arguments.withText && reply.type === 'result')) ledger?.stop();
       if (reply.error === 'user_input' || reply.error === 'taken') ledger?.stop();
       // The PC's general failure may follow input that already went out.
       if (reply.error === 'failed' && sendsInput(command) && !scrolls(command)) ledger?.seal();
@@ -580,6 +581,8 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
   if (!isRecord(response)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
   if (response.type === 'error') {
     const error = response.error;
+    if (error === 'not_allowed' && command.name === 'window_capture' && command.arguments.withText)
+      throw new ToolRefusal('Update the Jarvis Windows app for paired picture and text capture, then retry. Nothing was clicked.');
     if (error === 'not_allowed') throw new ToolRefusal(pcRefused);
     if (error === 'browser_off') throw new ToolRefusal('Chrome automation is off in the Jarvis app settings on the PC.');
     if (error === 'paused') throw new ToolRefusal(pcPaused);
@@ -654,10 +657,36 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       const run = () => pcLedger.run(ledger, () => pcActionScope()(() => tool.execute(input, request, signal)));
       // Nothing of this turn works on the PC before the apps it launched have their receipts.
       const launched = turnAppLaunches(request.server?.toolCallStore ?? undefined);
-      return launched.length
+      const execute = () => launched.length
         ? untilAborted(Promise.all(launched.map((launch) => launch.settled)), signal)
           .then(() => afterAppLaunches(launched, run))
         : run();
+      const turn = pcTurn.getStore();
+      if (!turn || tool.name !== 'pc_act') return execute();
+      // This boundary also sees a refusal before observation, including a lost host, focus or input counter.
+      // Start synchronously so turn.used belongs to the last call started, even with concurrent tools.
+      const invoke = async () => execute();
+      return invoke().then(result => {
+        if (isRecord(result) && result.status === 'completed' && !ledger.sealed) {
+          delete turn.refusal;
+          if (!turn.acted || !turn.unverifiedResult || ledger.hasClicks || result.textEntered === true) {
+            delete turn.unconfirmed;
+            delete turn.unverifiedResult;
+          }
+        }
+        return result;
+      }, (error: unknown) => {
+        const reason = error instanceof ToolRefusal || error instanceof ToolFailure
+          ? error.message : 'Jarvis could not complete the PC request.';
+        if (ledger.sealed || (error instanceof ToolFailure && error.outcomeUnknown)) {
+          turn.unconfirmed = true;
+          turn.unverifiedResult ??= reason;
+        } else if (!turn.acted || !ledger.history().length) {
+          // A successful open is not evidence that the action inside that window happened.
+          turn.refusal = reason;
+        }
+        throw error;
+      });
     },
   });
   const targets = createTurnTargets();
@@ -1357,6 +1386,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
                     x: action.x,
                     y: action.y,
                     confirmed: action.confirmed ?? false,
+                    ...(action.expectedLabel === undefined ? {} : { expectedLabel: action.expectedLabel }),
                   },
                 }
                 : {
@@ -1505,12 +1535,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
             });
           } catch (error) {
-            const turn = pcTurn.getStore();
-            if (turn && (ledger.sealed || (error instanceof ToolFailure && error.outcomeUnknown))) turn.unconfirmed = true;
             const nothingSent = !guarded.sent() &&
               (error instanceof ToolRefusal || (error instanceof ToolFailure && !error.outcomeUnknown));
-            if (turn && nothingSent && ledger.awaitingPoint(goal) && error instanceof ToolRefusal)
-              turn.refusedPoint = error.message;
             if (writing ? writing.text !== 'entered' : !guarded.sent()) reportStop();
             if (writing && writing.text !== 'entered' && !guarded.sent()) {
               writing.failed = true;
@@ -1534,10 +1560,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           if (!acted.textEntered && (writing ? !writing.text : !guarded.sent())) reportStop();
           noteActed();
           const turn = pcTurn.getStore();
-          if (turn && ledger.hasClicks) delete turn.refusedPoint;
           if (turn && acted.status === 'unverified') {
             turn.unconfirmed = true;
-            if (!acted.textEntered) turn.unverifiedResult ??= acted.result;
+            turn.unverifiedResult ??= acted.result;
           }
           ledger.runWindow = undefined;
           if (switched) {
@@ -2455,7 +2480,7 @@ function hasOptionalWindowId(value: Record<string, unknown>): boolean {
 }
 
 function validWindowCapture(value: Record<string, unknown>): boolean {
-  return ('words' in value ? Object.keys(value).length === 6 && captureText(value) !== undefined : Object.keys(value).length === 5) &&
+  return ('words' in value ? Object.keys(value).length === ('ocr' in value ? 7 : 6) && captureText(value) !== undefined : Object.keys(value).length === 5) &&
     typeof value.snapshotId === 'string' &&
     /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(value.snapshotId) &&
     isObservedApplication(value.application) &&

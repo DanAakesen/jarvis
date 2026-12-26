@@ -1,6 +1,7 @@
 import { chatAgentFailureReasons, chatAgentInvocationReasons } from '../system-status.js';
 import { presentNutritionList } from './food-presentation.js';
 import { createHash, randomUUID } from 'node:crypto';
+import { pcTurn, type PcTurn } from '../pc/pc-tools.js';
 import { RecoverableChat } from './recoverable-chat.js';
 import { draftOwner, draftRevisionSchema, draftToSend, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
 import { registerSseShutdown } from './sse.js';
@@ -956,10 +957,14 @@ return {
       recoverableTurns.set(userMessage.id, recovery);
       const controller = recovery.controller;
       // The execution belongs to the turn, not a subscriber or an elapsed-time cap.
+      const otherResults = new Set<string>();
       const unsubscribeToolProgress = app.jarvisActivityHub.subscribe(event => {
         if ((event.type !== 'tool-call-started' && event.type !== 'tool-call-finished') ||
             event.source !== 'chat' || !('messageId' in event) || !event.messageId ||
             (event.messageId !== userMessage.id && event.messageId !== activeTurn.consumedThrough)) return;
+        if (event.type === 'tool-call-finished' && event.outcome === 'ok' &&
+            event.toolName !== 'pc_act' && event.toolName !== 'pc_open')
+          otherResults.add(event.messageId);
         recovery.publish(streamEvent('tool_activity', event));
       });
       const activityId = randomUUID();
@@ -1234,8 +1239,10 @@ return {
                     visualResult = { visualPath: 'caption', visualReason: mapVisionErrorReason(error) };
                   }
                 }
+                const pc: PcTurn = {};
                 agentIterator = agent.stream({
                   messageId: turnMessageId,
+                  ...(piRequested ? { pcTurn: pc } : {}),
                   ...(origin ? { windowsSurface: origin.surface } : {}),
                   ...(screenNote ? { windowsScreen: screenNote } : {}),
                   ...(uiNavigationContext ? { uiNavigationContext } : {}),
@@ -1285,7 +1292,10 @@ return {
                     ? { attachments: attachmentContext }
                     : {}),
                 }, authorization, signal)[Symbol.asyncIterator]();
-                let next = agentIterator.next();
+                const iterator = agentIterator;
+                const readNext = () => pcTurn.run(pc, () => iterator.next());
+                const pcReceipt = () => pc.unverifiedResult ?? pc.refusal;
+                let next = readNext();
                 while (true) {
                   const result = await Promise.race([
                     next.then(chunk => ({ chunk })),
@@ -1297,7 +1307,15 @@ return {
                   const { chunk } = result;
                   // A stop was acknowledged while this chunk was still coming: nothing of the stopped turn reaches the stream.
                   if (controller.signal.aborted) break;
-                  if (chunk.done) break;
+                  if (chunk.done) {
+                    const receipt = pcReceipt();
+                    if (receipt && !uiDraftCommitToken) {
+                      const text = (partial ? '\n\n' : '') + receipt;
+                      partial += text;
+                      yield streamEvent('delta', { text });
+                    }
+                    break;
+                  }
                   const delta = chunk.value;
                   if (typeof delta !== 'string') {
                     const interim = partial.trimStart();
@@ -1310,7 +1328,11 @@ return {
                       lastCodeUnit = partial.charCodeAt(partial.length - 1);
                     }
                     yield streamEvent(delta.type, { text: delta.text });
-                    next = agentIterator.next();
+                    next = readNext();
+                    continue;
+                  }
+                  if (pcReceipt() && !uiDraftCommitToken && !otherResults.has(turnMessageId)) {
+                    next = readNext();
                     continue;
                   }
                   if (!firstByteLogged) {
@@ -1329,7 +1351,7 @@ return {
                   if (partialBytes > 512 * 1024) throw new Error('Chat response exceeded the size limit');
                   partial += delta;
                   yield streamEvent('delta', { text: delta });
-                  next = agentIterator.next();
+                  next = readNext();
                 }
                 if (uiDraftCommitToken) {
                   uiDraftCommitSettled = true;

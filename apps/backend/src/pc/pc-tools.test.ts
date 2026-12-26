@@ -2082,7 +2082,7 @@ describe('pc_act clicking from pictures of the window', () => {
       pc.textSnapshot = taken.at(-1)!;
       if (args.withText) snapshots.set(pc.textSnapshot, { view, tabs: pc.tabs });
       return { snapshotId: pc.textSnapshot, application: front.application, width: 100, height: 80, png: picture(view),
-        ...(args.withText ? { words: pc.labels.map(([text, x, y], line) => ({
+        ...(args.withText ? { ocr: 'complete', words: pc.labels.map(([text, x, y], line) => ({
           text, x: x - 5, y: y - 5, width: 10, height: 10, line,
         })) } : {}) };
     };
@@ -2122,7 +2122,9 @@ describe('pc_act clicking from pictures of the window', () => {
         return points.shift()!;
       },
     };
-    const decide = vi.fn(async () => ({ operation: 'click', confidence: 1 }));
+    // Independent decisions for the scripted window. No proposal or goal feeds this queue.
+    const decisions: { label?: string; times?: number; completes?: boolean }[] = [];
+    const decide = vi.fn(async () => ({ operation: 'click', confidence: 1, ...decisions.shift() }));
     const { tools } = createPcModule({ desktop: channel, pcActPlanner: { decide } as never, pcPointModel: model, ...extra });
     const act = (goal = 'Click five then equals', turn = '401', signal = live()) => withConfirmationTurn(turn, () =>
       tools.find((tool) => tool.name === 'pc_act')!.execute({ goal }, heard, signal) as Promise<unknown>);
@@ -2136,11 +2138,18 @@ describe('pc_act clicking from pictures of the window', () => {
     /** A call of one Chat turn from the Windows app. */
     const fromWindows = <T>(turn: PcTurn, run: () => Promise<T>) => windowsTurn.run(
       { ownerId: 'owner', clientId: client, surface: 'desktop' }, () => pcTurn.run(turn, run));
-    return { act, fromJarvis, fromWindows, tool, front, pc, asked, listed, taken, sent, performed, of, decide, target, jarvis };
+    return { act, fromJarvis, fromWindows, tool, front, pc, asked, listed, taken, sent, performed, of, decide, target, jarvis, decisions };
   }
 
   type PicturePc = ReturnType<typeof start>['pc'];
   const sevenThenThree = (): PcPoint[] => [{ ...point(10, 20, '7'), plan: ['7', '3'] }, point(40, 20, '3', 2), finished];
+
+  function twoKeys(points: PcPoint[]) {
+    const h = start(points, {}, 'Press 7 then 3');
+    h.pc.labels = [['7', 10, 20], ['3', 40, 20]];
+    h.decisions.push({ label: '7', completes: false }, { label: '3', completes: true }, { label: '3', completes: true });
+    return h;
+  }
 
   const sevens = 'klik på 7';
   const repeated = 'tryk på 3 syv gange';
@@ -2210,6 +2219,23 @@ describe('pc_act clicking from pictures of the window', () => {
     pc.onClick = () => { redraw(); pc.labels = [['7', 40, 20], ['3', 10, 20]]; };
     expect(await act(repeated)).toMatchObject({ status: 'unverified' });
     expect(of('click_point')).toHaveLength(1);
+  });
+
+  it('retains the chosen duplicate through repeated presses', async () => {
+    const { pc, of, act } = keypad('Press left 7 twice', [
+      { ...point(10, 20, '7'), plan: ['7', '7'] }, point(40, 20, '7', 2), finished,
+    ], 0, 2);
+    pc.labels = [['7', 10, 20], ['7', 40, 20]];
+    expect(await act('Press left 7 twice')).toMatchObject({ status: 'unverified' });
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  it('never promotes an unlocated written label to an icon', async () => {
+    const { act, of } = start([point(40, 20, '7'), finished], {
+      pcActPlanner: { decide: async () => ({ operation: 'click', label: '7', confidence: 1 }) },
+    }, sevens);
+    await rejection(act(sevens));
+    expect(of('click_point')).toHaveLength(0);
   });
 
   it('distinguishes two controls with the same label by the independently chosen box', async () => {
@@ -2282,7 +2308,7 @@ describe('pc_act clicking from pictures of the window', () => {
   });
 
   it('stops when the host stops reporting its input counter', async () => {
-    const { act, of, pc } = start(sevenThenThree(), {}, 'Press 7 then 3');
+    const { act, of, pc } = twoKeys(sevenThenThree());
     const redraw = pc.onClick;
     pc.onClick = () => { redraw(); pc.reportInput = false; };
     expect(await act('Press 7 then 3')).toMatchObject({ status: 'unverified' });
@@ -2290,13 +2316,13 @@ describe('pc_act clicking from pictures of the window', () => {
     expect(of('click_point')).toHaveLength(1);
   });
 
-  it('still honours a stale frame on an older host with no counter at all', async () => {
-    const { act, of, performed, pc } = start(sevenThenThree(), {}, 'Press 7 then 3');
+  it('stops before dispatch on an older host with no counter at all', async () => {
+    const { act, of, performed, pc } = twoKeys(sevenThenThree());
     pc.reportInput = false;
     pc.stale = true;
     await rejection(act('Press 7 then 3'));
     await rejection(act('Press 7 then 3'));
-    expect(of('click_point')).toHaveLength(1);
+    expect(of('click_point')).toHaveLength(0);
     expect(performed).not.toContain('click_point');
   });
 
@@ -2320,7 +2346,7 @@ describe('pc_act clicking from pictures of the window', () => {
     }],
   ])('sends nothing more for a request once Dan uses the PC %s', async (_, attempts, arrange) => {
     const points = sevenThenThree();
-    const { act, tool, pc, of, performed } = start(points, {}, 'Press 7 then 3');
+    const { act, tool, pc, of, performed } = twoKeys(points);
     const clicked = () => performed.filter((command) => command === 'click_point').length;
     arrange(pc, () => { pc.userInput += 1; });
 
@@ -2341,7 +2367,7 @@ describe('pc_act clicking from pictures of the window', () => {
 
   it('clicks nothing more once Stop arrives in the pause before the next picture', async () => {
     const stop = new AbortController();
-    const { act, pc, of } = start(sevenThenThree(), {}, 'Press 7 then 3');
+    const { act, pc, of } = twoKeys(sevenThenThree());
     const redraw = pc.onClick;
     pc.onClick = () => { redraw(); setTimeout(() => stop.abort(), 50); };
 
@@ -2352,7 +2378,7 @@ describe('pc_act clicking from pictures of the window', () => {
   it.each(['none', 'other'] as const)(
     'sends nothing more for a request that ends unproven when the model then answers %s', async (kind) => {
       const points: PcPoint[] = [{ ...point(10, 20, '7'), plan: ['7', '3'] }, { kind }, point(40, 20, '3', 2), finished];
-      const { act, of } = start(points, {}, 'Press 7 then 3');
+      const { act, of } = twoKeys(points);
 
       expect(await act('Press 7 then 3')).toMatchObject({ status: 'unverified' });
       expect((await rejection(act('Press 7 then 3'))).message).toContain('could not verify');
@@ -2364,6 +2390,7 @@ describe('pc_act clicking from pictures of the window', () => {
     const { act, pc, of, fromWindows } = start([point(10, 20, '7'), finished, { kind }],
       { pcActPlanner: { decide: async () => choices.shift()! } }, 'klik på 7');
     const turn: PcTurn = {};
+    pc.labels = [['7', 10, 20]];
     pc.onClick = () => undefined;
     const press = () => fromWindows(turn, () => act('klik på 7'));
     expect(await press()).toMatchObject({ status: 'unverified', submission: 'unverified' });
@@ -2376,9 +2403,10 @@ describe('pc_act clicking from pictures of the window', () => {
   it('sends no key another way after a click in the picture ends unproven', async () => {
     const enter = { operation: 'keys', confidence: 1, keys: ['Enter'] };
     const choices = [{ operation: 'click', label: '=', confidence: 1 }, enter];
-    const { act, of } = start(
+    const { act, of, pc } = start(
       [{ ...point(10, 20, '='), plan: ['='] }, { kind: 'other' }, { kind: 'other' }],
       { pcActPlanner: { decide: async () => choices.shift() } as never }, 'Press equals');
+    pc.labels = [['=', 10, 20]];
 
     expect(await act('Press equals')).toMatchObject({ status: 'unverified' });
     expect((await rejection(act('Press equals'))).message).toContain('could not verify');
@@ -2402,7 +2430,7 @@ describe('pc_act clicking from pictures of the window', () => {
       pc.onSend = (command) => { if (command === 'click_point') { pc.stale = true; takeOver(); } };
     }],
   ])('neither clicks in another window nor brings the first back once it took over %s', async (_, clicks, arrange) => {
-    const { act, tool, fromWindows, front, pc, of } = start(sevenThenThree(), {}, 'Press 7 then 3');
+    const { act, tool, fromWindows, front, pc, of } = twoKeys(sevenThenThree());
     const turn: PcTurn = {};
     arrange(pc, () => { front.windowId = randomUUID(); });
     const press = () => fromWindows(turn, () => act('Press 7 then 3'));
@@ -2441,8 +2469,10 @@ describe('pc_act clicking from pictures of the window', () => {
   });
 
   it('clicks each point read from the target window until the request looks done', async () => {
-    const { act, asked, listed, taken, of, decide, target } = start(
+    const { act, asked, listed, taken, of, decide, target, decisions, pc } = start(
       [{ ...point(10, 20, 'Five'), plan: ['Five', '='] }, point(30, 40, '=', 2), finished]);
+    pc.labels = [['Five', 10, 20], ['=', 30, 40]];
+    decisions.push({ label: 'Five', completes: false }, { label: '=', completes: true });
 
     expect(await act()).toEqual({
       status: 'completed', steps: 3, textEntered: false, submission: 'unverified',
@@ -2463,7 +2493,7 @@ describe('pc_act clicking from pictures of the window', () => {
       { snapshotId: taken[1], x: 30, y: 40, confirmed: false },
     ]);
     expect(of('window_capture')).toEqual(Array(3).fill({ windowId: target, withText: true }));
-    expect(decide).toHaveBeenCalledTimes(1);
+    expect(decide).toHaveBeenCalledTimes(2);
   });
 
   it('does not click the same point again on a window that did not change', async () => {
@@ -2497,7 +2527,9 @@ describe('pc_act clicking from pictures of the window', () => {
   it.each(['before the first click', 'between two clicks'])(
     'sends nothing more for a request once Dan takes over %s', async (when) => {
       const points: PcPoint[] = [{ ...point(10, 20, 'Five'), plan: ['Five', '='] }, point(30, 40, '=', 2)];
-      const { act, pc, of, taken } = start(points);
+      const { act, pc, of, taken, decisions } = start(points);
+      pc.labels = [['Five', 10, 20], ['=', 30, 40]];
+      decisions.push({ label: 'Five', completes: false }, { label: '=', completes: true }, { label: '=', completes: true });
       const redraw = pc.onClick;
       pc.stale = when === 'before the first click';
       pc.onClick = () => { redraw(); pc.stale = true; };
@@ -2607,10 +2639,13 @@ describe('pc_act clicking from pictures of the window', () => {
     });
 
   it('presses every requested step of a sequence, the same key twice and across two calls', async () => {
-    const { act, asked, listed, of } = start([
+    const { act, asked, listed, of, pc, decisions } = start([
       { ...point(10, 20, '5'), plan: ['5', '+', '5', '='] }, point(40, 20, '+', 2), finished,
       point(10, 20, '5', 3), { ...point(70, 70, '=', 4), completes: true }, finished,
-    ], { pcActPlanner: { decide: async () => ({ operation: 'click', label: '5', confidence: 1, times: 2 }) } }, 'Tast 5 + 5 =');
+    ], {}, 'Tast 5 + 5 =');
+    pc.labels = [['5', 10, 20], ['+', 40, 20], ['=', 70, 70]];
+    decisions.push({ label: '5', times: 2, completes: false }, { label: '+', completes: false },
+      { label: '5', times: 2, completes: false }, { label: '=', completes: true });
 
     expect(await act('Tast 5 +')).toMatchObject({
       status: 'completed', result: expect.stringContaining('judged this part done after 2 of 4 planned clicks'),
@@ -2623,11 +2658,25 @@ describe('pc_act clicking from pictures of the window', () => {
     expect(listed[3]).toEqual({ targets: ['5', '+', '5', '='], made: 2 });
   });
 
+  it('does not spend a later repeat before the intervening control', async () => {
+    const { pc, decisions, act, of } = start([
+      { ...point(10, 20, '5'), plan: ['5', '5', '+'] }, point(10, 20, '5', 2), point(40, 20, '+', 3),
+    ], {}, 'Press 5 + 5');
+    pc.labels = [['5', 10, 20], ['+', 40, 20]];
+    decisions.push({ label: '5', times: 2, completes: false }, { label: '+', completes: false });
+    expect(await act('Press 5 + 5')).toMatchObject({ status: 'unverified' });
+    expect(of('click_point')).toHaveLength(1);
+  });
+
   it('presses Play and then Pause where both sit at one spot', async () => {
-    const { act, of } = start([
+    const { act, of, pc, decisions } = start([
       { ...point(50, 50, 'Play'), plan: ['Play', 'Pause'] }, { ...point(50, 50, 'Pause', 2), completes: true }, finished,
     ], {}, 'Press Play then Pause');
 
+    pc.labels = [['Play', 50, 50]];
+    const redraw = pc.onClick;
+    pc.onClick = () => { redraw(); pc.labels = [['Pause', 50, 50]]; };
+    decisions.push({ label: 'Play', completes: false }, { label: 'Pause', completes: true });
     expect(await act('Press Play then Pause')).toMatchObject({ status: 'completed' });
     expect(of('click_point').map(({ x, y }) => [x, y])).toEqual([[50, 50], [50, 50]]);
   });
@@ -2636,7 +2685,9 @@ describe('pc_act clicking from pictures of the window', () => {
     ['skips a planned click', point(70, 70, '=', 3)],
     ['names something else as the next one', point(40, 20, 'Clear', 2)],
   ])('stops without another press when the model %s', async (_, next) => {
-    const { act, of } = start([{ ...point(10, 20, '5'), plan: ['5', '+', '='] }, next], {}, 'Tast 5 + =');
+    const { act, of, decisions, pc } = start([{ ...point(10, 20, '5'), plan: ['5', '+', '='] }, next], {}, 'Tast 5 + =');
+    pc.labels = [['5', 10, 20]];
+    decisions.push({ label: '5', completes: false });
 
     expect(await act('Tast 5 + =')).toMatchObject({
       status: 'unverified',
@@ -2646,7 +2697,9 @@ describe('pc_act clicking from pictures of the window', () => {
   });
 
   it('does not call a request done while planned clicks are left', async () => {
-    const { act, of } = start([{ ...point(10, 20, '5'), plan: ['5', '='] }, finished], {}, 'Tast 5 =');
+    const { act, of, decisions, pc } = start([{ ...point(10, 20, '5'), plan: ['5', '='] }, finished], {}, 'Tast 5 =');
+    pc.labels = [['5', 10, 20]];
+    decisions.push({ label: '5', completes: false });
 
     expect(await act('Tast 5 =')).toMatchObject({
       status: 'unverified', result: expect.stringContaining('after 1 of 2 planned clicks, so check it.'),
@@ -2667,11 +2720,13 @@ describe('pc_act clicking from pictures of the window', () => {
     });
 
   it('lets the next part follow a click the model called last for its own part', async () => {
-    const { act, of } = start([
+    const { act, of, decisions, pc } = start([
       { ...point(10, 20, 'Play'), plan: ['Play', 'Pause'], completes: true }, finished,
       { ...point(40, 20, 'Pause', 2), completes: true }, finished,
     ], {}, 'Press Play then Pause');
 
+    pc.labels = [['Play', 10, 20], ['Pause', 40, 20]];
+    decisions.push({ label: 'Play', completes: false }, { label: 'Pause', completes: true });
     expect(await act('Press Play')).toMatchObject({ status: 'completed' });
     expect(await act('Press Pause')).toMatchObject({ status: 'completed' });
     expect(of('click_point')).toHaveLength(2);
@@ -2679,10 +2734,11 @@ describe('pc_act clicking from pictures of the window', () => {
 
   it('holds a press by control to the clicks listed from the picture', async () => {
     const press = { operation: 'click', confidence: 1, targetIndex: 0 };
-    const steps: object[] = [{ operation: 'click', confidence: 1, label: 'Five' }, press, { operation: 'done', confidence: 1 }, press];
+    const steps: object[] = [{ operation: 'click', confidence: 1, label: 'Five', completes: false }, press, { operation: 'done', confidence: 1 }, press];
     const { act, pc, of } = start(
       [{ ...point(10, 20, 'Five'), plan: ['Five', 'Equals'] }, finished, { kind: 'other' }, { kind: 'other' }],
       { pcActPlanner: { decide: async () => steps.shift()! } as never }, 'Click five then equals');
+    pc.labels = [['Five', 10, 20]];
     await act('Click five');
 
     pc.elements = [{ index: 0, role: 'button', name: 'Equals' }];
@@ -2770,6 +2826,7 @@ describe('one requested input has one effect, even when nothing shows it', () =>
   /** An app whose window never shows what a press did. `broken` answers a command with an error, or never (null). */
   function start(plan: () => object, options: {
     broken?: (command: string, count: number) => string | null | undefined;
+    label?: string;
     elements?: { index: number; role: string; name: string }[];
     pcPointModel?: PcPointModel;
   } = {}) {
@@ -2783,7 +2840,8 @@ describe('one requested input has one effect, even when nothing shows it', () =>
       if (command === 'active_window') return { title: 'Widget' };
       if (command === 'uia_snapshot') return { snapshotId: randomUUID(), application: 'widget', elements };
       if (command === 'window_capture')
-        return { snapshotId: randomUUID(), application: 'widget', width: 1, height: 1, png, ...(args.withText ? { words: [] } : {}) };
+        return { snapshotId: randomUUID(), application: 'widget', width: 1, height: 1, png,
+          ...(args.withText ? { ocr: 'complete', words: [{ text: options.label ?? 'Alpha', x: 0, y: 0, width: 1, height: 1, line: 0 }] } : {}) };
       if (command === 'media') return { controlled: true, action: args.action };
       return { acted: true, action: args.action ?? 'click' };
     };
@@ -2795,7 +2853,7 @@ describe('one requested input has one effect, even when nothing shows it', () =>
       sent.push({ command, args });
       const error = command === 'window_text' ? 'not_allowed' : options.broken?.(command, of(command).length);
       if (error !== null) queueMicrotask(() => channel.receipt('owner', session, id,
-        error === undefined ? { type: 'result', result: respond(command, args) } : { type: 'error', error }));
+        error === undefined ? { type: 'result', result: respond(command, args), userInput: 42 } : { type: 'error', error, userInput: 42 }));
       return true;
     });
     channel.updateStatus('owner', session, {
@@ -2873,7 +2931,7 @@ describe('one requested input has one effect, even when nothing shows it', () =>
   it('sends nothing another way after a click in the picture changed nothing', async () => {
     const points: PcPoint[] = [{ kind: 'click', x: 0, y: 0, target: 'Three' }, { kind: 'done' }, { kind: 'other' }];
     const choices = [{ operation: 'click', confidence: 1, label: 'Three' }, enter];
-    const { act, of } = start(() => choices.shift()!, { pcPointModel: { next: async () => points.shift()! } });
+    const { act, of } = start(() => choices.shift()!, { label: 'Three', pcPointModel: { next: async () => points.shift()! } });
 
     expect(await act()).toMatchObject({ status: 'unverified' });
     expect((await rejection(act('Try it another way'))).message).toContain('could not verify');

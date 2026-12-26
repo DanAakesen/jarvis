@@ -40,7 +40,8 @@ public sealed record WindowCaptureResult(
     int Height,
     // JSON writes a byte array directly as base64, avoiding a second escape pass on every '+'.
     byte[] Png,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<WindowTextWord>? Words = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<WindowTextWord>? Words = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Ocr = null);
 
 // A word read off the picture, in the picture's coordinates. Words of one line share its number.
 public sealed record WindowTextWord(string Text, int Line, int X, int Y, int Width, int Height);
@@ -112,10 +113,17 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         {
             if (!IsValidFrame(frame)) throw new WindowCaptureRefusedException("failed");
             var id = Guid.NewGuid().ToString("D");
-            _snapshot = new SnapshotState(id, frame with { Words = null }, DateTimeOffset.UtcNow,
-                withText ? Fingerprints(frame) : null);
+            var ocr = !withText ? null : frame.Words switch
+            {
+                null => "unavailable",
+                { Count: > 100 } => "truncated",
+                _ => "complete",
+            };
+            // Only a truncated result needs the remaining words locally for this one snapshot.
+            _snapshot = new SnapshotState(id, ocr == "truncated" ? frame : frame with { Words = null },
+                DateTimeOffset.UtcNow, withText ? Fingerprints(frame) : null, ocr);
             return new WindowCaptureResult(id, frame.Application, frame.Width, frame.Height,
-                frame.Png.ToArray(), withText ? BoundedWords(frame.Words ?? [], 100) : null);
+                frame.Png.ToArray(), withText ? BoundedWords(frame.Words ?? [], 100) : null, ocr);
         }
         finally
         {
@@ -152,7 +160,7 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         int y,
         WindowPointAction action,
         CancellationToken cancellationToken,
-        Action? stillTargeted = null)
+        Action? stillTargeted = null, string? expectedLabel = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var snapshot = _snapshot;
@@ -170,6 +178,9 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         if (snapshot.Pixels is { } pixels)
         {
             var before = snapshot.Frame;
+            if (snapshot.Ocr == "truncated" && !MatchesLabel(before.Words!, x, y, expectedLabel) ||
+                snapshot.Ocr == "unavailable" && !string.IsNullOrEmpty(expectedLabel))
+                throw new WindowCaptureRefusedException("stale");
             var current = provider.Capture(cancellationToken) ?? throw new WindowCaptureRefusedException("stale");
             try
             {
@@ -185,6 +196,37 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
             finally { Array.Clear(current.Png); }
         }
         provider.ActAt(snapshot.Frame, x, y, action, cancellationToken, stillTargeted);
+    }
+
+    // The bridge preview omits later words. Only a single matching segment at the requested point is proof.
+    // The empty string is the explicit request for a control without writing on it.
+    private static bool MatchesLabel(IReadOnlyList<WindowTextWord> words, int x, int y, string? expected)
+    {
+        if (expected is null) return false;
+        var found = 0;
+        var hit = false;
+        foreach (var line in words.GroupBy(word => word.Line))
+        {
+            var gap = line.Max(word => word.Height) * 1.5;
+            var ordered = line.OrderBy(word => word.X).ToArray();
+            for (var start = 0; start < ordered.Length;)
+            {
+                var end = start + 1;
+                while (end < ordered.Length && ordered[end].X - ordered[end - 1].X - ordered[end - 1].Width <= gap) end++;
+                var segment = ordered[start..end];
+                var matches = string.Equals(string.Join(" ", segment.Select(word => word.Text)).Normalize(),
+                    expected.Normalize(), StringComparison.OrdinalIgnoreCase);
+                if (matches) found++;
+                if (x >= segment[0].X && x < segment.Max(word => word.X + word.Width) &&
+                    y >= segment.Min(word => word.Y) && y < segment.Max(word => word.Y + word.Height))
+                {
+                    if (!matches || hit) return false;
+                    hit = true;
+                }
+                start = end;
+            }
+        }
+        return expected.Length == 0 ? !hit : hit && found == 1;
     }
 
     // Keep only tile digests of the PNG the model saw. A distant caret or clock can change, while the
@@ -341,5 +383,5 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         frame.Png.Length is >= 8 and <= MaxPngBytes &&
         frame.Png.AsSpan(0, PngSignature.Length).SequenceEqual(PngSignature);
 
-    private sealed record SnapshotState(string Id, WindowCaptureFrame Frame, DateTimeOffset CreatedAt, byte[]? Pixels = null);
+    private sealed record SnapshotState(string Id, WindowCaptureFrame Frame, DateTimeOffset CreatedAt, byte[]? Pixels = null, string? Ocr = null);
 }

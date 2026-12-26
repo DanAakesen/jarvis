@@ -10,6 +10,7 @@ import {
   checkPcActGoal,
   irreversibleActionPattern,
   logStep,
+  namedControls,
   noPcInput,
   notActed,
   observeForInput,
@@ -192,44 +193,44 @@ const named = (target: string): string => {
 const disagreed = 'The requested control or number of presses did not match the proposed clicks, so Jarvis did not click.';
 
 async function decideClick(planner: PcActPlanner, request: string, snapshot: PcActSnapshot,
-  signal: AbortSignal): Promise<PcClickIntent> {
-  const choice = await planner.decide({ goal: request, ownerMessage: request, step: 1, previousActions: [], snapshot }, signal);
+  previousActions: readonly string[], signal: AbortSignal): Promise<PcClickIntent> {
+  const choice = await planner.decide({
+    goal: request, ownerMessage: request, step: previousActions.length + 1, previousActions, snapshot,
+  }, signal);
   if (!choice || isJevFailure(choice) || !(choice.confidence >= jevChoiceConfidenceThreshold) ||
       choice.operation !== 'click') throw new ToolRefusal(disagreed);
   const element = choice.targetIndex === undefined ? undefined : snapshot.elements[choice.targetIndex];
-  const selected = element?.name;
-  if ((choice.targetIndex !== undefined && !selected) ||
-      (selected && choice.label && planKey(selected) !== planKey(choice.label))) throw new ToolRefusal(disagreed);
-  const duplicate = selected && snapshot.elements.some((item) => item !== element && planKey(item.name) === planKey(selected));
-  return { target: selected || choice.label, times: choice.times ?? 1, completes: choice.completes === true,
-    bounds: duplicate ? element?.bounds : undefined };
+  if (choice.targetIndex !== undefined && !element) throw new ToolRefusal(disagreed);
+  const name = element?.name || choice.label;
+  if (name && choice.label && planKey(name) !== planKey(choice.label)) throw new ToolRefusal(disagreed);
+  const duplicate = name && snapshot.elements.filter(item => planKey(item.name) === planKey(name)).length > 1;
+  if (duplicate && !element?.bounds) throw new ToolRefusal(disagreed);
+  return { name, bounds: duplicate ? element?.bounds : undefined, times: choice.times ?? 1, completes: choice.completes };
 }
 
-function checkIntent(intent: PcClickIntent, point: Extract<PcPoint, { kind: 'click' }>, frame: PcActText) {
-  const list = point.plan ?? [point.target];
-  const first = planKey(point.target);
-  const { bounds } = intent;
-  // A readable control needs an independent selection. A descriptive point alone can locate an unlabelled icon.
-  const matches = screenLabels(frame).filter(({ name }) => planKey(name) === first);
-  if ((!intent.target && matches.length) || (!bounds && matches.length > 1)) throw new ToolRefusal(disagreed);
-  const x = (point.x + 0.5) / frame.width;
-  const y = (point.y + 0.5) / frame.height;
-  if (bounds && (x < bounds.x || x >= bounds.x + bounds.width || y < bounds.y || y >= bounds.y + bounds.height))
-    throw new ToolRefusal(disagreed);
-  if ((intent.target && planKey(intent.target) !== first) ||
-      list.filter((name) => planKey(name) === first).length !== intent.times ||
-      (intent.completes && list.length !== intent.times)) throw new ToolRefusal(disagreed);
+/** A list constrains the order. Only Decision can authorize the next distinct control and its count. */
+function checkIntent(intent: PcClickIntent, target: string, list: readonly string[], at: number) {
+  const matches = (item: string) => planKey(item) === planKey(target);
+  if ((intent.name && !matches(intent.name)) || list.filter(matches).length !== intent.times ||
+      (list.slice(at + 1).some(item => !matches(item)) && intent.completes !== false) ||
+      (list.length === intent.times && intent.completes === false)) throw new ToolRefusal(disagreed);
 }
 
-/** The OCR boxes and the point share one source picture, coordinate system and input snapshot. */
-function checkLocation(point: Extract<PcPoint, { kind: 'click' }>, text: PcActText) {
+/** All labels refer to the bitmap the point came from. A truncated preview requires a host check as well. */
+function checkLocation(point: Extract<PcPoint, { kind: 'click' }>, text: PcActText,
+  selected: PcClickIntent, ocr: PcActCapture['ocr']) {
   const { x, y } = point;
+  const { name, bounds } = selected;
+  const nx = (x + 0.5) / text.width;
+  const ny = (y + 0.5) / text.height;
+  if (bounds && (nx < bounds.x || nx >= bounds.x + bounds.width || ny < bounds.y || ny >= bounds.y + bounds.height))
+    throw new ToolRefusal(disagreed);
   const labels = screenLabels(text);
-  const key = planKey(point.target);
-  const under = labels.filter((label) => x >= label.x && x < label.right && y >= label.y && y < label.bottom);
-  // An icon can have no text. Where there is a readable label, the point must agree with it.
-  if ((under.length || labels.some((label) => planKey(label.name) === key)) &&
-      (under.length !== 1 || planKey(under[0]!.name) !== key))
+  const under = labels.filter(label => x >= label.x && x < label.right && y >= label.y && y < label.bottom);
+  const matches = name ? labels.filter(label => planKey(label.name) === planKey(name)) : [];
+  if (name ? ocr === 'unavailable' || (!bounds && matches.length > 1) ||
+      ((ocr !== 'truncated' || under.length > 0) && (under.length !== 1 || !matches.includes(under[0]!)))
+    : under.length > 0 || labels.some(label => planKey(label.name) === planKey(point.target)))
     throw new ToolRefusal('The visible label and click position disagreed, so Jarvis did not click.');
 }
 
@@ -273,6 +274,10 @@ export async function runVisionAct(
     const { application } = snapshot;
     if (options.beforeCapture?.(application) === false) return undefined;
     const taken = readCapture(await bridge.capture!(bounded, true));
+    if (taken && !taken.ocr) {
+      taken.image.fill(0);
+      throw new ToolRefusal('Update the Jarvis Windows app to verify the target of this click. Nothing was clicked.');
+    }
     if (!taken?.text || taken.application !== application) {
       taken?.image.fill(0);
       throw new ToolFailure('The foreground Windows window could not be safely captured.');
@@ -361,20 +366,35 @@ export async function runVisionAct(
         }
         if (point.kind === 'other') {
           if (ledger.awaitingPoint(goal)) throw new ToolRefusal(disagreed);
+          ledger.namedControls ??= namedControls(ownerMessage ?? goal, text, frame.snapshot);
           return undefined;
         }
         throw new ToolRefusal('Jarvis could not find what to click for this in the window, so it clicked nothing. ' +
           'Say what to click as the window shows it.');
       }
       operation = 'click';
-      // Only a proposed click needs this decision. An initial "other" must not spend a planner step here.
-      if (!ledger.hasClicks && !ledger.sealed) {
-        ledger.expectPoint(goal, wholeRequest);
-        const choices = text.words.length ? visibleChoices(text) : frame.snapshot;
-        const intent = await ledger.clickIntent(goal, wholeRequest,
-          () => decideClick(options.planner, ownerMessage ?? goal, choices, deadline));
-        deadline.throwIfAborted();
-        checkIntent(intent, point, text);
+      // The first refusal still binds a retry. A later proposal is checked against the original list
+      // before spending a decision or sending input.
+      if (!ledger.hasClicks) ledger.expectPoint(goal, wholeRequest);
+      const prior = ledger.planned(goal, wholeRequest);
+      const made = prior?.made ?? 0;
+      const list = prior?.targets ?? point.plan ?? [point.target];
+      const first = list.findIndex(item => planKey(item) === planKey(point.target));
+      // A repeated control before another distinct step can be out of order (A A B vs A B A).
+      // Ask for the next operation again in that case, keeping the original count and duplicate identity.
+      const checkOrder = made > first && list.slice(made + 1).some(item => planKey(item) !== planKey(point.target));
+      const requested = !ledger.sealed && first >= 0 && (!ledger.hasClicks || prior) &&
+        made < list.length && planKey(list[made]!) === planKey(point.target) && (point.step ?? 1) === made + 1;
+      const decide = () => decideClick(options.planner, ownerMessage ?? goal,
+        text.words.length ? visibleChoices(text) : frame!.snapshot, ledger.history(), deadline);
+      const selected = requested ? await ledger.clickIntent(goal, wholeRequest, first, decide) : undefined;
+      if (selected) {
+        checkIntent(selected, point.target, list, first);
+        if (checkOrder) {
+          const next = await ledger.clickIntent(goal, wholeRequest, made, decide);
+          checkIntent(next, point.target, list, made);
+          checkLocation(point, text, next, frame.ocr);
+        }
       }
       if (clicks.length >= maxClicks) return unverified(step, `It stopped after ${maxClicks} clicks.`);
       const { x, y, target, completes } = point;
@@ -408,11 +428,13 @@ export async function runVisionAct(
         pressedOn = digest;
       };
       const press = async (): Promise<void> => {
-        checkLocation(point, text);
+        if (!selected) throw new ToolRefusal(disagreed);
+        checkLocation(point, text, selected, frame!.ocr);
         deadline.throwIfAborted();
         sent = true;
         const result = await bridge.actPoint!(
-          { snapshotId, x, y, action: 'click', confirmed: risky }, deadline,
+          { snapshotId, x, y, action: 'click', confirmed: risky,
+            ...(frame!.ocr === 'truncated' ? { expectedLabel: selected.name ?? '' } : {}) }, deadline,
         ).catch((error: unknown) => {
           if (notActed(error)) sent = false;
           throw error;

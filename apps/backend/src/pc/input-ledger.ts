@@ -14,12 +14,11 @@ export interface PcPlannedClick {
   readonly step?: number | undefined;
 }
 
-/** The independent decision about the first requested control, before any point is accepted. */
+/** Decision picks a control and its count independently of the point proposal. */
 export interface PcClickIntent {
-  readonly target?: string | undefined;
+  readonly name: string | undefined;
   readonly times: number;
-  readonly completes: boolean;
-  /** Position disambiguates two identically named controls. */
+  readonly completes: boolean | undefined;
   readonly bounds?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | undefined;
 }
 
@@ -131,6 +130,19 @@ export class PcInputLedger {
   private readonly intentions = new Map<string, Promise<PcClickIntent>>();
   private readonly pendingPoints = new Set<string>();
   private readonly edits = new Map<string, boolean>();
+  /** Visible names in the owner's request, retained if the point model delegates to control input. */
+  namedControls: ReadonlySet<string> | undefined;
+
+  selectedAll(app: string): boolean {
+    const last = this.records.at(-1)?.input;
+    return last?.kind === 'keys' && last.app === app && last.keys.toLowerCase() === 'ctrl+a';
+  }
+
+  refusedInsertion(app: string): boolean {
+    return this.edits.get(app) === false && !this.records.some(record =>
+      (record.input.kind === 'text' || record.input.kind === 'keys') && record.input.app === app);
+  }
+
   private locked = false;
   private inputSealed = false;
   private stopped = false;
@@ -153,8 +165,9 @@ export class PcInputLedger {
   }
 
   /** One decision even across concurrent calls, a rejected point, or a differently worded retry. */
-  clickIntent(goal: string, wholeRequest: boolean, decide: () => Promise<PcClickIntent>): Promise<PcClickIntent> {
-    const scope = wholeRequest ? '' : textKey(goal);
+  clickIntent(goal: string, wholeRequest: boolean, index: number,
+    decide: () => Promise<PcClickIntent>): Promise<PcClickIntent> {
+    const scope = JSON.stringify([wholeRequest ? '' : textKey(goal), index]);
     const decision = this.intentions.get(scope) ?? decide();
     this.intentions.set(scope, decision);
     return decision;

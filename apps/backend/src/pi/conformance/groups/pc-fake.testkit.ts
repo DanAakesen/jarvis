@@ -135,6 +135,9 @@ export class FakePc {
   readonly clicked: string[] = [];
   /** Dan has used the mouse or keyboard since the last picture, so the PC refuses to click in it. */
   takenOver = false;
+  captureMode: 'current' | 'old' | 'unavailable' | 'lost' | 'changed' = 'current';
+  /** Simulate an existing Notepad tab only in cases that set it up. */
+  editor?: { text: string; selected: boolean };
   /** Empty documents made for Dan by id, each of which takes one write. */
   private readonly documents = new Map<string, { application: string; written: boolean }>();
   private observedId: unknown;
@@ -213,7 +216,10 @@ export class FakePc {
         reply = { type: 'error', error: error.code };
       }
     }
-    setImmediate(() => { this.channel.receipt(this.owner, session, message.id, reply); });
+    const capture = message.command === 'window_capture';
+    const counter = capture && this.captureMode === 'lost' ? {}
+      : { userInput: capture && this.captureMode === 'changed' ? 43 : 42 };
+    setImmediate(() => { this.channel.receipt(this.owner, session, message.id, { ...reply, ...counter }); });
   }
 
   /** An answer the reply check accepts but that is not what was asked: another tab's snapshot, another action's acknowledgement. */
@@ -299,9 +305,12 @@ export class FakePc {
         const png = this.painted?.application === front.application
           ? Buffer.concat([Buffer.from(onePixelPng, 'base64'), Buffer.from(JSON.stringify(this.painted.labels))]).toString('base64')
           : onePixelPng;
-        const words = this.painted?.application === front.application ? wordBoxes(this.painted.labels).slice(0, 100) : [];
+        if (args.withText && this.captureMode === 'old') throw new Refused('not_allowed');
+        const words = this.painted?.application === front.application && this.captureMode !== 'unavailable'
+          ? wordBoxes(this.painted.labels) : [];
+        const ocr = this.captureMode === 'unavailable' ? 'unavailable' : words.length > 100 ? 'truncated' : 'complete';
         return { snapshotId: snapshotIdFor('capture', front.application), application: front.application, width: 1280, height: 720, png,
-          ...(args.withText ? { words } : {}) };
+          ...(args.withText ? { words: words.slice(0, 100), ocr } : {}) };
       }
       case 'window_text': {
         const front = this.observed(args);
@@ -319,6 +328,7 @@ export class FakePc {
             const last = boxes.at(-1)!;
             return x >= boxes[0]!.x && x < last.x + last.width && y >= last.y && y < last.y + last.height;
           });
+          if (args.expectedLabel !== undefined && args.expectedLabel !== (hit?.[0] ?? '')) throw new Refused('stale');
           this.clicked.push(hit?.[0] ?? '');
           const { after } = this.painted;
           if (after) this.painted = { ...this.painted, labels: typeof after === 'function' ? after(this.clicked) : after };
@@ -365,6 +375,16 @@ export class FakePc {
     if (args.snapshotId !== snapshotIdFor('uia', front.application)) throw new Refused('stale');
     const action = asString(args.action);
     const document = this.documents.get(this.observedId as string);
+    if (this.editor && !document && front.application === 'notepad') {
+      if (action === 'keys' && (args.keys as string[]).includes('Ctrl+A')) this.editor.selected = true;
+      if (action === 'type' || action === 'type_focused') {
+        const whole = action === 'type';
+        if (this.editor.text && (whole ? !args.replace : this.editor.selected && !args.replaceSelection))
+          throw new Refused('has_text');
+        this.editor.text = (whole || this.editor.selected ? '' : this.editor.text) + asString(args.text);
+        this.editor.selected = false;
+      }
+    }
     // As the PC app does: line breaks are only taken as one value set into a new document.
     if (/[\r\n]/u.test(String(args.text ?? '')) && !(document && action === 'type')) throw new Refused('not_allowed');
     // Saving and moving around change no text, so they are not the document's one write.

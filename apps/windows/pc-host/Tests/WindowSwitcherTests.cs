@@ -2603,6 +2603,11 @@ public sealed partial class WindowSwitcherTests
         public Color Icon { get; set; } = Color.Green;
         public Color Clock { get; set; } = Color.Blue;
         public bool DuplicateLabels { get; init; }
+        public bool Dense { get; init; }
+        public bool Selection { get; set; }
+        public bool HasSelection() => Selection;
+        public bool ExistingText { get; set; }
+        public bool HoldsText(UiAutomationControl control) => ExistingText || Selection;
         public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false)
         {
             using var picture = new Bitmap(400, 300);
@@ -2613,6 +2618,8 @@ public sealed partial class WindowSwitcherTests
             picture.Save(png, ImageFormat.Png);
             return new WindowCaptureFrame(Application, "7", 100, 200, 800, 600, 400, 300, png.ToArray(), Seen,
                 WindowCaptureExecutor.PictureWithTabs(() => HoldTabs(cancellationToken), WhilePictured), _pointer.LastInput,
+                withText && Dense ? [.. Enumerable.Range(0, 100).Select(i => new WindowTextWord("X", i, 230, i, 5, 1)),
+                    new("7", 100, 5, 15, 10, 10), new("3", 101, 45, 15, 10, 10)] :
                 withText && DuplicateLabels ? [new("7", 0, 5, 15, 10, 10), new("7", 1, 45, 15, 10, 10)] : null);
         }
 
@@ -2629,6 +2636,102 @@ public sealed partial class WindowSwitcherTests
                 WindowCaptureExecutor.PictureWithTabs(() => HoldTabs(cancellationToken), WhilePictured),
                 _pointer.LastInput),
             [new WindowTextWord("Gem", 0, 40, 20, 30, 10), new WindowTextWord(new string('x', 80), 1, 0, 40, 200, 10)]);
+    }
+
+    [Theory]
+    [InlineData(10, true)]
+    [InlineData(50, false)]
+    public async Task LabelOutsidePreview_IsCheckedAgainstTheSameImage(int x, bool allowed)
+    {
+        _desktop.Foreground = _desktop.Add(7, "Editor", "editor", processId: 70);
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++) { Dense = true };
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input);
+        Task<object> Run(string command, object arguments) => executor.ExecuteAsync(
+            new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(arguments)), CancellationToken.None);
+        var frame = JsonSerializer.SerializeToElement(await Run("window_capture", new { withText = true }));
+        var snapshotId = frame.GetProperty("SnapshotId").GetString();
+        Assert.Equal(100, frame.GetProperty("Words").GetArrayLength());
+        Task<object> Click() => Run("click_point", new { snapshotId, x, y = 20, confirmed = false, expectedLabel = "7" });
+        if (allowed) await Click();
+        else Assert.Equal("stale", (await Assert.ThrowsAsync<WindowCaptureRefusedException>(Click)).Code);
+        Assert.Equal(allowed ? 1 : 0, sent);
+    }
+
+    [Theory]
+    [InlineData("type_focused", false, false, true)]
+    [InlineData("type_focused", true, false, false)]
+    [InlineData("type_focused", true, true, true)]
+    [InlineData("Delete", true, false, false)]
+    [InlineData("Backspace", false, false, false)]
+    [InlineData("Ctrl+X", true, false, false)]
+    [InlineData("Ctrl+A", false, false, true)]
+    [InlineData("Ctrl+A,Delete", false, false, false)]
+    public async Task Notepad_SelectionAtDispatchControlsReplacement(string action, bool selection, bool replace, bool allowed)
+    {
+        _desktop.Foreground = _desktop.Add(7, "Notes", "notepad", processId: 70);
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++) { Application = "notepad" };
+        var keyboard = new WindowsKeyboardProvider(() => _desktop.Foreground, h => _desktop.Describe(h)?.Identity,
+            () => { input.Selection = selection; return false; }, events => { sent++; return (uint)events.Length; });
+        var executor = new WindowsCommandExecutor(new KeyboardExecutor(keyboard), null, _desktop, uiAutomation: input);
+        Task<object> Run(string command, object args) => executor.ExecuteAsync(
+            new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(args)), CancellationToken.None);
+        var snapshotId = JsonSerializer.SerializeToElement(await Run("uia_snapshot", new { })).GetProperty("SnapshotId").GetString();
+        object request = action != "type_focused"
+            ? new { snapshotId, action = "keys", keys = action.Split(','), confirmed = true, closeIntent = false }
+            : replace ? new { snapshotId, action, text = "hello", replaceSelection = true }
+            : new { snapshotId, action, text = "hello" };
+        if (allowed) await Run("uia_act", request);
+        else Assert.Equal("has_text", (await Assert.ThrowsAsync<UiAutomationRefusedException>(() => Run("uia_act", request))).Code);
+        Assert.Equal(allowed ? 1 : 0, sent);
+    }
+
+    [Fact]
+    public async Task Notepad_ChangingInputMethodsCannotReplaceTheFirstWrite()
+    {
+        _desktop.Foreground = _desktop.Add(7, "Draft", "notepad", processId: 70);
+        var presses = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => { }) { Application = "notepad" };
+        var keyboard = new WindowsKeyboardProvider(() => _desktop.Foreground, h => _desktop.Describe(h)?.Identity,
+            input.Sensitive, events => { presses++; input.Selection = true; return (uint)events.Length; });
+        var executor = new WindowsCommandExecutor(new KeyboardExecutor(keyboard), null, _desktop, uiAutomation: input);
+        Task<object> Run(string command, object args) => executor.ExecuteAsync(
+            new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(args)), CancellationToken.None);
+        async Task<string> Snapshot() =>
+            JsonSerializer.SerializeToElement(await Run("uia_snapshot", new { })).GetProperty("SnapshotId").GetString()!;
+        await Run("uia_act", new { snapshotId = await Snapshot(), action = "type", text = "first", elementIndex = 0, confirmed = false });
+        input.ExistingText = true;
+        var attempt = new { snapshotId = await Snapshot(), action = "type", text = "second", elementIndex = 0, confirmed = true };
+        Assert.Equal("has_text", (await Assert.ThrowsAsync<UiAutomationRefusedException>(() => Run("uia_act", attempt))).Code);
+        await Run("uia_act", new { snapshotId = await Snapshot(), action = "keys", keys = new[] { "Ctrl+A" }, confirmed = true, closeIntent = false });
+        var focused = new { snapshotId = await Snapshot(), action = "type_focused", text = "second" };
+        Assert.Equal("has_text", (await Assert.ThrowsAsync<UiAutomationRefusedException>(() => Run("uia_act", focused))).Code);
+        Assert.Equal("first", Assert.Single(input.Values));
+        Assert.Equal(1, presses);
+    }
+
+    [Fact]
+    public async Task LegacyCaptureKeepsItsShapeWhilePairedCaptureReportsUnavailableText()
+    {
+        _desktop.Foreground = _desktop.Add(7, "Editor", "editor", processId: 70);
+        var input = new SyntheticInput(_desktop, () => false, () => { });
+        var executor = new WindowsCommandExecutor(null, null, _desktop, capture: input);
+        async Task<JsonElement> Capture(object args)
+        {
+            var id = Guid.NewGuid().ToString();
+            var cmd = new BridgeCommand(id, "command", "window_capture", JsonSerializer.SerializeToElement(args));
+            var answer = await executor.ExecuteAsync(cmd, CancellationToken.None);
+            using var body = JsonDocument.Parse(BridgeProtocol.Success(id, answer));
+            Assert.False(body.RootElement.TryGetProperty("userInput", out _));
+            return body.RootElement.GetProperty("result").Clone();
+        }
+        var legacy = await Capture(new { });
+        Assert.Equal(5, legacy.EnumerateObject().Count());
+        Assert.False(legacy.TryGetProperty("words", out _));
+        var paired = await Capture(new { withText = true });
+        Assert.Equal("unavailable", paired.GetProperty("ocr").GetString());
+        Assert.Empty(paired.GetProperty("words").EnumerateArray());
     }
 
     [Fact]

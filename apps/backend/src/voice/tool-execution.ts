@@ -9,7 +9,7 @@ import {
 } from '../core/reflex.js';
 import { appLaunchProblem } from '../core/app-launch.js';
 import {
-  pcTurn as pcTurnScope, pcUsedWindow, type PcDocument, type PcOpening, type PcTurn, type PcWindowUse,
+  pcNotOriginComputer, pcTurn as pcTurnScope, pcUsedWindow, type PcDocument, type PcOpening, type PcTurn, type PcWindowUse,
   type PcWritten,
 } from '../pc/pc-tools.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
@@ -736,8 +736,11 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // An unsupported "done" can contradict even an unverified receipt. Keep the PC's own account
       // unless another outcome also needs to reach Dan.
       const usePcReceipt = !launchProblem && !draftCommitOutcome && !result.visualShown && !result.writeReceipts?.length;
-      if (usePcReceipt && pcTurn.refusedPoint && !pcTurn.unconfirmed && !pcTurn.acted)
-        return output({ ok: false, status: 'refused', message: pcTurn.refusedPoint, doNotRetry: true });
+      if (usePcReceipt && pcTurn.refusal && !pcTurn.unconfirmed)
+        return output({
+          ok: false, message: pcTurn.refusal, doNotRetry: true,
+          ...(pcTurn.refusal !== pcNotOriginComputer ? { status: 'refused' } : {}),
+        });
       const answer = usePcReceipt && pcTurn.unverifiedResult ? pcTurn.unverifiedResult : result.reply;
       return output({
         ok: result.outcome === 'ok' || recovered,

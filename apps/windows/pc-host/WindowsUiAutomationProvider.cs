@@ -226,6 +226,23 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
             stillTargeted);
     }
 
+    // Do not read out the selected text. Only a collapsed range proves there is a caret.
+    public bool HasSelection()
+    {
+        try
+        {
+            var focused = AutomationElement.FocusedElement;
+            if (focused is null || !focused.TryGetCurrentPattern(TextPattern.Pattern, out var pattern)) return true;
+            var ranges = ((TextPattern)pattern).GetSelection();
+            return ranges.Length != 1 || ranges[0].CompareEndpoints(TextPatternRangeEndpoint.Start,
+                ranges[0], TextPatternRangeEndpoint.End) != 0;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ElementNotAvailableException or COMException)
+        {
+            throw new UiAutomationRefusedException("stale");
+        }
+    }
+
     public bool HoldsText(UiAutomationControl control) =>
         control.NativeElement is AutomationElement element &&
         element.Current.ControlType == ControlType.Document && !IsEmptyEditor(element);

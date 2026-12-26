@@ -51,6 +51,7 @@ public interface IUiAutomationProvider
 
     // Whether the control is an editor that already has text, which setting its value would replace.
     bool HoldsText(UiAutomationControl control) => false;
+    bool HasSelection() => true;
 
     // Acts only while the target window is still in front. stillTargeted runs right before the effect and throws
     // when the window no longer shows what was named.
@@ -130,6 +131,14 @@ public sealed class UiAutomationExecutor
     internal void InvalidateSnapshot() => _snapshot = null;
 
     internal WindowIdentity? SnapshotIdentity => _snapshot?.View.Identity;
+
+    // Called from the keyboard provider's last check, after it has resolved the actual focus.
+    internal void RequireInsertion(string snapshotId, bool destructive)
+    {
+        if (_snapshot?.Id != snapshotId) throw new UiAutomationRefusedException("stale");
+        if (string.Equals(_snapshot.View.Application, "notepad", StringComparison.OrdinalIgnoreCase) && (destructive || _provider.HasSelection()))
+            throw new UiAutomationRefusedException("has_text");
+    }
 
     internal UiAutomationFreshness TryVerifyWindow(
         string snapshotId,
