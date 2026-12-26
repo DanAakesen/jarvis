@@ -6,6 +6,11 @@ import type { TaskRecord } from './task-store.js';
 
 const noCheckGraceMs = 2 * 60 * 1_000;
 
+// Skipped and neutral jobs have a conclusion even though the three-state client cannot count them as passed.
+function unfinishedChecks(pull: WorkPullRequest) {
+  return pull.checkRuns?.filter(run => run.state === 'pending' && run.conclusion === null) ?? [];
+}
+
 function verifiedNoChecksRequired(pull: WorkPullRequest, now = Date.now()): boolean {
   if (pull.checksRequired !== false || pull.checksObserved === true || (pull.checkRuns?.length ?? 0) > 0 ||
       pull.checksIncomplete === true || (pull.requiredChecks?.length ?? 0) > 0) return false;
@@ -22,7 +27,12 @@ export function describePullRequest(pull: WorkPullRequest): string {
   if (pull.checksIncomplete) return 'Checks could not be verified';
   if (pull.checks === 'failed') return 'CI needs attention';
   const noChecksRequired = verifiedNoChecksRequired(pull);
-  if (pull.checks === 'pending' && !noChecksRequired) return 'Waiting for CI';
+  if (pull.checks === 'pending' && !noChecksRequired) {
+    if (pull.checkRuns?.length && pull.checkRuns.every(run => run.conclusion === 'skipped' || run.conclusion === 'neutral')) {
+      return 'No successful checks';
+    }
+    return 'Waiting for CI';
+  }
   if (pull.mergeQueueRequired && pull.inMergeQueue) return 'In merge queue';
   if (pull.mergeQueueRequired && pull.reviewDecision === 'APPROVED') return 'Review approved · merge queue required';
   if (pull.reviewDecision === 'CHANGES_REQUESTED') return 'Changes requested';
@@ -68,7 +78,7 @@ export function pullRequestFlowStages(pull: WorkPullRequest): NonNullable<Factor
   ];
   const checksState = pull.checksIncomplete ? 'unknown' : pull.checks === 'failed' ? 'blocked' :
       pull.checks === 'passed' ? 'complete' : 'current';
-  const pendingCheckNames = pull.checkRuns?.filter((run) => run.state === 'pending').slice(0, 3).map((run) => run.name).join(', ');
+  const pendingCheckNames = unfinishedChecks(pull).slice(0, 3).map((run) => run.name).join(', ');
   const noChecksRequired = verifiedNoChecksRequired(pull);
   const showChecks = !noChecksRequired;
   if (showChecks) stages.push({ id: 'checks', label: 'Checks',
@@ -244,7 +254,7 @@ export async function readFactoryDelivery(
 
   const checkRuns = livePull?.checkRuns ?? [];
   const failed = checkRuns.filter((check) => check.state === 'failed');
-  const pending = checkRuns.filter((check) => check.state === 'pending');
+  const pending = livePull ? unfinishedChecks(livePull) : [];
   const graphCanMerge = livePull?.state === 'open' && !livePull.draft && !livePull.checksIncomplete &&
     (livePull.checks === 'passed' || verifiedNoChecksRequired(livePull)) && livePull.mergeableState === 'clean' && livePull.rulesVerified === true &&
     livePull.reviewDecision !== 'REVIEW_REQUIRED' && livePull.reviewDecision !== 'CHANGES_REQUESTED' &&
