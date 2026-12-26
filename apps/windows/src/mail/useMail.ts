@@ -31,7 +31,7 @@ export function useMailStore(account: string | null) {
   return { runtime, store, state, status: hub };
 }
 
-export type Writing = { composer: Composer; mode: DraftMode; threadId?: string; messageId?: string; touched: boolean; inline: boolean; source?: { threadId: string; messageId: string; revision: string } };
+export type Writing = { composer: Composer; mode: DraftMode; threadId?: string; messageId?: string; revision?: string; touched: boolean; inline: boolean; source?: { threadId: string; messageId: string; revision: string } };
 
 /** Whether this writing holds anything worth keeping: the person typed, or Jarvis's suggestion or a rewrite is in the body. An untouched, empty reply is the only thing that is dropped. */
 export const kept = (w: Writing) => w.touched || w.composer.resumed || w.composer.state.suggested > 0 || !!w.composer.state.alternative;
@@ -62,9 +62,10 @@ export function useWriting(store: ReturnType<typeof createMailStore>, accountId:
       currentSource: source => store.state.accountId === accountId && store.state.openId === source.threadId &&
         !!store.state.detail?.messages.some(m => m.threadId === source.threadId && m.messageId === source.messageId && m.revision === source.revision),
     });
-    setWriting({ composer: made, mode: next.mode, threadId: next.threadId, messageId: next.messageId, source: next.suggest, touched: !!next.draftId, inline: next.inline ?? (!next.draftId && next.mode !== "compose") });
+    const revision = next.suggest?.revision ?? next.revision;
+    setWriting({ composer: made, mode: next.mode, threadId: next.threadId, messageId: next.messageId, revision, source: next.suggest, touched: !!next.draftId, inline: next.inline ?? (!next.draftId && next.mode !== "compose") });
     if (next.draftId) await made.open(next.draftId);
-    else await made.create({ ...next, revision: next.suggest?.revision ?? next.revision, suggest: !!next.suggest });
+    else await made.create({ ...next, revision, suggest: !!next.suggest });
     return made;
   }
 

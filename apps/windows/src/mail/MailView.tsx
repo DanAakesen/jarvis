@@ -380,42 +380,43 @@ export function MailView({ account }: { account: string | null }) {
     if (out.undo) notify(phrase[action], { undo: () => { void store.undo(out.undo!); } });
   }
 
-  const sameReply = (mode: DraftMode, message: Message) => {
-    const w = writing.writing;
-    return !!w && w.inline && w.mode === mode && w.messageId === message.messageId && w.composer.state.phase === "ready";
-  };
+  // Two presses can arrive before React mounts the editor, including across a refresh or a draft save.
+  const startingReply = useRef(false);
   // Asking again for the reply that is already open reuses it; the reader is told, so a narrow window turns from the original to that reply.
   const [again, setAgain] = useState(0);
   const askedAgain = () => { setReplyClosing(false); setAgain(n => n + 1); };
   // A reply asked while another is open on this conversation swaps the draft under the same editor, so the reader is told once the new one is there.
   const replacing = () => !!writing.writing?.inline && writing.writing.threadId === state.openId;
-  async function reply(mode: DraftMode, message: Message) {
-    if (sameReply(mode, message)) { askedAgain(); return; }
-    const swap = replacing();
-    if (!(await leaveWriting())) return;
-    if (await writing.begin({ mode, threadId: message.threadId, messageId: message.messageId, revision: message.revision, signature: signature() }) && swap) askedAgain();
-  }
-  /**
-   * Draft reply: the ordinary Reply editor opens at once, beside the message, for exactly this message (ids and its own revision frozen now,
-   * whatever arrives later), and Jarvis's suggested text fills in when it comes. A Reply already open for this message is reused, never doubled.
-   */
-  async function suggest(message: Message) {
-    // A change to this conversation (Mark as read) moves its messages' revisions, and its re-read is under way: wait for it, so the revision frozen is the current one.
-    await store.refreshed();
-    const now = store.state.accountId === accountId && store.state.openId === message.threadId
-      ? store.state.detail?.messages.find(m => m.messageId === message.messageId) : undefined;
-    if (!now) { notify("Reopen the original message before replying.", { error: true }); return; }
-    const source = { threadId: now.threadId, messageId: now.messageId, revision: now.revision };
+  async function reply(mode: DraftMode, message: Message, withJarvis = false) {
+    const { threadId, messageId } = message;
     const open = writing.writing;
-    if (open && sameReply("reply", message)) {
+    if (open?.inline && open.mode === mode && open.threadId === threadId && open.messageId === messageId) {
       askedAgain();
-      open.source = source;
-      void open.composer.suggest(source);
+      // The failed composer owns the only create key and the original suggestion intent.
+      if (open.composer.state.phase === "failed") { await open.composer.retry(); return; }
+      if (!withJarvis || open.composer.state.phase !== "ready") return;
+      const revision = open.revision ?? open.source?.revision ?? message.revision;
+      if (revision !== message.revision || store.state.accountId !== accountId) {
+        notify("The original message changed. Reopen it before asking again.", { error: true });
+        return;
+      }
+      open.source = { threadId, messageId, revision };
+      void open.composer.suggest(open.source);
       return;
     }
-    const swap = replacing();
-    if (!(await leaveWriting())) return;
-    if (await writing.begin({ mode: "reply", threadId: message.threadId, messageId: message.messageId, signature: signature(), suggest: source }) && swap) askedAgain();
+    if (startingReply.current) return;
+    startingReply.current = true;
+    try {
+      // Mark as read can still be refreshing the original when a new suggestion is requested.
+      if (withJarvis) await store.refreshed();
+      const current = store.state.accountId === accountId && store.state.openId === threadId
+        ? store.state.detail?.messages.find(m => m.messageId === messageId) : undefined;
+      if (!current) { notify("Reopen the original message before replying.", { error: true }); return; }
+      const source = { threadId, messageId, revision: current.revision };
+      const swap = replacing();
+      if (!(await leaveWriting())) return;
+      if (await writing.begin({ mode, ...source, signature: signature(), suggest: withJarvis ? source : undefined }) && swap) askedAgain();
+    } finally { startingReply.current = false; }
   }
   /** A retry never changes the source revision under an existing draft. */
   async function suggestAgain() {
@@ -656,7 +657,7 @@ export function MailView({ account }: { account: string | null }) {
     const reader = (detail: MailState["detail"], frozen: boolean) => <MailReader state={{ detail, detailState: frozen ? "idle" : state.detailState, detailError: state.detailError, detailRetryAt: frozen ? null : state.detailRetryAt, detailContent: !frozen && state.detailContent, recovery: state.recovery, recoverAt: state.recoverAt }}
       place={state.place} status={state.status} active={active} setActive={setActive} aim={aim} height={height} frozen={frozen}
       act={a => void act(a, [threadId])} label={anchor => openLabelMenu(anchor, [threadId])}
-      reply={(mode, message) => void reply(mode, message)} suggest={message => void suggest(message)}
+      reply={(mode, message) => void reply(mode, message)} suggest={message => void reply("reply", message, true)}
       ask={text => askChat(text, deriveSelection({ ready, assist: !!caps?.assist, accountId, writing: false, composerSelection: null, detail: state.detail, active }))}
       editDraft={caps?.drafts ? message => void editDraft(message) : undefined} download={(m, f) => void download(m, f)} openLink={openLink} retry={() => void store.open(threadId, undefined, { retry: true })} recover={() => void store.recover(threadId)}
       compose={!frozen && composer && writing.writing?.inline && writing.writing.threadId === threadId ? <MailCompose composer={composer} state={writing.state} page={false} touch={writing.touch} close={() => void closeReply()}

@@ -154,8 +154,9 @@ export interface MailAdapter {
   /** The shared Mail mirror. Absent on a transport that has none; a service without the routes answers `not-found` to `state()`. */
   mirror?: Mirror;
   act(items: ActionItem[], action: ActionKind, labelId?: string): Promise<ActionResult[]>;
-  createDraft(input: DraftCreate, key: string): Promise<Draft>;
-  getDraft(id: string): Promise<Draft>;
+  /** A replay can return the original receipt long after the draft was edited. */
+  createDraft(input: DraftCreate, key: string, options?: { replay: true }): Promise<Draft>;
+  getDraft(id: string, options?: { fresh: true }): Promise<Draft>;
   patchDraft(id: string, revision: string, patch: DraftPatch, key: string): Promise<Draft>;
   deleteDraft(id: string, revision: string, key: string): Promise<void>;
   upload(file: { name: string; mimeType: string; bytes: ArrayBuffer }, key: string): Promise<Attachment>;

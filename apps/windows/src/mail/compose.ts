@@ -234,6 +234,7 @@ export function createComposer(options: {
       if (input.mode === "compose") { if (input.to) body.to = input.to; if (input.subject) body.subject = input.subject; }
       const key = uuid(), { threadId, messageId, revision, signature, suggest } = input;
       const source = threadId && messageId && revision ? { threadId, messageId, revision } : null;
+      let receipt: Draft | undefined;
       const attempt = async (again: boolean) => {
         set({ ...emptyCompose(), phase: "creating" });
         try {
@@ -246,9 +247,9 @@ export function createComposer(options: {
           }
           // POST with the same key returns the original receipt. Read that exact draft
           // again before editing it, since another window may already have written in it.
-          const receipt = await adapter.createDraft(body, key);
+          receipt ??= await adapter.createDraft(body, key, again ? { replay: true } : undefined);
           if (disposed) return;
-          const draft = again ? await adapter.getDraft(receipt.draftId) : receipt;
+          const draft = again ? await adapter.getDraft(receipt.draftId, { fresh: true }) : receipt;
           if (disposed) return;
           if (draft.draftId !== receipt.draftId || draft.mode !== body.mode ||
               (source && (draft.threadId !== source.threadId || draft.messageId !== source.messageId)) ||

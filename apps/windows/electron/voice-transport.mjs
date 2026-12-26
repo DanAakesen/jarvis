@@ -110,7 +110,7 @@ let captured,wire,connected=false,micActive=false;
   let vision,source,pending,upload;
   // The Mail message the renderer has selected for assist, and the value the server holds for this call. Ids and the saved
   // message revision only; `null` clears. The renderer owns it, so a call ending does not reset it.
-  let mail=null,mailHeld=null;
+  let mail=null,mailHeld=null,mailExpired=false;
   // An explicit Mail button must know the server took the context before its
   // words can travel alone. A later selection or connection cannot inherit it.
   let waitingMail;
@@ -123,7 +123,7 @@ let captured,wire,connected=false,micActive=false;
   }
   const mailKey=value=>value?[value.accountId,value.threadId,value.messageId,value.revision].join(" "):"";
   /** True while the server of a bound call still holds another Mail selection than the window shows. */
-  const mailBehind=()=>ready&&!ending&&!optIn&&updates&&!!bound&&boundOn===socket&&mailKey(mail)!==mailKey(mailHeld);
+  const mailBehind=()=>ready&&!ending&&!optIn&&updates&&!!bound&&boundOn===socket&&(mailExpired||mailKey(mail)!==mailKey(mailHeld));
   let timingHandshake=false,audioSent=false,negotiatedTiming=false;
   // A call about one Home message: `optIn` marks the whole connection; `brief` is the exact reference, held until the first
   // audio carries it once. It never replays, and the call never reconnects.
@@ -214,12 +214,12 @@ let captured,wire,connected=false,micActive=false;
   }
   /** Sends the current Windows context when it differs from what the server holds. Updates run one at a time, each
    *  after the snapshot it depends on reached the server; a stale grant is revoked before that wait. */
-  function refresh(){
+  function refresh(pressed=false){
     revokeStale();
-    queue=queue.then(update).catch(()=>{});
+    queue=queue.then(()=>update(pressed)).catch(()=>{});
     return queue;
   }
-  async function update(){
+  async function update(pressed){
     const ws=socket;
     if(!updates||!bound||boundOn!==ws||!ready||ending||!captured)return;
     // Throws while the workspace reconnects; its next snapshot or share change tries again.
@@ -227,7 +227,7 @@ let captured,wire,connected=false,micActive=false;
     // Only the Windows app that began the call may change what it shares.
     if(capture.lease!==captured.lease)return;
     const next=await contextOf(capture);
-    const selected=mail,mailChanged=mailKey(selected)!==mailKey(mailHeld);
+    const selected=mail,mailChanged=mailKey(selected)!==mailKey(mailHeld)||(pressed===true&&mailExpired);
     if(!next||socket!==ws||boundOn!==ws||!ready||ending||!updates||(keyOf(next)===keyOf(bound)&&!mailChanged))return;
     // The server drops its Mail selection with a change of workspace session, surface or tab, so it goes again with one.
     const withMail=mailChanged||(!!selected&&["sessionId","surface","tabId"].some(key=>bound.origin[key]!==next.origin[key]));
@@ -236,14 +236,15 @@ let captured,wire,connected=false,micActive=false;
     offered={revision:++revision,context:next};
     ws.send(JSON.stringify({type:"jarvis.voice.windows.context",revision,windowsOrigin:next.origin,...(next.grant?{windowsTabGrant:next.grant}:{}),...(withMail?{mailSelection:selected}:{})}));
     mailHeld=selected;
+    if(withMail)mailExpired=false;
     timing.contextUpdateSent();
     // Nothing shows as shared until the server says it took this revision.
     notify("windows-share",{tab:null});
   }
   function updated(event){
-    // A refusal also clears the server's Mail selection, so the next change sends it again.
-    if(event.applied===false)mailHeld=null;
     if(!offered||event.revision!==offered.revision||typeof event.applied!=="boolean")return;
+    // A refusal also clears the server's Mail selection, so the next change sends it again.
+    if(event.applied===false){mailHeld=null;mailExpired=false;}
     settleMail(event.applied);
     timing.contextUpdateResult(event.applied);
     const tab=shown(offered.context),context=offered.context;offered=undefined;
@@ -265,6 +266,7 @@ let captured,wire,connected=false,micActive=false;
     if(!value)throw new Error("Sign in to start voice.");
     // A call about a Home message needs to say where it began; without that nothing is connected at all.
     if(optIn&&!next)throw new Error(briefingVoiceRefusals.origin);
+    mailExpired=false;
     wire=optIn?{origin:next.origin,capture:next.capture,tabId:next.tabId}:next;connected=true;updates=false;revision=0;offered=undefined;timingHandshake=false;audioSent=false;micActive=false;suspendedOk=false;
     const target=new URL(url);
     if(callSettings)target.searchParams.set("callSettings",callSettings);
@@ -437,9 +439,9 @@ let captured,wire,connected=false,micActive=false;
     if(expected!==undefined&&(!validMailSelection(expected)||mailKey(expected)!==mailKey(mail)))throw new Error(refusals.mail);
     // A typed question must not overtake the Mail selection it is about, so a change still on its way goes out first.
     if(mailBehind()){
-      const pressed=mailKey(mail);
-      return refresh().then(()=>{
-        if(mailKey(mail)!==pressed||mailBehind())throw new Error(refusals.mail);
+      const pressed=mailKey(mail), ws=socket;
+      return refresh(true).then(()=>{
+        if(socket!==ws||mailKey(mail)!==pressed||mailBehind())throw new Error(refusals.mail);
         return sendText(clientMessageId,text,signal);
       });
     }
@@ -447,11 +449,19 @@ let captured,wire,connected=false,micActive=false;
       if(!bound||boundOn!==socket||mailKey(mailHeld)!==mailKey(expected))throw new Error(refusals.mail);
       if(offered){
         if(waitingMail)throw new Error(refusals.pending);
-        const ws=socket;
+        const ws=socket, offer=offered;
         return new Promise(resolve=>{
-          waitingMail={resolve,timer:setTimeout(()=>settleMail(),receiptWait)};
+          waitingMail={resolve,timer:setTimeout(()=>{
+            if(socket!==ws||offered!==offer||waitingMail?.resolve!==resolve)return;
+            // The context may have arrived without its acknowledgement. Ignore its
+            // late result and require a new offer on the next explicit attempt.
+            offered=undefined;
+            // Keep the last offered value so clearing Mail still sends a revocation.
+            mailExpired=true;
+            settleMail();
+          },receiptWait)};
         }).then(applied=>{
-          if(!applied||socket!==ws)throw new Error(refusals.mail);
+          if(!applied||socket!==ws||revision!==offer.revision)throw new Error(refusals.mail);
           return sendText(clientMessageId,text,signal);
         });
       }

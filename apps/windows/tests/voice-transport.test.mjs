@@ -1247,6 +1247,51 @@ test("a typed question pressed right after another email opens goes after that s
   } finally { voice.reset(); }
 });
 
+test("only an explicit retry after a Mail context timeout offers a new revision and waits for its own acknowledgement", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { socket, voice, open } = boundCall(true);
+  const press = n => voice.sendText(typed(n).id, "Improve the wording of this draft.", { expectedMail: sel });
+  const answer = (revision, applied = true) => socket.receive({ type: "jarvis.voice.windows.context.result", revision, applied });
+  try {
+    await open();
+    const first = voice.sendText(typed(1).id, "Hello");
+    socket.receive(accepted(typed(1).id));
+    await first; await settle();
+    voice.selectMail(sel);
+    const lost = press(2);
+    await settle();
+    const old = contextFrames(socket).at(-1).revision, before = contextFrames(socket).length;
+    t.mock.timers.tick(500);
+    await assert.rejects(lost, new Error(refusals.mail));
+    answer(old);
+    await voice.refresh();
+    await settle();
+    assert.equal(contextFrames(socket).length, before, "no automatic retry");
+    assert.equal(textFrames(socket).length, 1);
+    const retry = press(3);
+    await settle();
+    const fresh = contextFrames(socket).at(-1);
+    assert.ok(fresh.revision > old, "timeout must expire the offered revision");
+    assert.deepEqual(fresh.mailSelection, sel);
+    answer(old, false); answer(old);
+    await settle();
+    assert.equal(textFrames(socket).length, 1);
+    answer(fresh.revision); answer(fresh.revision);
+    await settle();
+    assert.deepEqual(textFrames(socket).map(x => x.clientMessageId), [typed(1).id, typed(3).id]);
+    socket.receive(accepted(typed(3).id));
+    assert.equal((await retry).status, "accepted");
+    voice.selectMail({ ...sel, revision: "edited" });
+    const interrupted = voice.sendText(typed(4).id, "Improve again", { expectedMail: { ...sel, revision: "edited" } });
+    await settle();
+    const last = contextFrames(socket).at(-1).revision;
+    socket.close();
+    answer(last);
+    await assert.rejects(interrupted, new Error(refusals.mail));
+    assert.equal(textFrames(socket).length, 2, "a closed socket's acknowledgement cannot submit");
+  } finally { voice.reset(); }
+});
+
 test("an explicit Mail assist waits for the selected revision, never follows a later selection or a refusal", async () => {
   const { socket, voice, open } = boundCall(true);
   const draft = { ...sel, messageId: "draftB" };
