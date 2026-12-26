@@ -225,10 +225,17 @@ const updateSettingsReceipt: ToolReceipt = {
 // A tool reads the same assignment it can change. Never present the Advanced
 // runtime's saved values as a fallback for an unreadable serving assignment.
 function chatView(settings: Awaited<ReturnType<typeof readSettings>>, assignment: Pick<PiSettings, 'model' | 'reasoningEffort'> | undefined) {
-  const { jarvis: _legacy, roles: { chat: _chat, ...roles }, ...other } = settings;
+  const other = without(settings, 'jarvis');
+  const roles = without(settings.roles, 'chat');
   if (!assignment) return { ...other, roles };
   const { model, reasoningEffort } = assignment;
   return { ...other, jarvis: { model, reasoning: reasoningEffort }, roles: { ...roles, chat: { model, reasoningEffort } } };
+}
+
+function without<T extends object, K extends keyof T>(value: T, key: K): Omit<T, K> {
+  const copy: Partial<T> = { ...value };
+  delete copy[key];
+  return copy as Omit<T, K>;
 }
 
 export const getSettingsTool: JarvisTool = {
