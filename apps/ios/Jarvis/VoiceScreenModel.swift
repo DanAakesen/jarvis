@@ -64,7 +64,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         }
     }
     var isScreenSharing: Bool { screenBroadcast != nil }
-    private var stoppedScreenID: String?
+    private(set) var stoppedScreenID: String?
+    /// A Realtime call watches the shared screen itself from its start until it ends, also while minimised. A Live
+    /// call reads only the broadcast it asked for, so it takes nothing from Chat.
+    var watchesSharedScreen: Bool { callModel == .realtime && (isStarting || isSessionActive) }
     private(set) var visualInputUnavailable = false
     private(set) var captions = VoiceCaptions()
     var userCaption: String { captions.user }

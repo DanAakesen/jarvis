@@ -1179,6 +1179,29 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(taken(carriedShare: nil, freshShare: nil), .refreshed, "two frames that name no share keep the plain rule")
     }
 
+    func testAStopMadeByACallIsNotRevivedByItsLateHeartbeat() {
+        var share = ScreenShareSession()
+        share.observe(isSharing: true, shareID: "broadcast-A")
+        share.adoptStop(of: nil)
+        share.adoptStop(of: "broadcast-earlier")
+        XCTAssertEqual(share.shareID, "broadcast-A", "another broadcast's stop changes nothing")
+        share.adoptStop(of: "broadcast-A")
+        XCTAssertNil(share.shareID)
+        share.observe(isSharing: true, shareID: "broadcast-A")
+        XCTAssertNil(share.shareID, "the extension has not read the stop yet")
+
+        // A screen built after the call ended meets the same late heartbeat.
+        var rebuilt = ScreenShareSession()
+        rebuilt.observe(isSharing: true, shareID: "broadcast-A")
+        rebuilt.adoptStop(of: "broadcast-A")
+        XCTAssertNil(rebuilt.shareID)
+
+        share.observe(isSharing: false)
+        share.observe(isSharing: true, shareID: "broadcast-B")
+        share.adoptStop(of: "broadcast-A")
+        XCTAssertEqual(share.shareID, "broadcast-B", "a later share is not stopped")
+    }
+
     func testOnlyTheTurnThisDeviceSawAcceptedIsOwnAndTheRecordFollowsTheEpoch() {
         var ledger = ChatTurnRecoveryLedger<String>(initialEpoch: 1)
         XCTAssertFalse(ledger.isOwnedTurn(messageID: "windows-turn", epoch: 1))

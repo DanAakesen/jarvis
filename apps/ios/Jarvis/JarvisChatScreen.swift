@@ -512,6 +512,8 @@ struct JarvisChatScreen: View {
         }
         .onChange(of: voiceHandoffTrigger) { _, _ in adoptVoiceTypedHandoff() }
         .onChange(of: screenShare.shareID) { _, _ in updateLiveStream() }
+        .onChange(of: voiceModel?.watchesSharedScreen) { _, _ in updateLiveStream() }
+        .onChange(of: voiceModel?.stoppedScreenID) { _, _ in updateLiveStream() }
         .task(id: isActiveSession) {
             if isActiveSession { await model.sharedDraft?.follow() }
         }
@@ -575,7 +577,8 @@ struct JarvisChatScreen: View {
         dictation.stop()
         model.suspendObservation()
         model.stopLiveStream()
-        if isScreenSharing { stopScreenSharing() }
+        // A running call keeps the share it is watching when Chat is left; sign-out ends it for both.
+        if isScreenSharing, voiceModel?.watchesSharedScreen != true || model.isSessionInvalidated { stopScreenSharing() }
     }
 
     private func syncWarmOpenContext(isActive: Bool? = nil) {
@@ -1314,11 +1317,17 @@ struct JarvisChatScreen: View {
     }
 
     private func updateLiveStream() {
+        screenShare.adoptStop(of: voiceModel?.stoppedScreenID)
         if liveSource == .screen, let shareID = screenShare.shareID {
-            model.startLiveStream(source: .screen) {
-                VoiceScreenShareBridge().latestShareFrame(matching: shareID)?.jpeg
+            // One broadcast has one analyst: the call while it runs, otherwise Chat.
+            if voiceModel?.watchesSharedScreen == true {
+                model.stopLiveStream()
+            } else {
+                model.startLiveStream(source: .screen) {
+                    VoiceScreenShareBridge().latestShareFrame(matching: shareID)?.jpeg
+                }
             }
-            // startLiveStream clears this, so it is set after it: a request that carried a frame takes a fresh one.
+            // Both calls above clear this, so it is set after them: a request that carried a frame takes a fresh one.
             model.liveFrame = {
                 VoiceScreenShareBridge().latestShareFrame(matching: shareID).map {
                     PendingVisualFrame(source: .screen, jpeg: $0.jpeg, share: $0.shareID)
