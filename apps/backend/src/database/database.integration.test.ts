@@ -1585,6 +1585,20 @@ describe('real SQL Server migration contract', () => {
         expect(recovered.find(row => row.operation === other)?.receipt?.toLowerCase()).toBe(receipt);
         expect(recovered.find(row => row.operation === other)?.certainty).toBe('unconfirmed');
         expect(String(recovered.find(row => row.operation === op)?.message)).toBe('23');
+        expect(recovered.some(row => row.mixedActions)).toBe(false);
+        // A non-additive receipt belongs to the report even without a journal operation.
+        // The operation join must still identify only the actual matching dispatch.
+        await pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.Char(36), randomUUID())
+          .query(`INSERT dbo.pi_action_receipts(id, owner_object_id, run_id, tool, certainty, confirmation, source_events)
+            VALUES (NEWID(), @owner, @run, 'calendar_move_event', 'confirmed', 'Moved', N'[]');`);
+        expect((await work.read([key])).some(row => row.mixedActions)).toBe(false);
+        await pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.Char(36), original)
+          .query(`INSERT dbo.pi_action_receipts(id, owner_object_id, run_id, tool, certainty, confirmation, source_events)
+            VALUES (NEWID(), @owner, @run, 'calendar_move_event', 'confirmed', 'Moved', N'[]');`);
+        const mixed = await work.read([key]);
+        expect(mixed).toHaveLength(2);
+        expect(mixed.every(row => row.mixedActions)).toBe(true);
+        expect(mixed.filter(row => row.receipt).map(row => row.receipt?.toLowerCase())).toEqual([receipt]);
         await work.finish(winner);
         expect((await work.read([key])).every(row => row.finished)).toBe(true);
         // All links guard against replay, even across a lost commit reply. Only A was actually cited.

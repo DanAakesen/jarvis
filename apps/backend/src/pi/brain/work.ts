@@ -21,10 +21,13 @@ export interface WorkReference {
   finished: boolean;
   receipt?: string;
   certainty?: string;
+  /** Outcome of all actions in the original run, independent of this operation's replay identity. */
+  mixedActions?: boolean;
   message?: string;
 }
+type EventVersion = { key: string; ref: string; materialHash: string };
 export interface WakeWorkStore {
-  read(keys: string[], versions?: { key: string; ref: string; materialHash: string }[]): Promise<WorkReference[]>;
+  read(keys: string[], versions?: EventVersion[]): Promise<WorkReference[]>;
   plan(keys: string[], run: string, writer: string, operations: string[],
     options?: { messages: string[]; prior: WorkReference[] }): Promise<void>;
   delivery(writer: string, operation: string, run: string, hash: string, cited?: string[]): Promise<void>;
@@ -58,6 +61,29 @@ function tracked(grant: PiTurnGrant, name: string, args: unknown): boolean {
   return name === 'message_dan' || additiveTools.has(name);
 }
 
+function dueWatchKey(ref: string, observedAt: string) {
+  return hash(JSON.stringify(['due', ref, observedAt]));
+}
+
+/** Reconstruct only identities that the stored evidence actually proves. */
+export function deliveryCovers(key: string, evidence: string | null, versions: EventVersion[]): boolean {
+  if (!evidence) return false;
+  let entries: unknown;
+  try { entries = JSON.parse(evidence); } catch { return false; }
+  return Array.isArray(entries) && entries.some(entry => {
+    if (!entry || typeof entry !== 'object') return false;
+    if ('workKey' in entry) return entry.workKey === key;
+    if (entry.origin !== 'event' || typeof entry.ref !== 'string') return false;
+    // Older due-watch deliveries carry no material hash. The exact occurrence
+    // reconstructs their key, even when reading the journal without a live watch.
+    if (entry.ref.startsWith('watch:') && entry.materialHash == null &&
+        typeof entry.observedAt === 'string' && entry.observedAt) {
+      return dueWatchKey(entry.ref, entry.observedAt) === key;
+    }
+    return versions.some(v => v.key === key && v.ref === entry.ref && v.materialHash === entry.materialHash);
+  });
+}
+
 type WorkInput = Pick<BrainWakeInput, 'runId' | 'changes' | 'slotKey' | 'activationType' | 'evidence' | 'dueWatch'>;
 export function workKeys(input: WorkInput) {
   const keys = new Map<string, string>();
@@ -72,7 +98,7 @@ export function workKeys(input: WorkInput) {
   }
   if (input.dueWatch) for (const entry of input.evidence ?? []) {
     if (entry.ref?.startsWith('watch:') && entry.observedAt) {
-      keys.set(entry.ref, hash(JSON.stringify(['due', entry.ref, entry.observedAt])));
+      keys.set(entry.ref, dueWatchKey(entry.ref, entry.observedAt));
     }
   }
   if (input.activationType === 'scheduled' || input.slotKey) {
@@ -111,9 +137,7 @@ export async function wakeWork(store: WakeWorkStore, input: BrainWakeInput, gran
     // Notifying an action discharges delivery, not the truth of its result.
     // Only the deferred version from the same original run inherits that result.
     for (const [id, key] of refs) {
-      const actions = previous.filter(row => row.key === key && !row.isMessage && row.receipt);
-      if (actions.some(row => (row.certainty === 'failed' || row.certainty === 'unconfirmed') &&
-          actions.some(other => other.run === row.run && other.receipt !== row.receipt))) {
+      if (previous.some(row => row.key === key && row.mixedActions)) {
         (grant.brain.mixedFindings ??= new Set()).add(id);
       }
     }

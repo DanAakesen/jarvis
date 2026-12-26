@@ -1,4 +1,4 @@
-import { workKeys, type WakeWorkStore, type WorkReference } from './work.js';
+import { deliveryCovers, workKeys, type WakeWorkStore, type WorkReference } from './work.js';
 import { estimateUsageCost } from '../../proactive/budget.js';
 import { createMemoryProfileReflectionCursorStore } from '../../database/profile-reflection-store.js';
 import { createProactiveNudgeDelivery } from '../../inbox/proactive-hook.js';
@@ -163,14 +163,37 @@ describe('durable wake identity', () => {
     const fresh = change(randomUUID(), '1');
     const run = randomUUID();
     const key = workKeys({ runId: run, changes: [deferred] }).get(deferred.id)!;
-    for (const certainty of ['confirmed', 'unconfirmed']) {
-      rows.push({ key, run, operation: randomUUID(), receipt: randomUUID(), certainty, notified: true, finished: true });
-    }
+    // Only the confirmed additive call has a journal operation. A second,
+    // unconfirmed move contributes to the run outcome without a replay key.
+    rows.push({ key, run, operation: randomUUID(), receipt: randomUUID(), certainty: 'confirmed',
+      mixedActions: true, notified: true, finished: true });
     const t = await setup([() => answered([say('Quiet.')]), () => answered([say('Quiet.')])], { work });
     const retry = await t.wake({ changes: [deferred, fresh] });
     expect(retry.run.mixedFindings).toEqual(new Set([deferred.id]));
     const later = await t.wake({ changes: [change(deferred.id, '2')] });
     expect(later.run.mixedFindings).toBeUndefined();
+  });
+
+  it('recognises only the exact legacy watch occurrence and never overrides a supplied key', () => {
+    const watch = { source: 'notes', origin: 'event' as const, ref: 'watch:Build', label: 'Build',
+      observedAt: '2026-12-01T10:00:00.000Z', verifiedAt: '2026-12-01T10:00:01.000Z', materialHash: null };
+    const keyAt = (observedAt: string) => workKeys({ runId: randomUUID(), dueWatch: true,
+      evidence: [{ ...watch, observedAt }] }).get(watch.ref)!;
+    const key = keyAt(watch.observedAt);
+    const later = keyAt('2026-12-01T11:00:00.000Z');
+    expect(deliveryCovers(key, JSON.stringify([watch]), [])).toBe(true);
+    expect(deliveryCovers(later, JSON.stringify([watch]), [])).toBe(false);
+    for (const change of [{ ref: 'watch:build' }, { origin: 'direct' }, { workKey: later },
+      { observedAt: null }, { materialHash: 'other' }]) {
+      expect(deliveryCovers(key, JSON.stringify([{ ...watch, ...change }]), [])).toBe(false);
+    }
+    const event = { key: 'ordinary', ref: 'appointment', materialHash: 'exact' };
+    const covers = (fields: object) => deliveryCovers(event.key,
+      JSON.stringify([{ ...watch, ref: event.ref, ...fields }]), [event]);
+    expect(covers({})).toBe(false);
+    expect(covers({ materialHash: 'other' })).toBe(false);
+    expect(covers({ materialHash: 'exact', workKey: key })).toBe(false);
+    expect(covers({ materialHash: 'exact' })).toBe(true);
   });
 
   it('keeps only references before the first write, splits and regroups after interruption without a second judgment', async () => {

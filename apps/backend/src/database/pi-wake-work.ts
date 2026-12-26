@@ -1,5 +1,5 @@
 import sql from 'mssql';
-import type { WakeWorkStore, WorkReference } from '../pi/brain/work.js';
+import { deliveryCovers, type WakeWorkStore, type WorkReference } from '../pi/brain/work.js';
 import { fencePiCommit } from './pi-worker.js';
 
 export function createWakeWorkStore(pool: sql.ConnectionPool, owner: string): WakeWorkStore {
@@ -18,27 +18,32 @@ export function createWakeWorkStore(pool: sql.ConnectionPool, owner: string): Wa
   return {
     async read(keys, versions = []) {
       const result = await pool.request().input('owner', sql.UniqueIdentifier, owner)
-        .input('versions', sql.NVarChar(sql.MAX), JSON.stringify(versions))
-        .input('keys', sql.NVarChar(sql.MAX), JSON.stringify(keys)).query<WorkReference>(`
+        .input('keys', sql.NVarChar(sql.MAX), JSON.stringify(keys))
+        .query<WorkReference & { cited: boolean; evidence: string | null }>(`
         SELECT w.work_key AS [key], w.operation_key AS operation, LOWER(CONVERT(char(36), w.original_run)) AS run,
           w.judgment_finished AS finished, w.writer, w.is_message AS isMessage, w.notified,
-          CASE WHEN w.cited = 1 AND m.message_id IS NOT NULL THEN 'sent' ELSE w.assessment END AS assessment,
-          a.id AS receipt, a.certainty, m.message_id AS message
+          w.assessment, w.cited, CASE WHEN w.cited = 1 THEN m.evidence_json END AS evidence,
+          a.id AS receipt, a.certainty, m.message_id AS message,
+          -- Only a matching operation proves dispatch. Reporting also needs outcomes
+          -- of non-additive actions that never acquired an operation in this journal.
+          CAST(CASE WHEN EXISTS (
+            SELECT 1 FROM dbo.pi_action_receipts r
+            WHERE r.owner_object_id = w.owner_object_id AND r.run_id = LOWER(CONVERT(char(36), w.original_run))
+            HAVING COUNT(*) > 1 AND MAX(CASE WHEN r.certainty IN ('failed', 'unconfirmed') THEN 1 ELSE 0 END) = 1
+          ) THEN 1 ELSE 0 END AS bit) AS mixedActions
         FROM dbo.pi_wake_work w
         LEFT JOIN dbo.pi_action_receipts a ON a.owner_object_id = w.owner_object_id AND a.run_id = LOWER(CONVERT(char(36), w.original_run))
           AND a.operation_key = w.operation_key
         LEFT JOIN dbo.pi_message m ON m.owner_object_id = w.owner_object_id AND m.run_id = w.delivery_run
           AND m.text_hash = w.delivery_hash
-          AND (w.cited = 0 OR EXISTS (
-            SELECT 1 FROM OPENJSON(CASE WHEN ISJSON(m.evidence_json) = 1 THEN m.evidence_json ELSE N'[]' END)
-              WITH (workKey varchar(64), origin varchar(16), ref nvarchar(400), materialHash varchar(64)) e
-            WHERE e.workKey = w.work_key OR (e.workKey IS NULL AND e.origin = 'event' AND EXISTS (
-              SELECT 1 FROM OPENJSON(@versions) WITH ([key] varchar(64), ref nvarchar(400), materialHash varchar(64)) v
-              WHERE v.[key] = w.work_key AND v.ref = e.ref AND v.materialHash = e.materialHash
-            ))
-          ))
         WHERE w.owner_object_id = @owner AND w.work_key IN (SELECT value FROM OPENJSON(@keys));`);
-      return result.recordset;
+      return result.recordset.map(({ cited, evidence, ...row }) => {
+        if (cited && row.message) {
+          if (deliveryCovers(row.key, evidence, versions)) row.assessment = 'sent';
+          else delete row.message;
+        }
+        return row;
+      });
     },
     plan: (keys, run, writer, operations, options) => write(writer, request => request
       .input('messages', sql.NVarChar(sql.MAX), JSON.stringify(options?.messages ?? []))
