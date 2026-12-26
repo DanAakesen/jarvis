@@ -9,6 +9,8 @@ import {
   calendarPhoneRefusedNote, calendarPhoneShownNote, calendarPhoneUncertainNote, extractCalendarResultTitles, scheduleGapReason,
   type VoiceCalendarArchiveInput,
 } from './native-results.js';
+import type { WorkEvidence } from './tool-calls.js';
+import { hasCredentialMarker } from './memory-policy.js';
 import { readSettings } from './settings.js';
 import { dispatchFieldsOf, ToolFailure } from './tool-registry.js';
 import { isWindowsScopeUnboundForMessage, windowsTurn } from './windows-origin.js';
@@ -307,7 +309,56 @@ export type FinishPresentation = (
   nativeCalendar?: VoiceCalendarArchiveInput,
 ) => Promise<PresentationOutcome> | void;
 
-/** Phone Voice opens work visuals live. CarPlay adds them to the shared transcript; typed Chat supplies its own blocks. */
+/** A small, owner-only projection. Neither graph queries nor text snippets are evidence of an item read. */
+export function workItems(tool: string, result: unknown, calendar?: VoiceCalendarArchiveInput) {
+  const value = object(result);
+  const names = new Set<string>();
+  const add = (title: unknown) => {
+    if (names.size >= 3 || typeof title !== 'string' || title.length > 1024 ||
+        hasCredentialMarker(title) || redactWorkContent(title) !== title ||
+        /https?:\/\/|\b(?:code|kode|pin)\b.*\d|\b\d{5,8}\b|\p{Cf}/iu.test(title)) return;
+    const name = title.replace(/[\s\p{Cc}]+/gu, ' ').trim().slice(0, 100).trimEnd();
+    if (name && !/^(?:\(no subject\)|untitled event|\d+ calendar events?)$/iu.test(name)) names.add(name);
+  };
+  const rows = (items: unknown, field: (row: Record<string, unknown>) => unknown) => {
+    if (Array.isArray(items)) for (const item of items.slice(0, 50)) add(field(object(item)));
+  };
+  const note = (path: unknown) => typeof path === 'string' ? path.split('/').pop()?.replace(/\.md$/iu, '') : undefined;
+  if (calendarReadTools.has(tool)) {
+    rows(value.events, event => event.subject);
+    add(object(value.event).subject);
+  } else if (tool.startsWith('calendar_') && calendar?.payload.kind === 'calendar' &&
+      calendar.fallbackView.renderer === 'list') {
+    // Includes verified members of a partial write. Never use the requested title or confirmation summary.
+    rows(calendar.fallbackView.data.items, item => item.title);
+  } else switch (tool) {
+    case 'mail_search': rows(value.messages, message => message.subject); break;
+    case 'mail_list_drafts': rows(value.drafts, draft => draft.subject); break;
+    case 'mail_archive': case 'mail_label': case 'mail_draft_reply': case 'mail_update_draft':
+      if (value.status === 'completed') add(value.subject);
+      break;
+    case 'vault_read': case 'vault_write': add(note(value.path)); break;
+    case 'vault_search': rows(value.results, item => note(item.path)); break;
+    case 'memory_search': case 'memory_list': rows(value.memories, item => item.key); break;
+    case 'vault_task_create': case 'vault_task_edit': case 'vault_task_complete': add(value.text); break;
+    case 'repo_read': add(value.path); break;
+    case 'repo_overview': add(value.repository); break;
+    case 'repo_list': rows(value.entries, entry => entry.path); break;
+    case 'repo_search': rows(value.results, entry => entry.path); break;
+    case 'repo_issues': case 'search_web': rows(value.results, entry => entry.title); break;
+    case 'weather': add(object(value.location).name); break;
+    case 'health_query': rows(value.items, item => item.metricName ?? item.name ?? item.title ?? item.workoutType);
+      if (!names.size && Array.isArray(value.items) && value.items.length) add(value.source);
+      break;
+    default: return {};
+  }
+  return {
+    ...(names.size ? { itemNames: [...names] } : {}),
+    ...(value.partial === true || value.truncated === true || value.mayHaveMore === true ? { incomplete: true as const } : {}),
+  };
+}
+
+/** Item evidence belongs to the tool receipt even with no PC. Only Voice needs a separate work window. */
 export function startWorkPresentation(
   tool: string,
   rawInput: unknown,
@@ -316,13 +367,21 @@ export function startWorkPresentation(
   turnId: string,
   signal: AbortSignal,
   surface: PresentationSurface,
-): { finish: FinishPresentation } {
-  if (surface === 'chat') return { finish: () => {} };
-  try {
-    return beginWorkPresentation(tool, rawInput, request, activityId, turnId, signal, surface);
-  } catch {
-    return { finish: () => {} };
+) {
+  const startedAt = Date.now();
+  const evidence = (result: unknown, calendar?: VoiceCalendarArchiveInput): WorkEvidence | undefined => {
+    if (!/^[1-9]\d{0,18}$/u.test(turnId)) return undefined;
+    const timing = { activityId, startedAt, endedAt: Date.now() };
+    if (signal.aborted) return timing;
+    try { return { ...timing, ...workItems(tool, result, calendar) }; }
+    catch { return timing; }
+  };
+  let finish: FinishPresentation = () => {};
+  if (surface !== 'chat') {
+    try { finish = beginWorkPresentation(tool, rawInput, request, activityId, turnId, signal, surface).finish; }
+    catch { /* Work windows are independent of receipts. */ }
   }
+  return { finish, evidence };
 }
 
 const calendarReadTools: ReadonlySet<string> = new Set(['calendar_today_agenda', 'calendar_list_events', 'calendar_next_event']);
@@ -558,17 +617,16 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
       .then((settings) => settings?.presentation.showWork !== false),
     new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 250); }),
   ]).catch(() => false).finally(() => { clearTimeout(timer); });
-  const subject = safeText(input.query ?? input.path ?? input.taskId, 45);
   const kind = vaultTools.has(tool) ? 'vault_search'
     : tool === 'repo_search' ? 'repo_search' : repoTools.has(tool) ? 'repo_read'
       : taskTools.has(tool) ? 'task' : tool.startsWith('web_') || tool === 'search_web' ? 'web_search' : 'other';
-  const text = vaultTools.has(tool) ? `${tool === 'vault_read' ? 'Reading your vault note' : 'Searching your vault for'} ${subject}`
-    : repoTools.has(tool) ? `${tool === 'repo_search' ? 'Searching your code for' : 'Reading your code'} ${subject}`
-      : taskTools.has(tool) ? `Working on your task${subject ? ` ${subject}` : ''}`
-        : google ? `Preparing your ${tool.startsWith('mail_') ? 'mail' : 'calendar'} view` : `Searching the web for ${subject}`;
+  const text = vaultTools.has(tool) ? (tool === 'vault_read' ? 'Reading your vault note' : 'Searching your vault')
+    : repoTools.has(tool) ? (tool === 'repo_search' ? 'Searching your code' : 'Reading your code')
+      : taskTools.has(tool) ? 'Working on your task'
+        : google ? (calendar ? 'Preparing your calendar view' : 'Preparing your mail view') : 'Searching the web';
   const started = enabled.then((show) => {
     if (!show || signal.aborted) return false;
-    publish({ type: 'work-started', activityId, kind, text: text.trim().slice(0, 80), ...(subject ? { target: { label: subject } } : {}) });
+    publish({ type: 'work-started', activityId, kind, text });
     return true;
   });
   return {

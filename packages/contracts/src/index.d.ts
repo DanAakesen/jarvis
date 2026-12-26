@@ -1593,6 +1593,9 @@ export type JarvisActivityEvent =
     toolName: string;
     messageId?: string;
     outcome: JarvisActivityOutcome;
+    /** Owner-visible titles from this result only, never arguments or excerpts. */
+    itemNames?: string[];
+    incomplete?: true;
     status?: JarvisToolCallStatus;
     outcomeUnknown?: true;
   };
