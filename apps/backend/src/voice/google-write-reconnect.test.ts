@@ -22,7 +22,7 @@ const book = [
     arguments: { subject: 'Dentist', startDateTime: '2026-11-24T15:00:00+01:00', endDateTime: '2026-11-24T16:00:00+01:00' } } } },
 ];
 
-async function setup(live = false, first: { mcp: ScriptedMcp }[] = [...send, ...book], fault?: 'lost' | 'reject-second') {
+async function setup(live = false, first: { mcp: ScriptedMcp }[] = [...send, ...book], fault?: 'lost' | 'reject-second', failStream = false) {
   const google = createFakeGoogle({ seed: googleSeed(), down: new Set(), now: () => NOW, timeZone: TIME_ZONE, owner: OWNER });
   const initial = google.sent().length;
   const initialEvents = google.events().length;
@@ -38,8 +38,12 @@ async function setup(live = false, first: { mcp: ScriptedMcp }[] = [...send, ...
   } : google.client;
   const world = await createParityWorld({ googleFake: { client, now: () => NOW }, live, iphoneVoice: true });
   const writes = () => ({ sent: google.sent().length - initial, booked: google.events().length - initialEvents });
-  world.foundry.enqueue({ steps: [...first, { hold: 'after-write' }, { say: fault ? 'Check Gmail and Calendar.' : 'Done.' }] });
-  world.foundry.enqueue({ steps: [...send, ...book, { say: 'Done.' }] });
+  if (failStream) {
+    world.foundry.enqueue({ steps: [...first, { say: 'Unfinished model text' }], failWith: 'server_error' });
+  } else {
+    world.foundry.enqueue({ steps: [...first, { hold: 'after-write' }, { say: fault ? 'Check Gmail and Calendar.' : 'Done.' }] });
+    world.foundry.enqueue({ steps: [...send, ...book, { say: 'Done.' }] });
+  }
   return { world, writes };
 }
 
@@ -53,15 +57,13 @@ const batch = [
   ] } } } },
 ];
 
-it.each(['Chat', 'Realtime', 'Live'])('%s keeps a lost first booking receipt on the original batch and its replay', async surface => {
-  const { world, writes } = await setup(surface === 'Live', [...batch, ...batch], 'lost');
-  world.foundry.release('after-write');
+async function bookPair(world: Awaited<ReturnType<typeof setup>>['world'], surface: string, speech = true) {
   const words = 'Book training at three and dinner at six.';
   if (surface === 'Chat') await world.chat.turn(words);
   else if (surface === 'Realtime') {
     const voice = await world.openVoice({ scope: 'iphone' });
     voice.say(words);
-    await voiceTurn(world, voice, 1);
+    await voiceTurn(world, voice, 1, speech);
     await voice.end();
   } else {
     const live = await world.openLive();
@@ -69,6 +71,44 @@ it.each(['Chat', 'Realtime', 'Live'])('%s keeps a lost first booking receipt on 
     await liveTurn(world, live, 1);
     await live.end();
   }
+}
+
+it.each(['Chat', 'Realtime', 'Live'])('%s supplies per-item evidence before the provider stream fails', async surface => {
+  const { world, writes } = await setup(surface === 'Live', batch, 'reject-second', true);
+  await bookPair(world, surface, false);
+  expect(writes().booked).toBe(1);
+  const calls = world.foundry.mcp.filter(record => record.tool === 'call_tool');
+  expect(calls).toHaveLength(1);
+  const body = calls[0]!.outcome.body;
+  expect(body).toMatchObject({
+    outcome: 'error', confirmation: '1 of 2 calendar events confirmed. 1 failed.',
+    result: { status: 'partial', items: [{ status: 'completed' }, { status: 'failed' }] },
+  });
+  expect(body?.result).not.toHaveProperty('outcomeUnknown');
+  expect(world.logs.some(log => log.msg === 'pi.stream_failed')).toBe(true);
+  expect(world.store.toolCalls[0]?.result).toMatchObject({ redacted: true });
+  expect(world.store.toolCalls[0]?.result).not.toHaveProperty('items');
+}, 45000);
+
+it.each(['Chat', 'Realtime', 'Live'])('%s cannot continue an interrupted batch as a single create', async surface => {
+  const dinner = { mcp: { tool: 'call_tool' as const, args: { name: 'calendar_create_event',
+    arguments: { subject: 'Evening meal', startDateTime: '2026-11-24T17:00:00Z', endDateTime: '2026-11-24T18:00:00Z' } } } };
+  const { world, writes } = await setup(surface === 'Live', [...batch, book[0]!, dinner], 'lost');
+  world.foundry.release('after-write');
+  await bookPair(world, surface);
+  const calls = world.foundry.mcp.filter(record => record.tool === 'call_tool');
+  expect(calls).toHaveLength(2);
+  expect(calls[0]?.outcome.body).toMatchObject({
+    outcome: 'error', result: { outcomeUnknown: true, items: [{ status: 'unverified' }, { status: 'not_attempted' }] },
+  });
+  expect(calls[1]?.outcome.body).toMatchObject({ outcome: 'refused' });
+  expect(writes().booked).toBe(1);
+}, 45000);
+
+it.each(['Chat', 'Realtime', 'Live'])('%s keeps a lost first booking receipt on the original batch and its replay', async surface => {
+  const { world, writes } = await setup(surface === 'Live', [...batch, ...batch], 'lost');
+  world.foundry.release('after-write');
+  await bookPair(world, surface);
   expect(writes().booked).toBe(1);
   const calls = world.foundry.mcp.filter(record => record.tool === 'call_tool');
   expect(calls).toHaveLength(2);

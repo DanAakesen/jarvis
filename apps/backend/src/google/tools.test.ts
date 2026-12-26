@@ -29,7 +29,7 @@ import {
 import { matchesReplacement } from './calendar-series.js';
 import { createGoogleModule, travelLegIds } from './tools.js';
 import { PendingGoogleActions } from './pending-actions.js';
-import type { SettingsStore } from '../core/settings.js';
+import type { InternalSettingGuard, SettingsStore } from '../core/settings.js';
 
 type Json = Record<string, unknown>;
 interface Call { readonly method: string; readonly path: string; readonly ifMatch?: string; readonly sendUpdates?: string | null; readonly body?: unknown }
@@ -990,9 +990,12 @@ describe('repeating a write', () => {
     return {
       read: async () => ({}),
       readInternal: async (key: string) => values.get(key),
-      compareAndWriteInternal: async (key: string, expected: string | undefined, value: string) => {
+      compareAndWriteInternal: async (key: string, expected: string | undefined, value: string,
+        guards: readonly InternalSettingGuard[] = []) => {
         if (broken()) throw new Error('offline');
-        if (values.get(key) !== expected) return { ok: false as const, current: values.get(key) };
+        if (values.get(key) !== expected || guards.some(guard => values.get(guard.key) !== guard.expected)) {
+          return { ok: false as const, current: values.get(key) };
+        }
         values.set(key, value);
         return { ok: true as const };
       },
@@ -1004,6 +1007,132 @@ describe('repeating a write', () => {
     { name: 'calendar_create_event', input: create, reworded: { ...create, subject: 'Dentist appointment' }, place: 'Check Google Calendar' },
   ];
   const nextMessage = { ...danMessage, id: '102' };
+
+  it('reserves the whole request before target reads even when another worker rewrites and reverses the batch', async () => {
+    const shared = sqlStore();
+    const claimed = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let pause = true;
+    const a = tools({ fail: item => item.method === 'POST' ? new GoogleApiError('uncertain') : undefined }, {
+      ...shared,
+      async readInternal(key) {
+        if (pause && key.startsWith('google.write.')) {
+          pause = false;
+          claimed.resolve();
+          await resume.promise;
+        }
+        return shared.readInternal!(key);
+      },
+    });
+    const b = tools({}, shared);
+    const first = a.call('calendar_create_events', batch);
+    await claimed.promise;
+    const [training, dinner] = batch.events;
+    try {
+      await b.call('calendar_create_events', { events: [dinner, { ...training, subject: 'Rephrased Training' }] });
+      expect(writes(b.calls)).toHaveLength(0);
+    } finally {
+      resume.resolve();
+      await first;
+    }
+    expect(writes(a.calls)).toHaveLength(1);
+    const after = tools({}, shared);
+    await after.call('calendar_create_event', dinner!);
+    expect(writes(after.calls)).toHaveLength(0);
+    expect(await after.call('calendar_create_event', create)).toMatchObject({ result: { status: 'completed' } });
+    expect(await after.call('calendar_create_event', dinner!, nextMessage)).toMatchObject({ result: { status: 'completed' } });
+    expect(writes(after.calls)).toHaveLength(2);
+  });
+
+  it('does not continue the untouched tail with a single event after an unknown first booking', async () => {
+    const shared = sqlStore();
+    const first = tools({ fail: item => item.method === 'POST' ? new GoogleApiError('uncertain') : undefined }, shared);
+    await first.call('calendar_create_events', batch);
+    const retry = tools({}, shared);
+    expect(await retry.call('calendar_create_event', batch.events[1]!)).toMatchObject({ outcome: 'refused' });
+    expect(writes(retry.calls)).toHaveLength(0);
+  });
+
+  it('guards a single claim paused just before CAS against a newly reserved batch, including after a crash', async () => {
+    const values = new Map<string, string>();
+    const shared = sqlStore(() => false, values);
+    const paused = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let crash: Map<string, string> | undefined;
+    const single = tools({}, { ...shared, async compareAndWriteInternal(key, expected, value, guards) {
+      if (key.startsWith('google.write.')) {
+        paused.resolve();
+        await resume.promise;
+      }
+      return shared.compareAndWriteInternal!(key, expected, value, guards);
+    } });
+    const pending = single.call('calendar_create_event', batch.events[1]!);
+    await paused.promise;
+    const first = tools({ fail: item => item.method === 'POST' ? new GoogleApiError('uncertain') : undefined }, {
+      ...shared, async compareAndWriteInternal(key, expected, value, guards) {
+        const result = await shared.compareAndWriteInternal!(key, expected, value, guards);
+        if (key.startsWith('google.batch.') && value === '{}') crash = new Map(values);
+        return result;
+      },
+    });
+    try {
+      await first.call('calendar_create_events', batch);
+    } finally {
+      resume.resolve();
+    }
+    expect(await pending).toMatchObject({ outcome: 'refused' });
+    expect(writes(single.calls)).toHaveLength(0);
+    expect(crash).toBeDefined();
+    const restarted = tools({}, sqlStore(() => false, crash));
+    const [train, dinner] = batch.events;
+    await restarted.call('calendar_create_event', dinner!);
+    await restarted.call('calendar_create_events', { events: [dinner, { ...train, subject: 'Rephrased Training' }] });
+    expect(writes(restarted.calls)).toHaveLength(0);
+    expect(await restarted.call('calendar_create_events', { events: [create, { ...create, subject: 'Pickup' }] }))
+      .toMatchObject({ result: { status: 'completed' } });
+    expect(writes(restarted.calls)).toHaveLength(2);
+  });
+
+  it('adopts an older partial batch receipt on exact replay and protects the untouched target', async () => {
+    const values = new Map<string, string>();
+    const shared = sqlStore(() => false, values);
+    await tools({ fail: item => item.method === 'POST' ? new GoogleApiError('uncertain') : undefined }, shared)
+      .call('calendar_create_events', batch);
+    // Older versions persisted the content-keyed receipt and first claim only.
+    for (const key of values.keys()) if (key.startsWith('google.targets.')) values.delete(key);
+    const old = tools({}, shared);
+    expect(await old.call('calendar_create_events', batch)).toMatchObject({
+      result: { replayed: true, items: [{ status: 'unverified' }, { status: 'not_attempted' }] },
+    });
+    const retry = tools({}, shared);
+    expect(await retry.call('calendar_create_event', batch.events[1]!)).toMatchObject({ outcome: 'refused' });
+    expect([...writes(old.calls), ...writes(retry.calls)]).toHaveLength(0);
+    expect(JSON.stringify([...values])).not.toMatch(/Aarhus|Dinner|2026-12/u);
+  });
+
+  it('releases its own preflight claim when reading a target fails before dispatch', async () => {
+    const shared = sqlStore();
+    const other = { events: [create, { subject: 'Pickup',
+      startDateTime: '2026-11-26T16:00:00+01:00', endDateTime: '2026-11-26T16:45:00+01:00' }] };
+    const concurrent = tools({ fail: item => item.method === 'POST' ? new GoogleApiError('uncertain') : undefined }, shared);
+    let started: Promise<unknown> | undefined;
+    const failed = tools({}, { ...shared, async readInternal(key) {
+      if (key.startsWith('google.write.')) {
+        started ??= concurrent.call('calendar_create_events', other);
+        await started;
+        throw new Error('target read failed');
+      }
+      return shared.readInternal!(key);
+    } });
+    expect(await failed.call('calendar_create_events', batch)).toMatchObject({ outcome: 'error' });
+    expect(writes(failed.calls)).toHaveLength(0);
+    expect(writes(concurrent.calls)).toHaveLength(1);
+    const retry = tools({}, shared);
+    expect(await retry.call('calendar_create_events', batch)).toMatchObject({ result: { status: 'completed' } });
+    expect(writes(retry.calls)).toHaveLength(2);
+    expect(await retry.call('calendar_create_event', other.events[1]!)).toMatchObject({ outcome: 'refused' });
+    expect(writes(retry.calls)).toHaveLength(2);
+  });
 
   it.each(effects)('$name retains an unsettled claim through old row redaction and another restart',
     async ({ name, input, place }) => {

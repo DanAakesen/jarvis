@@ -1557,6 +1557,7 @@ export function createGoogleModule(
               else {
                 const write = await once(eventWrite(source, event), post, signal, request.log);
                 if (write.kind === 'conflict') {
+                  if (write.blockedBatch) throw new ToolRefusal('This event was not attempted because an earlier batch for this request stopped or is still running. Check Google Calendar before asking again.');
                   if (!write.completed) return { ...unknownEvent, replayed: true };
                   throw new ToolRefusal(eventConflict(write));
                 }
@@ -1939,6 +1940,7 @@ export function createGoogleModule(
                 let created: Record<string, unknown> = {};
                 const write = await once({
                   ...writes[index]!,
+                  batchToken: batch.token,
                   together: writes.filter(other => other.effect === writes[index]!.effect).map(other => other.content),
                 }, async () => {
                   created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
