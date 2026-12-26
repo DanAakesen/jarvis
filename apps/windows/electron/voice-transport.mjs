@@ -111,6 +111,16 @@ let captured,wire,connected=false,micActive=false;
   // The Mail message the renderer has selected for assist, and the value the server holds for this call. Ids and the saved
   // message revision only; `null` clears. The renderer owns it, so a call ending does not reset it.
   let mail=null,mailHeld=null;
+  // An explicit Mail button must know the server took the context before its
+  // words can travel alone. A later selection or connection cannot inherit it.
+  let waitingMail;
+  function settleMail(applied=false){
+    const waiting=waitingMail;
+    if(!waiting)return;
+    waitingMail=undefined;
+    clearTimeout(waiting.timer);
+    waiting.resolve(applied);
+  }
   const mailKey=value=>value?[value.accountId,value.threadId,value.messageId,value.revision].join(" "):"";
   /** True while the server of a bound call still holds another Mail selection than the window shows. */
   const mailBehind=()=>ready&&!ending&&!optIn&&updates&&!!bound&&boundOn===socket&&mailKey(mail)!==mailKey(mailHeld);
@@ -186,6 +196,7 @@ let captured,wire,connected=false,micActive=false;
     for(const held of [bound,wire])if(held?.grant)revokeShare(held.tabId,held.grant);
   }
   function reset(){
+    settleMail();
     cancelCapture();source=vision=undefined;
     revokeHeld();
     captured=wire=bound=boundOn=offered=brief=undefined;optIn=false;connected=false;updates=false;revision=0;mailHeld=null;
@@ -221,9 +232,10 @@ let captured,wire,connected=false,micActive=false;
     // The server drops its Mail selection with a change of workspace session, surface or tab, so it goes again with one.
     const withMail=mailChanged||(!!selected&&["sessionId","surface","tabId"].some(key=>bound.origin[key]!==next.origin[key]));
     bind(next,ws);
+    settleMail();
     offered={revision:++revision,context:next};
-    mailHeld=selected;
     ws.send(JSON.stringify({type:"jarvis.voice.windows.context",revision,windowsOrigin:next.origin,...(next.grant?{windowsTabGrant:next.grant}:{}),...(withMail?{mailSelection:selected}:{})}));
+    mailHeld=selected;
     timing.contextUpdateSent();
     // Nothing shows as shared until the server says it took this revision.
     notify("windows-share",{tab:null});
@@ -232,6 +244,7 @@ let captured,wire,connected=false,micActive=false;
     // A refusal also clears the server's Mail selection, so the next change sends it again.
     if(event.applied===false)mailHeld=null;
     if(!offered||event.revision!==offered.revision||typeof event.applied!=="boolean")return;
+    settleMail(event.applied);
     timing.contextUpdateResult(event.applied);
     const tab=shown(offered.context),context=offered.context;offered=undefined;
     // A late answer cannot show a share Dan has since moved away from or ended: its grant must still be live and held.
@@ -336,6 +349,7 @@ let captured,wire,connected=false,micActive=false;
     ws.addEventListener("error",()=>{if(socket===ws)ws.close();});
     ws.addEventListener("close",e=>{
       if(socket!==ws)return;
+      settleMail();
       cancelCapture();vision=undefined;socket=null;ready=false;updates=false;textInput=false;suspendedOk=false;typedBound=false;offered=undefined;timingHandshake=false;audioSent=false;micActive=false;clearTimeout(timer);clearWork();
       settleText({status:"unconfirmed"});
       if(ending){finish("ended");return;}
@@ -419,6 +433,8 @@ let captured,wire,connected=false,micActive=false;
    *  `microphoneSuspended:true` only when this connection advertised it and the microphone is open on it (a manual mute sends
    *  `jarvis.microphone.muted`, which closes it); it is evaluated for this one frame and kept nowhere. */
   function sendText(clientMessageId,text,signal){
+    const expected=signal?.expectedMail;
+    if(expected!==undefined&&(!validMailSelection(expected)||mailKey(expected)!==mailKey(mail)))throw new Error(refusals.mail);
     // A typed question must not overtake the Mail selection it is about, so a change still on its way goes out first.
     if(mailBehind()){
       const pressed=mailKey(mail);
@@ -426,6 +442,19 @@ let captured,wire,connected=false,micActive=false;
         if(mailKey(mail)!==pressed||mailBehind())throw new Error(refusals.mail);
         return sendText(clientMessageId,text,signal);
       });
+    }
+    if(expected&&!(wire&&!audioSent)){
+      if(!bound||boundOn!==socket||mailKey(mailHeld)!==mailKey(expected))throw new Error(refusals.mail);
+      if(offered){
+        if(waitingMail)throw new Error(refusals.pending);
+        const ws=socket;
+        return new Promise(resolve=>{
+          waitingMail={resolve,timer:setTimeout(()=>settleMail(),receiptWait)};
+        }).then(applied=>{
+          if(!applied||socket!==ws)throw new Error(refusals.mail);
+          return sendText(clientMessageId,text,signal);
+        });
+      }
     }
     const suspended=signal?.microphoneSuspended===true&&suspendedOk&&micActive;
     const frame=inputTextFrame(clientMessageId,text,undefined,undefined,suspended);
@@ -496,6 +525,7 @@ let captured,wire,connected=false,micActive=false;
   /** Sets or clears (`null`) the selected Mail message; an invalid value clears it. A running call gets the change as a context update. */
   function selectMail(value){
     mail=validMailSelection(value)?{accountId:value.accountId,threadId:value.threadId,messageId:value.messageId,revision:value.revision}:null;
+    if(mailKey(mail)!==mailKey(mailHeld))settleMail();
     if(!optIn&&mailKey(mail)!==mailKey(mailHeld))void refresh();
   }
   return {start,send,sendText,stopWork,stop,reset,refresh,selectMail};

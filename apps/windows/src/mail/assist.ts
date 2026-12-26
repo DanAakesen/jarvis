@@ -8,7 +8,8 @@ import type { Detail, MailAdapter, Message, Selection } from "./mail-types.ts";
 let selection: Selection | null = null;
 let draft: DraftTarget | null = null;
 const contexts = new Set<(context: { selection: Selection; draft: DraftTarget | null }) => void>();
-const asks = new Set<(text: string) => boolean>();
+export type MailAsk = (text: string, selected: Selection) => boolean;
+const asks = new Set<MailAsk>();
 const intents = new Set<() => void>();
 
 /**
@@ -71,8 +72,12 @@ export function setMailSelection(next: Selection | null, saved: { draftId: strin
 }
 
 /** The Chat dock registers here to send the text of an assist button as a turn. It returns false when Chat cannot take it now. */
-export function onMailAsk(handler: (text: string) => boolean) { asks.add(handler); return () => { asks.delete(handler); }; }
-export function askJarvis(text: string) { for (const handler of asks) return handler(text); return false; }
+export function onMailAsk(handler: MailAsk) { asks.add(handler); return () => { asks.delete(handler); }; }
+export function askJarvis(text: string, selected: Selection | null) {
+  if (!selected || key(selected) !== key(selection)) return false;
+  for (const handler of asks) return handler(text, { ...selected });
+  return false;
+}
 
 /** Where Mail should open: a conversation, a new message, or a place. Home sets it and opens Mail; Mail consumes it once. */
 export type MailIntent = { thread?: { threadId: string; messageId?: string }; compose?: boolean };

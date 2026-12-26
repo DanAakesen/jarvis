@@ -1247,6 +1247,42 @@ test("a typed question pressed right after another email opens goes after that s
   } finally { voice.reset(); }
 });
 
+test("an explicit Mail assist waits for the selected revision, never follows a later selection or a refusal", async () => {
+  const { socket, voice, open } = boundCall(true);
+  const draft = { ...sel, messageId: "draftB" };
+  try {
+    voice.selectMail(sel);
+    await open();
+    const first = typed(1), sent = voice.sendText(first.id, first.text);
+    socket.receive(accepted(first.id));
+    await sent; await settle();
+    const press = i => voice.sendText(typed(i).id, "Improve the wording of this draft.", { expectedMail: draft });
+    assert.throws(() => press(2), new Error(refusals.mail));
+    voice.selectMail(draft);
+    const moved = press(2);
+    await settle();
+    assert.equal(textFrames(socket).length, 1);
+    voice.selectMail({ ...draft, revision: "C" });
+    await assert.rejects(moved, new Error(refusals.mail));
+    await settle();
+    voice.selectMail(draft);
+    const refused = press(3);
+    await settle();
+    const answer = applied => socket.receive({ type: "jarvis.voice.windows.context.result", revision: contextFrames(socket).at(-1).revision, applied });
+    answer(false);
+    await assert.rejects(refused, new Error(refusals.mail));
+    const retry = press(4);
+    await settle();
+    assert.deepEqual(contextFrames(socket).at(-1).mailSelection, draft);
+    assert.equal(textFrames(socket).length, 1);
+    answer(true);
+    await settle();
+    assert.deepEqual(textFrames(socket).map(frame => frame.clientMessageId), [first.id, typed(4).id]);
+    socket.receive(accepted(typed(4).id));
+    assert.equal((await retry).status, "accepted");
+  } finally { voice.reset(); }
+});
+
 test("a new surface or a refused update sends the selected email again, because the server dropped it", async () => {
   const c = await sharingCall();
   const selection = { accountId: "a1", threadId: "t1", messageId: "m2", revision: "msg-rev-3" };

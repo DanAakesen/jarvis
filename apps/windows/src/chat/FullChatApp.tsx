@@ -42,8 +42,7 @@ import type { Library } from "../library/useLibrary";
 import { useControl, useControlPart } from "../control/useWorkspaceControl";
 import { useMailBackground } from "../mail/useMailBackground";
 import { SendBar } from "../mail/SendBar";
-import { onMailAsk } from "../mail/assist";
-import { currentFollowUp } from "../home/briefing-store.mjs";
+import { onMailAsk, type MailAsk } from "../mail/assist";
 
 function DestinationPart({ name, state = null }: { name: "chat" | "search"; state?: unknown }) {
   useControlPart(useControl(), name, [], state);
@@ -189,12 +188,11 @@ export default function FullChatApp({
   const call=desktopCallBar({voice:chat.state.voice,page,beside});
   useLayoutEffect(()=>{setSideChat(false);setSearchDetail(false);},[page,account]);
   // "Ask Jarvis" on a mail sends the request through the ordinary Chat turn, beside the page when there is room.
-  const ask=useRef<(text:string)=>boolean>(()=>false);
-  ask.current=text=>{
-    // A follow-up to a running reply, or a turn about a held Home message, cannot carry the selected mail, so neither is sent.
-    if(!chat.state.voice&&(chat.turnBusy||currentFollowUp()))return false;
-    chat.dispatch({type:"send",text});if(available)setSideChat(true);else openDestination("chat");return true;};
-  useEffect(()=>onMailAsk(text=>ask.current(text)),[]);
+  const ask=useRef<MailAsk>(()=>false);
+  ask.current=(text,selected)=>{
+    if(!chat.sendMail(text,selected))return false;
+    if(available)setSideChat(true);else openDestination("chat");return true;};
+  useEffect(()=>onMailAsk((text,selected)=>ask.current(text,selected)),[]);
   const host=record?document.querySelector<HTMLElement>(".desktop-columns"):null;
   function inspectNote(id:string,parent?:Detail){
     library.notes.close();void library.notes.open(id);

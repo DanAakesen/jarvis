@@ -393,7 +393,7 @@ export function MailView({ account }: { account: string | null }) {
     if (sameReply(mode, message)) { askedAgain(); return; }
     const swap = replacing();
     if (!(await leaveWriting())) return;
-    if (await writing.begin({ mode, threadId: message.threadId, messageId: message.messageId, signature: signature() }) && swap) askedAgain();
+    if (await writing.begin({ mode, threadId: message.threadId, messageId: message.messageId, revision: message.revision, signature: signature() }) && swap) askedAgain();
   }
   /**
    * Draft reply: the ordinary Reply editor opens at once, beside the message, for exactly this message (ids and its own revision frozen now,
@@ -402,7 +402,9 @@ export function MailView({ account }: { account: string | null }) {
   async function suggest(message: Message) {
     // A change to this conversation (Mark as read) moves its messages' revisions, and its re-read is under way: wait for it, so the revision frozen is the current one.
     await store.refreshed();
-    const now = store.state.openId === message.threadId ? store.state.detail?.messages.find(m => m.messageId === message.messageId) ?? message : message;
+    const now = store.state.accountId === accountId && store.state.openId === message.threadId
+      ? store.state.detail?.messages.find(m => m.messageId === message.messageId) : undefined;
+    if (!now) { notify("Reopen the original message before replying.", { error: true }); return; }
     const source = { threadId: now.threadId, messageId: now.messageId, revision: now.revision };
     const open = writing.writing;
     if (open && sameReply("reply", message)) {
@@ -415,18 +417,18 @@ export function MailView({ account }: { account: string | null }) {
     if (!(await leaveWriting())) return;
     if (await writing.begin({ mode: "reply", threadId: message.threadId, messageId: message.messageId, signature: signature(), suggest: source }) && swap) askedAgain();
   }
-  /**
-   * Try again after no suggestion came: the conversation is read once, then the same message is asked about with the revision that read
-   * returned. Never the old revision replayed, and a message that really changed still answers with a conflict the person sees.
-   */
+  /** A retry never changes the source revision under an existing draft. */
   async function suggestAgain() {
     const w = writing.writing;
     if (!w?.source || !w.inline) return;
-    const { threadId, messageId } = w.source;
+    const { threadId, messageId, revision } = w.source;
     await store.open(threadId, undefined, { fresh: true });
     if (writing.writing !== w) return;
     const held = store.state.openId === threadId ? store.state.detail?.messages.find(m => m.messageId === messageId) : undefined;
-    if (held) w.source = { threadId, messageId, revision: held.revision };
+    if (store.state.accountId !== accountId || held?.revision !== revision) {
+      notify("The original message changed or is unavailable. Reopen it before asking again.", { error: true });
+      return;
+    }
     void w.composer.suggest(w.source);
   }
   /** Close on the reply: the column slides out, then the draft is left (kept when it was written in). */
@@ -531,7 +533,9 @@ export function MailView({ account }: { account: string | null }) {
     setMailSelection(next, composer && next && next === wSelection ? wTarget : null);
   }, [ready, caps?.assist, accountId, composer, wSelection, wTarget, state.detail, active]);
   useEffect(() => () => setMailSelection(null), []);
-  const askChat = (text: string) => { if (!askJarvis(text)) notify("Chat cannot take this now. If a reply is running or Chat holds a Home message, finish or remove it, then ask again.", { error: true }); };
+  const askChat = (text: string, selected = composer?.state.selection ?? null) => {
+    if (!askJarvis(text, selected)) notify("Mail request not sent. Check the selection and try again when Chat is free of replies, Live calls and Home messages.", { error: true });
+  };
 
   const openLabelMenu = (anchor: HTMLElement, ids: string[]) => { if (state.labels.some(l => l.type === "user")) setLabelMenu({ anchor, ids }); else notify("Create a label first, in the label list on the left."); };
 
@@ -652,9 +656,11 @@ export function MailView({ account }: { account: string | null }) {
     const reader = (detail: MailState["detail"], frozen: boolean) => <MailReader state={{ detail, detailState: frozen ? "idle" : state.detailState, detailError: state.detailError, detailRetryAt: frozen ? null : state.detailRetryAt, detailContent: !frozen && state.detailContent, recovery: state.recovery, recoverAt: state.recoverAt }}
       place={state.place} status={state.status} active={active} setActive={setActive} aim={aim} height={height} frozen={frozen}
       act={a => void act(a, [threadId])} label={anchor => openLabelMenu(anchor, [threadId])}
-      reply={(mode, message) => void reply(mode, message)} suggest={message => void suggest(message)} ask={askChat} editDraft={caps?.drafts ? message => void editDraft(message) : undefined} download={(m, f) => void download(m, f)} openLink={openLink} retry={() => void store.open(threadId, undefined, { retry: true })} recover={() => void store.recover(threadId)}
+      reply={(mode, message) => void reply(mode, message)} suggest={message => void suggest(message)}
+      ask={text => askChat(text, deriveSelection({ ready, assist: !!caps?.assist, accountId, writing: false, composerSelection: null, detail: state.detail, active }))}
+      editDraft={caps?.drafts ? message => void editDraft(message) : undefined} download={(m, f) => void download(m, f)} openLink={openLink} retry={() => void store.open(threadId, undefined, { retry: true })} recover={() => void store.recover(threadId)}
       compose={!frozen && composer && writing.writing?.inline && writing.writing.threadId === threadId ? <MailCompose composer={composer} state={writing.state} page={false} touch={writing.touch} close={() => void closeReply()}
-        sent={sentFrom} retry={() => { const w = writing.writing!, m = state.detail?.messages.find(x => x.messageId === w.messageId) ?? chosenMessage(state.detail, active); if (m) void reply(w.mode, m); }} assist={caps?.assist ? askChat : undefined}
+        sent={sentFrom} retry={() => void composer.retry()} assist={caps?.assist ? askChat : undefined}
         suggest={writing.writing.source ? () => void suggestAgain() : undefined} openLink={openLink} /> : undefined}
       replyOpen={!replyClosing} onReplyGone={replyGone} replyAsked={again}
       resume={!frozen ? Object.entries(parked).filter(([id, h]) => h.threadId === threadId && id !== writing.writing?.composer.state.draft?.draftId)
@@ -685,7 +691,7 @@ export function MailView({ account }: { account: string | null }) {
         {/* A new message or a draft from Drafts is written over the list, which stays where it was underneath. */}
         {writingPage && <section className="jv-panel jv-mail-reader jv-mail-over" aria-label="New message">
           <div className="jv-panel__body jv-panel__body--flush jv-scroll"><MailCompose composer={composer!} state={writing.state} page touch={writing.touch} close={() => void leaveWriting()} sent={() => { writing.drop(); store.invalidate(); void store.load({ fresh: true }); }}
-            retry={() => void writing.begin({ mode: "compose", signature: signature() })} assist={caps?.assist ? askChat : undefined} openLink={openLink} /></div></section>}
+            retry={() => void composer!.retry()} assist={caps?.assist ? askChat : undefined} openLink={openLink} /></div></section>}
       </div>
     </div>;
   };

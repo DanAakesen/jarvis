@@ -250,7 +250,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
   });
   handle("voice-stop",voice.stop);
   ipcMain.on("owner:voice-frame",(event,frame)=>{if(owns(event))voice.send(frame);});
-  handle("voice-text",(clientMessageId,text,signal)=>voice.sendText(clientMessageId,text,signal?.microphoneSuspended===true?{microphoneSuspended:true}:undefined));
+  handle("voice-text",(clientMessageId,text,signal)=>voice.sendText(clientMessageId,text,signal));
   // Stops one lookup the running call announced, by the exact pair. It sends nothing else and nothing again; the transport throws when this connection did not advertise it.
   handle("voice-work-stop",(callId,responseId)=>voice.stopWork(callId,responseId));
   // One owner-scoped, read-only lookup of one typed Voice press by its own id, over the conversation that call confirmed (never the Chat that may have taken over). It sends no words and
