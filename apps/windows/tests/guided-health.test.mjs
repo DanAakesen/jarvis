@@ -22,7 +22,7 @@ function makeHarness(overrides = {}) {
   const today = overrides.today ?? "2026-04-15";
   const state = {
     tab: overrides.tab ?? "overview",
-    span: overrides.span ?? 30,
+    span: overrides.span ?? "month",
     muscle: overrides.muscle ?? "",
     sessionFilter: overrides.sessionFilter ?? "all",
   };
@@ -43,6 +43,7 @@ function makeHarness(overrides = {}) {
     today,
     tab: state.tab,
     span: state.span,
+    day: overrides.day,
     muscle: state.muscle,
     sessionFilter: state.sessionFilter,
     busy: Boolean(overrides.busy),
@@ -80,9 +81,9 @@ describe("calendar last_month and window bounds", () => {
     });
   });
 
-  it("slices bounded last_month strictly between first and end, distinct from rolling 30 days", () => {
+  it("slices bounded last_month strictly between first and end, distinct from this month", () => {
     const lastMonth = windowBounds("2026-04-15", "last_month");
-    const rolling30 = windowBounds("2026-04-15", 30);
+    const month = windowBounds("2026-04-15", "month");
 
     assert.equal(lastMonth.from, "2026-03-01");
     assert.equal(lastMonth.to, "2026-03-31");
@@ -92,10 +93,9 @@ describe("calendar last_month and window bounds", () => {
     assert.deepEqual(lastMonth.year.slice(lastMonth.first, lastMonth.end), lastMonth.days);
     assert.ok(!lastMonth.days.includes("2026-04-01"));
 
-    assert.equal(rolling30.from, "2026-03-17");
-    assert.equal(rolling30.to, "2026-04-15");
-    assert.equal(rolling30.days.length, 30);
-    assert.equal(rolling30.bounded, false);
+    assert.equal(month.from, "2026-04-01");
+    assert.equal(month.to, "2026-04-15");
+    assert.equal(month.days.length, 15);
   });
 });
 
@@ -241,7 +241,7 @@ describe("resolveHealthGuide: training", () => {
 
   it("clears muscle and sessionFilter and highlights Sessions when no muscle is requested", () => {
     const h = makeHarness({
-      tab: "training", span: 30, muscle: "Chest", sessionFilter: "run",
+      tab: "training", span: "month", muscle: "Chest", sessionFilter: "run",
     });
 
     assert.equal(h.run("training", { topic: "training", period: "last_month" }), null);
@@ -250,13 +250,13 @@ describe("resolveHealthGuide: training", () => {
   });
 
   it("rejects invalid period or muscle without mutating any native UI state", () => {
-    const h = makeHarness({ tab: "overview", span: 30, muscle: "Back", sessionFilter: "gym" });
+    const h = makeHarness({ tab: "overview", span: "month", muscle: "Back", sessionFilter: "gym" });
 
     assert.throws(() => h.run("training", { topic: "training", period: "today" }), { message: GUIDE_ERRORS.INVALID_PERIOD });
     assert.throws(() => h.run("training", { topic: "training", period: "tomorrow" }), { message: GUIDE_ERRORS.INVALID_PERIOD });
     assert.throws(() => h.run("training", { topic: "training", period: "last_month", muscle: "pecs" }), { message: GUIDE_ERRORS.INVALID_MUSCLE });
     assert.equal(h.calls.length, 0);
-    assert.deepEqual(h.state, { tab: "overview", span: 30, muscle: "Back", sessionFilter: "gym" });
+    assert.deepEqual(h.state, { tab: "overview", span: "month", muscle: "Back", sessionFilter: "gym" });
   });
 });
 
@@ -305,15 +305,25 @@ describe("resolveHealthGuide: sleep", () => {
 });
 
 describe("resolveHealthGuide: steps fallback", () => {
+  it("replaces a historical day for today and uses calendar spans after returning", () => {
+    const h = makeHarness({ tab: "steps", span: "day", day: "2026-04-14" });
+    assert.equal(h.run("steps", { period: "today" }), null);
+    assert.deepEqual(h.calls, [["span", "day"]]);
+    for (const period of ["week", "month"]) {
+      assert.equal(h.run("steps", { period }), null);
+      assert.equal(h.state.span, period);
+    }
+  });
+
   it("requires actual synced steps for today on the default/today period (never substitutes yesterday)", () => {
     const yesterdayOnly = [{ metric_date: "2026-04-14", value: 9200 }];
-    assert.deepEqual(stepsValueForPeriod(yesterdayOnly, "2026-04-15", "today", 7), { hasData: false, todaySteps: null });
+    assert.deepEqual(stepsValueForPeriod(yesterdayOnly, "2026-04-15", "today", "day"), { hasData: false, todaySteps: null });
 
     const hMissingToday = makeHarness({
       steps: { loading: false, data: { items: yesterdayOnly, partial: false, from: "2025-04-16", to: "2026-04-15" } },
     });
     assert.equal(hMissingToday.run("steps", { topic: "steps", period: "today" }), null);
-    assert.deepEqual(hMissingToday.state, { tab: "steps", span: 7, muscle: "", sessionFilter: "all" });
+    assert.deepEqual(hMissingToday.state, { tab: "steps", span: "day", muscle: "", sessionFilter: "all" });
     assert.throws(() => hMissingToday.run("steps", { topic: "steps", period: "today" }), { message: GUIDE_ERRORS.NO_STEPS_TODAY });
 
     hMissingToday.reads.steps = {
@@ -366,7 +376,7 @@ describe("resolveHealthGuide: busy, hidden panel, and load error guards", () => 
 
   it("throws LOAD_FAILED when the required health read fails", () => {
     const h = makeHarness({
-      tab: "steps", span: 7,
+      tab: "steps", span: "day",
       steps: { loading: false, error: "Network error" },
     });
     assert.throws(() => h.run("steps", { topic: "steps", period: "today" }), { message: GUIDE_ERRORS.LOAD_FAILED });

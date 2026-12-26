@@ -212,27 +212,27 @@ struct JarvisHealthNutritionTab: View {
     /// The period's logged days. A day without a meal is not logged, never zero.
     private var report: some View {
         let palette = design.palette
-        let figures = derived.nutrition(span)
+        let window = derived.window(span)
         return JarvisPanel(title: "Nutrition", accessory: {
             Text(span.periodTitle).jarvisType(.caption).foregroundStyle(palette.inkMuted)
         }) {
-            if snapshot.data.nutritionDays.items.isEmpty || figures == nil {
+            if snapshot.data.nutritionDays.items.isEmpty || window == nil {
                 JarvisHealthReadStatus(
                     read: snapshot.data.nutritionDays, emptyText: "No meals logged yet.",
                     language: snapshot.language, retry: actions.retry
                 )
-            } else if let figures {
-                reportContent(figures)
+            } else if let window {
+                reportContent(window)
             }
         }
         .accessibilityIdentifier("health.nutrition.report")
     }
 
-    @ViewBuilder private func reportContent(_ figures: JarvisHealthNutritionPeriod) -> some View {
+    @ViewBuilder private func reportContent(_ window: JarvisHealthWindow) -> some View {
         let palette = design.palette
-        let logged = figures.window.days.filter(derived.loggedDays.contains)
+        let logged = window.days.filter(derived.loggedDays.contains)
         let totalKcal = logged.compactMap { derived.kcal[$0] }
-        let loggedText = "\(figures.loggedCount) of \(figures.countableDays) days logged"
+        let loggedText = "\(logged.count) of \(window.dayCount) days logged"
         HStack(alignment: .top, spacing: theme.spacing.medium) {
             ForEach(Metric.allCases, id: \.self) { option in
                 VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
@@ -271,7 +271,7 @@ struct JarvisHealthNutritionTab: View {
             JarvisKeyValueRow(label: selected.days.count == 1 ? format.day(selected.id) : "Week of \(format.day(selected.id))",
                               value: barText(selected))
         }
-        JarvisKeyValueRow(label: "Budget on logged days", value: budgetText(figures.window), showsTopDivider: true)
+        JarvisKeyValueRow(label: "Budget on logged days", value: budgetText(window), showsTopDivider: true)
         JarvisHealthNote(text: "Days without a meal are excluded. Workout calories are part of active calories.")
     }
 
@@ -283,10 +283,11 @@ struct JarvisHealthNutritionTab: View {
         return (bar.days.count == 1 ? "" : "Average ") + parts.joined(separator: " · ")
     }
 
-    /// The server serves budgets for the last 30 days, so a longer period shows no figure.
+    /// Do not present a partial month of budgets as the year's total.
     private func budgetText(_ window: JarvisHealthWindow) -> String {
-        guard span.grain == .day,
-              let budget = snapshot.data.monthProgress?.loggedBudget(from: window.start, to: snapshot.today) else { return "—" }
+        let report = span == .week ? snapshot.data.progress : snapshot.data.monthProgress
+        guard let report, report.days.contains(where: { $0.date == window.start }),
+              let budget = report.loggedBudget(from: window.start, to: snapshot.today) else { return "—" }
         return "\(format.number(budget.budgetKcal)) kcal across \(budget.days) \(budget.days == 1 ? "day" : "days")"
     }
 

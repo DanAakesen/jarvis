@@ -6,11 +6,11 @@ import SwiftUI
 /// real record, and real builds contain none of it. Launch arguments:
 /// - `--health-preview` opens it instead of the app.
 /// - `--health-tab=overview|training|nutrition` (default `overview`).
-/// - `--health-span=week|month|threeMonths|year` (default `month`).
+/// - `--health-span=day|week|month|year` (default `month`).
 /// - `--health-state=loaded|empty|loading|offline|stale|sync` (default `loaded`); `sync` also opens the sync panel.
 struct JarvisHealthCardPreviewScreen: View {
     private let tab: JarvisHealthTab
-    private let span: JarvisHealthSpan
+    @State private var span: JarvisHealthSpan
     private let state: String
     @Environment(\.jarvisTheme) private var theme
 
@@ -19,7 +19,7 @@ struct JarvisHealthCardPreviewScreen: View {
             arguments.first { $0.hasPrefix("--\(name)=") }.map { String($0.dropFirst(name.count + 3)) }
         }
         tab = JarvisHealthTab(rawValue: value("health-tab") ?? "") ?? .overview
-        span = JarvisHealthSpan(rawValue: value("health-span") ?? "") ?? .month
+        _span = State(initialValue: JarvisHealthSpan(rawValue: value("health-span") ?? "") ?? .month)
         state = value("health-state") ?? "loaded"
     }
 
@@ -28,7 +28,7 @@ struct JarvisHealthCardPreviewScreen: View {
             JarvisHealthPage(
                 snapshot: JarvisHealthFixture.snapshot(state: state),
                 actions: JarvisHealthActions(),
-                tab: tab, span: span, syncOpen: state == "sync"
+                tab: tab, span: $span, syncOpen: state == "sync"
             )
             // Where the bottom navigation would be.
             .safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: theme.spacing.xxxLarge) }

@@ -183,9 +183,8 @@ public enum JarvisTrainingWeeks {
         return result
     }
 
-    /// The window's weeks of seven days, the last ending today, oldest first: the same weeks every Health tab
-    /// draws. `weekStart` is each week's first day and `isCurrent` marks the one holding today.
-    public static func rolling(
+    /// Each calendar week includes only days in the selected window, oldest first.
+    public static func weeks(
         entries: [JarvisTrainingEntry], window: JarvisHealthWindow, gymTarget: Double?, runTarget: Double?
     ) -> [JarvisTrainingWeek] {
         let hasTarget = (gymTarget ?? 0) > 0 || (runTarget ?? 0) > 0

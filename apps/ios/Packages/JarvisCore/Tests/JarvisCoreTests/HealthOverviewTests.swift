@@ -74,36 +74,47 @@ final class HealthOverviewTests: XCTestCase {
         XCTAssertEqual(week.pace, .behind(0.5))
     }
 
-    func testWindowIsWholeWeeksEndingTodayAndTodayNeverPullsAverageDown() throws {
-        // Friday 11 December 2026: the 4-week window starts on Saturday 14 November.
-        let window = try XCTUnwrap(JarvisHealthWindow(weeks: 4, today: "2026-12-11"))
-        XCTAssertEqual(window.start, "2026-11-14")
-        XCTAssertEqual(window.dayCount, 28)
-        let weeks = window.buckets(.week)
-        XCTAssertEqual(weeks.map(\.start), ["2026-11-14", "2026-11-21", "2026-11-28", "2026-12-05"])
-        XCTAssertTrue(weeks.allSatisfy { $0.dayCount == 7 }, "no partial week at either end")
-        XCTAssertEqual(weeks.map(window.isInProgress), [false, false, false, true])
-
-        // Today has only 500 steps so far: the average and the counted days leave it out until it has a full day.
-        let values = ["2026-12-09": 8_000.0, "2026-12-10": 6_000.0, "2026-12-11": 500.0, "2026-11-01": 9_000.0]
-        XCTAssertEqual(window.finishedAverage(values), 7_000)
-        XCTAssertEqual(window.finishedAverage(values, in: weeks[3]), 7_000)
-        XCTAssertNil(window.finishedAverage(values, in: weeks[0]), "a week without a reading is a gap, not zero")
-        XCTAssertEqual(window.recorded(values).count, 3, "a reading before the window is not counted")
-        XCTAssertEqual(window.countableDays(recorded: ["2026-12-10"]), 27)
-        XCTAssertEqual(window.countableDays(recorded: ["2026-12-11"]), 28, "today counts once it has a reading")
-        XCTAssertEqual(JarvisHealthBuckets.total(values, in: weeks[3]), 14_500)
+    func testCalendarWindowsIncludeTodayAndClipWeeksAtBothEnds() throws {
+        let today = "2026-12-11"
+        let windows = try JarvisHealthSpan.allCases.map { try XCTUnwrap(JarvisHealthWindow(span: $0, today: today)) }
+        XCTAssertEqual(windows.map(\.start), [today, "2026-12-07", "2026-12-01", "2026-01-01"])
+        let values = ["2026-12-09": 8_000.0, "2026-12-10": 6_000.0, today: 500.0, "2026-11-30": 9_000.0]
+        XCTAssertEqual(windows[0].recorded(values), [today: 500])
+        let weeks = windows[2].buckets(.week)
+        XCTAssertEqual(weeks.map(\.dayCount), [6, 5])
+        XCTAssertEqual(weeks.map(\.start), ["2026-12-01", "2026-12-07"])
+        XCTAssertEqual(weeks.map(windows[2].isInProgress), [false, true])
+        XCTAssertNil(JarvisHealthBuckets.average(values, in: weeks[0]))
+        XCTAssertEqual(JarvisHealthBuckets.total(values, in: weeks[1]), 14_500)
+        XCTAssertNil(JarvisHealthWindow(span: .month, today: "2026-02-29"))
     }
 
-    func testRollingTrainingWeeksMatchTheWindow() throws {
-        let window = try XCTUnwrap(JarvisHealthWindow(weeks: 2, today: "2026-12-11"))
-        let weeks = JarvisTrainingWeeks.rolling(entries: [
-            JarvisTrainingEntry(day: "2026-11-28", kind: .gym, minutes: 50),
+    func testHealthSelectionReopensAgainstTheCurrentCopenhagenDay() throws {
+        let saved = JarvisHealthSpan.year.rawValue
+        let span = try XCTUnwrap(JarvisHealthSpan(rawValue: saved))
+        let leap = try XCTUnwrap(JarvisHealthWindow(span: span, today: "2024-12-31"))
+        XCTAssertEqual(leap.dayCount, 366)
+        XCTAssertTrue(leap.contains("2024-02-29"))
+        XCTAssertEqual(leap.buckets(.week).map(\.dayCount).reduce(0, +), 366)
+        XCTAssertEqual(JarvisHealthWindow(span: span, today: "2025-01-01")?.days, ["2025-01-01"])
+        for stamp in ["2024-03-31T21:59:00Z", "2024-10-27T22:59:00Z"] {
+            let time = try XCTUnwrap(ISO8601DateFormatter().date(from: stamp))
+            let sunday = JarvisHealthPeriod.make(.today, now: time).endDate
+            let monday = JarvisHealthPeriod.make(.today, now: time.addingTimeInterval(60)).endDate
+            XCTAssertEqual(JarvisHealthWindow(span: .week, today: sunday)?.dayCount, 7)
+            XCTAssertEqual(JarvisHealthWindow(span: .week, today: monday)?.days, [monday])
+        }
+    }
+
+    func testCalendarTrainingWeeksMatchTheWindow() throws {
+        let window = try XCTUnwrap(JarvisHealthWindow(span: .month, today: "2026-12-11"))
+        let weeks = JarvisTrainingWeeks.weeks(entries: [
+            JarvisTrainingEntry(day: "2026-12-01", kind: .gym, minutes: 50),
             JarvisTrainingEntry(day: "2026-12-04", kind: .run, minutes: 30),
-            JarvisTrainingEntry(day: "2026-12-05", kind: .gym, minutes: 45),
+            JarvisTrainingEntry(day: "2026-12-07", kind: .gym, minutes: 45),
             JarvisTrainingEntry(day: "2026-11-27", kind: .gym, minutes: 60),
         ], window: window, gymTarget: 1, runTarget: 1)
-        XCTAssertEqual(weeks.map(\.weekStart), ["2026-11-28", "2026-12-05"])
+        XCTAssertEqual(weeks.map(\.weekStart), ["2026-12-01", "2026-12-07"])
         XCTAssertEqual(weeks.map(\.gym), [1, 1])
         XCTAssertEqual(weeks.map(\.runs), [1, 0])
         XCTAssertEqual(weeks.map(\.isOnTarget), [true, false])
@@ -169,6 +180,8 @@ final class HealthOverviewTests: XCTestCase {
                                               older: JarvisHealthRead(error: JarvisClientError.timedOut, previous: nil))
         XCTAssertEqual(partial.items, [recentRow])
         XCTAssertEqual(partial.state, .available)
+        XCTAssertTrue(partial.isShortHistory)
+        XCTAssertTrue(JarvisHealthRead.joined(newest: JarvisHealthRead(items: [recentRow]), older: .loading).isShortHistory)
         XCTAssertEqual(partial.failure, .failed)
         XCTAssertFalse(partial.isStale)
     }
@@ -409,10 +422,10 @@ final class HealthOverviewTests: XCTestCase {
             leanMass: bodyRows([("2026-10-01", 60)], unit: "kg"),
             progress: [nil], today: "2026-12-20"
         )
-        func latest(_ weeks: Int) throws -> [JarvisHealthBodyReading] {
-            body.latest(in: try XCTUnwrap(JarvisHealthWindow(weeks: weeks, today: "2026-12-20")))
+        func latest(_ span: JarvisHealthSpan) throws -> [JarvisHealthBodyReading] {
+            body.latest(in: try XCTUnwrap(JarvisHealthWindow(span: span, today: "2026-12-20")))
         }
-        let month = try latest(4)
+        let month = try latest(.month)
         XCTAssertEqual(month.map(\.measure), [.fatMass, .leanMass, .weight, .bodyFat])
         XCTAssertEqual(month.map(\.day), ["2026-12-15", "2026-10-01", "2026-12-20", "2026-12-15"])
         XCTAssertEqual(month.map(\.value), [16.8, 60, 82, 20])
@@ -420,9 +433,9 @@ final class HealthOverviewTests: XCTestCase {
         XCTAssertEqual(month.map(\.change), [nil, nil, .init(value: -3, since: "2026-12-01"), nil],
                        "one reading in the period, or a newest one before it, is no trend")
 
-        XCTAssertEqual(try latest(1)[2].change, .init(value: -2, since: "2026-12-15"))
-        XCTAssertEqual(try latest(52)[2].change, .init(value: -8, since: "2026-09-01"))
-        XCTAssertEqual(try latest(52).map(\.value), month.map(\.value), "the period never changes the newest reading")
+        XCTAssertEqual(try latest(.week)[2].change, .init(value: -2, since: "2026-12-15"))
+        XCTAssertEqual(try latest(.year)[2].change, .init(value: -8, since: "2026-09-01"))
+        XCTAssertEqual(try latest(.year).map(\.value), month.map(\.value), "the period never changes the newest reading")
     }
 
     func testBodyLeavesOutRejectedReadingsAndDoesNotCompareUnits() throws {
@@ -437,7 +450,7 @@ final class HealthOverviewTests: XCTestCase {
             bodyFat: bodyRows([("2026-12-20", 25)], unit: "percent"),
             leanMass: [], progress: [nil, progress], today: "2026-12-20"
         )
-        let readings = body.latest(in: try XCTUnwrap(JarvisHealthWindow(weeks: 4, today: "2026-12-20")))
+        let readings = body.latest(in: try XCTUnwrap(JarvisHealthWindow(span: .month, today: "2026-12-20")))
         XCTAssertEqual(readings.map(\.measure), [.weight, .bodyFat], "no fat mass from another person's weight")
         XCTAssertEqual(readings.first?.day, "2026-12-19")
         XCTAssertEqual(readings.first?.value, 80)

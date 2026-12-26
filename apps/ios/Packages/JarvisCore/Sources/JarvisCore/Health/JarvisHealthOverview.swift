@@ -183,7 +183,7 @@ public struct JarvisSleepWeek: Equatable, Sendable {
     }
 }
 
-/// A slice of a period for a chart: one day or seven days in a row.
+/// A slice of a period for a chart: one day or a calendar week within the period.
 public struct JarvisHealthBucket: Equatable, Identifiable, Sendable {
     public let start: String
     public let end: String
@@ -215,41 +215,54 @@ public enum JarvisHealthBuckets {
     }
 }
 
-/// The span every Health tab shows: whole weeks ending today (the last 7 days, 4 weeks, 13 weeks or 52 weeks), so
-/// each tab's charts, counts and averages cover the same days. Today is still running: averages and "at target"
-/// counts use the finished days only, and a day counts toward "N of M days" once it has a reading.
+/// One selection shared by the Health tabs. Dates are Copenhagen calendar keys from the daily reader.
+public enum JarvisHealthSpan: String, CaseIterable, Identifiable, Sendable {
+    case day, week, month, year
+
+    public var id: String { rawValue }
+    public var grain: JarvisHealthBuckets.Grain { self == .year ? .week : .day }
+}
+
 public struct JarvisHealthWindow: Equatable, Sendable {
     public let start: String
-    /// Today, the last day of the window.
     public let today: String
-    /// Every day of the window, oldest first.
     public let days: [String]
-    public let weekCount: Int
 
-    /// nil for a span that is not whole weeks or a day that is not `yyyy-MM-dd`.
-    public init?(weeks: Int, today: String) {
-        guard weeks > 0, let first = JarvisHealthDays.adding(-(weeks * 7 - 1), to: today),
-              let days = JarvisHealthDays.range(from: first, to: today), days.count == weeks * 7 else { return nil }
+    public init?(span: JarvisHealthSpan, today: String) {
+        guard let date = JarvisHealthDays.date(today), JarvisHealthDays.string(date) == today else { return nil }
+        let first: String
+        switch span {
+        case .day: first = today
+        case .week: first = JarvisHealthDays.weekStart(of: today) ?? today
+        case .month: first = today.prefix(8) + "01"
+        case .year: first = today.prefix(4) + "-01-01"
+        }
+        guard let days = JarvisHealthDays.range(from: first, to: today) else { return nil }
         start = first
         self.today = today
         self.days = days
-        weekCount = weeks
     }
 
     public var dayCount: Int { days.count }
 
-    /// The days that are over: every day but today.
-    public var finishedDays: ArraySlice<String> { days.dropLast() }
-
     public func contains(_ day: String) -> Bool { day >= start && day <= today }
 
-    /// One bucket a day, or one a week: seven days in a row, the last ending today. Every bucket is whole.
+    /// Monday through Sunday, clipped at both ends of the selected calendar period.
     public func buckets(_ grain: JarvisHealthBuckets.Grain) -> [JarvisHealthBucket] {
         switch grain {
         case .day:
             return days.map { JarvisHealthBucket(start: $0, end: $0) }
         case .week:
-            return stride(from: 0, to: days.count, by: 7).map { JarvisHealthBucket(start: days[$0], end: days[$0 + 6]) }
+            var buckets: [JarvisHealthBucket] = []
+            var index = 0
+            var length = 7 - (JarvisHealthDays.weekday(start) ?? 0)
+            while index < days.count {
+                let end = min(index + length, days.count) - 1
+                buckets.append(JarvisHealthBucket(start: days[index], end: days[end]))
+                index = end + 1
+                length = 7
+            }
+            return buckets
         }
     }
 
@@ -259,22 +272,6 @@ public struct JarvisHealthWindow: Equatable, Sendable {
     /// The values recorded in the window.
     public func recorded(_ values: [String: Double]) -> [String: Double] {
         values.filter { contains($0.key) && $0.value.isFinite }
-    }
-
-    /// The mean of the finished days that have a value; nil when none has. Today never pulls it down.
-    public func finishedAverage(_ values: [String: Double]) -> Double? {
-        finishedAverage(values, in: JarvisHealthBucket(start: start, end: today))
-    }
-
-    /// The mean of the bucket's finished days that have a value; nil when none has.
-    public func finishedAverage(_ values: [String: Double], in bucket: JarvisHealthBucket) -> Double? {
-        let recorded = values.filter { bucket.contains($0.key) && contains($0.key) && $0.key < today && $0.value.isFinite }
-        return recorded.isEmpty ? nil : recorded.values.reduce(0, +) / Double(recorded.count)
-    }
-
-    /// The days that can be counted: the finished ones, and today once it has a value.
-    public func countableDays(recorded: Set<String>) -> Int {
-        finishedDays.count + (recorded.contains(today) ? 1 : 0)
     }
 }
 

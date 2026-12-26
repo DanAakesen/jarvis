@@ -30,7 +30,7 @@ struct JarvisHealthDashboardData {
     var nutritionTargets: JarvisNutritionTargets?
     var todayBudget: JarvisTodayNutritionBudget?
     var budgetFailure: JarvisHealthFailure?
-    /// This week (body composition, protein and goals), the last 30 days (budget on logged days) and the weekly lines.
+    /// This week (body composition, protein and goals), this month (budget on logged days) and the weekly lines.
     /// Optional extras: a failed read leaves its values empty rather than raising the page notice.
     var progress: JarvisHealthProgress?
     /// The last read of this week's progress failed, so `progress` may be older than the budget read.
@@ -75,7 +75,7 @@ struct JarvisHealthDashboardData {
 
     var isPartial: Bool {
         [workouts, steps, activeEnergy, exerciseTime, nutritionDays, sleep, metricCatalog, sync]
-            .contains { $0.hasMore } || bodyMetrics.contains { $0.read.hasMore }
+            .contains { $0.hasMore || $0.isShortHistory } || bodyMetrics.contains { $0.read.hasMore || $0.read.isShortHistory }
     }
 
     var latestUpdatedAt: String? {
@@ -151,6 +151,7 @@ struct JarvisHealthArea: View {
     @State private var healthSyncState: JarvisHealthSyncState?
     @State private var scaleRefreshFailed = false
     @State private var isRefreshingFromPull = false
+    @SceneStorage("health.span") private var span: JarvisHealthSpan = .month
     private let periodPreset: JarvisHealthPeriodPreset = .thirtyDays
     @State private var sleepTimeline = JarvisSleepTimeline(segments: [])
     @State private var goals = JarvisHealthGoals.load()
@@ -316,7 +317,10 @@ struct JarvisHealthArea: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active, observeRefreshEvents { refreshVersion += 1 }
+            if phase == .active, observeRefreshEvents {
+                now = Date()
+                refreshVersion += 1
+            }
         }
         .task {
             guard observeRefreshEvents else { return }
@@ -401,7 +405,7 @@ struct JarvisHealthArea: View {
     private var page: some View {
         JarvisHealthPage(snapshot: snapshot, actions: actions,
                          tab: quickAction == .scanMeal ? .nutrition : requestedTab ?? .overview,
-                         requestedTab: requestedTab)
+                         span: $span, requestedTab: requestedTab)
     }
 
     private var snapshot: JarvisHealthSnapshot {
@@ -604,11 +608,12 @@ struct JarvisHealthArea: View {
         if let savedRead { savedWorkouts = savedRead }
     }
 
-    /// The first day any session of the Training tab's longest period (52 calendar weeks) can have: 51 weeks before
-    /// the current one starts, and that is at most 363 days back, which one `days=365` read covers.
+    /// Include January 1 even on December 31 of a leap year. The saved log reports its own coverage cut.
     private var trainingWindowStart: Date {
         let calendar = JarvisHealthSyncWindow.calendar
-        return calendar.date(byAdding: .day, value: -363, to: calendar.startOfDay(for: now)) ?? now
+        let year = calendar.dateInterval(of: .year, for: now)?.start ?? now
+        let recent = calendar.date(byAdding: .day, value: -363, to: calendar.startOfDay(for: now)) ?? now
+        return min(year, recent)
     }
 
     /// The first day from which saved workouts (their muscle groups, edit and delete) are all here, or nil when the
@@ -931,8 +936,8 @@ struct JarvisHealthArea: View {
             .health, scope: "progress:week:\(day)", mode: mode
         ) { try await client.fetchHealthProgress(period: "week", validator: $0) }
         async let month: (value: JarvisHealthProgress?, failure: JarvisHealthFailure?) = resolved(
-            .health, scope: "progress:30d:\(day)", mode: mode
-        ) { try await client.fetchHealthProgress(period: "30d", validator: $0) }
+            .health, scope: "progress:month:\(day)", mode: mode
+        ) { try await client.fetchHealthProgress(period: "month", validator: $0) }
         async let weekly: (value: JarvisHealthWeeklyAssessment?, failure: JarvisHealthFailure?) = resolved(
             .health, scope: "progress:weekly:\(day)", mode: mode
         ) { try await client.fetchWeeklyAssessment(validator: $0) }
@@ -1057,7 +1062,7 @@ struct JarvisHealthArea: View {
     }
 
     /// A year-long history in two steps, so the Overview is right before the year has arrived. When nothing is on
-    /// screen yet, the short range (what the Overview and the 13-week periods show) is read and shown first; the year
+    /// screen yet, the short range (what the Overview and shorter periods show) is read and shown first; the year
     /// follows and replaces it. Cached rows already on screen stay, dimmed, until their year read lands. A year read
     /// that fails never removes short rows read in this load: they stay, current, and the read counts as partial.
     @MainActor
@@ -1072,6 +1077,10 @@ struct JarvisHealthArea: View {
                 keyPath, source: source, queryPeriod: range, metric: metric, limit: limit,
                 client: client, mode: mode, period: selectedPeriod, loadID: loadID
             ) else { return false }
+            // A short answer can arrive before the full history, including on a cache hit.
+            if range == shortPeriod {
+                dashboard?[keyPath: keyPath].isShortHistory = true
+            }
             if isCatalog { await loadBodyMetrics(period: range, client: client, mode: mode, selectedPeriod: selectedPeriod, loadID: loadID) }
             return ownsDashboardLoad(loadID, period: selectedPeriod)
         }
@@ -1253,7 +1262,7 @@ struct JarvisHealthArea: View {
             for metric in metrics {
                 let name = metric.metricName
                 group.addTask { @MainActor [self] in
-                    let result = await read(
+                    var result = await read(
                         .metrics, period: period, metric: name, limit: 500,
                         capabilities: capabilities,
                         previous: dashboard?.bodyMetrics.first { $0.metricName == name }?.read,
@@ -1264,23 +1273,23 @@ struct JarvisHealthArea: View {
                     let shown = dashboard?.bodyMetrics[index].read
                     // A cache-only miss on the year must not hide the series' short rows.
                     if mode.cacheOnly, result.items.isEmpty, shown?.items.isEmpty == false { return }
+                    if period == shortPeriod { result.isShortHistory = true }
                     dashboard?.bodyMetrics[index] = JarvisHealthMetricSeries(metricName: name, title: metric.title, read: result)
                 }
             }
         }
     }
 
-    /// Every tab's period menu reaches back a year (365 days, today included; `/health/query` allows 366), so the
+    /// Every tab's period menu reaches back a year (366 days including leap day; `/health/query` allows 366), so the
     /// workouts, steps, sleep, nutrition and body reads cover that whatever the dashboard period.
     private var historyPeriod: JarvisHealthPeriod {
         let end = period.endDate
-        guard let start = JarvisHealthDays.adding(-364, to: end),
+        guard let start = JarvisHealthDays.adding(-365, to: end),
               let window = JarvisHealthPeriod(startDate: start, endDate: end) else { return period }
         return window
     }
 
-    /// The short range read first: 13 weeks ending today (91 days), which holds the Overview's week and its 12-week
-    /// body cards and every period but 52 weeks, so those are right before the year arrives.
+    /// First paint covers Day, Week and Month. Year also needs the older history.
     private var shortPeriod: JarvisHealthPeriod {
         let end = period.endDate
         guard let start = JarvisHealthDays.adding(-90, to: end),

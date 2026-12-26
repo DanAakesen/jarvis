@@ -1,7 +1,7 @@
 import {validGoalReport} from "../../shared/goal-reports.mjs";
 // Figures the Health page derives from synced and logged records. Nothing here invents a value:
 // a day without a reading stays null and is never counted as zero.
-import { dayKey, muscleDays, sessionsOf } from "../home/home-data.mjs";
+import { dayKey, muscleDays, sessionsOf, trainingDay } from "../home/home-data.mjs";
 
 /** Estimated one-repetition maximum from one set (Epley). @param {number} weight @param {number} reps */
 export const oneRepMax = (weight, reps) => weight * (1 + reps / 30);
@@ -196,7 +196,7 @@ export function liftsByExercise(lifts, today) {
   for (const lift of [...lifts].sort((a, b) => a.performedAt.localeCompare(b.performedAt))) {
     const key = lift.exerciseName.trim().toLowerCase(), list = groups.get(key) ?? [];
     const max = oneRepMax(lift.weightKg, lift.reps);
-    list.push({ ...lift, max, day: dayKey(new Date(lift.performedAt)), gain: list.length ? max - list.at(-1).max : null });
+    list.push({ ...lift, max, day: trainingDay(lift.performedAt), gain: list.length ? max - list.at(-1).max : null });
     groups.set(key, list);
   }
   const ago = days => { const d = new Date(today + "T12:00:00"); d.setDate(d.getDate() - days); return dayKey(d); };

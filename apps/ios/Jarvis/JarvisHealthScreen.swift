@@ -26,7 +26,7 @@ struct JarvisHealthPage: View {
     /// A tab another page asked for while this one was already on screen.
     let requestedTab: JarvisHealthTab?
     @State private var tab: JarvisHealthTab
-    @State private var span: JarvisHealthSpan
+    @Binding private var span: JarvisHealthSpan
     @State private var syncOpen: Bool
     /// Kept here so the filter, the open session and the visible counts survive a switch of tab.
     @State private var training = JarvisHealthTrainingState()
@@ -37,14 +37,14 @@ struct JarvisHealthPage: View {
 
     init(
         snapshot: JarvisHealthSnapshot, actions: JarvisHealthActions,
-        tab: JarvisHealthTab = .overview, span: JarvisHealthSpan = .month, syncOpen: Bool = false,
+        tab: JarvisHealthTab = .overview, span: Binding<JarvisHealthSpan>, syncOpen: Bool = false,
         requestedTab: JarvisHealthTab? = nil
     ) {
         self.snapshot = snapshot
         self.actions = actions
         self.requestedTab = requestedTab
         _tab = State(initialValue: tab)
-        _span = State(initialValue: span)
+        _span = span
         _syncOpen = State(initialValue: syncOpen)
     }
 
@@ -127,7 +127,7 @@ struct JarvisHealthPage: View {
             )
             JarvisFloatingBarSeparator()
             JarvisFloatingBarMenu(
-                title: span.shortTitle,
+                title: span.title,
                 systemImage: "calendar",
                 showsTitle: showsPeriodTitle,
                 isActive: span != .month,

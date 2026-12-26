@@ -33,54 +33,9 @@ enum JarvisHealthTab: String, CaseIterable, Identifiable {
     }
 }
 
-/// How far back Health looks: the one period menu in the floating bar, shared by all three tabs. Every period is
-/// whole weeks ending today, so no week is cut in half (`JarvisHealthWindow`). Overview's today, last night and weekly
-/// goals say so and do not follow it.
-enum JarvisHealthSpan: String, CaseIterable, Identifiable {
-    case week, month, threeMonths, year
-
-    var id: String { rawValue }
-
-    /// The menu's name for the period.
-    var title: String {
-        switch self {
-        case .week: "7 days"
-        case .month: "4 weeks"
-        case .threeMonths: "13 weeks"
-        case .year: "52 weeks"
-        }
-    }
-
-    /// The name in the floating bar.
-    var shortTitle: String {
-        switch self {
-        case .week: "7D"
-        case .month: "4W"
-        case .threeMonths: "13W"
-        case .year: "52W"
-        }
-    }
-
-    /// The period as a panel subtitle says it.
-    var periodTitle: String { "Last \(title)" }
-
-    /// Whole weeks back from today, today included.
-    var weeks: Int {
-        switch self {
-        case .week: 1
-        case .month: 4
-        case .threeMonths: 13
-        case .year: 52
-        }
-    }
-
-    /// The bars a period chart draws: one a day up to 4 weeks, one a week beyond.
-    var grain: JarvisHealthBuckets.Grain {
-        switch self {
-        case .week, .month: .day
-        case .threeMonths, .year: .week
-        }
-    }
+extension JarvisHealthSpan {
+    var title: String { rawValue.capitalized }
+    var periodTitle: String { self == .day ? "Today" : "This \(rawValue)" }
 }
 
 /// Number, hour and day text for the Health cards, formatted for the app language. The day formatter is built once

@@ -470,7 +470,7 @@ void app.whenReady().then(async()=>{
  await click("Usage");await click("Model");await delay(400);
  const savedTop=await run(()=>{const body=document.querySelector(".jv-usage-body");body.scrollTop=370;return body.scrollTop;});
  assert(savedTop>0);
- await click("Health");await click("Training");await click("90 days");await delay(260);
+ await click("Health");await click("Training");await click("Year");await delay(260);
  await click("Back");await delay(550);
  assert(await run(top=>{
    const selected=[...document.querySelectorAll(".jv-usage-page [aria-pressed=true]")].map(b=>b.textContent);
@@ -511,7 +511,7 @@ void app.whenReady().then(async()=>{
  const original=await draft();
  await click("Add to draft");await delay(120);
  const context=await draft();
- assert.match(context,/Health · Training · 90 days/);
+ assert.match(context,/Health · Training · Year/);
  await click("Close Chat beside page");await delay(180);
  assert(await run(()=>!!document.querySelector("[data-destination=health]")&&!document.querySelector(".jv-page-chat")));
  await click("Open Chat beside page");await click("Expand Chat");await delay(380);

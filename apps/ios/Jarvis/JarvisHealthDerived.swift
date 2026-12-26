@@ -31,7 +31,6 @@ final class JarvisHealthDerived {
     let runTarget: Double?
 
     private var windows: [JarvisHealthSpan: JarvisHealthWindow] = [:]
-    private var nutritionCache: [JarvisHealthSpan: JarvisHealthNutritionPeriod] = [:]
 
     init(_ snapshot: JarvisHealthSnapshot) {
         today = snapshot.today
@@ -64,7 +63,7 @@ final class JarvisHealthDerived {
     /// The days a period covers, the same for every tab.
     func window(_ span: JarvisHealthSpan) -> JarvisHealthWindow? {
         if let cached = windows[span] { return cached }
-        guard let window = JarvisHealthWindow(weeks: span.weeks, today: today) else { return nil }
+        guard let window = JarvisHealthWindow(span: span, today: today) else { return nil }
         windows[span] = window
         return window
     }
@@ -79,57 +78,6 @@ final class JarvisHealthDerived {
     func countedSessions(in span: JarvisHealthSpan) -> [JarvisHealthSession] {
         guard let window = window(span) else { return countedSessions }
         return countedSessions.filter { window.contains($0.day) }
-    }
-
-    func nutrition(_ span: JarvisHealthSpan) -> JarvisHealthNutritionPeriod? {
-        if let cached = nutritionCache[span] { return cached }
-        guard let window = window(span) else { return nil }
-        let value = JarvisHealthNutritionPeriod(logged: loggedDays, kcal: kcal, protein: protein, window: window)
-        nutritionCache[span] = value
-        return value
-    }
-}
-
-/// The Nutrition tab's figures for a period. A logged day is a day with a meal; an unlogged day is not logged, never
-/// zero. Averages per logged day leave out today, which is still running.
-struct JarvisHealthNutritionPeriod {
-    let window: JarvisHealthWindow
-    /// The squares, Monday to Sunday down and a calendar week across; nil outside the period or still to come.
-    let rows: [[String?]]
-    let loggedCount: Int
-    let countableDays: Int
-    let kcalPerLoggedDay: Double?
-    let proteinPerLoggedDay: Double?
-    let longestStretch: Int
-    let currentStretch: Int
-
-    init(logged: Set<String>, kcal: [String: Double], protein: [String: Double], window: JarvisHealthWindow) {
-        self.window = window
-        let inside = logged.filter(window.contains)
-        if window.weekCount == 1 {
-            rows = [window.days.map { Optional($0) }]
-        } else {
-            let first = JarvisHealthDays.weekStart(of: window.start) ?? window.start
-            let last = JarvisHealthDays.weekStart(of: window.today) ?? window.today
-            let columns = ((JarvisHealthDays.daysBetween(first, last) ?? 0) / 7) + 1
-            let grid = JarvisHealthDays.range(from: first, to: JarvisHealthDays.adding(columns * 7 - 1, to: first) ?? first) ?? []
-            rows = (0..<7).map { row -> [String?] in
-                (0..<columns).map { column -> String? in
-                    let index = column * 7 + row
-                    guard index < grid.count, window.contains(grid[index]) else { return nil }
-                    return grid[index]
-                }
-            }
-        }
-        loggedCount = inside.count
-        countableDays = window.countableDays(recorded: inside)
-        let loggedKcal = kcal.filter { inside.contains($0.key) }
-        let loggedProtein = protein.filter { inside.contains($0.key) }
-        kcalPerLoggedDay = window.finishedAverage(loggedKcal)
-        proteinPerLoggedDay = window.finishedAverage(loggedProtein)
-        let stretches = JarvisLoggedDays(logged: inside, today: window.today, windowDays: window.dayCount)
-        longestStretch = stretches.longestStretch
-        currentStretch = stretches.currentStretch
     }
 }
 

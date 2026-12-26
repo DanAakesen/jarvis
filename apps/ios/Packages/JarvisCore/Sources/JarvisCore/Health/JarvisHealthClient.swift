@@ -333,7 +333,7 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
         }
     }
 
-    /// `period` is `day`, `week` or `30d`, ending today in the server's zone.
+    /// `period` includes `day`, `week` and `month`, ending today in the server's zone.
     public func fetchHealthProgress(period: String, validator: String?) async throws -> JarvisFetchResult<JarvisHealthProgress> {
         try await client.conditionalGet(
             path: ["health", "progress"], queryItems: [URLQueryItem(name: "period", value: period)], validator: validator

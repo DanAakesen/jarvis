@@ -1,7 +1,7 @@
 import XCTest
 
 /// Opens the Health overview (#2447) on the synthetic Health fixture and attaches pictures, so a pull request's
-/// tap-test artifact shows the page: each part of the overview, Training and Nutrition on the 13 weeks period and the
+/// tap-test artifact shows the page: each part of the overview, Training and Nutrition on the Year period and the
 /// overview in the dark theme. It checks that the Health Briefing is drawn, that a card opens its tab, that the Period
 /// menu is in the bottom bar of all three tabs and keeps one selection across them, and that Overview, Training and
 /// Nutrition are the only tabs. Kept short: it shares the tap test's time limit. Synthetic fixture data only.
@@ -38,17 +38,17 @@ final class JarvisHealthOverviewUITests: XCTestCase {
         picture("health-training")
 
         period.tap()
-        let weeks = app.buttons["13 weeks"]
-        guard weeks.waitForExistence(timeout: 5) else { return XCTFail("The Period menu did not open") }
-        weeks.tap()
-        XCTAssertEqual(period.label, "Period: 13 weeks", "The Period menu did not change the period")
-        picture("health-training-13-weeks")
+        let year = app.buttons["Year"]
+        guard year.waitForExistence(timeout: 5) else { return XCTFail("The Period menu did not open") }
+        year.tap()
+        XCTAssertEqual(period.label, "Period: Year", "The Period menu did not change the period")
+        picture("health-training-year")
         element("health.tab.nutrition").tap()
-        XCTAssertEqual(period.label, "Period: 13 weeks", "Nutrition did not keep the period")
-        picture("health-nutrition-13-weeks")
+        XCTAssertEqual(period.label, "Period: Year", "Nutrition did not keep the period")
+        picture("health-nutrition-year")
         element("health.tab.overview").tap()
         XCTAssertTrue(element("health.overview.briefing").waitForExistence(timeout: 5), "Overview did not return")
-        XCTAssertEqual(period.label, "Period: 13 weeks", "Overview did not keep the period")
+        XCTAssertEqual(period.label, "Period: Year", "Overview did not keep the period")
 
         app.terminate()
         app.launchArguments = ["--screenshot-health-fixture", "--appearance-audit=dark-composer-radius"]

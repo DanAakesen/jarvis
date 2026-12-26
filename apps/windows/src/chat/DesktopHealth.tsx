@@ -25,14 +25,14 @@ import "../design/health.css";
 
 const tabs = [["overview", "Overview"], ["training", "Training"], ["steps", "Steps"], ["sleep", "Sleep"], ["nutrition", "Nutrition"], ["body", "Body"]] as const;
 type Tab = typeof tabs[number][0];
-const spans: [Span, string][] = [["day", "Day"], ["week", "Week"], ["month", "Month"], [7, "7 days"], [30, "30 days"], ["last_month", "Last month"], [90, "90 days"], [365, "Year"]];
-// A link from Home names a measure and a period, which covers the same calendar dates on both pages.
-const spanOf = { Day: "day", Week: "week", Month: "month", All: 365 } as const;
+const spans = [["day", "Day"], ["week", "Week"], ["month", "Month"], ["year", "Year"]] as const;
+// Home links override the remembered period once. Older All links open the longest available period.
+const spanOf = { Day: "day", Week: "week", Month: "month", Year: "year", All: "year" } as const;
 
 /** Steps through single days while Day is the period. */
 function DayStepper({ today, day, setDay }: { today: string; day: string; setDay: (next: string) => void }) {
-  const { from } = windowBounds(today, "day", day);
-  return <><Stepper what="day" label={dayText(from, true)} previous={from > addDays(today, -364) ? () => setDay(addDays(from, -1)) : undefined} next={from < today ? () => setDay(addDays(from, 1)) : undefined} />
+  const { from, year } = windowBounds(today, "day", day);
+  return <><Stepper what="day" label={dayText(from, true)} previous={from > year[0] ? () => setDay(addDays(from, -1)) : undefined} next={from < today ? () => setDay(addDays(from, 1)) : undefined} />
     {from !== today && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => setDay(today)}>Today</button>}</>;
 }
 
@@ -47,7 +47,7 @@ function Synced() {
   return <Fresh state={steps.error ? "stale" : undefined}>Apple Health · synced {day}{clock(at)}</Fresh>;
 }
 
-const topic = (tab: Tab, span: Span) => [tabs.find(([id]) => id === tab)![1], spans.find(([days]) => days === span)![1]].join(" · ");
+const topic = (tab: Tab, span: Span) => [tabs.find(([id]) => id === tab)![1], span === "last_month" ? "Last month" : spans.find(([days]) => days === span)![1]].join(" · ");
 
 function useSessionTopic(tab: "overview" | "training", sessions: ReturnType<typeof useTraining>["sessions"], id?: string, day?: string) {
   const { span } = useHealth();
@@ -86,10 +86,11 @@ function Overview({ today, training, onDay }: { today: string; training: () => v
 }
 function Training({ notes, open, edit, sessionFilter, onSessionFilter }: { notes: Note[]; open: (path: string, directory: string) => void; edit: (entry: Workout | Lift) => void; sessionFilter: "all" | "gym" | "run" | "other"; onSessionFilter: (next: "all" | "gym" | "run" | "other") => void }) {
   const [session, setSession] = usePageState<string | undefined>("trainingSession", undefined);
-  useSessionTopic("training", useTraining().activities, session);
+  const view = useWindow();
+  useSessionTopic("training", useTraining().activities.filter(s => s.day >= view.from && s.day <= view.to), session);
   return <>
     <TrainingTime /><WeeksTarget />
-    <SessionsTable selected={session} onSelect={setSession} edit={edit} filter={sessionFilter} onFilter={onSessionFilter} /><SessionPanel other={sessionFilter === "other"} w={5} id={session} onSelect={setSession} />
+    <SessionsTable selected={session} onSelect={setSession} edit={edit} filter={sessionFilter} onFilter={onSessionFilter} /><SessionPanel from={view.from} to={view.to} other={sessionFilter === "other"} w={5} id={session} onSelect={setSession} />
     <Runs /><Strength w={7} />
     <WorkoutTypes w={6} />
     <Records edit={edit} /><WorkoutLog edit={edit} w={notes.some(note => mobileLog.test(note.id)) ? 3 : 6} /><GymNotes notes={notes} open={open} />
@@ -102,10 +103,10 @@ function HealthGuidedViews({ root, tab, setTab, span, setSpan, sessionFilter, se
   root: RefObject<HTMLDivElement | null>; tab: Tab; setTab: (next: Tab) => void; span: Span; setSpan: (next: Span) => void;
   sessionFilter: "all" | "gym" | "run" | "other"; setSessionFilter: (next: "all" | "gym" | "run" | "other") => void; hiddenPanels: readonly string[]; busy: boolean;
 }) {
-  const { store, account, today } = useHealth();
+  const { store, account, today, day } = useHealth();
   const [muscle, setMuscle] = useMusclePick();
   const ctx = {
-    today, tab, span, muscle, sessionFilter, busy, hiddenPanels,
+    today, day, tab, span, muscle, sessionFilter, busy, hiddenPanels,
     muscleChoices: muscleGroups,
     setTab, setSpan,
     setMuscle: (next: string) => setMuscle(next, false),
@@ -133,6 +134,10 @@ export function DesktopHealth({ account, notes, open, initial }: { initial?: Hea
   const [selectedDay, selectDay] = usePageState("periodDay", "", !!initial);
   const day = selectedDay || today;
   const setDay = (next: string) => selectDay(next === today ? "" : next);
+  function chooseSpan(next: Span) {
+    if (next === "day") setDay(today);
+    setSpan(next);
+  }
   useEffect(() => {
     const resume = (event?: Event) => {
       if (document.hidden) return;
@@ -169,11 +174,11 @@ export function DesktopHealth({ account, notes, open, initial }: { initial?: Hea
   const log = (kind: Capture, primary?: boolean) => <button type="button" key={kind} className={"jv-btn" + (primary ? " jv-btn--primary" : "")} aria-pressed={capture === kind}
     onClick={() => { setReceipt(""); setEditing(null); setCapture(capture === kind ? null : kind); }}>{primary ? <Barbell size={15} aria-hidden="true" /> : <Plus size={14} aria-hidden="true" />}{kind === "workout" ? "Log muscles" : "Log " + kind}</button>;
   return <HealthContext.Provider value={scope}>
-    <HealthGuidedViews root={root} tab={tab} setTab={setTab} span={span} setSpan={setSpan} sessionFilter={sessionFilter} setSessionFilter={setSessionFilter} hiddenPanels={layout.scope.hidden} busy={layout.editing || !!capture || !!editing} />
+    <HealthGuidedViews root={root} tab={tab} setTab={setTab} span={span} setSpan={chooseSpan} sessionFilter={sessionFilter} setSessionFilter={setSessionFilter} hiddenPanels={layout.scope.hidden} busy={layout.editing || !!capture || !!editing} />
     <div ref={root} className="jv jv-page jv-health-page" onKeyDown={layout.onKeyDown}>
     <header className={"jv-pagehead" + (revalidating ? refreshLine : "")}><h1>Health</h1><Synced /><span className="jv-grow" />
       {span === "day" && <DayStepper today={today} day={day} setDay={setDay} />}
-      <div className="jv-seg" role="group" aria-label="Period" data-control="choice">{spans.map(([days, name]) => <button type="button" key={days} aria-pressed={span === days} onClick={() => setSpan(days)}>{name}</button>)}</div>
+      <div className="jv-seg" role="group" aria-label="Period" data-control="choice">{spans.map(([days, name]) => <button type="button" key={days} aria-pressed={span === days} onClick={() => chooseSpan(days)}>{name}</button>)}</div>
       {!layout.editing && <button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Refresh health data" title="Refresh" onClick={() => { store.refresh(); refreshSleepGoal(); }}><ArrowClockwise size={15} aria-hidden="true" /></button>}
       <LayoutTools layout={layout} beforeEdit={() => { setCapture(null); setEditing(null); }} />
       {!layout.editing && <div className="jv-row" role="group" aria-label="Log health entry">{log("meal")}{log("lift")}{log("workout", true)}</div>}

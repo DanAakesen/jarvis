@@ -478,7 +478,7 @@ struct JarvisHealthOverviewTab: View {
                      deep: stored?.deep)
     }
 
-    /// One bar a night up to 4 weeks, one bar a week (the average of its recorded nights) beyond.
+    /// One bar per night, or the average of each calendar week’s recorded nights for Year.
     private var sleepCard: some View {
         let window = derived.window(span)
         let nights = (window?.days ?? []).compactMap { night(on: $0) }
