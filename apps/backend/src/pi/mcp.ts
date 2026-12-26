@@ -1123,6 +1123,7 @@ export function createPiMcpRoutes(options: {
                 action: effect === 'action',
                 area: tool.moduleId,
                 ...told,
+                ...(tool.partialReadout && told.answer !== undefined ? { partialReadout: true } : {}),
                 ...(readout?.link && told.answer !== undefined ? { link: readout.link } : {}),
                 ...(outcome === 'ok' && parsed.visual === true ? { visual: true } : {}),
                 ...(tool.presentationOnly ? { presentationOnly: true } : {}),
