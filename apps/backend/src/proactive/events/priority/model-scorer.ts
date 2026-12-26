@@ -46,15 +46,17 @@ export function scorerAnswerTokens(count: number): number {
   return count * PER_EVENT_OUTPUT_TOKENS + FRAMING_TOKENS;
 }
 
+export function scorerInputBound(count: number, contextBytes: number): number {
+  return Buffer.byteLength(SCORER_SYSTEM_PROMPT) + contextBytes + count * PER_EVENT_INPUT_BYTES + FRAMING_TOKENS;
+}
+
 export function scorerWorstCaseDkk(
   count: number,
   contextBytes: number,
   model: string = PRIORITY_SCORER_MODEL,
   outputTokens: number = scorerAnswerTokens(count),
 ): number {
-  const input = Buffer.byteLength(SCORER_SYSTEM_PROMPT) + contextBytes +
-    count * PER_EVENT_INPUT_BYTES + FRAMING_TOKENS;
-  return settlementCeiling(foundryReservationDkk(model, input, outputTokens));
+  return settlementCeiling(foundryReservationDkk(model, scorerInputBound(count, contextBytes), outputTokens));
 }
 
 function object(value: unknown): Record<string, unknown> {

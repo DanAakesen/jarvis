@@ -752,6 +752,39 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     }
   });
 
+  it.each(['500', 'socket', 'missing', '429'] as const)('exports measured cache usage separately from a later %s response', async mode => {
+    const t = await dormantPath([
+      scored,
+      () => answered([call('find_tools', { query: 'probe' })], { usage: {
+        input_tokens: 8000, output_tokens: 100, input_tokens_details: { cached_tokens: 6500, cache_write_tokens: 500 },
+      } }),
+      body => {
+        if (mode === 'socket') throw new Error('connection lost');
+        if (mode === 'missing') return answered([say(quietText(JSON.stringify(body.input)))], { usage: undefined });
+        return new Response(null, { status: Number(mode) });
+      },
+    ]);
+    const ledger = vi.spyOn(t.proactive.spend, 'record');
+    const gateway = vi.spyOn(t.gateway, 'runBrain');
+    const tick = await (await t.start()).tick(signal());
+    const turn = ledger.mock.calls.at(-1)![0];
+    expect(await gateway.mock.results[0]!.value).toMatchObject({ estimated: mode !== '429' });
+    expect(t.usage[0]).toMatchObject({
+      eventId: `pi:brain:${tick.runId}`, inputTokens: 8000, outputTokens: 100, cache: { cachedTokens: 6500, cacheWriteTokens: 500 },
+    });
+    expect(t.usage[0]).not.toHaveProperty('pricingUnverified');
+    if (mode === '429') {
+      expect(t.usage).toHaveLength(1);
+      expect(turn.capAccountedDkk).toBe(0.016455);
+    } else {
+      expect(t.usage).toHaveLength(2);
+      expect(t.usage[1]).toMatchObject({ eventId: `pi:brain:${tick.runId}:estimated`, inputTokens: 18000, pricingUnverified: true });
+      expect(t.usage[1]).not.toHaveProperty('cache');
+      expect(turn.estimatedInput).toBe(true);
+      expect(turn.capAccountedDkk).toBeCloseTo(0.016455 + 0.1206 + Number(t.usage[1]!.outputTokens) * 0.0000335, 6);
+    }
+  });
+
   it('carries unpriced middle requests through later admission without forfeiting earlier cache hits', async () => {
     const t = await dormantPath([
       scored,

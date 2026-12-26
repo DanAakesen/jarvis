@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { canRunWithinBudget, estimateUsageCost, releaseUnusedSpend } from '../../budget.js';
+import { canRunWithinBudget, judgmentSpend, releaseUnusedSpend } from '../../budget.js';
 import { monthKey } from '../../time.js';
 import type { BrainRoute } from '../../../pi/brain/route.js';
 import type { ProactiveSpendStore } from '../../store.js';
@@ -219,7 +219,9 @@ export function createPriorityService(options: PriorityServiceOptions) {
     const month = monthKey(now);
     let spent: number;
     try { spent = await spend.monthTotal(month); } catch { return fallbackAll('scorer_unavailable'); }
-    const amount = active.worstCaseDkk(batch.length, context);
+    const request = { context, inputs: batch.map(({ input }) => input) };
+    const prepared = active.prepare?.(request);
+    const amount = prepared?.amount ?? active.worstCaseDkk(batch.length, context);
     if (!canRunWithinBudget(budgetDkk, spent, amount)) return fallbackAll('budget_cap');
     const runId = newRunId();
     if (spend.reserveSpend) {
@@ -240,21 +242,19 @@ export function createPriorityService(options: PriorityServiceOptions) {
     }
     let answer: ScorerAnswer;
     try {
-      answer = await active.score(
-        { context, inputs: batch.map(({ input }) => input) },
-        AbortSignal.any([signal, timeout]),
-      );
+      const deadline = AbortSignal.any([signal, timeout]);
+      answer = await (prepared ? prepared.score(deadline) : active.score(request, deadline));
     } catch {
       // An implementation throwing without dispatch evidence cannot prove a free call.
       answer = { scores: [], failure: 'unavailable', usageUnknown: true };
     }
     if (answer.usage) {
-      const { estimatedDkk } = estimateUsageCost(answer.usage);
       unflushed.push({
         runId, month, inputTokens: answer.usage.inputTokens, outputTokens: answer.usage.outputTokens,
         ...(answer.usage.cache ? { cache: answer.usage.cache } : {}),
         ...(answer.usage.estimatedInput ? { estimatedInput: true } : {}),
-        estimatedDkk, createdAt: now, kind: 'scoring',
+        ...judgmentSpend(answer.usage),
+        createdAt: now, kind: 'scoring',
       });
       // The answer was paid for, so it is used; the next batch waits until the spend is stored.
       if (!(await flushSpend())) log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' });

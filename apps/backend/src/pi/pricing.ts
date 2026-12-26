@@ -73,13 +73,7 @@ export function conservativeUnverifiedPiCapDkk(
   return Number((highest.inputDkk + highest.outputDkk).toFixed(6));
 }
 
-/** Only the upcoming direct request can still land on another model or lose cache details. */
-export function directRequestBoundDkk(model: string, bound: Pick<PiUsage, 'inputTokens' | 'outputTokens'>) {
-  return Math.max(
-    foundryReservationDkk(model, bound.inputTokens, bound.outputTokens),
-    conservativeUnverifiedPiCapDkk(bound),
-  );
-}
+export { directRequestBoundDkk } from '../core/usage-pricing.js';
 
 export function verifiedPiWakePreflightDkk(model: string | null | undefined = PI_MODEL): number | null {
   if (!model || !hasVerifiedPiPricing(model)) return null;

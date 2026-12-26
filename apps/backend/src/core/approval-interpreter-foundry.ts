@@ -205,7 +205,7 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
     // Reserve at the actual transport boundary, including every call within a review.
     const eventId = randomUUID();
     const hold = admit && await admit(eventId,
-      settlementCeiling(jsonReservationDkk(selected.pricingModel ?? selected.model, body, selected.maxCompletionTokens)));
+      settlementCeiling(jsonReservationDkk(selected.pricingModel ?? selected.model, body, selected.maxCompletionTokens, !!selected.servedBy)));
     if (admit && !hold) return undefined;
     if (signal.aborted) {
       await hold?.release();

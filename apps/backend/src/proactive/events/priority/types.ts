@@ -105,11 +105,17 @@ export interface ScorerAnswer {
   readonly failure?: 'unavailable' | 'invalid' | undefined;
 }
 
-/** The model call behind an interface. Tests use a fake; production uses the Foundry implementation. */
+export interface ScoringRequest {
+  readonly context: string;
+  readonly inputs: readonly ScoreInput[];
+}
+
 export interface PriorityScorer {
+  /** Dynamic deployments bind the priced request before the asynchronous reservation. */
+  prepare?(request: ScoringRequest): { amount: number; score(signal: AbortSignal): Promise<ScorerAnswer> };
   /** Upper bound of one batch call in DKK, checked against the monthly cap before the call is made. */
   worstCaseDkk(count: number, context: string): number;
-  score(request: { readonly context: string; readonly inputs: readonly ScoreInput[] }, signal: AbortSignal): Promise<ScorerAnswer>;
+  score(request: ScoringRequest, signal: AbortSignal): Promise<ScorerAnswer>;
 }
 
 /** What a settled event was closed with. These outcomes are shown to people; the link to a summary is the `collapsedInto` column. */

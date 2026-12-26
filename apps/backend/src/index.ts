@@ -87,9 +87,10 @@ import { createChatAcceptanceProbes } from './core/chat-canary.js';
 import { FOUNDRY_SCOPE, FoundryClient } from './foundry/client.js';
 import { createApprovalInterpreter } from './core/approval-interpreter.js';
 import {
-  chooseApprovalModel, createFoundryApprovalModel, createFoundryJsonCompletion,
+  chooseApprovalModel, createFoundryApprovalModel, createFoundryJsonCompletion, foundryJsonRequestBody,
   type FoundryJsonCompletionFailure,
 } from './core/approval-interpreter-foundry.js';
+import { jsonReservationDkk, settlementCeiling } from './core/usage-pricing.js';
 import { createWatchTaskSubmissionStore } from './database/watch-task-submission-store.js';
 import { createDictateCaptureStore } from './database/dictate-capture-store.js';
 import { createJevPcActPlanner } from './pc/pc-act.js';
@@ -188,7 +189,7 @@ import { createInboxStatusRoute } from './inbox/status.js';
 import { createMissedCaptureAudit } from './inbox/audit.js';
 import { NUDGE_STYLE_KEY } from './inbox/ops.js';
 import { createInboxOpsStore } from './database/inbox-ops-store.js';
-import { estimateCost, estimateUsageCost, judgmentCache } from './proactive/budget.js';
+import { estimateCost, judgmentSpend, judgmentCache } from './proactive/budget.js';
 import { dayKey, monthKey } from './proactive/time.js';
 import { effectiveDailyOutreachLimit, proactiveSettingsRevision } from './proactive/preferences.js';
 import { createInboxCapture } from './inbox/capture.js';
@@ -2436,11 +2437,16 @@ try {
           generate: async (prompt, requestSignal) => {
             const selected = await piBrain.judgment(routineModel);
             if (!selected) throw new Error('The reflection model is unavailable');
-            // PI's own deployment reserves its verified price; the legacy route keeps the flat estimate.
+            const model = { ...selected, maxCompletionTokens: 3072 };
+            const request = { system: 'Return the requested reflection JSON. No tools are available.', user: prompt };
+            // Retain the reflection allowance and cover the exact direct request even on a model mismatch.
             const preflightDkk = selected.pricingModel === undefined
               ? PI_WAKE_PREFLIGHT_DKK : verifiedPiWakePreflightDkk(selected.pricingModel);
             if (preflightDkk === null) throw new Error('The reflection model is unavailable');
-            reservedDkk = preflightDkk;
+            reservedDkk = selected.servedBy ? Math.max(preflightDkk, settlementCeiling(jsonReservationDkk(
+              selected.pricingModel ?? selected.model, foundryJsonRequestBody(model, request, reflectionResponseSchema),
+              model.maxCompletionTokens, true,
+            ))) : preflightDkk;
             const reservation = await slots.reserve({
               runId, eventCount: 0, activationType: 'scheduled',
               // The same SQL-backed activation-window dedupe keeps this job once daily across restarts.
@@ -2462,12 +2468,12 @@ try {
                 if (!token) throw new Error('Reflection identity unavailable');
                 return token.token;
               },
-              selectModel: async () => ({ ...selected, maxCompletionTokens: 3072 }),
+              selectModel: async () => model,
               recordUsage,
               onFailure: onFoundryJsonFailure,
               fetcher: (input, init) => { attempted = true; return fetch(input, init); },
             });
-            const result = await complete({ system: 'Return the requested reflection JSON. No tools are available.', user: prompt }, requestSignal);
+            const result = await complete(request, requestSignal);
             if (!result) throw new Error('Reflection returned no usable proposal');
             return result;
           },
@@ -2488,15 +2494,17 @@ try {
         return 'failed';
       } finally {
         if (admitted) {
-          const estimatedDkk = attempted && !usage.length ? reservedDkk :
-            usage.reduce((sum, item) => sum + estimateUsageCost(item).estimatedDkk, 0);
+          const charges = usage.map(judgmentSpend);
+          const estimatedDkk = charges.reduce((sum, item) => sum + item.estimatedDkk, 0);
+          const capAccountedDkk = attempted && !usage.length ? reservedDkk :
+            charges.reduce((sum, item) => sum + item.capAccountedDkk, 0);
           await proactiveStore.spend.record({
             runId, wake, month: spendMonth, ...judgmentCache(usage),
             ...(usage.some(item => item.role === 'embeddings')
               ? { judgmentCache: judgmentCache(usage.filter(item => item.role !== 'embeddings')).cache } : {}),
             inputTokens: usage.reduce((sum, item) => sum + item.inputTokens, 0),
             outputTokens: usage.reduce((sum, item) => sum + item.outputTokens, 0),
-            estimatedDkk, createdAt: new Date(),
+            estimatedDkk, capAccountedDkk, createdAt: new Date(),
           }).then(() => slots.reconcile(runId)).catch(() => logger.warn({ reason: 'spend_record_failed' }, 'pi.reflection'));
         }
       }

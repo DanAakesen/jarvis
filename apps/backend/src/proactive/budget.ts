@@ -40,6 +40,12 @@ export function estimateUsageCost(usage: {
   return estimateCost(usage.pricingUnverified ? 'unknown' : usage.model, usage.inputTokens, usage.outputTokens, usage.cache);
 }
 
+/** A mismatched deployment consumes the cap without becoming a reported price. */
+export function judgmentSpend(usage: Parameters<typeof estimateUsageCost>[0]) {
+  const { estimatedDkk } = estimateUsageCost(usage);
+  return { estimatedDkk: usage.pricingUnverified ? 0 : estimatedDkk, capAccountedDkk: estimatedDkk };
+}
+
 // Per-call prices include known cache activity. Totals describe only counters present on every call.
 export function judgmentCache(usage: readonly { readonly cache?: InputCache }[]) {
   if (!usage.length || usage.some(item => !item.cache)) return {};

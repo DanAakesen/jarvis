@@ -621,7 +621,8 @@ describe('on the background route', () => {
 
     await screen(NOW, 100, 30, 'direct');
 
-    expect(await store.spend.monthTotalOfKind(monthKey(NOW), 'scoring'))
+    expect(await store.spend.monthTotal(monthKey(NOW), 'reported')).toBe(0);
+    expect(await store.spend.monthTotal(monthKey(NOW)))
       .toBeCloseTo(estimateCost('unknown', 500, 50).estimatedDkk, 8);
   });
 

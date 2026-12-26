@@ -456,6 +456,34 @@ describe('inbox nudge hook', () => {
       Math.ceil(((n + 256) * 839 + 32 * 3350) / 10000) / 10000));
   });
 
+  it.each([0.04, 0.20])('holds the mismatch exposure before direct Inbox dispatch with %s DKK left', async room => {
+    const { context } = proactive();
+    const store = createMemoryProactiveStore();
+    await store.settings.patch({ monthlyBudgetDkk: 100, sources: { ...(await store.settings.read()).sources, notes: true } });
+    const earlier = 100 - room;
+    await store.spend.record({ runId: 'earlier', month: '2026-11', createdAt: now, estimatedDkk: earlier, inputTokens: 1, outputTokens: 1 });
+    const fetcher = vi.fn(async () => Response.json({
+      model: 'gpt-6.1-terra', usage: { prompt_tokens: 100, completion_tokens: 1800 },
+      choices: [{ finish_reason: 'stop', message: { content: '{}' } }],
+    }));
+    const complete = createFoundryJsonCompletion({
+      scope: 'test', endpoint: 'https://fixture.invalid', getToken: async () => 'synthetic', fetcher,
+      selectModel: async () => ({
+        model: 'deployment', pricingModel: 'gpt-6-luna', reasoningEffort: 'low', maxCompletionTokens: 4096,
+        servedBy: served => served === 'gpt-6-luna',
+      }),
+      recordUsage: async () => {},
+    });
+    const run = async () => {
+      expect(await complete({ system: 's', user: 'u' }, signal)).toBeUndefined();
+      return { status: 'failed' };
+    };
+    await createInboxNudgeHook({ store, now: () => now, pass: () => ({ run }) as never })(context);
+    expect(fetcher).toHaveBeenCalledTimes(room < 0.1 ? 0 : 1);
+    expect(await store.spend.monthTotal('2026-11', 'reported')).toBe(earlier);
+    expect(await store.spend.monthTotal('2026-11')).toBeCloseTo(earlier + (room < 0.1 ? 0 : 0.06097), 6);
+  });
+
   it('forwards actual cache counters on the Inbox judgment', async () => {
     const { store, spend, context } = proactive();
     const usage: FoundryModelUsage[] = [];
@@ -476,8 +504,9 @@ describe('inbox nudge hook', () => {
       usage.push({ role: 'chat', model: 'gpt-6-luna', inputTokens: 12_000, outputTokens: 1_000, eventId: 'e2', pricingUnverified: true });
     });
     await createInboxNudgeHook({ pass: () => ({ run }) as never, store: store as never, takeUsage: () => usage.splice(0), now: () => now })(context);
-    expect((spend[0] as { estimatedDkk: number }).estimatedDkk)
-      .toBeCloseTo(estimateCost('unknown', 12_000, 1_000).estimatedDkk, 8);
+    expect(spend[0]).toMatchObject({
+      estimatedDkk: 0, capAccountedDkk: expect.closeTo(estimateCost('unknown', 12_000, 1_000).estimatedDkk, 8),
+    });
   });
 
   it('reuses one card across review days and keeps a dismissed nudge out of the push candidates', async () => {

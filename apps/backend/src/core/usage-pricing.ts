@@ -180,10 +180,19 @@ export function foundryReservationDkk(model: string, input: number, output: numb
   return roundCost((input * inputRate + output * outputRate) / 1_000_000);
 }
 
+/** A rejected reply can still be billed at the highest verified full rates. */
+export function directRequestBoundDkk(model: string, bound: { inputTokens: number; outputTokens: number }) {
+  const { inputTokens, outputTokens } = bound;
+  const fallback = highestFoundryTokenCosts(inputTokens, outputTokens);
+  return Math.max(foundryReservationDkk(model, inputTokens, outputTokens), roundCost(fallback.inputDkk + fallback.outputDkk));
+}
+
 /** Two text messages, framing and an optional response schema. Use the complete
  * UTF-8 envelope as a byte bound plus the scorer's framing allowance. */
-export function jsonReservationDkk(model: string, body: string, limit: number): number {
-  return foundryReservationDkk(model, Buffer.byteLength(body, 'utf8') + 256, limit);
+export function jsonReservationDkk(model: string, body: string, limit: number, coverMismatch = false): number {
+  const inputTokens = Buffer.byteLength(body, 'utf8') + 256;
+  return coverMismatch ? directRequestBoundDkk(model, { inputTokens, outputTokens: limit })
+    : foundryReservationDkk(model, inputTokens, limit);
 }
 
 /** SQL settlement and Home holds use decimal(9,4). Keep exact fits exact. */

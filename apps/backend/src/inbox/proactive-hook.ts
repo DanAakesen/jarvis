@@ -1,7 +1,7 @@
 import { jsonCallAdmission } from '../core/approval-interpreter-foundry.js';
 import type { FoundryModelUsage } from '../core/usage.js';
 import {
-  budgetState, effectiveProactiveBudget, estimateUsageCost, releaseUnusedSpend,
+  budgetState, effectiveProactiveBudget, judgmentSpend, releaseUnusedSpend,
 } from '../proactive/budget.js';
 import type { FindingsStoredContext, InboxReviewResult } from '../proactive/types.js';
 import type { ProactiveStore } from '../proactive/store.js';
@@ -130,14 +130,14 @@ export function createInboxNudgeHook(options: {
       const save = async (usage: FoundryModelUsage, createdAt: Date) => {
         if (calls.has(usage.eventId)) return;
         calls.add(usage.eventId);
-        const { estimatedDkk } = estimateUsageCost(usage);
-        spentToday += estimatedDkk;
-        dkk += estimatedDkk;
+        const charge = judgmentSpend(usage);
+        spentToday += charge.capAccountedDkk;
+        dkk += charge.capAccountedDkk;
         input += usage.inputTokens;
         output += usage.outputTokens;
         try {
           await spend.record({
-            runId: usage.eventId, month: monthKey(createdAt), kind: 'turn', createdAt, estimatedDkk,
+            runId: usage.eventId, month: monthKey(createdAt), kind: 'turn', createdAt, ...charge,
             inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, ...(usage.cache ? { cache: usage.cache } : {}),
           });
         } catch { log({ outcome: 'spend_not_recorded' }); }
