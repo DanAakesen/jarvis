@@ -9,6 +9,7 @@ import { movedPath } from "./note-menu.mjs";
 import { openMarkdown, editedMarkdown, createNotePath } from "../../shared/vault-note.mjs";
 import { fileLineOf, inTaskFolder, isRepeating, planTick, rebaseTick, sameTaskLine } from "./note-tasks.mjs";
 import { recordEdit, renameEdit } from "../control/workspace-control.mjs";
+import { isNoteDraftDirty } from "../control/note-commands.mjs";
 
 type NotePosition = { scroll: number; start: number; end: number; focused: boolean };
 export type Note = {
@@ -116,6 +117,8 @@ function sampleTasks(): Task[] {
 function useCollection<T extends { id: string; title: string }>(
   seed: T[] | (() => T[]),
   remote: boolean,
+  differs: (draft: T, anchor: T) => boolean = (draft, anchor) =>
+    Object.entries(draft).some(([key, value]) => Reflect.get(anchor, key) !== value),
 ) {
   const [items, setItems] = useState<T[]>(seed);
   // The opening snapshot keeps an active row in its original group while a field changes.
@@ -146,7 +149,7 @@ function useCollection<T extends { id: string; title: string }>(
     if(current.current!==next.id)return;
     if(remote){
       const changed=anchor
-        ? Object.entries(next).some(([key,value])=>Reflect.get(anchor,key)!==value)
+        ? differs(next, anchor)
         : next.title.trim() || ("body" in next && next.body);
       if(changed)edits.current.set(next.id,{anchor,draft:next,conflict:edits.current.get(next.id)?.conflict});
       else edits.current.delete(next.id);
@@ -160,7 +163,7 @@ function useCollection<T extends { id: string; title: string }>(
   }
   /** Moves an open record to a newer saved version without losing what the owner typed: the draft is kept on top of it. */
   function rebase(id: string, nextAnchor: T, nextDraft: T) {
-    const changed = Object.entries(nextDraft).some(([key, value]) => Reflect.get(nextAnchor, key) !== value);
+    const changed = differs(nextDraft, nextAnchor);
     if (changed) edits.current.set(id, { anchor: nextAnchor, draft: nextDraft, conflict: edits.current.get(id)?.conflict });
     else edits.current.delete(id);
     setItems((list) => list.map((item) => (item.id === id ? nextAnchor : item)));
@@ -221,7 +224,7 @@ type Pending<T>={anchor:T|null;draft:T;queued?:boolean;complete?:boolean;conflic
 export function useLibrary(account: string | null) {
   const api=window.jarvisWindow;
   const remote=Boolean(api);
-  const localNotes = useCollection<Note>(remote ? [] : sampleNotes,remote);
+  const localNotes = useCollection<Note>(remote ? [] : sampleNotes,remote,isNoteDraftDirty);
   const localTasks = useCollection<Task>(remote ? [] : sampleTasks,remote);
   // Guard only the first refresh. Reopening elsewhere can restore the exact old line and version.
   const confirmedTasks = useRef(new Map<string, { before: string; saved: Task }>());

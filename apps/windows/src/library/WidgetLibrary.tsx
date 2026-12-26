@@ -13,6 +13,7 @@ import { firstLine, folderName, parent } from "./NotesDesktop";
 import { dueText, groupNames, groupOf } from "./TasksDesktop";
 import { localDate, type Library, type Note, type Scope, type Task } from "./useLibrary";
 import { useNoteSearch } from "./useNoteSearch";
+import { isNoteDraftDirty } from "../control/note-commands.mjs";
 import "../design/library.css";
 
 // A long vault is drawn a page at a time, so the widget opens Notes quickly.
@@ -58,7 +59,7 @@ function WidgetNote({ library, note, existing }: { library: Library; note: Note;
     notes.change({ ...note, title: next, parts: { ...note.parts, head }, body });
   }
   const pinned = library.remote ? library.prefs.pinnedNotePaths.includes(note.id) : note.pinned;
-  const changed = existing && library.remote && (note.title !== anchor?.title || note.body !== anchor?.body || note.folder !== anchor?.folder);
+  const changed = existing && library.remote && isNoteDraftDirty(note, anchor);
   const unsaved = !existing || notes.edits.has(note.id);
 
   function submit() {

@@ -1,11 +1,8 @@
 // Reads a note body into the editor document. Each block keeps its exact source (src), the text between blocks (gap) and a
 // signature, so that anything the writer did not touch is written back byte for byte.
-import { unified } from "unified";
-import remarkParse from "remark-parse";
-import remarkGfm from "remark-gfm";
+import { parseSource } from "./markdown.mjs";
 import { schema, sigOf } from "./schema.mjs";
 
-const processor = unified().use(remarkParse).use(remarkGfm);
 // A list or quote can report trailing blank lines (and the marks in front of them) as its own; cut them back to the end of
 // the last child so that they are read as the gap to the next block.
 const containers = new Set(["list", "listItem", "blockquote"]);
@@ -14,7 +11,7 @@ function tighten(n) {
   n.children.forEach(tighten);
   if (containers.has(n.type) && n.children.length) n.position.end = n.children[n.children.length - 1].position.end;
 }
-export const parseMarkdown = text => { const tree = processor.parse(text); tighten(tree); return tree; };
+export const parseMarkdown = text => { const tree = parseSource(text); tighten(tree); return tree; };
 
 const N = schema.nodes, M = schema.marks;
 const blank = line => /^[ \t]*$/.test(line);

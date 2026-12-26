@@ -445,6 +445,38 @@ void app.whenReady().then(async()=>{
      check(ctx.host.querySelector('input[aria-label="Performed, time"]').value==="15:00"&&!ctx.l.notes.edits.has(PATH),"the reopened log has the new time and no unsaved changes");
      ctx.unmount();
    }
+   // Older gym logs can have the date only in front matter. Use the actual Save button on each surface.
+   for(const kind of ["page","widget"]){
+     const path="Personal/Health/Gym log/2026-03-15-1000-legs.md";
+     const file=["---","type: gym-log","session: legs","date: 2026-03-15","time: 10:00","---","# Gym log: Legs","",
+       "- Session: Legs","",flights,""].join("\n");
+     const ctx=await mount(kind,true,file,1,path);
+     const save=()=>ctx.host.querySelector('button[type="submit"]');
+     const hour=async value=>{
+       ctx.host.querySelector('button[aria-label="'+value+' hours"]').click();
+       await wait(()=>ctx.l.notes.draft.parts.head.includes("time: "+value+":00"),"the hour changes in front matter");
+     };
+     await hour("15");
+     check(!save().disabled&&draft(ctx)===ctx.l.notes.anchor.body,kind+" enables Save for a metadata-only edit");
+     await hour("10");
+     check(save().disabled&&!ctx.l.notes.edits.has(path)&&!ctx.host.textContent.includes("Unsaved changes"),kind+" clears the pending draft on revert");
+     await hour("15");
+     tick(ctx,"Book flights",false);
+     await wait(()=>ctx.v.completes.length===1&&draft(ctx).includes("[x] Book flights"),"the task was completed");
+     await settled(ctx);
+     check(!save().disabled&&ctx.l.notes.edits.has(path)&&draft(ctx)===ctx.l.notes.anchor.body,kind+" keeps Save enabled after the tick");
+     submit(ctx);
+     await wait(()=>ctx.v.saves.length===1&&ctx.l.notes.anchor?.id===path.replace("1000","1500"),"the renamed log reopens");
+     await settled(ctx);
+     check(ctx.v.file===file.replace("10:00","15:00").replace("[ ]","[x]")&&save().disabled&&!ctx.l.notes.edits.size,kind+" saves the property and task once and reopens cleanly");
+     await hour("16");
+     const competing=ctx.v.file.replace("15:00","17:00");
+     ctx.v.file=competing;ctx.v.rev++;
+     submit(ctx);
+     await wait(()=>ctx.l.noteConflict?.content===competing&&!ctx.l.saving,"the competing edit reaches the conflict view");
+     check(ctx.v.saves.length===1&&ctx.v.file===competing&&ctx.l.notes.draft.parts.head.includes("time: 16:00")&&ctx.l.notes.edits.has(PATH),kind+" preserves both conflicting times");
+     ctx.unmount();
+   }
    // Copy and paste go through the editor's own HTML and must write the same Markdown; a table from elsewhere stays one table.
    {
      say("--- copy and paste ---");
@@ -465,7 +497,7 @@ void app.whenReady().then(async()=>{
      const all=ctx=>{ctx.dom.focus();key(ctx,"a",{ctrlKey:true});};
      const source=["## Trip","",rent,"- [x] Book hotel","","One line","wrapped here","","<details><summary>More</summary>","Hidden","</details>","",
        "\x60\x60\x60js","let a = 1;","\x60\x60\x60","","3. third","4. fourth","","See https://example.com/a and [[Hotel]].","",
-       "Photo ![[trip.jpg|300]] and ![view](view.png)","","| Place | City |","| --- | --- |","| Louvre<br>wing | Paris |"].join("\n");
+       "Photo ![[trip.jpg|300]] and ![view](view.png) and ![dock](trip(1).jpg \"Harbour\")","","- [X] Done","","| Place | City |","| --- | --- |","| Louvre<br>wing | Paris |"].join("\n");
      let ctx=await editor(source);all(ctx);
      const copied=clip(ctx,"copy");ctx.unmount();
      ctx=await editor("");all(ctx);
@@ -478,6 +510,24 @@ void app.whenReady().then(async()=>{
      ctx.unmount();
      ctx=await editor(pasted);
      check(pasted==="visible words **more**"&&text(ctx)==="visible words more","external HTML keeps visible text and formatting on reopen: "+JSON.stringify(pasted));
+     ctx.unmount();
+     const images=["![visible](city.jpg) HIDDEN (extra)","![visible](city.jpg)![HIDDEN](extra)","![visible](city(a).jpg) HIDDEN (extra)","![visible](unclosed(a.jpg)","![visible][HIDDEN](extra)"];
+     const forged=images.map(raw=>'<span class="jv-inline-raw" data-kind="image" data-raw="'+raw+'" title="'+raw+'">visible</span>').join(" ");
+     ctx=await editor("");all(ctx);
+     clip(ctx,"paste",{"text/html":"<p>"+forged+"</p>"});
+     const visible=ctx.md();ctx.unmount();
+     ctx=await editor(visible);
+     check(visible===images.map(()=>"visible").join(" ")&&text(ctx)===visible,"matching attributes cannot hide extra Markdown inside a pasted image: "+JSON.stringify(visible));
+     ctx.unmount();
+     ctx=await editor("");all(ctx);
+     clip(ctx,"paste",{"text/html":'<ul><li data-task="x">Plain</li><li data-task="x"><input type="checkbox">Open</li><li data-task=" "><input type="checkbox" checked>Done</li><li><input type="checkbox" checked hidden>Hidden box</li></ul>'});
+     const tasks=ctx.md();ctx.unmount();
+     ctx=await editor(tasks);
+     check(tasks==="- Plain\n- [ ] Open\n- [x] Done\n- Hidden box"&&pm(ctx).querySelectorAll(".jv-note-task__box").length===2,"only visible checkboxes supply pasted task state: "+JSON.stringify(tasks));
+     ctx.unmount();
+     ctx=await editor("");all(ctx);
+     clip(ctx,"paste",{"text/html":'<p data-pm-slice=\'1 1 ["bullet_list",null,"list_item",{"task":"x"}]\'>Visible</p>'});
+     check(ctx.md()==="Visible"&&!pm(ctx).querySelector("li"),"clipboard context cannot turn plain text into a completed task");
      ctx.unmount();
      const end=(ctx,word)=>{
        const node=cellOf(ctx,word).firstChild;
