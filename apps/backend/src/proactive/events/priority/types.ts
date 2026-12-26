@@ -99,6 +99,8 @@ export interface ScorerAnswer {
   readonly scores: readonly { readonly ref: number; readonly score: number; readonly reasons: readonly PriorityReason[] }[];
   /** Set when the model was called, even if the answer was unusable, so the spend is still recorded. */
   readonly usage?: ScorerUsage | undefined;
+  /** A request may have incurred usage without reporting it. Preserve its hold. */
+  readonly usageUnknown?: boolean;
   /** Why no scores came back. A scorer that cannot answer reports this instead of throwing. */
   readonly failure?: 'unavailable' | 'invalid' | undefined;
 }

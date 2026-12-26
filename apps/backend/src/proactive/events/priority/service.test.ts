@@ -325,6 +325,49 @@ describe('the monthly cap', () => {
     expect((await explain()).get(mail)?.priority).toMatchObject({ method: 'fallback', reasons: ['budget_cap', 'owner_direct'] });
   });
 
+  it('reserves the scorer before inference and replaces the same hold once, outside turn accounting', async () => {
+    const { spend } = createMemoryProactiveStore();
+    const month = monthKey(NOW);
+    const scorer = createFakeScorer({ worstCaseDkk: 0.02 });
+    const answer = scorer.score.bind(scorer);
+    let held = 0;
+    let reported = 0;
+    scorer.score = async (...args) => {
+      held = await spend.monthTotal(month);
+      reported = await spend.monthTotal(month, 'reported');
+      return answer(...args);
+    };
+    const { queue, screen } = setup({ spend, scorer });
+    await arrive(queue, minutesBefore(10), 'mail', 'message.new', ownerMail);
+    await screen();
+    expect(held).toBe(0.02);
+    expect(reported).toBe(0);
+    expect(await spend.monthTotal(month)).toBe(await spend.monthTotalOfKind(month, 'scoring'));
+    expect(await spend.monthTotal(month)).toBeGreaterThan(0);
+    expect(await spend.monthTotalOfKind(month, 'turn')).toBe(0);
+  });
+
+  it('retains the cap hold without reporting a cost when a scorer cannot confirm usage', async () => {
+    const scorer = createFakeScorer({ worstCaseDkk: 0.02, answer: () => ({ scores: [], failure: 'invalid', usageUnknown: true }) });
+    const { queue, screen, store } = setup({ scorer });
+    await arrive(queue, minutesBefore(10), 'mail', 'message.new', ownerMail);
+    await screen();
+    expect(await store.spend.monthTotal(monthKey(NOW))).toBe(0.02);
+    expect(await store.spend.monthTotal(monthKey(NOW), 'reported')).toBe(0);
+  });
+
+  it('starts no scoring when the reservation cannot be confirmed', async () => {
+    const { spend } = createMemoryProactiveStore();
+    const scorer = createFakeScorer();
+    const reserve = spend.reserveSpend!;
+    spend.reserveSpend = async input => { await reserve(input); throw new Error('ack lost'); };
+    const { queue, screen } = setup({ spend, scorer });
+    await arrive(queue, minutesBefore(10), 'mail', 'message.new', ownerMail);
+    await screen();
+    expect(scorer.calls).toHaveLength(0);
+    expect(await spend.monthTotal(monthKey(NOW))).toBe(0);
+  });
+
   it('fails closed when a spend record cannot be stored: no further model call until it is, and nothing is lost', async () => {
     const store = createMemoryProactiveStore();
     let failing = true;

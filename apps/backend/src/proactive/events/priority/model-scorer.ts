@@ -101,6 +101,7 @@ export function createFoundryPriorityScorer(options: FoundryPriorityScorerOption
       signal.throwIfAborted();
       if (!endpoint) return { scores: [], failure: 'unavailable' };
       let usage: ScorerAnswer['usage'];
+      let dispatched = false;
       const work = async (): Promise<ScorerAnswer> => {
         const catalogue = await options.modelCatalogue.read();
         if (!catalogue.deployments.some((deployment) =>
@@ -121,12 +122,14 @@ export function createFoundryPriorityScorer(options: FoundryPriorityScorerOption
         const token = await options.getCredentialToken(FOUNDRY_SCOPE, signal);
         signal.throwIfAborted();
         if (typeof token !== 'string' || !token.trim() || /[\r\n]/u.test(token)) throw new Error('Token unavailable');
+        dispatched = true;
         const response = await fetcher(endpoint, {
           method: 'POST', redirect: 'error', signal,
           headers: { Authorization: 'Bearer '.concat(token), Accept: 'application/json', 'Content-Type': 'application/json' },
           body,
         });
         if (!response.ok || response.redirected) {
+          if (response.status < 500 && response.status !== 408) dispatched = false;
           void response.body?.cancel().catch(() => undefined);
           throw new Error('Model unavailable');
         }
@@ -149,7 +152,7 @@ export function createFoundryPriorityScorer(options: FoundryPriorityScorerOption
         signal.throwIfAborted();
         return {
           scores: [], failure: error instanceof InvalidModelOutput ? 'invalid' : 'unavailable',
-          ...(usage ? { usage } : {}),
+          ...(usage ? { usage } : dispatched ? { usageUnknown: true } : {}),
         };
       }
     },

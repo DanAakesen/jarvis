@@ -1,3 +1,4 @@
+import { standaloneSpend } from './pi-spend.js';
 import { fencePiCommit, fencedPiStatement } from './pi-worker.js';
 import { storedFeeds, updateFeeds } from '../proactive/source-priority.js';
 import { backgroundTurnAllowance } from '@jarvis/contracts';
@@ -252,7 +253,7 @@ export async function readDayTotals(request: sql.Request, owner: string, month: 
         SUM(CASE WHEN s.created_at < @dayStart THEN COALESCE(b.actual_dkk, s.cap_charge_dkk, s.estimated_dkk) END) AS before_day,
         SUM(CASE WHEN s.created_at >= @dayStart AND s.kind IN ('turn', 'scoring') THEN COALESCE(b.actual_dkk, s.cap_charge_dkk, s.estimated_dkk) END) AS day,
         SUM(CASE WHEN s.created_at >= @dayStart AND s.kind IN ('turn', 'scoring') THEN s.estimated_dkk END) AS reported
-      FROM dbo.proactive_spend s
+      FROM dbo.pi_budget_spend s WITH (HOLDLOCK)
       LEFT JOIN dbo.proactive_event_batches b ON b.owner_object_id = s.owner_object_id AND b.id = s.run_id
       WHERE s.owner_object_id = @owner AND s.month_key = @month;`);
   const day = Number(recordset[0]?.day ?? 0);
@@ -315,6 +316,7 @@ export function feedbackGuardSql(request: sql.Request, expected: FeedbackGuard):
 
 export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: string, announceChat?: () => void): ProactiveStore {
   const owner = ownerObjectId.toLowerCase();
+  const { reserveSpend, releaseSpend, recoverSpend, settle } = standaloneSpend(pool, owner);
   const defaults = defaultProactiveSettings();
   const preferenceListeners = new Set<() => void>();
   const readSettings = async (): Promise<ProactiveSettings> => {
@@ -1041,7 +1043,9 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
       },
     },
     spend: {
+      reserveSpend, releaseSpend, recoverSpend,
       async record(input) {
+        if ((input.kind === 'rehearsal' || input.kind === 'scoring') && await settle(input)) return;
         const transaction = new sql.Transaction(pool);
         try {
           await transaction.begin();
@@ -1050,6 +1054,8 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             .input('owner', sql.UniqueIdentifier, owner)
             .input('run', sql.UniqueIdentifier, input.runId)
             .input('month', sql.Char(7), input.month)
+            .input('judgmentCached', sql.Int, input.judgmentCache?.cachedTokens ?? null)
+            .input('judgmentWrites', sql.Int, input.judgmentCache?.cacheWriteTokens ?? null)
             .input('cached', sql.Int, input.cache?.cachedTokens ?? null)
             .input('cacheWrites', sql.Int, input.cache?.cacheWriteTokens ?? null)
             .input('estimatedInput', sql.Bit, input.estimatedInput ?? (input.cache ? false : null))
@@ -1085,9 +1091,9 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
               )
                 INSERT dbo.proactive_spend (
                   id, owner_object_id, run_id, month_key, input_tokens, output_tokens, estimated_dkk, created_at, kind,
-                  cached_tokens, cache_write_tokens, estimated_input, cap_charge_dkk
+                  cached_tokens, cache_write_tokens, estimated_input, cap_charge_dkk, judgment_cached_tokens, judgment_cache_write_tokens
                 ) VALUES (@id, @owner, @run, @month, @inputTokens, @outputTokens, @estimated, @createdAt, @kind,
-                  @cached, @cacheWrites, @estimatedInput, @capOverride);
+                  @cached, @cacheWrites, @estimatedInput, @capOverride, @judgmentCached, @judgmentWrites);
               SELECT id FROM dbo.proactive_event_batches WITH (UPDLOCK, HOLDLOCK)
                 WHERE owner_object_id = @owner AND id = @run;
 
@@ -1108,10 +1114,10 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           .input('owner', sql.UniqueIdentifier, owner)
           .input('month', sql.Char(7), month)
           .query<{ total: number | null }>(view === 'reported'
-            ? `SELECT SUM(estimated_dkk) AS total FROM dbo.proactive_spend
+            ? `SELECT SUM(estimated_dkk) AS total FROM dbo.pi_budget_spend WITH (HOLDLOCK)
                 WHERE owner_object_id = @owner AND month_key = @month
                   AND NOT (kind = 'home' AND input_tokens = 0 AND output_tokens = 0);`
-            : `SELECT SUM(COALESCE(b.actual_dkk, s.cap_charge_dkk, s.estimated_dkk)) AS total FROM dbo.proactive_spend s
+            : `SELECT SUM(COALESCE(b.actual_dkk, s.cap_charge_dkk, s.estimated_dkk)) AS total FROM dbo.pi_budget_spend s WITH (HOLDLOCK)
                 LEFT JOIN dbo.proactive_event_batches b ON b.owner_object_id = s.owner_object_id AND b.id = s.run_id
                 WHERE s.owner_object_id = @owner AND s.month_key = @month;`);
         return recordset[0]?.total ?? 0;
@@ -1121,7 +1127,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           .input('owner', sql.UniqueIdentifier, owner)
           .input('month', sql.Char(7), month)
           .input('kind', sql.VarChar(16), kind)
-          .query<{ total: number | null }>(`SELECT SUM(estimated_dkk) AS total FROM dbo.proactive_spend
+          .query<{ total: number | null }>(`SELECT SUM(estimated_dkk) AS total FROM dbo.pi_budget_spend WITH (HOLDLOCK)
             WHERE owner_object_id = @owner AND month_key = @month AND kind = @kind;`);
         return recordset[0]?.total ?? 0;
       },

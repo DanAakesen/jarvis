@@ -77,7 +77,7 @@ export interface PriorityServiceOptions {
    * nothing and leaves the judgment to the wake.
    */
   readonly pi?: { readonly model: () => string | undefined; readonly scorer: PriorityScorer } | undefined;
-  readonly spend: Pick<ProactiveSpendStore, 'monthTotal' | 'record'>;
+  readonly spend: Pick<ProactiveSpendStore, 'monthTotal' | 'record' | 'reserveSpend' | 'releaseSpend'>;
   readonly newRunId?: () => string;
   /** Wall clock for the per-screen deadline; tests replace it. */
   readonly clock?: () => number;
@@ -219,7 +219,19 @@ export function createPriorityService(options: PriorityServiceOptions) {
     const month = monthKey(now);
     let spent: number;
     try { spent = await spend.monthTotal(month); } catch { return fallbackAll('scorer_unavailable'); }
-    if (!canRunWithinBudget(budgetDkk, spent, active.worstCaseDkk(batch.length, context))) return fallbackAll('budget_cap');
+    const amount = active.worstCaseDkk(batch.length, context);
+    if (!canRunWithinBudget(budgetDkk, spent, amount)) return fallbackAll('budget_cap');
+    const runId = newRunId();
+    if (spend.reserveSpend) {
+      try {
+        if (!await spend.reserveSpend({ runId, month, kind: 'scoring', createdAt: now, amount, limit: budgetDkk })) {
+          return fallbackAll('budget_cap');
+        }
+      } catch {
+        await spend.releaseSpend?.(runId).catch(() => undefined);
+        return fallbackAll('scorer_unavailable');
+      }
+    }
 
     const timeout = AbortSignal.timeout(Math.max(1, Math.min(SCORER_TIMEOUT_MS, timeoutMs)));
     let answer: ScorerAnswer;
@@ -230,18 +242,23 @@ export function createPriorityService(options: PriorityServiceOptions) {
       );
     } catch {
       signal.throwIfAborted();
-      answer = { scores: [], failure: 'unavailable' };
+      answer = { scores: [], failure: 'unavailable', usageUnknown: true };
     }
     if (answer.usage) {
       const { estimatedDkk } = estimateUsageCost(answer.usage);
       unflushed.push({
-        runId: newRunId(), month, inputTokens: answer.usage.inputTokens, outputTokens: answer.usage.outputTokens,
+        runId, month, inputTokens: answer.usage.inputTokens, outputTokens: answer.usage.outputTokens,
         ...(answer.usage.cache ? { cache: answer.usage.cache } : {}),
         ...(answer.usage.estimatedInput ? { estimatedInput: true } : {}),
         estimatedDkk, createdAt: now, kind: 'scoring',
       });
       // The answer was paid for, so it is used; the next batch waits until the spend is stored.
       if (!(await flushSpend())) log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' });
+    } else if (answer.usageUnknown) {
+      // Keep the unpriced reservation for reconciliation. It is not reported usage.
+      log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' });
+    } else {
+      await spend.releaseSpend?.(runId).catch(() => log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' }));
     }
     const byRef = new Map(answer.scores.map((entry) => [entry.ref, entry]));
     const answered = batch.map((_, ref) => {

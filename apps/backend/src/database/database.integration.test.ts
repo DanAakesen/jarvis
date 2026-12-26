@@ -120,6 +120,11 @@ async function homeGenerationScenario() {
   const spend = rehearsal.proactive.spend;
   const entry = { runId: randomUUID(), month: '2026-11', kind: 'rehearsal' as const, inputTokens: 1000, outputTokens: 100,
     createdAt: at, estimatedDkk: 0, capAccountedDkk: 0.01005 };
+  expect(await spend.reserveSpend!({ ...entry, amount: 0.02, limit: 1 })).toBe(true);
+  expect(await spend.monthTotal(entry.month)).toBeCloseTo(0.02, 7);
+  expect(await spend.monthTotal(entry.month, 'reported')).toBe(0);
+  expect((await rehearsal.pi(0.988)).allowed).toBe(false);
+  expect((await rehearsal.claim(randomUUID(), 0.988)).ok).toBe(false);
   await spend.record(entry);
   await spend.record({ ...entry, capAccountedDkk: 0.6 });
   expect(await spend.monthTotal('2026-11')).toBeCloseTo(0.01005, 7);
@@ -127,6 +132,15 @@ async function homeGenerationScenario() {
   expect(await spend.monthTotalOfKind('2026-11', 'rehearsal')).toBe(0);
   expect((await spend.dayTotals('2026-11', dayStart)).day).toBe(0);
   expect((await rehearsal.claim(randomUUID(), 0.995)).ok).toBe(false);
+
+  const scoring = await fresh(1);
+  const score = { ...entry, kind: 'scoring' as const, runId: randomUUID(), estimatedDkk: 0.01645, capAccountedDkk: 0.01645 };
+  expect(await scoring.proactive.spend.reserveSpend!({ ...score, amount: 0.03, limit: 1 })).toBe(true);
+  const restarted = createProactiveStore(pool, scoring.owner).spend;
+  await Promise.all([scoring.proactive.spend.record(score), restarted.record(score)]);
+  expect(await restarted.monthTotal(score.month)).toBeCloseTo(0.0165, 3);
+  expect((await scoring.pi(0.988)).allowed).toBe(false);
+  expect((await scoring.claim(randomUUID(), 0.988)).ok).toBe(false);
 
   // Home holds the cap, then PI is refused; once Home settles below the cap PI is admitted and then holds the cap against Home.
   const sequential = await fresh(1);
@@ -1442,6 +1456,7 @@ describe('real SQL Server migration contract', () => {
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0146_proactive_daily_limits.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0149_home_briefing.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0151_home_briefing_generation.sql', import.meta.url), 'utf8'));
+      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0170_pi_spend_pending.sql', import.meta.url), 'utf8'));
       const signal = new AbortController().signal;
       const store = createPiStore(pool);
       const owner = randomUUID();
@@ -2868,6 +2883,8 @@ describe('real SQL Server migration contract', () => {
         await pool.request().batch(
           "DELETE FROM dbo.proactive_spend WHERE kind = 'home'; DELETE FROM dbo.home_briefing_settings;");
         await pool.request().batch('DELETE FROM dbo.pi_situation_ref_authority;');
+        await rollback('0170', await readFile(new URL('../../../../db/migrations/down/0170_pi_spend_pending.sql', import.meta.url), 'utf8'));
+        await rollback('0169', await readFile(new URL('../../../../db/migrations/down/0169_pi_run_review.sql', import.meta.url), 'utf8'));
         await rollback('0151', await readFile(new URL('../../../../db/migrations/down/0151_home_briefing_generation.sql', import.meta.url), 'utf8'));
         await rollback('0149', await readFile(new URL('../../../../db/migrations/down/0149_home_briefing.sql', import.meta.url), 'utf8'));
         await rollback('0146', await readFile(new URL('../../../../db/migrations/down/0146_proactive_daily_limits.sql', import.meta.url), 'utf8'));

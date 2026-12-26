@@ -187,15 +187,29 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   const note = (message: string) => (data: LogFields) => { notes.push(describeNote(message, data)); };
   let costDkk = 0;
   let capAccountedDkk = 0;
+  const recordedCharges = new Set<string>();
+  const realSpend = options.proactive.spend;
   const spend: RehearsalOptions['proactive']['spend'] = {
-    monthTotal: (month, view) => options.proactive.spend.monthTotal(month, view),
+    ...(realSpend.reserveSpend ? {
+      reserveSpend: async input => {
+        const createdAt = wallClock();
+        return realSpend.reserveSpend!({ ...input, createdAt, month: monthKey(createdAt), kind: 'rehearsal' });
+      },
+      releaseSpend: async runId => realSpend.releaseSpend?.(runId),
+    } : {}),
+    monthTotal: (_month, view) => options.proactive.spend.monthTotal(monthKey(wallClock()), view),
     monthTotalOfKind: (month, kind) => options.proactive.spend.monthTotalOfKind(month, kind),
     dayTotals: (month, dayStart) => options.proactive.spend.dayTotals(month, dayStart),
     async record(entry) {
       // Only what reached a model is stored, always as rehearsal spend in the current month.
-      if ((entry.capAccountedDkk ?? entry.estimatedDkk) <= 0 && entry.inputTokens + entry.outputTokens === 0) return;
+      if ((entry.capAccountedDkk ?? entry.estimatedDkk) <= 0 && entry.inputTokens + entry.outputTokens === 0) {
+        await realSpend.releaseSpend?.(entry.runId);
+        return;
+      }
       const at = wallClock();
       await options.proactive.spend.record({ ...entry, kind: 'rehearsal', month: monthKey(at), createdAt: at });
+      if (recordedCharges.has(entry.runId)) return;
+      recordedCharges.add(entry.runId);
       costDkk += entry.estimatedDkk;
       capAccountedDkk += entry.capAccountedDkk ?? entry.estimatedDkk;
     },
@@ -258,11 +272,22 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
     slots: {
       status: slotStatus,
       async reconcile() { /* No turn was reserved. */ },
-      async release() { /* No turn was reserved. */ },
-      // Nothing is reserved. Another model response of the wake is still held to the monthly cap.
+      async release(runId) { await spend.releaseSpend?.(runId); },
+      // Reserve money only. No live event, daily turn, or delivery row belongs to rehearsal.
       async reserve(input) {
         const status = await slotStatus();
-        if (input.continuationObservedDkk !== undefined) {
+        if (options.wake && spend.reserveSpend) {
+          const amount = (input.continuationObservedDkk ?? 0) + (input.worstCaseDkk ?? 0);
+          const limit = effectiveProactiveBudget((await proactive.settings.read()).monthlyBudgetDkk);
+          try {
+            if (!await spend.reserveSpend({ runId: input.runId, kind: 'rehearsal', amount, limit, month: monthKey(now()), createdAt: now() })) {
+              return { allowed: false, reason: 'budget_exhausted', status };
+            }
+          } catch {
+            if (input.continuationObservedDkk === undefined) await spend.releaseSpend?.(input.runId).catch(() => undefined);
+            return { allowed: false, reason: 'budget_exhausted', status };
+          }
+        } else if (input.continuationObservedDkk !== undefined) {
           const [settings, spent] = await Promise.all([proactive.settings.read(), spend.monthTotal(monthKey(wallClock()))]);
           if (!canRunWithinBudget(effectiveProactiveBudget(settings.monthlyBudgetDkk), spent + input.continuationObservedDkk, input.worstCaseDkk ?? 0)) {
             return { allowed: false, reason: 'budget_exhausted', status };

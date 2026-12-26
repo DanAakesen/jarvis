@@ -158,10 +158,19 @@ export interface ProactiveSourceStatusStore {
   upsert(status: SourceStatus, xStreamHolder?: string): Promise<void>;
 }
 export type ProactiveSpendKind = 'turn' | 'scoring' | 'rehearsal' | 'home';
+export interface StandaloneSpend {
+  runId: string; month: string; kind: 'scoring' | 'rehearsal'; createdAt: Date;
+  amount: number; limit: number;
+}
 export interface ProactiveSpendStore {
+  /** No live batch is created for scoring or rehearsal. A top-up replaces the same run's hold. */
+  reserveSpend?(input: StandaloneSpend): Promise<boolean>;
+  releaseSpend?(runId: string): Promise<void>;
+  recoverSpend?(): Promise<void>;
   /** A call without a kind is a model turn. Scoring, rehearsal and Home spend are stored with their own kind but count toward the same monthly cap; only turns and scoring count against the daily wake allowance. */
   record(input: {
     cache?: import('../core/usage-pricing.js').InputCache;
+    judgmentCache?: import('../core/usage-pricing.js').InputCache | undefined;
     estimatedInput?: boolean;
     runId: string; month: string; inputTokens: number; outputTokens: number; estimatedDkk: number; createdAt: Date;
     /** Total cap charge, including any unpriced usage reserve. Never add this to estimatedDkk. */
@@ -232,6 +241,7 @@ export function createMemoryProactiveStore(
   let worker: { token: string; until: number } | undefined;
   const runs: (RunSummary & { generation: number; leaseUntil: number; review?: { deferrals: number; token?: string } })[] = [];
   const sources = new Map<SourceId, SourceStatus>();
+  const holds = new Map<string, StandaloneSpend>();
   const spend: {
     capAccountedDkk: number; month: string; estimatedDkk: number; runId: string; kind: ProactiveSpendKind; createdAt: Date;
     /** A Home reservation held for an unknown outcome: it counts toward the cap but is not observed spend. */
@@ -632,7 +642,18 @@ export function createMemoryProactiveStore(
       },
     },
     spend: {
+      async reserveSpend(input) {
+        const previous = holds.get(input.runId);
+        if (spend.some(row => row.runId === input.runId) || (previous && previous.month !== input.month)) return false;
+        const used = spend.filter(row => row.month === input.month).reduce((sum, row) => sum + row.capAccountedDkk, 0)
+          + [...holds.values()].filter(row => row.month === input.month && row.runId !== input.runId).reduce((sum, row) => sum + row.amount, 0);
+        if (used + input.amount > input.limit) return false;
+        holds.set(input.runId, input);
+        return true;
+      },
+      async releaseSpend(id) { holds.delete(id); },
       async record(input) {
+        holds.delete(input.runId);
         if (spend.some((entry) => entry.runId === input.runId)) return;
         if (input.wake) wakes.unshift(wakeLogEntry({
           id: input.runId, at: input.createdAt, facts: input.wake, source: null, scheduled: false,
@@ -647,7 +668,8 @@ export function createMemoryProactiveStore(
       },
       async monthTotal(month, view) {
         return spend.filter(entry => entry.month === month && !(view === 'reported' && entry.hold))
-          .reduce((total, entry) => total + (view === 'reported' ? entry.estimatedDkk : entry.capAccountedDkk), 0);
+          .reduce((total, entry) => total + (view === 'reported' ? entry.estimatedDkk : entry.capAccountedDkk), 0)
+          + (view === 'reported' ? 0 : [...holds.values()].filter(row => row.month === month).reduce((sum, row) => sum + row.amount, 0));
       },
       async monthTotalOfKind(month, kind) {
         return spend.filter((entry) => entry.month === month && entry.kind === kind)

@@ -2130,6 +2130,7 @@ export function createBrain(options: BrainOptions) {
     async status() { return slots.status(); },
     /** Reads the queue once at startup, so work left by a restart is picked up, and says whether the owner's switch is on. */
     async start(): Promise<void> {
+      await proactive.spend.recoverSpend?.().catch(() => log('warn', { reason: 'spend_record_failed' }));
       if (options.afterScheduledWake) reviewDueAt = now().getTime();
       await logState();
       await flushReadyActionReceipts();

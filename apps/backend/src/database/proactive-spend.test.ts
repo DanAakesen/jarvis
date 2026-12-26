@@ -9,7 +9,7 @@ const fake = vi.hoisted(() => {
   class Request {
     args = new Map<string, unknown>();
     input(name: string, _type: unknown, value: unknown) { this.args.set(name, value); return this; }
-    async query(text: string) { calls.push({ text, args: this.args }); return { recordset: [] }; }
+    async query(text: string) { calls.push({ text, args: this.args }); return { recordset: [], rowsAffected: [0] }; }
   }
   class Transaction {
     async begin() {}
@@ -35,7 +35,11 @@ it('keeps the no-batch reserve separate and gives an existing settled batch prio
   await spend.monthTotal(entry.month);
   await spend.monthTotal(entry.month, 'reported');
   await spend.dayTotals(entry.month, entry.createdAt);
-  const [unpriced, priced, cap, reported, day] = fake.calls;
+  const [stage, readback, unpriced, priced, cap, reported, day] = fake.calls;
+  expect(stage!.text).toContain('UPDATE dbo.pi_spend_pending');
+  expect(readback!.text).toContain('FROM dbo.pi_budget_spend');
+  expect(cap!.text).toContain('FROM dbo.pi_budget_spend');
+  expect(reported!.text).toContain('FROM dbo.pi_budget_spend');
   expect(unpriced!.text).toContain('IF NOT EXISTS');
   expect(unpriced!.text).toContain('estimated_input, cap_charge_dkk');
   expect(unpriced!.text).toContain('@estimatedInput, @capOverride');

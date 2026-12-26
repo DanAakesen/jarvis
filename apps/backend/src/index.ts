@@ -2491,7 +2491,10 @@ try {
           const estimatedDkk = attempted && !usage.length ? reservedDkk :
             usage.reduce((sum, item) => sum + estimateUsageCost(item).estimatedDkk, 0);
           await proactiveStore.spend.record({
-            runId, wake, month: spendMonth, ...judgmentCache(usage), inputTokens: usage.reduce((sum, item) => sum + item.inputTokens, 0),
+            runId, wake, month: spendMonth, ...judgmentCache(usage),
+            ...(usage.some(item => item.role === 'embeddings')
+              ? { judgmentCache: judgmentCache(usage.filter(item => item.role !== 'embeddings')).cache } : {}),
+            inputTokens: usage.reduce((sum, item) => sum + item.inputTokens, 0),
             outputTokens: usage.reduce((sum, item) => sum + item.outputTokens, 0),
             estimatedDkk, createdAt: new Date(),
           }).then(() => slots.reconcile(runId)).catch(() => logger.warn({ reason: 'spend_record_failed' }, 'pi.reflection'));

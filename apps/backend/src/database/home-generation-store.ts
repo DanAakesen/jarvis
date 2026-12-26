@@ -42,7 +42,7 @@ const ledgerQuery = (locked: boolean) => {
   const hint = locked ? ' WITH (UPDLOCK, HOLDLOCK)' : '';
   return `SELECT paused, monthly_budget_dkk FROM dbo.proactive_settings${hint} WHERE owner_object_id = @owner;
   SELECT ISNULL(SUM(COALESCE(b.actual_dkk, s.cap_charge_dkk, s.estimated_dkk)), 0) AS shared
-    FROM dbo.proactive_spend s${hint}
+    FROM dbo.pi_budget_spend s${hint}
     LEFT JOIN dbo.proactive_event_batches b${hint} ON b.owner_object_id = s.owner_object_id AND b.id = s.run_id
     WHERE s.owner_object_id = @owner AND s.month_key = @month;
   SELECT ISNULL(SUM(reserved_dkk), 0) AS other FROM dbo.proactive_event_batches${hint}
