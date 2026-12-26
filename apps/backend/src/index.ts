@@ -501,7 +501,7 @@ try {
     })
     : undefined;
   const iCloud = googleSecretClient && config.googleTimeZone
-    ? new ICloudCalendar(vaultCredentials(googleSecretClient), config.googleTimeZone, () => new Date()) : undefined;
+    ? new ICloudCalendar(vaultCredentials(googleSecretClient), config.googleTimeZone, () => new Date(), fetch, settingsStore) : undefined;
   const googleApiClient: GoogleApiClient | undefined = rawGoogleApiClient
     ? { ...withCalendarWriteSignal(rawGoogleApiClient, () => triggerEventAlertPlanning()),
         calendarProviders: iCloud ? [iCloud] : [],

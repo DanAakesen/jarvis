@@ -21,6 +21,7 @@ import { createXPostStore } from './x-post-store.js';
 import { createSettingsStore } from './settings-store.js';
 import { googleWriteLedger, GoogleWriteNotRecorded } from '../google/write-ledger.js';
 import { GoogleApiError } from '../google/api-client.js';
+import { withWriteClaim } from '../icloud/write-claims.js';
 import { compareAndWriteXDailyPostCap } from '../core/settings.js';
 import { createNotesFolderOrderStore } from './notes-folder-order-store.js';
 import { createPiSituationStore } from './pi-situation-store.js';
@@ -538,6 +539,29 @@ describe('real SQL Server migration contract', () => {
       await app.close();
       await batchFile('down/' + xReads);
       await batchFile('down/' + core);
+    }
+  });
+
+  it('stores iCloud write claims under the real binary settings key constraint', async () => {
+    const migrations = new URL('../../../../db/migrations/', import.meta.url);
+    const core = '0001_core_tables.sql';
+    await pool.request().batch(await readFile(new URL(core, migrations), 'utf8'));
+    try {
+      const store = createSettingsStore(pool);
+      const calendar = 'icloud:AbCdEF12_-3456Gh';
+      const key = 'icloud.writes.' + createHash('sha256').update(calendar).digest('hex');
+      await expect(store.compareAndWriteInternal!('icloud.writes.' + calendar, undefined, '[]'))
+        .rejects.toMatchObject({ number: 547 });
+      await withWriteClaim(store, calendar, 'swim', { slot: 'later', request: 'edit' }, () => new Date(), async guard => {
+        await guard.reserve();
+        await guard.verify();
+        expect(JSON.parse((await store.readInternal!(key))!)).toMatchObject([{ pending: true }]);
+        await expect(withWriteClaim(createSettingsStore(pool), calendar, 'swim', undefined, () => new Date(),
+          async () => { throw Error('Overlapping write reached CalDAV'); })).rejects.toMatchObject({ status: 409 });
+      });
+      expect(await store.readInternal!(key)).toBe('[]');
+    } finally {
+      await pool.request().batch(await readFile(new URL('down/' + core, migrations), 'utf8'));
     }
   });
 
@@ -1242,14 +1266,16 @@ describe('real SQL Server migration contract', () => {
         await record({ providerSessionId, jarvisSessionId: '1', epoch: 1, at: started });
         expect(await read(...window)).toMatchObject({
           calls: 1, providerSeconds: null, unreportedCalls: 1, unconfirmedCalls: 1, mayStillBeCharging: true,
-          recent: [{ closure: 'unconfirmed', endedAt: null, providerSeconds: null, providerSecondsFinal: false }],
+          cost: { status: 'unverified', usd: null, dkk: null }, estimate: null,
+          recent: [{ closure: 'unconfirmed', endedAt: null, providerSeconds: null, providerSecondsFinal: false, estimate: null }],
         });
 
         // The host's own end is not the provider's word: the call stays unconfirmed with no provider seconds.
         await record({ providerSessionId, jarvisSessionId: '1', epoch: 1, at: at(218), ended: true, elapsedSeconds: 218.5 });
         expect(await read(...window)).toMatchObject({
           calls: 1, providerSeconds: null, elapsedSeconds: 218.5, mayStillBeCharging: true,
-          recent: [{ closure: 'unconfirmed', endedAt: at(218).toISOString(), providerSeconds: null }],
+          cost: { status: 'unverified', usd: null, dkk: null }, estimate: null,
+          recent: [{ closure: 'unconfirmed', endedAt: at(218).toISOString(), providerSeconds: null, estimate: null }],
         });
 
         // The provider's close arrives on the same id: the one row is confirmed with the final seconds. A duplicate close and a
@@ -1262,9 +1288,15 @@ describe('real SQL Server migration contract', () => {
         expect(usage).toEqual({
           model: 'gpt-live-1.2', calls: 1, providerSeconds: 216, unreportedCalls: 0, elapsedSeconds: 218.5,
           cost: { status: 'unverified', usd: null, dkk: null }, unconfirmedCalls: 0, mayStillBeCharging: false,
+          estimate: {
+            usd: 0.18, dkk: 1.18413, lowUsd: 0.072, lowDkk: 0.473652,
+            pricedCalls: 1, unpricedCalls: 0, notFinalCalls: 0,
+            rate: { effectiveFrom: '2026-12-01', activeUsdPerHour: 3, standbyUsdPerHour: 1.2, minimumSeconds: 15, dkkPerUsd: 6.5785 },
+          },
           recent: [{
             jarvisSessionId: '1', epoch: 1, startedAt: started.toISOString(), endedAt: at(218).toISOString(),
             elapsedSeconds: 218.5, providerSeconds: 216, providerSecondsFinal: true, closure: 'confirmed',
+            estimate: { usd: 0.18, dkk: 1.18413, lowUsd: 0.072, lowDkk: 0.473652, billedSeconds: 216 },
           }],
         });
         expect(JSON.stringify(usage)).not.toContain(providerSessionId);

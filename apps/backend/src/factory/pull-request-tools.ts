@@ -3,6 +3,7 @@ import type { JarvisTool } from '../core/tool-registry.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { createGitHubActionsLogClient } from '../github/actions-logs.js';
 import type { GitHubAppTokenIssuer } from '../github-app.js';
+import { summarizeChecks } from './check-outcomes.js';
 import { checksListReadout, prDiffReadout, prReviewsReadout, pullRequestReadout } from './factory-readouts.js';
 import { projectSelectorSchema, resolveRepository } from './project-context.js';
 
@@ -353,21 +354,16 @@ async function checksForRef(
   return {
     checks,
     workflowRuns,
-    truncated: (checkResponse.total_count as number) > checks.length ||
-      (runResponse.total_count as number) > workflowRuns.length,
+    truncated: checkResponse.total_count !== checks.length || runResponse.total_count !== workflowRuns.length,
   };
 }
 
 function checkSummary(result: ChecksResult) {
   const workflowRunIds = new Map(result.workflowRuns.flatMap((run) =>
     run.checkSuiteId === null ? [] : [[run.checkSuiteId, run.id] as const]));
-  const failures = result.checks.filter((check) =>
-    ['failure', 'timed_out', 'startup_failure', 'action_required'].includes(check.conclusion ?? ''));
+  const { failures, ...counts } = summarizeChecks(result.checks);
   return {
-    total: result.checks.length,
-    completed: result.checks.filter((check) => check.status === 'completed').length,
-    failing: failures.length,
-    pending: result.checks.filter((check) => check.status !== 'completed').length,
+    ...counts,
     failures: failures.map(({ id, name, conclusion, checkSuiteId }) => ({
       checkRunId: id,
       runId: checkSuiteId === null ? null : workflowRunIds.get(checkSuiteId) ?? null,
