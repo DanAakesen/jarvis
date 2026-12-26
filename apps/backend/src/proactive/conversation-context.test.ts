@@ -1,3 +1,5 @@
+import Fastify from 'fastify';
+import { registerItemRoutes } from './item-routes.js';
 import { describe, expect, it } from 'vitest';
 import { createProactiveConversationContext, findingMaterial, type ConversationSelection } from './conversation-context.js';
 import type { Item } from './types.js';
@@ -16,13 +18,14 @@ function makeFinding(id: string, title: string): Item {
     title,
     body: `${title} body`,
     dueAt: null,
-    dedupeKey: id,
+    suggestionScope: 'personal',
+    runId: null,
+    todoAdded: false,
     evidence: [],
     state: 'new',
     snoozedUntil: null,
     feedback: null,
     createdAt: now.toISOString(),
-    updatedAt: now.toISOString(),
   };
 }
 
@@ -96,7 +99,7 @@ describe('proactive conversation context', () => {
     expect(await ctx.openedFinding?.('22222222-2222-4222-8222-222222222222')).toBeUndefined();
 
     // Mutating the finding after select must NOT overwrite the open-time material even after read().
-    const mutatedA = { ...itemA, title: 'Renew passport urgently', urgency: 'high' as const, conversationState: 'asked_in_chat' as const };
+    const mutatedA = { ...itemA, title: 'Renew passport urgently', urgency: 'time_critical' as const, conversationState: 'asked_in_chat' as const };
     items.set(findingA, mutatedA);
     await ctx.read(owner);
     expect(await ctx.openedFinding?.(owner)).toEqual({ itemId: findingA, selectedAt: initialAt, material: initialMaterial });
@@ -194,15 +197,9 @@ describe('proactive conversation context', () => {
       {
         async get(id) {
           return id === 'item-1' ? {
-            id: 'item-1',
-            kind: 'finding',
-            title: 'Invoice due tomorrow',
+            ...makeFinding(id, 'Invoice due tomorrow'),
             body: 'Matches open task Pay supplier invoice.',
-            source: 'mail',
-            status: 'unread',
-            occurredAt: selectionTime.toISOString(),
             createdAt: selectionTime.toISOString(),
-            updatedAt: selectionTime.toISOString(),
           } : undefined;
         },
       },
@@ -314,5 +311,96 @@ describe('proactive conversation context', () => {
     expect(text).toContain('Pick up winter tires');
     expect(text).not.toContain('Other owner task');
     expect(text).toContain('Never infer that a bare "yes" or brief reply to a newer unrelated message authorizes closing a task from earlierPendingProactiveMessage');
+  });
+});
+
+describe('explicit outreach selection', () => {
+  it('does not let a delayed older open displace a newer selection at the same clock tick', async () => {
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    let selected: ConversationSelection | undefined;
+    const context = createProactiveConversationContext(owner, {
+      async get(id) { return makeFinding(id, 'Later choice'); },
+    }, {
+      async read() { return selected; },
+      async select(value) { selected = value; return true; },
+      async message() {
+        await pending;
+        return { ownerObjectId: owner, runId: findingA, sessionId: '44', messageId: '31',
+          textHash: 'a'.repeat(64), text: 'Older choice', at: now, evidence: [], followUpIds: [] };
+      },
+    }, undefined, () => now);
+    const earlier = context.selectMessage!(owner, { sessionId: '44', messageId: '31' });
+    expect(await context.select(owner, findingB)).toBe(true);
+    release();
+    expect(await earlier).toBeUndefined();
+    expect(await context.read(owner)).toContain('Later choice');
+  });
+
+  it('uses the tapped message across turns and replicas, supersedes it and never substitutes another alert', async () => {
+    const make = (messageId: string) => ({
+      ownerObjectId: owner, runId: findingA, sessionId: '44', messageId, textHash: 'a'.repeat(64),
+      text: 'Appointment confirmed', at: now,
+      evidence: [{ source: 'mail', ref: 'thread:' + messageId, identity: 'mail:' + messageId,
+        label: 'Appointment', observedAt: null, verifiedAt: now.toISOString() }],
+      followUpIds: ['pending-' + messageId], actions: [{ receiptId: findingB, eventId: 'calendar-' + messageId }],
+    });
+    let older: ReturnType<typeof make> | undefined = make('31');
+    const newer = make('32');
+    let selection: ConversationSelection | undefined;
+    const context = () => createProactiveConversationContext(owner, { async get() { return makeFinding(findingA, 'Finding'); } }, {
+      async read() { return selection; },
+      async select(value) { selection = value; return true; },
+      async message(target) {
+        if (target.outreachId && target.outreachId !== findingB) return;
+        return target.messageId === '31' ? older : target.messageId === '32' ? newer : undefined;
+      },
+    }, { async latestProactiveMessage() { return newer; } }, () => now);
+    const chat = context();
+    const voice = context();
+    let refreshes = 0;
+    chat.subscribe(async () => { refreshes++; });
+    const app = Fastify();
+    app.decorate('proactiveConversationContext', chat);
+    app.addHook('preHandler', async req => {
+      const caller = req.headers['x-test-owner'];
+      if (typeof caller === 'string') req.principal = { objectId: caller } as never;
+    });
+    registerItemRoutes(app);
+    const open = (id: string, payload: Record<string, string>, caller = owner) => app.inject({
+      method: 'POST', url: '/proactive/messages/' + id + '/conversation', headers: { 'x-test-owner': caller }, payload,
+    });
+    try {
+      expect(await chat.read(owner)).toContain('thread:32');
+      expect(selection).toBeUndefined();
+      expect((await open('31', { sessionId: '44' }, findingB)).statusCode).toBe(404);
+      expect((await open('31', { sessionId: '45' })).statusCode).toBe(404);
+      expect((await open('31', { outreachId: findingA })).statusCode).toBe(404);
+      expect((await open('31', { sessionId: '44', text: 'other' })).statusCode).toBe(400);
+      expect((await open('9223372036854775808', { sessionId: '44' })).statusCode).toBe(400);
+      expect(refreshes).toBe(0);
+      expect((await open('31', { sessionId: '44' })).json()).toEqual({ sessionId: '44', messageId: '31' });
+      expect(refreshes).toBe(1);
+      for (const surface of [chat, voice]) {
+        const answer = await surface.read(owner);
+        expect(answer).toContain('thread:31');
+        expect(answer).toContain('pending-31');
+        expect(answer).toContain('calendar-31');
+        expect(answer).not.toContain('thread:32');
+        expect(await surface.read(findingB)).toBeUndefined();
+      }
+      older.followUpIds = ['different'];
+      expect(await voice.read(owner)).toContain('changed_or_unavailable');
+      older = undefined;
+      expect(await chat.read(owner)).not.toContain('thread:32');
+      expect((await open('31', { sessionId: '44' })).statusCode).toBe(404);
+      expect((await open('32', { outreachId: findingB })).statusCode).toBe(200);
+      expect(await voice.read(owner)).toContain('thread:32');
+      await chat.select(owner, findingA);
+      expect(await voice.read(owner)).toContain('openedFinding');
+      expect(await voice.read(owner)).not.toContain('thread:32');
+      await open('32', { sessionId: '44' });
+      expect(await chat.openedFinding?.(owner)).toBeUndefined();
+    } finally { await app.close(); }
   });
 });
