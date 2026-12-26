@@ -219,6 +219,9 @@ export class PcActionPlan {
     if (this.pending && (this.pending.kind !== kind || this.pending.target !== value ||
         this.pending.identity !== identity || this.pending.times !== times)) return false;
     if (previous?.completes === true && !authorizedRepeat) return false;
+    // Silence about completion cannot authorize another effect after the last named click.
+    if (previous?.kind === 'click' && previous.source && previous.completes === undefined &&
+        !source && !authorizedRepeat) return false;
     if (kind === 'keys' && !source && next && (!ownerChoice || this.expectsShortcut)) return false;
     if (kind === 'click' && next && (!source || next.start < source.start) &&
         !authorizedRepeat && !ownerChoice) return false;

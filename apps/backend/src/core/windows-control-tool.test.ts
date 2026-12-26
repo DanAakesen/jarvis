@@ -3668,6 +3668,20 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         expect(sent('uia_act').map(row => row.arguments.keys)).toEqual([['Ctrl+A']]);
       });
 
+    it.each(['keys', 'click'] as const)(
+      'RECHECK a missing end judgment for one control cannot add a second %s', async operation => {
+        const words = 'Click 7';
+        const { sent, reply } = await clickDemo('Live ask_jarvis', {
+          words, goal: words, painted: paintedKeys, listed: { vscode: [['button', '7'], ['button', '3']] },
+          points: { next: async () => ({ kind: 'other' }) },
+          planner: scriptedPcAct([{ operation: 'click', target: 'element_0', times: 'once' },
+            operation === 'keys' ? { operation, key_sequence: 'keys_5', completes: 'yes' }
+              : { operation, target: 'element_1', times: 'once', completes: 'yes' }, { operation: 'done' }]),
+        });
+        expect(sent('uia_act').map(row => row.arguments.elementIndex)).toEqual([0]);
+        expect(reply).toMatchObject({ output: { status: 'unverified', uncertainEffect: true, doNotRetry: true } });
+      });
+
     it('RECHECK scroll before click', async () => {
       const words = 'Scroll down then click 7';
       const { sent } = await clickDemo('Chat', {
