@@ -29,7 +29,8 @@ import { carPlayVoiceNote, chatSteeringNote, formatTurn, formatWarmup, personalC
 import { rateLimitCodes, rateLimitDetails } from './rate-limit.js';
 import { azureToolPrefix } from './remote-mcp.js';
 import {
-  allTurnKinds, chatTurnKinds, piTurnCostStatus, type PiProactiveEvidence, type PiSpendSummary, type PiStore, type PiStoredTurn, type PiTurnKind, type PiTurnRecord,
+  allTurnKinds, chatTurnKinds, piTurnCostStatus, type PiConversationRow, type PiProactiveEvidence, type PiSpendSummary,
+  type PiStore, type PiStoredTurn, type PiTurnKind, type PiTurnRecord,
 } from './store.js';
 import { inspectWork, wakeWork, type WakeProgress, type WakeWorkStore } from './brain/work.js';
 import { actionSources, briefingInstruction } from './brain/wake.js';
@@ -915,7 +916,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       });
     } catch { /* Status observation must not change the turn outcome. */ }
   };
-  let ensuring: Promise<string> | null = null;
+  let ensuring: Promise<PiConversationRow> | null = null;
   let lastTurnEnd: { readonly outcome: PiTurnRecord['outcome']; readonly at: number } | null = null;
   let capabilityNote = options.capabilityNote;
   // Include recent stored dialogue on the next ordinary turn after an isolated selection.
@@ -1044,16 +1045,16 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     }
   }
 
-  async function ensureConversation(signal: AbortSignal): Promise<string> {
+  // The caller holds the conversation claim. Keep the id and hash from the same row, including when a competing bind wins.
+  async function ensureConversation(signal: AbortSignal, known?: PiConversationRow | null): Promise<PiConversationRow> {
+    signal.throwIfAborted();
     // One owner, one conversation: concurrent callers share the same creation.
     ensuring ??= (async () => {
-      try {
-        const stored = await options.store.getConversation(options.owner, signal);
-        if (stored && stored.agentName === options.agentName) return stored.conversationId;
-        const created = await createConversation(signal);
-        return (await options.store.bindConversation(options.owner, options.agentName, created, signal)).conversationId;
-      } finally { ensuring = null; }
-    })();
+      const stored = known === undefined ? await options.store.getConversation(options.owner, signal) : known;
+      if (stored?.agentName === options.agentName) return stored;
+      const created = await createConversation(signal);
+      return options.store.bindConversation(options.owner, options.agentName, created, signal);
+    })().finally(() => { ensuring = null; });
     return ensuring;
   }
 
@@ -1722,7 +1723,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     if (fresh) return { state: 'warm', alreadyWarm: true, ms: Math.round(performance.now() - started) };
     {
       await assertBudget(signal);
-      const conversationId = await ensureConversation(signal);
+      const { conversationId } = await ensureConversation(signal, stored);
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(turnTimeoutMs)]);
       let usage: PiUsage | undefined;
       let firstTextMs: number | null = null;
@@ -1916,8 +1917,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let rejectedSelection = false;
     try {
       // Responses appends all input to its conversation. A selection must never enter the owner's shared provider history.
-      if (selection) scratch = await createConversation(deadline, input.requestId);
-      const conversationId = scratch ?? await ensureConversation(deadline);
+      const stored = selection ? null : await ensureConversation(deadline);
+      const conversationId = stored ? stored.conversationId : await createConversation(deadline, input.requestId);
+      if (selection) scratch = conversationId;
       const readMemory = options.memoryContext;
       const memoryDeadline = AbortSignal.any([deadline, AbortSignal.timeout(1_500)]);
       const [context, recall, vaultContext, continuityLocal] = await Promise.all([
@@ -1939,7 +1941,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         memoryRecall = { count: recall.count, status: recall.status };
         if (recall.context) notes.push(recall.context);
       }
-      const stored = scratch ? null : await options.store.getConversation(options.owner, deadline);
+      deadline.throwIfAborted();
       const activation = await options.activations.begin({
         type: input.channel === 'voice' ? 'voice' : 'chat',
         source: carPlay ? 'carplay' : channel,

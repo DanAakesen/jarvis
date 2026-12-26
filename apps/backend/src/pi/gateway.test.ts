@@ -239,7 +239,8 @@ describe('Home selection isolation', () => {
         toolCalls: [], attachments: [], at: new Date('2026-11-15T15:59:59Z'), role: 'jarvis', text: previous, model: null,
       }] : [] }) },
     });
-    const { gateway, run, calls } = setup([ok, ok, ok], { greetingContinuity });
+    const { gateway, run, calls, store } = setup([ok, ok, ok], { greetingContinuity });
+    const read = vi.spyOn(store, 'getConversation');
     await run('Earlier');
     previous = 'Earlier reply';
     const homeBriefing = briefingTurn(ref, { resolve: async () => item }, () => true);
@@ -250,6 +251,7 @@ describe('Home selection isolation', () => {
       expect(chunk).toBe('Published reply');
     }
     const responses = calls.filter(c => c.url.includes('/responses')).map(c => c.body!);
+    expect(read).toHaveBeenCalledTimes(2); // Only the two ordinary turns read the shared binding.
     expect(responses.map(r => r.conversation)).toEqual(['conv_1', 'conv_2', 'conv_1']);
     expect(calls.find(c => c.method === 'DELETE')?.url).toContain('/conversations/conv_2?');
     expect(JSON.stringify(responses[1])).toContain('Earlier reply');
@@ -284,8 +286,11 @@ describe('PI gateway', () => {
       () => sse(delta('Hello'), delta(' Dan'), completed(11_000, 9_000, 20)),
       () => sse(delta('Again'), completed(11_100, 11_000, 10)),
     ], { log: (event, fields) => { logs.push([event, fields]); } });
+    const read = vi.spyOn(store, 'getConversation');
     expect(await run('hi')).toEqual(['Hello', ' Dan']);
+    expect(read).toHaveBeenCalledTimes(1);
     await run('more');
+    expect(read).toHaveBeenCalledTimes(2);
     expect(conversations()).toBe(1);
     const responses = calls.filter(call => call.url.includes('/responses'));
     expect(responses[0]!.url).toBe('https://acct.services.ai.azure.com/api/projects/proj/agents/jarvis-pi/endpoint/protocols/openai/responses?api-version=v1');
@@ -1062,6 +1067,29 @@ describe('PI gateway', () => {
     });
   });
 
+  it('uses the binding that won creation and reads a fresh row for a queued Voice turn after a reset', async () => {
+    const ok = () => sse(delta('ok'), completed(1, 0, 1));
+    const { gateway, calls, store, run } = setup([ok, () => new Response('{}', { status: 404 }), ok]);
+    const bind = store.bindConversation.bind(store);
+    const read = vi.spyOn(store, 'getConversation');
+    vi.spyOn(store, 'bindConversation').mockImplementationOnce(async (owner, agent, proposed, signal) => {
+      await bind(owner, agent, 'winner', signal);
+      return bind(owner, agent, proposed, signal);
+    });
+    await run('First');
+    const failing = run('Next');
+    const voice = gateway.stream({ messageId: '44', channel: 'voice', text: 'Again' }, '', new AbortController().signal);
+    const queued = voice.next();
+    await expect(failing).rejects.toMatchObject({ detail: 'http_404' });
+    expect((await queued).value).toBe('ok');
+    expect((await voice.next()).done).toBe(true);
+    const requests = calls.filter(c => c.url.includes('/responses')).map(c => c.body!);
+    expect(requests.map(r => r.conversation)).toEqual(['winner', 'winner', 'conv_2']);
+    expect(JSON.stringify(requests[1])).not.toContain('CONTEXT BLOCK');
+    expect(JSON.stringify(requests[2])).toContain('CONTEXT BLOCK');
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+
   it('forgets a conversation Foundry no longer knows, so the next message starts a new one', async () => {
     const { run, conversations } = setup([() => new Response('{}', { status: 404 }), () => sse(delta('Hello'), completed(1, 0, 1))]);
     await expect(run('hi')).rejects.toMatchObject({ code: 'pi_unavailable', detail: 'http_404' });
@@ -1071,9 +1099,10 @@ describe('PI gateway', () => {
 
   it('warms once, skips a fresh conversation, and wakes the cache again after it goes stale', async () => {
     let clock = new Date('2026-11-15T16:00:00Z');
-    const { gateway, calls, store } = setup([
+    const { gateway, calls, store, run } = setup([
       () => sse(delta('ready'), completed(11_000, 0, 2)),
       () => sse(delta('ready'), completed(11_000, 10_000, 2)),
+      () => sse(delta('Hi'), completed(1, 0, 1)),
     ], { now: () => clock });
     expect(await gateway.warm(new AbortController().signal)).toMatchObject({ state: 'warm', alreadyWarm: false });
     expect(await gateway.warm(new AbortController().signal)).toMatchObject({ state: 'warm', alreadyWarm: true });
@@ -1083,15 +1112,23 @@ describe('PI gateway', () => {
     expect(store.turns.map(turn => turn.kind)).toEqual(['warm', 'warm']);
     const status = await gateway.status(new AbortController().signal);
     expect(status).toMatchObject({ enabled: true, reason: null, warm: { state: 'warm' }, agent: { name: 'jarvis-pi', effort: 'low' } });
+    // The completed warm-up must leave no resolved binding behind for a later claim.
+    await store.dropConversation(owner, new AbortController().signal);
+    await run('After reset');
+    expect(calls.at(-1)?.body?.conversation).toBe('conv_2');
+    expect(JSON.stringify(calls.at(-1)?.body?.input)).toContain('CONTEXT BLOCK');
   });
 
   it('sends the persona and the situational state once, whether a warm-up or a turn comes first', async () => {
     const inputs = (calls: Call[]) => calls.filter(call => call.url.includes('/responses')).map(call => (call.body!.input as Array<{ content: string }>)[0]!.content);
     const count = (text: string, part: string) => text.split(part).length - 1;
     const warmFirst = setup([() => sse(delta('ready'), completed(11_000, 0, 2)), () => sse(delta('Hi'), completed(11_100, 11_000, 3))]);
+    const read = vi.spyOn(warmFirst.store, 'getConversation');
     warmFirst.setSituation('SITUATION BLOCK');
     await warmFirst.gateway.warm(new AbortController().signal);
+    expect(read).toHaveBeenCalledTimes(1);
     await warmFirst.run('hi');
+    expect(read).toHaveBeenCalledTimes(2);
     const [warmInput, turnInput] = inputs(warmFirst.calls);
     expect(warmInput).toContain('CONTEXT BLOCK\n\nSITUATION BLOCK');
     expect([count(turnInput!, 'CONTEXT BLOCK'), count(turnInput!, 'SITUATION BLOCK')]).toEqual([0, 0]);
