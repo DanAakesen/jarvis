@@ -45,6 +45,23 @@ export function createWakeWorkStore(pool: sql.ConnectionPool, owner: string): Wa
         return row;
       });
     },
+    async unsettled(runs, sources) {
+      const result = await pool.request().input('owner', sql.UniqueIdentifier, owner)
+        .input('runs', sql.NVarChar(sql.MAX), JSON.stringify(runs))
+        .input('sources', sql.NVarChar(sql.MAX), JSON.stringify(sources))
+        .query<{ run: string; sources: string | null; receipts: number }>(`
+        SELECT r.run_id AS run, r.source_events AS sources, (SELECT COUNT(*) FROM dbo.pi_action_receipts c
+            WHERE c.owner_object_id = @owner AND c.run_id = r.run_id) AS receipts
+        FROM dbo.pi_action_receipts r
+        WHERE r.owner_object_id = @owner AND r.certainty IN ('failed', 'unconfirmed')
+          -- A later success of the same operation settles it.
+          AND NOT EXISTS (SELECT 1 FROM dbo.pi_action_receipts s WHERE s.owner_object_id = @owner
+            AND s.operation_key = r.operation_key AND s.certainty IN ('confirmed', 'reported') AND s.created_at >= r.created_at)
+          AND (r.run_id IN (SELECT value COLLATE Latin1_General_100_BIN2 FROM OPENJSON(@runs))
+            OR EXISTS (SELECT 1 FROM OPENJSON(r.source_events) e INNER JOIN OPENJSON(@sources) w ON w.value = e.value));`);
+      return result.recordset.map(row => ({ run: row.run.trim().toLowerCase(), receipts: row.receipts,
+        sources: JSON.parse(row.sources ?? '[]') as string[] }));
+    },
     plan: (keys, run, writer, operations, options) => write(writer, request => request
       .input('messages', sql.NVarChar(sql.MAX), JSON.stringify(options?.messages ?? []))
       .input('prior', sql.NVarChar(sql.MAX), JSON.stringify(options?.prior ?? []))

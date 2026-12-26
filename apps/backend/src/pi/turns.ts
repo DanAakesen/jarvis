@@ -52,6 +52,8 @@ export interface PiBrainRun {
   mixedActions?: boolean;
   /** Reassessment of these versions is still constrained by earlier action results. */
   mixedFindings?: Set<string>;
+  /** As `mixedFindings`, for a single earlier action that failed or could not be confirmed. */
+  unsettledFindings?: Set<string>;
   workKeys?: ReadonlyMap<string, string>;
   work?: import('./brain/work.js').WakeProgress;
   markNotified?: import('./brain/work.js').WakeWorkStore['notified'];

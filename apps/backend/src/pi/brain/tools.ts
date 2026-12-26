@@ -308,6 +308,8 @@ export function createBrainTools(options: {
       concerned = [...new Set([...citedEvents,
         ...(brain.evidence ?? []).filter(entry => entry.origin === 'event' && submittedEvidence.some(value => claims(entry, value))),
       ].flatMap(entry => entry.ref ?? []))];
+      // An earlier single outcome is treated like a single one of this wake: a question to Dan keeps its words.
+      const earlierUnsettled = [...concerned, 'slot', 'run'].some(id => brain.unsettledFindings?.has(id));
       const mixed = brain.mixedActions || concerned.some(id => brain.mixedFindings?.has(id));
       const evidenceRefusal = (value: unknown): readonly [OutreachRefusalCode, string] | undefined => {
         if (!isRecord(value) ||
@@ -340,7 +342,7 @@ export function createBrainTools(options: {
       // Only server-supplied events can be left out of a rebuilt report.
       // Submitted tuples still go through every validation and matching check.
       const usableEvents = citedEvents.filter(entry => {
-        if (!mixed || !entry.ref || entry.source === 'x') return true;
+        if (!(mixed || earlierUnsettled) || !entry.ref || entry.source === 'x') return true;
         if (entry.label?.trim() && !shouldRedact(JSON.stringify({ ...entry, names: undefined }))) return true;
         (brain.pendingFindings ??= new Set()).add(entry.ref);
         return false;
@@ -503,7 +505,7 @@ export function createBrainTools(options: {
         let deliveredEvidence: readonly PiProactiveEvidence[] = canonicalEvidence;
         let deliveryTitle = notificationTitle;
         let notificationBody: string | undefined;
-        if (watches.length && mixed) {
+        if (watches.length && (mixed || earlierUnsettled)) {
           // X owns its Inbox item and appends the verified post links. Keep other
           // findings out of that item and leave them for their own assessment.
           for (const entry of canonicalEvidence) {
@@ -593,7 +595,8 @@ export function createBrainTools(options: {
             request.log.warn({ surface: 'message_dan', noteAppended }, 'pi.unbacked_action_claim');
           }
           body = baseText;
-          const partial = pendingActions.some(action => action.certainty === 'failed' || action.certainty === 'unconfirmed');
+          const partial = earlierUnsettled ||
+            pendingActions.some(action => action.certainty === 'failed' || action.certainty === 'unconfirmed');
           if (mixed || (partial && needs !== 'unsure')) {
             // Delivery discharges receipt IDs only. The status constraint survives
             // for the whole wake, including later findings in a different language.

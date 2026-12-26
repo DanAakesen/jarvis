@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { additiveTools } from '../../core/tool-effects.js';
 import type { PiTurnGrant } from '../turns.js';
 import type { BrainWakeInput } from '../gateway.js';
-import { wakeDecisions } from './wake.js';
+import { actionSources, wakeDecisions } from './wake.js';
 import { changeBasis, isWatchChange } from '../watch/picture.js';
 
 type Assessment = 'sent' | 'inbox' | 'quiet' | 'action';
@@ -25,9 +25,12 @@ export interface WorkReference {
   mixedActions?: boolean;
   message?: string;
 }
+/** A failed or unconfirmed action, with the wake sources its receipt recorded and how many actions its run made. */
+export interface UnsettledAction { run: string; sources: string[]; receipts: number }
 type EventVersion = { key: string; ref: string; materialHash: string };
 export interface WakeWorkStore {
   read(keys: string[], versions?: EventVersion[]): Promise<WorkReference[]>;
+  unsettled?(runs: string[], sources: string[]): Promise<UnsettledAction[]>;
   plan(keys: string[], run: string, writer: string, operations: string[],
     options?: { messages: string[]; prior: WorkReference[] }): Promise<void>;
   delivery(writer: string, operation: string, run: string, hash: string, cited?: string[]): Promise<void>;
@@ -125,6 +128,39 @@ export async function inspectWork(store: WakeWorkStore, input: WorkInput) {
   return { refs, prior, recovered };
 }
 
+// The receipt store's replay rule: version hashes link work, event IDs only when one side has none.
+function sameWork(stored: readonly string[], wanted: readonly string[]) {
+  return wanted.some(source => stored.includes(source) && (source.length === 64 ||
+    !stored.some(value => value.length === 64) || !wanted.some(value => value.length === 64)));
+}
+
+// Telling Dan about an action settles the notification, not its result. Receipts are written before each
+// action, so they hold that result even when nothing reached the journal or Chat.
+async function carryOutcomes(store: WakeWorkStore, input: BrainWakeInput, brain: NonNullable<PiTurnGrant['brain']>,
+  refs: ReadonlyMap<string, string>, prior: readonly WorkReference[]) {
+  const run = input.runId.toLowerCase();
+  const wanted = new Map([...refs.keys()].map(id => {
+    const event = input.changes?.find(entry => entry.id === id);
+    const watch = id.startsWith('watch:') ? input.evidence?.filter(entry => entry.ref === id) : undefined;
+    // Jobs reconcile their own handle, so a resume keeps only its journal links.
+    const sources = event?.kind === 'action.resume' ? [] : actionSources(event ? [event] : [], watch);
+    return [id, sources.map(source => source.toLowerCase())];
+  }));
+  const actions = await store.unsettled?.([...new Set([run, ...prior.map(row => row.run)])],
+    [...new Set([...wanted.values()].flat())]) ?? [];
+  for (const [id, key] of refs) {
+    const journal = prior.filter(row => row.key === key);
+    const runs = new Set([run, ...journal.map(row => row.run)]);
+    const found = actions.filter(action => runs.has(action.run) || sameWork(action.sources, wanted.get(id)!));
+    // A journaled action without its receipt may also have happened.
+    const unknown = journal.some(row => !row.isMessage && !row.assessment && !row.receipt);
+    if (!found.length && !unknown) continue;
+    if (!found.some(action => action.receipts > 1)) (brain.unsettledFindings ??= new Set()).add(id);
+    else if (id === 'slot' || id === 'run') brain.mixedActions = true;
+    else (brain.mixedFindings ??= new Set()).add(id);
+  }
+}
+
 /** A plan is evidence of observed work, never permission to replay it. */
 export async function wakeWork(store: WakeWorkStore, input: BrainWakeInput, grant: PiTurnGrant,
   snapshot?: Awaited<ReturnType<typeof inspectWork>>) {
@@ -141,6 +177,7 @@ export async function wakeWork(store: WakeWorkStore, input: BrainWakeInput, gran
         (grant.brain.mixedFindings ??= new Set()).add(id);
       }
     }
+    await carryOutcomes(store, input, grant.brain, refs, prior);
   }
   const messages = new Set<string>();
   const writer = randomUUID();

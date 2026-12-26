@@ -2023,7 +2023,8 @@ export function createBrain(options: BrainOptions) {
         // the two do not fit or cannot be sent together, the check-in goes alone and the receipts follow on their own.
         const rawActions = outcome.run.actions ?? [];
         const { cited: named } = wakeDecisions(outcome.text);
-        const partial = outcome.run.mixedActions || [...named].some(id => outcome.run.mixedFindings?.has(id)) ||
+        const partial = outcome.run.mixedActions || outcome.run.unsettledFindings?.has('slot') ||
+          [...named].some(id => outcome.run.mixedFindings?.has(id) || outcome.run.unsettledFindings?.has(id)) ||
           rawActions.some(action => action.certainty === 'failed' || action.certainty === 'unconfirmed');
         const prior = await priorDeliveredFor(rawActions);
         const { kept: actions, dropped } = reconcileWakeActions(rawActions, prior, at);
