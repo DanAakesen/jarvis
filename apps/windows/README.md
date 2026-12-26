@@ -132,7 +132,9 @@ In the widget, notes and tasks are edited in place (`src/library/WidgetLibrary.t
   real tables show as formatted text and are edited where they are. Hovering a row or column boundary of a table shows a
   small **+** that inserts there; the same buttons are reached with Shift+Tab from the first cell and by keyboard
   (Alt+Shift+Down or Right adds a row or column), Tab and Shift+Tab move between cells (Tab in the last cell adds a
-  row), and Ctrl+Z and Ctrl+Y undo and redo. Opening a note converts nothing: `parse.mjs` keeps the source text of every
+  row), and Ctrl+Z and Ctrl+Y undo and redo. Copying and pasting keeps the formatting; lines pasted into a table cell
+  stay in the cell, and a table pasted from a web page or document lands as one plain table (a merged cell becomes its
+  text and empty cells). Opening a note converts nothing: `parse.mjs` keeps the source text of every
   block and `serialize.mjs` writes an untouched block back exactly, so front matter (kept by `shared/vault-note.mjs`),
   wikilinks, embeds, HTML, footnotes, reference links, escaped pipes and anything unknown are saved as they were; only
   edited blocks are written again, and a table in iPhone's form (`| a | b |`, `\|` for a pipe, `| --- |` divider). If a

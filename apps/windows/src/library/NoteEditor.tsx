@@ -10,6 +10,7 @@ import { EditorView, type NodeView } from "prosemirror-view";
 import "prosemirror-view/style/prosemirror.css";
 import * as edit from "./note-doc/commands.mjs";
 import { layoutNote, parseNote, schema, serializeNote } from "./note-doc/index.mjs";
+import { cellPaste, tidyPastedTables } from "./note-doc/paste.mjs";
 import { band, bandKey, blockRules, edgeParagraphs, placeholder, wikilinks, withEdges } from "./note-doc/plugins.mjs";
 import { syncTransaction } from "./note-doc/sync.mjs";
 import { TableControls } from "./NoteTableControls";
@@ -147,7 +148,7 @@ export function NoteEditor({ value, onChange, onOpenNote, onProblem, onReady, on
         "Alt-Shift-ArrowDown": tableKey(edit.rowBelow), "Alt-Shift-ArrowUp": tableKey(edit.rowAbove),
         "Alt-Shift-ArrowRight": tableKey(edit.columnRight), "Alt-Shift-ArrowLeft": tableKey(edit.columnLeft),
       }),
-      tableEditing(),
+      cellPaste(), tableEditing(),
       edgeParagraphs(), wikilinks(), placeholder(placeholderText), band(),
       keymap(base),
     ];
@@ -155,6 +156,7 @@ export function NoteEditor({ value, onChange, onOpenNote, onProblem, onReady, on
     const view = new EditorView({ mount: element }, {
       state: withEdges(EditorState.create({ doc: parseNote(emitted.current), plugins: plugins.current })),
       attributes: { class: "jv-note-editor", role: "textbox", "aria-multiline": "true", "aria-label": label },
+      transformPastedHTML: tidyPastedTables,
       nodeViews: {
         table: () => new GridView(),
         // A picture of this vault is drawn as the picture; anything else returns nothing and keeps the schema's own label.

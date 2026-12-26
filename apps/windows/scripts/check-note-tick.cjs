@@ -424,6 +424,48 @@ void app.whenReady().then(async()=>{
      check(ctx.v.creates[0].content.includes("Hamburg-Altona"),"the copy has the table edit");
      ctx.unmount();
    }
+   // Copy and paste go through the editor's own HTML and must write the same Markdown; a table from elsewhere stays one table.
+   {
+     say("--- copy and paste ---");
+     const {NoteEditor}=await import("/src/library/NoteEditor.tsx");
+     const editor=async value=>{
+       const host=document.createElement("div");document.body.append(host);
+       let api;const root=createRoot(host);
+       root.render(h(NoteEditor,{value,onChange(){},onOpenNote(){},onProblem(){},onReady:a=>{if(a)api=a;}}));
+       await wait(()=>api,"the editor is open");
+       return {host,md:()=>api.view.dom.noteMarkdown,dom:api.view.dom,unmount:()=>{root.unmount();host.remove();}};
+     };
+     const clip=(ctx,type,parts={})=>{
+       const data=new DataTransfer();
+       for(const [kind,value] of Object.entries(parts))data.setData(kind,value);
+       ctx.dom.dispatchEvent(new ClipboardEvent(type,{clipboardData:data,bubbles:true,cancelable:true}));
+       return data;
+     };
+     const all=ctx=>{ctx.dom.focus();key(ctx,"a",{ctrlKey:true});};
+     const source=["## Trip","",rent,"- [x] Book hotel","","One line","wrapped here","","<details><summary>More</summary>","Hidden","</details>","",
+       "\x60\x60\x60js","let a = 1;","\x60\x60\x60","","3. third","4. fourth","","See https://example.com/a and [[Hotel]].","",
+       "| Place | City |","| --- | --- |","| Louvre<br>wing | Paris |"].join("\n");
+     let ctx=await editor(source);all(ctx);
+     const copied=clip(ctx,"copy");ctx.unmount();
+     ctx=await editor("");all(ctx);
+     clip(ctx,"paste",{"text/html":copied.getData("text/html"),"text/plain":copied.getData("text/plain")});
+     check(ctx.md()===source,"a whole note copied and pasted writes the same Markdown: "+JSON.stringify(ctx.md()));
+     ctx.unmount();
+     const end=(ctx,word)=>{
+       const node=cellOf(ctx,word).firstChild;
+       ctx.dom.focus();getSelection().setBaseAndExtent(node,node.textContent.length,node,node.textContent.length);
+       document.dispatchEvent(new Event("selectionchange"));
+     };
+     ctx=await editor("| Place | City |\n| --- | --- |\n| Louvre | Paris |\n| Prado | Madrid |\n");
+     pm(ctx).focus();end(ctx,"Paris");
+     clip(ctx,"paste",{"text/plain":"first\nsecond"});
+     check(ctx.md()==="| Place | City |\n| --- | --- |\n| Louvre | Parisfirst<br>second |\n| Prado | Madrid |\n","two pasted lines stay in their cell: "+JSON.stringify(ctx.md()));
+     ctx.unmount();
+     ctx=await editor("");all(ctx);
+     clip(ctx,"paste",{"text/plain":"x","text/html":"<table data-pm-slice=\"0 0 []\"><tr><td colspan=\"2\"><p>Plan</p></td></tr><tr><td rowspan=\"2\"><p>Day 1</p></td><td><p>Arrive</p><p>Check in</p></td></tr><tr><td>Dinner</td></tr></table>"});
+     check(ctx.md().trim()==="| Plan |  |\n| --- | --- |\n| Day 1 | Arrive<br>Check in |\n|  | Dinner |","a web table with paragraphs and merged cells is one table: "+JSON.stringify(ctx.md()));
+     ctx.unmount();
+   }
    // What the real keys and clicks below drive: a list as Obsidian writes it, indented with tabs.
    const nested=["---","tags: [travel]","---","# Trips","","- [ ] Book trip","\t- [ ] Book flights 📅 2026-02-01","\t\t- Window seat","- [ ] Call bank","",
      "Home","","- House","\t- [ ] Water plants","","1. First","2. Second",""].join("\n");

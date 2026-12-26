@@ -17,6 +17,24 @@ const cells = tableNodes({
   },
 });
 
+// Copy, cut and paste go through the editor's own HTML, so what the Markdown depends on is written there and read back.
+function taskOfItem(li) {
+  const own = li.getAttribute("data-task");
+  if (own != null && /^[ xX]$/.test(own)) return own;
+  const box = li.querySelector(":scope > input[type=checkbox], :scope > p:first-child > input[type=checkbox]:first-child");
+  return box ? box.hasAttribute("checked") ? "x" : " " : null;
+}
+
+function startOfList(ol) {
+  const start = Number(ol.getAttribute("start") ?? 1);
+  return Number.isInteger(start) && start >= 0 && start < 1e9 ? start : 1;
+}
+
+function languageOfCode(pre) {
+  const own = pre.getAttribute("data-lang") ?? /(?:^|\s)language-([\w+#.-]+)/.exec(pre.querySelector("code")?.getAttribute("class") ?? "")?.[1] ?? "";
+  return /[`\n]/.test(own) ? "" : own;
+}
+
 function cellSpec(spec, tag) {
   return {
     ...spec,
@@ -43,24 +61,24 @@ export const schema = new Schema({
     ordered_list: {
       group: "block", content: "list_item+",
       attrs: { ...keep, loose: { default: false }, start: { default: 1 }, same: { default: false } },
-      parseDOM: [{ tag: "ol" }],
+      parseDOM: [{ tag: "ol", getAttrs: dom => ({ start: startOfList(dom) }) }],
       toDOM: node => ["ol", { start: node.attrs.start === 1 ? undefined : node.attrs.start }, 0],
     },
     list_item: {
       content: "block+", defining: true,
       attrs: { ...keep, marker: { default: null }, k: { default: 0 }, task: { default: null }, n: { default: null } },
-      parseDOM: [{ tag: "li" }],
+      parseDOM: [{ tag: "li", getAttrs: dom => ({ task: taskOfItem(dom) }) }],
       toDOM(node) {
         const { task } = node.attrs;
         if (task == null) return ["li", 0];
-        return ["li", { class: "jv-note-task", "data-checked": task === " " ? "false" : "true" },
+        return ["li", { class: "jv-note-task", "data-task": task, "data-checked": task === " " ? "false" : "true" },
           ["input", { type: "checkbox", class: "jv-note-task__box", contenteditable: "false", tabindex: "-1", checked: task === " " ? undefined : "", "aria-label": "Task done" }], ["div", { class: "jv-note-task__body" }, 0]];
       },
     },
     code_block: {
       group: "block", content: "text*", marks: "", code: true, defining: true,
       attrs: { ...keep, fence: { default: "```" }, info: { default: "" }, indented: { default: false } },
-      parseDOM: [{ tag: "pre", preserveWhitespace: "full" }],
+      parseDOM: [{ tag: "pre", preserveWhitespace: "full", getAttrs: dom => ({ info: languageOfCode(dom) }) }],
       toDOM: node => ["pre", { class: "jv-code", "data-lang": node.attrs.info || undefined }, ["code", 0]],
     },
     horizontal_rule: { group: "block", attrs: { ...keep, raw: { default: "---" } }, parseDOM: [{ tag: "hr" }], toDOM: () => ["hr"] },
@@ -68,7 +86,8 @@ export const schema = new Schema({
     raw_block: {
       group: "block", content: "text*", marks: "", code: true, defining: true,
       attrs: { ...keep, kind: { default: "unknown" } },
-      parseDOM: [{ tag: "pre.jv-raw", preserveWhitespace: "full" }],
+      // Ahead of the plain "pre" rule, or a copied HTML block would come back as a code block.
+      parseDOM: [{ tag: "pre.jv-raw", preserveWhitespace: "full", priority: 60, getAttrs: dom => ({ kind: dom.getAttribute("data-kind") || "unknown" }) }],
       toDOM: node => ["pre", { class: "jv-raw", "data-kind": node.attrs.kind, title: "Markdown shown as written" }, 0],
     },
     table: { ...cells.table, attrs: { ...keep, div: { default: null } }, toDOM: () => ["table", { class: "jv-grid" }, ["tbody", 0]] },
@@ -80,7 +99,7 @@ export const schema = new Schema({
       group: "inline", inline: true, selectable: false, attrs: { raw: { default: null } },
       parseDOM: [{ tag: "br" }], toDOM: () => ["br"],
     },
-    soft_break: { group: "inline", inline: true, selectable: false, parseDOM: [{ tag: "br.jv-soft" }], toDOM: () => ["br", { class: "jv-soft" }] },
+    soft_break: { group: "inline", inline: true, selectable: false, parseDOM: [{ tag: "br.jv-soft", priority: 60 }], toDOM: () => ["br", { class: "jv-soft" }] },
     // Embeds, images, inline HTML and footnote marks: drawn as one piece, written back exactly as read.
     raw_inline: {
       group: "inline", inline: true, atom: true, selectable: true,
@@ -97,8 +116,11 @@ export const schema = new Schema({
     link: {
       attrs: { kind: { default: "inline" }, href: { default: "" }, title: { default: null }, tail: { default: null } },
       inclusive: false,
-      parseDOM: [{ tag: "a[href]", getAttrs: dom => ({ href: dom.getAttribute("href"), title: dom.getAttribute("title") }) }],
-      toDOM: mark => ["a", { href: mark.attrs.href, title: mark.attrs.title || undefined, class: "jv-link-mark" }, 0],
+      parseDOM: [{ tag: "a[href]", getAttrs: dom => ({
+        href: dom.getAttribute("href"), title: dom.getAttribute("title"),
+        kind: /^(?:bare|auto)$/.test(dom.getAttribute("data-link") ?? "") ? dom.getAttribute("data-link") : "inline",
+      }) }],
+      toDOM: mark => ["a", { href: mark.attrs.href, title: mark.attrs.title || undefined, class: "jv-link-mark", "data-link": mark.attrs.kind === "inline" ? undefined : mark.attrs.kind }, 0],
     },
     em: { attrs: { d: { default: "*" } }, parseDOM: [{ tag: "em" }, { tag: "i" }], toDOM: () => ["em", 0] },
     strong: { attrs: { d: { default: "**" } }, parseDOM: [{ tag: "strong" }, { tag: "b" }], toDOM: () => ["strong", 0] },

@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { EditorState, TextSelection } from "prosemirror-state";
+import { Fragment, Slice } from "prosemirror-model";
 import { history, undo } from "prosemirror-history";
 import { tableEditing } from "prosemirror-tables";
 import { parseNote, serializeNote, schema } from "../src/library/note-doc/index.mjs";
 import * as edit from "../src/library/note-doc/commands.mjs";
+import { transformCellPaste } from "../src/library/note-doc/paste.mjs";
 import { blockRules, edgeParagraphs, withEdges } from "../src/library/note-doc/plugins.mjs";
 import { openMarkdown, editedMarkdown } from "../shared/vault-note.mjs";
 
@@ -183,6 +185,14 @@ test("a table inserted from the toolbar is a two column table the iPhone can rea
   assert.equal(serializeNote(state.doc), "Intro\n\n|  |  |\n| --- | --- |\n|  |  |\n\nOutro\n");
   assert.equal(edit.insertTable(state), false, "not inside a table");
   assert.equal(serializeNote(parseNote(serializeNote(state.doc))), serializeNote(state.doc));
+});
+
+test("several pasted lines stay inside the table cell they are pasted into", () => {
+  const lines = new Slice(Fragment.from(["first", "second"].map(text => schema.node("paragraph", null, [schema.text(text)]))), 1, 1);
+  const state = place(stateOf(note), "Paris", 5);
+  const after = state.apply(state.tr.replaceSelection(transformCellPaste(lines, state)));
+  assert.equal(serializeNote(after.doc), note.replace("| Paris |", "| Parisfirst<br>second |"));
+  assert.equal(transformCellPaste(lines, place(stateOf(note), "Notes below.")), lines, "outside a table the paste is left alone");
 });
 
 test("a note that starts or ends with a table keeps a line to type on, and the line is not written", () => {
