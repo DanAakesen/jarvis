@@ -203,6 +203,8 @@ interface ActiveToolBatch {
   readonly slots: PendingToolCallSlot[];
   /** When its outputs were all in the conversation, on the clock of resume creates (see `resultClock`). */
   outputsAt?: number;
+  /** PI's own answer, before any speaker readback or coalescing with another request. */
+  piAnswer?: { readonly facts: string; readonly booking: boolean };
 }
 
 interface OutputGroup {
@@ -217,6 +219,8 @@ interface OutputGroup {
   readonly answers?: InputGroup;
   /** Only a single-owner tool resume can stand for this verified action answer. */
   readonly booking?: string;
+  /** Each original request has its own PI result. The combined speech has no single owner. */
+  readonly jointReadback?: true;
   messageId?: string;
   /** The latest text a write was requested for, so an unchanged text is not written again. */
   requestedText: string;
@@ -1214,6 +1218,7 @@ function registerVoiceRoute(
       // The speaker can paraphrase or contradict PI. Never label PI's facts as a transcript.
       // A silent, interrupted or unfinished response still has its original End fallback.
       if (group.booking) group.text = group.finalReply && group.text.trim() ? group.booking : '';
+      if (group.jointReadback) group.text = '';
       if (group.providerResponseId) rememberCompletedOutput(group.providerResponseId);
       if (activeOutput === group) activeOutput = undefined;
       // Only this reply leaves the ledger: a cancel names one reply, and another reply's queued audio is still owed a cut.
@@ -1256,11 +1261,12 @@ function registerVoiceRoute(
     const pendingOutputWrites = new Set<Promise<void>>();
     // The verified answer stays with the original request until a linked write succeeds.
     const bookingAnswers = new Map<InputGroup, { facts: string }>();
+    const jointAnswers = new WeakSet<InputGroup>();
     // Every typed press save in flight, with the never-dispatched record it may owe, so session end waits for both.
     const pendingPressWrites = new Set<Promise<void>>();
 
     const persistOutput = (group: OutputGroup): Promise<void> => {
-      if ((group.booking && !group.finalReply) || !group.text.trim() || (group.requestedText === group.text && (!group.spokenAnswer || group.linked))) {
+      if (group.jointReadback || (group.booking && !group.finalReply) || !group.text.trim() || (group.requestedText === group.text && (!group.spokenAnswer || group.linked))) {
         return group.persisting ?? Promise.resolve();
       }
       group.requestedText = group.text;
@@ -1380,6 +1386,7 @@ function registerVoiceRoute(
       const booking = owner && existingBinding?.kind === 'tool_resume' && !existingBinding.covers?.some(batch => batch.owner !== owner)
         ? bookingAnswers.get(owner)?.facts : undefined;
       const group: OutputGroup = {
+        ...(owner && existingBinding?.kind === 'tool_resume' && jointAnswers.has(owner) ? { jointReadback: true } : {}),
         ...(booking ? { booking } : {}),
         id: `voice_${randomUUID().replaceAll('-', '')}`,
         ...(effectiveResponseId ? { providerResponseId: effectiveResponseId } : {}),
@@ -2803,6 +2810,21 @@ function registerVoiceRoute(
       if (!owedResumes.includes(batch)) {
         batch.outputsAt = (resultClock += 1);
         owedResumes.push(batch);
+        // A single speaker response can cover several owners. Save their answers
+        // separately as soon as both are owed, even if End precedes response.created.
+        if (batch.piAnswer && owedResumes.length > 1) {
+          const ready = owedResumes.filter(pending => pending.piAnswer && !pending.controller.signal.aborted);
+          if (ready.some(pending => pending.piAnswer?.booking) && ready.some(pending => pending.owner !== batch.owner)) {
+            for (const { owner, piAnswer } of ready) {
+              if (!piAnswer || jointAnswers.has(owner)) continue;
+              jointAnswers.add(owner);
+              bookingAnswers.delete(owner);
+              const write = savePiAnswer(owner, piAnswer.facts);
+              pendingOutputWrites.add(write);
+              void write.finally(() => pendingOutputWrites.delete(write));
+            }
+          }
+        }
       }
       requestToolResume();
     };
@@ -2998,9 +3020,11 @@ function registerVoiceRoute(
         // each unanswered slot gets the generic failure under its own call id.
         if (!voiceToolIdentityMatches(settlement.identity, issuedIdentity)) throw new Error('voice_tool_identity_mismatch');
         const handedOff = sendFunctionCallOutputOnce(slot, settlement.output);
-        if (handedOff && toolBatchIsCurrent(batch, signal) && settlement.itemizedBooking &&
+        if (handedOff && toolBatchIsCurrent(batch, signal) && isLookupSlot(slot) &&
+            (settlement.output.ok === true || settlement.retainedResult || settlement.itemizedBooking) &&
             typeof settlement.output.answer === 'string' && settlement.output.answer.trim()) {
-          bookingAnswers.set(ownerGroup, { facts: settlement.output.answer });
+          batch.piAnswer = { facts: settlement.output.answer, booking: settlement.itemizedBooking === true };
+          if (settlement.itemizedBooking) bookingAnswers.set(ownerGroup, batch.piAnswer);
         }
         // A visual on Dan's screen was the whole answer: the result is handed over but Realtime is not asked to speak.
         if (settlement.visualAnswer && batch.slots.length === 1) silentVisualAnswer = true;
@@ -3509,7 +3533,7 @@ function registerVoiceRoute(
           closeSession(1009, 'Voice output transcript too large');
           return;
         }
-        if (group.booking) return;
+        if (group.booking || group.jointReadback) return;
         sendClient({
           type: 'jarvis.voice.output_transcript.delta',
           responseId: group.id,
@@ -3536,7 +3560,7 @@ function registerVoiceRoute(
           if (!group) return;
           if (!group.text.trim()) {
             group.text = event.transcript;
-            if (group.booking) return;
+            if (group.booking || group.jointReadback) return;
             sendClient({
               type: 'jarvis.voice.output_transcript.delta',
               responseId: group.id,
@@ -3622,8 +3646,8 @@ function registerVoiceRoute(
         );
         // Even a completely silent resume is finished. A late delta or transcript.done
         // for its id must not open another output group or take over the next turn.
-        if (doneBinding?.kind === 'tool_resume' && doneBinding.owner && bookingAnswers.has(doneBinding.owner) &&
-            !doneBinding.covers?.some(batch => batch.owner !== doneBinding.owner) &&
+        if (doneBinding?.kind === 'tool_resume' && doneBinding.owner && (jointAnswers.has(doneBinding.owner) ||
+            (bookingAnswers.has(doneBinding.owner) && !doneBinding.covers?.some(batch => batch.owner !== doneBinding.owner))) &&
             activeOutput?.providerResponseId !== doneBinding.responseId) {
           rememberCompletedOutput(doneBinding.responseId);
         }
@@ -3736,39 +3760,42 @@ function registerVoiceRoute(
     const canRetryBooking = () => deliberateEnd && withinEnd() && termination.phase === 'finalizing-clean' &&
       !sessionRevoked && browser.readyState === WebSocket.OPEN && ownerObjectId.toLowerCase() === app.ownerObjectId.toLowerCase();
 
-    const saveBookingAnswers = async () => {
-      for (const [owner, { facts: text }] of bookingAnswers) {
-        const request = owner.persisted;
-        if (!request || !sessionId || request.sessionId !== sessionId || owner.answerSaved) continue;
-        const model = 'pi';
-        const answer = { sessionId, text, model, language };
-        // SQL locks the existing press key or the spoken request key. A lost acknowledgement and
-        // a rejected insert get the identical write, never a new message or another PI turn.
-        const save = async () => {
-          if (!owner.typed) return store.addMessage({
-            ...answer, role: 'jarvis', replyToTurnId: request.id, sourceItemId: `realtime-answer:${request.id}`,
-          });
-          const saved = await saveTypedAnswer(store, { ...answer, owner: ownerObjectId, requestMessageId: request.id });
-          return saved.status === 'unavailable' ? null : saved.message;
-        };
-        try {
-          if (!withinEnd() || sessionRevoked || request.role !== 'dan') throw new Error('Booking answer expired');
-          const saved = await save().catch(async (error: unknown) => {
-            if (!canRetryBooking() || !mayRetryAnswer(error)) throw error;
-            if (ownerSessionId && !await app.ownerSessionConnections?.isConnectionSessionActive(ownerSessionId)) throw error;
-            if (!canRetryBooking()) throw error;
-            return save();
-          });
-          if (!saved || saved.sessionId !== sessionId || saved.role !== 'jarvis' || saved.replyToTurnId !== request.id ||
-              saved.text !== text || saved.model !== model) {
-            throw new Error('Booking answer refused');
-          }
-          owner.answerSaved = true;
-          app.nowEventHub.publish({ type: 'refresh' });
-        } catch (error) {
-          persistenceFailed = true;
-          log.warn({ failure: safeFailure(error) }, 'voice.booking_answer_failed');
+    const savePiAnswer = async (owner: InputGroup, text: string) => {
+      const request = owner.persisted;
+      if (!request || !sessionId || request.sessionId !== sessionId || owner.answerSaved) return;
+      const model = 'pi';
+      const answer = { sessionId, text, model, language };
+      // SQL locks the existing press key or the spoken request key. A lost acknowledgement and
+      // a rejected insert get the identical write, never a new message or another PI turn.
+      const save = async () => {
+        if (!owner.typed) return store.addMessage({
+          ...answer, role: 'jarvis', replyToTurnId: request.id, sourceItemId: `realtime-answer:${request.id}`,
+        });
+        const saved = await saveTypedAnswer(store, { ...answer, owner: ownerObjectId, requestMessageId: request.id });
+        return saved.status === 'unavailable' ? null : saved.message;
+      };
+      try {
+        if (!withinEnd() || sessionRevoked || request.role !== 'dan') throw new Error('Booking answer expired');
+        const saved = await save().catch(async (error: unknown) => {
+          if (!canRetryBooking() || !mayRetryAnswer(error)) throw error;
+          if (ownerSessionId && !await app.ownerSessionConnections?.isConnectionSessionActive(ownerSessionId)) throw error;
+          if (!canRetryBooking()) throw error;
+          return save();
+        });
+        if (!saved || saved.sessionId !== sessionId || saved.role !== 'jarvis' || saved.replyToTurnId !== request.id ||
+            saved.text !== text || saved.model !== model) {
+          throw new Error('Booking answer refused');
         }
+        owner.answerSaved = true;
+        if (jointAnswers.has(owner)) {
+          const id = `realtime-answer:${request.id}`;
+          recordVoiceHistory('jarvis', id, text, owner.id);
+          recordStoredVoiceTurn('jarvis', id, saved.id);
+        }
+        app.nowEventHub.publish({ type: 'refresh' });
+      } catch (error) {
+        persistenceFailed = true;
+        log.warn({ failure: safeFailure(error) }, 'voice.booking_answer_failed');
       }
     };
 
@@ -3787,7 +3814,7 @@ function registerVoiceRoute(
           await persistOwnerGroup(open, 'session_end');
         }
         await drainOutputWrites();
-        await saveBookingAnswers();
+        for (const [owner, { facts }] of bookingAnswers) await savePiAnswer(owner, facts);
         const transcriptsPersisted = !persistenceFailed;
         if (!sessionId || !await store.endSession(
           sessionId,

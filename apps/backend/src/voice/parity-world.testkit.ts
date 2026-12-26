@@ -135,6 +135,9 @@ export interface ChatTurn {
 }
 
 export interface VoiceCall {
+  /** Script the speaker independently of the PI results returned to it. */
+  providerFrame(event: Record<string, unknown>): void;
+  responseCreates(): Record<string, unknown>[];
   readonly sessionId: string;
   readonly received: Array<Record<string, unknown>>;
   /** What the relay returned to GPT-Realtime 2.1 for each completed `ask_jarvis` tool call. */
@@ -758,6 +761,8 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
     const delegationIds: string[] = [];
     return {
       sessionId: String(ready.sessionId),
+      providerFrame: event => socket.send(JSON.stringify(event)),
+      responseCreates: () => eventsBySocket.get(socket)!.filter(event => event.type === 'response.create'),
       received,
       commentary: () => eventsBySocket.get(socket)!
         .filter(event => event.type === 'conversation.item.create')

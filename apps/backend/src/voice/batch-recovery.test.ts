@@ -948,6 +948,60 @@ it.each(['next delegation', 'second session'] as const)(
   }, 90_000,
 );
 
+it.each(['joint', 'end before readback'] as const)('stores concurrent PI answers under their own requests (%s)', async delivery => {
+  let posts = 0;
+  const world = await createParityWorld({
+    firstReplyWithoutTranscript: 'pending',
+    google: async (_api, _path, method) => {
+      if (method !== 'POST') return {};
+      if (++posts === 1) return { id: 'booked' };
+      throw new GoogleApiError('uncertain');
+    },
+  });
+  const weather = 'Tjek vejrudsigten for København i morgen.';
+  const forecast = 'Det bliver solskin i København.';
+  const math = 'Hvad er to plus to?';
+  const voice = await world.openVoice({ scope: 'windows' });
+  const created = (id: string, metadata?: unknown) => voice.providerFrame({ type: 'response.created', response: { id, metadata } });
+  const speak = (response_id: string, delta: string) => {
+    voice.providerFrame({ type: 'response.output_audio.delta', response_id, delta: Buffer.alloc(960, 7).toString('base64') });
+    voice.providerFrame({ type: 'response.output_audio_transcript.delta', response_id, delta });
+  };
+  const finish = (id: string) => voice.providerFrame({ type: 'response.done', response: { id, status: 'completed', output: [] } });
+  world.foundry.enqueue({ steps: [...batch, { hold: 'before-joint' }, { say: 'Done.' }] }, { steps: [{ say: forecast }] });
+  voice.say(book);
+  try {
+    await world.foundry.reached('before-joint');
+    voice.say(weather);
+    await until(() => world.store.messages.some(m => m.text === weather), 'second request saved');
+    voice.say(math, { delegate: false });
+    await until(() => voice.received.some(f => f.transcript === math), 'third request heard');
+    created('busy');
+    speak('busy', 'Fire.');
+    await until(() => voice.received.some(f => f.delta === 'Fire.'), 'separate direct reply');
+  } finally { world.foundry.release('before-joint'); }
+  await until(() => voice.commentary().length === 2, 'two PI results');
+  finish('busy');
+  await until(() => voice.responseCreates().length === 1, 'one resume');
+  if (delivery === 'joint') {
+    created('joint', (voice.responseCreates()[0]!.response as { metadata?: unknown }).metadata);
+    speak('joint', 'Begge aftaler er oprettet. ' + forecast);
+    finish('joint');
+    await until(() => world.logs.some(record => record.msg === 'voice.resume_covered'), 'both results covered');
+    expect(voice.received.filter(f => f.type === 'jarvis.voice.audio.delta')).toHaveLength(2);
+  }
+  await voice.end();
+  const { messages } = await world.store.getHistory({ limit: 20 });
+  const replyTo = (question: string) => messages.filter(message => message.replyToTurnId === messages.find(m => m.text === question)!.id);
+  expect(replyTo(math)).toMatchObject([{ text: 'Fire.' }]);
+  expect(replyTo(book)).toMatchObject([{ text: expect.stringContaining('1 er uafklaret (Middag).'), model: 'pi' }]);
+  expect(replyTo(weather)).toMatchObject([{ text: forecast, model: 'pi' }]);
+  expect(messages.filter(m => m.role === 'jarvis')).toHaveLength(3);
+  expect(voice.received.filter(f => f.type === 'jarvis.voice.output_transcript.delta').map(f => f.delta)).toEqual(['Fire.']);
+  expect(posts).toBe(2);
+  expect(world.foundry.requests.filter(request => request.kind !== 'warmup')).toHaveLength(2);
+}, 30_000);
+
 it('links a silent booking to the spoken request when the next typed question gets a real transcript', async () => {
   let posts = 0;
   const world = await createParityWorld({
