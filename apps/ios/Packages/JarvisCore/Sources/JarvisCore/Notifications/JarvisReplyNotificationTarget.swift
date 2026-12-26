@@ -22,6 +22,20 @@ public struct JarvisReplyNotificationTarget: Codable, Equatable, Sendable {
         self.messageID = messageID
     }
 
+    /// A tapped alert whose selection failed for a passing reason can still show its saved message from History.
+    /// The result is an ordinary reply target, so it selects nothing. A refusal or a changed message gets none.
+    public static func readableAfterFailedSelection(
+        sessionID: String?, messageID: String, error: any Error
+    ) -> Self? {
+        guard let sessionID, let failure = error as? JarvisClientError else { return nil }
+        switch failure {
+        case .networkFailure, .timedOut, .serviceUnavailable, .rateLimited, .httpStatus(500...599):
+            return Self(sessionID: sessionID, messageID: messageID)
+        default:
+            return nil
+        }
+    }
+
     public func encode(to encoder: Encoder) throws {
         var values = encoder.container(keyedBy: CodingKeys.self)
         try values.encode(sessionID, forKey: .sessionID)

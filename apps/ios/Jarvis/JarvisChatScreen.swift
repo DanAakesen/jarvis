@@ -365,6 +365,7 @@ struct JarvisChatScreen: View {
                             return false
                         }
                         await chatModel.resumeIfSuspended()
+                        Self.restateContextNotice(model: chatModel, context: context)
                         return !Task.isCancelled
                             && context.isActiveSession
                             && !chatModel.isObservationSuspended
@@ -605,7 +606,14 @@ struct JarvisChatScreen: View {
                     }
                 )
             }
+            Self.restateContextNotice(model: chatModel, context: context)
         }
+    }
+
+    /// Opening a message clears Chat's notice, so a failed context selection is said again afterwards.
+    @MainActor
+    private static func restateContextNotice(model: JarvisChatModel, context: ChatWarmOpenLiveContext) {
+        if model.actionError == nil, let notice = context.notificationContextError { model.actionError = notice }
     }
 
     private func scheduleWarmOpenIfReady() {
@@ -640,6 +648,7 @@ struct JarvisChatScreen: View {
                 return .unavailableOrFailed
             }
             let outcome = await model.openReplyTarget(target)
+            restateContextNotice(model: model, context: context)
             if outcome == .completed, (Task.isCancelled || !context.isActiveSession) {
                 return .interrupted
             }

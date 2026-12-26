@@ -819,8 +819,17 @@ struct ContentView: View {
             } catch {
                 guard epoch == appliedSessionEpoch, alertRequest == request else { return }
                 alertRequest = nil
-                proactiveOpenError = "This alert changed or is unavailable. Its context was not loaded. Reopen it to try again."
-                proactiveOpenRevision += 1
+                if let readable = JarvisReplyNotificationTarget.readableAfterFailedSelection(
+                    sessionID: sessionID, messageID: id, error: error
+                ) {
+                    // No proactive revision: it would supersede the reply that is being opened.
+                    openingReplyTarget = readable
+                    replyOpenRevision += 1
+                    proactiveOpenError = "Couldn't confirm this alert as context for Chat and Voice. Say which alert you mean when you ask."
+                } else {
+                    proactiveOpenError = "This alert changed or is unavailable. Its context was not loaded. Reopen it to try again."
+                    proactiveOpenRevision += 1
+                }
             }
             navigate(to: .chat)
         }

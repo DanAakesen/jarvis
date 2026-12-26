@@ -40,6 +40,26 @@ final class ReplyNotificationTargetTests: XCTestCase {
         XCTAssertNil(JarvisReplyNotificationTarget(sessionID: "41", messageID: "not-a-message"))
     }
 
+    func testOnlyAPassingSelectionFailureLeavesTheSavedMessageReadable() throws {
+        func readable(_ error: any Error, sessionID: String? = "44") -> JarvisReplyNotificationTarget? {
+            .readableAfterFailedSelection(sessionID: sessionID, messageID: "31", error: error)
+        }
+        for passing: JarvisClientError in [
+            .networkFailure, .timedOut, .serviceUnavailable, .rateLimited(retryAfter: nil), .httpStatus(500),
+        ] {
+            let target = try XCTUnwrap(readable(passing), "\(passing)")
+            XCTAssertEqual(target, JarvisReplyNotificationTarget(sessionID: "44", messageID: "31"))
+            XCTAssertFalse(target.isProactive, "opening it must not select it again")
+        }
+        for refusal: any Error in [
+            JarvisClientError.httpStatus(404), JarvisClientError.httpStatus(400), JarvisClientError.signInRequired,
+            JarvisClientError.notOwner, JarvisInsightsError.invalidResponse, CancellationError(),
+        ] {
+            XCTAssertNil(readable(refusal), "\(refusal)")
+        }
+        XCTAssertNil(readable(JarvisClientError.networkFailure, sessionID: nil), "no exact conversation is known")
+    }
+
     func testEventAlertNamesTheEventItOpens() throws {
         let target = try XCTUnwrap(JarvisCalendarEventTarget(userInfo: [
             "proactiveItemID": "9a400b82-bb18-45a6-bb35-e6da757a3d27",
