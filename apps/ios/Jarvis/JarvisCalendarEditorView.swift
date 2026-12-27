@@ -60,7 +60,7 @@ struct JarvisCalendarEditorBox: View {
         .environment(\.timeZone, session.calendar.timeZone)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("calendar.editor")
-        .task(id: session.occurrence.id) { await session.load() }
+        .task(id: session.identity) { await session.load() }
         .sheet(isPresented: $showsCalendarPicker) {
             JarvisCalendarPickerSheet(model: model, selectedId: session.active.calendarId) { info in
                 session.update { $0.calendarId = info.id }

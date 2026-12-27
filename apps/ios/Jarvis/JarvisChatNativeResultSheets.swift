@@ -248,11 +248,11 @@ struct JarvisChatCalendarResultSheet: View {
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { calendarModel.persistEditorDraft() }
         }
-        // As when leaving Calendar: the last keystrokes reach the disk and a pending change is sent.
+        // The last keystrokes reach the disk and a pending change is sent; a failed send is not repeated.
         .onDisappear {
             let model = calendarModel
             model.persistEditorDraft()
-            Task { await model.closeEditor() }
+            Task { await model.editor?.leave() }
         }
         .task(id: reloadToken) {
             await loadFreshEvents()
@@ -274,7 +274,7 @@ struct JarvisChatCalendarResultSheet: View {
                 .jarvisType(.title)
                 .foregroundStyle(design.palette.ink)
             Spacer(minLength: 0)
-            JarvisSheetCloseButton(title: "Close", action: onClose)
+            JarvisSheetCloseButton(title: "Close", isDisabled: calendarModel.isUndoingDelete, action: onClose)
         }
     }
 

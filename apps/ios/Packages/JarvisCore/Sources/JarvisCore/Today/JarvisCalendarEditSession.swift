@@ -173,6 +173,8 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
 @MainActor @Observable public final class JarvisCalendarEditSession {
     public enum Phase: Sendable { case loading, ready, failed }
 
+    /// This editor, not its event: two calendars' copies of an event share its id.
+    public let identity = UUID()
     public let calendar: Calendar
     public let readOnly: Bool
     public let calendarName: String?
@@ -253,6 +255,7 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
     private var idempotencyKey = UUID().uuidString
     /// The one stored draft this editor writes and removes; never another calendar's.
     @ObservationIgnored private let draftKey: String
+    @ObservationIgnored private var draftHold: UUID?
     private var restoring: JarvisDraftRecord?
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var draftTask: Task<Void, Never>?
@@ -281,9 +284,12 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         draftKey = stored?.key ?? (draft.isNew
             ? draft.id
             : JarvisCalendarIdentity.calendar(draft.calendarId, primary: primaryCalendarID) + "\n" + draft.id)
+        draftHold = drafts?.hold(.event, key: draftKey)
         if let stored, let body = stored.body(JarvisEventDraftBody.self) {
             if body.occurrence.isNew {
                 apply(body, from: stored)
+                // A create whose answer was lost can meet its own event here; there is nothing to load for a new one.
+                phase = .ready
             } else {
                 self.restoring = stored
                 draftStored = true
@@ -311,6 +317,12 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         draftStored = true
     }
 
+    /// A newer editor of the same event has the stored draft now; this one may still finish its send.
+    private var isSuperseded: Bool {
+        guard let drafts, let draftHold else { return false }
+        return !drafts.isHeld(.event, key: draftKey, by: draftHold)
+    }
+
     private var worthKeeping: Bool {
         guard !readOnly, !isDeleted, !isSplit, hasChanges else { return false }
         if isNew { return touched }
@@ -324,7 +336,7 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         // A permission change cannot settle a pending edit. Leave the stored
         // fields, scope and original revision intact until save or discard.
         if readOnly { return true }
-        guard let drafts, !discarded, phase == .ready || deletedOnServer else { return true }
+        guard let drafts, !discarded, !isSuperseded, phase == .ready || deletedOnServer else { return true }
         guard worthKeeping else {
             drafts.remove(.event, key: draftKey)
             draftStored = false
@@ -367,7 +379,7 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         discarded = true
         draftTask?.cancel()
         draftTask = nil
-        drafts?.remove(.event, key: draftKey)
+        if !isSuperseded { drafts?.remove(.event, key: draftKey) }
         draftStored = false
     }
 
@@ -668,6 +680,18 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
     }
 
     private static let finishRounds = 5
+
+    /// Leaving without a press, such as a swipe: a pending change is sent, one whose send already failed is only
+    /// kept, as Close keeps it.
+    public func leave() async {
+        while isSaving, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(40)) }
+        guard failure == nil, refusal == nil else {
+            cancelPending()
+            persistDraft()
+            return
+        }
+        _ = await finish()
+    }
 
     @discardableResult
     public func save() async -> Bool { await save(announcing: true) }

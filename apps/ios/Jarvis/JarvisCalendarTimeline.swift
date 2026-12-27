@@ -96,7 +96,7 @@ struct JarvisCalendarDays: View {
                     // the day heads and events keep their own.
                     .accessibilityIdentifier("calendar.days")
                     .refreshable { await model.load() }
-                    .task(id: model.editor?.occurrence.id) {
+                    .task(id: model.editor?.identity) {
                         if let session = model.editor {
                             // The grid gains its room for the box in this update; scroll once it has, and again
                             // shortly after in case the first pass ran before the new height was laid out.
@@ -119,7 +119,7 @@ struct JarvisCalendarDays: View {
         .onChange(of: interaction.isHandlingInteraction) { _, handling in model.isHandlingEvent = handling }
         .onChange(of: windowKey) { _, _ in resetInteraction() }
         .onChange(of: movableVisibleTimedEventIDs) { _, ids in reconcileVisibleEvents(ids) }
-        .onChange(of: model.editor?.occurrence.id) { _, editorID in
+        .onChange(of: model.editor?.identity) { _, editorID in
             if editorID != nil { resetInteraction() }
         }
         .onChange(of: scenePhase) { _, phase in
