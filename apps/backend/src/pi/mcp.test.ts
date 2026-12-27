@@ -1140,6 +1140,23 @@ describe('PI MCP server', () => {
     expect(recorded).toEqual([]);
   });
 
+  it('names the accepted turn after a search, and nothing for an expired or unknown one', async () => {
+    const deadline = new AbortController();
+    const { registry, tool, recorded } = setup();
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: deadline.signal });
+    const found = await tool('find_tools', { turn: grant.turn, query: 'probe echo' });
+    expect(found.body?.result.turn).toBe(grant.turn);
+    deadline.abort();
+    for (const turn of [grant.turn, 'jt-AAAAAAAAAAAAAAAAAAAAAA']) {
+      for (const reply of [await tool('find_tools', { turn, query: 'probe echo' }),
+        await tool('call_tool', { turn, name: 'probe_echo', arguments: { text: 'x' } })]) {
+        expect(reply).toMatchObject({ isError: true, body: { outcome: 'refused' } });
+        expect(reply.text).not.toContain(grant.turn);
+      }
+    }
+    expect(recorded).toEqual([]);
+  });
+
   it('keeps a smoke grant on the read-only smoke role', async () => {
     const { registry, tool, recorded } = setup();
     const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '', smoke: true, signal: live() });

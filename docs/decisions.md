@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-27 · Keep the calendar period for a forecast follow-up ([#2882](https://github.com/DanAakesen/jarvis/pull/2882))
+
+For “the same period”, use the dates in the calendar answer. A dated daily request can cover up to 62 days. Show gaps outside the provider’s 16-day forecast window and label partial results. Hourly and undated requests still cover at most seven days.
+
+The failed follow-up used a different turn reference after tool discovery. The backend rejected it before contacting the weather provider. Return the accepted reference with hosted discovery results. Direct calls keep their server-side binding. An inactive reference still runs nothing. Why the caller changed the reference remains unknown.
+
 ### 2026-12-27 · Dock the iPhone orb and keep Calendar confirmations compact ([#2877](https://github.com/DanAakesen/jarvis/pull/2877))
 
 Dock one orb between Chat and Search while reading older messages. At the latest message, expand it before the tools appear. Keep the status below the orb in both keyboard layouts. This replaces the earlier placement above the orb in #2871.
