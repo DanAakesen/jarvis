@@ -38,6 +38,7 @@ import { defaultProactiveSettings } from '../proactive/store.js';
 import { dayBudget, effectiveProactiveBudget } from '../proactive/budget.js';
 import { effectiveDailyXWatchChecksLimit, proactiveSettingsRevision } from '../proactive/preferences.js';
 import { monthKey } from '../proactive/time.js';
+import { releasedBy } from '../proactive/pacing.js';
 import { LOCATION_FRESHNESS_MS } from '../proactive/sources/location.js';
 
 interface EventRow {
@@ -1137,6 +1138,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         // The same allowance the statement below settles on: the owner's setting, or the fallback when it is below 1.
         const configuredTurns = Math.min(input.fallbackAllowed, settings.backgroundTurnsPerDay);
         const allowedTurns = configuredTurns < 1 ? input.fallbackAllowed : configuredTurns;
+        const released = input.paced ? releasedBy(allowedTurns, sampled.at, input.paced.morning) : null;
         const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
         const xWatchPromptLimit = input.xWatchPromptWake === true
           ? effectiveDailyXWatchChecksLimit(settings)
@@ -1155,6 +1157,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('minimumGapMs', sql.Int, input.minimumGapMs)
           .input('fallbackAllowed', sql.Int, input.fallbackAllowed)
           .input('allowedTurns', sql.Int, allowedTurns)
+          .input('released', sql.Int, released)
           .input('allowanceSpent', sql.Bit, allowanceSpent)
           .input('xWatchPromptWake', sql.Bit, input.xWatchPromptWake === true)
           .input('xWatchPromptLimit', sql.Int, xWatchPromptLimit)
@@ -1301,6 +1304,8 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               SET @reason = 'paused';
             ELSE IF @used >= @allowedTurns
               SET @reason = 'daily_cap';
+            ELSE IF @released IS NOT NULL AND @used >= @released
+              SET @reason = 'paced';
             ELSE IF @isSpaced = 1 AND @applyUrgentBypass = 0
               SET @reason = 'spaced';
             ELSE IF @spent + @reserved + @worstCase > @budgetLimit

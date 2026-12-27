@@ -23,17 +23,18 @@ export const isBrainFailureDetail = (value: unknown): value is string =>
 
 /** What one pass of the ticker decided. `idle` and `active_activation` are not here: they never looked at the queue. */
 export const brainTickOutcomes = [
-  'off', 'paused', 'no_sources', 'empty', 'spaced', 'daily_budget', 'daily_cap', 'budget_exhausted', 'quiet_hours',
+  'off', 'paused', 'no_sources', 'empty', 'spaced', 'daily_budget', 'daily_cap', 'paced', 'budget_exhausted', 'quiet_hours',
   'policy_changed', 'filtered', 'watches_unavailable', 'digest_reserved', 'waiting', 'route_blocked', 'claim_lost', 'done', 'reflected', 'failed',
 ] as const;
 export type BrainTickOutcome = (typeof brainTickOutcomes)[number];
 
 /**
  * Why a wake was refused, in plain words: today's allowance for background wakes is spent, the monthly cap is reached, the
- * daily turn fuse has blown, or the last wake was less than the minimum gap ago. `pi.brain_tick` carries it as `refusedBy`.
+ * daily turn fuse has blown, the day's pace has not opened the next ordinary wake, or the last wake was less than the
+ * minimum gap ago. `pi.brain_tick` carries it as `refusedBy`.
  */
 export const wakeRefusals = {
-  daily_budget: 'daily_allowance', budget_exhausted: 'monthly_cap', daily_cap: 'fuse', spaced: 'gap',
+  daily_budget: 'daily_allowance', budget_exhausted: 'monthly_cap', daily_cap: 'fuse', paced: 'pace', spaced: 'gap',
 } as const satisfies Partial<Record<BrainTickOutcome, string>>;
 export type WakeRefusal = (typeof wakeRefusals)[keyof typeof wakeRefusals];
 export const refusedBy = (outcome: string): WakeRefusal | undefined =>
@@ -43,7 +44,7 @@ export const refusedBy = (outcome: string): WakeRefusal | undefined =>
 export const brainLogReasons = [
   'done', 'scheduled_done', 'failed', 'cancelled', 'timeout',
   'pi_not_configured', 'pi_budget_exhausted', 'pi_unavailable', 'pi_timeout', 'pi_failed', 'pi_unsupported',
-  'background_off', 'paused', 'no_sources', 'daily_cap', 'daily_budget', 'budget_exhausted', 'quiet_hours', 'policy_changed', 'spaced', 'urgent_spacing_bypass',
+  'background_off', 'paused', 'no_sources', 'daily_cap', 'daily_budget', 'paced', 'budget_exhausted', 'quiet_hours', 'policy_changed', 'spaced', 'urgent_spacing_bypass',
   'unverified_model_pricing', 'response_budget_reduced',
   'satisfied_by_active_activation', 'situation_sources_unavailable',
   'digest_reserved', 'inbox_review_failed', 'decision_log_pending', 'budget_notice_failed', 'watches_unavailable', 'spend_record_failed', 'turn_delivery_record_failed', 'watch_cost_not_recorded', 'watch_retry_failed', 'feedback_unavailable',

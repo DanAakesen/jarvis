@@ -20,6 +20,9 @@ import {
 import { CLAIM_MARGIN_MS, holdingClaims } from '../../proactive/events/lease-guard.js';
 import { MAX_EVENT_ATTEMPTS, X_REVIEW_FAILED, X_UNREAD_NOTICE_PENDING, reviewExhausted } from '../../proactive/events/rules.js';
 import type { PriorityService, ScreenResult } from '../../proactive/events/priority/service.js';
+import { actByDeadline } from '../../proactive/events/priority/plan.js';
+import { defaultPriorityPolicySettings } from '../../proactive/events/priority/policy.js';
+import { nextReleaseAt, releasedBy } from '../../proactive/pacing.js';
 import {
   eventMaxAgeMs, eventSourceSwitches, contextOnlyReason, isDigestChange, isOwnerEvent, isPromptXWatchEvent, type QueuedEvent,
 } from '../../proactive/events/types.js';
@@ -59,6 +62,7 @@ import { MAX_WAKE_EVENTS, activationEvidence, formatWake, parseMorningCheckIn, w
 import { MAIL_SINCE_LOOK_MAX_HOURS } from './coming-up.js';
 import {
   MIN_WAKE_GAP_MS,
+  URGENT_BYPASS_IMMINENT_HORIZON_MS,
   canForceXWatchPromptWake,
   createPiBackgroundSlotService,
   evaluateUrgentSpacingBypass,
@@ -269,6 +273,22 @@ type LogFields = Record<string, string | number | boolean>;
 
 /** A background event: not owner class and not a digest change. Wakes it alone starts answer to today's allowance. */
 const isBackground = (event: QueuedEvent) => !isOwnerEvent(event) && !isDigestChange(event);
+
+/**
+ * Whether an event's wake runs whatever the day's pace, within the daily cap: reminders, unfinished actions, failures,
+ * critical and imminent changes, held messages, and a follow-up or owner event that has reached its time without a review.
+ * A failed or already reviewed change follows the pace, so a provider outage cannot spend the day on retries.
+ */
+function dueNow(event: QueuedEvent, at: Date, actBy: Date | undefined): boolean {
+  if (event.kind === 'action.resume' || event.source === 'reminder' || event.source === 'alert' ||
+      (event.source === 'github' && isOwnerEvent(event)) || event.signals?.importance === 'critical' ||
+      returnedHold(event.heldOutreach)) return true;
+  const untilSubject = (event.signals?.subjectAt?.getTime() ?? NaN) - at.getTime();
+  if (untilSubject >= 0 && untilSubject <= URGENT_BYPASS_IMMINENT_HORIZON_MS &&
+      (isOwnerEvent(event) || event.signals?.ownerDirect === true || event.signals?.importance === 'high')) return true;
+  const unreviewed = event.heldOutreach === undefined || event.heldOutreach === 'fresh review pending';
+  return unreviewed && (event.source === 'followup' || (actBy !== undefined && actBy <= at));
+}
 
 interface WatchContext {
   excluding?: (names: ReadonlySet<string>) => WatchContext;
@@ -489,6 +509,22 @@ export function createBrain(options: BrainOptions) {
     }
   }
 
+  /** Ordinary work waits for the day's pace: look again when the next run opens, or sooner for what becomes due. */
+  async function waitForRelease(
+    current: Date, screened: Screened, events: readonly QueuedEvent[], extraDue: Date | null,
+    slot: { used: number; allowed: number }, schedule?: ProactiveSchedule,
+  ): Promise<void> {
+    // A watch already due stays due; waking for it again at once would only repeat this answer.
+    await waitForLook(current, screened.nextForcedAt ?? null, extraDue && extraDue > current ? extraDue : null,
+      screened.deferred ?? 0, schedule);
+    const release = nextReleaseAt(slot.allowed, slot.used, current, effectiveProactiveSchedule(schedule).briefingTimes.morning);
+    const due = events.flatMap(event => {
+      const by = actByOf(screened, event);
+      return by && by > current ? [by.getTime()] : [];
+    });
+    wake(new Date(Math.max(Math.min(release.getTime(), ...due), lastWakeAt + MIN_WAKE_GAP_MS)));
+  }
+
   const activePricingModel = () => options.gateway.activePricingModel
     ? options.gateway.activePricingModel()
     : options.gateway.activeModel?.();
@@ -501,7 +537,9 @@ export function createBrain(options: BrainOptions) {
     };
   };
 
-  type Screened = { events: QueuedEvent[] } & Partial<Pick<ScreenResult, 'decisions' | 'nextForcedAt' | 'deferred'>>;
+  type Screened = { events: QueuedEvent[] } & Partial<Pick<ScreenResult, 'decisions' | 'nextForcedAt' | 'deferred' | 'actBy'>>;
+  const actByOf = (screened: Screened, event: QueuedEvent) =>
+    screened.actBy?.get(event.id) ?? actByDeadline(event, defaultPriorityPolicySettings());
   const wakesNow = (screened: Screened, event: QueuedEvent) =>
     !(isWatchChange(event) && event.attempts >= MAX_EVENT_ATTEMPTS) && screened.decisions?.get(event.id)?.decision !== 'wait';
   /** The events a wake would take, best first. Without screening, or when it cannot run, the queue's own order applies and every event wakes PI. */
@@ -523,11 +561,11 @@ export function createBrain(options: BrainOptions) {
         return status.used < status.allowed && budgetDkk > 0 && canRunWithinBudget(budgetDkk, spent, wakePreflightDkk);
       };
       try {
-        const { ordered, decisions, nextForcedAt, deferred } = await options.priority.screen({
+        const { ordered, decisions, nextForcedAt, deferred, actBy } = await options.priority.screen({
           now: current, limit: MAX_WAKE_EVENTS, budgetDkk, signal, turnsAvailable, allowXWatchPromptWake, route: brainRoute,
           ...(schedule ? { schedule } : {}),
         });
-        return { events: ordered, decisions, nextForcedAt, deferred };
+        return { events: ordered, decisions, nextForcedAt, deferred, actBy };
       } catch {
         signal.throwIfAborted();
         log('warn', { reason: 'priority_unavailable' });
@@ -836,8 +874,10 @@ export function createBrain(options: BrainOptions) {
     const { run } = outcome;
     // Replaying the same paid input buys the same dead end. Rest only the
     // unchanged rows until the next regular look. Material changes get their own queue row.
+    // A rate limit after paid rounds would buy those rounds again; a rejected first request reports no usage and backs off.
     let paidRest: Date | undefined;
     if (direct && ((outcome.error?.code === 'pi_budget_exhausted' && outcome.error.detail === 'background_continuation_budget') ||
+        (outcome.error?.detail === 'http_429' && outcome.usage.inputTokens > 0) ||
         PAID_DEAD_ENDS.has(outcome.error?.detail ?? ''))) {
       const nextLook = new Date(Math.min(nextSlotAfter(at, schedule).at.getTime(), nextDigestAt(at, schedule).getTime()));
       paidRest = monthKey(nextLook) === monthKey(at) ? nextLook : nextCopenhagenDayStart(at);
@@ -1672,6 +1712,16 @@ export function createBrain(options: BrainOptions) {
         return result('daily_budget');
       }
     }
+    // Ordinary work follows the day's pace. What is due now, a digest window and a permitted X check do not.
+    const xPromptCheck = queueDue && xWatchPromptAllowed && waking.every(isBackground) && waking.some(isPromptXWatchEvent);
+    const openWindow = digestWindow(current, settings.schedule);
+    if (!xPromptCheck && !waking.some(event =>
+      (openWindow && isDigestChange(event)) || dueNow(event, current, actByOf(screened, event))) &&
+        slotStatus.used >= releasedBy(slotStatus.allowed, current,
+          effectiveProactiveSchedule(settings.schedule).briefingTimes.morning)) {
+      await waitForRelease(current, screened, pending, extraDue, slotStatus, settings.schedule);
+      return result('paced');
+    }
     const budgetNote = budgetState(budgetLimit, spent) === 'warn'
       ? `The proactive budget is ${Math.round((spent / budgetLimit) * 100)} percent used or reserved this month (${spent.toFixed(0)} of ${budgetLimit.toFixed(0)} DKK). Be sparing: look at what matters, skip what can wait.`
       : undefined;
@@ -1781,6 +1831,8 @@ export function createBrain(options: BrainOptions) {
       ...(xWatchPromptWake ? { xWatchPromptWake: true } : {}),
       ...(urgentSpacingBypass ? { urgentSpacingBypass: { key: urgentSpacingBypass.key, reason: urgentSpacingBypass.reason } } : {}),
       ...(digest ? { digestWindow: digest } : {}),
+      ...(!xWatchPromptWake && !digest && !triggering.some(event => dueNow(event, current, actByOf(screened, event)))
+        ? { paced: true } : {}),
       policyRevision: proactiveSettingsRevision(settings),
       worstCaseDkk: wakePreflightDkk,
     });
@@ -1798,6 +1850,12 @@ export function createBrain(options: BrainOptions) {
         await queue.retryLater(survivors.map(({ id }) => id), current, 'deferred');
         await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0, settings.schedule);
         return result('daily_budget', claimed.length);
+      }
+      // The pace moved between the check and the reservation: give the events back to wait as above.
+      if (reservation.reason === 'paced') {
+        await queue.retryLater(survivors.map(({ id }) => id), current, 'deferred');
+        await waitForRelease(current, screened, survivors, extraDue, reservation.status, settings.schedule);
+        return result('paced', claimed.length);
       }
       const retryAt = reservation.status.nextAllowedAt
         ? new Date(reservation.status.nextAllowedAt)
@@ -2434,7 +2492,7 @@ export function createBrain(options: BrainOptions) {
           reviewDueAt = current.getTime() + RETRY_MS;
         }
         // Another wake may have replaced a later deadline; read the queue again so no event is lost. Blocked outcomes keep their own deadline.
-        if (!['off', 'paused', 'budget_exhausted', 'daily_cap', 'spaced', 'daily_budget', 'waiting', 'route_blocked', 'claim_lost']
+        if (!['off', 'paused', 'budget_exhausted', 'daily_cap', 'spaced', 'daily_budget', 'paced', 'waiting', 'route_blocked', 'claim_lost']
           .includes(tick.outcome)) {
           const due = await queue.nextDueAt().catch(() => null);
           if (due) wake(new Date(Math.max(due.getTime(), lastWakeAt + MIN_WAKE_GAP_MS)));
