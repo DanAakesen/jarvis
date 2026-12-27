@@ -127,6 +127,29 @@ function functionTools(tools: readonly PiDoorTool[], skills: readonly string[]) 
   ];
 }
 
+/**
+ * Every request replays every earlier result, and searches overlap. A full definition identical to the one this wake already
+ * holds for that name keeps only the name. Anything else, and any reply not in the expected shape, is replayed as it came.
+ */
+export function slimDiscovery(text: string, held: Map<string, string>): string {
+  let reply: unknown;
+  try { reply = JSON.parse(text); } catch { return text; }
+  if (!isRecord(reply) || reply.tool !== 'find_tools' || reply.outcome !== 'ok' || !isRecord(reply.result) ||
+    reply.result.truncated === true || !Array.isArray(reply.result.tools) || JSON.stringify(reply) !== text) return text;
+  let repeated = false;
+  const tools = reply.result.tools.map((tool: unknown) => {
+    if (!isRecord(tool) || typeof tool.name !== 'string' || !isRecord(tool.parameters)) return tool;
+    const definition = JSON.stringify(tool);
+    if (held.get(tool.name) !== definition) {
+      held.set(tool.name, definition);
+      return tool;
+    }
+    repeated = true;
+    return { name: tool.name, definitionAbove: true };
+  });
+  return repeated ? JSON.stringify({ ...reply, result: { ...reply.result, tools } }) : text;
+}
+
 const parts = (item: unknown): readonly Record<string, unknown>[] =>
   isRecord(item) && item.type === 'message' && Array.isArray(item.content) ? item.content.filter(isRecord) : [];
 
@@ -277,6 +300,7 @@ export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport
       const instructions = composedInstructions(source);
       const tools = functionTools(door.tools, loadable.map((skill) => skill.name));
       const input: unknown[] = [{ role: 'user', content: [{ type: 'input_text', text: request.message }] }];
+      const definitions = new Map<string, string>();
       let total: PiUsage | undefined;
       let called = 0;
       let answered = 0;
@@ -363,7 +387,8 @@ export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport
         for (const call of owned) {
           signal.throwIfAborted();
           const result = await answer(door, loadable, request.turn, call, signal);
-          input.push({ type: 'function_call_output', call_id: call.call_id, output: result.text });
+          const output = call.name === 'find_tools' && !result.isError ? slimDiscovery(result.text, definitions) : result.text;
+          input.push({ type: 'function_call_output', call_id: call.call_id, output });
           answered += 1;
           yield { kind: 'tool_done', server: PI_MCP_SERVER_LABEL, name: call.name, failed: result.isError, id: call.call_id };
         }
