@@ -92,6 +92,7 @@ struct JarvisChatScreen: View {
     @State private var expandedChatBlock: ExpandedChatBlock?
     @State private var pendingNativeResult: ChatNativeResult?
     @State private var pendingActivityTaskID: String?
+    @State private var restoresKeyboardAfterActivity = false
     @StateObject private var dictation = ChatDictation()
     @State private var fileImporterPresented = false
     @State private var photosPickerPresented = false
@@ -581,6 +582,7 @@ struct JarvisChatScreen: View {
     private func teardownForDeparture() {
         expandedChatBlock = nil
         showsCameraScreen = false
+        restoresKeyboardAfterActivity = false
         presentedSheet = nil
         warmOpenContext.isActiveSession = false
         warmOpenOrchestrator.teardown()
@@ -677,7 +679,12 @@ struct JarvisChatScreen: View {
     }
 
     private func activitySheetDismissed() {
-        guard let taskID = pendingActivityTaskID else { return }
+        let restoresKeyboard = restoresKeyboardAfterActivity
+        restoresKeyboardAfterActivity = false
+        guard let taskID = pendingActivityTaskID else {
+            if restoresKeyboard { composerFocused = true }
+            return
+        }
         pendingActivityTaskID = nil
         navigation.openFactoryTask(taskID)
     }
@@ -1209,8 +1216,16 @@ struct JarvisChatScreen: View {
             onAction: { action in
                 model.endPlusChoice()
                 performPlusAction(action)
-            }
+            },
+            // Not a message action: a Home choice still waiting for its files is left as it is.
+            onOpenActivity: { deferred(openActivity) }
         )
+    }
+
+    /// The Now bar and the + menu open the same sheet, which reads Activity itself when it appears.
+    private func openActivity() {
+        restoresKeyboardAfterActivity = composerFocused
+        presentedSheet = .activity(.activity)
     }
 
     private func performPlusAction(_ action: JarvisComposerPlusAction) {
@@ -1429,11 +1444,9 @@ struct JarvisChatScreen: View {
             isFullWidth: true,
             isLeading: true,
             accessibilityTitle: "Now, \(title)",
-            role: .ghost
-        ) {
-            presentedSheet = .activity(.activity)
-            Task { await model.refreshActivity() }
-        }
+            role: .ghost,
+            action: openActivity
+        )
         .background {
             JarvisFloatingSurface(shape: RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous))
                 // At accessibility sizes the title wraps, so the surface grows with the button.

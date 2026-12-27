@@ -26,8 +26,10 @@ enum JarvisPlusMenuMetrics {
 /// The one composer plus menu, shared by Chat and Home so both open exactly the same choices (`ScreenPhoneChatExtras`):
 /// attach (files, photo library), camera, share screen and video, in a small popover from the plus button. The plus
 /// turns into a cross while it is open. The screens differ only in what they do with the chosen action and which
-/// entries are disabled. Identifiers are `identifier`, `identifier.attach`, `identifier.camera`,
-/// `identifier.screenShare` and `identifier.video`; the attach choices are `identifier.files` and `identifier.photos`.
+/// entries are disabled; Chat also adds Activity, which adds nothing to the message and so stays available while
+/// `isDisabled` holds the rest. Identifiers are `identifier`, `identifier.attach`, `identifier.camera`,
+/// `identifier.screenShare`, `identifier.video` and `identifier.activity`; the attach choices are `identifier.files`
+/// and `identifier.photos`.
 struct JarvisComposerPlusMenu: View {
     let title: String
     var hint = ""
@@ -41,6 +43,7 @@ struct JarvisComposerPlusMenu: View {
     var attachDisabled = false
     var cameraDisabled = false
     let onAction: (JarvisComposerPlusAction) -> Void
+    var onOpenActivity: (() -> Void)?
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -53,7 +56,7 @@ struct JarvisComposerPlusMenu: View {
             systemImage: isOpen ? "xmark" : "plus",
             identifier: identifier,
             hint: hint,
-            isDisabled: isDisabled
+            isDisabled: isDisabled && onOpenActivity == nil
         ) {
             showsAttachChoices = false
             isOpen.toggle()
@@ -71,30 +74,38 @@ struct JarvisComposerPlusMenu: View {
                 row(copy(.attach), systemImage: "chevron.left", identifier: identifier + ".attachBack") {
                     showsAttachChoices = false
                 }
-                row(copy(.chooseFiles), systemImage: "doc", identifier: identifier + ".files", isDisabled: attachDisabled) {
+                row(copy(.chooseFiles), systemImage: "doc", identifier: identifier + ".files",
+                    isDisabled: isDisabled || attachDisabled) {
                     choose(.files)
                 }
                 row(copy(.photoLibrary), systemImage: "photo.on.rectangle", identifier: identifier + ".photos",
-                    isDisabled: attachDisabled) {
+                    isDisabled: isDisabled || attachDisabled) {
                     choose(.photos)
                 }
             } else {
                 row(copy(.attach), systemImage: "paperclip", identifier: identifier + ".attach", showsChevron: true,
-                    isDisabled: attachDisabled) {
+                    isDisabled: isDisabled || attachDisabled) {
                     showsAttachChoices = true
                 }
-                row(copy(.camera), systemImage: "camera", identifier: identifier + ".camera", isDisabled: cameraDisabled) {
+                row(copy(.camera), systemImage: "camera", identifier: identifier + ".camera",
+                    isDisabled: isDisabled || cameraDisabled) {
                     choose(.camera)
                 }
                 row(isScreenSharing ? copy(.stopSharingScreen) : copy(.shareScreen),
                     systemImage: isScreenSharing ? "stop.circle" : "rectangle.on.rectangle",
-                    identifier: identifier + ".screenShare", isDisabled: screenShareDisabled) {
+                    identifier: identifier + ".screenShare", isDisabled: isDisabled || screenShareDisabled) {
                     choose(.shareScreen)
                 }
                 row(isVideoEnabled ? copy(.disableVideo) : copy(.enableVideo),
                     systemImage: isVideoEnabled ? "video.slash" : "video",
-                    identifier: identifier + ".video", isDisabled: videoDisabled) {
+                    identifier: identifier + ".video", isDisabled: isDisabled || videoDisabled) {
                     choose(.video)
+                }
+                if let onOpenActivity {
+                    row(copy(.plusActivity), systemImage: "bell", identifier: identifier + ".activity") {
+                        isOpen = false
+                        onOpenActivity()
+                    }
                 }
             }
         }
@@ -118,7 +129,8 @@ struct JarvisComposerPlusMenu: View {
         action: @escaping () -> Void
     ) -> JarvisPlusMenuRow {
         JarvisPlusMenuRow(title: title, systemImage: systemImage, identifier: identifier, showsChevron: showsChevron,
-                          isDisabled: isDisabled, action: action)
+                          isDisabled: isDisabled, hint: isDisabled && self.isDisabled ? copy(.chatBusyHint) : "",
+                          action: action)
     }
 }
 
