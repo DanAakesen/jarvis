@@ -316,6 +316,27 @@ describe('PI gateway', () => {
     expect(registry.size).toBe(0);
   });
 
+  it('separates Voice setup from the first provider response and completion on the same clock', async () => {
+    let ms = 100;
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => ms);
+    try {
+      const log = vi.fn();
+      const { gateway } = setup([() => {
+        ms += 80;
+        return sse(tool, delta('Done'), completed(1, 0, 1));
+      }], { log, context: async () => { ms += 35; return ''; } });
+      for await (const chunk of gateway.stream(
+        { channel: 'voice', messageId: '42', text: 'private fixture' }, '', new AbortController().signal,
+      )) if (chunk === 'Done') ms += 120;
+      expect(log).toHaveBeenCalledWith('pi.turn', expect.objectContaining({
+        admittedMs: 0, budgetReadyMs: 0, conversationReadyMs: 0, contextReadyMs: 35, activationReadyMs: 35,
+        firstSendMs: 35, firstStreamEventMs: 115, firstToolItemMs: 115, responseDoneMs: 235,
+        turnHash: expect.stringMatching(/^[a-f0-9]{8}$/u),
+      }));
+      expect(JSON.stringify(log.mock.calls)).not.toContain('private fixture');
+    } finally { now.mockRestore(); }
+  });
+
   it('does not count an empty context attachment as a resend', async () => {
     const logs: Array<[string, Record<string, unknown>]> = [];
     const { run } = setup([() => sse(delta('ok'), completed(1, 0, 1))], {

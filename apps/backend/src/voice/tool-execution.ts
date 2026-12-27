@@ -23,6 +23,7 @@ import {
   VOICE_TOOL_NAVIGATE_JARVIS_UI,
   refuseVoiceToolCall,
   voiceToolIdentity,
+  type VerifiedPcAction,
   type VoiceToolExecutor,
   type VoiceToolOutput,
   type VoiceToolOutputSettlement,
@@ -82,6 +83,14 @@ export function voiceTurnOrigin(
 
 // What a tool body decides; execute() puts the request's identity on it.
 type Outcome = Omit<VoiceToolOutputSettlement, 'identity'> | typeof abandoned;
+/** The PC's own account of a verified turn. Any input but one text write leaves no claim History can take as repeated. */
+const verifiedPcAction = (turn: PcTurn): VerifiedPcAction => {
+  const [only, ...more] = turn.inputs ?? [];
+  const apps = turn.opened ?? [];
+  if (only === undefined) return { apps };
+  return typeof only === 'string' && !more.length && turn.typedIn
+    ? { apps, typed: { text: only, app: turn.typedIn } } : { apps: [] };
+};
 
 const output = (value: VoiceToolOutput, visualAnswer = false): Omit<VoiceToolOutputSettlement, 'identity'> => ({
   kind: 'output',
@@ -129,6 +138,8 @@ type Place = {
   readonly sessionId: string;
   readonly clientId: string | undefined;
   window: HeldWindow | undefined;
+  /** When the request reached the executor, before any lane made it wait. */
+  readonly arrivedAt: number;
 };
 /** A window a request left, for the requests after it that were already waiting. */
 type Claim = {
@@ -257,12 +268,13 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
   const takePlace = (request: VoiceToolRequest): Place => {
     const { sessionId } = request;
     const clientId = request.windowsOrigin?.clientId;
+    const arrivedAt = clock.now();
     const handOff = handOffTurns.get(request.turnId);
     if (handOff?.callId === request.callId) {
       const { order, claimsSeen, window } = handOff;
-      return { order, claimsSeen, windowSince: handOff.windowSince, sessionId, clientId, window };
+      return { order, claimsSeen, windowSince: handOff.windowSince, sessionId, clientId, window, arrivedAt };
     }
-    return { order: ++requests, claimsSeen: claimsMade, windowSince: windowSince(), sessionId, clientId,
+    return { order: ++requests, claimsSeen: claimsMade, windowSince: windowSince(), sessionId, clientId, arrivedAt,
       window: clientId === undefined ? undefined : previousControl(sessionId, clientId)?.window };
   };
   // For a request a later one has overtaken: what the requests before it left, those that landed while it waited included.
@@ -586,6 +598,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
             mayOpenWindowsApp(ownerRequest, dispatchOrigin)
           ? findAppOpens(ownerRequest, app.reflexClassifier, request.text, dispatchOrigin, captureSignal)
           : Promise.resolve(undefined);
+      const captureStarted = clock.now();
       const iphoneCapture = !run.resolveVisual && !dispatchOrigin && host.iphoneVision
         ? await host.iphoneVision.capture(request.turnId, request.text, captureSignal, { typed: request.typed })
         : undefined;
@@ -603,7 +616,10 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         if (seen === true) return abandoned;
         typedVisual = seen;
       }
+      // These reads overlap. Measure only the wait left at each join, separately from any PC work.
+      const proactiveWait = clock.now();
       const turnProactiveContext = await proactivePromise;
+      const proactiveWaitMs = Math.round(clock.now() - proactiveWait);
       if (!run.isCurrent()) return abandoned;
       let homeBriefing: BriefingTurn | undefined;
       if (run.resolveBriefing) {
@@ -612,9 +628,12 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         homeBriefing = resolved;
       }
       // Called together, so both name the same turns; the second may wait for those turns to be saved.
+      const historyWait = clock.now();
       const voiceConversationContext = host.formatVoiceConversationContext(request.turnId);
       const voiceConversationMessageIds = await host.voiceConversationMessageIds?.(request.turnId);
+      const decisionWait = clock.now();
       const appOpens = await appOpensRequest;
+      const decisionWaitMs = Math.round(clock.now() - decisionWait);
       if (screen) await screen.ready;
       if (!run.isCurrent()) return abandoned;
       iphoneCapture?.commit();
@@ -667,6 +686,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
           setsWindow(previous?.window, window, pcTurn.used));
       };
       // Started inside this turn, so an app it opens is the window the turn is on. PI is not held up by them.
+      const preparedAt = clock.now();
       const opening = appOpens && windowsOrigin && !draftCommitToken
         ? pcTurnScope.run(pcTurn, () => startAppOpens(
             ownerRequest, appOpens.targets, request.messageId, windowsOrigin, signal,
@@ -678,8 +698,15 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         : appOpens!.complete ? await appOpensAction(opening.launches)
           : appOpens!.literalWrite && windowsOrigin ? await pcTurnScope.run(pcTurn, () => writeLiteralAfterOpen(
             ownerRequest, app.reflexClassifier!, request.text, request.messageId, windowsOrigin, opening.launches, signal,
+            appOpens!.literalSelection,
           ))
             : null;
+      log.info({ route: direct ? 'direct' : 'pi', handedOff,
+        queuedMs: Math.round(startedAt - place.arrivedAt), prepareMs: Math.round(preparedAt - startedAt),
+        captureWaitMs: Math.round(proactiveWait - captureStarted), proactiveWaitMs,
+        historyWaitMs: Math.round(decisionWait - historyWait), decisionWaitMs,
+        ...(opening ? { directActionMs: Math.round(clock.now() - preparedAt) } : {}) },
+      'voice.ask_dispatch');
       if (direct) {
         const action = direct;
         settlePcTurn(action.outcome === 'ok');
@@ -688,12 +715,13 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         if (!run.isCurrent()) return abandoned;
         const uncertain = action.terminalStatus === 'unverified';
         const done = action.outcome === 'ok' && !uncertain;
-        return output({
+        const settlement = output({
           ok: done,
           outcome: done ? 'ok' : 'failed',
           answer: action.reply,
           ...(uncertain ? { status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } : {}),
         });
+        return done ? { ...settlement, verifiedAction: verifiedPcAction(pcTurn) } : settlement;
       }
       const fastPathNote = [earlierAnswer, opening?.note].filter(Boolean).join('\n');
       const handedVisual = confirmedVisual ?? screen?.take();
@@ -770,8 +798,12 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         ...(pcTurn.unconfirmed
           ? { status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } : {}),
       }, result.visualShown === true && result.outcome === 'ok' && !launchProblem);
+      // Only a turn whose PC work was confirmed step by step, and that wrote nothing else, is a verified action.
+      const verified = result.outcome === 'ok' && pcTurn.acted && !pcTurn.refusal && !pcTurn.unconfirmed &&
+        !pcTurn.unverifiedResult && !pcTurn.failedStep && usePcReceipt;
       return result.retainedResult && draftCommitOutcome === undefined && !result.visualShown
-        ? { ...settlement, retainedResult: result.retainedResult, ...(result.itemizedBooking ? { itemizedBooking: true } : {}) } : settlement;
+        ? { ...settlement, retainedResult: result.retainedResult, ...(result.itemizedBooking ? { itemizedBooking: true } : {}) }
+        : verified ? { ...settlement, verifiedAction: verifiedPcAction(pcTurn) } : settlement;
     } finally {
       screen?.cancel();
       signal.removeEventListener('abort', stopPiTurn);
