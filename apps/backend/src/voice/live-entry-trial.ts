@@ -317,7 +317,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
             const epoch = turnEpochs.get(asked.turnId);
             replies.answered(epoch, answer, asked.typed ? () => Promise.resolve(true)
               : () => storeAnswer(asked, answer, settlement.itemizedBooking, run.replyStopped),
-            settlement.verifiedAction);
+            settlement.verifiedAction, asked.delegationId);
             if (settlement.itemizedBooking && epoch !== undefined && asked.delegationId) {
               replies.bookingReadback(epoch, { delegationId: asked.delegationId });
             }

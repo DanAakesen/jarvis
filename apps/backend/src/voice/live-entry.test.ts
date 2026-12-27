@@ -10655,6 +10655,40 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     ]);
   });
 
+  it.each([
+    ['his question is transcribed after the reply was judged', ['answered', 'reply', 'quiet', 'question'], true],
+    ['his question is transcribed while the reply is still open', ['answered', 'reply', 'question', 'quiet'], true],
+    ['he asked while Jarvis was still working', ['question', 'answered', 'reply', 'quiet'], true],
+    ['a late piece of the request itself arrives first', ['answered', 'tail', 'reply', 'quiet'], false],
+    ['a late piece of the request itself arrives last', ['answered', 'reply', 'quiet', 'tail'], false],
+  ] as const)('keeps a confirmation-shaped reply only when it answers newer words: %s', (_name, steps, newer) => {
+    const clock = manualClock();
+    const stored: string[] = [];
+    const replies = createLiveSpokenReplies({ clock,
+      heard: async text => { stored.push(`dan: ${text}`); return 'his'; },
+      emit: speech => { if (!speech.voices) stored.push(`jarvis: ${speech.text}`); } });
+    const hear = (delta: string, start_ms: number) =>
+      replies.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 300 });
+    const act = {
+      answered: () => replies.answered('Done. I wrote hello world in Notepad.', async () => true, true,
+        { apps: ['Notepad'], typed: { text: 'hello world', app: 'notepad' } }, 'launch'),
+      reply: () => replies.observe({ type: 'session.output_transcript.delta', delta: 'Notepad is open.', start_ms: 6_000, end_ms: 6_500 }),
+      question: () => hear('Is Notepad open?', 4_500),
+      tail: () => hear('hello world.', 600),
+      quiet: () => clock.advance(LIVE_SPEECH_QUIET_MS),
+    };
+    hear('Open Notepad and write ', 100);
+    replies.observe({ type: 'session.delegation.created', offset_ms: 1_000, delegation: { id: 'launch' } });
+    for (const step of steps) act[step]();
+    replies.end();
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+
+    const answer = stored.indexOf('jarvis: Notepad is open.');
+    expect(answer >= 0).toBe(newer);
+    // History keeps his question ahead of the reply to it.
+    if (newer) expect(stored.indexOf('dan: Is Notepad open?')).toBeLessThan(answer);
+  });
+
   it.each([false, true])('parts a Live booking from an overlapping question after a late typed append boundary (late input %s)', late => {
     const said: string[] = [];
     const replies = createLiveSpokenReplies({ clock: manualClock(), emit: speech => said.push(speech.text), heard: async () => 'his' });
