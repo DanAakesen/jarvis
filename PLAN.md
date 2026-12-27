@@ -4,9 +4,9 @@
 
 ### Current focus
 
-**iPhone delivery.** Apple confirmed [TestFlight 346](https://github.com/DanAakesen/jarvis/actions/runs/52023978841/job/160854595657) for internal testing on 27 December at 00:48 CET. The signed build from 63d012878 has the same iOS files as the [reviewed iPhone release](https://github.com/DanAakesen/jarvis/pull/2860) merged at 18224ddcc. Device checks remain open for Synapse sources after a follow-up, PI alert selection and Realtime screen sharing across two broadcasts.
+**iPhone delivery.** Apple confirmed [TestFlight 354](https://github.com/DanAakesen/jarvis/actions/runs/52055650831/job/160956732471) for internal testing. The [reviewed Synapse changes](https://github.com/DanAakesen/jarvis/pull/2871) merged at c517c7fa1 with the same tree as the signed build from e10af8647. Device checks remain open for sources after a follow-up, PI alert selection and Realtime screen sharing across two broadcasts.
 
-**iPhone Synapse.** [Build 351](https://github.com/DanAakesen/jarvis/actions/runs/52046778028) is available for internal testing with [#2868](https://github.com/DanAakesen/jarvis/pull/2868). Check progress after Send with the keyboard open, scrolling and draft retention on dismissal. Device responsiveness remains unverified.
+**iPhone Synapse.** During a lookup, dismiss the keyboard and check the centred status, active wires and draft. Scroll back to Load earlier and confirm messages fade behind the header without losing the reading position. Check [long saved summaries and large text](https://github.com/DanAakesen/jarvis/issues/2872) on the phone. [First-turn visual answers](https://github.com/DanAakesen/jarvis/issues/2870) depend on the backend.
 
 **Calendar from Chat.** The [picker](https://github.com/DanAakesen/jarvis/pull/2864) and [draft fixes](https://github.com/DanAakesen/jarvis/pull/2867) are on main. [Build 349](https://github.com/DanAakesen/jarvis/actions/runs/52037675757) [was confirmed for internal testing](https://github.com/DanAakesen/jarvis/actions/runs/52043072832) at 03:49 CET. Build 346 predates both. On device, edit the second event, close to Chat and reopen before a save finishes. Check the latest draft survives. Track recurring edits and primary-calendar aliases in [#2588](https://github.com/DanAakesen/jarvis/issues/2588).
 

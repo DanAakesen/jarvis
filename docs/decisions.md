@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-27 · Keep one live Synapse layout on iPhone ([#2871](https://github.com/DanAakesen/jarvis/pull/2871))
+
+Keep the eight sources and their wires together as the keyboard moves. Centre the status above the orb and fade messages behind the header. Reserve enough space to reach the earliest messages. Show detailed cards when the owner opens a saved summary. Respect Reduce Motion, Reduce Transparency and larger text.
+
 ### 2026-12-27 · Keep Synapse visible while typing ([#2868](https://github.com/DanAakesen/jarvis/pull/2868))
 
 Show compact sources and progress above the software keyboard. Hide keyboard beside + preserves the draft. Reuse unchanged formatted replies and batch streaming display updates at 80 ms while retaining the complete answer.
