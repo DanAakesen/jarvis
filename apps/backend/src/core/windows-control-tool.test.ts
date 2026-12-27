@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { FastifyRequest } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WorkspaceCommand, WorkspaceSnapshot } from '@jarvis/contracts';
@@ -2902,6 +2903,21 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     }
 
     const literalChannels = ['Chat', 'Live control_windows', 'Live ask_jarvis'] as const;
+
+    it('still selects the words to type when Decision takes about as long as the app opens', async () => {
+      const classifier = createJevReflexClassifier(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        (async (_url: unknown, init?: RequestInit) => {
+          await delay(1_500, undefined, { signal: init!.signal! });
+          return decisionResponse(JSON.parse(String(init?.body)) as DecisionBody, {
+            literal_lines: choice('count_1', 0.99), literal_in_order: noul(0.99),
+            literal_at_4: choice('line_start', 0.99), literal_at_5: choice('line_next', 0.99),
+          });
+        }) as typeof fetch,
+      );
+      expect(await classifier.literalText!('Open Notepad and write hello world', new AbortController().signal))
+        .toBe('hello world');
+    });
 
     /** One owner turn in that channel, with PI (when it is asked) opening and writing as its note tells it to. */
     function literalTurn(channel: typeof literalChannels[number], decide: (body: DecisionBody) => Promise<Response>) {

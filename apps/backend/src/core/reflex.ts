@@ -83,6 +83,8 @@ import {
 import { pcCommandFailed } from './desktop-pc.js';
 
 const defaultRequestTimeoutMs = 1_200;
+// Words to type are selected while the app opens, so the selection may take about as long as an open.
+const literalTextTimeoutMs = 3_000;
 const maxResponseBytes = 256 * 1024;
 /** Upper bound on Decision request body size (matches browser-agent.ts and pc-act.ts). */
 export const maxDecisionRequestBytes = 512 * 1024;
@@ -2168,7 +2170,7 @@ export function createJevReflexClassifier(
             'Content-Type': 'application/json',
           },
           body,
-          signal: AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]),
+          signal: AbortSignal.any([signal, AbortSignal.timeout(Math.max(requestTimeoutMs, literalTextTimeoutMs))]),
         });
         if (!response.ok || !response.headers.get('content-type')?.toLowerCase().includes('application/json')) {
           await response.body?.cancel().catch(() => {});
@@ -2596,6 +2598,10 @@ function makeWindowsV2FailureFromJev(failure: JevFailure['failure']): WindowsApp
     dispatched: false,
   };
 }
+
+/** Decision never answered: it timed out or could not be reached. An error it did answer with is not this. */
+const isUnansweredDecision = (reason: string | undefined): boolean =>
+  reason !== undefined && /^(?:decision_)?(?:timeout|network_error)$/u.test(reason);
 
 function windowsV2SafeConversationResult(
   reason: string,
@@ -4101,6 +4107,8 @@ export interface ReflexTurnOptions {
   readonly onBeyondOneCommand?: () => void;
   /** Decision could not place the words and nothing was dispatched (`isUnplaced`). */
   readonly onUnplaced?: () => void;
+  /** Decision did not answer for Dan's final words and nothing was dispatched (`isUnansweredDecision`). */
+  readonly onDecisionUnanswered?: () => void;
   /** Apps the message asks for now that PI should not wait for; the caller starts them if PI takes the message. */
   readonly onIndependentAppOpen?: (targets: readonly ReflexTarget[]) => void;
   /**
@@ -4575,6 +4583,10 @@ export async function runReflexTurn(
         logReflexDecision(request, classification, options.source, startedAt, classificationSignal, action, failureReason, failedProvider,
           { decisionMs: decisionMs ?? performance.now() - startedAt, ...(actionMs === undefined ? {} : { actionMs }) });
       }
+      if (options.source !== 'voice-partial' && !dispatchStarted && !runSignal.aborted &&
+          (isUnansweredDecision(failureReason) || !enteredExecution && budgetController.signal.aborted)) {
+        options.onDecisionUnanswered?.();
+      }
       clearTimeout(timeout);
     }
   };
@@ -4708,6 +4720,7 @@ export function startWindowsVoiceFastPath(
   let unplaced = false;
   let independentAppOpens: readonly ReflexTarget[] | undefined;
   let literalHandOff = false;
+  let unanswered = false;
   const cue = options.expectedMotion === undefined ? undefined : { expectedMotion: options.expectedMotion };
   const run = windowsTurn.run(origin, () => scrollStopCue.run(cue, () => runReflexTurn(turnRequest, classifier, text, messageId, signal, {
     source,
@@ -4716,6 +4729,7 @@ export function startWindowsVoiceFastPath(
     onDispatchStart: () => { dispatchStarted = true; },
     onBeyondOneCommand: () => { beyondOneCommand = true; },
     onUnplaced: () => { unplaced = true; },
+    onDecisionUnanswered: () => { unanswered = true; },
     onIndependentAppOpen: (targets) => { independentAppOpens = targets; },
     onLiteralHandOff: (targets) => { independentAppOpens = targets; literalHandOff = true; },
     ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
@@ -4735,6 +4749,11 @@ export function startWindowsVoiceFastPath(
         return windowsFastPathOutcome(unknown);
       }
       const followUpHandOff = unplaced && options.followUp === true;
+      // Nothing was judged or sent, so PI takes Dan's final words once, with its own grounded tools.
+      if (unanswered && !dispatchStarted && !signal.aborted) {
+        finish(null);
+        return { piHandOff: true as const };
+      }
       if (handOffAfterOpen || (beyondOneCommand || followUpHandOff) && !dispatchStarted && !signal.aborted) {
         // PI takes the whole request, so this attempt is not recorded as the message's answer.
         finish(null);
@@ -4973,7 +4992,12 @@ export async function writeLiteralAfterOpen(
   if (!classifier.literalText || !tool || !launch ||
       request.server.workspaceCommands?.desktopPc.serves('uia_act') !== true) return null;
   return windowsTurn.run(origin, async () => {
-    const selected = classifier.literalText!(text, signal);
+    const startedAt = performance.now();
+    let selectionMs = 0;
+    const selected = classifier.literalText!(text, signal).then((words) => {
+      selectionMs = Math.round(Math.min(600_000, performance.now() - startedAt));
+      return words;
+    });
     const outcome = await launch.settled;
     const opened = await appOpensAction([launch]);
     if (opened.outcome === 'refused') return null;
@@ -4981,6 +5005,8 @@ export async function writeLiteralAfterOpen(
       return opened;
     }
     const literal = await selected;
+    // Why a direct write did not happen, without any of Dan's words.
+    request.log.info({ state: literal === null ? 'unselected' : 'selected', ms: selectionMs }, 'app.literal_write');
     if (literal === null) return null;
     // A call made here carries no message header, and pc_act reads Dan's message to see the words are his.
     const writeRequest = Object.assign(Object.create(windowsTurnRequest(request, origin)) as FastifyRequest,

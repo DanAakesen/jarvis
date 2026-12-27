@@ -3,7 +3,7 @@ import type { FastifyRequest } from 'fastify';
 import { isWindowsActionsBlockedForMessage, sharedVoiceTab, windowsOriginForMessage, windowsOwnerRequestForMessage, windowsScrollCueForMessage, withVoiceTab } from '../core/windows-origin.js';
 import { failureCopy, recoveryCopy } from '@jarvis/contracts';
 import { phoneOriginForMessage } from '../core/phone-origin.js';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { ConversationAgentChunk, ConversationAgentInput } from '../core/chat-agent.js';
 import { PiGatewayError } from '../pi/errors.js';
 import {
@@ -205,6 +205,19 @@ describe('PI voice turns', () => {
     await settled();
     expect(logs[0]).toMatchObject({ outcome: 'ok', acknowledged: true });
     expect(spoken).toEqual(['One moment.', `${long}Done.`.trim()]);
+  });
+
+  it('speaks only the report when Jarvis already started what Dan can see, without repeating the note', async () => {
+    const note = vi.fn();
+    const { turns, spoken, logs, settled } = setup(replying(
+      'Opening Notepad to write it. ', { type: 'acknowledgment', text: 'Opening Notepad to write it. ' },
+      'Typed hello world in Notepad.',
+    ));
+    turns.start({ ...turn, quietProgress: true, onAcknowledgment: note });
+    await settled();
+    expect(spoken).toEqual(['Typed hello world in Notepad.']);
+    expect(note).not.toHaveBeenCalled();
+    expect(logs[0]).toMatchObject({ outcome: 'ok', acknowledged: false });
   });
 
   it('says a failure in one short plain sentence and never runs another engine', async () => {

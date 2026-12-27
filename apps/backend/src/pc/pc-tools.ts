@@ -16,7 +16,7 @@ import { isJevFailure } from '../core/jev.js';
 import { currentConfirmationTurn } from '../core/owner-interactions.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import {
-  afterAppLaunches, isLaunchingApp, isSameApp, repeatedAppOpen, turnAppLaunches,
+  afterAppLaunches, isLaunchingApp, isSameApp, listedApps, repeatedAppOpen, turnAppLaunches,
 } from '../core/app-launch.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { windowsTurn, windowsUnboundTurn } from '../core/windows-origin.js';
@@ -161,7 +161,14 @@ export type PcTurn = {
   /** Factual PC outcome shared across all entry points. A verified correction replaces a refusal. */
   refusal?: string;
   unverifiedResult?: string;
+  /** Apps the PC proved it opened, told with a later step's refusal or doubt. */
+  opened?: string[];
 };
+/** What Dan hears about a PC turn: a later step's outcome never takes back the opens the PC proved. */
+export const pcReport = (turn: PcTurn, words: string): string =>
+  turn.opened?.length ? `Opened ${listedApps(turn.opened)}. ${words}` : words;
+const provenOpen = (receipt: unknown): receipt is Record<string, unknown> => isRecord(receipt) &&
+  receipt.opened !== false && receipt.inFront !== false && receipt.verified !== false && receipt.newDocument !== false;
 // `verified`: what the open proved it landed on, if anything. `refused`: nothing opened. `newDocumentOf`: the app it
 // asked for a new document, which never hands input to an earlier window.
 export type PcOpening = {
@@ -663,11 +670,28 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       const run = () => pcLedger.run(ledger, () => pcActionScope()(() => tool.execute(input, request, signal)));
       // Nothing of this turn works on the PC before the apps it launched have their receipts.
       const launched = turnAppLaunches(request.server?.toolCallStore ?? undefined);
+      const turn = pcTurn.getStore();
+      // A proven open answers Dan's words for that app, and stays true whatever happens next.
+      const noteOpened = (app: string, receipt: unknown): void => {
+        if (!provenOpen(receipt)) return;
+        const name = typeof receipt.app === 'string' ? receipt.app : app;
+        ledger.actions.opened.add(app);
+        if (!isSameApp(app, name)) ledger.actions.opened.add(name);
+        if (turn && !turn.opened?.some((known) => isSameApp(known, name))) (turn.opened ??= []).push(name);
+      };
       const execute = () => launched.length
         ? untilAborted(Promise.all(launched.map((launch) => launch.settled)), signal)
-          .then(() => afterAppLaunches(launched, run))
+          .then((outcomes) => {
+            outcomes.forEach((outcome, at) => {
+              if (outcome.state === 'opened') noteOpened(launched[at]!.app, outcome.receipt);
+            });
+            return afterAppLaunches(launched, run);
+          })
         : run();
-      const turn = pcTurn.getStore();
+      if (tool.name === 'pc_open' && isRecord(input) && input.target === 'app' && typeof input.value === 'string') {
+        const app = input.value;
+        return execute().then((result) => { noteOpened(app, result); return result; });
+      }
       if (tool.name !== 'pc_act') return execute();
       // This boundary also sees a refusal before observation, including a lost host, focus or input counter.
       // Serialize this turn's proposals so a concurrent retry cannot pass an unresolved owner decision.

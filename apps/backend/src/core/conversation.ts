@@ -1,7 +1,7 @@
 import { chatAgentFailureReasons, chatAgentInvocationReasons } from '../system-status.js';
 import { presentNutritionList } from './food-presentation.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { pcTurn, type PcTurn } from '../pc/pc-tools.js';
+import { pcReport, pcTurn, type PcTurn } from '../pc/pc-tools.js';
 import { RecoverableChat } from './recoverable-chat.js';
 import { isUiNavigationDraftSaveIntent } from '../ui-navigation/broker.js';
 import { draftOwner, draftRevisionSchema, draftToSend, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
@@ -1311,7 +1311,10 @@ return {
                 }, authorization, signal)[Symbol.asyncIterator]();
                 const iterator = agentIterator;
                 const readNext = () => pcTurn.run(pc, () => iterator.next());
-                const pcReceipt = () => pc.unverifiedResult ?? pc.refusal;
+                const pcReceipt = () => {
+                  const words = pc.unverifiedResult ?? pc.refusal;
+                  return words === undefined ? undefined : pcReport(pc, words);
+                };
                 let next = readNext();
                 while (true) {
                   const result = await Promise.race([
