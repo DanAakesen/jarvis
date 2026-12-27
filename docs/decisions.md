@@ -21,6 +21,24 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-27 · Dock the iPhone orb and keep Calendar confirmations compact ([#2877](https://github.com/DanAakesen/jarvis/pull/2877))
+
+Dock one orb between Chat and Search while reading older messages. At the latest message, expand it before the tools appear. Keep the status below the orb in both keyboard layouts. This replaces the earlier placement above the orb in #2871.
+
+Use evidence from the same turn to show one confirmation and Open event until History loads. Keep the details when a write remains uncertain. Add the start to buttons for events with the same name.
+
+### 2026-12-27 · Act on clear commitments ([#2878](https://github.com/DanAakesen/jarvis/pull/2878))
+
+Use current information to check a definite plan for conflicts and duplicates. Take the authorized next step once and verify it before reporting success. Ask only when the answer changes the action. Keep the provider’s exclusive end for all-day events and name the last occupied day in replies. On Windows, keep Open event beside one confirmation and preserve details when another write remains uncertain.
+
+### 2026-12-27 · Carry visual requests into tool selection ([#2873](https://github.com/DanAakesen/jarvis/pull/2873))
+
+The first request for a seven-day forecast produced a text list. Give PI the visual instruction on every owner turn, including Voice. Let PI choose the right view from the request and actual results. Keep explanations in the reply and use the measured forecast series for charts.
+
+### 2026-12-27 · Keep one live Synapse layout on iPhone ([#2871](https://github.com/DanAakesen/jarvis/pull/2871))
+
+Keep the eight sources and their wires together as the keyboard moves. Centre the status above the orb and fade messages behind the header. Reserve enough space to reach the earliest messages. Show detailed cards when the owner opens a saved summary. Respect Reduce Motion, Reduce Transparency and larger text.
+
 ### 2026-12-27 · Keep Synapse visible while typing ([#2868](https://github.com/DanAakesen/jarvis/pull/2868))
 
 Show compact sources and progress above the software keyboard. Hide keyboard beside + preserves the draft. Reuse unchanged formatted replies and batch streaming display updates at 80 ms while retaining the complete answer.
