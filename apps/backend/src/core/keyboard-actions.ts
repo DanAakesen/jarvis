@@ -72,9 +72,18 @@ function namedChords(goal: string): string[] | undefined {
 }
 
 // A "then" chain names one key per step. Only a "Close it:" label or the target app's name may introduce the first.
-const chainDelimiter = /\s*[.,;]?\s*\b(?:and\s+)?(?:then|followed by)\b[,:]?\s*/iu;
+// Only the words: optional space on both sides of an optional mark would make a long gap take seconds to read.
+const chainDelimiter = /\b(?:and\s+)?(?:then|followed by)\b/iu;
 const closeLabel = /^(?:close|quit|exit|shut down)(?:\s+\p{L}{2,}){0,2}:\s*/iu;
-const stepForm = /^(?:(?:press|hit)\s+)?(.+?)[.!]?$/iu;
+const stepForm = /^(?:(?:press|hit)\s+(?!\s))?(.+?)[.!]?$/iu;
+
+/** The steps of a chain, each without the punctuation and space that join it to its neighbours. */
+function chainSteps(goal: string): string[] {
+  return goal.split(chainDelimiter).map((step, at, steps) => {
+    const rest = at ? step.replace(/^[,:]?\s*/u, '') : step;
+    return at < steps.length - 1 ? rest.trimEnd().replace(/[.,;]$/u, '').trimEnd() : rest;
+  });
+}
 
 /** Drops a leading "In <application>" for the app that receives the keys, and no other clause. */
 function withoutAppName(goal: string, application: string): string {
@@ -86,11 +95,11 @@ function withoutAppName(goal: string, application: string): string {
 
 /** The keys of a "then" chain, or undefined unless every step is exactly one key Jarvis can send as written. */
 function chainedChords(goal: string): string[] | undefined {
-  const steps = goal.trim().replace(closeLabel, '').split(chainDelimiter);
+  const steps = chainSteps(goal.trim().replace(closeLabel, ''));
   if (steps.length < 2) return undefined;
   const chords: string[] = [];
   for (const step of steps) {
-    const written = stepForm.exec(step)?.[1]?.replace(/\s*\+\s*/gu, '+');
+    const written = stepForm.exec(step)?.[1]?.replace(/\s+/gu, ' ').replace(/ ?\+ ?/gu, '+');
     if (!written || namedChords(written)?.[0] !== written) return undefined;
     chords.push(written);
   }
