@@ -21,6 +21,14 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-27 · Keep the newest Calendar draft ([#2867](https://github.com/DanAakesen/jarvis/pull/2867))
+
+Identify stored edits by calendar and event. Only the newest editor can overwrite or remove its draft, even if an earlier save finishes later. Dismissing a failed edit in Chat keeps the draft without resending.
+
+### 2026-12-27 · Allow 45 minutes for TestFlight uploads ([#2866](https://github.com/DanAakesen/jarvis/pull/2866))
+
+Build 347 hit the 30-minute limit during export and upload. Extend only the archive and upload job. Check Apple availability separately before reporting delivery.
+
 ### 2026-12-27 · Return to Chat after choosing a Calendar event ([#2864](https://github.com/DanAakesen/jarvis/pull/2864))
 
 Return to the conversation after closing a Calendar event opened from either a single result or a list. Identify rows by calendar and event together. Hide the old picker while Delete or Undo finishes. Reopening the result fetches the events again.
