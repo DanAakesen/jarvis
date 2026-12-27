@@ -81,7 +81,7 @@ public actor JarvisCache {
         var readers: Set<UUID> = []
     }
     private var pending: [RefreshID: Pending] = [:]
-    private var removals: [Task<Void, Never>: (account: String, prefix: String, extraKey: String?)] = [:]
+    private var mutations: [Task<Void, Never>: StorageMutation] = [:]
 
     public init(storage: any JarvisCacheStorage, now: @escaping @Sendable () -> Date = { Date() }) {
         self.storage = storage
@@ -98,7 +98,7 @@ public actor JarvisCache {
             revisions.removeAll()
             let hadAccount = account != nil
             account = newAccount
-            if hadAccount { await storage.removeAll() }
+            if hadAccount { await persist(.clear) }
         }
     }
 
@@ -108,7 +108,7 @@ public actor JarvisCache {
         generation = UUID()
         revisions.removeAll()
         account = nil
-        await storage.removeAll()
+        await persist(.clear)
     }
 
     func session() -> UUID? { account == nil ? nil : generation }
@@ -158,27 +158,74 @@ public actor JarvisCache {
         }
     }
 
+    private enum StorageMutation: Sendable {
+        case write(account: String, key: String, entry: JarvisCacheEntry)
+        case remove(account: String, key: String)
+        case removeGroup(account: String, kind: JarvisRepositoryKind)
+        case clear
+
+        // A note write can add, remove or move task lines. Their identity includes the source path.
+        var derivedKey: String? {
+            guard case .removeGroup(_, .notes) = self else { return nil }
+            return JarvisRepositoryKind.tasks.key(scope: "open")
+        }
+
+        func affects(_ account: String, _ key: String) -> Bool {
+            switch self {
+            case .write(let owner, let target, _), .remove(let owner, let target):
+                owner == account && target == key
+            case .removeGroup(let owner, let kind):
+                owner == account && (key.hasPrefix(kind.rawValue) || key == derivedKey)
+            case .clear:
+                true
+            }
+        }
+
+        func waitsFor(_ prior: Self) -> Bool {
+            if case .write(let account, let key, _) = self { return prior.affects(account, key) }
+            if case .write(let account, let key, _) = prior { return affects(account, key) }
+            return false // Removals can overlap. A later write waits for all matching removals.
+        }
+    }
+
+    // Actor scheduling can let a higher-priority storage call overtake a queued one. Register
+    // each change before suspending and capture only its predecessors, so waits cannot form a cycle.
+    private func persist(_ change: StorageMutation) async {
+        let earlier = mutations.compactMap { change.waitsFor($0.value) ? $0.key : nil }
+        let operation = Task { [storage] in
+            for task in earlier { await task.value }
+            switch change {
+            case .write(let account, let key, let entry):
+                await storage.write(entry, account: account, key: key)
+            case .remove(let account, let key):
+                await storage.remove(account: account, key: key)
+            case .removeGroup(let account, let kind):
+                if let key = change.derivedKey { await storage.remove(account: account, key: key) }
+                await storage.remove(account: account, keyPrefix: kind.rawValue)
+            case .clear:
+                await storage.removeAll()
+            }
+        }
+        mutations[operation] = change
+        await operation.value
+        mutations[operation] = nil
+    }
+
     func read(_ key: String, session expectedSession: UUID? = nil) async -> JarvisCacheEntry? {
         let session = expectedSession ?? generation
         guard let account, isCurrent(session) else { return nil }
-        // A foreground read can overtake a lower-priority removal queued on the storage actor.
-        // Wait only for removals covering this entry, including open tasks derived from notes.
-        for (removal, target) in removals where target.account == account
-            && (key.hasPrefix(target.prefix) || key == target.extraKey) {
-            await removal.value
-        }
+        for (task, change) in mutations where change.affects(account, key) { await task.value }
         guard isCurrent(session), !Task.isCancelled else { return nil }
         return await storage.read(account: account, key: key)
     }
 
     func write(data: Data, validator: String?, key: String, session: UUID, revision: UUID? = nil) async {
         guard isCurrent(session), revision == nil || revisions[key] == revision, let account else { return }
-        await storage.write(JarvisCacheEntry(data: data, fetchedAt: now(), validator: validator), account: account, key: key)
+        await persist(.write(account: account, key: key, entry: .init(data: data, fetchedAt: now(), validator: validator)))
     }
 
     func touch(_ entry: JarvisCacheEntry, key: String, session: UUID, revision: UUID) async {
-        guard isCurrent(session, key: key, revision: revision), let account else { return }
-        await storage.write(JarvisCacheEntry(data: entry.data, fetchedAt: now(), validator: entry.validator), account: account, key: key)
+        await write(data: entry.data, validator: entry.validator, key: key, session: session, revision: revision)
     }
 
     /// Drops one entry after a write that changed it, so the next open fetches instead of showing the old list.
@@ -189,27 +236,19 @@ public actor JarvisCache {
     /// Drops every scope of one kind (for example all note folders after a note was saved).
     public func invalidateAll(kind: JarvisRepositoryKind) async {
         guard let account else { return }
-        // A note write can add, remove or move task lines. Their identity includes the source path.
-        // Retire that derived list alongside the notes, before suspending for either storage operation.
-        let openTasks = kind == .notes ? JarvisRepositoryKind.tasks.key(scope: "open") : nil
-        for key in Array(revisions.keys) where key.hasPrefix(kind.rawValue) || key == openTasks {
+        let change = StorageMutation.removeGroup(account: account, kind: kind)
+        for key in Array(revisions.keys) where change.affects(account, key) {
             if let revision = revisions[key] { cancelPending(revision: revision) }
             revisions[key] = UUID()
         }
-        let removal = Task { [storage] in
-            if let openTasks { await storage.remove(account: account, key: openTasks) }
-            await storage.remove(account: account, keyPrefix: kind.rawValue)
-        }
-        removals[removal] = (account, kind.rawValue, openTasks)
-        await removal.value
-        removals[removal] = nil
+        await persist(change)
     }
 
     func invalidate(_ key: String) async {
         guard let account else { return }
         if let revision = revisions[key] { cancelPending(revision: revision) }
         revisions[key] = UUID()
-        await storage.remove(account: account, key: key)
+        await persist(.remove(account: account, key: key))
     }
 
     func age(of entry: JarvisCacheEntry) -> TimeInterval { now().timeIntervalSince(entry.fetchedAt) }
