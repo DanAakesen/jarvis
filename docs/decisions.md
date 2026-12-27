@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-27 · Reuse a verified Windows app launch during dictation ([#2890](https://github.com/DanAakesen/jarvis/pull/2890))
+
+For an eligible request to open an app and write text, select the app and the exact words together. If the words remain uncertain, pass the verified open result to PI. Keep the same document, foreground, interruption and timeout checks. Suppress a repeated Voice confirmation only for the same verified action and turn.
+
+The observed gap between the verified launch and the input command was 23.817 seconds. The input itself took 314 milliseconds. Record the stages separately without logging dictated text. Offline replays verify the shorter path. Only a live command can establish the time saved.
+
 ### 2026-12-27 · Keep Windows shortcut sequences intact ([#2886](https://github.com/DanAakesen/jarvis/pull/2886))
 
 Read each requested shortcut in full. Offer a sequence only when every step is supported, in order, within the receiving app’s constraints. Keep the existing standard shortcuts and confirmation rules. An unsupported step must never turn into its first letter or leave an Enter behind in the shared browser.
