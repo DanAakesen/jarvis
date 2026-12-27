@@ -363,7 +363,7 @@ struct JarvisChatScreen: View {
                             currentReplyRevision: { context.replyOpenRevision },
                             clearInitialReplyTarget: { chatModel.clearInitialReplyTarget() },
                             loadPrimary: { onReplyTargetApplied in
-                                await chatModel.loadPrimaryOutcome(onReplyTargetApplied: onReplyTargetApplied)
+                                await chatModel.loadPrimaryOutcome(startsActivityStream: true, onReplyTargetApplied: onReplyTargetApplied)
                             },
                             onReplyAcknowledged: { acknowledged in
                                 context.onReplyTargetOpened?(acknowledged)
