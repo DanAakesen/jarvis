@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {nativeBinding,matchesTask} from "../src/chat/native-results.mjs";
+import {nativeBinding,matchesTask,eventList,eventNames,writeAnswer} from "../src/chat/native-results.mjs";
 import {workspaceRequest} from "../electron/workspace-request.mjs";
 const block={type:"voice-window",id:"bac741fd-f705-416e-8798-ea6072739274",data:{view:{renderer:"timeline"}}};
 const base={version:1,blockId:block.id};
@@ -69,6 +69,40 @@ test("the live schedule command is accepted by the shared validator only server-
     assert.equal(isWorkspaceCommand(command({...data,viewId:"google-turn-2"},operation)),false);
   }
   assert.equal(isWorkspaceModelCommand(command({...data,viewId:"google-turn-1"})),false);
+});
+
+test("only a words-only calendar list is a receipt, and only a finished answer with a confirmed write quiets it", () => {
+  const items = [{title:"Trip",description:"2026-12-16 (all day)"}];
+  const list = (data = {items}, view = {}, source = {}) => ({...block,type:"view",source:{label:"Calendar",...source},
+    data:{view:{renderer:"list",source:{id:"now",status:"complete"},data,...view}}});
+  const link = {...base,kind:"calendar",events:[{eventId:"e1",calendarId:"primary",readOnly:false}]};
+  assert.deepEqual(eventList(link,list()),{items,complete:true});
+  assert.equal(eventList(link,list(undefined,{},{status:"partial"})).complete,false);
+  assert.equal(eventList(link,list(undefined,{source:{id:"now",status:"partial"}})).complete,false);
+  for (const shown of [list({items:[...items,...items]}), list(undefined,{actions:[{type:"open-route",route:"/"}]}),
+    list({items:[{...items[0],details:[{label:"Room",value:"4"}]}]}), list({items:[{...items[0],action:{type:"open-route",route:"/"}}]}), block])
+    assert.equal(eventList(link,shown),undefined);
+  assert.equal(eventList({...link,kind:"calendar-schedule"},list()),undefined);
+
+  const reply = {id:"2",text:" Added the trip. "};
+  const calls = (extra = {}) => [{id:"c1",tool:"calendar_create_event",outcome:"ok",...extra}];
+  assert.equal(writeAnswer(reply,calls()),"Added the trip.");
+  for (const [message,tools] of [[{...reply,id:"streaming"},calls()],[{...reply,interrupted:true},calls()],[{...reply,text:""},calls()],
+    [reply,calls({tool:"calendar_list_events"})],[reply,calls({outcome:"unconfirmed"})],[reply,calls({outcome:"partial"})],[reply,undefined]])
+    assert.equal(writeAnswer(message,tools),undefined);
+});
+
+test("calendar buttons add the start only when titles repeat", () => {
+  const entry = (title, description) => ({title,description});
+  const lists = [
+    {items:[entry("Trip","2026-12-16 (all day)"), entry("Travel","06 December 2026 at 08:00 – 06 December 2026 at 09:00 · Aarhus")]},
+    undefined,
+    {items:[entry("Travel","2026-12-07 – 2026-12-08 (all day)")]},
+    {items:[entry("Travel","sometime")]},
+  ];
+  assert.deepEqual(eventNames(lists).map(items=>items?.map(item=>item.title)), [
+    ["Trip","Travel · 6 December 2026 at 08:00"], undefined, ["Travel · 7 December 2026"], ["Travel"],
+  ]);
 });
 
 test("server limits for block IDs, calendar identities and training dates", () => {
