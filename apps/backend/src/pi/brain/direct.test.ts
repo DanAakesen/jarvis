@@ -1184,7 +1184,7 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     ]);
     await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
     expect(t.sent.map((request) => request.body.model)).toEqual(Array(4).fill('gpt-6.1-terra'));
-    expect(t.sent[0]!.body.input).toEqual(expect.arrayContaining([expect.objectContaining({ role: 'system' })]));
+    expect(t.sent[0]!.body.instructions).toContain('Rank events by the need for attention.');
     const { instructions } = t.sent[1]!.body;
     expect(instructions).toContain('PI rules');
     expect(instructions).toContain('## Skill: jarvis-brain');

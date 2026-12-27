@@ -1,8 +1,10 @@
+import { Writable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import { createPiPriorityScorer } from '../../../pi/brain/scorer.js';
 import { createFoundryPriorityScorer, PRIORITY_SCORER_MODEL } from './model-scorer.js';
 import { readEventRankingContext } from '../../../pi/watch/store.js';
 import { P0_PATH_SEARCH_LIMIT } from '../../../pi/vault-context.js';
+import { createLogger } from '../../../logging.js';
 import { estimateCost } from '../../budget.js';
 import { createMemoryProactiveStore, type ProactiveSpendStore } from '../../store.js';
 import { monthKey } from '../../time.js';
@@ -680,6 +682,60 @@ describe('on the background route', () => {
       expect(asFake(scorer).calls).toHaveLength(1);
     }
     expect(failing.calls).toHaveLength(1);
+  });
+
+  it('scores rated history on PI’s model, and never closes an event on a refused or unusable answer', async () => {
+    const rated = new Map([
+      ['mail:message.new', { sent: 4, quiet: 0, useful: 3, wrong: 0 }],
+      ['github:push.commits', { sent: 4, quiet: 0, useful: 0, wrong: 3 }],
+    ]);
+    for (const answer of ['scores', 'prose', 'incomplete', 'refused_request'] as const) {
+      // Stands in for the endpoint that accepts what the wake sends, and ranks what the request says the owner rated.
+      const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as { text?: unknown; input: { role: string; content: { text: string }[] }[] };
+        if (answer === 'refused_request' || body.text || body.input.some(item => item.role !== 'user')) {
+          return Response.json({ error: { param: 'input', code: 'invalid_payload' } }, { status: 400 });
+        }
+        const prompt = body.input[0]!.content[0]!.text;
+        const events = JSON.parse(prompt.slice(prompt.indexOf('Events:\n') + 8)) as
+          { ref: number; history: { useful: number; wrong: number } }[];
+        const ranking = JSON.stringify({ scores: events.map(({ ref, history }) => (
+          { ref, score: history.useful > history.wrong ? 90 : 1, reasons: ['policy_match'] })) });
+        return Response.json({ status: answer === 'incomplete' ? 'incomplete' : 'completed', model: 'gpt-6-luna',
+          usage: { input_tokens: 900, output_tokens: 60 },
+          output: [{ type: 'message', content: [{ type: 'output_text', text: answer === 'prose' ? `Scores: ${ranking}` : ranking }] }] });
+      });
+      const queue = memoryQueue();
+      vi.spyOn(queue, 'outcomeStats').mockResolvedValue(rated);
+      const scorer = createPiPriorityScorer({
+        projectEndpoint: 'https://fixture.services.ai.azure.com/api/projects/test', getToken: async () => 'synthetic', fetcher,
+        selection: () => ({ model: 'gpt-6-luna', underlyingModel: 'gpt-6-luna', effort: 'medium' }),
+      });
+      const t = setup({ queue, pi: { scorer, model: () => 'gpt-6-luna' } });
+      const useful = await arrive(queue, minutesBefore(1), 'mail', 'message.new');
+      const unwanted = await arrive(queue, minutesBefore(1), 'github', 'push.commits');
+
+      const result = await t.screen(NOW, 100, 30, 'direct');
+      const stored = await t.explain();
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      if (answer === 'scores') {
+        expect(result).toMatchObject({ scoredByModel: 2, scoredByFallback: 0, closed: 1 });
+        expect(result.ordered.map(event => event.id)).toEqual([useful]);
+        expect(stored.get(useful)!.priority!.score).toBeGreaterThan(stored.get(unwanted)!.priority!.score);
+        expect(t.logs.some(({ fields }) => fields.ratedHistory === 2)).toBe(true);
+        continue;
+      }
+      expect(result).toMatchObject({ scoredByModel: 0, scoredByFallback: 2, closed: 0 });
+      expect([useful, unwanted].map(id => stored.get(id)?.priority?.method)).toEqual(['fallback', 'fallback']);
+      // What the backend's own logger lets through to telemetry.
+      const records: string[] = [];
+      createLogger({ logLevel: 'info' }, undefined, new Writable({ write(chunk: Buffer, _encoding, done) {
+        records.push(chunk.toString()); done();
+      } })).warn(t.logs.find(({ fields }) => fields.reason === 'scorer_failed')!.fields, 'pi.priority');
+      expect(JSON.parse(records[0]!)).toMatchObject({ failure: {
+        prose: 'invalid_scores', incomplete: 'incomplete_response', refused_request: 'http_400.invalid_payload.input',
+      }[answer] });
+    }
   });
 
   it('closes an already delivered event without paying for a score, and never closes one by age', async () => {
