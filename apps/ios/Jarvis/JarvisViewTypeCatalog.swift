@@ -347,6 +347,7 @@ enum JarvisViewTypeCatalog {
         ("JarvisToolActivityIcon", { JarvisToolActivityIcon.Body.self }),
         ("JarvisToolActivityLabel", { JarvisToolActivityLabel.Body.self }),
         ("JarvisToolActivityRow", { JarvisToolActivityRow.Body.self }),
+        ("JarvisTopBackdrop", { JarvisTopBackdrop.Body.self }),
         ("JarvisTrainingBars", { JarvisTrainingBars.Body.self }),
         ("JarvisTrainingSession", { JarvisTrainingSession.Body.self }),
         ("JarvisTrainingTotals", { JarvisTrainingTotals.Body.self }),

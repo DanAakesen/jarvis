@@ -80,6 +80,8 @@ struct JarvisChatFollowLatest: ViewModifier {
     var prependAnchor: JarvisChatPrependAnchor?
     var followsCarPlayVoice = false
     @Binding var readingHistory: Bool
+    /// True while the very first messages are on screen.
+    @Binding var readingAtTop: Bool
     /// Type-erased page header attached directly to the transcript `ScrollView` so iOS 26's
     /// `.safeAreaBar(edge: .top)` applies its resting top content inset and does not swallow
     /// touches on top-of-transcript controls such as "Load earlier messages" (#91).
@@ -120,6 +122,8 @@ struct JarvisChatFollowLatest: ViewModifier {
             }
             .onScrollGeometryChange(for: ChatFollowState.Viewport.self) { .init($0) } action: { old, new in
                 latestViewport = new
+                let atTop = new.visibleOffset <= new.top + ChatFollowState.bottomTolerance
+                if atTop != readingAtTop { readingAtTop = atTop }
                 if new.distanceFromBottom <= ChatFollowState.followAlignmentTolerance
                     || abs(new.bottom - (lastAlignedBottom ?? -.infinity)) > 0.5 {
                     alignmentRetries = 0
@@ -135,6 +139,9 @@ struct JarvisChatFollowLatest: ViewModifier {
                     scheduleFollowBottom(materialize: false)
                 }
             }
+            // Chat's header draws its own soft backdrop, which shrinks with the stage; the system's edge effect would
+            // keep blurring the whole held space while earlier messages are read (#2858).
+            .scrollEdgeEffectHidden(true, for: .top)
             .jarvisPageHeader(erased: header)
             .onChange(of: follow.isFollowing) { _, follows in readingHistory = !follows }
             .onChange(of: followsCarPlayVoice, initial: true) { _, active in
