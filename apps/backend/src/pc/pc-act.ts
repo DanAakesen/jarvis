@@ -34,6 +34,7 @@ import {
   nameEdges,
   PcInputLedger,
   PcActionPlan,
+  sameControlName,
   type PcInput,
   type PcInputClaim,
   type OwnerIntent,
@@ -1475,8 +1476,8 @@ export async function runPcAct(
       // Of a written name only that exact one counts; a control may repeat its own role after it.
       const carries = (element: PcActElement): boolean => {
         if (named === undefined) return carriesName(element, goal);
-        const key = labelKey(element.name);
-        return key === labelKey(named) || key === `${labelKey(named)} ${element.role.toLowerCase()}`;
+        return sameControlName(named, element.name) ||
+          labelKey(element.name) === `${labelKey(named)} ${element.role.toLowerCase()}`;
       };
       const { wanted } = namedWords(goal);
       const rivals = namesClick ? rawSnapshot.elements.filter(carries) : [];
@@ -1505,7 +1506,7 @@ export async function runPcAct(
       };
       const decide = async (from: PcActSnapshot): Promise<PcActDecision | null> => {
         // A refusal before choosing an input must leave a later proven blank tab available.
-        const plan = ledger.actions.active ? ledger.actions : new PcActionPlan();
+        const plan = ledger.actions.active ? ledger.actions : new PcActionPlan(ledger.actions.opened);
         observe(plan, from);
         const startedAt = performance.now();
         const result = await options.planner.decide({

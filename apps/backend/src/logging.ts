@@ -161,7 +161,7 @@ const events = new Set([
   'vault.title_backfill',
   'inbox.write', 'inbox.tool', 'inbox.index_unavailable', 'inbox.triage', 'inbox.nudge',
   'pc_act.step', 'pc_act.document_stop', 'browser_do.verification_failed', 'browser_do.opened_unverified', 'browser_do.open_receipt',
-  'browser_do.fast_open', 'reflex.decision', 'app.open_step', 'windows_browser.operation', 'ui_navigation.command', 'voice.windows_context',
+  'browser_do.fast_open', 'reflex.decision', 'app.open_step', 'app.literal_write', 'windows_browser.operation', 'ui_navigation.command', 'voice.windows_context',
   'voice.control_timing',
   'voice.proactive_context_unavailable', 'voice.credential_refresh_failed',
   'vision.watch', 'visual.path', 'health.meal_estimate',
@@ -1331,6 +1331,10 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       fields.step = input.step;
     }
     if (['dispatched', 'opened', 'refused', 'unknown', 'blocked'].includes(String(input.state))) fields.state = input.state;
+    if (typeof input.ms === 'number' && Number.isFinite(input.ms) && input.ms >= 0 && input.ms <= 600_000) fields.ms = input.ms;
+  }
+  if (input.msg === 'app.literal_write') {
+    if (input.state === 'selected' || input.state === 'unselected') fields.state = input.state;
     if (typeof input.ms === 'number' && Number.isFinite(input.ms) && input.ms >= 0 && input.ms <= 600_000) fields.ms = input.ms;
   }
   for (const key of ['statusCode', 'responseTime', 'port']) {

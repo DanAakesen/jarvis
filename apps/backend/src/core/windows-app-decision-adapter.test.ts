@@ -4485,6 +4485,26 @@ describe('windows-app-decision-adapter', () => {
       expect(secondConcurrent.terminalStatus).toBe('completed');
     });
 
+    it('gives PI a spoken v2 request Decision never answered, once, only for final words and with nothing sent', async () => {
+      for (const unanswered of [
+        () => new Promise<Response>(() => {}),
+        () => Promise.reject<Response>(new TypeError('fetch failed')),
+      ]) {
+        const pipe = createIntegratedWindowsPipeline({ onDecision: unanswered });
+        const speak = (mode: 'partial' | 'final', signal = new AbortController().signal) =>
+          startWindowsVoiceFastPath(pipe.makeVoiceRequest(), pipe.reflexClassifier,
+            'Hey, open Chrome and search for Mac mini M4', `voice-${mode}`, pipe.voiceOrigin, signal,
+            { mode, turnId: `voice-group-${mode}`, turnLedger: pipe.app.windowsAppTurnLedger });
+
+        expect(await speak('partial')).not.toHaveProperty('piHandOff');
+        expect(await speak('final', AbortSignal.abort())).not.toHaveProperty('piHandOff');
+        const decisions = pipe.getDecisionCalls();
+        expect(await speak('final')).toEqual({ piHandOff: true });
+        expect(pipe.getDecisionCalls() - decisions).toBe(1);
+        expect(pipe.workspaceCommandsSent).toHaveLength(0);
+      }
+    });
+
     it('preserves legacy v1 clients separately without v2 augmentation across Chat and Voice', async () => {
       const legacyPipe = createIntegratedWindowsPipeline({
         clientVersion: 1,

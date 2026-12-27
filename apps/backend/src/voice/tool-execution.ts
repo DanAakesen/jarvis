@@ -9,7 +9,7 @@ import {
 } from '../core/reflex.js';
 import { appLaunchProblem } from '../core/app-launch.js';
 import {
-  pcNotOriginComputer, pcTurn as pcTurnScope, pcUsedWindow, type PcDocument, type PcOpening, type PcTurn, type PcWindowUse,
+  pcNotOriginComputer, pcReport, pcTurn as pcTurnScope, pcUsedWindow, type PcDocument, type PcOpening, type PcTurn, type PcWindowUse,
   type PcWritten,
 } from '../pc/pc-tools.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
@@ -707,6 +707,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         // a Realtime call has no outer delegation, so it stays keyed by its call id.
         delegationId: request.delegationId ?? request.callId,
         ...(run.progress ? { onAcknowledgment: (note: string) => run.progress?.(note) } : {}),
+        ...(opening ? { quietProgress: true as const } : {}),
         ...turnOrigin,
         ...(windowsOrigin ? { windowsOwnerRequest: ownerRequest } : {}),
         ...(windowsOrigin && request.expectedMotion !== undefined ? { expectedMotion: request.expectedMotion } : {}),
@@ -750,10 +751,10 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         !result.writeReceipts?.length && !result.retainedResult && !result.itemizedBooking;
       if (usePcReceipt && pcTurn.refusal && !pcTurn.unconfirmed)
         return output({
-          ok: false, message: pcTurn.refusal, doNotRetry: true,
-          ...(pcTurn.refusal !== pcNotOriginComputer ? { status: 'refused' } : {}),
+          ok: false, message: pcReport(pcTurn, pcTurn.refusal), doNotRetry: true,
+          ...(pcTurn.refusal !== pcNotOriginComputer ? { status: pcTurn.opened?.length ? 'partial' : 'refused' } : {}),
         });
-      const answer = usePcReceipt && pcTurn.unverifiedResult ? pcTurn.unverifiedResult : result.reply;
+      const answer = usePcReceipt && pcTurn.unverifiedResult ? pcReport(pcTurn, pcTurn.unverifiedResult) : result.reply;
       // PI can complete successfully even when some or all appointments remain unconfirmed.
       const outcome = recovered ? 'ok' : result.itemizedBooking && result.outcome === 'ok' ? 'failed' : result.outcome;
       const settlement = output({

@@ -5,7 +5,7 @@ import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import type { FoundryModelUsage } from '../core/usage.js';
 import type { ImageJsonModel } from '../vision/foundry-model.js';
 import { keySequencesFor } from '../core/keyboard-actions.js';
-import { blockedMessage, interruptedInput, ownerSpans, PcInputLedger, planKey, textKey, type PcClickIntent, type PcInput } from './input-ledger.js';
+import { blockedMessage, interruptedInput, ownerSpans, PcInputLedger, planKey, sameControlName, textKey, type PcClickIntent, type PcInput } from './input-ledger.js';
 import {
   afterInput,
   refusedOwnerIntent,
@@ -67,6 +67,8 @@ export interface PcPointModel {
     readonly ownerMessage?: string | undefined;
     /** The clicks already listed for this request, and how many of them are made. */
     readonly plan?: { readonly targets: readonly string[]; readonly made: number } | undefined;
+    /** Apps the PC proved it opened for this request, so only what is left of it is clicked. */
+    readonly opened?: readonly string[] | undefined;
     readonly signal: AbortSignal;
   }): Promise<PcPoint>;
 }
@@ -95,12 +97,16 @@ const system = [
 ].join('\n');
 
 function question(
-  { goal, width, height, clicked, ownerMessage, plan }: Omit<Parameters<PcPointModel['next']>[0], 'image' | 'signal'>,
+  { goal, width, height, clicked, ownerMessage, plan, opened }:
+    Omit<Parameters<PcPointModel['next']>[0], 'image' | 'signal'>,
 ): string {
   return `This is a screenshot of one application window, ${width} x ${height} pixels, origin at the top left.\n` +
     `The user says: ${JSON.stringify(goal)}\n` +
     (ownerMessage && ownerMessage !== goal
       ? `Their own whole message, which the planned clicks follow: ${JSON.stringify(ownerMessage.slice(0, maxGoalLength))}\n`
+      : '') +
+    (opened?.length
+      ? `Already done for this request, as the PC confirmed: opened ${opened.map((app) => JSON.stringify(app)).join(', ')}.\n`
       : '') +
     (clicked.length
       ? `Already clicked for this request, in order: ${clicked.map((target) => JSON.stringify(target)).join(', ')}.\n`
@@ -210,15 +216,16 @@ async function decideClick(planner: PcActPlanner, request: string, snapshot: PcA
   const element = choice.targetIndex === undefined ? undefined : snapshot.elements[choice.targetIndex];
   if (choice.targetIndex !== undefined && !element) throw new ToolRefusal(disagreed);
   const name = element?.name || choice.label;
-  if (name && choice.label && planKey(name) !== planKey(choice.label)) throw new ToolRefusal(disagreed);
+  if (name && choice.label && !sameControlName(name, choice.label)) throw new ToolRefusal(disagreed);
   const duplicate = name && snapshot.elements.filter(item => planKey(item.name) === planKey(name)).length > 1;
   if (duplicate && !element?.bounds) throw new ToolRefusal(disagreed);
-  return { name, intent: choice.intent, bounds: duplicate ? element?.bounds : undefined, times: choice.times ?? 1, completes: choice.completes };
+  return { name, intent: choice.intent, bounds: duplicate ? element?.bounds : undefined, times: choice.times ?? 1, completes: choice.completes,
+    ...(name && choice.label && planKey(name) !== planKey(choice.label) ? { written: choice.label } : {}) };
 }
 
 /** A list constrains the order. Only Decision can authorize the next distinct control and its count. */
 function checkIntent(intent: PcClickIntent, target: string, list: readonly string[], at: number, shortcutFollows: boolean) {
-  const matches = (item: string) => planKey(item) === planKey(target);
+  const matches = (item: string) => sameControlName(item, target);
   const occurrences = list.filter(matches).length;
   const separate = intent.bounds && intent.times === 1 && occurrences > 1;
   if ((intent.name && !matches(intent.name)) ||
@@ -308,7 +315,7 @@ export async function runVisionAct(
   const nextPoint = ({ image, width, height }: PcActCapture, bounded: AbortSignal): Promise<PcPoint> =>
     options.model.next({
       goal, image, width, height, clicked: ledger.clickedLabels(), ownerMessage,
-      plan: ledger.planned(goal, wholeRequest), signal: bounded,
+      plan: ledger.planned(goal, wholeRequest), opened: [...ledger.actions.opened], signal: bounded,
     });
   // One read of the window, clicking nothing, may show that an unanswered click did land.
   const looksDone = async (): Promise<boolean> => {
@@ -471,7 +478,7 @@ export async function runVisionAct(
         checkLocation(point, text, selected, frame!.ocr);
         // A cached first occurrence's "more follows" does not describe the final repeat (5 + 5).
         const lastRepeat = made > first && made + 1 === list.length && selected.times > 1 && completes === true;
-        if (!ledger.actions.bind('click', target, selected.times, lastRepeat ? undefined : selected.completes,
+        if (!ledger.actions.bind('click', selected.written ?? target, selected.times, lastRepeat ? undefined : selected.completes,
           JSON.stringify(selected.bounds), 'independent', selected.intent))
           throw new ToolRefusal(disagreed);
         let currentId = snapshotId;
