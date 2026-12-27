@@ -83,12 +83,49 @@ public struct ChatSubmissionReceipt: Equatable, Sendable {
 
 /// The Home message Dan continued in Chat. Its id and revision go to the server; its headline only labels the chip.
 public struct ChatHomeFollowUp: Equatable, Sendable {
+    /// Send was pressed while a reply ran: these words and files go with the message once that reply has ended.
+    public struct Armed: Equatable, Sendable {
+        public let words: String
+        public let attachmentIDs: [UUID]
+        public let sessionID: String?
+
+        public init(words: String, attachmentIDs: [UUID], sessionID: String?) {
+            self.words = words
+            self.attachmentIDs = attachmentIDs
+            self.sessionID = sessionID
+        }
+    }
+
+    public enum ArmedStep: Equatable, Sendable {
+        /// The composer still holds exactly what Send was pressed for.
+        case send
+        /// The saved draft has not come back into the composer yet.
+        case wait
+        /// The question changed, moved conversation or is no longer the one: only a new Send sends it.
+        case disarm
+    }
+
     public let ref: JarvisHomeBriefingRef
     public let headline: String
+    /// Chosen while Chat held another draft: it joins the next question, or that draft with Add to message.
+    public var awaitsDraft = false
+    public var armed: Armed?
 
     public init(ref: JarvisHomeBriefingRef, headline: String) {
         self.ref = ref
         self.headline = headline
+    }
+
+    /// The message alone, as a request carries it.
+    public var chosen: ChatHomeFollowUp { ChatHomeFollowUp(ref: ref, headline: headline) }
+
+    /// What the armed Send does once no reply runs, or nil when none is armed.
+    public func armedStep(words: String, attachmentIDs: [UUID], sessionID: String?) -> ArmedStep? {
+        guard let armed else { return nil }
+        guard !awaitsDraft, attachmentIDs == armed.attachmentIDs,
+              armed.sessionID == nil || armed.sessionID == sessionID else { return .disarm }
+        if words.isEmpty { return .wait }
+        return words == armed.words ? .send : .disarm
     }
 }
 

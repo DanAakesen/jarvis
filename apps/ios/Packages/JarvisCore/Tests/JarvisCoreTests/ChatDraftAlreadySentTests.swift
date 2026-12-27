@@ -1184,6 +1184,28 @@ final class ChatSubmissionPressTests: XCTestCase {
         XCTAssertEqual(press.posted(.init(kind: .turn, sessionID: "12")).homeFollowUp?.ref, ref,
                        "a retry of a posted press still continues the same message")
     }
+
+    func testAnArmedHomeSendGoesOnlyWithExactlyTheQuestionItWasPressedFor() {
+        var followUp = ChatHomeFollowUp(ref: JarvisHomeBriefingRef(id: "brief-1", revision: "r7"), headline: "Leave")
+        XCTAssertNil(followUp.armedStep(words: "Why?", attachmentIDs: [], sessionID: "12"))
+        let file = UUID()
+        followUp.armed = ChatHomeFollowUp.Armed(words: "Why?", attachmentIDs: [file], sessionID: "12")
+        XCTAssertEqual(followUp.armedStep(words: "Why?", attachmentIDs: [file], sessionID: "12"), .send)
+        XCTAssertEqual(followUp.armedStep(words: "", attachmentIDs: [file], sessionID: "12"), .wait,
+                       "the saved draft may not be back yet")
+        XCTAssertEqual(followUp.armedStep(words: "Buy milk", attachmentIDs: [file], sessionID: "12"), .disarm)
+        XCTAssertEqual(followUp.armedStep(words: "Why?", attachmentIDs: [], sessionID: "12"), .disarm,
+                       "a lost file never sends a smaller request")
+        XCTAssertEqual(followUp.armedStep(words: "Why?", attachmentIDs: [file], sessionID: "13"), .disarm)
+        followUp.awaitsDraft = true
+        XCTAssertEqual(followUp.armedStep(words: "Why?", attachmentIDs: [file], sessionID: "12"), .disarm)
+        XCTAssertEqual(followUp.chosen.ref, followUp.ref)
+        XCTAssertNil(followUp.chosen.armed)
+        XCTAssertEqual(JarvisChatClientError.serverEvent(code: "stale_briefing", message: "x").homeFollowUpRefusal, .stale)
+        XCTAssertEqual(
+            JarvisChatClientError.serverEvent(code: "briefing_unavailable", message: nil).homeFollowUpRefusal, .unavailable)
+        XCTAssertNil(JarvisChatClientError.serverEvent(code: "stopped", message: nil).homeFollowUpRefusal)
+    }
 }
 
 private func pressChat(_ transport: ScriptedTransport) throws -> JarvisChatClient {

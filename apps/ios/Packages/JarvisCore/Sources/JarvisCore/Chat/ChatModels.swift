@@ -502,6 +502,15 @@ public enum JarvisChatClientError: Error, Equatable, Sendable {
         return ChatTurnFailure(code: code, message: message?.isEmpty == false ? message : nil)
     }
 
+    /// A refused Home message, from the answer before the turn or an `error` event in its stream.
+    public var homeFollowUpRefusal: ChatHomeFollowUpRefusal? {
+        switch self {
+        case .homeFollowUpRefused(let refusal): refusal
+        case .serverEvent(let code, _): code.flatMap(ChatHomeFollowUpRefusal.init(rawValue:))
+        default: nil
+        }
+    }
+
     public var draftRefusal: DraftAlreadySent? {
         guard case let .draftAlreadySent(refusal) = self else { return nil }
         return refusal

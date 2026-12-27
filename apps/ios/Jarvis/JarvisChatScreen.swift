@@ -1056,6 +1056,7 @@ struct JarvisChatScreen: View {
                         trailingButton
                     }
                 )
+                .onChange(of: draft.wrappedValue.text.isEmpty) { _, _ in model.composerEmptinessChanged() }
             }
         }
         .accessibilityElement(children: .contain)
@@ -1082,6 +1083,12 @@ struct JarvisChatScreen: View {
             Text(followUp.headline)
                 .lineLimit(1)
                 .accessibilityLabel("\(copy(.homeFollowUp)): \(followUp.headline)")
+            if followUp.awaitsDraft {
+                JarvisLabelledButton(
+                    title: copy(.keptRequestAddToMessage), identifier: "chat.homeFollowUp.add", isCompact: true,
+                    accessibilityTitle: "Add the Home message to this draft"
+                ) { model.attachHomeFollowUp() }
+            }
             JarvisIconButton(
                 title: copy(.homeFollowUpRemove), systemImage: "xmark.circle.fill",
                 identifier: "chat.homeFollowUp.remove"
