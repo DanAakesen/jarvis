@@ -224,10 +224,8 @@ struct JarvisUsageArea: View {
                     ? text(.statusOfflineShort)
                     : text(.statusErrorShort)
             )
-        } else if isRefreshing {
-            JarvisFreshness(state: .stale, text: text(.loading))
         } else if let asOf = summary?.asOf {
-            JarvisFreshness(state: .live, text: formatted(.updatedAt, shortTime(asOf)))
+            JarvisFreshness(state: isRefreshing ? .stale : .live, text: formatted(.updatedAt, shortTime(asOf)))
         }
     }
 
@@ -403,6 +401,8 @@ struct JarvisUsageArea: View {
             }
             if let summary {
                 countedInPanel(summary).jarvisTypeBoundary()
+                    .jarvisRefreshing(isRefreshing && refreshFailure == nil)
+                    .jarvisStale(refreshFailure != nil)
             }
         }
     }
