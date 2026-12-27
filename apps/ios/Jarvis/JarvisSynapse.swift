@@ -16,6 +16,9 @@ enum SynapseDesign {
     static let callHeight: CGFloat = 324
     static let tallCallHeight: CGFloat = 622
     static let chatHeight: CGFloat = 262
+    /// Above the software keyboard: the run line, then four source names a side around a smaller orb (#2858).
+    static let compactHeight: CGFloat = 126
+    static let compactOrb: CGFloat = 80
     static let runHeight: CGFloat = 24
     static let maximumChatHeight: CGFloat = 328
     static let tallActions: CGFloat = 56
@@ -83,6 +86,7 @@ struct JarvisSynapseHeader: View {
     let turn: SynapseTurn
     let inspecting: Bool
     let showStage: Bool
+    var compact = false
     let onClose: () -> Void
     let onVoice: () -> Void
     @Environment(\.jarvisHeaderSlot) private var slot
@@ -92,11 +96,25 @@ struct JarvisSynapseHeader: View {
             JarvisChatHeader(title: title, language: language, state: state, active: active)
             if slot != .bottom && showStage {
                 JarvisSynapseStage(turn: turn, busy: active && !inspecting, inspecting: inspecting,
-                                   onClose: onClose, onVoice: onVoice)
+                                   onClose: onClose, onVoice: onVoice, compact: compact)
                     .transition(.opacity.combined(with: .scale(scale: 0.3, anchor: .topLeading)))
             }
         }
+        .background { if slot != .bottom { JarvisSynapseHeaderGround() } }
         .jarvisAnimation(SynapseDesign.motion, value: showStage)
+        .jarvisAnimation(SynapseDesign.motion, value: compact)
+    }
+}
+
+/// The page itself behind Chat's floating header, so the transcript never shows through the title or the sources.
+private struct JarvisSynapseHeaderGround: View {
+    var body: some View {
+        GeometryReader { proxy in
+            JarvisBackdropLayer(isMoving: true, windowOrigin: proxy.frame(in: .global).origin)
+        }
+        .ignoresSafeArea(edges: .top)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 
@@ -116,6 +134,7 @@ private struct SynapseLayout {
     let cards: [SynapseSource]
     let lineHeight: CGFloat
     let lines: Int
+    var compact = false
     var scale: CGFloat { max(1, lineHeight / 15) }
     var cardHeight: CGFloat { 14 + (20 + CGFloat(lines) * 15) * scale }
     var columns: Int { cards.count == 4 || width < 360 ? min(2, cards.count) : min(3, cards.count) }
@@ -125,10 +144,10 @@ private struct SynapseLayout {
     }
     var orb: CGRect {
         let focused = !cards.isEmpty
-        let diameter: CGFloat = focused ? 112 : (tall ? 236 : (call ? 184 : 160))
+        let diameter: CGFloat = compact ? SynapseDesign.compactOrb : (focused ? 112 : (tall ? 236 : (call ? 184 : 160)))
         let limit = focused || tall ? width - 32 : width - 208
         let size = max(60, min(diameter, limit))
-        let center: CGFloat = focused ? 82 : (tall ? 262 : (call ? 130 : 126))
+        let center: CGFloat = compact ? 75 : (focused ? 82 : (tall ? 262 : (call ? 130 : 126)))
         return CGRect(x: (width - size) / 2, y: center - size / 2, width: size, height: size)
     }
     var actionsHeight: CGFloat { tall ? SynapseDesign.tallActions : SynapseDesign.actionHeight }
@@ -140,14 +159,15 @@ private struct SynapseLayout {
 
     func node(_ i: Int) -> CGRect {
         let left = i < 4
-        let levels: [CGFloat] = tall ? [26, 100, 408, 482] : (call ? [10, 70, 140, 198] : [12, 72, 160, 220])
+        let levels: [CGFloat] = compact ? [28, 52, 76, 100]
+            : (tall ? [26, 100, 408, 482] : (call ? [10, 70, 140, 198] : [12, 72, 160, 220]))
         let y = levels[i % 4]
         if let n = cards.firstIndex(of: SynapseSource.allCases[i]) {
             let x = cards.count == 1 ? (width - cardWidth) / 2 : 12 + CGFloat(n % columns) * (cardWidth + 8)
             return CGRect(x: x, y: 158 + CGFloat(n / columns) * (cardHeight + 8), width: cardWidth, height: cardHeight)
         }
         let x: CGFloat = cards.isEmpty ? (left ? 12 : width - 104) : (left ? -120 : width + 28)
-        return CGRect(x: x, y: y, width: 92, height: call ? 56 : 32)
+        return CGRect(x: x, y: y, width: 92, height: compact ? 22 : (call ? 56 : 32))
     }
 
     func path(to point: CGPoint, below: Bool) -> Path {
@@ -183,6 +203,8 @@ struct JarvisSynapseStage: View {
     var actions: [SynapseAction] = []
     var tall = false
     var paused = false
+    /// Chat with the software keyboard up: the orb, every source and the run line in less than half the height.
+    var compact = false
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.colorScheme) private var scheme
@@ -192,10 +214,11 @@ struct JarvisSynapseStage: View {
     @ScaledMetric(relativeTo: .caption) private var lineHeight: CGFloat = 15
     @State private var width: CGFloat = 393
 
-    private var cards: [SynapseSource] { call == nil ? turn.sources : [] }
+    private var cards: [SynapseSource] { call == nil && !compact ? turn.sources : [] }
     private var lines: Int { max(1, min(3, cards.map { turn.uses($0).details.count }.max() ?? 1)) }
     private var height: CGFloat {
         if call != nil { return tall ? SynapseDesign.tallCallHeight : SynapseDesign.callHeight }
+        if compact { return SynapseDesign.compactHeight }
         if cards.isEmpty { return SynapseDesign.chatHeight }
         let cols = cards.count == 4 || width < 360 ? min(2, cards.count) : min(3, cards.count)
         let rows = (cards.count + cols - 1) / cols
@@ -217,12 +240,13 @@ struct JarvisSynapseStage: View {
         .jarvisAnimation(SynapseDesign.motion, value: cards)
         .jarvisAnimation(SynapseDesign.motion, value: lines)
         .jarvisAnimation(SynapseDesign.motion, value: tall)
+        .jarvisAnimation(SynapseDesign.motion, value: compact)
     }
 
     private var stage: some View {
         GeometryReader { proxy in
             let layout = SynapseLayout(width: proxy.size.width, height: height, call: call != nil, tall: tall,
-                                        cards: cards, lineHeight: lineHeight, lines: lines)
+                                        cards: cards, lineHeight: lineHeight, lines: lines, compact: compact)
             ZStack(alignment: .topLeading) {
                 wires(layout).allowsHitTesting(false)
                 orb(diameter: layout.orb.width)
@@ -231,7 +255,7 @@ struct JarvisSynapseStage: View {
                     let rect = layout.node(index)
                     let away = !cards.isEmpty && !cards.contains(source)
                     JarvisSynapseNode(source: source, turn: turn, side: cards.isEmpty, right: index >= 4,
-                                      limit: cards.isEmpty ? 2 : lines, lineHeight: lineHeight)
+                                      limit: compact ? 0 : (cards.isEmpty ? 2 : lines), lineHeight: lineHeight)
                         .frame(width: rect.width, height: rect.height, alignment: .top)
                         .position(x: rect.midX, y: rect.midY)
                         .opacity(away ? 0 : 1)
@@ -256,7 +280,7 @@ struct JarvisSynapseStage: View {
         ScrollView {
             VStack(spacing: theme.spacing.small) {
                 runLine
-                orb(diameter: SynapseDesign.preview)
+                orb(diameter: compact ? SynapseDesign.compactOrb : SynapseDesign.preview)
                 ForEach(turn.sources.isEmpty ? SynapseSource.allCases : turn.sources, id: \.self) { source in
                     JarvisSynapseNode(source: source, turn: turn, side: false, right: false, limit: nil,
                                       lineHeight: lineHeight)
@@ -265,7 +289,8 @@ struct JarvisSynapseStage: View {
             }
             .padding(.horizontal, theme.spacing.large)
         }
-        .frame(height: call == nil ? SynapseDesign.chatHeight : SynapseDesign.callHeight)
+        .frame(height: call != nil ? SynapseDesign.callHeight
+               : (compact ? SynapseDesign.compactHeight : SynapseDesign.chatHeight))
     }
 
     @ViewBuilder private var runLine: some View {
@@ -301,7 +326,7 @@ struct JarvisSynapseStage: View {
             JarvisRowButton(identifier: "chat.orb", isCompact: true, action: onVoice) {
                 JarvisFilamentOrb(state: busy ? (turn.current == nil ? .thinking : .acting) : .idle,
                                   colors: JarvisFilamentOrbColors(tokens: design.palette.tokens(scheme)),
-                                  isPaused: paused)
+                                  isPaused: paused, maximumFramesPerSecond: compact ? 30 : 60)
                     .frame(width: diameter, height: diameter)
                     .jarvisCarryOver(.orb)
             }
