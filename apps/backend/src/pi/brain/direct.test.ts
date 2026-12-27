@@ -355,6 +355,8 @@ describe('the direct background route', () => {
     const [refused, found] = outputs(t.sent[2]!.body);
     expect(refused).toContain('disabled in Proactive settings');
     expect(found).toContain('create_issue');
+    // The backend sets the turn here, so a search result never shows the model one.
+    expect(found).not.toContain('jt-');
     expect(result.toolResults.at(-1)).toMatchObject({ tool: 'create_issue', outcome: 'refused' });
     expect(chat.results).toEqual([]);
     expect([...chat.discovered]).toEqual([]);

@@ -47,7 +47,7 @@ const resultMetadataKeys = new Set([
 /** The largest body a tool route accepts is 2 MiB (HTML apps); the door adds only a turn reference and a name around the arguments. */
 const maxDoorBodyBytes = 2 * 1024 * 1024 + 16 * 1024;
 const notFound = 'Unknown tool, or not looked up yet. Call find_tools first, then call_tool. Nothing was done.';
-const unknownTurn = 'This turn is not active, so nothing was done. Use the exact turn reference from the current message.';
+const unknownTurn = 'This turn is not active, so nothing was done. This is not a connection problem. Use the exact turn reference from the current message.';
 /** Where the reference is, said by the tools themselves on every request, not only by the Foundry-owned instructions. */
 export const turnWhere = 'Pass the jt- token from the latest message’s first line as turn.';
 
@@ -873,7 +873,8 @@ export function createPiMcpRoutes(options: {
     };
   }
 
-  function buildServer(app: FastifyInstance, signal: AbortSignal, log: FastifyBaseLogger): McpServer {
+  /** `namesTurn`: the caller's model writes the turn itself; the direct brain sets it in the backend and never shows it. */
+  function buildServer(app: FastifyInstance, signal: AbortSignal, log: FastifyBaseLogger, namesTurn: boolean): McpServer {
     const server = new McpServer({ name: 'jarvis', version: '1.0.0' });
     /**
      * The ledger: one `pi.mcp_tool` line when a door call finishes, however it ends (a refusal, a failure, or an exception on
@@ -1013,6 +1014,8 @@ export function createPiMcpRoutes(options: {
           tools: full.map(tool => ({ name: tool.name, description: tool.description, parameters: shapeSchema(tool, Boolean(grant.brain)) })),
           otherMatches: other.map(tool => ({ name: tool.name, description: shortenToolDescription(tool.description) })),
           ...notes(matches.length === 0),
+          // Last, so after a long result the reference this search was accepted with is nearer than any earlier message's.
+          ...(namesTurn ? { turn: grant.turn } : {}),
         },
       }, false, { provider: providerOf(selected[0]?.prefix ?? '') });
     }));
@@ -1302,7 +1305,7 @@ export function createPiMcpRoutes(options: {
   }
 
   return async (app) => {
-    options.onDoor?.((signal) => buildServer(app, signal, app.log));
+    options.onDoor?.((signal) => buildServer(app, signal, app.log, false));
     app.route({
       method: ['POST', 'GET', 'DELETE'], url: piMcpPath,
       bodyLimit: maxDoorBodyBytes,
@@ -1321,7 +1324,7 @@ export function createPiMcpRoutes(options: {
         request.raw.once('aborted', abort);
         reply.raw.once('close', disconnect);
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10 * 60_000)]);
-        const handler = createMcpHandler(() => buildServer(app, signal, request.log));
+        const handler = createMcpHandler(() => buildServer(app, signal, request.log, true));
         try {
           reply.hijack();
           const incoming = Object.assign(request.raw, { method: request.method, url: request.url });

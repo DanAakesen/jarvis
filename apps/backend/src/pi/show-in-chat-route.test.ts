@@ -480,6 +480,88 @@ describe('Apple Maps through the shared PI door', () => {
     expect(called).toMatchObject({ outcome: 'refused', result: { refused: 'No phone workspace is connected. Connected devices: none.' } });
   });
 
+  // A calendar question, then a forecast for the same dates. A call with a reference that is not live (here the previous
+  // turn's, as a synthetic example) runs nothing.
+  it.each(['chat', 'voice'] as const)('carries the calendar period into a %s follow-up forecast on the current turn only', async (channel) => {
+    const artifacts = new InMemoryHtmlArtifacts();
+    const openMeteo = createOpenMeteoStub();
+    const weather = createWeatherModule(artifacts, openMeteo.fetch, new InMemoryWorkspaceItems(artifacts));
+    const google = createFakeGoogle({ seed: googleSeed(), down: new Set(), now: () => NOW, timeZone: TIME_ZONE,
+      owner: { name: 'Owner', email: 'owner@example.test' } });
+    const { app, registry, tool } = setup(channel, undefined,
+      createGoogleModule(google.client, { timeZone: TIME_ZONE, now: () => NOW }), [weather]);
+    const day = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
+    const open = (messageId: string) => registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId,
+      signal: new AbortController().signal, activation: { id: 'a1', type: channel, source: null, slotKey: null, stateRevision: 1 } });
+
+    const calendarTurn = open('41');
+    await tool('find_tools', { turn: calendarTurn.turn, query: 'calendar list events' });
+    expect(await tool('call_tool', { turn: calendarTurn.turn, name: 'calendar_list_events', arguments: { start: day(-2), end: day(18) } }))
+      .toMatchObject({ outcome: 'ok' });
+    registry.close(calendarTurn.turn);
+
+    const followUp = open('42');
+    const found = await tool('find_tools', { turn: followUp.turn, query: 'weather forecast' });
+    expect(found.result.turn).toBe(followUp.turn);
+    // Three weeks that start before today and end past the provider's horizon.
+    const args = { location: 'Aarhus', startDate: day(-2), days: 21, report: false, present: 'visual' };
+    const stale = await tool('call_tool', { turn: calendarTurn.turn, name: 'weather', arguments: args });
+    expect(stale).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('not a connection') } });
+    expect(JSON.stringify(stale)).not.toContain(followUp.turn);
+    expect(openMeteo.requests).toEqual([]);
+
+    const forecast = await tool('call_tool', { turn: found.result.turn, name: 'weather', arguments: args });
+    const offsets = Array.from({ length: 21 }, (_, index) => index - 2);
+    const covered = offsets.filter(offset => offset >= 0 && offset < 16);
+    expect(openMeteo.requests.at(-1)!.searchParams.get('forecast_days')).toBe('16');
+    expect(forecast.result.forecast.map((item: Json) => item.date)).toEqual(covered.map(day));
+    expect(forecast.result.unavailableDates).toEqual([-2, -1, 16, 17, 18].map(day));
+    const blocks = app.chatBlocks.take('7') as Json[];
+    if (channel === 'voice') {
+      expect(blocks).toEqual([]);
+      return;
+    }
+    expect(blocks).toMatchObject([{ type: 'chart', title: 'Weather in Aarhus', source: { status: 'partial',
+      reason: expect.stringMatching(/^No complete forecast for [^,–]+ – [^,–]+, [^,–]+ – [^,–]+\.$/u) } }]);
+    expect(isChatBlock(blocks[0])).toBe(true);
+    const highs = blocks[0]!.data.panels[0].series[0].points as Json[];
+    expect(highs.map(point => point.y === null)).toEqual(offsets.map(offset => !covered.includes(offset)));
+    expect(new Set(highs.map(point => point.x)).size).toBe(21);
+  });
+
+  it('keeps absent hours empty in a dated chart, and draws none without any hour', async () => {
+    const artifacts = new InMemoryHtmlArtifacts();
+    const openMeteo = createOpenMeteoStub();
+    let hours = 36;
+    const truncated = (async (url: URL) => {
+      const body = await (await openMeteo.fetch(url)).json() as Json;
+      for (const values of Object.values((body.hourly ?? {}) as Record<string, unknown[]>)) values.splice(hours);
+      return Response.json(body);
+    }) as unknown as typeof fetch;
+    const weather = createWeatherModule(artifacts, truncated, new InMemoryWorkspaceItems(artifacts));
+    const { app, registry, tool } = setup('chat', undefined, undefined, [weather]);
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: new AbortController().signal,
+      activation: { id: 'a1', type: 'chat', source: null, slotKey: null, stateRevision: 1 } });
+    await tool('find_tools', { turn: grant.turn, query: 'weather' });
+    const [today, tomorrow] = [0, 1].map(offset => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10));
+    const read = () => tool('call_tool', { turn: grant.turn, name: 'weather',
+      arguments: { location: 'Aarhus', startDate: today, days: 2, hourly: true, report: false, present: 'visual' } });
+
+    const partial = await read();
+    expect(partial.result.incompleteHourlyDates).toEqual([tomorrow]);
+    const [chart] = app.chatBlocks.take('7') as Json[];
+    expect(chart!.source.status).toBe('partial');
+    const points = chart!.data.panels[0].series[0].points as Json[];
+    expect(points).toHaveLength(48);
+    expect(points.map(point => point.y === null)).toEqual(Array.from({ length: 48 }, (_, index) => index >= 36));
+
+    hours = 0;
+    const none = await read();
+    expect(none.result).toMatchObject({ incompleteHourlyDates: [today, tomorrow],
+      confirmation: expect.stringContaining('no chart was added') });
+    expect(app.chatBlocks.take('7')).toEqual([]);
+  });
+
   // Dan's Berlin request returned seven day titles. The model can now ask weather to draw the fetched values itself.
   it('draws a shown forecast as Chat charts once, and claims nothing in Voice', async () => {
     const artifacts = new InMemoryHtmlArtifacts();
