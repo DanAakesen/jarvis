@@ -60,7 +60,7 @@ struct JarvisCalendarEditorBox: View {
         .environment(\.timeZone, session.calendar.timeZone)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("calendar.editor")
-        .task(id: session.occurrence.id) { await session.load() }
+        .task(id: session.identity) { await session.load() }
         .sheet(isPresented: $showsCalendarPicker) {
             JarvisCalendarPickerSheet(model: model, selectedId: session.active.calendarId) { info in
                 session.update { $0.calendarId = info.id }
@@ -707,11 +707,13 @@ struct JarvisCalendarEditorBox: View {
                 } message: {
                     Text("The copy kept on this phone is deleted. The event in the calendar does not change.")
                 }
+                .disabled(session.isDeleting)
                 // A new event has nothing in the calendar to keep: Discard changes or Done are the only exits.
                 if !session.isNew {
                     JarvisTextButton(title: "Close", identifier: "calendar.editor.keep") {
                         model.closeEditorKeepingDraft()
                     }
+                    .disabled(session.isDeleting)
                 }
             } else if session.isNew || session.needsDone || session.failure != nil || session.refusal != nil
                 || session.invalid != nil || session.scopeNotice != nil {
@@ -719,6 +721,7 @@ struct JarvisCalendarEditorBox: View {
                                  identifier: "calendar.editor.discard") {
                     model.closeEditorDiscarding()
                 }
+                .disabled(session.isDeleting)
             }
             JarvisLabelledButton(title: "Done", identifier: "calendar.editor.done", isBusy: session.isSaving,
                                  isCompact: true, role: .primary) {

@@ -873,7 +873,7 @@ final class JarvisClientTransportTests: XCTestCase {
             XCTAssertEqual(session.canKeepOriginal, scenario != "legacy")
             let before = await transport.recordedRequests()
             XCTAssertEqual(before.map(\.method), [.get, .get, .patch])
-            let persisted = try XCTUnwrap(store.read(.event, key: occurrence))
+            let persisted = try XCTUnwrap(store.eventDraft(eventID: occurrence, calendarID: calendarId, primaryCalendarID: nil))
             XCTAssertFalse(String(decoding: persisted.payload, as: UTF8.self).contains(token))
             switch scenario {
             case "edit": session.update { $0.title = "New" }
@@ -961,7 +961,7 @@ final class JarvisClientTransportTests: XCTestCase {
                 XCTAssertEqual(session.active.location, "Pool")
                 XCTAssertTrue(session.keepDraft())
                 XCTAssertTrue(session.persistDraft())
-                XCTAssertNotNil(store().read(.event, key: occurrence))
+                XCTAssertNotNil(store().eventDraft(eventID: occurrence, calendarID: calendarId, primaryCalendarID: nil))
             }
             if discard {
                 session.discardDraft()
@@ -972,7 +972,7 @@ final class JarvisClientTransportTests: XCTestCase {
                 let saved = await session.finish(confirmed: true)
                 XCTAssertTrue(saved)
             }
-            XCTAssertNil(store().read(.event, key: occurrence))
+            XCTAssertNil(store().eventDraft(eventID: occurrence, calendarID: calendarId, primaryCalendarID: nil))
             let requests = await transport.recordedRequests().filter { $0.method == .patch }
             XCTAssertEqual(requests.count, discard ? 1 : 2)
             let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(requests.last?.body)) as? [String: Any])
@@ -1344,6 +1344,184 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(reopened.occurrence.title, "Planning")
         XCTAssertTrue(reopened.isNew)
         XCTAssertTrue(reopened.draftStored)
+
+        // The create landed but its answer was lost: the event is now in the list under the draft's own id.
+        let existing = JarvisCalendarEditSession(
+            draft: CalendarEventDraft(JarvisTodayCalendarEntry(
+                id: draft.id, title: "Planning", start: start, end: start.addingTimeInterval(3_600), etag: "\"1\""
+            )), source: source, calendar: calendar, readOnly: false, calendarName: nil, drafts: store,
+            onSaved: {}, onDeleted: { _ in }
+        )
+        XCTAssertEqual(existing.phase, .ready, "a stored new event never waits for a load that does not run")
+        XCTAssertEqual(existing.occurrence.title, "Planning")
+    }
+
+    @MainActor
+    func testALateSendLeavesTheReopenedDraft() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = JarvisDraftStore(directory: directory, account: "a")
+        func response(_ title: String, _ tag: String) -> HTTPResponse {
+            jsonResponse(status: 200, body: ["timeZone": "UTC", "event": [
+                "id": "e1", "etag": tag, "subject": title,
+                "start": "2026-12-14T09:00:00.000Z", "end": "2026-12-14T10:00:00.000Z", "allDay": false,
+            ] as [String: Any]])
+        }
+        let start = Date(timeIntervalSince1970: 1_797_238_800)
+        func open(_ transport: FakeHTTPTransport) async throws -> JarvisCalendarEditSession {
+            let session = JarvisCalendarEditSession(
+                draft: CalendarEventDraft(JarvisTodayCalendarEntry(
+                    id: "e1", title: "Swim", start: start, end: start.addingTimeInterval(3_600), etag: "\"1\""
+                )), source: JarvisBackendCalendarSource(client: try makeClient(transport: transport)),
+                calendar: Calendar(identifier: .gregorian), readOnly: false, calendarName: nil, drafts: store,
+                onSaved: {}, onDeleted: { _ in }
+            )
+            await session.load()
+            session.cancelPending()
+            return session
+        }
+        func storedTitle() -> String? {
+            store.eventDraft(eventID: "e1", calendarID: nil, primaryCalendarID: nil)?
+                .body(JarvisEventDraftBody.self)?.occurrence.title
+        }
+        for status in [204, 500] {
+            let olderTransport = FakeHTTPTransport([
+                .response(response("Swim", "\"1\"")), .response(HTTPResponse(statusCode: status)),
+                .response(response("First", "\"2\"")),
+            ])
+            let older = try await open(olderTransport)
+            older.update { $0.title = "First" }
+            older.cancelPending()
+            XCTAssertTrue(older.persistDraft())
+
+            let newer = try await open(FakeHTTPTransport([.response(response("Swim", "\"1\""))]))
+            newer.update { $0.title = "Second" }
+            newer.cancelPending()
+            XCTAssertTrue(newer.persistDraft())
+
+            let saved = await older.finish()
+            XCTAssertEqual(saved, status == 204)
+            XCTAssertEqual(storedTitle(), "Second", "status \(status)")
+            older.discardDraft()
+            XCTAssertEqual(storedTitle(), "Second")
+            newer.discardDraft()
+            XCTAssertNil(storedTitle())
+        }
+    }
+
+    @MainActor
+    func testLeavingDoesNotRepeatAFailedSend() async throws {
+        @MainActor final class Leaving { var task: Task<Void, Never>? }
+        let response = jsonResponse(status: 200, body: ["timeZone": "UTC", "event": [
+            "id": "e1", "etag": "\"1\"", "subject": "Swim",
+            "start": "2026-12-14T09:00:00.000Z", "end": "2026-12-14T10:00:00.000Z", "allDay": false,
+        ] as [String: Any]])
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let transport = FakeHTTPTransport([.response(response)])
+        let start = Date(timeIntervalSince1970: 1_797_238_800)
+        let session = JarvisCalendarEditSession(
+            draft: CalendarEventDraft(JarvisTodayCalendarEntry(
+                id: "e1", title: "Swim", start: start, end: start.addingTimeInterval(3_600), etag: "\"1\""
+            )), source: JarvisBackendCalendarSource(client: try makeClient(transport: transport)),
+            calendar: Calendar(identifier: .gregorian), readOnly: false, calendarName: nil,
+            drafts: JarvisDraftStore(directory: directory, account: "a"), onSaved: {}, onDeleted: { _ in }
+        )
+        func sends() async -> Int { await transport.recordedRequests().filter { $0.method == .patch }.count }
+        await session.load()
+        session.update { $0.title = "Club" }
+        session.cancelPending()
+
+        // Dan swipes away while the send that will fail is still out, and again after it failed.
+        let leaving = Leaving()
+        await transport.append([.duringRead { @MainActor in
+            leaving.task = Task { await session.leave() }
+            return HTTPResponse(statusCode: 500)
+        }])
+        let saved = await session.save()
+        XCTAssertFalse(saved)
+        await leaving.task?.value
+        await session.leave()
+        let afterFailure = await sends()
+        XCTAssertEqual(afterFailure, 1)
+        XCTAssertTrue(session.draftStored)
+
+        // A change made after the failure is a new one, sent on leaving as usual.
+        session.update { $0.title = "Swim club" }
+        await transport.append([.response(HTTPResponse(statusCode: 204)), .response(response)])
+        await session.leave()
+        let afterEdit = await sends()
+        XCTAssertEqual(afterEdit, 2)
+    }
+
+    @MainActor
+    func testCalendarsSharingAnEventIdKeepTheirOwnDrafts() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = JarvisDraftStore(directory: directory, account: "a")
+        let team = "team@group.calendar.google.com", address = "owner@example.com"
+        func response(_ calendarId: String, _ title: String) -> HTTPResponse {
+            jsonResponse(status: 200, body: ["timeZone": "UTC", "event": [
+                "id": "shared", "calendarId": calendarId, "etag": "\"1\"", "subject": title,
+                "start": "2026-12-14T09:00:00.000Z", "end": "2026-12-14T10:00:00.000Z", "allDay": false,
+            ] as [String: Any]])
+        }
+        let transport = FakeHTTPTransport([
+            .response(response("primary", "Mine")), .response(response(team, "Team")),
+            .response(response("primary", "Mine")), .response(HTTPResponse(statusCode: 204)),
+            .response(response(team, "Team edit")),
+        ])
+        let source = JarvisBackendCalendarSource(client: try makeClient(transport: transport))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let start = Date(timeIntervalSince1970: 1_797_238_800)
+        func entry(_ calendarId: String) -> CalendarEventDraft {
+            CalendarEventDraft(JarvisTodayCalendarEntry(
+                id: "shared", title: "Team", start: start, end: start.addingTimeInterval(3_600),
+                etag: "\"1\"", calendarId: calendarId
+            ))
+        }
+        func open(_ calendarId: String) async -> JarvisCalendarEditSession {
+            let session = JarvisCalendarEditSession(
+                draft: entry(calendarId), source: source, calendar: calendar, readOnly: false, calendarName: nil,
+                drafts: store, primaryCalendarID: address, onSaved: {}, onDeleted: { _ in }
+            )
+            await session.load()
+            session.cancelPending()
+            return session
+        }
+        // An older build keyed the team calendar's unsent edit by the event id alone.
+        var edited = entry(team)
+        edited.title = "Team edit"
+        try store.write(JarvisEventDraftBody(
+            scope: .event, occurrence: edited, occurrenceBase: entry(team), series: entry(team), seriesBase: nil,
+            seriesLoaded: false, repeatRule: JarvisCalendarRecurrenceDraft()
+        ).record(idempotencyKey: "older"))
+
+        let mine = await open("primary")
+        XCTAssertEqual(mine.occurrence.title, "Mine", "another calendar's edit is not restored")
+        XCTAssertTrue(mine.persistDraft())
+        XCTAssertNotNil(store.read(.event, key: "shared"), "nothing to keep here removes nothing there")
+        mine.update { $0.title = "Mine edit" }
+        mine.cancelPending()
+        XCTAssertTrue(mine.persistDraft())
+        XCTAssertEqual(store.all(.event).count, 2)
+
+        let theirs = await open(team)
+        XCTAssertEqual(theirs.occurrence.title, "Team edit")
+        let again = await open(address)
+        XCTAssertEqual(again.occurrence.title, "Mine edit", "the main calendar under its address")
+        again.discardDraft()
+        XCTAssertEqual(store.all(.event).map { $0.body(JarvisEventDraftBody.self)?.calendarID }, [team])
+
+        let saved = await theirs.finish()
+        XCTAssertTrue(saved)
+        let patches = await transport.recordedRequests().filter { $0.method == .patch }
+        XCTAssertEqual(patches.count, 1)
+        let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(patches.first?.body)) as? [String: Any])
+        XCTAssertEqual(body["calendarId"] as? String, team)
+        XCTAssertEqual(body["subject"] as? String, "Team edit")
+        XCTAssertTrue(store.all(.event).isEmpty)
     }
 
     @MainActor
