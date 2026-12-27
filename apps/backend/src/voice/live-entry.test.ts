@@ -8304,8 +8304,9 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       pcPointModel?: PcPointModel, firstMessageId?: number) => {
       let pc!: FakePc;
       const piAuth = createPiAuth(config.auth.tenantId, 'B'.repeat(43));
-      const { app, service, store, provider, device, sessionId } = await startTrialCall({
-        scope: 'windows', windowsApp: { commands: [] }, piAuth, ...(firstMessageId ? { firstMessageId } : {}),
+      const logs: string[] = [];
+      const { app, service, store, provider, device, sessionId, clock } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands: [] }, piAuth, logs, ...(firstMessageId ? { firstMessageId } : {}),
         beforeDial: (app, lease) => {
           pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
           pc.attach();
@@ -8331,7 +8332,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         headers: { authorization: `Bearer ${piAuth.dispatch.token}`, 'x-jarvis-message-id': run.messageId, 'x-jarvis-pi': 'turn' },
       })).json() as Record<string, unknown>);
       const receipt = (index: number) => JSON.parse((outputs()[index]!.item as { output: string }).output) as Record<string, unknown>;
-      return { app, pc, provider, device, say, delegate, outputs, receipt, tool };
+      return { app, pc, provider, device, say, delegate, outputs, receipt, tool, service, store, sessionId, clock, logs };
     };
 
     describe('one visible effect per intended step, clicked from pictures of the window', () => {
@@ -8782,6 +8783,95 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(pc.typed).toEqual(typed);
       second.finish(switched ? 'The tab changed.' : 'Typed eggs.');
       await until(() => outputs().length === 2, 'the second answer');
+    });
+
+    const PI_CONFIRMATION = 'Done. I wrote hello world in Notepad.';
+    const REPHRASED = 'Done. Notepad is open with “hello world” written.';
+    const FRESH = 'The screen also shows an unsaved document.';
+    it.each([
+      { said: REPHRASED, kept: [] },
+      { said: PI_CONFIRMATION, kept: [] },
+      // Contractions, and the words of the step the PC completed ("type").
+      { said: "I've opened Notepad and typed hello world.", kept: [] },
+      { said: `${REPHRASED} ${FRESH}`, kept: [FRESH] },
+      { said: FRESH, kept: [FRESH] },
+      { said: 'Notepad is open, but hello world was not written.', kept: ['Notepad is open, but hello world was not written.'] },
+      { said: 'Is Notepad open with hello world?', kept: ['Is Notepad open with hello world?'] },
+      // A readback that claims another result than the PC's receipt stays in History.
+      ...[
+        'Notepad is open with “world hello” written.',
+        'Notepad is open with “hello hello world” written.',
+        'Notepad is open with “hello” written.',
+        'The document is open with “hello world” written. Notepad is now open with “world hello” written.',
+        'I wrote hello, world in Notepad.',
+        'Notepad is open with “hello world!” written.',
+      ].map(said => ({ said, kept: [said] })),
+      { said: REPHRASED, kept: [REPHRASED], but: 'one step failed' },
+      { said: REPHRASED, kept: [REPHRASED], but: 'Dan spoke again' },
+    ].map(row => ({ but: '', ...row })))('records one confirmation of a verified launch and write when Live says: $said $but', async ({ said, kept, but }) => {
+      const { pc, service, sessionId, store, provider, clock, say, outputs, tool } =
+        await spokenPcCall(typesQuoted, { classify: async () => null });
+      say(1, 1_000, 'Open Notepad and write hello world.');
+      await until(() => provider.runs.length === 1, 'the PI turn');
+      const run = provider.runs[0]!;
+      if (but === 'one step failed') {
+        expect(await tool(run, 'pc_open', { target: 'app', value: 'Calculator' })).toMatchObject({ outcome: 'refused' });
+      }
+      expect(await tool(run, 'pc_open', { target: 'app', value: 'Notepad' })).toMatchObject({ outcome: 'ok' });
+      expect(await tool(run, 'pc_act', { goal: 'Type "hello world" in the open document' })).toMatchObject({ outcome: 'ok' });
+      run.finish(PI_CONFIRMATION);
+      await until(() => outputs().length === 1 && store.messages.some(message => message.model === 'pi'), 'the saved result');
+      if (but === 'Dan spoke again') {
+        service.emit(sessionId, { type: 'session.input_transcript.delta', delta: 'What now?', start_ms: 2_500, end_ms: 3_000 });
+      }
+      service.emit(sessionId, { type: 'session.output_transcript.delta', delta: said, start_ms: 3_500, end_ms: 4_600 });
+      await quiet(200);
+      clock.advance(LIVE_SPEECH_QUIET_MS);
+      await quiet(200);
+
+      expect(pc.typed).toEqual(['hello world']);
+      expect(store.messages.filter(message => message.role === 'jarvis').map(message => message.text))
+        .toEqual([PI_CONFIRMATION, ...kept]);
+    });
+
+    it('records one confirmation when the write after the open needs no PI turn', async () => {
+      const { pc, service, sessionId, store, provider, clock, say, outputs, receipt } = await spokenPcCall(typesQuoted, {
+        classify: async (_text, targets) => {
+          // An app launch target carries no turn-ending scope, as the real classifier builds it.
+          const { choice, tool, ownerTextArgument, arguments: args } = targets.find(target => target.choice === 'pc_app_open')!;
+          return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: false, target: null,
+            appOpens: { literalWrite: true, complete: false,
+              targets: [{ choice, tool, ownerTextArgument, arguments: { ...args, value: 'Notepad', newDocument: true } }] } };
+        },
+        literalText: async () => 'hello world',
+      });
+      say(1, 1_000, 'Open Notepad and write hello world.');
+      await until(() => outputs().length === 1 && store.messages.some(message => message.model === 'pi'), 'the saved result', 10_000);
+      service.emit(sessionId, { type: 'session.output_transcript.delta', delta: REPHRASED, start_ms: 3_500, end_ms: 4_600 });
+      await quiet(200);
+      clock.advance(LIVE_SPEECH_QUIET_MS);
+      await quiet(200);
+
+      expect(provider.runs).toEqual([]);
+      expect(pc.typed).toEqual(['hello world']);
+      expect(store.messages.filter(message => message.role === 'jarvis').map(message => message.text))
+        .toEqual([receipt(0).answer]);
+    });
+
+    it('times how long a spoken request waited behind a busy PI turn, without any of Dan\'s words', async () => {
+      const { logs, provider, say } = await spokenPcCall(typesQuoted, { classify: async () => null });
+      say(1, 1_000, 'What is new today?');
+      await until(() => provider.runs.length === 1, 'the busy turn');
+      say(2, 5_000, 'Open Notepad and write hello world.');
+      await quiet(120);
+      provider.runs[0]!.finish('Nothing much.');
+      await until(() => provider.runs.length === 2, 'the waiting request');
+
+      const lines = logs.filter(line => line.includes('"msg":"voice.ask_dispatch"'));
+      expect(lines.map(line => JSON.parse(line) as object)).toMatchObject([{ route: 'pi' }, { route: 'pi', handedOff: false }]);
+      expect((JSON.parse(lines[1]!) as { queuedMs: number }).queuedMs).toBeGreaterThanOrEqual(100);
+      expect(lines.join('')).not.toMatch(/Notepad|hello/u);
+      provider.runs[1]!.finish('Done.');
     });
 
     const expectOvertaken = (answer: Record<string, unknown>) => {
@@ -10563,6 +10653,44 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       { text: 'It will rain after noon.', voicesAnswer: false },
       { text: 'Rain after noon.', voicesAnswer: false },
     ]);
+  });
+
+  it.each([
+    ['his question is transcribed after the reply was judged', ['answered', 'reply', 'quiet', 'question'], true],
+    ['his question is transcribed while the reply is still open', ['answered', 'reply', 'question', 'quiet'], true],
+    ['he asked while Jarvis was still working', ['question', 'answered', 'reply', 'quiet'], true],
+    ['a late piece of the request itself arrives first', ['answered', 'tail', 'reply', 'quiet'], false],
+    ['a late piece of the request itself arrives last', ['answered', 'reply', 'quiet', 'tail'], false],
+  ] as const)('keeps a confirmation-shaped reply only when it answers newer words: %s', (_name, steps, newer) => {
+    const clock = manualClock();
+    const stored: string[] = [];
+    const replies = createLiveSpokenReplies({ clock,
+      heard: async text => { stored.push(`dan: ${text}`); return 'his'; },
+      emit: speech => { if (!speech.voices) stored.push(`jarvis: ${speech.text}`); } });
+    const hear = (delta: string, start_ms: number) =>
+      replies.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 300 });
+    const act = {
+      answered: () => replies.answered('Done. I wrote hello world in Notepad.', async () => true, true,
+        { apps: ['Notepad'], typed: { text: 'hello world', app: 'notepad' } }, 'launch'),
+      reply: () => replies.observe({ type: 'session.output_transcript.delta', delta: 'Notepad is open.', start_ms: 6_000, end_ms: 6_500 }),
+      question: () => hear('Is Notepad open?', 4_500),
+      tail: () => hear('hello world.', 600),
+      quiet: () => clock.advance(LIVE_SPEECH_QUIET_MS),
+    };
+    hear('Open Notepad and write ', 100);
+    replies.observe({ type: 'session.delegation.created', offset_ms: 1_000, delegation: { id: 'launch' } });
+    for (const step of steps) act[step]();
+    replies.end();
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+
+    const answer = stored.indexOf('jarvis: Notepad is open.');
+    expect(answer >= 0).toBe(newer);
+    // History keeps his question ahead of the reply to it.
+    if (newer) {
+      const question = stored.indexOf('dan: Is Notepad open?');
+      expect(question).toBeGreaterThanOrEqual(0);
+      expect(question).toBeLessThan(answer);
+    }
   });
 
   it.each([false, true])('parts a Live booking from an overlapping question after a late typed append boundary (late input %s)', late => {

@@ -1868,6 +1868,31 @@ describe('structured log export', () => {
     expect(await createTelemetry()).toBeUndefined();
     expect(construct).not.toHaveBeenCalled();
   });
+  it('exports only bounded Voice wait times and the same short turn hash used by the tool log', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    const waits = { queuedMs: 2, prepareMs: 19, captureWaitMs: 3, proactiveWaitMs: 1,
+      historyWaitMs: 5, decisionWaitMs: 10, directActionMs: 20 };
+    const offsets = { admittedMs: 1, budgetReadyMs: 2, conversationReadyMs: 3, contextReadyMs: 6, activationReadyMs: 7,
+      firstSendMs: 8, firstStreamEventMs: 10, firstToolItemMs: 12, responseDoneMs: 65 };
+    logger.info({ ...waits, text: 'secret' }, 'voice.ask_dispatch');
+    logger.info({ state: 'selected', batched: true, literalSelection: 'secret' }, 'app.literal_write');
+    logger.info({ channel: 'voice', ...offsets, turnHash: 'ab129aae', input: 'secret' }, 'pi.turn');
+    logger.info({ channel: 'chat', ...offsets, turnHash: 'ab129aae' }, 'pi.turn');
+    logger.info({ queuedMs: -1, historyWaitMs: 'secret', decisionWaitMs: 600_001 }, 'voice.ask_dispatch');
+    logger.info({ channel: 'voice', firstToolItemMs: 1.5, firstSendMs: 'secret', turnHash: 'secret' }, 'pi.turn');
+    const base = { level: 30, time: expect.any(Number), service: 'jarvis-backend' };
+    expect(records.map(record => JSON.parse(record))).toEqual([
+      { ...base, msg: 'voice.ask_dispatch', ...waits },
+      { ...base, msg: 'app.literal_write', state: 'selected', batched: true },
+      { ...base, msg: 'pi.turn', channel: 'voice', ...offsets, turnHash: 'ab129aae' },
+      { ...base, msg: 'pi.turn', channel: 'chat' },
+      { ...base, msg: 'voice.ask_dispatch' }, { ...base, msg: 'pi.turn', channel: 'voice' },
+    ]);
+    expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');
+  });
   it('exports only bounded pc_act step metadata', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });

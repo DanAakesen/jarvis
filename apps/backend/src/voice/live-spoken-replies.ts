@@ -28,13 +28,19 @@
  * word, from three words on, or as the next words of a reading already under way. It may instead be the reply to something Dan has
  * said since: after one word from him (an "mm-hmm") only three words or more still count, and after two or more nothing does. A
  * paraphrase, or speech joined to something else, is handed over as ordinary speech: a second copy is visible, a dropped camera
- * description is not.
+ * description is not. The one exception is the answer of a spoken action the PC verified: while its request is the latest handoff
+ * and the voicing window is open, a sentence in one of a few fixed forms (`CONFIRMATIONS`) that names only the apps the PC proved
+ * and exactly the text it typed is that answer said aloud, and only the other sentences are handed over. Words of Dan's that start
+ * from that handoff on end it, and one that began before an already skipped confirmation but is transcribed after it brings that
+ * confirmation back, behind his message. A repeat that changes the typed text's punctuation is not taken as the answer either.
  */
 import {
   BEGINS_SENTENCE, ENDS_SENTENCE, createLiveViewReports, liveSentenceStart, readLiveFragment, type LiveFragment,
 } from './live-spoken-words.js';
 import type { LiveClock, LiveLifecycleEvent } from './live-webrtc.js';
 import { liveSpeechSource, type LiveBookingState } from './live-booking-speech.js';
+import type { VerifiedPcAction } from './tool-contract.js';
+import { isSameApp } from '../core/app-launch.js';
 
 export const LIVE_SPEECH_QUIET_MS = 3_000;
 export const LIVE_SPEECH_GAP_MS = 2_000;
@@ -51,6 +57,51 @@ const HEARD_KEPT = 8;
 
 // Lower case words between single spaces, with a space at each end so a match starts and ends on a whole word.
 const wordsOf = (text: string) => ` ${text.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()} `;
+
+// The only sentences taken as a verified action's answer said again. ⟨t⟩ is exactly what the PC typed, quoted or not; an app is
+// ⟨o⟩ proven open, ⟨w⟩ the one typed into, or ⟨ow⟩ both. Every other sentence is kept.
+const PAST = '(i have |i\'ve |i )?';
+const ANY_APP = '⟨(o|w|ow)⟩';
+const TYPED_INTO = '⟨(w|ow)⟩';
+const CONFIRMATIONS: readonly RegExp[] = [
+  '(all |ok,? |okay,? )?done',
+  `${ANY_APP} is (now )?open( now)?`,
+  `${PAST}(opened|launched) ⟨(o|ow)⟩`,
+  `${PAST}(opened|launched) ⟨ow⟩ and (typed|written|wrote) ⟨t⟩( (in|into) it)?`,
+  `${PAST}(typed|written|wrote) ⟨t⟩ (in|into) ${TYPED_INTO}`,
+  `${TYPED_INTO} is (now )?open( now)? with ⟨t⟩( written| typed)?( in it)?`,
+  `⟨t⟩ (is|was|has been) (now )?(written|typed) (in|into) ${TYPED_INTO}`,
+].map(form => new RegExp(`^${form}$`, 'u'));
+const SENTENCE_BREAK = /(?<=[.!?…]["'”’)\]]?)\s+/u;
+
+const pattern = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+
+// Puts the marks in place of the typed text, exactly as typed, and of the apps the action proved.
+const confirms = (sentence: string, { apps, typed }: VerifiedPcAction): boolean => {
+  if (/[⟨⟩]/u.test(sentence)) return false;
+  let frame = sentence;
+  if (typed) {
+    const text = pattern(typed.text);
+    frame = frame.replace(new RegExp(`(?<![\\p{L}\\p{N}])(?:“${text}”|"${text}"|‘${text}’|'${text}'|${text})(?![\\p{L}\\p{N}])`, 'gu'), '⟨t⟩');
+  }
+  const names = [...apps, ...typed ? [typed.app] : []].sort((left, right) => right.length - left.length);
+  for (const name of names) {
+    const mark = !typed || !isSameApp(name, typed.app) ? '⟨o⟩' : apps.some(app => isSameApp(app, typed.app)) ? '⟨ow⟩' : '⟨w⟩';
+    frame = frame.replace(new RegExp(`(?<![\\p{L}\\p{N}])${pattern(name)}(?![\\p{L}\\p{N}+#])`, 'giu'), mark);
+  }
+  // A "!" straight after unquoted typed text could be part of it.
+  frame = frame.replace(/’/gu, '\'').replace(/\.$|(?<!⟨t⟩)!$/u, '').toLowerCase();
+  return CONFIRMATIONS.some(form => form.test(frame));
+};
+
+/** A verified action's answer that the model may say again, until Dan says something or the call moves on. */
+interface Confirmable {
+  readonly action: VerifiedPcAction;
+  readonly stored: Promise<boolean>;
+  until: number;
+  /** Where its request was handed off: words of Dan's from here on are not part of that request, however late they arrive. */
+  readonly from: number;
+}
 
 type SpeechPart = LiveFragment & { readonly booking?: LiveBookingState };
 
@@ -70,8 +121,9 @@ export interface LiveSpokenReplies {
   /**
    * PI's `answer` is about to reach the model: what was said is handed over first, then `store` puts the answer in History. With
    * `toModel` false this session's model is never given it, so nothing it says is taken as that answer said aloud.
+   * `action` is what the PC proved for the spoken request of `delegationId`, when it confirmed every step.
    */
-  answered(answer: string, store: () => Promise<boolean>, toModel?: boolean): void;
+  answered(answer: string, store: () => Promise<boolean>, toModel?: boolean, action?: VerifiedPcAction, delegationId?: string): void;
   /** Everything said so far is handed over, so that something else (a typed message) can follow it. */
   flush(): void;
   /**
@@ -99,6 +151,10 @@ export function createLiveSpokenReplies(options: {
   let cancelQuiet: (() => void) | undefined;
   // `read` is where the last repeated piece of the answer ended. Dan's words that start after `from` on the timeline are new to it.
   const answers: Array<{ readonly words: string; readonly stored: Promise<boolean>; until: number; read: number; from: number }> = [];
+  // The latest verified action's answer, until Dan says something, a handoff or typed message follows or another answer arrives.
+  let verified: Confirmable | undefined;
+  // Confirmations taken as said again. No row was written, so one is still stored if words that Dan began before it arrive later.
+  const unsaid: Array<{ readonly from: number; readonly start: number; readonly text: string; readonly source: string }> = [];
   // Dan's latest fragments, held only to tell whether he said something before a piece of speech began.
   const danWords: LiveFragment[] = [];
   let danStart = -1;
@@ -229,10 +285,40 @@ export function createLiveSpokenReplies(options: {
         interrupted = dan.length > 0;
       } else closeDan(alone);
     }
-    const voices = repeatOf(text, start, since);
+    // A repeat that changes the punctuation of the typed text claims another result.
+    const typed = verified?.action.typed;
+    const altered = typed !== undefined && wordsOf(text).includes(wordsOf(typed.text)) &&
+      !text.toLowerCase().includes(typed.text.toLowerCase());
+    const voices = altered ? undefined : repeatOf(text, start, since);
     if (booking && start >= booking.from) booking = undefined;
     const source = liveSpeechSource(parts);
-    held.push({ start, write: () => { options.emit({ text, source, ...(voices ? { voices } : {}) }); } });
+    let said = text;
+    let restated: Promise<boolean> | undefined;
+    // A verified action's confirmation in other words is that answer said aloud; every other sentence is kept.
+    if (!voices && verified && since <= verified.until) {
+      const { action } = verified;
+      const sentences = text.split(SENTENCE_BREAK);
+      const added = sentences.filter(sentence => !confirms(sentence, action));
+      if (added.length < sentences.length) {
+        verified.until = options.clock.now() + LIVE_SPEECH_VOICING_MS;
+        said = added.join(' ');
+        if (!said) restated = verified.stored;
+        unsaid.push({ from: verified.from, start, text: sentences.filter(sentence => confirms(sentence, action)).join(' '), source });
+        if (unsaid.length > ANSWERS_KEPT) unsaid.shift();
+      }
+    }
+    const matched = voices ?? restated;
+    held.push({ start, write: () => { options.emit({ text: said || text, source, ...(matched ? { voices: matched } : {}) }); } });
+  };
+
+  // Dan began these words after a request was handed off and before a confirmation of it: that may have answered them instead.
+  const restore = (heard: number): void => {
+    for (let index = unsaid.length - 1; index >= 0; index -= 1) {
+      const { from, start, text, source } = unsaid[index]!;
+      if (heard < from || heard > start) continue;
+      unsaid.splice(index, 1);
+      held.push({ start, write: () => { options.emit({ text, source }); } });
+    }
   };
 
   const close = (): void => {
@@ -258,6 +344,7 @@ export function createLiveSpokenReplies(options: {
   const flush = (): void => {
     close();
     booking = undefined;
+    verified = undefined;
     closeDan();
     release(Infinity);
   };
@@ -296,6 +383,7 @@ export function createLiveSpokenReplies(options: {
         }
         // Speech Dan has since talked over goes before his request; speech that began after his words stays open.
         if (open && open.start < danStart) close();
+        verified = undefined;
         return;
       }
       // Foundry's last word on the session: none of Dan's words can follow it.
@@ -328,6 +416,12 @@ export function createLiveSpokenReplies(options: {
         }
         hear(fragment);
         if (nextSpeech !== undefined) { closeDan(nextSpeech); release(); }
+        if (fragment.text.trim()) {
+          // After `hear`, so a restored reply waits for the message of his that started before it.
+          restore(fragment.start);
+          // Speech already over was judged above; what Jarvis says from here answers Dan's newer words.
+          if (verified && fragment.start >= verified.from) verified = undefined;
+        }
         return;
       }
       // Dan can start the next question while the readback is still playing.
@@ -355,16 +449,23 @@ export function createLiveSpokenReplies(options: {
       cancelQuiet?.();
       cancelQuiet = options.clock.after(LIVE_SPEECH_QUIET_MS, close);
     },
-    answered: (answer, store, toModel = true) => {
+    answered: (answer, store, toModel = true, action, delegationId) => {
       close();
       booking = undefined;
+      verified = undefined;
       // Words Dan finished a while ago go before the answer; a sentence he is still saying stays whole and follows it.
       if (options.clock.now() - heardAt >= LIVE_SPEECH_GAP_MS) closeDan();
       release(Infinity);
       const stored = store();
       if (!toModel) return;
-      answers.push({ words: wordsOf(answer), stored, until: options.clock.now() + LIVE_SPEECH_VOICING_MS, read: 0, from: danStart });
+      const until = options.clock.now() + LIVE_SPEECH_VOICING_MS;
+      answers.push({ words: wordsOf(answer), stored, until, read: 0, from: danStart });
       if (answers.length > ANSWERS_KEPT) answers.shift();
+      // Only a spoken request has a place on the timeline that parts its own words from newer ones, and only as the latest handoff.
+      const handoff = handoffs.at(-1);
+      if (action && handoff && handoff.by === delegationId && !danWords.some(word => word.start >= handoff.at)) {
+        verified = { action, stored, until, from: handoff.at };
+      }
     },
     flush,
     claim: (from, at) => {
@@ -397,6 +498,7 @@ export function createLiveSpokenReplies(options: {
         danWords.length = 0;
         jarvisSaid.length = 0;
         answers.length = 0;
+        unsaid.length = 0;
         heard.length = 0;
       }
     },
@@ -446,9 +548,10 @@ export function createLiveSpokenHistory(options: Parameters<typeof createLiveSpo
       if (epoch === current && !ended) of(epoch).bookingReadback(handoff);
     },
     /** `asked` is the epoch of the model's ask, or nothing for a typed one, whose answer is the current session's. */
-    answered: (asked: number | undefined, answer: string, store: () => Promise<boolean>): void => {
+    answered: (asked: number | undefined, answer: string, store: () => Promise<boolean>, action?: VerifiedPcAction,
+      delegationId?: string): void => {
       // A replaced session's answer is kept in History but no model is given it.
-      ahead(current).answered(answer, store, asked === undefined || asked === current);
+      ahead(current).answered(answer, store, asked === undefined || asked === current, action, delegationId);
     },
     claim: (epoch: number, from: number, at: number): ReturnType<LiveSpokenReplies['claim']> => ahead(epoch).claim(from, at),
     flush: (): void => { each(replies => { replies.flush(); }); },

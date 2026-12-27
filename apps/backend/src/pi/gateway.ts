@@ -672,8 +672,22 @@ interface BrainTrace {
   cancellation?: Promise<boolean>;
 }
 
+/** Offsets from gateway entry. A managed response includes provider work and tool calls, not just model inference. */
+interface VoiceTiming {
+  admittedMs?: number;
+  budgetReadyMs?: number;
+  conversationReadyMs?: number;
+  contextReadyMs?: number;
+  activationReadyMs?: number;
+  firstSendMs?: number;
+  firstStreamEventMs?: number;
+  firstToolItemMs?: number;
+  responseDoneMs?: number;
+}
+
 /** What one attempt at a reply stream has seen so far: it explains a failure and decides whether a retry could repeat anything. */
 interface StreamPhase {
+  readonly voice?: ResponseTurn['voice'];
   readonly beforeSend?: ResponseTurn['beforeSend'];
   readonly trace?: BrainTrace | undefined;
   readonly requestId?: string | undefined;
@@ -708,6 +722,7 @@ interface StreamPhase {
 }
 
 interface ResponseTurn {
+  voice?: { started: number; timing: VoiceTiming };
   beforeSend?: (signal: AbortSignal) => Promise<void>;
   continuation?: PiContinuation;
   readonly trace?: BrainTrace | undefined;
@@ -986,13 +1001,15 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     try {
       if (stream) stream.requestSent = true;
       if (stream?.trace) stream.trace.stage = 'response_headers';
+      const payload = body === undefined ? {} : { body: JSON.stringify(body) };
+      if (stream?.voice) stream.voice.timing.firstSendMs ??= Math.round(performance.now() - stream.voice.started);
       const response = await fetcher(`${base}${path}${path.includes('?') ? '&' : '?'}api-version=v1`, {
         method, redirect: 'error', signal: requestSignal,
         headers: {
           Authorization: `Bearer ${token}`, 'Foundry-Features': PI_PREVIEW_HEADER,
           'Content-Type': 'application/json', ...(stream ? { Accept: 'text/event-stream' } : {}),
         },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        ...payload,
       });
       if (signal.aborted) {
         void response.body?.cancel().catch(() => {});
@@ -1223,6 +1240,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
           try { payload = JSON.parse(frame.data); } catch { markUnverifiedOutput(); continue; }
           if (!isObject(payload)) { markUnverifiedOutput(); continue; }
           const type = typeof payload.type === 'string' ? payload.type : frame.event;
+          if (phase.voice) phase.voice.timing.firstStreamEventMs ??= Math.round(performance.now() - phase.voice.started);
           phase.firstEventMs ??= Math.round(performance.now() - phase.startedAt);
           if (phase.trace) {
             phase.trace.stage = 'stream';
@@ -1436,6 +1454,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         trace.firstEventMs = null;
       }
       const phase: StreamPhase = {
+        voice: turn?.voice,
         beforeSend: round === 1 ? turn?.beforeSend : undefined,
         trace, requestId: turn?.requestId, round, attempt, startedAt: performance.now(), firstEventMs: null, sawText: false, sawTool: false, sawOutput: false,
         responseId: null, requestSent: false, rejected: false, sendsApproval, unverifiedWork: false, sawHarnessCall: false,
@@ -1846,10 +1865,12 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const stopWatchingDeadline = () => deadline.removeEventListener('abort', notifyDeadline);
 
     let releaseTurn: (() => void) | undefined;
+    const timing: VoiceTiming = {};
     let budget: Awaited<ReturnType<typeof assertBudget>>;
     let turnSelection: ReturnType<typeof activeSelection>;
     try {
       releaseTurn = await claimTurn(deadline);
+      timing.admittedMs = Math.round(performance.now() - started);
       deadline.throwIfAborted();
       if (selection) {
         const item = await untilAborted(() => selection.resolve(deadline), deadline);
@@ -1858,6 +1879,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       }
       turnSelection = activeSelection();
       budget = await assertBudget(deadline);
+      timing.budgetReadyMs = Math.round(performance.now() - started);
     } catch (error) {
       stopWatchingDeadline();
       releaseTurn?.();
@@ -1924,6 +1946,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       // Responses appends all input to its conversation. A selection must never enter the owner's shared provider history.
       const stored = selection ? null : await ensureConversation(deadline);
       const conversationId = stored ? stored.conversationId : await createConversation(deadline, input.requestId);
+      timing.conversationReadyMs = Math.round(performance.now() - started);
       if (selection) scratch = conversationId;
       const readMemory = options.memoryContext;
       const memoryDeadline = AbortSignal.any([deadline, AbortSignal.timeout(1_500)]);
@@ -1941,6 +1964,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
             .catch(() => undefined)
           : undefined,
       ]);
+      timing.contextReadyMs = Math.round(performance.now() - started);
       if (vaultContext) notes.push(vaultContext);
       if (recall) {
         memoryRecall = { count: recall.count, status: recall.status };
@@ -1954,6 +1978,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         messageId: input.messageId,
         signal: deadline,
       });
+      timing.activationReadyMs = Math.round(performance.now() - started);
       const activationContext = [context.text, activation.context].filter(Boolean).join('\n\n').trim();
       const activationHash = contextHash(activationContext);
       const attachedContext = stored?.contextHash !== activationHash ? activationContext : undefined;
@@ -1996,6 +2021,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         };
       }
       turn = responseTurn(grant, deadlineAt, input.requestId);
+      if (channel === 'voice') turn.voice = { started, timing };
       input.onBookingRecovery?.(() => {
         if (!turn || deadline.aborted || performance.now() >= deadlineAt) return;
         const { recovery } = recordedRecovery(turn, ownerLanguage);
@@ -2045,6 +2071,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
             elapsedMs: Math.round(performance.now() - started),
           });
         } else if (event.kind === 'tool') {
+          timing.firstToolItemMs ??= Math.round(performance.now() - started);
           sawTool = true;
           bookingReply = false;
           // A Jarvis call is shown while this server runs it (toolRun), so its stream item would count the same work twice.
@@ -2069,6 +2096,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
           rounds = event.round;
           clientItems = event.answered;
         } else if (event.kind === 'done') {
+          timing.responseDoneMs = Math.round(performance.now() - started);
           usage = event.usage;
           rounds = event.rounds ?? rounds;
           clientItems = event.answered ?? clientItems;
@@ -2189,6 +2217,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       }
       log('pi.turn', {
         ...(input.requestId ? { reqId: input.requestId } : {}),
+        ...(channel === 'voice' ? { ...timing, ...(grant ? { turnHash: contextHash(grant.turn).slice(0, 8) } : {}) } : {}),
         channel: input.channel ?? 'chat', configuredModel: turnSelection.model, configuredEffort: turnSelection.effort, outcome, firstTextMs, totalMs, ...(billed ?? {}),
         estimated: usage === undefined && billed !== undefined,
         ...(costVerified ? { costDkk: billedCostDkk, costStatus: 'verified' } : { costStatus: 'unverified' }),

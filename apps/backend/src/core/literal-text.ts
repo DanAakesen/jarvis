@@ -7,6 +7,13 @@
 const tokenPattern = /[\p{L}\p{M}\p{N}]+(?:[^\s\p{L}\p{M}\p{N}]+[\p{L}\p{M}\p{N}]+)*|[^\s\p{L}\p{M}\p{N}]/gu;
 const maxTokens = 255;
 
+/** Only a hint to batch the questions. It never picks an app, a route or any of the words. */
+export function mayBatchLiteralText(text: string): boolean {
+  const words = text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  return words.some(word => /^(?:open|launch|start|åbn|åbne)$/u.test(word)) &&
+    words.some(word => /^(?:write|type|insert|skriv|skrive|indtast|indsæt)$/u.test(word));
+}
+
 export interface LiteralTextRequest {
   readonly state: { readonly text: string; readonly tokens: readonly string[] };
   readonly questions: Readonly<Record<string, unknown>>;

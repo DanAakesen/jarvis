@@ -316,7 +316,8 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
             // A typed answer reaches the model only once the host has stored it.
             const epoch = turnEpochs.get(asked.turnId);
             replies.answered(epoch, answer, asked.typed ? () => Promise.resolve(true)
-              : () => storeAnswer(asked, answer, settlement.itemizedBooking, run.replyStopped));
+              : () => storeAnswer(asked, answer, settlement.itemizedBooking, run.replyStopped),
+            settlement.verifiedAction, asked.delegationId);
             if (settlement.itemizedBooking && epoch !== undefined && asked.delegationId) {
               replies.bookingReadback(epoch, { delegationId: asked.delegationId });
             }
