@@ -318,8 +318,8 @@ test("Chat is one stable transcript: every loaded turn uses the full message com
   assert.doesNotMatch(horizon + synapse, /is-synapse[^{]*\.jv-turn[^{]*\{[^}]*(?:opacity|filter)\s*:\s*0?\.\d/, "no turn is faded");
   // A jump moves the transcript only: scrollIntoView would also move the page and take the header away.
   assert.doesNotMatch(chatView, /row\.scrollIntoView/);
-  // The conversation starts under the orb's band, so no line is faded or covered at its top.
-  assert.match(synapse, /\.is-synapse \.jv-chatscroll\s*\{[^}]*margin:\s*var\(--syn-band[^}]*mask-image:\s*linear-gradient\(to bottom, black calc\(/);
+  // The conversation starts under the orb's band; its top only feathers as far as the scroll has carried content past it.
+  assert.match(synapse, /\.is-synapse \.jv-chatscroll\s*\{[^}]*margin:\s*var\(--syn-band[^}]*black var\(--syn-feather\)[^}]*animation-timeline:\s*scroll\(self\)/);
 });
 
 test("Chat wiring enforces Voice safety, zero duplicate hosts/insights, and Decision API contract", () => {

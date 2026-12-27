@@ -5,7 +5,7 @@ import { SentAttachment } from "./SentAttachment";
 import { ReplyHeading, ReplyContent } from "./ReplyContent";
 import { MarkdownText } from "../ui/MarkdownText";
 import { ChatReading, ChatResultSlot, type Reading } from "./ChatResultSlot";
-import { openedUnverified, placeActivity, savedCalls, type ActivityMessage } from "./tool-activity";
+import { placeActivity, savedCalls, type ActivityMessage } from "./tool-activity";
 import { lazy, Suspense, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type UIEvent, useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
@@ -459,15 +459,6 @@ export function ChatView({
   const exchangeStarts=useMemo(()=>new Set(exchanges.map(group=>group.id)),[exchanges]);
   const all:Row[]=threadMessages, last=all.at(-1);
   const streaming=last?.id==="streaming";
-  function followUp(prompt: string) {
-    if (state.voice && !full) return "End Voice to add a typed follow-up.";
-    if (state.input === "dictation") return "Finish dictation before adding a follow-up.";
-    const text = state.draft.endsWith(prompt) ? state.draft : state.draft.trim() ? state.draft + "\n\n" + prompt : prompt;
-    if (text.length > (chat.live ? 20000 : 4000)) return "Shorten the draft to make room for this follow-up.";
-    dispatch({type:"draft", text});
-    composer.current?.focus({preventScroll:true});
-    return "";
-  }
   // Selection-to-quote: selecting text in a message offers a lightweight quote pill for the composer.
   useEffect(()=>{
     if(!synapse||browserOpen){setQuoteSelection(null);return;}
@@ -678,7 +669,6 @@ export function ChatView({
           const day=dayOf(message.at), label=day&&(!before||dayOf(before.at)!==day)?day:"";
           const live=message.id==="streaming";
           const exchangeClass=!message.historical&&!existing.has(message.id)&&!reduced?" is-arriving":"";
-          const interactiveGroup=placement.groups.get(message.id);
           const insights=resolveRowInsights(chat.insights,placement,message.id,turnBusy);
           const userInsights=user?insights:null;
           const replyInsights=user?null:insights;
@@ -719,9 +709,8 @@ export function ChatView({
               <ReplyHeading status={live?"Replying":undefined} time={clock(message.at)} copy={live?undefined:message.text}/>
               {replyInsights&&timeline(replyInsights,Boolean(message.text?.trim()))}
               {!!message.attachments?.length&&<div className="sent-files">{message.attachments.map(f=><SentAttachment file={f} key={f.id}/>)}</div>}
-              {!live&&repeatsCardTitle(message)?blocks:full&&!live?<ReplyContent source={message.text} latest={message===last&&!turnBusy} openTable={openResult} append={followUp}
-                lead moments={synapse} browser={readTogether}
-                failed={!!interactiveGroup?.calls.some(c=>c.outcome==="error"&&!openedUnverified(c))}>{blocks}</ReplyContent>
+              {!live&&repeatsCardTitle(message)?blocks:full&&!live?<ReplyContent source={message.text} openTable={openResult}
+                lead moments={synapse} browser={readTogether}>{blocks}</ReplyContent>
                 :<><MarkdownText source={message.text}/>{blocks}</>}
               {message.reminderItemId&&<div className="jv-msgmeta"><button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={()=>openReminder(message.reminderItemId!)}>View reminder</button></div>}
             </div>}

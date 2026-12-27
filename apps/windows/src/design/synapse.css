@@ -131,22 +131,45 @@ html[data-transparency="solid"] .jv.jv-chat.is-synapse {
   padding: 0 16px;
 }
 
-/* Conversation: it starts under the orb's band, so no answer is ever behind the orb or faded away ---------- */
+/* Conversation: it starts under the orb's band, so no answer is ever behind the orb ------------------------- */
+@property --syn-feather {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes jv-syn-feather {
+  to { --syn-feather: 24px; }
+}
+
 .jv.jv-chat.is-synapse .jv-chatscroll {
-  /* What the composer covers at the foot; only there do lines fade out. */
+  /* What the composer covers at the foot; lines fade out there. */
   --syn-foot: calc(var(--jv-dock-h, 64px) + 16px);
   position: relative;
   z-index: 2;
   margin: var(--syn-band, 88px) var(--syn-rw, 0px) 0 var(--syn-lw, 0px);
-  padding: 4px 16px 150px;
+  padding: 16px 16px 150px;
   /* Chat holds its own position, following or reading back. Browser anchoring would move a follower as late text lands, which reads as scrolling away. */
   overflow-anchor: none;
   /* The scrollbar keeps its room on both sides and only its colour changes, so reading back never re-wraps the thread. */
   scrollbar-width: thin;
   scrollbar-gutter: stable both-edges;
   scrollbar-color: transparent transparent;
-  -webkit-mask-image: linear-gradient(to bottom, black calc(100% - var(--syn-foot) - 12px), transparent calc(100% - var(--syn-foot) + 24px));
-  mask-image: linear-gradient(to bottom, black calc(100% - var(--syn-foot) - 12px), transparent calc(100% - var(--syn-foot) + 24px));
+  /* A short feather at the top, only while content continues above: it grows with the scroll once the top padding has
+     passed, so a resting start stays crisp. At 24px it ends where a jump to an exchange lands. */
+  -webkit-mask-image: linear-gradient(to bottom, transparent, rgb(0 0 0 / 0.3) calc(var(--syn-feather) * 0.4), rgb(0 0 0 / 0.75) calc(var(--syn-feather) * 0.7), black var(--syn-feather), black calc(100% - var(--syn-foot) - 12px), transparent calc(100% - var(--syn-foot) + 24px));
+  mask-image: linear-gradient(to bottom, transparent, rgb(0 0 0 / 0.3) calc(var(--syn-feather) * 0.4), rgb(0 0 0 / 0.75) calc(var(--syn-feather) * 0.7), black var(--syn-feather), black calc(100% - var(--syn-foot) - 12px), transparent calc(100% - var(--syn-foot) + 24px));
+  animation: jv-syn-feather linear both;
+  animation-timeline: scroll(self);
+  animation-range: 16px 40px;
+  /* It follows the scroll position, not time, so the reduced-motion duration override must not reach it. */
+  animation-duration: auto !important;
+}
+
+@media (forced-colors: active), (prefers-contrast: more) {
+  .jv.jv-chat.is-synapse .jv-chatscroll {
+    animation-name: none;
+  }
 }
 
 .jv.jv-chat.is-synapse[data-reading="true"] .jv-chatscroll {
