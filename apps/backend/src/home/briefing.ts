@@ -178,7 +178,9 @@ function material(state: NonNullable<PiSituationView['state']>, id: string, hash
   return digest([id, hash, facts, followUps]);
 }
 
-const windowKey = (at: Date) => {
+/** Home's planned windows open at 06:00, 11:00 and 15:00; the night before 06:00 has none. */
+export const homeWindowStarts = ['06:00', '11:00', '15:00'] as const;
+export const homeWindow = (at: Date) => {
   const hour = Number(localTimeLabel(at).slice(0, 2));
   return dayKey(at) + (hour < 6 ? 'night' : hour < 11 ? 'morning' : hour < 15 ? 'midday' : 'late');
 };
@@ -186,7 +188,11 @@ const windowKey = (at: Date) => {
 export type BriefingTrigger = 'manual' | 'never' | 'scheduled' | 'material';
 export type BriefingPlan =
   | { kind: 'skip'; reason: 'unavailable' | 'paused' | 'idle' | 'waiting_for_sources' }
-  | { kind: 'empty' | 'run'; trigger: BriefingTrigger; basis: string; requestedAt: number; assessment: BriefingAssessment };
+  | {
+    kind: 'empty' | 'run'; trigger: BriefingTrigger; basis: string; requestedAt: number; assessment: BriefingAssessment;
+    /** The first refresh a planned window asks for; other automatic refreshes follow the day's pace. */
+    planned: boolean;
+  };
 export type BriefingInspection = {
   assessment: 'never' | 'ready' | 'empty' | 'expired' | 'dismissed';
   blocked?: 'paused' | 'unavailable';
@@ -449,9 +455,11 @@ export function createHomeBriefing(options: Options) {
     const { state } = snap;
     const at = now();
     const previous = state.generatedAt && new Date(state.generatedAt);
-    const due = localTimeLabel(at) >= '06:00' && (!previous || windowKey(previous) !== windowKey(at));
+    const due = localTimeLabel(at) >= '06:00' && (!previous || homeWindow(previous) !== homeWindow(at));
     const requested = state.pending && at.getTime() - state.requestedAt < maxAge;
-    if (!requested && !due && (!changed || (previous && at.getTime() - previous.getTime() < 15 * minute))) return;
+    // Evidence Home has not assessed invites this wake, even when a routine refresh has just used the window.
+    const unseen = state.basis !== undefined && state.basis !== basisOf(view, snap.settings, at.getTime());
+    if (!requested && !due && !unseen && (!changed || (previous && at.getTime() - previous.getTime() < 15 * minute))) return;
     const instruction = await options.instruction();
     signal.throwIfAborted();
     const { past, current } = priorOf(state, snap.entries, snap.settings);
@@ -573,12 +581,13 @@ export function createHomeBriefing(options: Options) {
     const basis = basisOf(view, settings, atMs);
     const previous = state.generatedAt ? new Date(state.generatedAt) : undefined;
     const manual = state.pending && atMs - state.requestedAt < maxAge;
-    const due = localTimeLabel(at) >= '06:00' && (!previous || windowKey(previous) !== windowKey(at));
+    const due = localTimeLabel(at) >= '06:00' && (!previous || homeWindow(previous) !== homeWindow(at));
     const changed = state.basis !== basis;
     const latestExpiry = Math.max(0, ...snap.entries.map(e => Date.parse(e.item.expiresAt)));
+    const windowDue = due && (changed || (!snap.entries.length && state.entries.length > 0));
     const trigger: BriefingTrigger | undefined = manual ? 'manual'
       : !previous ? 'never'
-      : due && (changed || (!snap.entries.length && state.entries.length)) ? 'scheduled'
+      : windowDue ? 'scheduled'
       // Everything published has expired or gone stale: renew it within the hour rather than at the next morning window.
       : !snap.entries.length && state.entries.length && atMs - previous.getTime() >= 60 * minute ? 'scheduled'
       // Assess once, before the last valid item lapses. An accepted assessment moves generatedAt past the window, so this cannot repeat.
@@ -592,13 +601,14 @@ export function createHomeBriefing(options: Options) {
     // Health goes last, so the size bound drops it before anything else about the day.
     const candidates = [...offered, ...health.map(healthCandidate)];
     const requestedAt = manual ? state.requestedAt : 0;
+    const planned = !previous ? due : windowDue;
     // A fresh source whose text has not arrived yet is not a quiet one. Waiting costs a minute; a false "nothing" costs a morning.
     if (!offered.length && (!view.freshSources.length || pending)) return { kind: 'skip', reason: 'waiting_for_sources' };
     if (!candidates.length) {
       // Sources are fresh but offer nothing worth saying: publish that fact without a model call.
       const assessment = build(snap, view, '', '');
       assessment.stage({ items: [] });
-      return { kind: 'empty', trigger, basis, requestedAt, assessment };
+      return { kind: 'empty', trigger, planned, basis, requestedAt, assessment };
     }
     const instruction = instructionData(await options.instruction());
     signal.throwIfAborted();
@@ -627,7 +637,7 @@ export function createHomeBriefing(options: Options) {
       prompt = compose([label], false);
     }
     const assessment = build(snap, view, '', prompt);
-    return { kind: 'run', trigger, basis, requestedAt, assessment };
+    return { kind: 'run', trigger, planned, basis, requestedAt, assessment };
   }
   /** Read-only state for the status endpoint. Never calls a model. */
   async function inspect(signal: AbortSignal): Promise<BriefingInspection> {

@@ -529,6 +529,52 @@ it('releases the hold on an outright provider rejection but keeps it for an unkn
   expect(await f.proactive.spend.monthTotal('2026-12')).toBeCloseTo(0.07, 4);
 });
 
+it('invites an admitted PI wake to surface new evidence right after an empty routine refresh, in both orders without rework', async () => {
+  const f = await fixture('2026-12-19T10:00:00Z');
+  await f.observe('');
+  const generator = f.generator();
+  expect(await generator.tick()).toEqual({ result: 'empty', trigger: 'never' });
+  const wake = async () => f.briefing.prepare(await f.situation.read(signal), true, signal);
+  f.advance(minute);
+  expect(await wake()).toBeUndefined();
+
+  await f.observe();
+  const assessment = (await wake())!;
+  const [ref] = (await f.situation.read(signal)).state!.refs;
+  expect(assessment.stage({ items: [{ ...f.item, refIds: [ref!.id] }] })).toBe(true);
+  expect(await assessment.publish(signal)).toBe('published');
+  expect((await f.briefing.read(signal)).items).toHaveLength(1);
+  f.advance(20 * minute);
+  expect(await generator.tick()).toEqual({ result: 'skipped', reason: 'idle' });
+  expect(f.model.complete).not.toHaveBeenCalled();
+});
+
+it('spends no automatic run on a changing night and keeps the day\'s windows and manual refresh', async () => {
+  const f = await fixture('2026-12-18T23:00:00Z'); // 00:00 Copenhagen
+  const generator = f.generator();
+  for (let k = 0; k < 11; k += 1) {
+    await f.observe(`Trail update ${k}.`);
+    expect((await generator.tick()).result).not.toBe('published');
+    f.advance(30 * minute);
+  }
+  expect(f.model.complete).not.toHaveBeenCalled();
+  f.set('2026-12-19T05:00:00Z'); // 06:00, one refresh for the whole night
+  expect(await generator.tick()).toMatchObject({ result: 'published' });
+  f.advance(31 * minute);
+  await f.observe('Trail update 12.');
+  expect(await generator.tick()).toEqual({ result: 'published', trigger: 'material' });
+  f.advance(20 * minute);
+  await f.observe('Trail update 13.');
+  expect(await generator.tick()).toEqual({ result: 'refused', reason: 'paced' });
+  expect(await generator.status(signal)).toMatchObject({ run: 'idle' });
+  expect((await f.briefing.refresh(signal)).outcome).toBe('queued');
+  await vi.waitFor(() => expect(f.model.complete).toHaveBeenCalledTimes(3));
+  await vi.waitFor(async () => expect((await generator.status(signal)).run).toBe('idle'));
+  f.set('2026-12-19T10:00:00Z'); // 11:00 opens the next window
+  await f.observe('Trail update 14.');
+  expect(await generator.tick()).toMatchObject({ result: 'published', trigger: 'scheduled' });
+});
+
 it('does not pay for a plan that another replica or PI made obsolete before the claim', async () => {
   const f = await fixture();
   const first = f.generator();
@@ -538,8 +584,8 @@ it('does not pay for a plan that another replica or PI made obsolete before the 
   expect(f.model.complete).toHaveBeenCalledTimes(1);
   const spent = await f.home();
 
-  // Replica B planned before A published, and only now reaches its claim.
-  const replicaB = createHomeGenerator({ briefing: { ...f.briefing, plan: async () => stale }, store: f.spendStore, model: f.model, now: () => new Date('2026-12-19T05:30:00Z') });
+  // Replica B planned before A published, and only now reaches its claim, in a later window.
+  const replicaB = createHomeGenerator({ briefing: { ...f.briefing, plan: async () => stale }, store: f.spendStore, model: f.model, now: () => new Date('2026-12-19T10:00:00Z') });
   const record = vi.spyOn(f.proactive.spend, 'record');
   expect(await replicaB.tick()).toEqual({ result: 'skipped_stale', trigger: 'never' });
   expect(f.model.complete).toHaveBeenCalledTimes(1);

@@ -125,6 +125,20 @@ export function closeBlock(
     ? 'awaiting_look' : undefined;
 }
 
+/** When an event that concerns the owner must have had PI's attention: the forced wake of a waiting one. */
+export function actByDeadline(
+  event: CloseCandidate,
+  policy: Pick<PlanPolicy, 'targetMinutes' | 'soonMinutes'>,
+): Date | undefined {
+  if (!concernsOwner(event)) return undefined;
+  let actBy = event.receivedAt.getTime() + Math.max(0, policy.targetMinutes - FORCED_WAKE_MARGIN_MINUTES) * MINUTE_MS;
+  const subjectAt = event.signals?.subjectAt?.getTime();
+  if (subjectAt !== undefined && subjectAt > event.receivedAt.getTime()) {
+    actBy = Math.min(actBy, subjectAt - policy.soonMinutes * MINUTE_MS);
+  }
+  return new Date(actBy);
+}
+
 /**
  * The first look. An event the model scored at or above `wakeScore` wakes PI now. One scored from the floor up to it waits and
  * goes along with the next full wake or scheduled look; if it concerns the owner, belongs to the owner class or its source
@@ -159,13 +173,9 @@ export function wakeDecision(
     }
     return { decision: 'wake' };
   }
-  if (!concernsOwner(event)) return { decision: 'wait' };
-  let forcedAt = event.receivedAt.getTime() + Math.max(0, policy.targetMinutes - FORCED_WAKE_MARGIN_MINUTES) * MINUTE_MS;
-  const subjectAt = event.signals?.subjectAt?.getTime();
-  if (subjectAt !== undefined && subjectAt > event.receivedAt.getTime()) {
-    forcedAt = Math.min(forcedAt, subjectAt - policy.soonMinutes * MINUTE_MS);
-  }
-  return { decision: forcedAt <= now.getTime() ? 'wake' : 'wait', forcedAt: new Date(forcedAt) };
+  const forcedAt = actByDeadline(event, policy);
+  if (!forcedAt) return { decision: 'wait' };
+  return { decision: forcedAt <= now ? 'wake' : 'wait', forcedAt };
 }
 
 function shouldClose(

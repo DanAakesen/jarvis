@@ -114,6 +114,39 @@ describe('combined PI background slots', () => {
     })).resolves.toMatchObject({ allowed: false, reason: 'spaced' });
   });
 
+  it('opens paced work over the Copenhagen day (here a 23-hour one) while urgent work only meets the cap', async () => {
+    let now = new Date('2026-03-28T23:30:00Z'); // 00:30 on 29 March
+    const queue = createMemoryEventQueueStore();
+    const proactive = createMemoryProactiveStore(owner);
+    await proactive.settings.patch({ backgroundTurnsPerDay: 30 });
+    // A new service per call: the count lives in the queue, so a restart changes nothing.
+    const reserve = (paced: boolean) => createPiBackgroundSlotService({ queue, proactive, now: () => now })
+      .reserve({ runId: randomUUID(), eventCount: 1, activationType: 'event', ...(paced ? { paced } : {}) });
+    await expect(reserve(true)).resolves.toMatchObject({ allowed: false, reason: 'paced' });
+    await expect(reserve(false)).resolves.toMatchObject({ allowed: true });
+    now = new Date('2026-03-29T05:00:00Z'); // 07:00: a tenth is open, three turns in all.
+    await expect(reserve(true)).resolves.toMatchObject({ allowed: true, status: { used: 2 } });
+    now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
+    const race = await Promise.all([reserve(true), reserve(true)]);
+    expect(race.filter(result => result.allowed)).toHaveLength(1);
+    expect(race.find(result => !result.allowed)).toMatchObject({ reason: 'paced' });
+    now = new Date('2026-03-29T21:59:00Z'); // 23:59: the whole cap is open again.
+    await expect(reserve(true)).resolves.toMatchObject({ allowed: true, status: { used: 4 } });
+  });
+
+  it('leaves a one-turn day to urgent work or a scheduled look until paced work opens in the afternoon', async () => {
+    let now = new Date('2026-11-19T07:00:00Z'); // 08:00
+    const proactive = createMemoryProactiveStore(owner);
+    await proactive.settings.patch({ backgroundTurnsPerDay: 1 });
+    const slots = createPiBackgroundSlotService({ queue: createMemoryEventQueueStore(), proactive, now: () => now });
+    const paced = () => slots.reserve({ runId: randomUUID(), eventCount: 1, activationType: 'event', paced: true });
+    await expect(paced()).resolves.toMatchObject({ allowed: false, reason: 'paced' });
+    now = new Date('2026-11-19T14:00:00Z'); // 15:00
+    await expect(paced()).resolves.toMatchObject({ allowed: true });
+    await expect(slots.reserve({ runId: randomUUID(), eventCount: 1, activationType: 'event' }))
+      .resolves.toMatchObject({ allowed: false, reason: 'daily_cap' });
+  });
+
   it('gives two simultaneous activations only one final owner slot', async () => {
     const now = new Date('2026-11-19T09:00:00.000Z');
     const queue = createMemoryEventQueueStore();
