@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {nativeBinding,matchesTask} from "../src/chat/native-results.mjs";
+import {nativeBinding,matchesTask,receiptItem} from "../src/chat/native-results.mjs";
 import {workspaceRequest} from "../electron/workspace-request.mjs";
 const block={type:"voice-window",id:"bac741fd-f705-416e-8798-ea6072739274",data:{view:{renderer:"timeline"}}};
 const base={version:1,blockId:block.id};
@@ -69,6 +69,16 @@ test("the live schedule command is accepted by the shared validator only server-
     assert.equal(isWorkspaceCommand(command({...data,viewId:"google-turn-2"},operation)),false);
   }
   assert.equal(isWorkspaceModelCommand(command({...data,viewId:"google-turn-1"})),false);
+});
+
+test("only one verified event with its one list item is shown as a receipt", () => {
+  const item = {title:"Conference",description:"2026-12-16 (all day)"};
+  const list = items => ({...block,type:"view",data:{view:{renderer:"list",data:{items}}}});
+  const event = {eventId:"e1",calendarId:"primary",readOnly:false};
+  const link = {...base,kind:"calendar",events:[event]};
+  assert.equal(receiptItem(link,list([item])),item);
+  for (const [binding,shown] of [[{...link,events:[event,{...event,eventId:"e2"}]},list([item,item])],[link,list([item,item])],
+    [{...link,kind:"calendar-schedule"},list([item])],[undefined,list([item])],[link,block]]) assert.equal(receiptItem(binding,shown),undefined);
 });
 
 test("server limits for block IDs, calendar identities and training dates", () => {

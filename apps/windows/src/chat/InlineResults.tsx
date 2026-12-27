@@ -1,8 +1,8 @@
-import { nativeBinding } from "./native-results.mjs";
+import { nativeBinding, receiptItem } from "./native-results.mjs";
 import { NativeResult } from "./NativeResult";
 import { CalendarResult, CalendarSchedule } from "./CalendarResult";
-import { useMemo, useState } from "react";
-import { isChatBlock, type ChatBlock, type GeneratedView } from "@jarvis/contracts";
+import { useMemo, useState, type ComponentProps } from "react";
+import { isChatBlock, type ChatBlock, type GeneratedView, type GeneratedViewListItem } from "@jarvis/contracts";
 import { ArrowsOutSimple, ArrowDown, ArrowUp, Cloud, CloudFog, CloudLightning, CloudRain, CloudSnow, CloudSun, Drop, Sun, Wind } from "@phosphor-icons/react";
 import { Button, IconButton } from "../design/Buttons";
 import { GeneratedResult, HostedAsset } from "./GeneratedResult";
@@ -65,6 +65,22 @@ function Source({block,reasonShown}:{block:ChatBlock;reasonShown?:boolean}){
   </details>;
 }
 
+/**
+ * One confirmed calendar event and its exact Open event action; the reply already says what happened, so the list's heading
+ * comes back only for a partial result, which carries the counts and the reason.
+ */
+function EventReceipt({block,item,binding}:{block:ChatBlock;item:GeneratedViewListItem;binding:ComponentProps<typeof NativeResult>["binding"]}){
+  const status="view" in block.data?block.data.view.source.status:"complete";
+  const partial=block.source.status==="partial"||status!=="complete";
+  return <article className="inline-result event-receipt" aria-label={item.title}>
+    {partial&&<p role="status">{block.title} {block.source.reason}</p>}
+    <strong>{item.title}</strong>
+    {item.description&&<p>{item.description}</p>}
+    <NativeResult binding={binding}/>
+    <Source block={block} reasonShown={partial}/>
+  </article>;
+}
+
 export type ShownResults=ReadonlyMap<string,{artifactId?:string;version?:number}>;
 export type DeliveredResults=ReadonlyMap<string,{artifactId:string;version:number}>;
 export default function InlineResults({blocks,nativeResults,visible,delivered,...actions}:{blocks:unknown[];nativeResults?:unknown[];/** The live result panels on screen right now, by window id. An archived schedule that links to one of them is suppressed. */visible?:ShownResults;/** The live documents loaded and visible right now, by delivery id. An archived Voice document is suppressed only when its block id, artifact and revision all match one exactly. */delivered?:DeliveredResults}&Actions){
@@ -87,11 +103,13 @@ export default function InlineResults({blocks,nativeResults,visible,delivered,..
       return <section key={block.id} data-html-suppressed={block.id}>
         <p className="cal-note" role="status">{block.title} is open in the panel.</p><Source block={block}/>
       </section>;
+    const item=receiptItem(binding,block);
     // An older verified calendar answer only names its events, so it waits behind one disclosure instead of reading them all by itself.
     return <section key={block.id}>{binding?.kind==="calendar-schedule"
       ?<CalendarSchedule title={block.title} memory={"block:"+block.id} reason={block.source.reason}
         data={{...(binding.viewId!==undefined?{viewId:binding.viewId}:{}),timeZone:binding.timeZone,range:binding.range,complete:binding.complete,events:binding.events}}
         fallback={<Result block={block} actions={actions}/>} footer={<Source block={block} reasonShown={!binding.complete}/>}/>
+      :item?<EventReceipt block={block} item={item} binding={binding}/>
       :binding?.kind==="calendar"
       ?<CalendarResult title={block.title} events={binding.events} fallback={<><Result block={block} actions={actions}/><NativeResult binding={binding}/></>} footer={<Source block={block}/>}/>
       :<><Result block={block} actions={actions}/><NativeResult binding={binding}/></>}</section>;

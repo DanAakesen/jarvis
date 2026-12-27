@@ -35,6 +35,9 @@
 .result-controls :is(button,select) {cursor:pointer;}
 .result-controls button:is(:hover,[aria-pressed=true]) {background:var(--fill-selected);color:var(--accent);}
 .result-controls ol {max-height:210px;overflow:auto;}
+.event-receipt>strong {display:block;font-size:14px;font-weight:600;}
+.event-receipt>p {margin:2px 0 0;font-size:13px;color:var(--ink-muted);}
+.event-receipt>p[role="status"] {margin:0 0 8px;color:var(--ink);}
 .result-agenda {list-style:none;padding:0;margin:6px 0;}
 .result-agenda li {display:grid;grid-template-columns:minmax(5em,26%) 1fr;gap:14px;align-items:baseline;padding:10px 0;}
 .result-agenda li+li {border-top:1px solid var(--line);}

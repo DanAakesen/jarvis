@@ -36,6 +36,12 @@ export function nativeBinding(entries,blocks,block){
       if(shape("source period")&&(v.source==="usage"||v.source==="azure")&&(azurePeriods.includes(v.period)||v.source==="usage"&&["today","all"].includes(v.period)))return v;
   }
 }
+/** One verified event with its one list item is a receipt: shown with its exact action instead of a list to expand. */
+export function receiptItem(binding,block){
+  const view=block.data?.view;
+  return binding?.kind==="calendar"&&binding.events.length===1&&view?.renderer==="list"&&view.data.items.length===1
+    ?view.data.items[0]:undefined;
+}
 export function matchesTask(link,items){
   if(!Array.isArray(items))return false;
   const matches=items.filter(t=>t?.id===link.taskId);
