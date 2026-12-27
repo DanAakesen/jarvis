@@ -1064,7 +1064,7 @@ struct JarvisChatScreen: View {
         .accessibilityIdentifier("chat.dock")
     }
 
-    /// The Home chip shows at once, so no question typed here goes without it unseen. Words from Home wait for the saved
+    /// The Home line shows at once, so no question typed here goes without it unseen. Words from Home wait for the saved
     /// draft, so they never overwrite it. Other plus actions run at once, and typed words wait for the conversation.
     private var isHandoffDue: Bool {
         guard let pending = handoff else { return false }
@@ -1080,34 +1080,47 @@ struct JarvisChatScreen: View {
     @ViewBuilder
     private var composerAttachments: some View {
         if let followUp = model.homeFollowUp {
-            homeFollowUpChip(followUp).jarvisTypeBoundary()
+            homeFollowUpLine(followUp).jarvisTypeBoundary()
         }
         attachmentStrip(model.pendingAttachments, identifierPrefix: "chat.pendingPhoto", removable: true)
     }
 
-    private func homeFollowUpChip(_ followUp: ChatHomeFollowUp) -> some View {
-        JarvisThemeHStack(spacing: .small) {
-            JarvisIcon(systemName: "bubble.left")
-                .accessibilityHidden(true)
-            Text(followUp.headline)
-                .lineLimit(1)
-                .accessibilityLabel("\(copy(.homeFollowUp)): \(followUp.headline)")
-            if followUp.awaitsDraft {
-                JarvisLabelledButton(
-                    title: copy(.keptRequestAddToMessage), identifier: "chat.homeFollowUp.add", isCompact: true,
-                    accessibilityTitle: "Add the Home message to this draft"
-                ) { model.attachHomeFollowUp() }
+    /// One quiet line at the top of the composer naming the Home message the next question continues, starting where the
+    /// typed text starts. With the field right below, the line's spare height folds into the field's own top inset.
+    private func homeFollowUpLine(_ followUp: ChatHomeFollowUp) -> some View {
+        let stacked = dynamicTypeSize.isAccessibilitySize
+        let layout = stacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+            : AnyLayout(HStackLayout(spacing: theme.spacing.xSmall))
+        let meetsField = model.pendingAttachments.isEmpty && (composerFocused || dictation.isListening)
+        return HStack(spacing: 0) {
+            layout {
+                HStack(spacing: theme.spacing.xSmall) {
+                    JarvisIcon(systemName: "bubble.left")
+                        .accessibilityHidden(true)
+                    Text(followUp.headline)
+                        .lineLimit(stacked ? 2 : 1)
+                        .accessibilityLabel("\(copy(.homeFollowUp)): \(followUp.headline)")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if followUp.awaitsDraft {
+                    JarvisLabelledButton(
+                        title: copy(.keptRequestAddToMessage), systemImage: "plus",
+                        identifier: "chat.homeFollowUp.add", isCompact: true,
+                        accessibilityTitle: "Add the Home message to this draft", role: .ghost
+                    ) { model.attachHomeFollowUp() }
+                    .fixedSize(horizontal: !stacked, vertical: false)
+                }
             }
-            JarvisIconButton(
-                title: copy(.homeFollowUpRemove), systemImage: "xmark.circle.fill",
-                identifier: "chat.homeFollowUp.remove"
+            JarvisComposerIconButton(
+                title: copy(.homeFollowUpRemove), systemImage: "xmark", identifier: "chat.homeFollowUp.remove",
+                iconSize: CGFloat(JarvisDesignTokens.Size.iconSmall)
             ) { model.removeHomeFollowUp() }
         }
-        .font(JarvisFont.font(.caption))
-        .jarvisPadding(.small)
-        .jarvisGlassSurface()
-        .padding(.horizontal, JarvisChatScreenMetrics.chatComposerTextInset)
-        .padding(.top, JarvisChatScreenMetrics.chatComposerSpacing / 2)
+        .jarvisType(.caption)
+        .foregroundStyle(design.palette.inkMuted)
+        .padding(.leading, JarvisChatScreenMetrics.chatComposerTextInset)
+        .padding(.bottom, meetsField ? -JarvisChatScreenMetrics.chatComposerTextInset : 0)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.homeFollowUp")
     }
