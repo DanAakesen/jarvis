@@ -237,7 +237,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `watch_look` | pi | background wake | action | ok | "Record one look at a watch in a background wake: result is what I fou…" (derived, #1) | ok | 274 |  |
 | `watch_stop` | pi | chat and voice | action | ok | "stop watching the flight price" (en, #1) | ok (2 calls) | 51 |  |
 | `watch_update` | pi | chat and voice | action | ok | "check the price less often" (en, #1) | ok (2 calls) | 109 |  |
-| `weather` | workspace | chat and voice | action | ok | "what is the weather in Aarhus tomorrow" (en, #1) | ok (4 calls) | 61 |  |
+| `weather` | workspace | chat and voice | action | ok | "what is the weather in Aarhus tomorrow" (en, #1) | ok (4 calls) | 84 |  |
 | `workspace_command` | core | chat and voice | unclassified | ok | "open the workspace" (en, #3) | ok (27 calls) | 12642 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
 | `workspaces_manage` | workspace | chat and voice | action | ok | "pin that report" (en, #2) | ok (4 calls) | 105 |  |
 | `workspaces_open` | workspace | chat and voice | unclassified | ok | "open the workspace" (en, #2) | ok (4 calls) | 77 |  |

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
-import { isHtmlArtifact, isWorkspaceCommand, type GeneratedView, type WorkspaceCommand } from '@jarvis/contracts';
+import { isHtmlArtifact, isWorkspaceCommand, type ChatBlockInput, type GeneratedView, type WorkspaceCommand } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
 import type { WorkspaceHtmlArtifactStore, WorkspaceHtmlSource } from '../database/workspace-html-artifact-store.js';
 import type { WorkspaceItemsStore } from '../database/workspace-items-store.js';
@@ -9,7 +9,8 @@ import { validateHtmlApp } from './html-artifact-validation.js';
 import { readSettings } from './settings.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { workspaceResultDelivery } from './jobs.js';
-import { chatReplySession, deliverChatWindow, isCarPlayVisualTurn } from './chat-blocks.js';
+import { chatReplySession, deliverChatWindow, finalizeChatBlock, isCarPlayVisualTurn } from './chat-blocks.js';
+import { markTurnVisual, nativeResultTurn, visualAnswerRule, wantsVisualPresentation } from './native-results.js';
 import { offlineWeatherPlace } from './weather-places.js';
 
 const requestTimeoutMs = 8_000;
@@ -62,6 +63,8 @@ const inputSchema = {
     days: { type: 'integer', minimum: 1, maximum: maxForecastDays },
     hourly: { type: 'boolean' },
     report: { type: 'boolean' },
+    present: { type: 'string', enum: ['visual'] },
+    language: { type: 'string', enum: ['en', 'da'] },
   },
   additionalProperties: false,
 } as const;
@@ -193,10 +196,16 @@ function validatePlace(value: unknown): WeatherPlace | null {
   };
 }
 
-function validInput(value: unknown): value is { location?: string; days?: number; hourly?: boolean; report?: boolean } {
-  if (!isObject(value) || Object.keys(value).some((key) => !['location', 'days', 'hourly', 'report'].includes(key))) return false;
+type WeatherInput = {
+  location?: string; days?: number; hourly?: boolean; report?: boolean; present?: 'visual'; language?: 'en' | 'da';
+};
+
+function validInput(value: unknown): value is WeatherInput {
+  if (!isObject(value) || Object.keys(value).some((key) => !Object.hasOwn(inputSchema.properties, key))) return false;
   if ((value.hourly !== undefined && typeof value.hourly !== 'boolean') ||
-      (value.report !== undefined && typeof value.report !== 'boolean')) return false;
+      (value.report !== undefined && typeof value.report !== 'boolean') ||
+      (value.present !== undefined && (value.present !== 'visual' || value.report !== false)) ||
+      (value.language !== undefined && value.language !== 'en' && value.language !== 'da')) return false;
   return (value.location === undefined ||
       (typeof value.location === 'string' && value.location.trim().length > 0 && value.location.length <= 100 &&
         ![...value.location].some((character) => character.charCodeAt(0) < 0x20))) &&
@@ -217,6 +226,63 @@ function forecastUrl(place: WeatherPlace, days: number, hourly = false): URL {
 }
 
 type WeatherReport = NonNullable<ReturnType<typeof forecastFrom>>;
+
+const chartWords = {
+  en: { locale: 'en-GB', title: 'Weather in', day: 'Day', hour: 'Hour', temperature: 'Temperature', high: 'High', low: 'Low',
+    rain: 'Chance of rain', missing: 'Open-Meteo has no value for some hours.' },
+  da: { locale: 'da-DK', title: 'Vejret i', day: 'Dag', hour: 'Time', temperature: 'Temperatur', high: 'Højeste', low: 'Laveste',
+    rain: 'Chance for regn', missing: 'Open-Meteo mangler værdier for nogle timer.' },
+} as const;
+
+/** Native Chat charts of the fetched values: the hourly curves when hours were asked for, otherwise daily high and low. */
+function forecastChart(report: WeatherReport, issuedAt: string, language: 'en' | 'da'): ChatBlockInput {
+  const words = chartWords[language];
+  const weekday = new Intl.DateTimeFormat(words.locale, { weekday: 'short', timeZone: 'UTC' });
+  const day = (date: string) => `${weekday.format(new Date(`${date}T00:00:00Z`))} ${Number(date.slice(8))}`;
+  const number = new Intl.NumberFormat(words.locale);
+  const { forecast: daily, hourly } = report;
+  const x = hourly
+    ? hourly.times.map(time => (daily.length > 1 ? `${day(time.slice(0, 10))} ` : '') + time.slice(11))
+    : daily.map(item => day(item.date));
+  const line = (name: string, values: readonly (number | null)[]) =>
+    ({ name, points: values.map((y, index) => ({ x: x[index]!, y })) });
+  const temperature = hourly
+    ? [line(words.temperature, hourly.temperatureC)]
+    : [line(words.high, daily.map(item => item.temperatureMaxC)), line(words.low, daily.map(item => item.temperatureMinC))];
+  const rain = [line(words.rain, hourly?.precipitationProbabilityPercent ?? daily.map(item => item.precipitationProbabilityPercent))];
+  const missing = [...temperature, ...rain].some(series => series.points.some(point => point.y === null));
+  return {
+    version: 1,
+    type: 'chart',
+    title: `${words.title} ${report.location.name}`,
+    source: { label: 'Open-Meteo', url: 'https://open-meteo.com/', issuedAt,
+      ...(missing ? { status: 'partial', reason: words.missing } : {}) },
+    summary: `${report.location.name}: ${daily.map(item => `${day(item.date)} ${number.format(item.temperatureMaxC)}/` +
+      `${number.format(item.temperatureMinC)} °C, ${item.precipitationProbabilityPercent} %`).join('; ')}`.slice(0, 1_000),
+    data: { xLabel: hourly ? words.hour : words.day, panels: [
+      { title: words.temperature, unit: '°C', kind: 'line', series: temperature },
+      { title: words.rain, unit: '%', kind: 'bar', series: rain },
+    ] },
+  };
+}
+
+/**
+ * The `present: "visual"` path, like the calendar's: the charts join this typed reply. Only a verified owner turn gets one,
+ * so a wake or a smoke read changes nothing, and reading the same forecast again adds nothing.
+ */
+async function attachForecastChart(request: FastifyRequest, chart: ChatBlockInput): Promise<string> {
+  const turn = nativeResultTurn.getStore();
+  const sessionId = turn ? await chatReplySession(request) : null;
+  if (!turn || !sessionId) return 'Forecast returned. Nothing was shown; show these values with workspace_command.';
+  const block = finalizeChatBlock(chart);
+  const { chatBlocks } = request.server;
+  if (!chatBlocks.holds(sessionId, block, turn.turnId) && !chatBlocks.add(sessionId, block, Date.now(), turn.turnId)) {
+    return 'Forecast returned. This reply is full, so no chart was added.';
+  }
+  if (block.source.status === 'partial') return 'A chart of this forecast is attached below your reply. It is marked partial.';
+  markTurnVisual();
+  return `A chart of this forecast is attached below your reply. ${visualAnswerRule}`;
+}
 
 function hourlyFrom(value: unknown, days: number) {
   if (!isObject(value) || !Array.isArray(value.time) || !Array.isArray(value.temperature_2m) ||
@@ -538,7 +604,7 @@ export function createWeatherModule(
 
   const weatherTool: JarvisTool = {
     name: 'weather',
-    description: 'Get current weather and a short forecast from Open-Meteo. Uses the saved home location unless a named place is provided. By default it opens a report in the workspace. Set report to false to get the values only, with nothing opened (the right choice in typed chat, where show_in_chat presents them). Set hourly to true to also get temperature (°C) and rain probability (%) for every hour of the forecast days, with null for a missing hour. Times are local to the place; days count from today.',
+    description: 'Get current weather and a short forecast from Open-Meteo. Uses the saved home location unless a named place is provided. By default it opens a report in the workspace. Set report to false, without present, to get the values only, with nothing opened or shown: answer in words or present them separately. To show a forecast in typed chat, set report false and present "visual" together (present is refused without report false): this call itself attaches native charts of the forecast days to your reply (daily high/low °C and chance of rain %, or the hourly curves with hourly true), labelled in language "en" or "da", so do not add show_in_chat for the same forecast. The charts are the forecast, not the current conditions. In Voice show the values with workspace_command. Set hourly to true to also get temperature (°C) and rain probability (%) for every hour of the forecast days, with null for a missing hour. Times are local to the place; days count from today.',
     inputSchema,
     execution: { defaultEffect: 'action', operation: { field: 'report', effects: { false: 'read', '*': 'action' } } },
     wakeRefusal: (input) => (input !== null && typeof input === 'object' && !Array.isArray(input) && (input as Record<string, unknown>).report === false
@@ -546,7 +612,7 @@ export function createWeatherModule(
       : 'Background wakes cannot open a weather report in the workspace. Use report: false or read the stored forecast via situation_read instead. Nothing was opened.'),
     sensitive: true,
     async execute(input: unknown, request: FastifyRequest, signal: AbortSignal) {
-      if (!validInput(input)) throw new ToolRefusal('Provide a place name, a forecast length from 1 to 7 days, and optional hourly and report flags.');
+      if (!validInput(input)) throw new ToolRefusal('Provide a place name, a forecast length from 1 to 7 days, and optional hourly and report flags; present "visual" needs report false.');
       signal.throwIfAborted();
       const days = input.days ?? 3;
       const location = input.location?.trim();
@@ -557,7 +623,11 @@ export function createWeatherModule(
         const value = await requestJson('forecast', forecastUrl(place, days, input.hourly === true), budget, forecastResponseLimit, request);
         const data = forecastFrom(value, place, days, input.hourly === true);
         if (!data) throw new ToolFailure('Open-Meteo returned an invalid weather forecast.');
-        return { ...data, issuedAt: new Date().toISOString(), confirmation: 'Forecast returned. No workspace report was opened.' };
+        const issuedAt = new Date().toISOString();
+        const confirmation = wantsVisualPresentation(input)
+          ? await attachForecastChart(request, forecastChart(data, issuedAt, input.language ?? 'en'))
+          : 'Forecast returned. No workspace report was opened.';
+        return { ...data, issuedAt, confirmation };
       }
       const sessionId = await chatReplySession(request);
       const ownerId = request.server.ownerObjectId;
