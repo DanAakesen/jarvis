@@ -235,7 +235,6 @@ final class JarvisTodayModel: ObservableObject {
         guard let outbox = trainingOutbox else { return .unavailable }
         switch await outbox.submit(payload) {
         case .saved:
-            await loadWorkouts()
             return .saved
         case .notSent(let rejected):
             return .notSent(rejected: rejected)

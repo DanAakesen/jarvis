@@ -159,6 +159,7 @@ struct JarvisHealthArea: View {
     @State private var refreshVersion = 0
     @State private var loadedVersion = 0
     @State private var pendingRefresh = false
+    @State private var returningFromBackground = false
     @State private var pendingMeal: JarvisManualMeal?
     @State private var mealSheetPresented = false
     /// A quick action from Home (#2523) waiting for this page; cleared once acted on or when the page is left.
@@ -167,6 +168,7 @@ struct JarvisHealthArea: View {
     @State private var mealReceipt: Double?
     @State private var todayMeals: [JarvisMealLogPage.Meal] = []
     @State private var mealsLoading = true
+    @State private var mealRead = UUID()
     @State private var mealsFailed = false
     /// A tab another page asked for; cleared once this page shows it.
     @Binding private var requestedTab: JarvisHealthTab?
@@ -317,7 +319,9 @@ struct JarvisHealthArea: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active, observeRefreshEvents {
+            if phase == .background { returningFromBackground = true }
+            if phase == .active, observeRefreshEvents, returningFromBackground {
+                returningFromBackground = false
                 now = Date()
                 refreshVersion += 1
             }
@@ -333,33 +337,30 @@ struct JarvisHealthArea: View {
                 if previous != JarvisHealthPeriod.make(.today, now: now).startDate { refreshVersion += 1 }
             }
         }
-        .sheet(item: $editedLift, onDismiss: { refreshVersion += 1 }) { lift in
+        .sheet(item: $editedLift) { lift in
             JarvisLiftEditorSheet(lift: lift, language: language) { edit in
                 try await saveLift(lift, edit: edit)
             }
         }
-        .sheet(item: $editedWorkout, onDismiss: { refreshVersion += 1 }) { workout in
+        .sheet(item: $editedWorkout) { workout in
             JarvisWorkoutEditorSheet(workout: workout) { edit in
                 try await saveWorkout(workout, edit: edit)
             }
         }
-        .sheet(isPresented: $newLiftPresented, onDismiss: { refreshVersion += 1 }) {
+        .sheet(isPresented: $newLiftPresented) {
             if let gymModel {
-                JarvisTodayGymSheet(model: gymModel, language: language, kind: .lift)
+                JarvisTodayGymSheet(model: gymModel, language: language, kind: .lift, onSubmitted: trainingSubmitted)
             }
         }
-        .sheet(isPresented: $newWorkoutPresented, onDismiss: { refreshVersion += 1 }) {
+        .sheet(isPresented: $newWorkoutPresented) {
             if let gymModel {
-                JarvisTodayGymSheet(model: gymModel, language: language, kind: .workout)
+                JarvisTodayGymSheet(model: gymModel, language: language, kind: .workout, onSubmitted: trainingSubmitted)
             }
         }
         .sheet(isPresented: $mealSheetPresented) {
             if let client {
                 JarvisManualMealSheet(client: client, pending: $pendingMeal) { meal in
-                    mealReceipt = meal.energyKcal
-                    await JarvisAppCache.invalidateAll(.health)
-                    await loadDashboard(force: true)
-                    await loadTodayMeals()
+                    await mealSaved(meal)
                 }.jarvisSheetChrome(detents: [.medium, .large])
             }
         }
@@ -367,8 +368,8 @@ struct JarvisHealthArea: View {
             mealReceipt = nil
             await loadTodayMeals()
         }
-        .task {
-            guard observeRefreshEvents, let client else { return }
+        .task(id: scenePhase == .background) {
+            guard scenePhase != .background, observeRefreshEvents, let client else { return }
             do {
                 for try await _ in client.refreshEvents() {
                     guard !Task.isCancelled else { return }
@@ -455,12 +456,7 @@ struct JarvisHealthArea: View {
             if client == nil { onRetryConfiguration() } else { refreshVersion += 1 }
         }
         value.logMeal = { if client != nil { mealSheetPresented = true } }
-        value.mealSaved = { meal in
-            mealReceipt = meal.energyKcal
-            await JarvisAppCache.invalidateAll(.health)
-            await loadDashboard(force: true)
-            await loadTodayMeals()
-        }
+        value.mealSaved = mealSaved
         value.logLift = { if gymModel != nil { newLiftPresented = true } }
         value.logWorkout = { if gymModel != nil { newWorkoutPresented = true } }
         value.editLift = { editedLift = $0 }
@@ -486,21 +482,44 @@ struct JarvisHealthArea: View {
     }
 
     @MainActor
+    private func trainingSubmitted(saved: Bool) async {
+        if saved {
+            await JarvisAppCache.invalidateAll(.health)
+            refreshVersion += 1
+        } else {
+            // A failed send is already queued. Closing its sheet must not immediately resend it.
+            await loadPendingTraining(flush: false)
+        }
+    }
+
+    @MainActor
+    private func mealSaved(_ meal: JarvisManualMeal) async {
+        mealReceipt = meal.energyKcal
+        await JarvisAppCache.invalidateAll(.health)
+        async let dashboard: Void = loadDashboard(force: true)
+        await loadTodayMeals()
+        await dashboard
+    }
+
+    @MainActor
     private func loadTodayMeals() async {
         guard let client else {
             mealsLoading = false
             return
         }
+        let request = UUID()
+        mealRead = request
         mealsLoading = true
-        defer { mealsLoading = false }
+        defer { if mealRead == request { mealsLoading = false } }
         do {
             let page = try await client.mealLog(period: JarvisHealthPeriod.make(.today, now: now), before: nil)
             try Task.checkCancellation()
+            guard mealRead == request else { return }
             todayMeals = page.items
             mealsFailed = false
         } catch is CancellationError {
         } catch {
-            mealsFailed = true
+            if mealRead == request, !Task.isCancelled { mealsFailed = true }
         }
     }
 
