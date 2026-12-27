@@ -17,8 +17,6 @@ enum JarvisChatScreenMetrics {
     static let chatComposerPhotoSize: CGFloat = 76
     static let chatMessagePhotoSize: CGFloat = 220
     static let chatMergePreviewMaxHeight: CGFloat = 160
-    /// The centred state in Chat's header, between the title and Search.
-    static let chatHeaderStatusWidth: CGFloat = 140
     static let chatPhotoCompressionQuality: CGFloat = 0.88
 }
 
@@ -119,7 +117,10 @@ struct JarvisChatScreen: View {
     private let screenShareBridge = VoiceScreenShareBridge()
     @State private var inspectedTurn: String?
     @State private var readingHistory = false
-    @State private var readingAtTop = false
+    /// Reading earlier messages away from the latest, and whether there are enough to scroll away from it.
+    @State private var awayFromLatest = false
+    @State private var transcriptOverflows = false
+    @State private var synapseRowHeight = SynapseDesign.headerRowHeight
     private let onVoiceEnded: () -> Void
     private let onOpenLiveUsage: () -> Void
     private let voiceFixture: Bool
@@ -256,6 +257,10 @@ struct JarvisChatScreen: View {
             // Retain transcript, picker ownership and the running turn while the same conversation takes a call.
             conversation
                 .jarvisTypeBoundary()
+                // The header floats over the transcript; the transcript only keeps room for it.
+                .overlay(alignment: .top) {
+                    if !inCall { chatHeader.jarvisTypeBoundary() }
+                }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if !inCall { composer.jarvisTypeBoundary() }
                 }
@@ -685,10 +690,15 @@ struct JarvisChatScreen: View {
                 (model.historyError != nil ? "Unavailable" : (model.isLoading ? "Loading" : "Ready")))
         return JarvisSynapseHeader(
             title: JarvisDestination.chat.localizedTitle(language: appLanguage), language: appLanguage,
-            state: state, active: working, turn: inspection ?? work,
-            inspecting: inspection != nil, showStage: !inCall, compact: keyboard.isVisible,
-            reading: readingHistory, atTop: readingAtTop, onClose: { inspectedTurn = nil }, onVoice: { openVoice() }
+            state: state, active: working, turn: inspection ?? work, inspecting: inspection != nil,
+            docked: awayFromLatest && transcriptOverflows && inspection == nil, compact: keyboard.isVisible,
+            rowHeight: $synapseRowHeight, onClose: { inspectedTurn = nil }, onVoice: { openVoice() }
         )
+    }
+
+    /// The transcript's room under the floating header. A chat short enough to show whole keeps the stage's room too.
+    private func chatHeaderSpace(reservesStage: Bool) -> JarvisSynapseSpace {
+        JarvisSynapseSpace(rowHeight: synapseRowHeight, reservesStage: reservesStage, compact: keyboard.isVisible)
     }
 
     /// Opening a saved turn's sources puts the keyboard away, so the stage has room to show what it used.
@@ -709,7 +719,7 @@ struct JarvisChatScreen: View {
                 fillsAvailableHeight: true,
                 identifier: "chat.history.loading"
             )
-            .jarvisPageHeader { chatHeader }
+            .jarvisPageHeader { chatHeaderSpace(reservesStage: true) }
         } else if let error = model.historyError, model.messages.isEmpty {
             JarvisStateView(
                 title: "Chat unavailable",
@@ -724,7 +734,7 @@ struct JarvisChatScreen: View {
                 ) { retryHistory() }
                 )
             )
-            .jarvisPageHeader { chatHeader }
+            .jarvisPageHeader { chatHeaderSpace(reservesStage: true) }
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -837,8 +847,10 @@ struct JarvisChatScreen: View {
                     prependAnchor: model.prependAnchor,
                     followsCarPlayVoice: voiceModel?.carPlayConnected == true && voiceModel?.isSessionActive == true,
                     readingHistory: $readingHistory,
-                    readingAtTop: $readingAtTop,
-                    header: chatHeader.jarvisTypeBoundary()
+                    awayFromLatest: $awayFromLatest,
+                    overflows: $transcriptOverflows,
+                    headerRowHeight: synapseRowHeight,
+                    header: chatHeaderSpace(reservesStage: !transcriptOverflows).jarvisTypeBoundary()
                 ))
                 .onChange(of: readingHistory) { _, _ in inspectedTurn = nil }
                 .onChange(of: model.isSending) { _, sending in
@@ -1619,7 +1631,8 @@ struct JarvisChatTranscriptRow: View {
         let hasText = !row.message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let blocks = row.message.blocks.excluding(hiddenHTMLDeliveries).withoutRepeatedHTMLApps
         let singleResult = blocks.count == 1 && row.message.role != .dan
-        let textBesideMenu = singleResult && hasText
+        let receipts = blocks.compactMap { calendarReceipt($0) }
+        let textBesideMenu = singleResult && hasText && receipts.isEmpty
         VStack(alignment: row.message.role == .dan ? .trailing : .leading, spacing: theme.spacing.small) {
             if hasText && !textBesideMenu {
                 messageText
@@ -1628,24 +1641,31 @@ struct JarvisChatTranscriptRow: View {
                 JarvisThemeVStack(alignment: .leading, spacing: .small) {
                     ForEach(blocks) { block in
                         let nativeResult = canOpenNativeResults ? row.message.nativeResult(for: block) : nil
-                        JarvisChatBlockView(
-                            block: block,
-                            language: appLanguage,
-                            showsData: Binding(
-                                get: { expandedBlockDataIDs.contains(block.id) },
-                                set: { isOpen in
-                                    if isOpen { expandedBlockDataIDs.insert(block.id) }
-                                    else { expandedBlockDataIDs.remove(block.id) }
-                                }
-                            ),
-                            hasLead: singleResult && hasText,
-                            leadIsTitle: singleResult && row.message.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                                .localizedCaseInsensitiveCompare(block.title) == .orderedSame,
-                            nativeResult: nativeResult,
-                            onOpenNativeResult: canOpenNativeResults ? onOpenNativeResult : nil,
-                            toggleWindow: { onExpandBlock(block, nativeResult) }
-                        ) {
-                            if textBesideMenu { messageText }
+                        if let receipt = calendarReceipt(block) {
+                            JarvisChatCalendarReceiptRow(
+                                block: block, receipt: receipt, lines: receiptLines(receipt, block: block),
+                                name: receipt.name(among: receipts), onOpen: onOpenNativeResult
+                            )
+                        } else {
+                            JarvisChatBlockView(
+                                block: block,
+                                language: appLanguage,
+                                showsData: Binding(
+                                    get: { expandedBlockDataIDs.contains(block.id) },
+                                    set: { isOpen in
+                                        if isOpen { expandedBlockDataIDs.insert(block.id) }
+                                        else { expandedBlockDataIDs.remove(block.id) }
+                                    }
+                                ),
+                                hasLead: singleResult && hasText,
+                                leadIsTitle: singleResult && row.message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    .localizedCaseInsensitiveCompare(block.title) == .orderedSame,
+                                nativeResult: nativeResult,
+                                onOpenNativeResult: canOpenNativeResults ? onOpenNativeResult : nil,
+                                toggleWindow: { onExpandBlock(block, nativeResult) }
+                            ) {
+                                if textBesideMenu { messageText }
+                            }
                         }
                     }
                 }
@@ -1685,6 +1705,21 @@ struct JarvisChatTranscriptRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
+    }
+
+    /// A calendar write's list drawn as words and its action; only where the action can be offered.
+    private func calendarReceipt(_ block: ChatBlock) -> ChatCalendarReceipt? {
+        canOpenNativeResults ? ChatCalendarReceipt(block: block, result: row.message.nativeResult(for: block)) : nil
+    }
+
+    /// The write's own lines, unless the reply above already says them.
+    private func receiptLines(_ receipt: ChatCalendarReceipt, block: ChatBlock) -> String? {
+        if ChatCalendarReceipt.isSaid(by: row.message.text, interrupted: row.message.interrupted, tools: row.replyTools,
+                                      liveWrite: row.message.confirmedCalendarWrite, block: block) { return nil }
+        let entries = receipt.items.map { item in item.description.map { "\(item.title)\n\($0)" } ?? item.title }
+        let repeatsTitle = row.message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .localizedCaseInsensitiveCompare(block.title) == .orderedSame
+        return ((repeatsTitle ? [] : [block.title]) + entries).joined(separator: "\n\n")
     }
 
     /// A message that held only the live Voice visual leaves nothing to draw while that visual is on screen.

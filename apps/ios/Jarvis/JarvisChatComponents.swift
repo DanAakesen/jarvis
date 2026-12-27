@@ -1,31 +1,17 @@
 import JarvisCore
 import SwiftUI
 
-/// Chat and the call share the page title and a passive state beside Search. Chat centres that state in the header.
+/// The call keeps the page title with a passive state beside Search. Chat shows its state under the Synapse orb.
 struct JarvisChatHeader: View {
     let title: String
     var language: JarvisAppLanguage = .en
     let state: String
     let active: Bool
-    var centersStatus = false
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
-    @Environment(\.jarvisHeaderSlot) private var slot
-    @Environment(\.dynamicTypeSize) private var typeSize
-
-    /// At accessibility text sizes the title needs the room, so the state stays beside Search.
-    private var centered: Bool { centersStatus && !typeSize.isAccessibilitySize }
 
     var body: some View {
-        JarvisPageHeader(title: title, language: language, info: centered ? nil : AnyView(status)) { EmptyView() }
-            .overlay {
-                if centered && slot != .bottom {
-                    // New words replace the old ones at once; a cross-fade would draw both on top of each other.
-                    status.frame(maxWidth: JarvisChatScreenMetrics.chatHeaderStatusWidth)
-                        .contentTransition(.identity)
-                        .transaction { $0.animation = nil }
-                }
-            }
+        JarvisPageHeader(title: title, language: language, info: AnyView(status)) { EmptyView() }
     }
 
     private var status: some View {
