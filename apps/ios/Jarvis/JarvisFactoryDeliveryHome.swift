@@ -6,15 +6,17 @@ import SwiftUI
 /// through the cache the Factory page uses, with each project's board for the test labels. The backend reconciles
 /// GitHub itself, so these are reads of one source and never a second one.
 enum FactoryDeliveryLoader {
+    static func projects(client: JarvisFactoryClient, force: Bool = false) async -> JarvisResolved<[FactoryProject]> {
+        let repository: JarvisRepository<[FactoryProject]> = await JarvisAppCache.repository(
+            .factory, scope: "projects"
+        ) { try await client.fetchProjects(validator: $0) }
+        return await repository.resolve(force: force)
+    }
+
     static func load(client: JarvisFactoryClient, now: Date = Date(), force: Bool = false) async throws -> JarvisDeliveryLoad {
         try await FactoryDeliveryReader.load(
             now: now,
-            projects: { () async -> JarvisResolved<[FactoryProject]> in
-                let repository: JarvisRepository<[FactoryProject]> = await JarvisAppCache.repository(
-                    .factory, scope: "projects"
-                ) { try await client.fetchProjects(validator: $0) }
-                return await repository.resolve(force: force)
-            },
+            projects: { await projects(client: client, force: force) },
             overview: { (projectID: String) async -> JarvisResolved<FactoryOverview> in
                 let repository: JarvisRepository<FactoryOverview> = await JarvisAppCache.repository(
                     .factory, scope: "overview:\(projectID)"

@@ -125,6 +125,7 @@ final class JarvisWidgetSnapshotPublisher {
         case .resume: _ = try await factoryClient.controlTask(.init(taskId: id, action: .resume))
         case .retry: _ = try await factoryClient.retryTask(id: id)
         }
+        await JarvisAppCache.invalidateAll(.factory)
     }
 
     /// A failed load keeps the last good value and records why, so the widget shows it stale.
@@ -216,11 +217,17 @@ final class JarvisWidgetSnapshotPublisher {
     private func loadFactory() async -> Result<(tasks: [FactoryTaskRecord], confirmations: [PendingConfirmation]), Error> {
         guard let factoryClient, let approvalsClient else { return .failure(JarvisTodayDataError.unavailable) }
         do {
+            var read = await FactoryDeliveryLoader.projects(client: factoryClient)
+            if read.superseded, !Task.isCancelled { read = await FactoryDeliveryLoader.projects(client: factoryClient) }
+            if let error = read.error { throw error }
+            guard let list = read.value, !read.superseded else { throw JarvisTodayDataError.unavailable }
+            async let approvals = approvalsClient.pendingConfirmations()
             var tasks: [FactoryTaskRecord] = []
-            for project in try await factoryClient.projects().prefix(3) {
+            for project in list.prefix(3) {
+                try Task.checkCancellation()
                 tasks += try await factoryClient.tasks(projectId: project.id, limit: 100).tasks
             }
-            let confirmations = try await approvalsClient.pendingConfirmations().confirmations
+            let confirmations = try await approvals.confirmations
             return .success((tasks, confirmations))
         } catch {
             return .failure(error)
