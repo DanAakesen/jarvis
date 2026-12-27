@@ -1657,6 +1657,57 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(liveRows!, ['voice', 'live']);
     }, 60_000);
 
+    it('sends the initiative guidance with the owner’s own words across Chat, Steer and typed and spoken Voice', async () => {
+      // The fakes choose ask_jarvis and script the answers. Inspect the actual PI input, not a simulated model decision.
+      const world = await createParityWorld({ live: true, iphoneVoice: true });
+      savePressReplies(world);
+      const opening = 'How many sides does a triangle have?';
+      const plan = 'Tomorrow morning I’m driving to City A with family for the holidays, back late on 2 Jan.';
+      const correction = 'Rettelse, vi kommer først hjem den 3. januar.';
+      const spoken = 'Jeg skal til kursus hele dagen på fredag.';
+      const typed = 'I also need to renew my library card.';
+      const liveSpoken = 'I have a rehearsal on Monday from five to six.';
+      const liveTyped = 'Jeg skal huske at aflevere bøgerne.';
+      const words = [opening, plan, correction, spoken, typed, liveSpoken, liveTyped];
+      world.foundry.enqueue(...words.map((_, i) => ({
+        steps: [...(i === 1 ? [{ hold: 'plan' }] : []), { say: `Reply ${i}.` }],
+      })));
+      await world.chat.turn(opening);
+      const pending = await world.chat.start(plan);
+      await world.foundry.reached('plan');
+      expect(await world.chat.steer(pending.sessionId, correction)).toBe(202);
+      world.foundry.release('plan');
+      await pending.ended;
+
+      const voice = await world.openVoice({ scope: 'iphone' });
+      voice.say(spoken);
+      await voiceTurn(world, voice, 1);
+      voice.type(typed);
+      await voiceTurn(world, voice, 2);
+      await voice.end();
+      const live = await world.openLive('windows');
+      live.say(liveSpoken);
+      await liveTurn(world, live, 1);
+      await live.device.waitFor(() => live.device.typed.view().ready, 'typing enabled');
+      live.device.sendTyped(liveTyped);
+      await until(() => live.device.of('jarvis.live.work.finished').length === 2, 'typed Live turn');
+      await live.end();
+
+      const turns = world.foundry.requests.filter(request => request.kind === 'turn');
+      expect(turns).toHaveLength(words.length);
+      expect(new Set(turns.map(request => request.conversation)).size).toBe(1);
+      for (const [i, turn] of turns.entries()) {
+        expect(turn.text?.endsWith('\n\n' + words[i])).toBe(true);
+        expect(turn.text).toMatch(/^\[Turn \S+ \| 2026-11-21 23:00 Europe\/Copenhagen\]/u);
+        expect(turn.text).toContain('even without a command');
+        expect(turn.text).toMatch(/calendar_list_events.*complete live check.*conflict-free.*calendar_create_event/u);
+        expect(turn.text).toContain('exclusive endDate');
+        expect(turn.text).toMatch(/vault_search.*vault_task_create/u);
+      }
+      expect(turns[2]!.text).toContain('Chat follow-up to the active request');
+      expect(world.googleCalls).toEqual([]);
+    }, 60_000);
+
     const journeys = [
       {
         language: 'en' as const,
