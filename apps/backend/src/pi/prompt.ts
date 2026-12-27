@@ -18,6 +18,10 @@ export const personalContextNote =
 
 export const chatSteeringNote = '[Chat follow-up to the active request. Apply this addition or correction in context and carry forward completed work.]';
 
+/** Sent with every owner message, Chat and Voice, so a request to see something reaches the model before it picks a tool. */
+export const showMeNote =
+  '[When Dan asks to see something (“show me”, “vis mig” or any equivalent), including a follow-up that changes or extends what you showed, show it in this turn with a real visual that fits it, using real data: a tool that shows its own (such as present "visual"), show_in_chat in typed Chat (find_tools "show in chat"), workspace_command in Voice, or create_html_view. Explain in your reply, never as text inside the visual. Opening a page, app or website keeps its normal tools. When he asks for words only, or asks an ordinary question, answer as usual.]';
+
 export interface PiTurnText {
   /** Sent with the first turn of a conversation and again when it changes. */
   readonly context?: string | undefined;
