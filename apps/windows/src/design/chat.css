@@ -140,7 +140,6 @@ html[data-motion=reduced] .jv-hello__start, html[data-motion=reduced] .jv-chat >
 .jv-reply .jarvis-markdown > p:first-child { font-size:15px; line-height:22px; }
 .jv-reply .jarvis-markdown :is(h1,h2,h3) { line-height:1.35; letter-spacing:-.015em; }
 .jv-reply-actions { display:flex; flex-wrap:wrap; gap:var(--space-2); }
-.jv-reply-actions.is-quiet { display:none; }
 .jv-reply-actions .jv-btn { background:var(--accent-soft); color:var(--accent-ink); border-color:transparent; border-radius:var(--jv-r-control); }
 .jv-reply-actions .jv-btn:hover { background:var(--fill-selected); color:var(--ink); }
 .jv-reply-links { color:var(--ink-muted); font-size:12px; }

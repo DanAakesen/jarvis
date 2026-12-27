@@ -1,6 +1,7 @@
 // The Jarvis orb, filament design: a hot core of swirling filaments inside a ball of orbiting streaks (orbits tilted
 // every way, nearer streaks brighter, fine dust at the round edge). The drawing is the design system's `orb2.js`,
 // kept line for line so the two stay the same picture; only the canvas and colour plumbing live in `JarvisOrb.tsx`.
+// Windows adds one thing, the wake (`OrbFrame.wake`); without it the drawing is the design's, unchanged.
 // Under about 52 px it drops its guides, and under about 28 px it is close to a glowing dot.
 /* eslint-disable */
 // @ts-nocheck
@@ -18,8 +19,27 @@ export type OrbFrame = {
   still: boolean;
   /** False stops the reaction to the voice while listening. */
   mic?: boolean;
+  /** Seconds since the orb was woken; undefined at rest. */
+  wake?: number;
   colours: OrbColours;
 };
+
+export const ORB_WAKE_SECONDS = 1.6;
+
+/** The wake in one place: the filaments gather, the core ignites, they radiate, a light wave crosses and all settles. */
+export function orbWake(seconds: number) {
+  const s = Math.max(0, seconds), clamp = (v: number) => Math.min(1, Math.max(0, v)), ease = (v: number) => { const x = clamp(v); return x * x * (3 - 2 * x); };
+  const settle = 1 - ease((s - 1.15) / (ORB_WAKE_SECONDS - 1.15));
+  const u = clamp((s - .28) / .85);
+  return {
+    gather: s < .24 ? ease(s / .24) : 1 - ease((s - .24) / .2),
+    ignite: (s < .2 ? 0 : s < .34 ? ease((s - .2) / .14) : Math.exp(-(s - .34) * 3)) * settle,
+    radiate: Math.sin(Math.PI * clamp((s - .3) / 1.05)) * settle,
+    /** How far the light wave has travelled, 0 at the core to 1 at the rim, and how bright it still is. */
+    wave: 1 - (1 - u) * (1 - u),
+    waveAlpha: u > 0 && u < 1 ? 1 - u : 0,
+  };
+}
 
   function rng(s) { return function () { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; }; }
   var R = rng(1207), P = [], N = 1150, i, ORB = [.34, .42, .5, .6, .68, .76, .9, .96];
@@ -63,7 +83,8 @@ export function createOrbPainter(ctx: CanvasRenderingContext2D) {
       for (j = 0; j < KEYS.length; j++) q[KEYS[j]] = snap ? goalS[j] : follow(q[KEYS[j]], goalS[j], dt, 3.2, 3.2);
       for (k in W) W[k] = snap ? (goal[k] ? 1 : 0) : follow(W[k], goal[k] ? 1 : 0, dt, 5, 4);
       if (ms === 0) { dt = 0; t = 2.6; T = 2.6; } else if (snap && !drawn) { t = 2.6; T = 2.6; }
-      t += dt; T += dt * q.spin;
+      var wk = ms === 0 || frame.wake === undefined ? null : orbWake(frame.wake);
+      t += dt; T += dt * q.spin * (wk ? 1 + 3 * wk.gather + 1.6 * wk.radiate : 1);
       var target = 0, voiced = st === 'speaking' || st === 'listening';
       if (frame.level === undefined) { var v = Math.sin(t * 4.6) * Math.sin(t * 1.7 + 1) + .3 * Math.sin(t * 8.3) + .25; target = voiced ? Math.max(.04, Math.min(1, v * .9 + .3)) : 0; } else target = frame.level || 0;
       lvl = ms === 0 ? (voiced ? .62 : 0) : follow(lvl, target, dt, 12, 5); if (frame.mic === false && st === 'listening') lvl = 0;
@@ -82,13 +103,16 @@ export function createOrbPainter(ctx: CanvasRenderingContext2D) {
 
       /* core light */
       var cl = q.core * (1 + W.speak * lvl * .25), gr = Rp * (.36 + .05 * W.think);
+      if (wk) { cl *= 1 - .5 * wk.gather + 1.8 * wk.ignite; gr *= 1 + .7 * wk.ignite; }
       if (cl > .01) { var g = ctx.createRadialGradient(cx, cy, 0, cx, cy, gr); cl *= tiny ? .35 : small ? .6 : 1; g.addColorStop(0, rgba(hot, (dark ? .42 : .2) * cl)); g.addColorStop(.35, rgba(tone, (dark ? .2 : .1) * cl)); g.addColorStop(1, rgba(tone, 0)); ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, gr, 0, 6.2832); ctx.fill(); }
+      /* wake: the core ignites */
+      if (wk && wk.ignite > .02) { var fr0 = Rp * (.14 + .2 * wk.ignite), fg = ctx.createRadialGradient(cx, cy, 0, cx, cy, fr0), white = mix(hot, [255, 255, 255], dark ? .7 : 0); fg.addColorStop(0, rgba(white, .95 * wk.ignite)); fg.addColorStop(.4, rgba(hot, .5 * wk.ignite)); fg.addColorStop(1, rgba(tone, 0)); ctx.fillStyle = fg; ctx.beginPath(); ctx.arc(cx, cy, fr0, 0, 6.2832); ctx.fill(); }
 
       function pos(a, r, ci, si, co, so, out) { var x0 = Math.cos(a) * r, y0 = Math.sin(a) * r, y1 = y0 * ci, z1 = y0 * si, x2 = x0 * co - y1 * so, y2 = x0 * so + y1 * co, x3 = x2 * cg + z1 * sg, z3 = -x2 * sg + z1 * cg, s = 1 / (1 - z3 * .3); out[0] = cx + shake + x3 * s * Rp; out[1] = cy + y2 * s * Rp; out[2] = z3; }
       var A = [0, 0, 0], B = [0, 0, 0], p, a, r, inc, ci, si, co, so, len, al, c, n, m;
 
       /* orbit guides: faint broken rings */
-      if (!tiny) for (j = 0; j < ORB.length; j++) { if (small && j % 2) continue; inc = (j === 7 ? .05 : j === 6 ? 1.35 : .35 + j * .21) * (1 - q.order); ci = Math.cos(inc); si = Math.sin(inc); co = Math.cos(j * 1.9); so = Math.sin(j * 1.9); cg = cgT; sg = sgT; r = ORB[j] * q.spread; var wv = W.speak * lvl * (j > 5 ? .035 : .11), wf = 5 + j % 3 * 2, wp = t * (j % 2 ? 3.1 : -2.6) + j;
+      if (!tiny) for (j = 0; j < ORB.length; j++) { if (small && j % 2) continue; inc = (j === 7 ? .05 : j === 6 ? 1.35 : .35 + j * .21) * (1 - q.order); ci = Math.cos(inc); si = Math.sin(inc); co = Math.cos(j * 1.9); so = Math.sin(j * 1.9); cg = cgT; sg = sgT; r = ORB[j] * q.spread * (wk ? 1 - .24 * wk.gather + .04 * wk.radiate : 1); var wv = W.speak * lvl * (j > 5 ? .035 : .11), wf = 5 + j % 3 * 2, wp = t * (j % 2 ? 3.1 : -2.6) + j;
         var a0 = T * (j % 2 ? -.3 : .22) + j, gap = j % 3 === 0 ? 4.6 : 5.6; ctx.strokeStyle = rgba(tone, (j > 5 ? .3 : .16) * q.alpha * aS * (W.recon ? 1 - W.recon * .6 * (Math.sin(t * 5 + j * 1.7) > 0 ? 1 : 0) : 1)); ctx.lineWidth = lwS * (j > 5 ? .8 : .6); ctx.beginPath();
         for (m = 0; m <= 40; m++) { pos(a0 + m / 40 * gap, r * (1 + wv * Math.sin((a0 + m / 40 * gap) * wf + wp) * Math.sin((a0 + m / 40 * gap) * 2 + wp * .4)), ci, si, co, so, A); if (m) ctx.lineTo(A[0], A[1]); else ctx.moveTo(A[0], A[1]); } ctx.stroke();
         if (j % 2 === 0 || j === 7) { ctx.strokeStyle = rgba(mix(tone, hot, .4), .62 * q.alpha * aS * (1 - W.err * .5) * (1 - W.recon * .5)); ctx.lineWidth = lwS * 1.5; ctx.beginPath(); var a1 = T * (j % 4 ? .55 : -.4) + j * 2.3, sp = .5 + .35 * q.len; for (m = 0; m <= 12; m++) { pos(a1 + m / 12 * sp, r, ci, si, co, so, A); if (m) ctx.lineTo(A[0], A[1]); else ctx.moveTo(A[0], A[1]); } ctx.stroke(); } }
@@ -107,18 +131,22 @@ export function createOrbPainter(ctx: CanvasRenderingContext2D) {
         if (W.recon > .01) al *= 1 - W.recon * .85 * (Math.sin(t * 5 + p.g * 1.7) > 0 ? 1 : 0);
         if (W.err > .01) al *= 1 - W.err * (p.g % 3 ? .7 : 0) - W.err * (((a % 6.2832) + 6.2832) % 6.2832 < 1.5 ? .9 : 0);
         if (W.conn > .01) { var d = ((a - t * 2.2) % 6.2832 + 6.2832) % 6.2832; al *= 1 - W.conn * .75 * Math.min(1, d / 4.2); }
+        /* wake: drawn into the core, thrown back out, and lit as the wave passes */
+        if (wk) { if (p.band) r *= 1 - .34 * wk.gather + (p.band > 1 ? .05 : .02) * wk.radiate; var dw = (p.r - (.08 + .92 * wk.wave)) / .09; al *= 1 + 2.2 * wk.waveAlpha * Math.exp(-dw * dw) + .35 * wk.radiate; }
         c = p.band === 0 ? hot : mix(tone, hot, p.b * p.b * .4); if (p.band === 0) al *= (.25 + q.core * .85) * (tiny ? .45 : small ? .7 : 1); else al *= 1.6;
         ctx.lineWidth = p.lw * lwS;
         /* acting: one group after another is thrown outward */
         if (W.act > .01 && p.band > 0 && p.k < .4) { var bp = (t * .85 + p.g / 12) % 1, e2 = bp * bp; pos(a, r * (1 + W.act * e2 * .55), ci, si, co, so, A); pos(a, r * (1 + W.act * Math.max(0, e2 - .16) * .55), ci, si, co, so, B); ctx.strokeStyle = rgba(hot, al * (1 - bp) * 1.3); ctx.beginPath(); ctx.moveTo(B[0], B[1]); ctx.lineTo(A[0], A[1]); ctx.stroke(); if (W.act > .9) continue; al *= 1 - W.act; }
         if (p.tick && !tiny) { pos(a, r, ci, si, co, so, A); pos(a, r + .038, ci, si, co, so, B); ctx.strokeStyle = rgba(c, al * .7 * (.55 + .45 * (A[2] + 1) / 2)); ctx.beginPath(); ctx.moveTo(A[0], A[1]); ctx.lineTo(B[0], B[1]); ctx.stroke(); continue; }
-        len = Math.min(3.2, p.len * q.len) * (p.w < 0 ? -1 : 1); n = Math.abs(len) > .7 ? 6 : Math.abs(len) > .2 ? 3 : 2;
+        len = Math.min(3.2, p.len * q.len * (wk ? 1 + 1.3 * wk.radiate : 1)) * (p.w < 0 ? -1 : 1); n = Math.abs(len) > .7 ? 6 : Math.abs(len) > .2 ? 3 : 2;
         pos(a, r, ci, si, co, so, A); var fr = (A[2] + 1) / 2; al *= p.band === 0 ? .5 + .5 * fr : .16 + .84 * fr * fr; ctx.lineWidth = p.lw * lwS * (.7 + .6 * fr);
         for (m = 1; m <= n; m++) { pos(a - len * m / n, r * (p.band === 0 ? 1 + .25 * Math.sin(p.ph + m * .5 + t * (.6 + W.think * 1.6)) * m / n : 1), ci, si, co, so, B); ctx.strokeStyle = rgba(c, al * (1 - (m - 1) / n) * (m === 1 ? 1 : .7)); ctx.beginPath(); ctx.moveTo(A[0], A[1]); ctx.lineTo(B[0], B[1]); ctx.stroke(); A[0] = B[0]; A[1] = B[1]; }
       }
       if (W.think > .02 && !tiny) { cg = 1; sg = 0; ctx.lineWidth = lwS * 1.1; for (j = 0; j < 7; j++) { var cyc = t * .45 + j * .37, ph2 = cyc % 1, sd = Math.floor(cyc) * 7.13 + j * 2.4, ang = sd * 2.399, r0 = .55 + .4 * ((sd * .618) % 1), bend = (j % 2 ? 1 : -1) * .5, x0 = Math.cos(ang) * r0, y0 = Math.sin(ang) * r0, qx = x0 * .45 - y0 * bend, qy = y0 * .45 + x0 * bend, head = Math.min(1, ph2 * 1.6), tail = Math.max(0, ph2 * 1.6 - .6);
           ctx.strokeStyle = rgba(hot, W.think * .85 * Math.sin(3.1416 * ph2)); ctx.beginPath(); for (m = 0; m <= 14; m++) { var uu = tail + (head - tail) * m / 14, iu = 1 - uu, px = iu * iu * x0 + 2 * iu * uu * qx, py = iu * iu * y0 + 2 * iu * uu * qy; if (m) ctx.lineTo(cx + px * Rp, cy + py * Rp); else ctx.moveTo(cx + px * Rp, cy + py * Rp); } ctx.stroke();
           ctx.fillStyle = rgba(hot, W.think * Math.sin(3.1416 * ph2)); ctx.beginPath(); ctx.arc(cx + x0 * Rp, cy + y0 * Rp, lwS * 1.8, 0, 6.2832); ctx.fill(); } }
+      /* wake: the light wave, a bright front in a soft halo */
+      if (wk && wk.waveAlpha > 0) { var wr = Rp * (.08 + .92 * wk.wave); ctx.strokeStyle = rgba(tone, .2 * wk.waveAlpha); ctx.lineWidth = Math.max(4, Rp * .09); ctx.beginPath(); ctx.arc(cx, cy, wr, 0, 6.2832); ctx.stroke(); ctx.strokeStyle = rgba(hot, .95 * wk.waveAlpha); ctx.lineWidth = lwS * (1 + 2 * wk.waveAlpha); ctx.beginPath(); ctx.arc(cx, cy, wr, 0, 6.2832); ctx.stroke(); }
       /* connecting: one arc searching round the rim */
       if (W.conn > .02) { a = t * 2.2; ctx.strokeStyle = rgba(hot, W.conn * .8); ctx.lineWidth = lwS * 1.6; ctx.beginPath(); ctx.arc(cx, cy, Rp * .99, a - .9, a); ctx.stroke(); }
       ctx.globalCompositeOperation = 'source-over'; drawn = 1;

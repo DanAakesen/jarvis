@@ -48,7 +48,7 @@ export function ChatComposer({
   onOpenVoice?: () => void;
   /** The ask field of the widget's mini bar: one line, no attachments. */
   bar?: boolean;
-  /** Fires on real typing so the shared Chat field can respond gently. */
+  /** Fires on real input, typed text or a paste, so the orb can wake. */
   onActivity?: () => void;
   /** Inline voice controls rendered inside the composer bar in Interactive mode so typing to the call stays available. */
   inlineVoice?: ReactNode;
@@ -221,6 +221,6 @@ export function ChatComposer({
   return <ComposerDock id={full?"home-message":"widget-message"} field={composer} bind={focusComposer} text={text} voiceStarting={chat.voiceStarting} busy={busy} live={chat.live} dictating={dictating} dictationSend={dictationSend} slot={slot} stopBeside={stopBeside} sendLabel={sendLabel}
     more={open} setMore={setMenu} menuLabel={monitors?"Choose a screen":undefined} plus={plus} menu={menu} menuItems={menuItems} choose={choose} menuDisabled={attachmentsFull}
     send={send} stop={()=>dispatch({type:"stop"})} voice={onVoice} toggleDictation={toggleDictation} cancelDictation={()=>dispatch({type:"cancel-capture"})}
-    draft={value=>{onActivity?.();dispatch({type:"draft",text:value});}} paste={files=>chat.attachments.add(files)} reduced={reduced}
+    draft={value=>{if(value.trim())onActivity?.();dispatch({type:"draft",text:value});}} paste={files=>{onActivity?.();chat.attachments.add(files);}} reduced={reduced}
     inlineVoice={inlineVoice} voiceActive={state.voice} voiceBand={voiceBand} sendBlocked={voiceBlocked?(voiceHint||"Jarvis is confirming your last message."):undefined} placeholder={inlineVoice||state.voice?"Message Jarvis in Voice":undefined}><ShareStatus/>{picked}{draftControls}</ComposerDock>;
 }

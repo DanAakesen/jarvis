@@ -108,8 +108,7 @@ void app.whenReady().then(async()=>{
    await delay(100);
    assert.equal(await run(s=>document.querySelector(s+".jv-comparison tbody td").textContent,reply),expected);
  }
- await click("Compare sources");await delay(200);
- assert(await run(()=>[...document.querySelectorAll(".jv-chat textarea")].some(t=>t.value.includes("Compare these sources"))));
+ assert(await run(()=>!document.querySelector(".jv-reply-actions")),"a reply carries no canned follow-up button");
  await run(s=>document.querySelector(s+'[aria-label="Open comparison in panel"]').click(),reply);
  const opened=()=>run(()=>!!document.querySelector(".jv-syn-acts .jv-syn-win")?.textContent.includes("Drag to reschedule"));
  await until(async()=>await opened()&&readable(await measure()));
