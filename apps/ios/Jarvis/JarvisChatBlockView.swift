@@ -148,8 +148,8 @@ struct JarvisChatBlockView<Lead: View>: View {
         switch block.content {
         case .view(.map), .view(.htmlApp):
             content(fullScreen: false)
-        // Plain prose is an ordinary answer: shown in full, never cut off and never opened as a window.
-        case .view where block.isPlainProse:
+        // Words are an ordinary answer: shown in full, never cut off and never opened as a window.
+        case .view where block.isPlainText:
             content(fullScreen: false)
                 .fixedSize(horizontal: false, vertical: true)
         default:
@@ -224,7 +224,7 @@ struct JarvisChatBlockView<Lead: View>: View {
         }
     }
 
-    private static func nativeResultTitle(_ result: ChatNativeResult) -> String {
+    fileprivate static func nativeResultTitle(_ result: ChatNativeResult) -> String {
         switch result.payload {
         case .task:
             return "Open task"
@@ -312,6 +312,45 @@ struct JarvisChatBlockView<Lead: View>: View {
 
     private func text(_ key: JarvisChatLocalizationKey) -> String {
         JarvisChatLocalization.string(key, language: language)
+    }
+}
+
+/// A calendar write in place of its list panel (`ChatCalendarReceipt`): the lines as ordinary selectable text when
+/// no reply says them, and the action that opens the verified events.
+struct JarvisChatCalendarReceiptRow: View {
+    let block: ChatBlock
+    let receipt: ChatCalendarReceipt
+    /// Nil under a reply that already says what was written.
+    let lines: String?
+    /// Set when the message has several writes, so each action says which event it opens.
+    let namesEvent: Bool
+    let onOpen: (ChatNativeResult) -> Void
+
+    var body: some View {
+        JarvisThemeVStack(alignment: .leading, spacing: .small) {
+            if let lines {
+                JarvisSelectableReply(text: lines, identifier: "chat.block.text.\(block.id)", rendersMarkdown: false)
+            }
+            JarvisLabelledButton(
+                title: title,
+                systemImage: "calendar",
+                identifier: "chat.block.native.\(block.id)",
+                isCompact: true,
+                accessibilityTitle: "\(action), \(receipt.items.map(\.title).joined(separator: ", "))"
+            ) {
+                onOpen(receipt.result)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chat.block.\(block.id)")
+    }
+
+    private var action: String { JarvisChatBlockView<EmptyView>.nativeResultTitle(receipt.result) }
+
+    private var title: String {
+        if namesEvent, receipt.items.count == 1, let item = receipt.items.first { return item.title }
+        return action
     }
 }
 

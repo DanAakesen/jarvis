@@ -109,7 +109,7 @@ public struct ChatBlock: Equatable, Sendable, Identifiable {
 
     public var canOpenWindow: Bool {
         if case .unsupported = content { return false }
-        return !isPlainProse
+        return !isPlainText
     }
 
     /// Only sentences (`GeneratedView.isPlainProse`): shown in full as an ordinary answer, never as a window. Also for
@@ -117,6 +117,13 @@ public struct ChatBlock: Equatable, Sendable, Identifiable {
     public var isPlainProse: Bool {
         if case .view(let view) = content { return view.isPlainProse }
         return false
+    }
+
+    /// Words with nothing more to open: prose, or a finished status such as "Calendar event deleted.".
+    public var isPlainText: Bool {
+        if isPlainProse { return true }
+        guard case .view(.status(let status)) = content else { return false }
+        return status.source.status == .complete && status.actions?.isEmpty ?? true
     }
 
     public init(

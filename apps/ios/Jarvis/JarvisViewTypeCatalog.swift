@@ -66,6 +66,7 @@ enum JarvisViewTypeCatalog {
         ("JarvisCalendarsSheet", { JarvisCalendarsSheet.Body.self }),
         ("JarvisCameraScreen", { JarvisCameraScreen.Body.self }),
         ("JarvisCameraShutter", { JarvisCameraShutter.Body.self }),
+        ("JarvisChatCalendarReceiptRow", { JarvisChatCalendarReceiptRow.Body.self }),
         ("JarvisChatCalendarResultSheet", { JarvisChatCalendarResultSheet.Body.self }),
         ("JarvisChatCostResultSheet", { JarvisChatCostResultSheet.Body.self }),
         ("JarvisChatDayDivider", { JarvisChatDayDivider.Body.self }),

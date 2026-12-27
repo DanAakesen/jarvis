@@ -561,6 +561,42 @@ final class ChatNativeResultTests: XCTestCase {
         XCTAssertEqual(requestsAfterAzure.count, 1)
     }
 
+    func testCalendarWriteListLeavesOnlyItsActionUnderAReplyThatSaysIt() throws {
+        func block(status: String = "complete", items: String = #"[{"title":"Trip","description":"all day"}]"#) throws -> ChatBlock {
+            try JSONDecoder().decode(ChatBlock.self, from: Data("""
+            {"version":1,"id":"\(blockA)","type":"view","title":"Calendar event created",
+             "source":{"label":"Calendar","issuedAt":"2026-04-14T10:00:00Z"},"summary":"Trip",
+             "data":{"view":{"version":1,"title":"Calendar event created","renderer":"list",
+                             "source":{"id":"now","status":"\(status)"},"data":{"items":\(items)}}}}
+            """.utf8))
+        }
+        func tools(_ name: String, unknown: Bool = false) throws -> [ChatHistoryToolCall] {
+            try JSONDecoder().decode([ChatHistoryToolCall].self, from: Data("""
+            [{"id":"1","tool":"\(name)","outcome":"ok","outcomeUnknown":\(unknown)}]
+            """.utf8))
+        }
+        let link = try XCTUnwrap(ChatNativeResult.CalendarEventLink(eventId: "evt-1", calendarId: "primary", readOnly: false))
+        let result = try XCTUnwrap(ChatNativeResult(
+            blockId: blockA, payload: .calendar(try XCTUnwrap(ChatNativeResult.CalendarLink(events: [link])))
+        ))
+
+        let write = try block()
+        XCTAssertEqual(ChatCalendarReceipt(block: write, result: result)?.items.map(\.title), ["Trip"])
+        XCTAssertNil(ChatCalendarReceipt(block: write, result: nil))
+        XCTAssertNil(ChatCalendarReceipt(block: try block(status: "partial"), result: result))
+        XCTAssertNil(ChatCalendarReceipt(block: try block(items: #"[{"title":"Trip"},{"title":"Other"}]"#), result: result))
+
+        let created = try tools("calendar_create_event")
+        func said(_ reply: String, interrupted: Bool = false, tools: [ChatHistoryToolCall]) -> Bool {
+            ChatCalendarReceipt.isSaid(by: reply, interrupted: interrupted, tools: tools, block: write)
+        }
+        XCTAssertTrue(said("Added the trip.", tools: created))
+        XCTAssertFalse(said("Calendar event created", tools: created), "A Voice window only repeats its title")
+        XCTAssertFalse(said("Added the", interrupted: true, tools: created))
+        XCTAssertFalse(said("Here is your week.", tools: try tools("calendar_list_events")))
+        XCTAssertFalse(said("I could not confirm it.", tools: try tools("calendar_create_event", unknown: true)))
+    }
+
     func testTaskLinkRequiresExactIdVersionAndDoneState() throws {
         let link = try XCTUnwrap(
             ChatNativeResult.TaskLink(taskId: hex64A, taskVersion: hex64B, done: false)

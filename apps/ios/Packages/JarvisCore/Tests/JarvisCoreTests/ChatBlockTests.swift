@@ -102,6 +102,7 @@ final class ChatBlockTests: XCTestCase {
         let list = try block("list", #"{"items":[{"title":"Passport"}]}"#)
         XCTAssertFalse(list.isPlainProse)
         XCTAssertTrue(list.canOpenWindow)
+        XCTAssertFalse(try block("status", #"{"label":"Calendar event deleted.","state":"ok"}"#).canOpenWindow)
     }
 
     private func mapsBlock(request: String? = nil, type: String = "view", status: String = "complete") throws -> ChatBlock {

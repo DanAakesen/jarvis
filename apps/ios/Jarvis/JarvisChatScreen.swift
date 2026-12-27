@@ -1619,7 +1619,8 @@ struct JarvisChatTranscriptRow: View {
         let hasText = !row.message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let blocks = row.message.blocks.excluding(hiddenHTMLDeliveries).withoutRepeatedHTMLApps
         let singleResult = blocks.count == 1 && row.message.role != .dan
-        let textBesideMenu = singleResult && hasText
+        let receiptCount = blocks.filter { calendarReceipt($0) != nil }.count
+        let textBesideMenu = singleResult && hasText && receiptCount == 0
         VStack(alignment: row.message.role == .dan ? .trailing : .leading, spacing: theme.spacing.small) {
             if hasText && !textBesideMenu {
                 messageText
@@ -1628,24 +1629,31 @@ struct JarvisChatTranscriptRow: View {
                 JarvisThemeVStack(alignment: .leading, spacing: .small) {
                     ForEach(blocks) { block in
                         let nativeResult = canOpenNativeResults ? row.message.nativeResult(for: block) : nil
-                        JarvisChatBlockView(
-                            block: block,
-                            language: appLanguage,
-                            showsData: Binding(
-                                get: { expandedBlockDataIDs.contains(block.id) },
-                                set: { isOpen in
-                                    if isOpen { expandedBlockDataIDs.insert(block.id) }
-                                    else { expandedBlockDataIDs.remove(block.id) }
-                                }
-                            ),
-                            hasLead: singleResult && hasText,
-                            leadIsTitle: singleResult && row.message.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                                .localizedCaseInsensitiveCompare(block.title) == .orderedSame,
-                            nativeResult: nativeResult,
-                            onOpenNativeResult: canOpenNativeResults ? onOpenNativeResult : nil,
-                            toggleWindow: { onExpandBlock(block, nativeResult) }
-                        ) {
-                            if textBesideMenu { messageText }
+                        if let receipt = calendarReceipt(block) {
+                            JarvisChatCalendarReceiptRow(
+                                block: block, receipt: receipt, lines: receiptLines(receipt, block: block),
+                                namesEvent: receiptCount > 1, onOpen: onOpenNativeResult
+                            )
+                        } else {
+                            JarvisChatBlockView(
+                                block: block,
+                                language: appLanguage,
+                                showsData: Binding(
+                                    get: { expandedBlockDataIDs.contains(block.id) },
+                                    set: { isOpen in
+                                        if isOpen { expandedBlockDataIDs.insert(block.id) }
+                                        else { expandedBlockDataIDs.remove(block.id) }
+                                    }
+                                ),
+                                hasLead: singleResult && hasText,
+                                leadIsTitle: singleResult && row.message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    .localizedCaseInsensitiveCompare(block.title) == .orderedSame,
+                                nativeResult: nativeResult,
+                                onOpenNativeResult: canOpenNativeResults ? onOpenNativeResult : nil,
+                                toggleWindow: { onExpandBlock(block, nativeResult) }
+                            ) {
+                                if textBesideMenu { messageText }
+                            }
                         }
                     }
                 }
@@ -1685,6 +1693,21 @@ struct JarvisChatTranscriptRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
+    }
+
+    /// A calendar write's list drawn as words and its action; only where the action can be offered.
+    private func calendarReceipt(_ block: ChatBlock) -> ChatCalendarReceipt? {
+        canOpenNativeResults ? ChatCalendarReceipt(block: block, result: row.message.nativeResult(for: block)) : nil
+    }
+
+    /// The write's own lines, unless the reply above already says them.
+    private func receiptLines(_ receipt: ChatCalendarReceipt, block: ChatBlock) -> String? {
+        if ChatCalendarReceipt.isSaid(by: row.message.text, interrupted: row.message.interrupted,
+                                      tools: row.replyTools, block: block) { return nil }
+        let entries = receipt.items.map { item in item.description.map { "\(item.title)\n\($0)" } ?? item.title }
+        let repeatsTitle = row.message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .localizedCaseInsensitiveCompare(block.title) == .orderedSame
+        return ((repeatsTitle ? [] : [block.title]) + entries).joined(separator: "\n\n")
     }
 
     /// A message that held only the live Voice visual leaves nothing to draw while that visual is on screen.
