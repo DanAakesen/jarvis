@@ -252,6 +252,83 @@ final class FactoryOverviewTests: XCTestCase {
         }
     }
 
+    func testRejoiningWarmPageWaitsForInvalidatedStorageAndRespectsAccountChanges() async {
+        struct PausedRemoval: JarvisCacheStorage {
+            let store = JarvisInMemoryCacheStorage()
+            let began = AsyncStream<Void>.makeStream()
+            let release = AsyncStream<Void>.makeStream()
+
+            func read(account: String, key: String) async -> JarvisCacheEntry? {
+                await store.read(account: account, key: key)
+            }
+            func write(_ entry: JarvisCacheEntry, account: String, key: String) async {
+                await store.write(entry, account: account, key: key)
+            }
+            func pause() async {
+                began.continuation.finish()
+                for await _ in release.stream { break }
+            }
+            func remove(account: String, key: String) async {
+                await pause()
+                await store.remove(account: account, key: key)
+            }
+            func remove(account: String, keyPrefix: String) async {
+                await pause()
+                await store.remove(account: account, keyPrefix: keyPrefix)
+            }
+            func removeAll() async { await store.removeAll() }
+        }
+
+        for (write, switchAccount) in [(JarvisRepositoryKind.factory, false), (.notes, false), (.notes, true)] {
+            let storage = PausedRemoval()
+            let now = Date(timeIntervalSince1970: 1_755_000_000)
+            let cache = JarvisCache(storage: storage, now: { now })
+            await cache.bind(account: "first")
+            let kind: JarvisRepositoryKind = write == .factory ? .factory : .tasks
+            let scope = write == .factory ? "projects" : "open"
+            await storage.write(.init(data: Data("1".utf8), fetchedAt: now, validator: "old"),
+                                account: "first", key: kind.key(scope: scope))
+            let calls = ReadCounter()
+            let (started, start) = AsyncStream<Void>.makeStream()
+            let repository = JarvisRepository<Int>(cache: cache, kind: kind, scope: scope) { validator in
+                let call = await calls.read()
+                XCTAssertEqual(validator, call == 1 ? "old" : nil)
+                if call == 1 {
+                    start.finish()
+                    try await Task.sleep(for: .seconds(5))
+                }
+                return .modified(2, validator: nil)
+            }
+            let page = Task {
+                var current: [Int] = []
+                for await update in repository.updates(force: true) {
+                    switch update {
+                    case .cached(let value, false), .fresh(let value): current.append(value)
+                    default: break
+                    }
+                }
+                return current
+            }
+            for await _ in started { break }
+            let mutation = Task { await cache.invalidateAll(kind: write) }
+            for await _ in storage.began.stream { break }
+            // The old entry is still physically present. It cannot settle the replacement read.
+            let early = try? await withDeadline(.milliseconds(100)) { await page.value }
+            XCTAssertNil(early)
+            if switchAccount { await cache.bind(account: "second") }
+            storage.release.continuation.finish()
+            await mutation.value
+            let result = await page.value
+            let beforeReopen = await calls.calls
+            XCTAssertEqual(result, switchAccount ? [] : [2])
+            XCTAssertEqual(beforeReopen, switchAccount ? 1 : 2)
+            let reopened = await repository.resolve()
+            let count = await calls.calls
+            XCTAssertEqual(reopened.value, 2)
+            XCTAssertEqual(count, 2)
+        }
+    }
+
     func testReplacedPageReadReportsFailureAndNeverFollowsAnotherAccount() async {
         let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
         await cache.bind(account: "test")

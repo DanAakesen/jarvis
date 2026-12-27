@@ -81,6 +81,7 @@ public actor JarvisCache {
         var readers: Set<UUID> = []
     }
     private var pending: [RefreshID: Pending] = [:]
+    private var removals: [Task<Void, Never>: (account: String, prefix: String, extraKey: String?)] = [:]
 
     public init(storage: any JarvisCacheStorage, now: @escaping @Sendable () -> Date = { Date() }) {
         self.storage = storage
@@ -157,8 +158,16 @@ public actor JarvisCache {
         }
     }
 
-    func read(_ key: String) async -> JarvisCacheEntry? {
-        guard let account else { return nil }
+    func read(_ key: String, session expectedSession: UUID? = nil) async -> JarvisCacheEntry? {
+        let session = expectedSession ?? generation
+        guard let account, isCurrent(session) else { return nil }
+        // A foreground read can overtake a lower-priority removal queued on the storage actor.
+        // Wait only for removals covering this entry, including open tasks derived from notes.
+        for (removal, target) in removals where target.account == account
+            && (key.hasPrefix(target.prefix) || key == target.extraKey) {
+            await removal.value
+        }
+        guard isCurrent(session), !Task.isCancelled else { return nil }
         return await storage.read(account: account, key: key)
     }
 
@@ -187,8 +196,13 @@ public actor JarvisCache {
             if let revision = revisions[key] { cancelPending(revision: revision) }
             revisions[key] = UUID()
         }
-        if let openTasks { await storage.remove(account: account, key: openTasks) }
-        await storage.remove(account: account, keyPrefix: kind.rawValue)
+        let removal = Task { [storage] in
+            if let openTasks { await storage.remove(account: account, key: openTasks) }
+            await storage.remove(account: account, keyPrefix: kind.rawValue)
+        }
+        removals[removal] = (account, kind.rawValue, openTasks)
+        await removal.value
+        removals[removal] = nil
     }
 
     func invalidate(_ key: String) async {
@@ -249,7 +263,7 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
     public func cachedValue() async -> Value? {
         guard let session = await cache.session() else { return nil }
         let revision = await cache.revision(for: key)
-        guard let entry = await cache.read(key),
+        guard let entry = await cache.read(key, session: session),
               await cache.isCurrent(session, key: key, revision: revision), !Task.isCancelled else { return nil }
         let value = try? JSONDecoder().decode(Value.self, from: entry.data)
         guard await cache.isCurrent(session, key: key, revision: revision), !Task.isCancelled else { return nil }
@@ -340,7 +354,7 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
             if await cache.isCurrent(session) { superseded?.set() }
             return false
         }
-        let entry = await cache.read(key)
+        let entry = await cache.read(key, session: session)
         let value = entry.flatMap { try? JSONDecoder().decode(Value.self, from: $0.data) }
         var isFresh = false
         if freshness > 0, let entry, value != nil { isFresh = await cache.age(of: entry) < freshness }
