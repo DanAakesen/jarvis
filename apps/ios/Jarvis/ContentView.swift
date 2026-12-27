@@ -58,6 +58,7 @@ struct ContentView: View {
     @State private var pendingSettingsPage: JarvisSettingsPageID?
     @State private var healthClient: JarvisHealthClient?
     @State private var usageClient: JarvisUsageClient?
+    @State private var usageProviders = JarvisProviderUsageStore()
     @State private var statusClient: JarvisStatusClient?
     @State private var proactiveClient: JarvisProactiveClient?
     /// Proactive settings live above the Proactive page so asynchronous saves and late edits survive
@@ -384,6 +385,7 @@ struct ContentView: View {
                         workspaceRuntime.resetSession()
                         proactiveSettingsModel.resetSession()
                         ownerControls.resetSession()
+                        usageProviders = JarvisProviderUsageStore()
                         pendingNotePath = nil
                         await voiceModel.resetForNewSession()
                         guard !Task.isCancelled else { return }
@@ -671,6 +673,7 @@ struct ContentView: View {
         } else if destination == .usage {
             JarvisUsageArea(
                 client: usageClient,
+                providers: usageProviders,
                 proactiveClient: proactiveClient,
                 language: language,
                 onRetryConfiguration: { remakeInsightsClients() },

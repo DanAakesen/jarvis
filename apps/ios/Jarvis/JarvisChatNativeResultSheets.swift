@@ -1508,9 +1508,12 @@ struct JarvisChatCostResultSheet: View {
         case .usage:
             usageState = .loading
             do {
-                let report = try await usageClient.report(period: selectedPeriod)
+                let period = selectedPeriod
+                let report = try await usageClient.report(period: period)
                 guard !Task.isCancelled else { return }
-                usageState = .loaded(JarvisUsageSummary(report: report, period: selectedPeriod))
+                let summary = await JarvisUsageSummary.prepare(report: report, period: period)
+                guard !Task.isCancelled, selectedPeriod == period else { return }
+                usageState = .loaded(summary)
             } catch is CancellationError {
             } catch {
                 guard !Task.isCancelled else { return }

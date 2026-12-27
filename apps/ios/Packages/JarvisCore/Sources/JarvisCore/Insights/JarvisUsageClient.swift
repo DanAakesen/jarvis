@@ -493,6 +493,11 @@ public struct JarvisUsageSourceBucket: Equatable, Identifiable, Sendable {
 /// The numbers behind the Usage page, derived from one report. No value is invented: when no cost is reported
 /// the page counts records and says so.
 public struct JarvisUsageSummary: Equatable, Sendable {
+    /// Parsing timestamps and building both currencies' buckets can span a thousand rows.
+    @concurrent public static func prepare(report: JarvisUsageReport, period: JarvisUsagePeriod) async -> Self {
+        Self(report: report, period: period)
+    }
+
     public static let topTaskLimit = 6
     public static let maximumBuckets = 60
 

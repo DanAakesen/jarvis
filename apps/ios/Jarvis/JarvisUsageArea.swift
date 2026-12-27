@@ -18,6 +18,7 @@ struct JarvisUsageArea: View {
     /// report from the server, never from the copy kept before the call ended.
     init(
         client: JarvisUsageClient?,
+        providers: JarvisProviderUsageStore,
         proactiveClient: JarvisProactiveClient? = nil,
         language: JarvisAppLanguage,
         onRetryConfiguration: @escaping () -> Void,
@@ -26,6 +27,7 @@ struct JarvisUsageArea: View {
         opensLiveCheck: Bool = false
     ) {
         self.client = client
+        self.providers = providers
         self.proactiveClient = proactiveClient
         self.language = language
         self.onRetryConfiguration = onRetryConfiguration
@@ -61,7 +63,7 @@ struct JarvisUsageArea: View {
     @State private var tab: Tab = .azure
     @State private var azurePeriod: JarvisUsagePeriod = .currentMonth
     @State private var azureGroupBy = "service"
-    @State private var providers = JarvisProviderUsageStore()
+    let providers: JarvisProviderUsageStore
     @State private var providerReloadToken = 0
     @State private var providerForce = false
     @State private var monthTick = 0
@@ -84,6 +86,7 @@ struct JarvisUsageArea: View {
     @State private var proactiveStatus: JarvisInsightsLoad<JarvisProactiveStatus> = .loading
     @State private var proactiveRefreshFailure: JarvisInsightsFailure?
     @State private var proactiveReloadToken = 0
+    @State private var handledProactiveReload = 0
 
     private var now: Date { fixedNow ?? Date() }
 
@@ -164,22 +167,25 @@ struct JarvisUsageArea: View {
                 floatingBar
             }
         )
-        .task(id: LoadKey(period: period, token: reloadToken)) {
+        .task(id: tab == .azure || scenePhase == .background ? nil : LoadKey(period: period, token: reloadToken)) {
+            guard tab != .azure, scenePhase != .background else { return }
             await reload()
         }
-        .task(id: "\(tab == .github)-\(proactiveReloadToken)") {
-            if tab == .github {
-                await loadProactiveStatus(force: true)
-            }
+        .task(id: tab == .github && scenePhase != .background ? proactiveReloadToken : nil) {
+            guard tab == .github, scenePhase != .background else { return }
+            let token = proactiveReloadToken
+            await loadProactiveStatus(force: token != handledProactiveReload)
+            if !Task.isCancelled { handledProactiveReload = token }
         }
-        .task(id: providerLoadKey) {
+        .task(id: scenePhase == .background ? nil : providerLoadKey) {
+            guard scenePhase != .background else { return }
             await loadProviders()
         }
         // The GitHub figures belong to a UTC month. While that tab is open, one sleep runs to the next month start
         // and then redraws and reads once (it keeps the wait after a failure); there is no periodic polling. A
         // fixed clock (fixtures) never sleeps.
-        .task(id: MonthBoundaryKey(account: tab == .github ? client.map { ObjectIdentifier($0) } : nil, tick: monthTick)) {
-            guard tab == .github, let client, fixedNow == nil else { return }
+        .task(id: MonthBoundaryKey(account: tab == .github && scenePhase != .background ? client.map { ObjectIdentifier($0) } : nil, tick: monthTick)) {
+            guard scenePhase != .background, tab == .github, let client, fixedNow == nil else { return }
             let boundary = JarvisGitHubUsage.nextMonthStart(after: Date())
             while Date() < boundary {
                 do { try await Task.sleep(for: .seconds(boundary.timeIntervalSinceNow + 1)) } catch { return }
@@ -193,15 +199,6 @@ struct JarvisUsageArea: View {
             // Another signed-in client: what was read for the last one is not shown, and the tab reads again.
             if let client { providers.adopt(client) }
             providerReloadToken += 1
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active, let loadedScope, loadedScope != reportScope {
-                reloadToken += 1
-            }
-            // Back in front: read Azure or GitHub again only when what is held is older than the server's cache.
-            if phase == .active, tab != .tasks {
-                providerReloadToken += 1
-            }
         }
     }
 
@@ -227,6 +224,8 @@ struct JarvisUsageArea: View {
                     ? text(.statusOfflineShort)
                     : text(.statusErrorShort)
             )
+        } else if isRefreshing {
+            JarvisFreshness(state: .stale, text: text(.loading))
         } else if let asOf = summary?.asOf {
             JarvisFreshness(state: .live, text: formatted(.updatedAt, shortTime(asOf)))
         }
@@ -1082,30 +1081,32 @@ struct JarvisUsageArea: View {
             // copy kept before the call ended.
             try await client.fetchReport(period: selected, validator: mustBeFresh ? nil : $0)
         }
+        var displayed: JarvisUsageReport?
         for await update in repository.updates(force: force) {
             guard !Task.isCancelled, requestID == currentRequest, period == selected else { return }
             switch update {
-            case .cached(_, isStale: true):
-                if summary == nil { load = .loading }
-            case .cached(let report, isStale: false):
+            case .cached(let report, _):
                 guard !mustBeFresh else { break }
+                let prepared = await JarvisUsageSummary.prepare(report: report, period: selected)
+                guard !Task.isCancelled, requestID == currentRequest, period == selected else { return }
+                displayed = report
                 loadedScope = scope
-                load = .loaded(JarvisUsageSummary(report: report, period: selected))
+                load = .loaded(prepared)
                 refreshFailure = nil
             case .fresh(let report):
-                loadedScope = scope
-                load = .loaded(JarvisUsageSummary(report: report, period: selected))
+                if displayed != report {
+                    let prepared = await JarvisUsageSummary.prepare(report: report, period: selected)
+                    guard !Task.isCancelled, requestID == currentRequest, period == selected else { return }
+                    loadedScope = scope
+                    load = .loaded(prepared)
+                }
                 refreshFailure = nil
                 liveCheckPending = false
             case .refreshing:
                 break
-            case .failed(let error, let cached):
+            case .failed(let error, _):
                 let failure = JarvisInsightsFailure(error)
-                if let cached, !mustBeFresh {
-                    loadedScope = scope
-                    load = .loaded(JarvisUsageSummary(report: cached, period: selected))
-                    refreshFailure = failure
-                } else if summary != nil {
+                if summary != nil {
                     refreshFailure = failure
                 } else {
                     load = .failed(failure)
