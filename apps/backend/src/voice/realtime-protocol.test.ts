@@ -124,6 +124,7 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     ]) {
       const { instructions } = update.session as { instructions: string };
       expect(instructions).toMatch(/definite .*commitment.*ask_jarvis.*without a command/u);
+      expect(instructions).toMatch(/focused question.*answer.*ask_jarvis/u);
       expect(instructions).toContain('Answer small talk');
     }
   });
