@@ -103,7 +103,8 @@
 "chat.handoffPlusApart" = "Your draft in Chat has its own text or files, so what you pick from Home waits apart from it. Your draft is unchanged and nothing was sent. Use + here to add to that draft instead.";
 "chat.homeFollowUp" = "Home message";
 "chat.homeFollowUp.remove" = "Remove the Home message";
-"chat.homeFollowUp.queued" = "Sends with the Home message when this reply ends.";
+"chat.homeFollowUp.queued" = "Sends with the Home message when this reply ends. If you leave Chat, it sends when you return.";
+"chat.homeFollowUp.queuedFiles" = "Sends with the Home message when this reply ends. Leaving Chat removes the files and cancels this send.";
 "chat.homeFollowUp.stale" = "That Home message has changed. Your draft is kept; send it again without the Home message.";
 "chat.homeFollowUp.unavailable" = "Jarvis cannot use that Home message right now. Your draft is kept; send it again without the Home message.";
 "chat.homeFollowUp.unsupported" = "This Jarvis server cannot continue a Home message yet. Your draft is kept; send it again without the Home message.";

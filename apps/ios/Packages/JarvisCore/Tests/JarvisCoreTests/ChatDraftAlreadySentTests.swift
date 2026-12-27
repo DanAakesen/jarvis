@@ -1186,20 +1186,38 @@ final class ChatSubmissionPressTests: XCTestCase {
     }
 
     func testAnArmedHomeSendGoesOnlyWithExactlyTheQuestionItWasPressedFor() {
+        var composer = ComposerDraft()
+        composer.edit("Why?", revision: composer.revision)
         var followUp = ChatHomeFollowUp(ref: JarvisHomeBriefingRef(id: "brief-1", revision: "r7"), headline: "Leave")
-        XCTAssertNil(followUp.armedStep(words: "Why?", attachmentIDs: [], sessionID: "12"))
+        XCTAssertNil(followUp.armedStep(composer: composer, attachmentIDs: [], sessionID: "12"))
         let file = UUID()
-        followUp.armed = ChatHomeFollowUp.Armed(words: "Why?", attachmentIDs: [file], sessionID: "12")
-        XCTAssertEqual(followUp.armedStep(words: "Why?", attachmentIDs: [file], sessionID: "12"), .send)
-        XCTAssertEqual(followUp.armedStep(words: "", attachmentIDs: [file], sessionID: "12"), .wait,
-                       "the saved draft may not be back yet")
-        XCTAssertEqual(followUp.armedStep(words: "Buy milk", attachmentIDs: [file], sessionID: "12"), .disarm)
-        XCTAssertEqual(followUp.armedStep(words: "Why?", attachmentIDs: [], sessionID: "12"), .disarm,
-                       "a lost file never sends a smaller request")
-        XCTAssertEqual(followUp.armedStep(words: "Why?", attachmentIDs: [file], sessionID: "13"), .disarm)
+        followUp.armed = ChatHomeFollowUp.Armed(composer: composer, attachmentIDs: [file], sessionID: "12")
+        func step(_ draft: ComposerDraft, files: [UUID]? = nil, session: String? = "12") -> ChatHomeFollowUp.ArmedStep? {
+            followUp.armedStep(composer: draft, attachmentIDs: files ?? [file], sessionID: session)
+        }
+        XCTAssertEqual(step(composer), .send)
+        XCTAssertEqual(step(composer, session: nil), .wait, "the conversation is not loaded yet")
+        XCTAssertEqual(step(composer, session: "13"), .disarm)
+        XCTAssertEqual(step(composer, files: []), .disarm, "a lost file never sends a smaller request")
+
+        var retyped = composer
+        retyped.edit("", revision: retyped.revision)
+        XCTAssertEqual(step(retyped), .disarm)
+        retyped.edit("Why?", revision: retyped.revision)
+        XCTAssertEqual(step(retyped), .disarm, "clearing and typing the same words again never revives the Send")
+
+        var rebuilt = ComposerDraft()
+        XCTAssertEqual(step(rebuilt), .disarm, "only a question left untouched may come back")
+        followUp.armed?.leftChat = true
+        XCTAssertEqual(step(rebuilt), .wait, "the saved draft is not back yet")
+        rebuilt.replace(with: "Why?")
+        XCTAssertEqual(step(rebuilt), .send, "the saved draft brought the same question back")
+        XCTAssertEqual(step(retyped), .disarm, "the same words typed again stay cancelled")
+        rebuilt.replace(with: "Buy milk")
+        XCTAssertEqual(step(rebuilt), .disarm)
+
         followUp.awaitsDraft = true
-        XCTAssertEqual(followUp.armedStep(words: "Why?", attachmentIDs: [file], sessionID: "12"), .disarm)
-        XCTAssertEqual(followUp.chosen.ref, followUp.ref)
+        XCTAssertEqual(step(composer), .disarm)
         XCTAssertNil(followUp.chosen.armed)
         XCTAssertEqual(JarvisChatClientError.serverEvent(code: "stale_briefing", message: "x").homeFollowUpRefusal, .stale)
         XCTAssertEqual(

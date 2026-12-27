@@ -83,25 +83,36 @@ public struct ChatSubmissionReceipt: Equatable, Sendable {
 
 /// The Home message Dan continued in Chat. Its id and revision go to the server; its headline only labels the chip.
 public struct ChatHomeFollowUp: Equatable, Sendable {
-    /// Send was pressed while a reply ran: these words and files go with the message once that reply has ended.
+    /// Send was pressed while a reply ran: that exact question goes with the message once the reply has ended.
     public struct Armed: Equatable, Sendable {
         public let words: String
         public let attachmentIDs: [UUID]
         public let sessionID: String?
+        /// The composer as Send left it. Any edit moves these on, even one that types the same words again.
+        private let revision: UUID
+        private let editCount: Int
+        /// He left Chat with the question untouched: the saved draft may bring it back into a new composer.
+        public var leftChat = false
 
-        public init(words: String, attachmentIDs: [UUID], sessionID: String?) {
-            self.words = words
+        public init(composer: ComposerDraft, attachmentIDs: [UUID], sessionID: String?) {
+            words = composer.text
+            revision = composer.revision
+            editCount = composer.editCount
             self.attachmentIDs = attachmentIDs
             self.sessionID = sessionID
+        }
+
+        fileprivate func holds(_ composer: ComposerDraft) -> Bool {
+            composer.revision == revision && composer.editCount == editCount
         }
     }
 
     public enum ArmedStep: Equatable, Sendable {
         /// The composer still holds exactly what Send was pressed for.
         case send
-        /// The saved draft has not come back into the composer yet.
+        /// The saved draft or the conversation is not back yet.
         case wait
-        /// The question changed, moved conversation or is no longer the one: only a new Send sends it.
+        /// The question was changed, moved conversation or is no longer the one: only a new Send sends it.
         case disarm
     }
 
@@ -109,6 +120,8 @@ public struct ChatHomeFollowUp: Equatable, Sendable {
     public let headline: String
     /// Chosen while Chat held another draft: it joins the next question, or that draft with Add to message.
     public var awaitsDraft = false
+    /// The composer words this message travels with, as Chat last left them. A saved draft with other words steps in.
+    public var words = ""
     public var armed: Armed?
 
     public init(ref: JarvisHomeBriefingRef, headline: String) {
@@ -119,13 +132,16 @@ public struct ChatHomeFollowUp: Equatable, Sendable {
     /// The message alone, as a request carries it.
     public var chosen: ChatHomeFollowUp { ChatHomeFollowUp(ref: ref, headline: headline) }
 
-    /// What the armed Send does once no reply runs, or nil when none is armed.
-    public func armedStep(words: String, attachmentIDs: [UUID], sessionID: String?) -> ArmedStep? {
+    /// What the armed Send does now, or nil when none is armed.
+    public func armedStep(composer: ComposerDraft, attachmentIDs: [UUID], sessionID: String?) -> ArmedStep? {
         guard let armed else { return nil }
-        guard !awaitsDraft, attachmentIDs == armed.attachmentIDs,
-              armed.sessionID == nil || armed.sessionID == sessionID else { return .disarm }
-        if words.isEmpty { return .wait }
-        return words == armed.words ? .send : .disarm
+        guard !awaitsDraft, attachmentIDs == armed.attachmentIDs else { return .disarm }
+        if let pressed = armed.sessionID, pressed != sessionID { return sessionID == nil ? .wait : .disarm }
+        if armed.holds(composer) { return .send }
+        // Only the saved draft putting the same words back into a new composer is still the same question.
+        guard armed.leftChat, !composer.lastEditByOwner else { return .disarm }
+        if composer.text.isEmpty { return .wait }
+        return composer.text == armed.words ? .send : .disarm
     }
 }
 

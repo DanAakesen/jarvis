@@ -245,7 +245,9 @@ final class JarvisChatModel: ObservableObject {
     let composerDraft = ChatComposerDraft()
     private(set) lazy var sharedDraft: JarvisSharedChatDraft? = {
         guard !fixtureMode, let client else { return nil }
-        return JarvisSharedChatDraft(client: client, editor: composerDraft)
+        let draft = JarvisSharedChatDraft(client: client, editor: composerDraft)
+        draft.onShow = { [weak self] text in self?.sharedDraftShowed(text) }
+        return draft
     }()
     @Published var pendingAttachments: [PendingChatAttachment] = []
     /// The Home message the next question continues. Shown as a removable chip, and kept in the session's recovery
@@ -1288,7 +1290,8 @@ final class JarvisChatModel: ObservableObject {
 
     /// Continue in Chat from a Home message: nothing is sent now. Words typed on Home wait in the composer, or beside an
     /// unsent draft as a request of their own that continues the same message. A draft already there is not about it, so
-    /// the message waits for the next question unless Dan adds it to that draft.
+    /// the message waits for the next question unless Dan adds it to that draft. Called only once the saved draft has
+    /// come back, so an empty composer really is empty.
     func continueHomeMessage(_ followUp: ChatHomeFollowUp, words: String, handoffID: UUID) {
         let composerFree = ChatSteeringContinuationPolicy.composerIsFree(
             composerText: composerDraft.value.text, hasPendingAttachments: !pendingAttachments.isEmpty
@@ -1300,17 +1303,42 @@ final class JarvisChatModel: ObservableObject {
         }
         var chosen = followUp.chosen
         chosen.awaitsDraft = !composerFree && !alreadyAttached
+        chosen.words = composerDraft.value.text
         homeFollowUp = chosen
     }
 
     /// Add to message, or the composer emptied: the waiting Home message joins what comes next.
     func attachHomeFollowUp() {
-        if homeFollowUp?.awaitsDraft == true { homeFollowUp?.awaitsDraft = false }
+        guard var followUp = homeFollowUp, followUp.awaitsDraft else { return }
+        followUp.awaitsDraft = false
+        followUp.words = composerDraft.value.text
+        homeFollowUp = followUp
     }
 
     /// Words from elsewhere took the composer: they are not about the chosen message, which waits for the next one.
     private func holdBackHomeFollowUp() {
         if homeFollowUp?.awaitsDraft == false { homeFollowUp?.awaitsDraft = true }
+    }
+
+    /// A saved or synced draft put words the message was not chosen with into the composer.
+    private func sharedDraftShowed(_ text: String) {
+        if !text.isEmpty, text != homeFollowUp?.words { holdBackHomeFollowUp() }
+        sendArmedHomeFollowUpIfIdle()
+    }
+
+    /// Leaving Chat: the message keeps the words it goes with, and an armed question he has not changed since pressing
+    /// Send may come back with the saved draft. Attached files do not survive leaving, so such a Send is cancelled.
+    func leaveHomeQuestion() {
+        guard var followUp = homeFollowUp, !followUp.awaitsDraft else { return }
+        followUp.words = composerDraft.value.text
+        if var armed = followUp.armed {
+            let step = followUp.armedStep(
+                composer: composerDraft.value, attachmentIDs: pendingAttachments.map(\.id), sessionID: sessionID
+            )
+            armed.leftChat = true
+            followUp.armed = step == .disarm || !armed.attachmentIDs.isEmpty ? nil : armed
+        }
+        homeFollowUp = followUp
     }
 
     func composerEmptinessChanged() {
@@ -1321,7 +1349,6 @@ final class JarvisChatModel: ObservableObject {
     /// The chip's remove button: the next Send goes without the Home message, also for a restored draft.
     func removeHomeFollowUp() {
         guard let removed = homeFollowUp?.ref else { return }
-        clearQueuedHomeNotice()
         homeFollowUp = nil
         if composerPressClaim?.press.homeFollowUp?.ref == removed { composerPressClaim = nil }
         if failedTurn?.press?.homeFollowUp?.ref == removed, composerCarriesRefusedRequest {
@@ -1334,16 +1361,18 @@ final class JarvisChatModel: ObservableObject {
     /// A Home message never steers a running reply: Send keeps the words, and they go as their own turn once it ends.
     private func armHomeFollowUp(_ followUp: ChatHomeFollowUp) {
         var queued = followUp
+        queued.words = composerDraft.value.text
         queued.armed = ChatHomeFollowUp.Armed(
-            words: composerDraft.value.text, attachmentIDs: pendingAttachments.map(\.id), sessionID: sessionID
+            composer: composerDraft.value, attachmentIDs: pendingAttachments.map(\.id), sessionID: sessionID
         )
         homeFollowUp = queued
         actionError = nil
-        turnNotice = chatCopy(.homeFollowUpQueued)
     }
 
-    private func clearQueuedHomeNotice() {
-        if turnNotice == chatCopy(.homeFollowUpQueued) { turnNotice = nil }
+    /// Shown for as long as a Send is armed, on a rebuilt screen too.
+    private var queuedHomeNotice: String? {
+        guard let armed = homeFollowUp?.armed else { return nil }
+        return chatCopy(armed.attachmentIDs.isEmpty ? .homeFollowUpQueued : .homeFollowUpQueuedFiles)
     }
 
     /// Deferred, so a Send never starts in the middle of the state change that reported the reply's end.
@@ -1352,15 +1381,22 @@ final class JarvisChatModel: ObservableObject {
         Task { @MainActor [weak self] in self?.sendArmedHomeFollowUp() }
     }
 
-    /// Only a Chat that is on screen, loaded and sees no running or unconfirmed turn sends it.
+    /// A changed question is cancelled at once. It is sent only by a Chat on screen and loaded that sees no running or
+    /// unconfirmed turn, and only while the recovery store still holds this same armed question, so two screens never
+    /// send it twice.
     private func sendArmedHomeFollowUp() {
-        guard isSessionValid, isReadyForHandoff, !lifecycle.isObservationSuspended, !lifecycle.isSending,
-              !hasActiveSharedPreAckSubmission, !hasPendingDispatchedSubmission,
+        guard isSessionValid, !lifecycle.isObservationSuspended,
+              turnRecovery == nil || turnRecovery?.homeFollowUp(epoch: sessionEpoch) == homeFollowUp,
               let step = homeFollowUp?.armedStep(
-                  words: composerDraft.value.text, attachmentIDs: pendingAttachments.map(\.id), sessionID: sessionID
-              ), step != .wait else { return }
+                  composer: composerDraft.value, attachmentIDs: pendingAttachments.map(\.id), sessionID: sessionID
+              ) else { return }
+        if step == .send {
+            guard isReadyForHandoff, !lifecycle.isSending, !hasActiveSharedPreAckSubmission,
+                  !hasPendingDispatchedSubmission else { return }
+        } else if step == .wait {
+            return
+        }
         homeFollowUp?.armed = nil
-        clearQueuedHomeNotice()
         if step == .send { send() }
     }
 
@@ -1429,7 +1465,6 @@ final class JarvisChatModel: ObservableObject {
         var press = pressForComposer()
         if let followUp = homeFollowUp, !followUp.awaitsDraft {
             if press.homeFollowUp?.ref != followUp.ref { press = .begin(homeFollowUp: followUp.chosen) }
-            clearQueuedHomeNotice()
             homeFollowUp = nil
         }
         let text = composerDraft.value.consume()
@@ -1736,10 +1771,11 @@ final class JarvisChatModel: ObservableObject {
     /// Retry waits, then why a request is kept apart. Nil when there is nothing to say.
     var composerBannerText: String? {
         let lead = actionError ?? turnNotice
+        let queued = queuedHomeNotice
         let kept = keptRequestNotice
         let behind = keptBehindNotice
-        guard lead != nil || kept != nil || behind != nil else { return nil }
-        return [lead, retryHoldNotice, kept, behind].compactMap { $0 }.joined(separator: " ")
+        guard lead != nil || queued != nil || kept != nil || behind != nil else { return nil }
+        return [lead, queued, retryHoldNotice, kept, behind].compactMap { $0 }.joined(separator: " ")
     }
 
     /// Only the first kept request shows in full, so the others say how many wait behind it. They come up in order,
@@ -4114,7 +4150,8 @@ final class JarvisChatModel: ObservableObject {
     /// owner's next Send of it, untouched, carries the same submission id and any edit or new attachment starts a new one.
     private func claimComposer(for press: ChatHeldPress?) {
         // A restored draft brings its own Home message back; one without it is not about a message chosen meanwhile.
-        if let own = press?.homeFollowUp {
+        if var own = press?.homeFollowUp {
+            own.words = composerDraft.value.text
             homeFollowUp = own
         } else {
             holdBackHomeFollowUp()

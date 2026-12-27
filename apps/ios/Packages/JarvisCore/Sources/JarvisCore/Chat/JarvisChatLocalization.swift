@@ -199,6 +199,7 @@ public enum JarvisChatLocalizationKey: String, CaseIterable, Sendable {
     case homeFollowUp = "chat.homeFollowUp"
     case homeFollowUpRemove = "chat.homeFollowUp.remove"
     case homeFollowUpQueued = "chat.homeFollowUp.queued"
+    case homeFollowUpQueuedFiles = "chat.homeFollowUp.queuedFiles"
     case homeFollowUpStale = "chat.homeFollowUp.stale"
     case homeFollowUpUnavailable = "chat.homeFollowUp.unavailable"
     case homeFollowUpUnsupported = "chat.homeFollowUp.unsupported"

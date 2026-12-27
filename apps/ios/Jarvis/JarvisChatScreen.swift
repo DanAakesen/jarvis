@@ -297,12 +297,10 @@ struct JarvisChatScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
         .onChange(of: notificationContextError, initial: true) { _, _ in syncWarmOpenContext() }
-        .task(id: isActiveSession && (handoff?.action != nil || handoff?.homeFollowUp != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission)) ? handoff?.id : nil) {
+        .task(id: isActiveSession && isHandoffDue ? handoff?.id : nil) {
             // Observe the root-owned action directly, even when navigation renders
             // Chat before its parent refreshes. Readiness replaces the old 10s poll.
-            guard !Task.isCancelled, isActiveSession, let pending = handoff,
-                  pending.action != nil || pending.homeFollowUp != nil
-                    || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission) else { return }
+            guard !Task.isCancelled, isActiveSession, let pending = handoff, isHandoffDue else { return }
             if let followUp = pending.homeFollowUp {
                 model.continueHomeMessage(followUp, words: pending.text, handoffID: pending.id)
                 composerFocused = true
@@ -594,6 +592,7 @@ struct JarvisChatScreen: View {
         warmOpenContext.isActiveSession = false
         warmOpenOrchestrator.teardown()
         dictation.stop()
+        model.leaveHomeQuestion()
         model.suspendObservation()
         model.stopLiveStream()
         // A running call keeps the share it is watching when Chat is left; sign-out ends it for both.
@@ -1061,6 +1060,14 @@ struct JarvisChatScreen: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.dock")
+    }
+
+    /// A Home follow-up waits for the saved draft, so an old draft is neither sent with it nor overwritten by it. Other
+    /// plus actions run at once, and typed words wait for the loaded conversation.
+    private var isHandoffDue: Bool {
+        guard let pending = handoff else { return false }
+        if pending.homeFollowUp != nil { return model.sharedDraft?.isRestoreSettled ?? true }
+        return pending.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission)
     }
 
     /// The composer holds files or a Home message, so a minimised call stands above it instead of in its place.
