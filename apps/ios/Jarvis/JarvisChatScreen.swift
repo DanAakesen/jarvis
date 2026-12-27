@@ -1631,8 +1631,8 @@ struct JarvisChatTranscriptRow: View {
         let hasText = !row.message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let blocks = row.message.blocks.excluding(hiddenHTMLDeliveries).withoutRepeatedHTMLApps
         let singleResult = blocks.count == 1 && row.message.role != .dan
-        let receiptCount = blocks.filter { calendarReceipt($0) != nil }.count
-        let textBesideMenu = singleResult && hasText && receiptCount == 0
+        let receipts = blocks.compactMap { calendarReceipt($0) }
+        let textBesideMenu = singleResult && hasText && receipts.isEmpty
         VStack(alignment: row.message.role == .dan ? .trailing : .leading, spacing: theme.spacing.small) {
             if hasText && !textBesideMenu {
                 messageText
@@ -1644,7 +1644,7 @@ struct JarvisChatTranscriptRow: View {
                         if let receipt = calendarReceipt(block) {
                             JarvisChatCalendarReceiptRow(
                                 block: block, receipt: receipt, lines: receiptLines(receipt, block: block),
-                                namesEvent: receiptCount > 1, onOpen: onOpenNativeResult
+                                name: receipt.name(among: receipts), onOpen: onOpenNativeResult
                             )
                         } else {
                             JarvisChatBlockView(
@@ -1714,8 +1714,8 @@ struct JarvisChatTranscriptRow: View {
 
     /// The write's own lines, unless the reply above already says them.
     private func receiptLines(_ receipt: ChatCalendarReceipt, block: ChatBlock) -> String? {
-        if ChatCalendarReceipt.isSaid(by: row.message.text, interrupted: row.message.interrupted,
-                                      tools: row.replyTools, block: block) { return nil }
+        if ChatCalendarReceipt.isSaid(by: row.message.text, interrupted: row.message.interrupted, tools: row.replyTools,
+                                      liveWrite: row.message.confirmedCalendarWrite, block: block) { return nil }
         let entries = receipt.items.map { item in item.description.map { "\(item.title)\n\($0)" } ?? item.title }
         let repeatsTitle = row.message.text.trimmingCharacters(in: .whitespacesAndNewlines)
             .localizedCaseInsensitiveCompare(block.title) == .orderedSame

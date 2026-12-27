@@ -595,6 +595,37 @@ final class ChatNativeResultTests: XCTestCase {
         XCTAssertFalse(said("Added the", interrupted: true, tools: created))
         XCTAssertFalse(said("Here is your week.", tools: try tools("calendar_list_events")))
         XCTAssertFalse(said("I could not confirm it.", tools: try tools("calendar_create_event", unknown: true)))
+
+        // Before History stores the turn's tools, only the live write of exactly that turn counts.
+        func live(_ name: String, turn: String = "41", outcome: String = "ok", unknown: Bool = false) throws -> ChatToolActivity {
+            try JSONDecoder().decode(ChatToolActivity.self, from: Data("""
+            {"type":"tool-call-finished","source":"chat","activityId":"\(UUID().uuidString)","messageId":"\(turn)",
+             "toolName":"\(name)","outcome":"\(outcome)","outcomeUnknown":\(unknown)}
+            """.utf8))
+        }
+        let done = try live("calendar_create_event")
+        XCTAssertTrue(ChatCalendarReceipt.confirmsWrite(turnID: "41", live: [done]))
+        XCTAssertTrue(ChatCalendarReceipt.confirmsWrite(turnID: "40", steeringIDs: ["41"], live: [done]))
+        XCTAssertFalse(ChatCalendarReceipt.confirmsWrite(turnID: "42", live: [done]))
+        XCTAssertFalse(ChatCalendarReceipt.confirmsWrite(turnID: nil, live: [done]))
+        XCTAssertFalse(ChatCalendarReceipt.confirmsWrite(turnID: "41", live: [try live("calendar_list_events")]))
+        XCTAssertFalse(ChatCalendarReceipt.confirmsWrite(
+            turnID: "41", live: [done, try live("calendar_update_event", unknown: true)]
+        ))
+        XCTAssertTrue(ChatCalendarReceipt.isSaid(
+            by: "Added the trip.", interrupted: false, tools: [], liveWrite: true, block: write
+        ))
+
+        // Writes with the same title are told apart by their day.
+        func receipt(_ start: String) throws -> ChatCalendarReceipt {
+            try XCTUnwrap(ChatCalendarReceipt(
+                block: try block(items: #"[{"title":"Trip","description":"\#(start) – 2026-12-30 (all day)"}]"#),
+                result: result
+            ))
+        }
+        let twins = try [receipt("2026-12-28"), receipt("2026-12-29")]
+        XCTAssertEqual(twins.map { $0.name(among: twins) }, ["Trip · 28 December 2026", "Trip · 29 December 2026"])
+        XCTAssertNil(twins[0].name(among: [twins[0]]))
     }
 
     func testTaskLinkRequiresExactIdVersionAndDoneState() throws {

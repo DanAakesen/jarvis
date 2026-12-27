@@ -323,7 +323,7 @@ struct JarvisChatCalendarReceiptRow: View {
     /// Nil under a reply that already says what was written.
     let lines: String?
     /// Set when the message has several writes, so each action says which event it opens.
-    let namesEvent: Bool
+    let name: String?
     let onOpen: (ChatNativeResult) -> Void
 
     var body: some View {
@@ -332,11 +332,11 @@ struct JarvisChatCalendarReceiptRow: View {
                 JarvisSelectableReply(text: lines, identifier: "chat.block.text.\(block.id)", rendersMarkdown: false)
             }
             JarvisLabelledButton(
-                title: title,
+                title: name ?? action,
                 systemImage: "calendar",
                 identifier: "chat.block.native.\(block.id)",
                 isCompact: true,
-                accessibilityTitle: "\(action), \(receipt.items.map(\.title).joined(separator: ", "))"
+                accessibilityTitle: "\(action), \(name ?? receipt.items.map(\.title).joined(separator: ", "))"
             ) {
                 onOpen(receipt.result)
             }
@@ -347,11 +347,6 @@ struct JarvisChatCalendarReceiptRow: View {
     }
 
     private var action: String { JarvisChatBlockView<EmptyView>.nativeResultTitle(receipt.result) }
-
-    private var title: String {
-        if namesEvent, receipt.items.count == 1, let item = receipt.items.first { return item.title }
-        return action
-    }
 }
 
 private struct ChatImageArtifact: View {
