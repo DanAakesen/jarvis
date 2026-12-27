@@ -634,6 +634,39 @@ describe('finding free time', () => {
   });
 });
 
+describe('all-day entries read back by the days they cover', () => {
+  const trip = { id: 'trip', etag: '"t"', summary: 'Trip', start: { date: '2026-11-24' }, end: { date: '2026-11-27' } };
+  // Google's end stays exclusive; the model also gets the last day, so it never reports the day after.
+  const read = { start: '2026-11-24', end: '2026-11-27', allDay: true, endExclusive: true, lastDay: '2026-11-26' };
+
+  it('names the last day on agenda, search, detail and next reads, and in the delete question', async () => {
+    const { call } = tools({ events: [trip] });
+    expect(await call('calendar_today_agenda', {})).toMatchObject({ result: { events: [read] } });
+    expect(await call('calendar_list_events', { start: '2026-11-24', end: '2026-11-30' })).toMatchObject({ result: { events: [read] } });
+    expect(await call('calendar_list_events', { eventId: 'trip' })).toMatchObject({ result: { event: read } });
+    expect(await call('calendar_next_event', {})).toMatchObject({ result: { event: read } });
+    expect(await call('calendar_delete_event', { eventId: 'trip' }))
+      .toMatchObject({ result: { summary: 'Delete "Trip" (2026-11-24 to 2026-11-26, all day) from Google Calendar.' } });
+  });
+
+  it('describes created and series entries without presenting the exclusive end as a day', async () => {
+    const created = await tools().call('calendar_create_events', { events: [
+      { subject: 'One', startDate: '2026-12-01', endDate: '2026-12-02' }, { subject: 'Two', startDate: '2026-12-03', endDate: '2026-12-05' },
+    ] });
+    expect((created.result as { items: Json[] }).items.map(item => item.summary)).toEqual([
+      'Create "One" as an all-day event on 2026-12-01; attendees: none.',
+      'Create "Two" as an all-day event from 2026-12-03 through 2026-12-04 (inclusive); attendees: none.',
+    ]);
+    const master = { id: 'camp', etag: '"m"', summary: 'Camp', recurrence: ['RRULE:FREQ=WEEKLY;COUNT=3'], start: { date: '2026-11-24' }, end: { date: '2026-11-27' } };
+    const occurrence = { ...master, id: 'camp_20261201', recurrence: undefined, recurringEventId: 'camp', originalStartTime: { date: '2026-12-01' },
+      start: { date: '2026-12-01' }, end: { date: '2026-12-04' } };
+    const { call, calls } = tools({ events: [master, occurrence] });
+    expect(await call('calendar_move_event', { eventId: 'camp_20261201', scope: 'series', startDate: '2026-12-02', endDate: '2026-12-05' }))
+      .toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('ends 2026-11-27 (exclusive, so the last day is 2026-11-26)') } });
+    expect(writes(calls)).toEqual([]);
+  });
+});
+
 describe('the words for a next event or free time the model never answered', () => {
   const dayWindow = { startDateTime: '2026-11-23T09:00:00+01:00', endDateTime: '2026-11-23T17:00:00+01:00', durationMinutes: 60 };
   const meeting = (id: string) => event(id, id, '14:00', '15:00');

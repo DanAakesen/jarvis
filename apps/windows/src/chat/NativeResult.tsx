@@ -26,12 +26,14 @@ export async function freshEvent(api:NonNullable<Window["jarvisWindow"]>,e:Event
   if(data.event?.calendarId!==undefined&&data.event.calendarId!==e.calendarId)throw Error();
   return parseFreshDetail(data,{id:e.eventId,calendarId:e.calendarId,readOnly:e.readOnly}).baseline;
 }
-export function NativeResult({binding}:{binding?:Binding}){
+type EventName={title:string;description?:string};
+/** `names` labels each calendar action with its event, so several in one reply can be told apart. */
+export function NativeResult({binding,names}:{binding?:Binding;names?:readonly EventName[]}){
   const nav=useContext(ResultNavigation);
   if(!binding||!nav||!window.jarvisWindow)return null;
-  return <Controls key={JSON.stringify(binding)} link={binding} nav={nav}/>;
+  return <Controls key={JSON.stringify(binding)} link={binding} nav={nav} names={names}/>;
 }
-function Controls({link,nav}:{link:Binding;nav:Navigation}){
+function Controls({link,nav,names}:{link:Binding;nav:Navigation;names?:readonly EventName[]}){
   const [busy,setBusy]=useState(false),[error,setError]=useState("");
   const [verified,verify]=useState(false),[used,setUsed]=useState(false);
   const [bill,setBill]=useState<Bill>(),[group,setGroup]=useState("service");
@@ -74,7 +76,10 @@ function Controls({link,nav}:{link:Binding;nav:Navigation}){
     {link.kind==="task"&&!used&&(!verified?<button onClick={()=>load(()=>task(link,"check"))}>Check current task</button>:<>
       <button onClick={()=>load(()=>task(link,"open"))}>Edit task</button>
       <button onClick={()=>load(()=>task(link,"change"))}>{link.done?"Reopen task":"Complete task"}</button></>)}
-    {link.kind==="calendar"&&link.events.map((e,i)=><button key={i} onClick={()=>load(()=>event(e))}>{e.readOnly?"View":"Open"} event{link.events.length>1?" "+(i+1):""}</button>)}
+    {link.kind==="calendar"&&link.events.map((e,i)=>{
+      const verb=e.readOnly?"View":"Open",name=names?.[i];
+      return <button key={i} title={name?.description} aria-label={name&&verb+" event: "+name.title} onClick={()=>load(()=>event(e))}>{name?name.title:verb+" event"+(link.events.length>1?" "+(i+1):"")}</button>;
+    })}
     {link.kind==="cost"&&(link.source==="usage"?<button onClick={()=>nav.usage(link.period)}>Usage estimates · {periods[link.period]}</button>:
       !bill?<button onClick={()=>load(()=>azure(link.period,group))}>Azure billing · {periods[link.period]}</button>:<>
         <b>Azure billing · {bill.from} – {bill.to} · {bill.total.toLocaleString()} {bill.currency}{bill.stale?" · Cached":""}</b>

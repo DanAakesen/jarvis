@@ -117,6 +117,18 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
     expect(buildRealtimeTools({ windowsControlAvailable: true, phoneMode: true })).toEqual([]);
   });
 
+  it('routes definite commitments through ask_jarvis even without a command and leaves small talk direct', () => {
+    for (const update of [
+      buildRealtimeSessionUpdate({ language: 'da' }),
+      buildRealtimeSessionMutableUpdate({ language: 'en', windowsControlAvailable: true }),
+    ]) {
+      const { instructions } = update.session as { instructions: string };
+      expect(instructions).toMatch(/definite .*commitment.*ask_jarvis.*without a command/u);
+      expect(instructions).toMatch(/focused question.*answer.*ask_jarvis/u);
+      expect(instructions).toContain('Answer small talk');
+    }
+  });
+
   it('routes Jarvis actions and follow-ups to tools, tells Realtime truthfully where a delivered opening came from, and never offers either to phone calls (#2611)', () => {
     const base = { language: 'en' as const, windowsControlAvailable: true };
     const plain = buildRealtimeInstructions(base);

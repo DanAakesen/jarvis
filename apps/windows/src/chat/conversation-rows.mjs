@@ -9,7 +9,7 @@ function browserProgress(block) {
 }
 
 /** The same heading written with other case, spacing or edge punctuation ("Calendar." for "Calendar"). A longer or different title never matches. */
-function sameTitle(text, title) {
+export function sameTitle(text, title) {
   const plain = value => typeof value === "string"
     ? value.normalize("NFC").replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu, "").replace(/\s+/g, " ").toLocaleLowerCase()
     : "";
