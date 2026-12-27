@@ -4,7 +4,7 @@
 
 ### Current focus
 
-**Home and PI.** The [shared backend](https://github.com/DanAakesen/jarvis/pull/2891) merged at `a3f8c173c`. [Deploy 1300](https://github.com/DanAakesen/jarvis/actions/runs/52178532410) covers pacing, recovery from rate limits, priority scoring and follow-up on the selected Home message. Verify a real model score, a later decision affected by feedback and a useful insight reaching both devices. Compare routine watch timing with an urgent change when ordinary turns are held back.
+**Home and PI.** [Deploy 1300](https://github.com/DanAakesen/jarvis/actions/runs/52178532410) shipped the [shared backend](https://github.com/DanAakesen/jarvis/pull/2891) at `a3f8c173c`. Healthy revision `0001116` served all traffic with the verified image. Verify a real model score, a later decision affected by feedback and a useful insight reaching both devices. Compare routine watch timing with an urgent change when ordinary turns are held back.
 
 **iPhone delivery.** Apple confirmed [TestFlight 358](https://github.com/DanAakesen/jarvis/actions/runs/52166806951/job/161312339593) for internal testing. It hides idle Chat activity, keeps Activity in the + menu and shares the Sleep goal between Home and Health. The [combined preview](https://github.com/DanAakesen/jarvis/pull/2888) at `3c3b1b5e8` adds Home rotation and quicker page loads. [Build 362](https://github.com/DanAakesen/jarvis/actions/runs/52177292152) predates the [cache ordering fix](https://github.com/DanAakesen/jarvis/issues/2889). Device checks remain open for PI alert selection, [Open event after reopening History](https://github.com/DanAakesen/jarvis/pull/2877) and Realtime screen sharing across two broadcasts.
 
