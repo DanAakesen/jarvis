@@ -29,7 +29,7 @@ class DesignGuardTests(unittest.TestCase):
             ("JarvisDesignComponents.swift", "struct JarvisStatusBanner", "JarvisFloatingFill("),
             ("JarvisCalendarPage.swift", "private func draftsBanner", "isFloating: true"),
             ("JarvisDictateCapture.swift", "struct JarvisDictateStatus", "isFloating: true"),
-            ("JarvisChatScreen.swift", "private var nowBar", "JarvisFloatingFill("),
+            ("JarvisChatScreen.swift", "private func nowBar", "JarvisFloatingSurface("),
             # Over live video the ground stays plain: a wallpaper crop would cut a hole in the picture.
             ("JarvisDesignSystem.swift", "struct JarvisFloatingFill", "!floatsOverPicture"),
             # Over a backdrop the ground mixes like a card: surfaceRaised there washes the backdrop out.

@@ -29,8 +29,8 @@ struct JarvisChatFollowLayout: Equatable {
     let inspectedTurn: String?
     let expandedBlockDataIDs: Set<String>
     let selectedTimestampID: String?
-    let showsNowBar: Bool
-    let nowTitle: String
+    /// Nil while no Now bar is docked.
+    let nowBarTitle: String?
     let pendingAttachmentCount: Int
     let composerFocused: Bool
 }

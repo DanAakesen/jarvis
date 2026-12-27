@@ -82,6 +82,7 @@ private final class ChatWarmOpenLiveContext {
 
 struct JarvisChatScreen: View {
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisDesign) private var design
     @Environment(\.scenePhase) private var scenePhase
@@ -834,8 +835,7 @@ struct JarvisChatScreen: View {
                         inspectedTurn: inspectedTurn,
                         expandedBlockDataIDs: model.expandedBlockDataIDs,
                         selectedTimestampID: selectedTimestampID,
-                        showsNowBar: !composerFocused,
-                        nowTitle: model.nowTitle,
+                        nowBarTitle: dockedNowTitle,
                         pendingAttachmentCount: model.pendingAttachments.count,
                         composerFocused: composerFocused
                     ),
@@ -1009,8 +1009,8 @@ struct JarvisChatScreen: View {
                 }
                 attachmentStrip(model.keptRequestAttachments, identifierPrefix: "chat.keptPhoto", removable: false)
             }
-            if !composerFocused {
-                nowDock.jarvisTypeBoundary()
+            if let title = dockedNowTitle {
+                nowDock(title).jarvisTypeBoundary()
             }
             if let voiceModel, voiceModel.isMinimized, !model.pendingAttachments.isEmpty {
                 VoiceMiniBar(model: voiceModel, onRestore: { onNavigate(.voice) })
@@ -1405,32 +1405,39 @@ struct JarvisChatScreen: View {
         return ""
     }
 
+    /// The keyboard takes the Now bar's room. Nil draws no bar, so there is no gap and nothing for VoiceOver.
+    private var dockedNowTitle: String? {
+        composerFocused ? nil : model.nowTitle
+    }
+
     /// Now keeps its place while earlier messages are read, only unseen, so starting to scroll never moves them.
-    private var nowDock: some View {
-        nowBar
+    private func nowDock(_ title: String) -> some View {
+        nowBar(title)
             .opacity(readingHistory ? 0 : 1)
             .allowsHitTesting(!readingHistory)
             .accessibilityHidden(readingHistory)
             .jarvisMotion(.base, value: readingHistory)
     }
 
-    private var nowBar: some View {
+    /// The floating bar's surface is the only ground and border; the ghost button draws none of its own.
+    private func nowBar(_ title: String) -> some View {
         JarvisLabelledButton(
-            title: model.nowTitle,
+            title: title,
             systemImage: model.needsYouCount > 0 ? "bell.badge" : "bell",
             trailingSystemImage: "chevron.up",
             identifier: "chat.now",
             isFullWidth: true,
             isLeading: true,
-            accessibilityTitle: "Now, \(model.nowTitle)"
+            accessibilityTitle: "Now, \(title)",
+            role: .ghost
         ) {
             presentedSheet = .activity(.activity)
             Task { await model.refreshActivity() }
         }
         .background {
-            JarvisFloatingFill(shape: RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous),
-                               color: design.palette.surface)
-                .frame(height: JarvisControlMetrics.controlHeight)
+            JarvisFloatingSurface(shape: RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous))
+                // At accessibility sizes the title wraps, so the surface grows with the button.
+                .frame(height: dynamicTypeSize.isAccessibilitySize ? nil : JarvisControlMetrics.controlHeight)
         }
         .jarvisPadding(.horizontal, .large)
     }
