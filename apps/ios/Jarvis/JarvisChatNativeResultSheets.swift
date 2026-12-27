@@ -251,6 +251,7 @@ struct JarvisChatCalendarResultSheet: View {
         // The last keystrokes reach the disk and a pending change is sent; a failed send is not repeated.
         .onDisappear {
             let model = calendarModel
+            model.stopLoading()
             model.persistEditorDraft()
             Task { await model.editor?.leave() }
         }
@@ -377,16 +378,19 @@ struct JarvisChatCalendarResultSheet: View {
     private func loadFreshEvents() async {
         guard !openedEditor else { return }
         state = .loading
+        async let reads = link.readEvents { [source] item in
+            try await source.event(id: item.eventId, calendarId: item.calendarId)
+        }
         await calendarModel.loadCalendars()
-        guard !Task.isCancelled else { return }
+        guard let results = try? await reads, !Task.isCancelled else { return }
 
         var verified: [ChatVerifiedCalendarEvent] = []
         var missingCount = 0
         var firstError: Error?
 
-        for item in link.events {
+        for (item, result) in zip(link.events, results) {
             do {
-                let entry = try await source.event(id: item.eventId, calendarId: item.calendarId)
+                let entry = try result.get()
                 guard !Task.isCancelled else { return }
                 guard item.matches(entry) else {
                     missingCount += 1

@@ -52,7 +52,12 @@ struct JarvisCalendarPage: View {
         .toolbar(.hidden, for: .navigationBar)
         .environment(\.calendar, model.calendar)
         .environment(\.timeZone, model.calendar.timeZone)
-        .task(id: model.loadKey) {
+        .task(id: scenePhase == .background ? nil : model.loadKey) {
+            guard scenePhase != .background else { return }
+            if !model.calendarsLoaded {
+                await model.loadCalendars()
+                return
+            }
             await model.load()
 #if DEBUG && targetEnvironment(simulator)
             await model.applyLaunchActions(ProcessInfo.processInfo.arguments)
@@ -76,8 +81,13 @@ struct JarvisCalendarPage: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { model.persistEditorDraft() }
+            if phase == .background {
+                model.stopLoading()
+                model.calendarsLoaded = false
+            }
         }
         .onDisappear {
+            model.stopLoading()
             model.persistEditorDraft()
             Task { await model.closeEditor() }
         }
@@ -127,8 +137,8 @@ struct JarvisCalendarPage: View {
 
     private func keepNowCurrent() async {
         while !Task.isCancelled {
-            try? await Task.sleep(for: .seconds(60))
-            model.now = Date()
+            do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            if scenePhase == .active { model.now = Date() }
         }
     }
 

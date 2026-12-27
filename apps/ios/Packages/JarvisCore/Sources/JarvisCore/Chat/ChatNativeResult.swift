@@ -97,6 +97,30 @@ public struct ChatNativeResult: Equatable, Hashable, Sendable, Identifiable {
             }
             self.events = events
         }
+
+        /// Recheck the exact event links in parallel, with at most three requests outstanding. Keep the
+        /// original order (including failed reads) so each answer is checked against its own calendar.
+        public func readEvents(
+            _ fetch: @escaping @Sendable (CalendarEventLink) async throws -> JarvisTodayCalendarEntry
+        ) async throws -> [Result<JarvisTodayCalendarEntry, Error>] {
+            typealias Read = (index: Int, result: Result<JarvisTodayCalendarEntry, Error>)
+            return try await withThrowingTaskGroup(of: Read.self) { group in
+                var results = [Read]()
+                for (index, link) in events.enumerated() {
+                    if index >= 3, let next = try await group.next() { results.append(next) }
+                    try Task.checkCancellation()
+                    group.addTask {
+                        try Task.checkCancellation()
+                        do { return (index, .success(try await fetch(link))) }
+                        catch is CancellationError { throw CancellationError() }
+                        catch { return (index, .failure(error)) }
+                    }
+                }
+                for try await read in group { results.append(read) }
+                try Task.checkCancellation()
+                return results.sorted { $0.index < $1.index }.map(\.result)
+            }
+        }
     }
 
     /// A read-only "show me my schedule" answer. The block already shows the events; this link keeps the exact event

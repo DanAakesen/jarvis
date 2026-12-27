@@ -3,6 +3,38 @@ import XCTest
 @testable import JarvisCore
 
 final class ChatNativeResultTests: XCTestCase {
+    func testCalendarReadsKeepLinkOrderAndFailuresWhileBoundingRequests() async throws {
+        actor Requests {
+            var active = 0
+            var peak = 0
+            var calls = 0
+            func fetch(_ item: ChatNativeResult.CalendarEventLink) async throws -> JarvisTodayCalendarEntry {
+                calls += 1
+                active += 1
+                peak = max(active, peak)
+                defer { active -= 1 }
+                try await Task.sleep(for: .milliseconds(item.eventId == "0" ? 30 : 10))
+                if item.eventId == "2" { throw JarvisCalendarSourceError.notFound }
+                return .init(id: item.eventId, title: "Test", start: Date(), end: Date(), calendarId: item.calendarId)
+            }
+        }
+        let links = (0..<8).compactMap {
+            ChatNativeResult.CalendarEventLink(eventId: String($0), calendarId: "test", readOnly: true)
+        }
+        let link = try XCTUnwrap(ChatNativeResult.CalendarLink(events: links))
+        let requests = Requests()
+        let results = try await link.readEvents { try await requests.fetch($0) }
+        let peak = await requests.peak
+        let calls = await requests.calls
+        XCTAssertEqual(calls, 8)
+        XCTAssertLessThanOrEqual(peak, 3)
+        XCTAssertGreaterThan(peak, 1)
+        XCTAssertEqual(results.map { try? $0.get().id }, ["0", "1", nil, "3", "4", "5", "6", "7"])
+        XCTAssertThrowsError(try results[2].get()) {
+            guard case JarvisCalendarSourceError.notFound = $0 else { return XCTFail("Missing event became another error") }
+        }
+    }
+
     private let blockA = "11111111-1111-4111-8111-111111111111"
     private let blockB = "22222222-2222-4222-8222-222222222222"
     private let blockC = "33333333-3333-4333-8333-333333333333"

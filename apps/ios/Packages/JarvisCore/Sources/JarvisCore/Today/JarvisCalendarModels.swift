@@ -81,7 +81,7 @@ public struct JarvisCalendarList: Equatable, Sendable {
 }
 
 /// One window of events, with the calendars that failed to load.
-public struct JarvisCalendarEventsPage: Equatable, Sendable {
+public struct JarvisCalendarEventsPage: Codable, Equatable, Sendable {
     public let entries: [JarvisTodayCalendarEntry]
     public let truncated: Bool
     public let failedCalendarIds: [String]
@@ -90,6 +90,26 @@ public struct JarvisCalendarEventsPage: Equatable, Sendable {
         self.entries = entries
         self.truncated = truncated
         self.failedCalendarIds = failedCalendarIds
+    }
+}
+
+/// One bounded, display-only copy of the last calendar window. A fresh calendar list determines which
+/// calendars may be shown. An entry from a different window or selection must never fill a failed read.
+public struct JarvisCalendarWindow: Codable, Equatable, Sendable {
+    private let range: DateInterval
+    private let calendars: [String]
+    public let page: JarvisCalendarEventsPage
+    public let readAt: Date
+
+    public init(range: DateInterval, calendars: [String], page: JarvisCalendarEventsPage, readAt: Date) {
+        self.range = range
+        self.calendars = calendars
+        self.page = page
+        self.readAt = readAt
+    }
+
+    public func matches(range: DateInterval, calendars: [String]) -> Bool {
+        self.range == range && self.calendars == calendars
     }
 }
 
