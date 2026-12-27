@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-27 · Keep iPhone Chat and calls in one conversation ([#2860](https://github.com/DanAakesen/jarvis/pull/2860))
+
+Chat and calls share one iPhone conversation and preserve the draft. Display names only from authorized results bound to the turn. Keep uncertainty visible. Now holds notifications and pending confirmations. Opening saved evidence never repeats the action.
+
 ### 2026-12-27 · Keep the selected Windows item across Chat and Voice ([#2861](https://github.com/DanAakesen/jarvis/pull/2861))
 
 Keep the same conversation and selected item when switching between Chat and Voice. Show tool names and sources from the selected turn. Reopening its history must never replay an action. Preserve unsent drafts, undated tasks and existing editor text.
