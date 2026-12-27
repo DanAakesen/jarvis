@@ -104,7 +104,7 @@ struct JarvisCalendarAgenda: View {
             }
             if !allDay.isEmpty {
                 ForEach(allDay) { entry in
-                    if let session = model.editor, !session.isNew, session.occurrence.id == entry.id {
+                    if let session = model.editor, model.isEditing(entry) {
                         JarvisCalendarEditorBox(session: session, model: model)
                     } else {
                         allDayChip(entry)
@@ -115,7 +115,7 @@ struct JarvisCalendarAgenda: View {
                 JarvisPanel(isFlush: true) {
                     VStack(spacing: 0) {
                         ForEach(Array(timed.enumerated()), id: \.element.id) { index, entry in
-                            if let session = model.editor, !session.isNew, session.occurrence.id == entry.id {
+                            if let session = model.editor, model.isEditing(entry) {
                                 JarvisCalendarEditorBox(session: session, model: model)
                                     .padding(theme.spacing.small)
                             } else {

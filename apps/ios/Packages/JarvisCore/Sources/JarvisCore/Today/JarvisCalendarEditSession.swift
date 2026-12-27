@@ -249,6 +249,8 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
     private var touched = false
     private var discarded = false
     private var idempotencyKey = UUID().uuidString
+    /// The one stored draft this editor writes and removes; never another calendar's.
+    @ObservationIgnored private let draftKey: String
     private var restoring: JarvisDraftRecord?
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var draftTask: Task<Void, Never>?
@@ -257,6 +259,7 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
 
     public init(draft: CalendarEventDraft, source: JarvisBackendCalendarSource?, calendar: Calendar, readOnly: Bool,
                 calendarName: String?, drafts: JarvisDraftStore? = nil, restoring: JarvisDraftRecord? = nil,
+                primaryCalendarID: String? = nil,
                 onSaved: @escaping @MainActor () async -> Void,
                 onDeleted: @escaping @MainActor ((@MainActor () async throws -> Void)?) async -> Void) {
         self.source = source
@@ -269,7 +272,14 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         occurrence = draft
         phase = draft.isNew ? .ready : .loading
         occurrenceBase = draft.isNew ? nil : draft
-        if let stored = restoring ?? drafts?.read(.event, key: draft.id), let body = stored.body(JarvisEventDraftBody.self) {
+        self.primaryCalendarID = primaryCalendarID
+        let stored = restoring ?? drafts?.eventDraft(eventID: draft.id, calendarID: draft.calendarId,
+                                                     primaryCalendarID: primaryCalendarID)
+        // A new event's id is its own; an existing event's is shared by every calendar that holds it.
+        draftKey = stored?.key ?? (draft.isNew
+            ? draft.id
+            : JarvisCalendarIdentity.calendar(draft.calendarId, primary: primaryCalendarID) + "\n" + draft.id)
+        if let stored, let body = stored.body(JarvisEventDraftBody.self) {
             if body.occurrence.isNew {
                 apply(body, from: stored)
             } else {
@@ -313,14 +323,13 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         // fields, scope and original revision intact until save or discard.
         if readOnly { return true }
         guard let drafts, !discarded, phase == .ready || deletedOnServer else { return true }
-        let key = occurrence.id
         guard worthKeeping else {
-            drafts.remove(.event, key: key)
+            drafts.remove(.event, key: draftKey)
             draftStored = false
             return true
         }
         do {
-            try drafts.write(draftBody.record(idempotencyKey: idempotencyKey))
+            try drafts.write(draftBody.record(key: draftKey, idempotencyKey: idempotencyKey))
             draftStored = true
             return true
         } catch {
@@ -356,7 +365,7 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         discarded = true
         draftTask?.cancel()
         draftTask = nil
-        drafts?.remove(.event, key: occurrence.id)
+        drafts?.remove(.event, key: draftKey)
         draftStored = false
     }
 
@@ -546,8 +555,7 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
     public var fieldsLocked: Bool { isSaving && scope == .following }
 
     func isPrimaryCalendar(_ calendarId: String?) -> Bool {
-        guard let calendarId, !calendarId.isEmpty, calendarId != "primary" else { return true }
-        return calendarId.lowercased() == primaryCalendarID?.lowercased()
+        JarvisCalendarIdentity.calendar(calendarId, primary: primaryCalendarID) == "primary"
     }
 
     /// The "Add to work calendar" switch for the open draft.

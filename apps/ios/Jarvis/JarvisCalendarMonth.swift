@@ -104,7 +104,7 @@ struct JarvisCalendarMonth: View {
                 JarvisPanel(isFlush: true) {
                     VStack(spacing: 0) {
                         ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                            if let session = model.editor, !session.isNew, session.occurrence.id == entry.id {
+                            if let session = model.editor, model.isEditing(entry) {
                                 JarvisCalendarEditorBox(session: session, model: model, isShort: true)
                                     .padding(theme.spacing.small)
                             } else {
