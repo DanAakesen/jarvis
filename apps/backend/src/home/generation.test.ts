@@ -257,6 +257,109 @@ it('enforces the pause, a zero ceiling, the Home ceiling and the shared cap befo
   expect((await generator.tick()).result).toBe('published');
 });
 
+const headlines = async (f: Awaited<ReturnType<typeof fixture>>) => (await f.briefing.read(signal)).items.map(i => i.headline);
+/** A PI wake's assessment, prepared now and published whenever the test says PI has finished. */
+async function piAssessment(f: Awaited<ReturnType<typeof fixture>>, items: unknown[]) {
+  const wake = (await f.briefing.prepare(await f.situation.read(signal), true, signal))!;
+  expect(wake.stage({ items })).toBe(true);
+  expect(wake.items()).toBe(items.length);
+  return wake;
+}
+
+it('lands PI’s card after a quiet refresh published while PI was still thinking, without another paid run', async () => {
+  const f = await fixture();
+  const generator = f.generator();
+  const wake = await piAssessment(f, [f.item]);
+  f.model.complete.mockResolvedValue(emptyReply());
+  expect(await generator.tick()).toMatchObject({ result: 'published' });
+  expect(await wake.publish(signal)).toBe('published');
+  expect(await headlines(f)).toEqual([f.item.headline]);
+  f.advance(20 * minute);
+  expect((await generator.tick()).result).toBe('skipped');
+  expect(f.model.complete).toHaveBeenCalledTimes(1);
+});
+
+// PI publishes while the generator's own call is in flight. Only cards supersede cards.
+it.each([
+  { pi: 'cards', generator: 'nothing', result: 'published' },
+  { pi: 'nothing', generator: 'cards', result: 'published' },
+  { pi: 'cards', generator: 'cards', result: 'superseded' },
+] as const)('PI publishes $pi while the generator returns $generator: the generator is $result', async expected => {
+  const f = await fixture();
+  const generator = f.generator();
+  const theirs = { ...f.item, headline: 'PI noticed a new trail' };
+  f.model.complete.mockImplementationOnce(async () => {
+    expect(await (await piAssessment(f, expected.pi === 'cards' ? [theirs] : [])).publish(signal)).toBe('published');
+    return expected.generator === 'cards' ? f.reply() : emptyReply();
+  });
+  expect(await generator.tick()).toMatchObject({ result: expected.result });
+  expect(await headlines(f)).toEqual([expected.pi === 'cards' ? theirs.headline : f.item.headline]);
+  f.advance(20 * minute);
+  expect((await generator.tick()).result).toBe('skipped');
+  expect(f.model.complete).toHaveBeenCalledTimes(1);
+});
+
+it('keeps newer cards over a PI result planned before them', async () => {
+  const f = await fixture();
+  const wake = await piAssessment(f, [{ ...f.item, headline: 'PI noticed a new trail' }]);
+  await f.generator().tick();
+  expect(await wake.publish(signal)).toBe('superseded');
+  expect(await headlines(f)).toEqual([f.item.headline]);
+});
+
+it.each(['dismiss', 'down', 'source off', 'newer evidence'] as const)(
+  'applies a later %s to what PI publishes after a quiet refresh', async change => {
+    const f = await fixture();
+    const generator = f.generator();
+    await generator.tick();
+    const see = async (text: string) => {
+      const observedAt = new Date(Date.parse('2026-12-19T05:50:00Z')).toISOString();
+      await f.situation.observe('calendar', { source: 'calendar', state: 'ok', reason: null, observedAt,
+        facts: [{ ref: 'event:walk', kind: 'event', text, label: 'Walk', observedAt }] }, signal);
+    };
+    f.advance(20 * minute);
+    await see('Walk at 14');
+    const refId = (await f.situation.read(signal)).state!.refs.find(r => r.source === 'calendar')!.id;
+    const walk = { ...f.item, headline: 'A walk fits the afternoon', body: 'Your walk is on today.', highlights: ['walk'],
+      refIds: [refId] };
+    const wake = await piAssessment(f, [walk, f.item]);
+    if (change === 'newer evidence') await see('Walk moved to 16');
+    f.model.complete.mockResolvedValue(emptyReply());
+    await f.briefing.refresh(signal);
+    await vi.waitFor(async () => expect((await f.briefing.inspect(signal)).queued).toBe(false));
+    const [shown] = (await f.briefing.read(signal)).items;
+    if (change === 'dismiss' || change === 'down') {
+      await f.briefing.feedback(shown!.id, { expectedRevision: shown!.revision, action: change }, signal);
+    }
+    if (change === 'source off') await f.proactive.settings.patch({ sources: { calendar: false } });
+    expect(await wake.publish(signal)).toBe('published');
+    expect(await headlines(f)).toEqual({
+      dismiss: [walk.headline], down: [walk.headline, f.item.headline],
+      'source off': [f.item.headline], 'newer evidence': [f.item.headline],
+    }[change]);
+    if (change === 'down') expect((await f.briefing.read(signal)).items[1]!.feedback).toBe('down');
+    // PI's older view never counts as news again; only the permission Dan changed afterwards does.
+    f.advance(20 * minute);
+    if (change !== 'source off') expect((await generator.tick()).result).toBe('skipped');
+    expect(f.model.complete).toHaveBeenCalledTimes(2);
+  });
+
+it('leaves a refresh Dan asks for while PI is thinking to its own run', async () => {
+  const f = await fixture();
+  const generator = f.generator();
+  const wake = await piAssessment(f, [f.item]);
+  let release!: () => void;
+  f.model.complete.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(emptyReply()); }));
+  expect((await f.briefing.refresh(signal)).outcome).toBe('queued');
+  await vi.waitFor(() => expect(f.model.complete).toHaveBeenCalledTimes(1));
+  expect(await wake.publish(signal)).toBe('published');
+  expect((await f.briefing.inspect(signal)).queued).toBe(true);
+  release();
+  await vi.waitFor(async () => expect((await f.briefing.inspect(signal)).queued).toBe(false));
+  expect(await headlines(f)).toEqual([f.item.headline]);
+  expect(await generator.tick()).toMatchObject({ result: 'skipped' });
+});
+
 it('drops a result that PI replaced mid-run, but still records what was spent', async () => {
   const f = await fixture();
   const generator = f.generator();
@@ -529,6 +632,52 @@ it('releases the hold on an outright provider rejection but keeps it for an unkn
   expect(await f.proactive.spend.monthTotal('2026-12')).toBeCloseTo(0.07, 4);
 });
 
+it('invites an admitted PI wake to surface new evidence right after an empty routine refresh, in both orders without rework', async () => {
+  const f = await fixture('2026-12-19T10:00:00Z');
+  await f.observe('');
+  const generator = f.generator();
+  expect(await generator.tick()).toEqual({ result: 'empty', trigger: 'never' });
+  const wake = async () => f.briefing.prepare(await f.situation.read(signal), true, signal);
+  f.advance(minute);
+  expect(await wake()).toBeUndefined();
+
+  await f.observe();
+  const assessment = (await wake())!;
+  const [ref] = (await f.situation.read(signal)).state!.refs;
+  expect(assessment.stage({ items: [{ ...f.item, refIds: [ref!.id] }] })).toBe(true);
+  expect(await assessment.publish(signal)).toBe('published');
+  expect((await f.briefing.read(signal)).items).toHaveLength(1);
+  f.advance(20 * minute);
+  expect(await generator.tick()).toEqual({ result: 'skipped', reason: 'idle' });
+  expect(f.model.complete).not.toHaveBeenCalled();
+});
+
+it('spends no automatic run on a changing night and keeps the day\'s windows and manual refresh', async () => {
+  const f = await fixture('2026-12-18T23:00:00Z'); // 00:00 Copenhagen
+  const generator = f.generator();
+  for (let k = 0; k < 11; k += 1) {
+    await f.observe(`Trail update ${k}.`);
+    expect((await generator.tick()).result).not.toBe('published');
+    f.advance(30 * minute);
+  }
+  expect(f.model.complete).not.toHaveBeenCalled();
+  f.set('2026-12-19T05:00:00Z'); // 06:00, one refresh for the whole night
+  expect(await generator.tick()).toMatchObject({ result: 'published' });
+  f.advance(31 * minute);
+  await f.observe('Trail update 12.');
+  expect(await generator.tick()).toEqual({ result: 'published', trigger: 'material' });
+  f.advance(20 * minute);
+  await f.observe('Trail update 13.');
+  expect(await generator.tick()).toEqual({ result: 'refused', reason: 'paced' });
+  expect(await generator.status(signal)).toMatchObject({ run: 'idle' });
+  expect((await f.briefing.refresh(signal)).outcome).toBe('queued');
+  await vi.waitFor(() => expect(f.model.complete).toHaveBeenCalledTimes(3));
+  await vi.waitFor(async () => expect((await generator.status(signal)).run).toBe('idle'));
+  f.set('2026-12-19T10:00:00Z'); // 11:00 opens the next window
+  await f.observe('Trail update 14.');
+  expect(await generator.tick()).toMatchObject({ result: 'published', trigger: 'scheduled' });
+});
+
 it('does not pay for a plan that another replica or PI made obsolete before the claim', async () => {
   const f = await fixture();
   const first = f.generator();
@@ -538,8 +687,8 @@ it('does not pay for a plan that another replica or PI made obsolete before the 
   expect(f.model.complete).toHaveBeenCalledTimes(1);
   const spent = await f.home();
 
-  // Replica B planned before A published, and only now reaches its claim.
-  const replicaB = createHomeGenerator({ briefing: { ...f.briefing, plan: async () => stale }, store: f.spendStore, model: f.model, now: () => new Date('2026-12-19T05:30:00Z') });
+  // Replica B planned before A published, and only now reaches its claim, in a later window.
+  const replicaB = createHomeGenerator({ briefing: { ...f.briefing, plan: async () => stale }, store: f.spendStore, model: f.model, now: () => new Date('2026-12-19T10:00:00Z') });
   const record = vi.spyOn(f.proactive.spend, 'record');
   expect(await replicaB.tick()).toEqual({ result: 'skipped_stale', trigger: 'never' });
   expect(f.model.complete).toHaveBeenCalledTimes(1);

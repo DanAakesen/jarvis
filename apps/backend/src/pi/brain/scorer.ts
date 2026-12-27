@@ -7,7 +7,7 @@ import {
 import type { PriorityScorer, ScorerAnswer, ScorerUsage, ScoringRequest } from '../../proactive/events/priority/types.js';
 import { cancellable, InvalidModelOutput } from '../../proactive/model.js';
 import { normalizeFoundryProjectEndpoint } from '../../voice/realtime-protocol.js';
-import type { PiBrainSelection } from '../gateway.js';
+import { readDiagnosticBody, type PiBrainSelection } from '../gateway.js';
 import { directRequestBoundDkk, hasVerifiedPiPricing, piUsageDetails, type PiUsage } from '../pricing.js';
 import { finalText, mayHaveBeenSent, refused, responseUsage, servedSelectedModel } from './direct.js';
 
@@ -31,6 +31,28 @@ export interface PiPriorityScorer extends PriorityScorer {
 const reasoningRoom: Record<string, number> = { none: 0, minimal: 512, low: 2_048, medium: 8_192 };
 const outputLimit = (count: number, effort: string) => scorerAnswerTokens(count) + (reasoningRoom[effort] ?? 16_384);
 
+// A refused request is named only with these fixed words, so nothing the provider wrote can reach a log.
+const refusalCodes = new Set([
+  'content_filter', 'context_length_exceeded', 'invalid_payload', 'invalid_prompt', 'invalid_value',
+  'unsupported_parameter', 'unsupported_value',
+]);
+const refusalParams = new Set([
+  'input', 'input.content', 'input.content.type', 'input.role', 'instructions', 'max_output_tokens', 'model', 'prompt',
+  'reasoning', 'reasoning.effort', 'store',
+]);
+
+async function refusedRequest(response: Response, signal: AbortSignal): Promise<'http_400' | `http_400.${string}`> {
+  const body: unknown = await readDiagnosticBody(response, signal);
+  const outer = (body ?? {}) as { error?: unknown };
+  const { code, param } = (typeof outer.error === 'object' && outer.error ? outer.error : outer) as
+    { code?: unknown; param?: unknown };
+  const where = typeof param === 'string' ? param.slice(0, 64).replace(/\[\d+\]/gu, '') : '';
+  const words = [
+    ...(typeof code === 'string' && refusalCodes.has(code) ? [code] : []), ...(refusalParams.has(where) ? [where] : []),
+  ];
+  return words.length ? `http_400.${words.join('.')}` : 'http_400';
+}
+
 export function createPiPriorityScorer(options: PiPriorityScorerOptions): PiPriorityScorer {
   const url = `${normalizeFoundryProjectEndpoint(options.projectEndpoint).replace(/\/+$/u, '')}/openai/v1/responses`;
   const fetcher = options.fetcher ?? fetch;
@@ -44,13 +66,11 @@ export function createPiPriorityScorer(options: PiPriorityScorerOptions): PiPrio
     const chosen = priced();
     if (!chosen) return { amount: 0, score: async (): Promise<ScorerAnswer> => ({ scores: [], failure: 'unavailable', failureDetail: 'unpriced' }) };
     const limit = outputLimit(inputs.length, chosen.effort);
+    // The shape PI's wake uses. The reply is held to its format by the parser below, not by the provider.
     const body = JSON.stringify({
       model: chosen.model,
-      input: [
-        { role: 'system', content: [{ type: 'input_text', text: SCORER_SYSTEM_PROMPT }] },
-        { role: 'user', content: [{ type: 'input_text', text: buildScorerPrompt(context, inputs) }] },
-      ],
-      text: { format: { type: 'json_object' } },
+      instructions: SCORER_SYSTEM_PROMPT,
+      input: [{ role: 'user', content: [{ type: 'input_text', text: buildScorerPrompt(context, inputs) }] }],
       reasoning: { effort: chosen.effort },
       max_output_tokens: limit,
       store: false,
@@ -86,8 +106,9 @@ export function createPiPriorityScorer(options: PiPriorityScorerOptions): PiPrio
         }
         if (!response.ok || response.redirected) {
           failureDetail = `http_${response.status}`;
-          void response.body?.cancel().catch(() => undefined);
           if (response.status !== 408 && response.status < 500) usage = undefined;
+          if (response.status === 400) failureDetail = await refusedRequest(response, signal);
+          else void response.body?.cancel().catch(() => undefined);
           throw new Error('Model unavailable');
         }
         failureDetail = 'malformed_response';

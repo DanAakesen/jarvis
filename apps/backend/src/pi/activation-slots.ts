@@ -8,7 +8,7 @@ import {
 import { dayBudget, effectiveProactiveBudget } from '../proactive/budget.js';
 import { effectiveDailyXWatchChecksLimit, proactiveSettingsRevision } from '../proactive/preferences.js';
 import type { ProactiveStore } from '../proactive/store.js';
-import { copenhagenDayStart, isMorningSlotKey, monthKey, nextSlotAfter } from '../proactive/time.js';
+import { copenhagenDayStart, effectiveProactiveSchedule, isMorningSlotKey, monthKey, nextSlotAfter } from '../proactive/time.js';
 import type { ProactiveSchedule, ProactiveSettings } from '../proactive/types.js';
 
 export const MIN_WAKE_GAP_MS = 10 * 60_000;
@@ -234,7 +234,7 @@ export type PiBackgroundReservation =
   | {
     readonly allowed: false;
     readonly reason: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'daily_budget' | 'policy_changed' | 'budget_exhausted'
-      | 'digest_reserved';
+      | 'digest_reserved' | 'paced';
     readonly status: PiBackgroundSlotStatus;
     readonly reservedAt?: Date;
   };
@@ -257,6 +257,8 @@ export interface PiBackgroundSlotService {
     readonly backgroundOnly?: boolean;
     /** An X watch match forced this background wake under the bounded daily X allowance and turn reserve. */
     readonly xWatchPromptWake?: boolean;
+    /** Ordinary work that can wait for the day's pace. Urgent, scheduled and requested work leaves this out. */
+    readonly paced?: boolean;
     /** Server-verified urgent development allowed to bypass the 10-minute spacing rule at most once per unique key. */
     readonly urgentSpacingBypass?: {
       readonly key: string;
@@ -348,6 +350,7 @@ export function createPiBackgroundSlotService(options: {
           xWatchTurnReserve: X_WATCH_PROMPT_WAKE_TURN_RESERVE,
         } : {}),
         ...(input.urgentSpacingBypass ? { urgentSpacingBypass: input.urgentSpacingBypass } : {}),
+        ...(input.paced ? { paced: { morning: effectiveProactiveSchedule(settings.schedule).briefingTimes.morning } } : {}),
         allowQuiet: input.allowQuiet === true,
         minimumGapMs: MIN_WAKE_GAP_MS,
         fallbackAllowed: Math.min(backgroundTurnAllowance.maximum, settings.backgroundTurnsPerDay),

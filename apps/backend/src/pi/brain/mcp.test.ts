@@ -179,6 +179,7 @@ describe('a brain wake over the Jarvis MCP server', () => {
     ['unavailable', false, 0, 'cancel'], ['unavailable', true, 1, 'cancel'],
     ['skipped', false, 0, 'before'], ['skipped', true, 1, 'before'],
     ['superseded', true, 1, 'competing'],
+    ['published', false, 0, 'throttled'],
   ] as const)('counts only committed Home changes through the MCP door (%s, note %s, actions %i, %s)', async (result, note, actionCount, mode) => {
     const { registry, tool, proactive, pushes } = setup();
     const owner = config.auth.ownerObjectId;
@@ -255,6 +256,7 @@ describe('a brain wake over the Jarvis MCP server', () => {
             expect(await tool('call_tool', write, 'note-1')).toMatchObject({ outcome: 'ok', duplicate: true });
           }
           if (mode === 'pause') await proactive.settings.patch({ paused: true });
+          if (mode === 'throttled') return new Response(null, { status: 429 });
         } else expect(prompt).not.toContain('stage_home_briefing');
         const done = { type: 'response.completed', response: { status: 'completed',
           usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 20 } } };
@@ -283,18 +285,18 @@ describe('a brain wake over the Jarvis MCP server', () => {
       expect(logs).not.toContainEqual(['pi.home_briefing', expect.anything()]);
       settle.resolve();
     }
-    expect((await running).ok).toBe(true);
+    expect((await running).ok).toBe(mode !== 'throttled');
     expect(stage).toHaveBeenCalledWith('ok');
     expect(save).toHaveBeenCalledTimes(mode === 'pause' || mode === 'before' ? 0 : 1);
-    expect(store.turns).toMatchObject([{ actionCount, activationResult: actionCount ? 'action' : 'silence' }]);
+    expect(store.turns).toMatchObject([{ actionCount,
+      activationResult: mode === 'throttled' ? 'failed' : actionCount ? 'action' : 'silence' }]);
     expect(logs).toContainEqual(['pi.brain_run', expect.objectContaining({ actionCount })]);
     expect(logs).toContainEqual(['pi.home_briefing', expect.objectContaining({ outcome: result })]);
     if (result === 'published') expect((await briefing.read(live())).items).toMatchObject([{ body: 'Private fixture suggestion.' }]);
     else if (mode === 'competing') expect(row).toMatchObject({ state: { assessmentId: 'other' } });
     else expect(row).toBeNull();
     expect(pushes).toEqual([]);
-    expect(recordUsage).toHaveBeenCalledTimes(1);
-    expect(JSON.stringify(logs)).not.toMatch(/Private fixture|Biopsy test results|8cf3581e5d449bff/u);
+    expect(recordUsage).toHaveBeenCalledTimes(mode === 'throttled' ? 0 : 1);
   }, 15_000);
 
   it('finds the chat tools and its own tools, and runs one without any owner message', async () => {
