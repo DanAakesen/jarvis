@@ -103,7 +103,7 @@ struct JarvisCalendarAgenda: View {
                 JarvisEmptyState(title: "Nothing planned", message: "Press the plus to add an event.")
             }
             if !allDay.isEmpty {
-                ForEach(allDay) { entry in
+                ForEach(allDay, id: \.calendarEventKey) { entry in
                     if let session = model.editor, model.isEditing(entry) {
                         JarvisCalendarEditorBox(session: session, model: model)
                     } else {
@@ -114,7 +114,7 @@ struct JarvisCalendarAgenda: View {
             if !timed.isEmpty {
                 JarvisPanel(isFlush: true) {
                     VStack(spacing: 0) {
-                        ForEach(Array(timed.enumerated()), id: \.element.id) { index, entry in
+                        ForEach(Array(timed.enumerated()), id: \.element.calendarEventKey) { index, entry in
                             if let session = model.editor, model.isEditing(entry) {
                                 JarvisCalendarEditorBox(session: session, model: model)
                                     .padding(theme.spacing.small)
@@ -211,6 +211,6 @@ struct JarvisCalendarAgenda: View {
     private func isNextEntry(_ entry: JarvisTodayCalendarEntry, on day: Date) -> Bool {
         guard format.isSameDay(day, model.now) else { return false }
         let upcoming = model.entries(on: day).filter { !$0.isAllDay && $0.start > model.now }
-        return upcoming.first?.id == entry.id
+        return upcoming.first?.calendarEventKey == entry.calendarEventKey
     }
 }

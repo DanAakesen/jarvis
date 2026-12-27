@@ -41,7 +41,7 @@ struct JarvisCalendarDays: View {
         var ids: Set<String> = []
         for day in days {
             for entry in model.entries(on: day) where !entry.isAllDay && !model.isReadOnly(entry) {
-                ids.insert(entry.id)
+                ids.insert(entry.calendarEventKey)
             }
         }
         return ids
@@ -52,7 +52,7 @@ struct JarvisCalendarDays: View {
         let start, end: CGFloat
         let lane: Int
         var lanes: Int
-        var id: String { entry.id }
+        var id: String { entry.calendarEventKey }
     }
 
     /// An all-day event across the days shown: the first and last day column it covers and its lane in the row.
@@ -60,7 +60,7 @@ struct JarvisCalendarDays: View {
         let entry: JarvisTodayCalendarEntry
         let first, last: Int
         var lane = 0
-        var id: String { entry.id }
+        var id: String { entry.calendarEventKey }
     }
 
     private var palette: JarvisDesignPalette { design.palette }
@@ -185,7 +185,7 @@ struct JarvisCalendarDays: View {
         var spans: [AllDaySpan] = []
         for (index, day) in days.enumerated() {
             for entry in model.entries(on: day) where entry.isAllDay {
-                if let found = spans.firstIndex(where: { $0.entry.id == entry.id }) {
+                if let found = spans.firstIndex(where: { $0.entry.calendarEventKey == entry.calendarEventKey }) {
                     spans[found] = AllDaySpan(entry: entry, first: spans[found].first, last: index)
                 } else {
                     spans.append(AllDaySpan(entry: entry, first: index, last: index))
@@ -378,7 +378,7 @@ struct JarvisCalendarDays: View {
         let height = max(JarvisCalendarMetrics.minimumEventHeight, (slot.end - slot.start) * hour - JarvisCalendarMetrics.eventInset)
         let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(JarvisCalendarMetrics.eventRadius), style: .continuous)
         let isPast = entry.end < model.now
-        let isActive = dragging == entry.id
+        let isActive = dragging == entry.calendarEventKey
         return ZStack(alignment: .topLeading) {
             if isActive {
                 shape.strokeBorder(colour, style: StrokeStyle(lineWidth: JarvisCalendarMetrics.eventRing, dash: [3, 3]))
@@ -405,7 +405,7 @@ struct JarvisCalendarDays: View {
             }
             .gesture(moveRecognizer(entry, column: column))
         }
-        .onDisappear { handleEventBlockDisappear(entry.id) }
+        .onDisappear { handleEventBlockDisappear(entry.calendarEventKey) }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(entry.title), \(format.time(entry.start))")
         .accessibilityAddTraits(.isButton)
@@ -419,7 +419,7 @@ struct JarvisCalendarDays: View {
     /// swipe starting on any event (including read-only and overlapping blocks) scrolls the grid immediately.
     private func moveRecognizer(_ entry: JarvisTodayCalendarEntry, column: CGFloat) -> JarvisCalendarMoveRecognizer {
         let isEnabled = interaction.canRecognizeMove(
-            eventID: entry.id,
+            eventID: entry.calendarEventKey,
             isReadOnly: model.isReadOnly(entry),
             isEditorOpen: model.editor != nil
         )
@@ -430,7 +430,7 @@ struct JarvisCalendarDays: View {
             resetGeneration: interaction.resetGeneration,
             onBegin: {
                 let token = interaction.beginMove(
-                    eventID: entry.id,
+                    eventID: entry.calendarEventKey,
                     isReadOnly: model.isReadOnly(entry),
                     isEditorOpen: model.editor != nil
                 )
@@ -440,7 +440,7 @@ struct JarvisCalendarDays: View {
             onMove: { token, translation in
                 interaction.updateMove(
                     token: token,
-                    eventID: entry.id,
+                    eventID: entry.calendarEventKey,
                     translationWidth: Double(translation.width),
                     translationHeight: Double(translation.height)
                 )
@@ -448,7 +448,7 @@ struct JarvisCalendarDays: View {
             onEnd: { token, translation in
                 let target = interaction.endMove(
                     token: token,
-                    eventID: entry.id,
+                    eventID: entry.calendarEventKey,
                     translationWidth: translation.map { Double($0.width) },
                     translationHeight: translation.map { Double($0.height) },
                     start: entry.start,
@@ -469,7 +469,7 @@ struct JarvisCalendarDays: View {
 
     /// While an event is dragged its new start shows at the left edge, on the line it would land on.
     @ViewBuilder private func dragTime() -> some View {
-        if let id = dragging, let entry = model.events.first(where: { $0.id == id }) {
+        if let id = dragging, let entry = model.events.first(where: { $0.calendarEventKey == id }) {
             let minutes = JarvisCalendarEventMove.snappedMinutes(
                 translationHeight: Double(shift.height),
                 hourHeight: Double(hour),

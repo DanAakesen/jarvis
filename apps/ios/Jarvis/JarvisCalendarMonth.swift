@@ -59,7 +59,7 @@ struct JarvisCalendarMonth: View {
                     .foregroundStyle(isToday ? palette.onAccent : (inMonth ? palette.ink : palette.inkFaint))
                     .frame(width: JarvisCalendarMetrics.monthDayCircle, height: JarvisCalendarMetrics.monthDayCircle)
                     .background(isToday ? palette.accent : Color.clear, in: Circle())
-                ForEach(entries.prefix(JarvisCalendarMetrics.monthPills)) { entry in pill(entry, dimmed: !inMonth) }
+                ForEach(entries.prefix(JarvisCalendarMetrics.monthPills), id: \.calendarEventKey) { entry in pill(entry, dimmed: !inMonth) }
                 if extra > 0 {
                     Text("+\(extra)")
                         .font(JarvisFont.font(size: 8.5))
@@ -103,7 +103,7 @@ struct JarvisCalendarMonth: View {
             if !entries.isEmpty {
                 JarvisPanel(isFlush: true) {
                     VStack(spacing: 0) {
-                        ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                        ForEach(Array(entries.enumerated()), id: \.element.calendarEventKey) { index, entry in
                             if let session = model.editor, model.isEditing(entry) {
                                 JarvisCalendarEditorBox(session: session, model: model, isShort: true)
                                     .padding(theme.spacing.small)
