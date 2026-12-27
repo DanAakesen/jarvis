@@ -409,8 +409,12 @@ private struct SynapseLayout {
 
     func node(_ i: Int) -> CGRect {
         let left = i < 4
-        let levels: [CGFloat] = compact ? [28, 52, 76, 100]
-            : (tall ? [26, 100, 408, 482] : (call ? [10, 70, 140, 198] : [34, 70, 106, 142]))
+        // Only Display Zoom is narrower than 375 pt. There the status reaches the name columns, so Chat's rows close
+        // up and the lowest wires run above the words.
+        let narrow = !call && width < 375
+        let levels: [CGFloat] = compact ? (narrow ? [26, 48, 70, 92] : [28, 52, 76, 100])
+            : (tall ? [26, 100, 408, 482]
+               : (call ? [10, 70, 140, 198] : (narrow ? [34, 66, 98, 130] : [34, 70, 106, 142])))
         let y = levels[i % 4]
         if let n = cards.firstIndex(of: SynapseSource.allCases[i]) {
             let x = cards.count == 1 ? (width - cardWidth) / 2 : 12 + CGFloat(n % columns) * (cardWidth + 8)
