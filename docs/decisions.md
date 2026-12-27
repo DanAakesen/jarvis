@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-27 · Return to Chat after choosing a Calendar event ([#2864](https://github.com/DanAakesen/jarvis/pull/2864))
+
+Return to the conversation after closing a Calendar event opened from either a single result or a list. Identify rows by calendar and event together. Hide the old picker while Delete or Undo finishes. Reopening the result fetches the events again.
+
 ### 2026-12-27 · Keep iPhone Chat and calls in one conversation ([#2860](https://github.com/DanAakesen/jarvis/pull/2860))
 
 Chat and calls share one iPhone conversation and preserve the draft. Display names only from authorized results bound to the turn. Keep uncertainty visible. Now holds notifications and pending confirmations. Opening saved evidence never repeats the action.
