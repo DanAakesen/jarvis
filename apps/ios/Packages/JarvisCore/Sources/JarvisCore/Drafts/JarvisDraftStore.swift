@@ -93,6 +93,7 @@ public final class JarvisDraftStore: @unchecked Sendable {
     private let lock = NSLock()
     private var account: String?
     private var claimed = Set<String>()
+    private var holders: [String: UUID] = [:]
 
     /// `directory` is the folder that holds one subfolder per account.
     public init(directory: URL, account: String? = nil) {
@@ -209,6 +210,17 @@ public final class JarvisDraftStore: @unchecked Sendable {
 
     public func isClaimed(_ kind: JarvisDraftKind, key: String) -> Bool {
         lock.withLock { claimed.contains(kind.rawValue + ":" + key) }
+    }
+
+    /// The newest editor to open a draft holds it, so an older one whose send ends later leaves the file alone.
+    public func hold(_ kind: JarvisDraftKind, key: String) -> UUID {
+        let token = UUID()
+        lock.withLock { holders[kind.rawValue + ":" + key] = token }
+        return token
+    }
+
+    public func isHeld(_ kind: JarvisDraftKind, key: String, by token: UUID) -> Bool {
+        lock.withLock { holders[kind.rawValue + ":" + key] == token }
     }
 
     /// Callers hold the lock. The bound account's folder; the account id is hashed so it never shapes a path.

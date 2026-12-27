@@ -169,6 +169,7 @@ struct JarvisChatCalendarResultSheet: View {
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.scenePhase) private var scenePhase
     @State private var calendarModel: JarvisCalendarModel
     @State private var state: ChatNativeCalendarState = .loading
     @State private var reloadToken = 0
@@ -242,6 +243,17 @@ struct JarvisChatCalendarResultSheet: View {
                 onClose()
             }
         }
+        // Delete and Undo answer here, so the sheet stays until they have.
+        .interactiveDismissDisabled(calendarModel.editor?.isDeleting == true || calendarModel.isUndoingDelete)
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { calendarModel.persistEditorDraft() }
+        }
+        // The last keystrokes reach the disk and a pending change is sent; a failed send is not repeated.
+        .onDisappear {
+            let model = calendarModel
+            model.persistEditorDraft()
+            Task { await model.editor?.leave() }
+        }
         .task(id: reloadToken) {
             await loadFreshEvents()
         }
@@ -262,7 +274,7 @@ struct JarvisChatCalendarResultSheet: View {
                 .jarvisType(.title)
                 .foregroundStyle(design.palette.ink)
             Spacer(minLength: 0)
-            JarvisSheetCloseButton(title: "Close", action: onClose)
+            JarvisSheetCloseButton(title: "Close", isDisabled: calendarModel.isUndoingDelete, action: onClose)
         }
     }
 

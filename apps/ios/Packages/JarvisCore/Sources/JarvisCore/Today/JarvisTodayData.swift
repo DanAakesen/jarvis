@@ -52,6 +52,9 @@ public struct JarvisTodayCalendarEntry: Codable, Equatable, Identifiable, Sendab
         self.workMirror = workMirror
         self.canDelete = canDelete
     }
+
+    /// Calendars reuse event ids, so a row, a block and a drag on screen are known by calendar and id.
+    public var calendarEventKey: String { (calendarId ?? "") + "\n" + id }
 }
 
 public enum JarvisTodayDataError: Error, Equatable, Sendable {
