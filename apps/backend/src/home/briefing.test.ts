@@ -327,12 +327,100 @@ it('refuses invented references, copied labels, invalid highlights and duplicate
     { highlights: ['New trail'] }, { body: 'https://fixture.invalid' }, { headline: 'A new trail costs 5,000 DKK' }, { expiresAt: '2026-07-13T21:00:00Z' }]) {
     expect(wake.stage({ items: [{ ...item, ...change }] })).toBe(false);
   }
-  expect(wake.stage({ items: [item, item] })).toBe(false);
-  expect(wake.stage({ items: [item] })).toBe(true);
+  expect(wake.stage({ items: [{ ...item, headline: 'A new trail costs 5,000 DKK' }, { ...item, refIds: ['mail:madeup'] }] })).toBe(false);
+  expect(wake.stage({ items: [item, item] })).toBe(true);
+  expect(wake.items()).toBe(1);
   set('2026-07-14T05:31:00Z');
   await observe('Opening cancelled.');
   await wake.publish(signal);
   expect((await service.read(signal)).generatedAt).toBeNull();
+});
+
+// Synthetic replays. The staged items stand in for the model's reply; no model is called.
+const calendarReplay = async () => {
+  const f = await fixture();
+  const events = async (first = 'Walk starts at 11', second = 'Dinner starts at 18') => {
+    const observedAt = '2026-07-14T05:30:00Z';
+    await f.situation.observe('calendar', { source: 'calendar', state: 'ok', reason: null, observedAt,
+      facts: [first, second].map((text, n) => ({ ref: 'event:' + n, kind: 'event' as const, text, label: 'Plan', observedAt })) }, signal);
+  };
+  await events();
+  const [walkRef, dinnerRef] = (await f.situation.read(signal)).state!.refs.filter(r => r.source === 'calendar').map(r => r.id);
+  const card = (headline: string, word: string, ref: string) =>
+    ({ ...f.item, headline, body: `Your ${word} is today.`, highlights: [word], refIds: [ref] });
+  const walk = card('Time for the walk', 'walk', walkRef!);
+  const dinner = card('Dinner is on tonight', 'dinner', dinnerRef!);
+  const assess = async (items: unknown[]) => {
+    await f.service.refresh(signal);
+    const assessment = (await f.prepare(true))!;
+    if (!assessment.stage({ items })) return 'refused' as const;
+    return assessment.publish(signal);
+  };
+  const feed = async () => (await f.service.read(signal)).items;
+  const vote = async (headline: string, action: 'up' | 'down' | 'dismiss') => {
+    const item = (await feed()).find(i => i.headline === headline)!;
+    await f.service.feedback(item.id, { expectedRevision: item.revision, action }, signal);
+  };
+  return { ...f, events, walkRef: walkRef!, dinnerRef: dinnerRef!, walk, dinner, assess, feed, vote };
+};
+
+it('publishes the usable cards beside a failing one and keeps the card a failed replacement was meant to update', async () => {
+  const f = await calendarReplay();
+  expect(await f.assess([f.item, { ...f.walk, highlights: ['Walk'] }, f.dinner])).toBe('published');
+  expect((await f.feed()).map(i => i.headline)).toEqual([f.item.headline, f.dinner.headline]);
+  f.set('2026-07-14T05:46:00Z');
+  expect(await f.assess([f.item, f.walk])).toBe('published');
+  const [, before] = await f.feed();
+  f.set('2026-07-14T06:02:00Z');
+  // A ranked batch: the walk update breaks a check, the dinner card is fine.
+  expect(await f.assess([{ ...f.walk, body: 'https://fixture.invalid' }, f.dinner])).toBe('published');
+  const after = await f.feed();
+  expect(after.map(i => i.headline)).toEqual([f.walk.headline, f.dinner.headline]);
+  expect(after[0]).toEqual(before);
+  // A batch with nothing usable is a failure, never a quiet assessment.
+  f.set('2026-07-14T06:30:00Z');
+  expect(await f.assess([{ ...f.walk, refIds: ['calendar:invented'] }])).toBe('refused');
+  expect(await f.feed()).toEqual(after);
+});
+
+it('drops only the card that changed while the assessment ran', async () => {
+  const f = await calendarReplay();
+  const assessment = (await f.prepare())!;
+  expect(assessment.stage({ items: [f.walk, f.dinner] })).toBe(true);
+  await f.events('Walk was cancelled');
+  expect(await assessment.publish(signal)).toBe('published');
+  expect((await f.feed()).map(i => i.headline)).toEqual([f.dinner.headline]);
+});
+
+it('tells both paths what Dan removed or marked wrong after the card has gone, within source permissions', async () => {
+  const f = await calendarReplay();
+  expect(await f.assess([f.item, f.walk, f.dinner])).toBe('published');
+  await f.vote(f.item.headline, 'down');
+  await f.vote(f.walk.headline, 'dismiss');
+  await f.vote(f.dinner.headline, 'up');
+  await f.observe('The trail opening moved.');
+  await f.events('Walk starts at 11', 'Dinner moved to 19');
+  expect(await f.feed()).toEqual([]);
+  const gone = [[f.item.refIds[0], f.item.headline, 'down'], [f.walkRef, f.walk.headline, 'dismissed']];
+  f.set('2026-07-14T06:00:00Z');
+  await f.service.refresh(signal);
+  expect(JSON.parse((await f.prepare(true))!.prompt).prior).toEqual(gone);
+  const plan = await f.service.plan(signal);
+  expect(plan.kind === 'run' && JSON.parse(plan.assessment.prompt).prior).toEqual(gone);
+  // The unchanged removed card stays out; the rest of the next assessment still arrives.
+  expect(await f.assess([f.walk, f.dinner])).toBe('published');
+  expect((await f.feed()).map(i => i.headline)).toEqual([f.dinner.headline]);
+  await f.proactive.settings.patch({ sources: { calendar: false } });
+  f.set('2026-07-14T06:30:00Z');
+  await f.service.refresh(signal);
+  expect(JSON.parse((await f.prepare(true))!.prompt).prior).toEqual(gone.slice(0, 1));
+});
+
+it('still invites PI when the Health read outlasts its share of the preparation time', async () => {
+  const f = await fixture();
+  const service = f.create(f.situation, () => new Promise<HomeHealth | null>(() => {}));
+  const assessment = await service.prepare(await f.situation.read(signal), false, AbortSignal.timeout(2_000));
+  expect(assessment!.stage({ items: [f.item] })).toBe(true);
 });
 
 it.each(['switch', 'category', 'stale', 'expiry', 'resolved', 'corrected'])('revalidates %s on display and follow-up', async reason => {

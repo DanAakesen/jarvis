@@ -13,6 +13,7 @@ import type { ModelCatalogue } from '../../core/model-catalog.js';
 import type { SettingsStore } from '../../core/settings.js';
 import type { JarvisTool } from '../../core/tool-registry.js';
 import type { PiActionReceiptStore } from '../../database/pi-action-receipts.js';
+import { createHomeBriefing, type BriefingStore } from '../../home/briefing.js';
 import { createMemoryEventQueueStore } from '../../proactive/events/event-queue.js';
 import { createPriorityService } from '../../proactive/events/priority/service.js';
 import { createMemoryProactiveStore } from '../../proactive/store.js';
@@ -35,6 +36,7 @@ import { brainHealth } from './health.js';
 import { holdWhileRehearsing } from './rehearsal.js';
 import { BRAIN_ROUTE_KEY, createBrainRouteGate, parseBrainRoute, type BrainRoute, type BrainRoutePin } from './route.js';
 import { MIN_WAKE_GAP_MS, createBrain, type BrainOptions } from './runner.js';
+import { createBrainTools } from './tools.js';
 import { switchBrainRoute } from './transition.js';
 
 // The model is scripted; the gateway, activation, tool door and tool dispatch are the real ones.
@@ -67,6 +69,8 @@ async function setup(replies: Reply[] = [], options: {
   now?: () => Date; actionReceipts?: PiActionReceiptStore;
   work?: WakeWorkStore;
   beforeEffect?: () => void;
+  /** Adds the PI-only wake tools, which the composed backend registers beside the gateway. */
+  brainTools?: boolean;
   /** Takes the transport and its tool door from the backend composition instead. */
   compose?: (fetcher: typeof fetch, turns: ReturnType<typeof createMemoryPiStore>) => PiBrainComposition;
 } = {}) {
@@ -118,7 +122,8 @@ async function setup(replies: Reply[] = [], options: {
   });
   const app = buildApp(config, undefined, {
     modules: [coreModule, { id: 'probe', tools: probes, registerRoutes: async () => {} }, {
-      id: 'pi', tools: [],
+      id: 'pi', tools: options.brainTools
+        ? createBrainTools({ registry, comms: {} as never, proactive, area: createPiArea({ vault: memoryVault() }), now }) : [],
       registerRoutes: createPiRoutes({
         gateway, registry, auth, monthlyCapDkk: 20, situation, actionReceipts: options.actionReceipts,
         onDoor: composed?.onDoor ?? ((factory) => { door = factory; }),
@@ -134,7 +139,7 @@ async function setup(replies: Reply[] = [], options: {
     { runId: randomUUID(), body: 'WAKE: a meeting moved', route: 'direct', ...extra }, new AbortController().signal,
   );
   const brainLog = () => logs.find(([event]) => event === 'pi.brain_run')?.[1];
-  return { gateway, registry, proactive, store, ran, sent, modelFetch, chatFetch, usage, runtime, wake, brainLog };
+  return { gateway, registry, proactive, situation, store, ran, sent, modelFetch, chatFetch, usage, runtime, wake, brainLog };
 }
 
 describe('durable wake identity', () => {
@@ -484,6 +489,39 @@ describe('the direct background route', () => {
       { inputTokens: Buffer.byteLength(body) + 256, outputTokens: 16_000 });
     expect(result.usage.inputTokens).toBe(1000 + (status === 500 ? Math.ceil(body.length / 3) : 0));
     expect(result.usage.outputTokens).toBe(100);
+  });
+
+  it('keeps the Home cards a direct wake staged before the provider refused its next request', async () => {
+    const now = () => new Date('2026-11-16T10:00:00Z');
+    let refId = '';
+    const card = (headline: string, extra: object = {}) => ({
+      headline, body: 'Your walk is today.', highlights: ['walk'], expiresAt: '2026-11-16T18:00:00Z',
+      category: 'suggestion', scope: 'personal', refIds: [refId], ...extra,
+    });
+    const t = await setup([
+      () => answered([call('find_tools', { query: 'stage_home_briefing' })]),
+      () => answered([call('call_tool', { name: 'stage_home_briefing', arguments: { items: [
+        card('Time for the walk'), card('A second walk', { refIds: ['calendar:invented'] }),
+      ] } })]),
+      () => new Response(null, { status: 429 }),
+    ], { now, brainTools: true });
+    await t.situation.observe('calendar', { source: 'calendar', state: 'ok', reason: null, observedAt: now().toISOString(),
+      facts: [{ ref: 'event:walk', kind: 'event', text: 'Walk at 14', label: 'Walk', observedAt: now().toISOString() }] },
+    new AbortController().signal);
+    refId = (await t.situation.read(new AbortController().signal)).state!.refs[0]!.id;
+    let row: { revision: string; state: Parameters<BriefingStore['save']>[1] } | null = null;
+    const briefing = createHomeBriefing({
+      store: { read: async () => row, save: async (_expected, state) => { row = { revision: randomUUID(), state }; return true; } },
+      situation: t.situation, settings: () => t.proactive.settings.read(), instruction: async () => '',
+      budget: async () => 'ok', now,
+    });
+    const result = await t.wake({ briefing, activationType: 'scheduled' });
+    expect(result).toMatchObject({ ok: false, outcome: 'failed' });
+    expect(t.sent).toHaveLength(3);
+    expect(JSON.stringify(t.sent[0]!.body.input)).toContain('stage_home_briefing');
+    expect(outputs(t.sent[2]!.body)[1]).toContain('"outcome":"ok"');
+    expect((await briefing.read(new AbortController().signal)).items.map(item => item.headline)).toEqual(['Time for the walk']);
+    expect(t.brainLog()).toMatchObject({ outcome: 'failed', actionCount: 0, pushCount: 0 });
   });
 
   it('stops a model that keeps calling tools, and stops at the allowance between requests', async () => {

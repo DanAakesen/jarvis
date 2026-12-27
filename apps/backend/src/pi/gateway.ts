@@ -2421,13 +2421,14 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       : billed ? (otherModel ? null : verifiedPiCostDkk(billed, turnSelection.underlyingModel)) : 0;
     const costVerified = verifiedCost !== null;
     const costDkk = verifiedCost ?? 0;
-    if (assessment && grant && outcome === 'ok') {
+    // Staged cards cannot change after their tool call, so a later provider failure does not throw them away.
+    if (assessment && grant && (outcome === 'ok' || (!signal.aborted && assessment.items() > 0))) {
       const publication = assessment;
       const writeSignal = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
       // The deadline cancels SQL. Racing a dispatched write here could record silence before its commit.
       const held = !run.holdsLease || await run.holdsLease();
       const result = signal.aborted || !held ? 'skipped' : await publication.publish(writeSignal).catch(() => 'unavailable');
-      if (result === 'published') grant.actions.count += 1;
+      if (result === 'published' && outcome === 'ok') grant.actions.count += 1;
       log('pi.home_briefing', { activationId: input.runId, outcome: result });
     }
     if (!rehearsal) await record({
