@@ -1521,6 +1521,10 @@ describe('Windows pane operations', () => {
     ['Press Ctrl+S then F13 then Enter'],
     ['Ctrl+S then X then Enter'],
     ['Press Ctrl+S then Pause then Enter'],
+    ['In Notepad press Ctrl+A then Ctrl+C', ['Ctrl+A', 'Ctrl+C']],
+    ['In Notepad, press Ctrl+A then Ctrl+C', ['Ctrl+A', 'Ctrl+C']],
+    ['In Word press Ctrl+A then Ctrl+C'],
+    ['Press Ctrl+Shift+Alt+Win+P then Enter'],
   ] as const)('offers the sequence named in "%s" whole or not at all', (goal, expected?: readonly string[]) => {
     const standing = new Set(keySequencesFor('notepad', '').map((keys) => keys.join(' ')));
     expect(keySequencesFor('notepad', goal).filter((keys) => keys.length > 1 && !standing.has(keys.join(' '))))

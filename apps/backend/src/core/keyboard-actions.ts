@@ -61,8 +61,9 @@ function namedChords(goal: string): string[] | undefined {
     if (!parts.some((part) => modifierName.test(part) || (part.length > 1 && parseChord(part)))) continue;
     const chord = parts.join('+');
     const parsed = parseChord(chord);
-    // Win with a named key, and Alt with Tab, Escape or Space, arrange or switch windows. Those stay unoffered.
-    if (!parsed || !/^[a-z0-9]+$/iu.test(parsed.key) ||
+    // The PC host takes at most three modifiers. Win with a named key, and Alt with Tab, Escape or Space, arrange or
+    // switch windows. Those stay unoffered.
+    if (!parsed || parsed.modifiers.length > 3 || !/^[a-z0-9]+$/iu.test(parsed.key) ||
         (parsed.modifiers.includes('Win') && parsed.key.length > 1) ||
         (parsed.modifiers.includes('Alt') && /^(?:tab|escape|esc|space)$/iu.test(parsed.key))) return undefined;
     chords.push(chord);
@@ -70,10 +71,18 @@ function namedChords(goal: string): string[] | undefined {
   return chords;
 }
 
-// A "then" chain names one key per step. Only a "Close it:" label may introduce the first.
+// A "then" chain names one key per step. Only a "Close it:" label or the target app's name may introduce the first.
 const chainDelimiter = /\s*[.,;]?\s*\b(?:and\s+)?(?:then|followed by)\b[,:]?\s*/iu;
 const closeLabel = /^(?:close|quit|exit|shut down)(?:\s+\p{L}{2,}){0,2}:\s*/iu;
 const stepForm = /^(?:(?:press|hit)\s+)?(.+?)[.!]?$/iu;
+
+/** Drops a leading "In <application>" for the app that receives the keys, and no other clause. */
+function withoutAppName(goal: string, application: string): string {
+  const name = `in ${application}`;
+  const rest = goal.slice(name.length);
+  const gap = /^(?:\s*,\s*|\s+)/u.exec(rest)?.[0];
+  return gap && goal.slice(0, name.length).toLowerCase() === name.toLowerCase() ? rest.slice(gap.length) : goal;
+}
 
 /** The keys of a "then" chain, or undefined unless every step is exactly one key Jarvis can send as written. */
 function chainedChords(goal: string): string[] | undefined {
@@ -105,7 +114,7 @@ export function keySequencesFor(
   }
   if (/\b(?:close|quit|exit|shut down)\b/iu.test(goal)) candidates.push(['Alt+F4']);
 
-  const chain = chainedChords(goal);
+  const chain = chainedChords(withoutAppName(goal.trim(), application));
   if (chain) candidates.push(chain);
   return uniqueSequences(candidates.filter(sequence => isSafeKeySequence(
     sequence,
