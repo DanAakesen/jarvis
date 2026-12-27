@@ -573,6 +573,17 @@ const check = async () => {
     await eq('document.querySelector("[aria-label=\\"Look again\\"]").disabled', true, 'the server\'s own wait is kept');
     pass('Look again asks once, adopts the briefing in the answer with no second read, says what the server said without promising a time, and keeps the server\'s own wait');
 
+    // A new assessment may rank the list differently. The message being read stays, also before the first page turn.
+    await run('fx.reset()');
+    await run('fx.mount()');
+    await until('fx.lead()');
+    const reading = await lead();
+    await run('(()=>{fx.srv.items=[...fx.srv.items.slice(1),fx.srv.items[0]];fx.srv.generatedAt=fx.iso(0);})()');
+    await run('fx.click("Look again")');
+    await until('document.querySelector("[aria-label=\\"Message 3 of 3\\"][aria-current]")');
+    assert.equal(await lead(), reading, 'the message stays when the list is ranked differently');
+    pass('A re-ranked list keeps the message being read in front');
+
     // 12. Follow-up: only on an explicit click and only on a live feed; the exact message and revision are kept, nothing is sent.
     await run('fx.reset()');
     await run('fx.mount()');

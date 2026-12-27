@@ -14,7 +14,7 @@ import { mergeActivity, type ToolCall } from "./ToolActivity";
 import { belongsToQuestion, observeLiveRows, observeStep, settleSteps, type Step, type StepData } from "./synapse-model";
 import { mailToolFinished, mailTurnSubmitted } from "../mail/useMailBackground";
 import { getMailDraft, getMailSelection, type DraftTarget, type MailAsk } from "../mail/assist";
-import { followUpRef, followUpSelection, forgetFollowUp, forgetFollowUpOf } from "../home/briefing-store.mjs";
+import { followUpRef, followUpSelection, forgetFollowUp, forgetFollowUpOf, outdateBriefing } from "../home/briefing-store.mjs";
 import { briefingStreamRefusal, isBriefingCallLoss, isBriefingChatRefusal } from "../../shared/home-briefing-wire.mjs";
 import {
   completeInsightTurn,
@@ -348,7 +348,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
         if(refusal){
           const sent=acceptedTurn.current;
           if(sent&&turnId&&sent.id===turnId)sharedRef.current.restore(sent.text);
-          pending.current=null;
+          pending.current=null;outdateBriefing();
         }
         setInsights(prev=>completeInsightTurn(prev,{error:errText}));
         setError(errText);
@@ -747,7 +747,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       settle(ticket,"released",generation);
       if(stoppingRefusal.test(raw))setStopping(true);
       queued.current=null;
-      setError(reason);if(isBriefingChatRefusal(raw))forgetFollowUp(selected);if(!steer)reduce({type:"native-patch",patch:{phase:"idle"}});pending.current=null;live.current=null;}}
+      setError(reason);if(isBriefingChatRefusal(raw)){forgetFollowUp(selected);outdateBriefing();}if(!steer)reduce({type:"native-patch",patch:{phase:"idle"}});pending.current=null;live.current=null;}}
     finally{sending.current=false;drain();}
   };
   // The one way words reach a running reply, this app's own or one it follows. It names that reply and is refused if another one is

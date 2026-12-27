@@ -160,7 +160,11 @@ void app.whenReady().then(async () => {
     const chatRoot=createRoot(document.body.appendChild(document.createElement("section")));
     chatRoot.render(React.createElement(ChatTest));
     await wait(()=>chat,"chat ready");await quiet(400);
-    const owned=briefingFor("fixture",async()=>({state:"empty",generatedAt:null,items:[]}));
+    let homeReads=0;
+    const owned=briefingFor("fixture",async()=>{homeReads++;return{state:"empty",generatedAt:null,items:[]};});
+    await owned.store.ensure();
+    // A refusal means Home's copy is wrong: the next look reads again, young or not, and only once.
+    const readsAgain=async what=>{const before=homeReads;await owned.store.ensure();await owned.store.ensure();check(homeReads===before+1,"Home reads after "+what+": "+(homeReads-before));};
     const message=(n,revision="r1")=>({id:"item-"+n,revision,headline:"Headline "+n,body:"Body "+n});
     const compose=async text=>{chat.dispatch({type:"draft",text});await wait(()=>chat.state.draft===text,"draft "+text);};
     const accept=(text,id=String(nextId++))=>{serverDraft={text:"",revision:serverDraft.revision+1};sse("user",{id,text,role:"dan",at:new Date().toISOString()});return id;};
@@ -184,6 +188,7 @@ void app.whenReady().then(async () => {
       check(chat.state.draft==="Draft before "+status,"the draft was not kept");
       check(currentFollowUp()===null,"the reference stayed after "+status);
       check(!chat.busy,"still busy after "+status);
+      await readsAgain(status);
       await quiet(250);check(turns().length===count+1,"the refused turn was resent");
     }
     refuse=null;
@@ -203,6 +208,7 @@ void app.whenReady().then(async () => {
       check(chat.state.draft===text,"the owner's words were not put back: "+JSON.stringify(chat.state.draft));
       check(currentFollowUp()===null,"the reference stayed after the stream error");
       check(!chat.busy,"still busy after the stream error");
+      await readsAgain(code);
       controller.close();
       await quiet(300);
       check(turns().length===count+1,"the turn was sent again by itself");

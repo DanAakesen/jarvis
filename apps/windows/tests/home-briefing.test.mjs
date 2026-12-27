@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { accents, dwellMs, live, parseBriefing, reselect, stepIndex } from "../src/home/home-briefing.mjs";
-import { briefingFor, createBriefingStore, createHandoff, followUpReady, followUpRef, forgetBriefing, viewOf } from "../src/home/briefing-store.mjs";
+import { briefingFor, createBriefingStore, createHandoff, followUpReady, followUpRef, forgetBriefing, forgetFollowUpOf, viewOf } from "../src/home/briefing-store.mjs";
 import { briefingStatus } from "../src/home/briefing-status.mjs";
 import { workspaceRequest } from "../electron/workspace-request.mjs";
 import * as wire from "../shared/home-briefing-wire.mjs";
@@ -762,6 +762,55 @@ test("a status read still on its way when a save starts cannot overwrite the sav
   release(); await reading;
   assert.equal(h.store.getState().status.revision, "s2");
   assert.equal(h.store.getState().status.monthlyCeilingDkk, 8);
+});
+
+test("after a refused Talk about this, a changed message is read at once and the old one is never sent again", async () => {
+  const far = new Date(Date.now() + 3_600_000).toISOString();
+  const card = (revision, headline) => item("a", { revision, headline, expiresAt: far });
+  let current = card("r1", "Old words."), generated = Date.now() - 1_000, reads = 0, down = false;
+  const { store } = briefingFor("retry", async () => { reads++; if (down) throw new Error("Jarvis could not reach the server."); return feed([current], { generatedAt: instant(generated) }); });
+  await store.ensure();
+  assert.equal((await store.confirm("a")).revision, "r1");
+  current = card("r2", "New words."); generated = Date.now();
+  assert.equal((await store.confirm("a")).revision, "r1", "a young copy is not read again on its own");
+  assert.equal(reads, 1);
+
+  // The server refuses the call as stale. The page was showing the old words; the press must not send the new ones unseen.
+  forgetFollowUpOf("a");
+  assert.equal(await store.confirm("a"), null);
+  assert.equal(store.getState().items[0].headline, "New words.");
+  assert.equal((await store.confirm("a")).revision, "r2");
+  assert.equal(reads, 2, "one read after the refusal, not one per press");
+
+  // When that read fails, the refused copy is not offered again.
+  down = true; forgetFollowUpOf("a");
+  assert.equal(await store.confirm("a"), null);
+  assert.equal(await store.confirm("a"), null);
+  forgetBriefing();
+});
+
+test("a confirmed dismissal lets go of that message's follow-up, and only that one", async () => {
+  const far = new Date(Date.now() + 3_600_000).toISOString();
+  let items = [item("a", { expiresAt: far }), item("b", { expiresAt: far }), item("c", { expiresAt: far })], refuse = true;
+  const { store, handoff } = briefingFor("dismissal", async operation => {
+    if (operation === "homeBriefingFeedback") {
+      if (refuse) return { refused: { status: 503 } };
+      items = items.slice(1);
+    }
+    return feed(items);
+  });
+  await store.ensure();
+  handoff.begin(items[0]);
+  await store.act("a", "dismiss");
+  assert.equal(followUpRef("dismissal")?.id, "a", "an unconfirmed dismissal keeps it");
+  refuse = false;
+  await store.act("a", "dismiss");
+  assert.equal(followUpRef("dismissal"), null);
+
+  handoff.begin(items[1]);
+  await store.act("b", "dismiss");
+  assert.equal(followUpRef("dismissal")?.id, "c", "another message's dismissal keeps it");
+  forgetBriefing();
 });
 
 test("each owner has their own briefing and handoff, and a result for a replaced owner is dropped", async () => {
