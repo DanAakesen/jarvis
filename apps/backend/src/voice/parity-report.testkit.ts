@@ -111,6 +111,21 @@ export interface ObserveOptions { readonly background?: (text: string, role: str
 
 type StoredFact = Observation['stored'][number];
 
+// Ordinary Voice and Live both log as voice. The gateway and logger tests check these
+// per-turn diagnostics. Keep every other field, including any copy on a Chat record.
+const voiceTurnDiagnostics = [
+  'admittedMs', 'budgetReadyMs', 'conversationReadyMs', 'contextReadyMs', 'activationReadyMs',
+  'firstSendMs', 'firstStreamEventMs', 'firstToolItemMs', 'responseDoneMs', 'turnHash',
+];
+
+export function observePiTurnLog(record: Record<string, unknown>): Record<string, unknown> {
+  return {
+    ...without(record, 'time', 'firstTextMs', 'totalMs', 'reqId', 'level', 'service',
+      ...(record.channel === 'voice' ? voiceTurnDiagnostics : [])),
+    sawText: typeof record.firstTextMs === 'number', timed: typeof record.totalMs === 'number',
+  };
+}
+
 /**
  * GPT-Live's transcript of one spoken turn is one stored message when PI answers within the output quiet window (0.6 s), and a message for
  * the progress note plus one for the answer when PI takes longer. Both are the same speech, so consecutive spoken replies are read as one.
@@ -184,11 +199,7 @@ function commonFactsOf(world: ParityWorld, channel: Channel, ignoredIn: Readonly
       model: usage.model, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
       eventId: usage.eventId.replace(/^pi:(\d+):\d+$/u, (_all, id: string) => `pi:${ref(id)}`),
     })),
-    // Timings differ on every run; that a timing was measured is what the log must show.
-    piTurnLogs: world.piTurnLogs().map(record => ({
-      ...without(record, 'time', 'firstTextMs', 'totalMs', 'reqId', 'level', 'service'),
-      sawText: typeof record.firstTextMs === 'number', timed: typeof record.totalMs === 'number',
-    })),
+    piTurnLogs: world.piTurnLogs().map(observePiTurnLog),
     toolActivity: world.activity.filter(event => event.type === 'tool-call-started' || event.type === 'tool-call-finished').map(event => ({
       type: String(event.type), source: event.source, tool: event.toolName, message: ref(String(event.messageId)), outcome: event.outcome ?? null,
     })),

@@ -103,13 +103,17 @@ export async function heldAppLaunch(
 }
 
 /** What the turn that does the rest of the message is told. */
-export const appLaunchNote = (apps: readonly string[], newDocuments: readonly string[] = []): string =>
-  `[Opening ${listedApps(apps)} for this message now. Not confirmed yet. ` +
-  `Do not open ${apps.length > 1 ? 'them' : 'it'} again. Do the rest of Dan's request. ` +
-  (newDocuments.length
-    ? `A new empty document is being made in ${listedApps(newDocuments)}; type only there. ` +
-      `pc_open with newDocument true returns that document without opening another.]`
-    : `Only when text must go into a new, empty document there, pc_open that app with newDocument true first.]`);
+export function appLaunchNote(apps: readonly string[], newDocuments: readonly string[], confirmedDocument: boolean): string {
+  const receipt = confirmedDocument && newDocuments.length === 1
+    ? JSON.stringify({ tool: 'pc_open', outcome: 'ok', result: { app: newDocuments[0], opened: true, newDocument: true } })
+    : undefined;
+  return (receipt ? `[${receipt} ` : `[Opening ${listedApps(apps)} for this message now. Not confirmed yet. `) +
+    `Do not open ${apps.length > 1 ? 'them' : 'it'} again. Do the rest of Dan's request. ` +
+    (newDocuments.length
+      ? (receipt ? 'Type only there. ' : `A new empty document is being made in ${listedApps(newDocuments)}; type only there. `) +
+        `pc_open with newDocument true returns that document without opening another.]`
+      : `Only when text must go into a new, empty document there, pc_open that app with newDocument true first.]`);
+}
 
 /** What Dan must be told once every launch has settled; nothing when all the apps opened. */
 export async function appLaunchProblem(started: readonly AppLaunch[]): Promise<string | undefined> {

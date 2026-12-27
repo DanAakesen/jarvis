@@ -21,6 +21,18 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-27 · Keep Windows shortcut sequences intact ([#2886](https://github.com/DanAakesen/jarvis/pull/2886))
+
+Read each requested shortcut in full. Offer a sequence only when every step is supported, in order, within the receiving app’s constraints. Keep the existing standard shortcuts and confirmation rules. An unsupported step must never turn into its first letter or leave an Enter behind in the shared browser.
+
+Match the separator words, then trim each step once. Both 4,000-character correction cases passed with the original timeout.
+
+### 2026-12-27 · Preserve completed Windows actions across Chat and Voice ([#2884](https://github.com/DanAakesen/jarvis/pull/2884))
+
+When a Windows Voice decision times out or cannot be reached before any dispatch, hand the verified final request to PI once. Preserve confirmed app opens through a later refusal. Match English and Danish number words with digits for a control independently chosen on screen. Keep the existing foreground, targeting and interruption checks.
+
+Let literal text selection run for up to three seconds while the app opens. Record only its outcome and elapsed time. Suppress the extra PI acknowledgment after a launch and keep the final report.
+
 ### 2026-12-27 · Keep the calendar period for a forecast follow-up ([#2882](https://github.com/DanAakesen/jarvis/pull/2882))
 
 For “the same period”, use the dates in the calendar answer. A dated daily request can cover up to 62 days. Show gaps outside the provider’s 16-day forecast window and label partial results. Hourly and undated requests still cover at most seven days.

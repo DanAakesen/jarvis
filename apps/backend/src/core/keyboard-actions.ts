@@ -31,7 +31,80 @@ const shortcutHints: Record<string, readonly string[]> = {
 };
 
 // In a document that was just made these would open a second one and leave the empty one behind.
-const opensAnother = (chord: string): boolean => /^ctrl\+(?:shift\+)?[nt]\b/iu.test(chord);
+const opensAnother = (chord: string): boolean => /^(?:ctrl\+(?:shift\+)?|shift\+ctrl\+)[nt]\b/iu.test(chord);
+
+// A `+` chain is read as one chord, so a name is never cut into a shorter key.
+const writtenKeys = /[\p{L}\p{N}_]+(?:\s*\+\s*(?:[\p{L}\p{N}_]+|[^\s\p{L}\p{N}_]))*/gu;
+const modifierName = /^(?:ctrl|control|ctl|alt|altgr|shift|win|windows|cmd|command|meta|super|option|fn)$/iu;
+const keyName = 'enter|tab|escape|esc|space|backspace|delete|insert|home|end|pageup|pagedown|' +
+  'arrowup|arrowdown|arrowleft|arrowright|f(?:1[0-2]|[1-9])';
+// Shortcuts written without `+`, and spaced key names. Reading part of one would press something else.
+const unjoinedShortcut = new RegExp(
+  String.raw`\b(?:(?:ctrl|control|ctl|alt|altgr|shift|cmd|fn)(?:\s*-\s*|\s+(?:(?:plus|and)\s+)?)(?:ctrl|alt|shift|${keyName}|[a-z0-9])` +
+  String.raw`|(?:win|windows|command|meta|super|option)(?:\s*-\s*|\s+plus\s+)(?:${keyName}|[a-z0-9])` +
+  String.raw`|(?:page|arrow)[\s-]+(?:up|down|left|right)|(?:up|down|left|right)[\s-]+arrow|back[\s-]+space)\b` +
+  String.raw`|\b(?:ctrl|alt|altgr|cmd)\b(?!\s*\+)`,
+  'iu',
+);
+
+/** The keys a request names, in order, or undefined when one of them cannot be sent as it is named. */
+function namedChords(goal: string): string[] | undefined {
+  if (unjoinedShortcut.test(goal)) return undefined;
+  const chords: string[] = [];
+  for (const [written] of goal.matchAll(writtenKeys)) {
+    const parts = written.split(/\s*\+\s*/u);
+    if (parts.length === 1) {
+      if (written.length > 1 && parseChord(written)) chords.push(written);
+      continue;
+    }
+    // "2+2" or "C++" names no shortcut.
+    if (!parts.some((part) => modifierName.test(part) || (part.length > 1 && parseChord(part)))) continue;
+    const chord = parts.join('+');
+    const parsed = parseChord(chord);
+    // The PC host takes at most three modifiers. Win with a named key, and Alt with Tab, Escape or Space, arrange or
+    // switch windows. Those stay unoffered.
+    if (!parsed || parsed.modifiers.length > 3 || !/^[a-z0-9]+$/iu.test(parsed.key) ||
+        (parsed.modifiers.includes('Win') && parsed.key.length > 1) ||
+        (parsed.modifiers.includes('Alt') && /^(?:tab|escape|esc|space)$/iu.test(parsed.key))) return undefined;
+    chords.push(chord);
+  }
+  return chords;
+}
+
+// A "then" chain names one key per step. Only a "Close it:" label or the target app's name may introduce the first.
+// Only the words: optional space on both sides of an optional mark would make a long gap take seconds to read.
+const chainDelimiter = /\b(?:and\s+)?(?:then|followed by)\b/iu;
+const closeLabel = /^(?:close|quit|exit|shut down)(?:\s+\p{L}{2,}){0,2}:\s*/iu;
+const stepForm = /^(?:(?:press|hit)\s+(?!\s))?(.+?)[.!]?$/iu;
+
+/** The steps of a chain, each without the punctuation and space that join it to its neighbours. */
+function chainSteps(goal: string): string[] {
+  return goal.split(chainDelimiter).map((step, at, steps) => {
+    const rest = at ? step.replace(/^[,:]?\s*/u, '') : step;
+    return at < steps.length - 1 ? rest.trimEnd().replace(/[.,;]$/u, '').trimEnd() : rest;
+  });
+}
+
+/** Drops a leading "In <application>" for the app that receives the keys, and no other clause. */
+function withoutAppName(goal: string, application: string): string {
+  const name = `in ${application}`;
+  const rest = goal.slice(name.length);
+  const gap = /^(?:\s*,\s*|\s+)/u.exec(rest)?.[0];
+  return gap && goal.slice(0, name.length).toLowerCase() === name.toLowerCase() ? rest.slice(gap.length) : goal;
+}
+
+/** The keys of a "then" chain, or undefined unless every step is exactly one key Jarvis can send as written. */
+function chainedChords(goal: string): string[] | undefined {
+  const steps = chainSteps(goal.trim().replace(closeLabel, ''));
+  if (steps.length < 2) return undefined;
+  const chords: string[] = [];
+  for (const step of steps) {
+    const written = stepForm.exec(step)?.[1]?.replace(/\s+/gu, ' ').replace(/ ?\+ ?/gu, '+');
+    if (!written || namedChords(written)?.[0] !== written) return undefined;
+    chords.push(written);
+  }
+  return chords;
+}
 
 export function commonShortcutsFor(application: string, newDocument = false): readonly string[] {
   const hints = shortcutHints[application.toLowerCase()] ?? [];
@@ -50,12 +123,8 @@ export function keySequencesFor(
   }
   if (/\b(?:close|quit|exit|shut down)\b/iu.test(goal)) candidates.push(['Alt+F4']);
 
-  const mentioned = [...goal.matchAll(
-    /\b(?:Ctrl|Alt|Shift|Win)\s*\+\s*[A-Za-z0-9]|(?:Enter|Tab|Escape|Esc|Space|Backspace|Delete|Insert|Home|End|PageUp|PageDown|ArrowUp|ArrowDown|ArrowLeft|ArrowRight)\b/giu,
-  )].map(match => match[0]!.replace(/\s+/gu, ''));
-  if (/\b(?:then|followed by)\b/iu.test(goal) && mentioned.length >= 2 && mentioned.length <= 4) {
-    candidates.push(mentioned);
-  }
+  const chain = chainedChords(withoutAppName(goal.trim(), application));
+  if (chain) candidates.push(chain);
   return uniqueSequences(candidates.filter(sequence => isSafeKeySequence(
     sequence,
     /\b(?:close|quit|exit|shut down)\b/iu.test(goal),
@@ -120,12 +189,16 @@ export function isSafeInternalBrowserKeySequence(value: unknown): value is KeySe
 
 export function internalBrowserKeySequencesFor(goal: string): KeySequence[] {
   const candidates: KeySequence[] = [...internalBrowserCommonKeySequences];
-  const mentioned = [...goal.matchAll(
-    /\b(?:Ctrl|Shift)\s*\+\s*(?:Enter|Tab|Escape|Esc|Space|Backspace|Delete|Home|End|PageUp|PageDown|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|[A-Za-z0-9])\b|\b(?:Enter|Tab|Escape|Esc|Space|Backspace|Delete|Home|End|PageUp|PageDown|ArrowUp|ArrowDown|ArrowLeft|ArrowRight)\b/giu,
-  )].map(match => match[0]!.replace(/\s+/gu, ''));
-  for (const chord of mentioned) candidates.push([chord]);
-  if (/\b(?:then|followed by)\b/iu.test(goal) && mentioned.length >= 2 && mentioned.length <= 4) {
-    candidates.push(mentioned);
+  if (chainDelimiter.test(goal)) {
+    // A chain is offered only whole, never one of its keys alone.
+    const chain = chainedChords(goal);
+    if (chain) candidates.push(chain);
+  } else {
+    const named = namedChords(goal) ?? [];
+    // One key the browser cannot send withholds the others, which would be only part of what was asked.
+    if (named.every(chord => isSafeInternalBrowserKeySequence([chord]))) {
+      candidates.push(...named.map(chord => [chord]));
+    }
   }
   return uniqueSequences(candidates.filter(sequence => isSafeInternalBrowserKeySequence(sequence)));
 }

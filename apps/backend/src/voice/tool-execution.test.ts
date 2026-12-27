@@ -138,6 +138,22 @@ beforeEach(() => {
 });
 
 describe('Voice tool execution boundary', () => {
+  it('measures only the remaining preparation waits before PI starts', async () => {
+    const fx = fixture();
+    let ms = 0;
+    const executor = createVoiceToolExecutor({
+      ...fx.host,
+      clock: { ...fx.host.clock, now: () => ms },
+      refreshProactiveContext: async () => { await Promise.resolve(); ms += 5; return undefined; },
+      voiceConversationMessageIds: async () => { ms += 11; return []; },
+    });
+    await executor.execute(run(fx, request()).run);
+    expect(fx.host.log.info).toHaveBeenCalledWith({
+      route: 'pi', handedOff: false, queuedMs: 0, prepareMs: 16,
+      captureWaitMs: 0, proactiveWaitMs: 5, historyWaitMs: 11, decisionWaitMs: 0,
+    }, 'voice.ask_dispatch');
+  });
+
   it('hands PI the verified words, the call identity and the routed surface, once per spoken utterance', async () => {
     const fx = fixture({ voiceScope: 'iphone' });
     const executor = createVoiceToolExecutor(fx.host);

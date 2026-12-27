@@ -43,7 +43,7 @@ import { withConfirmationTurn } from './owner-interactions.js';
 import {
   appLaunchNote, appLaunchOutcome, heldAppLaunch, isSameApp, listedApps, startAppLaunch, type AppLaunch, type AppLaunchOutcome,
 } from './app-launch.js';
-import { buildLiteralTextRequest } from './literal-text.js';
+import { buildLiteralTextRequest, mayBatchLiteralText } from './literal-text.js';
 import { chatDirectPcTools } from '../pc/action-registry.js';
 import type { WindowsVoiceControlTimingHooks } from '../voice/windows-control-timing.js';
 import {
@@ -691,6 +691,8 @@ export interface ClassificationAppOpens {
   readonly complete: boolean;
   /** One app, and the only other thing asked is typing words Dan gave verbatim into its new document. */
   readonly literalWrite?: true;
+  /** Undefined when not asked together. Null means the words were uncertain and must not be reselected. */
+  readonly literalSelection?: string | null;
 }
 
 /** Score bands and counts only, never words from the message. `≥0.9` is what every app-open gate requires. */
@@ -1606,7 +1608,7 @@ export function createJevReflexClassifier(
       const effectiveMaxRequestBytes = isActiveV2
         ? Math.min(v2MaxRequestBytes, WINDOWS_DECISION_MAX_REQUEST_BYTES)
         : maxRequestBytes;
-      const body = JSON.stringify(activeRequest);
+      let body = JSON.stringify(activeRequest);
       if (
         !Number.isFinite(effectiveMaxRequestBytes) ||
         effectiveMaxRequestBytes <= 0 ||
@@ -1619,6 +1621,31 @@ export function createJevReflexClassifier(
       }
 
       if (signal.aborted) return null;
+      // System One answers independent questions against the same text. Fit the existing
+      // selection into the spare bytes only after the actual Windows layout has been chosen.
+      // Neither this optimization nor its size can drop a target, delay a partial or grant a write.
+      let selection;
+      const ownerText = activeRequest.state.text;
+      if (appOpenQuestions && typeof ownerText === 'string' && ownerText.trim() === text.trim() &&
+          Object.hasOwn(activeRequest.questions, 'app_literal_write') &&
+          Object.hasOwn(activeRequest.questions, 'app_new_document') && mayBatchLiteralText(ownerText)) {
+        const words = buildLiteralTextRequest(ownerText, effectiveMaxChoices, jevChoiceConfidenceThreshold,
+          reflexCompleteCommandThreshold);
+        if (words) {
+          const combined = { ...activeRequest, state: { ...activeRequest.state, tokens: words.state.tokens },
+            questions: { ...activeRequest.questions, ...words.questions } };
+          const encoded = JSON.stringify(combined);
+          if (Buffer.byteLength(encoded, 'utf8') <= effectiveMaxRequestBytes) {
+            selection = words;
+            body = encoded;
+            if (v2Prepared?.status === 'eligible' || v2Prepared?.status === 'degraded') {
+              const { baseBytes, deduplicatedV1ControlTargets } = v2Prepared.metrics;
+              v2Prepared = { ...v2Prepared, request: combined,
+                metrics: measureDecisionRequest(combined, baseBytes, deduplicatedV1ControlTargets) };
+            }
+          }
+        }
+      }
       // Windows turns use a strict single-attempt transport: never loop Microsoft Foundry hosts on 404
       // and never automatically retry HTTP 429 inside a turn.
       const effectiveFetcher = singleAttemptOnly ? singleAttemptTransport : fetcher;
@@ -2093,6 +2120,7 @@ export function createJevReflexClassifier(
           if (launchable.length > 0) {
             appOpens = {
               ...(literalWrite ? { literalWrite: true as const } : {}),
+              ...(literalWrite && selection ? { literalSelection: selection.parse(answers) } : {}),
               targets: launchable.map(({ app, step }) => ({
                 choice: appChoice, tool, ownerTextArgument,
                 ...(description === undefined ? {} : { description }),
@@ -4535,7 +4563,7 @@ export async function runReflexTurn(
         : undefined;
       action = whole ? await appOpensAction(whole.launches)
         : literal ? await writeLiteralAfterOpen(
-          request, classifier, rawText, messageId, origin!, literal.launches, runSignal)
+          request, classifier, rawText, messageId, origin!, literal.launches, runSignal, classification?.appOpens?.literalSelection)
         : await executeReflexAction(classification, request, messageId, runSignal, executionMode, {
           ...(turnLedger ? { turnLedger } : {}),
           ...(options.timingHooks ? { timingHooks: options.timingHooks } : {}),
@@ -4946,10 +4974,16 @@ function launchApps(
   const started = [...new Set(launches.values())];
   const blank = targets.flatMap((target) => target.arguments.newDocument === true ? [String(target.arguments.value)] : []);
   return {
-    note: appLaunchNote(
-      started.map((launch) => launch.app),
-      started.map((launch) => launch.app).filter((app) => blank.some((name) => isSameApp(name, app))),
-    ),
+    // A literal selection may hand off after the open has settled. Snapshot the evidence at
+    // handoff, without ever making unrelated work wait for an outstanding receipt.
+    get note() {
+      const apps = started.map((launch) => launch.app);
+      const documents = apps.filter((app) => blank.some((name) => isSameApp(name, app)));
+      const outcome = started.length === 1 ? started[0]!.outcome : undefined;
+      const confirmed = outcome?.state === 'opened' && outcome.receipt.opened === true &&
+        outcome.receipt.newDocument === true && pcAppTerminal('pc_open', 'ok', outcome.receipt).status === 'completed';
+      return appLaunchNote(apps, documents, confirmed);
+    },
     launches: started,
   };
 }
@@ -5001,7 +5035,7 @@ export async function appOpensAction(launches: readonly AppLaunch[]): Promise<Re
 
 /**
  * Types the words Dan gave verbatim into the new document of the one app opened for them, without PI. Decision selects
- * the words while the app opens, and they are typed only once its receipt proves the empty document. Null leaves the
+ * them in the same request or while the app opens. Typing waits for proof of the empty document. Null leaves the
  * message to PI, which gets the same reserved open.
  */
 export async function writeLiteralAfterOpen(
@@ -5012,6 +5046,7 @@ export async function writeLiteralAfterOpen(
   origin: WindowsTurnOrigin,
   launches: readonly AppLaunch[],
   signal: AbortSignal,
+  selection?: string | null,
 ): Promise<ReflexActionResult | null> {
   const tool = request.server.jarvisTools?.get('pc_act');
   const [launch] = launches;
@@ -5020,10 +5055,10 @@ export async function writeLiteralAfterOpen(
   return windowsTurn.run(origin, async () => {
     const startedAt = performance.now();
     let selectionMs = 0;
-    const selected = classifier.literalText!(text, signal).then((words) => {
+    const selected = selection === undefined ? classifier.literalText!(text, signal).then((words) => {
       selectionMs = Math.round(Math.min(600_000, performance.now() - startedAt));
       return words;
-    });
+    }) : selection;
     const outcome = await launch.settled;
     const opened = await appOpensAction([launch]);
     if (opened.outcome === 'refused') return null;
@@ -5032,7 +5067,8 @@ export async function writeLiteralAfterOpen(
     }
     const literal = await selected;
     // Why a direct write did not happen, without any of Dan's words.
-    request.log.info({ state: literal === null ? 'unselected' : 'selected', ms: selectionMs }, 'app.literal_write');
+    request.log.info({ state: literal === null ? 'unselected' : 'selected',
+      ...(selection === undefined ? { ms: selectionMs } : { batched: true }) }, 'app.literal_write');
     if (literal === null) return null;
     // A call made here carries no message header, and pc_act reads Dan's message to see the words are his.
     const writeRequest = Object.assign(Object.create(windowsTurnRequest(request, origin)) as FastifyRequest,
@@ -5167,7 +5203,8 @@ export async function runWindowsChatAppOpen(
         const launched = launchApps(request, opens.targets, messageId, signal, onDispatchStart);
         if (!launched) return null;
         actionStartedAt = performance.now();
-        action = await writeLiteralAfterOpen(request, classifier, text, messageId, origin, launched.launches, signal);
+        action = await writeLiteralAfterOpen(request, classifier, text, messageId, origin, launched.launches, signal,
+          opens.literalSelection);
         if (!action) {
           failureReason = 'app_opens_selected';
           onIndependentOpen(launched);

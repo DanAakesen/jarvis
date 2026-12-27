@@ -2934,26 +2934,26 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
     /** `alsoOpens` for that message, plus Decision's labels when the lines are asked for. */
     function literalDecision(
-      options: { literal?: boolean; unsureWords?: boolean; unsureName?: boolean; splitName?: boolean } = {},
+      options: { literal?: boolean; unsureWords?: boolean; unsureName?: boolean; splitName?: boolean; app?: string } = {},
     ) {
-      const sure = alsoOpens('Notesblok', { newDocument: 'Notesblok' });
-      const opens = options.splitName ? spread(sure, { Notesblok: [0.85, 0.05] }) : sure;
+      const app = options.app ?? 'Notesblok';
+      const sure = alsoOpens(app, { newDocument: app });
+      const opens = options.splitName ? spread(sure, { [app]: [0.85, 0.05] }) : sure;
       return async (body: DecisionBody) => {
         const tokens = (body as { state?: { tokens?: readonly string[] } }).state?.tokens;
-        if (tokens) {
-          return decisionResponse(body, {
-            literal_lines: choice('count_2', 0.99),
-            literal_in_order: noul(options.unsureWords ? 0.02 : 0.99),
-            ...Object.fromEntries(['Fyrtårn', 'Havbrise'].map((word) =>
-              [`literal_at_${tokens.indexOf(word)}`, choice('line_start', 0.99)])),
-          });
-        }
+        const words = tokens ? {
+          literal_lines: choice('count_2', 0.99),
+          literal_in_order: noul(options.unsureWords ? 0.02 : 0.99),
+          ...Object.fromEntries(['Fyrtårn', 'Havbrise'].map((word) =>
+            [`literal_at_${tokens.indexOf(word)}`, choice('line_start', 0.99)])),
+        } : {};
+        if (!body.questions?.app_literal_write) return decisionResponse(body, words);
         const { answers } = await (await opens(body)).json() as { answers: Record<string, unknown> };
         for (const [key, value] of Object.entries(answers)) {
           if (options.unsureName && key.startsWith('app_at_')) answers[key] = { ...value as object, confidence: 0.4 };
         }
         return new Response(JSON.stringify({ answers: {
-          ...answers, app_literal_write: noul(options.literal === false ? 0.02 : 0.99),
+          ...answers, ...words, app_literal_write: noul(options.literal === false ? 0.02 : 0.99),
         } }), { status: 200, headers: { 'content-type': 'application/json' } });
       };
     }
@@ -2975,13 +2975,16 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         .toBe('hello world');
     });
 
-    /** One owner turn in that channel, with PI (when it is asked) opening and writing as its note tells it to. */
-    function literalTurn(channel: typeof literalChannels[number], decide: (body: DecisionBody) => Promise<Response>) {
+    /** One owner turn. Simulate PI either using the receipt or checking it again before writing. */
+    function literalTurn(
+      channel: typeof literalChannels[number], decide: (body: DecisionBody) => Promise<Response>,
+      message = literalMessage, useReceipt = false,
+    ) {
       const bodies: DecisionBody[] = [];
       const piNotes: Array<string | undefined> = [];
       const piResults: unknown[] = [];
       const work = async (call: (name: string, payload: Record<string, unknown>) => Promise<unknown>) => {
-        piResults.push(await call('pc_open', { target: 'app', value: 'Notesblok', newDocument: true }));
+        if (!useReceipt) piResults.push(await call('pc_open', { target: 'app', value: 'Notesblok', newDocument: true }));
         piResults.push(await call('pc_act', { goal: 'Type "Fyrtårn\nHavbrise" into the text editor' }));
       };
       // What stopped the real message: the PC showed the empty tab and the step decision never typed.
@@ -2996,9 +2999,9 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         },
       });
       const run = async () => {
-        if (channel === 'Chat') return h.sendChat(literalMessage);
+        if (channel === 'Chat') return h.sendChat(message);
         // Production stores the spoken message before anything runs; pc_act verifies it.
-        h.messages.push({ id: '4711', sessionId: '101', role: 'dan', text: literalMessage, model: null, at: new Date() });
+        h.messages.push({ id: '4711', sessionId: h.sessionId, role: 'dan', text: message, model: null, at: new Date() });
         return handOffToPi(createVoiceToolExecutor({
           ...liveHost(h, []),
           piTurns: createPiVoiceTurns({
@@ -3020,7 +3023,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         })).execute({
           request: {
             tool: channel === 'Live ask_jarvis' ? VOICE_TOOL_ASK_JARVIS : VOICE_TOOL_CONTROL_WINDOWS,
-            callId: 'call-1', turnId: 'turn-1', text: literalMessage, messageId: '4711', sessionId: '101',
+            callId: 'call-1', turnId: 'turn-1', text: message, messageId: '4711', sessionId: h.sessionId,
             carPlay: false, typed: false, windowsOrigin: { ownerId: h.owner, clientId: h.lease, surface: 'desktop' },
           },
           signal: new AbortController().signal, isCurrent: () => true, dispatched: () => {},
@@ -3031,6 +3034,98 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
     const inputs = (h: ReturnType<typeof pcHarness>) =>
       h.pc.commands.filter(({ command }) => command === 'uia_act').map(({ arguments: args }) => args);
+
+    it.each([
+      ['Live control_windows', 'Visual Studio Code', 'Open Visual Studio Code and type hello  world.', 'hello  world'],
+      ['Live ask_jarvis', 'Notesblok', 'Kan du åbne Notesblok og skrive Sø  én?', 'Sø  én'],
+      ['Chat', 'Notepad++', 'Open Notepad++ and write “A  B”.', 'A  B'],
+    ] as const)('selects the words in the first %s decision even when a second request would fail', async (channel, app, message, value) => {
+      const decide = literalDecision({ app });
+      const { h, run, bodies, piNotes, step } = literalTurn(channel, async (body) => {
+        if (!body.questions?.app_literal_write) return new Response(null, { status: 503 });
+        const { answers } = await (await decide(body)).json() as { answers: Record<string, unknown> };
+        const tokens = (body as { state: { tokens?: string[] } }).state.tokens;
+        const start = tokens?.indexOf(value.split(' ')[0]!) ?? -1;
+        return decisionResponse(body, { ...answers,
+          literal_lines: choice('count_1', 0.99), literal_in_order: noul(0.99),
+          [`literal_at_${start}`]: choice('line_start', 0.99), [`literal_at_${start + 1}`]: choice('line_next', 0.99),
+        });
+      }, message);
+      const release = heldReceipts(h);
+      const turn = run();
+      await vi.waitFor(() => expect(launches(h)).toBe(1), { timeout: 10_000 });
+      expect(inputs(h)).toEqual([]);
+      release();
+      await turn;
+
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0]!.questions).toHaveProperty('literal_lines');
+      expect(piNotes).toEqual([]);
+      expect(step).not.toHaveBeenCalled();
+      expect(launches(h)).toBe(1);
+      expect(inputs(h)).toMatchObject([{ text: value }]);
+      expect(h.pc.typed).toEqual([value]);
+    });
+
+    it('can use an already verified document directly when Live hands the words to PI', async () => {
+      const { h, run, bodies, piNotes, piResults } = literalTurn(
+        'Live control_windows', literalDecision({ unsureWords: true }), literalMessage, true);
+      await run();
+      expect(bodies).toHaveLength(1);
+      expect(piNotes).toEqual([expect.stringContaining('"newDocument":true')]);
+      expect(piNotes[0]).not.toMatch(/windowId|Fyrtårn|Havbrise|pc_act/u);
+      expect(piResults).toMatchObject([{ outcome: 'ok', result: { textEntered: true } }]);
+      expect(launches(h)).toBe(1);
+      expect(h.pc.typed).toEqual(['Fyrtårn\nHavbrise']);
+    });
+
+    it('never guesses at an uncertain word in unquoted speech or retries the selector', async () => {
+      const runs: PiVoiceTurn[] = [];
+      const decide = literalDecision({ app: 'Notepad' });
+      const h = pcHarness({
+        onDecision: async body => {
+          const { answers } = await (await decide(body)).json() as { answers: Record<string, unknown> };
+          return decisionResponse(body, { ...answers,
+            literal_lines: choice('count_1', 0.99), literal_in_order: noul(0.99),
+            literal_at_4: choice('line_start', 0.99), literal_at_5: choice('line_next', 0.42),
+          });
+        },
+        async *piStream() {},
+      });
+      const message = 'Open Notepad and write hello world.';
+      await speak(h, runs, VOICE_TOOL_CONTROL_WINDOWS, message);
+      expect(h.getDecisionCalls()).toBe(1);
+      expect(runs).toMatchObject([{ text: message, fastPath: { note: expect.stringContaining('"newDocument":true') } }]);
+      expect(opened(h)).toEqual(['Notepad']);
+      expect(inputs(h)).toEqual([]);
+    });
+
+    it('still selects exact words while opening when the phrasing did not trigger batching', async () => {
+      const { h, run, bodies, piNotes } = literalTurn('Chat', literalDecision(),
+        'Ny tom fane i Notesblok, to linjer tak, Fyrtårn og så Havbrise.');
+      await run();
+      expect(bodies).toHaveLength(2);
+      expect(bodies[0]!.questions).not.toHaveProperty('literal_lines');
+      expect(bodies[1]!.questions).toHaveProperty('literal_lines');
+      expect(piNotes).toEqual([]);
+      expect(launches(h)).toBe(1);
+      expect(h.pc.typed).toEqual(['Fyrtårn\nHavbrise']);
+    });
+
+    it('sends no input if Dan stops between selection and the app receipt', async () => {
+      const runs: PiVoiceTurn[] = [];
+      const h = pcHarness({ onDecision: literalDecision(), async *piStream() {} });
+      const stop = new AbortController();
+      const release = heldReceipts(h);
+      const running = speak(h, runs, VOICE_TOOL_CONTROL_WINDOWS, literalMessage, stop.signal);
+      await vi.waitFor(() => expect(launches(h)).toBe(1), { timeout: 10_000 });
+      stop.abort();
+      release();
+      await running;
+      expect(h.getDecisionCalls()).toBe(1);
+      expect(inputs(h)).toEqual([]);
+      expect(runs).toEqual([]);
+    });
 
     it.each(literalChannels)(
       'opens one new tab and types the given lines once in %s, without PI or a lookup', async (channel) => {
@@ -3050,8 +3145,9 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         expect(launches(h)).toBe(1);
         expect(h.pc.typed).toEqual(['Fyrtårn\nHavbrise']);
         expect(inputs(h)).toMatchObject([{ action: 'type', text: 'Fyrtårn\nHavbrise' }]);
-        // One call to route the message and one to select the words, none for the write itself.
-        expect(bodies).toHaveLength(2);
+        // The same decision chose the app and marked both lines, with no second transport.
+        expect(bodies).toHaveLength(1);
+        expect(bodies[0]!.questions).toHaveProperty('literal_lines');
         expect(step).not.toHaveBeenCalled();
         // The PC reports the app by its own name.
         const opened = 'Opened Notepad. Typed it in the app on your PC; I pressed nothing after it.';
@@ -4846,6 +4942,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         await run();
 
         expect(piNotes).toEqual([expect.stringContaining('Notesblok')]);
+        expect(piNotes[0]).not.toContain('Not confirmed yet');
+        expect(piNotes[0]).toContain('"newDocument":true');
         expect(launches(h)).toBe(1);
         expect(piResults).toMatchObject([{ outcome: 'ok', result: { alreadyOpened: true } }, { outcome: 'ok' }]);
         expect(h.pc.typed).toEqual(['Fyrtårn\nHavbrise']);
@@ -4861,7 +4959,9 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
       await run();
 
-      expect(bodies.filter((body) => (body as { state?: { tokens?: unknown } }).state?.tokens)).toEqual([]);
+      // Even a full set of token labels cannot bypass the app or whole-request decision.
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0]!.questions).toHaveProperty('app_literal_write');
       expect(piNotes).toHaveLength(1);
       expect(launches(h)).toBe(1);
       expect(h.pc.typed).toEqual(['Fyrtårn\nHavbrise']);
