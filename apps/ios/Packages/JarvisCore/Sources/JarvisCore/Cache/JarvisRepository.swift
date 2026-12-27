@@ -70,6 +70,17 @@ public actor JarvisCache {
     private var account: String?
     private var generation = UUID()
     private var revisions: [String: UUID] = [:]
+    // Revisions are unique per account and scope. Only identical, automatic reads may share a task.
+    fileprivate struct RefreshID: Hashable {
+        let revision: UUID
+        let valueType: ObjectIdentifier
+        let timeout: Duration
+    }
+    private struct Pending {
+        var task: Task<any Sendable, any Error>?
+        var readers: Set<UUID> = []
+    }
+    private var pending: [RefreshID: Pending] = [:]
 
     public init(storage: any JarvisCacheStorage, now: @escaping @Sendable () -> Date = { Date() }) {
         self.storage = storage
@@ -81,6 +92,7 @@ public actor JarvisCache {
     /// Binds the cache to the signed-in account. A different account clears all cached data first.
     public func bind(account newAccount: String) async {
         if account != newAccount {
+            cancelPending()
             generation = UUID()
             revisions.removeAll()
             let hadAccount = account != nil
@@ -91,6 +103,7 @@ public actor JarvisCache {
 
     /// Sign-out: drop every cached entry and the account binding.
     public func clear() async {
+        cancelPending()
         generation = UUID()
         revisions.removeAll()
         account = nil
@@ -101,8 +114,12 @@ public actor JarvisCache {
 
     func isCurrent(_ session: UUID) -> Bool { account != nil && generation == session }
 
-    func revision(for key: String) -> UUID {
-        if let revision = revisions[key] { return revision }
+    func revision(for key: String, replacingFor session: UUID? = nil) -> UUID {
+        if let revision = revisions[key] {
+            guard let session, isCurrent(session) else { return revision }
+            // A pull or change event must not join an earlier read or let it write over the new answer.
+            cancelPending(revision: revision)
+        }
         let revision = UUID()
         revisions[key] = revision
         return revision
@@ -110,6 +127,34 @@ public actor JarvisCache {
 
     func isCurrent(_ session: UUID, key: String, revision: UUID) -> Bool {
         isCurrent(session) && revisions[key] == revision
+    }
+
+    // Register before reading storage. Even a very fast refresh must stay available until every
+    // concurrent reader has decided whether its copy needs refreshing.
+    fileprivate func join(_ id: RefreshID, reader: UUID) {
+        pending[id, default: Pending()].readers.insert(reader)
+    }
+
+    fileprivate func sharedRefresh<Value: Sendable>(
+        _ id: RefreshID, operation: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        guard var entry = pending[id], !Task.isCancelled else { throw CancellationError() }
+        let task = entry.task ?? Task<any Sendable, any Error> { try await operation() }
+        entry.task = task
+        pending[id] = entry
+        guard let result = try await task.value as? Value else { throw JarvisClientError.networkFailure }
+        return result
+    }
+
+    fileprivate func leave(_ id: RefreshID, reader: UUID) {
+        guard pending[id]?.readers.remove(reader) != nil, pending[id]?.readers.isEmpty == true else { return }
+        pending.removeValue(forKey: id)?.task?.cancel()
+    }
+
+    private func cancelPending(revision: UUID? = nil) {
+        for id in pending.keys where revision == nil || id.revision == revision {
+            pending.removeValue(forKey: id)?.task?.cancel()
+        }
     }
 
     func read(_ key: String) async -> JarvisCacheEntry? {
@@ -136,6 +181,7 @@ public actor JarvisCache {
     public func invalidateAll(kind: JarvisRepositoryKind) async {
         guard let account else { return }
         for key in Array(revisions.keys) where key.hasPrefix(kind.rawValue) {
+            if let revision = revisions[key] { cancelPending(revision: revision) }
             revisions[key] = UUID()
         }
         await storage.remove(account: account, keyPrefix: kind.rawValue)
@@ -143,6 +189,7 @@ public actor JarvisCache {
 
     func invalidate(_ key: String) async {
         guard let account else { return }
+        if let revision = revisions[key] { cancelPending(revision: revision) }
         revisions[key] = UUID()
         await storage.remove(account: account, key: key)
     }
@@ -159,6 +206,7 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
     private let freshness: TimeInterval
     private let fetch: Fetch
     private let refreshTimeout: Duration
+    private let sharesRefresh: Bool
 
     /// `refreshTimeout` bounds one refresh whatever the transport does, so a page can never wait forever.
     public init(
@@ -171,6 +219,7 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         self.refreshTimeout = refreshTimeout
         self.cache = cache
         self.key = kind.key(scope: scope)
+        self.sharesRefresh = kind == .factory || (kind == .tasks && scope == "open")
         let parts = kind.freshness.components
         self.freshness = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
         self.fetch = fetch
@@ -237,7 +286,27 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         let signpost = JarvisSignpost.begin("open", key)
         defer { JarvisSignpost.end("open", signpost) }
         guard let session = await cache.session(), !Task.isCancelled else { return }
-        let revision = await cache.revision(for: key)
+        let revision = await cache.revision(for: key, replacingFor: sharesRefresh && force ? session : nil)
+        let id = JarvisCache.RefreshID(revision: revision, valueType: ObjectIdentifier(Value.self), timeout: refreshTimeout)
+        guard sharesRefresh else {
+            await read(session, id: id, force: force, superseded: superseded, continuation: continuation)
+            return
+        }
+        let reader = UUID()
+        await cache.join(id, reader: reader)
+        await withTaskCancellationHandler {
+            await read(session, id: id, force: force, superseded: superseded, continuation: continuation)
+        } onCancel: { [cache] in
+            Task { await cache.leave(id, reader: reader) }
+        }
+        await cache.leave(id, reader: reader)
+    }
+
+    private func read(
+        _ session: UUID, id: JarvisCache.RefreshID, force: Bool, superseded: SupersededFlag?,
+        continuation: AsyncStream<JarvisRepositoryUpdate<Value>>.Continuation
+    ) async {
+        let revision = id.revision
         let cache = self.cache
         let key = self.key
         /// Whether this run still owns the entry. An entry invalidated under the same account marks the run superseded.
@@ -262,25 +331,29 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         defer { JarvisSignpost.end("refresh", refresh) }
         do {
             let validator = value == nil ? nil : entry?.validator
-            let fetch = self.fetch
-            let result = try await withDeadline(refreshTimeout) { try await fetch(validator) }
-            guard await stillCurrent() else { return }
-            switch result {
-            case .modified(let fresh, let validator):
-                if let data = try? JSONEncoder().encode(fresh) {
-                    await cache.write(data: data, validator: validator, key: key, session: session, revision: revision)
-                }
-                guard await stillCurrent() else { return }
-                continuation.yield(.fresh(fresh))
-            case .notModified:
-                if let entry, let value {
+            let operation: @Sendable () async throws -> Value = { [fetch, refreshTimeout] in
+                let result = try await withDeadline(refreshTimeout) { try await fetch(validator) }
+                try Task.checkCancellation()
+                switch result {
+                case .modified(let fresh, let validator):
+                    if let data = try? JSONEncoder().encode(fresh) {
+                        await cache.write(data: data, validator: validator, key: key, session: session, revision: revision)
+                    }
+                    return fresh
+                case .notModified:
+                    guard let entry, let value else { throw JarvisClientError.networkFailure }
                     await cache.touch(entry, key: key, session: session, revision: revision)
-                    guard await stillCurrent() else { return }
-                    continuation.yield(.fresh(value))
-                } else {
-                    continuation.yield(.failed(JarvisClientError.networkFailure, cached: nil))
+                    return value
                 }
             }
+            let fresh: Value
+            if sharesRefresh {
+                fresh = try await cache.sharedRefresh(id, operation: operation)
+            } else {
+                fresh = try await operation()
+            }
+            guard await stillCurrent() else { return }
+            continuation.yield(.fresh(fresh))
         } catch {
             guard await stillCurrent() else { return }
             continuation.yield(.failed(error, cached: value))

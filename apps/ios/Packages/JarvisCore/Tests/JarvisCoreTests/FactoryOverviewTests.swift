@@ -166,6 +166,70 @@ final class FactoryOverviewTests: XCTestCase {
         )
     }
 
+    func testHomeAndWidgetsShareTheSameThreeProjectReadsAndSkipUnneededBoards() async throws {
+        actor Probe {
+            var calls = 0
+            func read() async {
+                calls += 1
+                await Task.yield()
+            }
+        }
+        let list = ["1", "2", "3", "4"].map(project)
+        let value = try parse(overview(items: [], counts: (0, 0, 0, 0), awaitingTest: 0))
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "test")
+        let probe = Probe()
+        @Sendable func open() async throws -> JarvisDeliveryLoad {
+            try await FactoryDeliveryReader.load(
+                now: Date(),
+                projects: {
+                    await JarvisRepository<[FactoryProject]>(cache: cache, kind: .factory, scope: "projects") { _ in
+                        await probe.read()
+                        return .modified(list, validator: nil)
+                    }.resolve()
+                },
+                overview: { id in
+                    await JarvisRepository<FactoryOverview>(cache: cache, kind: .factory, scope: "overview:\(id)") { _ in
+                        await probe.read()
+                        return .modified(value, validator: nil)
+                    }.resolve()
+                },
+                board: { _ in XCTFail("No board needed"); return .init(value: nil, error: nil) }
+            )
+        }
+        async let home = open()
+        async let widget = open()
+        _ = try await (home, widget)
+        _ = try await open()
+        let reads = await probe.calls
+        XCTAssertEqual(reads, 4)
+    }
+
+    func testNewerFactoryReadRetiresOlderTransportAndPreservesTheNewCopy() async throws {
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "test")
+        let (started, start) = AsyncStream<Void>.makeStream()
+        let first = JarvisRepository<Int>(cache: cache, kind: .factory, scope: "projects") { _ in
+            start.yield()
+            try await Task.sleep(for: .seconds(60))
+            return .modified(1, validator: nil)
+        }
+        let next = JarvisRepository<Int>(cache: cache, kind: .factory, scope: "projects") { _ in
+            .modified(2, validator: nil)
+        }
+        let old = Task { await first.resolve() }
+        for await _ in started { break }
+        let answer = await next.resolve(force: true)
+        let retired = await old.value
+        let cached = await first.cachedValue()
+        XCTAssertTrue(retired.superseded)
+        XCTAssertEqual(answer.value, 2)
+        XCTAssertEqual(cached, 2)
+        await cache.clear()
+        let empty = await next.cachedValue()
+        XCTAssertNil(empty)
+    }
+
     func testHomeDeliveryCountsMixedWorkAndLeadsWithWhatNeedsDan() async throws {
         let load = try await readDelivery(mixedOverview())
         XCTAssertFalse(load.isLastAvailable)
