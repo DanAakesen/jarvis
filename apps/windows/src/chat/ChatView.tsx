@@ -1,4 +1,5 @@
 import { conversationRows, repeatsCardTitle } from "./conversation-rows.mjs";
+import { writeAnswer } from "./native-results.mjs";
 import { VoiceDock, useVoiceDock } from "./VoiceDock";
 import { SentAttachment } from "./SentAttachment";
 import { ReplyHeading, ReplyContent } from "./ReplyContent";
@@ -663,7 +664,7 @@ export function ChatView({
           <div className="jv-row">{starters.slice(0,2).map(([,,text])=><button type="button" key={text} className="jv-btn jv-btn--sm" onClick={()=>{dispatch({type:"draft",text});composer.current?.focus();}}>{text}</button>)}</div></div>)}
         {rows.map((message,index)=>{
           const before=rows[index-1], user=message.role==="user";
-          const blocks=Array.isArray(message.blocks)&&message.blocks.length>0&&!(studio&&studioReplies.includes(message))&&<Suspense fallback={null}><InlineResults nativeResults={!user&&account&&chat.live?message.nativeResults:undefined} visible={visibleResults} delivered={deliveredResults} blocks={message.blocks} open={openResult} onNote={onNote} account={account}/></Suspense>;
+          const blocks=Array.isArray(message.blocks)&&message.blocks.length>0&&!(studio&&studioReplies.includes(message))&&<Suspense fallback={null}><InlineResults nativeResults={!user&&account&&chat.live?message.nativeResults:undefined} answer={user?undefined:writeAnswer(message,placement.groups.get(message.id)?.calls)} visible={visibleResults} delivered={deliveredResults} blocks={message.blocks} open={openResult} onNote={onNote} account={account}/></Suspense>;
           const day=dayOf(message.at), label=day&&(!before||dayOf(before.at)!==day)?day:"";
           const live=message.id==="streaming";
           const exchangeClass=!message.historical&&!existing.has(message.id)&&!reduced?" is-arriving":"";

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {nativeBinding,matchesTask,receiptItem} from "../src/chat/native-results.mjs";
+import {nativeBinding,matchesTask,eventList,writeAnswer} from "../src/chat/native-results.mjs";
 import {workspaceRequest} from "../electron/workspace-request.mjs";
 const block={type:"voice-window",id:"bac741fd-f705-416e-8798-ea6072739274",data:{view:{renderer:"timeline"}}};
 const base={version:1,blockId:block.id};
@@ -71,14 +71,25 @@ test("the live schedule command is accepted by the shared validator only server-
   assert.equal(isWorkspaceModelCommand(command({...data,viewId:"google-turn-1"})),false);
 });
 
-test("only one verified event with its one list item is shown as a receipt", () => {
-  const item = {title:"Conference",description:"2026-12-16 (all day)"};
-  const list = items => ({...block,type:"view",data:{view:{renderer:"list",data:{items}}}});
-  const event = {eventId:"e1",calendarId:"primary",readOnly:false};
-  const link = {...base,kind:"calendar",events:[event]};
-  assert.equal(receiptItem(link,list([item])),item);
-  for (const [binding,shown] of [[{...link,events:[event,{...event,eventId:"e2"}]},list([item,item])],[link,list([item,item])],
-    [{...link,kind:"calendar-schedule"},list([item])],[undefined,list([item])],[link,block]]) assert.equal(receiptItem(binding,shown),undefined);
+test("only a words-only calendar list is a receipt, and only a finished answer with a confirmed write quiets it", () => {
+  const items = [{title:"Trip",description:"2026-12-16 (all day)"}];
+  const list = (data = {items}, view = {}, source = {}) => ({...block,type:"view",source:{label:"Calendar",...source},
+    data:{view:{renderer:"list",source:{id:"now",status:"complete"},data,...view}}});
+  const link = {...base,kind:"calendar",events:[{eventId:"e1",calendarId:"primary",readOnly:false}]};
+  assert.deepEqual(eventList(link,list()),{items,complete:true});
+  assert.equal(eventList(link,list(undefined,{},{status:"partial"})).complete,false);
+  assert.equal(eventList(link,list(undefined,{source:{id:"now",status:"partial"}})).complete,false);
+  for (const shown of [list({items:[...items,...items]}), list(undefined,{actions:[{type:"open-route",route:"/"}]}),
+    list({items:[{...items[0],details:[{label:"Room",value:"4"}]}]}), list({items:[{...items[0],action:{type:"open-route",route:"/"}}]}), block])
+    assert.equal(eventList(link,shown),undefined);
+  assert.equal(eventList({...link,kind:"calendar-schedule"},list()),undefined);
+
+  const reply = {id:"2",text:" Added the trip. "};
+  const calls = (extra = {}) => [{id:"c1",tool:"calendar_create_event",outcome:"ok",...extra}];
+  assert.equal(writeAnswer(reply,calls()),"Added the trip.");
+  for (const [message,tools] of [[{...reply,id:"streaming"},calls()],[{...reply,interrupted:true},calls()],[{...reply,text:""},calls()],
+    [reply,calls({tool:"calendar_list_events"})],[reply,calls({outcome:"unconfirmed"})],[reply,calls({outcome:"partial"})],[reply,undefined]])
+    assert.equal(writeAnswer(message,tools),undefined);
 });
 
 test("server limits for block IDs, calendar identities and training dates", () => {

@@ -36,11 +36,18 @@ export function nativeBinding(entries,blocks,block){
       if(shape("source period")&&(v.source==="usage"||v.source==="azure")&&(azurePeriods.includes(v.period)||v.source==="usage"&&["today","all"].includes(v.period)))return v;
   }
 }
-/** One verified event with its one list item is a receipt: shown with its exact action instead of a list to expand. */
-export function receiptItem(binding,block){
+/** A calendar list that holds only words, one line per verified event (iPhone's ChatCalendarReceipt). */
+export function eventList(binding,block){
   const view=block.data?.view;
-  return binding?.kind==="calendar"&&binding.events.length===1&&view?.renderer==="list"&&view.data.items.length===1
-    ?view.data.items[0]:undefined;
+  if(binding?.kind!=="calendar"||view?.renderer!=="list"||view.actions?.length||view.data.items.length!==binding.events.length
+    ||view.data.items.some(item=>item.action||item.details?.length))return;
+  return {items:view.data.items,complete:block.source?.status!=="partial"&&view.source?.status==="complete"};
+}
+const calendarWrites=new Set(["calendar_create_event","calendar_create_events","calendar_update_event","calendar_move_event","calendar_add_travel_buffer","calendar_confirm_change"]);
+/** The words of a finished answer that saw a calendar write succeed: never a cut-off reply, and never a read or uncertain write. */
+export function writeAnswer(message,calls){
+  const words=typeof message.text==="string"?message.text.trim():"";
+  if(words&&message.id!=="streaming"&&!message.interrupted&&calls?.some(call=>calendarWrites.has(call.tool)&&call.outcome==="ok"))return words;
 }
 export function matchesTask(link,items){
   if(!Array.isArray(items))return false;
