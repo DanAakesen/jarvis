@@ -16,7 +16,7 @@ struct JarvisChatNativeResultSheet: View {
         case .calendar(let link):
             JarvisChatCalendarResultSheet(link: link, client: client, language: language, onClose: onClose)
         case .calendarSchedule(let link):
-            JarvisChatCalendarResultSheet(link: link.calendarLink, client: client, language: language, onClose: onClose)
+            JarvisChatCalendarResultSheet(link: link.calendarLink, schedule: link, client: client, language: language, onClose: onClose)
         case .training(let link):
             JarvisChatTrainingResultSheet(link: link, client: client, language: language, onClose: onClose)
         case .cost(let link):
@@ -163,6 +163,7 @@ private enum ChatNativeCalendarState {
 
 struct JarvisChatCalendarResultSheet: View {
     let link: ChatNativeResult.CalendarLink
+    let schedule: ChatNativeResult.CalendarScheduleLink?
     let client: JarvisClient
     let language: JarvisAppLanguage
     let onClose: () -> Void
@@ -174,16 +175,19 @@ struct JarvisChatCalendarResultSheet: View {
     @State private var state: ChatNativeCalendarState = .loading
     @State private var reloadToken = 0
     @State private var openedEditor = false
+    @State private var selection: ChatVerifiedCalendarEvent?
 
     private let source: JarvisBackendCalendarSource
 
     init(
         link: ChatNativeResult.CalendarLink,
+        schedule: ChatNativeResult.CalendarScheduleLink? = nil,
         client: JarvisClient,
         language: JarvisAppLanguage,
         onClose: @escaping () -> Void
     ) {
         self.link = link
+        self.schedule = schedule
         self.client = client
         self.language = language
         self.onClose = onClose
@@ -258,6 +262,10 @@ struct JarvisChatCalendarResultSheet: View {
         .task(id: reloadToken) {
             await loadFreshEvents()
         }
+        .task(id: selection?.id) {
+            guard let selection else { return }
+            await openEvent(selection)
+        }
         .accessibilityIdentifier("chat.native.calendar")
     }
 
@@ -319,8 +327,8 @@ struct JarvisChatCalendarResultSheet: View {
                             JarvisStatusBanner(
                                 systemImage: "info.circle",
                                 title: missingCount == 1 ? "1 event couldn’t be verified." : "\(missingCount) events couldn’t be verified.",
-                                message: "Only verified events are shown."
-                            )
+                                message: "Only verified events are shown.", actionTitle: "Retry"
+                            ) { reloadToken += 1 }
                         }
                         JarvisPanel(title: "Confirmed events") {
                             VStack(spacing: 0) {
@@ -328,7 +336,7 @@ struct JarvisChatCalendarResultSheet: View {
                                     if index > 0 { JarvisDivider() }
                                     JarvisRowButton(
                                         identifier: "chat.native.calendar.event.\(item.link.eventId)",
-                                        action: { Task { await openEvent(item) } }
+                                        action: { selection = item }
                                     ) {
                                         HStack(alignment: .center, spacing: theme.spacing.small) {
                                             VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
@@ -378,11 +386,16 @@ struct JarvisChatCalendarResultSheet: View {
     private func loadFreshEvents() async {
         guard !openedEditor else { return }
         state = .loading
-        async let reads = link.readEvents { [source] item in
-            try await source.event(id: item.eventId, calendarId: item.calendarId)
-        }
+        async let reads = link.readEvents(from: source, schedule: schedule)
         await calendarModel.loadCalendars()
-        guard let results = try? await reads, !Task.isCancelled else { return }
+        let results: [Result<JarvisTodayCalendarEntry, Error>]
+        do {
+            results = try await reads
+        } catch {
+            if !Task.isCancelled { state = .failed("Could not check the calendar. Try again.") }
+            return
+        }
+        guard !Task.isCancelled else { return }
 
         var verified: [ChatVerifiedCalendarEvent] = []
         var missingCount = 0
@@ -433,8 +446,24 @@ struct JarvisChatCalendarResultSheet: View {
     @MainActor
     private func openEvent(_ item: ChatVerifiedCalendarEvent) async {
         guard !Task.isCancelled, !openedEditor, calendarModel.editor == nil else { return }
+        defer { selection = nil }
+        var entry = item.entry
+        if link.events.count > 1 {
+            // Only the detail response includes the full description, recurrence and reminders.
+            state = .loading
+            async let detail = source.event(id: item.link.eventId, calendarId: item.link.calendarId)
+            await calendarModel.loadCalendars()
+            do {
+                entry = try await detail
+                guard item.link.matches(entry) else { throw JarvisCalendarSourceError.notFound }
+            } catch {
+                if !Task.isCancelled { state = .failed("This event could not be verified. Reload the schedule and try again.") }
+                return
+            }
+        }
+        guard !Task.isCancelled else { return }
         await calendarModel.openVerifiedEditor(
-            item.entry,
+            entry,
             calendarId: item.link.calendarId,
             forceReadOnly: item.isReadOnly
         )

@@ -3,6 +3,113 @@ import XCTest
 @testable import JarvisCore
 
 final class ChatNativeResultTests: XCTestCase {
+    private func makeSchedule(count: Int) throws -> ChatNativeResult.CalendarScheduleLink {
+        let start = "2026-04-14T06:00:00.000Z"
+        let end = "2026-04-14T07:00:00.000Z"
+        let events = try (0..<count).map { index in
+            let link = try XCTUnwrap(ChatNativeResult.CalendarEventLink(
+                eventId: "e\(index)", calendarId: "c\(index % 2)", readOnly: index == 1
+            ))
+            return try XCTUnwrap(ChatNativeResult.CalendarScheduleLink.Event(
+                link: link, title: "Old", allDay: false, start: start, end: end, location: nil
+            ))
+        }
+        return try XCTUnwrap(.init(viewId: nil, timeZone: "UTC", rangeStart: start, rangeEnd: end, complete: true, events: events))
+    }
+
+    private func calendarSource(_ transport: NativeResultRecordingTransport) throws -> JarvisBackendCalendarSource {
+        let client = try JarvisClient(
+            configuration: JarvisClientConfiguration(
+                baseURL: URL(string: "https://api.example.invalid/api")!, retryPolicy: .init(maximumRetries: 0)
+            ),
+            transport: transport, tokenStore: NativeResultStaticTokenStore(), accessTokenProvider: NativeResultStaticTokenProvider()
+        )
+        return JarvisBackendCalendarSource(client: client)
+    }
+
+    func testScheduleUsesOneRangeThenFreshDetailForSelection() async throws {
+        let schedule = try makeSchedule(count: 50)
+        func event(_ index: Int, title: String = "Fresh") -> String {
+            """
+            {"id":"e\(index)","subject":"\(title)","start":"2026-04-14T06:00:00Z","end":"2026-04-14T07:00:00Z","calendarId":"c\(index % 2)"}
+            """
+        }
+        let rows = (0...50).reversed().map { event($0) }.joined(separator: ",")
+        let calendars = HTTPResponse(statusCode: 200, body: Data(#"{"status":"ok","calendars":[]}"#.utf8))
+        let transport = NativeResultRecordingTransport([
+            calendars,
+            HTTPResponse(statusCode: 200, body: Data("{\"events\":[\(rows)]}".utf8)),
+            calendars,
+            HTTPResponse(statusCode: 200, body: Data("{\"event\":\(event(4, title: "Edited"))}".utf8)),
+        ])
+        let source = try calendarSource(transport)
+        _ = try await source.calendars()
+        let results = try await schedule.calendarLink.readEvents(from: source, schedule: schedule)
+        let entries = try results.map { try $0.get() }
+        XCTAssertEqual(entries.map(\.id), schedule.events.map(\.link.eventId))
+        XCTAssertTrue(entries.allSatisfy { $0.title == "Fresh" })
+        let selected = schedule.events[4].link
+        _ = try await source.calendars()
+        let detail = try await source.event(id: selected.eventId, calendarId: selected.calendarId)
+        XCTAssertTrue(selected.matches(detail))
+        XCTAssertEqual(detail.title, "Edited")
+        let calls = await transport.recordedRequests()
+        XCTAssertEqual(calls.map(\.url.lastPathComponent), ["calendars", "events", "calendars", "e4"])
+        let query = URLComponents(url: calls[1].url, resolvingAgainstBaseURL: false)?.queryItems
+        XCTAssertEqual(query?.first { $0.name == "calendarIds" }?.value, "c0,c1")
+        XCTAssertEqual(query?.first { $0.name == "from" }?.value, "2026-04-14T06:00:00Z")
+        XCTAssertEqual(query?.first { $0.name == "to" }?.value, "2026-04-14T07:00:00Z")
+        XCTAssertEqual(calls.last?.url.query, "calendarId=c0")
+    }
+
+    func testScheduleFailureDoesNotFanOutAndSingleEventStillUsesDetail() async throws {
+        for count in [1, 50] {
+            let schedule = try makeSchedule(count: count)
+            let transport = NativeResultRecordingTransport([HTTPResponse(statusCode: 429)])
+            let source = try calendarSource(transport)
+            do {
+                let results = try await schedule.calendarLink.readEvents(from: source, schedule: schedule)
+                XCTAssertEqual(count, 1)
+                XCTAssertThrowsError(try results[0].get())
+            } catch {
+                XCTAssertEqual(count, 50)
+            }
+            let calls = await transport.recordedRequests()
+            XCTAssertEqual(calls.map(\.url.lastPathComponent), [count == 1 ? "e0" : "events"])
+        }
+    }
+
+    func testSchedulePartialResultsOnlyLookupMissingIDsOnWorkingCalendars() async throws {
+        let schedule = try makeSchedule(count: 8)
+        func event(_ index: Int, calendar: String? = "c0") -> JarvisTodayCalendarEntry {
+            .init(id: "e\(index)", title: "Fresh", start: Date(), end: Date(), calendarId: calendar)
+        }
+        let page = JarvisCalendarEventsPage(
+            entries: [event(0), event(2, calendar: "c1"), event(4), event(4), event(6, calendar: nil)],
+            truncated: true, failedCalendarIds: ["c1"]
+        )
+        let results = try await schedule.calendarLink.readEvents(page: page) { item in
+            XCTAssertTrue(["e2", "e6"].contains(item.eventId))
+            return .init(id: item.eventId, title: "Moved", start: Date(), end: Date(), calendarId: item.calendarId)
+        }
+        XCTAssertEqual(results.map { try? $0.get().title }, ["Fresh", nil, "Moved", nil, nil, nil, "Moved", nil])
+    }
+
+    func testThrottledOrCancelledExactLookupsStopScheduling() async throws {
+        let links = try makeSchedule(count: 50).calendarLink
+        let transport = NativeResultRecordingTransport(Array(repeating: HTTPResponse(statusCode: 429), count: 50))
+        let source = try calendarSource(transport)
+        let results = try await links.readEvents(from: source)
+        XCTAssertTrue(results.allSatisfy { (try? $0.get()) == nil })
+        let calls = await transport.recordedRequests()
+        XCTAssertLessThanOrEqual(calls.count, 3)
+        let cancelled = Task {
+            try await links.readEvents { _ in throw CancellationError() }
+        }
+        do { _ = try await cancelled.value; XCTFail("Cancellation swallowed") }
+        catch is CancellationError {}
+    }
+
     func testCalendarReadsKeepLinkOrderAndFailuresWhileBoundingRequests() async throws {
         actor Requests {
             var active = 0
