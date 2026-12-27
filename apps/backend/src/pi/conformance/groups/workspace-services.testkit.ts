@@ -18,6 +18,7 @@ export const htmlDocument = (title: string, body: string) =>
 
 const places: Readonly<Record<string, { name: string; latitude: number; longitude: number; country: string }>> = {
   aarhus: { name: 'Aarhus', latitude: 56.1572, longitude: 10.2107, country: 'Denmark' },
+  berlin: { name: 'Berlin', latitude: 52.52, longitude: 13.405, country: 'Germany' },
   copenhagen: { name: 'Copenhagen', latitude: 55.6761, longitude: 12.5683, country: 'Denmark' },
   odense: { name: 'Odense', latitude: 55.3959, longitude: 10.3883, country: 'Denmark' },
 };

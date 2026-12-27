@@ -1,4 +1,4 @@
-import { isNowSseEvent } from '@jarvis/contracts';
+import { isChatBlock, isNowSseEvent } from '@jarvis/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import type { AppleMapsServer } from '../core/apple-maps-server.js';
@@ -15,6 +15,10 @@ import { recoveryWords } from './tool-telling.js';
 import { createGoogleModule, travelLegIds } from '../google/tools.js';
 import { createFakeGoogle } from './conformance/groups/google-fake.testkit.js';
 import { NOW, TIME_ZONE, googleSeed } from './conformance/groups/google-seed.testkit.js';
+import { createOpenMeteoStub } from './conformance/groups/workspace-services.testkit.js';
+import { InMemoryHtmlArtifacts, InMemoryWorkspaceItems } from './conformance/groups/workspace-stores.testkit.js';
+import { createWeatherModule } from '../core/weather.js';
+import type { BackendModule } from '../modules.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
 const secret = 'A'.repeat(43);
@@ -24,7 +28,8 @@ afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close(
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = Record<string, any>;
 
-function setup(channel: 'chat' | 'voice' = 'chat', appleMapsServer?: AppleMapsServer, calendar?: ReturnType<typeof createGoogleModule>) {
+function setup(channel: 'chat' | 'voice' = 'chat', appleMapsServer?: AppleMapsServer, calendar?: ReturnType<typeof createGoogleModule>,
+  extra: BackendModule[] = []) {
   const registry = createPiTurnRegistry();
   const auth = createPiAuth(config.auth.tenantId, secret);
   const saveVoiceWindow = vi.fn<NonNullable<ConversationStore['saveVoiceWindow']>>().mockResolvedValue(false);
@@ -32,7 +37,7 @@ function setup(channel: 'chat' | 'voice' = 'chat', appleMapsServer?: AppleMapsSe
     getHistory: async () => ({ messages: [{ id: '42', sessionId: '7', role: 'dan', text: 'At the Invented Hall.', at: NOW }] }),
   } as unknown as ConversationStore;
   const app = buildApp(config, undefined, {
-    modules: [coreModule, createConversationModule(), ...(calendar ? [calendar] : []),
+    modules: [coreModule, createConversationModule(), ...(calendar ? [calendar] : []), ...extra,
       { id: 'pi', tools: [], registerRoutes: createPiRoutes({ gateway: { stream: async function* () {} } as never, registry, auth, monthlyCapDkk: 250 }) }],
     auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
     conversationStore: store,
@@ -473,5 +478,32 @@ describe('Apple Maps through the shared PI door', () => {
     await tool('find_tools', { turn: grant.turn, query: 'apple maps' });
     const called = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: { query: 'Invented Office', origin: 'Invented Hotel' } });
     expect(called).toMatchObject({ outcome: 'refused', result: { refused: 'No phone workspace is connected. Connected devices: none.' } });
+  });
+
+  // Dan's Berlin request returned seven day titles. The model can now ask weather to draw the fetched values itself.
+  it('draws a shown forecast as Chat charts once, and claims nothing in Voice', async () => {
+    const artifacts = new InMemoryHtmlArtifacts();
+    const weather = createWeatherModule(artifacts, createOpenMeteoStub().fetch, new InMemoryWorkspaceItems(artifacts));
+    for (const channel of ['chat', 'voice'] as const) {
+      const { app, registry, tool } = setup(channel, undefined, undefined, [weather]);
+      const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: new AbortController().signal,
+        activation: { id: 'a1', type: channel, source: null, slotKey: null, stateRevision: 1 } });
+      await tool('find_tools', { turn: grant.turn, query: 'weather' });
+      const read = () => tool('call_tool', { turn: grant.turn, name: 'weather',
+        arguments: { location: 'Berlin', days: 7, report: false, present: 'visual', language: 'da' } });
+      const first = await read();
+      await read();
+      const blocks = app.chatBlocks.take('7');
+      if (channel === 'voice') {
+        expect(first.result.confirmation).toContain('Nothing was shown');
+        expect(blocks).toEqual([]);
+        expect(grant.receipts.some(receipt => receipt.visual)).toBe(false);
+        continue;
+      }
+      expect(blocks).toMatchObject([{ type: 'chart', title: 'Vejret i Berlin', data: { panels: [
+        { unit: '°C', series: [{ name: 'Højeste' }, { name: 'Laveste' }] }, { unit: '%', kind: 'bar' }] } }]);
+      expect(isChatBlock(blocks[0])).toBe(true);
+      expect(grant.receipts).toMatchObject([{ visual: true, action: false }, { visual: true, action: false }]);
+    }
   });
 });
