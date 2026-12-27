@@ -480,6 +480,53 @@ describe('Apple Maps through the shared PI door', () => {
     expect(called).toMatchObject({ outcome: 'refused', result: { refused: 'No phone workspace is connected. Connected devices: none.' } });
   });
 
+  // Dan asked for his calendar, then the weather in Berlin "for the same period". The forecast call carried the calendar turn's
+  // reference, was refused, and the reply blamed the connection.
+  it.each(['chat', 'voice'] as const)('carries the calendar period into a %s follow-up forecast on the current turn only', async (channel) => {
+    const artifacts = new InMemoryHtmlArtifacts();
+    const openMeteo = createOpenMeteoStub();
+    const weather = createWeatherModule(artifacts, openMeteo.fetch, new InMemoryWorkspaceItems(artifacts));
+    const google = createFakeGoogle({ seed: googleSeed(), down: new Set(), now: () => NOW, timeZone: TIME_ZONE,
+      owner: { name: 'Owner', email: 'owner@example.test' } });
+    const { app, registry, tool } = setup(channel, undefined,
+      createGoogleModule(google.client, { timeZone: TIME_ZONE, now: () => NOW }), [weather]);
+    const day = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
+    const open = (messageId: string) => registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId,
+      signal: new AbortController().signal, activation: { id: 'a1', type: channel, source: null, slotKey: null, stateRevision: 1 } });
+
+    const calendarTurn = open('41');
+    await tool('find_tools', { turn: calendarTurn.turn, query: 'calendar list events' });
+    expect(await tool('call_tool', { turn: calendarTurn.turn, name: 'calendar_list_events', arguments: { start: day(1), end: day(7) } }))
+      .toMatchObject({ outcome: 'ok' });
+    registry.close(calendarTurn.turn);
+
+    const followUp = open('42');
+    const found = await tool('find_tools', { turn: followUp.turn, query: 'weather forecast' });
+    expect(found.result.turn).toBe(followUp.turn);
+    const args = { location: 'Berlin', startDate: day(1), days: 7, report: false, present: 'visual' };
+    const stale = await tool('call_tool', { turn: calendarTurn.turn, name: 'weather', arguments: args });
+    expect(stale).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('not a connection') } });
+    expect(JSON.stringify(stale)).not.toContain(followUp.turn);
+    expect(openMeteo.requests).toEqual([]);
+
+    const forecast = await tool('call_tool', { turn: found.result.turn, name: 'weather', arguments: args });
+    expect(forecast.result.forecast.map((item: Json) => item.date)).toEqual([1, 2, 3, 4, 5, 6, 7].map(day));
+    expect(forecast.result).not.toHaveProperty('unavailableDates');
+    const blocks = app.chatBlocks.take('7');
+    if (channel === 'voice') {
+      expect(blocks).toEqual([]);
+      return;
+    }
+    expect(blocks).toMatchObject([{ type: 'chart', title: 'Weather in Berlin' }]);
+    expect((blocks[0] as Json).data.panels[0].series[0].points).toHaveLength(7);
+    expect((blocks[0] as Json).source).not.toHaveProperty('status');
+
+    // A day the forecast cannot cover is named on the chart and to the model, not replaced by another date.
+    const partial = await tool('call_tool', { turn: followUp.turn, name: 'weather', arguments: { ...args, startDate: day(-1), days: 3 } });
+    expect(partial.result).toMatchObject({ unavailableDates: [day(-1)], confirmation: expect.stringContaining(`No forecast for ${day(-1)}`) });
+    expect(app.chatBlocks.take('7')).toMatchObject([{ source: { status: 'partial', reason: expect.stringMatching(/^No forecast for /u) } }]);
+  });
+
   // Dan's Berlin request returned seven day titles. The model can now ask weather to draw the fetched values itself.
   it('draws a shown forecast as Chat charts once, and claims nothing in Voice', async () => {
     const artifacts = new InMemoryHtmlArtifacts();

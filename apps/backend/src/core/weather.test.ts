@@ -54,6 +54,20 @@ describe('weather values for a chat block', () => {
     expect(result).not.toHaveProperty('artifactId');
   });
 
+  it('cuts an asked period out of the provider forecast and names the dates it cannot cover', async () => {
+    const requested: URL[] = [];
+    const weather = tool(requested);
+    const period = await run(weather, { location: 'Copenhagen', startDate: '2026-11-17', days: 3, hourly: true, report: false });
+    expect(requested.at(-1)!.searchParams.get('forecast_days')).toBe('16');
+    expect(period.forecast.map((item) => item.date)).toEqual(['2026-11-17']);
+    expect(period).toMatchObject({ period: { startDate: '2026-11-17', endDate: '2026-11-19' }, unavailableDates: ['2026-11-18', '2026-11-19'] });
+    expect(period.hourly.times).toHaveLength(24);
+    expect(period.hourly.times[0]).toBe('2026-11-17T00:00');
+    await expect(run(weather, { location: 'Copenhagen', startDate: '2026-12-20', days: 7, report: false }))
+      .rejects.toThrow(/no forecast for 2026-12-20 to 2026-12-26/u);
+    await expect(run(weather, { location: 'Copenhagen', startDate: '2026-02-30', report: false })).rejects.toThrow(/place name/u);
+  });
+
   it('leaves hourly values out unless asked and rejects an incomplete hourly answer', async () => {
     const requested: URL[] = [];
     const weather = tool(requested);

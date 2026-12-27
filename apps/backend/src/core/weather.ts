@@ -25,6 +25,8 @@ const progressTimeoutMs = 1_000;
 const geocodingResponseLimit = 64 * 1024;
 const forecastResponseLimit = 128 * 1024;
 const maxForecastDays = 7;
+/** Open-Meteo's longest forecast; a period asked for by date is cut out of it. */
+const providerHorizonDays = 16;
 const weatherCodeDescriptions: Readonly<Record<number, string>> = {
   0: 'Clear sky',
   1: 'Mainly clear',
@@ -61,6 +63,7 @@ const inputSchema = {
   properties: {
     location: { type: 'string', minLength: 1, maxLength: 100, pattern: '\\S' },
     days: { type: 'integer', minimum: 1, maximum: maxForecastDays },
+    startDate: { type: 'string', format: 'date', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
     hourly: { type: 'boolean' },
     report: { type: 'boolean' },
     present: { type: 'string', enum: ['visual'] },
@@ -197,15 +200,27 @@ function validatePlace(value: unknown): WeatherPlace | null {
 }
 
 type WeatherInput = {
-  location?: string; days?: number; hourly?: boolean; report?: boolean; present?: 'visual'; language?: 'en' | 'da';
+  location?: string; days?: number; startDate?: string; hourly?: boolean; report?: boolean; present?: 'visual'; language?: 'en' | 'da';
 };
+
+function isCalendarDate(value: unknown): boolean {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/u.test(value)) return false;
+  const time = Date.parse(`${value}T00:00:00Z`);
+  return !Number.isNaN(time) && new Date(time).toISOString().startsWith(value);
+}
+
+function datesFrom(startDate: string, days: number): string[] {
+  const first = Date.parse(`${startDate}T00:00:00Z`);
+  return Array.from({ length: days }, (_, index) => new Date(first + index * 86_400_000).toISOString().slice(0, 10));
+}
 
 function validInput(value: unknown): value is WeatherInput {
   if (!isObject(value) || Object.keys(value).some((key) => !Object.hasOwn(inputSchema.properties, key))) return false;
   if ((value.hourly !== undefined && typeof value.hourly !== 'boolean') ||
       (value.report !== undefined && typeof value.report !== 'boolean') ||
       (value.present !== undefined && (value.present !== 'visual' || value.report !== false)) ||
-      (value.language !== undefined && value.language !== 'en' && value.language !== 'da')) return false;
+      (value.language !== undefined && value.language !== 'en' && value.language !== 'da') ||
+      (value.startDate !== undefined && !isCalendarDate(value.startDate))) return false;
   return (value.location === undefined ||
       (typeof value.location === 'string' && value.location.trim().length > 0 && value.location.length <= 100 &&
         ![...value.location].some((character) => character.charCodeAt(0) < 0x20))) &&
@@ -229,9 +244,9 @@ type WeatherReport = NonNullable<ReturnType<typeof forecastFrom>>;
 
 const chartWords = {
   en: { locale: 'en-GB', title: 'Weather in', day: 'Day', hour: 'Hour', temperature: 'Temperature', high: 'High', low: 'Low',
-    rain: 'Chance of rain', missing: 'Open-Meteo has no value for some hours.' },
+    rain: 'Chance of rain', missing: 'Open-Meteo has no value for some hours.', notForecast: 'No forecast for' },
   da: { locale: 'da-DK', title: 'Vejret i', day: 'Dag', hour: 'Time', temperature: 'Temperatur', high: 'Højeste', low: 'Laveste',
-    rain: 'Chance for regn', missing: 'Open-Meteo mangler værdier for nogle timer.' },
+    rain: 'Chance for regn', missing: 'Open-Meteo mangler værdier for nogle timer.', notForecast: 'Ingen prognose for' },
 } as const;
 
 /** Native Chat charts of the fetched values: the hourly curves when hours were asked for, otherwise daily high and low. */
@@ -251,12 +266,16 @@ function forecastChart(report: WeatherReport, issuedAt: string, language: 'en' |
     : [line(words.high, daily.map(item => item.temperatureMaxC)), line(words.low, daily.map(item => item.temperatureMinC))];
   const rain = [line(words.rain, hourly?.precipitationProbabilityPercent ?? daily.map(item => item.precipitationProbabilityPercent))];
   const missing = [...temperature, ...rain].some(series => series.points.some(point => point.y === null));
+  const gaps = [
+    ...(report.unavailableDates ? [`${words.notForecast} ${report.unavailableDates.map(day).join(', ')}.`] : []),
+    ...(missing ? [words.missing] : []),
+  ].join(' ');
   return {
     version: 1,
     type: 'chart',
     title: `${words.title} ${report.location.name}`,
     source: { label: 'Open-Meteo', url: 'https://open-meteo.com/', issuedAt,
-      ...(missing ? { status: 'partial', reason: words.missing } : {}) },
+      ...(gaps ? { status: 'partial', reason: gaps } : {}) },
     summary: `${report.location.name}: ${daily.map(item => `${day(item.date)} ${number.format(item.temperatureMaxC)}/` +
       `${number.format(item.temperatureMinC)} °C, ${item.precipitationProbabilityPercent} %`).join('; ')}`.slice(0, 1_000),
     data: { xLabel: hourly ? words.hour : words.day, panels: [
@@ -284,16 +303,20 @@ async function attachForecastChart(request: FastifyRequest, chart: ChatBlockInpu
   return `A chart of this forecast is attached below your reply. ${visualAnswerRule}`;
 }
 
-function hourlyFrom(value: unknown, days: number) {
+/** The first `days` days of hours, or with `dates` exactly the hours of those dates. */
+function hourlyFrom(value: unknown, days: number, dates?: ReadonlySet<string>) {
   if (!isObject(value) || !Array.isArray(value.time) || !Array.isArray(value.temperature_2m) ||
       !Array.isArray(value.precipitation_probability)) return null;
   const count = days * 24;
   const { time, temperature_2m: temperatures, precipitation_probability: chances } = value;
-  if (time.length < count || temperatures.length < count || chances.length < count) return null;
+  if (!dates && (time.length < count || temperatures.length < count || chances.length < count)) return null;
+  const indexes = dates
+    ? time.flatMap((at, index) => (typeof at === 'string' && dates.has(at.slice(0, 10)) ? [index] : []))
+    : Array.from({ length: count }, (_, index) => index);
   const times: string[] = [];
   const temperatureC: (number | null)[] = [];
   const precipitationProbabilityPercent: (number | null)[] = [];
-  for (let index = 0; index < count; index += 1) {
+  for (const index of indexes) {
     const at = time[index];
     const temperature = temperatures[index];
     const chance = chances[index];
@@ -308,7 +331,7 @@ function hourlyFrom(value: unknown, days: number) {
   return { times, temperatureC, precipitationProbabilityPercent };
 }
 
-function forecastFrom(value: unknown, place: WeatherPlace, days: number, hourly = false) {
+function forecastFrom(value: unknown, place: WeatherPlace, days: number, hourly = false, period?: readonly string[]) {
   if (!isObject(value) || !isObject(value.current) || !isObject(value.daily)) return null;
   const current = value.current;
   if (typeof current.time !== 'string' || current.time.length > 64 || !finiteNumber(current.temperature_2m) ||
@@ -325,18 +348,19 @@ function forecastFrom(value: unknown, place: WeatherPlace, days: number, hourly 
   const lows = daily.temperature_2m_min;
   const precipitation = daily.precipitation_probability_max;
   if (!Array.isArray(times) || !Array.isArray(codes) || !Array.isArray(highs) || !Array.isArray(lows) ||
-      !Array.isArray(precipitation) || [times, codes, highs, lows, precipitation].some((items) => items.length < days)) {
+      !Array.isArray(precipitation) ||
+      [times, codes, highs, lows, precipitation].some((items) => items.length < (period ? times.length : days))) {
     return null;
   }
-  const hours = hourly ? hourlyFrom(value.hourly, days) : undefined;
-  if (hours === null) return null;
   const forecast = [];
-  for (let index = 0; index < days; index += 1) {
+  for (let index = 0; index < (period ? times.length : days); index += 1) {
     const date = times[index];
     const code = codes[index];
     const high = highs[index];
     const low = lows[index];
     const chance = precipitation[index];
+    // A day outside the asked period is not wanted; one the provider has no values for is reported as unavailable.
+    if (period && (typeof date !== 'string' || !period.includes(date) || [code, high, low, chance].includes(null))) continue;
     if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/u.test(date) ||
         !Number.isSafeInteger(code) || (code as number) < 0 || (code as number) > 99 ||
         !finiteNumber(high) || !finiteNumber(low) ||
@@ -350,6 +374,10 @@ function forecastFrom(value: unknown, place: WeatherPlace, days: number, hourly 
       precipitationProbabilityPercent: chance,
     });
   }
+  const covered = new Set(forecast.map(item => item.date));
+  const hours = hourly ? hourlyFrom(value.hourly, days, period && covered) : undefined;
+  if (hours === null) return null;
+  const unavailable = period?.filter((date) => !covered.has(date)) ?? [];
   return {
     provider: 'Open-Meteo',
     location: {
@@ -371,8 +399,23 @@ function forecastFrom(value: unknown, place: WeatherPlace, days: number, hourly 
     },
     forecast,
     ...(hours ? { hourly: hours } : {}),
+    ...(period ? { period: { startDate: period[0]!, endDate: period.at(-1)! } } : {}),
+    ...(unavailable.length > 0 ? { unavailableDates: unavailable } : {}),
   };
 }
+
+function readForecast(value: unknown, place: WeatherPlace, days: number, hourly: boolean, period: readonly string[] | undefined) {
+  const report = forecastFrom(value, place, days, hourly, period);
+  if (!report) throw new ToolFailure('Open-Meteo returned an invalid weather forecast.');
+  if (report.forecast.length === 0) {
+    throw new ToolRefusal(`Open-Meteo has no forecast for ${period![0]} to ${period!.at(-1)}. ` +
+      `It reaches from today to ${providerHorizonDays - 1} days ahead.`);
+  }
+  return report;
+}
+
+const unavailableNote = (report: WeatherReport) =>
+  report.unavailableDates ? ` No forecast for ${report.unavailableDates.join(', ')}.` : '';
 
 function escapeHtml(value: string): string {
   return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
@@ -409,7 +452,8 @@ function reportHtml(report: WeatherReport): string {
 <p>${escapeHtml(location)}</p>
 <p class="current">${escapeHtml(report.current.conditions)} · ${report.current.temperatureC}°C, feels like ${report.current.feelsLikeC}°C</p>
 <p>Humidity ${report.current.humidityPercent}% · Wind ${report.current.windSpeedKmh} km/h · Precipitation ${report.current.precipitationMm} mm</p>
-<div class="days"><table><caption>Day-by-day forecast</caption><thead><tr><th>Date</th><th>Conditions</th><th>High</th><th>Low</th><th>Rain chance</th></tr></thead><tbody>${rows}</tbody></table></div>
+<div class="days"><table><caption>Day-by-day forecast</caption><thead><tr><th>Date</th><th>Conditions</th><th>High</th><th>Low</th><th>Rain chance</th></tr></thead><tbody>${rows}</tbody></table></div>${
+  report.unavailableDates ? `\n<p>No forecast for ${report.unavailableDates.join(', ')}.</p>` : ''}
 <p><small>Local time: ${escapeHtml(report.current.time)}${report.timeZone ? ` (${escapeHtml(report.timeZone)})` : ''}. Weather data by Open-Meteo.</small></p>
 </main></body></html>`;
 }
@@ -604,7 +648,7 @@ export function createWeatherModule(
 
   const weatherTool: JarvisTool = {
     name: 'weather',
-    description: 'Get current weather and a short forecast from Open-Meteo. Uses the saved home location unless a named place is provided. By default it opens a report in the workspace. Set report to false, without present, to get the values only, with nothing opened or shown: answer in words or present them separately. To show a forecast in typed chat, set report false and present "visual" together (present is refused without report false): this call itself attaches native charts of the forecast days to your reply (daily high/low °C and chance of rain %, or the hourly curves with hourly true), labelled in language "en" or "da", so do not add show_in_chat for the same forecast. The charts are the forecast, not the current conditions. In Voice show the values with workspace_command. Set hourly to true to also get temperature (°C) and rain probability (%) for every hour of the forecast days, with null for a missing hour. Times are local to the place; days count from today.',
+    description: 'Get current weather and a short forecast from Open-Meteo. Uses the saved home location unless a named place is provided. By default it opens a report in the workspace. Set report to false, without present, to get the values only, with nothing opened or shown: answer in words or present them separately. To show a forecast in typed chat, set report false and present "visual" together (present is refused without report false): this call itself attaches native charts of the forecast days to your reply (daily high/low °C and chance of rain %, or the hourly curves with hourly true), labelled in language "en" or "da", so do not add show_in_chat for the same forecast. The charts are the forecast, not the current conditions. In Voice show the values with workspace_command. Set hourly to true to also get temperature (°C) and rain probability (%) for every hour of the forecast days, with null for a missing hour. Times are local to the place. Days count from today, or from startDate (YYYY-MM-DD): set startDate and days to forecast a particular period, such as the dates of a calendar just shown. Open-Meteo reaches about two weeks ahead; asked dates it does not cover are listed in unavailableDates and never filled in.',
     inputSchema,
     execution: { defaultEffect: 'action', operation: { field: 'report', effects: { false: 'read', '*': 'action' } } },
     wakeRefusal: (input) => (input !== null && typeof input === 'object' && !Array.isArray(input) && (input as Record<string, unknown>).report === false
@@ -616,18 +660,19 @@ export function createWeatherModule(
       signal.throwIfAborted();
       const days = input.days ?? 3;
       const location = input.location?.trim();
+      const period = input.startDate ? datesFrom(input.startDate, days) : undefined;
+      const fetchDays = period ? providerHorizonDays : days;
       if (input.report === false) {
         // Data only: nothing is saved or opened, so the caller can present the result itself.
         const budget = startBudget(signal);
         const place = await placeFor(location, request, budget);
-        const value = await requestJson('forecast', forecastUrl(place, days, input.hourly === true), budget, forecastResponseLimit, request);
-        const data = forecastFrom(value, place, days, input.hourly === true);
-        if (!data) throw new ToolFailure('Open-Meteo returned an invalid weather forecast.');
+        const value = await requestJson('forecast', forecastUrl(place, fetchDays, input.hourly === true), budget, forecastResponseLimit, request);
+        const data = readForecast(value, place, days, input.hourly === true, period);
         const issuedAt = new Date().toISOString();
-        const confirmation = wantsVisualPresentation(input)
+        const shown = wantsVisualPresentation(input)
           ? await attachForecastChart(request, forecastChart(data, issuedAt, input.language ?? 'en'))
           : 'Forecast returned. No workspace report was opened.';
-        return { ...data, issuedAt, confirmation };
+        return { ...data, issuedAt, confirmation: `${shown}${unavailableNote(data)}` };
       }
       const sessionId = await chatReplySession(request);
       const ownerId = request.server.ownerObjectId;
@@ -669,12 +714,11 @@ export function createWeatherModule(
         const jobSignal = AbortSignal.any([controller.signal, budget.deadline]);
         await tracker.progress(1, 'Getting current weather');
         const place = await placeFor(location, request, budget);
-        const value = await requestJson('forecast', forecastUrl(place, days, input.hourly === true), budget, forecastResponseLimit, request);
-        const report = forecastFrom(value, place, days, input.hourly === true);
-        if (!report) throw new ToolFailure('Open-Meteo returned an invalid weather forecast.');
+        const value = await requestJson('forecast', forecastUrl(place, fetchDays, input.hourly === true), budget, forecastResponseLimit, request);
+        const report = readForecast(value, place, days, input.hourly === true, period);
         await tracker.progress(2, 'Saving weather report');
         const html = reportHtml(report);
-        const sources = artifactSources(place, days);
+        const sources = artifactSources(place, fetchDays);
         if (!validateHtmlApp(title, html, sources)) {
           throw new ToolFailure('The weather report failed workspace validation.');
         }
@@ -719,9 +763,9 @@ export function createWeatherModule(
           jobId: tracker.jobId,
           artifactId: artifact.id,
           ...report,
-          confirmation: deliveryError === undefined
+          confirmation: (deliveryError === undefined
             ? sessionId || isCarPlayVisualTurn() ? 'Weather report attached to this reply.' : 'Weather report opened in the workspace.'
-            : 'Weather report saved, but workspace delivery was not confirmed. Open it from Background work.',
+            : 'Weather report saved, but workspace delivery was not confirmed. Open it from Background work.') + unavailableNote(report),
         };
       } catch (error) {
         if (signal.aborted) {
