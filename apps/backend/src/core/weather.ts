@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { isHtmlArtifact, isWorkspaceCommand, type GeneratedView, type WorkspaceCommand } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
 import type { WorkspaceHtmlArtifactStore, WorkspaceHtmlSource } from '../database/workspace-html-artifact-store.js';
@@ -9,7 +9,9 @@ import { validateHtmlApp } from './html-artifact-validation.js';
 import { readSettings } from './settings.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { workspaceResultDelivery } from './jobs.js';
-import { chatReplySession, deliverChatWindow, isCarPlayVisualTurn } from './chat-blocks.js';
+import { attachForecastCharts, chatReplySession, deliverChatWindow, isCarPlayVisualTurn, voiceWindowTurn } from './chat-blocks.js';
+import { showForecastWindows, type ForecastSeries } from './forecast-visual.js';
+import { nativeResultTurn, visualAnswerRule } from './native-results.js';
 import { offlineWeatherPlace } from './weather-places.js';
 
 const requestTimeoutMs = 8_000;
@@ -62,6 +64,8 @@ const inputSchema = {
     days: { type: 'integer', minimum: 1, maximum: maxForecastDays },
     hourly: { type: 'boolean' },
     report: { type: 'boolean' },
+    present: { type: 'string', enum: ['visual'] },
+    language: { type: 'string', enum: ['en', 'da'] },
   },
   additionalProperties: false,
 } as const;
@@ -193,10 +197,16 @@ function validatePlace(value: unknown): WeatherPlace | null {
   };
 }
 
-function validInput(value: unknown): value is { location?: string; days?: number; hourly?: boolean; report?: boolean } {
-  if (!isObject(value) || Object.keys(value).some((key) => !['location', 'days', 'hourly', 'report'].includes(key))) return false;
+type WeatherInput = {
+  location?: string; days?: number; hourly?: boolean; report?: boolean; present?: 'visual'; language?: 'en' | 'da';
+};
+
+function validInput(value: unknown): value is WeatherInput {
+  if (!isObject(value) || Object.keys(value).some((key) => !Object.hasOwn(inputSchema.properties, key))) return false;
   if ((value.hourly !== undefined && typeof value.hourly !== 'boolean') ||
-      (value.report !== undefined && typeof value.report !== 'boolean')) return false;
+      (value.report !== undefined && typeof value.report !== 'boolean') ||
+      (value.present !== undefined && value.present !== 'visual') ||
+      (value.language !== undefined && value.language !== 'en' && value.language !== 'da')) return false;
   return (value.location === undefined ||
       (typeof value.location === 'string' && value.location.trim().length > 0 && value.location.length <= 100 &&
         ![...value.location].some((character) => character.charCodeAt(0) < 0x20))) &&
@@ -217,6 +227,18 @@ function forecastUrl(place: WeatherPlace, days: number, hourly = false): URL {
 }
 
 type WeatherReport = NonNullable<ReturnType<typeof forecastFrom>>;
+
+/** Keeps the fetched days for this turn, so they can be drawn as charts and are never shown as text rows instead. */
+function recordForecast(app: FastifyInstance, report: WeatherReport, issuedAt: string): ForecastSeries {
+  const series: ForecastSeries = {
+    place: report.location.name, issuedAt, shown: false,
+    days: report.forecast.map(day => ({ date: day.date, highC: day.temperatureMaxC, lowC: day.temperatureMinC,
+      rainChancePercent: day.precipitationProbabilityPercent })),
+  };
+  const turn = nativeResultTurn.getStore();
+  if (turn) app.nativeResults?.recordForecast(turn.ownerId, turn.turnId, series);
+  return series;
+}
 
 function hourlyFrom(value: unknown, days: number) {
   if (!isObject(value) || !Array.isArray(value.time) || !Array.isArray(value.temperature_2m) ||
@@ -538,7 +560,7 @@ export function createWeatherModule(
 
   const weatherTool: JarvisTool = {
     name: 'weather',
-    description: 'Get current weather and a short forecast from Open-Meteo. Uses the saved home location unless a named place is provided. By default it opens a report in the workspace. Set report to false to get the values only, with nothing opened (the right choice in typed chat, where show_in_chat presents them). Set hourly to true to also get temperature (°C) and rain probability (%) for every hour of the forecast days, with null for a missing hour. Times are local to the place; days count from today.',
+    description: 'Get current weather and a short forecast from Open-Meteo. Uses the saved home location unless a named place is provided. By default it opens a report in the workspace. Set report to false to get the values only, with nothing opened. When Dan asks to see or show the forecast ("show me", "vis mig"), set report false and present "visual": Jarvis draws high/low °C and chance of rain % charts from these values, in the chat reply or on the Voice screen, so do not build or list them yourself; pass language "da" or "en" for the chart labels. Set hourly to true to also get temperature (°C) and rain probability (%) for every hour of the forecast days, with null for a missing hour. Times are local to the place; days count from today.',
     inputSchema,
     execution: { defaultEffect: 'action', operation: { field: 'report', effects: { false: 'read', '*': 'action' } } },
     wakeRefusal: (input) => (input !== null && typeof input === 'object' && !Array.isArray(input) && (input as Record<string, unknown>).report === false
@@ -550,14 +572,28 @@ export function createWeatherModule(
       signal.throwIfAborted();
       const days = input.days ?? 3;
       const location = input.location?.trim();
-      if (input.report === false) {
+      const present = input.present === 'visual';
+      const chatTurn = present ? await chatReplySession(request) : null;
+      const voiceScreen = present && !chatTurn && voiceWindowTurn.getStore() !== undefined;
+      if (input.report === false || chatTurn || voiceScreen) {
         // Data only: nothing is saved or opened, so the caller can present the result itself.
         const budget = startBudget(signal);
         const place = await placeFor(location, request, budget);
         const value = await requestJson('forecast', forecastUrl(place, days, input.hourly === true), budget, forecastResponseLimit, request);
         const data = forecastFrom(value, place, days, input.hourly === true);
         if (!data) throw new ToolFailure('Open-Meteo returned an invalid weather forecast.');
-        return { ...data, issuedAt: new Date().toISOString(), confirmation: 'Forecast returned. No workspace report was opened.' };
+        const issuedAt = new Date().toISOString();
+        const series = recordForecast(request.server, data, issuedAt);
+        const language = input.language ?? 'en';
+        let confirmation = 'Forecast returned. No workspace report was opened.';
+        if (chatTurn) {
+          attachForecastCharts(request.server, chatTurn, [{ series, days: series.days }], language, nativeResultTurn.getStore()?.turnId);
+          confirmation = `A chart of this forecast is attached below your reply. ${visualAnswerRule}`;
+        } else if (voiceScreen) {
+          ({ confirmation } = await showForecastWindows(request.server, { series, days: series.days },
+            { viewId: `weather-${randomUUID().replaceAll('-', '')}`, language, carPlay: isCarPlayVisualTurn() }, signal));
+        }
+        return { ...data, issuedAt, confirmation };
       }
       const sessionId = await chatReplySession(request);
       const ownerId = request.server.ownerObjectId;
@@ -602,6 +638,7 @@ export function createWeatherModule(
         const value = await requestJson('forecast', forecastUrl(place, days, input.hourly === true), budget, forecastResponseLimit, request);
         const report = forecastFrom(value, place, days, input.hourly === true);
         if (!report) throw new ToolFailure('Open-Meteo returned an invalid weather forecast.');
+        const series = recordForecast(request.server, report, new Date().toISOString());
         await tracker.progress(2, 'Saving weather report');
         const html = reportHtml(report);
         const sources = artifactSources(place, days);
@@ -641,6 +678,7 @@ export function createWeatherModule(
         } catch (error) {
           deliveryError = error;
         }
+        series.shown = deliveryError === undefined;
         await tracker.setResultDelivery(
           deliveryError === undefined ? 'delivered' : workspaceResultDelivery(deliveryError),
         ).catch(() => undefined);

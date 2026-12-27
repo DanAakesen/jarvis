@@ -14,6 +14,10 @@ import {
   type NativeResultPayload,
   type WorkspaceCommand,
 } from '@jarvis/contracts';
+import {
+  collapseForecastBlocks, drawsForecast, forecastAlreadyShownNote, forecastChartedNote, forecastChartInput, forecastRestatements,
+  visualLanguage, type ForecastLanguage, type ForecastMatch,
+} from './forecast-visual.js';
 import { appleMapsGuidance, generatedViewValidationOptions, proseViewGuidance } from './generated-view-validation.js';
 import { htmlDeliveryId, isHtmlAppView, voiceWindowSourceItemId } from './html-delivery.js';
 import { markTurnVisual, nativeResultTurn, visualAnswerRule } from './native-results.js';
@@ -89,7 +93,7 @@ export class ChatBlockBuffer {
       const answered = this.answers.get(block);
       return answered === undefined || !isNewerMessage(turnId, answered);
     });
-    return { blocks, late: all.length - blocks.length };
+    return { blocks: collapseForecastBlocks(blocks), late: all.length - blocks.length };
   }
 
   discard(sessionId: string): void {
@@ -104,6 +108,29 @@ export function finalizeChatBlock(input: ChatBlockInput, now = new Date()): Chat
     id: randomUUID(),
     source: { ...input.source, issuedAt: input.source.issuedAt ?? now.toISOString() },
   } as ChatBlock;
+}
+
+/** Adds the server-drawn chart of each fetched forecast to this reply. Forecasts Dan already has are left out. */
+export function attachForecastCharts(
+  app: FastifyInstance, sessionId: string, matches: readonly ForecastMatch[], language: ForecastLanguage,
+  turnId?: string, shown: { title?: string; reason?: string | undefined } = {},
+): string[] {
+  const added: string[] = [];
+  for (const { series, days } of matches.filter(match => !match.series.shown)) {
+    const chart = forecastChartInput(series.place, days, language, {
+      label: 'Open-Meteo', url: 'https://open-meteo.com/', issuedAt: series.issuedAt,
+      status: shown.reason ? 'partial' : 'complete', ...(shown.reason ? { reason: shown.reason } : {}),
+    }, matches.length === 1 ? shown.title : undefined);
+    if (!chart) continue;
+    const block = finalizeChatBlock(chart);
+    if (!isChatBlock(block) || !app.chatBlocks.add(sessionId, block, Date.now(), turnId)) {
+      throw new ToolRefusal('The forecast chart could not be added to this reply. Nothing more was shown.');
+    }
+    series.shown = true;
+    added.push(block.id);
+  }
+  if (added.length && !shown.reason) markTurnVisual();
+  return added;
 }
 
 // Detached tool jobs inherit the turn that started them, including when another call has since opened.
@@ -242,9 +269,13 @@ export const showInChatTool: JarvisTool = {
   sensitive: true,
   explainInvalidInput: appleMapsGuidance,
   async execute(input, request) {
-    const guidance = appleMapsGuidance(input) ?? proseViewGuidance(input);
-    if (guidance) throw new ToolRefusal(guidance);
     const app: FastifyInstance = request.server;
+    const turn = nativeResultTurn.getStore();
+    const forecasts = turn ? app.nativeResults?.forecasts(turn.ownerId, turn.turnId) ?? [] : [];
+    const matches = forecastRestatements(input, forecasts);
+    // Forecast values written as words are drawn as their chart below, so only other prose is refused.
+    const guidance = appleMapsGuidance(input) ?? (matches.length ? undefined : proseViewGuidance(input));
+    if (guidance) throw new ToolRefusal(guidance);
     const messageId = request.headers['x-jarvis-message-id'] ?? request.jarvisMemorySourceMessageId;
     const store = app.conversationStore;
     const sessionId = typeof messageId === 'string' ? await store?.getMessageSessionId?.(messageId) : null;
@@ -258,10 +289,22 @@ export const showInChatTool: JarvisTool = {
     if (!isChatBlock(input, { ...generatedViewValidationOptions(app), stored: false })) {
       throw new ToolRefusal(contractRefusal);
     }
+    if (matches.length) {
+      if (matches.every(match => match.series.shown)) {
+        markTurnVisual();
+        return { confirmation: forecastAlreadyShownNote };
+      }
+      const reason = input.source.status === 'partial' ? input.source.reason ?? 'Partial data.' : undefined;
+      const [blockId] = attachForecastCharts(app, sessionId, matches, visualLanguage(input),
+        turn!.turnId, { title: input.title, reason });
+      return { blockId, confirmation: forecastChartedNote };
+    }
     const block = finalizeChatBlock(input);
     if (!app.chatBlocks.add(sessionId, block, Date.now(), typeof messageId === 'string' ? messageId : undefined)) {
       throw new ToolRefusal(`A reply holds at most ${chatBlockLimits.blocksPerMessage} blocks. Nothing more was shown.`);
     }
+    // A chart the model drew itself is the forecast's one visual too.
+    for (const series of forecasts) if (drawsForecast(input, series)) series.shown = true;
     const partial = (input as { source?: { status?: unknown } }).source?.status === 'partial';
     // A partial block needs its caveat in words, so it never makes the turn visual-only.
     if (!partial) markTurnVisual();

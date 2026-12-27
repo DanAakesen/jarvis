@@ -1755,7 +1755,8 @@ describe('server-derived nativeResults (#2588)', () => {
       const forecast = (day: number): ChatBlock => ({
         version: 1, id: randomUUID(), type: 'forecast', title: `Forecast ${day}`, summary: `Rain on day ${day}.`,
         source: { label: 'Weather', issuedAt: '2026-12-14T08:00:00Z' },
-        data: { place: 'Copenhagen', date: `2026-12-${14 + day}`, conditions: 'Rain', symbol: 'rain', highC: 5, lowC: 2 },
+        // Distinct places: consecutive cards for one place would merge into a single chart before the limit applies.
+        data: { place: `Town ${day}`, date: `2026-12-${14 + day}`, conditions: 'Rain', symbol: 'rain', highC: 5, lowC: 2 },
       });
       const owned = (index: number): ChatBlock => ({ ...modelList(`Window ${index}`, [`Item ${index}`]), windowId: `window-${index}` } as ChatBlock);
       const run = async (blocks: ChatBlock[]) => {
