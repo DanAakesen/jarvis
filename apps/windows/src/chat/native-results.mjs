@@ -58,10 +58,15 @@ export function eventNames(lists){
   }));
 }
 const calendarWrites=new Set(["calendar_create_event","calendar_create_events","calendar_update_event","calendar_move_event","calendar_add_travel_buffer","calendar_confirm_change"]);
-/** The words of a finished answer that saw a calendar write succeed: never a cut-off reply, and never a read or uncertain write. */
+const settled=new Set(["ok","refused","error"]);
+/**
+ * The words of a finished answer that saw a calendar write succeed and left none in doubt, as on iPhone. Never a cut-off reply or a read.
+ * `calls` carry their `displayOutcome`, so a running, partial or unconfirmed write is not `settled`.
+ */
 export function writeAnswer(message,calls){
   const words=typeof message.text==="string"?message.text.trim():"";
-  if(words&&message.id!=="streaming"&&!message.interrupted&&calls?.some(call=>calendarWrites.has(call.tool)&&call.outcome==="ok"))return words;
+  const writes=calls?.filter(call=>calendarWrites.has(call.tool))??[];
+  if(words&&message.id!=="streaming"&&!message.interrupted&&writes.some(call=>call.outcome==="ok")&&writes.every(call=>settled.has(call.outcome)))return words;
 }
 export function matchesTask(link,items){
   if(!Array.isArray(items))return false;
