@@ -81,6 +81,17 @@ public struct ChatSubmissionReceipt: Equatable, Sendable {
     }
 }
 
+/// The Home message Dan continued in Chat. Its id and revision go to the server; its headline only labels the chip.
+public struct ChatHomeFollowUp: Equatable, Sendable {
+    public let ref: JarvisHomeBriefingRef
+    public let headline: String
+
+    public init(ref: JarvisHomeBriefingRef, headline: String) {
+        self.ref = ref
+        self.headline = headline
+    }
+}
+
 /// One press of Send or Steer that has not been confirmed yet: its id, and every post that carried it. The id is kept
 /// across an explicit retry of the same held press so the server can name the stored message instead of storing it again.
 /// A press that is pressed again with new words, or after an edit, is a new press with a new id.
@@ -109,19 +120,23 @@ public struct ChatHeldPress: Equatable, Sendable {
 
     public let id: ChatSubmissionID
     public private(set) var attempts: [Attempt]
+    /// The Home message this request continues. Every retry, kept or queued copy of the request keeps it.
+    public let homeFollowUp: ChatHomeFollowUp?
 
-    private init(id: ChatSubmissionID, attempts: [Attempt]) {
+    private init(id: ChatSubmissionID, attempts: [Attempt], homeFollowUp: ChatHomeFollowUp?) {
         self.id = id
         self.attempts = attempts
+        self.homeFollowUp = homeFollowUp
     }
 
-    public static func begin() -> ChatHeldPress {
-        ChatHeldPress(id: .mint(), attempts: [])
+    public static func begin(homeFollowUp: ChatHomeFollowUp? = nil) -> ChatHeldPress {
+        ChatHeldPress(id: .mint(), attempts: [], homeFollowUp: homeFollowUp)
     }
 
     /// The press after one more post carrying its id.
     public func posted(_ attempt: Attempt) -> ChatHeldPress {
-        attempts.contains(attempt) ? self : ChatHeldPress(id: id, attempts: attempts + [attempt])
+        attempts.contains(attempt)
+            ? self : ChatHeldPress(id: id, attempts: attempts + [attempt], homeFollowUp: homeFollowUp)
     }
 
     /// Whether a `submission_received` answer proves this press was stored. It needs the same id, a post this press

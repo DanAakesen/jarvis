@@ -193,13 +193,14 @@ struct PendingDispatchedSubmission {
     }
 
     /// The same request with one more file, for a file picked for a kept request. A request with another file is a
-    /// different message, so it is a new press.
+    /// different message, so it is a new press; it still continues the same Home message.
     func adding(_ attachment: PendingChatAttachment) -> PendingDispatchedSubmission {
         PendingDispatchedSubmission(
             sessionID: sessionID, text: text, attachments: attachments + [attachment],
             uploadedAttachmentIDs: uploadedAttachmentIDs, visualFrame: visualFrame,
             draftRevision: draftRevision, priorServerMessageIDs: priorServerMessageIDs,
-            failureMessage: failureMessage
+            failureMessage: failureMessage,
+            press: press?.homeFollowUp.map { ChatHeldPress.begin(homeFollowUp: $0) }
         )
     }
 }
@@ -247,6 +248,13 @@ final class JarvisChatModel: ObservableObject {
         return JarvisSharedChatDraft(client: client, editor: composerDraft)
     }()
     @Published var pendingAttachments: [PendingChatAttachment] = []
+    /// The Home message the next message from the composer continues. Shown as a removable chip, and kept in the
+    /// session's recovery store so a recreated Chat shows it beside the synced draft.
+    @Published private(set) var homeFollowUp: ChatHomeFollowUp? {
+        didSet {
+            if oldValue != homeFollowUp { turnRecovery?.setHomeFollowUp(homeFollowUp, epoch: sessionEpoch) }
+        }
+    }
     @Published var isLoading = true
     @Published private(set) var isReadyForHandoff = false
     @Published var isLoadingOlder = false
@@ -483,6 +491,7 @@ final class JarvisChatModel: ObservableObject {
             self?.handleTurnRecoveryStateChange()
         }
         adoptSharedTurnRecovery()
+        homeFollowUp = turnRecovery?.homeFollowUp(epoch: sessionEpoch) ?? homeFollowUp
         syncSharedSubmissionState()
         refreshKeptRequests()
         if fixtureMode && JarvisChatPhotoFixture.isEnabled {
@@ -1271,6 +1280,26 @@ final class JarvisChatModel: ObservableObject {
         uploadedAttachmentIDs[attachment.id] = nil
     }
 
+    /// Continue in Chat from a Home message: the next Send carries it and nothing is sent now. Words typed on Home wait
+    /// in the composer, or beside an unsent draft as a request of their own that continues the same message.
+    func continueHomeMessage(_ followUp: ChatHomeFollowUp, words: String, handoffID: UUID) {
+        homeFollowUp = followUp
+        if case .keepApart = placeHandoff(words, handoffID: handoffID, sendsAtOnce: false, choiceUsesComposer: false) {
+            keepHandoffRequest(words, visualFrame: nil, voicePress: nil, press: .begin(homeFollowUp: followUp))
+        }
+    }
+
+    /// The chip's remove button: the next Send goes without the Home message, also for a restored draft.
+    func removeHomeFollowUp() {
+        homeFollowUp = nil
+        if composerPressClaim?.press.homeFollowUp != nil { composerPressClaim = nil }
+        if failedTurn?.press?.homeFollowUp != nil, composerCarriesRefusedRequest {
+            failedTurn = nil
+            actionError = nil
+            turnRecovery?.clearUndispatchedRetry(epoch: sessionEpoch)
+        }
+    }
+
     func attachmentImageData(_ attachment: ChatHistoryAttachment) async throws -> Data {
         if fixtureMode && JarvisChatPhotoFixture.isEnabled {
             return try JarvisChatPhotoFixture.imageData(id: attachment.id)
@@ -1329,7 +1358,11 @@ final class JarvisChatModel: ObservableObject {
             return
         }
         let submission = sharedDraft?.beginSubmission()
-        let press = pressForComposer()
+        var press = pressForComposer()
+        if let followUp = homeFollowUp, press.homeFollowUp?.ref != followUp.ref {
+            press = .begin(homeFollowUp: followUp)
+        }
+        homeFollowUp = nil
         let text = composerDraft.value.consume()
         startTurn(text: text, attachments: pendingAttachments, visualFrame: visualFrame,
                   draftRevision: composerDraft.value.revision, submission: submission, press: press)
@@ -1363,6 +1396,12 @@ final class JarvisChatModel: ObservableObject {
     /// second press has nothing to repeat. A reply that ends or changes first gives the text back; it is never started
     /// as a request of its own.
     private func addToRunningReply() {
+        // A Home message rides only on a message of its own, so it waits for the reply instead of steering it.
+        if homeFollowUp != nil {
+            actionError = nil
+            turnNotice = chatCopy(.homeFollowUpBusy)
+            return
+        }
         switch ChatSteeringContinuationPolicy.steerAvailability(
             composerCarriesRefusedRequest: composerCarriesRefusedRequest,
             hasPendingAttachments: !pendingAttachments.isEmpty
@@ -1489,14 +1528,14 @@ final class JarvisChatModel: ObservableObject {
     }
 
     private func keepHandoffRequest(
-        _ text: String, visualFrame: PendingVisualFrame?, voicePress: VoiceHeldPress?
+        _ text: String, visualFrame: PendingVisualFrame?, voicePress: VoiceHeldPress?, press: ChatHeldPress? = nil
     ) -> UUID? {
         guard isSessionValid, ChatSteeringContinuationPolicy.keptRequestIsSendable(text: text) else { return nil }
         return keepRequest(PendingDispatchedSubmission(
             sessionID: voicePress == nil ? sessionID : voicePress?.originChatSessionID(epoch: sessionEpoch),
             text: text, attachments: [], visualFrame: visualFrame,
             draftRevision: nil, priorServerMessageIDs: [],
-            failureMessage: voicePress == nil ? nil : chatCopy(.keptVoiceCheck), voicePress: voicePress
+            failureMessage: voicePress == nil ? nil : chatCopy(.keptVoiceCheck), press: press, voicePress: voicePress
         ))
     }
 
@@ -1799,6 +1838,7 @@ final class JarvisChatModel: ObservableObject {
             submission = sharedDraft?.beginSubmission()
             _ = composerDraft.value.consume()
             composerPressClaim = nil
+            if turn.press?.homeFollowUp != nil { homeFollowUp = nil }
             draftRevision = composerDraft.value.revision
         }
         startTurn(
@@ -1818,6 +1858,7 @@ final class JarvisChatModel: ObservableObject {
             submission = sharedDraft?.beginSubmission()
             _ = composerDraft.value.consume()
             composerPressClaim = nil
+            if turn.press?.homeFollowUp != nil { homeFollowUp = nil }
             draftRevision = composerDraft.value.revision
         }
         let queuedIDs = Set(turn.attachments.map(\.id))
@@ -1961,6 +2002,7 @@ final class JarvisChatModel: ObservableObject {
         }
         let submission = sharedDraft?.beginSubmission()
         let press = pressForComposer()
+        if press.homeFollowUp != nil { homeFollowUp = nil }
         let text = composerDraft.value.consume()
         enqueueFollowUp(
             text: text, attachments: [], visualFrame: nil,
@@ -2771,6 +2813,7 @@ final class JarvisChatModel: ObservableObject {
         keptRequests = []
         handoffClaim = nil
         plusChoice = nil
+        homeFollowUp = nil
         actionError = nil
         turnNotice = nil
         unconfirmedTurnID = nil
@@ -3288,7 +3331,8 @@ final class JarvisChatModel: ObservableObject {
                 attachmentIds: attachmentIDs,
                 visualContext: visualContext,
                 draftRevision: sentRevision,
-                submissionId: held.id
+                submissionId: held.id,
+                homeBriefingRef: held.homeFollowUp?.ref
             )
             try await consume(
                 events,
@@ -3530,6 +3574,13 @@ final class JarvisChatModel: ObservableObject {
             dismissTurnNotice()
             actionError = failureMessage
             failedTurn = failed
+            // A refused Home message is let go and the draft kept: the next Send goes without it, as the notice says.
+            if case .homeFollowUpRefused(_)? = error as? JarvisChatClientError, failed.restoredDraftRevision != nil {
+                composerPressClaim = nil
+                homeFollowUp = nil
+                failedTurn = nil
+                turnRecovery?.clearUndispatchedRetry(epoch: sessionEpoch)
+            }
         case .draftAlreadySent(let refusal):
             if activePreAckSubmissionID == submissionRegistrationID {
                 activePreAckSubmissionID = nil
@@ -3964,6 +4015,8 @@ final class JarvisChatModel: ObservableObject {
     /// Remembers that the composer holds exactly the words and files of a request that may already be stored, so the
     /// owner's next Send of it, untouched, carries the same submission id and any edit or new attachment starts a new one.
     private func claimComposer(for press: ChatHeldPress?) {
+        // A restored draft that continued a Home message shows it again, unless a newer one was chosen meanwhile.
+        homeFollowUp = homeFollowUp ?? press?.homeFollowUp
         composerPressClaim = press.map {
             ChatPressClaim(press: $0, composer: composerDraft.value, attachmentIDs: pendingAttachments.map(\.id))
         }
@@ -4478,6 +4531,9 @@ final class JarvisChatModel: ObservableObject {
             case .draftAlreadySent: chatCopy(.draftSentUnconfirmed)
             // Likewise for an answer about a press that could not be settled: nothing is sent again, the text is kept.
             case .submissionReceived, .submissionConflict: chatCopy(.submissionUnproven)
+            case .homeFollowUpRefused(.stale): chatCopy(.homeFollowUpStale)
+            case .homeFollowUpRefused(.unavailable): chatCopy(.homeFollowUpUnavailable)
+            case .homeFollowUpRefused(.unsupported): chatCopy(.homeFollowUpUnsupported)
             default: chatCopy(.errTurn)
             }
         } else if let error = error as? JarvisNowFeedClientError,

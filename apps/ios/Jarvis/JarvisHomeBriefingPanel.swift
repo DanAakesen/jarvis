@@ -12,6 +12,7 @@ struct JarvisHomeBriefingPanel: View {
     var holdsMessage = false
     let onRetry: () -> Void
     let openHealth: () -> Void
+    let onContinueInChat: (JarvisHomeBriefingItem) -> Void
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -64,6 +65,10 @@ struct JarvisHomeBriefingPanel: View {
             }
         }, foot: {
             Spacer(minLength: 0)
+            if store.phase == .ready, let item = store.selected, store.canFollowUp(item) {
+                JarvisLabelledButton(title: copy(.briefingContinueChat), systemImage: "bubble.left",
+                                     identifier: "today.briefing.chat", isCompact: true) { continueInChat(item) }
+            }
             JarvisLabelledButton(title: copy(.openHealthBriefing), trailingSystemImage: "chevron.right",
                                  identifier: "today.briefing.openHealth", isCompact: true, action: openHealth)
         })
@@ -256,6 +261,12 @@ struct JarvisHomeBriefingPanel: View {
     private func step(_ offset: Int) {
         store.settleRecentTurn()
         store.step(offset)
+    }
+
+    private func continueInChat(_ rendered: JarvisHomeBriefingItem) {
+        let item = store.settleRecentTurn() ? store.selected ?? rendered : rendered
+        guard store.canFollowUp(item) else { return }
+        onContinueInChat(item)
     }
 
     /// A press right after a turn lands on the message that was there before (see `settleRecentTurn`).

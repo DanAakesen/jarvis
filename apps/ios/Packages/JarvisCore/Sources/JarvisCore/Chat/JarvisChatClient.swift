@@ -105,7 +105,8 @@ public final class JarvisChatClient: Sendable {
         screenContext: String? = nil,
         visualContext: ChatVisualContext? = nil,
         draftRevision: Int? = nil,
-        submissionId: ChatSubmissionID? = nil
+        submissionId: ChatSubmissionID? = nil,
+        homeBriefingRef: JarvisHomeBriefingRef? = nil
     ) async throws -> AsyncThrowingStream<ChatEvent, any Error> {
         try validateTurn(text: text, attachmentIds: attachmentIds, screenContext: screenContext)
         guard screenContext == nil || visualContext == nil else { throw JarvisChatClientError.invalidScreenContext }
@@ -116,23 +117,32 @@ public final class JarvisChatClient: Sendable {
             screenContext: screenContext,
             visualContext: visualContext,
             draftRevision: draftRevision,
-            submissionId: submissionId?.rawValue
+            submissionId: submissionId?.rawValue,
+            homeBriefingRef: homeBriefingRef.map { SendTurnRequest.HomeRef(id: $0.id, revision: $0.revision) }
         ))
+        // Only a turn with a Home reference reads 400 and 503 bodies: they say why the server would not take it.
         let response = try await client.performChatStream(
             method: .post,
             path: ["conversation", "sessions", sessionId, "turns"],
             body: body,
-            additionalSuccessStatuses: [409]
+            additionalSuccessStatuses: homeBriefingRef == nil ? [409] : [400, 409, 503]
         )
-        if response.statusCode == 409 {
+        if [400, 409, 503].contains(response.statusCode) {
             let refused = try await Self.readBoundedBody(response)
-            // The server checks a stored press before every other refusal, so its answer is read first.
-            if let answer = Self.submissionAnswer(from: refused, sentID: submissionId) { throw answer }
-            if let refusal = Self.draftRefusal(from: refused, sessionId: sessionId, requestedRevision: draftRevision) {
-                throw JarvisChatClientError.draftAlreadySent(refusal)
+            if response.statusCode == 409 {
+                // The server checks a stored press before every other refusal, so its answer is read first.
+                if let answer = Self.submissionAnswer(from: refused, sentID: submissionId) { throw answer }
+                if let refusal = Self.draftRefusal(from: refused, sessionId: sessionId, requestedRevision: draftRevision) {
+                    throw JarvisChatClientError.draftAlreadySent(refusal)
+                }
             }
+            if homeBriefingRef != nil,
+               let refusal = Self.homeFollowUpRefusal(from: refused, status: response.statusCode) {
+                throw JarvisChatClientError.homeFollowUpRefused(refusal)
+            }
+            if response.statusCode == 503 { throw JarvisClientError.serviceUnavailable }
             // A busy conversation, a changed tab or any 409 this client does not recognise keeps its old meaning.
-            throw JarvisClientError.httpStatus(409)
+            throw JarvisClientError.httpStatus(response.statusCode)
         }
         return eventStream(from: response, sessionId: sessionId)
     }
@@ -691,6 +701,19 @@ public final class JarvisChatClient: Sendable {
         return (try? JSONDecoder().decode(DraftAlreadySentBody.self, from: data))?.code
     }
 
+    static func homeFollowUpRefusal(from data: Data, status: Int) -> ChatHomeFollowUpRefusal? {
+        guard data.count <= 16 * 1024,
+              let body = try? JSONDecoder().decode(PiFailureBody.self, from: data),
+              let refusal = body.error.flatMap(ChatHomeFollowUpRefusal.init(rawValue:))
+        else { return nil }
+        let expected = switch refusal {
+        case .stale: 409
+        case .unavailable: 503
+        case .unsupported: 400
+        }
+        return status == expected ? refusal : nil
+    }
+
     /// Decodes a `draft_already_sent` refusal for the exact revision this request carried. Anything else, including a
     /// refusal for another revision or session or one sent without a revision, is not recognised and returns nil.
     ///
@@ -779,12 +802,18 @@ private struct SessionRequest: Encodable {
 }
 
 private struct SendTurnRequest: Encodable {
+    struct HomeRef: Encodable {
+        let id: String
+        let revision: String
+    }
+
     let text: String
     let attachmentIds: [String]?
     let screenContext: String?
     let visualContext: ChatVisualContext?
     let draftRevision: Int?
     let submissionId: String?
+    let homeBriefingRef: HomeRef?
 }
 
 private struct PiFailureBody: Decodable {

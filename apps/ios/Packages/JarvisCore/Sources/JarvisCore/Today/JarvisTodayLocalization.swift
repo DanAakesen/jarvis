@@ -166,6 +166,7 @@ public enum JarvisTodayLocalizationKey: String, CaseIterable, Sendable {
     case briefingNext = "today.briefing.next"
     case briefingPause = "today.briefing.pause"
     case briefingPlay = "today.briefing.play"
+    case briefingContinueChat = "today.briefing.continueChat"
     case briefingHelpful = "today.briefing.helpful"
     case briefingNotHelpful = "today.briefing.notHelpful"
     case briefingDismiss = "today.briefing.dismiss"

@@ -101,6 +101,12 @@
 "chat.keptBehindOne" = "One more kept message waits behind this one, in order. It comes up when this one is retried or dismissed.";
 "chat.keptBehindMany" = "%ld more kept messages wait behind this one, in order. Each comes up when the one before it is retried or dismissed.";
 "chat.handoffPlusApart" = "Your draft in Chat has its own text or files, so what you pick from Home waits apart from it. Your draft is unchanged and nothing was sent. Use + here to add to that draft instead.";
+"chat.homeFollowUp" = "Home message";
+"chat.homeFollowUp.remove" = "Remove the Home message";
+"chat.homeFollowUp.busy" = "Send the Home message after this reply finishes.";
+"chat.homeFollowUp.stale" = "That Home message has changed. Your draft is kept; send it again without the Home message.";
+"chat.homeFollowUp.unavailable" = "Jarvis cannot use that Home message right now. Your draft is kept; send it again without the Home message.";
+"chat.homeFollowUp.unsupported" = "This Jarvis server cannot continue a Home message yet. Your draft is kept; send it again without the Home message.";
 "chat.pickKeptApart" = "The message that file was picked for has changed, so the file waits apart from your draft. Your draft is unchanged and nothing was sent. Add it to a new message once your draft is sent or cleared.";
 "chat.pickSignedOut" = "You were signed out of Chat before that file arrived, so it was not added. Choose it again once you are signed in.";
 "chat.pickConversationChanged" = "Chat moved to a different conversation before that file arrived, so it was not added to either one. It waits apart from your draft, which is unchanged, and nothing was sent. Add it to a new message once your draft is sent or cleared.";

@@ -299,8 +299,17 @@ struct JarvisTodayScreen: View {
             language: language,
             holdsMessage: holdsBriefingMessage,
             onRetry: { Task { await model.briefing.reload() } },
-            openHealth: { onOpenHealth(.overview) }
+            openHealth: { onOpenHealth(.overview) },
+            onContinueInChat: continueInChat
         )
+    }
+
+    /// Chat takes the message as a chip for the next Send. Words typed here go with it, unsent.
+    private func continueInChat(_ item: JarvisHomeBriefingItem) {
+        dictation.stop()
+        let words = composerDraft.consume()
+        composerFocused = false
+        onChat(JarvisChatHandoff(text: words, homeFollowUp: ChatHomeFollowUp(ref: item.ref, headline: item.headline)))
     }
 
     /// Something else on Home has Dan's attention, so the briefing keeps the message he was reading. Covers from

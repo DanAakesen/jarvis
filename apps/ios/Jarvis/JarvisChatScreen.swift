@@ -297,11 +297,18 @@ struct JarvisChatScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
         .onChange(of: notificationContextError, initial: true) { _, _ in syncWarmOpenContext() }
-        .task(id: isActiveSession && (handoff?.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission)) ? handoff?.id : nil) {
+        .task(id: isActiveSession && (handoff?.action != nil || handoff?.homeFollowUp != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission)) ? handoff?.id : nil) {
             // Observe the root-owned action directly, even when navigation renders
             // Chat before its parent refreshes. Readiness replaces the old 10s poll.
             guard !Task.isCancelled, isActiveSession, let pending = handoff,
-                  pending.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission) else { return }
+                  pending.action != nil || pending.homeFollowUp != nil
+                    || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission) else { return }
+            if let followUp = pending.homeFollowUp {
+                model.continueHomeMessage(followUp, words: pending.text, handoffID: pending.id)
+                composerFocused = true
+                handoff = nil
+                return
+            }
             if let photo = pending.mealPhoto {
                 // Joins the composer only when it is free; beside any other draft it is a request of its own.
                 if model.placeMealPhoto(photo) { composerFocused = true }
@@ -1019,7 +1026,7 @@ struct JarvisChatScreen: View {
             if let title = dockedNowTitle {
                 nowDock(title).jarvisTypeBoundary()
             }
-            if let voiceModel, voiceModel.isMinimized, !model.pendingAttachments.isEmpty {
+            if let voiceModel, voiceModel.isMinimized, composerKeepsExtras {
                 VoiceMiniBar(model: voiceModel, onRestore: { onNavigate(.voice) })
                     .jarvisPadding(.horizontal, .large)
             }
@@ -1035,7 +1042,7 @@ struct JarvisChatScreen: View {
                     rimState: rimState,
                     isRimAnimated: !model.fixtureMode,
                     waveformLevels: dictation.isListening ? dictation.levels : nil,
-                    voice: model.pendingAttachments.isEmpty ? voiceModel : nil,
+                    voice: composerKeepsExtras ? nil : voiceModel,
                     announcesVoiceStatus: presentedSheet == nil && !navigation.isSidebarOpen,
                     onRestoreVoice: { onNavigate(.voice) },
                     sends: sendRevision,
@@ -1055,9 +1062,38 @@ struct JarvisChatScreen: View {
         .accessibilityIdentifier("chat.dock")
     }
 
+    /// The composer holds files or a Home message, so a minimised call stands above it instead of in its place.
+    private var composerKeepsExtras: Bool {
+        !model.pendingAttachments.isEmpty || model.homeFollowUp != nil
+    }
+
     @ViewBuilder
     private var composerAttachments: some View {
+        if let followUp = model.homeFollowUp {
+            homeFollowUpChip(followUp).jarvisTypeBoundary()
+        }
         attachmentStrip(model.pendingAttachments, identifierPrefix: "chat.pendingPhoto", removable: true)
+    }
+
+    private func homeFollowUpChip(_ followUp: ChatHomeFollowUp) -> some View {
+        JarvisThemeHStack(spacing: .small) {
+            JarvisIcon(systemName: "bubble.left")
+                .accessibilityHidden(true)
+            Text(followUp.headline)
+                .lineLimit(1)
+                .accessibilityLabel("\(copy(.homeFollowUp)): \(followUp.headline)")
+            JarvisIconButton(
+                title: copy(.homeFollowUpRemove), systemImage: "xmark.circle.fill",
+                identifier: "chat.homeFollowUp.remove"
+            ) { model.removeHomeFollowUp() }
+        }
+        .font(JarvisFont.font(.caption))
+        .jarvisPadding(.small)
+        .jarvisGlassSurface()
+        .padding(.horizontal, JarvisChatScreenMetrics.chatComposerTextInset)
+        .padding(.top, JarvisChatScreenMetrics.chatComposerSpacing / 2)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chat.homeFollowUp")
     }
 
     /// The unsent files of the draft (removable) or of a request kept apart (not removable here: Dismiss drops the whole

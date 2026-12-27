@@ -457,6 +457,8 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
     public private(set) var undispatchedRetrySubmissionID: UUID?
     public private(set) var preAckSubmissionID: UUID?
     public private(set) var keptRequests = ChatKeptRequestList<PendingPayload>()
+    /// The Home message chosen for the next message, so a recreated Chat still shows it beside the synced draft.
+    public private(set) var homeFollowUp: ChatHomeFollowUp?
     /// Root messages of the turns this device started. Any other running turn belongs to another device, so a model
     /// recreated mid-turn still tells its own turn from one it only attached to.
     public private(set) var ownedTurnMessageIDs: [String] = []
@@ -490,6 +492,7 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         preAckSubmissionID = nil
         keptRequests.removeAll()
         ownedTurnMessageIDs = []
+        homeFollowUp = nil
     }
 
     /// Synchronously advances to `epoch`. Returns `true` when the epoch changed and prior epoch state was cleared.
@@ -506,6 +509,7 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         preAckSubmissionID = nil
         keptRequests.removeAll()
         ownedTurnMessageIDs = []
+        homeFollowUp = nil
         return true
     }
 
@@ -520,10 +524,16 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         preAckSubmissionID = nil
         keptRequests.removeAll()
         ownedTurnMessageIDs = []
+        homeFollowUp = nil
     }
 
     public func isCurrent(epoch: Int) -> Bool {
         !isInvalidated && epoch == activeEpoch
+    }
+
+    public mutating func setHomeFollowUp(_ followUp: ChatHomeFollowUp?, epoch: Int) {
+        guard isCurrent(epoch: epoch) else { return }
+        homeFollowUp = followUp
     }
 
     @discardableResult
@@ -794,6 +804,14 @@ public final class ChatTurnRecoveryStore<PendingPayload> {
 
     public func isCurrent(epoch: Int) -> Bool {
         ledger.isCurrent(epoch: epoch)
+    }
+
+    public func homeFollowUp(epoch: Int) -> ChatHomeFollowUp? {
+        ledger.isCurrent(epoch: epoch) ? ledger.homeFollowUp : nil
+    }
+
+    public func setHomeFollowUp(_ followUp: ChatHomeFollowUp?, epoch: Int) {
+        ledger.setHomeFollowUp(followUp, epoch: epoch)
     }
 
     public func rememberedTurn(epoch: Int) -> ActiveChatTurn? {

@@ -465,6 +465,14 @@ public struct DraftAlreadySent: Equatable, Sendable {
     }
 }
 
+/// Why a turn carrying a Home message was refused: `stale_briefing` (409), `briefing_unavailable` (503), or a server
+/// that does not take the reference from this device yet (`invalid_briefing_request`, 400).
+public enum ChatHomeFollowUpRefusal: String, Equatable, Sendable {
+    case stale = "stale_briefing"
+    case unavailable = "briefing_unavailable"
+    case unsupported = "invalid_briefing_request"
+}
+
 public enum JarvisChatClientError: Error, Equatable, Sendable {
     case draftAlreadySent(DraftAlreadySent)
     /// A Steer the server refused because the reply is still unwinding an acknowledged stop (HTTP 409, code
@@ -486,6 +494,8 @@ public enum JarvisChatClientError: Error, Equatable, Sendable {
     case reattachTimedOut
     case streamEnded
     case serverEvent(code: String?, message: String?)
+    /// A turn that continued a Home message was refused before it started, so nothing was stored or sent.
+    case homeFollowUpRefused(ChatHomeFollowUpRefusal)
 
     public var serverFailure: ChatTurnFailure? {
         guard case let .serverEvent(code, message) = self else { return nil }

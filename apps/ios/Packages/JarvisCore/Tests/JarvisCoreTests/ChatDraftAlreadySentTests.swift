@@ -1146,6 +1146,44 @@ final class ChatSubmissionPressTests: XCTestCase {
         let sent = await none.requests()
         XCTAssertTrue(sent.isEmpty)
     }
+
+    func testAHomeFollowUpSendsItsExactReferenceAndEveryRefusalStaysDistinct() async throws {
+        let ref = JarvisHomeBriefingRef(id: "brief-1", revision: "r7")
+        let refusals: [(Int, String, ChatHomeFollowUpRefusal)] = [
+            (409, "stale_briefing", .stale), (503, "briefing_unavailable", .unavailable),
+            (400, "invalid_briefing_request", .unsupported),
+        ]
+        for (status, code, refusal) in refusals {
+            let body = Data("{\"error\":\"\(code)\"}".utf8)
+            let transport = ScriptedTransport([.success(HTTPResponse(statusCode: status, body: body))])
+            do {
+                _ = try await pressChat(transport).sendTurn(
+                    sessionId: "12", text: "Ready", submissionId: id, homeBriefingRef: ref)
+                XCTFail("A refused Home message starts nothing")
+            } catch {
+                XCTAssertEqual(error as? JarvisChatClientError, .homeFollowUpRefused(refusal))
+            }
+            let requests = await transport.requests()
+            XCTAssertEqual(requests.count, 1, "never sent again without the reference")
+            let sent = try sentBody(requests[0])
+            XCTAssertEqual(sent["homeBriefingRef"] as? [String: String], ["id": "brief-1", "revision": "r7"])
+            XCTAssertNil(sent["windowsOrigin"])
+        }
+
+        let plain = ScriptedTransport([.success(HTTPResponse(statusCode: 503))])
+        do {
+            _ = try await pressChat(plain).sendTurn(sessionId: "12", text: "Ready")
+            XCTFail("Unavailable")
+        } catch {
+            XCTAssertEqual(error as? JarvisClientError, .serviceUnavailable, "an ordinary turn keeps its meaning")
+        }
+        let requests = await plain.requests()
+        XCTAssertNil(try sentBody(requests[0])["homeBriefingRef"])
+
+        let press = ChatHeldPress.begin(homeFollowUp: ChatHomeFollowUp(ref: ref, headline: "Leave at 14:10"))
+        XCTAssertEqual(press.posted(.init(kind: .turn, sessionID: "12")).homeFollowUp?.ref, ref,
+                       "a retry of a posted press still continues the same message")
+    }
 }
 
 private func pressChat(_ transport: ScriptedTransport) throws -> JarvisChatClient {
