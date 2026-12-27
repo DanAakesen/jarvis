@@ -1,3 +1,4 @@
+import CryptoKit
 import JarvisCore
 import SwiftUI
 
@@ -18,6 +19,8 @@ struct WorkspacesView: View {
     @State private var query = ""
     @State private var selectedKind: SavedWorkspaceKind?
     @State private var reloadID = 0
+    @State private var handledReload = 0
+    @State private var previousQuery = ""
     @State private var loadedFilterKey = ""
     @State private var hasLoadedPage = false
     @State private var loadRequestID = UUID()
@@ -42,9 +45,13 @@ struct WorkspacesView: View {
                 .padding(.top, theme.spacing.large / 2)
                 .padding(.bottom, theme.spacing.large / 2)
         }
-        .task(id: "\(query)|\(selectedKind?.rawValue ?? "")|\(reloadID)") {
+        .task(id: "\(filterKey)|\(reloadID)") {
             do {
-                let filterKey = "\(query)|\(selectedKind?.rawValue ?? "")"
+                let search = normalizedQuery(query)
+                let typing = !search.isEmpty && search != previousQuery
+                previousQuery = search
+                let force = handledReload != reloadID
+                handledReload = reloadID
                 if loadedFilterKey != filterKey {
                     items = []
                     hasLoadedPage = false
@@ -52,8 +59,11 @@ struct WorkspacesView: View {
                     hasMore = false
                     loadState = .loading
                 }
-                try await Task.sleep(for: .milliseconds(WorkspacesMetrics.searchDebounceMilliseconds))
-                await load(force: reloadID > 0)
+                if typing, !force {
+                    try await Task.sleep(for: .milliseconds(WorkspacesMetrics.searchDebounceMilliseconds))
+                }
+                try Task.checkCancellation()
+                await load(force: force)
             } catch {
                 return
             }
@@ -140,7 +150,7 @@ struct WorkspacesView: View {
         .padding(.bottom, theme.spacing.large / 2)
     }
 
-    private var filterKey: String { "\(query)|\(selectedKind?.rawValue ?? "")" }
+    private var filterKey: String { "\(normalizedQuery(query))|\(selectedKind?.rawValue ?? "")" }
     private var isCurrentFilter: Bool { loadedFilterKey == filterKey }
     private var isInitialLoading: Bool { !isCurrentFilter || (loadState == .loading && !hasLoadedPage) }
 
@@ -381,7 +391,9 @@ struct WorkspacesView: View {
         notice = nil
         let requestedQuery = normalizedQuery(query)
         let requestedKind = selectedKind
-        let repository: JarvisRepository<[SavedWorkspaceItem]> = await JarvisAppCache.repository(.workspaces, scope: requestedFilter) { _ in
+        // The file cache hex-encodes scope names. A full query can exceed a file name even before encoding.
+        let scope = requestedQuery.isEmpty ? requestedFilter : SHA256.hash(data: Data(requestedFilter.utf8)).map { String(format: "%02x", $0) }.joined()
+        let repository: JarvisRepository<[SavedWorkspaceItem]> = await JarvisAppCache.repository(.workspaces, scope: scope) { _ in
             .modified(try await client.search(query: requestedQuery, kind: requestedKind), validator: nil)
         }
         guard !Task.isCancelled, loadRequestID == requestID, filterKey == requestedFilter else { return }
@@ -572,12 +584,7 @@ struct WorkspacesView: View {
     }
 
     private func date(from value: String) -> Date {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: value) { return date }
-        let standard = ISO8601DateFormatter()
-        standard.formatOptions = [.withInternetDateTime]
-        return standard.date(from: value) ?? .distantPast
+        JarvisInsightsDates.parse(value) ?? .distantPast
     }
 
     private func formatWhen(_ value: String) -> String {

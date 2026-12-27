@@ -212,6 +212,7 @@ struct JarvisSearchResultsOverlay: View {
             opened = nil
             model.update(query: value)
         }
+        .onDisappear { model.update(query: "") }
     }
 
     private var shouldShowPanel: Bool { opened != nil || !query.isEmpty || !model.recents.isEmpty }
