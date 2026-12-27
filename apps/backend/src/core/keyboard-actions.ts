@@ -31,7 +31,44 @@ const shortcutHints: Record<string, readonly string[]> = {
 };
 
 // In a document that was just made these would open a second one and leave the empty one behind.
-const opensAnother = (chord: string): boolean => /^ctrl\+(?:shift\+)?[nt]\b/iu.test(chord);
+const opensAnother = (chord: string): boolean => /^(?:ctrl\+(?:shift\+)?|shift\+ctrl\+)[nt]\b/iu.test(chord);
+
+// A `+` chain is read as one chord, so a name is never cut into a shorter key.
+const writtenKeys = /[\p{L}\p{N}_]+(?:\s*\+\s*(?:[\p{L}\p{N}_]+|[^\s\p{L}\p{N}_]))*/gu;
+const modifierName = /^(?:ctrl|control|ctl|alt|altgr|shift|win|windows|cmd|command|meta|super|option|fn)$/iu;
+const keyName = 'enter|tab|escape|esc|space|backspace|delete|insert|home|end|pageup|pagedown|' +
+  'arrowup|arrowdown|arrowleft|arrowright|f(?:1[0-2]|[1-9])';
+// Shortcuts written without `+`, and spaced key names. Reading part of one would press something else.
+const unjoinedShortcut = new RegExp(
+  String.raw`\b(?:(?:ctrl|control|ctl|alt|altgr|shift|cmd|fn)(?:\s*-\s*|\s+(?:(?:plus|and)\s+)?)(?:ctrl|alt|shift|${keyName}|[a-z0-9])` +
+  String.raw`|(?:win|windows|command|meta|super|option)(?:\s*-\s*|\s+plus\s+)(?:${keyName}|[a-z0-9])` +
+  String.raw`|(?:page|arrow)[\s-]+(?:up|down|left|right)|(?:up|down|left|right)[\s-]+arrow|back[\s-]+space)\b` +
+  String.raw`|\b(?:ctrl|alt|altgr|cmd)\b(?!\s*\+)`,
+  'iu',
+);
+
+/** The keys a request names, in order, or undefined when one of them cannot be sent as it is named. */
+function namedChords(goal: string): string[] | undefined {
+  if (unjoinedShortcut.test(goal)) return undefined;
+  const chords: string[] = [];
+  for (const [written] of goal.matchAll(writtenKeys)) {
+    const parts = written.split(/\s*\+\s*/u);
+    if (parts.length === 1) {
+      if (written.length > 1 && parseChord(written)) chords.push(written);
+      continue;
+    }
+    // "2+2" or "C++" names no shortcut.
+    if (!parts.some((part) => modifierName.test(part) || (part.length > 1 && parseChord(part)))) continue;
+    const chord = parts.join('+');
+    const parsed = parseChord(chord);
+    // Win with a named key, and Alt with Tab, Escape or Space, arrange or switch windows. Those stay unoffered.
+    if (!parsed || !/^[a-z0-9]+$/iu.test(parsed.key) ||
+        (parsed.modifiers.includes('Win') && parsed.key.length > 1) ||
+        (parsed.modifiers.includes('Alt') && /^(?:tab|escape|esc|space)$/iu.test(parsed.key))) return undefined;
+    chords.push(chord);
+  }
+  return chords;
+}
 
 export function commonShortcutsFor(application: string, newDocument = false): readonly string[] {
   const hints = shortcutHints[application.toLowerCase()] ?? [];
@@ -50,9 +87,7 @@ export function keySequencesFor(
   }
   if (/\b(?:close|quit|exit|shut down)\b/iu.test(goal)) candidates.push(['Alt+F4']);
 
-  const mentioned = [...goal.matchAll(
-    /\b(?:Ctrl|Alt|Shift|Win)\s*\+\s*[A-Za-z0-9]|(?:Enter|Tab|Escape|Esc|Space|Backspace|Delete|Insert|Home|End|PageUp|PageDown|ArrowUp|ArrowDown|ArrowLeft|ArrowRight)\b/giu,
-  )].map(match => match[0]!.replace(/\s+/gu, ''));
+  const mentioned = namedChords(goal) ?? [];
   if (/\b(?:then|followed by)\b/iu.test(goal) && mentioned.length >= 2 && mentioned.length <= 4) {
     candidates.push(mentioned);
   }
@@ -120,9 +155,9 @@ export function isSafeInternalBrowserKeySequence(value: unknown): value is KeySe
 
 export function internalBrowserKeySequencesFor(goal: string): KeySequence[] {
   const candidates: KeySequence[] = [...internalBrowserCommonKeySequences];
-  const mentioned = [...goal.matchAll(
-    /\b(?:Ctrl|Shift)\s*\+\s*(?:Enter|Tab|Escape|Esc|Space|Backspace|Delete|Home|End|PageUp|PageDown|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|[A-Za-z0-9])\b|\b(?:Enter|Tab|Escape|Esc|Space|Backspace|Delete|Home|End|PageUp|PageDown|ArrowUp|ArrowDown|ArrowLeft|ArrowRight)\b/giu,
-  )].map(match => match[0]!.replace(/\s+/gu, ''));
+  const named = namedChords(goal) ?? [];
+  // One key the browser cannot send withholds the others, which would be only part of what was asked.
+  const mentioned = named.every(chord => isSafeInternalBrowserKeySequence([chord])) ? named : [];
   for (const chord of mentioned) candidates.push([chord]);
   if (/\b(?:then|followed by)\b/iu.test(goal) && mentioned.length >= 2 && mentioned.length <= 4) {
     candidates.push(mentioned);
