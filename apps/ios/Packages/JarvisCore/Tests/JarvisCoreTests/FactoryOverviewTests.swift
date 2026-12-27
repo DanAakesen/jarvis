@@ -166,6 +166,139 @@ final class FactoryOverviewTests: XCTestCase {
         )
     }
 
+    func testHomeAndWidgetsShareTheSameThreeProjectReadsAndSkipUnneededBoards() async throws {
+        actor Probe {
+            var calls = 0
+            func read() async {
+                calls += 1
+                await Task.yield()
+            }
+        }
+        let list = ["1", "2", "3", "4"].map(project)
+        let value = try parse(overview(items: [], counts: (0, 0, 0, 0), awaitingTest: 0))
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "test")
+        let probe = Probe()
+        @Sendable func open() async throws -> JarvisDeliveryLoad {
+            try await FactoryDeliveryReader.load(
+                now: Date(),
+                projects: {
+                    await JarvisRepository<[FactoryProject]>(cache: cache, kind: .factory, scope: "projects") { _ in
+                        await probe.read()
+                        return .modified(list, validator: nil)
+                    }.resolve()
+                },
+                overview: { id in
+                    await JarvisRepository<FactoryOverview>(cache: cache, kind: .factory, scope: "overview:\(id)") { _ in
+                        await probe.read()
+                        return .modified(value, validator: nil)
+                    }.resolve()
+                },
+                board: { _ in XCTFail("No board needed"); return .init(value: nil, error: nil) }
+            )
+        }
+        async let home = open()
+        async let widget = open()
+        _ = try await (home, widget)
+        _ = try await open()
+        let reads = await probe.calls
+        XCTAssertEqual(reads, 4)
+    }
+
+    func testSharedTaskReadSurvivesOneReaderLeavingAndStopsWhenTheLastLeaves() async throws {
+        actor Counter {
+            var calls = 0
+            func begin() { calls += 1 }
+        }
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "test")
+        let calls = Counter()
+        let (started, start) = AsyncStream<Void>.makeStream()
+        let (released, release) = AsyncStream<Void>.makeStream()
+        let repository = JarvisRepository<Int>(cache: cache, kind: .tasks, scope: "open") { _ in
+            await calls.begin()
+            start.yield()
+            for await _ in released { break }
+            try Task.checkCancellation()
+            return .modified(42, validator: "v1")
+        }
+        let leaving = Task { await repository.resolve() }
+        for await _ in started { break }
+        var staying = repository.updates().makeAsyncIterator()
+        guard case .refreshing = await staying.next() else { return XCTFail("Second reader did not join") }
+        leaving.cancel()
+        let left = await leaving.value
+        XCTAssertNil(left.value)
+        release.finish()
+        guard case .fresh(let answer) = await staying.next() else { return XCTFail("Shared result lost") }
+        XCTAssertEqual(answer, 42)
+        let count = await calls.calls
+        XCTAssertEqual(count, 1)
+
+        let (began, begin) = AsyncStream<Void>.makeStream()
+        let (stopped, stop) = AsyncStream<Bool>.makeStream()
+        let pending = JarvisRepository<Int>(cache: cache, kind: .factory, scope: "projects") { _ in
+            begin.yield()
+            defer { stop.yield(Task.isCancelled); stop.finish() }
+            try await Task.sleep(for: .seconds(2))
+            return .modified(9, validator: nil)
+        }
+        let last = Task { await pending.resolve() }
+        for await _ in began { break }
+        last.cancel()
+        for await cancelled in stopped { XCTAssertTrue(cancelled) }
+        let held = await pending.cachedValue()
+        XCTAssertNil(held)
+    }
+
+    func testSwitchingAccountsDropsEvenTheCachedCopyDuringSharedRevalidation() async {
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "first")
+        let seed = JarvisRepository<Int>(cache: cache, kind: .tasks, scope: "open") { _ in
+            .modified(1, validator: "v1")
+        }
+        _ = await seed.resolve()
+        let (started, start) = AsyncStream<Void>.makeStream()
+        let refresh = JarvisRepository<Int>(cache: cache, kind: .tasks, scope: "open") { validator in
+            XCTAssertEqual(validator, "v1")
+            start.yield()
+            try await Task.sleep(for: .seconds(60))
+            return .notModified
+        }
+        let retiring = Task { await refresh.resolve(force: true) }
+        for await _ in started { break }
+        await cache.bind(account: "second")
+        let result = await retiring.value
+        let held = await refresh.cachedValue()
+        XCTAssertNil(result.value)
+        XCTAssertNil(held)
+    }
+
+    func testNewerFactoryReadRetiresOlderTransportAndPreservesTheNewCopy() async throws {
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "test")
+        let (started, start) = AsyncStream<Void>.makeStream()
+        let first = JarvisRepository<Int>(cache: cache, kind: .factory, scope: "projects") { _ in
+            start.yield()
+            try await Task.sleep(for: .seconds(60))
+            return .modified(1, validator: nil)
+        }
+        let next = JarvisRepository<Int>(cache: cache, kind: .factory, scope: "projects") { _ in
+            .modified(2, validator: nil)
+        }
+        let old = Task { await first.resolve() }
+        for await _ in started { break }
+        let answer = await next.resolve(force: true)
+        let retired = await old.value
+        let cached = await first.cachedValue()
+        XCTAssertTrue(retired.superseded)
+        XCTAssertEqual(answer.value, 2)
+        XCTAssertEqual(cached, 2)
+        await cache.clear()
+        let empty = await next.cachedValue()
+        XCTAssertNil(empty)
+    }
+
     func testHomeDeliveryCountsMixedWorkAndLeadsWithWhatNeedsDan() async throws {
         let load = try await readDelivery(mixedOverview())
         XCTAssertFalse(load.isLastAvailable)

@@ -18,6 +18,8 @@ import Observation
     private var epoch = UUID()
     @ObservationIgnored private var preparing: Task<Void, Never>?
     @ObservationIgnored private var syncing: Task<Void, Never>?
+    @ObservationIgnored private var resendingDrafts = false
+    private(set) var draftSendRevision = 0
     private let file: URL = {
         #if DEBUG && targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--ui-test") || $0.hasPrefix("--screenshot") }) {
@@ -137,8 +139,21 @@ import Observation
         await task.value
     }
 
+    /// The shell and an opening Notes page can see the same offline draft at once.
+    func resendDrafts(_ client: JarvisNotesClient) async {
+        guard !resendingDrafts, !Task.isCancelled else { return }
+        let session = epoch
+        resendingDrafts = true
+        defer { if session == epoch { resendingDrafts = false } }
+        guard await JarvisNoteDraftResender(transport: client).resendAll() > 0, session == epoch else { return }
+        await JarvisAppCache.invalidateAll(.notes)
+        await JarvisAppCache.invalidateAll(.tasks)
+        if session == epoch { draftSendRevision += 1 }
+    }
+
     func resetSession() {
         epoch = UUID()
+        resendingDrafts = false
         preparing?.cancel()
         preparing = nil
         syncing?.cancel()

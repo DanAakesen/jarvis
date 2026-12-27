@@ -437,6 +437,7 @@ final class JarvisChatModel: ObservableObject {
     private var needsPostLoadResumeRecovery = false
     private var fixtureTurnUsed = false
     private var activityRefreshID = UUID()
+    private var initialActivityRead: Task<Void, Never>?
     let fixtureMode: Bool
     let startupError: String?
 
@@ -542,6 +543,7 @@ final class JarvisChatModel: ObservableObject {
 
     @discardableResult
     func loadPrimaryOutcome(
+        startsActivityStream: Bool = false,
         onReplyTargetApplied: (@MainActor () -> Void)? = nil
     ) async -> ChatWarmOpenOutcome {
         guard isSessionValid, !didLoad else { return .supersededOrInvalidated }
@@ -679,7 +681,8 @@ final class JarvisChatModel: ObservableObject {
         } else {
             needsPostLoadResumeRecovery = true
         }
-        await refreshActivity()
+        if startsActivityStream { await refreshOnActivityConnection() }
+        else { await refreshActivity() }
         guard isSessionValid, historyCoordinator.isCurrentGeneration(generation) else {
             return .supersededOrInvalidated
         }
@@ -2668,6 +2671,19 @@ final class JarvisChatModel: ObservableObject {
         turnRecovery?.clearUndispatchedRetry(epoch: sessionEpoch)
     }
 
+    /// The initial workspace-ready and every reconnect already request Now and jobs. Let that
+    /// first event own the read, without holding up Chat or losing Now when the stream is slow.
+    private func refreshOnActivityConnection() async {
+        guard !fixtureMode, updatesClient != nil else { await refreshActivity(); return }
+        initialActivityRead?.cancel()
+        let previous = activityRefreshID
+        initialActivityRead = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            guard let self, !Task.isCancelled, self.activityRefreshID == previous else { return }
+            await self.refreshActivity()
+        }
+    }
+
     func refreshActivity() async {
         guard isSessionValid, !lifecycle.isObservationSuspended else { return }
         if fixtureMode && !JarvisChatFeedbackFixtureTransport.isEnabled, nowFeed != nil { return }
@@ -2800,7 +2816,7 @@ final class JarvisChatModel: ObservableObject {
                 }
             },
             refreshActivity: {
-                await self.refreshActivity()
+                await self.refreshOnActivityConnection()
             }
         )
         if outcome != .aborted,
@@ -2815,6 +2831,8 @@ final class JarvisChatModel: ObservableObject {
     }
 
     func suspendObservation() {
+        initialActivityRead?.cancel()
+        initialActivityRead = nil
         resumeTask?.cancel()
         resumeTask = nil
         switch lifecycle.suspendObservation() {
@@ -2865,6 +2883,8 @@ final class JarvisChatModel: ObservableObject {
         olderLoadTask?.cancel()
         olderLoadTask = nil
         historyCoordinator.invalidate()
+        initialActivityRead?.cancel()
+        initialActivityRead = nil
         activityRefreshID = UUID()
         stopLiveStream()
         endSendHandoffBackgroundTask()
@@ -3137,6 +3157,8 @@ final class JarvisChatModel: ObservableObject {
                 case .pendingConfirmationsChanged, .activityChanged, .factoryBoardChanged:
                     refresh.yield(())
                 case .workspaceReady:
+                    initialActivityRead?.cancel()
+                    initialActivityRead = nil
                     refresh.yield(())
                     guard isSessionValid, !lifecycle.isObservationSuspended else { break }
                     if !hasActiveSharedPreAckSubmission {

@@ -220,7 +220,7 @@ struct JarvisTodayActivityCard: View {
 
     /// A failed or offline source offers a retry; a source that is not available does not.
     @ViewBuilder private var sourceNotice: some View {
-        let failures = [model.energy.failure, model.progress.failure, model.dailyActivity.failure, model.steps.failure,
+        let failures = [model.energy.failure, model.progress.failure, model.steps.failure,
                         model.sleep.failure, model.workouts.failure]
         let failure: JarvisTodayFailure? = failures.contains(.offline) ? .offline
             : failures.contains(.failed) ? .failed : nil

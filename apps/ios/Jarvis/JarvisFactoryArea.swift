@@ -116,6 +116,7 @@ struct JarvisFactoryArea: View {
     @State private var projectsRequest = UUID()
     @State private var connection: FactoryConnectionState = .connected
     @State private var streamConnected = false
+    @Environment(\.scenePhase) private var scenePhase
     @State private var releasesLoadedAt: [String: Date] = [:]
     @State private var boardEventFailures = 0
     @State private var boardRetrySeconds = 1
@@ -224,7 +225,9 @@ struct JarvisFactoryArea: View {
         }
         .toolbar(.hidden, for: .navigationBar)
         .environment(\.locale, language.locale)
-        .task { await loadProjects() }
+        .task(id: scenePhase == .background) {
+            if scenePhase != .background { await loadProjects() }
+        }
         .task(id: navigation.requestedFactoryTaskID) {
             guard let taskID = navigation.requestedFactoryTaskID else { return }
             showTask(taskID)
@@ -232,8 +235,19 @@ struct JarvisFactoryArea: View {
             guard !Task.isCancelled else { return }
             navigation.consumeFactoryTaskRequest(taskID)
         }
-        .task(id: contentKey) { await loadSelectedContent() }
-        .task { await watchBoardUpdates() }
+        .task(id: scenePhase == .background ? nil : contentKey) {
+            if scenePhase != .background { await loadSelectedContent() }
+        }
+        .task(id: scenePhase == .background) {
+            if scenePhase != .background { await watchBoardUpdates() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .background, liveUpdatesEnabled else { return }
+            streamConnected = false
+            connection = .reconnecting
+            // Board changes aren't replayed. Recheck the visible context on return and the rest on demand.
+            for project in projects { markProjectChanged(project.id) }
+        }
         .task(id: previewKey) { applyPreviewState() }
         .onDisappear {
             projectsRequest = UUID()

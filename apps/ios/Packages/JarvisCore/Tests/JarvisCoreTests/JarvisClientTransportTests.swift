@@ -654,6 +654,34 @@ final class JarvisClientTransportTests: XCTestCase {
         }
     }
 
+    func testCalendarWindowOnlyRestoresTheSameSelectionAndKeepsPartialResults() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let range = DateInterval(start: now, duration: 86400)
+        let page = JarvisCalendarEventsPage(
+            entries: [.init(id: "1", title: "Test", start: now, end: range.end, calendarId: "a", readOnly: true)],
+            truncated: true, failedCalendarIds: ["b"]
+        )
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { now })
+        await cache.bind(account: "test")
+        let repository = JarvisRepository<JarvisCalendarWindow>(cache: cache, kind: .calendar, scope: "window") { _ in
+            .modified(.init(range: range, calendars: ["a", "b"], page: page, readAt: now), validator: nil)
+        }
+        _ = await repository.resolve(force: true)
+        let offline = JarvisRepository<JarvisCalendarWindow>(cache: cache, kind: .calendar, scope: "window") { _ in
+            throw JarvisTodayDataError.offline
+        }
+        let read = await offline.resolve(force: true)
+        let copy = try XCTUnwrap(read.value)
+        XCTAssertEqual(read.error as? JarvisTodayDataError, .offline)
+        XCTAssertEqual(copy.page, page)
+        XCTAssertTrue(copy.matches(range: range, calendars: ["a", "b"]))
+        XCTAssertFalse(copy.matches(range: range, calendars: ["b"]))
+        XCTAssertFalse(copy.matches(range: .init(start: range.end, duration: 86400), calendars: ["a", "b"]))
+        await cache.invalidateAll(kind: .calendar)
+        let afterEdit = await offline.cachedValue()
+        XCTAssertNil(afterEdit)
+    }
+
     func testCalendarReadDecodesCalendarFieldsAndWritesCarryTheCalendarId() async throws {
         let event: [String: Any] = [
             "id": "e1", "subject": "Planning", "start": "2026-12-07T09:00:00.000Z", "end": "2026-12-07T10:00:00.000Z",

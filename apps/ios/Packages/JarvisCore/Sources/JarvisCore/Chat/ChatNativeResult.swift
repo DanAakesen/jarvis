@@ -97,6 +97,72 @@ public struct ChatNativeResult: Equatable, Hashable, Sendable, Identifiable {
             }
             self.events = events
         }
+
+        /// Schedule rows only need summaries. The exact event endpoint remains authoritative for the editor.
+        public func readEvents(
+            from source: JarvisBackendCalendarSource, schedule: CalendarScheduleLink? = nil
+        ) async throws -> [Result<JarvisTodayCalendarEntry, Error>] {
+            try Task.checkCancellation()
+            var page: JarvisCalendarEventsPage?
+            if let schedule, schedule.calendarLink == self, events.count > 1,
+               let range = schedule.lookupWindow {
+                // A failed range read (including throttling) must not fan out into individual requests.
+                page = try await source.fetch(from: range.start, to: range.end, calendarIds: range.ids)
+            }
+            return try await readEvents(page: page) { item in
+                try await source.event(id: item.eventId, calendarId: item.calendarId)
+            }
+        }
+
+        /// Keep link order. Recheck moved or truncated events by ID, but never silently substitute
+        /// another calendar, pick an ambiguous row or retry an entire failed calendar one event at a time.
+        func readEvents(
+            page: JarvisCalendarEventsPage? = nil,
+            _ fetch: @escaping @Sendable (CalendarEventLink) async throws -> JarvisTodayCalendarEntry
+        ) async throws -> [Result<JarvisTodayCalendarEntry, Error>] {
+            typealias Read = (index: Int, result: Result<JarvisTodayCalendarEntry, Error>)
+            var results = [Result<JarvisTodayCalendarEntry, Error>](repeating: .failure(JarvisTodayDataError.failed), count: events.count)
+            var pending: [Int] = []
+            for (index, link) in events.enumerated() {
+                if let page {
+                    guard !page.failedCalendarIds.contains(link.calendarId) else { continue }
+                    let matches = page.entries.filter { $0.id == link.eventId && $0.calendarId == link.calendarId }
+                    if matches.count > 1 { continue }
+                    if let entry = matches.first {
+                        results[index] = .success(entry)
+                        continue
+                    }
+                }
+                pending.append(index)
+            }
+            try await withThrowingTaskGroup(of: Read.self) { group in
+                var iterator = pending.makeIterator()
+                func enqueue(_ index: Int) {
+                    let link = events[index]
+                    group.addTask {
+                        try Task.checkCancellation()
+                        do { return (index, .success(try await fetch(link))) }
+                        catch is CancellationError { throw CancellationError() }
+                        catch { return (index, .failure(error)) }
+                    }
+                }
+                for _ in 0..<3 {
+                    if let index = iterator.next() { enqueue(index) }
+                }
+                var stopped = false
+                for try await read in group {
+                    try Task.checkCancellation()
+                    results[read.index] = read.result
+                    if case .failure(let error) = read.result {
+                        if case JarvisClientError.rateLimited = error { stopped = true }
+                        if case JarvisTodayDataError.offline = error { stopped = true }
+                    }
+                    if !stopped, let index = iterator.next() { enqueue(index) }
+                }
+            }
+            try Task.checkCancellation()
+            return results
+        }
     }
 
     /// A read-only "show me my schedule" answer. The block already shows the events; this link keeps the exact event
@@ -139,6 +205,20 @@ public struct ChatNativeResult: Equatable, Hashable, Sendable, Identifiable {
         public let events: [Event]
         /// The identities the existing calendar sheet verifies against fresh calendar data.
         public let calendarLink: CalendarLink
+
+        // GET /calendar/events takes whole seconds, at most 43 days and 20 comma-separated IDs.
+        fileprivate var lookupWindow: (start: Date, end: Date, ids: [String])? {
+            guard let first = ChatNativeResult.utcInstantMilliseconds(rangeStart),
+                  let last = ChatNativeResult.utcInstantMilliseconds(rangeEnd) else { return nil }
+            let start = Date(timeIntervalSince1970: (first / 1000).rounded(.down))
+            let end = Date(timeIntervalSince1970: (last / 1000).rounded(.up))
+            let ids = Set(calendarLink.events.map(\.calendarId)).sorted()
+            guard end.timeIntervalSince(start) <= 43 * 86_400,
+                  ids.count <= JarvisBackendCalendarSource.maximumCalendarIds,
+                  !ids.contains(where: { $0.contains(",") }),
+                  ids.joined(separator: ",").utf16.count <= 5_000 else { return nil }
+            return (start, end, ids)
+        }
 
         public init?(viewId: String?, timeZone: String, rangeStart: String, rangeEnd: String, complete: Bool, events: [Event]) {
             guard !events.isEmpty, events.count <= ChatNativeResult.maximumCalendarEvents,

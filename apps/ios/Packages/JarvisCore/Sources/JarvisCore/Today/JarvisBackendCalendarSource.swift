@@ -126,6 +126,7 @@ public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
                 additionalSuccessStatuses: [404]
             )
         } catch let error as JarvisClientError {
+            if case .rateLimited = error { throw error }
             if error == .networkFailure || error == .timedOut { throw JarvisTodayDataError.offline }
             throw JarvisTodayDataError.failed
         }

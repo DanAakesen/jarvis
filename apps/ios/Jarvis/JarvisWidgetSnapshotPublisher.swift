@@ -125,6 +125,7 @@ final class JarvisWidgetSnapshotPublisher {
         case .resume: _ = try await factoryClient.controlTask(.init(taskId: id, action: .resume))
         case .retry: _ = try await factoryClient.retryTask(id: id)
         }
+        await JarvisAppCache.invalidateAll(.factory)
     }
 
     /// A failed load keeps the last good value and records why, so the widget shows it stale.
@@ -216,11 +217,17 @@ final class JarvisWidgetSnapshotPublisher {
     private func loadFactory() async -> Result<(tasks: [FactoryTaskRecord], confirmations: [PendingConfirmation]), Error> {
         guard let factoryClient, let approvalsClient else { return .failure(JarvisTodayDataError.unavailable) }
         do {
+            var read = await FactoryDeliveryLoader.projects(client: factoryClient)
+            if read.superseded, !Task.isCancelled { read = await FactoryDeliveryLoader.projects(client: factoryClient) }
+            if let error = read.error { throw error }
+            guard let list = read.value, !read.superseded else { throw JarvisTodayDataError.unavailable }
+            async let approvals = approvalsClient.pendingConfirmations()
             var tasks: [FactoryTaskRecord] = []
-            for project in try await factoryClient.projects().prefix(3) {
+            for project in list.prefix(3) {
+                try Task.checkCancellation()
                 tasks += try await factoryClient.tasks(projectId: project.id, limit: 100).tasks
             }
-            let confirmations = try await approvalsClient.pendingConfirmations().confirmations
+            let confirmations = try await approvals.confirmations
             return .success((tasks, confirmations))
         } catch {
             return .failure(error)
@@ -256,9 +263,9 @@ final class JarvisWidgetSnapshotPublisher {
         let start = calendar.startOfDay(for: now)
         let end = calendar.date(byAdding: .day, value: 2, to: start) ?? start.addingTimeInterval(2 * 86_400)
         do {
+            async let metadata = try? calendarSource.calendars()
             let entries = try await calendarSource.entries(from: start, to: end)
-            // The calendars only give the entries their colour; a failure leaves them uncoloured.
-            let calendars = (try? await calendarSource.calendars())?.calendars ?? []
+            let calendars = await metadata?.calendars ?? []
             return .success(JarvisWidgetBuilder.agenda(now: now, calendar: calendar, entries: entries, calendars: calendars))
         } catch {
             return .failure(error)
@@ -268,10 +275,12 @@ final class JarvisWidgetSnapshotPublisher {
     /// Dated open tasks from the Home/Tasks cache. Task widgets do not need a Notes request.
     private func loadNotes(now: Date) async -> Result<JarvisNotesWidgetData, Error> {
         guard let notesClient else { return .failure(JarvisTodayDataError.unavailable) }
-        let tasks: JarvisResolved<VaultTaskList> = await JarvisAppCache.repository(.tasks, scope: "open") {
+        let repository: JarvisRepository<VaultTaskList> = await JarvisAppCache.repository(.tasks, scope: "open") {
             try await notesClient.fetchOpenTasks(validator: $0)
-        }.resolve()
-        guard let list = tasks.value else { return .failure(tasks.error ?? JarvisClientError.networkFailure) }
+        }
+        var tasks = await repository.resolve()
+        if tasks.superseded, !Task.isCancelled { tasks = await repository.resolve() }
+        guard let list = tasks.value, !tasks.superseded else { return .failure(tasks.error ?? JarvisClientError.networkFailure) }
         return .success(JarvisWidgetBuilder.notes(now: now, calendar: .current, tasks: list, notes: []))
     }
 

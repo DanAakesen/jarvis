@@ -47,6 +47,7 @@ struct JarvisFactoryTaskDetailView: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
 
     private var palette: JarvisDesignPalette { design.palette }
     private var copy: JarvisFactoryCopy { JarvisFactoryCopy(language: language) }
@@ -72,7 +73,11 @@ struct JarvisFactoryTaskDetailView: View {
         detailContent(loadedTaskID == taskID ? task : nil)
             .environment(\.locale, language.locale)
             .task(id: taskID) { await loadTask() }
-            .task(id: streamIdentity) { await listenForEvents() }
+            .task(id: scenePhase == .background ? nil : streamIdentity) {
+                guard scenePhase != .background else { return }
+                if liveUpdatesEnabled, !isTaskFinished { taskConnection = .catchingUp }
+                await listenForEvents()
+            }
             .sheet(isPresented: $historyPresented) {
                 timelineHistory.jarvisTypeBoundary()
                     .environment(\.locale, language.locale)

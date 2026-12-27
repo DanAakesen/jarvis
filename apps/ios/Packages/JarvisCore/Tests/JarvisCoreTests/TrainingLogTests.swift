@@ -2,6 +2,43 @@ import XCTest
 @testable import JarvisCore
 
 final class TrainingLogTests: XCTestCase {
+    func testIndependentWorkoutReadsOverlapAndKeepPrimaryWhenASourceFails() async throws {
+        actor Probe {
+            private var active = 0
+            private(set) var peak = 0
+            func read() async throws {
+                active += 1
+                peak = max(active, peak)
+                defer { active -= 1 }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        struct Source: JarvisGymLogStore {
+            let probe: Probe
+            let rows: [JarvisGymLogEntry]?
+            func entries(since: Date) async throws -> [JarvisGymLogEntry] {
+                try await probe.read()
+                guard let rows else { throw JarvisGymLogError.unavailable }
+                return rows
+            }
+        }
+        let now = Date()
+        let saved = JarvisGymLogEntry(performedAt: now, session: .cardio, muscleGroups: [.cardio], manualWorkoutID: "saved", title: "Morning run")
+        let synced = JarvisGymLogEntry(performedAt: now, session: .cardio, durationMinutes: 45, healthKitID: "device", healthActivity: "running")
+        let probe = Probe()
+        let logs = JarvisCombinedGymLogStore.training(
+            saved: Source(probe: probe, rows: [saved]),
+            device: Source(probe: probe, rows: nil),
+            synced: Source(probe: probe, rows: [synced])
+        )
+        let rows = try await logs.entries(since: now)
+        let peak = await probe.peak
+        XCTAssertEqual(peak, 3)
+        XCTAssertEqual(rows.map(\.manualWorkoutID), ["saved"])
+        XCTAssertEqual(rows.first?.healthKitID, "device")
+        XCTAssertEqual(rows.first?.durationMinutes, 45)
+    }
+
     func testNumbersAcceptCommaAndDotAndRefuseGuesses() {
         XCTAssertEqual(JarvisNumberInput.decimal("82,5"), .success(82.5))
         XCTAssertEqual(JarvisNumberInput.decimal(" 82.5 "), .success(82.5))
