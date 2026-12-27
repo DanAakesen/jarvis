@@ -17,6 +17,8 @@ enum JarvisChatScreenMetrics {
     static let chatComposerPhotoSize: CGFloat = 76
     static let chatMessagePhotoSize: CGFloat = 220
     static let chatMergePreviewMaxHeight: CGFloat = 160
+    /// The centred state in Chat's header, between the title and Search.
+    static let chatHeaderStatusWidth: CGFloat = 140
     static let chatPhotoCompressionQuality: CGFloat = 0.88
 }
 
@@ -117,6 +119,7 @@ struct JarvisChatScreen: View {
     private let screenShareBridge = VoiceScreenShareBridge()
     @State private var inspectedTurn: String?
     @State private var readingHistory = false
+    @State private var readingAtTop = false
     private let onVoiceEnded: () -> Void
     private let onOpenLiveUsage: () -> Void
     private let voiceFixture: Bool
@@ -683,8 +686,8 @@ struct JarvisChatScreen: View {
         return JarvisSynapseHeader(
             title: JarvisDestination.chat.localizedTitle(language: appLanguage), language: appLanguage,
             state: state, active: working, turn: inspection ?? work,
-            inspecting: inspection != nil, showStage: !inCall && (!readingHistory || inspection != nil),
-            compact: keyboard.isVisible, onClose: { inspectedTurn = nil }, onVoice: { openVoice() }
+            inspecting: inspection != nil, showStage: !inCall, compact: keyboard.isVisible,
+            reading: readingHistory, atTop: readingAtTop, onClose: { inspectedTurn = nil }, onVoice: { openVoice() }
         )
     }
 
@@ -821,7 +824,7 @@ struct JarvisChatScreen: View {
                         inspectedTurn: inspectedTurn,
                         expandedBlockDataIDs: model.expandedBlockDataIDs,
                         selectedTimestampID: selectedTimestampID,
-                        showsNowBar: !readingHistory && !composerFocused,
+                        showsNowBar: !composerFocused,
                         nowTitle: model.nowTitle,
                         pendingAttachmentCount: model.pendingAttachments.count,
                         composerFocused: composerFocused
@@ -834,6 +837,7 @@ struct JarvisChatScreen: View {
                     prependAnchor: model.prependAnchor,
                     followsCarPlayVoice: voiceModel?.carPlayConnected == true && voiceModel?.isSessionActive == true,
                     readingHistory: $readingHistory,
+                    readingAtTop: $readingAtTop,
                     header: chatHeader.jarvisTypeBoundary()
                 ))
                 .onChange(of: readingHistory) { _, _ in inspectedTurn = nil }
@@ -993,8 +997,8 @@ struct JarvisChatScreen: View {
                 }
                 attachmentStrip(model.keptRequestAttachments, identifierPrefix: "chat.keptPhoto", removable: false)
             }
-            if !readingHistory && !composerFocused {
-                nowBar
+            if !composerFocused {
+                nowDock.jarvisTypeBoundary()
             }
             if let voiceModel, voiceModel.isMinimized, !model.pendingAttachments.isEmpty {
                 VoiceMiniBar(model: voiceModel, onRestore: { onNavigate(.voice) })
@@ -1387,6 +1391,15 @@ struct JarvisChatScreen: View {
             return "Enter a message to send these attachments."
         }
         return ""
+    }
+
+    /// Now keeps its place while earlier messages are read, only unseen, so starting to scroll never moves them.
+    private var nowDock: some View {
+        nowBar
+            .opacity(readingHistory ? 0 : 1)
+            .allowsHitTesting(!readingHistory)
+            .accessibilityHidden(readingHistory)
+            .jarvisMotion(.base, value: readingHistory)
     }
 
     private var nowBar: some View {
