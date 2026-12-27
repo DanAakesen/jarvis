@@ -7,8 +7,8 @@ import SwiftUI
 struct JarvisSettingsPiPanel: View {
     /// The selection this panel edits: the Foundry agent behind Chat, or PI's own model on its direct route.
     enum Role: Equatable {
-        /// `split` is true once PI has its own model, so the agent's selection is Chat's alone.
-        case agent(split: Bool)
+        /// Only a confirmed shared assignment includes proactive checks.
+        case agent(shared: Bool)
         case background
     }
 
@@ -18,7 +18,7 @@ struct JarvisSettingsPiPanel: View {
     let model: JarvisPiSettingsModel
     let language: JarvisAppLanguage
     var readOnlyOverride = false
-    var role: Role = .agent(split: false)
+    var role: Role = .agent(shared: false)
 
     private var effectiveReadOnly: Bool {
         model.readOnly || readOnlyOverride
@@ -32,14 +32,14 @@ struct JarvisSettingsPiPanel: View {
         !effectiveReadOnly && model.canSave
     }
 
-    /// "PI", or "Chat" once PI has its own model.
+    /// An unreadable background assignment cannot establish that PI shares Chat.
     private var name: String {
-        JarvisSettingsLocalization.string(role == .agent(split: true) ? .roleChat : .piSectionTitle, language: language)
+        JarvisSettingsLocalization.string(role == .agent(shared: false) ? .roleChat : .piSectionTitle, language: language)
     }
 
     private var noteKey: JarvisSettingsLocalizationKey {
         switch role {
-        case .agent(let split): split ? .piChatNote : .piSectionNote
+        case .agent(let shared): shared ? .piSectionNote : .piChatNote
         case .background: .piBackgroundNote
         }
     }
@@ -58,7 +58,7 @@ struct JarvisSettingsPiPanel: View {
 
     var body: some View {
         // After a rollback PI's own selection is gone; only a change dropped with it is worth saying.
-        if role == .background && model.saved == nil && model.droppedStagedChange {
+        if role == .background && model.sharesChatAssignment && model.droppedStagedChange {
             JarvisStatusMark(kind: .caution, title: copy(.piDroppedChange))
                 .fixedSize(horizontal: false, vertical: true)
                 .jarvisPadding(.horizontal, .xSmall)
@@ -66,7 +66,7 @@ struct JarvisSettingsPiPanel: View {
         } else {
             JarvisSettingsGroupPanel(
                 title: name,
-                note: copy(noteKey)
+                note: role == .background && model.saved == nil ? "Could not verify which model runs proactive checks." : copy(noteKey)
             ) {
                 if let saved = model.saved {
                     loadedContent(saved)

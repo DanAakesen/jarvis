@@ -1,27 +1,29 @@
 import JarvisCore
 import SwiftUI
 
-/// The Chat header (`ScreenPhoneApp`): the shared transparent page header with the title, the "Needs you" bell with
-/// its count and the one magnifier. The transcript scrolls under it like every other page (#2436: it drew an opaque
-/// page fill). It draws in the top slot and inline only; nothing floats above the composer.
+/// Chat and the call share the page title and a passive state beside Search.
 struct JarvisChatHeader: View {
     let title: String
     var language: JarvisAppLanguage = .en
-    let needsYouCount: Int
-    let onNeedsYou: () -> Void
+    let state: String
+    let active: Bool
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        JarvisPageHeader(title: title, language: language, info: AnyView(bell)) { EmptyView() }
+        JarvisPageHeader(title: title, language: language, info: AnyView(status)) { EmptyView() }
     }
 
-    private var bell: some View {
-        JarvisIconButton(
-            title: needsYouCount > 0 ? "Needs you, \(needsYouCount)" : "Needs you",
-            systemImage: "bell",
-            identifier: "chat.notifications",
-            badge: needsYouCount,
-            action: onNeedsYou
-        )
+    private var status: some View {
+        HStack(spacing: theme.spacing.compact) {
+            if active {
+                Circle().fill(design.palette.accent)
+                    .frame(width: theme.spacing.small, height: theme.spacing.small)
+                    .accessibilityHidden(true)
+            }
+            Text(state).font(JarvisFont.font(.caption)).foregroundStyle(design.palette.inkMuted)
+                .lineLimit(2)
+        }
     }
 }
 

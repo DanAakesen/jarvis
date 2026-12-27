@@ -38,11 +38,13 @@ public enum VoiceEndpoint {
 /// only and never logged.
 public struct VoiceCallSettings: Equatable, Sendable {
     let json: String
+    public let screenShareState: Bool
 
     /// Nil unless the `ready` says `callSettingsReconnect: true`: a backend without it refuses the parameter.
     init?(ready: Data) {
         struct Ready: Decodable {
             let callSettingsReconnect: Bool
+            let screenShareState: Bool?
             let voiceSettings: [String: JSONValue]
         }
         let encoder = JSONEncoder()
@@ -51,6 +53,45 @@ public struct VoiceCallSettings: Equatable, Sendable {
               ready.callSettingsReconnect,
               let encoded = try? encoder.encode(ready.voiceSettings) else { return nil }
         json = String(decoding: encoded, as: UTF8.self)
+        screenShareState = ready.screenShareState == true
+    }
+}
+
+/// One verified broadcast on one connection. Invalidation survives a lingering heartbeat after Stop.
+@MainActor
+public final class VoiceScreenBroadcast {
+    public let shareID: String
+    private var active = true
+
+    public init(shareID: String) { self.shareID = shareID }
+    public func invalidate() { active = false }
+
+    /// An older relay cannot withdraw a caption or identify the broadcast from the start of speech.
+    public func matches(transcriptShareID: String?, settings: VoiceCallSettings?) -> Bool {
+        active && settings?.screenShareState == true && transcriptShareID == shareID
+    }
+
+    public func reply(
+        itemID: String,
+        frame: (jpeg: Data, shareID: String)?,
+        marker: () -> String?,
+        inspect: (Data, String) async throws -> VoiceScreenInspection
+    ) async -> VoiceClientMessage? {
+        guard active, !Task.isCancelled, marker() == shareID else { return nil }
+        guard let frame else {
+            return .screenContextUnavailable(itemID: itemID, reason: .captureFailed, shareID: shareID)
+        }
+        guard frame.shareID == shareID else { return nil }
+        do {
+            let result = try await inspect(frame.jpeg, itemID)
+            guard active, !Task.isCancelled, marker() == shareID else { return nil }
+            return .screenContext(try VoiceScreenContext(
+                source: .screen, capturedAt: result.capturedAt, description: result.description, itemId: itemID
+            ), shareID: shareID)
+        } catch {
+            guard active, !Task.isCancelled, marker() == shareID else { return nil }
+            return .screenContextUnavailable(itemID: itemID, reason: .visionFailed, shareID: shareID)
+        }
     }
 }
 
@@ -69,9 +110,10 @@ public enum VoiceClientMessage: Equatable, Sendable {
     case microphoneMuted
     case sessionEnd
     case cameraState(on: Bool)
+    case screenState(shareID: String?)
     case playbackCompleted(responseID: String, audible: Bool)
-    case screenContext(VoiceScreenContext)
-    case screenContextUnavailable(itemID: String?, reason: VoiceScreenUnavailableReason?)
+    case screenContext(VoiceScreenContext, shareID: String? = nil)
+    case screenContextUnavailable(itemID: String?, reason: VoiceScreenUnavailableReason?, shareID: String? = nil)
     /// One typed message in the live call. The id and text are sent, plus `microphoneSuspended: true` only when the
     /// relay announced it accepts it on this connection and capture is temporarily suspended at Send time; the server
     /// owns every other field.
@@ -106,6 +148,7 @@ extension VoiceClientMessage: Encodable {
         case question
         case frameId
         case itemId
+        case shareId
         case sharedWindowTitle
         case reason
         case clientMessageId
@@ -130,12 +173,16 @@ extension VoiceClientMessage: Encodable {
         case .cameraState(let on):
             try container.encode("jarvis.camera.state", forKey: .type)
             try container.encode(on, forKey: .on)
+        case .screenState(let shareID):
+            try container.encode("jarvis.screen.state", forKey: .type)
+            try container.encodeIfPresent(shareID, forKey: .shareId)
         case .playbackCompleted(let responseID, let audible):
             try container.encode("jarvis.voice.playback.completed", forKey: .type)
             try container.encode(responseID, forKey: .responseId)
             try container.encode(audible, forKey: .audible)
-        case .screenContext(let context):
+        case .screenContext(let context, let shareID):
             try container.encode("jarvis.screen.context", forKey: .type)
+            try container.encodeIfPresent(shareID, forKey: .shareId)
             try container.encode(context.source, forKey: .source)
             try container.encode(context.capturedAt, forKey: .capturedAt)
             try container.encodeIfPresent(context.description, forKey: .description)
@@ -143,8 +190,9 @@ extension VoiceClientMessage: Encodable {
             try container.encodeIfPresent(context.frameId, forKey: .frameId)
             try container.encodeIfPresent(context.itemId, forKey: .itemId)
             try container.encodeIfPresent(context.sharedWindowTitle, forKey: .sharedWindowTitle)
-        case .screenContextUnavailable(let itemID, let reason):
+        case .screenContextUnavailable(let itemID, let reason, let shareID):
             try container.encode("jarvis.screen.context.unavailable", forKey: .type)
+            try container.encodeIfPresent(shareID, forKey: .shareId)
             try container.encodeIfPresent(itemID, forKey: .itemId)
             try container.encodeIfPresent(reason, forKey: .reason)
         case .inputText(let clientMessageID, let text, let microphoneSuspended):
@@ -195,7 +243,7 @@ public enum VoiceServerMessage: Equatable, Sendable {
     case sessionEnded
     case sessionFailed(retryable: Bool, closeCode: Int)
     case activity(VoiceActivityState)
-    case transcriptionCompleted(transcript: String, itemID: String)
+    case transcriptionCompleted(transcript: String, itemID: String, shareID: String? = nil)
     case responseCreated(responseID: String, delegationID: String?)
     case audioDelta(type: String, delta: String, responseID: String, eventID: String?)
     case transcriptionDelta(delta: String, itemID: String, eventID: String?)
@@ -253,7 +301,7 @@ public enum VoiceServerMessage: Equatable, Sendable {
             guard let payload = try? JSONDecoder().decode(TranscriptionPayload.self, from: data) else {
                 return .unknown(type: type, raw: raw)
             }
-            return .transcriptionCompleted(transcript: payload.transcript, itemID: payload.itemID)
+            return .transcriptionCompleted(transcript: payload.transcript, itemID: payload.itemID, shareID: payload.shareID)
         case "jarvis.voice.input_transcript.delta":
             guard let payload = try? JSONDecoder().decode(TranscriptionDeltaPayload.self, from: data) else {
                 return .unknown(type: type, raw: raw)
@@ -415,10 +463,12 @@ private struct SessionID: Decodable {
 private struct TranscriptionPayload: Decodable {
     let transcript: String
     let itemID: String
+    let shareID: String?
 
     enum CodingKeys: String, CodingKey {
         case transcript
         case itemID = "itemId"
+        case shareID = "shareId"
     }
 }
 

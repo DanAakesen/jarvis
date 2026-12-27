@@ -26,8 +26,7 @@ struct JarvisChatFollowContent: Equatable {
 /// Non-message layout changes (expanding/collapsing tool trees, chart data tables, Now bar, composer dock) that must
 /// keep the latest line clear when already pinned without creating a false unread badge when reading older messages.
 struct JarvisChatFollowLayout: Equatable {
-    let liveToolsExpanded: Bool
-    let expandedTools: Set<String>
+    let inspectedTurn: String?
     let expandedBlockDataIDs: Set<String>
     let selectedTimestampID: String?
     let showsNowBar: Bool
@@ -80,6 +79,7 @@ struct JarvisChatFollowLatest: ViewModifier {
     var focusRequest: JarvisChatFocusRequest?
     var prependAnchor: JarvisChatPrependAnchor?
     var followsCarPlayVoice = false
+    @Binding var readingHistory: Bool
     /// Type-erased page header attached directly to the transcript `ScrollView` so iOS 26's
     /// `.safeAreaBar(edge: .top)` applies its resting top content inset and does not swallow
     /// touches on top-of-transcript controls such as "Load earlier messages" (#91).
@@ -136,6 +136,7 @@ struct JarvisChatFollowLatest: ViewModifier {
                 }
             }
             .jarvisPageHeader(erased: header)
+            .onChange(of: follow.isFollowing) { _, follows in readingHistory = !follows }
             .onChange(of: followsCarPlayVoice, initial: true) { _, active in
                 if active {
                     focusTask?.cancel()
@@ -229,11 +230,10 @@ struct JarvisChatFollowLatest: ViewModifier {
                 follow.cancelOlderFocus()
             }
             .overlay(alignment: .bottomTrailing) {
-                if isEnabled && !followsCarPlayVoice && follow.shouldShowJumpToLatest {
-                    JarvisIconButton(
-                        title: jumpToLatestTitle,
-                        systemImage: "arrow.down",
-                        identifier: "chat.jumpToLatest"
+                if isEnabled && !followsCarPlayVoice && (readingHistory || follow.shouldShowJumpToLatest) {
+                    JarvisLabelledButton(
+                        title: jumpToLatestTitle, systemImage: "arrow.down",
+                        identifier: "chat.jumpToLatest", isCompact: true
                     ) {
                         focusTask?.cancel()
                         alignmentRetries = 0

@@ -103,6 +103,7 @@ struct JarvisChatScreen: View {
     @State private var previewedMerge: SharedChatDraftMerge?
     private let initialActivitySheet: ActivitySheetKind?
     private let notificationContextError: String?
+    private let onDismissNotificationContextError: () -> Void
     private let replyTarget: JarvisReplyNotificationTarget?
     private let replyOpenRevision: Int
     private let proactiveOpenRevision: Int
@@ -113,11 +114,14 @@ struct JarvisChatScreen: View {
     @EnvironmentObject private var navigation: JarvisNavigationModel
     private let dictationClient: JarvisClient?
     private let screenShareBridge = VoiceScreenShareBridge()
-    @State private var expandedTools = Set<String>()
+    @State private var inspectedTurn: String?
+    @State private var readingHistory = false
+    private let onVoiceEnded: () -> Void
+    private let onOpenLiveUsage: () -> Void
+    private let voiceFixture: Bool
     @State private var selectedTimestampID: String?
     @State private var sendRevision = 0
     @State private var keyboardRevision = 0
-    @State private var liveToolsExpanded = true
     @State private var warmOpenOrchestrator: ChatWarmOpenOrchestrator
     @State private var warmOpenContext: ChatWarmOpenLiveContext
     @State private var didOpenInitialActivitySheet = false
@@ -130,10 +134,14 @@ struct JarvisChatScreen: View {
     init(
         client: JarvisClient?,
         voiceModel: VoiceScreenModel? = nil,
+        onVoiceEnded: @escaping () -> Void = {},
+        onOpenLiveUsage: @escaping () -> Void = {},
+        voiceFixture: Bool = false,
         fixtureMode: Bool = false,
         initialActivitySheet: ActivitySheetKind? = nil,
         startupError: String? = nil,
         notificationContextError: String? = nil,
+        onDismissNotificationContextError: @escaping () -> Void = {},
         replyTarget: JarvisReplyNotificationTarget? = nil,
         replyOpenRevision: Int = 0,
         proactiveOpenRevision: Int = 0,
@@ -155,11 +163,15 @@ struct JarvisChatScreen: View {
         dictationClient = client
         self.initialActivitySheet = fixtureMode ? initialActivitySheet : nil
         self.notificationContextError = notificationContextError
+        self.onDismissNotificationContextError = onDismissNotificationContextError
         self.replyTarget = replyTarget
         self.replyOpenRevision = replyOpenRevision
         self.proactiveOpenRevision = proactiveOpenRevision
         self.onReplyTargetOpened = onReplyTargetOpened
         self.voiceModel = voiceModel
+        self.onVoiceEnded = onVoiceEnded
+        self.onOpenLiveUsage = onOpenLiveUsage
+        self.voiceFixture = voiceFixture
         self.onNavigate = onNavigate
         _handoff = handoff
         _warmOpenOrchestrator = State(initialValue: ChatWarmOpenOrchestrator(
@@ -191,15 +203,12 @@ struct JarvisChatScreen: View {
         model.isSending || model.isAwaitingSharedSubmission
     }
 
-    private var displayedNeedsYouCount: Int {
-        let argumentPrefix = "--screenshot-needs-you-count="
-        guard model.fixtureMode,
-              let argument = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix(argumentPrefix) }),
-              let count = Int(argument.dropFirst(argumentPrefix.count)),
-              (1...99).contains(count) else {
-            return model.needsYouCount
-        }
-        return count
+    private var inCall: Bool { navigation.currentDestination == .voice && voiceModel != nil }
+
+    private var inspection: SynapseTurn? {
+        guard let inspectedTurn, let row = model.renderedRows.first(where: { $0.id == inspectedTurn }) else { return nil }
+        let calls = row.replyTools.isEmpty ? row.unansweredTools : row.replyTools
+        return calls.isEmpty ? nil : SynapseTurn(steps: calls.map { SynapseStep(saved: $0) })
     }
 
     private func copy(_ key: JarvisChatLocalizationKey) -> String {
@@ -225,6 +234,8 @@ struct JarvisChatScreen: View {
     /// takes it: opening a call that is already running (the mini-orb) carries nothing, and a refused navigation
     /// clears it, so it never waits for a later, unrelated Voice open.
     private func openVoice(camera: Bool = false) {
+        composerFocused = false
+        dictation.stop()
         voiceModel?.stageLaunchOrigin(model.voiceLaunchOrigin())
         if camera { voiceModel?.startsWithCamera = true }
         onNavigate(.voice)
@@ -237,18 +248,44 @@ struct JarvisChatScreen: View {
     /// The conversation, the composer and the page chrome are separate types (#2454): one type for all of Chat came
     /// close to the size that overflowed the phone's main-thread stack on other pages.
     private var layout: some View {
-        conversation
-        .jarvisTypeBoundary()
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            composer.jarvisTypeBoundary()
+        ZStack {
+            // Retain transcript, picker ownership and the running turn while the same conversation takes a call.
+            conversation
+                .jarvisTypeBoundary()
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if !inCall { composer.jarvisTypeBoundary() }
+                }
+                .opacity(inCall ? 0 : 1)
+                .allowsHitTesting(!inCall)
+                .accessibilityHidden(inCall)
+            if inCall, let voiceModel {
+                VoiceScreenView(
+                    model: voiceModel, language: appLanguage, fixtureMode: voiceFixture,
+                    onMinimize: { onNavigate(navigation.cameFromToday ? .today : .chat) },
+                    onEnd: onVoiceEnded,
+                    onOpenLiveUsage: onOpenLiveUsage,
+                    work: model.voiceWork(sessionID: voiceModel.conversationID),
+                    onAttach: { action in
+                        voiceModel.minimize()
+                        onNavigate(.chat)
+                        performPlusAction(action)
+                    }
+                )
+                .jarvisTypeBoundary()
+            }
+        }
+        .onChange(of: inCall) { _, active in
+            if active {
+                composerFocused = false
+                dictation.stop()
+            } else {
+                Task { await model.returnedFromCall() }
+            }
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
-        .onChange(of: notificationContextError, initial: true) { _, error in
-            syncWarmOpenContext()
-            if let error { model.actionError = error }
-        }
+        .onChange(of: notificationContextError, initial: true) { _, _ in syncWarmOpenContext() }
         .task(id: isActiveSession && (handoff?.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission)) ? handoff?.id : nil) {
             // Observe the root-owned action directly, even when navigation renders
             // Chat before its parent refreshes. Readiness replaces the old 10s poll.
@@ -474,7 +511,9 @@ struct JarvisChatScreen: View {
             model.warmPiIfNeeded()
         }
         .onChange(of: voiceHandoffTrigger) { _, _ in adoptVoiceTypedHandoff() }
-        .onChange(of: liveSource) { _, _ in updateLiveStream() }
+        .onChange(of: screenShare.shareID) { _, _ in updateLiveStream() }
+        .onChange(of: voiceModel?.watchesSharedScreen) { _, _ in updateLiveStream() }
+        .onChange(of: voiceModel?.stoppedScreenID) { _, _ in updateLiveStream() }
         .task(id: isActiveSession) {
             if isActiveSession { await model.sharedDraft?.follow() }
         }
@@ -505,7 +544,7 @@ struct JarvisChatScreen: View {
         }
         .onChange(of: navigation.currentDestination) { _, destination in
             if ChatScreenDeparturePolicy.shouldTeardownOnDestinationChange(
-                isStillOnChatDestination: destination == .chat
+                isStillOnChatDestination: destination == .chat || destination == .voice
             ) {
                 teardownForDeparture()
             }
@@ -521,7 +560,7 @@ struct JarvisChatScreen: View {
             if ChatScreenDeparturePolicy.shouldTeardownOnDisappear(
                 isPresentingExpandedBlock: expandedChatBlock != nil,
                 isPresentingCamera: showsCameraScreen,
-                isStillOnChatDestination: navigation.currentDestination == .chat,
+                isStillOnChatDestination: navigation.currentDestination == .chat || inCall,
                 isSessionInvalidated: model.isSessionInvalidated
             ) {
                 teardownForDeparture()
@@ -538,7 +577,8 @@ struct JarvisChatScreen: View {
         dictation.stop()
         model.suspendObservation()
         model.stopLiveStream()
-        if isScreenSharing { stopScreenSharing() }
+        // A running call keeps the share it is watching when Chat is left; sign-out ends it for both.
+        if isScreenSharing, voiceModel?.watchesSharedScreen != true || model.isSessionInvalidated { stopScreenSharing() }
     }
 
     private func syncWarmOpenContext(isActive: Bool? = nil) {
@@ -605,10 +645,8 @@ struct JarvisChatScreen: View {
             }
             return outcome
         case .proactive:
-            if let error = context.notificationContextError {
-                model.actionError = error
-                return .completed
-            }
+            // The screen shows the failure itself; without that context there is nothing to refresh.
+            if context.notificationContextError != nil { return .completed }
             let outcome = await model.openProactiveContext()
             if outcome == .completed, (Task.isCancelled || !context.isActiveSession) {
                 return .interrupted
@@ -635,13 +673,18 @@ struct JarvisChatScreen: View {
     }
 
     private var chatHeader: some View {
-        JarvisChatHeader(
-            title: JarvisDestination.chat.localizedTitle(language: appLanguage),
-            language: appLanguage,
-            needsYouCount: displayedNeedsYouCount
-        ) {
-            presentedSheet = .activity(.activity)
-        }
+        let work = model.chatWork
+        let working = isTurnBusy || work.current != nil
+        let state = model.isReconnecting || model.isAwaitingSharedSubmission ? copy(.thinkingReconnecting) :
+            (working ? (work.current != nil ? copy(.turnWorking) :
+                (model.streamingText.isEmpty ? copy(.turnThinking) : copy(.turnWriting))) :
+                (model.historyError != nil ? "Unavailable" : (model.isLoading ? "Loading" : "Ready")))
+        return JarvisSynapseHeader(
+            title: JarvisDestination.chat.localizedTitle(language: appLanguage), language: appLanguage,
+            state: state, active: working, turn: inspection ?? work,
+            inspecting: inspection != nil, showStage: !inCall && !composerFocused && (!readingHistory || inspection != nil),
+            onClose: { inspectedTurn = nil }, onVoice: { openVoice() }
+        )
     }
 
     @ViewBuilder
@@ -699,13 +742,16 @@ struct JarvisChatScreen: View {
                                 .frame(maxWidth: .infinity)
                                 .jarvisPadding(.bottom, .medium)
                             }
+                            let shownAbove = Set(model.chatWork.steps.map(\.id))
                             ForEach(Array(model.renderedRows.enumerated()), id: \.element.id) { index, row in
                                 JarvisChatTranscriptRow(
                                     row: row,
                                     dayDivider: dayDividerLabel(at: index),
                                     appLanguage: appLanguage,
-                                    isSending: model.isSending,
-                                    expandedTools: $expandedTools,
+                                    hideOpenSummary: model.isSending || row.unansweredTools.contains {
+                                        shownAbove.contains($0.activityId ?? $0.id)
+                                    },
+                                    inspectedTurn: $inspectedTurn,
                                     expandedBlockDataIDs: $model.expandedBlockDataIDs,
                                     selectedTimestampID: $selectedTimestampID,
                                     canOpenNativeResults: canOpenNativeResults,
@@ -723,10 +769,6 @@ struct JarvisChatScreen: View {
                             }
                             if isTurnBusy || !model.streamingText.isEmpty || model.acknowledgment != nil || !model.progressUpdates.isEmpty {
                                 JarvisThemeVStack(alignment: .leading, spacing: .small) {
-                                    if model.isSending, let startedAt = model.turnStartedAt {
-                                        JarvisChatWorkHeader(startedAt: startedAt, isReconnecting: model.isReconnecting,
-                                                            language: appLanguage, identifier: "chat.turn.elapsed")
-                                    }
                                     if let acknowledgment = model.acknowledgment {
                                         messageBubble(text: acknowledgment, role: .jarvis, messageID: "acknowledgment")
                                     }
@@ -737,15 +779,6 @@ struct JarvisChatScreen: View {
                                         messageBubble(text: model.streamingText, role: .jarvis,
                                                       note: model.isSending ? nil : copy(.turnPartial), messageID: "streaming")
                                             .id("streaming-message")
-                                    }
-                                    if isTurnBusy { turnStatus }
-                                    if model.isSending && liveToolsExpanded && !model.liveTools.isEmpty {
-                                        JarvisChatToolActivityList(groups: ChatToolActivityGroup.grouping(model.liveTools),
-                                                                  language: appLanguage, identifierPrefix: "chat.live")
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        // Keep the container identifier from replacing individual tool identifiers.
-                                        .accessibilityElement(children: .contain)
-                                        .accessibilityIdentifier("chat.tools.live")
                                     }
                                 }
                                 .jarvisTypeBoundary()
@@ -773,14 +806,13 @@ struct JarvisChatScreen: View {
                         streamingText: model.streamingText,
                         tools: model.liveTools,
                         isReconnecting: model.isReconnecting,
-                        errors: [model.historyError, model.actionError, model.turnNotice]
+                        errors: [model.historyError, model.actionError, model.turnNotice, notificationContextError]
                     ),
                     layoutState: JarvisChatFollowLayout(
-                        liveToolsExpanded: liveToolsExpanded,
-                        expandedTools: expandedTools,
+                        inspectedTurn: inspectedTurn,
                         expandedBlockDataIDs: model.expandedBlockDataIDs,
                         selectedTimestampID: selectedTimestampID,
-                        showsNowBar: model.shouldShowNowBar,
+                        showsNowBar: !readingHistory && !composerFocused,
                         nowTitle: model.nowTitle,
                         pendingAttachmentCount: model.pendingAttachments.count,
                         composerFocused: composerFocused
@@ -792,10 +824,12 @@ struct JarvisChatScreen: View {
                     focusRequest: model.replyFocusRequest,
                     prependAnchor: model.prependAnchor,
                     followsCarPlayVoice: voiceModel?.carPlayConnected == true && voiceModel?.isSessionActive == true,
+                    readingHistory: $readingHistory,
                     header: chatHeader.jarvisTypeBoundary()
                 ))
+                .onChange(of: readingHistory) { _, _ in inspectedTurn = nil }
                 .onChange(of: model.isSending) { _, sending in
-                    if sending { liveToolsExpanded = true }
+                    if sending { inspectedTurn = nil }
                 }
                 .onChange(of: composerFocused) { _, focused in
                     if focused { keyboardRevision += 1 }
@@ -826,26 +860,6 @@ struct JarvisChatScreen: View {
             messageID: messageID,
             onTap: onTap
         )
-    }
-
-    private var turnStatus: some View {
-        let reconnecting = model.isReconnecting || model.isAwaitingSharedSubmission
-        return JarvisRowButton(identifier: "chat.turn.status", isCompact: true, action: { liveToolsExpanded.toggle() }) {
-            JarvisThemeHStack(spacing: .compact) {
-                JarvisLiveIcon(kind: reconnecting ? .connect : (!model.streamingText.isEmpty ? .wave : .think),
-                               size: JarvisChatThreadMetrics.metaSize + 2, isAnimated: !model.fixtureMode)
-                    .modifier(JarvisToolIconColumn())
-                Text(reconnecting ? copy(.thinkingReconnecting) :
-                        (model.liveTools.contains(where: { $0.outcome == nil }) ? copy(.turnWorking) :
-                            (!model.streamingText.isEmpty ? copy(.turnWriting) : copy(.turnThinking))))
-                JarvisIcon(liveToolsExpanded ? .chevronDown : .chevronRight)
-                    .accessibilityHidden(true)
-            }
-            .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
-            .foregroundStyle(design.palette.inkFaint)
-            .modifier(JarvisToolRowHeight())
-        }
-        .accessibilityValue(copy(liveToolsExpanded ? .menuExpanded : .menuCollapsed))
     }
 
     private var composer: some View {
@@ -890,6 +904,21 @@ struct JarvisChatScreen: View {
                 }
                 .font(JarvisFont.font(.bodySmall))
                 .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            // Its own line: what Chat says about History or a send never hides or repeats it.
+            if let notice = notificationContextError {
+                JarvisThemeHStack(spacing: .small) {
+                    Text(notice)
+                        .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
+                        .foregroundStyle(design.palette.critical)
+                        .accessibilityAddTraits(.isStaticText)
+                    Spacer(minLength: 0)
+                    JarvisLabelledButton(title: "Dismiss", accessibilityTitle: "Dismiss notification notice") {
+                        onDismissNotificationContextError()
+                    }
+                }
+                .jarvisPadding(.horizontal, .large)
+                .accessibilityElement(children: .contain)
             }
             if let bannerText = model.composerBannerText {
                 JarvisThemeHStack(spacing: .small) {
@@ -955,8 +984,12 @@ struct JarvisChatScreen: View {
                 }
                 attachmentStrip(model.keptRequestAttachments, identifierPrefix: "chat.keptPhoto", removable: false)
             }
-            if model.shouldShowNowBar {
+            if !readingHistory && !composerFocused {
                 nowBar
+            }
+            if let voiceModel, voiceModel.isMinimized, !model.pendingAttachments.isEmpty {
+                VoiceMiniBar(model: voiceModel, onRestore: { onNavigate(.voice) })
+                    .jarvisPadding(.horizontal, .large)
             }
             JarvisChatComposerEditor(draft: model.composerDraft) { draft in
                 JarvisComposerBar(
@@ -970,7 +1003,7 @@ struct JarvisChatScreen: View {
                     rimState: rimState,
                     isRimAnimated: !model.fixtureMode,
                     waveformLevels: dictation.isListening ? dictation.levels : nil,
-                    voice: voiceModel,
+                    voice: model.pendingAttachments.isEmpty ? voiceModel : nil,
                     announcesVoiceStatus: presentedSheet == nil && !navigation.isSidebarOpen,
                     onRestoreVoice: { onNavigate(.voice) },
                     sends: sendRevision,
@@ -1221,6 +1254,7 @@ struct JarvisChatScreen: View {
     private func stopScreenSharing() {
         screenShareBridge.requestStop()
         screenShare.requestStop()
+        model.stopLiveStream()
     }
 
     private func sendMessage() {
@@ -1234,7 +1268,7 @@ struct JarvisChatScreen: View {
         }
         dictation.stop()
         if let source = liveSource {
-            guard let shot = screenShareBridge.latestShareFrame() else {
+            guard let shareID = screenShare.shareID, let shot = screenShareBridge.latestShareFrame(matching: shareID) else {
                 model.actionError = copy(.screenFrameUnavailable)
                 return
             }
@@ -1251,7 +1285,7 @@ struct JarvisChatScreen: View {
     private func sendHandoffApart(_ text: String) {
         var frame: PendingVisualFrame?
         if let source = liveSource {
-            guard let shot = screenShareBridge.latestShareFrame() else {
+            guard let shareID = screenShare.shareID, let shot = screenShareBridge.latestShareFrame(matching: shareID) else {
                 keepHandoffApart(text)
                 model.actionError = copy(.screenFrameUnavailable)
                 return
@@ -1296,11 +1330,19 @@ struct JarvisChatScreen: View {
     }
 
     private func updateLiveStream() {
-        if liveSource == .screen {
-            model.startLiveStream(source: .screen) { VoiceScreenShareBridge().latestFrame() }
-            // startLiveStream clears this, so it is set after it: a request that carried a frame takes a fresh one.
+        screenShare.adoptStop(of: voiceModel?.stoppedScreenID)
+        if liveSource == .screen, let shareID = screenShare.shareID {
+            // One broadcast has one analyst: the call while it runs, otherwise Chat.
+            if voiceModel?.watchesSharedScreen == true {
+                model.stopLiveStream()
+            } else {
+                model.startLiveStream(source: .screen) {
+                    VoiceScreenShareBridge().latestShareFrame(matching: shareID)?.jpeg
+                }
+            }
+            // Both calls above clear this, so it is set after them: a request that carried a frame takes a fresh one.
             model.liveFrame = {
-                VoiceScreenShareBridge().latestShareFrame().map {
+                VoiceScreenShareBridge().latestShareFrame(matching: shareID).map {
                     PendingVisualFrame(source: .screen, jpeg: $0.jpeg, share: $0.shareID)
                 }
             }
@@ -1328,12 +1370,12 @@ struct JarvisChatScreen: View {
     private var nowBar: some View {
         JarvisLabelledButton(
             title: model.nowTitle,
-            systemImage: model.nowFeed?.running.isEmpty == false ? "gearshape.2" : "sparkles",
+            systemImage: model.needsYouCount > 0 ? "bell.badge" : "bell",
             trailingSystemImage: "chevron.up",
             identifier: "chat.now",
             isFullWidth: true,
             isLeading: true,
-            accessibilityTitle: "Background activity, \(model.nowTitle)"
+            accessibilityTitle: "Now, \(model.nowTitle)"
         ) {
             presentedSheet = .activity(.activity)
             Task { await model.refreshActivity() }
@@ -1509,8 +1551,8 @@ struct JarvisChatTranscriptRow: View {
     let row: RenderedChatRow
     let dayDivider: String?
     let appLanguage: JarvisAppLanguage
-    let isSending: Bool
-    @Binding var expandedTools: Set<String>
+    let hideOpenSummary: Bool
+    @Binding var inspectedTurn: String?
     @Binding var expandedBlockDataIDs: Set<String>
     @Binding var selectedTimestampID: String?
     var canOpenNativeResults = false
@@ -1529,12 +1571,9 @@ struct JarvisChatTranscriptRow: View {
                 JarvisChatDayDivider(label: dayDivider)
                     .accessibilityIdentifier("chat.day.\(row.id)")
             }
-            if !holdsOnlyLiveVisual {
-                messageRow
-            }
-            if !row.unansweredTools.isEmpty && !isSending {
-                completedTools(row.unansweredTools, messageID: "unanswered-\(row.id)")
-            }
+            if !row.replyTools.isEmpty { completedTools(row.replyTools) }
+            if !holdsOnlyLiveVisual { messageRow }
+            if !row.unansweredTools.isEmpty && !hideOpenSummary { completedTools(row.unansweredTools) }
         }
     }
 
@@ -1545,15 +1584,10 @@ struct JarvisChatTranscriptRow: View {
         let hasText = !row.message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let blocks = row.message.blocks.excluding(hiddenHTMLDeliveries).withoutRepeatedHTMLApps
         let singleResult = blocks.count == 1 && row.message.role != .dan
-        let textBesideMenu = singleResult && row.replyTools.isEmpty && hasText
-        // A reply with its own Tool activity row carries its time at the end of that row (#2436).
-        let timeInTools = !singleResult && !row.replyTools.isEmpty && row.message.role == .jarvis
+        let textBesideMenu = singleResult && hasText
         VStack(alignment: row.message.role == .dan ? .trailing : .leading, spacing: theme.spacing.small) {
             if hasText && !textBesideMenu {
                 messageText
-            }
-            if !singleResult && !row.replyTools.isEmpty {
-                completedTools(row.replyTools, messageID: row.id, time: timeInTools ? row.message.at : nil)
             }
             if !blocks.isEmpty {
                 JarvisThemeVStack(alignment: .leading, spacing: .small) {
@@ -1569,15 +1603,14 @@ struct JarvisChatTranscriptRow: View {
                                     else { expandedBlockDataIDs.remove(block.id) }
                                 }
                             ),
-                            hasLead: singleResult && (hasText || !row.replyTools.isEmpty),
+                            hasLead: singleResult && hasText,
                             leadIsTitle: singleResult && row.message.text.trimmingCharacters(in: .whitespacesAndNewlines)
                                 .localizedCaseInsensitiveCompare(block.title) == .orderedSame,
                             nativeResult: nativeResult,
                             onOpenNativeResult: canOpenNativeResults ? onOpenNativeResult : nil,
                             toggleWindow: { onExpandBlock(block, nativeResult) }
                         ) {
-                            if !row.replyTools.isEmpty { completedTools(row.replyTools, messageID: row.id) }
-                            else if textBesideMenu { messageText }
+                            if textBesideMenu { messageText }
                         }
                     }
                 }
@@ -1611,7 +1644,7 @@ struct JarvisChatTranscriptRow: View {
                 }
                 .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
             }
-            if !timeInTools && (row.message.role == .jarvis || selectedTimestampID == row.id) {
+            if row.message.role == .jarvis || selectedTimestampID == row.id {
                 messageTime(row.message.at, messageID: row.id)
                     .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
             }
@@ -1647,39 +1680,15 @@ struct JarvisChatTranscriptRow: View {
             .accessibilityIdentifier("chat.timestamp.\(messageID)")
     }
 
-    /// The Tool activity row of a reply. With `time` the reply's time sits at the end of the same row, on its
-    /// baseline, and the expanded list opens below the row, so the time never moves.
-    private func completedTools(_ tools: [ChatHistoryToolCall], messageID: String, time: String? = nil) -> some View {
-        let expanded = expandedTools.contains(messageID)
-        // The header is a tool row too: the same height, icon column and gap as the rows it opens (#2436).
-        return JarvisThemeVStack(alignment: .leading, spacing: .compact) {
-            HStack(alignment: .center, spacing: theme.spacing.small) {
-                JarvisRowButton(identifier: "chat.tools.\(messageID)", isCompact: true, action: {
-                    if expanded { expandedTools.remove(messageID) } else { expandedTools.insert(messageID) }
-                }) {
-                    JarvisThemeHStack(spacing: .compact) {
-                        JarvisIcon(.wrenchAndScrewdriver)
-                            .modifier(JarvisToolIconColumn())
-                        Text(copy(.toolActivity))
-                        JarvisIcon(expanded ? .chevronDown : .chevronRight)
-                            .accessibilityHidden(true)
-                    }
-                    .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
-                    .foregroundStyle(design.palette.inkFaint)
-                    .modifier(JarvisToolRowHeight())
-                }
-                .accessibilityValue(copy(expanded ? .menuExpanded : .menuCollapsed))
-                if let time {
-                    Spacer(minLength: theme.spacing.small)
-                    messageTime(time, messageID: messageID)
-                }
-            }
-            if expanded {
-                JarvisChatToolActivityList(groups: ChatToolActivityGroup.grouping(tools),
-                                          language: appLanguage, identifierPrefix: "chat.\(messageID)")
-            }
+    private func completedTools(_ tools: [ChatHistoryToolCall]) -> some View {
+        let turn = SynapseTurn(steps: tools.map { SynapseStep(saved: $0) })
+        return JarvisRowButton(identifier: "chat.tools.\(row.id)", isCompact: true, action: {
+            inspectedTurn = inspectedTurn == row.id ? nil : row.id
+        }) {
+            JarvisSynapseSummary(turn: turn, expanded: inspectedTurn == row.id)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .disabled(turn.sources.isEmpty)
+        .accessibilityValue(turn.sources.isEmpty ? "" : copy(inspectedTurn == row.id ? .menuExpanded : .menuCollapsed))
     }
 }
 

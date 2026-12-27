@@ -9,6 +9,8 @@ import SwiftUI
 struct LiveVoicePlusMenu: View {
     let model: VoiceScreenModel
     let language: JarvisAppLanguage
+    let onType: () -> Void
+    var onAttach: ((JarvisComposerPlusAction) -> Void)?
     let onClose: () -> Void
 
     @Environment(\.jarvisWorkspaceRuntime) private var workspaceRuntime
@@ -40,6 +42,17 @@ struct LiveVoicePlusMenu: View {
 
     @ViewBuilder
     private var sourceRows: some View {
+        if model.offersTyping {
+            row("Type in call", systemImage: "keyboard", identifier: "voice.plus.type") { choose(onType) }
+        }
+        if let onAttach {
+            row("Attach files in Chat", systemImage: "paperclip", identifier: "voice.plus.files") {
+                choose { onAttach(.files) }
+            }
+            row("Attach photos in Chat", systemImage: "photo", identifier: "voice.plus.photos") {
+                choose { onAttach(.photos) }
+            }
+        }
         if model.liveLacksVideo {
             JarvisNote(title: LiveVoiceCopy.noVideo)
                 .accessibilityIdentifier("voice.plus.source")

@@ -120,6 +120,7 @@ struct JarvisFactoryArea: View {
     @State private var boardEventFailures = 0
     @State private var boardRetrySeconds = 1
     @State private var refreshVersion = 0
+    @State private var changedContexts = Set<String>()
     @State private var searchText = ""
     @State private var searching = false
     @State private var selectedAgent = ""
@@ -566,15 +567,19 @@ struct JarvisFactoryArea: View {
         let projectID = selectedProjectID
         let loadsReleases = isReleases
         let context = contentContext
+        let version = refreshVersion
+        let check = force || contentErrors.contains(context) || changedContexts.contains(context)
+            || (!loadsReleases && lastAvailableOverviews.contains(projectID))
         contentLoading = true
         contentErrors.remove(context)
+        var overviewUpdates: AsyncStream<JarvisRepositoryUpdate<FactoryOverview>>?
         defer { if contentRequest == request { contentLoading = false } }
         do {
             if loadsReleases {
                 let repository: JarvisRepository<FactoryReleaseView> = await JarvisAppCache.repository(.factory, scope: "releases:\(projectID)") { _ in
                     .modified(try await client.releases(projectId: projectID), validator: nil)
                 }
-                for await update in repository.updates(force: force || refreshVersion > 0) {
+                for await update in repository.updates(force: check) {
                     guard !Task.isCancelled, contentRequest == request, contentContext == context else { return }
                     switch update {
                     case .cached(let result, _): releaseViews[projectID] = result
@@ -589,8 +594,13 @@ struct JarvisFactoryArea: View {
                 let repository = await JarvisAppCache.repository(.factory, scope: projectID) {
                     try await client.fetchBoard(projectId: projectID, validator: $0)
                 }
-                for await update in repository.updates(force: force || refreshVersion > 0) {
-                    guard !Task.isCancelled, contentRequest == request, contentContext == context else { return }
+                // Both streams start on creation. Publish the board first so the Floor can classify delivery labels.
+                let boardUpdates = repository.updates(force: check)
+                let overview = await overviewRepository(client: client, projectID: projectID)
+                guard !Task.isCancelled, contentRequest == request, contentContext == context, version == refreshVersion else { return }
+                overviewUpdates = overview.updates(force: check)
+                for await update in boardUpdates {
+                    guard !Task.isCancelled, contentRequest == request, contentContext == context, version == refreshVersion else { return }
                     switch update {
                     case .cached(let value, _), .fresh(let value): boards[projectID] = value
                     case .failed(let error, _): throw error
@@ -601,26 +611,26 @@ struct JarvisFactoryArea: View {
             guard !Task.isCancelled, contentRequest == request, contentContext == context else { return }
             connection = previewState == .offline
                 ? .offline : previewState == .reconnecting ? .reconnecting : .connected
-            if !loadsReleases {
-                await loadOverview(
-                    client: client, projectID: projectID, force: force || refreshVersion > 0,
-                    request: request, context: context
-                )
+            if let overviewUpdates {
+                await loadOverview(overviewUpdates, projectID: projectID, request: request, context: context, version: version)
+            }
+            if !Task.isCancelled, contentRequest == request, version == refreshVersion {
+                changedContexts.remove(context)
             }
         } catch {
             guard !Task.isCancelled, contentRequest == request, contentContext == context else { return }
             contentErrors.insert(context)
             if JarvisFactoryConnectionPolicy.isNetworkFailure(error) { connection = .offline }
-            if !loadsReleases { await keepLastOverview(client: client, projectID: projectID) }
+            if !loadsReleases {
+                // A failed board cannot confirm delivery labels. Keep the last available overview marked as such.
+                if overviews[projectID] == nil {
+                    let copy = await overviewRepository(client: client, projectID: projectID).cachedValue()
+                    guard !Task.isCancelled, contentRequest == request, contentContext == context, version == refreshVersion else { return }
+                    overviews[projectID] = copy
+                }
+                lastAvailableOverviews.insert(projectID)
+            }
         }
-    }
-
-    /// The board could not be read, so the overview was not rechecked either: keep the last copy and say it is one.
-    private func keepLastOverview(client: JarvisFactoryClient, projectID: String) async {
-        if overviews[projectID] == nil {
-            overviews[projectID] = await overviewRepository(client: client, projectID: projectID).cachedValue()
-        }
-        lastAvailableOverviews.insert(projectID)
     }
 
     private func overviewRepository(
@@ -631,14 +641,13 @@ struct JarvisFactoryArea: View {
         }
     }
 
-    /// The delivery overview rides on the board: it loads after the board and a failure leaves the page as it is, with
-    /// the last overview if there is one, so a slow or missing overview never hides the board.
+    /// Consume the selected project's updates only after the board succeeds. A slow overview never hides the board.
     private func loadOverview(
-        client: JarvisFactoryClient, projectID: String, force: Bool, request: UUID, context: String
+        _ updates: AsyncStream<JarvisRepositoryUpdate<FactoryOverview>>,
+        projectID: String, request: UUID, context: String, version: Int
     ) async {
-        let repository = await overviewRepository(client: client, projectID: projectID)
-        for await update in repository.updates(force: force) {
-            guard !Task.isCancelled, contentRequest == request, contentContext == context else { return }
+        for await update in updates {
+            guard !Task.isCancelled, contentRequest == request, contentContext == context, version == refreshVersion else { return }
             switch update {
             case .cached(let value, let isStale):
                 overviews[projectID] = value
@@ -661,23 +670,34 @@ struct JarvisFactoryArea: View {
         refreshing = false
     }
 
+    private func markProjectChanged(_ id: String) {
+        changedContexts.insert("\(id)|board")
+        changedContexts.insert("\(id)|releases")
+    }
+
     private func watchBoardUpdates() async {
         guard liveUpdatesEnabled, let client else { return }
+        var reconnecting = false
         while !Task.isCancelled {
             do {
+                let recovering = reconnecting
                 try await client.listenForBoardUpdates(onConnected: {
                     await MainActor.run {
                         guard !Task.isCancelled else { return }
+                        if recovering {
+                            for project in projects { markProjectChanged(project.id) }
+                            refreshVersion += 1
+                        }
                         boardEventFailures = 0
                         boardRetrySeconds = 1
                         streamConnected = true
                         connection = .connected
                     }
                 }) { update in
-                    guard update.projectId == selectedProjectID else { return }
                     await MainActor.run {
-                        guard !Task.isCancelled, update.projectId == selectedProjectID else { return }
-                        refreshVersion += 1
+                        guard !Task.isCancelled else { return }
+                        markProjectChanged(update.projectId)
+                        if update.projectId == selectedProjectID { refreshVersion += 1 }
                     }
                 }
             } catch {
@@ -689,6 +709,7 @@ struct JarvisFactoryArea: View {
                 connection = failedOffline ? .offline : .reconnecting
             }
             streamConnected = false
+            reconnecting = true
             do {
                 try await Task.sleep(for: .seconds(boardRetrySeconds))
             } catch {

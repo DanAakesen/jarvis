@@ -42,7 +42,7 @@ public struct JarvisHealthBodyReadings: Equatable, Sendable {
                 for key in day.excludedReadings ?? [] { rejected[key, default: []].insert(day.date) }
             }
         }
-        guard let start = JarvisHealthDays.adding(-364, to: today),
+        guard let start = JarvisHealthDays.adding(-365, to: today),
               let year = JarvisHealthPeriod(startDate: start, endDate: today) else {
             series = [:]
             return

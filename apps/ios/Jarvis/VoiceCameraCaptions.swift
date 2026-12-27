@@ -41,7 +41,7 @@ struct VoiceCameraCaptions: View {
                 VoiceCameraCaptionScroll(followKey: current.id) {
                     VoiceCameraCaptionLines(
                         entry: current,
-                        lines: lines(of: current.text),
+                        lines: lines(of: "\(VoiceCaptionSpeech.speaker(current))  \(current.text)"),
                         cascade: cascade,
                         color: color,
                         hasShadow: !isLight
@@ -65,7 +65,7 @@ struct VoiceCameraCaptions: View {
     private var history: some View {
         VStack(spacing: VoiceDesign.captionLineSpacing) {
             ForEach(entries) { entry in
-                Text(entry.text)
+                Text("\(VoiceCaptionSpeech.speaker(entry))  \(entry.text)")
                     .font(JarvisFont.font(size: VoiceDesign.captionCurrentSize, weight: .medium))
                     .foregroundStyle(color)
                     .opacity(entry.id == entries.last?.id ? 1 : VoiceDesign.cameraCaptionPreviousOpacity)

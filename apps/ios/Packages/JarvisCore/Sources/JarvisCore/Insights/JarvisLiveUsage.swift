@@ -4,9 +4,10 @@ import Foundation
 /// `LiveUsage`). It is kept apart from `entries`, so a report without the key, an older server's, decodes and
 /// validates exactly as before.
 ///
-/// Three things are never one number here: the provider's reported duration (`providerSeconds`, not billed time),
-/// the cost (always unverified with no amount; the Azure bill is the only evidence of an actual charge) and whether
-/// the provider confirmed it closed each call (`closure`). A figure the server does not know is `nil`, never zero.
+/// Four things are never one number here: the provider's reported duration (`providerSeconds`, not billed time),
+/// the server's list-price estimate (`estimate`, never a charge), the actual charge (`cost` is unverified with no
+/// amount; `azure` and the Azure tab are the only evidence) and whether the provider confirmed it closed each call
+/// (`closure`). A figure the server does not know is `nil`, never zero.
 public struct JarvisLiveUsage: Codable, Equatable, Sendable {
     /// Per call: whether the provider's own receipt said it stopped. The host's "ended" never confirms.
     public enum Closure: String, Codable, Equatable, Sendable {
@@ -29,6 +30,52 @@ public struct JarvisLiveUsage: Codable, Equatable, Sendable {
         /// True when `providerSeconds` is the provider's final figure; false is a mid-call snapshot or none.
         public let providerSecondsFinal: Bool
         public let closure: Closure
+        /// Nil when this call could not be priced, or from a server that does not estimate.
+        public let estimate: CallEstimate?
+    }
+
+    /// One call's list-price estimate: `usd`/`dkk` count the time as active, `lowUsd`/`lowDkk` as standby.
+    public struct CallEstimate: Codable, Equatable, Sendable {
+        public let usd: Double
+        public let dkk: Double
+        public let lowUsd: Double
+        public let lowDkk: Double
+        /// The provider's seconds, raised to the session minimum.
+        public let billedSeconds: Double
+    }
+
+    /// The same estimate over every call in the period that could be priced, with the rate it used.
+    public struct Estimate: Codable, Equatable, Sendable {
+        public struct Rate: Codable, Equatable, Sendable {
+            public let activeUsdPerHour: Double
+            public let standbyUsdPerHour: Double
+            public let dkkPerUsd: Double
+            public let minimumSeconds: Double
+        }
+
+        public let usd: Double
+        public let dkk: Double
+        public let lowUsd: Double
+        public let lowDkk: Double
+        public let pricedCalls: Int
+        /// Calls left out: no provider seconds, or before the first known price.
+        public let unpricedCalls: Int
+        /// Priced calls with a mid-call reading only, so their amount may still grow.
+        public let notFinalCalls: Int
+        public let rate: Rate
+    }
+
+    /// The Live lines of the last stored Azure cost reading for the period, in Azure's currency. Never per call.
+    public struct AzureBill: Codable, Equatable, Sendable {
+        public let scope: String?
+        public let partial: Bool?
+        public let delayed: Bool?
+        public let billedThrough: String?
+        public let currency: String?
+        public let stale: Bool
+        /// Nil when the reading has no Live line; never zero for an absent one.
+        public let total: Double?
+        public let standby: Double?
     }
 
     public struct Cost: Codable, Equatable, Sendable {
@@ -65,6 +112,10 @@ public struct JarvisLiveUsage: Codable, Equatable, Sendable {
     public let mayStillBeCharging: Bool
     /// Newest first. The totals above count every call; this lists only the newest ones.
     public let recent: [Call]
+    /// Nil when no call could be priced, or from a server that does not estimate.
+    public let estimate: Estimate?
+    /// Nil when the report carries no Azure reading for the period.
+    public let azure: AzureBill?
 
     /// Mirrors the report validator: negative or non-finite numbers, counts that do not add up and bad dates are
     /// rejected. An unknown `closure` or cost `status` already failed to decode.
@@ -76,14 +127,26 @@ public struct JarvisLiveUsage: Codable, Equatable, Sendable {
             && Self.validAmount(cost.usd) && Self.validAmount(cost.dkk)
             && recent.count <= min(calls, Self.recentLimit)
             && recent.allSatisfy(\.isValid)
+            && (estimate.map(\.isValid) ?? true)
+            // Azure lines are signed: a credit is negative.
+            && [azure?.total, azure?.standby].allSatisfy { $0?.isFinite ?? true }
     }
 
     static func validSeconds(_ value: Double?) -> Bool {
         value.map { $0.isFinite && $0 >= 0 && $0 <= maximumSeconds } ?? true
     }
 
-    private static func validAmount(_ value: Double?) -> Bool {
+    static func validAmount(_ value: Double?) -> Bool {
         value.map { $0.isFinite && $0 >= 0 } ?? true
+    }
+}
+
+extension JarvisLiveUsage.Estimate {
+    var isValid: Bool {
+        [usd, dkk, lowUsd, lowDkk, rate.activeUsdPerHour, rate.standbyUsdPerHour, rate.dkkPerUsd]
+            .allSatisfy { JarvisLiveUsage.validAmount($0) }
+            && JarvisLiveUsage.validSeconds(rate.minimumSeconds)
+            && pricedCalls >= 0 && unpricedCalls >= 0 && notFinalCalls >= 0
     }
 }
 
@@ -94,6 +157,10 @@ extension JarvisLiveUsage.Call {
             && JarvisInsightsDates.parse(startedAt) != nil
             && (endedAt.map { JarvisInsightsDates.parse($0) != nil } ?? true)
             && JarvisLiveUsage.validSeconds(elapsedSeconds) && JarvisLiveUsage.validSeconds(providerSeconds)
+            && (estimate.map { value in
+                [value.usd, value.dkk, value.lowUsd, value.lowDkk].allSatisfy { JarvisLiveUsage.validAmount($0) }
+                    && JarvisLiveUsage.validSeconds(value.billedSeconds)
+            } ?? true)
     }
 }
 
@@ -165,11 +232,12 @@ public enum JarvisLiveUsageFlag: Codable, Equatable, Sendable {
 
 /// What the Live panel shows, decided apart from the drawing so it can be checked offline.
 ///
-/// Provider duration, measured time, cost and closure are four separate statements. Duration is the provider's own
-/// figure, called "reported", never "billed", and it is a lower bound while some calls reported none. Cost shows an
-/// amount only when the server sent a non-null one for a verified or estimated rate, which it does not do today, so
-/// the panel says "Unverified" and points to the Azure bill. A missing closure receipt is a possibility ("may still
-/// be charging"), never a charge and never "stopped".
+/// Provider duration, measured time, estimated cost, actual charge and closure are separate statements. Duration is
+/// the provider's own figure, called "reported", never "billed", and it is a lower bound while some calls reported
+/// none. The estimate is the server's list-price figure, always marked "est." or "so far" and never a charge. The
+/// actual charge is the Azure bill's Live line for the period when the report carries it, or a server-verified
+/// amount (which it does not send today); otherwise "Not known", never zero. A missing closure receipt is a
+/// possibility ("may still be charging"), never a charge and never "stopped".
 public struct JarvisLiveUsageModel: Equatable, Sendable {
     public enum ProviderFigure: Equatable, Sendable {
         /// No call reported a figure: unknown, not zero.
@@ -218,6 +286,14 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
         public let providerSeconds: Double?
         public let providerSecondsFinal: Bool
         public let elapsedSeconds: Double?
+        public let estimate: JarvisLiveUsage.CallEstimate?
+
+        /// The note with this call's estimate first, so it is not the part a narrow row cuts off.
+        public func estimatedNote(money: (Double, String?) -> String) -> String {
+            guard let estimate else { return note }
+            let kind = providerSecondsFinal ? "est." : "so far"
+            return "\(money(estimate.dkk, "DKK")) · \(money(estimate.usd, "USD")) \(kind) · \(note)"
+        }
 
         /// `startedAt`, or nil for a 1970 value: some calls were dated by the server's uptime clock, so their date
         /// was never recorded. Their durations are unaffected.
@@ -247,9 +323,11 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
     public static let elapsedLabel = "Measured by Jarvis"
     public static let elapsedNote = "For comparison only. Never added to the provider's figure."
     public static let allFinalNote = "Final for every call."
-    public static let costLabel = "Cost"
-    public static let unverifiedCost = "Unverified"
-    public static let unverifiedCostNote = "Seconds are not a charge, so no amount is shown. The Azure bill is the only evidence of an actual charge: see the Azure tab."
+    public static let estimateLabel = "Estimated cost"
+    public static let noEstimateNote = "The server sent no estimate for these calls. That is not zero."
+    public static let costLabel = "Actual charge"
+    public static let unverifiedCost = "Not known"
+    public static let unverifiedCostNote = "Seconds are not a charge. The Azure bill is the only evidence of an actual charge: see the Azure tab."
     public static let amountCostNote = "The Azure bill is the only evidence of an actual charge: see the Azure tab."
     public static let azureLagNote = "Azure posts charges after the call, so a recent call may not show there yet, and a charge is never tied to a single Live call."
     public static let endedHereNote = "Ending a call on this iPhone does not confirm it closed. Only the provider's own receipt does."
@@ -288,6 +366,8 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
     public let unconfirmedCalls: Int
     public let mayStillBeCharging: Bool
     public let rows: [Row]
+    public let estimate: JarvisLiveUsage.Estimate?
+    public let azure: JarvisLiveUsage.AzureBill?
 
     public init(_ live: JarvisLiveUsage) {
         model = live.model
@@ -299,10 +379,13 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
                 startedAt: call.startedAt,
                 providerSeconds: call.providerSeconds,
                 providerSecondsFinal: call.providerSeconds != nil && call.providerSecondsFinal,
-                elapsedSeconds: call.elapsedSeconds
+                elapsedSeconds: call.elapsedSeconds,
+                estimate: call.estimate
             )
         }
         rows = listed
+        estimate = live.estimate
+        azure = live.azure
         if let seconds = live.providerSeconds {
             let notFinalCalls = listed.filter { !$0.providerSecondsFinal }.count
             if live.unreportedCalls > 0 {
@@ -371,6 +454,57 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
         if let dkk = cost.dkk { return .amount(value: dkk, currencyCode: "DKK", isEstimate: isEstimate) }
         if let usd = cost.usd { return .amount(value: usd, currencyCode: "USD", isEstimate: isEstimate) }
         return .unverified
+    }
+
+    public func estimateValue(money: (Double, String?) -> String) -> String {
+        if let estimate { return "\(money(estimate.dkk, "DKK")) est." }
+        if case .amount(let value, let currency, true) = cost { return "\(money(value, currency)) est." }
+        return Self.noFigure
+    }
+
+    /// The same estimate in USD, its all-standby floor, and what it leaves out or may still add.
+    public func estimateNote(money: (Double, String?) -> String) -> String {
+        guard let estimate else {
+            if case .amount(_, _, true) = cost { return "Jarvis estimate" }
+            return Self.noEstimateNote
+        }
+        var parts = [money(estimate.usd, "USD"), "\(money(estimate.lowDkk, "DKK")) if all standby"]
+        if estimate.notFinalCalls > 0 { parts.append("so far") }
+        if estimate.unpricedCalls > 0 { parts.append("\(estimate.pricedCalls) of \(calls) calls priced") }
+        return parts.joined(separator: " · ")
+    }
+
+    public var estimateBasis: String? {
+        guard let rate = estimate?.rate else { return nil }
+        let active = String(format: "%.2f", rate.activeUsdPerHour), standby = String(format: "%.2f", rate.standbyUsdPerHour)
+        return "Azure list price, not a charge: USD \(active) per active hour (\(standby) standby), "
+            + "\(Int(rate.minimumSeconds)) s minimum per session, DKK at \(rate.dkkPerUsd) per USD, all time as active. "
+            + "Excludes video surcharge and delegated model or tool cost."
+    }
+
+    public func actualValue(money: (Double, String?) -> String) -> String {
+        if let azure {
+            guard let total = azure.total, let currency = azure.currency, !currency.isEmpty else { return Self.unverifiedCost }
+            return money(total, currency)
+        }
+        if case .amount(let value, let currency, false) = cost { return money(value, currency) }
+        return Self.unverifiedCost
+    }
+
+    public func actualNote(money: (Double, String?) -> String) -> String {
+        guard let azure else {
+            if case .amount(_, _, false) = cost { return Self.amountCostNote }
+            return Self.unverifiedCostNote
+        }
+        let through = azure.billedThrough.map { " to \($0)" } ?? ""
+        let bill = "\(azure.scope ?? "Resource group") Azure bill\(through)"
+        var note = azure.total == nil ? "No Live line on the \(bill)" : bill
+        if azure.delayed == true { note += " · posting delayed" }
+        else if azure.partial == true { note += " · partial" }
+        if azure.total != nil, let standby = azure.standby, standby != 0, let currency = azure.currency, !currency.isEmpty {
+            note += ", of which standby \(money(standby, currency))"
+        }
+        return azure.stale ? "\(note) · old reading" : note
     }
 
     public var closureValue: String {
