@@ -3661,17 +3661,18 @@ final class JarvisOwnerControlsTests: XCTestCase {
             ("GET", "/api/health/sleep-target", 200, sleepJSON("null")),
         ])
         let client = JarvisHealthClient(client: try makeClient(transport))
-        func read(_ cache: JarvisCache) async -> JarvisSharedSleepGoal {
+        func read(_ cache: JarvisCache) async throws -> JarvisSharedSleepGoal {
             let repository = JarvisRepository<JarvisSleepTarget>(cache: cache, kind: .settings, scope: "sleepTarget") {
                 try await client.fetchSleepTarget(validator: $0)
             }
-            return JarvisSharedSleepGoal(await repository.resolve(force: true))
+            let goal = await JarvisSharedSleepGoal.read(repository)
+            return try XCTUnwrap(goal)
         }
         let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
         await cache.bind(account: "fixture-owner")
         var goals: [Double?] = []
         for _ in 0..<5 {
-            let goal = await read(cache)
+            let goal = try await read(cache)
             XCTAssertFalse(goal.isUnavailable)
             goals.append(goal.hours)
         }
@@ -3680,9 +3681,78 @@ final class JarvisOwnerControlsTests: XCTestCase {
 
         let empty = JarvisCache(storage: JarvisInMemoryCacheStorage())
         await empty.bind(account: "fixture-owner")
-        let failed = await read(empty)
+        let failed = try await read(empty)
         XCTAssertNil(failed.hours)
         XCTAssertTrue(failed.isUnavailable, "never read is unavailable, not unset and not zero")
+    }
+
+    func testSleepGoalReadWithoutAnAnswerClaimsNothing() async {
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "fixture-owner")
+        let (started, start) = AsyncStream<Void>.makeStream()
+        let hanging = sleepRepository(cache) {
+            start.yield()
+            try await Task.sleep(for: .seconds(60))
+            return 8
+        }
+        let beforeAnyRead = await JarvisSharedSleepGoal.read(hanging, cacheOnly: true)
+        XCTAssertNil(beforeAnyRead, "an empty cache is not 'no goal set'")
+
+        let leaving = Task { await JarvisSharedSleepGoal.read(hanging) }
+        for await _ in started { break }
+        leaving.cancel()
+        let cancelled = await leaving.value
+        XCTAssertNil(cancelled, "leaving the page mid-read is not 'no goal set'")
+
+        let goal = JarvisSharedSleepGoal(hours: 7.5)
+        let failure = JarvisSharedSleepGoal(hours: nil, isUnavailable: true)
+        let unset = JarvisSharedSleepGoal(hours: nil)
+        let zero = JarvisSharedSleepGoal(hours: 0)
+        XCTAssertEqual(JarvisSharedSleepGoal.updated(goal, with: nil), goal)
+        XCTAssertEqual(JarvisSharedSleepGoal.updated(goal, with: failure), goal)
+        XCTAssertEqual(JarvisSharedSleepGoal.updated(nil, with: failure), failure)
+        XCTAssertEqual(JarvisSharedSleepGoal.updated(goal, with: unset), unset, "a later null clears the goal")
+        XCTAssertEqual(JarvisSharedSleepGoal.updated(unset, with: zero), zero)
+    }
+
+    func testSleepGoalReadsOvertakenByASaveShowAndKeepTheSavedGoal() async {
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "fixture-owner")
+        let (started, start) = AsyncStream<Void>.makeStream()
+        let (released, release) = AsyncStream<Void>.makeStream()
+        let server = SleepServer()
+        let reader = sleepRepository(cache) {
+            let answer = await server.hours
+            if answer == 7 {
+                start.yield()
+                for await _ in released { break }
+            }
+            return answer
+        }
+        let pending = Task { await JarvisSharedSleepGoal.read(reader) }
+        for await _ in started { break }
+
+        await server.save(8)
+        await JarvisSharedSleepGoal.keepSaved(sleepRepository(cache) { 8 })
+        release.yield()
+
+        let shown = await pending.value
+        XCTAssertEqual(shown, JarvisSharedSleepGoal(hours: 8), "the overtaken read is asked again")
+        let cached = await reader.cachedValue()
+        XCTAssertEqual(cached?.targets.sleepHours, 8, "the old answer does not overwrite the saved goal")
+    }
+
+    private actor SleepServer {
+        var hours = 7.0
+        func save(_ value: Double) { hours = value }
+    }
+
+    private func sleepRepository(
+        _ cache: JarvisCache, _ hours: @escaping @Sendable () async throws -> Double
+    ) -> JarvisRepository<JarvisSleepTarget> {
+        JarvisRepository(cache: cache, kind: .settings, scope: "sleepTarget") { _ in
+            .modified(JarvisSleepTarget(targets: .init(sleepHours: try await hours())), validator: nil)
+        }
     }
 
     func testReopeningHealthWithinFiveMinutesReadsSharedGoalsAgain() async throws {

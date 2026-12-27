@@ -924,7 +924,7 @@ struct JarvisHealthArea: View {
     @MainActor
     private func loadSleepGoal(client: JarvisHealthClient, mode: JarvisHealthLoadMode) async {
         let value = await JarvisAppCache.sleepTarget(client: client, cacheOnly: mode.cacheOnly)
-        if !Task.isCancelled { sharedSleep = value }
+        if !Task.isCancelled { sharedSleep = JarvisSharedSleepGoal.updated(sharedSleep, with: value) }
     }
 
     @MainActor
