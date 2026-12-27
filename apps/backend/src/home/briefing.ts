@@ -14,7 +14,7 @@ import { retainsObservedText, type PiSituationService, type PiSituationView } fr
 import { copiesSubject, normalizeEvidence } from '../proactive/evidence-policy.js';
 import { findingAllowed, hasTravelEvidence, proactiveEvidenceSourcesAllowed, suggestionScopeWord } from '../proactive/policy.js';
 import { dayKey, localTimeLabel, nextCopenhagenDayStart } from '../proactive/time.js';
-import { findingCategories, type ProactiveSettings, type SourceId } from '../proactive/types.js';
+import { findingCategories, type FindingCategory, type ProactiveSettings, type SourceId } from '../proactive/types.js';
 
 const draft = z.strictObject({
   headline: z.string().max(120), body: z.string().max(400),
@@ -32,7 +32,9 @@ type Entry = Pick<Draft, 'refIds' | 'scope' | 'category'> & {
 };
 /** A removal or "wrong" vote, kept after its card has gone so a later assessment still learns from it. */
 type CardResponse = Pick<Draft, 'scope' | 'category'> & {
-  id: string; ref: string; headline: string; vote: 'down' | 'dismissed'; sources: SourceId[];
+  id: string; ref: string; headline: string; vote: 'down' | 'dismissed';
+  // What settings must still allow before the headline is repeated. Flags only, never the evidence text.
+  sources: SourceId[]; needs: FindingCategory[]; touches: ('work' | 'personal')[];
 };
 const responseHistory = 12;
 type Document = {
@@ -213,10 +215,29 @@ function priorOf(state: Document, entries: readonly Entry[], settings: Proactive
   const opposite = oppositeScope(settings);
   return {
     past: (state.responses ?? []).filter(r => !shown.has(r.id) && proactiveEvidenceSourcesAllowed(settings, r.sources) &&
-      findingAllowed(settings, r.category, r.scope) && !(opposite && suggestionScopeWord(r.headline, opposite)))
+      findingAllowed(settings, r.category, r.scope, r.needs) && !(opposite && r.touches.includes(opposite)))
       .map(r => [r.ref, r.headline, r.vote] as const),
     current: entries.map(({ item, refIds }) => [refIds[0], item.headline, item.feedback] as const),
   };
+}
+
+// The settings a shown card depends on, as `stampsFor` and `refUsable` apply them, so a response can be rechecked later.
+function dependsOn(view: PiSituationView, health: ReadonlyMap<string, HomeHealthFact>, { item, category, refIds }: Entry) {
+  const state = view.state!;
+  const refs = state.refs.filter(r => refIds.includes(r.id) && !health.has(r.id));
+  const sources = [...refIds.flatMap(id => health.get(id) ?? []), ...refs].map(r => r.source);
+  const copy = [item.headline, item.body, ...item.highlights].join(' ');
+  const text = [copy, ...refs.flatMap(r => [r.label, r.identity, ...state.facts.filter(f => f.refIds.includes(r.id)).map(f => f.text)])]
+    .join(' ');
+  const needs: FindingCategory[] = [];
+  if (sources.includes('travel') || hasTravelEvidence(copy, [])) needs.push('travel');
+  if (sources.includes('weather') || category === 'weather') needs.push('weather');
+  // Evidence without recorded provenance is unusable under either scope restriction, as in `refUsable`.
+  const touches = (['work', 'personal'] as const).filter(scope => suggestionScopeWord(text, scope) || (view.evidence && refs.some(r => {
+    const known = view.evidence!.get(r.id)?.scope;
+    return !known || known === scope || known === 'mixed';
+  })));
+  return { sources, needs, touches };
 }
 
 // The text-independent checks a ref must pass before an item may cite it or the generator may offer it.
@@ -380,9 +401,7 @@ export function createHomeBriefing(options: Options) {
         next.responses = input.action === 'up' ? others : [...others, {
           id, ref: target.refIds[0]!, headline: target.item.headline,
           vote: input.action === 'dismiss' ? 'dismissed' as const : 'down' as const,
-          sources: target.refIds.flatMap(ref =>
-            snap.health.get(ref)?.source ?? snap.view.state?.refs.find(r => r.id === ref)?.source ?? []),
-          scope: target.scope, category: target.category,
+          ...dependsOn(snap.view, snap.health, target), scope: target.scope, category: target.category,
         }].slice(-responseHistory);
       }
       if (input.action === 'dismiss') {

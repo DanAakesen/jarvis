@@ -142,6 +142,22 @@ async function setup(replies: Reply[] = [], options: {
   return { gateway, registry, proactive, situation, store, ran, sent, modelFetch, chatFetch, usage, runtime, wake, brainLog, logs };
 }
 
+/** Advances fake time only for a logged rate-limit wait, so the runner's own read timeouts never fire early. */
+async function passRateWaits<T>(logs: Array<[string, Record<string, unknown>]>, work: () => Promise<T>): Promise<T> {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    let done = false;
+    let waited = 0;
+    const result = work().finally(() => { done = true; });
+    while (!done) {
+      await new Promise(resolve => setImmediate(resolve));
+      const waits = logs.filter(([event]) => event === 'pi.stream_retry');
+      if (waits.length > waited) await vi.advanceTimersByTimeAsync(waits[waited++]![1].delayMs as number);
+    }
+    return await result;
+  } finally { vi.useRealTimers(); }
+}
+
 /** Runs a wake that waits on the provider without real delays. */
 async function withoutRealWaits<T>(work: () => Promise<T>): Promise<T> {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
@@ -597,39 +613,6 @@ describe('the direct background route', () => {
     expect(result.usage.outputTokens).toBe(100);
   });
 
-  it('keeps the Home cards a direct wake staged before the provider refused its next request', async () => {
-    const now = () => new Date('2026-11-16T10:00:00Z');
-    let refId = '';
-    const card = (headline: string, extra: object = {}) => ({
-      headline, body: 'Your walk is today.', highlights: ['walk'], expiresAt: '2026-11-16T18:00:00Z',
-      category: 'suggestion', scope: 'personal', refIds: [refId], ...extra,
-    });
-    const t = await setup([
-      () => answered([call('find_tools', { query: 'stage_home_briefing' })]),
-      () => answered([call('call_tool', { name: 'stage_home_briefing', arguments: { items: [
-        card('Time for the walk'), card('A second walk', { refIds: ['calendar:invented'] }),
-      ] } })]),
-      () => new Response(null, { status: 429 }),
-    ], { now, brainTools: true });
-    await t.situation.observe('calendar', { source: 'calendar', state: 'ok', reason: null, observedAt: now().toISOString(),
-      facts: [{ ref: 'event:walk', kind: 'event', text: 'Walk at 14', label: 'Walk', observedAt: now().toISOString() }] },
-    new AbortController().signal);
-    refId = (await t.situation.read(new AbortController().signal)).state!.refs[0]!.id;
-    let row: { revision: string; state: Parameters<BriefingStore['save']>[1] } | null = null;
-    const briefing = createHomeBriefing({
-      store: { read: async () => row, save: async (_expected, state) => { row = { revision: randomUUID(), state }; return true; } },
-      situation: t.situation, settings: () => t.proactive.settings.read(), instruction: async () => '',
-      budget: async () => 'ok', now,
-    });
-    const result = await t.wake({ briefing, activationType: 'scheduled' });
-    expect(result).toMatchObject({ ok: false, outcome: 'failed' });
-    expect(t.sent).toHaveLength(3);
-    expect(JSON.stringify(t.sent[0]!.body.input)).toContain('stage_home_briefing');
-    expect(outputs(t.sent[2]!.body)[1]).toContain('"outcome":"ok"');
-    expect((await briefing.read(new AbortController().signal)).items.map(item => item.headline)).toEqual(['Time for the walk']);
-    expect(t.brainLog()).toMatchObject({ outcome: 'failed', actionCount: 0, pushCount: 0 });
-  });
-
   it('stops a model that keeps calling tools, and stops at the allowance between requests', async () => {
     const looping = await setup([], { fallback: () => answered([call('find_tools', { query: 'probe' })]) });
     const limited = await looping.wake();
@@ -646,6 +629,133 @@ describe('the direct background route', () => {
       { inputTokens: Math.max(18_000, Buffer.byteLength(JSON.stringify(capped.sent[0]!.body)) + 256), outputTokens: 16_000 });
     expect(authorize).toHaveBeenNthCalledWith(2, expect.objectContaining({ inputTokens: 1000, outputTokens: 100 }),
       expect.objectContaining({ outputTokens: 16_000 }));
+  });
+});
+
+/** A Home service over the wake's own situation, keeping the headlines of every saved feed. */
+function homeFor(t: Awaited<ReturnType<typeof setup>>, now: () => Date) {
+  let row: Awaited<ReturnType<BriefingStore['read']>> = null;
+  const saves: string[][] = [];
+  const briefing = createHomeBriefing({
+    store: {
+      read: async () => structuredClone(row),
+      async save(expected, state) {
+        if ((row?.revision ?? null) !== expected) return false;
+        row = { revision: randomUUID(), state: structuredClone(state) };
+        saves.push(state.entries.map(entry => entry.item.headline));
+        return true;
+      },
+    },
+    situation: t.situation, settings: () => t.proactive.settings.read(), instruction: async () => '',
+    budget: async () => 'ok', now,
+  });
+  const signal = new AbortController().signal;
+  /** Reports the source's current facts, keyed by label, and returns their reference ids. */
+  const observe = async (source: 'calendar' | 'todos', facts: Record<string, string>) => {
+    const observedAt = now().toISOString();
+    await t.situation.observe(source, { source, state: 'ok', reason: null, observedAt,
+      facts: Object.entries(facts).map(([label, text]) => ({
+        ref: `${source}:${label}`, kind: source === 'calendar' ? 'event' as const : 'todo' as const, text, label, observedAt,
+      })) }, signal);
+    const { refs } = (await t.situation.read(signal)).state!;
+    return Object.keys(facts).map(label => refs.find(ref => ref.source === source && ref.label === label)!.id);
+  };
+  const feed = async () => (await briefing.read(signal)).items.map(item => item.headline);
+  return { briefing, saves, observe, feed };
+}
+const homeCard = (refId: string, headline: string, word: string) => ({
+  headline, body: `Your ${word} is on today.`, highlights: [word], expiresAt: '2026-11-16T20:00:00Z',
+  category: 'suggestion', scope: 'personal', refIds: [refId],
+});
+const findStage = () => answered([call('find_tools', { query: 'probe create_issue stage_home_briefing' })]);
+const stageHome = (items: unknown[]) => answered([call('call_tool', { name: 'stage_home_briefing', arguments: { items } })]);
+
+describe('Home cards from a direct wake', () => {
+  const clock = () => new Date('2026-11-16T10:00:00Z');
+
+  it.each([
+    { failure: 'a server error', published: true, reply: () => new Response(null, { status: 500 }) },
+    { failure: 'a dropped connection', published: true, reply: () => { throw new Error('connection lost'); } },
+    { failure: 'another model answering', published: false, reply: () => answered([say('Done.')], { model: 'gpt-5.6-luna' }) },
+    { failure: 'a cut-off answer', published: false, reply: () => answered([], {
+      status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' },
+    }) },
+    { failure: 'a rejected request', published: false, reply: () => new Response(null, { status: 400 }) },
+  ])('after $failure, publishes the staged card: $published', async ({ reply, published }) => {
+    const replies: Reply[] = [];
+    const t = await setup(replies, { now: clock, brainTools: true });
+    const home = homeFor(t, clock);
+    const [walk] = await home.observe('calendar', { Walk: 'Walk at 14' });
+    replies.push(findStage, () => stageHome([homeCard(walk!, 'Time for the walk', 'walk')]), reply);
+    const result = await t.wake({ briefing: home.briefing, activationType: 'scheduled' });
+    expect(result).toMatchObject({ ok: false, outcome: 'failed' });
+    expect(t.sent).toHaveLength(3);
+    expect(outputs(t.sent[2]!.body)[1]).toContain('"outcome":"ok"');
+    expect(home.saves).toEqual(published ? [['Time for the walk']] : []);
+    expect(t.brainLog()).toMatchObject({ outcome: 'failed', actionCount: 0, pushCount: 0 });
+  });
+
+  it.each(['claim', 'cancel'] as const)('publishes nothing after losing its %s once cards are staged', async gate => {
+    const stop = new AbortController();
+    let lost = false;
+    const replies: Reply[] = [];
+    const t = await setup(replies, { now: clock, brainTools: true });
+    const home = homeFor(t, clock);
+    const [walk] = await home.observe('calendar', { Walk: 'Walk at 14' });
+    replies.push(findStage, () => stageHome([homeCard(walk!, 'Time for the walk', 'walk')]), () => {
+      lost = true;
+      if (gate === 'claim') return new Response(null, { status: 500 });
+      setTimeout(() => stop.abort(), 1_000);
+      return throttled(5_000);
+    });
+    const result = await withoutRealWaits(() => t.gateway.runBrain({
+      runId: randomUUID(), body: 'WAKE', route: 'direct', activationType: 'scheduled', briefing: home.briefing,
+      holdsLease: async () => gate !== 'claim' || !lost,
+    }, stop.signal));
+    expect(result.outcome).toBe(gate === 'cancel' ? 'cancelled' : 'failed');
+    expect(home.saves).toEqual([]);
+  });
+
+  it.each([true, false])('lets Dan’s responses change what the next wake judges worth showing (voted: %s)', async voted => {
+    let at = new Date('2026-11-16T10:00:00Z');
+    const now = () => at;
+    const signal = new AbortController().signal;
+    const replies: Reply[] = [];
+    const t = await setup(replies, { now, brainTools: true });
+    const home = homeFor(t, now);
+    const [walk, dinner] = await home.observe('calendar', { Walk: 'Walk at 14', Dinner: 'Dinner at 18', Lunch: 'Lunch at 12' });
+    replies.push(findStage, () => stageHome([
+      homeCard(walk!, 'Time for the walk', 'walk'), homeCard(dinner!, 'Dinner is on tonight', 'dinner'),
+    ]), () => answered([say('Done.')]));
+    await t.wake({ briefing: home.briefing, activationType: 'scheduled' });
+    if (voted) {
+      for (const [headline, action] of [['Time for the walk', 'dismiss'], ['Dinner is on tonight', 'down']] as const) {
+        const item = (await home.briefing.read(signal)).items.find(i => i.headline === headline)!;
+        await home.briefing.feedback(item.id, { expectedRevision: item.revision, action }, signal);
+      }
+    }
+    at = new Date('2026-11-16T10:16:00Z');
+    // The references keep their ids; only what the calendar says about them changed.
+    const [, , lunch] = await home.observe('calendar', { Walk: 'Walk moved to 15', Dinner: 'Dinner moved to 20', Lunch: 'Lunch at 12' });
+    expect(await home.feed()).toEqual([]);
+    await home.briefing.refresh(signal);
+    const proposals = [
+      homeCard(walk!, 'The walk moved to 15:00', 'walk'), homeCard(dinner!, 'Dinner is on tonight', 'dinner'),
+      homeCard(lunch!, 'Lunch is close', 'Your'),
+    ];
+    let prior: string[][] = [];
+    // Stands in for the model's judgement: it leaves out a finding `prior` says Dan rejected unless the finding changed.
+    const judge: Reply = body => {
+      const { text } = (body.input[0]!.content as Array<{ text: string }>)[0]!;
+      prior = (JSON.parse(text.slice(text.lastIndexOf('{"instruction":')).split('\n')[0]!) as { prior: string[][] }).prior;
+      return stageHome(proposals.filter(card => !prior.some(([ref, headline, vote]) =>
+        ref === card.refIds[0] && headline === card.headline && (vote === 'down' || vote === 'dismissed'))));
+    };
+    replies.push(findStage, judge, () => throttled(1_000), () => answered([say('Done.')]));
+    const result = await withoutRealWaits(() => t.wake({ briefing: home.briefing, activationType: 'scheduled' }));
+    expect(result.ok).toBe(true);
+    expect(prior).toEqual(voted ? [[walk, 'Time for the walk', 'dismissed'], [dinner, 'Dinner is on tonight', 'down']] : []);
+    expect(await home.feed()).toEqual(['The walk moved to 15:00', ...(voted ? [] : ['Dinner is on tonight']), 'Lunch is close']);
   });
 });
 
@@ -790,6 +900,8 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     catalogue?: ModelCatalogue;
     reflect?: NonNullable<BrainOptions['runReflection']>;
     reviewInbox?: NonNullable<BrainOptions['afterScheduledWake']>;
+    /** Gives the runner a Home service and the wake its staging tool. */
+    home?: boolean;
   } = {}) {
     const clock = { t: new Date('2026-11-16T10:00:00Z') };
     const now = () => clock.t;
@@ -803,12 +915,13 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     const serving = vi.fn(async () => ({ version: '7', instructions: 'PI rules', skills: definition.skills }));
     let composed: PiBrainComposition | undefined;
     const t = await setup(replies, {
-      now, actionReceipts: receipts,
+      now, actionReceipts: receipts, brainTools: !!options.home,
       compose: (fetcher, turns) => composed = composePiBrain({
         supported: ['legacy', 'direct'], settingsStore, modelCatalogue: { read: async () => options.catalogue ?? catalogue }, turns,
         projectEndpoint: project, getToken: async () => 'token', piSettings: { readServingInstructions: serving }, fetcher,
       }),
     });
+    const home = options.home ? homeFor(t, now) : undefined;
     const background = composed!.background!;
     if (!options.unsetModel) await background.update(
       { model: 'gpt-6.1-terra', reasoningEffort: 'low', expectedVersion: (await background.read()).version },
@@ -838,6 +951,7 @@ describe('the whole dormant path, from a queued change to Dan', () => {
         queue, gateway, proactive: t.proactive, piStore: t.store, comms, actionReceipts: receipts, owner, now,
         timeZone: 'Europe/Copenhagen', decisionLog: createDecisionLog({ area: createPiArea({ vault }) }),
         logger: { info: logLine, warn: logLine }, route: composed!.route,
+        ...(home ? { briefing: home.briefing } : {}),
         ...(options.reflect ? { runReflection: composed!.judgmentWork(options.reflect, 'deferred') } : {}),
         ...(options.reviewInbox ? { afterScheduledWake: composed!.judgmentWork(options.reviewInbox, 'deferred') } : {}),
         priority: createPriorityService({
@@ -859,12 +973,57 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     const toDan = () => conversations.messages.filter((message) => message.role === 'jarvis').map((message) => message.text);
     return {
       ...t, now, queue, start, enqueue, advance, legacy, legacyScore, chat, toDan, serving, recordAction, receipts, conversations,
-      vault, brainLines, background, settingsStore, composed: composed!,
+      vault, brainLines, background, settingsStore, composed: composed!, home: home!,
       busy: () => brains.some((brain) => brain.busy),
       routeRaw: () => settingsStore.readInternal(BRAIN_ROUTE_KEY),
       moveRoute: (pin: BrainRoutePin) => storeRoute(settingsStore, pin),
     };
   }
+
+  it.each(['recovered', 'unchanged', 'changed'] as const)(
+    'publishes Home once and acts once through a throttled event wake (%s)', async ending => {
+      const recovered = ending === 'recovered';
+      let walk = '';
+      let book = '';
+      const t = await dormantPath([
+        scored, findStage,
+        () => answered([call('call_tool', { name: 'create_issue', arguments: { title: 'Follow up' } })]),
+        () => stageHome([homeCard(walk, 'Time for the walk', 'walk'), homeCard(book, 'Book pickup is ready', 'Your')]),
+        () => throttled(1_000),
+        ...(recovered ? [quiet] : [() => throttled(1_000), () => throttled(1_000)]),
+      ], { home: true });
+      [walk] = await t.home.observe('calendar', { Walk: 'Walk at 14' }) as [string];
+      [book] = await t.home.observe('todos', { Book: 'Collect the book' }) as [string];
+      const brain = await t.start();
+      const tick = await passRateWaits(t.logs, () => brain.tick(signal()));
+      expect(tick.outcome).toBe(recovered ? 'done' : 'failed');
+      const requests = t.sent.length;
+      expect(requests).toBe(recovered ? 6 : 7);
+      expect(t.ran.filter(entry => entry.startsWith('create_issue'))).toHaveLength(1);
+      expect(t.home.saves).toEqual([['Time for the walk', 'Book pickup is ready']]);
+      // The one message is the new action's own receipt, never Home.
+      expect(t.toDan()).toEqual([expect.stringContaining('I created a probe issue.')]);
+      // A staged card is never an action: a failed wake counts only the tool's own effect.
+      expect(t.store.turns.filter(turn => turn.kind === 'brain')).toMatchObject([{
+        activationType: 'event', activationSource: 'calendar', outcome: recovered ? 'ok' : 'failed',
+        inputTokens: recovered ? 4000 : 3000, actionCount: recovered ? 2 : 1,
+      }]);
+      expect(await t.home.feed()).toEqual([...(recovered ? ['Time for the walk'] : []), 'Book pickup is ready']);
+      await brain.tick(signal());
+      expect(t.sent).toHaveLength(requests);
+      expect(t.home.saves).toHaveLength(1);
+      if (recovered) return;
+      t.advance(5 * 60_000);
+      // Fresh evidence restores the source. The same evidence brings the kept card back; changed evidence does not.
+      [walk] = await t.home.observe('calendar', { Walk: ending === 'changed' ? 'Walk moved to 15' : 'Walk at 14' }) as [string];
+      expect(await t.home.feed()).toEqual([...(ending === 'unchanged' ? ['Time for the walk'] : []), 'Book pickup is ready']);
+      if (ending === 'unchanged') return;
+      await t.home.briefing.refresh(signal());
+      const next = (await t.home.briefing.prepare(await t.situation.read(signal()), false, signal()))!;
+      expect(next.stage({ items: [homeCard(walk, 'The walk is now at 15', 'walk')] })).toBe(true);
+      expect(await next.publish(signal())).toBe('published');
+      expect(await t.home.feed()).toEqual(['The walk is now at 15']);
+    });
 
   it.each(['none', 'wrong', 'useful'] as const)('carries the current %s vote through a fresh runner into the direct request', async rating => {
     const t = await dormantPath([scored, quiet]);

@@ -72,7 +72,7 @@ async function fixture() {
     return (await service.read(signal)).items[0]!;
   };
   return { create, situation, service, budget, observe, prepare, publish, provider, item, proactive,
-    set: (iso: string) => { at = new Date(iso); }, setInstruction: (text: string) => { saved = text; } };
+    stored: () => row, set: (iso: string) => { at = new Date(iso); }, setInstruction: (text: string) => { saved = text; } };
 }
 
 it('serves only owner data, rejects private fields, serializes competing feedback and queues one refresh without reading providers', async () => {
@@ -421,6 +421,44 @@ it('still invites PI when the Health read outlasts its share of the preparation 
   const service = f.create(f.situation, () => new Promise<HomeHealth | null>(() => {}));
   const assessment = await service.prepare(await f.situation.read(signal), false, AbortSignal.timeout(2_000));
   expect(assessment!.stage({ items: [f.item] })).toBe(true);
+});
+
+// Each card depends on something its headline does not show.
+it.each([
+  ['travel wording', 'Your trip starts after it.', ['calendar'], { categories: { travel: false } }],
+  ['weather evidence', 'Rain may reach your walk.', ['weather', 'calendar'], { categories: { weather: false } }],
+  ['work evidence', 'Set aside an hour this week.', ['todos'], { suggestionScope: 'personal' }],
+  ['work wording in the body', 'Bring it up before the client call.', ['calendar'], { suggestionScope: 'personal' }],
+] as const)('repeats a removed card only while settings still allow its %s', async (_kind, body, sources, restriction) => {
+  const f = await fixture();
+  const observedAt = '2026-07-14T05:30:00Z';
+  const fact = {
+    calendar: { ref: 'event:walk', kind: 'event' as const, text: 'Walk at the park', label: 'Walk' },
+    weather: { ref: 'forecast:today', kind: 'weather' as const, text: 'Showers from noon', label: 'Forecast' },
+    todos: { ref: 'task:17', kind: 'todo' as const, text: 'Plan the coming days', label: 'Todo list', taskScope: 'work' as const },
+  };
+  for (const source of sources) {
+    await f.situation.observe(source, { source, state: 'ok', reason: null, observedAt,
+      facts: [{ ...fact[source], observedAt }] }, signal);
+  }
+  const refs = (await f.situation.read(signal)).state!.refs;
+  const refIds = sources.map(source => refs.find(r => r.source === source)!.id);
+  const card = { ...f.item, headline: 'A moment for the trail', body, highlights: ['trail'], refIds };
+  const assessment = (await f.prepare())!;
+  expect(assessment.stage({ items: [card] })).toBe(true);
+  expect(await assessment.publish(signal)).toBe('published');
+  const [shown] = (await f.service.read(signal)).items;
+  await f.service.feedback(shown!.id, { expectedRevision: shown!.revision, action: 'dismiss' }, signal);
+  await f.service.refresh(signal);
+  const remembered = async () => (JSON.parse((await f.prepare(true))!.prompt).prior as unknown[][]).map(entry => entry[1]);
+  expect(await remembered()).toEqual(['A moment for the trail']);
+  const before = await f.proactive.settings.read();
+  await f.proactive.settings.patch(restriction);
+  expect(await remembered()).toEqual([]);
+  await f.proactive.settings.patch({ categories: before.categories, suggestionScope: before.suggestionScope });
+  expect(await remembered()).toEqual(['A moment for the trail']);
+  // Only flags are kept for the check, never what the evidence said.
+  expect(JSON.stringify(f.stored()!.state)).not.toMatch(/Walk at the park|Showers from noon|Plan the coming days|Todo list|Forecast/u);
 });
 
 it.each(['switch', 'category', 'stale', 'expiry', 'resolved', 'corrected'])('revalidates %s on display and follow-up', async reason => {
