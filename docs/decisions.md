@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-27 · Carry visual requests into tool selection ([#2873](https://github.com/DanAakesen/jarvis/pull/2873))
+
+The first request for a seven-day forecast produced a text list. Give PI the visual instruction on every owner turn, including Voice. Let PI choose the right view from the request and actual results. Keep explanations in the reply and use the measured forecast series for charts.
+
 ### 2026-12-27 · Keep one live Synapse layout on iPhone ([#2871](https://github.com/DanAakesen/jarvis/pull/2871))
 
 Keep the eight sources and their wires together as the keyboard moves. Centre the status above the orb and fade messages behind the header. Reserve enough space to reach the earliest messages. Show detailed cards when the owner opens a saved summary. Respect Reduce Motion, Reduce Transparency and larger text.
