@@ -63,7 +63,15 @@ public final class JarvisProactiveSettingsModel {
     public private(set) var loadState: LoadState = .idle
     /// In-place save for the revision-guarded X allowance. Reading adopts a value and never writes.
     public let xCapField = JarvisGuardedAutosave<Int, Int>()
-    public private(set) var editor: JarvisProactiveSettingsEditor?
+    public private(set) var editor: JarvisProactiveSettingsEditor? {
+        didSet {
+            // Newly saved settings that already hold the typed limit leave no edit to protect.
+            if stagedBudgetText != nil, editor?.saved.revision != oldValue?.saved.revision,
+               stagedBudgetValue == editor?.saved.monthlyBudgetDkk {
+                discardStagedBudget()
+            }
+        }
+    }
     public private(set) var conflict: SettingsConflict?
     public private(set) var status: JarvisProactiveStatus?
     public private(set) var background: PiBrainStatus?
@@ -465,6 +473,8 @@ public final class JarvisProactiveSettingsModel {
     /// Stages budget input locally without scheduling any debounced or blur-triggered write.
     public func stageBudgetText(_ raw: String) {
         guard canEdit, let current = editor else { return }
+        // A text field writes what it shows back when it loses focus; that is not an edit.
+        guard stagedBudgetText != nil || raw != current.draft.budgetText else { return }
         if stagedBudgetRevision == nil {
             stagedBudgetRevision = current.saved.revision
         }
@@ -662,6 +672,8 @@ public final class JarvisProactiveSettingsModel {
                     completedSaves += 1
                     didSaveThisPass = true
                     onSettingsApplied?(updated)
+                    // Our own save is not a change elsewhere: text typed meanwhile now builds on it.
+                    if stagedBudgetRevision == editor?.saved.revision { stagedBudgetRevision = updated.revision }
                     editor?.saveSucceeded(updated)
                     syncGuarded()
                     savedAt = Date()

@@ -208,6 +208,7 @@ struct JarvisSettingsModelsPage: View {
     @State private var section: Section
     @State private var deploymentsController = JarvisDeploymentsController()
     @State private var piModel: JarvisPiSettingsModel
+    @State private var showLegacyChat = false
     @State private var piBackgroundModel: JarvisPiSettingsModel
     @State private var activityOpen = false
     @State private var activityModel: JarvisChatModel?
@@ -253,6 +254,7 @@ struct JarvisSettingsModelsPage: View {
         guard piModel.saved != nil else { return false }
         return switch piBackgroundModel.loadState {
         case .failed, .denied: true
+        case .unsupported: !piBackgroundModel.sharesChatAssignment
         default: false
         }
     }
@@ -274,7 +276,7 @@ struct JarvisSettingsModelsPage: View {
     }
 
     private var roles: [String] {
-        model.visibleRoleNames
+        model.visibleRoleNames.filter { $0 != "chat" }
     }
 
     private func roleTitle(_ role: String) -> String {
@@ -441,7 +443,7 @@ struct JarvisSettingsModelsPage: View {
             model: piModel,
             language: language,
             readOnlyOverride: model.readOnly,
-            role: .agent(split: piBackgroundModel.saved != nil)
+            role: .agent(shared: piBackgroundModel.sharesChatAssignment)
         )
         .jarvisTypeBoundary()
         if showsPiBackground {
@@ -459,12 +461,8 @@ struct JarvisSettingsModelsPage: View {
             JarvisLoadingView(title: JarvisSettingsCopy.loading, size: .inline)
         } else {
             JarvisSettingsGroupPanel(title: "Jarvis") {
-                fields.dropdown(JarvisSettingsCopy.chatModel, path: "jarvis.model", options: chatModels,
-                                divider: false)
-                fields.choice(JarvisSettingsCopy.reasoning, note: JarvisSettingsCopy.reasoningNote, path: "jarvis.reasoning",
-                              options: chatReasoning)
                 fields.choice(JarvisSettingsCopy.decisionProvider, path: "decisions.provider",
-                              options: model.options("decisionProviders"))
+                              options: model.options("decisionProviders"), divider: false)
             }
             JarvisSettingsGroupPanel(title: JarvisSettingsCopy.codingAgents) {
                 fields.dropdown(JarvisSettingsCopy.codexModel, path: "codex.model", options: model.options("codexModels"),
@@ -472,6 +470,18 @@ struct JarvisSettingsModelsPage: View {
                 fields.choice(JarvisSettingsCopy.codexEffort, path: "codex.reasoning",
                               options: model.options("codexReasoningEfforts"))
                 fields.dropdown(JarvisSettingsCopy.copilotModel, path: "copilot.model", options: model.options("copilotModels"))
+            }
+            JarvisSettingsGroupPanel(title: "Advanced") {
+                DisclosureGroup("Legacy Chat", isExpanded: $showLegacyChat) {
+                    Text("Only the legacy runtime uses these settings. Ordinary Chat, Voice handoffs and proactive checks are unchanged.")
+                        .font(JarvisFont.font(size: 12))
+                        .foregroundStyle(design.palette.inkMuted)
+                    fields.dropdown(JarvisSettingsCopy.chatModel, path: "jarvis.model", options: chatModels,
+                                    divider: false)
+                    fields.choice(JarvisSettingsCopy.reasoning, note: JarvisSettingsCopy.reasoningNote,
+                                  path: "jarvis.reasoning", options: chatReasoning)
+                }
+                .accessibilityIdentifier("settings.legacyChat")
             }
             JarvisSettingsGroupPanel(title: JarvisSettingsCopy.alsoInModels) {
                 JarvisSettingsNavRow(title: JarvisSettingsCopy.limits, showsDivider: false,
@@ -577,7 +587,7 @@ struct JarvisSettingsRoleModelsPage: View {
     private var fields: JarvisSettingsFields { JarvisSettingsFields(model: model, language: language) }
 
     private var roles: [String] {
-        model.visibleRoleNames
+        model.visibleRoleNames.filter { $0 != "chat" }
     }
 
     private func title(_ role: String) -> String {

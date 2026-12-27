@@ -59,6 +59,9 @@ struct JarvisChatToolActivityList: View {
     /// Success and running are shown by the icon alone; problems also say so in text so colour is never the only cue.
     private func statusText(_ status: ChatToolStatus) -> String? {
         switch status {
+        case .partial: copy(.toolPartial)
+        case .partialUnknown: copy(.toolPartialUnknown)
+        case .unconfirmed: copy(.toolUnconfirmed)
         case .failed: copy(.toolError)
         case .refused: copy(.toolRefused)
         case .running, .succeeded: nil
@@ -69,6 +72,9 @@ struct JarvisChatToolActivityList: View {
         let state: JarvisChatLocalizationKey = switch status {
         case .running: .toolRunning
         case .succeeded: .toolOK
+        case .partial: .toolPartial
+        case .partialUnknown: .toolPartialUnknown
+        case .unconfirmed: .toolUnconfirmed
         case .failed: .toolError
         case .refused: .toolRefused
         }

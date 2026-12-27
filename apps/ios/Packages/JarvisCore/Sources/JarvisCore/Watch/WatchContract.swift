@@ -241,6 +241,8 @@ public struct WatchHealthSnapshot: Codable, Equatable, Sendable {
     public var dayStart: Date
     public var weekStart: Date
     public var steps: Int?
+    /// A complete training-target read makes nil an explicit clear. Old phones omit this field.
+    public var trainingTargetsRead: Bool?
     public var stepGoal: Int?
     public var hourlySteps: [Int]?
     /// When the steps were measured, if later than `generatedAt` (a read on the Watch itself).

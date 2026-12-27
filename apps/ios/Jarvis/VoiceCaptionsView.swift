@@ -4,7 +4,7 @@ import SwiftUI
 /// The captions under the state line (`.jv-cc`): the current line large and in ink, the earlier ones small and
 /// faint. A few lines follow the state line (and a window above it) directly instead of sinking to the bottom of a
 /// tall area; once they fill it, the newest stays in view at the bottom and the top fades out over 34 pt. Speaker
-/// names stay in the accessibility label only. While the camera is shown, `VoiceCameraCaptions` draws them instead.
+/// names identify each line. Over full-screen video, `VoiceCameraCaptions` draws them instead.
 struct VoiceCaptionsView: View {
     let model: VoiceScreenModel
     /// When a Voice window is visible, earlier captions recede to at most one short previous line by default while
@@ -13,6 +13,7 @@ struct VoiceCaptionsView: View {
     /// Dynamic Type–scaled minimum height reserved for compact captions beneath a Voice window.
     var compactMinHeight: CGFloat = VoiceDesign.captionsCompactMinHeight
 
+    var isCameraPreview = false
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @State private var follow = ChatFollowState()
@@ -55,7 +56,7 @@ struct VoiceCaptionsView: View {
         .padding(.bottom, VoiceDesign.columnGap)
         .frame(maxWidth: .infinity)
         .frame(
-            minHeight: isCompactForWindow
+            minHeight: isCameraPreview ? SynapseDesign.cameraCaptionHeight : isCompactForWindow
                 ? max(VoiceDesign.captionsCompactMinHeight, compactMinHeight)
                 : VoiceDesign.captionsHeight,
             maxHeight: .infinity
@@ -93,6 +94,13 @@ struct VoiceCaptionsView: View {
         }
     }
 
+    private func speakerLabel(_ entry: VoiceCaptionEntry) -> some View {
+        Text(VoiceCaptionSpeech.speaker(entry))
+            .font(JarvisFont.font(.caption))
+            .foregroundStyle(design.palette.inkMuted)
+            .accessibilityHidden(true)
+    }
+
     private var compactBody: some View {
         let display = VoiceCaptionDisplay.compact(from: entries)
         let topPadding = CGFloat(VoiceCaptionLayout.shortCaptionTopPadding(
@@ -109,7 +117,7 @@ struct VoiceCaptionsView: View {
                             showsEarlierHistory = true
                         } label: {
                             HStack(spacing: VoiceDesign.captionHistoryGap) {
-                                Text(previous.text)
+                                Text("\(VoiceCaptionSpeech.speaker(previous))  \(previous.text)")
                                     .font(JarvisFont.font(size: VoiceDesign.captionOlderSize, weight: .regular))
                                     .foregroundStyle(design.palette.inkFaint.opacity(VoiceDesign.captionPreviousOpacity))
                                     .lineLimit(1)
@@ -126,7 +134,7 @@ struct VoiceCaptionsView: View {
                         .accessibilityValue(previous.text)
                         .accessibilityIdentifier("voice.captions.history")
                     } else {
-                        Text(previous.text)
+                        Text("\(VoiceCaptionSpeech.speaker(previous))  \(previous.text)")
                             .font(JarvisFont.font(size: VoiceDesign.captionOlderSize, weight: .regular))
                             .foregroundStyle(design.palette.inkFaint.opacity(VoiceDesign.captionPreviousOpacity))
                             .lineLimit(1)
@@ -145,6 +153,7 @@ struct VoiceCaptionsView: View {
                             sentMediaStrip
                         }
                         if let current = display.current {
+                            speakerLabel(current)
                             Text(current.text)
                                 .font(JarvisFont.font(size: VoiceDesign.captionCurrentSize, weight: .medium))
                                 .foregroundStyle(design.palette.ink)
@@ -239,7 +248,8 @@ struct VoiceCaptionsView: View {
                         }
                         ForEach(entries) { entry in
                             let isCurrent = entry.id == lastID
-                            Text(entry.text)
+                            if isCurrent { speakerLabel(entry) }
+                            Text(isCurrent ? entry.text : "\(VoiceCaptionSpeech.speaker(entry))  \(entry.text)")
                                 .font(JarvisFont.font(
                                     size: isCurrent ? VoiceDesign.captionCurrentSize : VoiceDesign.captionOlderSize,
                                     weight: isCurrent ? .medium : .regular
@@ -381,11 +391,14 @@ struct VoiceCaptionTopFade: View {
 
 /// What a caption says to VoiceOver: who spoke and the words.
 enum VoiceCaptionSpeech {
-    static func entry(_ entry: VoiceCaptionEntry) -> String {
-        let speaker = JarvisNotesLocalization.string(
+    static func speaker(_ entry: VoiceCaptionEntry) -> String {
+        JarvisNotesLocalization.string(
             entry.speaker == .dan ? .voiceCaptionYou : .voiceCaptionJarvis, language: .default
         )
-        return "\(speaker). \(entry.text)"
+    }
+
+    static func entry(_ entry: VoiceCaptionEntry) -> String {
+        "\(speaker(entry)). \(entry.text)"
     }
 
     static func transcript(_ entries: [VoiceCaptionEntry]) -> String {

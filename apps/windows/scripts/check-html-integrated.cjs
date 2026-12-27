@@ -199,6 +199,8 @@ const bytes=Uint8Array.from(atob("${PNG.toString("base64")}"),c=>c.charCodeAt(0)
       return seen?views.contents(seen.id):null;
     };
     const read=c=>c.executeJavaScript(`({note:note.value,ok:ok.checked,pick:pick.value,pw:pw.value,c:document.getElementById("c").textContent,boot:window.__boot,title:document.title})`);
+    // Waits for the native view to follow a scroll: a strip left at an edge still counts as visible, so a press could land before the view has moved.
+    const placed=async n=>{for(let i=0;i<60;i++){const x=await holder(n),b=x&&views.bounds(x.id)?.frame;if(b&&b.height>=Math.round((x.b-x.t)*wc.getZoomFactor())-2)return;await sleep(50);}};
     const point=(c,sel)=>c.executeJavaScript(`(()=>{const b=document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect();return {x:b.left+b.width/2,y:b.top+b.height/2}})()`);
     // A real mouse press through the browser's input pipeline into the document, at the control's own position.
     const click=async(c,sel)=>{
@@ -250,7 +252,7 @@ const bytes=Uint8Array.from(atob("${PNG.toString("base64")}"),c=>c.charCodeAt(0)
     for(const timer of timers)timer.unref();
     const explain=(id,since)=>ledger.why(id,since,{samples,lag});
 
-    await h.openChat("manual");
+    await h.openChat();
     await loadAll();
     await sleep(1500);
     await expect("every visual is in the history",count,n=>n===COUNT,5000);
@@ -342,7 +344,7 @@ const bytes=Uint8Array.from(atob("${PNG.toString("base64")}"),c=>c.charCodeAt(0)
           if(!c)continue;
           const before=typed.get(n);
           if(!before){
-            await type(c,"#note","note-"+n);await click(c,"#ok");await c.executeJavaScript(`pick.value="Evening";pick.dispatchEvent(new Event("change",{bubbles:true}))`);
+            await placed(n);await type(c,"#note","note-"+n);await click(c,"#ok");await c.executeJavaScript(`pick.value="Evening";pick.dispatchEvent(new Event("change",{bubbles:true}))`);
             await type(c,"#pw","secret-"+n);await click(c,"#n");await click(c,"#n");
             await sleep(400);
             typed.set(n,{note:"note-"+n,boot:(await read(c)).boot});

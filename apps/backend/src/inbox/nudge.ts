@@ -19,6 +19,7 @@ export interface ProactiveReactions {
 
 export type NudgePassOutcome =
   | { readonly status: 'skipped'; readonly reason: 'inbox_unavailable' | 'nothing_to_review' | 'model_unavailable' | 'invalid_model_output' }
+  | { readonly status: 'uncertain' }
   | { readonly status: 'done'; readonly nudged: { readonly itemId: string; readonly tier: NudgeTier } | null; readonly rewrites: number };
 
 const day = 24 * 60 * 60 * 1000;
@@ -156,13 +157,17 @@ export function createInboxNudgePass(options: {
           await options.store.replace(full.path, rewrite.content, full.sha, signal);
           applied += 1;
         } catch (error) {
-          // A conflict means Dan edited the note meanwhile: drop the rewrite, never overwrite.
+          // A version conflict is definitive. An unanswered write may have committed.
           if (signal.aborted) throw error;
+          if (!(error instanceof InboxError && error.code === 'conflict')) return { status: 'uncertain' };
         }
       }
 
       if (review.nudgeStyle && options.saveNudgeStyle) {
-        try { await options.saveNudgeStyle(review.nudgeStyle, signal); } catch (error) { if (signal.aborted) throw error; }
+        try { await options.saveNudgeStyle(review.nudgeStyle, signal); } catch (error) {
+          if (signal.aborted) throw error;
+          return { status: 'uncertain' };
+        }
       }
 
       let nudged: { itemId: string; tier: NudgeTier } | null = null;

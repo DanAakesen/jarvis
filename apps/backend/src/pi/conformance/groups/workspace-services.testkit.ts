@@ -18,6 +18,7 @@ export const htmlDocument = (title: string, body: string) =>
 
 const places: Readonly<Record<string, { name: string; latitude: number; longitude: number; country: string }>> = {
   aarhus: { name: 'Aarhus', latitude: 56.1572, longitude: 10.2107, country: 'Denmark' },
+  berlin: { name: 'Berlin', latitude: 52.52, longitude: 13.405, country: 'Germany' },
   copenhagen: { name: 'Copenhagen', latitude: 55.6761, longitude: 12.5683, country: 'Denmark' },
   odense: { name: 'Odense', latitude: 55.3959, longitude: 10.3883, country: 'Denmark' },
 };
@@ -34,7 +35,7 @@ function forecastBody(url: URL) {
     current: { time: `${dayAt(0)}T12:00`, temperature_2m: 7.4, apparent_temperature: 5.1, relative_humidity_2m: 82, precipitation: 0, weather_code: 3, wind_speed_10m: 14.2 },
     daily: {
       time: perDay(dayAt), weather_code: perDay((index) => (index % 2 === 0 ? 3 : 61)), temperature_2m_max: perDay((index) => 9 - index),
-      temperature_2m_min: perDay((index) => 4 - index), precipitation_probability_max: perDay((index) => 20 + index * 10),
+      temperature_2m_min: perDay((index) => 4 - index), precipitation_probability_max: perDay((index) => Math.min(20 + index * 10, 100)),
     },
     ...(url.searchParams.has('hourly')
       ? { hourly: { time: hours, temperature_2m: hours.map((_, index) => 5 + (index % 6)), precipitation_probability: hours.map((_, index) => index % 40) } } : {}),

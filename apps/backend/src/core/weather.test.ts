@@ -54,6 +54,24 @@ describe('weather values for a chat block', () => {
     expect(result).not.toHaveProperty('artifactId');
   });
 
+  it('cuts an asked period out of the provider forecast and names the dates it cannot cover', async () => {
+    const requested: URL[] = [];
+    const weather = tool(requested);
+    const period = await run(weather, { location: 'Copenhagen', startDate: '2026-11-17', days: 3, hourly: true, report: false });
+    expect(requested.at(-1)!.searchParams.get('forecast_days')).toBe('16');
+    expect(period.forecast.map((item) => item.date)).toEqual(['2026-11-17']);
+    expect(period).toMatchObject({ period: { startDate: '2026-11-17', endDate: '2026-11-19' }, unavailableDates: ['2026-11-18', '2026-11-19'] });
+    expect(period.hourly.times).toHaveLength(24);
+    expect(period.hourly.times[0]).toBe('2026-11-17T00:00');
+    await expect(run(weather, { location: 'Copenhagen', startDate: '2026-12-20', days: 7, report: false }))
+      .rejects.toThrow(/no complete forecast for 2026-12-20 to 2026-12-26/u);
+    await expect(run(weather, { location: 'Copenhagen', startDate: '2026-02-30', report: false })).rejects.toThrow(/place name/u);
+    // Only a dated daily range may be longer than a week, and never longer than the calendar's.
+    for (const input of [{ days: 8 }, { startDate: '2026-11-17', days: 8, hourly: true }, { startDate: '2026-11-17', days: 63 }]) {
+      await expect(run(weather, { location: 'Copenhagen', report: false, ...input })).rejects.toThrow(/place name/u);
+    }
+  });
+
   it('leaves hourly values out unless asked and rejects an incomplete hourly answer', async () => {
     const requested: URL[] = [];
     const weather = tool(requested);
@@ -451,8 +469,17 @@ describe('weather report path', () => {
     const create = vi.fn<Parameters<typeof createWeatherModule>[0]['create']>(async () => { throw new Error('no artifact'); });
     const record = vi.fn(async () => { throw new ToolFailure('The workspace item could not be recorded.'); });
     const weather = createWeatherModule({ create }, fetcher, { record }, timing).tools[0]!;
-    return { logs, calls, tracker, create, record, run: (signal: AbortSignal) => weather.execute({ location: 'Copenhagen', days: 2 }, req, signal) };
+    const run = (signal: AbortSignal, input: object = { location: 'Copenhagen', days: 2 }) => weather.execute(input, req, signal);
+    return { logs, calls, tracker, create, record, run };
   }
+
+  it('states the asked period and its gaps in a dated report, with current conditions marked as now', async () => {
+    const { create, run } = reporting({});
+    await run(new AbortController().signal, { location: 'Copenhagen', startDate: '2026-11-17', days: 3 }).catch(() => undefined);
+    const html = create.mock.calls[0]![2];
+    expect(html).toContain('Forecast for 2026-11-17 to 2026-11-19. No complete forecast for 2026-11-18 – 2026-11-19.');
+    expect(html).toContain('<p class="current">Now: ');
+  });
 
   it('fails with the provider cause and one report log when the forecast times out twice', async () => {
     const { logs, tracker, run } = reporting({ forecast: ['stall', 'stall'] });

@@ -19,10 +19,11 @@ export type ReleasedRuns = ReturnType<typeof createReleasedRuns>;
 
 /**
  * Releases the database has not taken yet, for runs that did nothing. Only that fenced write is repeated, never the run:
- * until it lands the row holds its lease, and once the lease is reclaimed the run counts against the manual allowance.
+ * until it lands the row holds its lease. Once a lapsed lease is closed by another process, the run counts against its slot and
+ * the manual allowance unless it gave itself up (`freeReclaimed`).
  */
 export function createReleasedRuns(options: ReleasedRunsOptions) {
-  const pending = new Map<string, number>();
+  const pending = new Map<string, { generation: number; freeReclaimed: boolean }>();
   const waiting = new Set<() => void>();
   let retry: ReturnType<typeof setTimeout> | undefined;
   let retrying = false;
@@ -31,13 +32,14 @@ export function createReleasedRuns(options: ReleasedRunsOptions) {
   let closeWait: Promise<void> | undefined;
   let waitsOver = false;
 
-  async function writeOne(id: string, generation: number) {
+  async function writeOne(id: string, release: { generation: number; freeReclaimed: boolean }) {
     // Once closing there is no later retry, so a refused write is made once more at once.
     for (let left = closing ? 2 : 1; left > 0; left -= 1) {
       try {
-        // Only this claim's row moves, and only while it is still running, so a repeated or late write changes nothing.
-        await options.runs.finish(id, generation, 'skipped', RELEASED_RUN_REASON, 0, options.now());
-        if (pending.get(id) === generation) pending.delete(id);
+        // Only this claim's row moves, and only while it is still running or, for a run that gave itself up, closed for its
+        // lapsed lease. So a repeated or late write changes nothing, and either answer ends the retries.
+        await options.runs.finish(id, release.generation, 'skipped', RELEASED_RUN_REASON, 0, options.now(), release.freeReclaimed);
+        if (pending.get(id) === release) pending.delete(id);
         return;
       } catch (error) {
         try {
@@ -49,7 +51,7 @@ export function createReleasedRuns(options: ReleasedRunsOptions) {
 
   /** All at once, so a write that never answers holds back no other. Never rejects. */
   async function write() {
-    await Promise.all([...pending].map(([id, generation]) => writeOne(id, generation)));
+    await Promise.all([...pending].map(([id, release]) => writeOne(id, release)));
   }
 
   /** Never rejects. Resolves when its write ends, or earlier if `close` ends the wait. */
@@ -108,8 +110,10 @@ export function createReleasedRuns(options: ReleasedRunsOptions) {
   return {
     /** The shutdown has begun, so nothing new should be claimed. */
     get closing() { return closing; },
-    async release(id: string, generation: number): Promise<void> {
-      pending.set(id, generation);
+    /** Whether the run's release is still unwritten, so its row does not yet say how it ended. */
+    has(id: string): boolean { return pending.has(id); },
+    async release(id: string, generation: number, freeReclaimed = false): Promise<void> {
+      pending.set(id, { generation, freeReclaimed });
       await flush();
       retryLater();
     },

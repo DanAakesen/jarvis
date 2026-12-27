@@ -26,8 +26,7 @@ struct JarvisChatFollowContent: Equatable {
 /// Non-message layout changes (expanding/collapsing tool trees, chart data tables, Now bar, composer dock) that must
 /// keep the latest line clear when already pinned without creating a false unread badge when reading older messages.
 struct JarvisChatFollowLayout: Equatable {
-    let liveToolsExpanded: Bool
-    let expandedTools: Set<String>
+    let inspectedTurn: String?
     let expandedBlockDataIDs: Set<String>
     let selectedTimestampID: String?
     let showsNowBar: Bool
@@ -80,6 +79,12 @@ struct JarvisChatFollowLatest: ViewModifier {
     var focusRequest: JarvisChatFocusRequest?
     var prependAnchor: JarvisChatPrependAnchor?
     var followsCarPlayVoice = false
+    @Binding var readingHistory: Bool
+    /// Reading away from the latest message, so Chat's header docks its orb.
+    @Binding var awayFromLatest: Bool
+    /// True once the messages are taller than the space under the header row, so reading can move away from the latest.
+    @Binding var overflows: Bool
+    let headerRowHeight: CGFloat
     /// Type-erased page header attached directly to the transcript `ScrollView` so iOS 26's
     /// `.safeAreaBar(edge: .top)` applies its resting top content inset and does not swallow
     /// touches on top-of-transcript controls such as "Load earlier messages" (#91).
@@ -93,6 +98,8 @@ struct JarvisChatFollowLatest: ViewModifier {
     @State private var focusTask: Task<Void, Never>?
     @State private var alignmentRetries = 0
     @State private var lastAlignedBottom: Double?
+    /// How far the messages are taller than the space under the header row.
+    @State private var excess: CGFloat?
 
     func body(content: Content) -> some View {
         content
@@ -135,7 +142,25 @@ struct JarvisChatFollowLatest: ViewModifier {
                     scheduleFollowBottom(materialize: false)
                 }
             }
+            // Chat's header draws its own soft backdrop, which follows the stage; the system's edge effect would
+            // blur its own fixed band over the transcript as well (#2858).
+            .scrollEdgeEffectHidden(true, for: .top)
             .jarvisPageHeader(erased: header)
+            // Messages and composer only, never the header's own room, so that room cannot feed back into this.
+            .onScrollGeometryChange(for: CGFloat.self) { [headerRowHeight] geometry in
+                geometry.visibleRect.height > 0 ? geometry.contentSize.height
+                    - (geometry.visibleRect.height - geometry.contentInsets.bottom - headerRowHeight) : 0
+            } action: { _, value in
+                let isFirst = excess == nil
+                excess = value
+                // The room only changes while following, so nothing moves under Dan while he reads.
+                if isFirst || follow.isFollowing { overflows = value > 0 }
+            }
+            .onChange(of: follow.isFollowing) { _, follows in
+                readingHistory = !follows
+                if follows, let excess { overflows = excess > 0 }
+            }
+            .onChange(of: follow.shouldShowJumpToLatest) { _, away in awayFromLatest = away }
             .onChange(of: followsCarPlayVoice, initial: true) { _, active in
                 if active {
                     focusTask?.cancel()
@@ -229,11 +254,10 @@ struct JarvisChatFollowLatest: ViewModifier {
                 follow.cancelOlderFocus()
             }
             .overlay(alignment: .bottomTrailing) {
-                if isEnabled && !followsCarPlayVoice && follow.shouldShowJumpToLatest {
-                    JarvisIconButton(
-                        title: jumpToLatestTitle,
-                        systemImage: "arrow.down",
-                        identifier: "chat.jumpToLatest"
+                if isEnabled && !followsCarPlayVoice && (readingHistory || follow.shouldShowJumpToLatest) {
+                    JarvisLabelledButton(
+                        title: jumpToLatestTitle, systemImage: "arrow.down",
+                        identifier: "chat.jumpToLatest", isCompact: true
                     ) {
                         focusTask?.cancel()
                         alignmentRetries = 0

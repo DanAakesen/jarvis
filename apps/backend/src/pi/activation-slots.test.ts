@@ -23,6 +23,20 @@ describe('combined PI background slots', () => {
       .resolves.toMatchObject({ allowed: false, reason: 'daily_cap' });
   });
 
+  it('frees a reservation nothing was sent for, and keeps a settled one counted', async () => {
+    const now = new Date('2026-11-19T09:00:00.000Z');
+    const proactive = createMemoryProactiveStore(owner);
+    const slots = createPiBackgroundSlotService({ queue: createMemoryEventQueueStore(), proactive, now: () => now });
+    const reserve = (runId: string) => slots.reserve({ runId, eventCount: 1, activationType: 'event' });
+    expect(await reserve('never-started')).toMatchObject({ allowed: true, status: { used: 1 } });
+    await slots.release('never-started');
+    // Its turn and its spacing are free again.
+    expect(await reserve('sent')).toMatchObject({ allowed: true, status: { used: 1 } });
+    await slots.reconcile('sent');
+    await slots.release('sent');
+    expect((await slots.status()).used).toBe(1);
+  });
+
   it('shares event and scheduled reservations, survives restart, and enforces spacing and the owner allowance', async () => {
     let now = new Date('2026-11-19T09:00:00.000Z');
     const queue = createMemoryEventQueueStore();

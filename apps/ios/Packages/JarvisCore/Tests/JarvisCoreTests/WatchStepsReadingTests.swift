@@ -20,6 +20,26 @@ final class WatchStepsReadingTests: XCTestCase {
         return snapshot
     }
 
+    func testOnlyACompleteTargetsReadCanClearGoals() throws {
+        var old = phone(steps: 100, at: date(15, 11))
+        old.gymGoal = 3
+        old.runGoal = 2
+        var incoming = phone(steps: 200, at: date(15, 12))
+        incoming.stepGoal = nil
+        let partial = incoming.retaining(old, calendar: calendar)
+        XCTAssertEqual(partial.stepGoal, 8_000)
+        XCTAssertEqual(partial.gymGoal, 3)
+        XCTAssertEqual(partial.runGoal, 2)
+        incoming.trainingTargetsRead = true
+        incoming.gymGoal = 4
+        let decoded = try JSONDecoder().decode(WatchHealthSnapshot.self, from: JSONEncoder().encode(incoming))
+        let cleared = decoded.retaining(old, calendar: calendar)
+        XCTAssertNil(cleared.stepGoal)
+        XCTAssertEqual(cleared.gymGoal, 4)
+        XCTAssertNil(cleared.runGoal)
+        XCTAssertEqual(cleared.steps, 200)
+    }
+
     func testReadingSumsHoursAndIgnoresNegativeValues() {
         let reading = WatchStepsReading(measuredAt: date(15, 10), hourly: [0, 120, -5, 300])
         XCTAssertEqual(reading.steps, 420)

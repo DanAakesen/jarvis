@@ -1,17 +1,15 @@
+import { jsonCallAdmission } from '../core/approval-interpreter-foundry.js';
 import type { FoundryModelUsage } from '../core/usage.js';
 import {
-  budgetState, canRunWithinBudget, effectiveProactiveBudget, estimateCost,
+  budgetState, effectiveProactiveBudget, judgmentSpend, releaseUnusedSpend,
 } from '../proactive/budget.js';
-import type { FindingsStoredContext } from '../proactive/types.js';
+import type { FindingsStoredContext, InboxReviewResult } from '../proactive/types.js';
 import type { ProactiveStore } from '../proactive/store.js';
 import { dayKey, monthKey } from '../proactive/time.js';
-import { highestFoundryTokenCosts } from '../core/usage-pricing.js';
 import type { MissedCaptureAudit } from './audit.js';
 import type { InboxNudgePass, NudgeDelivery, ProactiveReactions } from './nudge.js';
 import { AUDIT_DAY_KEY, WEEKLY_WEEK_KEY, type InboxOpsStore, type InboxSpendKind } from './ops.js';
 
-/** A review reads at most about 14 000 tokens and writes at most 4 096; priced at the highest known rate until measured. */
-const worstCaseTokens = { input: 14_000, output: 4_096 } as const;
 /** The design's inbox daily ceiling, inside the shared monthly proactive budget. Counted per replica. */
 export const INBOX_DAILY_CEILING_DKK = 1;
 
@@ -90,7 +88,7 @@ export function createInboxNudgeHook(options: {
   readonly ops?: InboxOpsStore | undefined;
   readonly store: Pick<ProactiveStore, 'settings' | 'spend'>;
   /** Usage the model transport recorded since the last call. */
-  readonly takeUsage: () => FoundryModelUsage[];
+  readonly takeUsage?: () => FoundryModelUsage[];
   readonly now: () => Date;
   readonly log?: (fields: { readonly outcome: string }) => void;
 }) {
@@ -98,13 +96,13 @@ export function createInboxNudgeHook(options: {
   let spentToday = 0;
   const log = options.log ?? (() => {});
 
-  return async function onFindingsStored(context: FindingsStoredContext): Promise<void> {
+  return async function onFindingsStored(context: FindingsStoredContext): Promise<InboxReviewResult> {
     const at = options.now();
     const signal = context.signal;
     const settings = await options.store.settings.read();
     if (settings.paused || !settings.sources.notes) {
       log({ outcome: 'disabled' });
-      return;
+      return 'deferred';
     }
     const today = dayKey(at);
     if (today !== spendDay) { spendDay = today; spentToday = 0; }
@@ -113,42 +111,66 @@ export function createInboxNudgeHook(options: {
       spentToday = Math.max(spentToday, rows.filter((row) => row.day === today).reduce((sum, row) => sum + row.estimatedDkk, 0));
     }
     const month = monthKey(at);
-    const worstCase = highestFoundryTokenCosts(worstCaseTokens.input, worstCaseTokens.output);
-    const worstCaseDkk = worstCase.inputDkk + worstCase.outputDkk;
     let spentMonth = await options.store.spend.monthTotal(month);
 
     // ok is false when the budget or the daily ceiling says stop; otherwise value is what the work returned.
     const stage = async <T>(kind: InboxSpendKind, work: () => Promise<T>): Promise<{ ok: boolean; value?: T }> => {
       if (spentToday >= INBOX_DAILY_CEILING_DKK) { log({ outcome: 'daily_ceiling' }); return { ok: false }; }
       const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
-      if (budgetLimit === 0 || !canRunWithinBudget(budgetLimit, spentMonth, worstCaseDkk)) {
+      if (spentMonth >= budgetLimit) {
         log({ outcome: 'budget_exhausted' });
         return { ok: false };
       }
-      options.takeUsage();
+      options.takeUsage?.();
+      const calls = new Set<string>();
+      let dkk = 0;
+      let input = 0;
+      let output = 0;
+      const spend = options.store.spend;
+      const save = async (usage: FoundryModelUsage, createdAt: Date) => {
+        if (calls.has(usage.eventId)) return;
+        calls.add(usage.eventId);
+        const charge = judgmentSpend(usage);
+        spentToday += charge.capAccountedDkk;
+        dkk += charge.capAccountedDkk;
+        input += usage.inputTokens;
+        output += usage.outputTokens;
+        try {
+          await spend.record({
+            runId: usage.eventId, month: monthKey(createdAt), kind: 'turn', createdAt, ...charge,
+            inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, ...(usage.cache ? { cache: usage.cache } : {}),
+          });
+        } catch { log({ outcome: 'spend_not_recorded' }); }
+      };
+      const admit = async (runId: string, worstCaseDkk: number) => {
+        const createdAt = options.now();
+        const release = async () => {
+          await releaseUnusedSpend(spend, runId).catch(() => log({ outcome: 'spend_not_recorded' }));
+        };
+        if (spentToday >= INBOX_DAILY_CEILING_DKK) { log({ outcome: 'daily_ceiling' }); return; }
+        try {
+          if (!await spend.reserveSpend?.({
+            runId, month: monthKey(createdAt), kind: 'turn', createdAt, amount: worstCaseDkk, limit: budgetLimit,
+          })) { log({ outcome: 'budget_exhausted' }); return; }
+        } catch {
+          // Admission may have committed. No transport call has started for this UUID.
+          await release();
+          log({ outcome: 'spend_not_recorded' });
+          return;
+        }
+        return {
+          release,
+          settle: (usage: FoundryModelUsage) => save(usage, createdAt),
+        };
+      };
       let value: T | undefined;
       try {
-        value = await work();
+        value = await jsonCallAdmission.run(admit, work);
       } finally {
-        const used = options.takeUsage();
-        let dkk = 0;
-        let input = 0;
-        let output = 0;
-        for (const usage of used) {
-          const cost = estimateCost(usage.model, usage.inputTokens, usage.outputTokens, usage.cache);
-          dkk += cost.estimatedDkk; input += usage.inputTokens; output += usage.outputTokens;
-          try {
-            await options.store.spend.record({
-              // The shared ledger charges one row per ID. The parent PI wake already has its own row.
-              runId: usage.eventId, month, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
-              estimatedDkk: cost.estimatedDkk, createdAt: options.now(),
-            });
-          } catch { log({ outcome: 'spend_not_recorded' }); }
-        }
-        spentToday += dkk;
+        for (const usage of options.takeUsage?.() ?? []) await save(usage, at);
         spentMonth += dkk;
-        if (used.length > 0 && options.ops) {
-          await options.ops.addSpend(today, kind, { calls: used.length, inputTokens: input, outputTokens: output, estimatedDkk: dkk }, new AbortController().signal)
+        if (calls.size > 0 && options.ops) {
+          await options.ops.addSpend(today, kind, { calls: calls.size, inputTokens: input, outputTokens: output, estimatedDkk: dkk }, new AbortController().signal)
             .catch(() => log({ outcome: 'spend_not_recorded' }));
         }
       }
@@ -159,22 +181,25 @@ export function createInboxNudgeHook(options: {
       outcome?.status === 'done' || outcome?.reason === 'nothing_to_review';
 
     const slot = await stage('review', () => options.pass(context).run(signal, 'slot'));
-    if (!slot.ok) return;
+    if (slot.value?.status === 'uncertain') return 'uncertain';
+    if (!slot.ok || !finished(slot.value)) return 'deferred';
+    const result = slot.value?.status === 'done' ? 'done' : 'empty';
     const nudgedThisRun = slot.value?.status === 'done' && slot.value.nudged !== null;
-    if (budgetState(effectiveProactiveBudget(settings.monthlyBudgetDkk), spentMonth) !== 'ok' || !options.ops) return;
+    if (budgetState(effectiveProactiveBudget(settings.monthlyBudgetDkk), spentMonth) !== 'ok' || !options.ops) return result;
 
     const { hour, sunday } = copenhagenHourAndWeekday(at);
     if (options.audit && hour >= 18 && await options.ops.getState(AUDIT_DAY_KEY, signal).catch(() => today) !== today) {
       const audit = await stage('audit', () => options.audit!.run(signal));
-      if (!audit.ok) return;
+      if (!audit.ok) return result;
       if (finished(audit.value)) await options.ops.setState(AUDIT_DAY_KEY, today, signal).catch(() => undefined);
     }
-    if (budgetState(effectiveProactiveBudget(settings.monthlyBudgetDkk), spentMonth) !== 'ok') return;
+    if (budgetState(effectiveProactiveBudget(settings.monthlyBudgetDkk), spentMonth) !== 'ok') return result;
     if (sunday && await options.ops.getState(WEEKLY_WEEK_KEY, signal).catch(() => today) !== today) {
       // One nudge per run: if the slot review already reached Dan, the weekly review only tidies and learns.
       const weekly = await stage('weekly', () => options.pass(context).run(signal, 'weekly', { nudge: !nudgedThisRun }));
-      if (!weekly.ok) return;
+      if (!weekly.ok) return result;
       if (finished(weekly.value)) await options.ops.setState(WEEKLY_WEEK_KEY, today, signal).catch(() => undefined);
     }
+    return result;
   };
 }

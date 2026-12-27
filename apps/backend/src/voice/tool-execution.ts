@@ -9,7 +9,7 @@ import {
 } from '../core/reflex.js';
 import { appLaunchProblem } from '../core/app-launch.js';
 import {
-  pcNotOriginComputer, pcTurn as pcTurnScope, pcUsedWindow, type PcDocument, type PcOpening, type PcTurn, type PcWindowUse,
+  pcNotOriginComputer, pcReport, pcTurn as pcTurnScope, pcUsedWindow, type PcDocument, type PcOpening, type PcTurn, type PcWindowUse,
   type PcWritten,
 } from '../pc/pc-tools.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
@@ -49,7 +49,7 @@ export interface VoiceToolHost {
   readonly voiceScope: ReturnType<typeof resolveVoiceScopeFromRequest>;
   readonly piTurns: PiVoiceTurns;
   readonly windowsControlTiming: ReturnType<typeof createWindowsVoiceControlTiming>;
-  readonly iphoneVision: Pick<IphoneVoiceVision, 'capture'> | undefined;
+  readonly iphoneVision: Pick<IphoneVoiceVision, 'capture' | 'prepareScreenTurn'> | undefined;
   captureWindowsScreen(signal: AbortSignal, question: string): Promise<VisualContext | undefined> | undefined;
   getActiveUiNavSession(): { readonly bindingToken: string; readonly deviceInstanceId: string } | undefined;
   emitToolState(state: 'started' | 'finished', toolCallId: string): void;
@@ -571,6 +571,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
     const { order } = place;
     // A handed-off request is a control call to its adapter, so a stop reaches PI through the call's own signal.
     const stopPiTurn = () => piTurns.cancel(request.delegationId ?? request.callId);
+    let screen: ReturnType<IphoneVoiceVision['prepareScreenTurn']>;
     if (handedOff) signal.addEventListener('abort', stopPiTurn, { once: true });
     try {
       const startedAt = clock.now();
@@ -588,6 +589,9 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       const iphoneCapture = !run.resolveVisual && !dispatchOrigin && host.iphoneVision
         ? await host.iphoneVision.capture(request.turnId, request.text, captureSignal, { typed: request.typed })
         : undefined;
+      if (!run.resolveVisual && !dispatchOrigin && !request.typed && !iphoneCapture) {
+        screen = host.iphoneVision?.prepareScreenTurn(request.turnId, captureSignal);
+      }
       const windowsCapture = !run.resolveVisual && dispatchOrigin && dispatchOrigin.held?.() !== false
         ? await host.captureWindowsScreen(captureSignal, request.text)
         : undefined;
@@ -611,6 +615,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       const voiceConversationContext = host.formatVoiceConversationContext(request.turnId);
       const voiceConversationMessageIds = await host.voiceConversationMessageIds?.(request.turnId);
       const appOpens = await appOpensRequest;
+      if (screen) await screen.ready;
       if (!run.isCurrent()) return abandoned;
       iphoneCapture?.commit();
       const earlierAnswer = takeFastPathAnswer(ownerId, 'voice', request.sessionId);
@@ -618,10 +623,13 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // so every Windows action is refused as it is when access ends during the run.
       const windowsOrigin = dispatchOrigin?.held?.() === false ? undefined : dispatchOrigin;
       const visualContext = run.resolveVisual ? typedVisual : dispatchOrigin ? windowsOrigin && windowsCapture : iphoneCapture?.context;
+      if (request.mail && (!windowsOrigin || !request.mail.active())) {
+        return output({ ok: false, status: 'refused', message: 'The selected email changed. Select it again.' });
+      }
       const screenNote = windowsOrigin ? app.workspaceCommands.windowsScreen(windowsOrigin) : undefined;
       const turnOrigin = voiceTurnOrigin(host, { windowsOrigin: dispatchOrigin, carPlay: request.carPlay });
       // The last synchronous look before the handoff: Dan may have stopped sharing while the awaits above ran.
-      const handedVisual = visualContext && run.confirmVisual ? run.confirmVisual(visualContext) : visualContext;
+      const confirmedVisual = visualContext && run.confirmVisual ? run.confirmVisual(visualContext) : visualContext;
       run.dispatched();
       piRunStarted = true;
       // Whichever tool Dan's words came through, PI's screen actions stay on the window he was last using, unless PI opens another itself.
@@ -688,6 +696,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         });
       }
       const fastPathNote = [earlierAnswer, opening?.note].filter(Boolean).join('\n');
+      const handedVisual = confirmedVisual ?? screen?.take();
       const result = await piTurns.run({
         ...(handedVisual ? { visualContext: handedVisual } : {}),
         // A control call can be made mid-sentence; what Dan has said since belongs to the request PI is given.
@@ -698,6 +707,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         // a Realtime call has no outer delegation, so it stays keyed by its call id.
         delegationId: request.delegationId ?? request.callId,
         ...(run.progress ? { onAcknowledgment: (note: string) => run.progress?.(note) } : {}),
+        ...(opening ? { quietProgress: true as const } : {}),
         ...turnOrigin,
         ...(windowsOrigin ? { windowsOwnerRequest: ownerRequest } : {}),
         ...(windowsOrigin && request.expectedMotion !== undefined ? { expectedMotion: request.expectedMotion } : {}),
@@ -741,10 +751,10 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         !result.writeReceipts?.length && !result.retainedResult && !result.itemizedBooking;
       if (usePcReceipt && pcTurn.refusal && !pcTurn.unconfirmed)
         return output({
-          ok: false, message: pcTurn.refusal, doNotRetry: true,
-          ...(pcTurn.refusal !== pcNotOriginComputer ? { status: 'refused' } : {}),
+          ok: false, message: pcReport(pcTurn, pcTurn.refusal), doNotRetry: true,
+          ...(pcTurn.refusal !== pcNotOriginComputer ? { status: pcTurn.opened?.length ? 'partial' : 'refused' } : {}),
         });
-      const answer = usePcReceipt && pcTurn.unverifiedResult ? pcTurn.unverifiedResult : result.reply;
+      const answer = usePcReceipt && pcTurn.unverifiedResult ? pcReport(pcTurn, pcTurn.unverifiedResult) : result.reply;
       // PI can complete successfully even when some or all appointments remain unconfirmed.
       const outcome = recovered ? 'ok' : result.itemizedBooking && result.outcome === 'ok' ? 'failed' : result.outcome;
       const settlement = output({
@@ -763,6 +773,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       return result.retainedResult && draftCommitOutcome === undefined && !result.visualShown
         ? { ...settlement, retainedResult: result.retainedResult, ...(result.itemizedBooking ? { itemizedBooking: true } : {}) } : settlement;
     } finally {
+      screen?.cancel();
       signal.removeEventListener('abort', stopPiTurn);
       if (draftCommitToken && !draftCommitSettled) {
         // Once PI has started, a write may have been dispatched, so an interrupted turn stays uncertain and is never retried blindly.

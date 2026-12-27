@@ -7,6 +7,7 @@ import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
 import { coreModule } from '../core/index.js';
+import type { ToolCallStore } from '../core/tool-calls.js';
 import type { JarvisTool } from '../core/tool-registry.js';
 import { createTokenVerifier, runnerEventsRole } from './verify.js';
 import { loadAuthConfig } from './config.js';
@@ -317,7 +318,7 @@ function agentFixture(backendConfig = agentConfig) {
     inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false },
     execute: async (input, request) => { seen.push({ principal: request.principal, agent: request.agentPrincipal }); return input; },
   };
-  const record = vi.fn(async () => {});
+  const record = vi.fn<ToolCallStore['record']>(async () => {});
   const app = buildApp(backendConfig, createLogger(backendConfig, undefined, output), {
     auth: createTokenVerifier(backendConfig.auth, createRemoteJWKSet(url, { timeoutDuration: 100, cooldownDuration: 30_000 })),
     modules: [coreModule, { id: 'extension', tools: [tool], registerRoutes: async () => {} }],
@@ -373,12 +374,25 @@ describe('Jarvis agent identity on the tool routes', () => {
       ...coreModule.tools.map(({ name }) => name), 'extension_echo',
     ]);
 
+    const beforeCall = Date.now();
     const called = await app.inject({
       method: 'POST', url: '/tools/extension_echo', headers: { authorization, 'x-jarvis-message-id': '42' }, payload: { text: 'hej' },
     });
+    const afterCall = Date.now();
     expect(called.statusCode).toBe(200);
     expect(called.json()).toEqual({ tool: 'extension_echo', outcome: 'ok', result: { text: 'hej' }, confirmation: 'extension_echo answered.' });
-    expect(record).toHaveBeenCalledWith({ messageId: '42', tool: 'extension_echo', arguments: { text: 'hej' }, result: { text: 'hej' }, outcome: 'ok' });
+    expect(record.mock.calls).toStrictEqual([[
+      { messageId: '42', tool: 'extension_echo', arguments: { text: 'hej' }, result: { text: 'hej' }, outcome: 'ok' },
+      {
+        activityId: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
+        startedAt: expect.any(Number), endedAt: expect.any(Number),
+      },
+    ]]);
+    const { startedAt, endedAt } = record.mock.calls[0]![1]!;
+    expect(Number.isSafeInteger(startedAt) && Number.isSafeInteger(endedAt)).toBe(true);
+    expect(startedAt).toBeGreaterThanOrEqual(beforeCall);
+    expect(endedAt).toBeGreaterThanOrEqual(startedAt);
+    expect(endedAt).toBeLessThanOrEqual(afterCall);
     expect(seen).toEqual([{ principal: null, agent: { kind: 'jarvis-agent', objectId: agentObjectId, tenantId: config.auth.tenantId } }]);
   });
   it('accepts an agent token without the optional idtyp claim', async () => {

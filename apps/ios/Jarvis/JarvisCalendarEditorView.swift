@@ -60,7 +60,7 @@ struct JarvisCalendarEditorBox: View {
         .environment(\.timeZone, session.calendar.timeZone)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("calendar.editor")
-        .task(id: session.occurrence.id) { await session.load() }
+        .task(id: session.identity) { await session.load() }
         .sheet(isPresented: $showsCalendarPicker) {
             JarvisCalendarPickerSheet(model: model, selectedId: session.active.calendarId) { info in
                 session.update { $0.calendarId = info.id }
@@ -634,6 +634,16 @@ struct JarvisCalendarEditorBox: View {
         if let refusal = session.refusal {
             JarvisFailureNotice(title: "This change was refused", message: refusal)
         }
+        if session.canKeepOriginal {
+            JarvisFailureNotice(
+                title: "Check Apple Calendar",
+                message: "Check this date and later dates for a second series. If only the original remains, keep it and leave your edits unsaved.",
+                actionTitle: "Keep original"
+            ) { Task { await session.keepOriginal() } }
+        }
+        if let notice = session.recoveryNotice {
+            JarvisStatusBanner(systemImage: "calendar", title: notice)
+        }
         if let failure = session.failure {
             JarvisFailureNotice(
                 title: failure, message: session.phase == .failed || !session.draftStored ? nil : "Kept on this phone until it is sent.",
@@ -647,7 +657,8 @@ struct JarvisCalendarEditorBox: View {
                 isBad: true
             )
         }
-        if session.draftStored, !session.isNew, session.failure == nil, session.conflict == nil, !session.deletedOnServer {
+        if session.draftStored, !session.isNew, session.failure == nil, session.conflict == nil, !session.deletedOnServer,
+           !session.canKeepOriginal, session.recoveryNotice == nil {
             JarvisInlineTag(title: "Kept on this phone, waiting to be sent", isAccent: true)
         }
         if let latest = session.conflict {
@@ -666,7 +677,7 @@ struct JarvisCalendarEditorBox: View {
 
     private var footer: some View {
         HStack(spacing: theme.spacing.small) {
-            if !session.isNew {
+            if !session.isNew, session.offersDelete {
                 JarvisLabelledButton(title: "Delete", systemImage: "trash", identifier: "calendar.editor.delete",
                                      isBusy: false, isDisabled: !session.canDelete,
                                      isDestructive: true, isCompact: true) {
@@ -677,6 +688,8 @@ struct JarvisCalendarEditorBox: View {
                     Button(deleteTitle, role: .destructive) { Task { await session.delete() } }
                     Button("Cancel", role: .cancel) {}
                 }
+            } else if !session.isNew {
+                Text("Delete in Apple Calendar").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
             }
             if session.isSaving {
                 Text("Saving").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
@@ -694,11 +707,13 @@ struct JarvisCalendarEditorBox: View {
                 } message: {
                     Text("The copy kept on this phone is deleted. The event in the calendar does not change.")
                 }
+                .disabled(session.isDeleting)
                 // A new event has nothing in the calendar to keep: Discard changes or Done are the only exits.
                 if !session.isNew {
                     JarvisTextButton(title: "Close", identifier: "calendar.editor.keep") {
                         model.closeEditorKeepingDraft()
                     }
+                    .disabled(session.isDeleting)
                 }
             } else if session.isNew || session.needsDone || session.failure != nil || session.refusal != nil
                 || session.invalid != nil || session.scopeNotice != nil {
@@ -706,6 +721,7 @@ struct JarvisCalendarEditorBox: View {
                                  identifier: "calendar.editor.discard") {
                     model.closeEditorDiscarding()
                 }
+                .disabled(session.isDeleting)
             }
             JarvisLabelledButton(title: "Done", identifier: "calendar.editor.done", isBusy: session.isSaving,
                                  isCompact: true, role: .primary) {

@@ -1,111 +1,34 @@
 import { createContext, useContext, useEffect, useMemo, useSyncExternalStore } from "react";
+import { historyStart } from "./guided-health.mjs";
 import { addDays, daysBetween } from "../home/home-data.mjs";
-import { listReport, localDate, sampleLifts, sampleWorkouts, type Lift, type QueryPage, type Row, type Workout } from "../chat/health-data";
+import { listReport, sampleLifts, sampleWorkouts, type Lift, type QueryPage, type Row, type Workout } from "../chat/health-data";
 
-/** `quiet`: what is on screen is from today and is only being checked again. */
-export type Read<T> = { data?: T; loading: boolean; error?: string; quiet?: boolean };
-/** A read with nothing settled to show yet. */
+import { HealthStore, reportKey, type Read } from "./health-store";
+export { HealthStore, reportKey, type Read };
+
 export const pending = (read: Read<unknown>) => read.loading && !read.quiet;
 export type Rows = { items: Row[]; synced: string | null; partial: boolean; from?: string; to?: string };
 export type WorkoutLogReport = { items: Workout[]; hasMore?: boolean };
 type Page = QueryPage<Row> & { freshness?: { sourceProcessedCommittedAt?: string | null } };
-type Entry = { load: () => Promise<unknown>; state: Read<unknown>; run: number; name?: string; day?: string };
-const waiting: Read<never> = { loading: true };
-
-/** Every read of the Health page, kept by key so the tabs share what is loaded and one refresh reloads it all. */
-export class HealthStore {
-  private entries = new Map<string, Entry>();
-  private mounted = new Map<string,number>();
-  private listeners = new Set<() => void>();
-  subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
-  get<T>(key: string) { return (this.entries.get(key)?.state ?? waiting) as Read<T>; }
-  constructor(private owner: string | null = null) {}
-  /** A read with a `name` keeps a copy on this computer (encrypted by Windows), shown at once the next time while the new answer loads. */
-  ensure(key: string, load: () => Promise<unknown>, name?: string) {
-    if (this.entries.has(key)) return;
-    const entry: Entry = { load, state: waiting, run: 0, name };
-    this.entries.set(key, entry);
-    const api = window.jarvisWindow;
-    if (name && api && this.owner) void api.workspace<unknown>("loadLocal", { owner: this.owner, key: "health:" + name }).then(copy => {
-      if (copy == null || entry.state.data !== undefined) return;
-      entry.state = { ...entry.state, data: copy };
-      this.emit();
-    }).catch(() => { /* Without a copy the read simply waits for the server. */ });
-    void this.fetch(key);
-  }
-  /** Refresh a returning report once, even when multiple visible charts share it. */
-  watch(key:string,load:()=>Promise<unknown>,name?:string){
-    const count=this.mounted.get(key)??0;
-    this.mounted.set(key,count+1);
-    const entry=this.entries.get(key);
-    if(!entry)this.ensure(key,load,name);
-    else if(!count&&!entry.state.loading){
-      entry.load=load;
-      // Yesterday's answer is not passed off as current: it is dimmed while it is read again.
-      void this.fetch(key,entry.day===localDate(new Date()));
-    }
-    return ()=>{
-      const remaining=(this.mounted.get(key)??1)-1;
-      if(remaining)this.mounted.set(key,remaining);
-      else this.mounted.delete(key);
-    };
-  }
-  /** Reloads one read, or all of them. What is on screen stays until the new answer is in. */
-  refresh(key?: string) { for (const name of key ? [key] : [...this.entries.keys()]) void this.fetch(name); }
-  /** Something on screen is being checked again without covering it. */
-  revalidating = () => [...this.entries.values()].some(entry => entry.state.loading && entry.state.quiet);
-  private async fetch(key: string, quiet = false) {
-    const entry = this.entries.get(key);
-    if (!entry) return;
-    const run = ++entry.run;
-    quiet &&= entry.state.data !== undefined;
-    // A quiet check keeps an earlier failure on show until the new answer is in.
-    entry.state = { data: entry.state.data, loading: true, ...(quiet ? { quiet, error: entry.state.error } : {}) };
-    this.emit();
-    try {
-      const data = await entry.load();
-      if (run === entry.run) {
-        entry.state = { data, loading: false };
-        entry.day = localDate(new Date());
-        if (entry.name && this.owner) void window.jarvisWindow?.workspace("saveLocal", { owner: this.owner, key: "health:" + entry.name, value: data }).catch(() => { /* The copy is only a head start. */ });
-      }
-    } catch (e) {
-      if (run === entry.run) entry.state = { data: entry.state.data, loading: false, error: e instanceof Error ? e.message : "Could not read your health data." };
-    }
-    if (run === entry.run) this.emit();
-  }
-  private emit() { for (const listener of this.listeners) listener(); }
-}
-
-// The page's reads outlive the page, so coming back to Health shows it at once. Only the signed-in account's are kept.
-let kept: { owner: string | null; store: HealthStore } | undefined;
-export function healthStore(owner: string | null) {
-  if (kept?.owner !== owner) kept = { owner, store: new HealthStore(owner) };
-  return kept.store;
-}
-
-export type Span = "day" | "week" | "month" | 7 | 30 | 90 | 365 | "last_month";
+export type Span = "day" | "week" | "month" | "year" | "last_month";
 export type HealthScope = { store: HealthStore; account: string | null; today: string; span: Span; /** The day "day" shows; today when absent. */ day?: string };
 export const HealthContext = createContext<HealthScope | null>(null);
 export const useHealth = () => useContext(HealthContext)!;
-/** The last 365 days, oldest first. One request may span at most 366 days. */
-export const yearOf = (today: string) => daysBetween(addDays(today, -364), today);
+/** At least the last 365 days, oldest first. One request may span at most 366 days. */
+export const yearOf = (today: string) => daysBetween(historyStart(today), today);
 
 /** Stable store key for a `useRows` query so callers can inspect live read state without triggering extra fetches. */
-export function rowsKey(account: string | null, today: string, source: string, extra: Record<string, string | boolean> = {}) {
+export function rowsKey(account: string | null, today: string, source: string, extra: Record<string, string | boolean> = {}, wide = true) {
   const dated = source !== "daily.health.lifts";
-  const parameters = { source, ...extra, ...(dated ? { startDate: addDays(today, -364), endDate: today } : {}) };
-  return JSON.stringify([account, parameters]);
-}
-export function reportKey(account: string | null, operation: string, parameters: Record<string, string | number | boolean>) {
-  return JSON.stringify([account, operation, parameters]);
+  const parameters = { source, ...extra, ...(dated ? { startDate: historyStart(today), endDate: today } : {}) };
+  return reportKey(account, "healthQuery", { ...parameters, limit: wide ? 500 : 100 }, today);
 }
 export const WORKOUT_LOG_PARAMS = { limit: "500" } as const;
 
 /** A read kept in the page's store under a key. */
-export function useStored<T>(key: string, load: () => Promise<T>, name?: string) {
+export function useStored<T>(key: string, load: () => Promise<T>, copy?: { slot: string; valid: (value: T) => boolean }) {
   const { store } = useHealth();
-  useEffect(() => store.watch(key, load, name), [store, key]);
+  useEffect(() => store.watch(key, load, copy), [store, key]);
   const state = useSyncExternalStore(store.subscribe, () => store.get<T>(key));
   return { ...state, refresh: () => store.refresh(key) };
 }
@@ -115,10 +38,12 @@ export type Stored<T> = ReturnType<typeof useStored<T>>;
 export function useRows(source: string, extra: Record<string, string | boolean> = {}, wide = true): Stored<Rows> {
   const { account, today } = useHealth();
   const dated = source !== "daily.health.lifts";
-  const from = dated ? addDays(today, -364) : undefined;
+  const from = dated ? historyStart(today) : undefined;
   const to = dated ? today : undefined;
   const parameters = { source, ...extra, ...(dated ? { startDate: from!, endDate: to! } : {}) };
-  return useStored<Rows>(rowsKey(account, today, source, extra), async () => {
+  const validRow = (row: Row) => row && typeof row === "object" && !Array.isArray(row) &&
+    (!extra.metric || row.metric_name === undefined || row.metric_name === extra.metric);
+  return useStored<Rows>(rowsKey(account, today, source, extra, wide), async () => {
     const api = window.jarvisWindow;
     if (!api) return { items: sampleRows(source, String(extra.metric ?? ""), today), synced: null, partial: false, ...(dated ? { from, to } : {}) };
     if (!account) throw new Error("Sign in to load your health data.");
@@ -126,33 +51,39 @@ export function useRows(source: string, extra: Record<string, string | boolean> 
     let cursor: unknown, synced: string | null = null;
     for (let page = 0; page < 8; page++) {
       const report = await api.workspace<Page>("healthQuery", { ...parameters, limit: wide ? 500 : 100, ...(cursor ? { cursor } : {}) });
-      if (!Array.isArray(report?.items) || !report.coverage) throw new Error("Jarvis returned an incomplete report. Refresh to try again.");
+      if (!Array.isArray(report?.items) || typeof report.coverage?.hasMore !== "boolean" || report.coverage.hasMore && !report.coverage.next) throw new Error("Jarvis returned an incomplete report. Refresh to try again.");
+      if (!report.items.every(validRow)) throw new Error("Jarvis returned an unexpected health reading.");
       items.push(...report.items);
       synced ??= report.freshness?.sourceProcessedCommittedAt ?? null;
       cursor = report.coverage.hasMore ? report.coverage.next : undefined;
       if (!cursor) break;
     }
     return { items, synced, partial: !!cursor, ...(dated ? { from, to } : {}) };
-  }, [source, ...Object.values(extra)].join(".").replace(/[^\w.-]/g, "-"));
+  }, {
+    slot: [source, extra.metric].filter(Boolean).join("."),
+    valid: rows => rows?.from === from && rows?.to === to && typeof rows.partial === "boolean" &&
+      (rows.synced === null || typeof rows.synced === "string") && Array.isArray(rows.items) &&
+      rows.items.every(validRow),
+  });
 }
 /** One daily measurement for the last year. A measurement the phone does not sync reads as no rows. */
 export const useMetric = (metric: string) => useRows("daily.health.metrics", { metric });
 
 /** A single report such as the targets or the workout log. */
 export function useReport<T>(operation: string, parameters: Record<string, string | number | boolean>, preview: () => T, validate: (value: T) => boolean): Stored<T> {
-  const { account } = useHealth();
-  return useStored<T>(reportKey(account, operation, parameters), async () => {
+  const { account, today } = useHealth();
+  return useStored<T>(reportKey(account, operation, parameters, today), async () => {
     const api = window.jarvisWindow;
     if (api && !account) throw new Error("Sign in to load your health data.");
-    const data = api ? await api.workspace<T>(operation, parameters) : preview();
+    const data = api ? await api.workspace<T>(operation, { ...parameters, fresh: true }) : preview();
     if (!validate(data)) throw new Error("Jarvis returned an incomplete report. Refresh to try again.");
     return data;
-  }, operation);
+  }, { slot: operation === "healthHistory" ? operation + "." + parameters.metric : operation, valid: validate });
 }
 
 export type Targets = { targets: Record<string, number | null> };
-const targetsReport = (value: Targets) => !!value?.targets && typeof value.targets === "object";
-const workoutLogReport = (value: WorkoutLogReport) => listReport(value) && (value.hasMore === undefined || typeof value.hasMore === "boolean");
+const targetsReport = (value: Targets) => !!value?.targets && typeof value.targets === "object" && !Array.isArray(value.targets) && Object.values(value.targets).every(n => n === null || Number.isFinite(n));
+const workoutLogReport = (value: WorkoutLogReport) => listReport(value) && value.items.every(item => typeof item?.id === "string" && typeof item.startedAt === "string") && (value.hasMore === undefined || typeof value.hasMore === "boolean");
 export const useTrainingTargets = () => useReport<Targets>("trainingTargets", {}, () => ({ targets: { gymSessionsPerWeek: 3, runSessionsPerWeek: 2, dailySteps: 8000 } }), targetsReport);
 export const useNutritionTargets = () => useReport<Targets>("nutritionTargets", {}, () => ({ targets: { restingKcal: 1900, deficitKcal: 200, proteinGrams: 130 } }), targetsReport);
 export const useWorkoutLog = () => useReport<WorkoutLogReport>("workoutLog", WORKOUT_LOG_PARAMS, () => ({ ...sampleWorkouts(), hasMore: false }), workoutLogReport);

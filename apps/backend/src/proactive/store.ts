@@ -1,3 +1,4 @@
+import { currentPiWorker } from './worker-context.js';
 import { updateFeeds } from './source-priority.js';
 import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
@@ -9,7 +10,7 @@ import {
   ProactiveSettingsConflictError,
 } from './preferences.js';
 import {
-  findingCategories, RELEASED_RUN_REASON, sourceIds, type FindingCategory, type Item, type ProactiveSchedule,
+  findingCategories, RELEASED_RUN_REASON, RUN_LEASE_MS, sourceIds, type FindingCategory, type Item, type ProactiveSchedule,
   type ProactiveSettings, type RunSummary, type SourceId, type SourceStatus, type SuggestionScope,
   type SuggestionScopePreference,
 } from './types.js';
@@ -124,9 +125,27 @@ export interface ProactiveItemsStore {
   renameEvidenceTaskPaths?(moves: readonly { readonly from: string; readonly to: string }[]): Promise<number>;
 }
 export interface ProactiveRunsStore {
-  claim(input: { trigger: RunSummary['trigger']; slot: string | null; now: Date }): Promise<{ run: RunSummary; generation: number } | null>;
+  /** All active PI work, including reflection and the Inbox tail that outlives a scheduled run. */
+  /** Synchronous fence for the memory store. SQL checks the same token under lock before commit. */
+  ownsWorker?(token: string, now: Date): boolean;
+  acquireWorker(token: string, now: Date): Promise<boolean>;
+  renewWorker(token: string, now: Date): Promise<boolean>;
+  releaseWorker(token: string): Promise<void>;
+  workerBusy(now: Date): Promise<boolean>;
+  claim(input: { trigger: RunSummary['trigger']; slot: string | null; now: Date; preparing?: boolean }): Promise<{ run: RunSummary; generation: number } | null>;
+  /** Commits the boundary after which a crash must not automatically replay the work. */
+  beginWake(id: string, generation: number, now: Date): Promise<boolean>;
+  /** Extends a live lease only. An expired run counts as finished everywhere, so its holder cannot revive it. */
   heartbeat(id: string, generation: number, now: Date): Promise<boolean>;
-  finish(id: string, generation: number, status: Exclude<RunSummary['status'], 'running'>, reason: string | null, findingCount: number, finishedAt: Date): Promise<boolean>;
+  /** Read back a scheduled claim after losing a heartbeat response. */
+  ownsRun(id: string, generation: number, now: Date): Promise<boolean>;
+  /**
+   * Ends a running claim. `done` once the lease has run out is stored as `failed`/`claim_lost` and returns false.
+   * `freeReclaimed`: the run did nothing, so its release also lands after another process closed the run-out lease.
+   */
+  finish(id: string, generation: number, status: Exclude<RunSummary['status'], 'running'>, reason: string | null, findingCount: number, finishedAt: Date, freeReclaimed?: boolean, review?: boolean): Promise<boolean>;
+  takeReview(token: string, runId?: string): Promise<{ runId: string; trigger: RunSummary['trigger'] } | undefined>;
+  finishReview(token: string, runId: string, deferred: boolean): Promise<void>;
   latest(): Promise<RunSummary | null>;
   running(now: Date): Promise<RunSummary | null>;
   list(limit: number): Promise<RunSummary[]>;
@@ -139,9 +158,21 @@ export interface ProactiveSourceStatusStore {
   upsert(status: SourceStatus, xStreamHolder?: string): Promise<void>;
 }
 export type ProactiveSpendKind = 'turn' | 'scoring' | 'rehearsal' | 'home';
+export interface StandaloneSpend {
+  runId: string; month: string; kind: 'scoring' | 'rehearsal' | 'turn'; createdAt: Date;
+  amount: number; limit: number;
+}
 export interface ProactiveSpendStore {
+  /** Scoring, rehearsal and Inbox calls have no live batch. A top-up replaces the same run's hold. */
+  reserveSpend?(input: StandaloneSpend): Promise<boolean>;
+  releaseSpend?(runId: string): Promise<void>;
+  recoverSpend?(): Promise<void>;
+  rehearsalTotals?(ids: readonly string[]): Promise<{ costDkk: number; capAccountedDkk: number; heldDkk: number; holds: number }>;
   /** A call without a kind is a model turn. Scoring, rehearsal and Home spend are stored with their own kind but count toward the same monthly cap; only turns and scoring count against the daily wake allowance. */
   record(input: {
+    cache?: import('../core/usage-pricing.js').InputCache;
+    judgmentCache?: import('../core/usage-pricing.js').InputCache | undefined;
+    estimatedInput?: boolean;
     runId: string; month: string; inputTokens: number; outputTokens: number; estimatedDkk: number; createdAt: Date;
     /** Total cap charge, including any unpriced usage reserve. Never add this to estimatedDkk. */
     capAccountedDkk?: number;
@@ -191,7 +222,7 @@ function runSummary(run: RunSummary & { generation: number; leaseUntil: number }
     trigger: run.trigger,
     slot: run.slot,
     status: run.status,
-    reason: run.reason,
+    reason: run.status === 'running' ? null : run.reason,
     startedAt: run.startedAt,
     finishedAt: run.finishedAt,
     findingCount: run.findingCount,
@@ -208,8 +239,10 @@ export function createMemoryProactiveStore(
   const items = new Map<string, Item>();
   const findings = new Map<string, string>();
   const materials = new Map<string, string>();
-  const runs: (RunSummary & { generation: number; leaseUntil: number })[] = [];
+  let worker: { token: string; until: number } | undefined;
+  const runs: (RunSummary & { generation: number; leaseUntil: number; review?: { deferrals: number; token?: string } })[] = [];
   const sources = new Map<SourceId, SourceStatus>();
+  const holds = new Map<string, StandaloneSpend>();
   const spend: {
     capAccountedDkk: number; month: string; estimatedDkk: number; runId: string; kind: ProactiveSpendKind; createdAt: Date;
     /** A Home reservation held for an unknown outcome: it counts toward the cap but is not observed spend. */
@@ -412,6 +445,7 @@ export function createMemoryProactiveStore(
             throw new Error('lease_lost');
           }
         }
+        currentPiWorker();
         items.set(item.id, item);
         for (const key of datedKeys) {
           const duplicate = items.get(findings.get(key)!);
@@ -451,12 +485,29 @@ export function createMemoryProactiveStore(
       },
     },
     runs: {
-      async claim({ trigger, slot, now }) {
+      ownsWorker(token, now) { return worker?.token === token && worker.until > now.getTime(); },
+      async acquireWorker(token, now) {
+        if (worker && worker.until > now.getTime()) return false;
+        worker = { token, until: now.getTime() + RUN_LEASE_MS };
+        return true;
+      },
+      async renewWorker(token, now) {
+        if (worker?.token !== token || worker.until <= now.getTime()) return false;
+        worker.until = now.getTime() + RUN_LEASE_MS;
+        return true;
+      },
+      async releaseWorker(token) { if (worker?.token === token) worker = undefined; },
+      async workerBusy(now) { return Boolean(worker && worker.until > now.getTime()); },
+      async claim({ trigger, slot, now, preparing = false }) {
+        let releasedHere = false;
+        const reason = preparing && slot ? 'preparing' : null;
         for (const run of runs) {
           if (run.status === 'running' && run.leaseUntil <= now.getTime()) {
+            const untouched = run.reason === 'preparing';
+            releasedHere ||= untouched && slot === run.slot;
             Object.assign(run, {
-              status: 'failed',
-              reason: 'lease_lost',
+              status: untouched ? 'skipped' : 'failed',
+              reason: untouched ? RELEASED_RUN_REASON : 'lease_lost',
               finishedAt: now.toISOString(),
               generation: run.generation + 1,
             });
@@ -465,19 +516,19 @@ export function createMemoryProactiveStore(
         const active = runs.some((run) => run.status === 'running' && run.leaseUntil > now.getTime());
         const slotKeys = slot === null ? null : new Set(briefingSlotAliases(slot));
         const slotRuns = slotKeys === null ? [] : runs.filter((run) => run.slot !== null && slotKeys.has(run.slot));
-        if (active || slotRuns.some((run) => !isReleased(run))) return null;
+        if (releasedHere || active || slotRuns.some((run) => !isReleased(run))) return null;
         if (trigger === 'manual') {
           const manual = runs.filter((run) => run.trigger === 'manual' && !isReleased(run));
           if (manual.some((run) => Date.parse(run.startedAt) > now.getTime() - 5 * 60_000) ||
               manual.filter((run) => Date.parse(run.startedAt) >= copenhagenDayStart(now).getTime()).length >= 6) return null;
         }
         const startedAt = now.toISOString();
-        const leaseUntil = now.getTime() + 10 * 60_000;
+        const leaseUntil = now.getTime() + RUN_LEASE_MS;
         // A released slot run is written again, because a slot has one row for good.
         const reopened = slotRuns[0];
         if (reopened) {
           Object.assign(reopened, {
-            trigger, status: 'running', reason: null, startedAt, finishedAt: null, findingCount: 0,
+            trigger, status: 'running', reason, startedAt, finishedAt: null, findingCount: 0,
             generation: reopened.generation + 1, leaseUntil,
           });
           return { run: runSummary(reopened), generation: reopened.generation };
@@ -487,7 +538,7 @@ export function createMemoryProactiveStore(
           trigger,
           slot,
           status: 'running',
-          reason: null,
+          reason,
           startedAt,
           finishedAt: null,
           findingCount: 0,
@@ -497,17 +548,52 @@ export function createMemoryProactiveStore(
         runs.push(run);
         return { run: runSummary(run), generation: run.generation };
       },
-      async heartbeat(id, generation, now) {
-        const run = runs.find((entry) => entry.id === id && entry.status === 'running' && entry.generation === generation);
+      async beginWake(id, generation, now) {
+        const run = runs.find(entry => entry.id === id && entry.generation === generation &&
+          entry.status === 'running' && entry.leaseUntil > now.getTime());
         if (!run) return false;
-        run.leaseUntil = now.getTime() + 10 * 60_000;
+        run.reason = null;
         return true;
       },
-      async finish(id, generation, status, reason, findingCount, finishedAt) {
-        const run = runs.find((entry) => entry.id === id && entry.status === 'running' && entry.generation === generation);
+      async ownsRun(id, generation, now) {
+        return runs.some(run => run.id === id && run.generation === generation && run.status === 'running' &&
+          run.leaseUntil > now.getTime());
+      },
+      async heartbeat(id, generation, now) {
+        const run = runs.find((entry) => entry.id === id && entry.status === 'running' && entry.generation === generation &&
+          entry.leaseUntil > now.getTime());
         if (!run) return false;
-        Object.assign(run, { status, reason, findingCount, finishedAt: finishedAt.toISOString() });
+        run.leaseUntil = now.getTime() + RUN_LEASE_MS;
         return true;
+      },
+      async finish(id, generation, status, reason, findingCount, finishedAt, freeReclaimed = false, review = false) {
+        const free = freeReclaimed && status === 'skipped' && reason === RELEASED_RUN_REASON;
+        const run = runs.find((entry) => entry.id === id && (
+          (entry.status === 'running' && entry.generation === generation) ||
+          (free && entry.status === 'failed' && entry.generation === generation + 1 &&
+            (entry.reason === 'lease_lost' || entry.reason === 'interrupted_by_restart'))));
+        if (!run) return false;
+        const lapsed = status === 'done' && run.leaseUntil <= finishedAt.getTime();
+        Object.assign(run, {
+          status: lapsed ? 'failed' : status, reason: lapsed ? 'claim_lost' : reason,
+          findingCount, finishedAt: finishedAt.toISOString(),
+        });
+        if (review && !lapsed && status === 'done') run.review = { deferrals: 0 };
+        return !lapsed;
+      },
+      async takeReview(token, runId) {
+        const run = runs.find(row => row.review?.token === token) ?? runs
+          .filter(row => row.review && row.review.deferrals < 3 && !row.review.token && (!runId || row.id === runId))
+          .sort((a, b) => a.review!.deferrals - b.review!.deferrals)[0];
+        if (!run?.review || (runId && run.id !== runId)) return;
+        run.review.token = token;
+        return { runId: run.id, trigger: run.trigger };
+      },
+      async finishReview(token, runId, deferred) {
+        const run = runs.find(row => row.id === runId);
+        if (run?.review?.token !== token) return;
+        if (deferred) run.review = { deferrals: run.review.deferrals + 1 };
+        else delete run.review;
       },
       async latest() {
         const run = [...runs].sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
@@ -528,7 +614,8 @@ export function createMemoryProactiveStore(
         for (const run of runs) {
           if (run.status !== 'running' || run.leaseUntil > now.getTime()) continue;
           Object.assign(run, {
-            status: 'failed', reason: 'interrupted_by_restart', finishedAt: now.toISOString(),
+            status: run.reason === 'preparing' ? 'skipped' : 'failed',
+            reason: run.reason === 'preparing' ? RELEASED_RUN_REASON : 'interrupted_by_restart', finishedAt: now.toISOString(),
             generation: run.generation + 1,
           });
           changed++;
@@ -556,7 +643,18 @@ export function createMemoryProactiveStore(
       },
     },
     spend: {
+      async reserveSpend(input) {
+        const previous = holds.get(input.runId);
+        if (spend.some(row => row.runId === input.runId) || (previous && previous.month !== input.month)) return false;
+        const used = spend.filter(row => row.month === input.month).reduce((sum, row) => sum + row.capAccountedDkk, 0)
+          + [...holds.values()].filter(row => row.month === input.month && row.runId !== input.runId).reduce((sum, row) => sum + row.amount, 0);
+        if (used + input.amount > input.limit) return false;
+        holds.set(input.runId, input);
+        return true;
+      },
+      async releaseSpend(id) { holds.delete(id); },
       async record(input) {
+        holds.delete(input.runId);
         if (spend.some((entry) => entry.runId === input.runId)) return;
         if (input.wake) wakes.unshift(wakeLogEntry({
           id: input.runId, at: input.createdAt, facts: input.wake, source: null, scheduled: false,
@@ -571,7 +669,8 @@ export function createMemoryProactiveStore(
       },
       async monthTotal(month, view) {
         return spend.filter(entry => entry.month === month && !(view === 'reported' && entry.hold))
-          .reduce((total, entry) => total + (view === 'reported' ? entry.estimatedDkk : entry.capAccountedDkk), 0);
+          .reduce((total, entry) => total + (view === 'reported' ? entry.estimatedDkk : entry.capAccountedDkk), 0)
+          + (view === 'reported' ? 0 : [...holds.values()].filter(row => row.month === month).reduce((sum, row) => sum + row.amount, 0));
       },
       async monthTotalOfKind(month, kind) {
         return spend.filter((entry) => entry.month === month && entry.kind === kind)

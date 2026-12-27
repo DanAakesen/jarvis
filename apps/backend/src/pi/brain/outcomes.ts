@@ -12,11 +12,11 @@ export type BrainGatewayStage = (typeof brainGatewayStages)[number];
 // A provider can put arbitrary text in its error code, including something that looks like a short label.
 const brainFailureDetails = new Set([
   'token_unavailable', 'connect_timeout', 'connect_failed', 'no_conversation', 'no_stream', 'stream_broke',
-  'stream_ended_without_completed', 'background_budget_reservation', 'client_call_without_id', 'too_many_client_calls',
+  'stream_ended_without_completed', 'background_budget_reservation', 'background_continuation_budget', 'client_call_without_id', 'too_many_client_calls',
   'client_tool_round_limit', 'brain_deadline', 'brain_wake_failed', 'unverified_model_pricing', 'server_error', 'temporarily_unavailable',
   'timeout', 'rate_limit', 'rate_limit_exceeded', 'too_many_requests', 'content_filter', 'other',
   'direct_transport_not_configured', 'direct_model_not_configured', 'instructions_unavailable', 'malformed_response',
-  'incomplete_response', 'empty_response', 'refused', 'max_output_tokens', 'served_model_mismatch',
+  'incomplete_response', 'empty_response', 'refused', 'max_output_tokens', 'reduced_response_truncated', 'served_model_mismatch',
 ]);
 export const isBrainFailureDetail = (value: unknown): value is string =>
   typeof value === 'string' && (brainFailureDetails.has(value) || /^http_[1-5]\d\d$/u.test(value));
@@ -24,7 +24,7 @@ export const isBrainFailureDetail = (value: unknown): value is string =>
 /** What one pass of the ticker decided. `idle` and `active_activation` are not here: they never looked at the queue. */
 export const brainTickOutcomes = [
   'off', 'paused', 'no_sources', 'empty', 'spaced', 'daily_budget', 'daily_cap', 'budget_exhausted', 'quiet_hours',
-  'policy_changed', 'filtered', 'watches_unavailable', 'digest_reserved', 'waiting', 'route_blocked', 'done', 'reflected', 'failed',
+  'policy_changed', 'filtered', 'watches_unavailable', 'digest_reserved', 'waiting', 'route_blocked', 'claim_lost', 'done', 'reflected', 'failed',
 ] as const;
 export type BrainTickOutcome = (typeof brainTickOutcomes)[number];
 
@@ -44,13 +44,13 @@ export const brainLogReasons = [
   'done', 'scheduled_done', 'failed', 'cancelled', 'timeout',
   'pi_not_configured', 'pi_budget_exhausted', 'pi_unavailable', 'pi_timeout', 'pi_failed', 'pi_unsupported',
   'background_off', 'paused', 'no_sources', 'daily_cap', 'daily_budget', 'budget_exhausted', 'quiet_hours', 'policy_changed', 'spaced', 'urgent_spacing_bypass',
-  'unverified_model_pricing',
+  'unverified_model_pricing', 'response_budget_reduced',
   'satisfied_by_active_activation', 'situation_sources_unavailable',
-  'digest_reserved', 'inbox_review_failed', 'decision_log_pending', 'budget_notice_failed', 'watches_unavailable', 'spend_record_failed', 'turn_delivery_record_failed', 'watch_cost_not_recorded', 'feedback_unavailable',
-  'morning_message_missing', 'morning_delivery_failed', 'priority_unavailable',
+  'digest_reserved', 'inbox_review_failed', 'decision_log_pending', 'budget_notice_failed', 'watches_unavailable', 'spend_record_failed', 'turn_delivery_record_failed', 'watch_cost_not_recorded', 'watch_retry_failed', 'feedback_unavailable',
+  'morning_message_missing', 'morning_delivery_failed', 'finding_pending', 'priority_unavailable',
   'action_receipt_stored', 'action_receipt_delivery_failed', 'action_receipt_abandoned',
   'held_outreach_returned', 'held_notice_sent', 'held_notice_failed', 'x_unread_notice_sent', 'x_unread_notice_failed',
-  'claim_lost', 'route_blocked', 'route_unreadable', 'route_unsupported', 'route_changed',
+  'claim_lost', 'reservation_release_failed', 'route_blocked', 'route_unreadable', 'route_paused', 'route_unsupported', 'route_changed', 'aborted', 'legacy_effect_unresolved',
 ] as const;
 export type BrainLogReason = (typeof brainLogReasons)[number];
 

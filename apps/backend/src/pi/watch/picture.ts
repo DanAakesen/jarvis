@@ -279,6 +279,13 @@ export function createPicture(options: {
   }
   return {
     active, verified, reconcile, poll, stop, revise,
+    // Move only the interrupted occurrence. The previous result and last successful check still stand.
+    async retryLook(id: string, due: string, retryAt: Date, signal: AbortSignal) {
+      await mutate(signal, p => {
+        const entry = p.open.find(f => f.id === id);
+        if (entry?.next === due) entry.next = retryAt.toISOString();
+      });
+    },
     readable: (signal: AbortSignal) => read(signal).then(() => true, () => false),
     async inspect(signal: AbortSignal) {
       const p = await read(signal).catch(() => { signal.throwIfAborted(); return null; });

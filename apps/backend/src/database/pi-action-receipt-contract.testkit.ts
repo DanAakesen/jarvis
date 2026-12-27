@@ -249,6 +249,72 @@ export function describePiActionReceiptContract(
       expect(refused).toMatchObject({ status: 'daily_limit', limit: 1 });
     });
 
+    it('finds an earlier attempt at the same operation on an overlapping source, preferring a confirmed one', async () => {
+      const t = await start();
+      const operation = 'a'.repeat(64);
+      const [source, other] = [randomUUID(), randomUUID()];
+      const find = (sources: string[], except: string[] = [], key = operation) =>
+        t.world.open().receipts.earlierAttempt!(t.owner, key, sources, except);
+      const attempt: PiActionReceipt = { ...t.action(randomUUID(), 'attempt'), certainty: 'unconfirmed', operationKey: operation,
+        sources: [source.toUpperCase(), randomUUID()] };
+      await t.receipts.record(attempt);
+      expect(await find([source])).toEqual({ certainty: 'unconfirmed', confirmation: attempt.confirmation });
+      expect(await find([source], [attempt.id.toUpperCase()])).toBeUndefined();
+      expect(await find([other])).toBeUndefined();
+      expect(await find([source], [], 'b'.repeat(64))).toBeUndefined();
+
+      // A delivered receipt still counts, and a confirmed one is preferred over a newer unconfirmed one.
+      const confirmed: PiActionReceipt = { ...t.action(randomUUID(), 'confirmed'), operationKey: operation, sources: [source] };
+      await t.receipts.record(confirmed);
+      await t.deliver(t.conversations, { runId: confirmed.runId, actionReceipts: { actionIds: [confirmed.id] } });
+      await t.receipts.record({ ...attempt, id: randomUUID() });
+      expect(await find([other, source])).toEqual({ certainty: 'confirmed', confirmation: confirmed.confirmation });
+
+      const failed: PiActionReceipt = { ...t.action(randomUUID(), 'failed'), certainty: 'failed', operationKey: 'c'.repeat(64),
+        sources: [source] };
+      await t.receipts.record(failed);
+      expect(await find([source], [], 'c'.repeat(64))).toBeUndefined();
+    });
+
+    it('checks and writes in one step, so of two writers of the same effect only one is let through', async () => {
+      const t = await start();
+      const source = randomUUID();
+      const operation = 'd'.repeat(64);
+      const attempt = (key: string, sources: string[] = [source], runId: string = randomUUID()): PiActionReceipt =>
+        ({ ...t.action(runId, 'atomic'), certainty: 'unconfirmed', operationKey: key, ...(sources.length ? { sources } : {}) });
+      const write = (item: PiActionReceipt, check: { additive?: boolean; except?: string[] } = {}) =>
+        t.world.open().receipts.record({ ...item, check: { additive: true, except: [], ...check } });
+
+      const racers = [attempt(operation), attempt(operation)];
+      const results = await Promise.all(racers.map(item => write(item)));
+      expect(results.filter(result => result === undefined)).toHaveLength(1);
+      expect(results.find(result => result)).toMatchObject({ match: 'same', certainty: 'unconfirmed' });
+      const winner = racers[results.indexOf(undefined)]!;
+      expect(await t.receipts.earlierAttempt!(t.owner, operation, [source], [winner.id])).toBeUndefined();
+
+      // The same run is the same work even on another source, even when the transport call id changes.
+      expect(await write(attempt(operation, [randomUUID()], winner.runId)))
+        .toMatchObject({ match: 'same' });
+
+      expect(await write(attempt('e'.repeat(64)))).toBeUndefined();
+      expect(await write(attempt('f'.repeat(64)), { additive: false })).toBeUndefined();
+
+      const failed: PiActionReceipt = { ...attempt('1'.repeat(64), [randomUUID()]), certainty: 'failed' };
+      await t.receipts.record(failed);
+      expect(await write(attempt('1'.repeat(64), [...failed.sources!]))).toBeUndefined();
+      const own = attempt('2'.repeat(64), [randomUUID()]);
+      await t.receipts.record(own);
+      expect(await write(attempt('2'.repeat(64), [...own.sources!]), { except: [own.id] })).toBeUndefined();
+
+      // Independent runs without a shared source do not suppress each other.
+      expect(await write(attempt('3'.repeat(64), []))).toBeUndefined();
+      expect(await write(attempt('3'.repeat(64), []))).toBeUndefined();
+
+      // Different sources are different work, even for the same arguments.
+      expect(await write(attempt('4'.repeat(64), [randomUUID()]))).toBeUndefined();
+      expect(await write(attempt('4'.repeat(64), [randomUUID()]))).toBeUndefined();
+    });
+
     it('reports latest delivered receipts with createdAt and detects recent delivered successes', async () => {
       const t = await start();
       const before = new Date(Date.now() - minutes(5));

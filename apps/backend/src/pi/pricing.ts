@@ -1,15 +1,26 @@
-import { foundryTokenCosts, hasVerifiedFoundryTokenRate, highestFoundryTokenCosts } from '../core/usage-pricing.js';
+import { foundryReservationDkk, foundryTokenCosts, hasVerifiedFoundryTokenRate, highestFoundryTokenCosts } from '../core/usage-pricing.js';
 import { PI_MODEL } from './definition.js';
 
 export interface PiUsage {
   readonly inputTokens: number;
   readonly cachedTokens: number;
   readonly cacheWriteTokens?: number;
+  readonly partialCacheWriteTokens?: number;
   /** Provider returned input usage without a usable hit count. */
   readonly cacheUnknown?: boolean;
   /** Failed in-flight requests retain the existing conservative cap estimate. */
   readonly estimatedInput?: boolean;
   readonly outputTokens: number;
+}
+
+export function piUsageDetails(usage: PiUsage) {
+  return {
+    ...(usage.cacheUnknown || usage.estimatedInput ? {} : { cache: {
+      cachedTokens: usage.cachedTokens,
+      ...(usage.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: usage.cacheWriteTokens }),
+    } }),
+    ...(usage.estimatedInput ? { estimatedInput: true } : {}),
+  };
 }
 
 /** One harness call measured about 18,008 input tokens. Use this estimate when a started call reports no usage. */
@@ -51,9 +62,8 @@ export function piCostDkk(usage: PiUsage, model: string = PI_MODEL): number {
 }
 
 /**
- * Conservative cap-accounting reserve for interactive turns whose pricing could not be verified.
- * Uses the highest verified token rate without cache discounts solely to protect the monthly cap;
- * never reported as verified spend or used to admit autonomous wakes.
+ * Cap charge when pricing could not be verified. No cache discount is assumed.
+ * A direct request must be able to cover this fallback even if the selected model is cheaper.
  */
 export function conservativeUnverifiedPiCapDkk(
   usage: Pick<PiUsage, 'inputTokens' | 'outputTokens'>,
@@ -63,9 +73,12 @@ export function conservativeUnverifiedPiCapDkk(
   return Number((highest.inputDkk + highest.outputDkk).toFixed(6));
 }
 
+export { directRequestBoundDkk } from '../core/usage-pricing.js';
+
 export function verifiedPiWakePreflightDkk(model: string | null | undefined = PI_MODEL): number | null {
-  return verifiedPiCostDkk(PI_WAKE_PREFLIGHT_USAGE, model);
+  if (!model || !hasVerifiedPiPricing(model)) return null;
+  return foundryReservationDkk(model, PI_WAKE_PREFLIGHT_USAGE.inputTokens, PI_WAKE_PREFLIGHT_USAGE.outputTokens);
 }
 
 /** Default proactive wake reservation for `gpt-6.1-terra`. */
-export const PI_WAKE_PREFLIGHT_DKK = piCostDkk(PI_WAKE_PREFLIGHT_USAGE, PI_MODEL);
+export const PI_WAKE_PREFLIGHT_DKK = verifiedPiWakePreflightDkk(PI_MODEL)!;

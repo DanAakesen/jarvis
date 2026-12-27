@@ -4,12 +4,15 @@ import type {
   ApprovalNotificationStore,
   StoredApprovalNotificationRegistration,
 } from '../database/approval-notification-store.js';
+import type { WebPushResult } from '../push/webpush.js';
 import type { ApprovalNotificationSender } from '../push/approval-notifications.js';
 import { ownerReminderApnsFixtures } from './owner-reminder-apns.testkit.js';
 import { createMemoryOwnerReminderStore } from './owner-reminder-store.js';
 import type { ReminderActions } from './reminder-actions.js';
 import { createNativeProactiveDelivery } from './native-delivery.js';
-import type { SystemPushRequest } from './push-delivery.js';
+import {
+  createSystemPushDelivery, type AutomaticReminderOccurrence, type SystemPushOutcome, type SystemPushRequest,
+} from './push-delivery.js';
 
 const owner = randomUUID();
 const registration: StoredApprovalNotificationRegistration = {
@@ -81,6 +84,90 @@ async function setup(
     advance: (value: Date) => { clock = new Date(value); },
   };
 }
+
+function browserFallback() {
+  const store = {
+    listSubscriptions: vi.fn(async () => [{ id: 'browser', endpoint: 'https://push.example.test', p256dh: 'x', auth: 'y' }]),
+    readVapidKey: vi.fn(async () => ({ publicKey: 'fixture', privateKey: 'fixture' })),
+    insertVapidKey: vi.fn(async () => {}),
+    removeSubscription: vi.fn(async () => {}),
+    recordSubscriptionResult: vi.fn(async () => {}),
+  };
+  const send = vi.fn<(subscription: unknown, payload: Buffer) => Promise<WebPushResult>>(
+    async () => ({ attempted: 1, accepted: true, statusCode: 201, removed: false }),
+  );
+  return { store, send, publicOrigin: 'https://jarvis.example.test', ownerObjectId: owner };
+}
+
+describe('native-first reminder delivery', () => {
+  it.each([false, true])('keeps the occurrence and exact finding without consulting browser storage (site configured: %s)', async configured => {
+    const send = vi.fn<ApprovalNotificationSender['send']>(async () => ({ accepted: true, invalidToken: false, statusCode: 200 }));
+    const { delivery: native, request } = await setup({ send });
+    const web = browserFallback();
+    web.store.listSubscriptions.mockRejectedValue(new Error('browser storage unavailable'));
+    const system = createSystemPushDelivery({ native, ...(configured ? { web } : {}) });
+    expect(await system.hasRecipients()).toBe(true);
+    expect(await system.send(request, AbortSignal.timeout(1000))).toMatchObject({
+      status: 'sent', provider: 'apns', deliveryEvidence: { acceptedRecipientCount: 1 },
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(send.mock.calls[0]![1].toString())).toMatchObject({
+      proactiveItemID: request.itemId, ownerReminderID: request.ownerReminderDelivery!.scheduleId,
+    });
+    expect(web.store.listSubscriptions).not.toHaveBeenCalled();
+    expect(web.store.readVapidKey).not.toHaveBeenCalled();
+    expect(web.send).not.toHaveBeenCalled();
+  });
+
+  it('keeps uncertain APNs delivery in the outbox without a browser replay', async () => {
+    const { delivery: native, request } = await setup({ send: async () => { throw new Error('lost receipt'); } });
+    const web = browserFallback();
+    const system = createSystemPushDelivery({ native, web });
+    expect(await system.send(request, AbortSignal.timeout(1000))).toMatchObject({
+      provider: 'apns', status: 'failed', deliveryEvidence: { pendingRecipientCount: 1 },
+    });
+    expect(web.store.listSubscriptions).not.toHaveBeenCalled();
+  });
+
+  it('uses the browser only when configured and no native recipient exists', async () => {
+    const request: SystemPushRequest = { kind: 'alert', origin: 'proactive_alert', itemId: randomUUID(), count: 1 };
+    const native = { hasRecipients: async () => false, send: async () => undefined };
+    const web = browserFallback();
+    const offline = createSystemPushDelivery({ native });
+    expect(await offline.hasRecipients()).toBe(false);
+    expect(await offline.send(request, AbortSignal.timeout(1000))).toMatchObject({ status: 'skipped', reason: 'no_subscription' });
+    const system = createSystemPushDelivery({ native, web });
+    expect(await system.hasRecipients()).toBe(true);
+    expect(await system.send(request, AbortSignal.timeout(1000))).toMatchObject({ status: 'sent', provider: 'web_push' });
+    expect(web.send).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(web.send.mock.calls[0]![1].toString()).itemId).toBe(request.itemId);
+  });
+
+  it('sends only an unregistered occurrence from a mixed batch to the browser', async () => {
+    const occurrence = (title: string): AutomaticReminderOccurrence => ({
+      title, id: randomUUID(), itemId: randomUUID(), dueAt: now, leaseUntil: new Date(now.getTime() + 60_000),
+    });
+    const old = occurrence('Old'), fresh = occurrence('Fresh');
+    const web = browserFallback();
+    const native = {
+      hasRecipients: async () => true,
+      send: async (): Promise<SystemPushOutcome> => ({
+        status: 'failed', reason: 'provider_unavailable', attempted: 1, accepted: 0, statusCode: null,
+        perOccurrence: {
+          [old.id]: { status: 'failed', reason: 'provider_unavailable', statusCode: null },
+          [fresh.id]: { status: 'skipped', reason: 'no_subscription', statusCode: null },
+        },
+      }),
+    };
+    const result = await createSystemPushDelivery({ native, web, now: () => now }).send({
+      kind: 'overdue', count: 2, itemId: old.itemId, origin: 'proactive_reminder', automaticOccurrences: [old, fresh],
+    }, AbortSignal.timeout(1000));
+    expect(result.perOccurrence?.[old.id]?.status).toBe('failed');
+    expect(result.perOccurrence?.[fresh.id]?.status).toBe('sent');
+    expect(web.send).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(web.send.mock.calls[0]![1].toString())).toMatchObject({ itemId: fresh.itemId, count: 1, body: 'Fresh' });
+  });
+});
 
 describe('durable native owner reminder delivery', () => {
   it.each(ownerReminderApnsFixtures)('$name', async (fixture) => {

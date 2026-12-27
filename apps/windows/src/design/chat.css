@@ -77,27 +77,6 @@ html[data-transparency=solid] .jv-chatsearch__layer { background: var(--surface-
 .jv-tabs button { position: relative; display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0; border: 0; background: transparent; color: var(--ink-muted); font-size: 13px; font-weight: 500; white-space: nowrap; }
 .jv-tabs button:hover { color: var(--ink); }
 .jv-tabs button[aria-selected="true"] { color: var(--ink); } .jv-tabs button[aria-selected="true"]::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; background: var(--accent); }
-.jv-ctx { position: relative; display: flex; flex-direction: column; flex: none; min-width: 320px; max-width: 70%; border-left: 1px solid var(--line); background: var(--surface-sunken); }
-.jv-ctx__head { flex: none; display: flex; align-items: center; gap: var(--space-1); height: 36px; padding: 0 var(--space-2); border-bottom: 1px solid var(--line); }
-.jv-ctx__head .jv-tabs { min-width: 0; gap: 2px; overflow-x: auto; scrollbar-width: none; border: 0; }
-.jv-ctx__head .jv-tabs::-webkit-scrollbar { display: none; }
-.jv-ctx__head .jv-tabs > span { position: relative; flex: 1 1 152px; width: 152px; min-width: 32px; container: panel-tab / inline-size; }
-.jv-ctx__head .jv-tabs > [data-selected=true] { min-width: 88px; }
-.jv-ctx__head .jv-tabs button[role=tab] { width: 100%; height: 28px; gap: 5px; padding: 0 23px 0 7px; border-radius: var(--jv-r-control); }
-.jv-ctx__head .jv-tabs button[role=tab]::after { content: none; }
-.jv-ctx__head .jv-tabs button[role=tab] > span { overflow: hidden; text-overflow: ellipsis; }
-.jv-ctx__head .jv-tabs .jv-ctx__x { position: absolute; top: 5px; right: 3px; justify-content: center; width: 18px; height: 18px; border-radius: var(--jv-r-tiny); color: var(--ink-faint); }
-.jv-ctx__head .jv-tabs > span:hover, .jv-ctx__head .jv-tabs .jv-ctx__x:hover { background: var(--fill-control); border-radius: var(--jv-r-control); color: var(--ink); }
-@container panel-tab (width < 88px) {
-  .jv-ctx__head .jv-tabs .jv-ctx__x { display: none; }
-  .jv-ctx__head .jv-tabs button[role=tab] { padding-right: 5px; }
-}
-@container panel-tab (width < 58px) {
-  .jv-ctx__head .jv-tabs button[role=tab] { justify-content: center; padding: 0; }
-  .jv-ctx__head .jv-tabs button[role=tab] > span { display: none; }
-}
-.jv-ctx__title { color: var(--ink-muted); font-size: 13px; font-weight: 500; }
-.jv-ctx .context-tiles { flex: 1; min-height: 0; }
 
 html[data-motion=reduced] .jv-caret, html[data-motion=reduced] .jv-tools .is-running svg:last-child { animation: none; }
 @media (prefers-reduced-motion: reduce) { .jv-caret, .jv-tools .is-running svg:last-child { animation: none; } }

@@ -95,6 +95,7 @@ import { join } from "node:path";
 import { lineDecoder, startBrowserHost } from "../electron/browser-host.mjs";
 import { registerPanelBrowser } from "../electron/panel-browser.mjs";
 import { workspaceFeed } from "../electron/workspace-feed.mjs";
+import { refusals } from "../shared/voice-text-wire.mjs";
 
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(done => setImmediate(done)); };
 /** Main's share path as `main.mjs` and `owner-service.mjs` wire it: the real panel over a stand-in WebView2 helper, the
@@ -904,7 +905,7 @@ test("typed text goes to the call's own socket while the microphone is muted, wi
   } finally { voice.reset(); }
 });
 
-test("typed text is refused, and nothing is sent, before ready, before the server's capability, on a Home call, when invalid and when idle", async () => {
+test("typed text is refused, and nothing is sent, before ready, before the server's capability, before Home binds, when invalid and when idle", async () => {
   const { socket, voice } = textCall();
   const { id, text } = typed();
   try {
@@ -927,7 +928,15 @@ test("typed text is refused, and nothing is sent, before ready, before the serve
     home.socket.receive(textReady);
     assert.throws(() => home.voice.sendText(id, text), /Home message/);
     assert.equal(textFrames(home.socket).length, 0);
-    assert.equal(home.events.some(e => e.type === "jarvis.voice.input_text.ready"), false, "a Home call never offers typing");
+    assert.equal(home.events.some(e => e.type === "jarvis.voice.input_text.ready"), false, "Home is not bound yet");
+    home.voice.send(mic);
+    home.voice.send(audio);
+    home.socket.receive({ type: "jarvis.voice.home_briefing", status: "bound" });
+    home.socket.receive(textReady);
+    const sent = home.voice.sendText(id, text);
+    assert.deepEqual(textFrames(home.socket), [{ type: "jarvis.voice.input_text", clientMessageId: id, text }]);
+    home.socket.receive(accepted(id));
+    assert.equal((await sent).status, "accepted");
   } finally { home.voice.reset(); }
 });
 
@@ -1216,6 +1225,135 @@ test("an email cleared while the first typed message is taken is revoked by an u
   } finally { voice.reset(); }
 });
 
+test("a typed question pressed right after another email opens goes after that selection, and not at all if it changes meanwhile", async () => {
+  const { socket, voice, open } = boundCall(true);
+  const other = { ...sel, messageId: "m9", revision: "msg-rev-9" };
+  try {
+    voice.selectMail(sel);
+    await open();
+    const first = typed();
+    const bound = voice.sendText(first.id, first.text);
+    socket.receive(accepted(first.id));
+    await bound; await settle();
+    const before = socket.sent.length;
+
+    voice.selectMail(other);
+    const next = typed(2);
+    const result = voice.sendText(next.id, next.text);
+    await settle();
+    assert.deepEqual(socket.sent.slice(before).map(frame => [frame.type, frame.mailSelection?.messageId]),
+      [["jarvis.voice.windows.context", "m9"], ["jarvis.voice.input_text", undefined]], "the server holds the new email before the words about it");
+    socket.receive(accepted(next.id));
+    assert.equal((await result).status, "accepted");
+
+    voice.selectMail(sel);
+    const late = typed(3);
+    const moved = voice.sendText(late.id, late.text);
+    voice.selectMail(null);
+    await assert.rejects(moved, new Error(refusals.mail));
+    assert.equal(textFrames(socket).some(frame => frame.clientMessageId === late.id), false);
+  } finally { voice.reset(); }
+});
+
+test("only an explicit retry after a Mail context timeout offers a new revision and waits for its own acknowledgement", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { socket, voice, open } = boundCall(true);
+  const press = n => voice.sendText(typed(n).id, "Improve the wording of this draft.", { expectedMail: sel });
+  const answer = (revision, applied = true) => socket.receive({ type: "jarvis.voice.windows.context.result", revision, applied });
+  try {
+    await open();
+    const first = voice.sendText(typed(1).id, "Hello");
+    socket.receive(accepted(typed(1).id));
+    await first; await settle();
+    voice.selectMail(sel);
+    const lost = press(2);
+    await settle();
+    const old = contextFrames(socket).at(-1).revision, before = contextFrames(socket).length;
+    t.mock.timers.tick(500);
+    await assert.rejects(lost, new Error(refusals.mail));
+    answer(old);
+    await voice.refresh();
+    await settle();
+    assert.equal(contextFrames(socket).length, before, "no automatic retry");
+    assert.equal(textFrames(socket).length, 1);
+    const retry = press(3);
+    await settle();
+    const fresh = contextFrames(socket).at(-1);
+    assert.ok(fresh.revision > old, "timeout must expire the offered revision");
+    assert.deepEqual(fresh.mailSelection, sel);
+    answer(old, false); answer(old);
+    await settle();
+    assert.equal(textFrames(socket).length, 1);
+    answer(fresh.revision); answer(fresh.revision);
+    await settle();
+    assert.deepEqual(textFrames(socket).map(x => x.clientMessageId), [typed(1).id, typed(3).id]);
+    socket.receive(accepted(typed(3).id));
+    assert.equal((await retry).status, "accepted");
+    voice.selectMail({ ...sel, revision: "edited" });
+    const interrupted = voice.sendText(typed(4).id, "Improve again", { expectedMail: { ...sel, revision: "edited" } });
+    await settle();
+    const last = contextFrames(socket).at(-1).revision;
+    socket.close();
+    answer(last);
+    await assert.rejects(interrupted, new Error(refusals.mail));
+    assert.equal(textFrames(socket).length, 2, "a closed socket's acknowledgement cannot submit");
+  } finally { voice.reset(); }
+});
+
+test("an explicit Mail assist waits for the selected revision, never follows a later selection or a refusal", async () => {
+  const { socket, voice, open } = boundCall(true);
+  const draft = { ...sel, messageId: "draftB" };
+  try {
+    voice.selectMail(sel);
+    await open();
+    const first = typed(1), sent = voice.sendText(first.id, first.text);
+    socket.receive(accepted(first.id));
+    await sent; await settle();
+    const press = i => voice.sendText(typed(i).id, "Improve the wording of this draft.", { expectedMail: draft });
+    assert.throws(() => press(2), new Error(refusals.mail));
+    voice.selectMail(draft);
+    const moved = press(2);
+    await settle();
+    assert.equal(textFrames(socket).length, 1);
+    voice.selectMail({ ...draft, revision: "C" });
+    await assert.rejects(moved, new Error(refusals.mail));
+    await settle();
+    voice.selectMail(draft);
+    const refused = press(3);
+    await settle();
+    const answer = applied => socket.receive({ type: "jarvis.voice.windows.context.result", revision: contextFrames(socket).at(-1).revision, applied });
+    answer(false);
+    await assert.rejects(refused, new Error(refusals.mail));
+    const retry = press(4);
+    await settle();
+    assert.deepEqual(contextFrames(socket).at(-1).mailSelection, draft);
+    assert.equal(textFrames(socket).length, 1);
+    answer(true);
+    await settle();
+    assert.deepEqual(textFrames(socket).map(frame => frame.clientMessageId), [first.id, typed(4).id]);
+    socket.receive(accepted(typed(4).id));
+    assert.equal((await retry).status, "accepted");
+  } finally { voice.reset(); }
+});
+
+test("a new surface or a refused update sends the selected email again, because the server dropped it", async () => {
+  const c = await sharingCall();
+  const selection = { accountId: "a1", threadId: "t1", messageId: "m2", revision: "msg-rev-3" };
+  const context = revision => ({ type: "jarvis.voice.windows.context", revision, windowsOrigin: c.origin(c.B), mailSelection: selection });
+  try {
+    c.voice.selectMail(selection);
+    await c.voice.start(c.feed.captureOrigin());
+    const [socket] = c.sockets;
+    socket.receive({ type: "jarvis.session.ready", sessionId: "voice", windowsVoiceContextUpdates: true });
+    c.voice.send(mic); c.voice.send(audio);
+    await c.focus(c.B);
+    assert.deepEqual(socket.sent.at(-1), context(1));
+    socket.receive({ type: "jarvis.voice.windows.context.result", revision: 1, applied: false });
+    await c.focus(c.B);
+    assert.deepEqual(socket.sent.at(-1), context(2));
+  } finally { await c.close(); }
+});
+
 test("the interrupt capability is passed on only as exactly true, and only from a well-formed ready", async () => {
   for (const [ready, expected] of [[{ interruptResponse: true }, true], [{ interruptResponse: false }, false], [{}, false], [{ interruptResponse: "yes" }, undefined]]) {
     const { socket, events, voice } = textCall();
@@ -1465,7 +1603,7 @@ function workCall({ home = false, ...options } = {}) {
   return { sockets, events, voice, ready };
 }
 
-test("a lookup can be stopped only after this connection's own control.ready: never from input_text.ready, a malformed frame or a Home call", async () => {
+test("a lookup can be stopped only after this connection's own control.ready: never from input_text.ready, a malformed frame or an unbound Home call", async () => {
   const { sockets, events, voice, ready } = workCall();
   const p = pair();
   try {
@@ -1487,20 +1625,30 @@ test("a lookup can be stopped only after this connection's own control.ready: ne
     assert.equal(stopFrames(sockets[0]).length, 0);
     assert.equal(sockets[0].sent.length, 0, "nothing at all was sent");
   } finally { voice.reset(); }
-  // A Home call about one message has no lookup to stop, and a later ordinary call gets the capability again.
+  // Only the bound Home call can stop its announced lookup. A later call has its own capability.
   const home = workCall({ home: true });
   try {
     await home.voice.start(capture, ref);
     home.sockets[0].receive(capable); home.sockets[0].receive(controlReady); home.sockets[0].receive(active(p));
     assert.throws(() => home.voice.stopWork(p.callId, p.responseId), /Home message/);
-    assert.deepEqual(workEvents(home.events), [], "a Home call never shows a lookup");
+    assert.deepEqual(workEvents(home.events), [], "Home is not bound yet");
     assert.equal(home.sockets[0].sent.length, 0);
+    home.voice.send(mic);
+    home.voice.send(audio);
+    home.sockets[0].receive({ type: "jarvis.voice.home_briefing", status: "bound" });
+    home.sockets[0].receive(controlReady);
+    home.sockets[0].receive(active(p));
+    assert.throws(() => home.voice.stopWork(p.callId, "resp_other"), /not running any more/);
+    const first = home.voice.stopWork(p.callId, p.responseId);
+    assert.deepEqual(stopFrames(home.sockets[0]), [{ type: "jarvis.voice.work.stop", ...p }]);
+    home.sockets[0].receive(stopResult(p));
+    assert.deepEqual(await first, { status: "stopped" });
     home.voice.reset();
     await home.voice.start();
     home.ready(1); home.sockets[1].receive(active(p));
     const stopping = home.voice.stopWork(p.callId, p.responseId);
     assert.deepEqual(stopFrames(home.sockets[1]), [{ type: "jarvis.voice.work.stop", ...p }]);
-    assert.equal(stopFrames(home.sockets[0]).length, 0, "nothing reached the old call");
+    assert.equal(stopFrames(home.sockets[0]).length, 1, "nothing else reached the old call");
     home.sockets[1].receive(stopResult(p));
     assert.deepEqual(await stopping, { status: "stopped" });
   } finally { home.voice.reset(); }

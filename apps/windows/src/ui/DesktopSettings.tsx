@@ -139,7 +139,8 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
   const piBackgroundDraft=controller.drafts.piBackground??fallbackPiBackgroundDraft;
   // What this account's server answered: Chat's selection loaded, and PI has a model of its own.
   const [chatReadFor,setChatReadFor]=useState<string|null>();
-  const [splitFor,setSplitFor]=useState<string|null>();
+  const [routing,setRouting]=useState<{account:string|null;split:boolean}>();
+  const split=routing?.account===account?routing.split:undefined;
   const fallbackVoiceDraft=useMemo(()=>settingsDraft<VoiceSettingsDraft>({}),[account]);
   const voiceDraft=controller.drafts.voice??fallbackVoiceDraft;
   const edits=useSyncExternalStore(draft.subscribe,draft.get), setEdits=draft.set;
@@ -362,10 +363,10 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
         </section>;
       })}
       {visible==="Models"&&matchesPi&&<>
-        <PiModelSettings account={account} draft={piDraft} refreshToken={piRefresh} split={splitFor===account}
-          onRead={()=>setChatReadFor(account)}/>
+        <PiModelSettings account={account} draft={piDraft} refreshToken={piRefresh} split={split}
+          onRead={present=>setChatReadFor(present?account:undefined)}/>
         <PiModelSettings background account={account} draft={piBackgroundDraft} refreshToken={piRefresh} chatRead={chatReadFor===account}
-          onRead={present=>setSplitFor(present?account:undefined)}/>
+          onRead={present=>setRouting(present===undefined?undefined:{account,split:present})}/>
       </>}
       {visible==="Voice"&&<VoiceServerSettings account={account} draft={voiceDraft} refreshToken={voiceRefresh} onModel={setVoiceModel}/>}
       <fieldset className="jv-setfields settings-fields" disabled={busy}>{fieldLists()}</fieldset>
@@ -404,7 +405,7 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
       </aside>
       <div key={visible} className="jv-settings__pane settings-content" data-settings-category={visible??""} data-filtered={search?"yes":undefined}>
         {(remote.error||error)&&<p className="jv-setalert" role="alert"><WarningCircle/>{error||remote.error}</p>}
-        <PaneHead.Provider value={visible?{title:active,navigation:modelNavigation,stored:categories[visible]?.stored,text:(visible==="Models"&&splitFor===account?SPLIT_MODELS_TEXT:categories[visible]?.text)??""}:null}>{category()}</PaneHead.Provider>
+        <PaneHead.Provider value={visible?{title:active,navigation:modelNavigation,stored:categories[visible]?.stored,text:(visible==="Models"&&split!==false?SPLIT_MODELS_TEXT:categories[visible]?.text)??""}:null}>{category()}</PaneHead.Provider>
       </div>
     </div>
   </div>;

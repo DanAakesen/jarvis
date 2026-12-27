@@ -18,6 +18,7 @@ import { MAI_FAILURE_CAUSES } from './voice/mai-transcription.js';
 import { MAI_ERROR_CODES, MAI_ERROR_PARAMS, MAI_ERROR_STATUSES, MAI_ERROR_TYPES } from './voice/mai-error-classification.js';
 import { WINDOWS_VOICE_CONTROL_TIMING_OUTCOMES } from './voice/windows-control-timing.js';
 import { brainGatewayStages, brainLogReasons, brainTickOutcomes, isBrainFailureDetail, reflectionFailureReasons, vaultMapOutcomes, wakeRefusals } from './pi/brain/outcomes.js';
+import { sourceIds } from './proactive/types.js';
 import { safeRateLimitMessages } from './pi/rate-limit.js';
 import { allTurnKinds } from './pi/store.js';
 import { tiboCheckpointCauses, tiboRejectionKeys, tiboStreamStates } from './proactive/tibo-reset-stream.js';
@@ -160,7 +161,7 @@ const events = new Set([
   'vault.title_backfill',
   'inbox.write', 'inbox.tool', 'inbox.index_unavailable', 'inbox.triage', 'inbox.nudge',
   'pc_act.step', 'pc_act.document_stop', 'browser_do.verification_failed', 'browser_do.opened_unverified', 'browser_do.open_receipt',
-  'browser_do.fast_open', 'reflex.decision', 'app.open_step', 'windows_browser.operation', 'ui_navigation.command', 'voice.windows_context',
+  'browser_do.fast_open', 'reflex.decision', 'app.open_step', 'app.literal_write', 'windows_browser.operation', 'ui_navigation.command', 'voice.windows_context',
   'voice.control_timing',
   'voice.proactive_context_unavailable', 'voice.credential_refresh_failed',
   'vision.watch', 'visual.path', 'health.meal_estimate',
@@ -934,8 +935,16 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (typeof input.runId === 'string' && uuidShape.test(input.runId)) fields.runId = input.runId;
     if (typeof input.reason === 'string' && token.test(input.reason)) fields.reason = input.reason;
     if (input.msg === 'pi.priority' && typeof input.failure === 'string' && token.test(input.failure)) fields.failure = input.failure;
+    if (input.msg === 'pi.priority' && typeof input.ratedHistory === 'number' && Number.isSafeInteger(input.ratedHistory) &&
+        input.ratedHistory >= 0 && typeof input.model === 'number' && input.ratedHistory <= input.model) fields.ratedHistory = input.ratedHistory;
     if (typeof input.source === 'string' && token.test(input.source)) fields.source = input.source;
     if (input.stage === 'observe') fields.stage = input.stage;
+    if (input.msg === 'proactive.event_producer' && input.reason === 'source_observe_failed') {
+      if (input.sourceState === 'ok' || input.sourceState === 'unavailable') fields.sourceState = input.sourceState;
+      if (typeof input.failure === 'string' && ['timeout', 'conflict', 'invalid', 'unavailable', 'redacted', 'sql', 'other'].includes(input.failure)) {
+        fields.failure = input.failure;
+      }
+    }
     if (typeof input.sqlNumber === 'number' && Number.isInteger(input.sqlNumber) &&
         input.sqlNumber >= 0 && input.sqlNumber <= 65_535) fields.sqlNumber = input.sqlNumber;
     if (typeof input.classes === 'string' && input.classes.length <= 120 &&
@@ -1061,6 +1070,14 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       if (['ok', 'failed', 'cancelled', 'timeout'].includes(String(input.outcome))) fields.outcome = input.outcome;
       // Wake diagnostics stay in telemetry. They never enter the historical logs tool.
       if (!historical) {
+        if (input.msg === 'pi.brain_run' && typeof input.feedbackContext === 'string' &&
+            ['useful', 'wrong', 'none', 'unavailable'].includes(input.feedbackContext)) {
+          fields.feedbackContext = input.feedbackContext;
+          if (typeof input.feedbackSources === 'string' && input.feedbackSources.length <= 120 &&
+              input.feedbackSources.split(',').every(source => sourceIds.some(id => id === source))) {
+            fields.feedbackSources = input.feedbackSources;
+          }
+        }
         if (typeof input.stage === 'string' && piBrainStages.has(input.stage)) fields.stage = input.stage;
         if (isBrainFailureDetail(input.errorDetail)) fields.errorDetail = input.errorDetail;
         for (const key of ['headersReceived', 'sawModelActivity', 'cancelConfirmed']) if (typeof input[key] === 'boolean') fields[key] = input[key];
@@ -1314,6 +1331,10 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       fields.step = input.step;
     }
     if (['dispatched', 'opened', 'refused', 'unknown', 'blocked'].includes(String(input.state))) fields.state = input.state;
+    if (typeof input.ms === 'number' && Number.isFinite(input.ms) && input.ms >= 0 && input.ms <= 600_000) fields.ms = input.ms;
+  }
+  if (input.msg === 'app.literal_write') {
+    if (input.state === 'selected' || input.state === 'unselected') fields.state = input.state;
     if (typeof input.ms === 'number' && Number.isFinite(input.ms) && input.ms >= 0 && input.ms <= 600_000) fields.ms = input.ms;
   }
   for (const key of ['statusCode', 'responseTime', 'port']) {

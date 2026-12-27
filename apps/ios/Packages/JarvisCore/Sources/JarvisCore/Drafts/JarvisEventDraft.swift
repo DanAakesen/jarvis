@@ -1,7 +1,29 @@
 import Foundation
 
-/// What an event draft holds: the open editor as it stands, including the series scope the owner chose. The record
-/// key is the id of the occurrence being edited, so a draft can only ever be applied to that occurrence.
+/// Calendars reuse event ids, so an event is its calendar and its id together.
+public enum JarvisCalendarIdentity {
+    /// One spelling per calendar: the main one arrives as nothing, as `primary` or as its address.
+    public static func calendar(_ calendarID: String?, primary: String?) -> String {
+        guard let calendarID, !calendarID.isEmpty, calendarID != "primary",
+              calendarID.lowercased() != primary?.lowercased() else { return "primary" }
+        return calendarID
+    }
+}
+
+extension JarvisDraftStore {
+    /// The stored edit of this event in this calendar. It is matched by what the draft holds, so one that an older
+    /// build keyed by the event id alone is used only for the calendar it was read from.
+    public func eventDraft(eventID: String, calendarID: String?, primaryCalendarID: String?) -> JarvisDraftRecord? {
+        let wanted = JarvisCalendarIdentity.calendar(calendarID, primary: primaryCalendarID)
+        return all(.event).first { record in
+            guard let body = record.body(JarvisEventDraftBody.self), body.occurrence.id == eventID else { return false }
+            return JarvisCalendarIdentity.calendar(body.calendarID, primary: primaryCalendarID) == wanted
+        }
+    }
+}
+
+/// What an event draft holds: the open editor as it stands, including the series scope the owner chose. A draft
+/// belongs to one occurrence in one calendar (`eventDraft`), so it can only ever be applied there.
 public struct JarvisEventDraftBody: Codable, Equatable, Sendable {
     public var scope: JarvisCalendarApplyScope
     public var occurrence: CalendarEventDraft
@@ -28,8 +50,11 @@ public struct JarvisEventDraftBody: Codable, Equatable, Sendable {
         (scope == .all ? seriesBase : occurrenceBase)?.version
     }
 
-    public func record(idempotencyKey: String, savedAt: Date = Date()) throws -> JarvisDraftRecord {
-        try JarvisDraftRecord(kind: .event, key: occurrence.id, baseVersion: baseVersion, savedAt: savedAt,
+    /// The calendar the event was read from; for a new event, where it is to go.
+    public var calendarID: String? { (occurrenceBase ?? occurrence).calendarId }
+
+    public func record(key: String? = nil, idempotencyKey: String, savedAt: Date = Date()) throws -> JarvisDraftRecord {
+        try JarvisDraftRecord(kind: .event, key: key ?? occurrence.id, baseVersion: baseVersion, savedAt: savedAt,
                               idempotencyKey: idempotencyKey, isNew: occurrence.isNew, body: self)
     }
 

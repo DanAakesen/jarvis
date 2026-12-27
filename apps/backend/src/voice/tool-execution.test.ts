@@ -6,6 +6,8 @@ import { pcTurn, pcUsedWindow } from '../pc/pc-tools.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
 import type { PiVoiceAgent, PiVoiceTurn, PiVoiceTurnResult } from './pi-voice.js';
 import { createPiVoiceTurns } from './pi-voice.js';
+import { IphoneVoiceVision } from './iphone-vision.js';
+import { createVirtualClock } from './virtual-clock.testkit.js';
 import {
   VOICE_TOOL_ASK_JARVIS,
   VOICE_TOOL_CONTROL_WINDOWS,
@@ -209,6 +211,13 @@ describe('Voice tool execution boundary', () => {
       });
       expect(await settle(uncertain, okTurn)).toMatchObject({
         output: { answer: uncertain.unverifiedResult, ...flags },
+      });
+      // A later refusal or doubt never takes back an open the PC proved.
+      expect(await settle({ ...refusal, opened: ['Calculator'] }, okTurn)).toMatchObject({
+        output: { ok: false, status: 'partial', message: `Opened Calculator. ${refusal.refusal}`, doNotRetry: true },
+      });
+      expect(await settle({ ...uncertain, opened: ['Calculator'] }, okTurn)).toMatchObject({
+        output: { answer: `Opened Calculator. ${uncertain.unverifiedResult}`, ...flags },
       });
     });
 
@@ -1229,6 +1238,35 @@ describe('Voice tool execution boundary', () => {
     });
     expect(await executor.execute(stopped.run)).toEqual({ kind: 'abandoned' });
     expect(fx.piRuns).toHaveLength(1);
+  });
+
+  it('withdraws an iPhone caption when Stop arrives during turn preparation', async () => {
+    const fx = fixture();
+    const clock = createVirtualClock();
+    const vision = new IphoneVoiceVision({
+      clock, ownerObjectId: 'owner-1', getSessionId: () => '91', sendClient: () => {},
+      captioner: { captionFrame: async () => { throw new Error('Already captioned'); } },
+    });
+    const turnId = 'input_a';
+    vision.receive({ type: 'jarvis.screen.state', shareId: 'one' });
+    vision.beginScreenTurn(turnId);
+    const executor = createVoiceToolExecutor({
+      ...fx.host, iphoneVision: vision,
+      voiceConversationMessageIds: async () => {
+        // The wait has started, but is not blocking conversation preparation.
+        expect(clock.nextDeadline()).toBeDefined();
+        vision.receive({
+          type: 'jarvis.screen.context', itemId: turnId, source: 'screen', shareId: 'one',
+          description: 'Old window', capturedAt: new Date().toISOString(),
+        });
+        expect(clock.nextDeadline()).toBeUndefined();
+        vision.receive({ type: 'jarvis.screen.state' });
+        return [];
+      },
+    });
+    await executor.execute(run(fx, request({ turnId })).run);
+    expect(fx.piRuns).toHaveLength(1);
+    expect(fx.piRuns[0]?.visualContext).toBeUndefined();
   });
 
   it('takes a last look at the picture at the handoff to PI, after the settings wait', async () => {

@@ -1,3 +1,5 @@
+import { currentPiWorker } from '../proactive/worker-context.js';
+import { fencePiCommit } from './pi-worker.js';
 import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
 
@@ -63,6 +65,7 @@ export function createProfileReflectionCursorStore(
             ELSE INSERT dbo.profile_reflection_cursor
               (owner_object_id,last_message_id,updated_at,reviewed_at,reviewed_messages,profile_changed,memories_saved)
               VALUES (@owner,@messageId,@at,@reviewedAt,@messages,@changed,@memories);`);
+        await fencePiCommit(transaction, ownerObjectId);
         await transaction.commit();
       } catch (error) {
         try { await transaction.rollback(); } catch { /* Preserve the cursor failure. */ }
@@ -81,6 +84,7 @@ export function createMemoryProfileReflectionCursorStore(initial = '0'): Profile
     async lastReview() { return review; },
     async advance(messageId, at, summary) {
       if (!validMessageId(messageId)) throw new RangeError('Reflection cursor message ID is invalid');
+      currentPiWorker();
       const next = BigInt(messageId);
       if (next > cursor) {
         cursor = next;

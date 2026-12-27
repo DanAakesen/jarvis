@@ -1,6 +1,14 @@
 import { type InputCache, foundryTokenCosts, highestFoundryTokenCosts } from '../core/usage-pricing.js';
 import { daysLeftInMonth } from './time.js';
 
+/** Only use when a new reservation never reached inference or was explicitly rejected.
+ * The SQL delete is conditional on the hold still being unsettled. Never retry dispatch. */
+export async function releaseUnusedSpend(store: { releaseSpend?(runId: string): Promise<void> }, runId: string) {
+  if (!store.releaseSpend) return;
+  const release = () => store.releaseSpend!(runId);
+  await release().catch(release);
+}
+
 export type BudgetState = 'ok' | 'warn' | 'exhausted';
 export const PROACTIVE_HARD_CAP_DKK = 1000;
 
@@ -22,6 +30,29 @@ export function estimateCost(model: string, inputTokens: number, outputTokens: n
     estimatedDkk: conservative.inputDkk + conservative.outputDkk,
     estimated: true,
   };
+}
+
+/** Usage whose price cannot be trusted, such as another model's answer, counts at the highest verified rate. */
+export function estimateUsageCost(usage: {
+  readonly model: string; readonly inputTokens: number; readonly outputTokens: number;
+  readonly cache?: InputCache; readonly pricingUnverified?: boolean;
+}): ReturnType<typeof estimateCost> {
+  return estimateCost(usage.pricingUnverified ? 'unknown' : usage.model, usage.inputTokens, usage.outputTokens, usage.cache);
+}
+
+/** A mismatched deployment consumes the cap without becoming a reported price. */
+export function judgmentSpend(usage: Parameters<typeof estimateUsageCost>[0]) {
+  const { estimatedDkk } = estimateUsageCost(usage);
+  return { estimatedDkk: usage.pricingUnverified ? 0 : estimatedDkk, capAccountedDkk: estimatedDkk };
+}
+
+// Per-call prices include known cache activity. Totals describe only counters present on every call.
+export function judgmentCache(usage: readonly { readonly cache?: InputCache }[]) {
+  if (!usage.length || usage.some(item => !item.cache)) return {};
+  const cachedTokens = usage.reduce((sum, item) => sum + item.cache!.cachedTokens, 0);
+  const complete = usage.every(item => item.cache!.cacheWriteTokens !== undefined);
+  const writes = usage.reduce((sum, item) => sum + (item.cache!.cacheWriteTokens ?? 0), 0);
+  return { cache: { cachedTokens, ...(complete ? { cacheWriteTokens: writes } : {}) } };
 }
 
 export function budgetState(monthlyLimitDkk: number, estimatedSpendDkk: number): BudgetState {

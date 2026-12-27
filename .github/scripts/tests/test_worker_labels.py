@@ -17,6 +17,21 @@ class PlanStatusClaimTests(unittest.TestCase):
             with self.subTest(label=name):
                 self.assertEqual(plan_status.task_status("Not started", labelled(7, name), []), "In progress")
 
+    def test_the_active_label_alone_keeps_a_row_in_progress_across_syncs(self):
+        plan = ("| ID | Task | Acceptance criteria | Depends on | Status |\n"
+                "| P0-01 | Do it | Done | | Not started |\n"
+                "| P0-02 | Wait | Done | | Blocked |\n")
+        issues = [labelled(7, "status: in progress", title="P0-01: Do it"),
+                  labelled(8, "status: in progress", title="P0-02: Wait")]
+        first = plan_status.reconcile_plan(plan, issues, [])
+        self.assertEqual([task["status"] for task in plan_status.plan_tasks(first)], ["In progress", "Blocked"])
+        self.assertEqual(plan_status.reconcile_plan(first, issues, []), first)
+
+        closed = labelled(7, "status: in progress", state="closed", state_reason="completed")
+        self.assertEqual(plan_status.task_status("In progress", closed, []), "Complete")
+        closed["state_reason"] = "not_planned"
+        self.assertEqual(plan_status.task_status("In progress", closed, []), "Not started")
+
     def test_unclaimed_open_issue_has_not_started(self):
         self.assertEqual(plan_status.task_status("Not started", labelled(7, "P0"), []), "Not started")
 
@@ -38,6 +53,14 @@ class ProjectBoardClaimTests(unittest.TestCase):
         for name in CLAIM_LABELS:
             with self.subTest(label=name):
                 self.assertEqual(project_board.desired_status(labelled(12, name), []), "In progress")
+
+    def test_the_active_label_alone_is_work_below_a_test_and_a_ready_pull_request(self):
+        active = labelled(2255, "bug", "status: in progress")
+        self.assertEqual(project_board.desired_status(active, []), "In progress")
+        pulls = [{"body": "Fixes #2255", "draft": False}]
+        self.assertEqual(project_board.desired_status(active, pulls), "In review")
+        active["labels"].append({"name": "awaiting-test"})
+        self.assertEqual(project_board.desired_status(active, pulls), "Needs Dan")
 
     def test_unlabelled_issue_is_ready(self):
         self.assertEqual(project_board.desired_status(labelled(12), []), "Ready")

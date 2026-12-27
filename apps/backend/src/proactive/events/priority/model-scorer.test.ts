@@ -82,7 +82,7 @@ describe('Foundry priority scorer', () => {
     });
     expect((await withoutEndpoint.score(request, signal())).failure).toBe('unavailable');
     expect(await scorerWith(true, async () => new Response('nope', { status: 503 })).score(request, signal()))
-      .toEqual({ scores: [], failure: 'unavailable' });
+      .toEqual({ scores: [], failure: 'unavailable', usageUnknown: true });
 
     // An answer it cannot use still carries its usage so the spend is recorded, and a missing usage block is never a free call.
     expect(await scorerWith(true, async () => answer('not json at all')).score(request, signal()))
@@ -90,5 +90,6 @@ describe('Foundry priority scorer', () => {
     const noUsage = await scorerWith(true, async () => answer({ scores: [] }, null)).score(request, signal());
     expect(noUsage.failure).toBe('invalid');
     expect(noUsage.usage).toBeUndefined();
+    expect(noUsage.usageUnknown).toBe(true);
   });
 });

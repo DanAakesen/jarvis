@@ -58,7 +58,7 @@ extension ChatToolStatus {
         case .running: .primary
         case .succeeded: JarvisPalette.shared.primaryColor
         case .failed: .red
-        case .refused: .secondary
+        case .refused, .unconfirmed, .partial, .partialUnknown: .secondary
         }
     }
 }

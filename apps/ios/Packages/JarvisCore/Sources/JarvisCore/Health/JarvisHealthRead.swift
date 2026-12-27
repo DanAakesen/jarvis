@@ -94,6 +94,8 @@ public struct JarvisHealthRead: Sendable {
     public var state: JarvisHealthReadState
     public var items: [[String: JSONValue]] = []
     public var hasMore = false
+    /// The first pass has not been replaced by the full history. Independent of server pagination.
+    public var isShortHistory = false
     public var failure: JarvisHealthFailure?
     public var updatedAt: String?
     public var isStale = false
@@ -117,6 +119,7 @@ public struct JarvisHealthRead: Sendable {
             state = previous.state
             items = previous.items
             hasMore = previous.hasMore
+            isShortHistory = previous.isShortHistory
             updatedAt = previous.updatedAt
             isStale = true
         } else {
@@ -183,6 +186,7 @@ public struct JarvisHealthRead: Sendable {
         var read = Self(state: .empty)
         read.items = older.items + newest.items
         read.hasMore = newest.hasMore || older.hasMore
+        read.isShortHistory = older.state == .loading || failed.contains(older.state)
         read.failure = newest.failure ?? older.failure
         read.updatedAt = [newest.updatedAt, older.updatedAt].compactMap { $0 }.max()
         read.isStale = newest.isStale || older.isStale

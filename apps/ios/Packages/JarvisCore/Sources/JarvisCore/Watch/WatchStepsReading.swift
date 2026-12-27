@@ -78,9 +78,11 @@ extension WatchHealthSnapshot {
         if value.steps == nil, let steps = old.steps {
             value.steps = steps; value.hourlySteps = old.hourlySteps; value.stepsAt = old.stepsAt; retained = true
         }
-        if value.stepGoal == nil, let v = old.stepGoal { value.stepGoal = v; retained = true }
-        if value.gymGoal == nil, let v = old.gymGoal { value.gymGoal = v; retained = true }
-        if value.runGoal == nil, let v = old.runGoal { value.runGoal = v; retained = true }
+        if trainingTargetsRead != true {
+            if value.stepGoal == nil, let v = old.stepGoal { value.stepGoal = v; retained = true }
+            if value.gymGoal == nil, let v = old.gymGoal { value.gymGoal = v; retained = true }
+            if value.runGoal == nil, let v = old.runGoal { value.runGoal = v; retained = true }
+        }
         if value.dailyKcal == nil, let v = old.dailyKcal { value.dailyKcal = v; retained = true }
         if value.tasksToday == nil, let v = old.tasksToday { value.tasksToday = v; retained = true }
         if weekStart == old.weekStart {

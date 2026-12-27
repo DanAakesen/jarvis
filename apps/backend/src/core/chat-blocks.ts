@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
   chatBlockInputSchema,
@@ -63,6 +64,12 @@ export class ChatBlockBuffer {
     entry.at = now;
     this.pending.set(sessionId, entry);
     return true;
+  }
+
+  /** Whether this round's reply already holds the very same visual, so an identical read does not add it twice. */
+  holds(sessionId: string, block: ChatBlock, turnId: string): boolean {
+    return this.pending.get(sessionId)?.blocks.some(existing => this.answers.get(existing) === turnId &&
+      existing.title === block.title && isDeepStrictEqual(existing.data, block.data)) ?? false;
   }
 
   discardMaps(sessionId: string, ids: Set<string>): void {

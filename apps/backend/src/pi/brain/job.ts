@@ -86,6 +86,11 @@ export async function reconcileJob(run: PiBrainRun, job: WakeJob, complete: () =
   const done = outcome === 'ok' && (task ? result.commit === null || typeof result.commit === 'string'
     : result.status === 'completed' && !result.retryJourney);
   if (!done && outcome !== 'refused') return;
+  // A refused retry of a resumed job, such as a rejected travel leg, finishes nothing. Its handle stays open.
+  if (!done && [...run.changes?.values() ?? []].some(e => e.kind === 'action.resume' && e.dedupeKey === 'action:' + job.key)) {
+    if (job.eventRef) run.incomplete?.delete(job.eventRef);
+    return;
+  }
   const close = async (finish: () => Promise<string>) => {
     const id = await finish().catch(() => undefined);
     if (id) (run.reconciledHandles ??= new Set()).add(id);

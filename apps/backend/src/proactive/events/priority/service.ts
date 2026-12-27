@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { canRunWithinBudget, estimateCost } from '../../budget.js';
+import { canRunWithinBudget, judgmentSpend, releaseUnusedSpend } from '../../budget.js';
 import { monthKey } from '../../time.js';
 import type { BrainRoute } from '../../../pi/brain/route.js';
 import type { ProactiveSpendStore } from '../../store.js';
@@ -77,7 +77,7 @@ export interface PriorityServiceOptions {
    * nothing and leaves the judgment to the wake.
    */
   readonly pi?: { readonly model: () => string | undefined; readonly scorer: PriorityScorer } | undefined;
-  readonly spend: Pick<ProactiveSpendStore, 'monthTotal' | 'record'>;
+  readonly spend: Pick<ProactiveSpendStore, 'monthTotal' | 'record' | 'reserveSpend' | 'releaseSpend'>;
   readonly newRunId?: () => string;
   /** Wall clock for the per-screen deadline; tests replace it. */
   readonly clock?: () => number;
@@ -219,28 +219,52 @@ export function createPriorityService(options: PriorityServiceOptions) {
     const month = monthKey(now);
     let spent: number;
     try { spent = await spend.monthTotal(month); } catch { return fallbackAll('scorer_unavailable'); }
-    if (!canRunWithinBudget(budgetDkk, spent, active.worstCaseDkk(batch.length, context))) return fallbackAll('budget_cap');
+    const request = { context, inputs: batch.map(({ input }) => input) };
+    const prepared = active.prepare?.(request);
+    const amount = prepared?.amount ?? active.worstCaseDkk(batch.length, context);
+    if (!canRunWithinBudget(budgetDkk, spent, amount)) return fallbackAll('budget_cap');
+    const runId = newRunId();
+    if (spend.reserveSpend) {
+      try {
+        if (!await spend.reserveSpend({ runId, month, kind: 'scoring', createdAt: now, amount, limit: budgetDkk })) {
+          return fallbackAll('budget_cap');
+        }
+      } catch {
+        await releaseUnusedSpend(spend, runId).catch(() => undefined);
+        return fallbackAll('scorer_unavailable');
+      }
+    }
 
     const timeout = AbortSignal.timeout(Math.max(1, Math.min(SCORER_TIMEOUT_MS, timeoutMs)));
+    if (signal.aborted) {
+      await releaseUnusedSpend(spend, runId).catch(() => log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' }));
+      signal.throwIfAborted();
+    }
     let answer: ScorerAnswer;
     try {
-      answer = await active.score(
-        { context, inputs: batch.map(({ input }) => input) },
-        AbortSignal.any([signal, timeout]),
-      );
+      const deadline = AbortSignal.any([signal, timeout]);
+      answer = await (prepared ? prepared.score(deadline) : active.score(request, deadline));
     } catch {
-      signal.throwIfAborted();
-      answer = { scores: [], failure: 'unavailable' };
+      // An implementation throwing without dispatch evidence cannot prove a free call.
+      answer = { scores: [], failure: 'unavailable', usageUnknown: true };
     }
     if (answer.usage) {
-      const { estimatedDkk } = estimateCost(answer.usage.model, answer.usage.inputTokens, answer.usage.outputTokens);
       unflushed.push({
-        runId: newRunId(), month, inputTokens: answer.usage.inputTokens, outputTokens: answer.usage.outputTokens,
-        estimatedDkk, createdAt: now, kind: 'scoring',
+        runId, month, inputTokens: answer.usage.inputTokens, outputTokens: answer.usage.outputTokens,
+        ...(answer.usage.cache ? { cache: answer.usage.cache } : {}),
+        ...(answer.usage.estimatedInput ? { estimatedInput: true } : {}),
+        ...judgmentSpend(answer.usage),
+        createdAt: now, kind: 'scoring',
       });
       // The answer was paid for, so it is used; the next batch waits until the spend is stored.
       if (!(await flushSpend())) log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' });
+    } else if (answer.usageUnknown) {
+      // Keep the unpriced reservation for reconciliation. It is not reported usage.
+      log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' });
+    } else {
+      await releaseUnusedSpend(spend, runId).catch(() => log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' }));
     }
+    signal.throwIfAborted();
     const byRef = new Map(answer.scores.map((entry) => [entry.ref, entry]));
     const answered = batch.map((_, ref) => {
       const entry = byRef.get(ref);
@@ -249,7 +273,8 @@ export function createPriorityService(options: PriorityServiceOptions) {
     // A failed call, an empty answer and an answer with nothing usable in it all back off, so no retry loop can drain the cap.
     if (answer.failure || !answered.some(Boolean)) {
       blockedUntil.set(active, now.getTime() + SCORER_BACKOFF_MS);
-      log('warn', { event: 'pi.priority', reason: 'scorer_failed', failure: answer.failure ?? (answer.scores.length === 0 ? 'empty' : 'unusable') });
+      log('warn', { event: 'pi.priority', reason: 'scorer_failed',
+        failure: answer.failureDetail ?? answer.failure ?? (answer.scores.length === 0 ? 'empty' : 'unusable') });
       return fallbackAll('scorer_unavailable');
     }
     let model = 0;
@@ -281,10 +306,11 @@ export function createPriorityService(options: PriorityServiceOptions) {
     const updated = new Map<string, EventPriority>();
     const pending = needsScore.slice(0, MAX_SCORED_PER_SCREEN);
     let model = 0;
+    let ratedHistory = 0;
     let fallback = 0;
     if (pending.length > 0) {
       let history: ReadonlyMap<string, TrackRecord> = new Map();
-      try { history = await queue.outcomeStats(new Date(now.getTime() - policy.historyDays * DAY_MS)); } catch {
+      try { history = await queue.outcomeStats(new Date(now.getTime() - policy.historyDays * DAY_MS), route); } catch {
         log('warn', { event: 'pi.priority', reason: 'history_unreadable' });
       }
       const inputs: Pending[] = pending.map((event, index) => {
@@ -301,6 +327,12 @@ export function createPriorityService(options: PriorityServiceOptions) {
         const batch = inputs.slice(start, start + SCORE_BATCH_SIZE)
           .map(({ event, input }, index) => ({ event, input: { ...input, ref: index } }));
         const result = await scoreBatch(active, batch, policy, picture.text, now, budgetDkk, signal, remaining);
+        if (route === 'direct') {
+          for (const { event, input } of batch) {
+            if (input.history && (input.history.useful || input.history.wrong) &&
+                result.priorities.get(event.id)?.method === 'model') ratedHistory += 1;
+          }
+        }
         for (const [id, priority] of result.priorities) {
           updated.set(id, { ...priority, contextHash: scoreStamp(prefix, priority) });
         }
@@ -313,7 +345,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
     const events = window
       .filter((event) => (event.priority && current(event.priority)) || updated.has(event.id))
       .map((event) => updated.has(event.id) ? { ...event, priority: updated.get(event.id)! } : event);
-    return { events, model, fallback, unsaved };
+    return { events, model, fallback, unsaved, ratedHistory };
   }
 
   return {
@@ -372,7 +404,11 @@ export function createPriorityService(options: PriorityServiceOptions) {
           unavailable.push({ id: event.id, outcome: source.unavailable });
           continue;
         }
-        const current = projectSource(event, source);
+        // SQL reconciliation preserves the original due instant as occurredAt but can omit
+        // the in-memory producer's signals. A retry can move notBeforeAt, never the promise.
+        const change = direct && event.source === 'followup' && event.kind === 'commitment.due' && !event.signals?.subjectAt
+          ? { ...event, signals: { ownerDirect: true, ...event.signals, subjectAt: event.occurredAt } } : event;
+        const current = projectSource(change, source);
         if (event.kind === 'action.resume' || reviewExhausted(event, now) || picture?.sourceEnabled?.(current) === false) {
           fixed.push({ ...current, priority: undefined });
         } else if (direct && source?.receipt) {
@@ -395,7 +431,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
       // without overwriting audit data or spending on a temporary context.
       const scored = picture && prefix
         ? await withScores(window, sources, policy, picture, prefix, startedAt, input)
-        : { events: window.map(event => ({ ...event, priority: undefined })), model: 0, fallback: window.length, unsaved: new Set<string>() };
+        : { events: window.map(event => ({ ...event, priority: undefined })), model: 0, fallback: window.length, ratedHistory: 0, unsaved: new Set<string>() };
       signal.throwIfAborted();
       // Score a direct receipt once for the audit trail. It has already been delivered and needs no turn.
       const receipts: { id: string; outcome: string }[] = [];
@@ -447,6 +483,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
         log('info', {
           event: 'pi.priority', policyVersion: policy.version, waiting: window.length, closed, collapsed, held,
           model: scored.model, fallback: scored.fallback, deferred, wake, wait: waits.length,
+          ...(direct ? { ratedHistory: scored.ratedHistory } : {}),
         });
       }
       const taken = new Set([...plan.ordered.filter(({ id }) => plan.decisions.get(id)?.decision !== 'wait'), ...waits]

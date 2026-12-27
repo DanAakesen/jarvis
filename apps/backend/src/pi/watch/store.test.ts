@@ -366,6 +366,11 @@ it('derives from real read handles, carries the question through the compact sit
   expect(look.readChanges).toBeUndefined();
   await picture.readChanges(['outside'], look, signal);
   expect(look.readChanges?.get('outside')).toBe('https://example.org/new');
+  const beforeRetry = (await picture.active(signal))[0]!;
+  const retryAt = new Date(now().getTime() + hours(3));
+  await picture.retryLook(watch.id, beforeRetry.next!, retryAt, signal);
+  await picture.retryLook(watch.id, beforeRetry.next!, new Date(now().getTime() + hours(4)), signal);
+  expect((await picture.active(signal))[0]).toEqual({ ...beforeRetry, next: retryAt.toISOString() });
   const fingerprint = (await watches.ranking('', signal)).fingerprint;
   await picture.revise(watch.id, 'Another look', null, signal);
   expect((await watches.ranking('', signal)).fingerprint).toBe(fingerprint);

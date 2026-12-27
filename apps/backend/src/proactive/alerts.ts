@@ -1,10 +1,9 @@
 import { createHash } from 'node:crypto';
-import type { PushStore, StoredPushSubscription } from '../database/push-store.js';
 import type { ProactiveStore } from './store.js';
 import type { FindingsStoredContext } from './types.js';
 import type { AlertClass, AlertLedgerStore } from './alert-ledger.js';
 import { dayKey } from './time.js';
-import type { SystemPushOutcome, SystemPushRequest } from './push-delivery.js';
+import type { ProactivePush, SystemPushRequest } from './push-delivery.js';
 import { automaticProactiveWorkAllowed, findingAllowed, proactiveEvidenceSourcesAllowed } from './policy.js';
 
 const findingClass: Partial<Record<string, AlertClass>> = {
@@ -25,13 +24,9 @@ export interface ProactiveAlertLogger {
   warn?: (data: { runId: string; count?: number; durationMs?: number; classes?: string; reason: string }, message: string) => void;
 }
 
-export interface ProactiveAlertHookOptions {
+export interface ProactiveAlertHookOptions extends ProactivePush {
   store: Pick<ProactiveStore, 'settings' | 'items'>;
-  pushStore: Pick<PushStore, 'listSubscriptions' | 'updateItemDelivery'>;
-  ownerObjectId: string;
-  hasNativeRecipients?: () => Promise<boolean>;
   ledger: AlertLedgerStore;
-  send: (request: SystemPushRequest, signal: AbortSignal) => Promise<SystemPushOutcome>;
   now: () => Date;
   logger?: ProactiveAlertLogger;
 }
@@ -108,8 +103,7 @@ export function createProactiveAlertHook(options: ProactiveAlertHookOptions) {
           : [];
       });
       if (candidates.length === 0) return;
-      const subscriptions: StoredPushSubscription[] = await options.pushStore.listSubscriptions(options.ownerObjectId);
-      if (subscriptions.length === 0 && !await options.hasNativeRecipients?.()) {
+      if (!await options.hasRecipients()) {
         log('no_subscription', candidates.length, [...new Set(candidates.map(({ alertClass }) => alertClass))].sort().join(','));
         return;
       }
@@ -196,7 +190,7 @@ export function createProactiveAlertHook(options: ProactiveAlertHookOptions) {
       const classes = [...new Set(active.map(({ candidate }) => candidate.alertClass))].sort().join(',');
       const ledgerStatus = outcome.status === 'sent' ? 'sent' : 'failed';
       const results = await Promise.allSettled(active.flatMap(({ candidate, key }) => [
-        options.pushStore.updateItemDelivery(candidate.itemId, ledgerStatus === 'sent' ? 'accepted' : 'failed', outcome.statusCode),
+        options.updateItemDelivery(candidate.itemId, ledgerStatus === 'sent' ? 'accepted' : 'failed', outcome.statusCode),
         options.ledger.upsert({
           alertKey: key,
           class: candidate.alertClass,

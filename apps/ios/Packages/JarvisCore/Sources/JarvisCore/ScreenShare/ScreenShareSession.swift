@@ -54,6 +54,12 @@ public struct ScreenShareSession: Equatable, Sendable {
         awaitingBroadcastEnd = true
     }
 
+    /// Something else stopped this broadcast (a call that watched it). Its late heartbeat must not revive it here.
+    public mutating func adoptStop(of stoppedShareID: String?) {
+        guard let stoppedShareID, shareID == stoppedShareID else { return }
+        requestStop()
+    }
+
     /// `shareID` is the broadcast's own id read in the same heartbeat as `isSharing`. A live share that now reports a
     /// different id is a new broadcast that began between two observations, so it is a new share; an unreadable id never
     /// replaces the one already known.

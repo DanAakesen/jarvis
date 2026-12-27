@@ -37,7 +37,7 @@ import { registerNowRoutes } from '../core/now.js';
 import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
 import type { ReflexClassifier } from '../core/reflex.js';
 import { registerWindowsBrowserReceipt, type WindowsBrowserFrame } from '../core/windows-browser.js';
-import { isWindowsScopeUnboundForMessage, toolCancel, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { windowsOriginForMessage, isWindowsScopeUnboundForMessage, toolCancel, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { createLogger } from '../logging.js';
 import { PiGatewayError } from '../pi/errors.js';
 import type { BriefingTurn } from '../home/briefing.js';
@@ -6671,6 +6671,91 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     };
   };
 
+  it.each(['typed', 'spoken', 'changed during speech', 'wrong account'])('Live selected Mail pins the verified item, then expires it on clear (%s)', async mode => {
+    const { device, windows, provider, service, sessionId } = await startTrialCall({
+      scope: 'windows', windowsApp: { commands: [] },
+      beforeDial: app => { app.mailService = { google: {} as never }; },
+    });
+    expect(device.of('jarvis.live.entry')[0]).toMatchObject({ windowsMail: true });
+    const selection = { accountId: 'account', threadId: 'thread', messageId: 'message', revision: 'r1' };
+    const update = async (revision: number, mailSelection: typeof selection | null, count: number) => {
+      device.sendRaw(JSON.stringify({
+        type: 'jarvis.live.windows.context', revision, windowsOrigin: windows!.context.windowsOrigin, mailSelection,
+      }));
+      const frames = () => device.of('jarvis.live.windows.context.result');
+      await device.waitFor(() => frames().length === count, 'Mail update');
+      return frames().at(-1)?.applied;
+    };
+    expect(await update(2, selection, 1)).toBe(true);
+    expect(await update(1, null, 2)).toBe(false);
+    if (mode === 'wrong account') {
+      device.sendRaw(JSON.stringify({
+        type: TYPED, clientMessageId: typedId(1), text: 'Read this email.', mailSelection: { ...selection, accountId: 'other' },
+      }));
+      await device.waitFor(() => device.closedWith() !== undefined, 'refusal');
+      expect(device.closedWith()?.code).toBe(1008);
+      expect(provider.runs).toHaveLength(0);
+      return;
+    }
+    if (mode === 'typed') {
+      device.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: 'Read this email.', mailSelection: selection }));
+    } else {
+      const live = speaker(service, sessionId);
+      live.dan('Read this email.', 1000);
+      live.handoff(1, 2000);
+      if (mode === 'changed during speech') {
+        await quiet(200);
+        expect(await update(3, { ...selection, revision: 'r2' }, 3)).toBe(true);
+        live.toolCall(1);
+        await until(() => JSON.stringify(service.received(sessionId)).includes('selected email changed'), 'stale Mail refusal');
+        expect(provider.runs).toHaveLength(0);
+        return;
+      }
+      live.toolCall(1);
+    }
+    await until(() => provider.runs.length === 1, 'Mail question at PI');
+    const run = provider.runs[0]!;
+    const mail = windowsOriginForMessage(ownerId, run.messageId)?.mail;
+    expect(mail?.selection).toEqual(selection);
+    expect(mail?.active()).toBe(true);
+    expect(await update(3, null, 3)).toBe(true);
+    expect(mail?.active()).toBe(false);
+    expect(await update(4, selection, 4)).toBe(true);
+    expect(mail?.active()).toBe(false);
+    run.finish('Done.');
+  });
+
+  it('refuses a typed turn whose selected Mail access lapsed and keeps the call open', async () => {
+    let server: ReturnType<typeof buildApp> | undefined;
+    const { device, windows, provider } = await startTrialCall({
+      scope: 'windows', windowsApp: { commands: [] },
+      beforeDial: app => { server = app; app.mailService = { google: {} as never }; },
+    });
+    const mailSelection = { accountId: 'account', threadId: 'thread', messageId: 'message', revision: 'r1' };
+    const results = () => device.of('jarvis.live.windows.context.result');
+    const select = async (revision: number) => {
+      device.sendRaw(JSON.stringify({
+        type: 'jarvis.live.windows.context', revision, windowsOrigin: windows!.context.windowsOrigin, mailSelection,
+      }));
+      await device.waitFor(() => results().length === revision - 1, 'Mail update');
+      return results().at(-1)?.applied;
+    };
+    expect(await select(2)).toBe(true);
+    const lapsed = vi.spyOn(server!.workspaceCommands, 'resolveWindowsContextUpdate').mockReturnValue(undefined);
+    // A normal composer Send names no Mail; the host keeps the selection on it.
+    device.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: 'Read this email.' }));
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'the refused Mail turn');
+    expect(device.of('jarvis.live.work.finished')[0]).toMatchObject({ callId: 'typed_1', outcome: 'failed' });
+    expect(device.closedWith()).toBeUndefined();
+    expect(provider.runs).toHaveLength(0);
+    lapsed.mockRestore();
+    expect(await select(3)).toBe(true);
+    device.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(2), text: 'Read it now.' }));
+    await until(() => provider.runs.length === 1, 'the reselected Mail turn');
+    expect(windowsOriginForMessage(ownerId, provider.runs[0]!.messageId)?.mail?.selection).toEqual(mailSelection);
+    provider.runs[0]!.finish('Done.');
+  });
+
   it.each(['End', 'hangup'])('keeps the sentence Dan is still saying as one message when %s comes after a quiet spell', async how => {
     const { service, store, device, sessionId, clock } = await startTrialCall();
     const say = (side: 'input' | 'output', delta: string, start_ms: number, end_ms: number) =>
@@ -8081,6 +8166,52 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(device.state()).toBe('live');
     });
 
+    it('uses the available Live continuation before choosing a Windows launch, and consumes it once', async () => {
+      const decided: string[] = [];
+      let pc!: FakePc;
+      const { service, provider, sessionId } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands: [] }, reserveVideo: false, pcTools: {},
+        beforeDial: (app, lease) => {
+          pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
+          pc.attach();
+        },
+        reflexClassifier: {
+          classify: async (text, targets) => {
+            decided.push(text);
+            // Simulated Decision would open the app on the prefix alone.
+            const app = text === 'Open Outlook' ? 'Outlook' : text === 'Open Spotify.' ? 'Spotify' : undefined;
+            const target = targets.find(item => item.choice === 'pc_app_open');
+            return { addressed: !!app, intent: 'action', confidence: 0.99, needsConfirmation: false, wholeRequest: true,
+              target: app && target ? { ...target, arguments: { ...target.arguments, value: app } } : null };
+          },
+        },
+      });
+      const say = (delta: string, start_ms: number) =>
+        service.emit(sessionId, { type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 300 });
+      const control = (id: string, offset_ms: number, continuation?: string) => {
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms, delegation: { id, type: 'delegation', target: 'responses', response_id: `resp_${id}` } });
+        if (continuation) say(continuation, offset_ms + 100);
+        service.emit(sessionId, { type: 'response.event', delegation_id: id, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${id}`, name: 'control_windows', arguments: '{"request":"Open Outlook"}' } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: id, event: { type: 'response.completed' } });
+      };
+      const count = () => service.received(sessionId).filter(frame => frame.type === 'response.item.create').length;
+      say('Open Outlook', 100);
+      control('first', 500, ", actually don't.");
+      await until(() => count() === 1, 'the corrected request');
+      expect(pc.commands).toEqual([]);
+      expect(decided).toEqual(["Open Outlook, actually don't."]);
+      control('again', 1_500);
+      await until(() => count() === 2, 'a repeated delegation');
+      expect(decided).toHaveLength(1);
+      expect(pc.commands).toEqual([]);
+      say('Open Spotify.', 3_000);
+      control('affirmative', 3_500);
+      await until(() => count() === 3, 'one complete affirmative request');
+      expect(decided).toEqual(["Open Outlook, actually don't.", 'Open Spotify.']);
+      expect(pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Spotify' } }]);
+      expect(provider.runs).toEqual([]);
+    });
+
     it('gives PI the whole sentence once when Dan went on past the delegation, with his correction, and runs none of it again', async () => {
       const decided: string[] = [];
       let pc!: FakePc;
@@ -8120,7 +8251,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(JSON.parse(outputs()[1]!.output)).toMatchObject({ ok: false, status: 'already_executed', doNotRetry: true });
       await quiet();
       expect(provider.runs).toHaveLength(1);
-      expect(decided).toEqual(['Open Notepad and']);
+      expect(decided).toEqual(['Open Notepad and type hello.']);
       expect(pc.commands).toEqual([]);
       expect(device.state()).toBe('live');
     });

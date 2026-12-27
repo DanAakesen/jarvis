@@ -17,7 +17,7 @@ export type PiBackgroundSettingsRead = Extract<PiBackgroundSettings, { readonly 
 export interface PiBackgroundSettingsService {
   /** As last read or saved here. Undefined means PI holds its work: Chat's model is never used instead. */
   selection(): PiBrainSelection | undefined;
-  refresh(): Promise<PiBrainSelection | undefined>;
+  refresh(fresh?: boolean): Promise<PiBrainSelection | undefined>;
   read(options?: { readonly fresh?: boolean }): Promise<PiBackgroundSettingsRead>;
   /** Saves only while `route` is still the stored route at the same epoch, checked in the write's own transaction. */
   update(input: PiSettingsUpdate, route: BrainRoutePin): Promise<PiBackgroundSettingsRead>;
@@ -43,6 +43,9 @@ export function parsePiBackgroundSelection(raw: string | undefined): StoredSelec
 
 const revision = (raw: string | undefined): string => createHash('sha256').update(raw ?? '').digest('hex');
 
+/** The version of a choice nobody has saved: a save against it fails once one exists. */
+export const UNSAVED_PI_MODEL_VERSION = revision(undefined);
+
 const unavailable = (message: string) => new PiSettingsError(503, 'unavailable', message);
 const conflict = () => new PiSettingsError(409, 'conflict', 'PI settings changed. Refresh and try again.');
 
@@ -61,12 +64,23 @@ export function createPiBackgroundSettings(input: {
   readonly modelCatalogue: ModelCatalogueReader;
   readonly turns?: Pick<PiStore, 'recentTurns'> | undefined;
   readonly screeningFailures?: (() => number) | undefined;
+  /** Whether PI's other judgments could run on this deployment too. */
+  readonly canJudge?: ((deployment: string, expected?: PiBrainSelection) => Promise<boolean>) | undefined;
   readonly onChanged?: () => void;
   readonly now?: () => Date;
 }): PiBackgroundSettingsService {
   const { settingsStore, modelCatalogue } = input;
+  const canJudge = input.canJudge ?? (async () => true);
   const now = input.now ?? (() => new Date());
   let cached: PiBrainSelection | undefined;
+  // Reads finish in any order, so one that started before an already applied read must not change what PI runs.
+  let started = 0;
+  let applied = 0;
+  const apply = (order: number, selection: PiBrainSelection | undefined) => {
+    if (order < applied) return;
+    applied = order;
+    cached = selection;
+  };
 
   async function readRaw(key = PI_BACKGROUND_MODEL_KEY): Promise<string | undefined> {
     if (!settingsStore.readInternal) throw unavailable('PI settings are unavailable.');
@@ -89,14 +103,15 @@ export function createPiBackgroundSettings(input: {
   }
 
   async function load(fresh = false) {
+    const order = ++started;
     try {
       const raw = await readRaw();
       const options = await readOptions(fresh);
       const stored = parsePiBackgroundSelection(raw);
-      cached = resolve(stored, options);
+      apply(order, resolve(stored, options));
       return { raw, stored, options };
     } catch (error) {
-      cached = undefined;
+      apply(order, undefined);
       throw error;
     }
   }
@@ -110,10 +125,17 @@ export function createPiBackgroundSettings(input: {
     }
   }
 
-  /** Only deployments with a verified price can be chosen, because PI never spends at an unknown rate. */
+  /**
+   * Only deployments that have a verified price, because PI never spends at an unknown rate, and that can serve PI's
+   * other judgments can be chosen. A saved one that no longer can is reported as not offered.
+   */
   async function read(options?: { readonly fresh?: boolean }): Promise<PiBackgroundSettingsRead> {
     const { raw, stored, options: all } = await load(options?.fresh);
-    const models = all.models.filter(model => hasVerifiedPiPricing(all.underlyingModelByDeployment[model.toLowerCase()]));
+    const priced = all.models.filter(model => hasVerifiedPiPricing(all.underlyingModelByDeployment[model.toLowerCase()]));
+    const capable = await Promise.all(priced.map(model => canJudge(model)));
+    const models = priced.filter((_, index) => capable[index]);
+    const measured = await health();
+    const drifted = cached && measured.reason !== 'model_not_priced' && !await canJudge(cached.model);
     return {
       available: true,
       model: stored?.model ?? null,
@@ -121,15 +143,15 @@ export function createPiBackgroundSettings(input: {
       version: revision(raw),
       models,
       reasoningEffortsByModel: Object.fromEntries(models.map(model => [model, all.reasoningEffortsByModel[model]!])),
-      health: await health(),
+      health: drifted ? { ...measured, status: 'degraded', reason: 'no_model' } : measured,
     };
   }
 
   return {
     selection: () => cached,
-    async refresh() {
-      await load().catch(() => undefined);
-      return cached;
+    async refresh(fresh = false) {
+      // Return the result of this read, even if a concurrent settings read updates the display cache.
+      return load(fresh).then(({ stored, options }) => resolve(stored, options), () => undefined);
     },
     read,
     async update({ model, reasoningEffort, expectedVersion }, route) {
@@ -142,6 +164,10 @@ export function createPiBackgroundSettings(input: {
       const underlying = options.underlyingModelByDeployment[model.toLowerCase()];
       if (!resolve({ model, reasoningEffort }, options) || !hasVerifiedPiPricing(underlying)) {
         throw new PiSettingsError(400, 'invalid_selection', 'That model and reasoning effort cannot run PI.');
+      }
+      if (!await canJudge(model, { model, underlyingModel: underlying ?? null, effort: reasoningEffort })) {
+        throw new PiSettingsError(400, 'invalid_selection',
+          'That model cannot run PI’s reflection and inbox review. Choose another one.');
       }
       if (!settingsStore.compareAndWriteInternal) throw unavailable('PI settings are unavailable.');
       let written: boolean;

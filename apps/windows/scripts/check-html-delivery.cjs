@@ -94,7 +94,7 @@ const page=(name,html)=>`<!doctype html><html><head><meta charset="utf-8"><meta 
     const where=async()=>({panel:await panel(),hidden:(await hidden()).map(i=>NAMES[Object.values(fixture.deliveries).find(d=>d.historyBlock.id===i)?.deliveryId]??(i===legacyBlock.id?"LEGACY":i))});
     const log=async label=>h.passed.push("state | "+label+" | "+JSON.stringify(await where()));
 
-    await h.openChat("manual");
+    await h.openChat();
     await expect("the archived voice answers are on screen before any live view",async()=>rows(),c=>c===blockIds.length,15000);
     await note("no live view yet: nothing is hidden",[]);
 
@@ -200,7 +200,7 @@ const page=(name,html)=>`<!doctype html><html><head><meta charset="utf-8"><meta 
     // ── History that arrives after the live view. ──
     historyGate=new Promise(r=>{h.releaseHistory=r;});
     await h.reload();
-    if(!await js(`!!document.querySelector(".jv-dock textarea")`))await h.openChat("manual");
+    if(!await js(`!!document.querySelector(".jv-dock textarea")`))await h.openChat();
     feed.start(feedLease);
     for(let i=0;i<100&&streams.length<5;i++)await sleep(50);
     streams.at(-1).push("workspace-ready",fixture.ready.negotiated);await sleep(500);
@@ -210,24 +210,24 @@ const page=(name,html)=>`<!doctype html><html><head><meta charset="utf-8"><meta 
     await note("when the history arrives it arrives with the right block already replaced",ids(later),15000);
     await log("history arrived after the live view");
 
-    // ── The same live view through Manual and Interactive: one continuous Chat, one document, no extra window. ──
-    // With the browser open Interactive shows the live view beside a one-reply summary. That reply is the older server's block, which names no delivery and so is never hidden; no other archived block is drawn.
-    const interactive=label=>expect(label,async()=>[await hidden(),await rows(),await js(`document.querySelectorAll("[data-message]").length`)],v=>v[0].length===0&&v[1]===1&&v[2]===0,12000);
+    // ── The same live view with the browser open and closed again: one continuous Chat, one document, no extra window. ──
+    // With the browser open the live view is drawn beside a one-reply summary. That reply is the older server's block, which names no delivery and so is never hidden; no other archived block is drawn.
+    const browsing=label=>expect(label,async()=>[await hidden(),await rows(),await js(`document.querySelectorAll("[data-message]").length`)],v=>v[0].length===0&&v[1]===1&&v[2]===0,12000);
     const alone=label=>expect(label+": one hidden window, none shown",async()=>{const s=h.hidden();return s.windows===1&&s.visibleWindows===0&&!s.visible&&!s.focused&&s.problems.length===0;},v=>v===true,4000);
-    await h.press("Interactive",".jv-mode-switch");
-    await expect("Interactive keeps the live view of the later turn at revision 2, once",async()=>[(await panel())?.version,await panelDoc(),await js(`document.querySelectorAll(".ws-document [data-result-id]").length`)],v=>v[0]==="2"&&v[1]==="weekly-v2"&&v[2]===1,12000);
-    await interactive("Interactive with the browser open mounts no thread: only the newest reply is drawn, once");
-    await alone("Interactive");
+    control({operation:"context-panel",action:"open"});
+    await expect("the open browser keeps the live view of the later turn at revision 2, once",async()=>[(await panel())?.version,await panelDoc(),await js(`document.querySelectorAll(".ws-document [data-result-id]").length`)],v=>v[0]==="2"&&v[1]==="weekly-v2"&&v[2]===1,12000);
+    await browsing("with the browser open no thread is mounted: only the newest reply is drawn, once");
+    await alone("Browser");
     for(const [label,d,doc] of [["revised",revised,"weekly-v2"],["other artifact",other,"other-v1"],["first",first,"weekly-v1"],["later again",later,"weekly-v2"]]){
       repeat(d);
-      await expect("Interactive: the "+label+" delivery replaces the one view in place",async()=>[(await panel())?.version,await panelDoc(),await js(`document.querySelectorAll(".ws-document [data-result-id]").length`)],v=>v[2]===1&&v[1]===doc,12000);
-      await interactive("Interactive: after the "+label+" delivery the newest reply is still drawn once and no archived copy joins the one live view");
-      await alone("Interactive after the "+label+" delivery");
+      await expect("Browser: the "+label+" delivery replaces the one view in place",async()=>[(await panel())?.version,await panelDoc(),await js(`document.querySelectorAll(".ws-document [data-result-id]").length`)],v=>v[2]===1&&v[1]===doc,12000);
+      await browsing("Browser: after the "+label+" delivery the newest reply is still drawn once and no archived copy joins the one live view");
+      await alone("Browser after the "+label+" delivery");
     }
-    await h.press("Manual",".jv-mode-switch");
-    await expect("back in Manual the same live view and the same hidden block are there, once",async()=>[(await panel())?.version,await hidden(),await rows()],v=>v[0]==="2"&&JSON.stringify(v[1])===JSON.stringify(ids(later))&&v[2]===blockIds.length,30000);
-    await alone("Manual again");
-    await log("Interactive and back");
+    control({operation:"context-panel",action:"close"});
+    await expect("with the browser closed the same live view and the same hidden block are there, once",async()=>[(await panel())?.version,await hidden(),await rows()],v=>v[0]==="2"&&JSON.stringify(v[1])===JSON.stringify(ids(later))&&v[2]===blockIds.length,30000);
+    await alone("Chat again");
+    await log("browser and back");
 
     await expect("no command was refused",async()=>receipts.filter(r=>r.applied===false),l=>l.length===0||l.every(r=>/closed|did not open|could not be displayed|unavailable/i.test(r.reason||"")));
     feed.stop();

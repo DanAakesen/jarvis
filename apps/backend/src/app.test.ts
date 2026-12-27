@@ -45,6 +45,12 @@ function attachmentStoreFixture() {
 }
 
 describe('Fastify backend', () => {
+  it('allows production reminders without a browser origin', () => {
+    const native = loadConfig({ NODE_ENV: 'production', JARVIS_PUSH_ENABLED: 'true', JARVIS_PROACTIVE_ENABLED: 'true' });
+    expect(native.pushEnabled && native.proactiveEnabled).toBe(true);
+    expect(native.staticWebAppOrigin).toBeUndefined();
+  });
+
   it('ends generic conversation sessions without wall-clock voice usage', async () => {
     const endSession = vi.fn(async () => true);
     const onConversationSessionEnded = vi.fn();

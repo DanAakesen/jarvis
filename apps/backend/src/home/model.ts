@@ -4,6 +4,7 @@ import {
   type ApprovalModelSelection, type FoundryJsonCompletionFailure,
 } from '../core/approval-interpreter-foundry.js';
 import type { FoundryModelUsage } from '../core/usage.js';
+import { jsonReservationDkk } from '../core/usage-pricing.js';
 import { estimateCost } from '../proactive/budget.js';
 import { homeLimits, homeResponseSchema, homeSystemPrompt, type HomeDispatch, type HomeModel, type HomeQuote } from './generation.js';
 
@@ -33,10 +34,9 @@ export function createFoundryHomeModel(options: FoundryHomeModelOptions): HomeMo
       const chosen = chooseApprovalModel(await options.catalogue.read(), options.configuredModel);
       if (!chosen) return 'unavailable';
       const selection = { ...chosen, maxCompletionTokens: homeLimits.outputTokens };
-      const bytes = Buffer.byteLength(foundryJsonRequestBody(selection, { system: homeSystemPrompt, user: prompt }, homeResponseSchema), 'utf8');
-      if (bytes > homeLimits.requestBytes) return 'too_large';
-      // A token is at least one byte, so the request's byte length bounds the input tokens; reasoning counts inside the output cap.
-      const quote: HomeQuote = { worstCaseDkk: estimateCost(selection.model, bytes, homeLimits.outputTokens).estimatedDkk };
+      const body = foundryJsonRequestBody(selection, { system: homeSystemPrompt, user: prompt }, homeResponseSchema);
+      if (Buffer.byteLength(body, 'utf8') > homeLimits.requestBytes) return 'too_large';
+      const quote: HomeQuote = { worstCaseDkk: jsonReservationDkk(selection.model, body, selection.maxCompletionTokens) };
       quotes.set(quote, { selection, prompt });
       return quote;
     },

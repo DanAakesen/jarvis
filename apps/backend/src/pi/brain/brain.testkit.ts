@@ -3,11 +3,15 @@ import type {
   ConversationMessage, ConversationSession, ConversationStore, ProactiveConversationEvidence,
 } from '../../core/conversation-store.js';
 import { changeBasis } from '../watch/picture.js';
-import type { DeliveredPiActionReceipt, PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
+import type {
+  DeliveredPiActionReceipt, EarlierPiAction, PiActionCheck, PiActionReceipt, PiActionReceiptStore,
+} from '../../database/pi-action-receipts.js';
 import { VaultWriteConflictError } from '../../vault/github-client.js';
 import type { PiVault } from '../area.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
 import { piCostDkk } from '../pricing.js';
+import { actionSources } from './wake.js';
+import { deliveredActionKey } from '../../database/pi-action-receipts.js';
 import type { PiBrainRun } from '../turns.js';
 
 /** A vault in memory with the same version rules as the real one: a write needs the current sha, a creation needs none. */
@@ -47,7 +51,9 @@ export interface MemoryActionReceipts extends PiActionReceiptStore {
   abandoned(): readonly PiActionReceipt[];
 }
 
-export function memoryActionReceipts(owner: string, clock: () => Date = () => new Date()): MemoryActionReceipts {
+export function memoryActionReceipts(owner: string, clock: () => Date = () => new Date(),
+  received?: ReadonlyMap<string, Date>, notBefore?: ReadonlyMap<string, Date>,
+  digests?: ReadonlySet<string>): MemoryActionReceipts {
   interface Row extends PiActionReceipt {
     ready: Date | null; created: number; createdAt: Date; updated: Date; messageId: string | null; leaseOwner: string | null; leaseUntil: Date | null;
     attempts: number; retryAfter: Date | null; abandoned: boolean;
@@ -60,14 +66,51 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
     if (lower(value) !== ownerId) throw new TypeError('Invalid PI action receipt owner');
   };
   const pendingRows = () => [...rows.values()].filter(row => row.messageId === null && !row.abandoned);
-  const plain = ({ id, runId, tool, certainty, confirmation }: Row): PiActionReceipt => ({ id, runId, tool, certainty, confirmation });
+  const plain = ({ id, runId, tool, certainty, confirmation, jobKey, operationKey }: Row): PiActionReceipt => ({
+    id, runId, tool, certainty, confirmation, ...(jobKey ? { jobKey } : {}), ...(operationKey ? { operationKey } : {}),
+  });
+  const matches = (operationKey: string, sources: readonly string[], except: readonly string[],
+    check: Omit<PiActionCheck, 'except'> & { readonly tool: string; readonly runId: string }): EarlierPiAction | undefined => {
+    const wanted = new Set(sources.map(lower));
+    const skip = new Set(except.map(lower));
+    const candidates = (row: Row) => [...wanted].filter(id => id.length === 36 && (row.eventRef
+      ? lower(row.eventRef) === id : (!received || (received.has(id) && received.get(id)! <= row.createdAt))
+        && (!notBefore?.has(id) || notBefore.get(id)! <= row.createdAt || digests?.has(id))));
+    const kind = (row: Row): EarlierPiAction['match'] => {
+      const linked = row.runId === lower(check.runId) || row.sources?.some(source => wanted.has(lower(source)) &&
+        (source.length === 64 || !row.sources?.some(value => value.length === 64) || !sources.some(value => value.length === 64))) === true;
+      // Without event timestamps in this twin, simulate a retained source for an unlinked old receipt.
+      if (!row.operationKey && (linked || candidates(row).length > 0)) return 'legacy';
+      if (row.operationKey === operationKey && linked) return 'same';
+      return undefined;
+    };
+    const unsure = (row: Row) => Number(row.certainty === 'unconfirmed');
+    const found = [...rows.values()]
+      .filter(row => row.tool === check.tool && row.certainty !== 'failed' && !skip.has(row.id))
+      .flatMap(row => { const match = kind(row); return match ? [{ row, match }] : []; })
+      .sort((a, b) => Number(b.match === 'legacy') - Number(a.match === 'legacy') ||
+        Number(a.match !== 'same') - Number(b.match !== 'same') || unsure(a.row) - unsure(b.row) ||
+        b.row.createdAt.getTime() - a.row.createdAt.getTime() || b.row.created - a.row.created);
+    const first = found[0];
+    return first && { certainty: first.row.certainty, confirmation: first.row.confirmation, match: first.match,
+      ...(first.match === 'legacy' ? { legacyEvents: found.flatMap(({ row, match }) => match !== 'legacy' ? []
+        : candidates(row)) } : {}),
+      all: found.map(({ row }) => ({ id: row.id, confirmation: row.confirmation })) };
+  };
   return {
     async record(action) {
-      const id = lower(action.id);
-      if (rows.has(id)) return;
+      const { check, ...receipt } = action;
+      const id = lower(receipt.id);
+      if (rows.has(id)) return undefined;
+      // Checked and written without yielding, like the SQL store's locked transaction.
+      const earlier = check && receipt.operationKey !== undefined
+        ? matches(receipt.operationKey, receipt.sources ?? [], check.except, { ...check, tool: receipt.tool, runId: receipt.runId })
+        : undefined;
+      if (earlier) return earlier;
       const at = clock();
-      rows.set(id, { ...action, id, runId: lower(action.runId), ready: null, created: sequence += 1, createdAt: at, updated: at,
+      rows.set(id, { ...receipt, id, runId: lower(receipt.runId), ready: null, created: sequence += 1, createdAt: at, updated: at,
         messageId: null, leaseOwner: null, leaseUntil: null, attempts: 0, retryAfter: null, abandoned: false });
+      return undefined;
     },
     async wasTaskAdded(jobKey, digest) {
       return [...rows.values()].some(row => row.tool === 'vault_task_create' && row.certainty === 'confirmed' &&
@@ -76,7 +119,7 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
     async settle(ownerInput, id, outcome) {
       own(ownerInput);
       const row = rows.get(lower(id));
-      if (row && row.messageId === null) Object.assign(row, { certainty: outcome.certainty, confirmation: outcome.confirmation, updated: clock() });
+      if (row && row.messageId === null) Object.assign(row, { eventRef: outcome.eventRef, certainty: outcome.certainty, confirmation: outcome.confirmation, updated: clock() });
     },
     async discard(ownerInput, id, claimToken) {
       own(ownerInput);
@@ -85,22 +128,35 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
         (claimToken ? row.leaseOwner === lower(claimToken) : row.leaseOwner === null);
       if (allowed) rows.delete(row.id);
     },
+    async earlierAttempt(ownerInput, operationKey, sources, except, check) {
+      own(ownerInput);
+      if (check) return matches(operationKey, sources, except, check);
+      const wanted = new Set(sources.map(lower));
+      const skip = new Set(except.map(lower));
+      const unsure = (row: Row) => Number(row.certainty === 'unconfirmed');
+      const found = [...rows.values()]
+        .filter(row => row.operationKey === operationKey && row.certainty !== 'failed' && !skip.has(row.id) &&
+          row.sources?.some(source => wanted.has(lower(source))))
+        .sort((a, b) => unsure(a) - unsure(b) || b.createdAt.getTime() - a.createdAt.getTime() || b.created - a.created)[0];
+      return found && { certainty: found.certainty, confirmation: found.confirmation };
+    },
     async latestDelivered(ownerInput, tools) {
       own(ownerInput);
       const wanted = new Set(tools.map(t => t.trim()).filter(Boolean));
       const latest = new Map<string, { created: number; receipt: DeliveredPiActionReceipt }>();
       for (const row of rows.values()) {
         if (row.messageId === null || !wanted.has(row.tool)) continue;
-        const current = latest.get(row.tool);
+        const key = deliveredActionKey(plain(row));
+        const current = latest.get(key);
         if (!current || row.createdAt.getTime() > current.receipt.createdAt.getTime() ||
             (row.createdAt.getTime() === current.receipt.createdAt.getTime() && row.created > current.created)) {
-          latest.set(row.tool, {
+          latest.set(key, {
             created: row.created,
             receipt: { certainty: row.certainty, confirmation: row.confirmation, createdAt: row.createdAt },
           });
         }
       }
-      return new Map([...latest.entries()].map(([tool, entry]) => [tool, entry.receipt]));
+      return new Map([...latest.entries()].map(([key, entry]) => [key, entry.receipt]));
     },
     async hasRecentSucceeded(ownerInput, since) {
       own(ownerInput);
@@ -210,6 +266,9 @@ export function memoryConversations(options: {
   } as unknown as Pick<ConversationStore, 'getHistory' | 'getSession' | 'createSession' | 'addMessage'> & {
     addProactiveMessage: NonNullable<ConversationStore['addProactiveMessage']>;
   };
+  const reviews = new Map<string, 'scheduled' | 'catchup'>();
+  const reviewClaims = new Map<string, string>();
+  const deferrals = new Map<string, number>();
   const atomic = async (input: Parameters<NonNullable<ConversationStore['addProactiveMessage']>>[0]) => {
     const key = `${input.ownerObjectId.toLowerCase()}:${input.runId}:${input.textHash}`;
     const cover = (messageId: string) => {
@@ -222,11 +281,16 @@ export function memoryConversations(options: {
       const message = messages.find((candidate) => candidate.id === existing.messageId);
       if (!message) return { status: 'session_missing' as const, message: null };
       cover(message.id);
-      return { status: 'existing' as const, message };
+      return { status: 'existing' as const, message, evidence: existing.evidence };
     }
     const today = [...proactiveReceipts.values()].filter((receipt) =>
       receipt.ownerObjectId.toLowerCase() === input.ownerObjectId.toLowerCase() &&
       receipt.at >= input.dayStart);
+    const earlier = input.toldCheck?.covers([...proactiveReceipts.values()]
+      .filter(receipt => receipt.ownerObjectId.toLowerCase() === input.ownerObjectId.toLowerCase() &&
+        !receipt.actionReceipt && receipt.textHash === input.textHash)
+      .sort((left, right) => right.at.getTime() - left.at.getTime() || Number(right.messageId) - Number(left.messageId)));
+    if (earlier) return { status: 'already_told' as const, message: null, earlier };
     if (today.some((receipt) => receipt.textHash === input.textHash)) {
       return { status: 'duplicate' as const, message: null };
     }
@@ -276,6 +340,7 @@ export function memoryConversations(options: {
       const failure = options.failBeforeCommit?.();
       if (failure) throw failure instanceof Error ? failure : new Error('chat store unavailable');
       cover(message.id);
+      if (input.reviewAfter) reviews.set(input.runId, input.reviewAfter);
       const outreachId = input.outreachHistory ? `outreach-${outreach.length + 1}` : undefined;
       if (input.outreachHistory && outreachId) outreach.push({ id: outreachId, ...input.outreachHistory, body: input.text, messageId: message.id });
       return {
@@ -300,7 +365,25 @@ export function memoryConversations(options: {
       !receipt.runId.startsWith('tibo-reset:') &&
       !receipt.runId.startsWith('legacy-tasks:'),
     ).length;
-  Object.assign(store, { addProactiveMessage: atomic, countProactiveMessagesSince });
+  Object.assign(store, {
+    addProactiveMessage: atomic, countProactiveMessagesSince,
+    async takeInboxReview(_owner: string, token: string, runId?: string) {
+      const existing = [...reviewClaims].find(([, claimed]) => claimed === token);
+      if (existing) return { runId: existing[0], trigger: reviews.get(existing[0])! };
+      for (const [id, trigger] of [...reviews].sort(([a], [b]) => (deferrals.get(a) ?? 0) - (deferrals.get(b) ?? 0))) {
+        if ((deferrals.get(id) ?? 0) >= 3 || reviewClaims.has(id) || (runId && id !== runId)) continue;
+        reviewClaims.set(id, token);
+        return { runId: id, trigger };
+      }
+      return undefined;
+    },
+    async finishInboxReview(_owner: string, token: string, runId: string, deferred = false) {
+      if (reviewClaims.get(runId) !== token) return;
+      if (deferred) deferrals.set(runId, (deferrals.get(runId) ?? 0) + 1);
+      else reviews.delete(runId);
+      reviewClaims.delete(runId);
+    },
+  });
   return { store, messages, sessions, addMessageInputs, proactiveReceipts, outreach };
 }
 
@@ -317,15 +400,17 @@ export interface ScriptedWake {
  */
 export function scriptedGateway(
   decide: (wake: ScriptedWake) => Promise<{
-    text: string; tools?: PiBrainRunResult['toolResults']; fail?: boolean; inputTokens?: number; cachedTokens?: number; outputTokens?: number;
+    text: string; tools?: PiBrainRunResult['toolResults']; fail?: boolean; inputTokens?: number; cachedTokens?: number; cacheWriteTokens?: number; outputTokens?: number;
   }>,
 ): Pick<PiGateway, 'runBrain'> & { readonly wakes: ScriptedWake[] } {
   const wakes: ScriptedWake[] = [];
   return {
     wakes,
     async runBrain(input) {
+      const sources = actionSources(input.changes ?? [], input.evidence);
       const run: PiBrainRun = {
         runId: input.runId, sent: [], actions: [], wrote: [], looked: [], startJob: input.startJob, holdsLease: input.holdsLease,
+        ...(sources.length ? { sources } : {}),
         basis: new Map(input.changes?.flatMap(e => changeBasis(e).slice(0, 1).map(b => [e.id, b] as const))),
         evidence: input.evidence ? [...input.evidence] : [],
       };
@@ -334,7 +419,9 @@ export function scriptedGateway(
       const wake = { runId: input.runId, body: input.body, run, estimatedInputTokens };
       wakes.push(wake);
       const decision = await decide(wake);
-      const usage = { inputTokens: decision.inputTokens ?? estimatedInputTokens, cachedTokens: decision.cachedTokens ?? 0, outputTokens: decision.outputTokens ?? 300 };
+      const usage = { inputTokens: decision.inputTokens ?? estimatedInputTokens, cachedTokens: decision.cachedTokens ?? 0,
+        ...(decision.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: decision.cacheWriteTokens }),
+        outputTokens: decision.outputTokens ?? 300 };
       const costDkk = piCostDkk(usage);
       return {
         ok: decision.fail !== true, text: decision.text, usage, costDkk, capAccountedDkk: costDkk, costStatus: 'verified', estimated: false, outcome: decision.fail ? 'failed' : 'ok',

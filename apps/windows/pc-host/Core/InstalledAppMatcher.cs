@@ -186,6 +186,8 @@ public static class InstalledAppMatcher
         ("vsc", "visualstudiocode", false),
         ("calc", "calculator", true),
         ("snip", "snippingtool", true),
+        // Danish for Notepad; this PC lists only the English name.
+        ("notesblok", "notepad", true),
     ];
 
     public static string Expand(string normalized)

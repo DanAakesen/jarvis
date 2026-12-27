@@ -31,7 +31,7 @@ public struct VoiceCaptions: Equatable, Sendable {
         case .transcriptionDelta(let delta, let itemID, let eventID):
             guard markEvent(eventID) else { return }
             append(delta, to: itemID, speaker: .dan)
-        case .transcriptionCompleted(let transcript, let itemID):
+        case .transcriptionCompleted(let transcript, let itemID, _):
             upsert(transcript, id: itemID, speaker: .dan)
         case .responseCreated(let responseID, _):
             if !entries.contains(where: { $0.id == responseID && $0.speaker == .jarvis }) {

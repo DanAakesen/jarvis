@@ -7,7 +7,7 @@ import type { InboxStore } from '../../inbox/store.js';
 import { PiAreaError, type PiAreaStore } from '../area.js';
 import { messageNeeds, type MessageNeed, type PiBrainRun, type PiTurnGrant, type PiTurnRegistry } from '../turns.js';
 import {
-  BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, RECENT_ACTION_WINDOW_MS, actionReceiptText, reconcileWakeActions,
+  BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, RECENT_ACTION_WINDOW_MS, actionReceiptText, citedFacts, reconcileWakeActions,
   type BrainComms, type BrainPushState,
 } from './comms.js';
 import type { PiActionReceiptStore } from '../../database/pi-action-receipts.js';
@@ -33,6 +33,7 @@ import { isCorrectableHold, outreachRefusalReason, type OutreachRefusalCode } fr
 import { PiSituationError, type PiSituationService } from '../situation.js';
 import type { PiProactiveEvidence } from '../store.js';
 import { shouldRedact } from '../../vault/index.js';
+import { toldCheck } from './told.js';
 import { MAX_WAKE_EVENTS } from './wake.js';
 import type { createXFindingDelivery } from '../../proactive/x-watch-delivery.js';
 import { picturePath } from '../watch/picture.js';
@@ -223,6 +224,12 @@ export function createBrainTools(options: {
         throw new ToolRefusal('The morning check-in is delivered from your final answer; do not call message_dan for this slot.');
       }
       const brain = grant.brain!;
+      // Preparing a message takes time, so the claim is checked again right before anything is written or sent.
+      const stillOwned = async () => {
+        if (brain.holdsLease && !await brain.holdsLease().catch(() => false)) {
+          throw new ToolRefusal('This background wake no longer holds its work, so a later wake handles it. Nothing was sent.');
+        }
+      };
       // The hold describes the latest call: a retry that succeeds must leave nothing held.
       delete brain.outreachHeld;
       delete brain.holdCode;
@@ -236,6 +243,8 @@ export function createBrainTools(options: {
         for (const id of concerned) {
           if (isCorrectableHold(outreachRefusalReason(code)) || outreachRefusalReason(code) === 'message_limit') (brain.heldEvents ??= {})[id] = code;
           else delete brain.heldEvents?.[id];
+          // Something else to say about the change failed, so an earlier "already told" no longer closes it.
+          if (outreachRefusalReason(code) !== 'repeat') brain.previouslyTold?.delete(id);
         }
         const seen = (brain.refusalCodes ??= []);
         if (seen.length < 16) seen.push(code);
@@ -247,6 +256,9 @@ export function createBrainTools(options: {
       const text = isRecord(input) && typeof input.text === 'string' ? input.text : '';
       const coveredActionIds = new Set(brain.sent.flatMap(message => message.actionIds ?? []));
       const pendingActions = (brain.actions ?? []).filter(action => !coveredActionIds.has(action.id));
+      if ((brain.actions?.length ?? 0) > 1 && brain.actions?.some(a => a.certainty === 'failed' || a.certainty === 'unconfirmed')) {
+        brain.mixedActions = true;
+      }
       const notificationTitle = isRecord(input) && typeof input.title === 'string' ? input.title : undefined;
       const category = isRecord(input) && typeof input.category === 'string' ? input.category as FindingCategory : null;
       const suggestionScope = isRecord(input) && typeof input.suggestionScope === 'string'
@@ -296,6 +308,9 @@ export function createBrainTools(options: {
       concerned = [...new Set([...citedEvents,
         ...(brain.evidence ?? []).filter(entry => entry.origin === 'event' && submittedEvidence.some(value => claims(entry, value))),
       ].flatMap(entry => entry.ref ?? []))];
+      // An earlier single outcome is treated like a single one of this wake: a question to Dan keeps its words.
+      const earlierUnsettled = [...concerned, 'slot', 'run'].some(id => brain.unsettledFindings?.has(id));
+      const mixed = brain.mixedActions || concerned.some(id => brain.mixedFindings?.has(id));
       const evidenceRefusal = (value: unknown): readonly [OutreachRefusalCode, string] | undefined => {
         if (!isRecord(value) ||
             typeof value.source !== 'string' || !sourceIds.includes(value.source as SourceId) ||
@@ -324,7 +339,15 @@ export function createBrainTools(options: {
         return undefined;
       };
       const evidence: PiProactiveEvidence[] = [];
-      for (const value of [...submittedEvidence, ...citedEvents]) {
+      // Only server-supplied events can be left out of a rebuilt report.
+      // Submitted tuples still go through every validation and matching check.
+      const usableEvents = citedEvents.filter(entry => {
+        if (!(mixed || earlierUnsettled) || !entry.ref || entry.source === 'x') return true;
+        if (entry.label?.trim() && !shouldRedact(JSON.stringify({ ...entry, names: undefined }))) return true;
+        (brain.pendingFindings ??= new Set()).add(entry.ref);
+        return false;
+      });
+      for (const value of [...submittedEvidence, ...usableEvents]) {
         const refusal = evidenceRefusal(value);
         if (refusal) return refuse(...refusal);
         const { source, ref, identity, label, observedAt, verifiedAt } = value as PiProactiveEvidence;
@@ -335,7 +358,7 @@ export function createBrainTools(options: {
       // read the calendar to say an entry is missing) is dropped with a note, rather than refusing the message (#2263). The owner's
       // source switches are still checked against everything declared and cited.
       const citedSources = [...new Set(evidence.map(({ source }) => source as SourceId))];
-      const checkedSources = [...new Set([...evidenceSources, ...citedSources])];
+      const checkedSources = [...new Set([...evidenceSources, ...citedSources, ...citedEvents.map(e => e.source as SourceId)])];
       const droppedSources = evidenceSources.filter(source => !citedSources.includes(source));
       const addedSources = citedSources.filter(source => !evidenceSources.includes(source));
       const sourceNote = evidence.length === 0 || droppedSources.length + addedSources.length === 0 ? {} : { sourcesNote: [
@@ -478,14 +501,28 @@ export function createBrainTools(options: {
         const watches = canonicalEvidence.filter(entry => entry.xDelivery === 'inbox' || entry.xDelivery === 'push');
         let deliveryRun = brain;
         let body = text;
+        let receiptSummary = false;
+        let deliveredEvidence: readonly PiProactiveEvidence[] = canonicalEvidence;
         let deliveryTitle = notificationTitle;
         let notificationBody: string | undefined;
+        if (watches.length && (mixed || earlierUnsettled)) {
+          // X owns its Inbox item and appends the verified post links. Keep other
+          // findings out of that item and leave them for their own assessment.
+          for (const entry of canonicalEvidence) {
+            if (!watches.includes(entry) && entry.origin === 'event' && entry.ref) (brain.pendingFindings ??= new Set()).add(entry.ref);
+          }
+          deliveredEvidence = watches;
+          concerned = watches.flatMap(entry => entry.origin === 'event' && entry.ref ? [entry.ref] : []);
+          deliveryTitle = 'X watch update';
+          body = [...new Set(watches.map(entry => entry.label.trim()))].join('\n') || deliveryTitle;
+          notificationBody = 'Open Chat for details.';
+        }
         // Receipts are matched by their own identity: every action not yet told is a candidate, whatever the model wrote.
         let coveredActions: typeof pendingActions = [];
         if (watches.length && brain.rehearsal) {
           // A rehearsal stops before the watch item is written; the watch's own Inbox or push choice decides the rest.
-          const title = notificationTitle?.trim() || 'X watch update';
-          brain.rehearsal.messages.push({ channel: 'x_watch', text: text.trim(), pushTitle: title, pushBody: null });
+          const title = deliveryTitle?.trim() || 'X watch update';
+          brain.rehearsal.messages.push({ channel: 'x_watch', text: body.trim(), pushTitle: title, pushBody: null });
           return { delivery: 'inbox', pushed: false, ...sourceNote };
         }
         const now = options.now();
@@ -503,7 +540,8 @@ export function createBrainTools(options: {
         if (watches.length) {
           // A watch finding is delivered as the watch item's own text, which does not carry the action confirmations.
           if (!options.deliverXFinding) throw new ToolFailure('The watch finding could not be delivered to the Inbox.');
-          const item = await options.deliverXFinding(watches, notificationTitle?.trim() || 'X watch update', text.trim(), signal);
+          await stillOwned();
+          const item = await options.deliverXFinding(watches, deliveryTitle?.trim() || 'X watch update', body.trim(), signal);
           if (!brain.wrote.includes(item.path)) brain.wrote.push(item.path);
           if (item.inboxOnly) {
             const refs = watches
@@ -557,7 +595,23 @@ export function createBrainTools(options: {
             request.log.warn({ surface: 'message_dan', noteAppended }, 'pi.unbacked_action_claim');
           }
           body = baseText;
-          if (activePending.length && baseText) {
+          const partial = earlierUnsettled ||
+            pendingActions.some(action => action.certainty === 'failed' || action.certainty === 'unconfirmed');
+          if (mixed || (partial && needs !== 'unsure')) {
+            // Delivery discharges receipt IDs only. The status constraint survives
+            // for the whole wake, including later findings in a different language.
+            coveredActions = activePending;
+            const receipts = coveredActions.length ? actionReceiptText(coveredActions) : '';
+            const space = MAX_BRAIN_MESSAGE_CHARACTERS - (receipts ? Array.from(receipts).length + 2 : 0);
+            const facts = citedFacts(brain, canonicalEvidence, space);
+            deliveredEvidence = facts.evidence;
+            concerned = [...new Set(deliveredEvidence.flatMap(e => e.origin === 'event' && e.ref ? [e.ref] : []))];
+            body = [facts.text, receipts].filter(Boolean).join('\n\n');
+            if (!body) return refuse('no_evidence', 'No complete finding could be included. Nothing was sent.');
+            receiptSummary = !!receipts;
+            deliveryTitle = receipts ? 'Action update' : 'Update';
+            notificationBody = 'Open Chat for details.';
+          } else if (activePending.length && baseText) {
             // Added last, after every category, policy and evidence check, so a receipt can neither change them nor cause a refusal.
             // The model's text is never clipped to make room: when the changes do not fit, the end-of-wake receipt message tells Dan instead.
             const combined = `${baseText}\n\n${actionReceiptText(activePending)}`;
@@ -590,24 +644,35 @@ export function createBrainTools(options: {
         }
         // The chat message and the coverage of the receipts it tells Dan about commit together, so a failure between them cannot
         // leave a delivered message with receipts still pending (a second, duplicate notice at the end of the wake).
+        await stillOwned();
+        // A message that only repeats what Dan has is refused: listed changes, a watch's post and an open doubt are new to him.
+        const repeat = coveredActions.length || watches.length || needs === 'unsure' ? undefined : toldCheck({
+          evidence: deliveredEvidence,
+          claimed: new Set(brain.sources ?? []),
+          ...(grant.activation?.type === 'scheduled' ? { scheduledRunId: brain.runId } : {}),
+        });
         const sent = await comms.send({
           text: body,
+          ...(receiptSummary ? { receiptSummary: true } : {}),
+          ...(deliveredEvidence !== canonicalEvidence && !watches.length ? { findingReport: true } : {}),
           ...(coveredActions.length ? { actionIds: coveredActions.map(action => action.id) } : {}),
           ...(deliveryTitle === undefined ? {} : { notificationTitle: deliveryTitle }),
           ...(notificationBody === undefined ? {} : { notificationBody }),
           ...(needs ? { needs } : {}),
-          evidence: canonicalEvidence,
-          followUpIds,
+          ...(repeat ? { toldCheck: repeat } : {}),
+          evidence: deliveredEvidence,
+          followUpIds: deliveredEvidence === canonicalEvidence ? followUpIds : [],
           notificationEvidence: {
             category,
             suggestionScope,
             relatedCategories,
-            evidenceSources: declaredSources,
+            evidenceSources: deliveredEvidence === canonicalEvidence ? declaredSources
+              : [...new Set([...deliveredEvidence.map(entry => entry.source), ...extraWatchSources])],
             ...(coveredActions.length ? { actionReceiptIds: coveredActions.map(action => action.id) } : {}),
           },
         }, deliveryRun, signal);
         if (sent.delivery === 'existing') {
-          for (const id of concerned) (brain.previouslyTold ??= new Set()).add(id);
+          for (const id of concerned) if (!brain.pendingFindings?.has(id)) (brain.previouslyTold ??= new Set()).add(id);
         }
         const pushNote = pushStateNote(sent.delivery);
         return {
@@ -623,7 +688,9 @@ export function createBrainTools(options: {
         };
       } catch (error) {
         if (error instanceof BrainCommsRefusal) {
-          hold(error.reason === 'daily_limit' ? 'daily_limit' : error.reason === 'duplicate' ? 'duplicate_text' : 'delivery_refused');
+          if (error.reason === 'covered') for (const id of concerned) (brain.previouslyTold ??= new Set()).add(id);
+          hold(error.reason === 'daily_limit' ? 'daily_limit'
+            : error.reason === 'duplicate' || error.reason === 'covered' ? 'duplicate_text' : 'delivery_refused');
         } else if (!brain.holdCode) {
           hold('delivery_failed');
         }

@@ -911,6 +911,7 @@ describe('structured log export', () => {
     ['proactive.event_model_failed', { reason: 'invalid_json', outputTokens: 120 }],
     ['proactive.event_producer', { reason: 'source_poll_failed', source: 'weather' }],
     ['proactive.event_producer', { reason: 'source_observe_failed', source: 'todos', stage: 'observe', sqlNumber: 547 }],
+    ['proactive.event_producer', { reason: 'source_observe_failed', source: 'calendar', stage: 'observe', sourceState: 'ok', failure: 'conflict' }],
     ['proactive.event_source', { reason: 'timeout', source: 'mail' }],
     ['proactive.billing', { reason: 'daily_cost_retry', scope: 'subscription', failure: 'cost_query', kind: 'http', retryScope: 'shared', statusCode: 429, attempt: 2, retryAfterMs: 600_000, delayMs: 600_000 }],
     ['proactive.billing', { reason: 'daily_cost_fallback', unsettled: 1 }],
@@ -2425,10 +2426,12 @@ describe('structured log export', () => {
 
     logger.info({
       outcome: 'ok', configuredModel: 'gpt-6.2-sol', configuredEffort: 'high',
+      feedbackContext: 'wrong', feedbackSources: 'mail,calendar',
       prompt: 'private wake prompt', text: 'private wake reply',
     }, 'pi.brain_run');
     logger.info({
       outcome: 'ok', configuredModel: 'bad model with spaces', configuredEffort: 'turbo',
+      feedbackContext: 'private feedback', feedbackSources: 'private sources',
       prompt: 'private wake prompt',
     }, 'pi.brain_run');
     logger.info({
@@ -2445,6 +2448,7 @@ describe('structured log export', () => {
     const [brainValid, brainInvalid, turnUnverified, turnVerified, turnInvalid] = records.map((record) => JSON.parse(record));
     expect(brainValid).toMatchObject({
       msg: 'pi.brain_run', outcome: 'ok', configuredModel: 'gpt-6.2-sol', configuredEffort: 'high',
+      feedbackContext: 'wrong', feedbackSources: 'mail,calendar',
     });
     expect(brainInvalid).toEqual({
       level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.brain_run', outcome: 'ok',

@@ -428,6 +428,55 @@ describe('mail and calendar change poller', () => {
     expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('private database detail');
   });
 
+  it('drops a late direct source result before giving the writer a fresh deadline', async () => {
+    const observe = vi.fn();
+    const sink = { enqueue: vi.fn() };
+    const logger = { warn: vi.fn() };
+    const poller = createSourceChangePoller({
+      sources: [source('mail', () => [fact('Late')])], sink, queue: createMemoryEventQueueStore(), now: () => NOW,
+      directPoll: async () => true, settings: async () => defaultProactiveSettings(), observe, logger,
+    });
+    const clock = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(AbortSignal.abort());
+    try { await poller.poll(); } finally { clock.mockRestore(); }
+    expect(observe).not.toHaveBeenCalled();
+    expect(sink.enqueue).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith({ reason: 'source_read_timeout', source: 'mail' }, 'proactive.event_source');
+  });
+
+  it('reads in parallel on direct but serializes observations with fresh deadlines and survives a writer failure', async () => {
+    const calls: string[] = [];
+    const signals = new Set<AbortSignal>();
+    const logger = { warn: vi.fn() };
+    const sources = (['mail', 'calendar'] as const).map(id => ({
+      ...source(id, () => []),
+      async read({ signal }: Parameters<ProactiveSource['read']>[0]) {
+        calls.push('read ' + id);
+        signals.add(signal);
+        return { source: id, state: 'ok' as const, reason: null, observedAt: NOW.toISOString(), facts: [] };
+      },
+    }));
+    const sink = { enqueue: vi.fn() };
+    const poller = createSourceChangePoller({
+      sources, sink, queue: createMemoryEventQueueStore(), now: () => NOW, logger,
+      directPoll: async () => true, settings: async () => defaultProactiveSettings(),
+      observe: async (id, _result, signal, readAt) => {
+        calls.push('start ' + id);
+        expect(signals.has(signal)).toBe(false);
+        expect(readAt).toEqual(NOW);
+        await Promise.resolve();
+        calls.push('finish ' + id);
+        if (id === 'mail') throw Object.assign(new Error('private detail'), { code: 'conflict' });
+        return { changed: true, baseline: true, admissible: true };
+      },
+    });
+    await poller.poll();
+    expect(calls).toEqual(['read mail', 'read calendar', 'start mail', 'finish mail', 'start calendar', 'finish calendar']);
+    expect(sink.enqueue).toHaveBeenCalledWith(expect.objectContaining({ source: 'calendar', baseline: true }));
+    expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({ reason: 'source_observe_failed', sourceState: 'ok', failure: 'conflict' }),
+      'proactive.event_producer');
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('private detail');
+  });
+
   it('does not read a source that Proactive policy disabled', async () => {
     const queue = createMemoryEventQueueStore();
     const sink = { enqueue: vi.fn() };

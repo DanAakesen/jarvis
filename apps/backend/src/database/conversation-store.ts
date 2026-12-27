@@ -1,3 +1,4 @@
+import { fencePiCommit, fencedPiStatement } from './pi-worker.js';
 import { insertReplyNotificationDeliveries } from './reply-notification-outbox.js';
 import { parseRuntimeTest, validateRuntimeSessionId } from '../core/runtime-session.js';
 import { createRuntimeSessionStore } from './runtime-session-store.js';
@@ -5,6 +6,7 @@ import sql from 'mssql';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { databaseReadRequest } from './wake-retry.js';
+import { proactiveEvidence } from './pi-store.js';
 import { defaultProactiveSettings } from '../proactive/store.js';
 import { effectiveDailyOutreachLimit } from '../proactive/preferences.js';
 import { consumeDraft, readDraft, writeDraft } from './conversation-drafts.js';
@@ -27,6 +29,7 @@ import type {
   AddProactiveMessageResult,
   TypedAnswerResult,
   UndispatchedResult,
+  ToldProactiveMessage,
 } from '../core/conversation-store.js';
 import { InvalidConversationAttachmentsError, isRealtimeBookingAnswer, isStoredVoiceAnswer, liveTranscriptQuote, liveTranscriptText } from '../core/conversation-store.js';
 import {
@@ -106,6 +109,30 @@ const transcriptProjection = `CAST(CASE WHEN s.channel = N'voice' AND m.role = N
     )
   ) THEN 1 ELSE 0 END AS bit) AS live_transcript`;
 
+// Only the owner history route opts into these private presentation fields. A malformed entry loses
+// only its decoration. SQL receipt identity, tool name and outcome remain authoritative.
+export function withWorkEvidence(calls: ConversationToolCall[], metadata: string | null): ConversationToolCall[] {
+  if (!metadata || !calls.length) return calls;
+  try {
+    const values = JSON.parse(metadata) as Record<string, unknown>;
+    return calls.map(call => {
+      const row = values?.['work_' + call.id];
+      if (!row || typeof row !== 'object') return call;
+      const { activityId, startedAt, endedAt, itemNames, incomplete } = row as Record<string, unknown>;
+      if (typeof activityId !== 'string' || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu.test(activityId) ||
+          typeof startedAt !== 'number' || typeof endedAt !== 'number' || !Number.isSafeInteger(startedAt) ||
+          !Number.isSafeInteger(endedAt) || startedAt <= 0 || endedAt < startedAt) return call;
+      return {
+        ...call, activityId, startedAt, endedAt,
+        ...(incomplete === true && call.outcome === 'ok' ? { incomplete: true as const } : {}),
+        ...((call.outcome === 'ok' || call.status === 'partial') && Array.isArray(itemNames) && itemNames.length > 0 &&
+          itemNames.length <= 3 && itemNames.every(name => typeof name === 'string' && name.trim() && name.length <= 100 &&
+            !/\p{Cc}/u.test(name)) ? { itemNames } : {}),
+      };
+    });
+  } catch { return calls; }
+}
+
 interface ToolCallRow {
   id: string;
   message_id: string;
@@ -183,6 +210,28 @@ function messageFromRow(row: MessageRow): ConversationMessage {
 
 interface HistoryAttachmentRow extends ConversationAttachmentReference {
   message_id: string;
+}
+
+interface ToldRow {
+  message_id: string;
+  run_id: string;
+  message_text: string;
+  evidence_json: string;
+}
+
+function storedEvidence(json: string) {
+  let evidence: unknown = [];
+  try { evidence = JSON.parse(json); } catch { /* Unreadable evidence tells nothing. */ }
+  return Array.isArray(evidence) ? evidence.filter(proactiveEvidence) : [];
+}
+
+function toldFromRow(row: ToldRow): ToldProactiveMessage {
+  return {
+    messageId: String(row.message_id),
+    runId: row.run_id.trim(),
+    text: row.message_text,
+    evidence: storedEvidence(row.evidence_json),
+  };
 }
 
 async function addComposerMessage(
@@ -686,6 +735,30 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       return row ? messageFromRow(row) : null;
     },
 
+    async takeInboxReview(owner, token, runId) {
+      const request = pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.Char(36), runId ?? null)
+        .input('token', sql.UniqueIdentifier, token);
+      // A retry after a lost reply must find the same review before considering another pending row.
+      const result = await request.query<{ runId: string; trigger: 'scheduled' | 'catchup' }>(fencedPiStatement(request, `
+        ;WITH pending AS (SELECT TOP (1) * FROM dbo.pi_message WITH (UPDLOCK, HOLDLOCK)
+          WHERE owner_object_id = @owner AND inbox_review IN ('scheduled', 'catchup')
+            AND (inbox_review_claim IS NULL OR inbox_review_claim = @token)
+            AND ISNULL(inbox_review_deferrals, 0) < 3
+            AND (@run IS NULL OR run_id = @run)
+          ORDER BY CASE WHEN inbox_review_claim = @token THEN 0 ELSE 1 END, ISNULL(inbox_review_deferrals, 0), id)
+        UPDATE pending SET inbox_review_claim = @token
+        OUTPUT RTRIM(inserted.run_id) AS runId, inserted.inbox_review AS [trigger];`, owner));
+      return result.recordset[0];
+    },
+    async finishInboxReview(owner, token, runId, deferred = false) {
+      const request = pool.request().input('owner', sql.UniqueIdentifier, owner).input('run', sql.Char(36), runId)
+        .input('token', sql.UniqueIdentifier, token);
+      request.input('deferred', sql.Bit, deferred);
+      await request.query(fencedPiStatement(request, `UPDATE dbo.pi_message SET inbox_review_claim = NULL,
+          inbox_review = CASE WHEN @deferred = 1 THEN inbox_review END,
+          inbox_review_deferrals = CASE WHEN @deferred = 1 THEN ISNULL(inbox_review_deferrals, 0) + 1 END
+        WHERE owner_object_id = @owner AND run_id = @run AND inbox_review_claim = @token;`, owner));
+    },
     async addProactiveMessage(input): Promise<AddProactiveMessageResult> {
       input.signal?.throwIfAborted();
       // Event labels come from proactive_events.summary (nvarchar(400)). A receipt may
@@ -738,7 +811,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           WHERE receipt.owner_object_id = @owner AND receipt.run_id = @run AND receipt.message_id IS NULL
             AND (@claim IS NULL OR receipt.lease_owner = @claim);
           -- No credit for an intent, a partial journey, a different change in this wake or a rolled-back message.
-          UPDATE e SET processed_at = SYSUTCDATETIME(), claimed_until = NULL, batch_id = TRY_CONVERT(uniqueidentifier, @run),
+          UPDATE e SET processed_at = SYSUTCDATETIME(), claim_id = NULL, claimed_until = NULL, claim_deadline = NULL, batch_id = TRY_CONVERT(uniqueidentifier, @run),
             outcome = CASE WHEN JSON_VALUE(CASE WHEN ISJSON(e.detail_json) = 1 THEN e.detail_json ELSE N'{}' END, '$.digest') = N'true'
               THEN N'digest sent outreach' ELSE N'background_outreach:sent' END
           FROM dbo.pi_action_receipts AS receipt
@@ -761,14 +834,15 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           .input('hash', sql.Char(64), input.textHash)
           .input('dayStart', sql.DateTime2, input.dayStart)
           .input('sessionId', sql.BigInt, BigInt(input.sessionId))
-          .input('readLimit', sql.Bit, input.dailyLimitFromSettings === true);
+          .input('readLimit', sql.Bit, input.dailyLimitFromSettings === true)
+          .input('checkDelivery', sql.Bit, !!input.toldCheck);
         const existing = await activeRequest.query<MessageRow>(`DECLARE @lockResult int;
           DECLARE @resource nvarchar(255) =
             CONCAT(N'jarvis.pi.message:', LOWER(CONVERT(nvarchar(36), @owner)));
           EXEC @lockResult = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive',
             @LockOwner = 'Transaction', @LockTimeout = 10000;
           IF @lockResult < 0 THROW 51001, 'Could not acquire PI message admission lock', 1;
-          SELECT CONVERT(varchar(20), receipt.message_id) AS id,
+          SELECT CONVERT(varchar(20), receipt.message_id) AS id, receipt.evidence_json,
             CONVERT(varchar(20), receipt.session_id) AS session_id,
             message.role, message.text, message.model, message.at, message.metadata
           FROM dbo.pi_message AS receipt
@@ -788,13 +862,21 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           ) THEN 1 ELSE 0 END) AS session_exists;
 
           SELECT daily_outreach_limit FROM dbo.proactive_settings WITH (UPDLOCK, HOLDLOCK)
-          WHERE owner_object_id = @owner AND @readLimit = 1;`);
-        const existingRecord = existing.recordsets[0] as MessageRow[] | undefined;
+          WHERE owner_object_id = @owner AND @readLimit = 1;
+
+          SELECT CONVERT(varchar(20), message_id) AS message_id, run_id, message_text, evidence_json
+          FROM dbo.pi_message
+          WHERE owner_object_id = @owner AND @checkDelivery = 1 AND text_hash = @hash
+            AND action_receipt = 0 AND message_text IS NOT NULL
+          ORDER BY at DESC, message_id DESC;`);
+        const existingRecord = existing.recordsets[0] as (MessageRow & { evidence_json: string })[] | undefined;
         if (existingRecord?.[0]) {
           await coverActionReceipts(existingRecord[0].id);
+          await fencePiCommit(transaction, input.ownerObjectId);
           input.signal?.throwIfAborted();
           await transaction.commit();
-          return { status: 'existing', message: messageFromRow(existingRecord[0]) };
+          const row = existingRecord[0];
+          return { status: 'existing', message: messageFromRow(row), evidence: storedEvidence(row.evidence_json) };
         }
         const counts = (existing.recordsets[1] as Array<{
           sent_today: number;
@@ -810,6 +892,12 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           input.signal?.throwIfAborted();
           await transaction.commit();
           return { status: 'session_missing', message: null };
+        }
+        const earlier = input.toldCheck?.covers(((existing.recordsets[4] ?? []) as unknown as ToldRow[]).map(toldFromRow));
+        if (earlier) {
+          input.signal?.throwIfAborted();
+          await transaction.commit();
+          return { status: 'already_told', message: null, earlier };
         }
         if ((counts?.duplicate_today ?? 0) === 1) {
           input.signal?.throwIfAborted();
@@ -918,13 +1006,14 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           .input('text', sql.NVarChar(1500), input.text)
           .input('evidence', sql.NVarChar(sql.MAX), JSON.stringify(input.evidence))
           .input('followUps', sql.NVarChar(sql.MAX), JSON.stringify(input.followUpIds))
+          .input('review', sql.VarChar(12), input.reviewAfter ?? null)
           .input('actionReceipt', sql.Bit, input.actionReceipt === true);
         await activeRequest.query(`INSERT dbo.pi_message (
             at, run_id, session_id, message_id, text_hash,
-            owner_object_id, message_text, evidence_json, follow_up_ids_json, action_receipt
+            owner_object_id, message_text, evidence_json, follow_up_ids_json, action_receipt, inbox_review
           ) VALUES (
             @at, @run, @session, @message, @hash,
-            @owner, @text, @evidence, @followUps, @actionReceipt
+            @owner, @text, @evidence, @followUps, @actionReceipt, @review
           );`);
         let pushDeliveries: number | undefined;
         if (delivery) {
@@ -979,6 +1068,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           outreachId = insertedOutreach.recordset[0]?.id;
         }
         await coverActionReceipts(message.id);
+        await fencePiCommit(transaction, input.ownerObjectId);
         input.signal?.throwIfAborted();
         await transaction.commit();
         return {
@@ -1020,7 +1110,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         .input('sessionId', sql.BigInt, BigInt(sessionId))
         .input('messageId', sql.BigInt, BigInt(messageId))
         .input('metadata', sql.NVarChar(sql.MAX), metadata)
-        .query(`UPDATE dbo.messages SET metadata = @metadata
+        .query(`UPDATE dbo.messages SET metadata = JSON_MODIFY(COALESCE(metadata, N'{}'), '$.visualContext',
+            JSON_QUERY(@metadata, '$.visualContext'))
           WHERE id = @messageId AND jarvis_session_id = @sessionId AND role = N'dan';`);
       return result.rowsAffected[0] === 1;
     },
@@ -1279,7 +1370,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           language: row.language,
           interrupted: row.interrupted,
           voiceMinutes: row.voice_minutes,
-          toolCalls: callsByMessage.get(row.id) ?? [],
+          toolCalls: withWorkEvidence(callsByMessage.get(row.id) ?? [],
+            submissionOwner && row.role === 'dan' ? row.metadata ?? null : null),
           attachments: attachmentRows.filter((attachment) => attachment.message_id === row.id)
             .map(({ id, name, contentType, size }) => ({ id, name, contentType, size })),
           ...(abandonedPushIds.has(row.id) ? { pushDelivery: 'abandoned' as const } : {}),

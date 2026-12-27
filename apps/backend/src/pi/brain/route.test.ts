@@ -24,4 +24,9 @@ describe('the brain route', () => {
     stored = 'not json';
     await expect(route.holds(pin)).resolves.toBe(false);
   });
+
+  it('says nothing either way when the stored route cannot be read', async () => {
+    const route = gate(async () => { throw new Error('offline'); });
+    await expect(route.holds({ route: 'legacy', epoch: 0 })).rejects.toThrow('offline');
+  });
 });

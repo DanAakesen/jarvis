@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createPiPriorityScorer } from '../../../pi/brain/scorer.js';
+import { createFoundryPriorityScorer, PRIORITY_SCORER_MODEL } from './model-scorer.js';
 import { readEventRankingContext } from '../../../pi/watch/store.js';
 import { P0_PATH_SEARCH_LIMIT } from '../../../pi/vault-context.js';
 import { estimateCost } from '../../budget.js';
@@ -52,6 +54,74 @@ const asFake = (scorer: PriorityScorer) => scorer as FakeScorer;
 const ownerMail = { ownerDirect: true };
 
 describe('scoring at screening', () => {
+  it('restores a reconciled commitment deadline on direct before scoring and deciding whether to wait', async () => {
+    const scorer = createFakeScorer({ answer: () => ({
+      scores: [{ ref: 0, score: 25, reasons: ['low_signal'] }],
+      usage: { model: 'gpt-6-luna', inputTokens: 10, outputTokens: 20 },
+    }) });
+    const { queue, screen } = setup({ pi: { scorer, model: () => 'pi' } });
+    const { id } = await queue.enqueue({ ...eventInput('followup', 'commitment.due'), occurredAt: NOW,
+      notBeforeAt: NOW, detail: { dueAt: NOW.toISOString() } }, minutesBefore(5));
+    const result = await screen(NOW, 100, 30, 'direct');
+    expect(scorer.calls[0]!.inputs[0]).toMatchObject({ ownerDirect: true, subjectInMinutes: 0 });
+    expect(result.decisions.get(id)?.decision).toBe('wake');
+  });
+
+  it('uses only the cited class history in direct scoring and preserves a time-critical commitment on fallback', async () => {
+    const measure = async (useful: number, wrong: number, model = false) => {
+      const history = { sent: 4, quiet: 8, useful, wrong };
+      const queue = memoryQueue();
+      const read = vi.spyOn(queue, 'outcomeStats').mockResolvedValue(new Map([['mail:message.new', history]]));
+      const scorer = createFakeScorer();
+      const t = setup({ queue, ...(model ? { pi: { scorer, model: () => 'pi' } } : {}) });
+      const mail = await arrive(queue, minutesBefore(1), 'mail', 'message.new');
+      const urgent = await arrive(queue, minutesBefore(1), 'mail', 'message.new', { importance: 'critical', subjectAt: minutesAfter(20) });
+      await arrive(queue, minutesBefore(1), 'calendar', 'event.created');
+      const result = await t.screen(NOW, 100, 2, 'direct');
+      expect(read).toHaveBeenCalledWith(expect.any(Date), 'direct');
+      expect(result.ordered.some(event => event.id === urgent)).toBe(true);
+      if (model) {
+        expect(scorer.calls[0]!.inputs.find(input => input.signature === 'mail:message.new')?.history).toEqual(history);
+        expect(scorer.calls[0]!.inputs.find(input => input.signature === 'calendar:event.created')?.history).toBeNull();
+        expect(t.logs.some(({ fields }) => fields.model === 3 && fields.ratedHistory === 2)).toBe(true);
+      }
+      expect(result.closed).toBe(0);
+      return [(await t.explain()).get(mail)?.priority?.score, ...result.ordered.map(event => event.id === urgent ? 'urgent' : event.source)];
+    };
+    expect(await measure(0, 0)).toEqual([23, 'urgent', 'mail']);
+    expect(await measure(0, 2)).toEqual([23, 'urgent', 'mail']);
+    expect(await measure(0, 3)).toEqual([19, 'urgent', 'calendar']);
+    expect(await measure(3, 0)).toEqual([34, 'urgent', 'mail']);
+    await measure(0, 1, true);
+  });
+
+  it.each(['direct', 'legacy'] as const)('settles %s cancellation according to whether fetch started', async route => {
+    for (const dispatched of [false, true]) {
+      const controller = new AbortController();
+      const reason = new Error('caller cancelled');
+      const cancel = () => { controller.abort(reason); return new Promise<never>(() => {}); };
+      const token = async () => dispatched ? 'synthetic' : cancel();
+      const fetcher = vi.fn(cancel);
+      const endpoint = 'https://fixture.services.ai.azure.com/api/projects/test';
+      const scorer = route === 'direct' ? createPiPriorityScorer({
+        projectEndpoint: endpoint, getToken: token, fetcher,
+        selection: () => ({ model: 'pi', underlyingModel: 'gpt-6.1-terra', effort: 'low' }),
+      }) : createFoundryPriorityScorer({
+        foundryProjectEndpoint: endpoint, getCredentialToken: token, fetcher,
+        modelCatalogue: { read: async () => ({ source: 'arm', reason: null, deployments: [{
+          name: PRIORITY_SCORER_MODEL, model: PRIORITY_SCORER_MODEL, version: '1', sku: 'GlobalStandard', capacity: 1,
+          capabilities: ['chat'], reasoningEfforts: ['none'],
+        }] }) },
+      });
+      const { queue, service, store } = setup({ scorer, pi: { scorer, model: () => 'pi' } });
+      await arrive(queue, minutesBefore(1), 'calendar', 'event.created');
+      await expect(service.screen({ route, now: NOW, limit: 10, budgetDkk: 10, signal: controller.signal,
+        turnsAvailable: async () => true })).rejects.toBe(reason);
+      expect(fetcher).toHaveBeenCalledTimes(dispatched ? 1 : 0);
+      expect((await store.spend.monthTotal(monthKey(NOW))) > 0).toBe(dispatched);
+    }
+  });
+
   it('scores waiting events once, stores score, reasons and policy version, orders by score, applies the wait only at claim time, and records the spend apart from turns', async () => {
     const { queue, screen, scorer, explain, store } = setup();
     await store.spend.record({
@@ -325,6 +395,49 @@ describe('the monthly cap', () => {
     expect((await explain()).get(mail)?.priority).toMatchObject({ method: 'fallback', reasons: ['budget_cap', 'owner_direct'] });
   });
 
+  it('reserves the scorer before inference and replaces the same hold once, outside turn accounting', async () => {
+    const { spend } = createMemoryProactiveStore();
+    const month = monthKey(NOW);
+    const scorer = createFakeScorer({ worstCaseDkk: 0.02 });
+    const answer = scorer.score.bind(scorer);
+    let held = 0;
+    let reported = 0;
+    scorer.score = async (...args) => {
+      held = await spend.monthTotal(month);
+      reported = await spend.monthTotal(month, 'reported');
+      return answer(...args);
+    };
+    const { queue, screen } = setup({ spend, scorer });
+    await arrive(queue, minutesBefore(10), 'mail', 'message.new', ownerMail);
+    await screen();
+    expect(held).toBe(0.02);
+    expect(reported).toBe(0);
+    expect(await spend.monthTotal(month)).toBe(await spend.monthTotalOfKind(month, 'scoring'));
+    expect(await spend.monthTotal(month)).toBeGreaterThan(0);
+    expect(await spend.monthTotalOfKind(month, 'turn')).toBe(0);
+  });
+
+  it('retains the cap hold without reporting a cost when a scorer cannot confirm usage', async () => {
+    const scorer = createFakeScorer({ worstCaseDkk: 0.02, answer: () => ({ scores: [], failure: 'invalid', usageUnknown: true }) });
+    const { queue, screen, store } = setup({ scorer });
+    await arrive(queue, minutesBefore(10), 'mail', 'message.new', ownerMail);
+    await screen();
+    expect(await store.spend.monthTotal(monthKey(NOW))).toBe(0.02);
+    expect(await store.spend.monthTotal(monthKey(NOW), 'reported')).toBe(0);
+  });
+
+  it('starts no scoring when the reservation cannot be confirmed', async () => {
+    const { spend } = createMemoryProactiveStore();
+    const scorer = createFakeScorer();
+    const reserve = spend.reserveSpend!;
+    spend.reserveSpend = async input => { await reserve(input); throw new Error('ack lost'); };
+    const { queue, screen } = setup({ spend, scorer });
+    await arrive(queue, minutesBefore(10), 'mail', 'message.new', ownerMail);
+    await screen();
+    expect(scorer.calls).toHaveLength(0);
+    expect(await spend.monthTotal(monthKey(NOW))).toBe(0);
+  });
+
   it('fails closed when a spend record cannot be stored: no further model call until it is, and nothing is lost', async () => {
     const store = createMemoryProactiveStore();
     let failing = true;
@@ -539,6 +652,19 @@ describe('on the background route', () => {
     await screen(NOW, 100, 30, 'direct');
     expect(pi.calls).toHaveLength(3);
     expect((await queue.explain({ limit: 1 }))[0]).toMatchObject({ id: mail, processedAt: null });
+  });
+
+  it('counts another model\'s scoring tokens at the highest verified rate, never at that model\'s own lower one', async () => {
+    const usage = { model: 'gpt-6-luna', inputTokens: 500, outputTokens: 50, pricingUnverified: true as const };
+    const pi = createFakeScorer({ answer: () => ({ scores: [], failure: 'invalid', usage }) });
+    const { queue, screen, store } = setup({ pi: { model, scorer: pi } });
+    await arrive(queue, minutesBefore(10), 'mail', 'message.new', ownerMail);
+
+    await screen(NOW, 100, 30, 'direct');
+
+    expect(await store.spend.monthTotal(monthKey(NOW), 'reported')).toBe(0);
+    expect(await store.spend.monthTotal(monthKey(NOW)))
+      .toBeCloseTo(estimateCost('unknown', 500, 50).estimatedDkk, 8);
   });
 
   it('never asks the legacy scorer, wakes rather than closes when PI\'s cannot be used, and backs each off on its own', async () => {

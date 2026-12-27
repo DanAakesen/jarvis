@@ -1,4 +1,5 @@
 import sql from 'mssql';
+import { fencedPiStatement } from './pi-worker.js';
 import { blobSha, isClosedInboxPath, noteId, noteScope, pathItemId } from '../inbox/note.js';
 import type { InboxVault } from '../inbox/store.js';
 import { VaultWriteConflictError, type VaultFile } from '../vault/github-client.js';
@@ -58,7 +59,7 @@ export function createSqlOperationalDocuments(pool: sql.ConnectionPool, owner: s
         .input('id', sql.VarChar(32), data.itemId).input('scope', sql.VarChar(8), data.scope)
         .input('closed', sql.Bit, data.closed);
       try {
-        await query(write, ready + `
+        await query(write, fencedPiStatement(write, ready + `
           IF @expected IS NULL
             INSERT dbo.pi_operational_documents(owner_id,kind,path,content,sha,item_id,scope,is_closed)
               VALUES(@owner,@kind,@target,@content,@sha,@id,@scope,@closed);
@@ -68,7 +69,7 @@ export function createSqlOperationalDocuments(pool: sql.ConnectionPool, owner: s
               WHERE owner_id=@owner AND path=@path AND kind=@kind AND sha=@expected
                 AND (item_id=@id OR (item_id IS NULL AND @id IS NULL));
             IF @@ROWCOUNT <> 1 THROW 51292, 'Operational record version conflict.', 1;
-          END;`, signal);
+          END;`, owner), signal);
       } catch (error) {
         if (error instanceof sql.RequestError && error.number !== undefined && [2601, 2627, 51292].includes(error.number)) {
           throw new VaultWriteConflictError();
@@ -146,8 +147,9 @@ export function createSqlOperationalDocuments(pool: sql.ConnectionPool, owner: s
         const ids = docs.flatMap(doc => doc.itemId ? [doc.itemId] : []);
         if (new Set(ids).size !== ids.length) throw new Error('Duplicate operational Inbox identity; import stopped.');
         if (operationalDocumentManifestHash(docs) !== manifestHash) throw new Error('Operational manifest checksum mismatch.');
-        await query(request(false).input('docs', sql.NVarChar(sql.MAX), JSON.stringify(docs))
-          .input('manifest', sql.Char(64), manifestHash).input('count', sql.Int, docs.length), `
+        const write = request(false).input('docs', sql.NVarChar(sql.MAX), JSON.stringify(docs))
+          .input('manifest', sql.Char(64), manifestHash).input('count', sql.Int, docs.length);
+        await query(write, fencedPiStatement(write, `
           SET XACT_ABORT ON;
           BEGIN TRANSACTION;
           DECLARE @previous char(64);
@@ -174,7 +176,7 @@ export function createSqlOperationalDocuments(pool: sql.ConnectionPool, owner: s
               WHERE d.owner_id=@owner AND d.kind='inbox' AND d.is_closed=0
                 AND NOT EXISTS (SELECT 1 FROM dbo.inbox_items i WITH (UPDLOCK,HOLDLOCK) WHERE i.item_id=d.item_id);
           END;
-          COMMIT;`, signal);
+          COMMIT;`, owner), signal);
       },
     },
   };

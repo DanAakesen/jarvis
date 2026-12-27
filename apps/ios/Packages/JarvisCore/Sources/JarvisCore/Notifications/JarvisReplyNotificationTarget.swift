@@ -12,10 +12,31 @@ public struct JarvisReplyNotificationTarget: Codable, Equatable, Sendable {
     public let sessionID: String
     public let messageID: String
 
+    /// Only a live, explicitly tapped PI notification selects conversation context.
+    /// Legacy storage and ordinary reply targets never replay that intent.
+    public private(set) var isProactive = false
+
     public init?(sessionID: String, messageID: String) {
         guard Self.validID(sessionID), Self.validID(messageID) else { return nil }
         self.sessionID = sessionID
         self.messageID = messageID
+    }
+
+    /// A selection that failed for a passing reason may or may not be saved. A refusal or a changed message is not one.
+    public static func isPassingSelectionFailure(_ error: any Error) -> Bool {
+        switch error as? JarvisClientError {
+        case .networkFailure, .timedOut, .serviceUnavailable, .rateLimited, .httpStatus(500...599): true
+        default: false
+        }
+    }
+
+    /// A tapped alert whose selection failed for a passing reason can still show its saved message from History.
+    /// The result is an ordinary reply target, so it selects nothing. Without its conversation there is none.
+    public static func readableAfterFailedSelection(
+        sessionID: String?, messageID: String, error: any Error
+    ) -> Self? {
+        guard let sessionID, isPassingSelectionFailure(error) else { return nil }
+        return Self(sessionID: sessionID, messageID: messageID)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -30,6 +51,7 @@ public struct JarvisReplyNotificationTarget: Codable, Equatable, Sendable {
             return nil
         }
         self.init(sessionID: sessionID, messageID: messageID)
+        isProactive = userInfo["proactive"] as? Bool == true
     }
 
     public init(from decoder: Decoder) throws {
@@ -78,7 +100,7 @@ public struct JarvisReplyNotificationTarget: Codable, Equatable, Sendable {
         defaults.removeObject(forKey: Self.activeDefaultsKey)
     }
 
-    private static func validID(_ value: String) -> Bool {
+    static func validID(_ value: String) -> Bool {
         guard value.range(of: #"^[1-9][0-9]{0,18}$"#, options: .regularExpression) != nil,
               let number = Int64(value) else {
             return false

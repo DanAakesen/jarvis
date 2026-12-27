@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { CaretRight, Check, WarningCircle } from "@phosphor-icons/react";
-import { failedCount, type InsightEntry } from "./chat-insights";
+import { failedCount, unsettledReceipt, type InsightEntry } from "./chat-insights";
 import { BeatIcon, statusMeta } from "./InsightsTimeline";
 
 /**
@@ -10,6 +10,7 @@ import { BeatIcon, statusMeta } from "./InsightsTimeline";
 export function ManualActivity({ items, active }: { items: InsightEntry[]; active: boolean }) {
   const [open, setOpen] = useState(false);
   const failed = failedCount(items);
+  const unsettled = unsettledReceipt(items);
   const uncertain = items.some(item => item.status === "unverified");
   const latest = items.at(-1);
   const running = active ? [...items].reverse().find(item => item.status === "running") : undefined;
@@ -23,7 +24,8 @@ export function ManualActivity({ items, active }: { items: InsightEntry[]; activ
       <span className="jv-activity__count">{items.length === 1 ? "1 update" : items.length + " updates"}</span>
       {active && <span className="jv-activity__live" role="status"><i className="jv-ic-beacon" aria-hidden="true"/>Live</span>}
       {failed > 0 && <span className="jv-activity__warn"><WarningCircle size={13} aria-hidden="true"/>{failed} failed</span>}
-      {!failed && uncertain && <span className="jv-activity__unsure">Opened · unverified</span>}
+      {unsettled && <span className="jv-activity__unsure">{statusMeta(unsettled)?.label}</span>}
+      {!failed && !unsettled && uncertain && <span className="jv-activity__unsure">Opened · unverified</span>}
     </button>
     {!open && headline && <p className="jv-activity__latest" aria-live="polite">{headline.text}</p>}
     {open && <ol className="jv-activity__list">{items.map(item => {

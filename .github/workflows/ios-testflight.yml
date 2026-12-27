@@ -27,7 +27,7 @@ jobs:
     name: Archive and upload to TestFlight
     environment: ios-testflight
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Validate dispatch branch
         env:

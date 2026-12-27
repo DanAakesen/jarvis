@@ -9,7 +9,7 @@ import { createProactiveEventStore } from '../../database/proactive-event-store.
 import { createProactiveOutreachStore } from '../../database/proactive-outreach-store.js';
 import type { SystemPushOutcome, SystemPushRequest } from '../push-delivery.js';
 import type { ProactiveStore } from '../store.js';
-import type { ProactiveSource, ScheduledRunResult } from '../types.js';
+import type { ProactiveSource, RunClaim, ScheduledRunResult } from '../types.js';
 import { createNowCardChannel, createPushChannel } from './channels.js';
 import { createMemoryEventQueueStore } from './event-queue.js';
 import { createMemoryOutreachStore, type OutreachStore } from './outreach-store.js';
@@ -20,6 +20,7 @@ import { ConfigurationError } from '../../configuration-error.js';
 import type { EventQueueStore } from './event-queue.js';
 import { eventSourceSwitches, contextOnlyReason, type OutreachChannel, type ProactiveEventSink } from './types.js';
 import type { PiSituationService } from '../../pi/situation.js';
+import { readBrainRoute } from '../../pi/brain/route.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
 import { createGoogleChangeStore } from '../../database/google-change-store.js';
 import { createGoogleChanges } from './google-changes.js';
@@ -33,7 +34,7 @@ export interface EventConsumer {
   tick(signal: AbortSignal): Promise<unknown>;
   enabled?(signal: AbortSignal): Promise<boolean>;
   runScheduled?(
-    claim: { run: { id: string; slot: string | null; trigger: 'scheduled' | 'catchup' | 'manual' }; generation: number },
+    claim: RunClaim<{ id: string; slot: string | null; trigger: 'scheduled' | 'catchup' | 'manual' }>,
     signal?: AbortSignal,
   ): Promise<ScheduledRunResult>;
   deferScheduledSlot?(slot: string, now: Date): Promise<boolean>;
@@ -188,7 +189,8 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
       googleSourceStatuses: () => options.store.sources.list(),
     } : {}),
     ...(options.situation ? {
-      observe: (source, result, signal) => options.situation!.observe(source, result, signal),
+      ...(options.brain ? { directPoll: async () => (await readBrainRoute(options.settingsStore))?.route === 'direct' } : {}),
+      observe: (source, result, signal, readAt) => options.situation!.observe(source, result, signal, readAt),
     } : {}),
     ...(pipeline.enabled ? { allowed: () => pipeline.enabled!(AbortSignal.timeout(5_000)).catch(() => false) } : {}),
     ...(options.logger ? { logger: options.logger } : {}),

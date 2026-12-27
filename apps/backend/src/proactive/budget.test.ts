@@ -1,10 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import { foundryTokenCosts, highestFoundryTokenCosts } from '../core/usage-pricing.js';
 import {
-  PROACTIVE_HARD_CAP_DKK, budgetState, canRunWithinBudget, effectiveProactiveBudget, estimateCost,
+  PROACTIVE_HARD_CAP_DKK, budgetState, canRunWithinBudget, effectiveProactiveBudget, estimateCost, judgmentCache,
 } from './budget.js';
 
 describe('proactive budget meter', () => {
+  it('keeps reflection cache counters complete across every judgment', () => {
+    const zero = { cache: { cachedTokens: 0, cacheWriteTokens: 0 } };
+    const counted = { cache: { cachedTokens: 600, cacheWriteTokens: 100 } };
+    const partial = { cache: { cachedTokens: 200 } };
+    expect(judgmentCache([zero])).toEqual(zero);
+    expect(judgmentCache([zero, counted])).toEqual(counted);
+    expect(judgmentCache([counted, partial])).toEqual({ cache: { cachedTokens: 800 } });
+    expect(judgmentCache([partial, counted])).toEqual({ cache: { cachedTokens: 800 } });
+    expect(judgmentCache([{}, counted])).toEqual({});
+    expect(judgmentCache([])).toEqual({});
+  });
+
   it('converts Terra meter estimates to USD at the shared exchange rate', () => {
     const cost = estimateCost('gpt-6.1-terra', 1_000_000, 1_000_000);
     expect(cost.estimated).toBe(false);

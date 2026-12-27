@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createFoundryJsonCompletion } from '../core/approval-interpreter-foundry.js';
 import type { FoundryModelUsage } from '../core/usage.js';
+import { estimateCost } from '../proactive/budget.js';
 import type { FindingsStoredContext } from '../proactive/types.js';
 import { createMemoryProactiveStore, type FindingInput } from '../proactive/store.js';
 import { VaultWriteConflictError, type VaultFile, type VaultTreeFile } from '../vault/github-client.js';
@@ -375,6 +377,138 @@ describe('inbox nudge hook', () => {
     expect((spend[0] as { estimatedDkk: number }).estimatedDkk).toBeGreaterThan(0);
   });
 
+  it.each([
+    [{ status: 'skipped', reason: 'nothing_to_review' }, 'empty'],
+    [{ status: 'skipped', reason: 'model_unavailable' }, 'deferred'],
+    [{ status: 'skipped', reason: 'invalid_model_output' }, 'deferred'],
+    [{ status: 'skipped', reason: 'inbox_unavailable' }, 'deferred'],
+    [{ status: 'uncertain' }, 'uncertain'],
+    [{ status: 'done', nudged: null, rewrites: 0 }, 'done'],
+  ] as const)('reports the review outcome for %o', async (value, expected) => {
+    const { store, context } = proactive();
+    const hook = createInboxNudgeHook({ pass: () => ({ run: async () => value }) as never,
+      store: store as never, takeUsage: () => [], now: () => now });
+    await expect(hook(context)).resolves.toBe(expected);
+  });
+
+  it('admits each Inbox call separately and settles the same IDs once before the next request', async () => {
+    const { context } = proactive();
+    const store = createMemoryProactiveStore();
+    await store.settings.patch({ monthlyBudgetDkk: 100, sources: { ...(await store.settings.read()).sources, notes: true } });
+    const usage: FoundryModelUsage[] = [];
+    const reserve = vi.spyOn(store.spend, 'reserveSpend');
+    const record = vi.spyOn(store.spend, 'record');
+    const fetcher = vi.fn(async () => Response.json({
+      choices: [{ finish_reason: 'stop', message: { content: '{}' } }],
+      usage: { prompt_tokens: 1000, completion_tokens: 100, prompt_tokens_details: { cached_tokens: 600, cache_write_tokens: 100 } },
+    }));
+    const complete = createFoundryJsonCompletion({
+      scope: 'test', endpoint: 'https://fixture.invalid', getToken: async () => 'synthetic', fetcher,
+      selectModel: async () => ({ model: 'gpt-6.1-terra', reasoningEffort: 'low', maxCompletionTokens: 4096 }),
+      recordUsage: async value => { usage.push(value); },
+    });
+    const run = async () => {
+      const call = () => complete({ system: 'test', user: 'test' }, signal);
+      expect(await call()).toBe('{}');
+      expect(record).toHaveBeenCalledOnce();
+      expect(await call()).toBe('{}');
+      reserve.mockResolvedValueOnce(false);
+      expect(await call()).toBeUndefined();
+      return { status: 'done' as const, nudged: null, rewrites: 0 };
+    };
+    const hook = createInboxNudgeHook({ store, now: () => now, pass: () => ({ run }) as never });
+    expect(await hook(context)).toBe('done');
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    const ids = usage.map(item => item.eventId);
+    expect(new Set(ids).size).toBe(2);
+    expect(reserve.mock.calls.slice(0, 2).map(([row]) => row.runId)).toEqual(ids);
+    expect(record.mock.calls.map(([row]) => row.runId)).toEqual(ids);
+    expect(await store.spend.monthTotal('2026-11')).toBeCloseTo(2 * 0.006403, 7);
+  });
+
+  it('admits a small affordable request, then defers a longer one before fetch at the same cap', async () => {
+    const { context } = proactive();
+    const store = createMemoryProactiveStore();
+    await store.settings.patch({ monthlyBudgetDkk: 100, sources: { ...(await store.settings.read()).sources, notes: true } });
+    await store.spend.record({ runId: 'earlier', month: '2026-11', createdAt: now, estimatedDkk: 99.99, inputTokens: 1, outputTokens: 1 });
+    const reserve = vi.spyOn(store.spend, 'reserveSpend');
+    const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+      expect(url).toBe('https://fixture.invalid');
+      expect(JSON.parse(String(init?.body))).toMatchObject({ model: 'deployment', max_completion_tokens: 32 });
+      return Response.json({
+        choices: [{ finish_reason: 'stop', message: { content: '{}' } }], usage: { prompt_tokens: 100, completion_tokens: 5 },
+      });
+    });
+    const complete = createFoundryJsonCompletion({
+      scope: 'test', endpoint: 'https://fixture.invalid', getToken: async () => 'synthetic', fetcher,
+      selectModel: async () => ({ model: 'deployment', pricingModel: 'gpt-6.1-terra', reasoningEffort: 'none', maxCompletionTokens: 32 }),
+      recordUsage: async () => {},
+    });
+    const run = async () => {
+      expect(await complete({ system: 's', user: 'u' }, signal)).toBe('{}');
+      expect(await complete({ system: 's', user: '字'.repeat(10000) }, signal)).toBeUndefined();
+      return { status: 'failed' };
+    };
+    expect(await createInboxNudgeHook({ store, now: () => now, pass: () => ({ run }) as never })(context)).toBe('deferred');
+    expect(fetcher).toHaveBeenCalledOnce();
+    const bytes = Buffer.byteLength(String(fetcher.mock.calls[0]![1]?.body));
+    expect(reserve.mock.calls.map(([r]) => r.amount)).toEqual([bytes, bytes + 29999].map(n =>
+      Math.ceil(((n + 256) * 839 + 32 * 3350) / 10000) / 10000));
+  });
+
+  it.each([0.04, 0.20])('holds the mismatch exposure before direct Inbox dispatch with %s DKK left', async room => {
+    const { context } = proactive();
+    const store = createMemoryProactiveStore();
+    await store.settings.patch({ monthlyBudgetDkk: 100, sources: { ...(await store.settings.read()).sources, notes: true } });
+    const earlier = 100 - room;
+    await store.spend.record({ runId: 'earlier', month: '2026-11', createdAt: now, estimatedDkk: earlier, inputTokens: 1, outputTokens: 1 });
+    const fetcher = vi.fn(async () => Response.json({
+      model: 'gpt-6.1-terra', usage: { prompt_tokens: 100, completion_tokens: 1800 },
+      choices: [{ finish_reason: 'stop', message: { content: '{}' } }],
+    }));
+    const complete = createFoundryJsonCompletion({
+      scope: 'test', endpoint: 'https://fixture.invalid', getToken: async () => 'synthetic', fetcher,
+      selectModel: async () => ({
+        model: 'deployment', pricingModel: 'gpt-6-luna', reasoningEffort: 'low', maxCompletionTokens: 4096,
+        servedBy: served => served === 'gpt-6-luna',
+      }),
+      recordUsage: async () => {},
+    });
+    const run = async () => {
+      expect(await complete({ system: 's', user: 'u' }, signal)).toBeUndefined();
+      return { status: 'failed' };
+    };
+    await createInboxNudgeHook({ store, now: () => now, pass: () => ({ run }) as never })(context);
+    expect(fetcher).toHaveBeenCalledTimes(room < 0.1 ? 0 : 1);
+    expect(await store.spend.monthTotal('2026-11', 'reported')).toBe(earlier);
+    expect(await store.spend.monthTotal('2026-11')).toBeCloseTo(earlier + (room < 0.1 ? 0 : 0.06097), 6);
+  });
+
+  it('forwards actual cache counters on the Inbox judgment', async () => {
+    const { store, spend, context } = proactive();
+    const usage: FoundryModelUsage[] = [];
+    const cache = { cachedTokens: 600, cacheWriteTokens: 100 };
+    const run = async () => {
+      usage.push({ role: 'chat', model: 'gpt-6.1-terra', inputTokens: 1000, outputTokens: 100, cache, eventId: 'u1' });
+      return { status: 'done', nudged: null, rewrites: 0 };
+    };
+    await createInboxNudgeHook({ pass: () => ({ run }) as never, store: store as never,
+      takeUsage: () => usage.splice(0), now: () => now })(context);
+    expect(spend).toMatchObject([{ cache, estimatedDkk: expect.closeTo(0.006403, 7) }]);
+  });
+
+  it('counts a judgment another model answered at the highest verified rate', async () => {
+    const { store, spend, context } = proactive();
+    const usage: FoundryModelUsage[] = [];
+    const run = vi.fn(async () => {
+      usage.push({ role: 'chat', model: 'gpt-6-luna', inputTokens: 12_000, outputTokens: 1_000, eventId: 'e2', pricingUnverified: true });
+    });
+    await createInboxNudgeHook({ pass: () => ({ run }) as never, store: store as never, takeUsage: () => usage.splice(0), now: () => now })(context);
+    expect(spend[0]).toMatchObject({
+      estimatedDkk: 0, capAccountedDkk: expect.closeTo(estimateCost('unknown', 12_000, 1_000).estimatedDkk, 8),
+    });
+  });
+
   it('reuses one card across review days and keeps a dismissed nudge out of the push candidates', async () => {
     const store = createMemoryProactiveStore('owner');
     const { context } = proactive();
@@ -426,7 +560,7 @@ describe('inbox nudge hook', () => {
   });
 
   it('does not run when paused, when notes are off, when the budget is gone, or after the daily ceiling', async () => {
-    for (const overrides of [{ paused: true }, { notes: false }, { budget: 0 }, { spent: 99.99 }]) {
+    for (const overrides of [{ paused: true }, { notes: false }, { budget: 0 }, { spent: 100 }]) {
       const { store, context } = proactive(overrides);
       const run = vi.fn();
       await createInboxNudgeHook({ pass: () => ({ run }) as never, store: store as never, takeUsage: () => [], now: () => now })(context);

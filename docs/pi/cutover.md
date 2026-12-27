@@ -17,6 +17,12 @@ Use the [architecture map](../architecture.md) for current routing and [the plan
 
 Watch and web follow the same PI route. Camera and screen sharing in web Voice return `not_supported`. Old harness code remains for isolated runtime tests, not as a normal fallback.
 
+## Direct brain route gate
+
+Follow the [cold handover in the runbook](../runbook.md#backend-container-apps-revision) before the first image change. Drain pending claims and reconcile legacy effects. Stop all older workers, including jobs and replicas with zero traffic, before applying [0161](../../db/migrations/0161_pi_action_operation.sql) through [0173](../../db/migrations/0173_pi_wake_assessment.sql) with PI disabled. An overlapping deployment can repeat an action or lose a briefing. Use the runbook SQL checks while PI is disabled. Verify the migration ledger, trusted claim constraint, pending Inbox work, spend reservations and absence of live workers.
+
+Start one compatible worker on the legacy route and verify the next due briefing. For either switch, pause and drain all work including reflection and Inbox, then switch at a new epoch on that image. Roll back by route on the same image. Keep the migration ledger, receipts and pending charges. Recover spend by posting the existing charge ID without repeating inference or delivery.
+
 ## Retirement gates
 
 Broader retirement is **not approved**. The completed backend dead-code cleanup ([#1972](https://github.com/DanAakesen/jarvis/issues/1972)) does not authorise removing the parked runtime.

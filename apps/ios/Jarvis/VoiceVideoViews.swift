@@ -84,8 +84,7 @@ private struct VoiceVideoPicture: View {
 
 // MARK: - Small preview
 
-/// The floating preview: large, first in the top right corner, above everything. It can be dragged anywhere between
-/// the top and the control row or typed composer; a tap on the picture expands it.
+/// Centre below Camera, Screen and PC until the first drag. Tapping the picture expands it.
 struct VoiceVideoTile: View {
     let session: AVCaptureSession?
     var feed: (any LiveCameraFeed)?
@@ -94,10 +93,9 @@ struct VoiceVideoTile: View {
     let area: CGSize
     let bottomClearance: CGFloat
     /// Owned by the screen, so the place is kept while the preview is expanded or hidden.
-    @Binding var position: VoiceVideoPreviewPosition
-    /// Width over height of the picture a Live call sends. Owned by the screen, so the shape is known when the preview
-    /// comes back.
-    @Binding var pictureAspect: Double?
+    @Binding var position: VoiceVideoPreviewPosition?
+    let belowActions: CGFloat
+    let targetWidth: CGFloat
     let onExpand: () -> Void
     let onStop: () -> Void
     let onSwitch: () -> Void
@@ -109,18 +107,12 @@ struct VoiceVideoTile: View {
     private var layout: VoiceVideoPreviewLayout {
         VoiceVideoPreviewLayout(
             areaWidth: Double(area.width), areaHeight: Double(area.height), bottomClearance: Double(bottomClearance),
-            // A Live picture is drawn whole, so the tile takes its shape. A Realtime preview fills the 3:4 tile.
-            pictureAspect: feed == nil ? nil : pictureAspect
+            targetWidth: Double(targetWidth)
         )
     }
 
-    private func takePictureSize(_ size: CGSize) {
-        guard size.width > 0, size.height > 0 else { return }
-        pictureAspect = Double(size.width / size.height)
-    }
-
     private func dragged(by translation: CGSize) -> VoiceVideoPreviewPosition {
-        layout.position(from: position, byX: Double(translation.width), byY: Double(translation.height))
+        layout.position(from: position ?? layout.belowActions(Double(belowActions)), byX: Double(translation.width), byY: Double(translation.height))
     }
 
     // Kept in small typed pieces: as one expression the compiler cannot type-check it in reasonable time.
@@ -139,8 +131,7 @@ struct VoiceVideoTile: View {
     private var picture: some View {
         let shape = RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous)
         return VoiceVideoPicture(
-            session: session, feed: feed, isPaused: isPaused,
-            onPictureSize: { size in takePictureSize(size) }
+            session: session, feed: feed, isPaused: isPaused, fills: true
         )
         .frame(width: CGFloat(layout.pictureWidth), height: CGFloat(layout.pictureHeight))
         .overlay { scrim }

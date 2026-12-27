@@ -70,7 +70,7 @@ export function createBrainControl(options: {
   readonly proactive: Pick<ProactiveStore, 'settings' | 'spend'> & Partial<Pick<ProactiveStore, 'sources'>>;
   readonly now: () => Date;
   readonly situation: PiSituationService;
-  readonly wakePreflightDkk?: () => number | null;
+  readonly wakePreflightDkk?: () => number | null | Promise<number | null>;
   readonly watchesReadable?: (signal: AbortSignal) => Promise<boolean>;
   readonly lastReflection?: () => Promise<ProfileReflectionStatus | null>;
   /** Present once the brain is wired; its wake is called when the owner turns the switch on. */
@@ -114,7 +114,7 @@ export function createBrainControl(options: {
     const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
     const currentBudgetState = budgetState(budgetLimit, spent);
     const verifiedPreflightDkk = options.wakePreflightDkk
-      ? options.wakePreflightDkk()
+      ? await options.wakePreflightDkk()
       : PI_WAKE_PREFLIGHT_DKK;
     const lastWake = last ? {
       at: last.at.toISOString(), totalMs: last.totalMs, inputTokens: last.inputTokens, cachedTokens: last.cachedTokens,

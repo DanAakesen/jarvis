@@ -1,11 +1,10 @@
 import { taskFolderScope } from '../vault/task-metadata.js';
 import { createHash } from 'node:crypto';
-import type { PushStore } from '../database/push-store.js';
 import type { createGitHubVaultClient } from '../vault/github-client.js';
 import { readVaultTasks } from './todo-discovery.js';
 import { reminderDedupeKey, reminderTarget, taskReminderKey, reminderTitle } from './reminders.js';
 import type { AlertLedgerStore } from './alert-ledger.js';
-import type { SystemPushOutcome, SystemPushRequest } from './push-delivery.js';
+import type { ProactivePush, SystemPushRequest } from './push-delivery.js';
 import type { ProactiveReminderStore, ReminderRow } from './reminder-store.js';
 import type { ProactiveStore } from './store.js';
 import { dayKey, localDateTimeInstant, localTimeLabel } from './time.js';
@@ -127,16 +126,12 @@ function findingFor(row: ReminderRow, now: Date, suggestionScope: SuggestionScop
   };
 }
 
-export function createReminderTicker(options: {
+export function createReminderTicker(options: ProactivePush & {
   store: Pick<ProactiveStore, 'settings' | 'items'>;
   reminders: ProactiveReminderStore;
   ownerReminders?: OwnerReminderStore;
   vault: VaultReader;
-  pushStore: Pick<PushStore, 'listSubscriptions' | 'updateItemDelivery'>;
-  hasNativeRecipients?: () => Promise<boolean>;
   ledger?: Pick<AlertLedgerStore, 'get'>;
-  ownerObjectId: string;
-  send: (request: SystemPushRequest, signal: AbortSignal) => Promise<SystemPushOutcome>;
   /** Where an explicit reminder whose delivery ended failed is reported, so the brain can tell Dan. */
   events?: ProactiveEventSink;
   /** Calendar event alerts (#2413), which share the owner reminder schedule and outbox. */
@@ -218,10 +213,6 @@ export function createReminderTicker(options: {
       return;
     }
     if (!proactiveSourceAllowed(settings, 'todos') || !settings.categories.todo) return;
-
-    const subscriptions = await options.pushStore.listSubscriptions(options.ownerObjectId);
-    const hasRecipients = subscriptions.length > 0 || await options.hasNativeRecipients?.() === true;
-    if (signal.aborted) return;
 
     let verifiedKeys: Map<string, { scope: SuggestionScope; taskIdentity: string; targetHash: string; ownerRequested: boolean; task?: {path:string;version:string} }> | undefined;
     try {
@@ -316,6 +307,9 @@ export function createReminderTicker(options: {
     const allowed = [...eligible.filter(row => row.sentDayKey || row.snoozeTarget), ...newOccurrences.slice(0, allowance)];
     if (allowed.length === 0 || signal.aborted) return;
 
+    // A previous attempt may have native receipts even after the phone unregisters.
+    // The sender reconciles those per occurrence before considering browser delivery.
+    const checkDelivery = allowed.some(row => row.sentDayKey) || await options.hasRecipients();
     const items = [];
     for (const candidate of allowed) {
       if (signal.aborted) return;
@@ -328,7 +322,7 @@ export function createReminderTicker(options: {
       items.push({ row: candidate, item });
     }
     if (items.length === 0 || signal.aborted) return;
-    if (!hasRecipients) {
+    if (!checkDelivery) {
       await Promise.all(items.map(({ row, item }) =>
         update(row, { itemId: item.id, state: 'suppressed', reason: 'no_subscription' })));
       return;
@@ -378,14 +372,14 @@ export function createReminderTicker(options: {
         if (result.status === 'sent') {
           await Promise.all([
             update(row, { state: 'sent', itemId: item.id }),
-            options.pushStore.updateItemDelivery(item.id, 'accepted', result.statusCode),
+            options.updateItemDelivery(item.id, 'accepted', result.statusCode),
           ]);
         } else if (result.status === 'failed') {
           const sendAttempts = Math.min(255, row.sendAttempts + 1);
           await Promise.all([
             update(row, sendAttempts < 2 ? { sendAttempts, fireAt: new Date(options.now().getTime() + retryDelayMs) }
               : { state: 'failed', reason: result.reason, sendAttempts }),
-            options.pushStore.updateItemDelivery(item.id, 'failed', result.statusCode),
+            options.updateItemDelivery(item.id, 'failed', result.statusCode),
           ]);
         } else if (result.reason === 'no_subscription') {
           await update(row, { state: 'suppressed', reason: 'no_subscription' });
@@ -417,13 +411,13 @@ export function createReminderTicker(options: {
   }): Promise<boolean> {
     const schedules = options.ownerReminders!;
     const { schedule, next, now, signal } = input;
-    const subscriptions = await options.pushStore.listSubscriptions(options.ownerObjectId);
     if (signal.aborted) return false;
     const stillClaimed = await schedules.get(schedule.id);
     if (stillClaimed?.state !== 'sending' || stillClaimed.claimToken !== schedule.claimToken) return true;
-    const noCurrentRecipient = subscriptions.length === 0 && !await options.hasNativeRecipients?.();
+    // A retry must consult the existing outbox even if the device has since unregistered.
+    const noCurrentRecipient = schedule.recipientCount === 0 && schedule.sendAttempts === 0 && !await options.hasRecipients();
     const item = await options.store.items.upsertFinding(input.finding);
-    if (noCurrentRecipient && schedule.recipientCount === 0 && schedule.sendAttempts === 0) {
+    if (noCurrentRecipient) {
       await schedules.finishClaim(schedule.id, schedule.claimToken!, {
         state: next ? 'scheduled' : 'suppressed',
         ...(next ? { fireAt: next } : {}),
@@ -462,7 +456,7 @@ export function createReminderTicker(options: {
       },
     }, signal);
     if (outcome.status === 'sent') {
-      await options.pushStore.updateItemDelivery(item.id, 'accepted', outcome.statusCode);
+      await options.updateItemDelivery(item.id, 'accepted', outcome.statusCode);
       const evidence = outcome.deliveryEvidence;
       await schedules.finishClaim(schedule.id, schedule.claimToken!, {
         state: schedule.cadence && next ? 'scheduled' : 'completed',
@@ -481,7 +475,7 @@ export function createReminderTicker(options: {
         ...(input.taskTitle !== undefined ? { taskTitle: input.taskTitle } : {}),
       });
     } else if (outcome.status === 'failed') {
-      await options.pushStore.updateItemDelivery(item.id, 'failed', outcome.statusCode);
+      await options.updateItemDelivery(item.id, 'failed', outcome.statusCode);
       const evidence = outcome.deliveryEvidence;
       const sendAttempts = evidence?.attemptCount ??
         Math.min(255, schedule.sendAttempts + 1);

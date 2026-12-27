@@ -275,9 +275,10 @@ function createEvent(raw: unknown, timeZone: string) {
   if (workMirror !== undefined && typeof workMirror !== 'boolean') {
     throw new ToolRefusal('workMirror must be a boolean.');
   }
+  const lastDay = allDay ? lastAllDayDate(input!.startDate as string, input!.endDate as string) : undefined;
   return {
     subject, window, workMirror,
-    summary: `Create "${subject}" ${allDay ? `as an all-day event from ${input!.startDate} through ${input!.endDate} (exclusive end)` : `from ${calendarLocalTime(start!, timeZone)} to ${calendarLocalTime(end!, timeZone)} (${timeZone} local time)`}${recurrence ? '; repeating event' : ''}${workMirror === false ? '; keep out of work calendar' : ''}; attendees: ${attendees.length ? attendees.join(', ') : 'none'}.`,
+    summary: `Create "${subject}" ${allDay ? `as an all-day event ${lastDay === input!.startDate ? `on ${lastDay}` : `from ${input!.startDate} through ${lastDay} (inclusive)`}` : `from ${calendarLocalTime(start!, timeZone)} to ${calendarLocalTime(end!, timeZone)} (${timeZone} local time)`}${recurrence ? '; repeating event' : ''}${workMirror === false ? '; keep out of work calendar' : ''}; attendees: ${attendees.length ? attendees.join(', ') : 'none'}.`,
     body: {
       summary: subject, start: eventStart, end: eventEnd,
       ...(attendees.length ? { attendees: attendees.map((email) => ({ email })) } : {}),
@@ -487,6 +488,13 @@ function eventTimes(event: Record<string, unknown>, timeZone: string): { start: 
     ? { start: startDate, end: endDate } : undefined;
 }
 
+/** The last day an all-day entry covers. Google's end date is exclusive; undefined when the range holds no day. */
+function lastAllDayDate(start: string, end: string): string | undefined {
+  const first = Date.parse(`${start}T00:00:00Z`);
+  const last = Date.parse(`${end}T00:00:00Z`) - 86_400_000;
+  return Number.isFinite(first) && last >= first ? new Date(last).toISOString().slice(0, 10) : undefined;
+}
+
 /** A calendar entry's time as Dan reads it in a receipt line: `12 Dec 14:00–15:30`, or the days of an all-day entry. */
 function whenText(value: Record<string, unknown>, timeZone: string): string | undefined {
   const start = object(value.start);
@@ -501,11 +509,10 @@ function whenText(value: Record<string, unknown>, timeZone: string): string | un
       ? `${day(from, timeZone)} ${clock(from)}–${clock(to)}` : `${day(from, timeZone)} ${clock(from)}–${day(to, timeZone)} ${clock(to)}`;
   }
   if (typeof start?.date === 'string' && typeof end?.date === 'string') {
-    const first = new Date(`${start.date}T00:00:00Z`);
-    // Google's all-day end date is exclusive.
-    const last = new Date(new Date(`${end.date}T00:00:00Z`).getTime() - 86_400_000);
-    if (!Number.isFinite(first.getTime()) || !Number.isFinite(last.getTime()) || last < first) return undefined;
-    return last.getTime() === first.getTime() ? `${day(first, 'UTC')} (all day)` : `${day(first, 'UTC')}–${day(last, 'UTC')} (all day)`;
+    const last = lastAllDayDate(start.date, end.date);
+    if (last === undefined) return undefined;
+    const text = (date: string) => day(new Date(`${date}T00:00:00Z`), 'UTC');
+    return last === start.date ? `${text(last)} (all day)` : `${text(start.date)}–${text(last)} (all day)`;
   }
   return undefined;
 }
@@ -689,6 +696,13 @@ function eventSummary(event: Record<string, unknown>, timeZone: string) {
   };
 }
 
+/** A read for the model. An all-day `end` stays Google's exclusive boundary, so the last day it covers is named beside it. */
+function modelEvent(summary: ReturnType<typeof eventSummary>) {
+  if (!summary.allDay) return summary;
+  const lastDay = lastAllDayDate(summary.start as string, summary.end as string);
+  return { ...summary, endExclusive: true, ...(lastDay ? { lastDay } : {}) };
+}
+
 /** Shown to the model on a read some calendar could not answer, so an empty slot is never called free. */
 const unreadableCalendarWarning = 'Some calendars could not be read, so events may be missing. Do not say a day or slot is free; say the answer is partial.';
 
@@ -697,10 +711,16 @@ interface StagedCalendarEntry {
   readonly fallbackItem: CalendarFallbackItem;
 }
 
+/** The line under an event in a saved list, shown to Dan. All-day entries name their last day, not Google's exclusive end. */
 function calendarFallbackDescription(summary: ReturnType<typeof eventSummary>, location?: string): string | undefined {
-  const when = 'startLocal' in summary
-    ? `${summary.startLocal} – ${summary.endLocal}`
-    : `${summary.start} – ${summary.end} (all day)`;
+  let when: string;
+  if ('startLocal' in summary) {
+    when = `${summary.startLocal} – ${summary.endLocal}`;
+  } else {
+    const first = summary.start as string;
+    const last = lastAllDayDate(first, summary.end as string);
+    when = last && last !== first ? `${first} – ${last} (all day)` : `${first} (all day)`;
+  }
   const parts = [when, ...(location ? [location] : [])];
   return parts.join(' · ');
 }
@@ -818,7 +838,9 @@ function masterScheduleRequired(id: string, event: Record<string, unknown>, defa
   const timeZone = typeof providerZone === 'string' ? providerZone : defaultTimeZone;
   const preview = eventSummary(event, timeZone);
   const start = 'startLocal' in preview ? `${preview.startLocal} (${preview.start})` : preview.start;
-  const end = 'endLocal' in preview ? `${preview.endLocal} (${preview.end})` : preview.end;
+  const lastDay = preview.allDay ? lastAllDayDate(preview.start as string, preview.end as string) : undefined;
+  const end = 'endLocal' in preview ? `${preview.endLocal} (${preview.end})`
+    : `${preview.end} (exclusive${lastDay ? `, so the last day is ${lastDay}` : ''})`;
   return new ToolRefusal(`A whole-series time change must start from its master ID ${id}. The master starts ${start} and ends ${end} in ${timeZone}. Apply the requested change to those dates with scope="series".`);
 }
 
@@ -1155,7 +1177,12 @@ function deleteSummary(
   const da = language === 'da';
   const when = safeReadout(() => {
     const preview = eventSummary(event, timeZone);
-    if (!('startLocal' in preview)) return `${preview.start}, ${da ? 'hele dagen' : 'all day'}`;
+    if (!('startLocal' in preview)) {
+      const first = preview.start as string;
+      const last = lastAllDayDate(first, preview.end as string);
+      const days = last && last !== first ? `${first} ${da ? 'til' : 'to'} ${last}` : first;
+      return `${days}, ${da ? 'hele dagen' : 'all day'}`;
+    }
     return da ? new Intl.DateTimeFormat('da-DK', {
       timeZone, day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
     }).format(new Date(preview.start!)) : preview.startLocal;
@@ -1249,7 +1276,7 @@ export function createGoogleModule(
         try {
           const { events, complete } = await personalRange(google, await calendarsFor(_request, signal), { from: start, to: end });
           const shown = events.slice(0, 50).map(requiredEvent);
-          const summaries = shown.map(e => eventSummary(e, timeZone));
+          const summaries = shown.map(e => modelEvent(eventSummary(e, timeZone)));
           const visual = stageCalendarVisual(
             input,
             shown.map((e, index) => nativeScheduleEntryFromRead(e, summaries[index]!)),
@@ -1303,7 +1330,7 @@ export function createGoogleModule(
             const event = requiredEvent(found);
             if (event.status === 'cancelled') return { event: { id: event.id, status: 'cancelled' } };
             const workMirror = String(event.id).startsWith('pc_') ? undefined : workMirrorReadValue(event, mirror.email, now(), timeZone);
-            const summary = eventSummary(event, timeZone);
+            const summary = modelEvent(eventSummary(event, timeZone));
             return { event: { ...summary, status: event.status,
               description: event.description, recurrence: event.recurrence, organizer: event.organizer, attendees: event.attendees,
               ...(workMirror !== undefined ? { workMirror } : {}) } };
@@ -1325,7 +1352,7 @@ export function createGoogleModule(
           const scheduled: (VerifiedScheduleEntry | undefined)[] = [];
           const events = shown.map((event) => {
             const workMirror = String(event.id).startsWith('pc_') ? undefined : workMirrorReadValue(event, mirror.email, now(), timeZone);
-            const summary = eventSummary(event, timeZone);
+            const summary = modelEvent(eventSummary(event, timeZone));
             scheduled.push(nativeScheduleEntryFromRead(event, summary));
             return { ...summary, ...(workMirror !== undefined ? { workMirror } : {}) };
           });
@@ -1375,7 +1402,7 @@ export function createGoogleModule(
           const next = events.slice(0, 100).find(event => !declinedByDan(event) && googleDateTime(event.start, timeZone)! > after);
           if (!next) return { timeZone, event: null, truncated: events.length > 100, ...unreadable };
           const requiredNext = requiredEvent(next);
-          return { timeZone, event: eventSummary(requiredNext, timeZone), truncated: false, ...unreadable };
+          return { timeZone, event: modelEvent(eventSummary(requiredNext, timeZone)), truncated: false, ...unreadable };
         } catch (error) { googleFailure(error); }
       },
       readout: (result, _input, language) => safeReadout(() => nextEventReadout(result, timeZone, language)),
@@ -1651,6 +1678,8 @@ export function createGoogleModule(
       sensitive: true,
       explainInvalidInput: (input) => explainDateTimes(input, ['startDateTime', 'endDateTime']),
       wakeRefusal: travelWakeRefusal,
+      // A rerun recognises the block it wrote and can finish a journey that was only partly written.
+      wakeRepeatable: true,
       receipt: {
         intent: (input) => `add ${about('travel block', input.summary)} to your calendar`,
         changed: (result, input) => {

@@ -31,6 +31,10 @@ enum JarvisShellMetrics {
     static let backdropControlsFloor = 0.8
     static let backdropBottom = 0.97
     static let backdropBottomFloor = 0.95
+    /// The top backdrop behind Chat's header and stage (`JarvisTopBackdrop`, #2858): the page at this opacity over the
+    /// Frost blur, so the transcript shows through softly. Glass tunes it, never under the floor.
+    static let headerBackdrop = 0.7
+    static let headerBackdropFloor = 0.55
     static let maximumPins = 2
     /// The More wheel (#2455): as tall as the screen allows around the selection line at its vertical centre, from
     /// `wheelTopClearance` under the status bar to the same above the navigation, over the page dimmed by
@@ -842,6 +846,66 @@ struct JarvisBottomBackdrop: View {
             .init(color: color.opacity(controls), location: lead),
             .init(color: color.opacity(bottom), location: 1),
         ], startPoint: .top, endPoint: .bottom)
+    }
+}
+
+// MARK: - Top backdrop
+
+/// The top mirror of `JarvisBottomBackdrop` for Chat's header and Synapse stage (#2858): the Frost blur and the page,
+/// strongest at the top and easing to nothing over `fade`, so the transcript runs behind both with no edge and no
+/// bleed. `height` runs from the view's top and the status bar above it is covered too. Glass and Frost tune it,
+/// Reduce Transparency makes it solid, and over a chosen colour or picture it shows that backdrop aligned with the page.
+struct JarvisTopBackdrop: View {
+    var height: CGFloat
+    var fade: CGFloat
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisBackdrop) private var backdrop
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    /// The mask's strength where the content ends and the fade tail begins.
+    private static let edge = 0.85
+
+    var body: some View {
+        GeometryReader { proxy in
+            let frame = proxy.frame(in: .global)
+            let top = max(0, frame.minY)
+            ground(window: CGPoint(x: frame.minX, y: 0))
+                .frame(height: top + height + fade)
+                .mask { easing(solid: top + height) }
+                .offset(y: -top)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder private func ground(window: CGPoint) -> some View {
+        if reduceTransparency {
+            if backdrop.isPersonal { JarvisBackdropLayer(windowOrigin: window) } else { design.palette.page }
+        } else {
+            let strength = design.legibleOpacity(
+                JarvisShellMetrics.headerBackdrop, floor: JarvisShellMetrics.headerBackdropFloor)
+            ZStack {
+                if let frost = design.frostMaterial { Rectangle().fill(frost.material).opacity(frost.opacity) }
+                if backdrop.isPersonal {
+                    JarvisBackdropLayer(windowOrigin: window).compositingGroup().opacity(strength)
+                } else {
+                    design.palette.page.opacity(strength)
+                }
+            }
+        }
+    }
+
+    private func easing(solid: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            LinearGradient(colors: [.black, .black.opacity(Self.edge)], startPoint: .top, endPoint: .bottom)
+                .frame(height: max(0, solid))
+            LinearGradient(stops: [
+                .init(color: .black.opacity(Self.edge), location: 0),
+                .init(color: .black.opacity(Self.edge * 0.6), location: 0.4),
+                .init(color: .black.opacity(Self.edge * 0.2), location: 0.75),
+                .init(color: .black.opacity(0), location: 1),
+            ], startPoint: .top, endPoint: .bottom)
+        }
     }
 }
 

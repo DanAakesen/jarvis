@@ -491,13 +491,16 @@ public struct JarvisSettingsClient: Sendable {
 
     /// PI's own model on its direct route (`GET /settings/pi/background`). `.notFound` while the server has none.
     public func loadPiBackgroundSettings() async throws -> JarvisPiSettingsResponse {
-        let response: JarvisPiBackgroundSettingsResponse = try await sendWithStructuredErrors(
+        try JarvisPiSettingsLogic.backgroundSelection(await loadPiBackgroundResponse())
+    }
+
+    func loadPiBackgroundResponse() async throws -> JarvisPiBackgroundSettingsResponse {
+        try await sendWithStructuredErrors(
             .get,
             path: ["settings", "pi", "background"],
             idempotent: true,
             additionalSuccessStatuses: [400, 404, 405, 409, 422, 501]
         )
-        return try JarvisPiSettingsLogic.backgroundSelection(response)
     }
 
     /// `PATCH /settings/pi/background`. Never auto-retried (`idempotent: false`).

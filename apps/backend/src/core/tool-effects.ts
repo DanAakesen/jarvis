@@ -103,6 +103,15 @@ export const writingTools: Readonly<Record<string, ToolExecutionMetadata>> = Obj
   workspaces_manage: action,
 });
 
+/**
+ * Tools where each successful call creates, starts or sends something new, so repeating one is a second effect. PI's
+ * background wakes hold these to one effect per source; a remote tool that is not read-only counts the same way.
+ */
+export const additiveTools: ReadonlySet<string> = new Set([
+  'calendar_create_event', 'calendar_create_events', 'create_issue', 'create_project', 'create_task', 'github_write',
+  'issue_comment', 'mail_draft_reply', 'mail_send', 'retry_task', 'start_issue', 'steer_task', 'vault_task_create', 'watch_create',
+]);
+
 /** Tools that only read, search or show (opening a window is showing). They stay `unclassified` for the door and the legacy agent. */
 export const readOnlyTools: ReadonlySet<string> = new Set([
   'azure_storage_queue_names', 'azure_storage_queue_peek', 'azure_storage_queue_properties',

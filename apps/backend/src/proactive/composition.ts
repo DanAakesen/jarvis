@@ -8,7 +8,6 @@ import type { ModelCatalogueReader } from '../core/model-catalog.js';
 import type { UsageStore } from '../core/usage.js';
 import type { TaskStore } from '../factory/task-store.js';
 import type { createGitHubVaultClient } from '../vault/github-client.js';
-import type { PushStore } from '../database/push-store.js';
 import { ConfigurationError } from '../configuration-error.js';
 import { createProactiveStore } from '../database/proactive-store.js';
 import { createProactiveAlertStore } from '../database/proactive-alert-store.js';
@@ -26,14 +25,14 @@ import { createProactiveScheduler } from './scheduler.js';
 import { createReleasedRuns } from './released-runs.js';
 import { createReminderTicker } from './reminder-ticker.js';
 import { createVaultPushReminderPass } from './vault-push-reminders.js';
-import type { SystemPushOutcome, SystemPushRequest } from './push-delivery.js';
+import type { ProactivePush } from './push-delivery.js';
 import type { ActivityAlert } from '../alerts.js';
 import { createEventPath, type EventConsumer, type EventPathOptions } from './events/wiring.js';
 import type { OutreachStore } from './events/outreach-store.js';
 import type { EventQueueStore } from './events/event-queue.js';
 import type { ProactiveEventSink } from './events/types.js';
 import type { BrainControl } from '../pi/brain/control.js';
-import type { FindingsStoredContext } from './types.js';
+import type { FindingsStoredContext, InboxReviewResult } from './types.js';
 import { PI_WAKE_PREFLIGHT_DKK } from '../pi/pricing.js';
 import { createProactiveAlertHook } from './alerts.js';
 import { compareAndWriteXDailyPostCap, publishSettingsChanged, readSettings } from '../core/settings.js';
@@ -65,8 +64,8 @@ export interface ProactiveCompositionOptions extends ContextDependencies {
   usageStore?: UsageStore;
   taskStore?: TaskStore;
   registerVaultPushHandler?: (handler: () => void) => void;
-  piWakePreflightDkk?: () => number | null;
-  pushStore?: PushStore;
+  piWakePreflightDkk?: () => number | null | Promise<number | null>;
+  push?: ProactivePush;
   alertLedgerStore?: AlertLedgerStore;
   reminderStore?: ProactiveReminderStore;
   ownerReminderStore?: OwnerReminderStore;
@@ -75,18 +74,16 @@ export interface ProactiveCompositionOptions extends ContextDependencies {
   /** Hands out the planner's trigger, for a calendar write through Jarvis or a settings change. */
   registerEventAlertTrigger?: (trigger: () => void) => void;
   registerReminderWakeHandler?: (handler: (fireAt: Date) => void) => void;
-  systemPushSender?: (request: SystemPushRequest, signal: AbortSignal) => Promise<SystemPushOutcome>;
   pushEnabled?: boolean;
   alertsEnabled?: boolean;
-  hasNativeRecipients?: () => Promise<boolean>;
   now?: () => Date;
   logger?: FastifyBaseLogger;
   /** The old one-shot event pipeline (#1858), switched off in production. It cannot run together with the PI brain. */
   eventsEnabled?: boolean;
   rankingContext?: EventPathOptions['rankingContext'];
   /** The PI brain as the reader of the event queue, built once the queue exists. Cannot be combined with `eventsEnabled`. */
-  brain?: (queue: EventQueueStore, afterScheduledWake?: (context: FindingsStoredContext) => Promise<void>) => EventConsumer;
-  reviewInbox?: (context: FindingsStoredContext) => Promise<void>;
+  brain?: (queue: EventQueueStore, afterScheduledWake?: (context: FindingsStoredContext) => Promise<InboxReviewResult | void>) => EventConsumer;
+  reviewInbox?: (context: FindingsStoredContext) => Promise<InboxReviewResult | void>;
   /** Writes a card to the Now feed; the low tier needs it. */
   nowCardFeed?: { record(alert: ActivityAlert): Promise<boolean> };
   /** Hands producers outside this module (webhook, alerts) the queue's entrance. */
@@ -112,10 +109,10 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     : createMemoryProactiveStore(options.ownerObjectId));
   const now = options.now ?? (() => new Date());
   const alertsReady = options.alertsEnabled === true && options.pushEnabled === true &&
-    options.pushStore !== undefined && options.systemPushSender !== undefined;
+    options.push !== undefined;
   const reminderReady = alertsReady && options.vaultClient !== undefined;
   const ownerReminderReady = options.ownerReminderStore !== undefined && options.pushEnabled === true &&
-    options.vaultClient !== undefined && options.pushStore !== undefined && options.systemPushSender !== undefined;
+    options.vaultClient !== undefined && options.push !== undefined;
   const alertLedger = alertsReady
     ? options.alertLedgerStore ?? (options.pool
       ? createProactiveAlertStore(options.pool, options.ownerObjectId)
@@ -126,22 +123,20 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
       ? createProactiveReminderStore(options.pool, options.ownerObjectId)
       : createMemoryProactiveReminderStore(options.ownerObjectId))
     : undefined;
-  const alertHook = alertsReady && alertLedger
+  const alertHook = alertsReady && alertLedger && options.push
     ? createProactiveAlertHook({
       store,
-      pushStore: options.pushStore!,
-      ownerObjectId: options.ownerObjectId,
+      ...options.push,
       ledger: alertLedger,
-      ...(options.hasNativeRecipients ? { hasNativeRecipients: options.hasNativeRecipients } : {}),
-      send: options.systemPushSender!,
       now,
       ...(options.logger ? { logger: options.logger } : {}),
     })
     : undefined;
   const { brain, reviewInbox } = options;
   const afterScheduledWake = reviewInbox && (async (context: FindingsStoredContext) => {
-    await reviewInbox(context);
+    const result = await reviewInbox(context);
     if (context.findings.length) await alertHook?.(context);
+    return result;
   });
   const events = createEventPath({
     rankingContext: options.rankingContext,
@@ -159,7 +154,7 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     modelCatalogue: options.modelCatalogue,
     getCredentialToken: options.getCredentialToken,
     foundryProjectEndpoint: options.foundryProjectEndpoint,
-    systemPushSender: alertsReady ? options.systemPushSender : undefined,
+    systemPushSender: alertsReady ? options.push?.send : undefined,
     nowCardFeed: options.nowCardFeed,
     usageStore: options.usageStore,
     now,
@@ -172,18 +167,14 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
   const eventAlertsReady = ownerReminderReady && options.calendarEventAlertStore !== undefined &&
     options.googleApiClient !== undefined && eventAlertSettings !== undefined;
   const eventAlertsEnabled = async () => (await readSettings(eventAlertSettings!)).calendar.eventAlerts;
-  const reminderTicker = (reminderReady || ownerReminderReady) && options.vaultClient &&
-    options.pushStore && options.systemPushSender
+  const reminderTicker = (reminderReady || ownerReminderReady) && options.vaultClient && options.push
     ? createReminderTicker({
       store,
       reminders: reminderStore ?? createMemoryProactiveReminderStore(options.ownerObjectId),
       ...(ownerReminderReady ? { ownerReminders: options.ownerReminderStore } : {}),
       vault: options.vaultClient,
-      pushStore: options.pushStore,
-      ...(options.hasNativeRecipients ? { hasNativeRecipients: options.hasNativeRecipients } : {}),
+      ...options.push,
       ...(alertLedger ? { ledger: alertLedger } : {}),
-      ownerObjectId: options.ownerObjectId,
-      send: options.systemPushSender,
       ...(events ? { events: events.sink } : {}),
       ...(eventAlertsReady ? {
         eventAlerts: {

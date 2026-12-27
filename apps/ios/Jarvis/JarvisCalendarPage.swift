@@ -352,7 +352,7 @@ private struct JarvisCalendarSearchResults: View {
                             JarvisGroupHeading(title: "Results", count: model.searchResults.count)
                             JarvisPanel(isFlush: true) {
                                 VStack(spacing: 0) {
-                                    ForEach(Array(model.searchResults.enumerated()), id: \.element.id) { index, entry in
+                                    ForEach(Array(model.searchResults.enumerated()), id: \.element.calendarEventKey) { index, entry in
                                         row(entry, isLast: index == model.searchResults.count - 1)
                                     }
                                 }

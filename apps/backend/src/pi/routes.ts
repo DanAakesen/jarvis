@@ -34,7 +34,7 @@ export interface PiModuleOptions {
   /** GitHub's and Azure's tools, reached through the Jarvis MCP door. Each is present only when it is configured. */
   readonly bridges?: readonly RemoteMcpBridge[] | undefined;
   readonly situation?: PiSituationService | undefined;
-  readonly actionReceipts?: Pick<PiActionReceiptStore, 'record' | 'settle' | 'discard' | 'touch'> | undefined;
+  readonly actionReceipts?: Pick<PiActionReceiptStore, 'record' | 'settle' | 'discard' | 'touch' | 'earlierAttempt'> | undefined;
   readonly onDoor?: Parameters<typeof createPiMcpRoutes>[0]['onDoor'];
   readonly picture?: Pick<WatchPicture, 'inspect'> | undefined;
   readonly watches?: { list(signal: AbortSignal): Promise<readonly WatchView[]> } | undefined;

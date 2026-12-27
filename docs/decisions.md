@@ -21,6 +21,126 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-27 · Keep the calendar period for a forecast follow-up ([#2882](https://github.com/DanAakesen/jarvis/pull/2882))
+
+For “the same period”, use the dates in the calendar answer. A dated daily request can cover up to 62 days. Show gaps outside the provider’s 16-day forecast window and label partial results. Hourly and undated requests still cover at most seven days.
+
+The failed follow-up used a different turn reference after tool discovery. The backend rejected it before contacting the weather provider. Return the accepted reference with hosted discovery results. Direct calls keep their server-side binding. An inactive reference still runs nothing. Why the caller changed the reference remains unknown.
+
+### 2026-12-27 · Dock the iPhone orb and keep Calendar confirmations compact ([#2877](https://github.com/DanAakesen/jarvis/pull/2877))
+
+Dock one orb between Chat and Search while reading older messages. At the latest message, expand it before the tools appear. Keep the status below the orb in both keyboard layouts. This replaces the earlier placement above the orb in #2871.
+
+Use evidence from the same turn to show one confirmation and Open event until History loads. Keep the details when a write remains uncertain. Add the start to buttons for events with the same name.
+
+### 2026-12-27 · Act on clear commitments ([#2878](https://github.com/DanAakesen/jarvis/pull/2878))
+
+Use current information to check a definite plan for conflicts and duplicates. Take the authorized next step once and verify it before reporting success. Ask only when the answer changes the action. Keep the provider’s exclusive end for all-day events and name the last occupied day in replies. On Windows, keep Open event beside one confirmation and preserve details when another write remains uncertain.
+
+### 2026-12-27 · Carry visual requests into tool selection ([#2873](https://github.com/DanAakesen/jarvis/pull/2873))
+
+The first request for a seven-day forecast produced a text list. Give PI the visual instruction on every owner turn, including Voice. Let PI choose the right view from the request and actual results. Keep explanations in the reply and use the measured forecast series for charts.
+
+### 2026-12-27 · Keep one live Synapse layout on iPhone ([#2871](https://github.com/DanAakesen/jarvis/pull/2871))
+
+Keep the eight sources and their wires together as the keyboard moves. Centre the status above the orb and fade messages behind the header. Reserve enough space to reach the earliest messages. Show detailed cards when the owner opens a saved summary. Respect Reduce Motion, Reduce Transparency and larger text.
+
+### 2026-12-27 · Keep Synapse visible while typing ([#2868](https://github.com/DanAakesen/jarvis/pull/2868))
+
+Show compact sources and progress above the software keyboard. Hide keyboard beside + preserves the draft. Reuse unchanged formatted replies and batch streaming display updates at 80 ms while retaining the complete answer.
+
+### 2026-12-27 · Keep the newest Calendar draft ([#2867](https://github.com/DanAakesen/jarvis/pull/2867))
+
+Identify stored edits by calendar and event. Only the newest editor can overwrite or remove its draft, even if an earlier save finishes later. Dismissing a failed edit in Chat keeps the draft without resending.
+
+### 2026-12-27 · Allow 45 minutes for TestFlight uploads ([#2866](https://github.com/DanAakesen/jarvis/pull/2866))
+
+Build 347 hit the 30-minute limit during export and upload. Extend only the archive and upload job. Check Apple availability separately before reporting delivery.
+
+### 2026-12-27 · Return to Chat after choosing a Calendar event ([#2864](https://github.com/DanAakesen/jarvis/pull/2864))
+
+Return to the conversation after closing a Calendar event opened from either a single result or a list. Identify rows by calendar and event together. Hide the old picker while Delete or Undo finishes. Reopening the result fetches the events again.
+
+### 2026-12-27 · Keep iPhone Chat and calls in one conversation ([#2860](https://github.com/DanAakesen/jarvis/pull/2860))
+
+Chat and calls share one iPhone conversation and preserve the draft. Display names only from authorized results bound to the turn. Keep uncertainty visible. Now holds notifications and pending confirmations. Opening saved evidence never repeats the action.
+
+### 2026-12-27 · Keep the selected Windows item across Chat and Voice ([#2861](https://github.com/DanAakesen/jarvis/pull/2861))
+
+Keep the same conversation and selected item when switching between Chat and Voice. Show tool names and sources from the selected turn. Reopening its history must never replay an action. Preserve unsent drafts, undated tasks and existing editor text.
+
+### 2026-12-27 · Preserve the selected PI alert and Voice context ([#2863](https://github.com/DanAakesen/jarvis/pull/2863))
+
+Keep the opened finding or message primary. Include the latest delivery and earlier pending work beside a valid finding, with their action receipts. Compare newer deliveries with the selected message's send time. Reading unchanged evidence again preserves the selection. Report changed or unavailable selections explicitly. Optional receipts can be missing when lookups fail or exceed their limits.
+
+Bind iPhone screen answers to the broadcast and spoken question. Keep Live open when typed Mail access expires and fail only that turn. Enable Windows Home controls after the backend verifies the briefing. Drain older readers and writers before clients select messages under [migration 0174](runbook.md#backend-container-apps-revision).
+
+### 2026-12-26 · Use feedback from the relevant PI action ([#2862](https://github.com/DanAakesen/jarvis/pull/2862))
+
+Bind a vote to the owner's action report and prefer a matching source over a newer unrelated vote. A changed vote replaces only the vote on that report. Keep a retry opportunity before a time-sensitive deadline, subject to the existing wake interval and budget. Keep native notification delivery independent of the website.
+
+### 2026-12-26 · Keep returned sources with the original result ([#2859](https://github.com/DanAakesen/jarvis/pull/2859))
+
+Attach optional titles and timing to the original owner message and tool attempt. Chat, Voice and History use the recorded outcome even when those details are missing. Keep presentation data out of model context and keep sensitive audit entries redacted.
+
+### 2026-12-26 · Separate active work from assignment ([#2857](https://github.com/DanAakesen/jarvis/pull/2857))
+
+Preserve an open issue’s explicit `status: in progress` during board and plan sync. Worker labels determine assignment independently.
+
+### 2026-12-26 · Recover interrupted PI checks ([#2855](https://github.com/DanAakesen/jarvis/pull/2855))
+
+Keep the spending limit and conservative pricing intact. When a paid check cannot reserve 16,000 output tokens for the next reply, try 6,000 with the full input cost. If neither fits, defer unchanged ordinary events across restarts. Preserve urgent retries and independent reports for actions already taken. Record budget warnings and exhaustion separately once per month. Prefer feedback on the sources under review.
+
+### 2026-12-26 · Move background PI to direct inference ([#2839](https://github.com/DanAakesen/jarvis/pull/2839))
+
+Use one worker across all background work, including reflection and Inbox. Pause new claims and drain existing work before changing routes. Retain the action receipts, versioned event assessments and spend ledger across recovery. The legacy route stays available for rollback on the compatible image. Never restart a pre-migration worker.
+
+The release owner drained the old revision before migrations 0161–0173, confirmed the compatible worker on legacy first and verified direct epoch 1 with GPT-6 Luna Medium. Chat and Voice keep their existing settings. Route activation alone does not establish successful briefings, device delivery or savings.
+
+### 2026-12-26 · Keep native reminders independent of the website ([#2853](https://github.com/DanAakesen/jarvis/pull/2853))
+
+The backend can start, schedule reminders, send Apple notifications and reopen a finding in Chat without a website origin. A configured website retains browser support. When push is off, the proactive route serves finding details and preserves the outreach revision. Website removal and native device acceptance remain separate.
+
+### 2026-12-26 · Bind Windows clicks to the selected window ([#2842](https://github.com/DanAakesen/jarvis/pull/2842))
+
+Chat and Voice use a fresh image of the selected Windows application for native clicks. Input history carries across repeated calls so the next observation can verify the effect and avoid repeated input. Text, keyboard and browser actions retain their existing paths. Decision evaluates a follow-up write to a new document after prior input and the write stays bound to the exact quoted value. The backend and shared contracts passed CI and independent review against Windows 9d121c1fb. Device acceptance remains separate.
+
+### 2026-12-26 · Count attempts to save a meal ([#2841](https://github.com/DanAakesen/jarvis/pull/2841))
+
+The meal confirmation test checks for exactly one write and verifies the saved meal in Chat and Voice. A repeated request can return the first result and hide a second attempt. Injecting an extra write reproduced that gap offline.
+
+### 2026-12-26 · Keep Calendar results with the original request ([#2838](https://github.com/DanAakesen/jarvis/pull/2838))
+
+Chat, Voice and History use itemized booking receipts. Keep confirmed, failed, uncertain and untouched entries separate. Recover a missing answer from the receipt without repeating a booking. An unrelated or unidentified voice transcript cannot confirm an action.
+
+End lets an answer already in progress finish within its deadline. Stop withdraws pending speech and further answer storage and prevents remaining inserts. Preserve the actual outcome of a dispatched write. Independent synthetic tests covered both orders of speech and Stop. Verify provider outcomes and History on each device separately.
+
+### 2026-12-26 · Report cancelled and stale checks consistently ([#2837](https://github.com/DanAakesen/jarvis/pull/2837))
+
+Factory, `pr_get` and `checks_list` share one classification. Count cancelled and stale checks as failures. Preserve skipped and neutral conclusions without counting either as passed. Report uncertainty for incomplete evidence. Leave untrusted names out of spoken and text summaries and retain structured names and IDs for log lookup.
+
+### 2026-12-26 · Recover interrupted iCloud series edits ([#2833](https://github.com/DanAakesen/jarvis/pull/2833))
+
+Use the original occurrence and strong revision to protect edits. Coordinate ordinary edits and splits through shared SQL claims for the original and replacement resources. Preserve interrupted splits for identical retries. Verify both CalDAV resources before reporting completion. Do not automatically delete a replacement or change PI write permissions.
+
+Use a lower-case hexadecimal digest of the calendar ID in the settings key. Check that the worker still holds the claim before a provider write. When a replacement is missing after an interrupted split, allow the owner to keep the unchanged original only when the durable reservation proves dispatch never began. Verify the recovery token, exact request, original revision and absence of the replacement. Record the owner's choice so a paused retry cannot reopen that split. If dispatch may have begun, a missing copy cannot rule out a late write. Keep the reservation and reconcile a matching copy instead. This operation releases the reservation without writing to Apple.
+
+### 2026-12-26 · Separate Live 1.2 estimates from posted charges ([#2836](https://github.com/DanAakesen/jarvis/pull/2836))
+
+Estimate call costs at read time from provider-reported seconds and dated list prices. Keep the active estimate and standby comparison outside the usage ledger. Show the billing owner the posted Azure total separately for the matching scope and calendar period. That total cannot establish a single call’s price. Preserve missing and partial data.
+
+### 2026-12-26 · Protect Gmail sends and Calendar bookings on retry ([#2831](https://github.com/DanAakesen/jarvis/pull/2831))
+
+Claim each write in SQL before calling Google. An identical retry on the same stored message reuses the recorded outcome across restarts. A fresh spoken turn creates a new message, so repeating the words can repeat the action. If confirmation is lost, check Sent or Calendar before trying again. Keep confirmed, failed, uncertain and untouched bookings distinct. Never replay a Google write to repair its receipt or resume a stopped batch as individual bookings.
+
+### 2026-12-26 · Refresh connected devices after a Health goal save ([#2830](https://github.com/DanAakesen/jarvis/pull/2830))
+
+Publish one empty refresh event after an authorized training, sleep or nutrition goal write succeeds. Connected clients read the saved goal from its existing store. Health values stay out of the event stream. Route tests verify that reads, invalid requests and failed writes stay silent.
+
+### 2026-12-26 · Recover completed Health and Factory reads in Chat and Voice ([#2826](https://github.com/DanAakesen/jarvis/pull/2826))
+
+When the model gives no answer, use the completed tool result to summarize food, workouts, targets, tasks, deployments and pull requests in memory. Distinguish missing and partial results. Exclude worker free text, check names and pull request bodies. Offline tests cover recovery without repeating the action. Write permissions and model instructions stay unchanged.
+
 ### 2026-12-25 · Stage direct inference for background PI ([#2818](https://github.com/DanAakesen/jarvis/pull/2818))
 
 Keep the existing worker as the sole production owner during Phase 1. The staged backend path prepares context and uses a separately selected PI model through Foundry Responses. It remains inactive. Every substantive assessment requires inference, including a decision to stay silent. Chat keeps its Copilot harness. The approved Phase 2 switch disables the previous worker and preserves its code and data for rollback. Removal needs a separate discussion.

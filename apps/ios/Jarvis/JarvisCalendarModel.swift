@@ -246,20 +246,41 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
 
     /// Edits kept on this phone that the calendar has not confirmed yet, newest first.
     var waitingDrafts: [JarvisDraftRecord] = []
+    private var draftedEvents: [(eventID: String, calendarID: String?)] = []
 
     func reloadDrafts() {
         waitingDrafts = JarvisDraftStore.shared.all(.event).sorted { $0.savedAt > $1.savedAt }
+        draftedEvents = waitingDrafts.compactMap { record in
+            record.body(JarvisEventDraftBody.self).map { (eventID: $0.occurrence.id, calendarID: $0.calendarID) }
+        }
     }
 
     func hasDraft(_ entry: JarvisTodayCalendarEntry) -> Bool {
-        waitingDrafts.contains { $0.key == entry.id }
+        draftedEvents.contains { $0.eventID == entry.id && isSameCalendar($0.calendarID, entry.calendarId) }
     }
 
-    /// Opens a stored edit in the editor; the session restores it from the store by the id it edits.
+    /// The open editor is this row's event: the same id in the same calendar.
+    func isEditing(_ entry: JarvisTodayCalendarEntry) -> Bool {
+        guard let editor, !editor.isNew, editor.occurrence.id == entry.id else { return false }
+        return isSameCalendar(editor.occurrence.calendarId, entry.calendarId)
+    }
+
+    private var primaryCalendarID: String? { calendars.first(where: \.primary)?.id }
+
+    private func isSameCalendar(_ first: String?, _ second: String?) -> Bool {
+        JarvisCalendarIdentity.calendar(first, primary: primaryCalendarID)
+            == JarvisCalendarIdentity.calendar(second, primary: primaryCalendarID)
+    }
+
+    /// Opens exactly this stored edit, under the name of its own calendar.
     @MainActor func openDraft(_ record: JarvisDraftRecord) async {
         guard let body = record.body(JarvisEventDraftBody.self) else { return }
         guard await prepareForNewEditor() else { return }
-        editor = makeSession(body.occurrence, readOnly: false, entry: nil)
+        let name: String?? = body.occurrence.isNew
+            ? .none
+            : .some(verifiedCalendar(for: body.calendarID ?? "primary")?.name)
+        editor = makeSession(body.occurrence, readOnly: false, entry: nil, calendarNameOverride: name,
+                             restoring: JarvisDraftStore.shared.read(.event, key: record.key))
     }
 
     /// Writes the open edit to disk before the page goes away or the app is suspended.
@@ -284,12 +305,6 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
     @MainActor func closeEditorDiscarding() {
         editor?.discardDraft()
         discardEditor()
-        reloadDrafts()
-    }
-
-    func discardStoredDraft(_ record: JarvisDraftRecord) {
-        if editor?.occurrence.id == record.key { editor?.discardDraft(); discardEditor() }
-        JarvisDraftStore.shared.remove(.event, key: record.key)
         reloadDrafts()
     }
 
@@ -416,6 +431,8 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         guard let source else { return }
         do {
             let entry = try await source.event(id: target.eventID, calendarId: target.calendarID)
+            // Which calendar is the main one decides whose stored edit this is.
+            if !calendarsLoaded { await loadCalendars() }
             await openEditor(entry)
         } catch {
             if Task.isCancelled { return }
@@ -430,7 +447,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
     }
 
     @MainActor func openEditor(_ entry: JarvisTodayCalendarEntry) async {
-        if let current = editor, !current.isNew, current.occurrence.id == entry.id { return }
+        if isEditing(entry) { return }
         guard await prepareForNewEditor() else { return }
         let day = calendar.startOfDay(for: entry.start)
         let shown: Bool = switch mode {
@@ -534,14 +551,16 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
 
     private func makeSession(_ draft: CalendarEventDraft, readOnly: Bool,
                              entry: JarvisTodayCalendarEntry?,
-                             calendarNameOverride: String?? = nil) -> JarvisCalendarEditSession {
+                             calendarNameOverride: String?? = nil,
+                             restoring: JarvisDraftRecord? = nil) -> JarvisCalendarEditSession {
         let resolvedCalendarName: String? = switch calendarNameOverride {
         case .some(let exact): exact
         case .none: entry.flatMap { name(of: $0) } ?? newEventCalendar?.name
         }
         let session = JarvisCalendarEditSession(
             draft: draft, source: source, calendar: calendar, readOnly: readOnly,
-            calendarName: resolvedCalendarName, drafts: JarvisDraftStore.shared,
+            calendarName: resolvedCalendarName, drafts: JarvisDraftStore.shared, restoring: restoring,
+            primaryCalendarID: primaryCalendarID,
             onSaved: { [weak self] in await self?.didChange() },
             onDeleted: { [weak self] undo in
                 guard let self else { return }
@@ -585,7 +604,6 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
                 await self.didChange()
             }
         )
-        session.primaryCalendarID = calendars.first(where: \.primary)?.id
         return session
     }
 

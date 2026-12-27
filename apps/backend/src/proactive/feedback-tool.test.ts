@@ -1,7 +1,7 @@
 import Fastify, { type FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { ToolRefusal } from '../core/tool-registry.js';
-import { registerPushRoutes } from '../push/routes.js';
+import { registerItemRoutes } from './item-routes.js';
 import { createProactiveConversationContext, type ConversationSelection, type ProactiveConversationContext } from './conversation-context.js';
 import { createItemFeedbackCapability } from './feedback-tool.js';
 import { createMemoryOutreachStore, type OutreachStore } from './events/outreach-store.js';
@@ -445,7 +445,7 @@ describe('proactive_item_feedback interactive owner PI', () => {
     expect(applyFeedback).not.toHaveBeenCalled();
   });
 
-  it('supports immediate natural replies in Chat and Voice from the real push route -> proactiveConversationContext -> openedFinding path with stale, supersession, expiry, cross-owner, wrong-target, CAS, and replay protections', async () => {
+  it('supports immediate natural replies in Chat and Voice from the real finding route -> proactiveConversationContext -> openedFinding path with stale, supersession, expiry, cross-owner, wrong-target, CAS, and replay protections', async () => {
     let clock = new Date();
     let storedSelection: ConversationSelection | undefined;
     const items = new Map<string, Item>([
@@ -469,14 +469,16 @@ describe('proactive_item_feedback interactive owner PI', () => {
       const caller = req.headers['x-test-owner'];
       if (typeof caller === 'string') req.principal = { objectId: caller } as never;
     });
-    registerPushRoutes(app, true, () => ({
-      store: {} as never,
-      publicOrigin: 'https://jarvis.test',
-    }));
+    registerItemRoutes(app, async (caller, id) => caller === owner ? items.get(id) : undefined);
     await app.ready();
 
     try {
-      // Cross-owner open via real push route is rejected with 404 and selects nothing.
+      const detail = await app.inject({
+        method: 'GET', url: `/proactive/items/${findingA}`, headers: { 'x-test-owner': owner },
+      });
+      expect(detail.statusCode).toBe(200);
+      expect(detail.json().id).toBe(findingA);
+      // Cross-owner open via real finding route is rejected with 404 and selects nothing.
       const crossOpen = await app.inject({
         method: 'POST',
         url: `/proactive/items/${findingA}/conversation`,
@@ -485,7 +487,7 @@ describe('proactive_item_feedback interactive owner PI', () => {
       expect(crossOpen.statusCode).toBe(404);
       expect(await context.openedFinding?.(owner)).toBeUndefined();
 
-      // Owner opens finding A via the real push route -> selects server-side -> live turn read -> Chat immediate natural snooze.
+      // Owner opens finding A via the real finding route -> selects server-side -> live turn read -> Chat immediate natural snooze.
       const openA = await app.inject({
         method: 'POST',
         url: `/proactive/items/${findingA}/conversation`,
@@ -539,7 +541,7 @@ describe('proactive_item_feedback interactive owner PI', () => {
         harness.capability.tool.execute({ itemId: findingA, action: 'useful' }, staleTurn.request, signal),
       ).rejects.toThrow(/changed since it was opened/u);
 
-      // Supersession: opening finding B via real push route invalidates finding A as openedFinding and binds finding B.
+      // Supersession: opening finding B via real finding route invalidates finding A as openedFinding and binds finding B.
       clock = new Date(clock.getTime() + 60_000);
       const openB = await app.inject({
         method: 'POST',
@@ -602,7 +604,7 @@ describe('proactive_item_feedback interactive owner PI', () => {
       const caller = req.headers['x-test-owner'];
       if (typeof caller === 'string') req.principal = { objectId: caller } as never;
     });
-    registerPushRoutes(app, true, () => ({ store: {} as never, publicOrigin: 'https://jarvis.test' }));
+    registerItemRoutes(app, async (caller, id) => caller === owner ? items.get(id) : undefined);
     await app.ready();
 
     try {

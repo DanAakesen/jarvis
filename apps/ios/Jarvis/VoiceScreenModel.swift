@@ -55,7 +55,19 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private(set) var cameraPosition: AVCaptureDevice.Position = .back
     private(set) var isTorchOn = false
     private(set) var cameraPermissionDenied = false
-    private(set) var isScreenSharing = false
+    private var screenInspections: [String: Task<Void, Never>] = [:]
+    private var screenBroadcast: VoiceScreenBroadcast? {
+        didSet {
+            oldValue?.invalidate()
+            for inspection in screenInspections.values { inspection.cancel() }
+            screenInspections.removeAll()
+        }
+    }
+    var isScreenSharing: Bool { screenBroadcast != nil }
+    private(set) var stoppedScreenID: String?
+    /// A Realtime call watches the shared screen itself from its start until it ends, also while minimised. A Live
+    /// call reads only the broadcast it asked for, so it takes nothing from Chat.
+    var watchesSharedScreen: Bool { callModel == .realtime && (isStarting || isSessionActive) }
     private(set) var visualInputUnavailable = false
     private(set) var captions = VoiceCaptions()
     var userCaption: String { captions.user }
@@ -119,6 +131,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private var sessionClient: VoiceSessionClient?
     private var httpClient: JarvisClient?
     private var voiceSessionID: String?
+    var conversationID: String? { callModel == .live ? live.conversationID : voiceSessionID }
     private var liveStreamTask: Task<Void, Never>?
     private var activeResponseID: String?
     /// The picture taken in the camera screen, shown in the window slot while and after it goes to Jarvis.
@@ -1169,7 +1182,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     /// Stops everything that listens, watches or plays for a Realtime call. The caller owns the connection.
     private func releaseCapture() {
-        screenShareBridge.requestStop()
+        requestStopScreenSharing()
         stopScreenShareMonitoring()
         stopAudio()
         cameraBackgroundObserver = nil
@@ -1180,7 +1193,6 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         isCameraInterrupted = false
         isTorchOn = false
         cameraUnavailable = false
-        isScreenSharing = false
         visualInputUnavailable = false
         updateLiveStream()
         closePhoto()
@@ -1417,16 +1429,12 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         photoIsSent = false
     }
 
-    func setScreenSharing(_ enabled: Bool) async {
-        guard !visualInputUnavailable || !enabled else { return }
-        guard enabled != isScreenSharing else { return }
-        let generation = sessionGeneration
-        if enabled, isCameraEnabled {
-            await stopCamera()
-        }
-        guard sessionGeneration == generation, !isEnding else { return }
-        isScreenSharing = enabled
+    private func setScreenShare(_ id: String?) {
+        guard screenBroadcast?.shareID != id else { return }
+        screenBroadcast = id.map { VoiceScreenBroadcast(shareID: $0) }
         updateLiveStream()
+        guard let sessionClient, let voiceSessionID else { return }
+        Task { try? await sessionClient.setScreenShare(id, sessionID: voiceSessionID) }
     }
 
     /// Streams sampled frames of the live screen share or camera for the whole voice session, so Jarvis keeps
@@ -1437,9 +1445,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         guard let httpClient, let voiceSessionID else { return }
         let source: VoiceScreenSource
         let capture: @Sendable () async -> Data?
-        if isScreenSharing {
+        if let shareID = screenBroadcast?.shareID {
             source = .screen
-            capture = { VoiceScreenShareBridge().latestFrame() }
+            capture = { VoiceScreenShareBridge().latestShareFrame(matching: shareID)?.jpeg }
         } else if isCameraEnabled, let camera {
             source = .camera
             capture = { camera.latestFrame() }
@@ -1475,17 +1483,26 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     func refreshScreenShareState() {
-        guard isSessionActive else { return }
-        let isSharing = screenShareBridge.isSharing
-        guard isSharing != isScreenSharing else { return }
-        let generation = sessionGeneration
-        Task {
-            guard sessionGeneration == generation else { return }
-            await setScreenSharing(isSharing)
+        guard isSessionActive, !isEnding, !visualInputUnavailable, voiceSessionID != nil else { return }
+        if case .reconnecting = voiceState { return }
+        let id = screenShareBridge.shareID
+        if id == stoppedScreenID { return setScreenShare(nil) }
+        if id != nil, isCameraEnabled, !isScreenSharing {
+            let generation = sessionGeneration
+            Task {
+                guard sessionGeneration == generation, screenShareBridge.shareID == id, id != stoppedScreenID else { return }
+                await stopCamera()
+                if sessionGeneration == generation { refreshScreenShareState() }
+            }
+            return
         }
+        setScreenShare(id)
     }
 
     func requestStopScreenSharing() {
+        // The extension can keep its last heartbeat until it consumes the stop file.
+        stoppedScreenID = screenShareBridge.shareID ?? screenBroadcast?.shareID ?? stoppedScreenID
+        setScreenShare(nil)
         screenShareBridge.requestStop()
     }
 
@@ -1884,9 +1901,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             refreshToolActivity()
         case .sessionReady(let sessionID, let ready):
             clearToolActivity()
+            screenBroadcast = nil
             voiceSessionID = String(sessionID)
             callSettings = ready
             updateLiveStream()
+            refreshScreenShareState()
             beginAudioIfNeeded()
         case .sessionEnded:
             let generation = sessionGeneration
@@ -1900,10 +1919,13 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             if !retryable {
                 errorMessage = JarvisVoiceLocalization.string(.unavailable)
             }
-        case .transcriptionCompleted(let transcript, let itemID):
+        case .transcriptionCompleted(let transcript, let itemID, let shareID):
             captions.receive(message)
             if isCameraEnabled { inspectCameraTurn(transcript, itemID: itemID) }
-            else if isScreenSharing { inspectScreenTurn() }
+            else if let broadcast = screenBroadcast,
+                    broadcast.matches(transcriptShareID: shareID, settings: callSettings) {
+                inspectScreenTurn(itemID: itemID, broadcast: broadcast)
+            }
         case .audioDelta(_, let base64, let responseID, _):
             // A reply an accepted message interrupted stays silent; one that starts after the send plays.
             guard !typedInput.isSilenced(responseID: responseID) else { break }
@@ -2151,7 +2173,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     private func receiveSessionState(_ state: VoiceSessionState) {
         sessionReportsSpeech = state == .speaking
-        if case .reconnecting = state { typedConnectionLost() }
+        if case .reconnecting = state {
+            typedConnectionLost()
+            setScreenShare(nil)
+        }
         if isAudioInterrupted {
             if state == .failed || state == .ended {
                 interruptionTimeoutTask?.cancel()
@@ -2222,13 +2247,12 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         sessionGeneration += 1
         isStarting = false
         liveActivitySessionID = nil
-        screenShareBridge.requestStop()
+        requestStopScreenSharing()
         stopScreenShareMonitoring()
         cameraBackgroundObserver = nil
         camera?.stop()
         camera = nil
         isCameraEnabled = false
-        isScreenSharing = false
         updateLiveStream()
         let failedClient = sessionClient
         sessionClient = nil
@@ -2287,34 +2311,26 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         sentMedia = Array((sentMedia + [VoiceSentMedia(kind: kind, jpeg: jpeg)]).suffix(3))
     }
 
-    private func inspectScreenTurn() {
-        guard let httpClient, let voiceSessionID, let sessionClient,
-              let jpeg = screenShareBridge.latestFrame() else {
-            errorMessage = nil
-            Task { try? await sessionClient?.sendScreenContextUnavailable(reason: .captureFailed) }
-            return
-        }
-        record(media: .screen, jpeg: jpeg)
+    private func inspectScreenTurn(itemID: String, broadcast: VoiceScreenBroadcast) {
+        guard let httpClient, let voiceSessionID, let sessionClient else { return }
+        guard screenInspections[itemID] == nil else { return }
+        let frame = screenShareBridge.latestShareFrame(matching: broadcast.shareID)
         let generation = sessionGeneration
-        Task { @MainActor in
-            do {
-                let result = try await httpClient.inspectVoiceScreenFrame(
-                    sessionId: voiceSessionID,
-                    jpeg: jpeg
-                )
-                guard self.sessionGeneration == generation else { return }
-                try await sessionClient.sendScreenContext(VoiceScreenContext(
-                    source: .screen,
-                    capturedAt: result.capturedAt,
-                    description: result.description
-                ))
-            } catch {
-                guard self.sessionGeneration == generation else { return }
-                errorMessage = nil
-                try? await sessionClient.sendScreenContextUnavailable(
-                    reason: .visionFailed
-                )
+        screenInspections[itemID] = Task { @MainActor in
+            defer {
+                if self.screenBroadcast === broadcast { self.screenInspections[itemID] = nil }
             }
+            let reply = await broadcast.reply(itemID: itemID, frame: frame, marker: {
+                guard self.sessionGeneration == generation, self.voiceSessionID == voiceSessionID,
+                      self.isSessionActive, !self.isEnding, !self.visualInputUnavailable else { return nil }
+                return self.screenShareBridge.shareID
+            }) { jpeg, turnID in
+                self.record(media: .screen, jpeg: jpeg)
+                return try await httpClient.inspectVoiceScreenFrame(sessionId: voiceSessionID, jpeg: jpeg, turnId: turnID)
+            }
+            guard let reply, self.screenBroadcast === broadcast, self.screenShareBridge.shareID == broadcast.shareID,
+                  self.sessionGeneration == generation, self.voiceSessionID == voiceSessionID else { return }
+            try? await sessionClient.sendScreenReply(reply, sessionID: voiceSessionID)
         }
     }
 
@@ -2355,8 +2371,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         isCameraEnabled = false
         closePhoto()
         sentMedia = []
-        isScreenSharing = false
-        screenShareBridge.requestStop()
+        requestStopScreenSharing()
         updateLiveStream()
         errorMessage = JarvisVoiceLocalization.string(.visualUnavailable)
         Task {
