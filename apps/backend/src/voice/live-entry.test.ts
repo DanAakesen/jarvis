@@ -10686,7 +10686,11 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     const answer = stored.indexOf('jarvis: Notepad is open.');
     expect(answer >= 0).toBe(newer);
     // History keeps his question ahead of the reply to it.
-    if (newer) expect(stored.indexOf('dan: Is Notepad open?')).toBeLessThan(answer);
+    if (newer) {
+      const question = stored.indexOf('dan: Is Notepad open?');
+      expect(question).toBeGreaterThanOrEqual(0);
+      expect(question).toBeLessThan(answer);
+    }
   });
 
   it.each([false, true])('parts a Live booking from an overlapping question after a late typed append boundary (late input %s)', late => {

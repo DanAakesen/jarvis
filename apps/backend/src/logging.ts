@@ -1334,13 +1334,14 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (typeof input.ms === 'number' && Number.isFinite(input.ms) && input.ms >= 0 && input.ms <= 600_000) fields.ms = input.ms;
   }
   if (input.msg === 'app.literal_write') {
+    if (input.batched === true) fields.batched = true;
     if (input.state === 'selected' || input.state === 'unselected') fields.state = input.state;
     if (typeof input.ms === 'number' && Number.isFinite(input.ms) && input.ms >= 0 && input.ms <= 600_000) fields.ms = input.ms;
   }
   if (input.msg === 'voice.ask_dispatch') {
     if (input.route === 'direct' || input.route === 'pi') fields.route = input.route;
     if (typeof input.handedOff === 'boolean') fields.handedOff = input.handedOff;
-    for (const key of ['queuedMs', 'prepareMs']) {
+    for (const key of ['queuedMs', 'prepareMs', 'captureWaitMs', 'proactiveWaitMs', 'historyWaitMs', 'decisionWaitMs', 'directActionMs']) {
       const value = input[key];
       if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 600_000) fields[key] = value;
     }
@@ -1536,6 +1537,14 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (input.budgetRead === 'unavailable') fields.budgetRead = input.budgetRead;
     if (Number.isSafeInteger(input.toolCount) && Number(input.toolCount) >= 0 && Number(input.toolCount) <= 10_000) fields.toolCount = input.toolCount;
     if (input.msg === 'pi.turn') {
+      if (input.channel === 'voice') {
+        for (const key of ['admittedMs', 'budgetReadyMs', 'conversationReadyMs', 'contextReadyMs', 'activationReadyMs',
+          'firstSendMs', 'firstStreamEventMs', 'firstToolItemMs', 'responseDoneMs']) {
+          const value = input[key];
+          if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 600_000) fields[key] = value;
+        }
+        if (typeof input.turnHash === 'string' && /^[0-9a-f]{8}$/u.test(input.turnHash)) fields.turnHash = input.turnHash;
+      }
       if (Number.isInteger(input.rounds) && Number(input.rounds) >= 1 && Number(input.rounds) <= 8) fields.rounds = input.rounds;
       if (Number.isInteger(input.clientItems) && Number(input.clientItems) >= 0 && Number(input.clientItems) <= 1_000) fields.clientItems = input.clientItems;
       if (Number.isInteger(input.nativeCalls) && Number(input.nativeCalls) >= 0 && Number(input.nativeCalls) <= 10_000) fields.nativeCalls = input.nativeCalls;

@@ -598,6 +598,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
             mayOpenWindowsApp(ownerRequest, dispatchOrigin)
           ? findAppOpens(ownerRequest, app.reflexClassifier, request.text, dispatchOrigin, captureSignal)
           : Promise.resolve(undefined);
+      const captureStarted = clock.now();
       const iphoneCapture = !run.resolveVisual && !dispatchOrigin && host.iphoneVision
         ? await host.iphoneVision.capture(request.turnId, request.text, captureSignal, { typed: request.typed })
         : undefined;
@@ -615,7 +616,10 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         if (seen === true) return abandoned;
         typedVisual = seen;
       }
+      // These reads overlap. Measure only the wait left at each join, separately from any PC work.
+      const proactiveWait = clock.now();
       const turnProactiveContext = await proactivePromise;
+      const proactiveWaitMs = Math.round(clock.now() - proactiveWait);
       if (!run.isCurrent()) return abandoned;
       let homeBriefing: BriefingTurn | undefined;
       if (run.resolveBriefing) {
@@ -624,9 +628,12 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         homeBriefing = resolved;
       }
       // Called together, so both name the same turns; the second may wait for those turns to be saved.
+      const historyWait = clock.now();
       const voiceConversationContext = host.formatVoiceConversationContext(request.turnId);
       const voiceConversationMessageIds = await host.voiceConversationMessageIds?.(request.turnId);
+      const decisionWait = clock.now();
       const appOpens = await appOpensRequest;
+      const decisionWaitMs = Math.round(clock.now() - decisionWait);
       if (screen) await screen.ready;
       if (!run.isCurrent()) return abandoned;
       iphoneCapture?.commit();
@@ -679,6 +686,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
           setsWindow(previous?.window, window, pcTurn.used));
       };
       // Started inside this turn, so an app it opens is the window the turn is on. PI is not held up by them.
+      const preparedAt = clock.now();
       const opening = appOpens && windowsOrigin && !draftCommitToken
         ? pcTurnScope.run(pcTurn, () => startAppOpens(
             ownerRequest, appOpens.targets, request.messageId, windowsOrigin, signal,
@@ -690,11 +698,14 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         : appOpens!.complete ? await appOpensAction(opening.launches)
           : appOpens!.literalWrite && windowsOrigin ? await pcTurnScope.run(pcTurn, () => writeLiteralAfterOpen(
             ownerRequest, app.reflexClassifier!, request.text, request.messageId, windowsOrigin, opening.launches, signal,
+            appOpens!.literalSelection,
           ))
             : null;
-      // Where this request waited, in times only: behind the PI lane, then before PI got it or a direct write finished.
       log.info({ route: direct ? 'direct' : 'pi', handedOff,
-        queuedMs: Math.round(startedAt - place.arrivedAt), prepareMs: Math.round(clock.now() - startedAt) },
+        queuedMs: Math.round(startedAt - place.arrivedAt), prepareMs: Math.round(preparedAt - startedAt),
+        captureWaitMs: Math.round(proactiveWait - captureStarted), proactiveWaitMs,
+        historyWaitMs: Math.round(decisionWait - historyWait), decisionWaitMs,
+        ...(opening ? { directActionMs: Math.round(clock.now() - preparedAt) } : {}) },
       'voice.ask_dispatch');
       if (direct) {
         const action = direct;
