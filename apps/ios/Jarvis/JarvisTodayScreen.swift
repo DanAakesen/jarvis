@@ -47,6 +47,7 @@ struct JarvisTodayScreen: View {
     @ObservedObject var model: JarvisTodayModel
     let language: JarvisAppLanguage
     let fixtureMode: Bool
+    let onColdStartData: (@MainActor () -> Void)?
     var dictationClient: JarvisClient? = nil
     let onChat: (JarvisChatHandoff) -> Void
     let onVoice: () -> Void
@@ -188,13 +189,14 @@ struct JarvisTodayScreen: View {
             }
             if pinAction == action { pinAction = nil }
         }
-        .task {
-            await model.refresh()
+        .onChange(of: model.progress.value != nil || model.steps.value != nil) { _, ready in
+            if ready { onColdStartData?() }
         }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await model.refresh() } }
-        }
-        .task {
+        .task(id: scenePhase == .active) {
+            guard scenePhase == .active else { return }
+            await model.refresh(force: onColdStartData != nil && !fixtureMode)
+            guard !Task.isCancelled else { return }
+            onColdStartData?()
             guard !fixtureMode else { return }
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
@@ -281,8 +283,7 @@ struct JarvisTodayScreen: View {
 
     private var freshnessState: JarvisFreshnessState {
         if model.isShowingOfflineCopy { return .stale }
-        let failed = (model.calendar.value == nil && model.calendar.failure == .failed)
-            || (model.taskData.value == nil && model.taskData.failure == .failed)
+        let failed = model.taskData.value == nil && model.taskData.failure == .failed
         return failed ? .failed : .live
     }
 

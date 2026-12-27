@@ -86,7 +86,8 @@ struct HomeDeliveryUpdates: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .task {
+            .task(id: scenePhase == .active) {
+                guard scenePhase == .active else { return }
                 await delivery.load(client: client)
                 guard !fixtureMode else { return }
                 while !Task.isCancelled {
@@ -95,10 +96,9 @@ struct HomeDeliveryUpdates: ViewModifier {
                     await delivery.load(client: client)
                 }
             }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active { reload() }
+            .onReceive(NotificationCenter.default.publisher(for: .jarvisAccountAccessChanged)) { _ in
+                if scenePhase == .active { reload() }
             }
-            .onReceive(NotificationCenter.default.publisher(for: .jarvisAccountAccessChanged)) { _ in reload() }
     }
 
     private func reload() {
