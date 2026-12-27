@@ -487,6 +487,13 @@ function eventTimes(event: Record<string, unknown>, timeZone: string): { start: 
     ? { start: startDate, end: endDate } : undefined;
 }
 
+/** The last day an all-day entry covers. Google's end date is exclusive; undefined when the range holds no day. */
+function lastAllDayDate(start: string, end: string): string | undefined {
+  const first = Date.parse(`${start}T00:00:00Z`);
+  const last = Date.parse(`${end}T00:00:00Z`) - 86_400_000;
+  return Number.isFinite(first) && last >= first ? new Date(last).toISOString().slice(0, 10) : undefined;
+}
+
 /** A calendar entry's time as Dan reads it in a receipt line: `12 Dec 14:00–15:30`, or the days of an all-day entry. */
 function whenText(value: Record<string, unknown>, timeZone: string): string | undefined {
   const start = object(value.start);
@@ -501,11 +508,10 @@ function whenText(value: Record<string, unknown>, timeZone: string): string | un
       ? `${day(from, timeZone)} ${clock(from)}–${clock(to)}` : `${day(from, timeZone)} ${clock(from)}–${day(to, timeZone)} ${clock(to)}`;
   }
   if (typeof start?.date === 'string' && typeof end?.date === 'string') {
-    const first = new Date(`${start.date}T00:00:00Z`);
-    // Google's all-day end date is exclusive.
-    const last = new Date(new Date(`${end.date}T00:00:00Z`).getTime() - 86_400_000);
-    if (!Number.isFinite(first.getTime()) || !Number.isFinite(last.getTime()) || last < first) return undefined;
-    return last.getTime() === first.getTime() ? `${day(first, 'UTC')} (all day)` : `${day(first, 'UTC')}–${day(last, 'UTC')} (all day)`;
+    const last = lastAllDayDate(start.date, end.date);
+    if (last === undefined) return undefined;
+    const text = (date: string) => day(new Date(`${date}T00:00:00Z`), 'UTC');
+    return last === start.date ? `${text(last)} (all day)` : `${text(start.date)}–${text(last)} (all day)`;
   }
   return undefined;
 }
@@ -697,10 +703,16 @@ interface StagedCalendarEntry {
   readonly fallbackItem: CalendarFallbackItem;
 }
 
+/** The line under an event in a saved list, shown to Dan. All-day entries name their last day, not Google's exclusive end. */
 function calendarFallbackDescription(summary: ReturnType<typeof eventSummary>, location?: string): string | undefined {
-  const when = 'startLocal' in summary
-    ? `${summary.startLocal} – ${summary.endLocal}`
-    : `${summary.start} – ${summary.end} (all day)`;
+  let when: string;
+  if ('startLocal' in summary) {
+    when = `${summary.startLocal} – ${summary.endLocal}`;
+  } else {
+    const first = summary.start as string;
+    const last = lastAllDayDate(first, summary.end as string);
+    when = last && last !== first ? `${first} – ${last} (all day)` : `${first} (all day)`;
+  }
   const parts = [when, ...(location ? [location] : [])];
   return parts.join(' · ');
 }
