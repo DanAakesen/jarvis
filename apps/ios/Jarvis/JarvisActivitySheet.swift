@@ -81,7 +81,7 @@ struct JarvisActivitySheet: View {
         let palette = design.palette
         let items = updateItems
         return HStack(spacing: theme.spacing.small) {
-            Text(copy(.activityNeedsYou))
+            Text("Now")
                 .font(JarvisFont.font(size: JarvisActivitySheetMetrics.titleSize, weight: .semibold))
                 .foregroundStyle(palette.ink)
                 .frame(maxWidth: .infinity, alignment: .leading)

@@ -2,9 +2,7 @@ import JarvisCore
 import LivePeerPrototype
 import SwiftUI
 
-/// The Voice screen's floating footer: the control row, with the typed composer (once the relay offers typing) below
-/// it, as in Chat, folded to one row until it is focused so the orb keeps the room above.
-///
+/// CC, Mute, Add and End replace the Chat composer. Type opens that call's actual typed channel.
 /// The footer, the composer and each control are views of their own, not builders inside `VoiceScreenView.body`, so
 /// each is evaluated on its own call stack instead of nested in the screen's body. This is a structural change to
 /// reduce stack pressure on the main thread: a crash opening Voice (TestFlight 252) was in the control row's closure
@@ -14,34 +12,36 @@ struct VoiceFooter: View {
     let language: JarvisAppLanguage
     let fixtureMode: Bool
     let allowsCaptionsToggle: Bool
-    let bottomInset: CGFloat
     let hasEntered: Bool
     let isTypedFocused: Binding<Bool>
     @Binding var showsPlus: Bool
     @Binding var expandedWindow: Bool
     let onEnd: () -> Void
+    var onAttach: ((JarvisComposerPlusAction) -> Void)?
     var isOnPicture = false
     /// The camera is shown: the voice actions are compact icons.
     var isCompact = false
 
     var body: some View {
         VStack(spacing: 0) {
-            VoiceWorkRows(model: model, language: language, isOnPicture: isOnPicture)
             VoiceControlRow(
                 model: model,
                 language: language,
                 fixtureMode: fixtureMode,
                 allowsCaptionsToggle: allowsCaptionsToggle,
-                bottomInset: bottomInset,
                 hasEntered: hasEntered,
                 showsPlus: $showsPlus,
                 expandedWindow: $expandedWindow,
                 onEnd: onEnd,
+                onType: { isTypedFocused.wrappedValue = true },
+                onAttach: onAttach,
                 isCompact: isCompact
             )
-            VoiceTypedComposer(
-                model: model, language: language, fixtureMode: fixtureMode, isFocused: isTypedFocused
-            )
+            if isTypedFocused.wrappedValue || model.typedNotice != nil || !model.liveReplyNotices.isEmpty {
+                VoiceTypedComposer(
+                    model: model, language: language, fixtureMode: fixtureMode, isFocused: isTypedFocused
+                )
+            }
         }
         .environment(\.jarvisFloatsOverPicture, isOnPicture)
     }
@@ -225,11 +225,12 @@ struct VoiceControlRow: View {
     let language: JarvisAppLanguage
     let fixtureMode: Bool
     let allowsCaptionsToggle: Bool
-    let bottomInset: CGFloat
     let hasEntered: Bool
     @Binding var showsPlus: Bool
     @Binding var expandedWindow: Bool
     let onEnd: () -> Void
+    let onType: () -> Void
+    var onAttach: ((JarvisComposerPlusAction) -> Void)?
     var isCompact = false
 
     var body: some View {
@@ -245,7 +246,7 @@ struct VoiceControlRow: View {
             VoiceMuteButton(model: model, language: language, allowsTouch: !fixtureMode, isCompact: isCompact)
             VoiceAddButton(
                 model: model, language: language, allowsTouch: !fixtureMode, showsPlus: $showsPlus,
-                isCompact: isCompact
+                onType: onType, onAttach: onAttach, isCompact: isCompact
             )
             VoiceEndButton(
                 title: JarvisVoiceLocalization.string(.end, language: language),
@@ -256,15 +257,7 @@ struct VoiceControlRow: View {
             .allowsHitTesting(!fixtureMode)
         }
         .padding(.top, VoiceDesign.controlGap)
-        .padding(
-            .bottom,
-            CGFloat(VoiceFooterLayout.controlRowBottomMargin(
-                hasComposerBelow: model.offersTyping,
-                gapToComposer: Double(VoiceDesign.controlGap),
-                bottomMargin: Double(VoiceDesign.controlBottom),
-                bottomInset: Double(bottomInset)
-            ))
-        )
+        .padding(.bottom, theme.spacing.small)
         // The page margin at the sides, so CC and End never reach the screen edges at large text (#2449).
         .padding(.horizontal, theme.spacing.large)
         .frame(maxWidth: .infinity)
@@ -330,6 +323,8 @@ private struct VoiceAddButton: View {
     let language: JarvisAppLanguage
     let allowsTouch: Bool
     @Binding var showsPlus: Bool
+    let onType: () -> Void
+    var onAttach: ((JarvisComposerPlusAction) -> Void)?
     let isCompact: Bool
 
     private var isLive: Bool { model.callModel == .live }
@@ -348,7 +343,7 @@ private struct VoiceAddButton: View {
             isPresented: Binding(get: { showsPlus && isLive }, set: { if !$0 { showsPlus = false } }),
             attachmentAnchor: .point(.top), arrowEdge: .bottom
         ) {
-            LiveVoicePlusMenu(model: model, language: language) { showsPlus = false }
+            LiveVoicePlusMenu(model: model, language: language, onType: onType, onAttach: onAttach) { showsPlus = false }
                 .presentationCompactAdaptation(.popover)
                 .jarvisMenuSurface()
         }

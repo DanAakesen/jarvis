@@ -2,10 +2,10 @@ import JarvisCore
 import SwiftUI
 
 /// GPT-Live voice usage on the Tasks and agents tab, from the report's optional `liveUsage` (the shared Live
-/// contract). It keeps four statements apart: the provider's reported duration (never called billed), the time Jarvis
-/// measured (for comparison, never added), the cost (no amount unless the server sends one for a verified or
-/// estimated rate; the Azure tab holds the only evidence of an actual charge) and whether the provider confirmed each
-/// call closed. A missing figure reads "No figure", never zero, and a missing closure receipt reads as a possibility
+/// contract). It keeps five statements apart: the provider's reported duration (never called billed), the time Jarvis
+/// measured (for comparison, never added), the server's list-price estimate (marked "est.", with its basis), the
+/// actual charge (the period's Azure bill line, else "Not known") and whether the provider confirmed each call
+/// closed. A missing figure reads "No figure", never zero, and a missing closure receipt reads as a possibility
 /// ("may still be charging"), never as a charge or as stopped. A total that is not final, or that leaves calls out,
 /// says so; that is about the duration and not about closure. What to say is decided in `JarvisLiveUsageModel`. When
 /// the server could not query Live usage the panel says it is unavailable, never "no calls" or zero. A report with no
@@ -65,7 +65,7 @@ struct JarvisLiveUsagePanel: View {
                     ForEach(model.rows) { row in
                         JarvisOpsRow(
                             title: row.recordedStart.map { format.instant($0) } ?? JarvisLiveUsageModel.dateNotRecorded,
-                            note: row.note,
+                            note: row.estimatedNote(money: money),
                             trailing: row.figure,
                             dot: tone(row.state == .closed),
                             showsTopDivider: row.id > 0,
@@ -120,31 +120,33 @@ struct JarvisLiveUsagePanel: View {
             if model.elapsedSeconds != nil {
                 noteText(JarvisLiveUsageModel.elapsedNote)
             }
-            costRows(model.cost)
+            costRows(model)
         }
     }
 
-    /// No amount unless the server sent one for a verified or estimated rate; "Unverified" is not a zero.
+    /// The estimate and the actual charge are two rows; "Not known" is not a zero.
     @ViewBuilder
-    private func costRows(_ cost: JarvisLiveUsageModel.Cost) -> some View {
-        switch cost {
-        case .unverified:
-            JarvisKeyValueRow(
-                label: JarvisLiveUsageModel.costLabel, value: JarvisLiveUsageModel.unverifiedCost, showsTopDivider: true
-            )
-            .accessibilityIdentifier("usage.live.cost")
-            noteText(JarvisLiveUsageModel.unverifiedCostNote)
-            noteText(JarvisLiveUsageModel.azureLagNote)
-        case .amount(let value, let currencyCode, let isEstimate):
-            let amount = format.money(value, currency: currencyCode)
-            JarvisKeyValueRow(
-                label: JarvisLiveUsageModel.costLabel, value: isEstimate ? "\(amount) est." : amount, isMono: true,
-                showsTopDivider: true
-            )
-            .accessibilityIdentifier("usage.live.cost")
-            noteText(JarvisLiveUsageModel.amountCostNote)
-            noteText(JarvisLiveUsageModel.azureLagNote)
+    private func costRows(_ model: JarvisLiveUsageModel) -> some View {
+        JarvisKeyValueRow(
+            label: JarvisLiveUsageModel.estimateLabel, value: model.estimateValue(money: money), isMono: true,
+            showsTopDivider: true
+        )
+        .accessibilityIdentifier("usage.live.estimate")
+        noteText(model.estimateNote(money: money))
+        if let basis = model.estimateBasis {
+            noteText(basis)
         }
+        JarvisKeyValueRow(
+            label: JarvisLiveUsageModel.costLabel, value: model.actualValue(money: money), isMono: true,
+            showsTopDivider: true
+        )
+        .accessibilityIdentifier("usage.live.cost")
+        noteText(model.actualNote(money: money))
+        noteText(JarvisLiveUsageModel.azureLagNote)
+    }
+
+    private func money(_ value: Double, currency: String?) -> String {
+        format.signedMoney(value, currency: currency)
     }
 
     /// The provider's own receipt is "ok"; anything unconfirmed is a caution, never a red fault: it is a possibility.

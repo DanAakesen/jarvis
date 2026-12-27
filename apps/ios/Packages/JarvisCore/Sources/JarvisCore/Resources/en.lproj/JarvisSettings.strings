@@ -197,7 +197,7 @@
 "settings.minimal" = "Minimal";
 "settings.extraHigh" = "Extra high";
 "settings.pi.title" = "PI";
-"settings.pi.note" = "Handles Chat, Voice handoffs, and Proactive. Separate from the Chat role below.";
+"settings.pi.note" = "Handles Chat, Voice handoffs and proactive checks. Model and reasoning save together.";
 "settings.pi.verified" = "Active on server";
 "settings.pi.verifiedNote" = "Verified %@ assignment";
 "settings.pi.lastKnown" = "Last known on server";
@@ -221,7 +221,7 @@
 "settings.pi.unknownEffectUnverified" = "Could not confirm whether %@ settings were saved. Refresh to check the server before saving again.";
 "settings.pi.saveRejected" = "The server rejected this %@ model and reasoning pair.";
 "settings.pi.refreshFailed" = "Could not refresh %@ settings. Showing the last verified assignment.";
-"settings.pi.chatNote" = "Handles Chat and Voice handoffs. Separate from the Chat role below.";
+"settings.pi.chatNote" = "Handles Chat and Voice handoffs. Model and reasoning save together.";
 "settings.pi.backgroundNote" = "Runs proactive checks in the background on its own model. Model and reasoning save together.";
 "settings.pi.notChosen" = "Not chosen";
 "settings.pi.chooseModel" = "Choose a model";

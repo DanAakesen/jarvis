@@ -4,6 +4,18 @@ import XCTest
 final class VoiceVideoPreviewLayoutTests: XCTestCase {
     private let phone = VoiceVideoPreviewLayout(areaWidth: 393, areaHeight: 759, bottomClearance: 150)
 
+    func testSynapsePlacesTheUndraggedPreviewBelowAllThreeActionsAndKeepsButtonRoom() {
+        for width in [156.0, 246.0] {
+            let frame = VoiceVideoPreviewLayout(areaWidth: 393, areaHeight: 664, bottomClearance: 0, targetWidth: width)
+            let center = frame.center(at: frame.belowActions(336))
+            XCTAssertEqual(center.x, 196.5)
+            XCTAssertEqual(center.y - frame.height / 2, 336, accuracy: 0.001)
+            XCTAssertEqual(frame.width, width)
+            XCTAssertEqual(frame.height, width * 4 / 3)
+            XCTAssertGreaterThanOrEqual(frame.width - 2 * frame.buttonInset, 3 * 44)
+        }
+    }
+
     func testSmallInTheTopRightWithRoomToSpare() {
         XCTAssertEqual(phone.width, 156)
         XCTAssertEqual(phone.height, 208)

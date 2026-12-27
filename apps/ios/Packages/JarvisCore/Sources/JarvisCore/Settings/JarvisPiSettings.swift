@@ -384,6 +384,10 @@ public final class JarvisPiSettingsModel {
         self.now = now
     }
 
+    // Only an explicit available=false confirms shared routing. A failed GET cannot establish it.
+    private struct SharedAssignment: Error {}
+    public private(set) var sharesChatAssignment = false
+
     /// PI's own model on its direct route. Reads `.unsupported` while the server has none.
     public static func background(
         client: JarvisSettingsClient?,
@@ -391,13 +395,18 @@ public final class JarvisPiSettingsModel {
     ) -> JarvisPiSettingsModel {
         guard let client else { return JarvisPiSettingsModel(loader: nil, saver: nil, onFailure: onFailure) }
         return JarvisPiSettingsModel(
-            loader: { try await client.loadPiBackgroundSettings() },
+            loader: {
+                let response = try await client.loadPiBackgroundResponse()
+                guard response.available else { throw SharedAssignment() }
+                return try JarvisPiSettingsLogic.backgroundSelection(response)
+            },
             saver: { patch in try await client.savePiBackgroundSettings(patch) },
             onFailure: onFailure
         )
     }
 
-    private func dropSelection() {
+    private func dropSelection(shared: Bool = false) {
+        sharesChatAssignment = shared
         droppedStagedChange = droppedStagedChange || hasStagedChanges
         saved = nil
         stagedModel = ""
@@ -465,6 +474,7 @@ public final class JarvisPiSettingsModel {
         let previousRefreshError = refreshError
         let previousLoadState = loadState
         isLoading = true
+        sharesChatAssignment = false
         refreshError = nil
         if saved == nil {
             loadState = .loading
@@ -506,6 +516,10 @@ public final class JarvisPiSettingsModel {
             }
         } catch {
             guard saveEpochAtStart == completedSaves, !isSaving else { return }
+            if error is SharedAssignment {
+                dropSelection(shared: true)
+                return
+            }
             let settingsError = JarvisPiSettingsLogic.normalizeError(error)
             if JarvisPiSettingsLogic.isAccessDenied(settingsError) {
                 readOnly = true
@@ -588,6 +602,10 @@ public final class JarvisPiSettingsModel {
 
         do {
             let fresh = try await saver(patch)
+            guard fresh.model == patch.model, fresh.reasoningEffort == patch.reasoningEffort else {
+                await reconcileAfterUnknownEffect(attempted: patch)
+                return
+            }
             completedSaves += 1
             saved = fresh
             stagedModel = fresh.model
@@ -643,6 +661,10 @@ public final class JarvisPiSettingsModel {
             needsRefresh = true
             saveOutcome = .conflictRefreshFailed
         } catch {
+            if error is SharedAssignment {
+                dropSelection(shared: true)
+                return
+            }
             let readbackError = JarvisPiSettingsLogic.normalizeError(error)
             if JarvisPiSettingsLogic.isAccessDenied(readbackError) {
                 readOnly = true
@@ -695,6 +717,10 @@ public final class JarvisPiSettingsModel {
             needsRefresh = true
             saveOutcome = .unknownEffectUnverified
         } catch {
+            if error is SharedAssignment {
+                dropSelection(shared: true)
+                return
+            }
             let readbackError = JarvisPiSettingsLogic.normalizeError(error)
             if JarvisPiSettingsLogic.isAccessDenied(readbackError) {
                 readOnly = true

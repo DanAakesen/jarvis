@@ -128,8 +128,9 @@ public extension JarvisClient {
         return frame
     }
 
-    func inspectVoiceScreenFrame(sessionId: String, jpeg: Data) async throws -> VoiceScreenInspection {
+    func inspectVoiceScreenFrame(sessionId: String, jpeg: Data, turnId: String) async throws -> VoiceScreenInspection {
         guard sessionId.range(of: #"^[1-9][0-9]{0,18}$"#, options: .regularExpression) != nil,
+              Self.validVoiceReference(turnId),
               jpeg.count >= 4,
               jpeg.count <= 1_000_000,
               jpeg.starts(with: [0xff, 0xd8]),
@@ -138,7 +139,8 @@ public extension JarvisClient {
         }
         let body = try JSONEncoder().encode(VoiceFrameUploadRequest(
             sessionId: sessionId,
-            frame: jpeg.base64EncodedString()
+            frame: jpeg.base64EncodedString(),
+            turnId: turnId
         ))
         let response = try await performAuthenticatedRequest(
             method: .post,
@@ -148,7 +150,8 @@ public extension JarvisClient {
         )
         do {
             let inspection = try JSONDecoder().decode(VoiceScreenInspection.self, from: response.body)
-            guard !inspection.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            guard inspection.turnId == turnId,
+                  !inspection.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   inspection.description.count <= 5_000,
                   VoiceScreenContext.isValidCaptureDate(inspection.capturedAt) else {
                 throw JarvisClientError.responseDecodingFailure
@@ -181,11 +184,11 @@ private struct VoiceFrameUploadRequest: Encodable {
         self.mode = mode
     }
 
-    init(sessionId: String, frame: String) {
+    init(sessionId: String, frame: String, turnId: String) {
         self.sessionId = sessionId
         self.frame = frame
         question = nil
-        turnId = nil
+        self.turnId = turnId
         mode = nil
     }
 }

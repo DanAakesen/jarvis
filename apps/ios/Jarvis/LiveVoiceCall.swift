@@ -174,6 +174,12 @@ final class LiveVoiceCall {
         return call?.session.typedReplyNotices ?? []
     }
 
+    /// Only the current binding can give the conversation a voice session.
+    var conversationID: String? {
+        _ = revision
+        return isLive ? call?.session.binding?.sessionId : nil
+    }
+
     /// The work the call has seen start and not finish: its own, the lookups for typed messages and what the host kept
     /// running through a reconnect. A watch registration is left out. Voice only shows it; nothing is said or asked.
     var runningWork: Set<String> {

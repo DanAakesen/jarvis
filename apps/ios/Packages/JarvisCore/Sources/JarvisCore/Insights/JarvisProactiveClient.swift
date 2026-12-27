@@ -78,6 +78,7 @@ public struct JarvisProactiveItem: Codable, Equatable, Sendable, Identifiable {
     public let category: JarvisProactiveCategory?
     public let urgency: JarvisProactiveUrgency
     public let dueAt: String?
+    public let suggestionScope: String?
     public let evidence: [JarvisProactiveEvidence]
     public let state: JarvisProactiveItemState
     public let snoozedUntil: String?
@@ -88,7 +89,8 @@ public struct JarvisProactiveItem: Codable, Equatable, Sendable, Identifiable {
     public init(
         id: String, kind: String = "finding", title: String, body: String, fewerLikeThis: Bool? = nil, feedback: String? = nil,
         category: JarvisProactiveCategory? = nil, urgency: JarvisProactiveUrgency = .normal,
-        dueAt: String? = nil, evidence: [JarvisProactiveEvidence] = [], state: JarvisProactiveItemState = .new,
+        dueAt: String? = nil, suggestionScope: String? = nil,
+        evidence: [JarvisProactiveEvidence] = [], state: JarvisProactiveItemState = .new,
         snoozedUntil: String? = nil, todoAdded: Bool = false, language: String? = nil, createdAt: String
     ) {
         self.id = id
@@ -100,6 +102,7 @@ public struct JarvisProactiveItem: Codable, Equatable, Sendable, Identifiable {
         self.category = category
         self.urgency = urgency
         self.dueAt = dueAt
+        self.suggestionScope = suggestionScope
         self.evidence = evidence
         self.state = state
         self.snoozedUntil = snoozedUntil
@@ -120,6 +123,7 @@ public struct JarvisProactiveItem: Codable, Equatable, Sendable, Identifiable {
         category = try values.decodeIfPresent(JarvisProactiveCategory.self, forKey: .category)
         urgency = try values.decode(JarvisProactiveUrgency.self, forKey: .urgency)
         dueAt = try values.decodeIfPresent(String.self, forKey: .dueAt)
+        suggestionScope = try values.decodeIfPresent(String.self, forKey: .suggestionScope)
         evidence = try values.decodeIfPresent(JarvisLossyArray<JarvisProactiveEvidence>.self, forKey: .evidence)?.elements ?? []
         state = try values.decode(JarvisProactiveItemState.self, forKey: .state)
         snoozedUntil = try values.decodeIfPresent(String.self, forKey: .snoozedUntil)
@@ -137,7 +141,7 @@ public struct JarvisProactiveItem: Codable, Equatable, Sendable, Identifiable {
     func with(state: JarvisProactiveItemState? = nil, todoAdded: Bool? = nil) -> JarvisProactiveItem {
         JarvisProactiveItem(
             id: id, kind: kind, title: title, body: body, fewerLikeThis: fewerLikeThis, feedback: feedback, category: category, urgency: urgency, dueAt: dueAt,
-            evidence: evidence, state: state ?? self.state, snoozedUntil: snoozedUntil,
+            suggestionScope: suggestionScope, evidence: evidence, state: state ?? self.state, snoozedUntil: snoozedUntil,
             todoAdded: todoAdded ?? self.todoAdded, language: language, createdAt: createdAt
         )
     }
@@ -1284,13 +1288,14 @@ public enum JarvisProactiveLogic {
     }
 
     /// The task a proactive item turns into: its title, with the due time when it has one.
-    public static func taskDraft(for item: JarvisProactiveItem) -> (text: String, due: String?, time: String?) {
+    public static func taskDraft(for item: JarvisProactiveItem) -> (text: String, scope: VaultTaskScope, due: String?, time: String?) {
+        let scope: VaultTaskScope = item.suggestionScope == "work" ? .work : .personal
         let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let due = item.dueAt.flatMap(JarvisInsightsDates.parse) else { return (title, nil, nil) }
+        guard let due = item.dueAt.flatMap(JarvisInsightsDates.parse) else { return (title, scope, nil, nil) }
         let parts = JarvisInsightsDates.calendar.dateComponents([.year, .month, .day, .hour, .minute], from: due)
         let day = String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
         let time = String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
-        return (title, day, time)
+        return (title, scope, day, time)
     }
 
     /// Mirrors the backend's open query: new, seen, or a snoozed item whose reminder time has passed.
@@ -1518,6 +1523,26 @@ public final class JarvisProactiveClient: Sendable {
             guard value.isValid else { throw JarvisInsightsError.invalidResponse }
             return value
         }
+    }
+
+    public func selectMessage(
+        _ messageID: String, sessionID: String? = nil, outreachID: String? = nil
+    ) async throws -> JarvisReplyNotificationTarget {
+        guard JarvisReplyNotificationTarget.validID(messageID), sessionID.map(JarvisReplyNotificationTarget.validID) ?? true,
+              (sessionID == nil) != (outreachID == nil) else { throw JarvisInsightsError.invalidRequest }
+        if let outreachID, UUID(uuidString: outreachID) == nil { throw JarvisInsightsError.invalidRequest }
+        struct Target: Codable { let sessionId: String; let messageId: String }
+        let response = try await client.performAuthenticatedRequest(
+            method: .post, path: ["proactive", "messages", messageID, "conversation"],
+            body: try JSONEncoder().encode(["sessionId": sessionID, "outreachId": outreachID].compactMapValues { $0 }),
+            idempotent: false
+        )
+        guard response.statusCode == 200, response.body.count <= 256,
+              let reply = try? JSONDecoder().decode(Target.self, from: response.body),
+              reply.messageId == messageID, sessionID == nil || reply.sessionId == sessionID,
+              let target = JarvisReplyNotificationTarget(sessionID: reply.sessionId, messageID: reply.messageId)
+        else { throw JarvisInsightsError.invalidResponse }
+        return target
     }
 
     /// Selects the trusted finding as conversation context without sending a chat message.

@@ -43,13 +43,18 @@ public enum ChatToolKind: String, CaseIterable, Equatable, Sendable {
 
 /// The state shown on a tool row. Derived from real events only; a final reply never turns a running call into a success.
 public enum ChatToolStatus: Equatable, Sendable {
-    case running, succeeded, failed, refused
+    case running, succeeded, failed, refused, unconfirmed, partial, partialUnknown
 
-    public init(outcome: ChatToolOutcome?) {
+    public init(outcome: ChatToolOutcome?, outcomeUnknown: Bool = false, status: String? = nil) {
+        if (outcome == .ok || outcome == .error) && status == "partial" {
+            self = outcomeUnknown ? .partialUnknown : .partial
+            return
+        }
+        if outcome == .ok && status == "not_completed" { self = .failed; return }
         switch outcome {
         case nil: self = .running
-        case .ok: self = .succeeded
-        case .error: self = .failed
+        case .ok: self = outcomeUnknown ? .unconfirmed : .succeeded
+        case .error: self = outcomeUnknown ? .unconfirmed : .failed
         case .refused: self = .refused
         }
     }

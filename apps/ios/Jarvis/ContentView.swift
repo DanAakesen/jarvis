@@ -23,6 +23,7 @@ struct ContentView: View {
     @State private var dictateRequested = false
     @State private var openSwipeRow: JarvisOpenSwipeRow?
     @State private var openingProactiveItemID: String?
+    @State private var alertRequest: UUID?
     @State private var proactiveOpenError: String?
     @State private var openingReplyTarget: JarvisReplyNotificationTarget?
     @State private var replyOpenRevision = 0
@@ -324,8 +325,8 @@ struct ContentView: View {
         size: CGSize,
         safeAreaInsets: EdgeInsets
     ) -> some View {
-            // The bottom navigation is hidden during Voice and while the keyboard is up; pages inset by its height.
-            let showsNavigation = navigation.currentDestination != .voice && !keyboard.isVisible
+            // A call is a mode of Chat. The same dock stays available for minimising to other pages.
+            let showsNavigation = !keyboard.isVisible
             let navigationTop = size.height - safeAreaInsets.bottom - JarvisShellMetrics.navHeight
             return ZStack(alignment: .trailing) {
                 // The stack hosts only nested pushes (Factory task detail, note editor). The visible root screen
@@ -333,10 +334,13 @@ struct ContentView: View {
                 // to appear because a path push was dropped.
                 NavigationStack {
                     JarvisDestinationHost(navigation: navigation) { destination in
-                        if destination == .chat {
+                        if destination == .chat || destination == .voice {
                             JarvisChatScreen(
                                 client: chatClient,
                                 voiceModel: voiceModel,
+                                onVoiceEnded: returnToChatAfterVoiceIfNeeded,
+                                onOpenLiveUsage: openLiveUsage,
+                                voiceFixture: fixtureMode && !navigationFixtureMode,
                                 fixtureMode: fixtureMode,
                                 initialActivitySheet: activityScreenshotState != nil
                                     ? .activity
@@ -345,6 +349,7 @@ struct ContentView: View {
                                         ? .activity : nil),
                                 startupError: startupError,
                                 notificationContextError: proactiveOpenError,
+                                onDismissNotificationContextError: { proactiveOpenError = nil },
                                 replyTarget: openingReplyTarget,
                                 replyOpenRevision: replyOpenRevision,
                                 proactiveOpenRevision: proactiveOpenRevision,
@@ -376,6 +381,10 @@ struct ContentView: View {
                 .environment(\.jarvisCarryOver, carryOver)
                 .task(id: sessionEpoch) {
                     if appliedSessionEpoch != sessionEpoch {
+                        alertRequest = nil
+                        openingProactiveItemID = nil
+                        openingReplyTarget = nil
+                        proactiveOpenError = nil
                         chatTurnRecovery.activate(epoch: sessionEpoch)
                         workspaceRuntime.resetSession()
                         proactiveSettingsModel.resetSession()
@@ -495,7 +504,7 @@ struct ContentView: View {
 
                 if showsNavigation {
                     JarvisBottomNavigation(
-                        current: navigation.currentDestination,
+                        current: navigation.currentDestination == .voice ? .chat : navigation.currentDestination,
                         isMoreOpen: navigation.isSidebarOpen,
                         language: language,
                         bottomInset: safeAreaInsets.bottom,
@@ -580,15 +589,6 @@ struct ContentView: View {
     private func destinationContent(_ destination: JarvisDestination) -> some View {
         if destination == .workspaces {
             WorkspacesView(runtime: workspaceRuntime)
-        } else if destination == .voice {
-            VoiceScreenView(
-                model: voiceModel,
-                language: language,
-                fixtureMode: fixtureMode && !navigationFixtureMode,
-                onMinimize: { navigate(to: navigation.cameFromToday ? .today : .chat) },
-                onEnd: { returnToChatAfterVoiceIfNeeded() },
-                onOpenLiveUsage: { openLiveUsage() }
-            )
         } else if destination == .today {
             JarvisTodayScreen(
                 model: todayModel,
@@ -634,6 +634,7 @@ struct ContentView: View {
                 fixtureMode: fixtureMode,
                 startupError: startupError,
                 notificationContextError: proactiveOpenError,
+                onDismissNotificationContextError: { proactiveOpenError = nil },
                 replyTarget: openingReplyTarget,
                 replyOpenRevision: replyOpenRevision,
                 proactiveOpenRevision: proactiveOpenRevision,
@@ -697,7 +698,14 @@ struct ContentView: View {
                 language: language,
                 onRetryConfiguration: { remakeInsightsClients() },
                 addTask: { item in try await addProactiveTask(item) },
-                onOpenChat: { navigate(to: .chat) },
+                beginTalkInChat: { beginInboxSelection() },
+                onDiscussOutreach: { record in
+                    if let messageID = record.messageId {
+                        openPIMessage(messageID, outreachID: record.id)
+                    } else if let itemID = record.itemId {
+                        openProactiveNotification(itemID: itemID, markSeen: false)
+                    }
+                },
                 onOpenNote: { path in
                     notesSelectedTab = .notes
                     pendingNotePath = path
@@ -774,11 +782,16 @@ struct ContentView: View {
     }
 
     private func openNotification(_ notification: JarvisNotificationTarget) {
+        alertRequest = nil
         switch notification {
         case .proactive(let itemID):
             openProactiveNotification(itemID: itemID)
         case .reply(let replyTarget):
             openingProactiveItemID = nil
+            if replyTarget.isProactive {
+                openPIMessage(replyTarget.messageID, sessionID: replyTarget.sessionID)
+                return
+            }
             proactiveOpenError = nil
             openingReplyTarget = replyTarget
             replyOpenRevision += 1
@@ -790,11 +803,64 @@ struct ContentView: View {
         }
     }
 
+    private func openPIMessage(_ id: String, sessionID: String? = nil, outreachID: String? = nil) {
+        let request = UUID()
+        let epoch = sessionEpoch
+        alertRequest = request
+        openingProactiveItemID = nil
+        openingReplyTarget = nil
+        Task { @MainActor in
+            do {
+                guard let proactiveClient else { throw JarvisInsightsError.invalidRequest }
+                let target = try await proactiveClient.selectMessage(id, sessionID: sessionID, outreachID: outreachID)
+                guard epoch == appliedSessionEpoch, alertRequest == request else { return }
+                alertRequest = nil
+                proactiveOpenError = nil
+                openingReplyTarget = target
+                replyOpenRevision += 1
+            } catch {
+                guard epoch == appliedSessionEpoch, alertRequest == request else { return }
+                alertRequest = nil
+                let unconfirmed = "Couldn't confirm this alert for Chat and Voice, so a follow-up may refer to an earlier alert. Say which one you mean."
+                if let readable = JarvisReplyNotificationTarget.readableAfterFailedSelection(
+                    sessionID: sessionID, messageID: id, error: error
+                ) {
+                    // No proactive revision: it would supersede the reply that is being opened.
+                    openingReplyTarget = readable
+                    replyOpenRevision += 1
+                    proactiveOpenError = unconfirmed
+                } else {
+                    proactiveOpenError = JarvisReplyNotificationTarget.isPassingSelectionFailure(error)
+                        ? unconfirmed
+                        : "This alert changed or is unavailable. Its context was not loaded. Reopen it to try again."
+                    proactiveOpenRevision += 1
+                }
+            }
+            navigate(to: .chat)
+        }
+    }
+
+    /// Inbox's Talk in chat selects on the server itself. The returned closure runs on its success and takes over only
+    /// if Dan stayed and nothing newer was opened.
+    private func beginInboxSelection() -> () -> Void {
+        let request = UUID()
+        let epoch = sessionEpoch
+        alertRequest = request
+        openingProactiveItemID = nil
+        return {
+            guard epoch == appliedSessionEpoch, alertRequest == request else { return }
+            alertRequest = nil
+            proactiveOpenError = nil
+            openingReplyTarget = nil
+            navigate(to: .chat)
+        }
+    }
+
     /// Runs once per released tap. A newer tap that arrives while this one loads supersedes it.
-    private func openProactiveNotification(itemID id: String) {
+    private func openProactiveNotification(itemID id: String, markSeen: Bool = true) {
+        alertRequest = nil
         openingProactiveItemID = id
         openingReplyTarget = nil
-        proactiveOpenError = nil
         let epoch = sessionEpoch
         Task { @MainActor in
             do {
@@ -807,7 +873,7 @@ struct ContentView: View {
                 navigate(to: .chat)
                 // A tapped finding counts as seen once the gate has released it and Chat has its context. A failure
                 // here is silent and never blocks Chat.
-                _ = try? await proactiveClient.apply(.seen, to: id)
+                if markSeen { _ = try? await proactiveClient.apply(.seen, to: id) }
             } catch {
                 guard epoch == appliedSessionEpoch, openingProactiveItemID == id else { return }
                 openingProactiveItemID = nil
@@ -902,6 +968,11 @@ struct ContentView: View {
     }
 
     private func prepareNavigation(to destination: JarvisDestination, from previous: JarvisDestination) {
+        // Leaving a screen drops its pending alert opens, so a late answer neither moves Dan nor changes the notice.
+        if previous != destination {
+            alertRequest = nil
+            openingProactiveItemID = nil
+        }
         if previous == .notes && destination != .notes {
             notesSelectedTab = .notes
             pendingNotePath = nil
@@ -1027,12 +1098,12 @@ struct ContentView: View {
         )
     }
 
-    /// "Add to tasks" on a suggestion creates a personal task through the Notes client; the fixtures accept it as is.
+    /// "Add to tasks" keeps the suggestion’s scope and deadline.
     private func addProactiveTask(_ item: JarvisProactiveItem) async throws {
         if navigationFixtureMode { return }
         guard let notesClient else { throw JarvisInsightsError.invalidRequest }
         let draft = JarvisProactiveLogic.taskDraft(for: item)
-        _ = try await notesClient.createTask(text: draft.text, scope: .personal, due: draft.due, time: draft.time)
+        _ = try await notesClient.createTask(text: draft.text, scope: draft.scope, due: draft.due, time: draft.time)
         await JarvisAppCache.invalidateAll(.tasks)
     }
 

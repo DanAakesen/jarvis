@@ -242,6 +242,32 @@ public final class JarvisClient: Sendable {
                 : (timeout ?? configuration.requestTimeout)
         )
 
+        return try await sendPrepared(request, idempotent: idempotent, additionalSuccessStatuses: additionalSuccessStatuses)
+    }
+
+    // Bind a voluntary follow-up to the exact PATCH, including provider-only sessions.
+    func conditionalPatch(path: [String], headers: [String: String], body: Data, additionalSuccessStatuses: Set<Int>)
+        async throws -> (HTTPResponse, @Sendable (String, [String: String]) async throws -> HTTPResponse) {
+        let request = try await makeRequest(method: .patch, path: path, headers: headers, body: body,
+                                            authorization: .current, queryItems: [], accept: "application/json",
+                                            contentType: "application/json", timeout: configuration.requestTimeout)
+        let response = try await sendPrepared(request, idempotent: false, additionalSuccessStatuses: additionalSuccessStatuses)
+        return (response, { [self] action, extraHeaders in
+            let next = try await makeRequest(method: .post, path: path + [action], headers: headers, body: body,
+                                             authorization: .current, queryItems: [], accept: "application/json",
+                                             contentType: "application/json", timeout: configuration.requestTimeout)
+            guard next.headers["Authorization"] == request.headers["Authorization"] else {
+                throw JarvisClientError.signInRequired
+            }
+            let bound = HTTPRequest(method: next.method, url: next.url,
+                                    headers: next.headers.merging(extraHeaders) { current, _ in current },
+                                    body: next.body, timeout: next.timeout)
+            return try await sendPrepared(bound, idempotent: false, additionalSuccessStatuses: [])
+        })
+    }
+
+    private func sendPrepared(_ request: HTTPRequest, idempotent: Bool,
+                              additionalSuccessStatuses: Set<Int>) async throws -> HTTPResponse {
         var retries = 0
         while true {
             try Task.checkCancellation()

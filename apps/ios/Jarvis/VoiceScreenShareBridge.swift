@@ -47,14 +47,9 @@ struct VoiceScreenShareBridge {
         return marker.token
     }
 
-    func latestFrame() -> Data? {
-        // The frame file has no owner of its own: it is read only while the marker shows this party's broadcast. With
-        // no marker at all the general reader keeps reading a frame that is still fresh, as it always did.
-        if let marker {
-            guard marker.isVisible(to: viewpoint) else { return nil }
-        } else if viewpoint != .general {
-            return nil
-        }
+    /// Both reads must name the same broadcast. A fresh file alone cannot identify its owner.
+    func latestShareFrame(matching expected: String? = nil) -> (jpeg: Data, shareID: String)? {
+        guard let before = shareID, expected == nil || before == expected else { return nil }
         guard let frameURL = fileURL(VoiceScreenShareContract.frameFileName),
               let attributes = try? fileManager.attributesOfItem(atPath: frameURL.path),
               let modifiedAt = attributes[.modificationDate] as? Date,
@@ -66,15 +61,8 @@ struct VoiceScreenShareBridge {
               data.suffix(2).elementsEqual(VoiceScreenShareContract.jpegEndMarker) else {
             return nil
         }
-        return data
-    }
-
-    /// The newest frame together with the broadcast it belongs to. A new broadcast removes the old frame before it
-    /// writes its own id, so a frame read between two reads of the same id is of that broadcast; if the id changed or
-    /// is unknown there is no frame, never a frame of an unproven share.
-    func latestShareFrame() -> (jpeg: Data, shareID: String)? {
-        guard let before = shareID, let jpeg = latestFrame(), shareID == before else { return nil }
-        return (jpeg, before)
+        guard shareID == before else { return nil }
+        return (data, before)
     }
 
     /// Chat's and Voice's stop. A Live broadcast does not answer it: only the Live request that made it can end it.

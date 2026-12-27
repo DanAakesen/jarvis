@@ -526,6 +526,7 @@ struct JarvisProactiveOutreachSection: View {
     @Environment(\.scenePhase) private var scenePhase
     let reloadToken: Int
     let language: JarvisAppLanguage
+    let discuss: (JarvisOutreachRecord) -> Void
     @State private var filter: JarvisOutreachFilter = .toReview
 
     var body: some View {
@@ -554,7 +555,7 @@ struct JarvisProactiveOutreachSection: View {
                         JarvisPanel(isFlush: true) {
                             VStack(alignment: .leading, spacing: 0) {
                                 ForEach(Array(group.records.enumerated()), id: \.element.id) { index, record in
-                                    JarvisOutreachRow(record: record, language: language, showsTopDivider: index > 0)
+                                    JarvisOutreachRow(record: record, language: language, showsTopDivider: index > 0, discuss: discuss)
                                 }
                             }
                         }
@@ -599,6 +600,7 @@ struct JarvisOutreachRow: View {
     let record: JarvisOutreachRecord
     let language: JarvisAppLanguage
     let showsTopDivider: Bool
+    let discuss: (JarvisOutreachRecord) -> Void
 
     @State private var showsNote = false
     @State private var saving = false
@@ -611,6 +613,13 @@ struct JarvisOutreachRow: View {
             lines: lines, showsTopDivider: showsTopDivider
         ) {
             VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+                if record.messageId != nil || record.itemId != nil {
+                    Button("Discuss in Chat") { discuss(record) }
+                        .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                        .accessibilityIdentifier("proactive.outreach.\(record.id).discuss")
+                } else {
+                    Text("Original message unavailable.").font(JarvisFont.font(size: 12))
+                }
                 JarvisFeedbackPair(
                     selection: selection, isDisabled: saving || owner == nil || owner?.ratingInFlight.contains(record.id) == true,
                     identifierPrefix: "proactive.outreach.\(record.id)",

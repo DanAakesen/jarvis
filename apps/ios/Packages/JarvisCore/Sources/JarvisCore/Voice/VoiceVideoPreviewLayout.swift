@@ -43,17 +43,18 @@ public struct VoiceVideoPreviewLayout: Equatable, Sendable {
     private let bottomClearance: Double
 
     /// `pictureAspect` is width over height.
-    public init(areaWidth: Double, areaHeight: Double, bottomClearance: Double, pictureAspect: Double? = nil) {
+    public init(areaWidth: Double, areaHeight: Double, bottomClearance: Double, pictureAspect: Double? = nil,
+                targetWidth: Double = Self.preferredWidth) {
         self.areaWidth = areaWidth
         self.areaHeight = areaHeight
         self.bottomClearance = bottomClearance
         let roomWidth = max(0, areaWidth - 2 * Self.sideMargin)
         let roomHeight = max(0, areaHeight - bottomClearance - Self.topMargin)
-        let fitted = min(Self.preferredWidth, roomWidth, roomHeight * 3 / 4)
+        let fitted = min(targetWidth, roomWidth, roomHeight * 3 / 4)
         let boxWidth = max(fitted, min(Self.minimumWidth, roomWidth))
         let boxHeight = min(boxWidth * 4 / 3, max(roomHeight, Self.minimumHeight))
         if let pictureAspect, pictureAspect > 0 {
-            pictureWidth = min(Self.preferredWidth, roomWidth, max(roomHeight, Self.minimumHeight) * pictureAspect)
+            pictureWidth = min(targetWidth, roomWidth, max(roomHeight, Self.minimumHeight) * pictureAspect)
             pictureHeight = pictureWidth / pictureAspect
         } else {
             pictureWidth = boxWidth
@@ -67,6 +68,11 @@ public struct VoiceVideoPreviewLayout: Equatable, Sendable {
     private var minY: Double { Self.topMargin + height / 2 }
     private var travelX: Double { max(0, areaWidth - 2 * Self.sideMargin - width) }
     private var travelY: Double { max(0, areaHeight - bottomClearance - Self.topMargin - height) }
+
+    /// Before the first drag it follows the action row through CC changes, centred beneath all three tiles.
+    public func belowActions(_ bottom: Double) -> VoiceVideoPreviewPosition {
+        position(from: .init(x: 0.5, y: 0), byX: 0, byY: bottom - Self.topMargin)
+    }
 
     /// The preview's centre in the stage.
     public func center(at position: VoiceVideoPreviewPosition) -> (x: Double, y: Double) {

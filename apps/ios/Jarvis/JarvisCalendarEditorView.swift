@@ -634,6 +634,16 @@ struct JarvisCalendarEditorBox: View {
         if let refusal = session.refusal {
             JarvisFailureNotice(title: "This change was refused", message: refusal)
         }
+        if session.canKeepOriginal {
+            JarvisFailureNotice(
+                title: "Check Apple Calendar",
+                message: "Check this date and later dates for a second series. If only the original remains, keep it and leave your edits unsaved.",
+                actionTitle: "Keep original"
+            ) { Task { await session.keepOriginal() } }
+        }
+        if let notice = session.recoveryNotice {
+            JarvisStatusBanner(systemImage: "calendar", title: notice)
+        }
         if let failure = session.failure {
             JarvisFailureNotice(
                 title: failure, message: session.phase == .failed || !session.draftStored ? nil : "Kept on this phone until it is sent.",
@@ -647,7 +657,8 @@ struct JarvisCalendarEditorBox: View {
                 isBad: true
             )
         }
-        if session.draftStored, !session.isNew, session.failure == nil, session.conflict == nil, !session.deletedOnServer {
+        if session.draftStored, !session.isNew, session.failure == nil, session.conflict == nil, !session.deletedOnServer,
+           !session.canKeepOriginal, session.recoveryNotice == nil {
             JarvisInlineTag(title: "Kept on this phone, waiting to be sent", isAccent: true)
         }
         if let latest = session.conflict {
@@ -666,7 +677,7 @@ struct JarvisCalendarEditorBox: View {
 
     private var footer: some View {
         HStack(spacing: theme.spacing.small) {
-            if !session.isNew {
+            if !session.isNew, session.offersDelete {
                 JarvisLabelledButton(title: "Delete", systemImage: "trash", identifier: "calendar.editor.delete",
                                      isBusy: false, isDisabled: !session.canDelete,
                                      isDestructive: true, isCompact: true) {
@@ -677,6 +688,8 @@ struct JarvisCalendarEditorBox: View {
                     Button(deleteTitle, role: .destructive) { Task { await session.delete() } }
                     Button("Cancel", role: .cancel) {}
                 }
+            } else if !session.isNew {
+                Text("Delete in Apple Calendar").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
             }
             if session.isSaving {
                 Text("Saving").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
