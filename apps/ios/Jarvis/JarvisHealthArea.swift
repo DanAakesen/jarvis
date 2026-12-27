@@ -717,11 +717,7 @@ struct JarvisHealthArea: View {
         data.muscleLogs = all.filter(\.isMuscleLog).sorted { $0.performedAt > $1.performedAt }
         let workouts = all.filter { !$0.isMuscleLog }
         func instant(_ raw: String?) -> Date? {
-            guard let raw else { return nil }
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let value = formatter.date(from: raw) { return value }
-            formatter.formatOptions = [.withInternetDateTime]
-            return formatter.date(from: raw)
+            raw.flatMap(JarvisInsightsDates.parse)
         }
         var identities = data.workouts.items.map { row -> JarvisHealthWorkoutIdentity? in
             guard let start = instant(row["start_at"]?.stringValue) else { return nil }
@@ -736,6 +732,10 @@ struct JarvisHealthArea: View {
                 healthKitID: healthKitID
             )
         }
+        var indexByHealthID: [String: Int] = [:]
+        for (index, found) in identities.enumerated() {
+            if let key = found?.healthKitID?.lowercased(), indexByHealthID[key] == nil { indexByHealthID[key] = index }
+        }
         for entry in workouts {
             let raw = entry.workoutType
             let identity = JarvisHealthWorkoutIdentity(
@@ -746,8 +746,7 @@ struct JarvisHealthArea: View {
                 healthKitID: entry.healthKitID
             )
             let matchedIndex: Int?
-            if let hkID = entry.healthKitID?.lowercased(),
-               let exact = identities.indices.first(where: { identities[$0]?.healthKitID?.lowercased() == hkID }) {
+            if let hkID = entry.healthKitID?.lowercased(), let exact = indexByHealthID[hkID] {
                 matchedIndex = exact
             } else {
                 let candidates = identities.indices.filter { index in
@@ -784,7 +783,6 @@ struct JarvisHealthArea: View {
                 Self.attachManualDetails(entry, to: &data.workouts.items[index])
                 continue
             }
-            formatter.formatOptions = [.withInternetDateTime]
             let stamp = formatter.string(from: entry.performedAt)
             var row: [String: JSONValue] = ["workout_type": .string(raw), "start_at": .string(stamp),
                 "workout_date": .string(JarvisHealthPeriod.make(.today, now: entry.performedAt).endDate), "device_only": .bool(true)]
@@ -799,6 +797,7 @@ struct JarvisHealthArea: View {
             if entry.durationMinutes > 0 { row["duration_seconds"] = .number(entry.durationMinutes * 60) }
             Self.attachManualDetails(entry, to: &row)
             data.workouts.items.append(row)
+            if let key = identity.healthKitID?.lowercased() { indexByHealthID[key] = identities.count }
             identities.append(identity)
         }
         let muscles = JarvisMuscleDays(data.muscleLogs)
