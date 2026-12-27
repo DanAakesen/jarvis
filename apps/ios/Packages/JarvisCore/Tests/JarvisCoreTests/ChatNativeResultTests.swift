@@ -27,6 +27,7 @@ final class ChatNativeResultTests: XCTestCase {
         return JarvisBackendCalendarSource(client: client)
     }
 
+    @MainActor
     func testScheduleUsesOneRangeThenFreshDetailForSelection() async throws {
         let schedule = try makeSchedule(count: 50)
         func event(_ index: Int, title: String = "Fresh") -> String {
@@ -53,6 +54,13 @@ final class ChatNativeResultTests: XCTestCase {
         let detail = try await source.event(id: selected.eventId, calendarId: selected.calendarId)
         XCTAssertTrue(selected.matches(detail))
         XCTAssertEqual(detail.title, "Edited")
+        let session = JarvisCalendarEditSession(
+            draft: CalendarEventDraft(detail), source: source, calendar: .current, readOnly: true,
+            calendarName: nil, openingDetail: detail, onSaved: {}, onDeleted: { _ in }
+        )
+        await session.load()
+        XCTAssertEqual(session.phase, .ready)
+        XCTAssertEqual(session.occurrence.title, "Edited")
         let calls = await transport.recordedRequests()
         XCTAssertEqual(calls.map(\.url.lastPathComponent), ["calendars", "events", "calendars", "e4"])
         let query = URLComponents(url: calls[1].url, resolvingAgainstBaseURL: false)?.queryItems
@@ -60,6 +68,9 @@ final class ChatNativeResultTests: XCTestCase {
         XCTAssertEqual(query?.first { $0.name == "from" }?.value, "2026-04-14T06:00:00Z")
         XCTAssertEqual(query?.first { $0.name == "to" }?.value, "2026-04-14T07:00:00Z")
         XCTAssertEqual(calls.last?.url.query, "calendarId=c0")
+        await session.load()
+        let retried = await transport.recordedRequests()
+        XCTAssertEqual(retried.count, 5, "An explicit retry must never reuse the initial detail")
     }
 
     func testScheduleFailureDoesNotFanOutAndSingleEventStillUsesDetail() async throws {

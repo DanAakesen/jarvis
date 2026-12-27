@@ -259,12 +259,13 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
     private var restoring: JarvisDraftRecord?
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var draftTask: Task<Void, Never>?
+    @ObservationIgnored private var openingDetail: JarvisTodayCalendarEntry?
     @ObservationIgnored private let onSaved: @MainActor () async -> Void
     @ObservationIgnored private let onDeleted: @MainActor ((@MainActor () async throws -> Void)?) async -> Void
 
     public init(draft: CalendarEventDraft, source: JarvisBackendCalendarSource?, calendar: Calendar, readOnly: Bool,
                 calendarName: String?, drafts: JarvisDraftStore? = nil, restoring: JarvisDraftRecord? = nil,
-                primaryCalendarID: String? = nil,
+                primaryCalendarID: String? = nil, openingDetail: JarvisTodayCalendarEntry? = nil,
                 onSaved: @escaping @MainActor () async -> Void,
                 onDeleted: @escaping @MainActor ((@MainActor () async throws -> Void)?) async -> Void) {
         self.source = source
@@ -278,6 +279,7 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         phase = draft.isNew ? .ready : .loading
         occurrenceBase = draft.isNew ? nil : draft
         self.primaryCalendarID = primaryCalendarID
+        self.openingDetail = openingDetail
         let stored = restoring ?? drafts?.eventDraft(eventID: draft.id, calendarID: draft.calendarId,
                                                      primaryCalendarID: primaryCalendarID)
         // A new event's id is its own; an existing event's is shared by every calendar that holds it.
@@ -453,7 +455,16 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         let body = stored?.body(JarvisEventDraftBody.self)
         let target = body.map { $0.scope == .all ? $0.series : $0.occurrence } ?? occurrence
         do {
-            let event = try await source.event(id: target.id, calendarId: target.calendarId)
+            // Only a detail fetched for this exact open can replace the editor's initial GET.
+            // Restored drafts can target a different occurrence or master and always revalidate.
+            let detail = openingDetail
+            openingDetail = nil
+            let event: JarvisTodayCalendarEntry
+            if stored == nil, let detail, detail.id == target.id, detail.calendarId == target.calendarId {
+                event = detail
+            } else {
+                event = try await source.event(id: target.id, calendarId: target.calendarId)
+            }
             var latest = CalendarEventDraft(event)
             if body == nil {
                 latest.recurringEventId = event.recurringEventId ?? occurrence.recurringEventId

@@ -470,10 +470,13 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         guard let source else { return }
         do {
             let entry = try await source.event(id: target.eventID, calendarId: target.calendarID)
+            if let expected = target.calendarID, let actual = entry.calendarId, expected != actual {
+                throw JarvisCalendarSourceError.notFound
+            }
             // Which calendar is the main one decides whose stored edit this is.
             if !calendarsLoaded { await loadCalendars() }
             guard !Task.isCancelled else { return }
-            await openEditor(entry)
+            await openEditor(entry, fromDetail: true)
         } catch {
             if Task.isCancelled { return }
             show(JarvisCalendarToast(
@@ -486,7 +489,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         Task { await createEditor(on: day, minutes: minutes, endMinutes: endMinutes) }
     }
 
-    @MainActor func openEditor(_ entry: JarvisTodayCalendarEntry) async {
+    @MainActor func openEditor(_ entry: JarvisTodayCalendarEntry, fromDetail: Bool = false) async {
         if isEditing(entry) { return }
         guard await prepareForNewEditor() else { return }
         let day = calendar.startOfDay(for: entry.start)
@@ -496,7 +499,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         case .month: format.monthGrid(of: selectedDay).contains(day)
         }
         if shown { selectedDay = day }
-        editor = makeSession(CalendarEventDraft(entry), readOnly: isReadOnly(entry), entry: entry)
+        editor = makeSession(CalendarEventDraft(entry), readOnly: isReadOnly(entry), entry: entry, fromDetail: fromDetail)
     }
 
     /// Opens a fresh event confirmed by exact `eventId` + `calendarId` from a Chat native result (#2588).
@@ -523,6 +526,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
             draft,
             readOnly: effectiveReadOnly,
             entry: entry,
+            fromDetail: true,
             calendarNameOverride: .some(matchedCalendar?.name)
         )
     }
@@ -591,6 +595,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
 
     private func makeSession(_ draft: CalendarEventDraft, readOnly: Bool,
                              entry: JarvisTodayCalendarEntry?,
+                             fromDetail: Bool = false,
                              calendarNameOverride: String?? = nil,
                              restoring: JarvisDraftRecord? = nil) -> JarvisCalendarEditSession {
         let resolvedCalendarName: String? = switch calendarNameOverride {
@@ -600,7 +605,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         let session = JarvisCalendarEditSession(
             draft: draft, source: source, calendar: calendar, readOnly: readOnly,
             calendarName: resolvedCalendarName, drafts: JarvisDraftStore.shared, restoring: restoring,
-            primaryCalendarID: primaryCalendarID,
+            primaryCalendarID: primaryCalendarID, openingDetail: fromDetail ? entry : nil,
             onSaved: { [weak self] in await self?.didChange() },
             onDeleted: { [weak self] undo in
                 guard let self else { return }
