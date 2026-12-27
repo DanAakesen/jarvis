@@ -205,6 +205,52 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(reads, 4)
     }
 
+    func testSharedTaskReadSurvivesOneReaderLeavingAndStopsWhenTheLastLeaves() async throws {
+        actor Counter {
+            var calls = 0
+            func begin() { calls += 1 }
+        }
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "test")
+        let calls = Counter()
+        let (started, start) = AsyncStream<Void>.makeStream()
+        let (released, release) = AsyncStream<Void>.makeStream()
+        let repository = JarvisRepository<Int>(cache: cache, kind: .tasks, scope: "open") { _ in
+            await calls.begin()
+            start.yield()
+            for await _ in released { break }
+            try Task.checkCancellation()
+            return .modified(42, validator: "v1")
+        }
+        let leaving = Task { await repository.resolve() }
+        for await _ in started { break }
+        var staying = repository.updates().makeAsyncIterator()
+        guard case .refreshing = await staying.next() else { return XCTFail("Second reader did not join") }
+        leaving.cancel()
+        let left = await leaving.value
+        XCTAssertNil(left.value)
+        release.finish()
+        guard case .fresh(let answer) = await staying.next() else { return XCTFail("Shared result lost") }
+        XCTAssertEqual(answer, 42)
+        let count = await calls.calls
+        XCTAssertEqual(count, 1)
+
+        let (began, begin) = AsyncStream<Void>.makeStream()
+        let (stopped, stop) = AsyncStream<Bool>.makeStream()
+        let pending = JarvisRepository<Int>(cache: cache, kind: .factory, scope: "projects") { _ in
+            begin.yield()
+            defer { stop.yield(Task.isCancelled); stop.finish() }
+            try await Task.sleep(for: .seconds(2))
+            return .modified(9, validator: nil)
+        }
+        let last = Task { await pending.resolve() }
+        for await _ in began { break }
+        last.cancel()
+        for await cancelled in stopped { XCTAssertTrue(cancelled) }
+        let held = await pending.cachedValue()
+        XCTAssertNil(held)
+    }
+
     func testSwitchingAccountsDropsEvenTheCachedCopyDuringSharedRevalidation() async {
         let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
         await cache.bind(account: "first")
