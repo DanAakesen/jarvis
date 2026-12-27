@@ -59,7 +59,7 @@ function timeOf(value: string | undefined | null): number {
 // The ticker's real outcomes (`brainTickOutcomes`) plus the older words an earlier ticker wrote. A newer tick with one of these
 // says why nothing is going out now, so an older delivery or digest no longer answers "why quiet?".
 const budgetTickOutcomes = new Set(['budget_exhausted', 'budget']);
-const delayedTickOutcomes = new Set(['spaced', 'daily_budget', 'daily_cap', 'waiting', 'quiet_hours', 'slots', 'busy']);
+const delayedTickOutcomes = new Set(['spaced', 'daily_budget', 'daily_cap', 'paced', 'waiting', 'quiet_hours', 'slots', 'busy']);
 const failedTickOutcomes = new Set(['failed', 'error', 'route_blocked', 'claim_lost']);
 const tickSupersedesDelivery = new Set(['off', 'paused', 'no_sources', 'policy_changed', ...budgetTickOutcomes, ...delayedTickOutcomes, ...failedTickOutcomes]);
 
@@ -67,6 +67,7 @@ function delayedSummary(input: BrainQuietInput): string {
   switch (input.lastTick?.outcome) {
     case 'daily_budget': return 'Today\'s background wake allowance is used up; checks resume after the next reset.';
     case 'daily_cap': return 'The daily limit on background turns was reached; checks resume after the next reset.';
+    case 'paced': return 'Ordinary checks are spread over the day; the next one runs when the day\'s pace opens it.';
     case 'spaced': return 'The last background wake was too recent; the next check waits for the minimum gap.';
     case 'quiet_hours': return 'Checks are waiting because it is quiet hours.';
     default:

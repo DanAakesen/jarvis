@@ -1,11 +1,12 @@
 import { settlementCeiling } from '../core/usage-pricing.js';
 import { randomUUID } from 'node:crypto';
 import type { HomeBriefingStatus } from '@jarvis/contracts';
-import { homePromptMaxBytes, type BriefingTrigger, type HomeBriefingService } from './briefing.js';
+import { homePromptMaxBytes, homeWindow, homeWindowStarts, type BriefingTrigger, type HomeBriefingService } from './briefing.js';
 import { homeFixedRules } from './instructions.js';
 import { canRunWithinBudget, effectiveProactiveBudget } from '../proactive/budget.js';
+import { nextReleaseAt, releasedBy } from '../proactive/pacing.js';
 import type { ProactiveStore } from '../proactive/store.js';
-import { dayKey, monthKey } from '../proactive/time.js';
+import { dayKey, monthKey, nextCopenhagenDayStart, resolveCopenhagenLocalInstant } from '../proactive/time.js';
 import { findingCategories } from '../proactive/types.js';
 
 /*
@@ -86,9 +87,11 @@ export interface HomeBackend {
   patchSettings(expectedRevision: string, monthlyCeilingDkk: number | null, signal: AbortSignal): Promise<HomeSettings | 'conflict'>;
 }
 
-export type HomeRefusal = 'running' | 'paused' | 'disabled' | 'backoff' | 'daily_cap' | 'budget' | 'ceiling';
+export type HomeRefusal = 'running' | 'paused' | 'disabled' | 'backoff' | 'daily_cap' | 'paced' | 'budget' | 'ceiling';
 export type ClaimInput = {
   runId: string; trigger: BriefingTrigger; basis: string; now: Date; worstCaseDkk: number;
+  /** The first refresh a planned window asks for. Other automatic runs follow the day's pace. */
+  planned?: boolean;
 };
 export type ClaimResult = { ok: true } | { ok: false; reason: HomeRefusal; retryAt?: number };
 export type SettleInput = {
@@ -101,9 +104,35 @@ const round4 = (value: number) => Math.round(value * 1e4) / 1e4;
 export const backoffMs = (failures: number) =>
   failures <= 1 ? 15 * 60_000 : failures === 2 ? 60 * 60_000 : 4 * 60 * 60_000;
 
+/** Automatic runs a day. One of `homeRunsPerDay` is always left for Dan's own refresh. */
+const automaticRuns = homeRunsPerDay - 1;
+/** Automatic runs beyond one per planned window; these are spread over the day. */
+const spreadRuns = automaticRuns - homeWindowStarts.length;
+
+/**
+ * Keeps a changing night from spending the day. Each planned window gets its first refresh at once and adds one run when it
+ * opens; the rest follow the day's pace. A failed window refresh keeps its place for the backoff retry.
+ */
+function pace(run: HomeRun, at: Date, planned: boolean): { reason: 'paced'; retryAt: number } | undefined {
+  const used = run.dayKey === dayKey(at) ? run.runsToday : 0;
+  const tried = run.attemptedAt !== null && homeWindow(new Date(run.attemptedAt)) === homeWindow(at) &&
+    run.outcome !== 'failed' && run.outcome !== 'reclaimed';
+  const morning = homeWindowStarts[0];
+  const opens = homeWindowStarts.map(start => resolveCopenhagenLocalInstant(dayKey(at), start).getTime());
+  const opened = opens.filter(open => open <= at.getTime()).length;
+  if (used < (planned && !tried ? automaticRuns : opened + releasedBy(spreadRuns, at, morning))) return undefined;
+  const nextWindow = opens.find(open => open > at.getTime()) ??
+    resolveCopenhagenLocalInstant(dayKey(nextCopenhagenDayStart(at)), morning).getTime();
+  return { reason: 'paced', retryAt: Math.min(nextWindow, nextReleaseAt(spreadRuns, used - opened, at, morning).getTime()) };
+}
+
 /** The one admission rule, used to claim a run and to describe one read-only. */
 export function admit(
-  input: { run: HomeRun; settings: HomeSettings; ledger: HomeLedger; at: Date; manual: boolean; basis?: string; worstCaseDkk: number },
+  input: {
+    run: HomeRun; settings: HomeSettings; ledger: HomeLedger; at: Date; manual: boolean; basis?: string; worstCaseDkk: number;
+    /** Set when claiming an automatic run; a status read leaves it out, so waiting for the pace never shows as a problem. */
+    pacing?: { planned: boolean };
+  },
 ): { reason: HomeRefusal; retryAt?: number } | undefined {
   const { run, settings, ledger, manual } = input;
   const worstCaseDkk = settlementCeiling(input.worstCaseDkk);
@@ -118,6 +147,8 @@ export function admit(
     }
   }
   if (run.dayKey === dayKey(input.at) && run.runsToday >= homeRunsPerDay) return { reason: 'daily_cap' };
+  const waiting = !manual && input.pacing ? pace(run, input.at, input.pacing.planned) : undefined;
+  if (waiting) return waiting;
   // PI holds have six decimal places, even though Home's own charges have four.
   if (!canRunWithinBudget(ledger.budgetLimitDkk, ledger.sharedSpentDkk + ledger.otherReservedDkk + run.reservedDkk, worstCaseDkk)) {
     return { reason: 'budget' };
@@ -168,6 +199,7 @@ export function createHomeGenerationStore(backend: HomeBackend): HomeGenerationS
       const manual = input.trigger === 'manual';
       const refusal = admit({
         run, settings, ledger, at: input.now, manual, basis: input.basis, worstCaseDkk: input.worstCaseDkk,
+        pacing: { planned: input.planned === true },
       });
       if (refusal) return { ok: false, reason: refusal.reason, ...(refusal.retryAt === undefined ? {} : { retryAt: refusal.retryAt }) };
       const today = dayKey(input.now);
@@ -378,7 +410,8 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
     }
     const worstCaseDkk = settlementCeiling(quote.worstCaseDkk);
     const runId = newRunId();
-    const claim = await store.claim({ runId, trigger: plan.trigger, basis: plan.basis, now: at, worstCaseDkk }, signal);
+    const claim = await store.claim(
+      { runId, trigger: plan.trigger, planned: plan.planned, basis: plan.basis, now: at, worstCaseDkk }, signal);
     if (!claim.ok) {
       if (claim.reason !== 'running') {
         hold = { basis: plan.basis, until: claim.retryAt ?? at.getTime() + 10 * 60_000 };

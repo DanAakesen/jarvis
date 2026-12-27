@@ -7,6 +7,7 @@ import {
 } from './types.js';
 import { dayBudget } from '../budget.js';
 import { monthKey } from '../time.js';
+import { releasedBy } from '../pacing.js';
 import { digestWindowAliases } from './digest.js';
 import { mergeNewsEvidence } from './news-evidence.js';
 import { withSafeContent } from './content.js';
@@ -265,6 +266,11 @@ export interface EventBatchReserveInput {
   readonly xWatchPromptLimit?: number;
   readonly xWatchTurnReserve?: number;
   /**
+   * Ordinary work that can wait: admitted only while today's wakes are below what the day's pace has opened (`releasedBy`),
+   * counted from `morning`, the owner's morning briefing time. Refused with `paced`.
+   */
+  readonly paced?: { readonly morning: string };
+  /**
    * Server-verified urgent development allowed to bypass the 10-minute wake spacing rule at most once per unique
    * development key. Never relaxes paused, policy revision, digest, daily turn, daily budget, X watch, or monthly spend caps.
    */
@@ -292,7 +298,7 @@ export interface EventBatchReserveInput {
 export interface EventBatchReserveResult {
   readonly allowed: boolean;
   readonly reason?: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'daily_budget' | 'policy_changed' | 'budget_exhausted'
-    | 'digest_reserved';
+    | 'digest_reserved' | 'paced';
   readonly urgentSpacingBypassed?: UrgentSpacingBypassReason;
   readonly status: {
     readonly used: number;
@@ -834,6 +840,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
           return denied('digest_reserved');
         }
         if (used >= input.fallbackAllowed) return denied('daily_cap');
+        if (input.paced && used >= releasedBy(input.fallbackAllowed, at, input.paced.morning)) return denied('paced');
         const isSpaced = last !== null && at.getTime() - last.at.getTime() < input.minimumGapMs;
         const applyUrgentBypass = isSpaced &&
           input.urgentSpacingBypass !== undefined &&

@@ -104,7 +104,7 @@ export interface ScorerAnswer {
   /** Why no scores came back. A scorer that cannot answer reports this instead of throwing. */
   readonly failure?: 'unavailable' | 'invalid' | undefined;
   /** Fixed direct-route diagnostics only. Never include a provider message or model output. */
-  readonly failureDetail?: 'unpriced' | 'token_unavailable' | 'transport' | 'aborted' | 'timeout' | `http_${number}` |
+  readonly failureDetail?: 'unpriced' | 'token_unavailable' | 'transport' | 'aborted' | 'timeout' | `http_${number}` | `http_400.${string}` |
     'malformed_response' | 'served_model_mismatch' | 'incomplete_response' | 'refused' | 'invalid_scores';
 }
 
