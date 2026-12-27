@@ -152,7 +152,7 @@ private struct ChatVerifiedCalendarEvent: Identifiable {
     let calendarName: String?
     let isReadOnly: Bool
 
-    var id: String { "\(link.calendarId)::\(link.eventId)" }
+    var id: String { link.id }
 }
 
 private enum ChatNativeCalendarState {
@@ -172,7 +172,7 @@ struct JarvisChatCalendarResultSheet: View {
     @State private var calendarModel: JarvisCalendarModel
     @State private var state: ChatNativeCalendarState = .loading
     @State private var reloadToken = 0
-    @State private var openedDirectEditor = false
+    @State private var openedEditor = false
 
     private let source: JarvisBackendCalendarSource
 
@@ -206,7 +206,8 @@ struct JarvisChatCalendarResultSheet: View {
                 }
             } else {
                 headerBar
-                contentBody
+                // The picker predates the edit. Never offer its old rows while waiting for Delete or Undo.
+                if !openedEditor { contentBody }
             }
             if let message = calendarModel.toast {
                 JarvisToast(
@@ -236,7 +237,7 @@ struct JarvisChatCalendarResultSheet: View {
                      : "You have unsaved changes to this event.")
             }
         }
-        .onChange(of: shouldAutoDismissDirectEditor) { _, shouldDismiss in
+        .onChange(of: shouldReturnToChat) { _, shouldDismiss in
             if shouldDismiss {
                 onClose()
             }
@@ -247,8 +248,8 @@ struct JarvisChatCalendarResultSheet: View {
         .accessibilityIdentifier("chat.native.calendar")
     }
 
-    private var shouldAutoDismissDirectEditor: Bool {
-        openedDirectEditor
+    private var shouldReturnToChat: Bool {
+        openedEditor
             && calendarModel.editor == nil
             && calendarModel.toast == nil
             && !calendarModel.isUndoingDelete
@@ -304,8 +305,8 @@ struct JarvisChatCalendarResultSheet: View {
                         if missingCount > 0 {
                             JarvisStatusBanner(
                                 systemImage: "info.circle",
-                                title: missingCount == 1 ? "1 confirmed event is no longer available." : "\(missingCount) confirmed events are no longer available.",
-                                message: "Only events matched by exact calendar and event ID are shown."
+                                title: missingCount == 1 ? "1 event couldn’t be verified." : "\(missingCount) events couldn’t be verified.",
+                                message: "Only verified events are shown."
                             )
                         }
                         JarvisPanel(title: "Confirmed events") {
@@ -314,15 +315,7 @@ struct JarvisChatCalendarResultSheet: View {
                                     if index > 0 { JarvisDivider() }
                                     JarvisRowButton(
                                         identifier: "chat.native.calendar.event.\(item.link.eventId)",
-                                        action: {
-                                            Task {
-                                                await calendarModel.openVerifiedEditor(
-                                                    item.entry,
-                                                    calendarId: item.link.calendarId,
-                                                    forceReadOnly: item.isReadOnly
-                                                )
-                                            }
-                                        }
+                                        action: { Task { await openEvent(item) } }
                                     ) {
                                         HStack(alignment: .center, spacing: theme.spacing.small) {
                                             VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
@@ -370,8 +363,8 @@ struct JarvisChatCalendarResultSheet: View {
 
     @MainActor
     private func loadFreshEvents() async {
+        guard !openedEditor else { return }
         state = .loading
-        openedDirectEditor = false
         await calendarModel.loadCalendars()
         guard !Task.isCancelled else { return }
 
@@ -417,15 +410,19 @@ struct JarvisChatCalendarResultSheet: View {
         state = .loaded(verified: verified, missingCount: missingCount)
 
         if link.events.count == 1, let only = verified.first {
-            await calendarModel.openVerifiedEditor(
-                only.entry,
-                calendarId: only.link.calendarId,
-                forceReadOnly: only.isReadOnly
-            )
-            if calendarModel.editor != nil {
-                openedDirectEditor = true
-            }
+            await openEvent(only)
         }
+    }
+
+    @MainActor
+    private func openEvent(_ item: ChatVerifiedCalendarEvent) async {
+        guard !Task.isCancelled, !openedEditor, calendarModel.editor == nil else { return }
+        await calendarModel.openVerifiedEditor(
+            item.entry,
+            calendarId: item.link.calendarId,
+            forceReadOnly: item.isReadOnly
+        )
+        openedEditor = calendarModel.editor != nil
     }
 
     private func eventScheduleSummary(_ entry: JarvisTodayCalendarEntry) -> String {
