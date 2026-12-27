@@ -43,6 +43,20 @@ export function eventList(binding,block){
     ||view.data.items.some(item=>item.action||item.details?.length))return;
   return {items:view.data.items,complete:block.source?.status!=="partial"&&view.source?.status==="complete"};
 }
+/** The first day or time of a saved calendar line, as words; nothing when the line is not in the server's shape. */
+function savedStart(description){
+  const start=description?.split(" · ")[0].split(" – ")[0].replace(/ \(all day\)$/,"")??"";
+  if(date(start))return new Date(start).toLocaleDateString("en-GB",{day:"numeric",month:"long",year:"numeric",timeZone:"UTC"});
+  if(/^\d\d \p{L}+ \d{4}(?: at|,) \d\d:\d\d$/u.test(start))return start.replace(/^0/,"");
+}
+/** Button names per calendar list: a title that repeats in the reply also says when its event starts. */
+export function eventNames(lists){
+  const titles=lists.flatMap(list=>list?.items.map(item=>item.title)??[]);
+  return lists.map(list=>list?.items.map(item=>{
+    const start=titles.indexOf(item.title)!==titles.lastIndexOf(item.title)&&savedStart(item.description);
+    return start?{...item,title:item.title+" · "+start}:item;
+  }));
+}
 const calendarWrites=new Set(["calendar_create_event","calendar_create_events","calendar_update_event","calendar_move_event","calendar_add_travel_buffer","calendar_confirm_change"]);
 /** The words of a finished answer that saw a calendar write succeed: never a cut-off reply, and never a read or uncertain write. */
 export function writeAnswer(message,calls){

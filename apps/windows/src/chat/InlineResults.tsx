@@ -1,4 +1,4 @@
-import { eventList, nativeBinding } from "./native-results.mjs";
+import { eventList, eventNames, nativeBinding } from "./native-results.mjs";
 import { sameTitle } from "./conversation-rows.mjs";
 import { NativeResult, ResultNavigation } from "./NativeResult";
 import { CalendarResult, CalendarSchedule } from "./CalendarResult";
@@ -70,10 +70,10 @@ function Source({block,reasonShown}:{block:ChatBlock;reasonShown?:boolean}){
  * A confirmed calendar write, as on iPhone. Under the answer that says it, only the exact actions remain; anywhere else the
  * saved list is the only account, so its lines stay as ordinary text above the same actions.
  */
-function EventReceipt({block,items,binding,said,named}:{block:ChatBlock;items:GeneratedViewListItem[];binding:ComponentProps<typeof NativeResult>["binding"];said:boolean;named:boolean}){
+function EventReceipt({block,items,binding,said,names}:{block:ChatBlock;items:GeneratedViewListItem[];binding:ComponentProps<typeof NativeResult>["binding"];said:boolean;names:ComponentProps<typeof NativeResult>["names"]}){
   return <div className="event-receipt" role="group" aria-label={block.title}>
     {!said&&<><p>{block.title}</p>{items.map((item,i)=><p key={i}>{item.title}{item.description&&<><br/>{item.description}</>}</p>)}</>}
-    <NativeResult binding={binding} names={named?items:undefined}/>
+    <NativeResult binding={binding} names={names}/>
     {!said&&<Source block={block}/>}
   </div>;
 }
@@ -91,6 +91,7 @@ export default function InlineResults({blocks,nativeResults,answer,visible,deliv
   // Without the Open actions (the compact widget) the saved list is the only access, so it is drawn as it is.
   const lists=validated.map((block,i)=>typeof block==="string"||!nav||!window.jarvisWindow?undefined:eventList(bindings[i],block));
   const named=lists.reduce((count,list)=>count+(list?.items.length??0),0)>1;
+  const names=eventNames(lists);
   return <div className="inline-results">{validated.map((block,i)=>{
     if(typeof block==="string")return <p key={i}>{block}</p>;
     const binding=bindings[i],list=lists[i];
@@ -110,7 +111,7 @@ export default function InlineResults({blocks,nativeResults,answer,visible,deliv
       ?<CalendarSchedule title={block.title} memory={"block:"+block.id} reason={block.source.reason}
         data={{...(binding.viewId!==undefined?{viewId:binding.viewId}:{}),timeZone:binding.timeZone,range:binding.range,complete:binding.complete,events:binding.events}}
         fallback={<Result block={block} actions={actions}/>} footer={<Source block={block} reasonShown={!binding.complete}/>}/>
-      :list?.complete?<EventReceipt block={block} items={list.items} binding={binding} named={named}
+      :list?.complete?<EventReceipt block={block} items={list.items} binding={binding} names={named?names[i]:undefined}
         said={answer!==undefined&&!sameTitle(answer,block.title)}/>
       :list?<><Result block={block} actions={actions}/><NativeResult binding={binding}/></>
       :binding?.kind==="calendar"
