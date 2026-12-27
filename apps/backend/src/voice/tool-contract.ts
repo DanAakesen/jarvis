@@ -155,8 +155,18 @@ export interface VoiceToolOutputSettlement {
   readonly retainedResult?: RetainedResult;
   /** Server-side evidence that the answer was built from a partially completed booking, independent of provider speech. */
   readonly itemizedBooking?: true;
+  /** Present when the PC confirmed every step behind this answer. Never part of the output sent to the model. */
+  readonly verifiedAction?: VerifiedPcAction;
   /** Set only on a control call that did nothing and is owed to PI; `handOffToPi` consumes it, so no adapter sends it. */
   readonly handOff?: typeof VOICE_TOOL_ASK_JARVIS;
+}
+
+/** What the PC proved it did for one request, from its own receipts. */
+export interface VerifiedPcAction {
+  /** Apps proven open. */
+  readonly apps: readonly string[];
+  /** Present only when typing this exact text was the one input of the request, with the application it went into. */
+  readonly typed?: { readonly text: string; readonly app: string };
 }
 
 export type VoiceToolSettlement = VoiceToolOutputSettlement | { readonly kind: 'abandoned' };
