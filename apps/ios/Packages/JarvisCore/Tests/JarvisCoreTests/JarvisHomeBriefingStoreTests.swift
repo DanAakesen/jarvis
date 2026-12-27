@@ -169,6 +169,32 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertFalse(held.canFollowUp(held.items[0]))
     }
 
+    func testARefusalInChatReadsAgainOnlyWhileThatMessageIsHeldAndKeepsTheChosenOne() async {
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a"), item("b")]))),
+            .success(.briefing(briefing([item("a", revision: "r2"), item("b")], generated: -10))),
+            .success(.briefing(briefing([item("a", revision: "r2"), item("b")], generated: -5))),
+        ])
+        let store = makeStore(reader)
+        await store.reload()
+        store.select(id: "b")
+        let refused = JarvisHomeBriefingRef(id: "a", revision: "r1")
+
+        await store.reloadAfterRefusal(of: refused)
+        var reads = await reader.readCount
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(store.items.map(\.revision), ["r2", "r1"])
+        XCTAssertEqual(store.selected?.id, "b", "a newer choice is kept")
+
+        await store.reloadAfterRefusal(of: refused)
+        reads = await reader.readCount
+        XCTAssertEqual(reads, 2, "the copy has moved on, so a repeated refusal reads nothing")
+
+        await store.reloadAfterRefusal(of: nil)
+        reads = await reader.readCount
+        XCTAssertEqual(reads, 3, "a followed reply names no message")
+    }
+
     func testAMessageLostByACallRefreshesHomeOnce() {
         final class Count { var value = 0 }
         let refreshes = Count()

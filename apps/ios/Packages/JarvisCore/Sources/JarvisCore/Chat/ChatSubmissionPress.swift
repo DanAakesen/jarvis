@@ -186,6 +186,12 @@ public struct ChatHeldPress: Equatable, Sendable {
         ChatHeldPress(id: .mint(), attempts: [], homeFollowUp: homeFollowUp)
     }
 
+    /// The press to keep once the server refused its Home message: without the message it is another request, so it
+    /// gets a new id and no earlier post can prove it stored.
+    public func releasingHomeFollowUp() -> ChatHeldPress {
+        homeFollowUp == nil ? self : .begin()
+    }
+
     /// The press after one more post carrying its id.
     public func posted(_ attempt: Attempt) -> ChatHeldPress {
         attempts.contains(attempt)

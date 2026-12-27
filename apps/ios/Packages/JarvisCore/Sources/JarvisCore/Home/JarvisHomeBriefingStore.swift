@@ -350,6 +350,13 @@ public final class JarvisHomeBriefingStore {
         await reload()
     }
 
+    /// Chat was refused `ref`, or a reply it follows named no message. A copy that no longer holds that exact message
+    /// has already moved on and is not read again.
+    public func reloadAfterRefusal(of ref: JarvisHomeBriefingRef?) async {
+        if let ref, !items.contains(where: { $0.ref == ref }) { return }
+        await reloadAfterRefusal()
+    }
+
     /// The host refused a follow-up as stale or unavailable, so this copy is behind however young it is. Reads again
     /// unless the server named a wait; a read already in flight is dropped. No message is offered for another
     /// follow-up until a usable answer arrives.

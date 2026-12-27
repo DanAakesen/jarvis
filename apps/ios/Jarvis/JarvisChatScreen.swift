@@ -156,6 +156,7 @@ struct JarvisChatScreen: View {
         turnRecovery: JarvisChatTurnRecoveryStore? = nil,
         sessionEpoch: Int = 0,
         handoff: Binding<JarvisChatHandoff?> = .constant(nil),
+        onHomeFollowUpRefused: @escaping @MainActor (JarvisHomeBriefingRef?) -> Void = { _ in },
         onNavigate: @escaping (JarvisDestination) -> Void
     ) {
         let chatModel = JarvisChatModel(
@@ -164,7 +165,8 @@ struct JarvisChatScreen: View {
             startupError: startupError,
             replyTarget: replyTarget,
             turnRecovery: turnRecovery,
-            sessionEpoch: sessionEpoch
+            sessionEpoch: sessionEpoch,
+            onHomeFollowUpRefused: onHomeFollowUpRefused
         )
         _model = StateObject(wrappedValue: chatModel)
         dictationClient = client

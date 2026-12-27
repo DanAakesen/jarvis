@@ -420,6 +420,8 @@ final class JarvisChatModel: ObservableObject {
     private var locallyResolvedConfirmationIDs = Set<String>()
     private let turnRecovery: JarvisChatTurnRecoveryStore?
     private let sessionEpoch: Int
+    /// Home reads again when Chat is refused one of its messages.
+    private let onHomeFollowUpRefused: @MainActor (JarvisHomeBriefingRef?) -> Void
     private let initialDraftRevision: UUID
     @Published private(set) var isSessionInvalidated = false
     private var recoveryObserverToken: ChatTurnRecoveryObserverToken?
@@ -475,8 +477,10 @@ final class JarvisChatModel: ObservableObject {
         startupError: String? = nil,
         replyTarget: JarvisReplyNotificationTarget? = nil,
         turnRecovery: JarvisChatTurnRecoveryStore? = nil,
-        sessionEpoch: Int = 0
+        sessionEpoch: Int = 0,
+        onHomeFollowUpRefused: @escaping @MainActor (JarvisHomeBriefingRef?) -> Void = { _ in }
     ) {
+        self.onHomeFollowUpRefused = onHomeFollowUpRefused
         self.client = client.map { JarvisChatClient(client: $0) }
         nowClient = client.map { JarvisNowFeedClient(client: $0) }
         updatesClient = client.map { JarvisWorkspaceClient(client: $0) }
@@ -495,8 +499,9 @@ final class JarvisChatModel: ObservableObject {
         recoveryObserverToken = turnRecovery?.observeStateChanges { [weak self] in
             self?.handleTurnRecoveryStateChange()
         }
+        // Before adopting a kept request, so restored words never pick up a message chosen for something else.
+        homeFollowUp = turnRecovery?.homeFollowUp(epoch: sessionEpoch)
         adoptSharedTurnRecovery()
-        homeFollowUp = turnRecovery?.homeFollowUp(epoch: sessionEpoch) ?? homeFollowUp
         syncSharedSubmissionState()
         refreshKeptRequests()
         if fixtureMode && JarvisChatPhotoFixture.isEnabled {
@@ -1356,6 +1361,18 @@ final class JarvisChatModel: ObservableObject {
             actionError = nil
             turnRecovery?.clearUndispatchedRetry(epoch: sessionEpoch)
         }
+    }
+
+    /// A refused message is let go wherever it is still held, and a different one is left alone. A rebuilt Chat may
+    /// own the follow-up by now, so the shared copy decides.
+    private func releaseRefusedHomeFollowUp(_ ref: JarvisHomeBriefingRef, refusal: ChatHomeFollowUpRefusal) {
+        let held = turnRecovery == nil ? homeFollowUp : turnRecovery?.homeFollowUp(epoch: sessionEpoch)
+        if held?.ref == ref {
+            homeFollowUp = nil
+            turnRecovery?.setHomeFollowUp(nil, epoch: sessionEpoch)
+        }
+        // An older server refuses every message, so reading Home again cannot change the answer.
+        if refusal != .unsupported { onHomeFollowUpRefused(ref) }
     }
 
     /// A Home message never steers a running reply: Send keeps the words, and they go as their own turn once it ends.
@@ -3554,6 +3571,13 @@ final class JarvisChatModel: ObservableObject {
         endSendHandoffBackgroundTask()
         acknowledgment = nil
         progressUpdates = []
+        var retry = retry
+        let homeRefusal = (error as? JarvisChatClientError)?.homeFollowUpRefusal
+        if let homeRefusal, let ref = retry.press?.homeFollowUp?.ref {
+            // Before anything keeps, restores or publishes the request: none of them may carry the refused message.
+            releaseRefusedHomeFollowUp(ref, refusal: homeRefusal)
+            retry.press = retry.press?.releasingHomeFollowUp()
+        }
         switch action {
         case .ignore:
             finishActivePreAckSubmission(id: submissionRegistrationID)
@@ -3572,11 +3596,13 @@ final class JarvisChatModel: ObservableObject {
             finishActivePreAckSubmission(id: submissionRegistrationID)
             dismissTurnNotice()
             actionError = message(for: error)
-            // The server answered nothing about the Home message: the words go back into a free box, unsent.
-            if (error as? JarvisChatClientError)?.homeFollowUpRefusal != nil,
+            // The message is stored and unanswered, so nothing is sent again by itself. Its words go back into a free
+            // box as a new draft, where a waiting Home message must not join them.
+            if homeRefusal != nil,
                ChatSteeringContinuationPolicy.composerIsFree(
                    composerText: composerDraft.value.text, hasPendingAttachments: !pendingAttachments.isEmpty
                ) {
+                holdBackHomeFollowUp()
                 composerDraft.value.replace(with: retry.text)
             }
         case .deferRecoveryUntilActive(let pendingSessionID):
@@ -3640,6 +3666,10 @@ final class JarvisChatModel: ObservableObject {
                 return
             }
             let failureMessage = message(for: error)
+            // Where only Retry still holds the question, the notice has to say it goes without the Home message.
+            let retryMessage = homeRefusal.map {
+                chatCopy($0 == .stale ? .homeFollowUpStaleRetry : .homeFollowUpUnavailableRetry)
+            } ?? failureMessage
             let undispatched = PendingDispatchedSubmission(
                 sessionID: retry.sessionID ?? sessionID,
                 text: retry.text,
@@ -3647,7 +3677,7 @@ final class JarvisChatModel: ObservableObject {
                 visualFrame: retry.visualFrame,
                 draftRevision: draftRevision,
                 priorServerMessageIDs: [],
-                failureMessage: failureMessage,
+                failureMessage: retryMessage,
                 press: retry.press
             )
             // The submission stays registered while this awaits the network, so the composer cannot send and a
@@ -3708,12 +3738,14 @@ final class JarvisChatModel: ObservableObject {
             dismissTurnNotice()
             actionError = failureMessage
             failedTurn = failed
-            // A refused Home message is let go and the draft kept: the next Send goes without it, as the notice says.
-            if case .homeFollowUpRefused(_)? = error as? JarvisChatClientError, failed.restoredDraftRevision != nil {
-                composerPressClaim = nil
-                homeFollowUp = nil
-                failedTurn = nil
-                turnRecovery?.clearUndispatchedRetry(epoch: sessionEpoch)
+            // Words back in the box go with the next Send, as the notice says. Otherwise only Retry holds them.
+            if homeRefusal != nil {
+                if failed.restoredDraftRevision != nil {
+                    failedTurn = nil
+                    turnRecovery?.clearUndispatchedRetry(epoch: sessionEpoch)
+                } else {
+                    actionError = retryMessage
+                }
             }
         case .draftAlreadySent(let refusal):
             if activePreAckSubmissionID == submissionRegistrationID {
@@ -4203,6 +4235,8 @@ final class JarvisChatModel: ObservableObject {
             turnRecovery?.clearRememberedTurn(epoch: sessionEpoch)
             dismissTurnNotice()
             actionError = message(for: error)
+            // A followed reply does not say which message it was about, so Home just reads again.
+            if (error as? JarvisChatClientError)?.homeFollowUpRefusal != nil { onHomeFollowUpRefused(nil) }
         case .verifyHistory(let turn, let shouldDiscoverActive):
             streamingText = ""
             turnRecovery?.clearRememberedTurn(matching: turn, epoch: sessionEpoch)

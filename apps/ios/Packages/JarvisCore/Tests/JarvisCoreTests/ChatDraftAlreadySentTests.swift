@@ -1181,8 +1181,15 @@ final class ChatSubmissionPressTests: XCTestCase {
         XCTAssertNil(try sentBody(requests[0])["homeBriefingRef"])
 
         let press = ChatHeldPress.begin(homeFollowUp: ChatHomeFollowUp(ref: ref, headline: "Leave at 14:10"))
-        XCTAssertEqual(press.posted(.init(kind: .turn, sessionID: "12")).homeFollowUp?.ref, ref,
-                       "a retry of a posted press still continues the same message")
+        let posted = press.posted(.init(kind: .turn, sessionID: "12"))
+        XCTAssertEqual(posted.homeFollowUp?.ref, ref, "a retry of a posted press still continues the same message")
+
+        let released = posted.releasingHomeFollowUp()
+        XCTAssertNil(released.homeFollowUp, "a retry after a refusal never repeats the refused message")
+        XCTAssertNotEqual(released.id, press.id, "without the message it is another request")
+        XCTAssertTrue(released.attempts.isEmpty)
+        let ordinary = ChatHeldPress.begin().posted(.init(kind: .turn, sessionID: "12"))
+        XCTAssertEqual(ordinary.releasingHomeFollowUp(), ordinary)
     }
 
     func testAnArmedHomeSendGoesOnlyWithExactlyTheQuestionItWasPressedFor() {

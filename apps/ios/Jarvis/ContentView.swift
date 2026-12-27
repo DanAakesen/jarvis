@@ -38,6 +38,11 @@ struct ContentView: View {
     @StateObject private var keyboard = JarvisKeyboardObserver()
     private var workspaceRuntime: WorkspaceRuntime { sessionDependencies.workspaceRuntime }
     private var todayModel: JarvisTodayModel { sessionDependencies.todayModel }
+
+    /// Chat was refused a Home message, so Home reads the briefing again instead of offering it until it ages out.
+    private var rereadHomeBriefing: @MainActor (JarvisHomeBriefingRef?) -> Void {
+        { [briefing = todayModel.briefing] ref in Task { await briefing.reloadAfterRefusal(of: ref) } }
+    }
     private var chatClient: JarvisClient? { sessionDependencies.chatClient }
     private var startupError: String? { sessionDependencies.startupError }
     private let onColdStartData: (@MainActor () -> Void)?
@@ -353,6 +358,7 @@ struct ContentView: View {
                                 turnRecovery: chatTurnRecovery,
                                 sessionEpoch: sessionEpoch,
                                 handoff: $chatHandoff,
+                                onHomeFollowUpRefused: rereadHomeBriefing,
                                 onNavigate: { navigate(to: $0) }
                             )
                             .id(sessionEpoch)
@@ -640,6 +646,7 @@ struct ContentView: View {
                 turnRecovery: chatTurnRecovery,
                 sessionEpoch: sessionEpoch,
                 handoff: $chatHandoff,
+                onHomeFollowUpRefused: rereadHomeBriefing,
                 onNavigate: { navigate(to: $0) }
             )
         } else if destination == .notes {

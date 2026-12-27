@@ -106,7 +106,9 @@
 "chat.homeFollowUp.queued" = "Sends with the Home message when this reply ends. If you leave Chat, it sends when you return.";
 "chat.homeFollowUp.queuedFiles" = "Sends with the Home message when this reply ends. Leaving Chat removes the files and cancels this send.";
 "chat.homeFollowUp.stale" = "That Home message has changed. Your draft is kept; send it again without the Home message.";
+"chat.homeFollowUp.staleRetry" = "That Home message has changed. Retry sends your question without it.";
 "chat.homeFollowUp.unavailable" = "Jarvis cannot use that Home message right now. Your draft is kept; send it again without the Home message.";
+"chat.homeFollowUp.unavailableRetry" = "Jarvis cannot use that Home message. Retry sends your question without it.";
 "chat.homeFollowUp.unsupported" = "This Jarvis server cannot continue a Home message yet. Your draft is kept; send it again without the Home message.";
 "chat.homeFollowUp.staleReply" = "That Home message changed, so Jarvis did not answer about it.";
 "chat.homeFollowUp.unavailableReply" = "Jarvis could not read that Home message, so it did not answer about it.";
