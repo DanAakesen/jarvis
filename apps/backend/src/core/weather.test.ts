@@ -64,7 +64,7 @@ describe('weather values for a chat block', () => {
     expect(period.hourly.times).toHaveLength(24);
     expect(period.hourly.times[0]).toBe('2026-11-17T00:00');
     await expect(run(weather, { location: 'Copenhagen', startDate: '2026-12-20', days: 7, report: false }))
-      .rejects.toThrow(/no forecast for 2026-12-20 to 2026-12-26/u);
+      .rejects.toThrow(/no complete forecast for 2026-12-20 to 2026-12-26/u);
     await expect(run(weather, { location: 'Copenhagen', startDate: '2026-02-30', report: false })).rejects.toThrow(/place name/u);
   });
 
@@ -465,8 +465,17 @@ describe('weather report path', () => {
     const create = vi.fn<Parameters<typeof createWeatherModule>[0]['create']>(async () => { throw new Error('no artifact'); });
     const record = vi.fn(async () => { throw new ToolFailure('The workspace item could not be recorded.'); });
     const weather = createWeatherModule({ create }, fetcher, { record }, timing).tools[0]!;
-    return { logs, calls, tracker, create, record, run: (signal: AbortSignal) => weather.execute({ location: 'Copenhagen', days: 2 }, req, signal) };
+    const run = (signal: AbortSignal, input: object = { location: 'Copenhagen', days: 2 }) => weather.execute(input, req, signal);
+    return { logs, calls, tracker, create, record, run };
   }
+
+  it('states the asked period and its gaps in a dated report, with current conditions marked as now', async () => {
+    const { create, run } = reporting({});
+    await run(new AbortController().signal, { location: 'Copenhagen', startDate: '2026-11-17', days: 3 }).catch(() => undefined);
+    const html = create.mock.calls[0]![2];
+    expect(html).toContain('Forecast for 2026-11-17 to 2026-11-19. No complete forecast for 2026-11-18, 2026-11-19.');
+    expect(html).toContain('<p class="current">Now: ');
+  });
 
   it('fails with the provider cause and one report log when the forecast times out twice', async () => {
     const { logs, tracker, run } = reporting({ forecast: ['stall', 'stall'] });

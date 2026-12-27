@@ -47,8 +47,7 @@ const resultMetadataKeys = new Set([
 /** The largest body a tool route accepts is 2 MiB (HTML apps); the door adds only a turn reference and a name around the arguments. */
 const maxDoorBodyBytes = 2 * 1024 * 1024 + 16 * 1024;
 const notFound = 'Unknown tool, or not looked up yet. Call find_tools first, then call_tool. Nothing was done.';
-const unknownTurn = 'This turn is not active, so nothing was done: the turn value may be from an earlier message or mistyped. ' +
-  'This is not a connection, sign-in or permission problem. For the current request, call again with the jt- value on the first line of the latest message; do not redo an earlier message’s actions.';
+const unknownTurn = 'This turn is not active, so nothing was done. This is not a connection problem. Use the exact turn reference from the current message.';
 /** Where the reference is, said by the tools themselves on every request, not only by the Foundry-owned instructions. */
 export const turnWhere = 'Pass the jt- token from the latest message’s first line as turn.';
 
