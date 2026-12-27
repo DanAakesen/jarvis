@@ -10,6 +10,11 @@ public enum JarvisHomeBriefingSelection {
         return ((index + offset) % count + count) % count
     }
 
+    /// How long a message stays before the next: 18 to 25 seconds, longer for a longer text (Windows `dwellMs`).
+    public static func dwell(for item: JarvisHomeBriefingItem) -> TimeInterval {
+        min(25, max(18, 14 + 0.06 * Double(item.headline.utf16.count + item.body.utf16.count)))
+    }
+
     /// Keeps the same message when it is still there, else the same position, clamped to the list.
     public static func reselect(_ items: [JarvisHomeBriefingItem], id: String?, index: Int) -> String? {
         guard !items.isEmpty else { return nil }
@@ -126,6 +131,8 @@ public final class JarvisHomeBriefingStore {
     public static let freshWithoutItems: TimeInterval = 60
     public static let freshAfterFailure: TimeInterval = 30
     static let rememberedGone = 200
+    /// A press this soon after an automatic turn was meant for the message that was there before.
+    public static let settleWindow: TimeInterval = 1
 
     /// Live messages in the order the server sent them.
     public private(set) var items: [JarvisHomeBriefingItem] = []
@@ -135,6 +142,9 @@ public final class JarvisHomeBriefingStore {
     public private(set) var pending: Set<String> = []
     public private(set) var notice: Notice?
     public private(set) var selectedID: String?
+    /// What Dan last chose with pause or play; nil is the default, where messages turn unless motion is off.
+    public private(set) var turnChoice: Bool?
+    @ObservationIgnored private var lastTurn: (from: String, at: Date)?
     public private(set) var isConnected = false
     /// The server's own time of the briefing held, so an older answer never replaces a newer one.
     public private(set) var generatedAt: Date?
@@ -276,6 +286,8 @@ public final class JarvisHomeBriefingStore {
         pending = []
         notice = nil
         selectedID = nil
+        turnChoice = nil
+        lastTurn = nil
         generatedAt = nil
         readAt = nil
         checkedAt = nil
@@ -425,13 +437,44 @@ public final class JarvisHomeBriefingStore {
 
     public func select(id: String) {
         guard items.contains(where: { $0.id == id }) else { return }
+        lastTurn = nil
         selectedID = id
     }
 
     /// Steps to the previous (-1) or next (+1) message, wrapping.
     public func step(_ offset: Int) {
         guard items.count > 1 else { return }
+        lastTurn = nil
         selectedID = items[JarvisHomeBriefingSelection.step(from: selectedIndex, by: offset, count: items.count)].id
+    }
+
+    // MARK: Turning
+
+    public func wantsTurns(motionOff: Bool) -> Bool { turnChoice ?? !motionOff }
+
+    public func setTurns(_ turns: Bool) { turnChoice = turns }
+
+    /// Keeps the selected message for its reading time, then shows the next. The card cancels this while anything
+    /// holds the message; a change of selection or revision meanwhile keeps what is shown. It reads nothing.
+    public func turnAfterDwell() async {
+        guard items.count > 1, let shown = selected else { return }
+        let current = session
+        try? await sleep(JarvisHomeBriefingSelection.dwell(for: shown))
+        guard !Task.isCancelled, session == current, pending.isEmpty, items.count > 1,
+              selected?.ref == shown.ref else { return }
+        selectedID = items[JarvisHomeBriefingSelection.step(from: selectedIndex, by: 1, count: items.count)].id
+        lastTurn = (shown.id, now())
+    }
+
+    /// Called before a press acts on the selected message. Right after an automatic turn the previous message is
+    /// shown again first, so the press lands on what Dan was reading. True when it did that.
+    @discardableResult
+    public func settleRecentTurn() -> Bool {
+        defer { lastTurn = nil }
+        guard let turn = lastTurn, now().timeIntervalSince(turn.at) < Self.settleWindow,
+              items.contains(where: { $0.id == turn.from }) else { return false }
+        selectedID = turn.from
+        return true
     }
 
     public func clearNotice() { notice = nil }
@@ -452,6 +495,8 @@ public final class JarvisHomeBriefingStore {
         guard isConnected, session == current else { return }
         await reload()
         guard isConnected, session == current else { return }
+        // A turn during the read is not what he asked for, so no press goes back past the tapped message.
+        lastTurn = nil
         guard failure == nil, confirmations > before else {
             if let ref, items.contains(where: { $0.id == ref.id }) { selectedID = ref.id }
             return

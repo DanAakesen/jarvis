@@ -231,6 +231,135 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertNil(cold.widgetSection().value)
     }
 
+    // MARK: Turning
+
+    /// Starts one reading time of a short message and returns its wait, once the store sleeps on it.
+    private func startTurn(_ store: JarvisHomeBriefingStore, _ sleeper: ManualSleeper) async -> (Task<Void, Never>, Int) {
+        let reading = { sleeper.waits.filter { $0 == 18 }.count }
+        let before = reading()
+        let turn = Task { await store.turnAfterDwell() }
+        await settle { reading() > before }
+        return (turn, sleeper.waits.lastIndex(of: 18) ?? 0)
+    }
+
+    private func turnOnce(_ store: JarvisHomeBriefingStore, _ sleeper: ManualSleeper) async {
+        let (turn, wait) = await startTurn(store, sleeper)
+        sleeper.fire(wait)
+        await turn.value
+    }
+
+    func testTheMessageTurnsAfterItsReadingTimeWithoutReadingOrRepublishing() async {
+        let sleeper = ManualSleeper()
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a", expires: 3_000), item("b", expires: 3_000)]))),
+        ])
+        let store = makeStore(reader, sleeper: sleeper)
+        await store.reload()
+        var publishes = 0
+        store.onChange = { publishes += 1 }
+        for expected in ["b", "a"] {
+            await turnOnce(store, sleeper)
+            XCTAssertEqual(store.selected?.id, expected)
+        }
+        XCTAssertEqual(publishes, 0, "a turn never rewrites the Lock Screen or Watch copy")
+        let reads = await reader.readCount
+        XCTAssertEqual(reads, 1)
+
+        let single = makeStore(
+            FakeBriefingReader(reads: [.success(.briefing(briefing([item("a", expires: 3_000)])))]), sleeper: sleeper)
+        await single.reload()
+        await single.turnAfterDwell()
+        XCTAssertFalse(sleeper.waits.dropFirst(3).contains(18), "one message has no reading timer")
+    }
+
+    func testReadingTimeGrowsWithTheTextBetweenEighteenAndTwentyFiveSeconds() {
+        func dwell(_ length: Int) -> TimeInterval {
+            JarvisHomeBriefingSelection.dwell(for: JarvisHomeBriefingItem(
+                id: "a", revision: "r", headline: String(repeating: "x", count: length), body: "", highlights: [],
+                expiresAt: start
+            ))
+        }
+        XCTAssertEqual(dwell(10), 18)
+        XCTAssertEqual(dwell(100), 20, accuracy: 0.001)
+        XCTAssertEqual(dwell(400), 25)
+    }
+
+    func testAHeldOrOvertakenTurnKeepsWhatIsShownAndStaleMessagesStillTurn() async {
+        let sleeper = ManualSleeper()
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a", expires: 3_000), item("b", expires: 3_000)]))),
+            .success(.briefing(briefing([item("c", expires: 3_000), item("a", revision: "r2", expires: 3_000)], generated: -30))),
+            .failure(JarvisClientError.networkFailure),
+        ])
+        let store = makeStore(reader, sleeper: sleeper)
+        await store.reload()
+
+        let (held, _) = await startTurn(store, sleeper)
+        held.cancel()
+        await held.value
+        XCTAssertEqual(store.selected?.id, "a", "a hold keeps the message")
+
+        let (overtaken, wait) = await startTurn(store, sleeper)
+        await store.reload()
+        XCTAssertEqual(store.selected?.ref, JarvisHomeBriefingRef(id: "a", revision: "r2"), "the read message survives")
+        sleeper.fire(wait)
+        await overtaken.value
+        XCTAssertEqual(store.selected?.id, "a", "the old reading time never turns the new revision")
+
+        await store.reload()
+        XCTAssertTrue(store.isShowingOldItems)
+        await turnOnce(store, sleeper)
+        XCTAssertEqual(store.selected?.id, "c", "a failed refresh does not stop the messages still true")
+    }
+
+    func testAPressRightAfterATurnActsOnTheMessageBeingRead() async {
+        let sleeper = ManualSleeper()
+        let after = briefing(
+            [item("a", revision: "r2", expires: 3_000, feedback: .up), item("b", expires: 3_000)], generated: -5)
+        let reader = FakeBriefingReader(
+            reads: [.success(.briefing(briefing([item("a", expires: 3_000), item("b", expires: 3_000)])))],
+            writes: [.success(.briefing(after))], holdsWrites: true
+        )
+        let store = makeStore(reader, sleeper: sleeper)
+        await store.reload()
+        await turnOnce(store, sleeper)
+        clock.advance(0.4)
+        XCTAssertTrue(store.settleRecentTurn())
+        XCTAssertEqual(store.selected?.ref, JarvisHomeBriefingRef(id: "a", revision: "r1"))
+
+        let (saving, wait) = await startTurn(store, sleeper)
+        let vote = Task { await store.act(.up, on: "a") }
+        await settle { !store.pending.isEmpty }
+        sleeper.fire(wait)
+        await saving.value
+        XCTAssertEqual(store.selected?.id, "a", "nothing turns while a vote is being saved")
+        await reader.openWrites()
+        await vote.value
+        let sent = await reader.sent
+        XCTAssertEqual(sent, [FakeBriefingReader.Sent(action: .up, id: "a", revision: "r1")])
+
+        await turnOnce(store, sleeper)
+        clock.advance(JarvisHomeBriefingStore.settleWindow + 1)
+        XCTAssertFalse(store.settleRecentTurn(), "read long enough, the press is for what is shown")
+        XCTAssertEqual(store.selected?.id, "b")
+        await turnOnce(store, sleeper)
+        store.step(1)
+        XCTAssertFalse(store.settleRecentTurn(), "his own step is what he reads")
+        XCTAssertEqual(store.selected?.id, "b")
+    }
+
+    func testWithMotionOffNothingTurnsUntilDanStartsItAndHisChoiceIsKept() {
+        let store = makeStore(FakeBriefingReader())
+        XCTAssertTrue(store.wantsTurns(motionOff: false))
+        XCTAssertFalse(store.wantsTurns(motionOff: true))
+        store.setTurns(true)
+        XCTAssertTrue(store.wantsTurns(motionOff: true))
+        store.setTurns(false)
+        XCTAssertFalse(store.wantsTurns(motionOff: false))
+        store.disconnect()
+        XCTAssertTrue(store.wantsTurns(motionOff: false), "another account starts fresh")
+    }
+
     // MARK: Expiry and selection
 
     func testExpiryDropsMessagesInOrderAndPublishes() async {

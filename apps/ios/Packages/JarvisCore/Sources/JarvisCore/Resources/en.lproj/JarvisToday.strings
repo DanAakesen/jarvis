@@ -162,6 +162,8 @@
 "today.briefing.position" = "%@ of %@";
 "today.briefing.previous" = "Previous message";
 "today.briefing.next" = "Next message";
+"today.briefing.pause" = "Pause messages";
+"today.briefing.play" = "Play messages";
 "today.briefing.helpful" = "Helpful";
 "today.briefing.notHelpful" = "Not helpful";
 "today.briefing.dismiss" = "Dismiss this message";
