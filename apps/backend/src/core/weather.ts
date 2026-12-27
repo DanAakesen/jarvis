@@ -25,6 +25,8 @@ const progressTimeoutMs = 1_000;
 const geocodingResponseLimit = 64 * 1024;
 const forecastResponseLimit = 128 * 1024;
 const maxForecastDays = 7;
+/** The calendar's longest range, so a dated daily forecast can ask for the whole period at once. */
+const maxPeriodDays = 62;
 /** Open-Meteo's longest forecast; a period asked for by date is cut out of it. */
 const providerHorizonDays = 16;
 const weatherCodeDescriptions: Readonly<Record<number, string>> = {
@@ -62,7 +64,7 @@ const inputSchema = {
   type: 'object',
   properties: {
     location: { type: 'string', minLength: 1, maxLength: 100, pattern: '\\S' },
-    days: { type: 'integer', minimum: 1, maximum: maxForecastDays },
+    days: { type: 'integer', minimum: 1, maximum: maxPeriodDays },
     startDate: { type: 'string', format: 'date', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
     hourly: { type: 'boolean' },
     report: { type: 'boolean' },
@@ -225,7 +227,19 @@ function validInput(value: unknown): value is WeatherInput {
       (typeof value.location === 'string' && value.location.trim().length > 0 && value.location.length <= 100 &&
         ![...value.location].some((character) => character.charCodeAt(0) < 0x20))) &&
     (value.days === undefined ||
-      (Number.isSafeInteger(value.days) && (value.days as number) >= 1 && (value.days as number) <= maxForecastDays));
+      (Number.isSafeInteger(value.days) && (value.days as number) >= 1 && (value.days as number) <=
+        (value.startDate !== undefined && value.hourly !== true ? maxPeriodDays : maxForecastDays)));
+}
+
+/** Consecutive dates are told as one span, so a long period's gaps stay within the chart's reason. */
+function dateSpans(dates: readonly string[], label: (date: string) => string = date => date): string {
+  const spans: [string, string][] = [];
+  for (const date of dates) {
+    const last = spans.at(-1);
+    if (last && Date.parse(date) - Date.parse(last[1]) === 86_400_000) last[1] = date;
+    else spans.push([date, date]);
+  }
+  return spans.map(([from, to]) => from === to ? label(from) : `${label(from)} – ${label(to)}`).join(', ');
 }
 
 function forecastUrl(place: WeatherPlace, days: number, hourly = false): URL {
@@ -255,11 +269,16 @@ const chartWords = {
  */
 function forecastChart(report: WeatherReport, issuedAt: string, language: 'en' | 'da'): ChatBlockInput | undefined {
   const words = chartWords[language];
-  const weekday = new Intl.DateTimeFormat(words.locale, { weekday: 'short', timeZone: 'UTC' });
-  const day = (date: string) => `${weekday.format(new Date(`${date}T00:00:00Z`))} ${Number(date.slice(8))}`;
-  const number = new Intl.NumberFormat(words.locale);
   const { forecast: daily, hourly } = report;
   const dates = [...daily.map(item => item.date), ...(report.unavailableDates ?? [])].sort();
+  const weekday = new Intl.DateTimeFormat(words.locale, { weekday: 'short', timeZone: 'UTC' });
+  const dayMonth = new Intl.DateTimeFormat(words.locale, { day: 'numeric', month: 'short', timeZone: 'UTC' });
+  // Past a week, weekday and day of month can repeat, so the month names the slot.
+  const day = (date: string) => {
+    const at = new Date(`${date}T00:00:00Z`);
+    return dates.length > maxForecastDays ? dayMonth.format(at) : `${weekday.format(at)} ${Number(date.slice(8))}`;
+  };
+  const number = new Intl.NumberFormat(words.locale);
   const times = hourly && (report.period
     ? dates.flatMap(date => Array.from({ length: 24 }, (_, hour) => `${date}T${String(hour).padStart(2, '0')}:00`))
     : hourly.times);
@@ -288,7 +307,7 @@ function forecastChart(report: WeatherReport, issuedAt: string, language: 'en' |
   if (panels.length === 0) return undefined;
   const missingHours = hourly !== undefined && [...temperature, ...rain].some(series => series.points.some(point => point.y === null));
   const gaps = [
-    ...(report.unavailableDates ? [`${words.notForecast} ${report.unavailableDates.map(day).join(', ')}.`] : []),
+    ...(report.unavailableDates ? [`${words.notForecast} ${dateSpans(report.unavailableDates, day)}.`] : []),
     ...(missingHours ? [words.missing] : []),
   ].join(' ');
   return {
@@ -437,7 +456,7 @@ function readForecast(value: unknown, place: WeatherPlace, days: number, hourly:
 }
 
 const gapNote = (report: WeatherReport) =>
-  (report.unavailableDates ? ` No complete forecast for ${report.unavailableDates.join(', ')}.` : '') +
+  (report.unavailableDates ? ` No complete forecast for ${dateSpans(report.unavailableDates)}.` : '') +
   (report.incompleteHourlyDates ? ` Hourly values are missing for some or all of ${report.incompleteHourlyDates.join(', ')}.` : '');
 
 function escapeHtml(value: string): string {
@@ -474,7 +493,7 @@ function reportHtml(report: WeatherReport): string {
 <h1 data-jarvis-standalone-title>Weather forecast</h1>
 <p>${escapeHtml(location)}</p>${report.period
   ? `\n<p>Forecast for ${report.period.startDate} to ${report.period.endDate}.${
-    report.unavailableDates ? ` No complete forecast for ${report.unavailableDates.join(', ')}.` : ''}</p>` : ''}
+    report.unavailableDates ? ` No complete forecast for ${dateSpans(report.unavailableDates)}.` : ''}</p>` : ''}
 <p class="current">${report.period ? 'Now: ' : ''}${escapeHtml(report.current.conditions)} · ${report.current.temperatureC}°C, feels like ${report.current.feelsLikeC}°C</p>
 <p>Humidity ${report.current.humidityPercent}% · Wind ${report.current.windSpeedKmh} km/h · Precipitation ${report.current.precipitationMm} mm</p>
 <div class="days"><table><caption>Day-by-day forecast</caption><thead><tr><th>Date</th><th>Conditions</th><th>High</th><th>Low</th><th>Rain chance</th></tr></thead><tbody>${rows}</tbody></table></div>
@@ -672,7 +691,7 @@ export function createWeatherModule(
 
   const weatherTool: JarvisTool = {
     name: 'weather',
-    description: 'Get current weather and a short forecast from Open-Meteo. Uses the saved home location unless a named place is provided. By default it opens a report in the workspace. Set report to false, without present, to get the values only, with nothing opened or shown: answer in words or present them separately. To show a forecast in typed chat, set report false and present "visual" together (present is refused without report false): this call itself attaches native charts of the forecast days to your reply (daily high/low °C and chance of rain %, or the hourly curves with hourly true), labelled in language "en" or "da", so do not add show_in_chat for the same forecast. The charts are the forecast, not the current conditions. In Voice show the values with workspace_command. Set hourly to true to also get temperature (°C) and rain probability (%) for every hour of the forecast days, with null for a missing hour. Times are local to the place. Days count from today unless startDate (YYYY-MM-DD) is given; startDate with days selects those calendar dates. Forecasts cover 16 days including today. Selected dates without a complete forecast are listed in unavailableDates, and selected dates with missing hourly values in incompleteHourlyDates; neither is filled in.',
+    description: 'Get current weather and a short forecast from Open-Meteo. Uses the saved home location unless a named place is provided. By default it opens a report in the workspace. Set report to false, without present, to get the values only, with nothing opened or shown: answer in words or present them separately. To show a forecast in typed chat, set report false and present "visual" together (present is refused without report false): this call itself attaches native charts of the forecast days to your reply (daily high/low °C and chance of rain %, or the hourly curves with hourly true), labelled in language "en" or "da", so do not add show_in_chat for the same forecast. The charts are the forecast, not the current conditions. In Voice show the values with workspace_command. Set hourly to true to also get temperature (°C) and rain probability (%) for every hour of the forecast days, with null for a missing hour. Times are local to the place. Days count from today unless startDate (YYYY-MM-DD) is given; startDate with days selects those calendar dates, up to 62 for daily values and 7 with hourly; without startDate days is at most 7. Forecasts cover 16 days including today. Selected dates without a complete forecast are listed in unavailableDates, and selected dates with missing hourly values in incompleteHourlyDates; neither is filled in.',
     inputSchema,
     execution: { defaultEffect: 'action', operation: { field: 'report', effects: { false: 'read', '*': 'action' } } },
     wakeRefusal: (input) => (input !== null && typeof input === 'object' && !Array.isArray(input) && (input as Record<string, unknown>).report === false
@@ -680,7 +699,7 @@ export function createWeatherModule(
       : 'Background wakes cannot open a weather report in the workspace. Use report: false or read the stored forecast via situation_read instead. Nothing was opened.'),
     sensitive: true,
     async execute(input: unknown, request: FastifyRequest, signal: AbortSignal) {
-      if (!validInput(input)) throw new ToolRefusal('Provide a place name, a forecast length from 1 to 7 days, and optional hourly and report flags; present "visual" needs report false.');
+      if (!validInput(input)) throw new ToolRefusal('Provide a place name, a forecast length from 1 to 7 days (up to 62 with startDate and without hourly), and optional hourly and report flags; present "visual" needs report false.');
       signal.throwIfAborted();
       const days = input.days ?? 3;
       const location = input.location?.trim();

@@ -496,40 +496,37 @@ describe('Apple Maps through the shared PI door', () => {
 
     const calendarTurn = open('41');
     await tool('find_tools', { turn: calendarTurn.turn, query: 'calendar list events' });
-    expect(await tool('call_tool', { turn: calendarTurn.turn, name: 'calendar_list_events', arguments: { start: day(1), end: day(7) } }))
+    expect(await tool('call_tool', { turn: calendarTurn.turn, name: 'calendar_list_events', arguments: { start: day(-2), end: day(18) } }))
       .toMatchObject({ outcome: 'ok' });
     registry.close(calendarTurn.turn);
 
     const followUp = open('42');
     const found = await tool('find_tools', { turn: followUp.turn, query: 'weather forecast' });
     expect(found.result.turn).toBe(followUp.turn);
-    const args = { location: 'Aarhus', startDate: day(1), days: 7, report: false, present: 'visual' };
+    // Three weeks that start before today and end past the provider's horizon.
+    const args = { location: 'Aarhus', startDate: day(-2), days: 21, report: false, present: 'visual' };
     const stale = await tool('call_tool', { turn: calendarTurn.turn, name: 'weather', arguments: args });
     expect(stale).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('not a connection') } });
     expect(JSON.stringify(stale)).not.toContain(followUp.turn);
     expect(openMeteo.requests).toEqual([]);
 
     const forecast = await tool('call_tool', { turn: found.result.turn, name: 'weather', arguments: args });
-    expect(forecast.result.forecast.map((item: Json) => item.date)).toEqual([1, 2, 3, 4, 5, 6, 7].map(day));
-    expect(forecast.result).not.toHaveProperty('unavailableDates');
-    const blocks = app.chatBlocks.take('7');
+    const offsets = Array.from({ length: 21 }, (_, index) => index - 2);
+    const covered = offsets.filter(offset => offset >= 0 && offset < 16);
+    expect(openMeteo.requests.at(-1)!.searchParams.get('forecast_days')).toBe('16');
+    expect(forecast.result.forecast.map((item: Json) => item.date)).toEqual(covered.map(day));
+    expect(forecast.result.unavailableDates).toEqual([-2, -1, 16, 17, 18].map(day));
+    const blocks = app.chatBlocks.take('7') as Json[];
     if (channel === 'voice') {
       expect(blocks).toEqual([]);
       return;
     }
-    expect(blocks).toMatchObject([{ type: 'chart', title: 'Weather in Aarhus' }]);
-    expect((blocks[0] as Json).data.panels[0].series[0].points).toHaveLength(7);
-    expect((blocks[0] as Json).source).not.toHaveProperty('status');
-
-    // A day the forecast cannot cover is named on the chart and to the model, not replaced by another date.
-    const partial = await tool('call_tool', { turn: followUp.turn, name: 'weather', arguments: { ...args, startDate: day(-1), days: 3 } });
-    expect(partial.result).toMatchObject({ unavailableDates: [day(-1)],
-      confirmation: expect.stringContaining(`No complete forecast for ${day(-1)}`) });
-    const [gapped] = app.chatBlocks.take('7') as Json[];
-    expect(gapped!.source).toMatchObject({ status: 'partial', reason: expect.stringMatching(/^No complete forecast for /u) });
-    const highs = gapped!.data.panels[0].series[0].points;
-    expect(highs).toHaveLength(3);
-    expect(highs[0].y).toBeNull();
+    expect(blocks).toMatchObject([{ type: 'chart', title: 'Weather in Aarhus', source: { status: 'partial',
+      reason: expect.stringMatching(/^No complete forecast for [^,–]+ – [^,–]+, [^,–]+ – [^,–]+\.$/u) } }]);
+    expect(isChatBlock(blocks[0])).toBe(true);
+    const highs = blocks[0]!.data.panels[0].series[0].points as Json[];
+    expect(highs.map(point => point.y === null)).toEqual(offsets.map(offset => !covered.includes(offset)));
+    expect(new Set(highs.map(point => point.x)).size).toBe(21);
   });
 
   it('keeps absent hours empty in a dated chart, and draws none without any hour', async () => {

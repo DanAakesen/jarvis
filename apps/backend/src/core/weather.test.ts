@@ -66,6 +66,10 @@ describe('weather values for a chat block', () => {
     await expect(run(weather, { location: 'Copenhagen', startDate: '2026-12-20', days: 7, report: false }))
       .rejects.toThrow(/no complete forecast for 2026-12-20 to 2026-12-26/u);
     await expect(run(weather, { location: 'Copenhagen', startDate: '2026-02-30', report: false })).rejects.toThrow(/place name/u);
+    // Only a dated daily range may be longer than a week, and never longer than the calendar's.
+    for (const input of [{ days: 8 }, { startDate: '2026-11-17', days: 8, hourly: true }, { startDate: '2026-11-17', days: 63 }]) {
+      await expect(run(weather, { location: 'Copenhagen', report: false, ...input })).rejects.toThrow(/place name/u);
+    }
   });
 
   it('leaves hourly values out unless asked and rejects an incomplete hourly answer', async () => {
@@ -473,7 +477,7 @@ describe('weather report path', () => {
     const { create, run } = reporting({});
     await run(new AbortController().signal, { location: 'Copenhagen', startDate: '2026-11-17', days: 3 }).catch(() => undefined);
     const html = create.mock.calls[0]![2];
-    expect(html).toContain('Forecast for 2026-11-17 to 2026-11-19. No complete forecast for 2026-11-18, 2026-11-19.');
+    expect(html).toContain('Forecast for 2026-11-17 to 2026-11-19. No complete forecast for 2026-11-18 – 2026-11-19.');
     expect(html).toContain('<p class="current">Now: ');
   });
 
