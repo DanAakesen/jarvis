@@ -1518,6 +1518,9 @@ describe('Windows pane operations', () => {
     ['Press Page Down then End then Enter'],
     ['Press Ctrl+- then Enter then Tab'],
     ['Extend it then press Ctrl+S'],
+    ['Press Ctrl+S then F13 then Enter'],
+    ['Ctrl+S then X then Enter'],
+    ['Press Ctrl+S then Pause then Enter'],
   ] as const)('offers the sequence named in "%s" whole or not at all', (goal, expected?: readonly string[]) => {
     const standing = new Set(keySequencesFor('notepad', '').map((keys) => keys.join(' ')));
     expect(keySequencesFor('notepad', goal).filter((keys) => keys.length > 1 && !standing.has(keys.join(' '))))
@@ -1526,7 +1529,8 @@ describe('Windows pane operations', () => {
 
   it('offers the browser no part of a shortcut it cannot send, and nothing new for a new document', () => {
     const standing = internalBrowserKeySequencesFor('').length;
-    for (const goal of ['Press Ctrl+Enter then Ctrl+Home', 'Press Alt+Tab then Enter', 'Press Ctrl+Shift+P then Enter']) {
+    for (const goal of ['Press Ctrl+Enter then Ctrl+Home', 'Press Alt+Tab then Enter', 'Press Ctrl+Shift+P then Enter',
+      'Press Tab then F13 then Enter']) {
       expect(internalBrowserKeySequencesFor(goal), goal).toHaveLength(standing);
     }
     expect(keySequencesFor('notepad', 'Press Shift+Ctrl+N then Ctrl+S', true).flat()).not.toContain('Shift+Ctrl+N');

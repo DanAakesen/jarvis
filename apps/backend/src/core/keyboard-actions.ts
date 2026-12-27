@@ -70,6 +70,24 @@ function namedChords(goal: string): string[] | undefined {
   return chords;
 }
 
+// A "then" chain names one key per step. Only a "Close it:" label may introduce the first.
+const chainDelimiter = /\s*[.,;]?\s*\b(?:and\s+)?(?:then|followed by)\b[,:]?\s*/iu;
+const closeLabel = /^(?:close|quit|exit|shut down)(?:\s+\p{L}{2,}){0,2}:\s*/iu;
+const stepForm = /^(?:(?:press|hit)\s+)?(.+?)[.!]?$/iu;
+
+/** The keys of a "then" chain, or undefined unless every step is exactly one key Jarvis can send as written. */
+function chainedChords(goal: string): string[] | undefined {
+  const steps = goal.trim().replace(closeLabel, '').split(chainDelimiter);
+  if (steps.length < 2) return undefined;
+  const chords: string[] = [];
+  for (const step of steps) {
+    const written = stepForm.exec(step)?.[1]?.replace(/\s*\+\s*/gu, '+');
+    if (!written || namedChords(written)?.[0] !== written) return undefined;
+    chords.push(written);
+  }
+  return chords;
+}
+
 export function commonShortcutsFor(application: string, newDocument = false): readonly string[] {
   const hints = shortcutHints[application.toLowerCase()] ?? [];
   return newDocument ? hints.filter((hint) => !opensAnother(hint)) : hints;
@@ -87,10 +105,8 @@ export function keySequencesFor(
   }
   if (/\b(?:close|quit|exit|shut down)\b/iu.test(goal)) candidates.push(['Alt+F4']);
 
-  const mentioned = namedChords(goal) ?? [];
-  if (/\b(?:then|followed by)\b/iu.test(goal) && mentioned.length >= 2 && mentioned.length <= 4) {
-    candidates.push(mentioned);
-  }
+  const chain = chainedChords(goal);
+  if (chain) candidates.push(chain);
   return uniqueSequences(candidates.filter(sequence => isSafeKeySequence(
     sequence,
     /\b(?:close|quit|exit|shut down)\b/iu.test(goal),
@@ -155,12 +171,16 @@ export function isSafeInternalBrowserKeySequence(value: unknown): value is KeySe
 
 export function internalBrowserKeySequencesFor(goal: string): KeySequence[] {
   const candidates: KeySequence[] = [...internalBrowserCommonKeySequences];
-  const named = namedChords(goal) ?? [];
-  // One key the browser cannot send withholds the others, which would be only part of what was asked.
-  const mentioned = named.every(chord => isSafeInternalBrowserKeySequence([chord])) ? named : [];
-  for (const chord of mentioned) candidates.push([chord]);
-  if (/\b(?:then|followed by)\b/iu.test(goal) && mentioned.length >= 2 && mentioned.length <= 4) {
-    candidates.push(mentioned);
+  if (chainDelimiter.test(goal)) {
+    // A chain is offered only whole, never one of its keys alone.
+    const chain = chainedChords(goal);
+    if (chain) candidates.push(chain);
+  } else {
+    const named = namedChords(goal) ?? [];
+    // One key the browser cannot send withholds the others, which would be only part of what was asked.
+    if (named.every(chord => isSafeInternalBrowserKeySequence([chord]))) {
+      candidates.push(...named.map(chord => [chord]));
+    }
   }
   return uniqueSequences(candidates.filter(sequence => isSafeInternalBrowserKeySequence(sequence)));
 }
