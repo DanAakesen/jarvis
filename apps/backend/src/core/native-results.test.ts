@@ -1445,6 +1445,35 @@ describe('server-derived nativeResults (#2588)', () => {
     expect(buffer.finalizeChatReply({ ownerId, turnId: 'turn-over-50', blocks: [] }).nativeResults).toBeUndefined();
   });
 
+  // The list Dan reads names an all-day entry's last day; Google keeps its exclusive end and the link keeps its identity.
+  it.each([
+    ['2026-12-17', '2026-12-16 (all day)'],
+    ['2026-12-18', '2026-12-16 – 2026-12-17 (all day)'],
+  ])('saves a created all-day entry ending %s by its last day in the Chat reply and Voice window', async (endDate, shown) => {
+    const posted: unknown[] = [];
+    const calendar = calendarToolsModule({
+      isConnected: () => true,
+      request: async (_service, _path, options) => {
+        if (options?.method !== 'POST') return { items: [] };
+        posted.push(options.body);
+        return { id: 'ev-stay', summary: 'Conference', start: { date: '2026-12-16' }, end: { date: endDate } };
+      },
+    });
+    const { runTurn, savedVoiceWindows } = setupChatApp(async function* (server, turnId) {
+      await server.inject({ method: 'POST', url: '/tools/calendar_create_event', headers: authHeaders(turnId, { 'x-jarvis-voice-item-id': 'item-1' }),
+        payload: { subject: 'Conference', startDate: '2026-12-16', endDate } });
+      yield 'Added it.';
+    }, [calendar]);
+    const done = (await runTurn('Add the conference')).find((frame) => frame.name === 'done')!;
+    const [block] = done.data.blocks as ChatBlock[];
+    const link = { kind: 'calendar', events: [{ eventId: 'ev-stay', calendarId: 'primary', readOnly: false }] };
+    expect(posted).toMatchObject([{ start: { date: '2026-12-16' }, end: { date: endDate } }]);
+    expect(block).toMatchObject({ summary: `Conference (${shown})`, data: { view: { data: { items: [{ title: 'Conference', description: shown }] } } } });
+    expect(done.data.nativeResults).toMatchObject([link]);
+    await vi.waitFor(() => expect(savedVoiceWindows).toHaveLength(1));
+    expect(savedVoiceWindows[0]).toMatchObject({ block: { data: { view: { data: { items: [{ description: shown }] } } } }, nativeResult: link });
+  });
+
   describe('calendar visual for a show-me read', () => {
     const week = { start: '2026-12-14', end: '2026-12-20' };
     const googleWith = (items: unknown[], extra: Record<string, unknown> = {}): BackendModule => {

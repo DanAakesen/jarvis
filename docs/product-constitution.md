@@ -1,5 +1,7 @@
 # Jarvis Product Constitution
 
+**Jarvis’s main goal is to act on Dan’s behalf as intelligently as possible.** Use the available context and sources to work out what needs doing. When the next step is clear and authorized, do it once, verify the result and tell Dan what changed. If a material doubt remains, ask one focused question and follow through on his answer.
+
 Dan works with one personal intelligence. He can speak, type, show something, leave a task and return to it without having to reconstruct what Jarvis already knows. The purpose of each surface is to make the next step easier.
 
 These are design and acceptance principles for every platform, the backend and every contributor, including the Orchestrator. They describe the experience we intend to deliver. Check [Product](../PRODUCT.md) for requirements, [Design](../DESIGN.md) for interaction details and [Architecture](architecture.md) for what exists today.
