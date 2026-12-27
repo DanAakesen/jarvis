@@ -706,8 +706,9 @@ return {
       preValidation: async (request, reply) => {
         if (rejectCoercedDraftRevision(request, reply)) return reply;
         const body: unknown = request.body;
+        // A Home follow-up from Windows carries its origin; the iPhone app sends the ref alone.
         if (body && typeof body === 'object' && 'homeBriefingRef' in body &&
-          (!homeBriefingRefSchema.safeParse(body.homeBriefingRef).success || 'mailSelection' in body || !('windowsOrigin' in body))) {
+          (!homeBriefingRefSchema.safeParse(body.homeBriefingRef).success || 'mailSelection' in body)) {
           return reply.code(400).send({ error: 'invalid_briefing_request' });
         }
         if (typeof body !== 'object' || body === null || !Object.hasOwn(body, 'visualContext')) return;
@@ -820,12 +821,13 @@ return {
       const piRequested = !session.runtimeTest;
       let homeBriefing: BriefingTurn | undefined;
       if (request.body.homeBriefingRef) {
-        if (!owner || !origin || !piRequested) return reply.code(400).send({ error: 'invalid_briefing_request' });
+        if (!owner || !piRequested) return reply.code(400).send({ error: 'invalid_briefing_request' });
         const item = await app.homeBriefing?.resolve(request.body.homeBriefingRef, AbortSignal.timeout(5000)).catch(() => undefined);
         if (item === 'stale') return reply.code(409).send({ error: 'stale_briefing' });
         if (!app.homeBriefing || !item || item === 'unavailable' || !app.piAgent) return reply.code(503).send({ error: 'briefing_unavailable' });
         homeBriefing = briefingTurn(request.body.homeBriefingRef, app.homeBriefing,
-          () => !!app.workspaceCommands.resolveWindowsContextUpdate(origin, request.body.windowsOrigin));
+          // A Windows turn also ends the selection when its window connection changes.
+          () => !origin || !!app.workspaceCommands.resolveWindowsContextUpdate(origin, request.body.windowsOrigin));
       }
       const selection = request.body.mailSelection;
       if (selection && (!owner || !piRequested || !app.mailService || !origin || !mailSelectionSchema.safeParse(selection).success)) {
@@ -1642,7 +1644,14 @@ return {
       Params: { sessionId: string };
       Body: { text: string; draftRevision?: number; submissionId?: string };
     }>('/conversation/sessions/:sessionId/steer', {
-      preValidation: async (request, reply) => rejectCoercedDraftRevision(request, reply),
+      preValidation: async (request, reply) => {
+        if (rejectCoercedDraftRevision(request, reply)) return reply;
+        // A steer cannot carry a Home message, and the schema would otherwise drop the ref without a word.
+        const body: unknown = request.body;
+        if (body && typeof body === 'object' && 'homeBriefingRef' in body) {
+          return reply.code(400).send({ error: 'invalid_briefing_request' });
+        }
+      },
       schema: {
         params: { type: 'object', properties: { sessionId: idSchema }, required: ['sessionId'], additionalProperties: false },
         body: {

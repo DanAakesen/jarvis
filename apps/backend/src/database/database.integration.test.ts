@@ -102,9 +102,9 @@ async function homeGenerationScenario() {
     const home = createHomeGenerationStore(createSqlHomeBackend(pool, owner));
     return {
       owner, home, proactive,
-      pi: (worstCaseDkk: number, when = at) => queue.reserveBatch({
+      pi: (worstCaseDkk: number, when = at, paced?: { morning: string }) => queue.reserveBatch({
         batchId: randomUUID(), sampleTime: () => ({ at: when, dayStart, quiet: false }), eventCount: 1, activationType: 'event',
-        allowQuiet: true, minimumGapMs: 0, fallbackAllowed: 12, expectedPolicyRevision: policy, worstCaseDkk,
+        allowQuiet: true, minimumGapMs: 0, fallbackAllowed: 12, expectedPolicyRevision: policy, worstCaseDkk, ...(paced ? { paced } : {}),
       }),
       claim: (runId: string, worstCaseDkk: number, trigger: 'manual' | 'scheduled' | 'material' = 'material', now = at) =>
         home.claim({ runId, trigger, basis: 'a'.repeat(64), now, worstCaseDkk }, signal),
@@ -303,6 +303,12 @@ async function homeGenerationScenario() {
       .toEqual([`turn:${batch.toLowerCase()}`, `home:${runId}`].sort());
     expect(await racer.held()).toBe(0);
   }
+
+  // Paced work stops at what the day has opened (4 of 12 by 11:00); urgent work still fits.
+  const paced = await fresh(100);
+  for (let n = 0; n < 4; n += 1) expect(await paced.pi(0.1, at, { morning: '07:00' })).toMatchObject({ allowed: true });
+  expect(await paced.pi(0.1, at, { morning: '07:00' })).toMatchObject({ allowed: false, reason: 'paced' });
+  expect(await paced.pi(0.1)).toMatchObject({ allowed: true });
 
   // A reservation nothing was sent for is freed, its turn with it; a settled wake stays counted.
   const freed = await fresh(1);
