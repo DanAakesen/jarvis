@@ -17,8 +17,6 @@ enum JarvisChatScreenMetrics {
     static let chatComposerPhotoSize: CGFloat = 76
     static let chatMessagePhotoSize: CGFloat = 220
     static let chatMergePreviewMaxHeight: CGFloat = 160
-    /// The centred state in Chat's header, between the title and Search.
-    static let chatHeaderStatusWidth: CGFloat = 140
     static let chatPhotoCompressionQuality: CGFloat = 0.88
 }
 
@@ -119,7 +117,10 @@ struct JarvisChatScreen: View {
     private let screenShareBridge = VoiceScreenShareBridge()
     @State private var inspectedTurn: String?
     @State private var readingHistory = false
-    @State private var readingAtTop = false
+    /// Reading earlier messages away from the latest, and whether there are enough to scroll away from it.
+    @State private var awayFromLatest = false
+    @State private var transcriptOverflows = false
+    @State private var synapseRowHeight = SynapseDesign.headerRowHeight
     private let onVoiceEnded: () -> Void
     private let onOpenLiveUsage: () -> Void
     private let voiceFixture: Bool
@@ -256,6 +257,10 @@ struct JarvisChatScreen: View {
             // Retain transcript, picker ownership and the running turn while the same conversation takes a call.
             conversation
                 .jarvisTypeBoundary()
+                // The header floats over the transcript; the transcript only keeps room for it.
+                .overlay(alignment: .top) {
+                    if !inCall { chatHeader.jarvisTypeBoundary() }
+                }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if !inCall { composer.jarvisTypeBoundary() }
                 }
@@ -685,10 +690,15 @@ struct JarvisChatScreen: View {
                 (model.historyError != nil ? "Unavailable" : (model.isLoading ? "Loading" : "Ready")))
         return JarvisSynapseHeader(
             title: JarvisDestination.chat.localizedTitle(language: appLanguage), language: appLanguage,
-            state: state, active: working, turn: inspection ?? work,
-            inspecting: inspection != nil, showStage: !inCall, compact: keyboard.isVisible,
-            reading: readingHistory, atTop: readingAtTop, onClose: { inspectedTurn = nil }, onVoice: { openVoice() }
+            state: state, active: working, turn: inspection ?? work, inspecting: inspection != nil,
+            docked: awayFromLatest && transcriptOverflows && inspection == nil, compact: keyboard.isVisible,
+            rowHeight: $synapseRowHeight, onClose: { inspectedTurn = nil }, onVoice: { openVoice() }
         )
+    }
+
+    /// The transcript's room under the floating header. A chat short enough to show whole keeps the stage's room too.
+    private func chatHeaderSpace(reservesStage: Bool) -> JarvisSynapseSpace {
+        JarvisSynapseSpace(rowHeight: synapseRowHeight, reservesStage: reservesStage, compact: keyboard.isVisible)
     }
 
     /// Opening a saved turn's sources puts the keyboard away, so the stage has room to show what it used.
@@ -709,7 +719,7 @@ struct JarvisChatScreen: View {
                 fillsAvailableHeight: true,
                 identifier: "chat.history.loading"
             )
-            .jarvisPageHeader { chatHeader }
+            .jarvisPageHeader { chatHeaderSpace(reservesStage: true) }
         } else if let error = model.historyError, model.messages.isEmpty {
             JarvisStateView(
                 title: "Chat unavailable",
@@ -724,7 +734,7 @@ struct JarvisChatScreen: View {
                 ) { retryHistory() }
                 )
             )
-            .jarvisPageHeader { chatHeader }
+            .jarvisPageHeader { chatHeaderSpace(reservesStage: true) }
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -837,8 +847,10 @@ struct JarvisChatScreen: View {
                     prependAnchor: model.prependAnchor,
                     followsCarPlayVoice: voiceModel?.carPlayConnected == true && voiceModel?.isSessionActive == true,
                     readingHistory: $readingHistory,
-                    readingAtTop: $readingAtTop,
-                    header: chatHeader.jarvisTypeBoundary()
+                    awayFromLatest: $awayFromLatest,
+                    overflows: $transcriptOverflows,
+                    headerRowHeight: synapseRowHeight,
+                    header: chatHeaderSpace(reservesStage: !transcriptOverflows).jarvisTypeBoundary()
                 ))
                 .onChange(of: readingHistory) { _, _ in inspectedTurn = nil }
                 .onChange(of: model.isSending) { _, sending in
