@@ -40,6 +40,8 @@ const responseHistory = 12;
 type Document = {
   generatedAt: string | null;
   assessmentId?: string;
+  /** Set only by a publication that brought cards, so a quiet one neither supersedes another nor is superseded. */
+  contentId?: string;
   pending: boolean;
   requestedAt: number;
   entries: Entry[];
@@ -522,7 +524,7 @@ export function createHomeBriefing(options: Options) {
             throw error;
           });
           if (publicationSignal.aborted) return 'skipped';
-          if (!latest || latest.state.assessmentId !== state.assessmentId) return 'superseded';
+          if (!latest || (staged.length && latest.state.contentId !== state.contentId)) return 'superseded';
           // A card removed or changed while the model worked drops out alone. None left means the reply is outdated.
           if (cards.length && !cards.some(latest.valid)) return 'superseded';
           const replacements = staged.map(({ entry }) => {
@@ -546,14 +548,17 @@ export function createHomeBriefing(options: Options) {
             // Accepted assessments move generatedAt strictly forward, even across replicas with skewed clocks.
             const previousAt = latest.state.generatedAt ? Date.parse(latest.state.generatedAt) : 0;
             const generatedAt = new Date(Math.max(now().getTime(), previousAt + 1)).toISOString();
-            if (await latest.save({ ...kept, entries, assessmentId, generatedAt, basis,
+            // A publication since this one was planned saw newer evidence, so its basis stands.
+            const passed = latest.state.assessmentId !== state.assessmentId;
+            if (await latest.save({ ...kept, entries, assessmentId, generatedAt, basis: passed ? latest.state.basis! : basis,
+              ...(staged.length ? { contentId: assessmentId } : {}),
               pending: latest.state.pending && latest.state.requestedAt !== state.requestedAt })) return 'published';
           } catch (error) {
             // Cancellation or a lost acknowledgement may race a committed CAS. Never retry an ambiguous write.
             const check = AbortSignal.timeout(3000);
             const observed = await boundedRead(check, () => store.read(check));
             if (observed?.state.assessmentId === assessmentId) return 'published';
-            if (observed?.state.assessmentId !== state.assessmentId) return 'superseded';
+            if (observed?.state.assessmentId !== latest.state.assessmentId) return 'superseded';
             throw error;
           }
         }

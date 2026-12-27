@@ -944,6 +944,7 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     const brains: Array<ReturnType<typeof holdWhileRehearsing>> = [];
     const vault = memoryVault();
     const brainLines: Array<Record<string, unknown>> = [];
+    const priorityLines: Array<Record<string, unknown>> = [];
     const logLine = (data: Record<string, unknown>, message: string) => { if (message === 'pi.brain') brainLines.push(data); };
     // A new runner over the same stores stands in for a restarted process: it reads the queue again on start.
     const start = async () => {
@@ -956,7 +957,7 @@ describe('the whole dormant path, from a queued change to Dan', () => {
         ...(options.reviewInbox ? { afterScheduledWake: composed!.judgmentWork(options.reviewInbox, 'deferred') } : {}),
         priority: createPriorityService({
           queue, policies: t.proactive.priorities, spend: t.proactive.spend, scorer: { worstCaseDkk: () => 0, score: legacyScore },
-          pi: composed!.priority,
+          pi: composed!.priority, log: (_level, fields) => { priorityLines.push(fields); },
         }),
       }), () => false);
       brains.push(brain);
@@ -973,7 +974,7 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     const toDan = () => conversations.messages.filter((message) => message.role === 'jarvis').map((message) => message.text);
     return {
       ...t, now, queue, start, enqueue, advance, legacy, legacyScore, chat, toDan, serving, recordAction, receipts, conversations,
-      vault, brainLines, background, settingsStore, composed: composed!, home: home!,
+      vault, brainLines, priorityLines, background, settingsStore, composed: composed!, home: home!,
       busy: () => brains.some((brain) => brain.busy),
       routeRaw: () => settingsStore.readInternal(BRAIN_ROUTE_KEY),
       moveRoute: (pin: BrainRoutePin) => storeRoute(settingsStore, pin),
@@ -1024,6 +1025,70 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       expect(await next.publish(signal())).toBe('published');
       expect(await t.home.feed()).toEqual(['The walk is now at 15']);
     });
+
+  // The memory queue reports no ratings (SQL computes them), so only that read is stubbed.
+  const rated = (t: Awaited<ReturnType<typeof dormantPath>>, useful: number, wrong: number) =>
+    vi.spyOn(t.queue, 'outcomeStats').mockResolvedValue(new Map([['calendar:calendar.changed', { sent: 4, quiet: 0, useful, wrong }]]));
+  const rankAsRated: Reply = body => {
+    const { text } = (body.input[0]!.content as Array<{ text: string }>)[0]!;
+    const events = JSON.parse(text.slice(text.indexOf('Events:\n') + 8)) as { ref: number; history: { useful: number; wrong: number } }[];
+    return answered([say(JSON.stringify({ scores: events.map(({ ref, history }) =>
+      ({ ref, score: history.useful > history.wrong ? 90 : 1, reasons: ['policy_match'] })) }))]);
+  };
+  const refuseScore: Reply = () => Response.json(
+    { error: { code: 'invalid_payload', param: 'input', message: 'SYNTHETIC-PRIVATE-DETAIL' } }, { status: 400 });
+  const wakes = (t: { sent: Array<{ body: Body }> }) => t.sent.filter(request => request.body.tools).length;
+
+  it.each([
+    { history: 'useful', score: rankAsRated, outcome: 'done', cards: 1 },
+    { history: 'wrong', score: rankAsRated, outcome: 'empty', cards: 0 },
+  ] as const)('lets $history rating history change PI’s score, the wake and what reaches Home', async expected => {
+    let walk = '';
+    const t = await dormantPath([expected.score, findStage,
+      () => stageHome([homeCard(walk, 'Time for the walk', 'walk')]), quiet], { home: true });
+    [walk] = await t.home.observe('calendar', { Walk: 'Walk at 14' }) as [string];
+    rated(t, expected.history === 'useful' ? 3 : 0, expected.history === 'wrong' ? 3 : 0);
+    expect((await (await t.start()).tick(signal())).outcome).toBe(expected.outcome);
+    expect(t.home.saves).toHaveLength(expected.cards);
+    expect(wakes(t)).toBe(expected.cards ? 3 : 0);
+  });
+
+  it('keeps every change when scoring is refused, and still wakes for urgent work past the day’s pace', async () => {
+    let walk = '';
+    const t = await dormantPath([refuseScore, refuseScore, findStage,
+      () => stageHome([homeCard(walk, 'Time for the walk', 'walk')]), quiet], { home: true });
+    [walk] = await t.home.observe('calendar', { Walk: 'Walk at 14' }) as [string];
+    rated(t, 0, 3);
+    // A one-turn day is still closed to ordinary work at 11:00.
+    await t.proactive.settings.patch({ backgroundTurnsPerDay: 1 });
+    const brain = await t.start();
+    expect((await brain.tick(signal())).outcome).toBe('paced');
+    expect(wakes(t)).toBe(0);
+    await t.queue.enqueue({ source: 'calendar', kind: 'calendar.changed', dedupeKey: 'calendar:urgent',
+      summary: 'Walk starts early', occurredAt: t.now(), signals: { importance: 'critical' } }, t.now());
+    brain.wake();
+    t.advance(MIN_WAKE_GAP_MS);
+    expect(await brain.tick(signal())).toMatchObject({ outcome: 'done', claimed: 2 });
+    expect(t.home.saves).toEqual([['Time for the walk']]);
+    expect(t.priorityLines).toContainEqual(expect.objectContaining({ reason: 'scorer_failed', failure: 'http_400.invalid_payload.input' }));
+    expect(JSON.stringify([t.priorityLines, t.logs, t.brainLines])).not.toContain('SYNTHETIC-PRIVATE-DETAIL');
+  });
+
+  it.each(['rejected', 'paid'] as const)('retries a %s rate limit only when nothing was paid for', async refused => {
+    const t = await dormantPath([scored, ...(refused === 'paid' ? [findStage] : []),
+      () => throttled(1_000), () => throttled(1_000), () => throttled(1_000), quiet, quiet]);
+    const brain = await t.start();
+    expect((await passRateWaits(t.logs, () => brain.tick(signal()))).outcome).toBe('failed');
+    const tried = wakes(t);
+    expect(tried).toBe(refused === 'paid' ? 4 : 3);
+    expect(t.store.turns.filter(turn => turn.kind === 'brain')).toMatchObject([
+      { inputTokens: refused === 'paid' ? 1000 : 0 },
+    ]);
+    // Past the longest ordinary backoff, only the free refusal is tried again.
+    t.advance(61 * 60_000);
+    await brain.tick(signal());
+    expect(wakes(t) > tried).toBe(refused === 'rejected');
+  });
 
   it.each(['none', 'wrong', 'useful'] as const)('carries the current %s vote through a fresh runner into the direct request', async rating => {
     const t = await dormantPath([scored, quiet]);
