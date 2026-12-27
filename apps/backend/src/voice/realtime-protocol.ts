@@ -732,7 +732,7 @@ export function buildRealtimeTools(options: {
         properties: {
           request: {
             type: 'string',
-            description: 'Concise statement of what Dan asked for, preserving his language and key details.',
+            description: 'Dan’s request, statement or correction in his own words, preserving his language and key details.',
           },
         },
         required: ['request'],
