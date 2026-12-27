@@ -21,6 +21,20 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-27 · Keep useful Home insights and pace routine PI work ([#2891](https://github.com/DanAakesen/jarvis/pull/2891))
+
+This supersedes the 9 December decision to remove pacing. The daily spending allowance for background work stays in place. Routine work now also draws from turns released throughout the day. The `paced` outcome means the next turn is still to come.
+
+Pace ordinary PI work using recorded turns and reserve room for manual Home refresh. Preserve urgent work. Retry only the rejected request within its deadline and budget. Keep completed tool work and useful staged Home items when later work fails. Reconcile current dismissals, ratings and publication state before saving, including when a quiet refresh races PI. Carry the selected Home reference into Chat and verify it against the current item.
+
+Use the direct wake request format for priority scoring and validate completed model scores. Distinguish fallback from model scoring in diagnostics. Leave the saved instructions, models, settings and spending limits unchanged.
+
+### 2026-12-27 · Reuse a verified Windows app launch during dictation ([#2890](https://github.com/DanAakesen/jarvis/pull/2890))
+
+For an eligible request to open an app and write text, select the app and the exact words together. If the words remain uncertain, pass the verified open result to PI. Keep the same document, foreground, interruption and timeout checks. Suppress a repeated Voice confirmation only for the same verified action and turn.
+
+The observed gap between the verified launch and the input command was 23.817 seconds. The input itself took 314 milliseconds. Record the stages separately without logging dictated text. Offline replays verify the shorter path. Only a live command can establish the time saved.
+
 ### 2026-12-27 · Keep Windows shortcut sequences intact ([#2886](https://github.com/DanAakesen/jarvis/pull/2886))
 
 Read each requested shortcut in full. Offer a sequence only when every step is supported, in order, within the receiving app’s constraints. Keep the existing standard shortcuts and confirmation rules. An unsupported step must never turn into its first letter or leave an Enter behind in the shared browser.
@@ -1137,6 +1151,8 @@ A rehearsed event wake with 4 events made 18 tool calls, read 381,720 input toke
 - **Not changed.** The first look, the money rule and fuse, the scorer, `OWNER_EVENT_RULES`, quiet hours and the hosted agent's text. The target (the same decision in at most about 8 tool calls and under 0.30 DKK) is still to be confirmed with a rehearsal.
 
 ### 2026-12-09 · Money paces background wakes; the turn count is only a fuse
+
+**Partly superseded on 27 December.** [The revised pacing decision](https://github.com/DanAakesen/jarvis/pull/2891) restored a daily pace for routine turns and the `paced` outcome. The turn-count and overnight behaviour described below applied before that change.
 
 The daily turn count ran out on busy days while money was left (32 wakes and 13.7 DKK on 8 December), and a full wake costs 0.3 to 0.6 DKK measured, so the count was the wrong control ([#2251](https://github.com/DanAakesen/jarvis/issues/2251), design note "PR 2"). Admission is now one check in the existing reservation transaction.
 
