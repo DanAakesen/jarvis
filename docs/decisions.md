@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-27 · Keep useful Home insights and pace routine PI work ([#2891](https://github.com/DanAakesen/jarvis/pull/2891))
+
+Pace ordinary PI work using recorded turns and reserve room for manual Home refresh. Preserve urgent work. Retry only the rejected request within its deadline and budget. Keep completed tool work and useful staged Home items when later work fails. Reconcile current dismissals, ratings and publication state before saving, including when a quiet refresh races PI. Carry the selected Home reference into Chat and verify it against the current item.
+
+Use the direct wake request format for priority scoring and validate completed model scores. Distinguish fallback from model scoring in diagnostics. Leave the saved instructions, models, settings and spending limits unchanged.
+
 ### 2026-12-27 · Reuse a verified Windows app launch during dictation ([#2890](https://github.com/DanAakesen/jarvis/pull/2890))
 
 For an eligible request to open an app and write text, select the app and the exact words together. If the words remain uncertain, pass the verified open result to PI. Keep the same document, foreground, interruption and timeout checks. Suppress a repeated Voice confirmation only for the same verified action and turn.
