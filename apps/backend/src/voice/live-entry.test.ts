@@ -8304,7 +8304,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       pcPointModel?: PcPointModel, firstMessageId?: number) => {
       let pc!: FakePc;
       const piAuth = createPiAuth(config.auth.tenantId, 'B'.repeat(43));
-      const { app, service, store, provider, device, sessionId } = await startTrialCall({
+      const { app, service, store, provider, device, sessionId, clock } = await startTrialCall({
         scope: 'windows', windowsApp: { commands: [] }, piAuth, ...(firstMessageId ? { firstMessageId } : {}),
         beforeDial: (app, lease) => {
           pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
@@ -8331,7 +8331,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         headers: { authorization: `Bearer ${piAuth.dispatch.token}`, 'x-jarvis-message-id': run.messageId, 'x-jarvis-pi': 'turn' },
       })).json() as Record<string, unknown>);
       const receipt = (index: number) => JSON.parse((outputs()[index]!.item as { output: string }).output) as Record<string, unknown>;
-      return { app, pc, provider, device, say, delegate, outputs, receipt, tool };
+      return { app, pc, provider, device, say, delegate, outputs, receipt, tool, service, store, sessionId, clock };
     };
 
     describe('one visible effect per intended step, clicked from pictures of the window', () => {
@@ -8782,6 +8782,70 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(pc.typed).toEqual(typed);
       second.finish(switched ? 'The tab changed.' : 'Typed eggs.');
       await until(() => outputs().length === 2, 'the second answer');
+    });
+
+    const PI_CONFIRMATION = 'Done. I wrote hello world in Notepad.';
+    const REPHRASED = 'Done. Notepad is open with “hello world” written.';
+    const FRESH = 'The screen also shows an unsaved document.';
+    it.each([
+      { said: REPHRASED, kept: [] },
+      { said: PI_CONFIRMATION, kept: [] },
+      // Contractions, and the words of the step the PC completed ("type").
+      { said: "I've opened Notepad and typed hello world.", kept: [] },
+      { said: `${REPHRASED} ${FRESH}`, kept: [FRESH] },
+      { said: FRESH, kept: [FRESH] },
+      { said: 'Notepad is open, but hello world was not written.', kept: ['Notepad is open, but hello world was not written.'] },
+      { said: 'Is Notepad open with hello world?', kept: ['Is Notepad open with hello world?'] },
+      { said: REPHRASED, kept: [REPHRASED], but: 'one step failed' },
+      { said: REPHRASED, kept: [REPHRASED], but: 'Dan spoke again' },
+    ].map(row => ({ but: '', ...row })))('records one confirmation of a verified launch and write when Live says: $said $but', async ({ said, kept, but }) => {
+      const { pc, service, sessionId, store, provider, clock, say, outputs, tool } =
+        await spokenPcCall(typesQuoted, { classify: async () => null });
+      say(1, 1_000, 'Open Notepad and write hello world.');
+      await until(() => provider.runs.length === 1, 'the PI turn');
+      const run = provider.runs[0]!;
+      if (but === 'one step failed') {
+        expect(await tool(run, 'pc_open', { target: 'app', value: 'Calculator' })).toMatchObject({ outcome: 'refused' });
+      }
+      expect(await tool(run, 'pc_open', { target: 'app', value: 'Notepad' })).toMatchObject({ outcome: 'ok' });
+      expect(await tool(run, 'pc_act', { goal: 'Type "hello world" in the open document' })).toMatchObject({ outcome: 'ok' });
+      run.finish(PI_CONFIRMATION);
+      await until(() => outputs().length === 1 && store.messages.some(message => message.model === 'pi'), 'the saved result');
+      if (but === 'Dan spoke again') {
+        service.emit(sessionId, { type: 'session.input_transcript.delta', delta: 'What now?', start_ms: 2_500, end_ms: 3_000 });
+      }
+      service.emit(sessionId, { type: 'session.output_transcript.delta', delta: said, start_ms: 3_500, end_ms: 4_600 });
+      await quiet(200);
+      clock.advance(LIVE_SPEECH_QUIET_MS);
+      await quiet(200);
+
+      expect(pc.typed).toEqual(['hello world']);
+      expect(store.messages.filter(message => message.role === 'jarvis').map(message => message.text))
+        .toEqual([PI_CONFIRMATION, ...kept]);
+    });
+
+    it('records one confirmation when the write after the open needs no PI turn', async () => {
+      const { pc, service, sessionId, store, provider, clock, say, outputs, receipt } = await spokenPcCall(typesQuoted, {
+        classify: async (_text, targets) => {
+          // An app launch target carries no turn-ending scope, as the real classifier builds it.
+          const { choice, tool, ownerTextArgument, arguments: args } = targets.find(target => target.choice === 'pc_app_open')!;
+          return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: false, target: null,
+            appOpens: { literalWrite: true, complete: false,
+              targets: [{ choice, tool, ownerTextArgument, arguments: { ...args, value: 'Notepad', newDocument: true } }] } };
+        },
+        literalText: async () => 'hello world',
+      });
+      say(1, 1_000, 'Open Notepad and write hello world.');
+      await until(() => outputs().length === 1 && store.messages.some(message => message.model === 'pi'), 'the saved result', 10_000);
+      service.emit(sessionId, { type: 'session.output_transcript.delta', delta: REPHRASED, start_ms: 3_500, end_ms: 4_600 });
+      await quiet(200);
+      clock.advance(LIVE_SPEECH_QUIET_MS);
+      await quiet(200);
+
+      expect(provider.runs).toEqual([]);
+      expect(pc.typed).toEqual(['hello world']);
+      expect(store.messages.filter(message => message.role === 'jarvis').map(message => message.text))
+        .toEqual([receipt(0).answer]);
     });
 
     const expectOvertaken = (answer: Record<string, unknown>) => {

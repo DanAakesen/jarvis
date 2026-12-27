@@ -154,15 +154,19 @@ const forgottenOpen = 'Jarvis no longer knows which window this request opened, 
 // `opening`: this turn's latest open. `after`: the opens of earlier requests still at work, latest first, which input
 // goes after unless this turn opens something itself. `onCall`: told of each PC call. `wrote`: no more text is typed
 // into that app's other windows, where typing replaces what is there. `unconfirmed`: an action in an app may not
-// have done what was asked, so the turn's answer must not read as done.
+// have done what was asked, so the turn's answer must not read as done. `failedStep`: a step failed or an open went
+// unproven and nothing else here records it, so the turn is not fully verified.
 export type PcTurn = {
   target?: TurnTarget; used?: PcWindowUse; acted?: true; overtaken?: () => boolean; wrote?: PcWritten;
   opening?: PcOpening; after?: readonly Promise<PcOpening | undefined>[]; onCall?: () => void; unconfirmed?: true;
+  failedStep?: true;
   /** Factual PC outcome shared across all entry points. A verified correction replaces a refusal. */
   refusal?: string;
   unverifiedResult?: string;
   /** Apps the PC proved it opened, told with a later step's refusal or doubt. */
   opened?: string[];
+  /** The goals of the `pc_act` steps the PC completed. */
+  steps?: string[];
 };
 /** What Dan hears about a PC turn: a later step's outcome never takes back the opens the PC proved. */
 export const pcReport = (turn: PcTurn, words: string): string =>
@@ -688,11 +692,19 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             return afterAppLaunches(launched, run);
           })
         : run();
+      const failed = (error: unknown): never => {
+        if (turn) turn.failedStep = true;
+        throw error;
+      };
       if (tool.name === 'pc_open' && isRecord(input) && input.target === 'app' && typeof input.value === 'string') {
         const app = input.value;
-        return execute().then((result) => { noteOpened(app, result); return result; });
+        return execute().then((result) => {
+          if (turn && !provenOpen(result)) turn.failedStep = true;
+          noteOpened(app, result);
+          return result;
+        }, failed);
       }
-      if (tool.name !== 'pc_act') return execute();
+      if (tool.name !== 'pc_act') return execute().then(undefined, failed);
       // This boundary also sees a refusal before observation, including a lost host, focus or input counter.
       // Serialize this turn's proposals so a concurrent retry cannot pass an unresolved owner decision.
       const invoke = ledger.runAction(async () => {
@@ -706,6 +718,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           turn.unconfirmed = true;
           turn.unverifiedResult = ledger.outstanding;
         } else if (isRecord(result) && result.status === 'completed' && !ledger.sealed) {
+          if (isRecord(input) && typeof input.goal === 'string') (turn.steps ??= []).push(input.goal);
           delete turn.refusal;
           if (!turn.acted || !turn.unverifiedResult || ledger.hasClicks || result.textEntered === true) {
             delete turn.unconfirmed;
@@ -722,7 +735,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
         } else if (!turn.acted || !ledger.history().length) {
           // A successful open is not evidence that the action inside that window happened.
           turn.refusal = reason;
-        }
+        } else turn.failedStep = true;
         throw error;
       });
     },

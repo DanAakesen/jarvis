@@ -82,6 +82,8 @@ export function voiceTurnOrigin(
 
 // What a tool body decides; execute() puts the request's identity on it.
 type Outcome = Omit<VoiceToolOutputSettlement, 'identity'> | typeof abandoned;
+/** The words of the PC steps a turn confirmed, for History to know what a spoken confirmation only repeats. */
+const confirmedSteps = (turn: PcTurn): string => [...turn.opened ?? [], ...turn.steps ?? []].join(' ');
 
 const output = (value: VoiceToolOutput, visualAnswer = false): Omit<VoiceToolOutputSettlement, 'identity'> => ({
   kind: 'output',
@@ -688,12 +690,13 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         if (!run.isCurrent()) return abandoned;
         const uncertain = action.terminalStatus === 'unverified';
         const done = action.outcome === 'ok' && !uncertain;
-        return output({
+        const settlement = output({
           ok: done,
           outcome: done ? 'ok' : 'failed',
           answer: action.reply,
           ...(uncertain ? { status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } : {}),
         });
+        return done ? { ...settlement, verifiedAction: confirmedSteps(pcTurn) } : settlement;
       }
       const fastPathNote = [earlierAnswer, opening?.note].filter(Boolean).join('\n');
       const handedVisual = confirmedVisual ?? screen?.take();
@@ -770,8 +773,12 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         ...(pcTurn.unconfirmed
           ? { status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } : {}),
       }, result.visualShown === true && result.outcome === 'ok' && !launchProblem);
+      // Only a turn whose PC work was confirmed step by step, and that wrote nothing else, is a verified action.
+      const verified = result.outcome === 'ok' && pcTurn.acted && !pcTurn.refusal && !pcTurn.unconfirmed &&
+        !pcTurn.unverifiedResult && !pcTurn.failedStep && usePcReceipt;
       return result.retainedResult && draftCommitOutcome === undefined && !result.visualShown
-        ? { ...settlement, retainedResult: result.retainedResult, ...(result.itemizedBooking ? { itemizedBooking: true } : {}) } : settlement;
+        ? { ...settlement, retainedResult: result.retainedResult, ...(result.itemizedBooking ? { itemizedBooking: true } : {}) }
+        : verified ? { ...settlement, verifiedAction: confirmedSteps(pcTurn) } : settlement;
     } finally {
       screen?.cancel();
       signal.removeEventListener('abort', stopPiTurn);
