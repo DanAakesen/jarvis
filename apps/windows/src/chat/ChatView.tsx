@@ -34,7 +34,7 @@ import { resolveRowInsights, resolveTurnInsights, type InsightEntry } from "./ch
 import { ManualActivity } from "./ManualActivity";
 import type { PanelTabs } from "./usePanelTabs";
 import type { WorkspaceDisplay } from "./useWorkspaceDisplay";
-import { SynapseDivider, SynapseOrb, SynapseSources, useSynapseLayout } from "./Synapse";
+import { SynapseDivider, SynapseOrb, SynapseSources, useOrbStage, useOrbWake, useSynapseLayout } from "./Synapse";
 import { ResultIcon, SynapseActions, useResultOpen } from "./SynapseActions";
 import { SynapseWires } from "./SynapseWires";
 import { leavingResults, synapseFrame, turnOf, turnSteps } from "./synapse-model";
@@ -390,12 +390,22 @@ export function ChatView({
     dispatch({ type: "voice", active: true });
     if (!busy) dispatch({ type: "capture", input: "voice" });
   };
-  // The orb sits behind the conversation, so a click on the empty space over it reaches it through the scroller.
+  // The large orb sits behind the conversation, so a click on the empty space over it reaches it through the scroller.
+  // Docked, it has its own band and nothing in the conversation stands in for it.
+  const orbPlace=useOrbStage(frame,messages,columnsShown&&ready,threadMessages.length>0);
+  const orbWake=useOrbWake(chat);
+  const pressed=useRef<{x:number;y:number;top:number}|null>(null);
+  useEffect(()=>{const el=messages.current;if(el?.hasAttribute("data-over-orb")){el.removeAttribute("data-over-orb");el.title="";}},[orbPlace]);
   const overOrb=(event:ReactMouseEvent|ReactPointerEvent)=>{
     const target=event.target as HTMLElement;
-    if(!columnsShown||!follow||!target.matches(".jv-chatscroll, .jv-thread, .jv-turn, .jv-reply"))return false;
+    if(!columnsShown||!follow||orbPlace!=="hero"||!target.matches(".jv-chatscroll, .jv-thread, .jv-turn, .jv-reply"))return false;
     const box=frame.current?.querySelector(".jv-syn-orb__box")?.getBoundingClientRect();
     return !!box&&Math.hypot(event.clientX-box.left-box.width/2,event.clientY-box.top-box.height/2)<box.width*.42;
+  };
+  // A press that dragged, or that the conversation scrolled under, was not aimed at the orb.
+  const moved=(event:ReactMouseEvent<HTMLDivElement>)=>{
+    const from=pressed.current;
+    return !!from&&(Math.hypot(event.clientX-from.x,event.clientY-from.y)>4||Math.abs(event.currentTarget.scrollTop-from.top)>1);
   };
   const toggleCall=()=>{
     if(chat.voiceStarting)return;
@@ -603,7 +613,7 @@ export function ChatView({
   let renderedActiveInsights=false;
   const thread=<div ref={frame} className={"jv jv-chat"+(full?"":" jv-chat--widget")+(synapse?" is-synapse":"")+(studio||browserOpen?" is-studio":"")+(voiceInline?" is-voicing":"")}
     data-chat-mode={synapse?"synapse":undefined} data-columns={columnsShown?"true":undefined} data-narrow={narrow?"true":undefined}
-    data-short={columnsShown&&layout.height<700?"true":undefined} data-reading={synapse&&!follow?"true":undefined}
+    data-short={columnsShown&&layout.height<700?"true":undefined} data-reading={synapse&&!follow?"true":undefined} data-stage={columnsShown?orbPlace:undefined}
     style={columnsShown?synapseFrame(layout.width,layout.height,layout.columns,studio) as CSSProperties:undefined} inert={!full&&state.voice} aria-hidden={!full&&state.voice}>
     {full&&<header className="jv-pagehead">
       <h1>Chat</h1>
@@ -631,7 +641,7 @@ export function ChatView({
     </div>}
     {columnsShown&&(!narrow||drawer==="sources")&&<SynapseSources chat={chat} steps={current} drawer={narrow}/>}
     {columnsShown&&!narrow&&<SynapseDivider side="left" layout={layout}/>}
-    {columnsShown&&<SynapseOrb chat={chat} still={still} reading={!follow} onToggle={toggleCall}/>}
+    {columnsShown&&<SynapseOrb chat={chat} still={still} reading={!follow} stage={orbPlace} wakeAt={orbWake.wakeAt} onToggle={toggleCall}/>}
     <div className="jv-stage"><div className="jv-reading">
     {browserOpen&&panelTabs&&workspace?<div className="jv-ic-workspace">
       <Suspense fallback={null}><InteractiveBrowser tabs={panelTabs} workspace={workspace} account={account} onNote={onNote}/></Suspense>
@@ -652,8 +662,8 @@ export function ChatView({
         {noticeRow&&<ReplyUnavailable id={noticeRow.id} state={state}/>}
         {results}
       </div>
-    </div>:<div className="jv-chatscroll" ref={messages} onScroll={event=>{if(quoteSelection)setQuoteSelection(null);scrolled(event);}} onWheel={releaseNav} onPointerDown={releaseNav} onKeyDown={releaseNav}
-      onClick={event=>{if(overOrb(event)&&!window.getSelection()?.toString())toggleCall();}} onPointerMove={pointOrb} role="log" aria-label="Conversation" aria-live="polite" aria-relevant="additions">
+    </div>:<div className="jv-chatscroll" ref={messages} onScroll={event=>{if(quoteSelection)setQuoteSelection(null);if(event.currentTarget.hasAttribute("data-over-orb")){event.currentTarget.removeAttribute("data-over-orb");event.currentTarget.title="";}scrolled(event);}} onWheel={releaseNav} onPointerDown={event=>{pressed.current={x:event.clientX,y:event.clientY,top:event.currentTarget.scrollTop};releaseNav();}} onKeyDown={releaseNav}
+      onClick={event=>{if(!moved(event)&&overOrb(event)&&!window.getSelection()?.toString())toggleCall();}} onPointerMove={pointOrb} role="log" aria-label="Conversation" aria-live="polite" aria-relevant="additions">
       <div className="jv-thread">
         {ready&&(start>0||chat.more)&&<button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={earlier}><ArrowUp size={14} aria-hidden="true"/>Earlier messages</button>}
         {/* The widget and Chat beside a page greet an empty conversation. The full Chat leaves the orb and the composer alone. */}
@@ -747,7 +757,7 @@ export function ChatView({
     ><Quotes size={13} aria-hidden="true"/>Quote in reply</button>}
     {synapse?!follow&&!browserOpen&&<button type="button" className="jv-syn-now" onClick={backToNow}><ArrowDown size={13} aria-hidden="true"/>Back to now</button>
       :!follow&&<button type="button" className="jv-icon-btn jv-chat__jump" aria-label="Jump to latest message" title="Jump to latest message" onClick={()=>latest()}><ArrowDown size={16} aria-hidden="true"/></button>}
-    {(!state.voice||full)&&<ChatComposer typeDuringCall={full} onSend={()=>latest()} chat={chat} reduced={reduced} full={full} composer={composer} onVoice={startVoice}
+    {(!state.voice||full)&&<ChatComposer typeDuringCall={full} onSend={()=>{orbWake.rouse();latest();}} onActivity={orbWake.rouse} chat={chat} reduced={reduced} full={full} composer={composer} onVoice={startVoice}
       inlineVoice={voiceInline?<CallControls chat={chat}/>:undefined}
       voiceBand={voiceInline?<CallBand chat={chat} still={still} browser={browserOpen}/>:undefined}/>}
   </div>;
