@@ -21,6 +21,8 @@ struct JarvisChatRow: Identifiable, Equatable {
     var blocks: [ChatBlock] = []
     /// Optional server-verified links from a Jarvis reply block to a native interactive surface (#2588).
     var nativeResults: [ChatNativeResult] = []
+    /// The live stream saw this reply's turn confirm a calendar write; History's stored tools replace it (#2876).
+    var confirmedCalendarWrite = false
 
     init(_ message: ChatHistoryMessage) {
         id = message.id
@@ -4176,6 +4178,14 @@ final class JarvisChatModel: ObservableObject {
         }
     }
 
+    private func confirmsCalendarWrite(for reply: ChatMessage) -> Bool {
+        guard let turnID = reply.replyToTurnId else { return false }
+        return ChatCalendarReceipt.confirmsWrite(
+            turnID: turnID, steeringIDs: Set(messages.filter { $0.sourceTurnID == turnID }.map(\.id)),
+            live: toolActivities
+        )
+    }
+
     private func observePersonalMemoryWrite(_ tool: ChatToolActivity) {
         guard tool.changesPersonalMemory, observedMemoryWriteIDs.insert(tool.id).inserted else { return }
         if observedMemoryWriteIDs.count > 256 {
@@ -4272,7 +4282,9 @@ final class JarvisChatModel: ObservableObject {
             case .superseded:
                 streamingText = ""
             case .done(let message):
-                addOrReplace(JarvisChatRow(message))
+                var reply = JarvisChatRow(message)
+                reply.confirmedCalendarWrite = confirmsCalendarWrite(for: message)
+                addOrReplace(reply)
                 if let completedTurn = lifecycle.activeTurn {
                     turnRecovery?.clearRememberedTurn(matching: completedTurn, epoch: sessionEpoch)
                 }
