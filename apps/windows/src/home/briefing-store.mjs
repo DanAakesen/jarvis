@@ -64,7 +64,7 @@ export function createBriefingStore({ call, now = Date.now, schedule = (run, ms)
   const listeners = new Set(), passives = new Set();
   // Messages the owner dismissed: whatever read arrives later, slower or older, they do not come back.
   const gone = new Set();
-  let disposed = false, outdated = false, epoch = 0, reading = null, refreshing = null, failedAt = 0, expiry = null, cool = null, retry = null;
+  let disposed = false, outdated = false, epoch = 0, reading = null, readingEpoch = 0, refreshing = null, failedAt = 0, expiry = null, cool = null, retry = null;
   // Status reads: `statusSeq` drops answers that were overtaken by a save, a stop or a newer read; `reloadedFor` makes one canonical read per newer instant.
   let statusReading = null, statusSeq = 0, statusAt = 0, statusFailedAt = 0, reloadedFor = null, saving = null;
   // A wait the server named for a 429 or 503 on a free read: no read of the briefing or its status is sent before it ends, not even the owner's Reload.
@@ -116,7 +116,7 @@ export function createBriefingStore({ call, now = Date.now, schedule = (run, ms)
   function load() {
     if (reading) return reading;
     if (held()) return Promise.resolve();
-    const mark = epoch;
+    const mark = readingEpoch = epoch;
     set({ loading: state.server === null });
     reading = (async () => {
       try {
@@ -139,14 +139,20 @@ export function createBriefingStore({ call, now = Date.now, schedule = (run, ms)
 
   /** Read when the widget is shown: not when the memory copy is still good, and not straight after a failure. */
   function ensure() {
-    if (disposed || reading) return reading ?? Promise.resolve();
+    if (disposed) return Promise.resolve();
+    // A read that began before a refusal is dropped when it lands, so one more follows it.
+    if (reading) return outdated && readingEpoch !== epoch ? reading.then(ensure) : reading;
     const age = state.readAt === null ? Infinity : now() - state.readAt;
     if (!outdated && age < (state.items.length ? fresh : quiet) || failedAt && now() - failedAt < afterFailure) return Promise.resolve();
     return load();
   }
 
-  /** The server refused a follow-up about a message held here: however young the copy is, the next `ensure` reads again, and a read already under way is dropped. */
-  function outdate() { outdated = true; epoch++; }
+  /** The server refused a follow-up about a message held here: however young the copy is, it is read again, and a read already under way
+   * is dropped. A page on screen does not wait for another visit; with none, the next `ensure` reads. */
+  function outdate() {
+    outdated = true; epoch++;
+    if (listeners.size > passives.size && awake()) void ensure();
+  }
 
   /** The owner asked for a new look. One request whose answer carries the current briefing: no second read. Again only after the pause the server names. */
   function refresh() {
@@ -421,7 +427,7 @@ export function createBriefingStore({ call, now = Date.now, schedule = (run, ms)
 
 /** The message Home hands to a Chat follow-up: exactly the item that was open when the owner asked, frozen so no later item replaces it. */
 export function createHandoff(onChange = () => {}) {
-  /** @type {{id:string,revision:string,headline:string,body:string}|null} */
+  /** @type {{id:string,revision:string,headline:string,body:string,changed?:boolean}|null} */
   let frozen = null, selections = 0;
   const listeners = new Set();
   const emit = () => { for (const listener of [...listeners]) listener(); onChange(); };
@@ -431,11 +437,19 @@ export function createHandoff(onChange = () => {}) {
     selection: () => selections,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     begin(item) { selections++; frozen = Object.freeze({ id: item.id, revision: item.revision, headline: item.headline, body: item.body }); emit(); },
-    /** A vote changes the revision of the same message. The follow-up moves to it only when the words are exactly the same. */
-    reconcile(items) {
-      const found = frozen && items.find(item => item.id === frozen.id);
-      if (!frozen || !found || found.revision === frozen.revision || found.headline !== frozen.headline || found.body !== frozen.body) return;
-      frozen = Object.freeze({ ...frozen, revision: found.revision });
+    /** A vote changes the revision of the same message. The follow-up moves to it only when the words are exactly the same.
+     * When a successful read no longer has those words, the selection stays, marked `changed`: its old reference is refused by the
+     * server, so Dan's words never go without the message he chose unless he removes it. */
+    reconcile(items, answered = false) {
+      if (!frozen) return;
+      const found = items.find(item => item.id === frozen.id);
+      const same = !!found && found.headline === frozen.headline && found.body === frozen.body;
+      const revision = same ? found.revision : frozen.revision;
+      // Offline, held or unavailable says nothing new about the message.
+      const changed = answered ? !same : !!frozen.changed;
+      if (revision === frozen.revision && changed === !!frozen.changed) return;
+      const { changed: _was, ...kept } = frozen;
+      frozen = Object.freeze({ ...kept, revision, ...(changed ? { changed } : {}) });
       emit();
     },
     /** With a selection number, clears only that selection: a newer one chosen meanwhile stays. */
@@ -471,7 +485,10 @@ export function briefingFor(owner, call) {
     owned?.store.dispose();
     // A dismissed message is let go, so a later Chat turn does not carry it and get refused.
     const handoff = createHandoff(announce), store = createBriefingStore({ call, onDismissed: handoff.clearMessage });
-    store.subscribe(() => handoff.reconcile(store.getState().items), { passive: true });
+    store.subscribe(() => {
+      const { items, server, failure } = store.getState();
+      handoff.reconcile(items, failure === null && (server === "ready" || server === "empty"));
+    }, { passive: true });
     owned = { owner, store, handoff };
     announce();
   }

@@ -189,7 +189,7 @@ export function ChatComposer({
   // The Home message a follow-up is about. It is shown so the owner sees it, and nothing is sent with it until they send.
   const followUp=useSyncExternalStore(subscribeFollowUp,currentFollowUp);
   const draftControls=<>
-      {followUp&&<div className="composer-files" aria-label="Home message for this follow-up"><span><ChatCircle size={14}/>{followUp.headline}<IconButton label="Remove the Home message" onClick={()=>forgetFollowUp()}><X size={12}/></IconButton></span></div>}
+      {followUp&&<div className="composer-files" aria-label="Home message for this follow-up"><span><ChatCircle size={14}/>{followUp.headline}<IconButton label="Remove the Home message" onClick={()=>forgetFollowUp()}><X size={12}/></IconButton></span>{followUp.changed&&<small role="status">That Home message has changed. Remove it to send without it.</small>}</div>}
       {!!chat.attachments.items.length&&<div className="composer-files" aria-label="Files to send" aria-busy={chat.attachments.uploading}>{chat.attachments.items.map(item=><span key={item.key}><File size={14}/>{item.file.name}<IconButton disabled={chat.attachments.uploading} label={"Remove "+item.file.name} onClick={()=>chat.attachments.clear([item.key])}><X size={12}/></IconButton></span>)}</div>}
       {chat.conflict && <div role="alert">Your draft changed on another device. <Button type="button" onClick={()=>chat.chooseDraft(false)}>Use other draft</Button><Button type="button" onClick={()=>chat.chooseDraft(true)}>Keep mine</Button><details><summary>Compare</summary><p>{chat.conflict.text}</p></details></div>}
       {!!chat.kept.length&&<ul className="composer-kept" aria-label="Messages Jarvis did not confirm, oldest first">{chat.kept.map((request,index)=>{
