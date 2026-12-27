@@ -233,6 +233,8 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         await onSaved()
     }
     public private(set) var isDeleted = false
+    /// A delete is on its way: closing the editor now would leave nowhere to offer Undo.
+    public private(set) var isDeleting = false
     /// "This and later" has been sent; the occurrence this session holds no longer exists.
     public private(set) var isSplit = false
 
@@ -957,7 +959,11 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         cancelPending()
         guard canDelete, let source, let version = active.version else { return }
         isSaving = true
-        defer { isSaving = false }
+        isDeleting = true
+        defer {
+            isSaving = false
+            isDeleting = false
+        }
         let draft = active
         let deletedScope = scope
         let wasRepeating = isRepeating
