@@ -385,10 +385,12 @@ struct JarvisSettingsModelsPage: View {
             } else if phase == .active {
                 if deploymentsController.hasDeferredVerifiedRefresh {
                     Task { await refreshDeferredIfNeeded() }
+                    Task { await reloadPiSelections() }
                 } else if deploymentsController.hasPendingApproval {
                     Task { await refreshAll(bypassCaches: true, requireVisible: true) }
+                } else {
+                    Task { await reloadPiSelections() }
                 }
-                Task { await reloadPiSelections() }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .jarvisSettingsChanged)) { _ in
@@ -552,9 +554,9 @@ struct JarvisSettingsModelsPage: View {
             onRefreshSettings: onRefreshSettings,
             onEnsureSettingsFresh: onEnsureSettingsFresh
         )
-        _ = await (piRefresh, piBackgroundRefresh, deploymentsRefresh)
-        await owner?.loadPiBudget()
-        await owner?.loadVoice()
+        async let budget: Void? = owner?.loadPiBudget()
+        async let voice: Void? = owner?.loadVoice()
+        _ = await (piRefresh, piBackgroundRefresh, deploymentsRefresh, budget, voice)
     }
 
     /// Reads both PI selections again after a change elsewhere, leaving an unsaved choice alone.

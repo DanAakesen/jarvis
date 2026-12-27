@@ -21,12 +21,14 @@ struct JarvisStatusArea: View {
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var tab: Tab = .services
     @State private var state = JarvisStatusViewState()
     @State private var expandedServiceID: String?
     @State private var expandedSmokeID: String?
     @State private var reloadToken = 0
+    @State private var activeRead: UUID?
     @State private var tick = Date()
 
     private var now: Date { fixedNow ?? tick }
@@ -107,12 +109,18 @@ struct JarvisStatusArea: View {
                 floatingBar
             }
         )
-        .task(id: reloadToken) {
+        .task(id: scenePhase == .background ? nil : reloadToken) {
+            guard scenePhase != .background else { return }
             await refresh(force: reloadToken > 0)
         }
-        .task {
+        .task(id: scenePhase == .background) {
+            guard scenePhase != .background else { return }
             await keepClockFresh()
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { activeRead = nil }
+        }
+        .onDisappear { activeRead = nil }
     }
 
     // MARK: Header & floating bar
@@ -633,6 +641,10 @@ struct JarvisStatusArea: View {
     // MARK: Data loading
 
     private func refresh(force: Bool = false) async {
+        guard activeRead == nil, !Task.isCancelled, scenePhase != .background else { return }
+        let request = UUID()
+        activeRead = request
+        defer { if activeRead == request { activeRead = nil } }
         guard let client else {
             state = JarvisStatusViewState(snapshot: state.snapshot, failure: .notConfigured, isLoading: false)
             return
@@ -642,9 +654,13 @@ struct JarvisStatusArea: View {
             .modified(try await client.snapshot(), validator: nil)
         }
         for await update in repository.updates(force: force) {
-            if Task.isCancelled { return }
+            guard !Task.isCancelled, activeRead == request else { return }
             switch update {
-            case .cached(let snapshot, _), .fresh(let snapshot):
+            case .cached(let snapshot, _):
+                tick = Date()
+                state.succeeded(snapshot)
+                state.begin()
+            case .fresh(let snapshot):
                 tick = Date()
                 state.succeeded(snapshot)
             case .refreshing:
