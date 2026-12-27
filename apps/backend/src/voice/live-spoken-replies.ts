@@ -29,14 +29,17 @@
  * said since: after one word from him (an "mm-hmm") only three words or more still count, and after two or more nothing does. A
  * paraphrase, or speech joined to something else, is handed over as ordinary speech: a second copy is visible, a dropped camera
  * description is not. The one exception is the answer of an action the PC verified: until Dan says something, a handoff or a
- * session change follows or the voicing window closes, a sentence that only repeats Dan's request, the verified steps and the
- * answer (`restates`) is that answer said aloud, and only the sentences that add something are handed over.
+ * session change follows or the voicing window closes, a sentence in one of a few fixed forms (`CONFIRMATIONS`) that names only
+ * the apps the PC proved and exactly the text it typed is that answer said aloud, and only the other sentences are handed over.
+ * A repeat that changes the typed text's punctuation is not taken as the answer either.
  */
 import {
   BEGINS_SENTENCE, ENDS_SENTENCE, createLiveViewReports, liveSentenceStart, readLiveFragment, type LiveFragment,
 } from './live-spoken-words.js';
 import type { LiveClock, LiveLifecycleEvent } from './live-webrtc.js';
 import { liveSpeechSource, type LiveBookingState } from './live-booking-speech.js';
+import type { VerifiedPcAction } from './tool-contract.js';
+import { isSameApp } from '../core/app-launch.js';
 
 export const LIVE_SPEECH_QUIET_MS = 3_000;
 export const LIVE_SPEECH_GAP_MS = 2_000;
@@ -54,49 +57,50 @@ const HEARD_KEPT = 8;
 // Lower case words between single spaces, with a space at each end so a match starts and ends on a whole word.
 const wordsOf = (text: string) => ` ${text.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()} `;
 
-// Words that report nothing by themselves, in English and Danish, contraction endings included. No negation, contrast or
-// modal word belongs here.
-const GRAMMAR = new Set(('a an the and is are was were be been am has have had it its this that these those i you your my me we ' +
-  'in into on of to with for at from now there here ve m re s ' +
-  'en et den det der er var har og i på til med af nu din dit jeg du').split(' '));
-// Says only that the work is done, which the PC's receipt already proves.
-const ACKNOWLEDGED = new Set(['done', 'ok', 'okay', 'færdig', 'klaret']);
-const NEGATED = /(?:n['’]t|(?<![\p{L}\p{N}])(?:not|no|never|nothing|none|neither|nor|cannot|ikke|nej|aldrig|ingen|intet))(?![\p{L}\p{N}])/iu;
+// The only sentences taken as a verified action's answer said again. ⟨t⟩ is exactly what the PC typed, quoted or not; an app is
+// ⟨o⟩ proven open, ⟨w⟩ the one typed into, or ⟨ow⟩ both. Every other sentence is kept.
+const PAST = '(i have |i\'ve |i )?';
+const ANY_APP = '⟨(o|w|ow)⟩';
+const TYPED_INTO = '⟨(w|ow)⟩';
+const CONFIRMATIONS: readonly RegExp[] = [
+  '(all |ok,? |okay,? )?done',
+  `${ANY_APP} is (now )?open( now)?`,
+  `${PAST}(opened|launched) ⟨(o|ow)⟩`,
+  `${PAST}(opened|launched) ⟨ow⟩ and (typed|written|wrote) ⟨t⟩( (in|into) it)?`,
+  `${PAST}(typed|written|wrote) ⟨t⟩ (in|into) ${TYPED_INTO}`,
+  `${TYPED_INTO} is (now )?open( now)? with ⟨t⟩( written| typed)?( in it)?`,
+  `⟨t⟩ (is|was|has been) (now )?(written|typed) (in|into) ${TYPED_INTO}`,
+].map(form => new RegExp(`^${form}$`, 'u'));
 const SENTENCE_BREAK = /(?<=[.!?…]["'”’)\]]?)\s+/u;
 
-// A word and its plain inflections, so that "write" also covers "writing" and "written".
-const formsOf = (word: string): string[] => {
-  if (word.length < 3 || /\p{N}/u.test(word)) return [word];
-  const stem = word.slice(0, -1);
-  return [word, ...['s', 'es', 'ed', 'ing', 'en', 'et', 'ede', 'er'].map(end => word + end),
-    ...word.endsWith('e') ? [`${word}d`, `${word}n`, `${stem}ing`, `${stem}ed`, `${stem}ten`] : []];
+const pattern = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+
+// Puts the marks in place of the typed text, exactly as typed, and of the apps the action proved.
+const confirms = (sentence: string, { apps, typed }: VerifiedPcAction): boolean => {
+  if (/[⟨⟩]/u.test(sentence)) return false;
+  let frame = sentence;
+  if (typed) {
+    const text = pattern(typed.text);
+    frame = frame.replace(new RegExp(`(?<![\\p{L}\\p{N}])(?:“${text}”|"${text}"|‘${text}’|'${text}'|${text})(?![\\p{L}\\p{N}])`, 'gu'), '⟨t⟩');
+  }
+  const names = [...apps, ...typed ? [typed.app] : []].sort((left, right) => right.length - left.length);
+  for (const name of names) {
+    const mark = !typed || !isSameApp(name, typed.app) ? '⟨o⟩' : apps.some(app => isSameApp(app, typed.app)) ? '⟨ow⟩' : '⟨w⟩';
+    frame = frame.replace(new RegExp(`(?<![\\p{L}\\p{N}])${pattern(name)}(?![\\p{L}\\p{N}+#])`, 'giu'), mark);
+  }
+  // A "!" straight after unquoted typed text could be part of it.
+  frame = frame.replace(/’/gu, '\'').replace(/\.$|(?<!⟨t⟩)!$/u, '').toLowerCase();
+  return CONFIRMATIONS.some(form => form.test(frame));
 };
 
-/** Dan's words, the PC's confirmed steps and PI's answer for one verified action: what speech may repeat without adding. */
-interface VerifiedAction {
-  readonly words: ReadonlySet<string>;
-  readonly forms: ReadonlySet<string>;
+/** A verified action's answer that the model may say again, until Dan says something or the call moves on. */
+interface Confirmable {
+  readonly action: VerifiedPcAction;
   readonly stored: Promise<boolean>;
   until: number;
   /** Dan's latest words when the answer reached the model. Newer ones end this. */
   readonly from: number;
 }
-
-const verifiedWords = (text: string) => {
-  const words = new Set(wordsOf(text).trim().split(' '));
-  return { words, forms: new Set([...words].flatMap(formsOf)) };
-};
-
-// Every word is one the action already has, or grammar, and at least one is the former.
-const restates = (sentence: string, action: VerifiedAction): boolean => {
-  if (sentence.includes('?') || NEGATED.test(sentence)) return false;
-  let grounded = false;
-  for (const word of wordsOf(sentence).trim().split(' ')) {
-    if (ACKNOWLEDGED.has(word) || action.forms.has(word) || formsOf(word).some(form => action.words.has(form))) grounded = true;
-    else if (!GRAMMAR.has(word)) return false;
-  }
-  return grounded;
-};
 
 type SpeechPart = LiveFragment & { readonly booking?: LiveBookingState };
 
@@ -116,9 +120,9 @@ export interface LiveSpokenReplies {
   /**
    * PI's `answer` is about to reach the model: what was said is handed over first, then `store` puts the answer in History. With
    * `toModel` false this session's model is never given it, so nothing it says is taken as that answer said aloud.
-   * `verifiedWork` is Dan's request and the PC's confirmed steps, when the PC verified all of them.
+   * `verified` is what the PC proved for it, when it confirmed every step.
    */
-  answered(answer: string, store: () => Promise<boolean>, toModel?: boolean, verifiedWork?: string): void;
+  answered(answer: string, store: () => Promise<boolean>, toModel?: boolean, verified?: VerifiedPcAction): void;
   /** Everything said so far is handed over, so that something else (a typed message) can follow it. */
   flush(): void;
   /**
@@ -147,7 +151,7 @@ export function createLiveSpokenReplies(options: {
   // `read` is where the last repeated piece of the answer ended. Dan's words that start after `from` on the timeline are new to it.
   const answers: Array<{ readonly words: string; readonly stored: Promise<boolean>; until: number; read: number; from: number }> = [];
   // The latest verified action's answer, until Dan says something, a handoff or typed message follows or another answer arrives.
-  let verified: VerifiedAction | undefined;
+  let verified: Confirmable | undefined;
   // Dan's latest fragments, held only to tell whether he said something before a piece of speech began.
   const danWords: LiveFragment[] = [];
   let danStart = -1;
@@ -278,20 +282,24 @@ export function createLiveSpokenReplies(options: {
         interrupted = dan.length > 0;
       } else closeDan(alone);
     }
-    const voices = repeatOf(text, start, since);
+    // A repeat that changes the punctuation of the typed text claims another result.
+    const typed = verified?.action.typed;
+    const altered = typed !== undefined && wordsOf(text).includes(wordsOf(typed.text)) &&
+      !text.toLowerCase().includes(typed.text.toLowerCase());
+    const voices = altered ? undefined : repeatOf(text, start, since);
     if (booking && start >= booking.from) booking = undefined;
     const source = liveSpeechSource(parts);
     let said = text;
     let restated: Promise<boolean> | undefined;
-    // A rephrased confirmation of a verified action is that answer said aloud; only the sentences that add something are kept.
+    // A verified action's confirmation in other words is that answer said aloud; every other sentence is kept.
     if (!voices && verified && since <= verified.until) {
-      const action = verified;
+      const { action } = verified;
       const sentences = text.split(SENTENCE_BREAK);
-      const added = sentences.filter(sentence => !restates(sentence, action));
+      const added = sentences.filter(sentence => !confirms(sentence, action));
       if (added.length < sentences.length) {
-        action.until = options.clock.now() + LIVE_SPEECH_VOICING_MS;
+        verified.until = options.clock.now() + LIVE_SPEECH_VOICING_MS;
         said = added.join(' ');
-        if (!said) restated = action.stored;
+        if (!said) restated = verified.stored;
       }
     }
     const matched = voices ?? restated;
@@ -422,7 +430,7 @@ export function createLiveSpokenReplies(options: {
       cancelQuiet?.();
       cancelQuiet = options.clock.after(LIVE_SPEECH_QUIET_MS, close);
     },
-    answered: (answer, store, toModel = true, verifiedWork) => {
+    answered: (answer, store, toModel = true, action) => {
       close();
       booking = undefined;
       verified = undefined;
@@ -434,7 +442,7 @@ export function createLiveSpokenReplies(options: {
       const until = options.clock.now() + LIVE_SPEECH_VOICING_MS;
       answers.push({ words: wordsOf(answer), stored, until, read: 0, from: danStart });
       if (answers.length > ANSWERS_KEPT) answers.shift();
-      if (verifiedWork !== undefined) verified = { ...verifiedWords(`${verifiedWork} ${answer}`), stored, until, from: danStart };
+      if (action) verified = { action, stored, until, from: danStart };
     },
     flush,
     claim: (from, at) => {
@@ -516,9 +524,9 @@ export function createLiveSpokenHistory(options: Parameters<typeof createLiveSpo
       if (epoch === current && !ended) of(epoch).bookingReadback(handoff);
     },
     /** `asked` is the epoch of the model's ask, or nothing for a typed one, whose answer is the current session's. */
-    answered: (asked: number | undefined, answer: string, store: () => Promise<boolean>, verifiedWork?: string): void => {
+    answered: (asked: number | undefined, answer: string, store: () => Promise<boolean>, action?: VerifiedPcAction): void => {
       // A replaced session's answer is kept in History but no model is given it.
-      ahead(current).answered(answer, store, asked === undefined || asked === current, verifiedWork);
+      ahead(current).answered(answer, store, asked === undefined || asked === current, action);
     },
     claim: (epoch: number, from: number, at: number): ReturnType<LiveSpokenReplies['claim']> => ahead(epoch).claim(from, at),
     flush: (): void => { each(replies => { replies.flush(); }); },

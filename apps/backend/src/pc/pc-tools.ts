@@ -165,8 +165,10 @@ export type PcTurn = {
   unverifiedResult?: string;
   /** Apps the PC proved it opened, told with a later step's refusal or doubt. */
   opened?: string[];
-  /** The goals of the `pc_act` steps the PC completed. */
-  steps?: string[];
+  /** Every input the PC accepted that pressed, typed or changed something: the text it typed, or null for anything else. */
+  inputs?: (string | null)[];
+  /** The application the latest typed text went into. */
+  typedIn?: string;
 };
 /** What Dan hears about a PC turn: a later step's outcome never takes back the opens the PC proved. */
 export const pcReport = (turn: PcTurn, words: string): string =>
@@ -504,6 +506,8 @@ export class PcDispatcher {
     try {
       const result = await this.run(host, command, signal);
       outcome = 'ok';
+      const turn = pcTurn.getStore();
+      if (turn && sendsInput(command) && !scrolls(command)) (turn.inputs ??= []).push(typedText(command));
       return result;
     } catch (error) {
       // Nothing can say whether unanswered input happened, so this request sends no more.
@@ -585,6 +589,11 @@ const sendsInput = (command: PcCommand): boolean =>
 const scrolls = (command: PcCommand): boolean => command.name === 'scroll_point' ||
   ((command.name === 'uia_act' || command.name === 'browser_act') &&
     ['scroll', 'scroll_up', 'scroll_down'].includes(command.arguments.action));
+
+/** The exact text a command types into a window control, or null when it does anything else. */
+const typedText = (command: PcCommand): string | null => command.name === 'uia_act' &&
+  (command.arguments.action === 'type' || command.arguments.action === 'type_focused')
+  ? command.arguments.text ?? null : null;
 
 /** Typing keys or text into Chrome's focused field: the PC's `blocked` answer then has two possible causes. */
 function isKeyboardCommand(command: PcCommand): boolean {
@@ -718,7 +727,6 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           turn.unconfirmed = true;
           turn.unverifiedResult = ledger.outstanding;
         } else if (isRecord(result) && result.status === 'completed' && !ledger.sealed) {
-          if (isRecord(input) && typeof input.goal === 'string') (turn.steps ??= []).push(input.goal);
           delete turn.refusal;
           if (!turn.acted || !turn.unverifiedResult || ledger.hasClicks || result.textEntered === true) {
             delete turn.unconfirmed;
@@ -1966,6 +1974,8 @@ function guardedPcActBridge(
     try {
       const result = await pc.execute(command, signal, logger);
       if (result.acted === true) sent ??= { evidence };
+      const turn = pcTurn.getStore();
+      if (turn && result.acted === true && typedText(command) !== null && observedApplication) turn.typedIn = observedApplication;
       return result;
     } catch (error) {
       // The PC calls a step stale when the window lost the front as well, so read the window again to tell.

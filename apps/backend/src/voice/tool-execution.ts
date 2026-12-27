@@ -23,6 +23,7 @@ import {
   VOICE_TOOL_NAVIGATE_JARVIS_UI,
   refuseVoiceToolCall,
   voiceToolIdentity,
+  type VerifiedPcAction,
   type VoiceToolExecutor,
   type VoiceToolOutput,
   type VoiceToolOutputSettlement,
@@ -82,8 +83,14 @@ export function voiceTurnOrigin(
 
 // What a tool body decides; execute() puts the request's identity on it.
 type Outcome = Omit<VoiceToolOutputSettlement, 'identity'> | typeof abandoned;
-/** The words of the PC steps a turn confirmed, for History to know what a spoken confirmation only repeats. */
-const confirmedSteps = (turn: PcTurn): string => [...turn.opened ?? [], ...turn.steps ?? []].join(' ');
+/** The PC's own account of a verified turn. Any input but one text write leaves no claim History can take as repeated. */
+const verifiedPcAction = (turn: PcTurn): VerifiedPcAction => {
+  const [only, ...more] = turn.inputs ?? [];
+  const apps = turn.opened ?? [];
+  if (only === undefined) return { apps };
+  return typeof only === 'string' && !more.length && turn.typedIn
+    ? { apps, typed: { text: only, app: turn.typedIn } } : { apps: [] };
+};
 
 const output = (value: VoiceToolOutput, visualAnswer = false): Omit<VoiceToolOutputSettlement, 'identity'> => ({
   kind: 'output',
@@ -131,6 +138,8 @@ type Place = {
   readonly sessionId: string;
   readonly clientId: string | undefined;
   window: HeldWindow | undefined;
+  /** When the request reached the executor, before any lane made it wait. */
+  readonly arrivedAt: number;
 };
 /** A window a request left, for the requests after it that were already waiting. */
 type Claim = {
@@ -259,12 +268,13 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
   const takePlace = (request: VoiceToolRequest): Place => {
     const { sessionId } = request;
     const clientId = request.windowsOrigin?.clientId;
+    const arrivedAt = clock.now();
     const handOff = handOffTurns.get(request.turnId);
     if (handOff?.callId === request.callId) {
       const { order, claimsSeen, window } = handOff;
-      return { order, claimsSeen, windowSince: handOff.windowSince, sessionId, clientId, window };
+      return { order, claimsSeen, windowSince: handOff.windowSince, sessionId, clientId, window, arrivedAt };
     }
-    return { order: ++requests, claimsSeen: claimsMade, windowSince: windowSince(), sessionId, clientId,
+    return { order: ++requests, claimsSeen: claimsMade, windowSince: windowSince(), sessionId, clientId, arrivedAt,
       window: clientId === undefined ? undefined : previousControl(sessionId, clientId)?.window };
   };
   // For a request a later one has overtaken: what the requests before it left, those that landed while it waited included.
@@ -682,6 +692,10 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
             ownerRequest, app.reflexClassifier!, request.text, request.messageId, windowsOrigin, opening.launches, signal,
           ))
             : null;
+      // Where this request waited, in times only: behind the PI lane, then before PI got it or a direct write finished.
+      log.info({ route: direct ? 'direct' : 'pi', handedOff,
+        queuedMs: Math.round(startedAt - place.arrivedAt), prepareMs: Math.round(clock.now() - startedAt) },
+      'voice.ask_dispatch');
       if (direct) {
         const action = direct;
         settlePcTurn(action.outcome === 'ok');
@@ -696,7 +710,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
           answer: action.reply,
           ...(uncertain ? { status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } : {}),
         });
-        return done ? { ...settlement, verifiedAction: confirmedSteps(pcTurn) } : settlement;
+        return done ? { ...settlement, verifiedAction: verifiedPcAction(pcTurn) } : settlement;
       }
       const fastPathNote = [earlierAnswer, opening?.note].filter(Boolean).join('\n');
       const handedVisual = confirmedVisual ?? screen?.take();
@@ -778,7 +792,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         !pcTurn.unverifiedResult && !pcTurn.failedStep && usePcReceipt;
       return result.retainedResult && draftCommitOutcome === undefined && !result.visualShown
         ? { ...settlement, retainedResult: result.retainedResult, ...(result.itemizedBooking ? { itemizedBooking: true } : {}) }
-        : verified ? { ...settlement, verifiedAction: confirmedSteps(pcTurn) } : settlement;
+        : verified ? { ...settlement, verifiedAction: verifiedPcAction(pcTurn) } : settlement;
     } finally {
       screen?.cancel();
       signal.removeEventListener('abort', stopPiTurn);

@@ -8304,8 +8304,9 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       pcPointModel?: PcPointModel, firstMessageId?: number) => {
       let pc!: FakePc;
       const piAuth = createPiAuth(config.auth.tenantId, 'B'.repeat(43));
+      const logs: string[] = [];
       const { app, service, store, provider, device, sessionId, clock } = await startTrialCall({
-        scope: 'windows', windowsApp: { commands: [] }, piAuth, ...(firstMessageId ? { firstMessageId } : {}),
+        scope: 'windows', windowsApp: { commands: [] }, piAuth, logs, ...(firstMessageId ? { firstMessageId } : {}),
         beforeDial: (app, lease) => {
           pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
           pc.attach();
@@ -8331,7 +8332,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         headers: { authorization: `Bearer ${piAuth.dispatch.token}`, 'x-jarvis-message-id': run.messageId, 'x-jarvis-pi': 'turn' },
       })).json() as Record<string, unknown>);
       const receipt = (index: number) => JSON.parse((outputs()[index]!.item as { output: string }).output) as Record<string, unknown>;
-      return { app, pc, provider, device, say, delegate, outputs, receipt, tool, service, store, sessionId, clock };
+      return { app, pc, provider, device, say, delegate, outputs, receipt, tool, service, store, sessionId, clock, logs };
     };
 
     describe('one visible effect per intended step, clicked from pictures of the window', () => {
@@ -8796,6 +8797,15 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       { said: FRESH, kept: [FRESH] },
       { said: 'Notepad is open, but hello world was not written.', kept: ['Notepad is open, but hello world was not written.'] },
       { said: 'Is Notepad open with hello world?', kept: ['Is Notepad open with hello world?'] },
+      // A readback that claims another result than the PC's receipt stays in History.
+      ...[
+        'Notepad is open with “world hello” written.',
+        'Notepad is open with “hello hello world” written.',
+        'Notepad is open with “hello” written.',
+        'The document is open with “hello world” written. Notepad is now open with “world hello” written.',
+        'I wrote hello, world in Notepad.',
+        'Notepad is open with “hello world!” written.',
+      ].map(said => ({ said, kept: [said] })),
       { said: REPHRASED, kept: [REPHRASED], but: 'one step failed' },
       { said: REPHRASED, kept: [REPHRASED], but: 'Dan spoke again' },
     ].map(row => ({ but: '', ...row })))('records one confirmation of a verified launch and write when Live says: $said $but', async ({ said, kept, but }) => {
@@ -8846,6 +8856,22 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(pc.typed).toEqual(['hello world']);
       expect(store.messages.filter(message => message.role === 'jarvis').map(message => message.text))
         .toEqual([receipt(0).answer]);
+    });
+
+    it('times how long a spoken request waited behind a busy PI turn, without any of Dan\'s words', async () => {
+      const { logs, provider, say } = await spokenPcCall(typesQuoted, { classify: async () => null });
+      say(1, 1_000, 'What is new today?');
+      await until(() => provider.runs.length === 1, 'the busy turn');
+      say(2, 5_000, 'Open Notepad and write hello world.');
+      await quiet(120);
+      provider.runs[0]!.finish('Nothing much.');
+      await until(() => provider.runs.length === 2, 'the waiting request');
+
+      const lines = logs.filter(line => line.includes('"msg":"voice.ask_dispatch"'));
+      expect(lines.map(line => JSON.parse(line) as object)).toMatchObject([{ route: 'pi' }, { route: 'pi', handedOff: false }]);
+      expect((JSON.parse(lines[1]!) as { queuedMs: number }).queuedMs).toBeGreaterThanOrEqual(100);
+      expect(lines.join('')).not.toMatch(/Notepad|hello/u);
+      provider.runs[1]!.finish('Done.');
     });
 
     const expectOvertaken = (answer: Record<string, unknown>) => {
