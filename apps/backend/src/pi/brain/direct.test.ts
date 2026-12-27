@@ -134,8 +134,112 @@ async function setup(replies: Reply[] = [], options: {
     { runId: randomUUID(), body: 'WAKE: a meeting moved', route: 'direct', ...extra }, new AbortController().signal,
   );
   const brainLog = () => logs.find(([event]) => event === 'pi.brain_run')?.[1];
-  return { gateway, registry, proactive, store, ran, sent, modelFetch, chatFetch, usage, runtime, wake, brainLog };
+  return { gateway, registry, proactive, store, ran, sent, modelFetch, chatFetch, usage, runtime, wake, brainLog, logs };
 }
+
+/** Runs a wake that waits on the provider without real delays. */
+async function withoutRealWaits<T>(work: () => Promise<T>): Promise<T> {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  try {
+    let done = false;
+    const result = work().finally(() => { done = true; });
+    while (!done) await vi.advanceTimersByTimeAsync(1_000);
+    return await result;
+  } finally { vi.useRealTimers(); }
+}
+
+const throttled = (retryAfterMs: number) => new Response(JSON.stringify({
+  error: { code: '429', message: 'Requests have exceeded the token rate limit. SYNTHETIC-PRIVATE-DETAIL' },
+}), { status: 429, headers: { 'retry-after-ms': String(retryAfterMs) } });
+
+describe('a rate-limited direct wake', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+  const issue = () => answered([call('call_tool', { name: 'create_issue', arguments: { title: 'Follow up' } })]);
+  const bigRound = (output: unknown[]) => answered(output, { usage: { input_tokens: 27_000, output_tokens: 300 } });
+
+  it('waits out a full token minute and resends the identical request, never the tools already run', async () => {
+    // The provider admits a request while this minute's billed tokens are under 50,000.
+    let windowStart = 0;
+    let used = 0;
+    const script = [
+      call('find_tools', { query: 'probe' }), call('call_tool', { name: 'create_issue', arguments: { title: 'Follow up' } }),
+      call('call_tool', { name: 'list_projects', arguments: {} }), say('Created it.'),
+    ];
+    let step = 0;
+    const t = await setup([], { fallback: () => {
+      if (performance.now() - windowStart >= 60_000) { windowStart = performance.now(); used = 0; }
+      if (used >= 50_000) return throttled(Math.ceil(windowStart + 60_000 - performance.now()));
+      used += 27_300;
+      return bigRound([script[step++]]);
+    } });
+    const authorize = vi.fn(async () => true);
+    const result = await withoutRealWaits(async () => {
+      windowStart = performance.now();
+      return t.wake({ authorizeContinuation: authorize });
+    });
+    expect(result).toMatchObject({ ok: true, text: 'Created it.', rounds: 4 });
+    expect(t.ran.filter((entry) => entry.startsWith('create_issue'))).toHaveLength(1);
+    expect(t.sent).toHaveLength(5);
+    expect(t.sent[3]!.body).toEqual(t.sent[2]!.body);
+    // Every attempt is admitted by the budget first; the rejected one is billed to nobody.
+    expect(authorize).toHaveBeenCalledTimes(5);
+    expect(result.usage).toMatchObject({ inputTokens: 108_000, outputTokens: 1200 });
+    const waits = t.logs.filter(([event]) => event === 'pi.stream_retry').map(([, fields]) => fields);
+    expect(waits).toEqual([expect.objectContaining({
+      reason: 'http_rate_limited', status: 429, round: 3, attempt: 1, providerMessage: 'Token rate limit reached.',
+      delayMs: expect.toSatisfy((ms: number) => ms > 50_000 && ms <= 60_000),
+    })]);
+    expect(JSON.stringify(t.logs)).not.toContain('SYNTHETIC-PRIVATE-DETAIL');
+  });
+
+  it('stops a throttle that does not clear after two waits, keeping the one write and failing plainly', async () => {
+    const t = await setup([() => answered([call('find_tools', { query: 'probe' })]), issue], { fallback: () => throttled(1_000) });
+    const result = await withoutRealWaits(() => t.wake());
+    expect(result).toMatchObject({ ok: false, outcome: 'failed', error: { code: 'pi_unavailable', detail: 'http_429' } });
+    expect(t.sent).toHaveLength(5);
+    expect(t.ran).toHaveLength(1);
+    expect(result.usage).toMatchObject({ inputTokens: 2000, outputTokens: 200 });
+    expect(t.brainLog()).toMatchObject({ errorDetail: 'http_429', round: 3, actionCount: 1 });
+    expect(t.logs.filter(([event]) => event.startsWith('pi.stream_')).map(([event, fields]) => [event, fields.attempt]))
+      .toEqual([['pi.stream_retry', 1], ['pi.stream_retry', 2], ['pi.stream_failed', 3]]);
+  });
+
+  it.each(['claim', 'budget', 'cancel'] as const)('sends nothing more after losing its %s during a wait', async (gate) => {
+    const stop = new AbortController();
+    let refused = false;
+    const t = await setup([() => answered([call('find_tools', { query: 'probe' })]), () => {
+      refused = true;
+      if (gate === 'cancel') setTimeout(() => stop.abort(), 1_000);
+      return throttled(5_000);
+    }]);
+    const result = await withoutRealWaits(() => t.gateway.runBrain({
+      runId: randomUUID(), body: 'WAKE: a meeting moved', route: 'direct',
+      holdsLease: async () => gate !== 'claim' || !refused,
+      authorizeContinuation: async () => gate !== 'budget' || !refused,
+    }, stop.signal));
+    expect(result.outcome).toBe(gate === 'cancel' ? 'cancelled' : 'failed');
+    expect(t.sent).toHaveLength(2);
+    expect(result.usage).toMatchObject({ inputTokens: 1000, outputTokens: 100 });
+  });
+
+  it.each([
+    ['a zero wait', { 'retry-after-ms': '0' }, 1_000],
+    ['a date already past', { 'retry-after': 'Sun, 01 Nov 2026 10:00:00 GMT' }, 1_000],
+    ['the longest of two conflicting waits', { 'retry-after-ms': '2000', 'retry-after': '30' }, 30_000],
+    ['an unreadable wait', { 'retry-after': 'soon' }, 22_500],
+    ['no wait at all', {}, 22_500],
+    ['a wait past the deadline', { 'retry-after': '220' }, undefined],
+    ['an oversized wait', { 'retry-after': '99999999999999999999' }, undefined],
+  ] as const)('handles %s without spinning', async (_name, headers, waited) => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    const t = await setup([() => new Response(null, { status: 429, headers }), () => answered([say('Quiet.')])]);
+    const result = await withoutRealWaits(() => t.wake());
+    expect(result.ok).toBe(waited !== undefined);
+    expect(t.sent).toHaveLength(waited === undefined ? 1 : 2);
+    expect(t.logs.find(([event]) => event === 'pi.stream_retry')?.[1].delayMs).toBe(waited);
+    if (waited === undefined) expect(result).toMatchObject({ costDkk: 0, error: { detail: 'http_429' } });
+  });
+});
 
 describe('durable wake identity', () => {
   const change = (id: string, version: string) => ({
@@ -473,7 +577,9 @@ describe('the direct background route', () => {
 
   it.each([429, 500])('prices encrypted history and tool output before dispatch and accounts a %i once', async status => {
     const reasoning = { type: 'reasoning', encrypted_content: 'A'.repeat(310_000) };
-    const t = await setup([() => answered([reasoning, call('find_tools', { query: 'probe' })]), () => new Response(null, { status })]);
+    // The 429 asks for a longer wait than the wake has left, so it is not sent again.
+    const t = await setup([() => answered([reasoning, call('find_tools', { query: 'probe' })]),
+      () => new Response(null, { status, headers: { 'retry-after': '600' } })]);
     const authorize = vi.fn(async () => true);
     const result = await t.wake({ authorizeContinuation: authorize });
     expect(t.sent).toHaveLength(2);
@@ -831,7 +937,7 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       body => {
         if (mode === 'socket') throw new Error('connection lost');
         if (mode === 'missing') return answered([say(quietText(JSON.stringify(body.input)))], { usage: undefined });
-        return new Response(null, { status: Number(mode) });
+        return new Response(null, { status: Number(mode), headers: { 'retry-after': '600' } });
       },
     ]);
     const ledger = vi.spyOn(t.proactive.spend, 'record');

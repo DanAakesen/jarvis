@@ -67,6 +67,11 @@ export type PiEvent =
    * `otherModel` names a model other than the selected one that served it, so its tokens are not priced as that one's.
    */
   | { readonly kind: 'round_done'; readonly usage: PiUsage; readonly servedModel?: string; readonly otherModel?: string }
+  /** A direct request was refused for its rate. `retry` says whether the identical request is sent again after `delayMs`. */
+  | {
+    readonly kind: 'rate_limited'; readonly round: number; readonly attempt: number; readonly delayMs: number;
+    readonly retry: boolean; readonly retryAfterMs?: number; readonly providerMessage?: string;
+  }
   | { readonly kind: 'done'; readonly usage: PiUsage; readonly responseId: string | null; readonly rounds?: number; readonly answered?: number; readonly final?: PiFinal; readonly servedModel?: string };
 
 /**
@@ -237,6 +242,8 @@ export interface PiBrainRequest {
   /** Read once when the wake starts, so a setting changed during the wake cannot change its model or price. */
   readonly selection: PiBrainSelection;
   readonly signal: AbortSignal;
+  /** When the wake's deadline falls, on the `performance.now()` clock. */
+  readonly deadlineAt: number;
   readonly authorizeContinuation?: BrainWakeInput['authorizeContinuation'];
   readonly holdsLease?: PiBrainRun['holdsLease'];
   readonly onStage?: (stage: BrainGatewayStage, round: number) => void;
@@ -633,7 +640,7 @@ async function untilAborted<T>(work: () => Promise<T>, signal: AbortSignal): Pro
 }
 
 /** Waits, and ends at once with the signal's reason when the turn is cancelled or runs out of time. */
-function pause(ms: number, signal: AbortSignal): Promise<void> {
+export function pause(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.reject(signal.reason);
   if (ms <= 0) return Promise.resolve();
   return new Promise((resolve, reject) => {
@@ -840,7 +847,7 @@ function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefin
 }
 
 /** Bound the time and size of optional error and cancellation diagnostics. */
-async function readDiagnosticBody(response: Response, signal: AbortSignal): Promise<Record<string, unknown> | undefined> {
+export async function readDiagnosticBody(response: Response, signal: AbortSignal): Promise<Record<string, unknown> | undefined> {
   const reader = response.body?.getReader();
   if (!reader) return undefined;
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(1000)]);
@@ -2349,7 +2356,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         });
         const events = directBrain
           ? directBrain.respond({
-              message, progress, turn: grant.turn, selection: turnSelection, signal: deadline,
+              message, progress, turn: grant.turn, selection: turnSelection, signal: deadline, deadlineAt: started + timeoutMs,
               authorizeContinuation: input.authorizeContinuation && ((observed, bound) =>
                 input.authorizeContinuation!(matchedUsage || estimatedUsage || unpricedUsage
                   ? { ...observed, capAccountedDkk: directCharge() } : observed, bound)),
@@ -2369,7 +2376,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
             firstTextMs ??= Math.round(performance.now() - started);
             text += event.text;
           } else if (event.kind === 'done') { usage = event.usage; rounds = event.rounds; servedModel = event.servedModel; }
-          else if (event.kind === 'round_done') {
+          else if (event.kind === 'rate_limited') {
+            log(event.retry ? 'pi.stream_retry' : 'pi.stream_failed', {
+              reason: 'http_rate_limited', status: 429, code: 'http_429', reqId: grant.activation?.id ?? input.runId,
+              round: event.round, attempt: event.attempt, delayMs: event.delayMs,
+              retryAfterMs: event.retryAfterMs, providerMessage: event.providerMessage,
+            });
+          } else if (event.kind === 'round_done') {
             if (event.otherModel) otherModel = { name: event.otherModel, usage: event.usage };
             if (direct) {
               const price = event.otherModel ? null : verifiedPiCostDkk(event.usage, turnSelection.underlyingModel);

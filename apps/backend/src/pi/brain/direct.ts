@@ -5,10 +5,12 @@ import { normalizeFoundryProjectEndpoint } from '../../voice/realtime-protocol.j
 import { PI_MCP_SERVER_LABEL } from '../definition.js';
 import { PiGatewayError } from '../errors.js';
 import {
-  addResponseUsage, httpFailure, type PiBrainRequest, type PiBrainSelection, type PiBrainTransport, type PiEvent,
+  addResponseUsage, httpFailure, pause, readDiagnosticBody,
+  type PiBrainRequest, type PiBrainSelection, type PiBrainTransport, type PiEvent,
 } from '../gateway.js';
 import { turnWhere } from '../mcp.js';
 import { ESTIMATED_PROMPT_TOKENS, type PiUsage } from '../pricing.js';
+import { rateLimitDetails } from '../rate-limit.js';
 import { openPiDoor, type PiDoorFactory, type PiDoorSession, type PiDoorTool } from './door.js';
 import { isBrainFailureDetail } from './outcomes.js';
 
@@ -20,6 +22,12 @@ import { isBrainFailureDetail } from './outcomes.js';
 const maxResponsesPerWake = 24;
 const maxToolCallsPerWake = 48;
 const maxOutputTokens = 16_000;
+// A request refused with 429 generated and billed nothing, so the same one may be sent again.
+const maxRateRetries = 2;
+// Used when the provider names no wait: both retries together then cross its one-minute token window.
+const rateBackoffMs = 20_000;
+// What a resent request needs before the wake deadline; one cut off there is still charged.
+const retryHeadroomMs = 30_000;
 const inlineSkill = 'jarvis-brain';
 const loadSkill = 'load_skill';
 const notSentCodes = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT']);
@@ -61,7 +69,7 @@ interface FunctionCall {
 }
 
 type Posted = { readonly reply: Record<string, unknown>; readonly usage: PiUsage; readonly reduced: boolean }
-  | { readonly error: unknown; readonly usage?: PiUsage | undefined };
+  | { readonly error: unknown; readonly usage?: PiUsage | undefined; readonly rateLimit?: ReturnType<typeof rateLimitDetails> };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -212,6 +220,10 @@ export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport
       };
     }
     onHeaders();
+    if (response.status === 429) {
+      const diagnostic = await readDiagnosticBody(response, both);
+      return { error: httpFailure(429), rateLimit: rateLimitDetails(diagnostic?.error ?? diagnostic, new Date(), response.headers) };
+    }
     if (!response.ok) {
       void response.body?.cancel().catch(() => undefined);
       return { error: httpFailure(response.status), usage: response.status === 408 || response.status >= 500 ? estimate : undefined };
@@ -274,8 +286,24 @@ export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport
           model: selection.model, instructions, input, tools, store: false, include: ['reasoning.encrypted_content'],
           reasoning: { effort: selection.effort }, max_output_tokens: limit,
         });
-        onStage?.('response_headers', round);
-        const posted = await post(encode, request, total, () => onStage?.('response_body', round));
+        let posted: Posted;
+        for (let attempt = 1; ; attempt += 1) {
+          onStage?.('response_headers', round);
+          posted = await post(encode, request, total, () => onStage?.('response_body', round));
+          if ('reply' in posted || !posted.rateLimit) break;
+          signal.throwIfAborted();
+          // Tools already run stay in `input` and are never run again. Each attempt passes the budget and lease again.
+          const { retryAfterMs } = posted.rateLimit;
+          // The provider's wait, never under a second per attempt. Without one, a growing wait with jitter.
+          const delayMs = retryAfterMs === undefined
+            ? Math.round(rateBackoffMs * attempt * (1 + Math.random() / 4))
+            : Math.max(retryAfterMs, 1_000 * attempt);
+          const retry = attempt <= maxRateRetries && delayMs + retryHeadroomMs <= request.deadlineAt - performance.now();
+          yield { kind: 'rate_limited', round, attempt, delayMs, retry, ...posted.rateLimit };
+          if (!retry) break;
+          onStage?.('retry_wait', round);
+          await pause(delayMs, signal);
+        }
         if (!('reply' in posted)) {
           if (posted.usage) yield { kind: 'round_done', usage: posted.usage };
           throw posted.error;
