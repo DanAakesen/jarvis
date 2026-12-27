@@ -52,7 +52,10 @@ final class JarvisWidgetSnapshotPublisher {
         JarvisFactoryWidgetActions.queue = store.map { JarvisFactoryWidgetActionQueue(directory: $0.directory) }
         JarvisFactoryWidgetActions.handler = { [weak self] action, id in
             guard let self else { throw JarvisFactoryWidgetActions.Failure.unavailable }
+            let current = self.generation
             try await self.run(action, id: id)
+            guard self.generation == current else { return }
+            await JarvisAppCache.invalidateAll(.factory)
             await self.refresh()
         }
         Task { await refresh() }
@@ -66,10 +69,14 @@ final class JarvisWidgetSnapshotPublisher {
         refreshingGeneration = current
         defer { if refreshingGeneration == current { refreshingGeneration = nil } }
         if let queue = JarvisFactoryWidgetActions.queue {
+            // A batch of taps needs only one replacement read for the page and the widget.
+            var changed = false
             for pending in queue.drain() {
                 guard generation == current else { return }
-                try? await run(pending.action, id: pending.id)
+                if (try? await run(pending.action, id: pending.id)) != nil { changed = true }
             }
+            guard generation == current else { return }
+            if changed { await JarvisAppCache.invalidateAll(.factory) }
         }
         var snapshot: JarvisWidgetSnapshot
         if case .snapshot(let previous) = store.load() { snapshot = previous } else { snapshot = JarvisWidgetSnapshot() }
@@ -125,7 +132,6 @@ final class JarvisWidgetSnapshotPublisher {
         case .resume: _ = try await factoryClient.controlTask(.init(taskId: id, action: .resume))
         case .retry: _ = try await factoryClient.retryTask(id: id)
         }
-        await JarvisAppCache.invalidateAll(.factory)
     }
 
     /// A failed load keeps the last good value and records why, so the widget shows it stale.

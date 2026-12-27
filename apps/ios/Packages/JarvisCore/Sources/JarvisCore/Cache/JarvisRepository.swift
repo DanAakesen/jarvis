@@ -180,10 +180,14 @@ public actor JarvisCache {
     /// Drops every scope of one kind (for example all note folders after a note was saved).
     public func invalidateAll(kind: JarvisRepositoryKind) async {
         guard let account else { return }
-        for key in Array(revisions.keys) where key.hasPrefix(kind.rawValue) {
+        // A note write can add, remove or move task lines. Their identity includes the source path.
+        // Retire that derived list alongside the notes, before suspending for either storage operation.
+        let openTasks = kind == .notes ? JarvisRepositoryKind.tasks.key(scope: "open") : nil
+        for key in Array(revisions.keys) where key.hasPrefix(kind.rawValue) || key == openTasks {
             if let revision = revisions[key] { cancelPending(revision: revision) }
             revisions[key] = UUID()
         }
+        if let openTasks { await storage.remove(account: account, key: openTasks) }
         await storage.remove(account: account, keyPrefix: kind.rawValue)
     }
 
@@ -291,6 +295,21 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         let signpost = JarvisSignpost.begin("open", key)
         defer { JarvisSignpost.end("open", signpost) }
         guard let session = await cache.session(), !Task.isCancelled else { return }
+        // A live page must not interpret a superseded stream as an empty or successful load.
+        // Rejoin the replacement without forcing another read. One-shot callers handle supersession themselves.
+        var replace = force
+        while !Task.isCancelled {
+            let change = superseded ?? (sharesRefresh ? SupersededFlag() : nil)
+            await readRevision(session, force: replace, superseded: change, continuation: continuation)
+            guard superseded == nil, change?.isSet == true, await cache.isCurrent(session) else { return }
+            replace = false
+        }
+    }
+
+    private func readRevision(
+        _ session: UUID, force: Bool, superseded: SupersededFlag?,
+        continuation: AsyncStream<JarvisRepositoryUpdate<Value>>.Continuation
+    ) async {
         let revision = await cache.revision(for: key, replacingFor: sharesRefresh && force ? session : nil)
         let id = JarvisCache.RefreshID(revision: revision, valueType: ObjectIdentifier(Value.self), timeout: refreshTimeout)
         guard sharesRefresh else {

@@ -61,7 +61,6 @@ struct JarvisChatTaskResultSheet: View {
                     onOpenSource: nil,
                     onChanged: {
                         Task {
-                            await JarvisAppCache.invalidateAll(.tasks)
                             await JarvisAppCache.invalidateAll(.notes)
                         }
                     },

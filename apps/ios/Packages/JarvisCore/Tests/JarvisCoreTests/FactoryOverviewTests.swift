@@ -205,18 +205,92 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(reads, 4)
     }
 
-    func testSharedTaskReadSurvivesOneReaderLeavingAndStopsWhenTheLastLeaves() async throws {
-        actor Counter {
-            var calls = 0
-            func begin() { calls += 1 }
-        }
+    private actor ReadCounter {
+        var calls = 0
+        func read() -> Int { calls += 1; return calls }
+    }
+
+    func testFactoryPageKeepsReadingAfterWidgetInvalidationAndSharesTheReplacement() async {
         let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
         await cache.bind(account: "test")
-        let calls = Counter()
+        for scope in ["projects", "1", "overview:1", "releases:1"] {
+            let probe = ReadCounter()
+            let warm = scope == "1"
+            if warm {
+                _ = await JarvisRepository<Int>(cache: cache, kind: .factory, scope: scope) { _ in
+                    .modified(0, validator: "before")
+                }.resolve()
+            }
+            let (started, start) = AsyncStream<Void>.makeStream()
+            let repository = JarvisRepository<Int>(cache: cache, kind: .factory, scope: scope) { validator in
+                let call = await probe.read()
+                XCTAssertEqual(validator, warm && call == 1 ? "before" : nil)
+                if call == 1 {
+                    start.yield()
+                    try await Task.sleep(for: .seconds(5))
+                }
+                return .modified(call, validator: nil)
+            }
+            // The screen consumes updates(), while the widget takes a one-shot snapshot after the write.
+            let page = repository.updates(force: warm)
+            for await _ in started { break }
+            await cache.invalidateAll(kind: .factory)
+            async let widget = repository.resolve()
+            var shown: [Int] = []
+            for await update in page {
+                switch update {
+                case .cached(let value, _), .fresh(let value): shown.append(value)
+                case .failed: XCTFail("Cancelled the visible \(scope) reader")
+                default: break
+                }
+            }
+            let snapshot = await widget
+            let count = await probe.calls
+            XCTAssertEqual(shown, warm ? [0, 2] : [2], scope)
+            XCTAssertEqual(snapshot.value, 2, scope)
+            XCTAssertEqual(count, 2, scope)
+        }
+    }
+
+    func testReplacedPageReadReportsFailureAndNeverFollowsAnotherAccount() async {
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "test")
+        for switching in [false, true] {
+            let probe = ReadCounter()
+            let (started, start) = AsyncStream<Void>.makeStream()
+            let tasks = JarvisRepository<Int>(cache: cache, kind: .tasks, scope: "open") { _ in
+                if await probe.read() == 1 {
+                    start.yield()
+                    try await Task.sleep(for: .seconds(5))
+                }
+                throw JarvisClientError.networkFailure
+            }
+            let page = tasks.updates(force: true)
+            for await _ in started { break }
+            if switching { await cache.bind(account: "another") }
+            else { await cache.invalidateAll(kind: .notes) }
+            var failures = 0
+            for await update in page {
+                switch update {
+                case .failed: failures += 1
+                case .refreshing: break
+                default: XCTFail("Stale result reached Tasks")
+                }
+            }
+            let count = await probe.calls
+            XCTAssertEqual(failures, switching ? 0 : 1)
+            XCTAssertEqual(count, switching ? 1 : 2)
+        }
+    }
+
+    func testSharedTaskReadSurvivesOneReaderLeavingAndStopsWhenTheLastLeaves() async throws {
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "test")
+        let calls = ReadCounter()
         let (started, start) = AsyncStream<Void>.makeStream()
         let (released, release) = AsyncStream<Void>.makeStream()
         let repository = JarvisRepository<Int>(cache: cache, kind: .tasks, scope: "open") { _ in
-            await calls.begin()
+            _ = await calls.read()
             start.yield()
             for await _ in released { break }
             try Task.checkCancellation()

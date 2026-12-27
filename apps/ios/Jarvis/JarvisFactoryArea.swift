@@ -571,6 +571,7 @@ struct JarvisFactoryArea: View {
             guard !Task.isCancelled, projectsRequest == request else { return }
             projectsError = true
         }
+        guard !Task.isCancelled, projectsRequest == request else { return }
         projectLoading = false
     }
 

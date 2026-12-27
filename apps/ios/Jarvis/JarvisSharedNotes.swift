@@ -147,7 +147,6 @@ import Observation
         defer { if session == epoch { resendingDrafts = false } }
         guard await JarvisNoteDraftResender(transport: client).resendAll() > 0, session == epoch else { return }
         await JarvisAppCache.invalidateAll(.notes)
-        await JarvisAppCache.invalidateAll(.tasks)
         if session == epoch { draftSendRevision += 1 }
     }
 

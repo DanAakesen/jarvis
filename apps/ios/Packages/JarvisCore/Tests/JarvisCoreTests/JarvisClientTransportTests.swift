@@ -2036,6 +2036,40 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertTrue(requests.allSatisfy { $0.headers["If-None-Match"] == nil })
     }
 
+    func testNoteChangesRetireTheWarmOpenTaskListForMoveDuplicateAndUndo() async throws {
+        let original = "Personal/Plan.md"
+        let moved = "Work/Plan.md"
+        let copy = "Work/Plan 2.md"
+        func page(_ paths: [String]) -> HTTPResponse {
+            let items = paths.map { path -> [String: Any] in
+                let id = String(repeating: path == original ? "1" : path == moved ? "2" : "3", count: 64)
+                return ["id": id, "text": "Check status", "done": false, "priority": "normal",
+                        "path": path, "line": 2, "version": id, "scope": path == original ? "personal" : "work"]
+            }
+            return jsonResponse(status: 200, body: ["items": items, "total": paths.count, "truncated": false,
+                                                      "today": "2026-12-01", "readAt": "2026-12-01T10:00:00Z"])
+        }
+        let pages = [[original], [moved], [moved, copy], [moved], [moved, copy]]
+        let transport = FakeHTTPTransport(pages.map { .response(page($0)) })
+        let notes = JarvisNotesClient(client: try makeClient(transport: transport))
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { Date(timeIntervalSince1970: 1_795_344_000) })
+        await cache.bind(account: "test")
+        let tasks = JarvisRepository<VaultTaskList>(cache: cache, kind: .tasks, scope: "open") {
+            try await notes.fetchOpenTasks(validator: $0)
+        }
+        for (index, paths) in pages.enumerated() {
+            if index > 0 { await cache.invalidateAll(kind: .notes) }
+            let list = await tasks.resolve()
+            XCTAssertEqual(list.value?.items.map(\.path), paths)
+            await cache.invalidate(kind: .notes, scope: "pins")
+            let warm = await tasks.resolve()
+            XCTAssertEqual(warm.value, list.value)
+        }
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, pages.count)
+        XCTAssertTrue(requests.allSatisfy { $0.url.path == "/api/vault/tasks" && $0.url.query == "state=open" })
+    }
+
     func testReopeningWarmPersonalFolderShowsAnOutsideWriteWithoutPullToRefresh() async throws {
         let item = ["path": "Personal/Test 2.md", "title": "Test 2", "folder": "Personal",
                     "directory": "Personal", "updatedAt": "2026-11-22T10:00:00.000Z"]

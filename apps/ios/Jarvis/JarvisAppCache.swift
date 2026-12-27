@@ -87,7 +87,6 @@ enum JarvisAppCache {
 
     static func removeDeletedNote(path: String, client: JarvisNotesClient?) async {
         await invalidateAll(.notes)
-        await invalidateAll(.tasks)
         await JarvisSharedNotes.shared.change(.init(.removeNote, path: path), client: client)
     }
 

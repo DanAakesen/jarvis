@@ -63,7 +63,6 @@ extension JarvisNotePageView {
     @MainActor
     private func rebase(path: String, title: String, body: String) async {
         await JarvisAppCache.invalidateAll(.notes)
-        await JarvisAppCache.invalidateAll(.tasks)
         do {
             let fresh = try await client.readNote(path: path)
             if draftTitle == title, bodyText == body {
