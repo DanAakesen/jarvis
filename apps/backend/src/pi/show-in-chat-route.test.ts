@@ -1,4 +1,4 @@
-import { isNowSseEvent, isChatBlock, type ChatBlock } from '@jarvis/contracts';
+import { isChatBlock, isNowSseEvent } from '@jarvis/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import type { AppleMapsServer } from '../core/apple-maps-server.js';
@@ -479,101 +479,31 @@ describe('Apple Maps through the shared PI door', () => {
     const called = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: { query: 'Invented Office', origin: 'Invented Hotel' } });
     expect(called).toMatchObject({ outcome: 'refused', result: { refused: 'No phone workspace is connected. Connected devices: none.' } });
   });
-});
 
-// Dan asked for Berlin's next seven days and got seven day titles with text values. The fetched values are drawn instead.
-describe('a fetched forecast is shown as charts, never as text rows', () => {
-  const weather = () => {
+  // Dan's Berlin request returned seven day titles. The model can now ask weather to draw the fetched values itself.
+  it('draws a shown forecast as Chat charts once, and claims nothing in Voice', async () => {
     const artifacts = new InMemoryHtmlArtifacts();
-    return createWeatherModule(artifacts, createOpenMeteoStub().fetch, new InMemoryWorkspaceItems(artifacts));
-  };
-  const rows = (days: Json[]) => days.map(day => ({
-    title: new Intl.DateTimeFormat('en-GB', { weekday: 'short', day: 'numeric', timeZone: 'UTC' }).format(new Date(day.date)),
-    description: `High ${day.temperatureMaxC} °C, low ${day.temperatureMinC} °C, rain ${day.precipitationProbabilityPercent} %`,
-  }));
-  const listView = (items: Json[]) => ({ version: 1, title: 'Berlin next 7 days', renderer: 'list', source: { id: 'now', status: 'complete' }, data: { items } });
-  const listBlock = (items: Json[]) => ({ version: 1, type: 'view', title: 'Berlin next 7 days', source: { label: 'Open-Meteo' },
-    summary: 'Daily forecast for Berlin.', data: { view: listView(items) } });
-
-  async function fetched(channel: 'chat' | 'voice', extra: Record<string, unknown> = {}) {
-    const context = setup(channel, undefined, undefined, [weather()]);
-    const activation = { id: 'a1', type: channel, source: null, slotKey: null, stateRevision: 1 };
-    const grant = context.registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42',
-      signal: new AbortController().signal, activation });
-    const call = async (name: string, args: Record<string, unknown>) => {
-      await context.tool('find_tools', { turn: grant.turn, query: name.replaceAll('_', ' ') });
-      return context.tool('call_tool', { turn: grant.turn, name, arguments: args });
-    };
-    const forecast = () => call('weather', { location: 'Berlin', days: 7, report: false, ...extra });
-    return { ...context, grant, call, forecast };
-  }
-
-  it('replaces the failing seven-row panel with temperature and rain charts in Chat, once', async () => {
-    const { app, grant, call, forecast } = await fetched('chat');
-    const days = (await forecast()).result.forecast as Json[];
-    expect(days).toHaveLength(7);
-    const shown = await call('show_in_chat', listBlock(rows(days)));
-    expect(shown).toMatchObject({ outcome: 'ok', result: { confirmation: expect.stringContaining('as charts') } });
-    // The whole week packed into one long field is the same forecast, not prose to refuse and not a second chart.
-    const packed = await call('show_in_chat', { ...listBlock([]), data: { view: { ...listView([]), renderer: 'detail',
-      data: { fields: [{ label: 'Week', value: rows(days).map(row => `${row.title}: ${row.description}`).join('. ') }] } } } });
-    expect(JSON.stringify(packed.result)).toContain('already shown');
-    expect(grant.receipts.some(receipt => receipt.visual)).toBe(true);
-    const blocks = app.chatBlocks.take('7') as Extract<ChatBlock, { type: 'chart' }>[];
-    expect(blocks).toHaveLength(1);
-    // The stored contract both clients decode: two panels with their own unit and scale.
-    expect(isChatBlock(blocks[0])).toBe(true);
-    expect(blocks[0]!.data.panels.map(panel => [panel.unit, panel.kind, panel.series.map(series => series.name)]))
-      .toEqual([['°C', 'line', ['High', 'Low']], ['%', 'bar', ['Chance of rain']]]);
-    expect(blocks[0]!.data.panels[0]!.series[0]!.points.map(point => point.y)).toEqual(days.map(day => day.temperatureMaxC));
-    expect(blocks[0]!.data.panels[1]!.series[0]!.points.map(point => point.y)).toEqual(days.map(day => day.precipitationProbabilityPercent));
-  });
-
-  it('keeps a table of the forecast and a list that only used the weather', async () => {
-    const { app, call, forecast } = await fetched('chat');
-    const days = (await forecast()).result.forecast as Json[];
-    await call('show_in_chat', { ...table, data: { view: { ...table.data.view, columns: ['Day', 'High'], rows: days.map(day => [day.date, day.temperatureMaxC]) } } });
-    await call('show_in_chat', listBlock([{ title: 'Warm coat', description: 'Lows reach -2 °C' }, { title: 'Umbrella' }, { title: 'Boots' }]));
-    expect(app.chatBlocks.take('7').map(block => block.type === 'view' && 'view' in block.data && block.data.view.renderer))
-      .toEqual(['table', 'list']);
-  });
-
-  it('draws the chart itself in Danish when the model asks to show the forecast, and adds no second card', async () => {
-    const { app, call, forecast } = await fetched('chat', { present: 'visual', language: 'da' });
-    const read = await forecast();
-    expect(read.result.confirmation).toContain('A chart of this forecast is attached');
-    const day = read.result.forecast[0] as Json;
-    const card = await call('show_in_chat', { version: 1, type: 'forecast', title: 'Berlin', source: { label: 'Open-Meteo' }, summary: 'I dag.',
-      data: { place: 'Berlin', date: day.date, conditions: 'Overskyet', symbol: 'cloudy', highC: day.temperatureMaxC } });
-    expect(JSON.stringify(card.result)).toContain('already shown');
-    const blocks = app.chatBlocks.take('7') as Extract<ChatBlock, { type: 'chart' }>[];
-    expect(blocks).toMatchObject([{ type: 'chart', title: 'Vejret i Berlin' }]);
-    expect(blocks[0]!.data.panels.map(panel => panel.title)).toEqual(['Temperatur', 'Chance for regn']);
-  });
-
-  it('puts charts on the Voice screen for a text panel of the forecast, saved to history', async () => {
-    const { app, grant, call, forecast, saveVoiceWindow } = await fetched('voice');
-    saveVoiceWindow.mockResolvedValue(true);
-    const commands: Json[] = [];
-    const post = (url: string, payload: Record<string, unknown>) => app.inject({
-      method: 'POST', url, headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' }, payload,
-    });
-    const phone = app.workspaceCommands.connect(config.auth.ownerObjectId, (event, data) => {
-      if (event === 'workspace-command' && isNowSseEvent({ event, data })) {
-        const { command } = data as { command: Json };
-        commands.push(command);
-        queueMicrotask(() => void post(`/now/workspace/commands/${command.commandId}/ack`, { sessionId: phone.sessionId, applied: true }));
+    const weather = createWeatherModule(artifacts, createOpenMeteoStub().fetch, new InMemoryWorkspaceItems(artifacts));
+    for (const channel of ['chat', 'voice'] as const) {
+      const { app, registry, tool } = setup(channel, undefined, undefined, [weather]);
+      const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: new AbortController().signal,
+        activation: { id: 'a1', type: channel, source: null, slotKey: null, stateRevision: 1 } });
+      await tool('find_tools', { turn: grant.turn, query: 'weather' });
+      const read = () => tool('call_tool', { turn: grant.turn, name: 'weather',
+        arguments: { location: 'Berlin', days: 7, report: false, present: 'visual', language: 'da' } });
+      const first = await read();
+      await read();
+      const blocks = app.chatBlocks.take('7');
+      if (channel === 'voice') {
+        expect(first.result.confirmation).toContain('Nothing was shown');
+        expect(blocks).toEqual([]);
+        expect(grant.receipts.some(receipt => receipt.visual)).toBe(false);
+        continue;
       }
-      return true;
-    });
-    await post('/now/workspace/state', { sessionId: phone.sessionId, windows: [], contextPanelOpen: false, device: { kind: 'phone' } });
-    const days = (await forecast()).result.forecast as Json[];
-    const shown = await call('workspace_command', { commandId: 'berlin-1', operation: 'create', viewId: 'berlin', view: listView(rows(days)) });
-    expect(shown).toMatchObject({ outcome: 'ok' });
-    expect(commands.map(command => [command.view.renderer, command.view.title])).toEqual(
-      [['chart', 'Berlin · Chance of rain'], ['chart', 'Berlin · Temperature']]);
-    expect(commands[1]!.view.data.series.map((series: Json) => series.name)).toEqual(['High °C', 'Low °C']);
-    expect(saveVoiceWindow).toHaveBeenCalledTimes(2);
-    expect(grant.receipts.some(receipt => receipt.visual)).toBe(true);
+      expect(blocks).toMatchObject([{ type: 'chart', title: 'Vejret i Berlin', data: { panels: [
+        { unit: '°C', series: [{ name: 'Højeste' }, { name: 'Laveste' }] }, { unit: '%', kind: 'bar' }] } }]);
+      expect(isChatBlock(blocks[0])).toBe(true);
+      expect(grant.receipts).toMatchObject([{ visual: true, action: false }, { visual: true, action: false }]);
+    }
   });
 });

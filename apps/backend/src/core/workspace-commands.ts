@@ -22,12 +22,9 @@ import {
   workspaceControlV1Actions,
 } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
-import {
-  archiveVoiceWindow, attachForecastCharts, chatReplySession, deliverChatWindow, VoiceWindowArchiveFailure, voiceWindowTurn,
-} from './chat-blocks.js';
-import { forecastAlreadyShownNote, forecastChartedNote, forecastRestatements, showForecastWindows, visualLanguage } from './forecast-visual.js';
+import { archiveVoiceWindow, chatReplySession, deliverChatWindow, VoiceWindowArchiveFailure, voiceWindowTurn } from './chat-blocks.js';
 import { htmlDeliveryId, isHtmlAppView, type HtmlDelivery } from './html-delivery.js';
-import { markTurnVisual, nativeResultTurn } from './native-results.js';
+import { markTurnVisual } from './native-results.js';
 import { appleMapsGuidance, generatedViewValidationOptions, proseViewGuidance } from './generated-view-validation.js';
 import { explainedArgumentsMessage, toolArgumentRefusal } from './tool-arguments.js';
 import { isFastPathToolCall, isJarvisToolCall } from './tool-origin.js';
@@ -1895,13 +1892,7 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
         throw new ToolRefusal('A browser session can only control existing windows, the conversation, the session and the layout. Creating, updating or navigating views is done by Jarvis. Nothing was changed or shown.');
       }
     }
-    const turn = nativeResultTurn.getStore();
-    const forecasts = turn ? request.server.nativeResults?.forecasts(turn.ownerId, turn.turnId) ?? [] : [];
-    const shownView = typeof input === 'object' && input !== null && 'view' in input &&
-      'operation' in input && (input.operation === 'create' || input.operation === 'update') ? input.view : undefined;
-    const matches = forecastRestatements(shownView, forecasts);
-    // Forecast values written as words are drawn as their chart below, so only other prose is refused.
-    const guidance = appleMapsGuidance(input) ?? (matches.length ? undefined : proseViewGuidance(input));
+    const guidance = appleMapsGuidance(input) ?? proseViewGuidance(input);
     if (guidance) throw new ToolRefusal(guidance);
     if (!isWorkspaceModelCommand(input, generatedViewValidationOptions(request.server))) {
       if (typeof input === 'object' && input !== null && !Array.isArray(input) &&
@@ -1952,27 +1943,6 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
           confirmation: 'The Calendar view with native event links is already shown and saved in Chat for this turn.',
         };
       }
-    }
-    // Forecast values written out as text rows are shown as their chart, from the values this turn fetched.
-    if ((input.operation === 'create' || input.operation === 'update') && isJarvisToolCall(request) && matches.length) {
-      if (matches.every(match => match.series.shown)) {
-        markTurnVisual();
-        return { applied: true, confirmation: forecastAlreadyShownNote };
-      }
-      const language = visualLanguage(input.view);
-      const sessionId = input.target !== 'desktop' && input.target !== 'all' ? await chatReplySession(request) : null;
-      if (sessionId) {
-        attachForecastCharts(request.server, sessionId, matches, language, turn?.turnId, { title: input.view.title });
-        return { applied: true, confirmation: forecastChartedNote };
-      }
-      let shown: Awaited<ReturnType<typeof showForecastWindows>> | undefined;
-      for (const [index, match] of matches.filter(match => !match.series.shown).entries()) {
-        shown = await showForecastWindows(request.server, match, {
-          viewId: index ? `${input.viewId.slice(0, 55)}-${index + 1}` : input.viewId, language, target: input.target,
-          carPlay: voiceWindowTurn.getStore()?.carPlay === true,
-        }, signal);
-      }
-      return { type: 'generated-view', ...shown! };
     }
     if ((input.operation === 'create' || input.operation === 'update') && input.target !== 'desktop' && input.target !== 'all') {
       const sessionId = await chatReplySession(request);

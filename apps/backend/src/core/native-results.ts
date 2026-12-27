@@ -20,7 +20,6 @@ import {
   type NativeResultPayload,
   type NativeResultScheduleEvent,
 } from '@jarvis/contracts';
-import type { ForecastSeries } from './forecast-visual.js';
 import { generatedViewValidationOptions } from './generated-view-validation.js';
 
 const pendingTtlMs = 15 * 60 * 1000;
@@ -131,7 +130,6 @@ interface TurnEntry {
   readonly windowBindings: Map<string, WindowBinding>;
   readonly readOnlyCalendarKeys: Set<string>;
   readonly candidates: StoredCandidate[];
-  readonly forecasts: ForecastSeries[];
   voiceCalendarView?: VoiceCalendarViewRecord;
 }
 
@@ -757,18 +755,6 @@ export class NativeResultBuffer {
     return `${ownerId}\0${turnId}`;
   }
 
-  /** Keeps a turn's fetched forecast so a text panel of it can be shown as its chart. A newer read of a place replaces it. */
-  recordForecast(ownerId: string, turnId: string, series: ForecastSeries, now = Date.now()): void {
-    const entry = this.getOrCreate(ownerId, turnId, now);
-    const index = entry.forecasts.findIndex(existing => existing.place.toLowerCase() === series.place.toLowerCase());
-    if (index >= 0) entry.forecasts.splice(index, 1);
-    entry.forecasts.push(series);
-  }
-
-  forecasts(ownerId: string, turnId: string): readonly ForecastSeries[] {
-    return this.turns.get(this.key(ownerId, turnId))?.forecasts ?? [];
-  }
-
   private prune(now: number): void {
     for (const [key, entry] of this.turns) {
       if (now - entry.at > pendingTtlMs) this.turns.delete(key);
@@ -785,7 +771,7 @@ export class NativeResultBuffer {
     const key = this.key(ownerId, turnId);
     let entry = this.turns.get(key);
     if (!entry) {
-      entry = { at: now, windowBindings: new Map(), readOnlyCalendarKeys: new Set(), candidates: [], forecasts: [] };
+      entry = { at: now, windowBindings: new Map(), readOnlyCalendarKeys: new Set(), candidates: [] };
       this.turns.set(key, entry);
     } else {
       entry.at = now;

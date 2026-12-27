@@ -1,6 +1,6 @@
 /** This guidance is shared by delegated turns on both Voice surfaces. PI resolves intent in conversation. */
 const voiceVisualGuidance =
-  'When Dan asks to see a visual, create something he can see. “Show me a visual” can be open-ended: choose a subject if he leaves it to you. “One more” after a visual means another distinct view on the same topic unless he changes it. Discover the tool with find_tools and execute it with call_tool: create_html_view for a creative or interactive demo, workspace_command (operation create, fresh commandId and viewId) for a native chart or list, image_generation for an explicitly requested generated image. For a daily weather forecast, call weather with report false and present "visual" instead; it draws the charts. Each creation tool delivers its own result. If he asks to picture a scene in words, describe it aloud.';
+  'When Dan asks to see a visual, create something he can see. “Show me a visual” can be open-ended: choose a subject if he leaves it to you. “One more” after a visual means another distinct view on the same topic unless he changes it. Discover the tool with find_tools and execute it with call_tool: create_html_view for a creative or interactive demo, workspace_command (operation create, fresh commandId and viewId) for a native chart or list, image_generation for an explicitly requested generated image. Each creation tool delivers its own result. If he asks to picture a scene in words, describe it aloud.';
 
 /** Trusted note the voice relay adds to a turn: GPT-Realtime speaks the returned answer. */
 export const voiceChannelNote =
@@ -17,6 +17,10 @@ export const personalContextNote =
   '[For this request, including in an ongoing conversation, resolve references to Dan’s preferences, plans, people, projects and previous decisions before advising. Use relevant saved matches. If context is missing, find and use memory_search for preferences, conversation_search for earlier discussion, or vault_search and vault_read for notes and commitments. Refresh live facts when needed. Resolve Dan’s reply against what Jarvis asked (including a short intervening clarification): when it clearly confirms the outcome of an unambiguous linked open task — including confirming he made an identified completed change that matches the task — verify one fresh exact open match with vault_search (kind "tasks", state "open"), close it once via vault_task_complete and report the persisted receipt. Mere acknowledgement, receipt, an unrelated authorship or sign-in check, or mail alone is not completion; if uncertain, unclear, stale, multiple or partial, offer completion or clarify instead of merely acknowledging or closing, and never replay after an unknown outcome. Ask only for what remains unclear.]';
 
 export const chatSteeringNote = '[Chat follow-up to the active request. Apply this addition or correction in context and carry forward completed work.]';
+
+/** Sent with every owner message, Chat and Voice, so a request to see something reaches the model before it picks a tool. */
+export const showMeNote =
+  '[When Dan asks to see something (“show me”, “vis mig” or any equivalent), including a follow-up that changes or extends what you showed, show it in this turn with a real visual that fits it, using real data: a tool that shows its own (such as present "visual"), show_in_chat in typed Chat (find_tools "show in chat"), workspace_command in Voice, or create_html_view. Explain in your reply, never as text inside the visual. Opening a page, app or website keeps its normal tools. When he asks for words only, or asks an ordinary question, answer as usual.]';
 
 export interface PiTurnText {
   /** Sent with the first turn of a conversation and again when it changes. */

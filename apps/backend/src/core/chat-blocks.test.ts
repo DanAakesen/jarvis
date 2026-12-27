@@ -133,19 +133,6 @@ describe('chat block buffer', () => {
     expect(buffer.takeFor('7', '9').blocks.map(block => block.title)).toEqual(['Newer']);
   });
 
-  it('shows seven forecast cards as one chart and keeps two as cards', () => {
-    const buffer = new ChatBlockBuffer();
-    const card = (day: number) => finalizeChatBlock({ ...forecastInput, data: { ...forecastInput.data, date: `2026-11-${day}` } });
-    for (const day of [20, 21, 22, 23, 24, 25, 26]) buffer.add('7', card(day), Date.now(), '1');
-    const [chart, ...rest] = buffer.takeFor('7', '1').blocks;
-    expect(rest).toEqual([]);
-    expect(isChatBlock(chart)).toBe(true);
-    expect(chart).toMatchObject({ type: 'chart', data: { panels: [{ unit: '°C', series: [{ name: 'High' }, { name: 'Low' }] }] } });
-    buffer.add('7', card(20), Date.now(), '1');
-    buffer.add('7', card(21), Date.now(), '1');
-    expect(buffer.takeFor('7', '1').blocks.map(block => block.type)).toEqual(['forecast', 'forecast']);
-  });
-
   it('never rewrites a window of a newer round from an older round that settles later', () => {
     const buffer = new ChatBlockBuffer();
     const window = (title: string) => finalizeChatBlock({ version: 1, type: 'view', title, windowId: 'schedule', source: { label: 'Calendar' },
@@ -178,14 +165,8 @@ describe('show_in_chat', () => {
     const prose = { version: 1, type: 'view', title: 'Weather today', source: { label: 'Open-Meteo' }, summary: 'Cloudy, about four degrees.',
       data: { view: { version: 1, title: 'Weather today', renderer: 'text', source: { id: 'now', status: 'complete' },
         data: { format: 'plain', content: 'Cloudy, about four degrees.' } } } };
-    // The same words wrapped in a detail panel are still prose.
-    const paragraph = 'The plan works if the parts arrive first, because the rest depends on them. '.repeat(4);
-    const wrapped = { ...prose, data: { view: { ...prose.data.view, renderer: 'detail',
-      data: { fields: [{ label: 'Answer', value: paragraph }] } } } };
-    for (const block of [prose, wrapped]) {
-      await expect(showInChatTool.execute(block, toolRequest(app, { 'x-jarvis-message-id': '1' }), new AbortController().signal))
-        .rejects.toThrow(/final for these words.*typed reply/su);
-    }
+    await expect(showInChatTool.execute(prose, toolRequest(app, { 'x-jarvis-message-id': '1' }), new AbortController().signal))
+      .rejects.toThrow(/final for these words.*typed reply/su);
     expect(app.chatBlocks.take('7')).toEqual([]);
   });
 
