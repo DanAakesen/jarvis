@@ -1880,6 +1880,7 @@ describe('structured log export', () => {
     logger.info({ ...waits, text: 'secret' }, 'voice.ask_dispatch');
     logger.info({ state: 'selected', batched: true, literalSelection: 'secret' }, 'app.literal_write');
     logger.info({ channel: 'voice', ...offsets, turnHash: 'ab129aae', input: 'secret' }, 'pi.turn');
+    logger.info({ channel: 'chat', ...offsets, turnHash: 'ab129aae' }, 'pi.turn');
     logger.info({ queuedMs: -1, historyWaitMs: 'secret', decisionWaitMs: 600_001 }, 'voice.ask_dispatch');
     logger.info({ channel: 'voice', firstToolItemMs: 1.5, firstSendMs: 'secret', turnHash: 'secret' }, 'pi.turn');
     const base = { level: 30, time: expect.any(Number), service: 'jarvis-backend' };
@@ -1887,6 +1888,7 @@ describe('structured log export', () => {
       { ...base, msg: 'voice.ask_dispatch', ...waits },
       { ...base, msg: 'app.literal_write', state: 'selected', batched: true },
       { ...base, msg: 'pi.turn', channel: 'voice', ...offsets, turnHash: 'ab129aae' },
+      { ...base, msg: 'pi.turn', channel: 'chat' },
       { ...base, msg: 'voice.ask_dispatch' }, { ...base, msg: 'pi.turn', channel: 'voice' },
     ]);
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');

@@ -7,7 +7,7 @@ import { answerClientTool } from '../pi/client-tools.js';
 import type { PiMessageRecord } from '../pi/store.js';
 import type { McpRecord, ScriptedResponse } from './parity-foundry.testkit.js';
 import {
-  chatProactiveContextHeader, compare, facetsOf, liveDifferences, observeChat, observeLive, observeVoice, renderTable, voiceProactiveContextHeader,
+  chatProactiveContextHeader, compare, facetsOf, liveDifferences, observeChat, observeLive, observePiTurnLog, observeVoice, renderTable, voiceProactiveContextHeader,
   type FacetRow, type IntentionalRule, type Observation, type Rules,
 } from './parity-report.testkit.js';
 import { liveTurn, voiceTurn } from './parity-turns.testkit.js';
@@ -169,6 +169,16 @@ const firstNoteLate = (lagMs: number): WorldOptions => ({ speechLagMs: text => t
 const lagged = (title: string, lagMs: number) => lagMs > 0 ? `${title}, first note ${lagMs} ms late` : title;
 
 describe.concurrent('Chat and Voice behave the same for the same owner request', () => {
+  it('keeps semantic and unexpected log fields on failed turns and exposes Voice diagnostics in Chat', () => {
+    const failure = { outcome: 'failed', failureKind: 'cut_off', failureDetail: 'content_filter',
+      toolCount: 1, rounds: 2, unexpectedMs: 42, otherHash: 'ab129aae' };
+    const partial = { admittedMs: 0, firstSendMs: 7, turnHash: 'dbf809e3' };
+    const log = { ...failure, ...partial, firstTextMs: null, totalMs: 17 };
+    const expected = { ...failure, sawText: false, timed: true };
+    expect(observePiTurnLog({ channel: 'voice', ...log })).toStrictEqual({ channel: 'voice', ...expected });
+    expect(observePiTurnLog({ channel: 'chat', ...log })).toStrictEqual({ channel: 'chat', ...expected, ...partial });
+  });
+
   describe('the daily-core requests', () => {
     it('S1 Jarvis work: status of my Jarvis work, then create an issue', async () => {
       const { rows, chat, chatWorld, voiceWorld } = await runBoth({
