@@ -23,10 +23,12 @@ import {
 } from './browser-agent.js';
 import type { DecisionTarget } from './decision-provider.js';
 import {
+  internalBrowserKeySequencesFor,
   isInternalBrowserConfirmationKeySequence,
   isIrreversibleKeySequence,
   isSafeInternalBrowserKeySequence,
   isSafeKeySequence,
+  keySequencesFor,
 } from './keyboard-actions.js';
 import { confirmToolCall } from './tool-calls.js';
 import { classifyResultStatus } from '../pi/action-outcome.js';
@@ -1500,6 +1502,46 @@ describe('Windows pane operations', () => {
     expect(confirmActs[0]).not.toHaveProperty('confirmed');
   });
 
+  // A generated option is a whole requested shortcut or nothing: never a shorter key, a part or a sequence missing a step.
+  it.each([
+    ['Press Shift+Tab then Ctrl+ArrowLeft', ['Shift+Tab', 'Ctrl+ArrowLeft']],
+    ['Press Ctrl+Enter then Ctrl+Home', ['Ctrl+Enter', 'Ctrl+Home']],
+    ['Press Ctrl + Shift + P then Ctrl+Space', ['Ctrl+Shift+P', 'Ctrl+Space']],
+    ['Press F5 then Ctrl+S then Enter', ['F5', 'Ctrl+S', 'Enter']],
+    ['Close it: Ctrl+S then Alt+F4', ['Ctrl+S', 'Alt+F4']],
+    ['Press Ctrl+S then Alt+F4'],
+    ['Press Win+ArrowLeft then Win+ArrowUp'],
+    ['Press Alt+Tab then Enter'],
+    ['Press Ctrl+Alt+Delete then Enter'],
+    ['Press Control+Shift+P then Enter'],
+    ['Press Shift Tab then Enter'],
+    ['Press Page Down then End then Enter'],
+    ['Press Ctrl+- then Enter then Tab'],
+    ['Extend it then press Ctrl+S'],
+    ['Press Ctrl+S then F13 then Enter'],
+    ['Ctrl+S then X then Enter'],
+    ['Press Ctrl+S then Pause then Enter'],
+    ['In Notepad press Ctrl+A then Ctrl+C', ['Ctrl+A', 'Ctrl+C']],
+    ['In Notepad, press Ctrl+A then Ctrl+C', ['Ctrl+A', 'Ctrl+C']],
+    ['In Word press Ctrl+A then Ctrl+C'],
+    ['Press Ctrl+Shift+Alt+Win+P then Enter'],
+    ['Press Ctrl+A, and then press Delete.', ['Ctrl+A', 'Delete']],
+    ['Press Tab . Then, press Shift + Tab; followed by: Enter', ['Tab', 'Shift+Tab', 'Enter']],
+  ] as const)('offers the sequence named in "%s" whole or not at all', (goal, expected?: readonly string[]) => {
+    const standing = new Set(keySequencesFor('notepad', '').map((keys) => keys.join(' ')));
+    expect(keySequencesFor('notepad', goal).filter((keys) => keys.length > 1 && !standing.has(keys.join(' '))))
+      .toEqual(expected ? [expected] : []);
+  });
+
+  it('offers the browser no part of a shortcut it cannot send, and nothing new for a new document', () => {
+    const standing = internalBrowserKeySequencesFor('').length;
+    for (const goal of ['Press Ctrl+Enter then Ctrl+Home', 'Press Alt+Tab then Enter', 'Press Ctrl+Shift+P then Enter',
+      'Press Tab then F13 then Enter']) {
+      expect(internalBrowserKeySequencesFor(goal), goal).toHaveLength(standing);
+    }
+    expect(keySequencesFor('notepad', 'Press Shift+Ctrl+N then Ctrl+S', true).flat()).not.toContain('Shift+Ctrl+N');
+  });
+
   it('enforces the narrower internal-browser key allow-list before sending without loosening Chrome keys', async () => {
     const allowed = [
       ['Enter'], ['Shift+Enter'], ['Tab'], ['Shift+Tab'], ['Escape'], ['Esc'], ['Shift+Esc'],
@@ -1578,7 +1620,8 @@ describe('Windows pane operations', () => {
     const sharedLabels = Object.entries(sharedKeyCriteria).filter(([k]) => k !== 'none').map(([, v]) => v);
     expect(sharedLabels).toContain('Tab');
     expect(sharedLabels).toContain('Ctrl+A');
-    expect(sharedLabels).toContain('Enter');
+    // Ctrl+L cannot be sent here, so its following Enter is not offered alone.
+    expect(sharedLabels).not.toContain('Enter');
     expect(sharedLabels.some((label) => /Ctrl\+L|Ctrl\+F|Ctrl\+P|Alt\+|Insert|F\d/iu.test(label))).toBe(false);
     expect((sharedBody!.state as { commonShortcuts: string[] }).commonShortcuts).toEqual(['Ctrl+A selects all in the focused field']);
 
