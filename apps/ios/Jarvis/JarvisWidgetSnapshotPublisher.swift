@@ -256,9 +256,9 @@ final class JarvisWidgetSnapshotPublisher {
         let start = calendar.startOfDay(for: now)
         let end = calendar.date(byAdding: .day, value: 2, to: start) ?? start.addingTimeInterval(2 * 86_400)
         do {
+            async let metadata = try? calendarSource.calendars()
             let entries = try await calendarSource.entries(from: start, to: end)
-            // The calendars only give the entries their colour; a failure leaves them uncoloured.
-            let calendars = (try? await calendarSource.calendars())?.calendars ?? []
+            let calendars = await metadata?.calendars ?? []
             return .success(JarvisWidgetBuilder.agenda(now: now, calendar: calendar, entries: entries, calendars: calendars))
         } catch {
             return .failure(error)
@@ -268,10 +268,12 @@ final class JarvisWidgetSnapshotPublisher {
     /// Dated open tasks from the Home/Tasks cache. Task widgets do not need a Notes request.
     private func loadNotes(now: Date) async -> Result<JarvisNotesWidgetData, Error> {
         guard let notesClient else { return .failure(JarvisTodayDataError.unavailable) }
-        let tasks: JarvisResolved<VaultTaskList> = await JarvisAppCache.repository(.tasks, scope: "open") {
+        let repository: JarvisRepository<VaultTaskList> = await JarvisAppCache.repository(.tasks, scope: "open") {
             try await notesClient.fetchOpenTasks(validator: $0)
-        }.resolve()
-        guard let list = tasks.value else { return .failure(tasks.error ?? JarvisClientError.networkFailure) }
+        }
+        var tasks = await repository.resolve()
+        if tasks.superseded, !Task.isCancelled { tasks = await repository.resolve() }
+        guard let list = tasks.value, !tasks.superseded else { return .failure(tasks.error ?? JarvisClientError.networkFailure) }
         return .success(JarvisWidgetBuilder.notes(now: now, calendar: .current, tasks: list, notes: []))
     }
 

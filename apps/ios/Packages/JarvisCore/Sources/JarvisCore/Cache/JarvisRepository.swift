@@ -247,7 +247,9 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         let revision = await cache.revision(for: key)
         guard let entry = await cache.read(key),
               await cache.isCurrent(session, key: key, revision: revision), !Task.isCancelled else { return nil }
-        return try? JSONDecoder().decode(Value.self, from: entry.data)
+        let value = try? JSONDecoder().decode(Value.self, from: entry.data)
+        guard await cache.isCurrent(session, key: key, revision: revision), !Task.isCancelled else { return nil }
+        return value
     }
 
     /// One-shot access for loaders that assemble several reads into a single screen. `cacheOnly` returns the cached
@@ -255,6 +257,7 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
     /// value when it fails, reporting the failure beside it.
     public func resolve(cacheOnly: Bool = false, force: Bool = false) async -> JarvisResolved<Value> {
         if cacheOnly { return JarvisResolved(value: await cachedValue(), error: nil) }
+        guard let session = await cache.session() else { return JarvisResolved(value: nil, error: nil) }
         var value: Value?
         var error: (any Error)?
         let superseded = SupersededFlag()
@@ -272,6 +275,8 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
                 error = failure
             }
         }
+        // A logout can end the stream after it emitted the old account's cached copy.
+        guard await cache.isCurrent(session), !Task.isCancelled else { return JarvisResolved(value: nil, error: nil) }
         return JarvisResolved(value: value, error: error, superseded: superseded.isSet)
     }
 
@@ -442,7 +447,8 @@ enum JarvisSignpost {
     private static let signposter = OSSignposter(subsystem: "dk.jarvis.app", category: "repository")
     typealias State = OSSignpostIntervalState
     static func begin(_ name: StaticString, _ key: String) -> State {
-        signposter.beginInterval(name, id: signposter.makeSignpostID(), "\(key, privacy: .public)")
+        let kind = String(key.prefix { $0 != ":" })
+        return signposter.beginInterval(name, id: signposter.makeSignpostID(), "\(kind, privacy: .public)")
     }
     static func end(_ name: StaticString, _ state: State) {
         signposter.endInterval(name, state)

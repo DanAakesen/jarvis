@@ -205,6 +205,29 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(reads, 4)
     }
 
+    func testSwitchingAccountsDropsEvenTheCachedCopyDuringSharedRevalidation() async {
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "first")
+        let seed = JarvisRepository<Int>(cache: cache, kind: .tasks, scope: "open") { _ in
+            .modified(1, validator: "v1")
+        }
+        _ = await seed.resolve()
+        let (started, start) = AsyncStream<Void>.makeStream()
+        let refresh = JarvisRepository<Int>(cache: cache, kind: .tasks, scope: "open") { validator in
+            XCTAssertEqual(validator, "v1")
+            start.yield()
+            try await Task.sleep(for: .seconds(60))
+            return .notModified
+        }
+        let retiring = Task { await refresh.resolve(force: true) }
+        for await _ in started { break }
+        await cache.bind(account: "second")
+        let result = await retiring.value
+        let held = await refresh.cachedValue()
+        XCTAssertNil(result.value)
+        XCTAssertNil(held)
+    }
+
     func testNewerFactoryReadRetiresOlderTransportAndPreservesTheNewCopy() async throws {
         let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
         await cache.bind(account: "test")
