@@ -35,6 +35,16 @@ struct JarvisSelectableReply: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate, UITextViewDelegate {
+        /// Everything the attributed text is built from; an unchanged value keeps the text already shown.
+        struct Rendered: Equatable {
+            let text: String
+            let rendersMarkdown: Bool
+            let textSize: UIContentSizeCategory
+            let legibilityWeight: UILegibilityWeight
+            let paragraphSpacing: CGFloat
+        }
+
+        var rendered: Rendered?
         var onTap: (() -> Void)?
         var selectionChanged: ((Bool) -> Void)?
         var isUpdatingView = false
@@ -85,6 +95,15 @@ struct JarvisSelectableReply: UIViewRepresentable {
         context.coordinator.selectionChanged = { selectionChanged(identifier, $0) }
         _ = dynamicTypeSize
         view.accessibilityIdentifier = identifier
+        view.linkTextAttributes = [.foregroundColor: UIColor(JarvisPalette.shared.primaryColor)]
+        // Every Chat update reaches every visible reply: parsing its Markdown again each time held the main thread
+        // while another reply streamed in (#2858).
+        let rendered = Coordinator.Rendered(
+            text: text, rendersMarkdown: rendersMarkdown, textSize: view.traitCollection.preferredContentSizeCategory,
+            legibilityWeight: view.traitCollection.legibilityWeight, paragraphSpacing: theme.spacing.small
+        )
+        guard context.coordinator.rendered != rendered else { return }
+        context.coordinator.rendered = rendered
         let value = attributedText(traits: view.traitCollection)
         // Activity updates must not reset the owner's selection.
         if !view.attributedText.isEqual(to: value) {
@@ -104,7 +123,6 @@ struct JarvisSelectableReply: UIViewRepresentable {
                 if let view { coordinator?.textViewDidChangeSelection(view) }
             }
         }
-        view.linkTextAttributes = [.foregroundColor: UIColor(JarvisPalette.shared.primaryColor)]
     }
 
     static func dismantleUIView(_ uiView: UITextView, coordinator: Coordinator) {

@@ -100,6 +100,7 @@ struct JarvisChatScreen: View {
     @State private var screenSharePickerToken = 0
     @State private var photoSelection: [PhotosPickerItem] = []
     @State private var composerFocused = false
+    @StateObject private var keyboard = JarvisKeyboardObserver()
     @State private var previewedMerge: SharedChatDraftMerge?
     private let initialActivitySheet: ActivitySheetKind?
     private let notificationContextError: String?
@@ -682,9 +683,17 @@ struct JarvisChatScreen: View {
         return JarvisSynapseHeader(
             title: JarvisDestination.chat.localizedTitle(language: appLanguage), language: appLanguage,
             state: state, active: working, turn: inspection ?? work,
-            inspecting: inspection != nil, showStage: !inCall && !composerFocused && (!readingHistory || inspection != nil),
-            onClose: { inspectedTurn = nil }, onVoice: { openVoice() }
+            inspecting: inspection != nil, showStage: !inCall && (!readingHistory || inspection != nil),
+            compact: keyboard.isVisible, onClose: { inspectedTurn = nil }, onVoice: { openVoice() }
         )
+    }
+
+    /// Opening a saved turn's sources puts the keyboard away, so the stage has room to show what it used.
+    private var inspectedTurnSelection: Binding<String?> {
+        Binding(get: { inspectedTurn }, set: { turn in
+            if turn != nil { composerFocused = false }
+            inspectedTurn = turn
+        })
     }
 
     @ViewBuilder
@@ -751,7 +760,7 @@ struct JarvisChatScreen: View {
                                     hideOpenSummary: model.isSending || row.unansweredTools.contains {
                                         shownAbove.contains($0.activityId ?? $0.id)
                                     },
-                                    inspectedTurn: $inspectedTurn,
+                                    inspectedTurn: inspectedTurnSelection,
                                     expandedBlockDataIDs: $model.expandedBlockDataIDs,
                                     selectedTimestampID: $selectedTimestampID,
                                     canOpenNativeResults: canOpenNativeResults,
@@ -1010,7 +1019,7 @@ struct JarvisChatScreen: View {
                     onPasteImage: pasteImageHandler,
                     onSubmit: sendMessage,
                     header: { composerAttachments },
-                    leading: { plusMenu },
+                    leading: { composerLeading.jarvisTypeBoundary() },
                     actions: {
                         dictateButton
                         if sendsIntoRunningReply { stopButton }
@@ -1153,6 +1162,19 @@ struct JarvisChatScreen: View {
             isBusy: model.isCancelling || model.isAwaitingSharedSubmission,
             action: { Task { await model.cancel() } }
         )
+    }
+
+    /// The + and, only while the software keyboard is up, the key that puts it away. The draft stays.
+    private var composerLeading: some View {
+        HStack(spacing: 0) {
+            plusMenu
+            if composerFocused && keyboard.isVisible {
+                JarvisComposerIconButton(
+                    title: copy(.hideKeyboard), systemImage: "keyboard.chevron.compact.down",
+                    identifier: "chat.keyboard.hide", action: { composerFocused = false }
+                )
+            }
+        }
     }
 
     private var plusMenu: some View {

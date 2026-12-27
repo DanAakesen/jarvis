@@ -51,6 +51,7 @@ public enum JarvisChatLocalizationKey: String, CaseIterable, Sendable {
     case runtimeReplyReceived = "chat.runtime.replyReceived"
     case runtimeYou = "chat.runtime.runtimeYou"
     case jumpToLatest = "chat.transcript.jumpToLatest"
+    case hideKeyboard = "chat.composer.hideKeyboard"
     case plusMenuLabel = "chat.plus.menuLabel"
     case menuExpanded = "chat.plus.menuExpanded"
     case menuCollapsed = "chat.plus.menuCollapsed"

@@ -229,6 +229,7 @@
 "chat.photo.retry" = "Retry";
 "chat.photo.remove" = "Remove";
 "chat.transcript.jumpToLatest" = "Jump to latest";
+"chat.composer.hideKeyboard" = "Hide keyboard";
 
 // TEST-ONLY chat engine switch (PI). Remove at cutover.
 "chat.block.sourceLine" = "%@ · Issued %@";

@@ -316,7 +316,34 @@ final class JarvisChatModel: ObservableObject {
     /// share is live. A request that carried a frame takes its frame from here when it starts again, never from storage.
     var liveFrame: (() -> PendingVisualFrame?)?
     @Published var statusLine: String?
-    @Published var streamingText = ""
+    /// The reply as streamed so far. Readers always get all of it; the screen is told at most once per refresh
+    /// interval, so a fast stream cannot keep the main thread busy laying Chat out again (#2858).
+    var streamingText = "" {
+        didSet { publishStreamingText() }
+    }
+    private static let streamingRefreshInterval = Duration.milliseconds(80)
+    private var streamingRefresh: Task<Void, Never>?
+    private var streamingRefreshedAt: ContinuousClock.Instant?
+
+    private func publishStreamingText() {
+        let now = ContinuousClock.now
+        let due = streamingText.isEmpty
+            || streamingRefreshedAt.map { $0.duration(to: now) >= Self.streamingRefreshInterval } ?? true
+        if due {
+            streamingRefresh?.cancel()
+            streamingRefresh = nil
+            streamingRefreshedAt = now
+            objectWillChange.send()
+        } else if streamingRefresh == nil {
+            streamingRefresh = Task { [weak self] in
+                try? await Task.sleep(for: Self.streamingRefreshInterval)
+                guard !Task.isCancelled, let self else { return }
+                self.streamingRefresh = nil
+                self.streamingRefreshedAt = ContinuousClock.now
+                self.objectWillChange.send()
+            }
+        }
+    }
     @Published private(set) var acknowledgment: String?
     @Published private(set) var progressUpdates: [String] = []
     @Published private(set) var turnStartedAt: Date?
