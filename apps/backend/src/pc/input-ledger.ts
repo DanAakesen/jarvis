@@ -20,6 +20,8 @@ export interface PcPlannedClick {
 export interface PcClickIntent {
   readonly intent?: OwnerIntent | undefined;
   readonly name: string | undefined;
+  /** Dan's word for the control where it differs from the shown name, such as "seven" for "7". */
+  readonly written?: string | undefined;
   readonly times: number;
   readonly completes: boolean | undefined;
   readonly bounds?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | undefined;
@@ -55,6 +57,16 @@ export const textKey = (text: string): string => text.normalize('NFKC').toLowerC
 
 // A name of punctuation alone, such as a decimal point, keeps its own text.
 export const planKey = (name: string): string => labelKey(name) || textKey(name);
+
+const digitNames = new Map(['zero nul', 'one en et', 'two to', 'three tre', 'four fire', 'five fem', 'six seks',
+  'seven syv', 'eight otte', 'nine ni'].flatMap((names, digit) => names.split(' ').map(name => [name, String(digit)])));
+const numeralKey = (name: string): string => digitNames.get(planKey(name)) ?? planKey(name);
+
+/**
+ * Whether two names mean one control, also as a digit and its number word ("seven", "Syv", "7").
+ * Only for a name already chosen for a control; it is no way to find one.
+ */
+export const sameControlName = (one: string, other: string): boolean => numeralKey(one) === numeralKey(other);
 
 const isClick = (input: PcInput): boolean => input.kind === 'control' || input.kind === 'point';
 
@@ -163,6 +175,16 @@ export class PcActionPlan {
   private owner?: string;
   private sequence?: readonly OwnerAction[];
 
+  /** `opened`: apps the PC proved it opened for this request. Their first mention asks for no further input. */
+  constructor(readonly opened = new Set<string>()) {}
+
+  private handled(ref: SourceSpan): boolean {
+    return this.excluded.has(ref.start) || [...this.opened].some(app => {
+      const done = ownerSpans(this.request ?? '', app)[0];
+      return done !== undefined && ref.start < done.end && done.start < ref.end;
+    });
+  }
+
   // runAction serializes proposals for the turn. No retry gets a new interpretation.
   async prepare(request: string, read: ReadOwnerPlan, signal: AbortSignal): Promise<boolean> {
     if (this.owner !== undefined) return !this.denied && this.owner === request;
@@ -219,7 +241,7 @@ export class PcActionPlan {
   }
 
   private remainingReferences() {
-    const ordered = [...this.references.values()].filter(ref => ref.start >= this.through && !this.excluded.has(ref.start))
+    const ordered = [...this.references.values()].filter(ref => ref.start >= this.through && !this.handled(ref))
       .sort((a, b) => a.start - b.start);
     let through = 0;
     return ordered.filter(ref => {
@@ -262,7 +284,7 @@ export class PcActionPlan {
   }
 
   private sourceOf(target: string) {
-    return ownerSpans(this.request ?? '', target).find(span => span.start >= this.through && !this.excluded.has(span.start));
+    return ownerSpans(this.request ?? '', target).find(span => span.start >= this.through && !this.handled(span));
   }
 
   // A changed index alone can be a redraw. Require a second requested occurrence

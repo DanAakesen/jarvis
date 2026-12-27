@@ -212,6 +212,13 @@ describe('Voice tool execution boundary', () => {
       expect(await settle(uncertain, okTurn)).toMatchObject({
         output: { answer: uncertain.unverifiedResult, ...flags },
       });
+      // A later refusal or doubt never takes back an open the PC proved.
+      expect(await settle({ ...refusal, opened: ['Calculator'] }, okTurn)).toMatchObject({
+        output: { ok: false, status: 'partial', message: `Opened Calculator. ${refusal.refusal}`, doNotRetry: true },
+      });
+      expect(await settle({ ...uncertain, opened: ['Calculator'] }, okTurn)).toMatchObject({
+        output: { answer: `Opened Calculator. ${uncertain.unverifiedResult}`, ...flags },
+      });
     });
 
     it.each([

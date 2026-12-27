@@ -9,9 +9,9 @@ import { confirmToolCall } from '../core/tool-calls.js';
 import { windowsTurn } from '../core/windows-origin.js';
 import { FakePc } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { pcToolRoutes } from './action-registry.js';
-import { createPcModule, PcDispatcher, pcTurn, pcUsedWindow, type LegacyPcHost, type PcTurn, type PcWindowUse } from './pc-tools.js';
+import { createPcModule, PcDispatcher, pcReport, pcTurn, pcUsedWindow, type LegacyPcHost, type PcTurn, type PcWindowUse } from './pc-tools.js';
 import { createFoundryScreenVisionModel } from '../vision/foundry-model.js';
-import { maxGoalLength } from './pc-act.js';
+import { createJevPcActPlanner, maxGoalLength } from './pc-act.js';
 import { createPcPointModel, readPoint, type PcPoint, type PcPointModel } from './vision-act.js';
 
 const logger = { info: () => undefined };
@@ -2074,6 +2074,7 @@ describe('pc_act clicking from pictures of the window', () => {
       if (command === 'uia_act') return { acted: true, action: args.action ?? 'click' };
       if (command === 'media') return { controlled: true, action: args.action };
       if (command === 'window_text') return 'not_allowed';
+      if (command === 'open_app') return { app: 'Calculator', opened: true, windowId: target };
       if (command === 'active_window') return { title: front.title, windowId: front.windowId };
       if (command === 'previous_window') return { windowId: target, application: calculator.application };
       if (command === 'focus_window') {
@@ -2192,6 +2193,60 @@ describe('pc_act clicking from pictures of the window', () => {
       bounds: { x: (x - 3) / 100, y: (y - 3) / 80, width: 0.06, height: 0.075 },
     }] } }, 'Select the green triangle');
   }
+
+  // Decision as production answers it: it names Dan's word "seven" as the written name of the control shown as "7".
+  function numeralPlanner(written: string, shown = '7') {
+    return createJevPcActPlanner(
+      async () => ({ provider: 'jev', endpoint: new URL('https://decision.invalid'), token: 'test', model: 'fake' }),
+      async (_, init) => {
+        const { questions, state } = JSON.parse(String(init?.body)) as {
+          questions: Record<string, { criteria: Record<string, string> }>;
+          state: { previousActions: string[] };
+        };
+        const picked = (key: string, matches: (value: string) => boolean) =>
+          Object.entries(questions[key]?.criteria ?? {}).find(([, value]) => matches(value))?.[0] ?? 'none';
+        const owner = questions.owner_intent?.criteria ?? {};
+        const answer = (choice: string) => ({ type: 'choice', choice, confidence: 0.99 });
+        return Response.json({ answers: {
+          operation: answer(state.previousActions.length ? 'done' : 'click'),
+          target: answer(picked('target', (value) => value.includes(`named "${shown}"`))),
+          written_name: answer(picked('written_name', (value) => value === JSON.stringify(written))),
+          owner_intent: answer(owner.named ? 'named' : owner.ordered ? 'ordered' : 'description'),
+          times: answer('once'), completes: answer('yes'),
+        } });
+      },
+    );
+  }
+
+  it.each([['Calculator', 'seven'], ['Lommeregner', 'seven']])(
+    'opens the app, then presses the digit Dan named in words in the %s window', async (title, written) => {
+      const said = 'Open the calculator and press seven.';
+      const { tool, pc, of } = start([{ ...point(10, 20, '7'), plan: ['7'], completes: true }, finished],
+        { pcActPlanner: numeralPlanner(written) }, said);
+      pc.labels = [[title, 10, 5], ['7', 10, 20], ['8', 40, 20]];
+
+      await tool('pc_open', { target: 'app', value: 'calculator' });
+      expect(await tool('pc_act', { goal: 'press seven' })).toMatchObject({ status: 'completed' });
+
+      expect(of('click_point')).toEqual([expect.objectContaining({ x: 10, y: 20 })]);
+      expect(of('uia_act')).toEqual([]);
+    });
+
+  it.each([['Syv', 1], ['Otte', 0]] as const)(
+    'for "seven" on a Danish keypad with "%s" chosen, presses %i times and keeps the open', async (chosen, presses) => {
+      const h = start([], { pcPointModel: undefined, pcActPlanner: numeralPlanner('seven', chosen) },
+        'Open the calculator and press seven.');
+      h.pc.elements = ['Syv', 'Otte', 'Ni'].map((name, index) => ({ index, role: 'button', name }));
+      const turn: PcTurn = {};
+      await pcTurn.run(turn, async () => {
+        await h.tool('pc_open', { target: 'app', value: 'calculator' });
+        await h.tool('pc_act', { goal: 'press seven' }).catch(() => undefined);
+      });
+
+      expect(h.of('uia_act').map((args) => args.elementIndex)).toEqual(presses ? [0] : []);
+      expect(turn.opened).toEqual(['Calculator']);
+      if (!presses) expect(pcReport(turn, turn.refusal!)).toMatch(/^Opened Calculator\. .*did not click "Otte"/u);
+    });
 
   type PicturePc = ReturnType<typeof start>['pc'];
   const sevenThenThree = (): PcPoint[] => [{ ...point(10, 20, '7'), plan: ['7', '3'] }, point(40, 20, '3', 2), finished];
