@@ -1062,11 +1062,11 @@ struct JarvisChatScreen: View {
         .accessibilityIdentifier("chat.dock")
     }
 
-    /// A Home follow-up waits for the saved draft, so an old draft is neither sent with it nor overwritten by it. Other
-    /// plus actions run at once, and typed words wait for the loaded conversation.
+    /// The Home chip shows at once, so no question typed here goes without it unseen. Words from Home wait for the saved
+    /// draft, so they never overwrite it. Other plus actions run at once, and typed words wait for the conversation.
     private var isHandoffDue: Bool {
         guard let pending = handoff else { return false }
-        if pending.homeFollowUp != nil { return model.sharedDraft?.isRestoreSettled ?? true }
+        if pending.homeFollowUp != nil { return pending.text.isEmpty || (model.sharedDraft?.isRestoreSettled ?? true) }
         return pending.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission)
     }
 

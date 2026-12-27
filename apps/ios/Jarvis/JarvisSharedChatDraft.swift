@@ -19,7 +19,7 @@ import Observation
     /// The first sync finished, so the composer shows the saved draft if there is one.
     private(set) var isRestoreSettled = false
     /// The saved or synced draft just took the composer.
-    @ObservationIgnored var onShow: ((String) -> Void)?
+    @ObservationIgnored var onShow: (@MainActor (String) -> Void)?
 
     var conflict: SharedChatDraftSnapshot? { state.conflict }
     struct Submission { let id: UUID; let mayClear: Bool }

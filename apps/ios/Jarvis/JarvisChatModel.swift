@@ -1290,8 +1290,8 @@ final class JarvisChatModel: ObservableObject {
 
     /// Continue in Chat from a Home message: nothing is sent now. Words typed on Home wait in the composer, or beside an
     /// unsent draft as a request of their own that continues the same message. A draft already there is not about it, so
-    /// the message waits for the next question unless Dan adds it to that draft. Called only once the saved draft has
-    /// come back, so an empty composer really is empty.
+    /// the message waits for the next question unless Dan adds it to that draft. A saved draft that comes back later
+    /// makes it wait the same way.
     func continueHomeMessage(_ followUp: ChatHomeFollowUp, words: String, handoffID: UUID) {
         let composerFree = ChatSteeringContinuationPolicy.composerIsFree(
             composerText: composerDraft.value.text, hasPendingAttachments: !pendingAttachments.isEmpty
