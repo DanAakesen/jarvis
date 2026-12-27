@@ -134,7 +134,7 @@ struct JarvisHealthGoalsSettingsView: View {
             if let hours {
                 let saved = try await client.saveSleepTarget(hours)
                 let repository = await JarvisAppCache.sleepTargetRepository { _ in .modified(saved, validator: nil) }
-                _ = await repository.resolve(force: true)
+                await JarvisSharedSleepGoal.keepSaved(repository)
                 await JarvisAppCache.invalidateAll(.health)
             } else if let shared = try await client.loadSleepTarget().targets.sleepHours {
                 // The server keeps a shared goal once set, so show it again instead of pretending it is gone.

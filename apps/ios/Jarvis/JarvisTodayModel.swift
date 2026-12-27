@@ -55,9 +55,8 @@ final class JarvisTodayModel: ObservableObject {
     @Published private(set) var sleep = JarvisTodaySection<JarvisHomeSleep>()
     @Published private(set) var energy = JarvisTodaySection<JarvisTodayNutritionBudget>()
     @Published private(set) var progress = JarvisTodaySection<JarvisHealthProgress>()
-    /// The shared sleep goal; nil means none is set, unless `sleepGoalUnavailable`.
-    @Published private(set) var sleepGoal: Double?
-    @Published private(set) var sleepGoalUnavailable = false
+    /// The shared sleep goal. nil until the server has answered, which is not the same as no goal set.
+    @Published private(set) var sleepGoal: JarvisSharedSleepGoal?
     @Published private(set) var lastLoadedAt: Date?
     @Published private(set) var now: Date
     @Published var activity = JarvisTodayActivityState(range: .week)
@@ -184,11 +183,9 @@ final class JarvisTodayModel: ObservableObject {
 
     private func loadSleepGoal() async {
         let cached = await JarvisAppCache.sleepTarget(client: dependencies.healthClient, cacheOnly: true)
-        // An empty cache says nothing new while the goal is known to be unavailable.
-        if !sleepGoalUnavailable { sleepGoal = cached?.hours }
+        sleepGoal = JarvisSharedSleepGoal.updated(sleepGoal, with: cached)
         let shared = await JarvisAppCache.sleepTarget(client: dependencies.healthClient)
-        sleepGoal = shared?.hours
-        sleepGoalUnavailable = shared?.isUnavailable == true
+        sleepGoal = JarvisSharedSleepGoal.updated(sleepGoal, with: shared)
     }
 
     func refreshWorkouts() async {
@@ -285,7 +282,7 @@ final class JarvisTodayModel: ObservableObject {
         sleep = JarvisTodaySection(value: fixture.sleep, isLoading: false)
         energy = JarvisTodaySection(value: fixture.energy, isLoading: false)
         progress = JarvisTodaySection(value: fixture.progress, isLoading: false)
-        sleepGoal = fixture.sleepGoalHours
+        sleepGoal = JarvisSharedSleepGoal(hours: fixture.sleepGoalHours)
         lastLoadedAt = now
     }
 
