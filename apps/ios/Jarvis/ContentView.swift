@@ -621,7 +621,10 @@ struct ContentView: View {
                 onQuickAction: openQuickAction,
                 factoryClient: factoryClient,
                 delivery: sessionDependencies.delivery,
-                onOpenFactory: { navigate(to: .softwareFactory) },
+                onOpenFactory: { focus in
+                    if let focus { navigation.requestFactoryFocus(focus) }
+                    navigate(to: .softwareFactory)
+                },
                 onOpenHealth: {
                     requestedHealthTab = $0
                     navigate(to: .health)

@@ -208,6 +208,9 @@ struct FactoryQuietLine: View {
 
 /// The Floor: the four figures, the agents, what needs the owner and what is running.
 struct FactoryFloorView: View {
+    /// Where the Floor scrolls to when Home asked for some work.
+    static let focusAnchor = "delivery-focus"
+
     let board: FactoryBoard
     let projectName: String
     let searchText: String
@@ -221,6 +224,9 @@ struct FactoryFloorView: View {
     /// The overview could not be read and there is no earlier copy, so what GitHub knows is unknown, not empty.
     var deliveryUnavailable = false
     var onOpenTask: (String) -> Void = { _ in }
+    /// The work Home asked to see, shown above the Floor until Show all.
+    var focus: FactoryWorkFocus?
+    var onShowAll: () -> Void = {}
     @Environment(\.jarvisTheme) private var theme
 
     private var copy: JarvisFactoryCopy { context.copy }
@@ -240,6 +246,7 @@ struct FactoryFloorView: View {
         let summary = FactoryFloor.summary(from: board, heldTests: heldTests)
         let all = every.needsYou + every.running
         VStack(alignment: .leading, spacing: theme.spacing.medium) {
+            if focus != nil { deliverySection.id(Self.focusAnchor) }
             FactoryKpiStrip(cells: [
                 FactoryKpiCell(
                     id: "running", label: "On the line", value: "\(summary.running)",
@@ -286,17 +293,24 @@ struct FactoryFloorView: View {
                 let hidden = every.needsYou.filter { row in !shown.needsYou.contains { $0.id == row.id } }
                 if !hidden.isEmpty { hiddenLine(hidden) }
             }
-            if let delivery {
-                FactoryDeliveryView(
-                    overview: delivery, isLastAvailable: deliveryIsLastAvailable, copy: copy, onOpenTask: onOpenTask
-                )
-            } else if deliveryUnavailable {
-                VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-                    JarvisGroupHeading(title: "Delivery")
-                    FactoryQuietLine(text: "Delivery is unavailable. Pull to refresh.")
-                }
-                .accessibilityIdentifier("factory.delivery.unavailable")
+            if focus == nil { deliverySection }
+        }
+    }
+
+    @ViewBuilder private var deliverySection: some View {
+        if let delivery {
+            FactoryDeliveryView(
+                overview: delivery, isLastAvailable: deliveryIsLastAvailable, copy: copy, onOpenTask: onOpenTask,
+                focus: focus, onShowAll: onShowAll
+            )
+        } else if deliveryUnavailable {
+            VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+                JarvisGroupHeading(title: "Delivery")
+                FactoryQuietLine(text: "Delivery is unavailable. Pull to refresh.")
             }
+            .accessibilityIdentifier("factory.delivery.unavailable")
+        } else if focus != nil {
+            JarvisSkeletonLine(width: nil).accessibilityLabel(copy.text(.loading))
         }
     }
 

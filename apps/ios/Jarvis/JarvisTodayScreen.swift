@@ -97,7 +97,8 @@ struct JarvisTodayScreen: View {
     /// The delivery overview (#2688). Without a Factory client the card stays off Home.
     var factoryClient: JarvisFactoryClient? = nil
     @ObservedObject var delivery: FactoryDeliveryHomeModel
-    var onOpenFactory: () -> Void = {}
+    /// nil opens the Factory as it is; otherwise the decisions or tests asked for.
+    var onOpenFactory: (FactoryWorkFocus?) -> Void = { _ in }
     /// Home opens Health at a tab; the briefing opens Overview.
     var onOpenHealth: (JarvisHealthTab) -> Void = { _ in }
 
@@ -261,7 +262,10 @@ struct JarvisTodayScreen: View {
         case .activity:
             JarvisTodayActivityCard(model: model, language: language, openTraining: { onOpenHealth(.training) })
         case .briefing: todayPanel
-        case .delivery: FactoryDeliveryHomeCard(model: delivery, language: language, onOpen: onOpenFactory)
+        case .delivery:
+            FactoryDeliveryHomeCard(model: delivery, language: language, onOpen: onOpenFactory) {
+                Task { await delivery.load(client: deliveryClient, force: true) }
+            }
         case .due: tasksPanel
         case .pinnedNotes: pinnedNotes
         }

@@ -19,12 +19,18 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
         /// "Checks": the step the work is at.
         public var stepName: String?
 
+        /// The project the issue belongs to. Absent in snapshots written before it was stored.
+        public var projectId: String?
+
         public init(
             id: Int, title: String, tone: FactoryOverviewTone, line: String, area: String? = nil,
-            priority: FactoryOverviewPriority? = nil, stepsDone: Int = 0, stepCount: Int = 0, stepName: String? = nil
+            priority: FactoryOverviewPriority? = nil, stepsDone: Int = 0, stepCount: Int = 0, stepName: String? = nil,
+            projectId: String? = nil
         ) {
             self.id = id
-            self.title = String(title.prefix(Self.maxTitle))
+            self.title = title.count > Self.maxTitle
+                ? title.prefix(Self.maxTitle - 1).trimmingCharacters(in: .whitespaces) + "\u{2026}" : title
+            self.projectId = projectId
             self.tone = tone
             self.line = String(line.prefix(Self.maxLine))
             self.area = area
@@ -106,15 +112,17 @@ public extension JarvisWidgetBuilder {
             case .low: 3
             }
         }
-        let ranked = overviews.flatMap(\.items).enumerated().sorted { lhs, rhs in
-            let left = (toneRank(lhs.element.tone), priorityRank(lhs.element.priority), lhs.offset)
-            let right = (toneRank(rhs.element.tone), priorityRank(rhs.element.priority), rhs.offset)
-            return left < right
-        }
-        let open = ranked.map(\.element).filter { $0.tone != .done }
-        let items = open.prefix(JarvisDeliveryWidgetData.maxItems).map { item in
+        let ranked = overviews.flatMap { overview in overview.items.map { (project: overview.project.id, item: $0) } }
+            .enumerated().sorted { lhs, rhs in
+                let left = (toneRank(lhs.element.item.tone), priorityRank(lhs.element.item.priority), lhs.offset)
+                let right = (toneRank(rhs.element.item.tone), priorityRank(rhs.element.item.priority), rhs.offset)
+                return left < right
+            }
+        let open = ranked.map(\.element).filter { $0.item.tone != .done }
+        let items = open.prefix(JarvisDeliveryWidgetData.maxItems).map { entry in
             // A test is not at a step Dan has to read past, so it carries none. Failed checks lead its line, so
             // truncation cannot hide them.
+            let item = entry.item
             let isTest = item.tone == .test
             let line = item.action ?? item.headline
             return JarvisDeliveryWidgetData.Item(
@@ -126,7 +134,8 @@ public extension JarvisWidgetBuilder {
                 priority: item.priority,
                 stepsDone: isTest ? 0 : item.completedSteps,
                 stepCount: isTest ? 0 : item.steps.count,
-                stepName: isTest ? nil : item.activeStep.map { FactoryOverviewCopy.step($0.id) }
+                stepName: isTest ? nil : item.activeStep.map { FactoryOverviewCopy.step($0.id) },
+                projectId: entry.project
             )
         }
         let generated = overviews.compactMap { FactoryOverviewTime.date($0.generatedAt) }.min() ?? now

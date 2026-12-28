@@ -108,82 +108,126 @@ struct HomeDeliveryUpdates: ViewModifier {
     }
 }
 
-/// The Home card for the delivery overview: the counts and the one piece of work that needs Dan, else the first one
-/// that is working. It reads only; tapping hands over to the caller, which opens the Factory Floor.
+/// The Home card for delivery: what waits for Dan's decision and for his test, and the one to open first. Working,
+/// queued and done stay in the Factory. It reads only; each row opens that work in the Factory.
 struct FactoryDeliveryHomeCard: View {
     @ObservedObject var model: FactoryDeliveryHomeModel
     var language: JarvisAppLanguage = .default
-    let onOpen: () -> Void
+    /// nil opens the Factory as it is.
+    let onOpen: (FactoryWorkFocus?) -> Void
+    let onRetry: () -> Void
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private func copy(_ key: JarvisTodayLocalizationKey) -> String {
+        JarvisTodayLocalization.string(key, language: language)
+    }
 
     var body: some View {
         if model.isAvailable {
-            Button(action: onOpen) {
-                JarvisPanel(title: "Delivery") {
-                    VStack(alignment: .leading, spacing: theme.spacing.small) {
-                        if let data = model.state.data {
-                            summary(data, isStale: model.state.isStale(at: Date()))
-                        } else {
-                            quiet("Delivery could not be loaded.")
-                        }
+            JarvisPanel(title: copy(.sectionDelivery), isFlush: true) {
+                if let data = model.state.data {
+                    let isStale = model.state.isStale(at: Date())
+                    content(JarvisHomeDelivery(data), isStale: isStale)
+                    if isStale {
+                        freshness(data)
+                            .padding(.horizontal, theme.spacing.large)
+                            .padding(.bottom, theme.spacing.medium)
                     }
+                } else {
+                    JarvisFailureNotice(title: copy(.deliveryLoadFailed), actionTitle: copy(.retry), action: onRetry)
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityElement(children: .combine)
-            .accessibilityHint("Opens the Factory")
             .accessibilityIdentifier("home.delivery")
         }
     }
 
     @ViewBuilder
-    private func summary(_ data: JarvisDeliveryWidgetData, isStale: Bool) -> some View {
-        FactoryDeliveryCounts(
-            needsDan: data.needsDan, tests: data.tests ?? 0, working: data.working, queued: data.queued,
-            done: data.done, wraps: true
-        )
-        if let item = data.items.first {
-            attention(item)
-        } else if !isStale && data.needsYouTotal == 0 {
-            quiet("Nothing needs you.")
-        }
-        if isStale { freshness(data) }
-    }
-
-    private func attention(_ item: JarvisDeliveryWidgetData.Item) -> some View {
-        let palette = design.palette
-        let factory = JarvisPalette.shared.factoryColors
-        let needsDan = item.tone == .needsDan
-        let isTest = item.tone == .test
-        return VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
-            Text("#\(item.id) \(item.title)")
-                .font(JarvisFont.font(size: 14, weight: .medium))
-                .foregroundStyle(palette.ink)
-                .multilineTextAlignment(.leading)
-                .lineLimit(2)
-            Text(item.line)
-                .font(JarvisFont.font(size: 12.5, weight: needsDan || isTest ? .medium : .regular))
-                .foregroundStyle(
-                    needsDan ? factory.color(.decision) : isTest ? factory.color(.test) : palette.inkMuted
-                )
-                .multilineTextAlignment(.leading)
-                .lineLimit(2)
-            if item.stepCount > 0 {
-                JarvisStatusStrip(
-                    segments: (0..<item.stepCount).map { index -> JarvisStatusDot.Tone in
-                        index < item.stepsDone ? .factory(.done) : .off
-                    }
-                )
+    private func content(_ delivery: JarvisHomeDelivery, isStale: Bool) -> some View {
+        if delivery.decisions > 0 || delivery.tests > 0 {
+            let layout = typeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(spacing: theme.spacing.small))
+                : AnyLayout(HStackLayout(spacing: theme.spacing.small))
+            layout {
+                if delivery.decisions > 0 {
+                    JarvisCountLink(
+                        title: delivery.decisions == 1
+                            ? copy(.deliveryOneDecision)
+                            : JarvisTodayLocalization.string(.deliveryDecisions, count: delivery.decisions, language: language),
+                        role: .decision, isEmphasised: true, identifier: "home.delivery.decisions",
+                        hint: copy(.deliveryOpenHint)
+                    ) { onOpen(delivery.focus(on: .needsDan)) }
+                }
+                if delivery.tests > 0 {
+                    JarvisCountLink(
+                        title: JarvisTodayLocalization.string(.deliveryTests, count: delivery.tests, language: language),
+                        role: .test, identifier: "home.delivery.tests", hint: copy(.deliveryOpenHint)
+                    ) { onOpen(delivery.focus(on: .test)) }
+                }
             }
+            .padding(theme.spacing.medium)
+            if let item = delivery.next {
+                JarvisDivider()
+                next(item)
+            }
+        } else {
+            // An old copy cannot say that nothing needs him.
+            HStack(spacing: theme.spacing.small) {
+                if !isStale {
+                    Text(copy(.deliveryQuiet))
+                        .font(JarvisFont.font(size: 13))
+                        .foregroundStyle(design.palette.inkMuted)
+                }
+                Spacer(minLength: 0)
+                Button(copy(.deliveryOpenFactory)) { onOpen(nil) }
+                    .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                    .frame(minHeight: theme.size.touchTarget)
+                    .accessibilityIdentifier("home.delivery.open")
+            }
+            .padding(.leading, theme.spacing.large)
+            .padding(.trailing, theme.spacing.small)
         }
     }
 
-    private func quiet(_ text: String) -> some View {
-        Text(text)
-            .font(JarvisFont.font(size: 13))
-            .foregroundStyle(design.palette.inkMuted)
+    private func next(_ item: JarvisDeliveryWidgetData.Item) -> some View {
+        let isTest = item.tone == .test
+        var details = [copy(isTest ? .deliveryReady : .deliveryDecide)]
+        if isTest, item.line.hasPrefix(FactoryAwaitingTest.failedChecks) { details.append(copy(.deliveryChecksFailed)) }
+        if let area = item.area { details.append(area) }
+        return Button {
+            onOpen(FactoryWorkFocus(projectID: item.projectId, tone: item.tone, issue: item.id))
+        } label: {
+            HStack(spacing: theme.spacing.small) {
+                VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+                    Text(JarvisHomeDelivery.headline(item.title))
+                        .font(JarvisFont.font(size: 14, weight: .medium))
+                        .foregroundStyle(design.palette.ink)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                    HStack(spacing: theme.spacing.compact) {
+                        JarvisStatusDot(tone: .factory(isTest ? .test : .decision))
+                        Text(details.joined(separator: " \u{00b7} "))
+                            .font(JarvisFont.font(size: 12))
+                            .foregroundStyle(design.palette.inkMuted)
+                            .multilineTextAlignment(.leading)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                JarvisIcon(.chevronRight)
+                    .font(JarvisFont.font(size: 11, weight: .semibold))
+                    .foregroundStyle(design.palette.inkFaint)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, theme.spacing.large)
+            .padding(.vertical, theme.spacing.small)
+            .frame(minHeight: theme.size.touchTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint(copy(.deliveryOpenHint))
+        .accessibilityIdentifier("home.delivery.item")
     }
 
     private func freshness(_ data: JarvisDeliveryWidgetData) -> some View {

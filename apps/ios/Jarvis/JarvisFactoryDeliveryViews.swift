@@ -12,6 +12,9 @@ struct FactoryDeliveryView: View {
     var isLastAvailable = false
     let copy: JarvisFactoryCopy
     let onOpenTask: (String) -> Void
+    /// Set when Home asked for one kind of work: only that is listed, its named issue first and open.
+    var focus: FactoryWorkFocus?
+    var onShowAll: () -> Void = {}
     @State private var expandedIssue: Int?
     @State private var showsAll = false
     @Environment(\.jarvisDesign) private var design
@@ -33,20 +36,31 @@ struct FactoryDeliveryView: View {
 
     /// Rows that need Dan, to decide or to test, are always shown; the rest fill the first places.
     private var visible: [FactoryOverviewItem] {
+        if let focus { return overview.items(focusedOn: focus) }
         if showsAll { return overview.items }
         return overview.items.enumerated()
             .filter { $0.offset < Self.collapsedLimit || $0.element.tone == .needsDan || $0.element.tone == .test }
             .map(\.element)
     }
 
+    private var heading: (title: String, count: Int) {
+        switch focus?.tone {
+        case .needsDan: (copy.text(.focusDecisions), overview.counts.needsDan)
+        case .test: (copy.text(.focusTests), overview.counts.tests ?? 0)
+        default: ("Delivery", overview.counts.total)
+        }
+    }
+
     var body: some View {
         let rows = visible
         VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-            JarvisGroupHeading(title: "Delivery", count: overview.counts.total)
-            FactoryDeliveryCounts(counts: overview.counts)
-                .padding(.horizontal, theme.spacing.xSmall)
-            if overview.items.isEmpty {
-                FactoryQuietLine(text: "Nothing is in flight on GitHub.")
+            JarvisGroupHeading(title: heading.title, count: heading.count)
+            if focus == nil {
+                FactoryDeliveryCounts(counts: overview.counts)
+                    .padding(.horizontal, theme.spacing.xSmall)
+            }
+            if rows.isEmpty {
+                FactoryQuietLine(text: emptyText)
             } else {
                 JarvisPanel(isFlush: true) {
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
@@ -61,7 +75,7 @@ struct FactoryDeliveryView: View {
                     }
                 }
                 .jarvisMotion(.fast, value: expandedIssue)
-                if rows.count < overview.items.count || showsAll {
+                if focus == nil, rows.count < overview.items.count || showsAll {
                     JarvisLabelledButton(
                         title: showsAll ? "Show fewer" : "Show all \(overview.items.count)",
                         identifier: "factory.delivery.more",
@@ -70,9 +84,27 @@ struct FactoryDeliveryView: View {
                     .padding(.horizontal, theme.spacing.xSmall)
                 }
             }
+            if focus != nil {
+                JarvisLabelledButton(
+                    title: copy.text(.focusShowAll), identifier: "factory.delivery.showAll", isCompact: true,
+                    action: onShowAll
+                )
+                .padding(.horizontal, theme.spacing.xSmall)
+            }
             footer
         }
+        .task(id: focus) {
+            if let issue = focus?.issue { expandedIssue = issue }
+        }
         .accessibilityIdentifier("factory.delivery")
+    }
+
+    private var emptyText: String {
+        switch focus?.tone {
+        case .needsDan: copy.text(.focusNoDecisions)
+        case .test: copy.text(.focusNoTests)
+        default: "Nothing is in flight on GitHub."
+        }
     }
 
     @ViewBuilder
@@ -97,108 +129,32 @@ struct FactoryDeliveryCounts: View {
     let working: Int
     let queued: Int
     let done: Int
-    /// Inside a button the tags wrap instead of scrolling, because a scroll view takes the tap.
-    let wraps: Bool
     @Environment(\.jarvisTheme) private var theme
 
     init(counts: FactoryOverview.Counts) {
-        self.init(
-            needsDan: counts.needsDan, tests: counts.tests ?? 0, working: counts.working, queued: counts.queued,
-            done: counts.done
-        )
-    }
-
-    init(needsDan: Int, tests: Int = 0, working: Int, queued: Int, done: Int, wraps: Bool = false) {
-        self.needsDan = needsDan
-        self.tests = tests
-        self.working = working
-        self.queued = queued
-        self.done = done
-        self.wraps = wraps
+        needsDan = counts.needsDan
+        tests = counts.tests ?? 0
+        working = counts.working
+        queued = counts.queued
+        done = counts.done
     }
 
     var body: some View {
         let tags = FactoryDeliveryTag.counts(
             needsDan: needsDan, tests: tests, working: working, queued: queued, done: done
         )
-        if wraps {
-            FactoryDeliveryTagFlow(
-                parts: tags.filter { $0.kind == .tests || $0.kind == .decisions }.count,
-                spacing: theme.spacing.compact,
-                lineSpacing: theme.spacing.xSmall
-            ) {
+        ScrollView(.horizontal) {
+            HStack(spacing: theme.spacing.compact) {
                 ForEach(tags) { status($0) }
             }
-        } else {
-            ScrollView(.horizontal) {
-                HStack(spacing: theme.spacing.compact) {
-                    ForEach(tags) { status($0) }
-                }
-            }
-            .scrollIndicators(.hidden)
-            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-            .accessibilityIdentifier("factory.delivery.counts")
         }
+        .scrollIndicators(.hidden)
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .accessibilityIdentifier("factory.delivery.counts")
     }
 
     private func status(_ tag: FactoryDeliveryTag) -> JarvisStatusTag {
         JarvisStatusTag(tone: tag.role.map(JarvisStatusDot.Tone.factory) ?? .off, title: tag.title)
-    }
-}
-
-/// Places one set of tags on as many lines as they need. Keep this a `Layout`: `ViewThatFits` built three copies of
-/// every tag inside one body, which overflowed the phone's stack on the way back to Home.
-private struct FactoryDeliveryTagFlow: Layout {
-    var parts: Int
-    var spacing: CGFloat
-    var lineSpacing: CGFloat
-
-    private struct Line {
-        var items: [(index: Int, size: CGSize)]
-        var width: CGFloat
-        var height: CGFloat
-    }
-
-    private func lines(_ subviews: Subviews, available: CGFloat) -> [Line] {
-        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
-        let breaks = FactoryDeliveryTag.lines(
-            widths: sizes.map { Double($0.width) }, parts: parts, spacing: Double(spacing),
-            available: Double(available)
-        )
-        return breaks.map { indices -> Line in
-            let items = indices.map { index in
-                (index: index, size: CGSize(width: min(sizes[index].width, available), height: sizes[index].height))
-            }
-            return Line(
-                items: items,
-                width: items.reduce(spacing * CGFloat(items.count - 1)) { $0 + $1.size.width },
-                height: items.map(\.size.height).max() ?? 0
-            )
-        }
-    }
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let all = lines(subviews, available: proposal.width ?? .infinity)
-        return CGSize(
-            width: all.map(\.width).max() ?? 0,
-            height: all.reduce(lineSpacing * CGFloat(max(all.count - 1, 0))) { $0 + $1.height }
-        )
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var y = bounds.minY
-        for line in lines(subviews, available: bounds.width) {
-            var x = bounds.minX
-            for item in line.items {
-                subviews[item.index].place(
-                    at: CGPoint(x: x, y: y + (line.height - item.size.height) / 2),
-                    anchor: .topLeading,
-                    proposal: ProposedViewSize(item.size)
-                )
-                x += item.size.width + spacing
-            }
-            y += line.height + lineSpacing
-        }
     }
 }
 

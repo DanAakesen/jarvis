@@ -1689,6 +1689,48 @@ struct JarvisStatusTag: View {
     }
 }
 
+/// A count that opens the work it counts: the state dot, the words and a chevron. Emphasised, it is tinted in its
+/// state colour, for the thing to do first.
+struct JarvisCountLink: View {
+    let title: String
+    let role: JarvisFactoryColorRole
+    var isEmphasised = false
+    var identifier = ""
+    var hint = ""
+    let action: () -> Void
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
+        let palette = design.palette
+        let shape = RoundedRectangle(cornerRadius: theme.radius.card, style: .continuous)
+        Button(action: action) {
+            HStack(spacing: 8) {
+                JarvisStatusDot(tone: .factory(role))
+                Text(title)
+                    .font(JarvisFont.font(size: 14, weight: isEmphasised ? .semibold : .medium))
+                    .foregroundStyle(palette.ink)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(JarvisFont.font(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.inkFaint)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
+            .background {
+                shape.fill(isEmphasised ? JarvisPalette.shared.factoryColors.color(role).opacity(0.16) : palette.fillSelected)
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(hint)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
 /// In-place expanded operational detail card (`.jv-po-open` on Proactive & Status): subtle accent tint over surface,
 /// crisp 1 pt accent border, bold title + close button, and body content.
 struct JarvisOpsOpenCard<Content: View>: View {

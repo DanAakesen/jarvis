@@ -736,6 +736,8 @@ struct JarvisDesignGallery: View {
             JarvisDivider()
             JarvisTaskRow(title: "Book flights", meta: "Mon", isDone: true) {}
         }
+        JarvisCountLink(title: "2 decisions", role: .decision, isEmphasised: true) {}
+        JarvisCountLink(title: "26 awaiting test", role: .test) {}
         JarvisToast(text: "Task completed", systemImage: "checkmark", actionTitle: "Undo") {}
         JarvisSkeletonLine(width: 220)
         JarvisSkeletonLine(width: 140)

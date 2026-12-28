@@ -625,6 +625,66 @@ final class FactoryOverviewTests: XCTestCase {
         )
     }
 
+    func testHomeSplitsTwentyEightNeedingDanIntoTwoDecisionsAndTwentySixTestsOnce() async throws {
+        let value = try parse(overview(
+            items: [
+                item(3, tone: "needs_dan", action: "Answer"), item(4, tone: "needs_dan", action: "Answer"),
+                item(2688, tone: "needs_dan", action: "Try it", awaitingTest: true),
+            ],
+            counts: (28, 0, 0, 0), awaitingTest: 26, truncated: true
+        ))
+        let home = JarvisHomeDelivery(try await readDelivery(value).data)
+        XCTAssertEqual([home.decisions, home.tests], [2, 26])
+        XCTAssertEqual(home.next?.id, 3)
+        XCTAssertEqual(home.focus(on: .needsDan), FactoryWorkFocus(projectID: "1", tone: .needsDan))
+        XCTAssertEqual(home.focus(on: .test), FactoryWorkFocus(projectID: "1", tone: .test))
+
+        let separated = value.separatingTests()
+        XCTAssertEqual([separated.counts.needsDan, separated.counts.tests], [2, 26])
+        XCTAssertEqual(separated.separatingTests().counts.needsDan, 2, "Tests are taken out only once")
+        let fourth = FactoryWorkFocus(projectID: "1", tone: .needsDan, issue: 4)
+        XCTAssertEqual(separated.items(focusedOn: fourth).map(\.id), [4, 3])
+        XCTAssertEqual(separated.items(focusedOn: home.focus(on: .test)).map(\.id), [2688])
+    }
+
+    func testHomeDeliveryWithOnlyDecisionsOnlyTestsOrNothingForDan() async throws {
+        func home(_ row: String, counts: (Int, Int, Int, Int), awaitingTest: Int) async throws -> JarvisHomeDelivery {
+            let value = try parse(overview(items: [row], counts: counts, awaitingTest: awaitingTest))
+            return JarvisHomeDelivery(try await readDelivery(value).data)
+        }
+        let decision = try await home(item(3, tone: "needs_dan", action: "Answer"), counts: (1, 0, 0, 0), awaitingTest: 0)
+        XCTAssertEqual([decision.decisions, decision.tests], [1, 0])
+        XCTAssertEqual(decision.next?.tone, .needsDan)
+        let test = try await home(
+            item(5, tone: "needs_dan", action: "Try it", awaitingTest: true), counts: (1, 0, 0, 0), awaitingTest: 1)
+        XCTAssertEqual([test.decisions, test.tests], [0, 1])
+        XCTAssertEqual(test.next?.tone, .test)
+        let quiet = try await home(item(6, tone: "working"), counts: (0, 1, 0, 0), awaitingTest: 0)
+        XCTAssertEqual([quiet.decisions, quiet.tests], [0, 0])
+        XCTAssertNil(quiet.next)
+    }
+
+    func testHomeHeadlineDropsIssueNumbersAndKeepsOtherNumbers() {
+        XCTAssertEqual(JarvisHomeDelivery.headline("2553: Verify uncertain opens (#2899)"), "Verify uncertain opens")
+        XCTAssertEqual(JarvisHomeDelivery.headline("#2688 Factory overview"), "Factory overview")
+        XCTAssertEqual(JarvisHomeDelivery.headline("24-hour steps on iPhone (2027)"), "24-hour steps on iPhone (2027)")
+    }
+
+    func testAFactoryFocusRequestSurvivesTheMoveToFactoryOnly() {
+        var navigation = JarvisNavigationState()
+        let focus = FactoryWorkFocus(projectID: "1", tone: .test, issue: 2688)
+        navigation.requestFactoryFocus(focus)
+        navigation.navigate(to: .softwareFactory)
+        XCTAssertEqual(navigation.requestedFactoryFocus, focus)
+        navigation.consumeFactoryFocus(focus)
+        XCTAssertNil(navigation.requestedFactoryFocus)
+        navigation.requestFactoryFocus(focus)
+        navigation.navigate(to: .today)
+        XCTAssertNil(navigation.requestedFactoryFocus)
+        navigation.requestFactoryFocus(FactoryWorkFocus(projectID: "../x", tone: .test))
+        XCTAssertNil(navigation.requestedFactoryFocus)
+    }
+
     func testThreeTestsNamedByTheServerAreNoDecisionsAndFailedChecksStayVisible() async throws {
         let failing = #"{"number":57,"url":"https://github.com/example/example/pull/57","draft":false,"checks":"failing"}"#
         let blocked = steps(["complete", "complete", "complete", "needs_dan", "pending", "pending", "pending"])

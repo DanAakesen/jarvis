@@ -109,6 +109,61 @@ public struct FactoryDeliveryHomeState: Sendable {
     }
 }
 
+/// Work Home asks the Factory to show: one project's decisions or tests, with the named issue first and open. No
+/// project keeps the one the Factory has.
+public struct FactoryWorkFocus: Equatable, Hashable, Sendable {
+    public let projectID: String?
+    public let tone: FactoryOverviewTone
+    public let issue: Int?
+
+    public init(projectID: String?, tone: FactoryOverviewTone, issue: Int? = nil) {
+        self.projectID = projectID
+        self.tone = tone
+        self.issue = issue
+    }
+}
+
+/// The two things the Home delivery card asks of Dan, from the figures the Delivery widgets show. `needsDan` there
+/// already holds decisions only, so the tests are not taken from it again.
+public struct JarvisHomeDelivery: Equatable, Sendable {
+    public let decisions: Int
+    public let tests: Int
+    /// The work to open first: a decision, else a test.
+    public let next: JarvisDeliveryWidgetData.Item?
+    private let testProjectID, decisionProjectID: String?
+
+    public init(_ data: JarvisDeliveryWidgetData) {
+        decisions = data.count(.needsDan)
+        tests = data.count(.test)
+        next = data.items.first { $0.tone == .needsDan || $0.tone == .test }
+        testProjectID = data.testIssues?.first.flatMap { $0.split(separator: "#").first.map(String.init) }
+            ?? data.items.first { $0.tone == .test }?.projectId
+        decisionProjectID = data.items.first { $0.tone == .needsDan }?.projectId
+    }
+
+    /// Where a count leads: that kind of work in the first project that holds some.
+    public func focus(on tone: FactoryOverviewTone) -> FactoryWorkFocus {
+        FactoryWorkFocus(projectID: tone == .test ? testProjectID : decisionProjectID, tone: tone)
+    }
+
+    /// The issue's own title as a headline, without issue numbers.
+    public static func headline(_ title: String) -> String {
+        let cleaned = title
+            .replacingOccurrences(
+                of: #"\s*[\(\[]#\d+[\)\]]|^\s*#?\d{2,}(?::|\s+[-–—])\s*|#\d+\s*"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? title : cleaned
+    }
+}
+
+public extension FactoryOverview {
+    /// The items of one tone, the named issue first.
+    func items(focusedOn focus: FactoryWorkFocus) -> [FactoryOverviewItem] {
+        let matching = items(in: focus.tone)
+        return matching.filter { $0.issue.number == focus.issue } + matching.filter { $0.issue.number != focus.issue }
+    }
+}
+
 public extension FactoryOverviewCopy {
     /// The line under the delivery figures: an old copy, an incomplete check and a current one read differently.
     static func freshness(isLastAvailable: Bool, isStale: Bool, checked: String) -> String {

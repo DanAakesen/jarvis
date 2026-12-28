@@ -95,6 +95,11 @@
 "factory.eventConnecting" = "Connecting to events";
 "factory.eventReconnecting" = "Reconnecting to events";
 "factory.projectLabel" = "Project";
+"factory.focus.decisions" = "Decisions";
+"factory.focus.tests" = "Awaiting your test";
+"factory.focus.noDecisions" = "No decisions are open in this project.";
+"factory.focus.noTests" = "Nothing is waiting for your test in this project.";
+"factory.focus.showAll" = "Show all delivery";
 "factory.agentLabel" = "Agent";
 "factory.model" = "Model";
 "factory.reasoning" = "Reasoning";

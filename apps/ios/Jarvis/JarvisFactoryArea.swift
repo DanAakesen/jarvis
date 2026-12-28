@@ -129,6 +129,7 @@ struct JarvisFactoryArea: View {
     @State private var collapsedColumns = FactoryBoardView.foldedByDefault
     @State private var expandedTaskID: String?
     @State private var scrollTarget: String?
+    @State private var deliveryFocus: FactoryWorkFocus?
     @State private var expandedReleaseID: String?
     @State private var releaseTab = FactoryReleaseTab.releases
     @State private var newTaskOpen = false
@@ -235,6 +236,13 @@ struct JarvisFactoryArea: View {
             guard !Task.isCancelled else { return }
             navigation.consumeFactoryTaskRequest(taskID)
         }
+        .task(id: navigation.requestedFactoryFocus) {
+            guard let focus = navigation.requestedFactoryFocus else { return }
+            showDelivery(focus)
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            navigation.consumeFactoryFocus(focus)
+        }
         .task(id: scenePhase == .background ? nil : contentKey) {
             if scenePhase != .background { await loadSelectedContent() }
         }
@@ -253,10 +261,14 @@ struct JarvisFactoryArea: View {
             projectsRequest = UUID()
             contentRequest = UUID()
         }
-        .onChange(of: selectedProjectID) { old, _ in
+        .onChange(of: selectedProjectID) { old, new in
             guard !old.isEmpty else { return }
             expandedTaskID = nil
             expandedReleaseID = nil
+            // Another project keeps the kind of work asked for, not the issue.
+            if let focus = deliveryFocus, focus.projectID != new {
+                deliveryFocus = FactoryWorkFocus(projectID: nil, tone: focus.tone)
+            }
         }
     }
 
@@ -393,7 +405,9 @@ struct JarvisFactoryArea: View {
                 deliveryIsLastAvailable: lastAvailableOverviews.contains(selectedProjectID),
                 deliveryUnavailable: overviews[selectedProjectID] == nil
                     && lastAvailableOverviews.contains(selectedProjectID),
-                onOpenTask: showTask
+                onOpenTask: showTask,
+                focus: deliveryFocus,
+                onShowAll: { deliveryFocus = nil }
             )
         case .board:
             FactoryBoardView(
@@ -517,6 +531,17 @@ struct JarvisFactoryArea: View {
         selectedState = ""
         expandedTaskID = taskID
         scrollTarget = "task-\(taskID)"
+    }
+
+    /// Shows the decisions or tests Home asked for on the Floor, in their project.
+    private func showDelivery(_ focus: FactoryWorkFocus) {
+        segment = .floor
+        searching = false
+        searchText = ""
+        selectedAgent = ""
+        if let projectID = focus.projectID { selectedProjectID = projectID }
+        deliveryFocus = focus
+        scrollTarget = FactoryFloorView.focusAnchor
     }
 
     private var previewKey: String {

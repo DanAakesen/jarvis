@@ -114,9 +114,10 @@ final class JarvisNavigationUITests: XCTestCase {
         launch(["--ui-test-navigation", "--ui-test-today", "--ui-test-delivery"])
         let card = element("home.delivery")
         XCTAssertTrue(card.waitForExistence(timeout: 10), "Home shows the delivery card")
-        for _ in 0..<3 where !card.isHittable { element("today.list").swipeUp() }
-        card.tap()
-        XCTAssertTrue(screen(.softwareFactory).waitForExistence(timeout: 10), "The card opens the Factory")
+        let decisions = element("home.delivery.decisions")
+        for _ in 0..<3 where !decisions.isHittable { element("today.list").swipeUp() }
+        decisions.tap()
+        XCTAssertTrue(screen(.softwareFactory).waitForExistence(timeout: 10), "The count opens the Factory")
     }
 
     /// Every catalogued view's body type stays well below the size that overflowed the iPhone main thread's 1 MB stack

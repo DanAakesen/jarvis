@@ -84,6 +84,7 @@ public struct JarvisNavigationState: Equatable {
     public private(set) var path: [JarvisDestination] = []
     public private(set) var isSidebarOpen = false
     public private(set) var requestedFactoryTaskID: String?
+    public private(set) var requestedFactoryFocus: FactoryWorkFocus?
 
     public init() {}
 
@@ -102,7 +103,10 @@ public struct JarvisNavigationState: Equatable {
 
     public mutating func navigate(to destination: JarvisDestination) {
         guard destination.isNavigable else { return }
-        if destination != .softwareFactory { requestedFactoryTaskID = nil }
+        if destination != .softwareFactory {
+            requestedFactoryTaskID = nil
+            requestedFactoryFocus = nil
+        }
 
         if destination == .chat {
             path = []
@@ -121,6 +125,15 @@ public struct JarvisNavigationState: Equatable {
 
     public mutating func consumeFactoryTaskRequest(_ id: String) {
         if requestedFactoryTaskID == id { requestedFactoryTaskID = nil }
+    }
+
+    public mutating func requestFactoryFocus(_ focus: FactoryWorkFocus) {
+        if let projectID = focus.projectID, !isValidFactoryID(projectID) { return }
+        requestedFactoryFocus = focus
+    }
+
+    public mutating func consumeFactoryFocus(_ focus: FactoryWorkFocus) {
+        if requestedFactoryFocus == focus { requestedFactoryFocus = nil }
     }
 
     public mutating func goBack() {
