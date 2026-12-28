@@ -4,7 +4,7 @@ import { MAX_VAULT_FILE_BYTES, VaultFileTooLargeError } from '../vault/github-cl
 import { isVaultNotePath } from '../vault/index.js';
 import { parseTodosWithContext, sanitizeFactText, type ParsedTodo, type ParsedVaultTodo } from './todo-file.js';
 
-type VaultReader = Pick<ReturnType<typeof createGitHubVaultClient>, 'tree' | 'read'>;
+type VaultReader = Pick<ReturnType<typeof createGitHubVaultClient>, 'tree' | 'read' | 'writeRevision'>;
 export const MAX_TODO_FILES = 256;
 export const MAX_TODO_SCAN_BYTES = 4 * 1024 * 1024;
 export const TODO_READ_CONCURRENCY = 4;
@@ -41,8 +41,11 @@ function isActiveNote(path: string) {
 
 function createReader(vault: VaultReader, allActiveNotes = false) {
   let cache = new Map<string, CachedFile>();
-  let inFlight: Promise<ParsedVaultTodo[]> | undefined;
+  let scans = 0;
+  let cachedScan = 0;
+  let inFlight: { revision: number | undefined; result: Promise<ParsedVaultTodo[]> } | undefined;
   const scan = async (signal: AbortSignal): Promise<ParsedVaultTodo[]> => {
+    const order = ++scans;
     const controller = new AbortController();
     const boundedSignal = AbortSignal.any([signal, controller.signal]);
     const scan = async () => {
@@ -89,7 +92,11 @@ function createReader(vault: VaultReader, allActiveNotes = false) {
         }
       }));
       boundedSignal.throwIfAborted();
-      cache = next;
+      // An older scan can finish last; it must not replace what a newer one parsed.
+      if (order > cachedScan) {
+        cache = next;
+        cachedScan = order;
+      }
       return files.flatMap(({ path }) => next.get(path)!.todos);
     };
     let abort: () => void = () => {};
@@ -108,13 +115,15 @@ function createReader(vault: VaultReader, allActiveNotes = false) {
     }
   };
   return (signal: AbortSignal): Promise<ParsedVaultTodo[]> => {
-    if (inFlight) return inFlight;
-    const pending = scan(signal);
-    inFlight = pending;
-    void pending.finally(() => {
-      if (inFlight === pending) inFlight = undefined;
+    // A scan begun before a write may already hold the old note, so only callers with no write in between share it.
+    const revision = vault.writeRevision?.();
+    if (inFlight && inFlight.revision === revision) return inFlight.result;
+    const started = { revision, result: scan(signal) };
+    inFlight = started;
+    void started.result.finally(() => {
+      if (inFlight === started) inFlight = undefined;
     }).catch(() => {});
-    return pending;
+    return started.result;
   };
 }
 
