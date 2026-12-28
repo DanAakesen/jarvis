@@ -48,6 +48,26 @@ final class VoiceScreenBroadcastTests: XCTestCase {
     }
 
     @MainActor
+    func testAFailedCallStopsOnlyTheBroadcastItWatched() {
+        var share = VoiceCallScreenShare()
+        XCTAssertNil(share.takeBroadcastToStop(running: "chat"), "a call that never watched it leaves it running")
+
+        share.watch("one")
+        share.watch(nil) // A reconnect or Retry hides the broadcast without forgetting it.
+        XCTAssertEqual(share.takeBroadcastToStop(running: "one"), "one")
+        XCTAssertNil(share.takeBroadcastToStop(running: "one"), "stopped once")
+
+        share.watch("one")
+        XCTAssertNil(share.takeBroadcastToStop(running: "two"), "a broadcast started since is not the call's")
+        share.watch("one")
+        XCTAssertNil(share.takeBroadcastToStop(running: nil), "nothing runs, so nothing is stopped")
+
+        share.watch("one")
+        share.watch("two") // Dan restarted sharing during the call: the newer one is the call's.
+        XCTAssertEqual(share.takeBroadcastToStop(running: "two"), "two")
+    }
+
+    @MainActor
     func testStopDuringCaptureDoesNotPostTheLastSample() async {
         let sampler = LiveFrameStreamer(source: .screen, capture: {
             withUnsafeCurrentTask { $0?.cancel() }
