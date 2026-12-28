@@ -118,6 +118,16 @@ export function openSummary(overview: ShownOverview) {
 /** What waits on Dan about a task or its issue: a decision or a test. Only a decision makes a task red. */
 export const waitingFor = (overview: ShownOverview | undefined, task: { id: string; issueNumber?: number }) =>
   overview?.items.find(item => forDan(item.tone) && (item.taskId === task.id || item.issue.number === task.issueNumber));
+export type BoardTest = { state: "ready" | "decision" | "held" | "unknown"; column: "needs_dan" | "in_progress" | "backlog" | "done"; item?: ShownItem };
+/** Where the Board puts an issue labelled `awaiting-test`. The label alone never makes it ready: the report holds one back while it is
+ *  deploying, failed to deploy, deferred or blocked, and a report that lacks the issue or predates its last change says nothing. */
+export function boardTest(overview: ShownOverview | undefined, issue: { number: number; updatedAt: string }): BoardTest {
+  const item = overview?.items.find(entry => entry.issue.number === issue.number);
+  if (!item || item.tone === "needs_you" || Date.parse(issue.updatedAt) > Date.parse(item.evidenceAt)) return { state: "unknown", column: "needs_dan", item };
+  if (item.tone === "test") return { state: "ready", column: "needs_dan", item };
+  if (item.tone === "needs_dan") return { state: "decision", column: "needs_dan", item };
+  return { state: "held", column: item.tone === "working" ? "in_progress" : item.tone === "done" ? "done" : "backlog", item };
+}
 export type Failure = { key: string; error: string } | null;
 /** A failed read stays failed while it is retried: only a report that lands clears it. */
 export const keepFailure = (previous: Failure, read: { key: string; loading: boolean; error?: string }): Failure =>
