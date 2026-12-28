@@ -122,7 +122,7 @@ test("Mail assist stays a distinct turn through Chat submission even if the sele
   } finally { globalThis.window = old; await vite.close(); }
 });
 
-test("a selected-email question refused as a conflict on Send again claims nothing about storage and is never sent a third time",
+test("a selected-email question refused as a conflict on Send again stays listed, claims nothing about storage and is never sent a third time",
   { skip: !dom && "requires the repository's web workspace dependencies" }, async () => {
   const { window } = new (require(dom).JSDOM)("<div id='root'></div>", { url: "https://example.test" });
   const posts = [];
@@ -142,7 +142,7 @@ test("a selected-email question refused as a conflict on Send again claims nothi
   let root;
   try {
     const { createRoot } = await import("react-dom/client");
-    const { usePreviewChat, unconfirmedSendNotice, conflictNotice, conflictMailNote } = await vite.ssrLoadModule("/src/chat/usePreviewChat.ts");
+    const { usePreviewChat, unconfirmedSendNotice, conflictNotice, conflictMailNote, conflictWhy, dismissedNotice } = await vite.ssrLoadModule("/src/chat/usePreviewChat.ts");
     let chat;
     root = createRoot(window.document.querySelector("#root"));
     const settle = async run => act(async () => { run?.(); for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve)); });
@@ -162,8 +162,13 @@ test("a selected-email question refused as a conflict on Send again claims nothi
     assert.match(chat.error, /may already have it\. Nothing was sent again.*Check the conversation before sending again\./);
     assert.doesNotMatch(chat.error, /not stored/i);
 
+    // The question was never in the box, so it stays listed: readable and dismissable, not sendable.
+    assert.equal(chat.state.draft, "");
+    assert.deepEqual(chat.kept.map(k => [k.id, k.text, k.context, k.canRetry, k.why]), [[id, "Summarize this message.", "Mail message", false, conflictWhy]]);
     await settle(() => chat.retryHeld(id));
     assert.equal(posts.length, 2, "the refused id is never posted again");
+    await settle(() => chat.dismissHeld(id));
+    assert.deepEqual([chat.kept, chat.error, posts.length], [[], dismissedNotice, 2]);
   } finally {
     await act(async () => root?.unmount());
     await vite.close();

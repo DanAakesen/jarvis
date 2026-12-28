@@ -42,9 +42,10 @@ type VisualFrame={source:"screen"|"camera";frame:string};
  *  the press named (0: none). A press is minted new for every ordinary Send and Steer, also for identical words. `ticket` names this press to the
  *  draft hook (which tracks one message at a time and knows no ids); `box` and `edits` count how often the box changed and how often Dan typed into it
  *  when the press was made (its composer claim, never its words); `revision` is the draft revision it consumes, if any. */
-type Press={kind:"turn"|"steer";id:string;text:string;raw:string;ids:string[];keys:string[];names?:string[];selection:number;ticket:number;box:number;edits:number;revision?:number;brief?:{id:string;revision:string};mail?:MailSelection;mailDraft?:DraftTarget|null;visual?:VisualFrame;target?:string;apart?:boolean};
-// `apart`: the server refused this text as a composite whose earlier revisions were sent across more than one revision (draft_already_sent, superseded_composite). Nothing was stored for it and it is
-// never sent again or looked for by id, but which of its words the earlier message holds is not known, so it is kept in the list apart from the draft rather than assumed sent or unsent.
+type Press={kind:"turn"|"steer";id:string;text:string;raw:string;ids:string[];keys:string[];names?:string[];selection:number;ticket:number;box:number;edits:number;revision?:number;brief?:{id:string;revision:string};mail?:MailSelection;mailDraft?:DraftTarget|null;visual?:VisualFrame;target?:string;apart?:boolean;refused?:string};
+// `apart`: the server refused this press, so it is never sent again or looked for by id, and it is listed apart from the draft rather than assumed sent or unsent. Either the text is a composite
+// whose earlier revisions were sent across more than one revision (draft_already_sent, superseded_composite): nothing was stored, but which of its words the earlier message holds is not known.
+// Or the server refused the press id (submission_conflict) while its words were not in the box; `refused` says so in the list.
 /** One unconfirmed Send or Steer as the composer lists it, oldest first: enough to tell it apart from the others (its words, its files, the Home or Mail message it named), and whether it can be sent again right now or why not. */
 export type KeptRequest={id:string;kind:"turn"|"steer";text:string;files:string[];context:string|null;canRetry:boolean;why:string};
 const keptExcerpt=(raw:string)=>{const flat=raw.replace(/\s+/g," ").trim();return flat.length>90?flat.slice(0,89).trimEnd()+"…":flat;};
@@ -82,6 +83,7 @@ export const receivedNotice=(received:{kind:"turn"|"steer";inThisConversation:bo
 export const conflictNotice="Jarvis could not confirm this message and may already have it. Nothing was sent again, and your draft, files and Home message are unchanged. Check the conversation before sending again.";
 /** A Mail selection is never carried into a later message. */
 export const conflictMailNote=" To ask about that email again, open it first.";
+export const conflictWhy="Jarvis could not confirm it, so it cannot be sent again from here.";
 /** The server said it may hold this press, but its answer did not match what this app sent (other conversation, other message, no proof). It is an unconfirmed send: nothing is released or replayed. */
 export const unprovenNotice="Jarvis said it may already hold this message, but that answer did not match what was sent, so nothing was changed. Your text, files and Home message are kept and nothing was sent again. Check the conversation before you send it again.";
 /** Files or a Home message that belonged to a message that was not confirmed are never carried silently into a different one. */
@@ -643,9 +645,13 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     setError(current=>current.startsWith(supersededNotice)||current.startsWith(supersededGapNotice)?current:receivedNotice(proof)+(kept?keptAttachedNotice:""));
     void history();
   };
-  // The server refuses this press id (`conflictNotice`). Everything stays; the press is no longer held (a deliberate new press gets a fresh id
-  // anyway), and nothing is sent again.
-  const conflicted=(mine:Press)=>{release(mine.id);settle(mine.ticket,"released",owner);setError(conflictNotice+(mine.mail?conflictMailNote:""));};
+  // The server refuses this press id (`conflictNotice`), and it is never posted again (a deliberate new press gets a fresh one). The box, files and
+  // Home message stay. Words that are not in the box (a Mail button's question, or a box edited since) stay listed, to be dismissed only.
+  const conflicted=(mine:Press)=>{
+    if(boxText.current.trim()===mine.text)release(mine.id);
+    else hold({...mine,apart:true,refused:conflictWhy,keys:[],ids:[],selection:0,visual:undefined});
+    settle(mine.ticket,"released",owner);setError(conflictNotice+(mine.mail?conflictMailNote:""));
+  };
   // A held press whose answer never came is looked for by its own id on the owner's reads: the active turn it opened, or the stored
   // message that names it, also after its reply finished or another device started a later one. Storage only. Nothing is posted, no reply
   // is attached and no Stop or Steer target moves. A message without this id (an older server, another device's identical words, a press still
@@ -981,7 +987,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   // and, if not, why. Each is retried or dismissed on its own; nothing here acts by itself.
   const kept:KeptRequest[]=heldCount?held.current.map(mine=>{
     const files=mine.keys.every(key=>attachments.items.some(item=>item.key===key));
-    const why=mine.apart?supersededGapWhy
+    const why=mine.apart?mine.refused??supersededGapWhy
       :state.voice?"End the call first."
       :mine.kind==="steer"?(running?.id!==mine.target?"The reply it was meant for is not running any more.":stopping?"That reply is stopping.":"")
       :turnBusy?"A reply is still running."
