@@ -7,7 +7,7 @@ import {
 } from './browser-agent.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import { windowsTurn } from './windows-origin.js';
-import { pcTurn, type PcTurn } from '../pc/pc-tools.js';
+import { pcTurn, readPcReply, type PcTurn } from '../pc/pc-tools.js';
 
 const live = () => new AbortController().signal;
 const snapshot = { tabId: 'tab_1', snapshotId: '2ed79a11-b638-5283-84d6-a362ee8fc50f', title: 'Wikipedia', url: 'https://en.wikipedia.org/', elements: [] } as BrowserSnapshot;
@@ -61,6 +61,50 @@ describe('a browser task that cannot start says why and what to do', () => {
     expect(error.message).toBe(
       'The external browser (Chrome) has no single focused tab, so I cannot tell which one to use. Give the url to open, or the tabId of a tab listed by pc_browser_tabs.',
     );
+  });
+});
+
+describe('a Chrome open the PC could not confirm may still have made the tab', () => {
+  const owner = '11111111-2222-4333-8444-555555555555';
+  const idle: BrowserJevPlanner = { decide: async () => null };
+  const text: BrowserTextModel = { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) };
+  const url = 'https://www.google.com/search?q=Mac+mini+M4';
+
+  /** Answers pc_open with the PC's own reply, read the way the backend reads it. */
+  function run(reply: Record<string, unknown>) {
+    const used: string[] = [];
+    const request = {
+      log: { info: () => undefined, warn: () => undefined }, agentPrincipal: null, principal: { objectId: owner },
+      server: {
+        ownerObjectId: owner, workspaceCommands: { execute: async () => undefined },
+        jarvisTools: {
+          get: (name: string) => ({
+            execute: async () => {
+              used.push(name);
+              return readPcReply({ name: 'open_url', arguments: { url } }, { id: 'open', ...reply });
+            },
+          }),
+        },
+      },
+    } as unknown as FastifyRequest;
+    const outcome = createBrowserAgent(idle, text).runTask({ goal: 'Search Google for Mac mini M4', url }, request, live())
+      .then(() => undefined, (error: unknown) => error);
+    return { used, outcome };
+  }
+
+  it('the extension failing after it made the tab is an unknown outcome, read once, never reported as a plain failure', async () => {
+    const { used, outcome } = run({ type: 'error', error: 'failed' });
+    const error = await outcome;
+    expect(error).toBeInstanceOf(ToolFailure);
+    expect(error).toMatchObject({ outcomeUnknown: true });
+    expect((error as ToolFailure).message).toBe('Chrome may have opened the page, but the PC could not confirm it. Check Chrome before repeating.');
+    // No retry and no read of another tab.
+    expect(used).toEqual(['pc_open']);
+  });
+
+  it.each(['not_allowed', 'browser_off', 'user_input'])('a real %s refusal stays a refusal', async (code) => {
+    const error = await run({ type: 'error', error: code }).outcome;
+    expect(error).toBeInstanceOf(ToolRefusal);
   });
 });
 
