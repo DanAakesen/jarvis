@@ -1119,6 +1119,10 @@ const check = async () => {
     // Saved-reply pointers left by earlier sections name drafts of a service that is gone; their Resume buttons would crowd the bar.
     await run('(localStorage.removeItem("jarvis.windows.mail.replies.acct-a"), true)');
     await run('fx.mount({width:1180})');
+    await until('fx.rows().length>=10');
+    await run('fx.openRow("Quarterly planning notes")');
+    await until('fx.reader().includes("Budget stays flat")');
+    await settled();
     const doomed = await run('(() => { const name = ["Mark as read", "Mark as unread", "Star", "Remove star", "Label", "Summarize"].find(n => fx.shownBar(n)); if (!name) return ""; fx.shownBar(name).focus(); return name; })()');
     assert.ok(doomed, 'a plain action was on the bar at 1180 px to take the focus; shown: ' + (await run('fx.shownActions().join(" | ")')));
     await run('(fx.state.width = 520, fx.state.bump())');
