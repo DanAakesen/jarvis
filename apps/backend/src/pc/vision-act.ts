@@ -480,8 +480,9 @@ export async function runVisionAct(
         checkLocation(point, text, selected, frame!.ocr);
         // A cached first occurrence's "more follows" does not describe the final repeat (5 + 5).
         const lastRepeat = made > first && made + 1 === list.length && selected.times > 1 && completes === true;
-        const reference = selected.written ??
+        const named = selected.written ??
           (selected.named !== undefined && sameControlName(selected.named, target) ? selected.named : target);
+        const reference = selected.name ? ledger.actions.reference(named, selected.name) : named;
         if (!ledger.actions.bind('click', reference, selected.times, lastRepeat ? undefined : selected.completes,
           JSON.stringify(selected.bounds), 'independent', selected.intent))
           throw new ToolRefusal(disagreed);

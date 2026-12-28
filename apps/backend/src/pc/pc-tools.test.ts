@@ -12,7 +12,7 @@ import { pcToolRoutes } from './action-registry.js';
 import { createPcModule, PcDispatcher, pcReport, pcTurn, pcUsedWindow, type LegacyPcHost, type PcTurn, type PcWindowUse } from './pc-tools.js';
 import { createFoundryScreenVisionModel } from '../vision/foundry-model.js';
 import { createJevPcActPlanner, maxGoalLength } from './pc-act.js';
-import { PcInputLedger, sameControlName } from './input-ledger.js';
+import { PcActionPlan, PcInputLedger, sameControlName } from './input-ledger.js';
 import { createPcPointModel, readPoint, type PcPoint, type PcPointModel } from './vision-act.js';
 
 const logger = { info: () => undefined };
@@ -2280,7 +2280,8 @@ describe('pc_act clicking from pictures of the window', () => {
     ['a typed digit and the point with its role', 'Press 7', '7', '7', '7 button'],
     ['a spoken number and the window in words', 'Press seven', 'seven', 'Seven', '7'],
     ['a spoken number and the point in words', 'Press seven', 'seven', '7', 'Seven'],
-    ['a typed digit and a button in the sentence', 'In the open Calculator window, click the 7 button.', '7', '7', '7 button'],
+    ['a spoken English number with its role', 'Press the seven key', 'seven key', 'Seven', '7'],
+    ['a spoken Danish number with its role', 'Tryk på to knappen', 'to knappen', 'To', '2'],
     ['a Danish number word that is also a word', 'Tryk på to', 'to', 'To', '2'],
   ])('presses once for %s', async (_, said, written, shown, target) => {
     const h = start([{ ...point(10, 20, target), plan: [target], completes: true }, finished],
@@ -2299,6 +2300,29 @@ describe('pc_act clicking from pictures of the window', () => {
     const h = start([{ ...point(x, 20, target), plan: [target], completes: true }, finished],
       { pcActPlanner: numeralPlanner(written, shown) }, said);
     h.pc.labels = labels.map(([text, at, y]) => [text, at, y] as [string, number, number]);
+
+    await rejection(h.act(said));
+    expect(h.of('click_point')).toEqual([]);
+  });
+
+  // The acceptance sentence: Decision may name "7" or "7 button", and the click model may spell the key three ways.
+  it.each([['7'], ['7 button']].flatMap(written => [['7'], ['Seven'], ['7 button']].map(target => [written[0]!, target[0]!])))(
+    'presses once for "In the open Calculator window, click the 7 button." named "%s", pointed at "%s"',
+    async (written, target) => {
+      const said = 'In the open Calculator window, click the 7 button.';
+      const h = start([{ ...point(10, 20, target), plan: [target], completes: true }, finished],
+        { pcActPlanner: numeralPlanner(written, '7') }, said);
+      h.pc.labels = [['7', 10, 20], ['8', 40, 20]];
+
+      expect(await h.act(said)).toMatchObject({ status: 'completed' });
+      expect(h.of('click_point')).toEqual([expect.objectContaining({ x: 10, y: 20 })]);
+    });
+
+  it('never presses the other key when the role-bearing name is for 7', async () => {
+    const said = 'In the open Calculator window, click the 7 button.';
+    const h = start([{ ...point(40, 20, '8'), plan: ['8'], completes: true }, finished],
+      { pcActPlanner: numeralPlanner('7 button', '7') }, said);
+    h.pc.labels = [['7', 10, 20], ['8', 40, 20]];
 
     await rejection(h.act(said));
     expect(h.of('click_point')).toEqual([]);
@@ -3068,6 +3092,41 @@ describe('pc_act clicking from pictures of the window', () => {
     for (const answer of ['{"x":100,"y":2}', '{"x":1.5,"y":2}', 'click five', '[]', '{"plan":"Five","x":1,"y":2}',
       '{"plan":["Five",""],"x":1,"y":2}', '{"plan":[5],"x":1,"y":2}', `{"plan":${long},"x":1,"y":2}`])
       expect(() => read(answer)).toThrow(ToolFailure);
+  });
+});
+
+describe('the shown name of a control that Dan named with its role', () => {
+  const plan = (request: string, labels: string[]) => {
+    const actions = new PcActionPlan();
+    actions.observe(request, labels);
+    return actions;
+  };
+
+  it.each([
+    ['click the 7 button', '7 button', '7', '7'],
+    ['press the seven key', 'seven key', 'Seven', 'Seven'],
+    ['tryk på to knappen', 'to knappen', 'To', 'To'],
+  ])('binds "%s" as the exact shown reference', (request, named, shown, expected) => {
+    expect(plan(request, [shown]).reference(named, shown)).toBe(expected);
+  });
+
+  it.each([
+    ['another occurrence', 'click 7 then click the 7 button', '7 button', '7'],
+    ['a role that is part of another name', 'click the 7 menu', '7 menu', '7'],
+    ['a different digit', 'click the 8 button', '8 button', '7'],
+    ['a word that is not a role', 'click 7 times', '7 times', '7'],
+  ])('keeps Dan\'s own phrase for %s', (_, request, named, shown) => {
+    expect(plan(request, [shown]).reference(named, shown)).toBe(named);
+  });
+
+  it('cannot bind an excluded occurrence through the shown reference', () => {
+    const actions = plan('Do not click the 7 button. Click 8.', ['7', '8']);
+    const only8 = Object.values(actions.intentOptions())
+      .find(intent => intent.kind === 'order' && intent.requested.every(ref => ref.value === '8'));
+    expect(only8).toBeDefined();
+    const reference = actions.reference('7 button', '7');
+    expect(actions.bind('click', reference, 1, undefined, undefined, 'independent', only8)).toBe(false);
+    expect(actions.bind('click', '8', 1, true, undefined, 'independent', only8)).toBe(true);
   });
 });
 

@@ -298,6 +298,19 @@ export class PcActionPlan {
     return ownerSpans(this.request ?? '', target).find(span => span.start >= this.through && !this.handled(span));
   }
 
+  /**
+   * The shown name of a control that Dan named with its role, as in "7 button", when the screen shows only "7" at the
+   * same place of his message. The press is then bound to the exact reference the screen gave, never to another place
+   * or another word. Anything else, also a different occurrence, keeps Dan's own phrase.
+   */
+  reference(named: string, shown: string): string {
+    if (this.sequence || !this.request || planKey(named) === planKey(shown) || !sameControlName(named, shown)) return named;
+    const wanted = this.sourceOf(named);
+    const seen = this.sourceOf(shown);
+    if (!wanted || !seen || seen.start !== wanted.start || seen.end >= wanted.end) return named;
+    return roleWords.has(textKey(this.request).slice(seen.end, wanted.end).trim()) ? shown : named;
+  }
+
   // A changed index alone can be a redraw. Require a second requested occurrence
   // and two different members of the same host-verified group.
   distinctControl(name: string, identity: string): boolean {
