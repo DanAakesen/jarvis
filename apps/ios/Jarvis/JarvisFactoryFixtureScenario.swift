@@ -80,7 +80,9 @@ enum JarvisFactoryFixtureScenario {
             "project":{"id":"7","name":"Example project","repo":"example/example","defaultBranch":"main"},
             "releases":[{
               "id":"31","version":"v2.1.0","sha":"abcdef1234567890","status":"released",
-              "createdAt":"2026-10-30T09:00:00Z","releasedAt":"2026-10-30T10:00:00Z"
+              "createdAt":"2026-10-30T09:00:00Z","releasedAt":"2026-10-30T10:00:00Z",
+              "title":"v2.1.0","state":"current","detail":"Deployment to production succeeded",
+              "deliveredAt":"2026-10-30T10:00:00Z"
             }],
             "pullRequests":[{
               "id":"19","number":19,"branch":"factory/example","headSha":"abcdef1234567890",
