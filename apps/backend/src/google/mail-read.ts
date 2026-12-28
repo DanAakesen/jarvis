@@ -102,8 +102,9 @@ export async function userLabel(box: Mailbox, id: string) {
   check(current.id === id && current.type === 'user',403,'system_label');
   return current;
 }
+// Gmail leaves out an empty label list, but a missing field proves nothing, so none is read as "no labels".
 const written = z.object({ id: mailIdSchema, threadId: mailIdSchema, historyId: z.string().regex(/^\d+$/u),
-  labelIds: z.array(mailIdSchema).default([]) });
+  labelIds: z.array(mailIdSchema) });
 /**
  * The revision of a target after a write, only when `reply` proves it: exactly the messages the caller saw, only the
  * requested label changes, and a newer history ID wherever labels changed. Anything missing or extra proves nothing.
@@ -114,11 +115,11 @@ function writtenRevision(box: Mailbox, target: { threadId: string; messageId?: s
   const parsed = z.array(written).safeParse(messageId ? [reply] : reply.messages);
   if (!parsed.success || parsed.data.length !== before.length || (!messageId && reply.id !== threadId)) return;
   const found = new Map(parsed.data.map(m => [m.id, m]));
-  // Trashing also takes a message out of Inbox or Spam.
-  const mayDrop = add.includes('TRASH') ? ['INBOX','SPAM'] : [];
+  // Trashing may also take a message out of the Inbox.
+  const mayDrop = add.includes('TRASH') ? ['INBOX'] : [];
   const after = before.flatMap(prior => {
     const next = found.get(prior.id);
-    if (next?.threadId !== threadId) return [];
+    if (next?.threadId !== threadId || !/^\d+$/u.test(prior.historyId)) return [];
     const wanted = new Set([...prior.labelIds, ...add].filter(l => !remove.includes(l)));
     const exact = next.labelIds.every(l => wanted.has(l)) && [...wanted].every(l => next.labelIds.includes(l) || mayDrop.includes(l));
     const changed = next.labelIds.length !== prior.labelIds.length || !next.labelIds.every(l => prior.labelIds.includes(l));
@@ -128,7 +129,20 @@ function writtenRevision(box: Mailbox, target: { threadId: string; messageId?: s
   if (after.length !== before.length) return;
   return messageId ? messageRevision(box, after[0]!) : threadRevision(box, threadId, after);
 }
-/** `confirm` makes the optional read after a write. A refused or failed one only withholds the new revision. */
+/**
+ * A new revision lets a client Undo the whole target with the opposite action (Read and Unread, Archive and Inbox,
+ * Trash and Restore, ...). That puts every message back only if the action changes each of them in full.
+ */
+function reversible(action: MailActions['action'], before: RawMessage[], add: string[], remove: string[]) {
+  // Gmail's trash also takes messages out of the Inbox and may take them out of Spam, so a Trash on either side depends on both.
+  const takes = action === 'trash' ? [...remove, 'INBOX'] : remove;
+  const trashing = action === 'trash' || action === 'restore';
+  return before.every(m => add.every(l => !m.labelIds.includes(l)) && takes.every(l => m.labelIds.includes(l)) &&
+    !(trashing && m.labelIds.includes('SPAM')));
+}
+/** The longest a whole request waits for the optional reads that prove new revisions. */
+const proofMs = 2000;
+/** `confirm` makes the optional read after a write. A refused, failed or late one only withholds the new revision. */
 export async function actions(box: Mailbox, input: MailActions, confirm: GmailSession['call'] = box.call): Promise<MailActionResults> {
   const { action, labelId } = input;
   if (labelId) await userLabel(box,labelId);
@@ -138,7 +152,7 @@ export async function actions(box: Mailbox, input: MailActions, confirm: GmailSe
   const addLabelIds = flags.filter(v => !v.startsWith('-'));
   const removeLabelIds = flags.filter(v => v.startsWith('-')).map(v => v.slice(1));
   const results: MailActionResults['results'] = [];
-  const unproven: (() => Promise<void>)[] = [];
+  const unproven: { result: MailActionResults['results'][number]; read: () => Promise<string | undefined> }[] = [];
   for (const { expectedRevision, ...target } of input.items) {
     let wrote = false;
     try {
@@ -164,20 +178,32 @@ export async function actions(box: Mailbox, input: MailActions, confirm: GmailSe
       }
       const result: MailActionResults['results'][number] = { ...target, status:'applied' };
       results.push(result);
-      unproven.push(async () => {
-        const prove = (value: Record<string, unknown>) => writtenRevision(box,target,entries,value,addLabelIds,removeLabelIds);
-        // Gmail documents write replies without history IDs, so this usually takes one read without headers or bodies.
+      if (!reversible(action,entries,addLabelIds,removeLabelIds)) continue;
+      const prove = (value: Record<string, unknown>) => writtenRevision(box,target,entries,value,addLabelIds,removeLabelIds);
+      const revision = prove(reply);
+      if (revision) result.revision = revision;
+      else {
+        // A reply without history IDs or labels needs one read, which carries no headers or bodies.
         const fields = 'id,threadId,historyId,labelIds';
-        const revision = prove(reply) ?? prove(await confirm(path + '?format=minimal&fields=' +
-          (messageId ? fields : 'id,messages(' + fields + ')')));
-        if (revision) result.revision = revision;
-      });
+        unproven.push({ result, read: async () => prove(await confirm(path + '?format=minimal&fields=' +
+          (messageId ? fields : 'id,messages(' + fields + ')'))) });
+      }
     } catch (e) {
       const error = fault(e);
       results.push({ ...target, status:wrote || error.unknown ? 'uncertain' : error.code === 409 ? 'conflict' : 'failed', error:error.reason });
     }
   }
-  // After every write, so proving a revision never delays or fails one.
-  await boundedMap(unproven, prove => prove().catch(() => undefined));
+  // Optional, after every write. One deadline covers the batch: no read starts after it and a late answer changes nothing.
+  let expired = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    new Promise<void>(resolve => { timer = setTimeout(() => { expired = true; resolve(); },proofMs); }),
+    boundedMap(unproven, async ({ result, read }) => {
+      if (expired) return;
+      const revision = await read().catch(() => undefined);
+      if (revision && !expired) result.revision = revision;
+    }),
+  ]);
+  clearTimeout(timer);
   return { results };
 }
