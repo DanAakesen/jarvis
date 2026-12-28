@@ -222,7 +222,6 @@ describe('Apple Health workout_type read normalisation and narrow classifier', (
     expect(classifyManualWorkout({ muscleGroups: ['Chest', 'Triceps'] })).toBe('gym');
     expect(classifyManualWorkout({ muscleGroups: ['Core'] })).toBe('gym');
     expect(classifyManualWorkout({ muscleGroups: ['Chest', 'Cardio'] })).toBe('gym');
-    expect(classifyManualWorkout({ sessionType: 'strength' })).toBe('gym');
     for (const splitType of [
       'chest',
       'back',

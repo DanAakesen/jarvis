@@ -338,9 +338,6 @@ async function exercise(mode: Mode, fault: Fault, scope: 'iphone' | 'windows', o
     expect(messages[1]!.model).toBe(mode === 'typed' ? null : 'pi');
   }
   if (scenario.replay || (completion && !order)) {
-    expect(answer).not.toContain('ændret');
-    expect(answer).not.toContain('Det virkede ikke.');
-    expect(answer.split('Tjek kalenderen')).toHaveLength(fault === 'uncertain' ? 2 : 1);
     expect(answer).toBe('1 af 2 aftaler er bekræftet (Træning). ' + (fault === 'uncertain'
       ? '1 er uafklaret (Middag). Tjek kalenderen, før du prøver igen.' : '1 mislykkedes (Middag).'));
   }

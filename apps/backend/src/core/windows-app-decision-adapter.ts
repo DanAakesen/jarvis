@@ -114,7 +114,6 @@ function hasAsciiControlChar(value: string): boolean {
 const DEGRADED_STRIPPED_APP_CHOICE_PATTERN =
   /^(?:workspace_|open_web_|open_url$|browser_|windows_command_|group_windows$|group_controls$|group_app$|group_browser$)/u;
 const DEGRADED_STRIPPED_APP_PARTITION_PATTERN = /^target_(?:windows|controls|app|browser)(?:_\d+)?$/u;
-const DEGRADED_STRIPPED_SPOKEN_DOMAIN_PATTERN = /^spoken_domain_/u;
 const COMMAND_DIGEST_HEX_PATTERN = /^[a-f0-9]{64}$/u;
 
 const DEGRADED_ROUTE_CRITERIA: Readonly<Record<string, string>> = Object.freeze({
@@ -395,7 +394,6 @@ interface TurnLedgerRecord {
 }
 
 interface InFlightTurnEntry {
-  readonly turnKey: string;
   readonly controller: AbortController;
   waiters: number;
   readonly promise: Promise<RunWindowsAppDecisionTurnResult<ReflexDecisionRequestShape>>;
@@ -522,10 +520,6 @@ export class WindowsAppDecisionTurnLedger {
     this.pruneExpired(nowMs);
     const entry = this.records.get(turnKey);
     if (!entry) return undefined;
-    if (entry.expiresAtMs <= nowMs && !this.hasInFlightAction(entry)) {
-      this.records.delete(turnKey);
-      return undefined;
-    }
     return entry.attemptedActions.get(actionFingerprint);
   }
 
@@ -537,10 +531,6 @@ export class WindowsAppDecisionTurnLedger {
     this.pruneExpired(nowMs);
     const entry = this.records.get(turnKey);
     if (!entry) return false;
-    if (entry.expiresAtMs <= nowMs && !this.hasInFlightAction(entry)) {
-      this.records.delete(turnKey);
-      return false;
-    }
     for (const state of entry.attemptedActions.values()) {
       if (state === 'applied' || state === 'sent_refused' || state === 'uncertain') {
         return true;
@@ -596,10 +586,6 @@ export class WindowsAppDecisionTurnLedger {
     this.pruneExpired(nowMs);
     const entry = this.records.get(turnKey);
     if (!entry) return undefined;
-    if (entry.expiresAtMs <= nowMs && !this.hasInFlightAction(entry)) {
-      this.records.delete(turnKey);
-      return undefined;
-    }
     return entry.attemptedRequestOutcomes.get(requestKey);
   }
 
@@ -728,7 +714,6 @@ export class WindowsAppDecisionTurnLedger {
       }
     });
     const entry: InFlightTurnEntry = {
-      turnKey,
       controller,
       waiters: 1,
       promise: promise as Promise<RunWindowsAppDecisionTurnResult<ReflexDecisionRequestShape>>,
@@ -1753,18 +1738,7 @@ function buildDegradedDecisionRequest<TRequest extends ReflexDecisionRequestShap
 
     const candidateQuestions: Record<string, unknown> = {};
     for (const [key, question] of Object.entries(baseRequest.questions)) {
-      if (
-        key === 'addressed' ||
-        key === 'intent' ||
-        key === 'needs_confirmation' ||
-        key === 'whole_request' ||
-        key === 'contradicted_action' ||
-        key === 'complete_command' ||
-        DEGRADED_STRIPPED_SPOKEN_DOMAIN_PATTERN.test(key) ||
-        DEGRADED_STRIPPED_APP_PARTITION_PATTERN.test(key)
-      ) {
-        continue;
-      }
+      if (DEGRADED_STRIPPED_APP_PARTITION_PATTERN.test(key)) continue;
       if (isBaseTargetQuestionKey(key)) {
         candidateQuestions[key] = question;
         if (isPlainRecord(question) && question.type === 'choice' && isPlainRecord(question.criteria)) {
@@ -3124,7 +3098,6 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
   let selectionGuard: { readonly expectedSelection: string; readonly expectedSelectionViewId: string } | undefined;
   if (
     decoded.kind === 'control' &&
-    decoded.command.action === 'replace' &&
     didReplaceUseSnapshotSelection(decoded)
   ) {
     const boundSelection = prepared.binding.snapshotSelection;

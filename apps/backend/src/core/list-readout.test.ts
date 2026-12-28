@@ -54,7 +54,6 @@ describe('shared list readout', () => {
     const page = { things: named(3), total: 40, truncated: true };
     expect(things(page, {}, 'en')).toBe('I found 40 things. Item 1. Item 2. Item 3. That is only the first 3; 37 more are not listed.');
     expect(things({ things: named(2), total: 2, truncated: false }, {}, 'en')).toBe('I found 2 things. Item 1. Item 2.');
-    expect(things(page, {}, 'en')).not.toContain('there may be more');
   });
 
   it('says a cut-off list may have more, and a list that could not be fully read may be incomplete', () => {

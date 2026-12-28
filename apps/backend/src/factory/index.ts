@@ -926,7 +926,6 @@ export const factoryModule: BackendModule = {
           const events = await store.getEventsAfter(taskId, cursor, eventReplayPageSize);
           if (!events.length) break;
           for (const event of events) {
-            if (closed) return;
             if (!writeEvent(event)) return;
             cursor = event.id;
           }

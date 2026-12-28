@@ -594,9 +594,6 @@ const combiningMarkPattern = /\p{M}/u;
 const emojiModifierPattern = /\p{Emoji_Modifier}/u;
 const quoteBoundaryCharPattern = /[\s\p{P}\p{S}\p{Extended_Pictographic}]/u;
 
-const closingQuoteDelimiterChars = new Set([
-  ')', ']', '}', '）', '」', '』', '》', '〉', '】',
-]);
 const sentenceTerminalPunctuationChars = new Set([
   '.', '!', '?', '…', '。', '！', '？', '．',
 ]);
@@ -698,7 +695,6 @@ function isStraightDoubleQuoteOpener(
   if (eff === undefined) return false;
   if (eff === '"' || eff === '＂') return false;
   if (
-    closingQuoteDelimiterChars.has(eff) ||
     closePunctuationPattern.test(eff) ||
     sentenceTerminalPunctuationChars.has(eff) ||
     finalQuoteOrPrimeChars.has(eff) ||
@@ -741,7 +737,6 @@ function isStraightDoubleQuoteCloserAfterInch(
   return (
     prevIsEscapedQuote ||
     letterOrDigitPattern.test(prev.effective) ||
-    closingQuoteDelimiterChars.has(prev.effective) ||
     closePunctuationPattern.test(prev.effective) ||
     finalQuoteOrPrimeChars.has(prev.effective) ||
     finalQuotePunctuationPattern.test(prev.effective) ||
@@ -1026,13 +1021,7 @@ function resolveQuotedSpans(text: string): ResolvedQuoteResult {
       const ev = events[e];
       if (ev && ev.kind === 'other') {
         jumpIndex[e] = firstEventAtOrAfter[ev.endPos + 1] ?? m;
-      } else {
-        jumpIndex[e] = e + 1;
       }
-    }
-  } else {
-    for (let e = 0; e < m; e += 1) {
-      jumpIndex[e] = e + 1;
     }
   }
 
@@ -1444,7 +1433,6 @@ export function extractOwnerTextSpans(ownerText: string): OwnerTextSpans {
   const resolvedQuotes = resolveQuotedSpans(ownerText);
   const quotedAmbiguous = resolvedQuotes.ambiguous;
 
-  const seenQuoteRanges = new Set<string>();
   for (const match of resolvedQuotes.matches) {
     const innerStart = match.openPos + 1;
     const innerEnd = match.closePos;
@@ -1453,14 +1441,10 @@ export function extractOwnerTextSpans(ownerText: string): OwnerTextSpans {
       ? unescapeStraightQuotedText(rawInner, match.spec.open)
       : rawInner;
     if (inner.length > 0) {
-      const rangeKey = `${innerStart}:${innerEnd}`;
-      if (!seenQuoteRanges.has(rangeKey)) {
-        seenQuoteRanges.add(rangeKey);
-        if (quoted.length < OWNER_SPAN_MAX_QUOTES) {
-          quoted.push(makeSpan(`quote_${quoted.length}`, 'quote', inner, innerStart, innerEnd));
-        } else {
-          quotedTruncated = true;
-        }
+      if (quoted.length < OWNER_SPAN_MAX_QUOTES) {
+        quoted.push(makeSpan(`quote_${quoted.length}`, 'quote', inner, innerStart, innerEnd));
+      } else {
+        quotedTruncated = true;
       }
     }
   }
@@ -1561,9 +1545,6 @@ export function extractOwnerTextSpans(ownerText: string): OwnerTextSpans {
     if (tailStart >= ownerText.length) continue;
     const slice = ownerText.slice(tailStart);
     if (slice.trim().length === 0) continue;
-    const key = `${tailStart}:${ownerText.length}`;
-    if (seenStructuralRanges.has(key)) continue;
-    seenStructuralRanges.add(key);
     if (tails.length < OWNER_SPAN_MAX_TAILS) {
       tails.push(makeSpan(`tail_${tails.length}`, 'tail', slice, tailStart, ownerText.length));
     } else {

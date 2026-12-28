@@ -482,9 +482,6 @@ function inspectRefs(
   disabledSet: ReadonlySet<SourceId>,
   nowMs: number,
 ): RefInspection {
-  if (refIds.length === 0) {
-    return { allFresh: false, hasExpiredOrStale: false };
-  }
   let allFresh = true;
   let hasExpiredOrStale = false;
   for (const refId of refIds) {
@@ -1001,8 +998,6 @@ interface SurfaceMention {
 interface GreetingRecord {
   readonly at: number;
   readonly channel: 'chat' | 'voice';
-  readonly sessionId?: string | undefined;
-  readonly fingerprints: readonly string[];
 }
 
 interface DirectVoiceRecord {
@@ -1442,16 +1437,10 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
             [...item.fingerprint.split(' '), ...distinctiveTokens(item.text)]
               .some((token) => token && !SALUTATION_TOKENS.has(token) && renderedTokens.has(token)),
           );
-          const confirmedFingerprints = [
-            ...confirmedItems.map((item) => item.fingerprint),
-            fingerprintOf(clean),
-          ].filter(Boolean);
           const confirmedEvidenceRefs = confirmedItems.flatMap((item) => item.evidenceRefs ?? []);
           lastGreeting = {
             at: renderedAt,
             channel: 'voice',
-            sessionId: sid,
-            fingerprints: [...new Set(confirmedFingerprints)],
           };
           pushMention('voice', clean, sid, renderedAt, confirmedEvidenceRefs);
           if (sid) {
@@ -1476,8 +1465,6 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         lastGreeting = {
           at,
           channel: 'voice',
-          sessionId,
-          fingerprints: [fingerprintOf(clean)].filter(Boolean),
         };
       }
     },
