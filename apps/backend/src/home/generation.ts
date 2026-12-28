@@ -516,7 +516,6 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
     // A source that is stale, or whose text has not arrived since the process started, cannot be called quiet.
     if (inspection.waiting || inspection.starved || ((modelMissing || !probe) && inspection.queued)) return status('unavailable');
     const refusal = admit({ run: state, settings, ledger, at, manual: inspection.queued, worstCaseDkk: probe?.dkk ?? minimumChargeDkk });
-    if (refusal?.reason === 'paused') return status('paused');
     if (refusal?.reason === 'backoff') {
       return status('failed', refusal.retryAt === undefined ? null : Math.max(1, Math.ceil((refusal.retryAt - atMs) / 1000)));
     }
