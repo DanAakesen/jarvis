@@ -142,6 +142,11 @@ final class LiveVoiceCall {
         return call?.session.isMuted ?? false
     }
 
+    var isInterrupted: Bool {
+        _ = revision
+        return call?.session.isInterrupted ?? false
+    }
+
     var draft: String {
         _ = revision
         return call?.session.draft ?? ""
@@ -264,7 +269,7 @@ final class LiveVoiceCall {
     private func recovery(from problem: LiveVideoProblem, _ source: LiveShareSource) -> LiveVoiceSourceNotice.Recovery? {
         switch problem {
         case .permissionDenied: .openSettings
-        case .captureFailed, .refused, .endedByHost, .broadcastEnded, .broadcastBusy:
+        case .captureFailed, .refused, .endedByHost, .broadcastEnded, .broadcastBusy, .leftApp, .phoneLocked:
             canStartShare(source) ? .retry(source) : nil
         case .notAllowed, .noVideo, .unavailable: nil
         }
@@ -320,13 +325,33 @@ final class LiveVoiceCall {
     /// Stops one source at once, or cancels one that has not begun. The call, its audio and anything it is looking up go on.
     func stopShare(_ source: LiveShareSource) {
         guard isPreparing || isRunning, videoState.status(source).isBusy else { return }
-        if videoState.status(source) == .preparing {
-            videoSerial += 1
-            videoTask?.cancel()
-            videoTask = nil
-        }
+        if videoState.status(source) == .preparing { cancelPreparingShare() }
         stopSource(source)
         refresh(force: true)
+    }
+
+    /// Dan left the app during a live call. The camera never runs behind another app and does not start again by itself.
+    /// A screen share is Dan's own choice to show other apps, so it goes on.
+    func appLeft() { suspendShare(.camera, because: .leftApp) }
+
+    /// The phone locked: nothing on a locked phone is shared.
+    func phoneLocked() { suspendShare(.screen, because: .phoneLocked) }
+
+    private func suspendShare(_ source: LiveShareSource, because problem: LiveVideoProblem) {
+        guard isLive else { return }
+        let status = videoState.status(source)
+        guard status.isBusy else { return }
+        if status == .preparing { cancelPreparingShare() }
+        changeVideo { $0.blocked(source, problem) }
+        if status != .preparing { call?.session.stopShare(source) }
+        if source == .screen { stopScreen() }
+        refresh(force: true)
+    }
+
+    private func cancelPreparingShare() {
+        videoSerial += 1
+        videoTask?.cancel()
+        videoTask = nil
     }
 
     /// Dan's tap on a source that shows no picture: it is stopped and asked for again in the same call. Nothing is
@@ -838,7 +863,8 @@ final class LiveVoiceCall {
             return
         }
         let current = [
-            "\(session.phase)", "\(session.isMuted)", "\(session.typed.isSending)", "\(session.typed.isAvailable)",
+            "\(session.phase)", "\(session.isMuted)", "\(session.isInterrupted)", "\(session.typed.isSending)",
+            "\(session.typed.isAvailable)",
             "\(session.canSendTyped)", session.typed.notice.map { "\($0)" } ?? "",
             "\(session.typedHolds.count)", session.typedReplyNotices.map(\.messageID).joined(separator: ","),
             "\(session.pendingTypedHandoff?.id ?? 0)", session.draft,

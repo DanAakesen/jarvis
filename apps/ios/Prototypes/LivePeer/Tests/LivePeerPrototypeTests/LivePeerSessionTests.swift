@@ -991,6 +991,24 @@ final class LivePeerSessionTests: XCTestCase {
         XCTAssertEqual(view.state, LiveVideoState())
     }
 
+    func testACameraOrScreenStoppedByLeavingOrLockingSaysSoAndALateReleaseKeepsTheReason() {
+        var state = LiveVideoState()
+        state.requested(.camera)
+        state.asked(.camera)
+        state.blocked(.camera, .leftApp)
+        state.apply(.releaseShare(.camera))
+        state.sending(nil)
+        XCTAssertEqual(state.camera, .problem(.leftApp))
+
+        state.requested(.screen)
+        state.asked(.screen)
+        state.sending(.screen)
+        state.blocked(.screen, .phoneLocked)
+        state.apply(.releaseShare(.screen))
+        XCTAssertEqual(state.screen, .problem(.phoneLocked))
+        XCTAssertNil(state.busySource)
+    }
+
     // MARK: Disconnect, late events and the draft
 
     func testTheDraftIsOfferedOnceAtTheActualEndAndLeavesOnlyOnConfirmation() async throws {

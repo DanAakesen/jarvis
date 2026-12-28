@@ -66,6 +66,8 @@ enum LiveVoiceCopy {
         case .unavailable: source == .camera ? "The camera is not available." : "Screen sharing is not available in this build."
         case .broadcastEnded: "The screen recording stopped."
         case .broadcastBusy: "Another screen recording is running. Stop it, then try again."
+        case .leftApp: "The \(name(source).lowercased()) stopped when you left Jarvis. The call goes on."
+        case .phoneLocked: "Screen sharing stopped when the iPhone locked. The call goes on."
         }
     }
 

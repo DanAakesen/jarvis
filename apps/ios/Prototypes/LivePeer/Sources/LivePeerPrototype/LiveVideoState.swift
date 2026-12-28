@@ -21,6 +21,10 @@ public enum LiveVideoProblem: Equatable, Sendable {
     case broadcastEnded
     /// Another screen recording (Chat, Voice or Control Center) is running. It is never taken over or ended from Live.
     case broadcastBusy
+    /// Dan left the app: the camera stopped, and the call went on.
+    case leftApp
+    /// The phone locked: the screen share stopped, and the call went on.
+    case phoneLocked
 }
 
 /// What the camera and the screen are doing, as Dan sees it. One source sends at a time (the call has one video sender),
