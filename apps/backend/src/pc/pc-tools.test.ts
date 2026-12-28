@@ -2274,6 +2274,50 @@ describe('pc_act clicking from pictures of the window', () => {
     }
   });
 
+  // The point model may spell a key otherwise than Dan, or the window, does. Decision's named word binds the press.
+  it.each([
+    ['a typed digit and the point in words', 'Press 7', '7', '7', 'Seven'],
+    ['a typed digit and the point with its role', 'Press 7', '7', '7', '7 button'],
+    ['a spoken number and the window in words', 'Press seven', 'seven', 'Seven', '7'],
+    ['a spoken number and the point in words', 'Press seven', 'seven', '7', 'Seven'],
+    ['a typed digit and a button in the sentence', 'In the open Calculator window, click the 7 button.', '7', '7', '7 button'],
+    ['a Danish number word that is also a word', 'Tryk på to', 'to', 'To', '2'],
+  ])('presses once for %s', async (_, said, written, shown, target) => {
+    const h = start([{ ...point(10, 20, target), plan: [target], completes: true }, finished],
+      { pcActPlanner: numeralPlanner(written, shown) }, said);
+    h.pc.labels = [[shown, 10, 20], ['8', 40, 20]];
+
+    expect(await h.act(said)).toMatchObject({ status: 'completed' });
+    expect(h.of('click_point')).toEqual([expect.objectContaining({ x: 10, y: 20 })]);
+  });
+
+  it.each([
+    ['another key than the one named', 'Press 7', '7', '7', [['7', 10, 20], ['8', 40, 20]], 'Eight', 40],
+    ['an unrelated label that is also a Danish number word', 'Press 2', '2', '2', [['2', 10, 20], ['To', 40, 20]], '2', 40],
+    ['the other of two labels of one key', 'Press 7', '7', '7', [['7', 10, 20], ['Seven', 40, 20]], 'Seven', 40],
+  ] as const)('never presses %s', async (_, said, written, shown, labels, target, x) => {
+    const h = start([{ ...point(x, 20, target), plan: [target], completes: true }, finished],
+      { pcActPlanner: numeralPlanner(written, shown) }, said);
+    h.pc.labels = labels.map(([text, at, y]) => [text, at, y] as [string, number, number]);
+
+    await rejection(h.act(said));
+    expect(h.of('click_point')).toEqual([]);
+  });
+
+  it('says which check refused the intent before a click on the picture path', async () => {
+    const steps: unknown[] = [];
+    const refuse = async () => ({
+      operation: 'blocked', confidence: 1, intent: { kind: 'none' }, refusal: 'name_missing',
+    });
+    const h = start([{ ...point(10, 20, '7'), plan: ['7'] }, finished],
+      { pcActPlanner: { decide: refuse } as never, onPcActStep: (step: unknown) => steps.push(step) }, 'Press 7');
+    h.pc.labels = [['7', 10, 20]];
+
+    expect((await rejection(h.act('Press 7'))).message).toContain('original PC request');
+    expect(h.of('click_point')).toEqual([]);
+    expect(steps.at(-1)).toMatchObject({ outcome: 'refused', reason: 'name_missing' });
+  });
+
   it('clicks the key Dan named by digit when the window names it in words', async () => {
     const said = 'In the open Calculator window, click the 7 button.';
     const h = start([], { pcPointModel: undefined, pcActPlanner: numeralPlanner('7', 'Seven') }, said);

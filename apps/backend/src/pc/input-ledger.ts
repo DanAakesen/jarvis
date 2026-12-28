@@ -22,6 +22,8 @@ export interface PcClickIntent {
   readonly name: string | undefined;
   /** Dan's word for the control where it differs from the shown name, such as "seven" for "7". */
   readonly written?: string | undefined;
+  /** The word of Dan's message Decision named for the control, whether or not it differs from the shown name. */
+  readonly named?: string | undefined;
   readonly times: number;
   readonly completes: boolean | undefined;
   readonly bounds?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | undefined;

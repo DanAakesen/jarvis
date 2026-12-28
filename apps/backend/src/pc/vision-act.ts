@@ -220,7 +220,9 @@ async function decideClick(planner: PcActPlanner, request: string, snapshot: PcA
   const duplicate = name && snapshot.elements.filter(item => sameControlName(item.name, name)).length > 1;
   if (duplicate && !element?.bounds) throw new ToolRefusal(disagreed);
   return { name, intent: choice.intent, bounds: duplicate ? element?.bounds : undefined, times: choice.times ?? 1, completes: choice.completes,
-    ...(name && choice.label && planKey(name) !== planKey(choice.label) ? { written: choice.label } : {}) };
+    ...(name && choice.label && planKey(name) !== planKey(choice.label) ? { written: choice.label } : {}),
+    // Dan's own word for it, bound to his message even when the name and the point spell the control otherwise.
+    ...(choice.label && (choice.intent?.kind === 'named' || choice.intent?.kind === 'order') ? { named: choice.label } : {}) };
 }
 
 /** A list constrains the order. Only Decision can authorize the next distinct control and its count. */
@@ -246,10 +248,10 @@ function checkLocation(point: Extract<PcPoint, { kind: 'click' }>, text: PcActTe
     throw new ToolRefusal(disagreed);
   const labels = screenLabels(text);
   const under = labels.filter(label => x >= label.x && x < label.right && y >= label.y && y < label.bottom);
-  const matches = name ? labels.filter(label => sameControlName(label.name, name)) : [];
+  const matches = name ? labels.filter(label => planKey(label.name) === planKey(name)) : [];
   if (name ? ocr === 'unavailable' || (!bounds && matches.length > 1) ||
       ((ocr !== 'truncated' || under.length > 0) && (under.length !== 1 || !matches.includes(under[0]!)))
-    : under.length > 0 || labels.some(label => sameControlName(label.name, point.target)))
+    : under.length > 0 || labels.some(label => planKey(label.name) === planKey(point.target)))
     throw new ToolRefusal('The visible label and click position disagreed, so Jarvis did not click.');
 }
 
@@ -435,7 +437,7 @@ export async function runVisionAct(
             image: frame.image, model: options.visionDeployment!, signal: deadline,
           });
           if (!validVisionElements(candidates)) throw new ToolRefusal(disagreed);
-          const found = candidates.filter(item => sameControlName(item.name, point.target) &&
+          const found = candidates.filter(item => planKey(item.name) === planKey(point.target) &&
             ownerSpans(requestText, item.name).length > 0);
           if (found.length !== 1 || !found[0]?.bounds) throw new ToolRefusal(disagreed);
           selected = { ...selected, name: undefined, bounds: found[0].bounds };
@@ -478,7 +480,9 @@ export async function runVisionAct(
         checkLocation(point, text, selected, frame!.ocr);
         // A cached first occurrence's "more follows" does not describe the final repeat (5 + 5).
         const lastRepeat = made > first && made + 1 === list.length && selected.times > 1 && completes === true;
-        if (!ledger.actions.bind('click', selected.written ?? target, selected.times, lastRepeat ? undefined : selected.completes,
+        const reference = selected.written ??
+          (selected.named !== undefined && sameControlName(selected.named, target) ? selected.named : target);
+        if (!ledger.actions.bind('click', reference, selected.times, lastRepeat ? undefined : selected.completes,
           JSON.stringify(selected.bounds), 'independent', selected.intent))
           throw new ToolRefusal(disagreed);
         let currentId = snapshotId;
