@@ -43,7 +43,7 @@ public sealed record UiAutomationView(
     IReadOnlyList<UiAutomationControl> Controls,
     WindowIdentity Identity = default,
     Func<bool>? SameTabs = null,
-    // False when the reading ran out of time or elements.
+    // False when the reading left anything out: past its depth, size or time, or gone while it was read.
     bool Complete = false);
 
 public interface IUiAutomationProvider
@@ -56,8 +56,8 @@ public interface IUiAutomationProvider
     // Which window is in front. Its controls may be left unread.
     UiAutomationView? ObserveWindow(CancellationToken cancellationToken) => Observe(cancellationToken);
 
-    // The front window with only this control, read afresh. Null when only a whole reading can tell, such as when
-    // no element or more than one answers to its id.
+    // The front window with only this control, read afresh. Null when only a whole reading can tell: no element or
+    // several answer to its id, a reading would not take it in, or the app does not answer in time.
     UiAutomationView? ObserveControl(UiAutomationControl control, CancellationToken cancellationToken) => null;
 
     // Whether the control is an editor that already has text, which setting its value would replace.
@@ -191,7 +191,7 @@ public sealed class UiAutomationExecutor
         bool requireUniqueRuntimeId = false)
     {
         currentControl = null;
-        // A window read to the end is quick to search for the one control. A slower one is read whole again.
+        // A window read whole can be searched for the one control; otherwise it is read whole again.
         Func<CancellationToken, UiAutomationView?>? search = _snapshot?.View.Complete == true
             ? token => _provider.ObserveControl(selected, token) ?? _provider.Observe(token)
             : null;
