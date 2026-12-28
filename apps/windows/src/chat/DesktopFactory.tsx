@@ -9,6 +9,7 @@ import { ArrowClockwise, ArrowUpRight, CaretLeft, GitBranch, GitPullRequest, Kan
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { columns, sampleJobs, sampleProjects, states, titleCase, validProjects, validTasks } from "./factory-data";
 import type { Project, Releases } from "./factory-data";
+import { releaseState, releaseTitle } from "../factory/release-state";
 import { tone } from "./FactoryDelivery";
 import { agentRunning, calm } from "../factory/delivery";
 import { needsTest, toneNames } from "../factory/overview";
@@ -121,8 +122,17 @@ function TaskList({ account, project, tick, onOpen }: ViewProps) {
   </section>;
 }
 
-const runTone = (run: { status: string; conclusion?: string }) => run.conclusion ? tone(run.conclusion) : run.status === "completed" ? "idle" : "caution";
-const releaseTone = (status: string) => tone(status) === "idle" ? "caution" : tone(status);
+const runTone = (run: { status: string; conclusion?: string }) => run.conclusion === "cancelled" ? "idle" : run.conclusion ? tone(run.conclusion) : run.status === "completed" ? "idle" : "caution";
+/** What the deployment evidence says about a release; the stored status only records what the producer saw. */
+const releaseStates: Record<string, { label: string; tone: string }> = {
+  current: { label: "current", tone: "positive" }, released: { label: "released", tone: "positive" },
+  superseded: { label: "superseded", tone: "idle" }, deploying: { label: "deploying", tone: "caution" },
+  failed: { label: "failed", tone: "critical" }, cancelled: { label: "cancelled", tone: "idle" },
+  unconfirmed: { label: "unconfirmed", tone: "caution" }, merged: { label: "merged", tone: "idle" },
+};
+const stateLook = (state: string) => releaseStates[state] ?? releaseStates.unconfirmed!;
+/** The release's title, or when the change was recorded. */
+const releaseName = (r: Releases["releases"][number], v: Releases) => releaseTitle(r, v) ?? "Change from " + new Date(r.createdAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
 function ReleaseView({ layout, account, project, query, tick, onOpen }: ViewProps & { layout: PageLayout }) {
   const read = useProjectReleases(account, project.id);
@@ -133,27 +143,32 @@ function ReleaseView({ layout, account, project, query, tick, onOpen }: ViewProp
   if (!v) return <section className="jv-panel jv-fac-fill"><FactoryState read={read} what="the releases" /></section>;
   const search = query.trim().toLowerCase().replace(/^#/, "");
   const has = (...fields: (string | number | undefined)[]) => !search || fields.some(field => String(field ?? "").toLowerCase().includes(search));
-  const releases = v.releases.filter(r => has(r.version, r.sha, r.status));
+  const releases = v.releases.filter(r => has(releaseTitle(r, v), r.version, r.sha, stateLook(releaseState(r, v)).label));
   const commits = (v.graph?.commits ?? []).filter(c => has(c.sha, c.message, c.author));
   const pulls = v.pullRequests.filter(p => has(p.number, p.branch, p.headSha, p.state));
   const runs = v.workflowRuns.filter(w => has(w.workflow, w.headSha, w.conclusion || w.status, w.pullRequestNumber));
-  const building = v.releases.filter(r => releaseTone(r.status) === "caution").length;
+  const deploying = v.releases.filter(r => releaseState(r, v) === "deploying").length;
   const task = (id?: string) => id ? <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={event => { event.stopPropagation(); onOpen(id); }}>View task</button> : null;
   const Release = (r: Releases["releases"][number]): ReactNode => {
-    const open = (openRelease || releases[0]?.id) === r.id, state = releaseTone(r.status);
+    const open = (openRelease || releases[0]?.id) === r.id, reported = releaseState(r, v), state = stateLook(reported), live = reported === "deploying";
     const deployments = v.deployments.filter(d => d.releaseId === r.id), built = v.workflowRuns.filter(w => w.releaseId === r.id);
-    return <div key={r.id} className={"jv-rel is-" + state + (state === "caution" ? " is-open" : "")}><i />
-      <button type="button" className="jv-rel__top" aria-expanded={open} onClick={() => setOpenRelease(open ? "none" : r.id)}><b>{r.version}</b><span className="jv-mono jv-sub">{r.sha.slice(0, 7)}</span><span className="jv-grow" /><Status state={state} live={state === "caution"}>{titleCase(r.status).toLowerCase()}</Status></button>
-      <small title={full(r.createdAt)}>{when(r.createdAt)}</small>
+    const subject = v.graph?.commits.find(c => c.sha === r.sha)?.message.split("\n")[0];
+    const reason = r.detail ?? (reported === "unconfirmed" ? "No delivery result is recorded." : undefined);
+    return <div key={r.id} className={"jv-rel is-" + state.tone + (live ? " is-open" : "")}><i />
+      <button type="button" className="jv-rel__top" aria-expanded={open} onClick={() => setOpenRelease(open ? "none" : r.id)}><b>{releaseName(r, v)}</b><Status state={state.tone} live={live}>{state.label}</Status></button>
+      {releaseTitle(r, v) && <small title={full(r.deliveredAt ?? r.createdAt)}>{when(r.deliveredAt ?? r.createdAt)}</small>}
       {open && <div className="jv-rel__box">
+        {reason && <p>{reason}</p>}
         <span className="jv-sub">Deployments</span>{deployments.map(d => <div className="jv-rel__d" key={d.id}><span>{d.environment}</span><Status state={tone(d.status) === "idle" && !/^(queued|skipped|inactive)/.test(d.status) ? "caution" : tone(d.status)}>{d.status}</Status><time title={full(d.at)}>{when(d.at)}</time></div>)}
         {!deployments.length && <span className="jv-faint">None recorded.</span>}
         <span className="jv-sub">Workflow runs</span>{built.map(w => <div className="jv-rel__d" key={w.id}><span>{w.workflow}</span><Status state={runTone(w)}>{w.conclusion || w.status}</Status><time title={full(w.startedAt)}>{when(w.startedAt)}</time></div>)}
         {!built.length && <span className="jv-faint">None recorded.</span>}
+        <span className="jv-sub">Built from</span>{subject && <p>{subject}</p>}
+        <p><code className="jv-mono">{r.sha}</code> <GitHubLink repo={project.repo} kind="commit" id={r.sha} /></p>
       </div>}</div>;
   };
   return <PanelGrid layout={layout} className="jv-relview">{read.error && <FactoryState read={read} what="the releases" />}
-    <PanelSlot title="Releases" w={3}><section className="jv-panel" aria-label="Releases" data-control="skip"><header className="jv-panel__head"><h3>Releases</h3><span className="jv-sub">{releases.length} shown</span><span className="jv-grow" />{building > 0 && <Status state="caution" live>{building} in progress</Status>}</header>
+    <PanelSlot title="Releases" w={3}><section className="jv-panel" aria-label="Releases" data-control="skip"><header className="jv-panel__head"><h3>Releases</h3><span className="jv-sub">{releases.length} shown</span><span className="jv-grow" />{deploying > 0 && <Status state="caution" live>{deploying} deploying</Status>}</header>
       <div className="jv-panel__body jv-scroll jv-rels">{releases.map(Release)}{!releases.length && <p className="jv-faint">{search ? "No release matches." : "No releases yet."}</p>}</div></section></PanelSlot>
     <PanelSlot title="Commits" w={5}><section className="jv-panel" aria-label="Commits" data-control="skip"><header className="jv-panel__head"><h3>Commits</h3><span className="jv-sub">{project.default_branch}{v.graph?.truncated ? " · showing the latest commits" : ""}</span></header>
       <div className="jv-scroll jv-commits">{commits.map(c => {
@@ -162,13 +177,13 @@ function ReleaseView({ layout, account, project, query, tick, onOpen }: ViewProp
         const made = v.releases.filter(r => r.sha === c.sha), from = v.pullRequests.filter(p => p.headSha === c.sha), open = openCommit === c.sha;
         return <div key={c.sha} className="jv-commit__wrap"><button type="button" className="jv-commit" aria-expanded={open} onClick={() => setOpenCommit(open ? "" : c.sha)}><i className={"is-" + dot} />
           <span className="jv-mono">{c.sha.slice(0, 7)}</span><span className="jv-trunc jv-grow">{c.message.split("\n")[0]}</span>
-          {from.map(p => <span className="jv-chip" key={p.id}>#{p.number}</span>)}{made.map(r => <span className="jv-fac-tag" key={r.id}>{r.version}</span>)}<time title={full(c.committedAt)}>{when(c.committedAt)}</time></button>
+          {from.map(p => <span className="jv-chip" key={p.id}>#{p.number}</span>)}{made.map(r => <span className="jv-fac-tag" key={r.id}>{stateLook(releaseState(r, v)).label}</span>)}<time title={full(c.committedAt)}>{when(c.committedAt)}</time></button>
           {open && <div className="jv-commit__more">
             <p>{c.author} · {full(c.committedAt)}</p>
             <p><code className="jv-mono">{c.sha}</code> <GitHubLink repo={project.repo} kind="commit" id={c.sha} /></p>
             {c.message.includes("\n") && <p className="jv-request">{c.message.slice(c.message.indexOf("\n")).trim()}</p>}
             {!!c.parents?.length && <p>Parents · <span className="jv-mono">{c.parents.map(p => p.slice(0, 7)).join(" · ")}</span></p>}
-            {made.map(r => <p key={r.id}>Release {r.version} · {titleCase(r.status)}</p>)}
+            {made.map(r => <p key={r.id}>{r.version === r.sha ? "Release" : "Release " + r.version} · {titleCase(stateLook(releaseState(r, v)).label)}{r.detail ? " · " + r.detail : ""}</p>)}
             {from.map(p => <p key={p.id}>#{p.number} · {p.state} · {p.checks} {task(p.taskId)}</p>)}
             {on.map(w => <p key={w.id}>{w.workflow} · {w.conclusion || w.status}</p>)}
           </div>}</div>;
