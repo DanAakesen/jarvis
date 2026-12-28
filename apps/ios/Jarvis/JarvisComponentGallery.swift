@@ -213,7 +213,7 @@ struct JarvisComponentGallery: View {
             JarvisPageHeroCard(title: "Rows and tiles") {
                 VStack(spacing: 8) {
                     JarvisRowButton(identifier: "gallery.rowButton", action: {}) {
-                        Label("Navigation row", systemImage: "note.text")
+                        Label("Navigation row", systemImage: "book.closed")
                     }
                     JarvisEditableRow(identifier: "gallery.editableRow", editTitle: "Edit", deleteTitle: "Delete",
                                       onEdit: {}, onDelete: {}) {
@@ -374,7 +374,7 @@ struct JarvisComponentGallery: View {
                     if preview == .list {
                         JarvisList {
                             JarvisRowButton(identifier: "gallery.container.list.open", action: { sectionActionCount += 1 }) {
-                                Label("Saved note", systemImage: "note.text")
+                                Label("Saved note", systemImage: "book.closed")
                             }
                         }
                     } else {
