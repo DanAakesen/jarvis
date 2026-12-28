@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ComponentType } from "react";
-import { ArrowLeft, ArrowRight, ChatCircleDots, SidebarSimple, CheckCircle, Globe, MagnifyingGlass, NotePencil, Palette, Plus } from "@phosphor-icons/react";
+import { ArrowLeft, ArrowRight, Book, ChatCircleDots, SidebarSimple, CheckCircle, Globe, MagnifyingGlass, Palette, Plus } from "@phosphor-icons/react";
 import { IconButton } from "../design/Buttons";
 import { formatDate, type Library } from "../library/useLibrary";
 import { useControl, useControlPart } from "../control/useWorkspaceControl";
@@ -53,7 +53,7 @@ export function DesktopCommands({page,go,library,browse,wide,setWide,sideChat,to
     run:()=>{library.setScope("All");library.tasks.setQuery("");library.tasks.open(task.id);go("tasks");},
   })):[];
   const notes:Row[]=text?library.notes.items.filter(note=>has(note.title)).slice(0,5).map(note=>({
-    id:"note:"+note.id,group:"Notes",label:note.title,Icon:NotePencil,hint:note.folder.replaceAll("/"," / ")||"Vault",
+    id:"note:"+note.id,group:"Notes",label:note.title,Icon:Book,hint:note.folder.replaceAll("/"," / ")||"Vault",
     run:()=>{library.setFolder(note.folder);library.notes.setQuery("");void library.notes.open(note.id);go("notes");},
   })):[];
   const rows:Row[]=[

@@ -260,6 +260,7 @@ export function MailView({ account }: { account: string | null }) {
   /** The row folds away; whatever is being written is saved and stays mounted until the fold is done. */
   async function closeRow() {
     if (!(await saveWriting())) return;
+    store.forgo();
     if (state.openId) carry([state.openId]);
     afterShut.current = () => { park(); void writing.leave(); };
     setClosing(true);
@@ -278,18 +279,18 @@ export function MailView({ account }: { account: string | null }) {
     setActive("");
     setReplyClosing(false);
     if (thread.draftId && state.place.kind === "folder" && state.place.id === "drafts") { await openDraft(thread.draftId); return; }
-    void openRow(thread.threadId, thread.messageId);
+    void openRow(thread.threadId, thread.messageId, true);
   }
   // A row names its conversation's newest message. When that turns out to be a saved draft, the newest mail is the one in view instead.
   const rowTarget = useRef("");
-  /** Opens a row. One that is open folds away while this one opens, so the rows move continuously. Resolves when the conversation has been read. */
-  function openRow(threadId: string, messageId?: string): Promise<void> {
+  /** Opens a row. One that is open folds away while this one opens, so the rows move continuously. Resolves when the conversation has been read. `markRead` says Dan opened it. */
+  function openRow(threadId: string, messageId?: string, markRead = false): Promise<void> {
     if (state.openId && state.openId !== threadId && state.detail) setGhost({ id: state.openId, detail: state.detail, height: height.shown });
     setClosing(false);
     setActive(messageId ?? "");
     rowTarget.current = messageId ?? "";
     if (pin && pin.id !== threadId) setPin(null);
-    const read = store.open(threadId, messageId);
+    const read = store.open(threadId, messageId, { markRead });
     requestAnimationFrame(() => reveal(threadId));
     return read;
   }
@@ -377,7 +378,7 @@ export function MailView({ account }: { account: string | null }) {
     const out = await store.act(action, target, labelId).finally(settled);
     if (!out || !out.applied || action === "read" || action === "unread") return;
     if (leaving) { park(); void writing.leave(); }
-    if (out.undo) notify(phrase[action], { undo: () => { void store.undo(out.undo!); } });
+    if (out.undo) notify(out.applied < target.length ? phrase[action] + " " + out.applied + " of " + target.length : phrase[action], { undo: () => { void store.undo(out.undo!); } });
   }
 
   // Two presses can arrive before React mounts the editor, including across a refresh or a draft save.
@@ -407,8 +408,8 @@ export function MailView({ account }: { account: string | null }) {
     if (startingReply.current) return;
     startingReply.current = true;
     try {
-      // Mark as read can still be refreshing the original when a new suggestion is requested.
-      if (withJarvis) await store.refreshed();
+      // A new suggestion, or a reply draft, waits for a change still on its way (the read of an opened conversation) so it names the current message.
+      await store.refreshed();
       const current = store.state.accountId === accountId && store.state.openId === threadId
         ? store.state.detail?.messages.find(m => m.messageId === messageId) : undefined;
       if (!current) { notify("Reopen the original message before replying.", { error: true }); return; }
@@ -521,7 +522,7 @@ export function MailView({ account }: { account: string | null }) {
       const intent = takeMailIntent();
       if (!intent) return;
       if (intent.compose) void compose();
-      else if (intent.thread) { const { threadId, messageId } = intent.thread; void leaveWriting().then(stay => { if (!stay) return; setCursor(threadId); setAim(messageId ? { id: messageId, n: Date.now() } : null); void openRow(threadId, messageId); }); }
+      else if (intent.thread) { const { threadId, messageId } = intent.thread; void leaveWriting().then(stay => { if (!stay) return; setCursor(threadId); setAim(messageId ? { id: messageId, n: Date.now() } : null); void openRow(threadId, messageId, true); }); }
     };
     take();
     return onMailIntent(take);
@@ -658,8 +659,8 @@ export function MailView({ account }: { account: string | null }) {
       place={state.place} status={state.status} active={active} setActive={setActive} aim={aim} height={height} frozen={frozen}
       act={a => void act(a, [threadId])} label={anchor => openLabelMenu(anchor, [threadId])}
       reply={(mode, message) => void reply(mode, message)} suggest={message => void reply("reply", message, true)}
-      ask={text => askChat(text, deriveSelection({ ready, assist: !!caps?.assist, accountId, writing: false, composerSelection: null, detail: state.detail, active }))}
-      editDraft={caps?.drafts ? message => void editDraft(message) : undefined} download={(m, f) => void download(m, f)} openLink={openLink} retry={() => void store.open(threadId, undefined, { retry: true })} recover={() => void store.recover(threadId)}
+      ask={text => void store.refreshed().then(() => { if (store.state.openId === threadId) askChat(text, deriveSelection({ ready, assist: !!caps?.assist, accountId, writing: false, composerSelection: null, detail: store.state.detail, active })); })}
+      editDraft={caps?.drafts ? message => void editDraft(message) : undefined} download={(m, f) => void download(m, f)} openLink={openLink} retry={() => void store.open(threadId, undefined, { retry: true, markRead: true })} recover={() => void store.recover(threadId)}
       compose={!frozen && composer && writing.writing?.inline && writing.writing.threadId === threadId ? <MailCompose composer={composer} state={writing.state} page={false} touch={writing.touch} close={() => void closeReply()}
         sent={sentFrom} retry={() => void composer.retry()} assist={caps?.assist ? askChat : undefined}
         suggest={writing.writing.source ? () => void suggestAgain() : undefined} openLink={openLink} /> : undefined}

@@ -128,7 +128,7 @@ export function useMailHome(view: HomeView, tick: number) {
         return "";
       }
       void load({ fresh: true });
-      return result?.status === "conflict" ? "That conversation changed. The list is up to date again." : "Mail could not change that conversation.";
+      return !result || result.status === "uncertain" ? "Jarvis could not confirm that change. The list was read again." : result.status === "conflict" ? "That conversation changed. The list is up to date again." : "Mail could not change that conversation.";
     } catch (e) {
       changed();
       void load({ fresh: true });
