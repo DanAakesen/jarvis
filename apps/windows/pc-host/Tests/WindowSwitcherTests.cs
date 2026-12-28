@@ -2571,8 +2571,15 @@ public sealed partial class WindowSwitcherTests
         // The window's elements, when the test gives it a tab strip.
         public Element? Tabs { get; init; }
 
-        public UiAutomationView? Observe(CancellationToken cancellationToken) => new(Application, "7",
-            [new UiAutomationControl("1", "edit", "Editor", true, false, false, false, true, false)], Seen);
+        public UiAutomationView? Observe(CancellationToken cancellationToken)
+        {
+            WhileRead();
+            return new(Application, "7",
+                [new UiAutomationControl("1", "edit", "Editor", true, false, false, false, true, false)], Seen);
+        }
+
+        // What happens while the app is asked for its controls.
+        public Action WhileRead { get; set; } = () => { };
 
         public UiAutomationView? ObserveForInput(CancellationToken cancellationToken) =>
             Observe(cancellationToken)! with { SameTabs = HoldTabs(cancellationToken) };
@@ -3051,6 +3058,47 @@ public sealed partial class WindowSwitcherTests
         checks = () => Press(counter);
         Assert.Equal("user_input", (await Assert.ThrowsAsync<CommandRefusedException>(() => Act(since))).Code);
         Assert.Equal(1, sent);
+    }
+
+    [Theory]
+    [InlineData("key", "user_input")]
+    [InlineData("window", "stale")]
+    [InlineData("stop", null)]
+    public async Task ControlInput_IsNotSentWhenTheAppAnswersAfterDanMovedOn(string what, string? refusal)
+    {
+        _desktop.Foreground = _desktop.Add(7, "Draft - Editor", "editor", processId: 70);
+        var counter = new UserInputCounter();
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++);
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input,
+            userInput: counter);
+        using var stop = new CancellationTokenSource();
+        async Task<JsonElement> Run(string command, object arguments) =>
+            JsonSerializer.SerializeToElement(await executor.ExecuteAsync(new BridgeCommand("1", "command", command,
+                JsonSerializer.SerializeToElement(arguments), InputSince: counter.Generation), stop.Token));
+        var snapshotId = (await Run("uia_snapshot", new { })).GetProperty("SnapshotId").GetString();
+        // The app stops answering before the check ahead of the input.
+        using var asked = new ManualResetEventSlim();
+        using var answers = new ManualResetEventSlim();
+        input.WhileRead = () =>
+        {
+            asked.Set();
+            answers.Wait();
+        };
+
+        var write = Task.Run(() => Run("uia_act",
+            new { snapshotId, action = "type", elementIndex = 0, text = "hi", confirmed = false }));
+        Assert.True(asked.Wait(TimeSpan.FromSeconds(5)));
+        if (what == "key") Press(counter);
+        else if (what == "window") _desktop.Foreground = _chat;
+        else stop.Cancel();
+        if (refusal is not null) answers.Set();
+
+        var ended = await Record.ExceptionAsync(() => write.WaitAsync(TimeSpan.FromSeconds(5)));
+        if (refusal is null) Assert.IsAssignableFrom<OperationCanceledException>(ended);
+        else Assert.Equal(refusal, (ended as CommandRefusedException)?.Code ?? (ended as UiAutomationRefusedException)?.Code);
+        answers.Set();
+        Assert.Equal(0, sent);
     }
 
     [Theory]

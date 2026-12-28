@@ -559,7 +559,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         void StillTargeted()
         {
             RequireStillNamed(_observedWindow);
-            _uiAutomation.RequireSameTabs(snapshotId);
+            _uiAutomation.RequireSameTabs(snapshotId, cancellationToken);
             RequireNoUserInput(since);
         }
         StillTargeted();

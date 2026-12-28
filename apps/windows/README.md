@@ -51,6 +51,10 @@ app is asked for that one control. Unless it answers within a second with exactl
 taken in, the whole window is read again. Only one such request is ever outstanding, and a late answer is ignored.
 Either way the control must still be the same, enabled and visible in the same front window.
 
+A frozen app can hold a reading for as long as it stays frozen. Stop, or the 14-second command limit, ends the command
+at once: the reading is left to finish on its own, only ever reads, and its answer is dropped. That window is not read
+again until it answers, and at most four frozen windows are waited on; other windows work as usual.
+
 To see where a slow launch spent its time, read `%LOCALAPPDATA%\Jarvis\PcHost\launch-timing.log`. Each confirmed
 launch adds one line with the UTC time the helper took it up and the milliseconds until the app was found
 (`foundMs`), its start was requested (`spawnedMs`) and the window wait ended (`doneMs`). No app name or title is
