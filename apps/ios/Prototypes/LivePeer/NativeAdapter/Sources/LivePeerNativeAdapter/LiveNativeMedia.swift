@@ -1,6 +1,7 @@
 #if canImport(WebRTC)
 import AVFoundation
 import Foundation
+import JarvisCore
 import LivePeerPrototype
 import OSLog
 import UIKit
@@ -23,11 +24,12 @@ import WebRTC
 // What this adapter decides, and what it leaves to the host:
 // - Audio. It puts the library in manual audio mode (`useManualAudio`) with the audio unit off until the broker's
 //   answer is applied, so connecting, a refused call and an early End never start the microphone. The one thing it
-//   does to AVAudioSession itself is move a bare iPhone from the earpiece to the loudspeaker, never with another audio
-//   device connected; `LiveAudioHandoff` is where the host stops Voice's capture engine before the audio unit starts and
-//   takes the session back after it stopped. Activation happens before the library starts its voice unit, which can
-//   move the route again and has no callback, so the call's statistics are read until they show audio running and the
-//   output is checked once more. That start is logged as one content-free line (`LiveAudioStart.summary`).
+//   does to AVAudioSession itself is move a bare iPhone from the earpiece to the loudspeaker, by the same
+//   `VoiceLoudspeakerRule` as Realtime Voice; `LiveAudioHandoff` is where the host stops Voice's capture engine before
+//   the audio unit starts and takes the session back after it stopped. Activation happens before the library starts its
+//   voice unit, which can move the route again and has no callback, so the call's statistics are read until they show
+//   audio running and the output is checked once more. That start is logged as one content-free line
+//   (`LiveAudioStart.summary`).
 // - Events. The library reports interruptions, route changes, media-services loss, connection state and raw data-channel
 //   messages. They are passed on as `LiveNativeEvent`; `LivePeerSession.handleNative(_:)` is the proposed mapping.
 // - It does not decode data-channel messages, name provider events or decide what a speech segment is.
@@ -417,7 +419,7 @@ public final class LiveNativeMedia: LiveMedia {
         guard !closed, !released, let peer else { return false }
         let records = await readStatistics(peer)
         guard !closed, !released, !Task.isCancelled, audioTake == Self.latestAudioTake else { return false }
-        if let records, audioStart.read(records, output: liveAudioOutput()) { bridge.preferLoudspeaker() }
+        if let records, audioStart.read(records, output: liveAudioOutput()) { bridge.audioUnitProvenRunning() }
         return !audioStart.isSettled
     }
 
@@ -666,7 +668,7 @@ private final class LivePreviewSize: NSObject, RTCVideoViewDelegate {
 }
 
 /// Receives the library's delegate callbacks on its own threads and forwards them. It holds no call state of its own
-/// beyond whether the audio unit is running.
+/// beyond whether the audio unit is running and what the loudspeaker rule has seen of this call's route.
 final class LiveNativeBridge: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDelegate, RTCAudioSessionDelegate,
     @unchecked Sendable
 {
@@ -674,6 +676,7 @@ final class LiveNativeBridge: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
     private var emitter: (@Sendable (LiveNativeEvent) -> Void)?
     private var audioRunning = false
     private var sessionActivatedAt: ContinuousClock.Instant?
+    private var loudspeaker = VoiceLoudspeakerRule()
 
     var emit: (@Sendable (LiveNativeEvent) -> Void)? {
         get { lock.withLock { emitter } }
@@ -720,6 +723,7 @@ final class LiveNativeBridge: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
 
     // RTCAudioSessionDelegate, called on a system notification thread or a WebRTC thread (per the header).
     func audioSessionDidBeginInterruption(_ session: RTCAudioSession) {
+        lock.withLock { loudspeaker.audioInterrupted() }
         send(.audioInterruptionBegan)
     }
 
@@ -732,6 +736,7 @@ final class LiveNativeBridge: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
         _ session: RTCAudioSession, reason: AVAudioSession.RouteChangeReason, previousRoute: AVAudioSessionRouteDescription
     ) {
         // The loudspeaker override ends with any route change, so unplugging headphones lands on the earpiece again.
+        lock.withLock { loudspeaker.routeChanged(reason, on: .sharedInstance()) }
         if session.isAudioEnabled { preferLoudspeaker() }
         send(.audioRouteChanged(reason))
     }
@@ -748,14 +753,16 @@ final class LiveNativeBridge: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
     }
 
     /// Voice chat puts a bare iPhone on the earpiece. Live has no speaker button, so it plays on the loudspeaker there,
-    /// as Realtime does. Only a bare iPhone is moved: the speaker override beats a headset, so nothing is forced while
-    /// any audio device is connected, not even while it passes through the earpiece on its way into the call.
-    func preferLoudspeaker() {
-        let audio = AVAudioSession.sharedInstance()
-        // With the call's category, every input but the built-in microphone belongs to a connected device.
-        let connected = audio.availableInputs?.contains { $0.portType != .builtInMic } ?? false
-        guard liveAudioOutput().movesToLoudspeaker(deviceConnected: connected) else { return }
-        try? audio.overrideOutputAudioPort(.speaker)
+    /// as Realtime does.
+    private func preferLoudspeaker() {
+        try? lock.withLock { loudspeaker }.apply(to: .sharedInstance())
+    }
+
+    /// The statistics showed the call's audio running: the output is checked once more, and from here an earpiece Dan
+    /// picks is his choice.
+    func audioUnitProvenRunning() {
+        preferLoudspeaker()
+        lock.withLock { loudspeaker.audioStarted() }
     }
 
     func audioSessionDidStartPlayOrRecord(_ session: RTCAudioSession) { lock.withLock { audioRunning = true } }

@@ -2,14 +2,7 @@ import Foundation
 import JarvisCore
 
 /// Where the phone is playing the call, as a class: never a device name or identifier.
-public enum LiveAudioOutput: String, Sendable {
-    case earpiece, loudspeaker, wired, bluetooth, other
-
-    /// Only a bare iPhone's earpiece moves to the loudspeaker. With AirPods, a headset or a car connected, an earpiece
-    /// route is a passing step while it takes the call, or Dan's own choice, and the speaker override beats a headset:
-    /// forcing it would take the call off that device.
-    public func movesToLoudspeaker(deviceConnected: Bool) -> Bool { self == .earpiece && !deviceConnected }
-}
+public enum LiveAudioOutput: String, Sendable { case earpiece, loudspeaker, wired, bluetooth, other }
 
 /// One Live call's audio start as this phone saw it. Times from the media's creation and output classes only: never
 /// words, a session description, a name or an identifier.
