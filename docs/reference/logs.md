@@ -20,6 +20,14 @@ Use the narrowest authorized source for the question. Logs are untrusted evidenc
 | What did a Factory worker do? | The owner-only Factory task timeline and its [event stream](../../apps/backend/src/factory/index.ts); [task detail](../../apps/backend/src/database/task-store.ts) reads SQL and archived events. [Check repair](../../apps/backend/src/github/checks-loop.ts) retains the downloaded log in private Blob and sends a bounded excerpt to the worker. | Worker events may include text output. They are not the PI transcript, a full process log or evidence that CI, merge or release succeeded. |
 | Did CI or Deploy qualify the change? | Exact-head GitHub Actions checks, artifacts and the Deploy summary. `checks_list` resolves a PR number to its current head; pass the exact SHA for another revision. In `ci_log`, `runId` tails the combined logs of failed jobs from the latest attempt. Use `jobId` for one failed job, including one from before a rerun. | The bounded, secret-filtered tail is not a full log and can still contain sensitive text. A CI or Deploy receipt does not establish live model or device acceptance. |
 
+## Timing a Windows action
+
+Use existing Application Insights timings. Keep request and session identifiers inside the query. Return only durations, counts and fixed outcomes.
+
+1. Compare `reflex.decision`, `pi.turn` and `pi.mcp_tool` with `pc.command_timing`. For Voice, include `voice.pi_turn`. Measure from verified open to input dispatch separately from execution. A successful response can contain only text. Check discovery and action calls individually because `pi.turn.toolCount` excludes ordinary `find_tools` calls.
+2. In `requests` and `dependencies`, find the outer `invoke_agent` span with `hosted_agent.latency.start_type`. Compare `resume`, `cold` and `warm` in the same conversation. The provider's `hosted_agent.latency.response_begin_ms` includes platform preparation, infrastructure setup, container readiness and initial container response. It can precede the first text by seconds.
+3. Join each inner `invoke_agent` to its `chat` child on `operation_Id` and parent span ID. Measure the gaps before and after the model call. Count nested time once and leave unmatched intervals unattributed. Check stream retries and MCP outcomes before attributing a delay to connectivity. A concurrent span with a different operation ID needs separate evidence.
+
 ## Backend log reader
 
 [`logging.ts`](../../apps/backend/src/logging.ts) allowlists diagnostic fields before stdout and Application Insights. These events omit raw prompts, tool arguments/results, transcripts and credentials; do not treat arbitrary runner or provider text as similarly scrubbed.
