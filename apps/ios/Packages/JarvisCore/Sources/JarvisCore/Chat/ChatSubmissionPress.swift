@@ -175,15 +175,25 @@ public struct ChatHeldPress: Equatable, Sendable {
     public private(set) var attempts: [Attempt]
     /// The Home message this request continues. Every retry, kept or queued copy of the request keeps it.
     public let homeFollowUp: ChatHomeFollowUp?
+    /// The email this request asks about, chosen at the press. Every retry, kept or queued copy of the request keeps
+    /// it, so a later selection can never retarget those words and a resend never loses it. Such a request is sent as
+    /// its own turn, never as a Steer.
+    public let mailSelection: JarvisMailSelection?
 
-    private init(id: ChatSubmissionID, attempts: [Attempt], homeFollowUp: ChatHomeFollowUp?) {
+    private init(
+        id: ChatSubmissionID, attempts: [Attempt], homeFollowUp: ChatHomeFollowUp?,
+        mailSelection: JarvisMailSelection?
+    ) {
         self.id = id
         self.attempts = attempts
         self.homeFollowUp = homeFollowUp
+        self.mailSelection = mailSelection
     }
 
-    public static func begin(homeFollowUp: ChatHomeFollowUp? = nil) -> ChatHeldPress {
-        ChatHeldPress(id: .mint(), attempts: [], homeFollowUp: homeFollowUp)
+    public static func begin(
+        homeFollowUp: ChatHomeFollowUp? = nil, mailSelection: JarvisMailSelection? = nil
+    ) -> ChatHeldPress {
+        ChatHeldPress(id: .mint(), attempts: [], homeFollowUp: homeFollowUp, mailSelection: mailSelection)
     }
 
     /// The press to keep once the server refused its Home message: without the message it is another request, so it
@@ -192,10 +202,18 @@ public struct ChatHeldPress: Equatable, Sendable {
         homeFollowUp == nil ? self : .begin()
     }
 
+    /// The press for the same words once their files changed: a new request that still continues the same Home message
+    /// or asks about the same email. Nil when it carried neither.
+    public func renewed() -> ChatHeldPress? {
+        homeFollowUp == nil && mailSelection == nil
+            ? nil : .begin(homeFollowUp: homeFollowUp, mailSelection: mailSelection)
+    }
+
     /// The press after one more post carrying its id.
     public func posted(_ attempt: Attempt) -> ChatHeldPress {
-        attempts.contains(attempt)
-            ? self : ChatHeldPress(id: id, attempts: attempts + [attempt], homeFollowUp: homeFollowUp)
+        attempts.contains(attempt) ? self : ChatHeldPress(
+            id: id, attempts: attempts + [attempt], homeFollowUp: homeFollowUp, mailSelection: mailSelection
+        )
     }
 
     /// Whether a `submission_received` answer proves this press was stored. It needs the same id, a post this press

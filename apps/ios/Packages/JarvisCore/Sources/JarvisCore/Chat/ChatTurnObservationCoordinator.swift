@@ -382,14 +382,18 @@ public struct ChatTurnObservationCoordinator: Equatable, Sendable {
 }
 
 /// One request the owner has not sent and Retry still holds: words from Home or Search that arrived while a reply was
-/// running, or a failed request that only Retry carried when a newer turn started.
+/// running, a failed request that only Retry carried when a newer turn started, or Mail's question waiting for the
+/// running reply.
 public struct ChatKeptRequest<Payload>: Identifiable {
     public let id: UUID
     public let payload: Payload
+    /// Sent by itself once Chat is idle, unlike every other kept request, which only Retry sends.
+    public let sendsWhenIdle: Bool
 
-    public init(id: UUID = UUID(), payload: Payload) {
+    public init(id: UUID = UUID(), payload: Payload, sendsWhenIdle: Bool = false) {
         self.id = id
         self.payload = payload
+        self.sendsWhenIdle = sendsWhenIdle
     }
 }
 
@@ -397,8 +401,8 @@ extension ChatKeptRequest: Equatable where Payload: Equatable {}
 extension ChatKeptRequest: Sendable where Payload: Sendable {}
 
 /// Requests kept apart from the composer, oldest first. Each is its own message: nothing is joined into the draft or
-/// into another request, a later submission never clears them, and only an explicit release (Retry, Dismiss) or the end
-/// of the account session removes one. Nothing here sends: sending is always the owner's Retry.
+/// into another request, a later submission never clears them, and only an explicit release (Retry, Dismiss), the one
+/// take of a request that waits for Chat to be idle, or the end of the account session removes one. Nothing here sends.
 public struct ChatKeptRequestList<Payload> {
     public private(set) var requests: [ChatKeptRequest<Payload>] = []
 
@@ -409,9 +413,9 @@ public struct ChatKeptRequestList<Payload> {
 
     /// Adds a request behind the ones already kept. A request that is already kept (same id) is not added twice.
     @discardableResult
-    public mutating func keep(_ payload: Payload, id: UUID = UUID()) -> UUID {
+    public mutating func keep(_ payload: Payload, id: UUID = UUID(), sendsWhenIdle: Bool = false) -> UUID {
         if !requests.contains(where: { $0.id == id }) {
-            requests.append(ChatKeptRequest(id: id, payload: payload))
+            requests.append(ChatKeptRequest(id: id, payload: payload, sendsWhenIdle: sendsWhenIdle))
         }
         return id
     }
@@ -423,7 +427,7 @@ public struct ChatKeptRequestList<Payload> {
         guard let index = requests.firstIndex(where: { $0.id == id }) else { return false }
         var payload = requests[index].payload
         change(&payload)
-        requests[index] = ChatKeptRequest(id: id, payload: payload)
+        requests[index] = ChatKeptRequest(id: id, payload: payload, sendsWhenIdle: requests[index].sendsWhenIdle)
         return true
     }
 
@@ -431,6 +435,12 @@ public struct ChatKeptRequestList<Payload> {
     @discardableResult
     public mutating func release(id: UUID) -> Payload? {
         guard let index = requests.firstIndex(where: { $0.id == id }) else { return nil }
+        return requests.remove(at: index).payload
+    }
+
+    /// Takes the oldest request that waits for Chat to be idle, exactly once, so two screens never send it twice.
+    public mutating func takeWaiting() -> Payload? {
+        guard let index = requests.firstIndex(where: \.sendsWhenIdle) else { return nil }
         return requests.remove(at: index).payload
     }
 
@@ -663,9 +673,17 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
 
     /// Keeps a request apart behind the ones already kept. Touches nothing else in the ledger.
     @discardableResult
-    public mutating func keepRequest(_ payload: PendingPayload, id: UUID = UUID(), epoch: Int) -> UUID? {
+    public mutating func keepRequest(
+        _ payload: PendingPayload, id: UUID = UUID(), epoch: Int, sendsWhenIdle: Bool = false
+    ) -> UUID? {
         guard isCurrent(epoch: epoch) else { return nil }
-        return keptRequests.keep(payload, id: id)
+        return keptRequests.keep(payload, id: id, sendsWhenIdle: sendsWhenIdle)
+    }
+
+    @discardableResult
+    public mutating func takeWaitingRequest(epoch: Int) -> PendingPayload? {
+        guard isCurrent(epoch: epoch) else { return nil }
+        return keptRequests.takeWaiting()
     }
 
     /// Moves the unconfirmed post-dispatch submission into the kept requests in one step, so the request is in exactly
@@ -855,10 +873,21 @@ public final class ChatTurnRecoveryStore<PendingPayload> {
     }
 
     @discardableResult
-    public func keepRequest(_ payload: PendingPayload, id: UUID = UUID(), epoch: Int) -> UUID? {
-        guard let kept = ledger.keepRequest(payload, id: id, epoch: epoch) else { return nil }
+    public func keepRequest(
+        _ payload: PendingPayload, id: UUID = UUID(), epoch: Int, sendsWhenIdle: Bool = false
+    ) -> UUID? {
+        guard let kept = ledger.keepRequest(payload, id: id, epoch: epoch, sendsWhenIdle: sendsWhenIdle) else {
+            return nil
+        }
         notifyObservers()
         return kept
+    }
+
+    /// Takes the oldest request waiting for Chat to be idle, exactly once.
+    public func takeWaitingRequest(epoch: Int) -> PendingPayload? {
+        guard let payload = ledger.takeWaitingRequest(epoch: epoch) else { return nil }
+        notifyObservers()
+        return payload
     }
 
     /// Settles the unconfirmed submission by keeping it apart, whole, where a rebuilt screen and model read it again.
