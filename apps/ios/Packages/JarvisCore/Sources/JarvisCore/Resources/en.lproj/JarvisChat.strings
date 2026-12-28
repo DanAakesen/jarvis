@@ -112,6 +112,8 @@
 "chat.homeFollowUp.unsupported" = "This Jarvis server cannot continue a Home message yet. Your draft is kept; send it again without the Home message.";
 "chat.homeFollowUp.staleReply" = "That Home message changed, so Jarvis did not answer about it.";
 "chat.homeFollowUp.unavailableReply" = "Jarvis could not read that Home message, so it did not answer about it.";
+"chat.mail.waits" = "Your email question is sent when this reply ends.";
+"chat.mail.selectionUnavailable" = "Jarvis could not use that email. Open it in Mail and try again.";
 "chat.pickKeptApart" = "The message that file was picked for has changed, so the file waits apart from your draft. Your draft is unchanged and nothing was sent. Add it to a new message once your draft is sent or cleared.";
 "chat.pickSignedOut" = "You were signed out of Chat before that file arrived, so it was not added. Choose it again once you are signed in.";
 "chat.pickConversationChanged" = "Chat moved to a different conversation before that file arrived, so it was not added to either one. It waits apart from your draft, which is unchanged, and nothing was sent. Add it to a new message once your draft is sent or cleared.";

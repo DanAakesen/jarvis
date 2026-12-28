@@ -293,6 +293,12 @@ struct JarvisChatScreen: View {
             // Observe the root-owned action directly, even when navigation renders
             // Chat before its parent refreshes. Readiness replaces the old 10s poll.
             guard !Task.isCancelled, isActiveSession, let pending = handoff, isHandoffDue else { return }
+            if let mail = pending.mail {
+                // Cleared first, so this question is asked exactly once. It is never placed in the composer.
+                handoff = nil
+                model.askAboutMail(words: mail.words, selection: mail.selection)
+                return
+            }
             if let followUp = pending.homeFollowUp {
                 model.continueHomeMessage(followUp, words: pending.text, handoffID: pending.id)
                 composerFocused = true

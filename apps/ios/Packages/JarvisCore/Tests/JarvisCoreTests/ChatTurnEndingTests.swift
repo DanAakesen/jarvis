@@ -878,6 +878,27 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertNil(store.keepRequest(second, epoch: 2))
     }
 
+    /// Mail's question that arrives during a reply waits apart, survives a rebuilt screen, and leaves exactly once, so
+    /// two screens never send it twice. It never carries into another account.
+    @MainActor
+    func testARequestWaitingForTheReplyToEndIsTakenOnceAndNeverAcrossAccounts() throws {
+        let store = ChatTurnRecoveryStore<String>(initialEpoch: 1)
+        store.keepRequest("kept for Retry", epoch: 1)
+        let waiting = try XCTUnwrap(store.keepRequest("Summarize", epoch: 1, sendsWhenIdle: true))
+        store.keepRequest("Second summary", epoch: 1, sendsWhenIdle: true)
+        XCTAssertTrue(store.updateKeptRequest(id: waiting, epoch: 1) { $0 += " this email" })
+        store.activate(epoch: 1)
+        XCTAssertNil(store.takeWaitingRequest(epoch: 2))
+        XCTAssertEqual(store.takeWaitingRequest(epoch: 1), "Summarize this email")
+        XCTAssertEqual(store.takeWaitingRequest(epoch: 1), "Second summary")
+        XCTAssertNil(store.takeWaitingRequest(epoch: 1), "a request only Retry sends is never taken")
+        XCTAssertEqual(store.keptRequests(epoch: 1).map(\.payload), ["kept for Retry"])
+
+        store.keepRequest("Summarize", epoch: 1, sendsWhenIdle: true)
+        store.activate(epoch: 2)
+        XCTAssertNil(store.takeWaitingRequest(epoch: 2), "another account session starts empty")
+    }
+
     @MainActor
     func testAnUncertainPressIsKeptWholeInOneStepAndASecondResolverKeepsNothing() throws {
         struct Request: Equatable {

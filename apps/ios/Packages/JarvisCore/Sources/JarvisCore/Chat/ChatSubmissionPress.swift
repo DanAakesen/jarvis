@@ -202,6 +202,13 @@ public struct ChatHeldPress: Equatable, Sendable {
         homeFollowUp == nil ? self : .begin()
     }
 
+    /// The press for the same words once their files changed: a new request that still continues the same Home message
+    /// or asks about the same email. Nil when it carried neither.
+    public func renewed() -> ChatHeldPress? {
+        homeFollowUp == nil && mailSelection == nil
+            ? nil : .begin(homeFollowUp: homeFollowUp, mailSelection: mailSelection)
+    }
+
     /// The press after one more post carrying its id.
     public func posted(_ attempt: Attempt) -> ChatHeldPress {
         attempts.contains(attempt) ? self : ChatHeldPress(

@@ -616,7 +616,11 @@ final class ChatSubmissionPressTests: XCTestCase {
         let press = ChatHeldPress.begin(mailSelection: selection)
             .posted(ChatHeldPress.Attempt(kind: .turn, sessionID: "12"))
         XCTAssertEqual(press.mailSelection, selection, "A retry of the same press asks about the same email")
+        let renewed = try XCTUnwrap(press.renewed())
+        XCTAssertEqual(renewed.mailSelection, selection, "A file added to it never drops the email")
+        XCTAssertNotEqual(renewed.id, press.id)
         XCTAssertNil(ChatHeldPress.begin().mailSelection)
+        XCTAssertNil(ChatHeldPress.begin().renewed())
 
         let refused = json(["error": "Mail selection unavailable", "code": "mail_selection_unavailable"])
         let transport = ScriptedTransport([.success(refused), .success(refused)])
