@@ -8,7 +8,7 @@ import { keySequencesFor } from '../core/keyboard-actions.js';
 import { blockedMessage, interruptedInput, ownerSpans, PcInputLedger, planKey, sameControlName, textKey, type PcClickIntent, type PcInput } from './input-ledger.js';
 import {
   afterInput,
-  refusedOwnerIntent,
+  OwnerIntentRefusal,
   checkPcActGoal,
   irreversibleActionPattern,
   logStep,
@@ -209,7 +209,7 @@ async function decideClick(planner: PcActPlanner, request: string, snapshot: PcA
   }, signal);
   if (choice && !isJevFailure(choice) && choice.intent?.kind === 'none') {
     ledger.actions.refuse();
-    throw new ToolRefusal(refusedOwnerIntent);
+    throw new OwnerIntentRefusal(choice.refusal ?? 'intent_none');
   }
   if (!choice || isJevFailure(choice) || !(choice.confidence >= jevChoiceConfidenceThreshold) ||
       choice.operation !== 'click') throw new ToolRefusal(disagreed);
@@ -525,7 +525,8 @@ export async function runVisionAct(
         return unverified(step, 'It also judged that the last click, though it had listed more, so it stopped.');
       }
     } catch (error) {
-      logStep(options.onStep, step, operation, error instanceof ToolRefusal ? 'refused' : 'error');
+      logStep(options.onStep, step, operation, error instanceof ToolRefusal ? 'refused' : 'error',
+        error instanceof OwnerIntentRefusal ? error.reason : undefined);
       const stale = error instanceof ToolRefusal && error.message === staleControl;
       // However it ends here, the clicks that went out are not shown to have done the request.
       if (clicks.length) ledger.seal();

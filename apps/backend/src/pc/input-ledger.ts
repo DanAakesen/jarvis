@@ -58,36 +58,26 @@ export const textKey = (text: string): string => text.normalize('NFKC').toLowerC
 // A name of punctuation alone, such as a decimal point, keeps its own text.
 export const planKey = (name: string): string => labelKey(name) || textKey(name);
 
-// Names of one key by its symbol or spelling, such as "7" and "seven", or "+" and "Plus".
-const equivalentNames = new Map(([
-  ...['zero nul', 'one en et', 'two to', 'three tre', 'four fire', 'five fem', 'six seks',
-    'seven syv', 'eight otte', 'nine ni'].map((names, digit) => [String(digit), names.split(' ')] as const),
-  ['+', ['plus']],
-  ['-', ['−', '–', 'minus']],
-  ['=', ['equals', 'equal', 'lig med']],
-  ['×', ['*', 'multiply', 'multiply by', 'times', 'gange']],
-  ['÷', ['/', 'divide', 'divide by', 'divided by', 'dividere med', 'divideret med']],
-  ['%', ['percent', 'procent']],
-] as const).flatMap(([canonical, names]) => [[canonical, canonical] as const, ...names.map(name => [name, canonical] as const)]));
-// Words that only say a key is a key, so "7 button" and "Seven" are one control.
-const keyWords = new Set(['button', 'key', 'knap', 'knappen', 'tast']);
+// A digit and its English or Danish number word name one control, nothing else does.
+const digitNames = new Map(['zero nul', 'one en et', 'two to', 'three tre', 'four fire', 'five fem', 'six seks',
+  'seven syv', 'eight otte', 'nine ni'].flatMap((names, digit) => names.split(' ').map(name => [name, String(digit)])));
+// Only after a digit does a trailing role word say no more than the digit: "7 button". Elsewhere "Save button" is a name.
+const roleWords = new Set(['button', 'key', 'knap', 'knappen']);
 
-/** One control's name with spelling variants folded together. Only for names already chosen for a control. */
-export const controlKey = (name: string): string => {
+const numeralKey = (name: string): string => {
   const key = planKey(name);
-  const known = equivalentNames.get(key);
-  if (known) return known;
+  const whole = digitNames.get(key);
+  if (whole) return whole;
   const parts = key.split(' ');
-  const rest = parts.length < 2 ? undefined
-    : keyWords.has(parts.at(-1)!) ? parts.slice(0, -1) : keyWords.has(parts[0]!) ? parts.slice(1) : undefined;
-  return (rest && equivalentNames.get(rest.join(' '))) || key;
+  const digit = parts.length === 2 ? digitNames.get(parts[0]!) ?? (/^\d$/u.test(parts[0]!) ? parts[0] : undefined) : undefined;
+  return digit && roleWords.has(parts[1]!) ? digit : key;
 };
 
 /**
- * Whether two names mean one control, also as a digit and its number word ("seven", "Syv", "7") or an operator and
- * its word. Only for a name already chosen for a control; it is no way to find one.
+ * Whether two names mean one control, also as a digit and its number word ("seven", "Syv", "7"), with or without a
+ * trailing "button". Only for a name already chosen for a control; it is no way to find one.
  */
-export const sameControlName = (one: string, other: string): boolean => controlKey(one) === controlKey(other);
+export const sameControlName = (one: string, other: string): boolean => numeralKey(one) === numeralKey(other);
 
 const isClick = (input: PcInput): boolean => input.kind === 'control' || input.kind === 'point';
 
@@ -96,8 +86,8 @@ function isPlanned(input: PcInput, planned: string): boolean {
   if (input.kind === 'point') return sameControlName(input.label, planned);
   if (input.kind !== 'control') return false;
   const role = input.role.toLowerCase();
-  return sameControlName(input.name, planned) || sameControlName(input.name, `${planned} ${role}`) ||
-    sameControlName(`${input.name} ${role}`, planned);
+  return sameControlName(input.name, planned) || planKey(input.name) === `${planKey(planned)} ${role}` ||
+    `${planKey(input.name)} ${role}` === planKey(planned);
 }
 
 function sameInput(one: PcInput, other: PcInput): boolean {
@@ -113,15 +103,13 @@ function sameInput(one: PcInput, other: PcInput): boolean {
   if (other.kind === 'keys') return false;
   if (one.kind === 'control') {
     const name = labelKey(one.name);
-    if (other.kind === 'point') return name !== '' && sameControlName(one.name, other.label);
-    return one.role === other.role &&
-      (name !== '' ? sameControlName(one.name, other.name) : labelKey(other.name) === '' && one.index === other.index);
+    if (other.kind === 'point') return name !== '' && name === labelKey(other.label);
+    return one.role === other.role && name === labelKey(other.name) && (name !== '' || one.index === other.index);
   }
   if (other.kind === 'control') return sameInput(other, one);
   const label = labelKey(one.label);
-  return (label !== '' && sameControlName(one.label, other.label)) || near(one, other);
+  return (label !== '' && label === labelKey(other.label)) || near(one, other);
 }
-
 /** One input as the planner is told it was already sent. */
 export const describeInput = (input: PcInput): string => {
   if (input.kind === 'keys') return `sent keyboard input ${input.keys}`;

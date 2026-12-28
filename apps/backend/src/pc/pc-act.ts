@@ -45,6 +45,12 @@ const maxSteps = 20;
 const maxRunMs = 30_000;
 export const recheckMs = 5_000;
 export const refusedOwnerIntent = 'The proposed input does not match the original PC request. Jarvis stopped.';
+
+/** Which check refused the original request's intent: one of a few words for the step log, never any of its text. */
+export type PcActRefusal = 'intent_unsure' | 'intent_none' | 'name_conflict' | 'name_missing' | 'plan_mismatch';
+export class OwnerIntentRefusal extends ToolRefusal {
+  constructor(readonly reason: PcActRefusal) { super(refusedOwnerIntent); }
+}
 // The index of each is one less than how often it asks for.
 const countChoices = ['once', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'until'];
 const requestTimeoutMs = 1_200;
@@ -93,6 +99,8 @@ export type PcActOperation =
 
 export interface PcActDecision {
   readonly intent?: OwnerIntent | undefined;
+  /** Set only with an intent of none: which check refused it. */
+  readonly refusal?: PcActRefusal;
   readonly operation: PcActOperation;
   readonly confidence: number;
   readonly targetIndex?: number;
@@ -131,6 +139,7 @@ export interface PcActStepActivity {
   readonly step: number;
   readonly action: PcActOperation;
   readonly outcome: 'completed' | 'refused' | 'error';
+  readonly reason?: PcActRefusal;
 }
 
 export interface PcActBridge {
@@ -987,9 +996,10 @@ export function logStep(
   step: number,
   action: PcActOperation,
   outcome: PcActStepActivity['outcome'],
+  reason?: PcActRefusal,
 ): void {
   try {
-    onStep?.({ step, action, outcome });
+    onStep?.({ step, action, outcome, ...(reason ? { reason } : {}) });
   } catch {
     return;
   }
@@ -1168,7 +1178,8 @@ export function createJevPcActPlanner(
       // an unreadable judgment on a proposed effect, must survive a changed tool goal.
       if (intents.size && operation?.choice !== 'done' && operation?.choice !== 'wait' &&
           (!ownerIntent || ownerIntent.kind === 'none'))
-        return { operation: 'blocked', confidence: operation?.confidence ?? 0, intent: { kind: 'none' } };
+        return { operation: 'blocked', confidence: operation?.confidence ?? 0, intent: { kind: 'none' },
+          refusal: intent ? 'intent_none' : 'intent_unsure' };
       const operations: readonly PcActOperation[] = input.snapshot.visual
         ? ['click', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked']
         : ['click', 'type', 'keys', 'type_focused', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked'];
@@ -1190,7 +1201,8 @@ export function createJevPcActPlanner(
       const completion = sureChoice(answers.completes);
       if ((ownerIntent?.kind === 'description' && sureChoice(answers.written_name) !== 'none') ||
           (ownerIntent?.kind === 'named' && (!label || !sureChoice(answers.written_name))))
-        return { operation: 'blocked', confidence, intent: { kind: 'none' } };
+        return { operation: 'blocked', confidence, intent: { kind: 'none' },
+          refusal: ownerIntent?.kind === 'named' ? 'name_missing' : 'name_conflict' };
       const extent = {
         ...(ownerIntent ? { intent: ownerIntent } : {}),
         ...(times > 1 ? { times } : {}),
@@ -1521,7 +1533,7 @@ export async function runPcAct(
         if (deadline.aborted) throw deadline.reason;
         if (result?.intent?.kind === 'none') {
           ledger.actions.refuse();
-          throw new ToolRefusal(refusedOwnerIntent);
+          throw new OwnerIntentRefusal(result.refusal ?? 'intent_none');
         }
         if (namesClick && !declared && result?.label !== undefined) {
           declared = true;
@@ -1687,7 +1699,7 @@ export async function runPcAct(
             return { status: 'unverified', steps: step, textEntered, submission: 'unverified',
               result: ledger.outstanding ?? 'Jarvis stopped before an input that did not match the request.' };
           }
-          throw new ToolRefusal(refusedOwnerIntent);
+          throw new OwnerIntentRefusal('plan_mismatch');
         }
       }
 
@@ -1707,13 +1719,13 @@ export async function runPcAct(
         if (ledger.actions.expected?.whenVisible) {
           // Re-observe after inference and any confirmation. Send against that exact snapshot.
           // An unbound visual fallback cannot attest to a listed control on a new frame.
-          if (snapshot.visual || !ledger.actions.conditionHolds(snapshot.elements)) throw new ToolRefusal(refusedOwnerIntent);
+          if (snapshot.visual || !ledger.actions.conditionHolds(snapshot.elements)) throw new OwnerIntentRefusal('plan_mismatch');
           const fresh = await look();
           const current = target && fresh.elements[target.index];
           if (fresh.application !== snapshot.application || !ledger.actions.conditionHolds(fresh.elements) ||
               (target && (!current || current.role !== target.role || current.name !== target.name ||
                 references.get(current) !== references.get(target) || identity === '')))
-            throw new ToolRefusal(refusedOwnerIntent);
+            throw new OwnerIntentRefusal('plan_mismatch');
           snapshot = fresh;
         }
         if (snapshot.visual &&
@@ -1854,7 +1866,8 @@ export async function runPcAct(
       if (decision.final) return settle(pcActResult(step, textEntered, maySend, pressedSinceTyping));
       previousActions.push(effect ? describeInput(effect) : `${operation} on observed ${target!.role}`);
     } catch (error) {
-      logStep(options.onStep, step, operation, error instanceof ToolRefusal ? 'refused' : 'error');
+      logStep(options.onStep, step, operation, error instanceof ToolRefusal ? 'refused' : 'error',
+        error instanceof OwnerIntentRefusal ? error.reason : undefined);
       // Scrolling sends nothing, so only an unanswered type or press leaves the outcome open.
       const unconfirmed = error instanceof UnconfirmedInput && !operation.startsWith('scroll');
       // A run that ends short of the request sends no more, unless only its window moved: a later call may go back to it.
