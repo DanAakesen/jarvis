@@ -23,6 +23,16 @@ export function TasksWidget({ library, today, scope, setScope, inspect, create, 
   const pins = library.prefs.pinnedTaskIds;
   const list = useReflow<HTMLDivElement>(useMemo(() => [library.tasks.items, pins], [library.tasks.items, pins]), ".jv-task");
   const focusPin = usePinFocus(list, pins);
+  // A task added while Home is open can land below the fold; only the list scrolls to it, once.
+  const newest = library.addedTasks[0];
+  const shownNewest = useRef(newest);
+  useLayoutEffect(() => {
+    const box = list.current;
+    const row = newest !== shownNewest.current && box?.querySelector(`[data-task-key="${CSS.escape(newest ?? "")}"]`);
+    if (!box || !row) return;
+    shownNewest.current = newest;
+    box.scrollTop += Math.max(0, row.getBoundingClientRect().bottom - box.getBoundingClientRect().bottom);
+  });
   const widget = useContext(WidgetContext);
   // The parts of a row the owner left on in the widget's menu.
   const off = widget?.off ?? [], show = (part: string) => !off.includes(part);
@@ -93,7 +103,8 @@ export function TasksWidget({ library, today, scope, setScope, inspect, create, 
 
   const inScope = (task: Task) => scope === "All" || library.taskScope(task) === scope;
   const all = library.tasks.items.filter(inScope);
-  const view = homeTasks({ tasks: all, today, pinRank: task => library.taskPinned(task) ? pins.indexOf(library.taskPinId(task)) : -1 });
+  const view = homeTasks({ tasks: all, today, pinRank: task => library.taskPinned(task) ? pins.indexOf(library.taskPinId(task)) : -1,
+    addedRank: task => library.addedTasks.indexOf(library.taskPinId(task)) });
   const overdue = view.overdue.length;
   const sunday = addDays(weekStart(today), 6);
   const week = all.filter(task => !task.done && task.due && task.due <= sunday).length;
@@ -108,7 +119,7 @@ export function TasksWidget({ library, today, scope, setScope, inspect, create, 
   const group = (name: string, rows: Task[], empty?: string) => (rows.length > 0 || empty) && <div role="group" aria-label={name}>
     <div className="jv-ghead"><span>{name}</span>{rows.length > 0 && <span className="jv-count">{rows.length}</span>}</div>
     {rows.length ? rows.map(row) : <p className="jv-task jv-task--none">{empty}</p>}</div>;
-  const row = (task: Task) => <div className="jv-task" key={task.id} data-done={task.done}>
+  const row = (task: Task) => <div className="jv-task" key={task.id} data-done={task.done} data-task-key={library.taskPinId(task)}>
     {show("priority") && <span className={"jv-prio" + (task.priority === "High" ? " is-high" : task.priority === "Medium" ? " is-medium" : "")} title={task.priority + " priority"} />}
     <button type="button" className="jv-check" role="checkbox" aria-checked={task.done} aria-label={(task.done ? "Reopen " : "Complete ") + task.title} onClick={event => tick(event.currentTarget, !task.done, () => { void library.toggleTask(task.id); })}><Check size={12} weight="bold" aria-hidden="true" /></button>
     <button type="button" className="jv-task__title jv-grow jv-trunc jv-link" onClick={() => inspect(task.id)}>{task.title}</button>

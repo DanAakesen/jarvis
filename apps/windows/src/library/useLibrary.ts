@@ -42,6 +42,7 @@ export type QuickCreateTaskResult =
   | { ok: false; error: string; stale?: boolean };
 
 export const folders = ["Work", "Work/Projects", "Personal", "Personal/Home"];
+const addedKept = 3;
 const sampleNotes: Note[] = [
   {
     id: "release",
@@ -271,6 +272,8 @@ export function useLibrary(account: string | null) {
   const requestedNote=useRef<string|null>(null);
   const [loadError,setLoadError]=useState("");
   const [tasksError,setTasksError]=useState("");
+  // The last tasks added on this PC, newest first, so Home's short list still shows them.
+  const [addedTasks,setAddedTasks]=useState<string[]>([]);
   const [revision,setRevision]=useState(0);
   // Counts the times the vault changed the open note by completing a task, so the editor takes the new text in place.
   const [noteCarry,setNoteCarry]=useState(0);
@@ -356,7 +359,7 @@ export function useLibrary(account: string | null) {
     void readLibrary();
     return ()=>{active=false;};
   },[account,api,revision]);
-  useEffect(()=>{generation.current++;opening.current++;requestedNote.current=null;setError("");return ()=>{generation.current++;opening.current++;};},[account]);
+  useEffect(()=>{generation.current++;opening.current++;requestedNote.current=null;setError("");setAddedTasks([]);return ()=>{generation.current++;opening.current++;};},[account]);
   function visit(id:string){
     const openedAt=new Date().toISOString();
     if(api)void preference({op:"visit",path:id,openedAt});
@@ -555,7 +558,9 @@ export function useLibrary(account: string | null) {
       refresh();
       throw new Error("The task save could not be verified. Check the list before retrying. Your edits are still here.");
     }
-    return fromTask(receipt);
+    const saved=fromTask(receipt);
+    if(!previous)setAddedTasks(keys=>[taskPinId(saved),...keys].slice(0,addedKept));
+    return saved;
   }
   function saveTask(){submitTask();}
   function submitTask(edit?:Pending<Task>){
@@ -729,7 +734,8 @@ export function useLibrary(account: string | null) {
       title:title.slice(0,400),
       noteId: (source ?? notes.items[0])?.id ?? "",
       ...(remote?{scope:targetScope==="Work"?"Work" as const:"Personal" as const}:{}),
-      due:dueAt===null?localDate():dueAt.slice(0,10),
+      // A task gets a date only when one was chosen.
+      due:dueAt?.slice(0,10)??"",
       time: "",
       priority: "Normal",
       done: false,
@@ -878,7 +884,7 @@ export function useLibrary(account: string | null) {
     notify(message,{task:{id,done,version:task.version}});
   }
   return {
-    account,remote,connected,queued,editsKept,error:error||loadError||recoveryError,tasksError,loading,saving,revision,noteCarry,refresh:()=>{setError("");refresh();},directories,orders,createFolder,changeFolder,orderFolders,deleteRecord,deleteNote,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
+    account,remote,connected,queued,editsKept,error:error||loadError||recoveryError,tasksError,addedTasks,loading,saving,revision,noteCarry,refresh:()=>{setError("");refresh();},directories,orders,createFolder,changeFolder,orderFolders,deleteRecord,deleteNote,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
     notes,
     tasks,
     folder,branches,setBranches,

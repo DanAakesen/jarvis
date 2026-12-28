@@ -192,7 +192,7 @@ export function TasksDesktop({ library, showSource }: { library: Library; showSo
   function add() {
     const title = adding.trim().slice(0, 400);
     quick.current = title;
-    library.suggestTask(title, day === "undated" ? "" : /^\d{4}-/.test(day) ? day : null, scope);
+    library.suggestTask(title, /^\d{4}-/.test(day) ? day : null, scope);
     setAdding("");
   }
 
