@@ -356,7 +356,10 @@ export function mapGithubWebhook(event: string, value: unknown): GithubWebhookMa
     const headSha = sha(workflowRun?.head_sha);
     const runNumber = number(workflowRun?.run_number);
     const status = runStatus(workflowRun?.status);
-    const result = conclusion(workflowRun?.conclusion);
+    const path = text(workflowRun?.path, 512) ?? '';
+    // A skipped deployment workflow deployed nothing, so it must not count as a successful one.
+    const result = workflowRun?.conclusion === 'skipped' && /deploy/iu.test(path)
+      ? 'cancelled' : conclusion(workflowRun?.conclusion);
     const startedAt = workflowRun?.run_started_at == null ? null : timestamp(workflowRun.run_started_at);
     const completionTime = workflowRun?.completed_at ?? (status === 'completed' ? workflowRun?.updated_at : null);
     const completedAt = completionTime == null ? null : timestamp(completionTime);
@@ -367,9 +370,7 @@ export function mapGithubWebhook(event: string, value: unknown): GithubWebhookMa
       repository: repo,
       id,
       name,
-      deploymentWorkflow: /^\.github\/workflows\/deploy[^/]*\.ya?ml(?:@.*)?$/iu.test(
-        text(workflowRun?.path, 512) ?? '',
-      ),
+      deploymentWorkflow: /^\.github\/workflows\/deploy[^/]*\.ya?ml(?:@.*)?$/iu.test(path),
       event: eventName,
       branch,
       headSha,

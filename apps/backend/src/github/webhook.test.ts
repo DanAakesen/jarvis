@@ -61,6 +61,18 @@ async function build() {
 }
 
 describe('GitHub webhook signals for the proactive queue', () => {
+  it('records a skipped deployment run as not deployed, unlike other skipped checks', () => {
+    const conclusionOf = (path: string) => mapGithubWebhook('workflow_run', {
+      action: 'completed', repository,
+      workflow_run: {
+        id: 9, name: 'Runner deploy', path, event: 'push', head_branch: 'main', head_sha: 'b'.repeat(40),
+        run_number: 1, status: 'completed', conclusion: 'skipped', pull_requests: [],
+      },
+    });
+    expect(conclusionOf('.github/workflows/runner-deploy.yml')).toMatchObject({ conclusion: 'cancelled' });
+    expect(conclusionOf('.github/workflows/ci.yml')).toMatchObject({ conclusion: 'success' });
+  });
+
   it('carries only a same-repository GitHub URL as a direct event reference', () => {
     const fixture = queued.issueOpened!.payload;
     const issueValue = fixture.issue as Record<string, unknown>;

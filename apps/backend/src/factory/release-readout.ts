@@ -1,21 +1,30 @@
-import { listReadout } from '../core/list-readout.js';
+import { listReadout, spokenInstantDay } from '../core/list-readout.js';
 import type { JarvisTool } from '../core/tool-registry.js';
-import { RELEASE_LIST_LIMIT, type ReleaseRecord } from './release-view.js';
+import type { ReleaseState } from './release-delivery.js';
+import { RELEASE_LIST_LIMIT } from './release-view.js';
 
-const states: Readonly<Record<ReleaseRecord['status'], Readonly<Record<'da' | 'en', string>>>> = {
-  building: { en: 'building', da: 'bygges' },
-  deploying: { en: 'deploying', da: 'udrulles' },
+const states: Readonly<Record<ReleaseState, Readonly<Record<'da' | 'en', string>>>> = {
+  current: { en: 'live now', da: 'i drift nu' },
   released: { en: 'released', da: 'udgivet' },
+  superseded: { en: 'included in a later release', da: 'med i en senere udgivelse' },
+  deploying: { en: 'deploying', da: 'udrulles' },
   failed: { en: 'failed', da: 'fejlede' },
+  cancelled: { en: 'cancelled', da: 'annulleret' },
+  unconfirmed: { en: 'unconfirmed', da: 'ubekræftet' },
+  merged: { en: 'merged, no deployment recorded', da: 'flettet, ingen udrulning registreret' },
 };
 
 const releases = listReadout({
   items: 'releases',
   noun: { en: { one: 'Factory release', many: 'Factory releases' }, da: { one: 'Factory-udgivelse', many: 'Factory-udgivelser' } },
-  describe: (release, language) => [
-    release.version,
-    typeof release.status === 'string' && Object.hasOwn(states, release.status) ? states[release.status as ReleaseRecord['status']][language] : undefined,
-  ],
+  describe: (release, language) => {
+    const day = spokenInstantDay(release.createdAt, language);
+    return [
+      // Without a title the date names the release; a commit hash is never read aloud.
+      release.title ?? (day && (language === 'da' ? `udgivelsen fra ${day}` : `the release from ${day}`)),
+      typeof release.state === 'string' && Object.hasOwn(states, release.state) ? states[release.state as ReleaseState][language] : undefined,
+    ];
+  },
 });
 
 /**
