@@ -1,6 +1,5 @@
 using System.Buffers;
 using System.Net.WebSockets;
-using System.Text.Json;
 using Jarvis.PcBridge.Core;
 
 namespace Jarvis.PcBridge;
