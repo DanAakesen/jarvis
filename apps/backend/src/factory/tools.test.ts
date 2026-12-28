@@ -182,8 +182,15 @@ describe('set_task_model Codex discovery', () => {
     const switchToCodex = taskModelRequest(
       catalogue,
       { 'roles.codex.model': '"gpt-9-future"' },
-      { agent: 'copilot', modelOverride: 'claude-opus-5.5', reasoningOverride: 'high' },
+      { agent: 'copilot', modelOverride: 'claude-sonnet-5.5', reasoningOverride: 'high' },
     );
+    const unverified = await caught(setTaskModel.execute(
+      { taskId: '42', model: 'claude-sonnet-5.6' },
+      switchToCodex.request,
+      new AbortController().signal,
+    ));
+    expect((unverified as Error).message).toContain('Unsupported copilot model');
+    expect(switchToCodex.updateModelConfig).not.toHaveBeenCalled();
     const badEffortForNewDefault = await caught(setTaskModel.execute(
       { taskId: '42', agent: 'codex', reasoning: 'high' },
       switchToCodex.request,
@@ -293,9 +300,23 @@ describe('create_task project default_agent validation', () => {
     expect((badEffortOnCopilot as Error).message).toContain('Unsupported copilot reasoning');
     expect(codexRead).not.toHaveBeenCalled();
 
+    const unverifiedOnCopilot = await caught(createTaskTool.execute(
+      { projectId: '2', prompt: 'Fix bug', model: 'claude-sonnet-5.6' },
+      makeRequest('copilot'),
+      new AbortController().signal,
+    ));
+    expect((unverifiedOnCopilot as Error).message).toContain('Unsupported copilot model');
+    expect(createIssue).not.toHaveBeenCalled();
+    await createTaskTool.execute(
+      { projectId: '2', prompt: 'Fix bug', model: 'claude-sonnet-5.5' },
+      makeRequest('copilot'),
+      new AbortController().signal,
+    );
+    expect(createTask).toHaveBeenLastCalledWith(expect.objectContaining({ modelOverride: 'claude-sonnet-5.5' }));
+
     // Codex-default project rejects Copilot-only model when agent is omitted.
     const crossAgentOnCodex = await caught(createTaskTool.execute(
-      { projectId: '2', prompt: 'Fix bug', model: 'claude-opus-5.5' },
+      { projectId: '2', prompt: 'Fix bug', model: 'claude-sonnet-5.5' },
       makeRequest('codex'),
       new AbortController().signal,
     ));
