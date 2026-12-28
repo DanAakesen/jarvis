@@ -199,7 +199,6 @@ describe('the Windows feed against the real channel, receipt route and hand-off'
     expect(await pending).toEqual({ status: 'delivered', from: 'windows' });
     expect(w.sent.at(-1)).toEqual(expect.objectContaining({ id: frameId, kind: 'passage' }));
     expect(w.drafts.draft).toEqual({ text: draftAfter, revision: 4 });
-    expect(w.drafts.draft.text).toContain(fixture.task.organizers.B);
     expect(w.reads).toHaveLength(1);
     expect(w.active('M2')).toBe(true);
     // The feed answered once, with exactly the receipt the pinned schema accepts, and nothing else carried the text.

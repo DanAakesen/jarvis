@@ -4,8 +4,6 @@ const {mkdtempSync}=require('node:fs');
 const {tmpdir}=require('node:os');
 const {join}=require('node:path');
 const assert=require('node:assert/strict');
-const {spawn}=require('node:child_process');
-const {once}=require('node:events');
 app.setPath('userData',mkdtempSync(join(tmpdir(),'jarvis-stage-check-')));
 app.disableHardwareAcceleration();
 const deadline=setTimeout(()=>{console.error('Desktop check timed out');app.exit(1)},100000);

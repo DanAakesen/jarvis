@@ -321,7 +321,6 @@ const setup = (async () => {
         // A body with its guard named, not spelled: a 64-hex expectedRevision reads "<revision>", a literal null stays null.
         shape: body => (body && typeof body.expectedRevision === 'string' && /^[0-9a-f]{64}$/.test(body.expectedRevision) ? { ...body, expectedRevision: '<revision>' } : body),
         body: () => document.body.innerText,
-        text: selector => q(selector)?.innerText ?? null,
         press(label) { const el = button(label); if (!el) throw new Error('No button ' + label + ' in ' + document.body.innerText.slice(0, 300)); if (el.disabled) throw new Error('Disabled ' + label); el.click(); },
         has: label => !!button(label),
         disabled: label => button(label)?.disabled ?? null,
@@ -335,7 +334,6 @@ const setup = (async () => {
             Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(el, value);
             el.dispatchEvent(new Event('change', { bubbles: true }));
         },
-        selected: label => q('select[aria-label="' + label + '"]')?.value ?? null,
         // Outreach
         titles: () => all('.pa-item .pa-title').map(t => t.textContent),
         filters: () => all('.pa-filters button').map(b => b.childNodes[0].textContent + ':' + b.querySelector('.pa-n').textContent + ':' + b.getAttribute('aria-pressed')),
@@ -383,7 +381,6 @@ const setup = (async () => {
         watchText: () => q('[aria-label="Watches Jarvis keeps"]')?.innerText.replace(/\s+/g, ' ').trim() ?? null,
         watchNotices: () => q('.jv-watch-notices')?.innerText.replace(/\s+/g, ' ').trim() ?? null,
         nextCheck: () => /Next check · ([^\n]*)/.exec(document.body.innerText)?.[1] ?? null,
-        alerts: () => all('[role=alert]').map(a => a.innerText.replace(/\s+/g, ' ').trim()),
         overflow: () => { const box = document.scrollingElement; return { page: box.scrollWidth > box.clientWidth + 1 }; },
         cut() {
             const bad = [];
@@ -1083,7 +1080,6 @@ const check = async () => {
     await untilServer('a', '(()=>{const o=w.outreach.find(o=>o.title==="Chat answer");return [o.rating,o.ratingNote]})()', ['down', null], 'clearing the note keeps the rating');
     const chatWrites = await run('fx.writes().map(w=>fx.shape(w.body))');
     assert.deepEqual(chatWrites, [{ rating: 'down', note: '', expectedRevision: '<revision>' }, { rating: 'down', note: 'Fresh', expectedRevision: '<revision>' }, { rating: 'down', note: '', expectedRevision: '<revision>' }], 'a cleared note is an empty string');
-    assert(chatWrites.every(b => b.note === undefined || typeof b.note === 'string'), 'never JSON null');
     pass('15. a Chat-only message reads its rating from Outreach, never fails as partial, the opposite thumb carries no old note, and a cleared note is an empty string, never null');
 
     // 15b. Opposite thumb on a linked message: the old note is not carried, a note typed since is kept, and a note that changed elsewhere blocks the vote.
@@ -1939,7 +1935,6 @@ const check = async () => {
     // 19. Watches: a separate view from the X watchlist, read-only, the way the iPhone reads GET /pi/watches.
     const zone = /\d\d:\d\d [A-Za-z][A-Za-z+\-\d:]*/;
     await start({}, null);
-    mark = await run('fx.mark()');
     await run('fx.page("Watches")');
     await until('/Flight to Oslo/.test(fx.watchText()||"")', 'the watches view');
     await eq('fx.has("X watchlist")', true, 'the X watchlist keeps its own view');

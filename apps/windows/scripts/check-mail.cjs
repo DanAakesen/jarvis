@@ -21,7 +21,7 @@ const setup = (async () => {
     const { MailWidget } = await import('/src/home/MailWidget.tsx');
     const { WidgetContext } = await import('/src/design/Widget.tsx');
     const { mailRuntime, resetMailRuntime } = await import('/src/mail/runtime.ts');
-    const { getMailSelection, onMailAsk, takeMailIntent, openMailWith } = await import('/src/mail/assist.ts');
+    const { getMailSelection, onMailAsk, openMailWith } = await import('/src/mail/assist.ts');
     const { widgets } = await import('/src/home/home-layout.mjs');
 
     const events = [], selections = [], asks = [], links = [];
@@ -191,10 +191,8 @@ const setup = (async () => {
         save: () => sessionStorage.setItem('fx.service', mailRuntime().fixture.snapshot()),
         bodyText: () => text(document.body),
         reader: () => text(q('.jv-mail-inline')),
-        sendBar: () => text(q('.jv-mail-send, [role=status]')),
         undoBarText: () => all('[role=status],[role=alert]').map(text).join(' | '),
         noOverflow: () => document.documentElement.scrollWidth <= window.innerWidth + 1 && all('.jv-mail-cols, .jv-mail-page').every(e => e.scrollWidth <= e.clientWidth + 1),
-        intent: () => takeMailIntent(),
         openWith: next => openMailWith(next),
         selection: () => getMailSelection(),
         pressed: sel => all(sel + ' [aria-pressed=true]').map(text),
@@ -1697,7 +1695,6 @@ const check = async () => {
         assert.equal(await settledHeight(), long, at + 'Home returns the long letter to its opening height');
         // The hint shows for focus and for the pointer, and only then; a drag shows the height and keeps it; a double-click forgets it.
         await run('document.querySelector(' + J(GRIP) + ').focus()');
-        const focusNote = await noteOf();
         await run('document.activeElement.blur()');
         assert.equal((await noteOf()).opacity, 0, at + 'the hint is gone when focus leaves');
         await run('document.querySelector(' + J(GRIP) + ').scrollIntoView({ block: "nearest" })');

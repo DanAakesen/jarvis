@@ -25,7 +25,6 @@ const setup = (async () => {
     const q = s => document.querySelector(s);
     const text = el => (el?.innerText ?? '').replace(/\s+/g, ' ').trim();
     const name = b => b.getAttribute('aria-label') || text(b);
-    const bar = () => all('.jv-mail-inline .jv-mail-acts button, .jv-mail-inline [data-more] button');
     window.fx = {
         asks,
         async mount(controls = {}) {
@@ -86,8 +85,6 @@ const setup = (async () => {
         // A person's tap on a message: the header opens a folded one, then the card itself is the one the reply names.
         pick(i) { const c = all('.jv-mail-inline .jv-mail-msg')[i]; c.querySelector('.jv-mail-msghead')?.click(); c.click(); return true; },
         click(label) { const b = all('.jv-mail-inline button, [role=menuitem]').find(e => name(e) === label || text(e).replace(/\s+open$/, '') === label); if (!b) throw new Error('No ' + label); b.click(); },
-        has: label => all('.jv-mail-inline button').some(e => name(e) === label),
-        busy: () => /try again in|retry in|seconds?|countdown|waiting/i.test(text(q('.jv-mail-inline'))) && !!q('.jv-mail-inline [data-busy], .jv-mail-inline [role=timer]'),
         timer: () => !!q('[role=timer], [data-busy]'),
         selection: () => getMailSelection(),
         rows: () => all('.jv-mail-row').map(r => text(r.querySelector('.jv-mail-subject'))),
@@ -115,7 +112,6 @@ const check = async () => {
     // 1. One damaged message inside a readable conversation (the last message, which is the one open, is partial), a damaged whole conversation (t05, 422) and two healthy ones.
     await run('fx.mount({ gap: { "t02:2": { status: "partial", parts: [{ part: "text", reason: "incomplete" }] } }, damaged: { t05: "incomplete_content" }, damagedStatus: 422 })');
     await until('fx.rows().length > 4', 'the list');
-    const before = await run('fx.calls().length');
 
     await open('Visit on Thursday', 'fx.reader().includes("move the visit")');
     pass('open 1 (healthy, single message): readable, no notice');
@@ -131,7 +127,6 @@ const check = async () => {
     assert.ok(!(await run('fx.timer()')), 'no countdown');
     const actions2 = await run('fx.actions()');
     pass('actions on the partial message: ' + JSON.stringify(actions2));
-    const t02Reads = await run('fx.calls().length');
 
     await open('Your order has shipped', 'fx.reader().includes("has shipped")');
     pass('open 3 (different healthy conversation): readable; the damaged ones did not poison it');

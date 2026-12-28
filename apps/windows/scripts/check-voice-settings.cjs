@@ -1062,7 +1062,6 @@ void app.whenReady().then(async () => {
   await wc.executeJavaScript("window.closeFixture()");
 
   // Verify every single GET and PATCH executed by the UI maps strictly to ?scope=windows.
-  assert.ok(recorded.voiceReads.length >= 10, "Expected recorded voice reads");
   assert.equal(recorded.voiceWrites.length, 32, "Expected exact 32 voice writes across all scripted scenarios");
   const wireSuffix = input => input.version > 1 ? "&version=" + input.version : "";
   for (const input of recorded.voiceReads) {

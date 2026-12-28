@@ -114,7 +114,6 @@ export function createLiveVoiceHost({ origin = 'https://jarvis.test', owner, con
     try {
       const sending = run.transport.sendText(clientMessageId, text);
       // The transport keeps waiting for its receipt (a late one still settles it silently); the device stops waiting when the binding moves on.
-      sending.catch(() => undefined);
       const rebound = new Promise(resolve => { run.abandon = () => resolve(ABANDONED); });
       const result = await Promise.race([sending, rebound]);
       if (call !== run) return { status: 'unconfirmed', stale: true, binding: sentUnder };

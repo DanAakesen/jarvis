@@ -29,7 +29,6 @@ const setup = (async () => {
 
     const key = 'jarvis.windows.home.v1';
     const real = Date.now.bind(Date);
-    Date.now = () => real();
     const wait = window.setTimeout.bind(window);
     window.setTimeout = (fn, ms, ...args) => wait(fn, window.fx?.fast && ms >= 5000 ? ms / 100 : ms, ...args);
     document.hasFocus = () => true;
@@ -123,10 +122,8 @@ const setup = (async () => {
             Object.assign(srv, { items: [], generatedAt: iso(-90_000), run: 'idle', assessment: 'ready', revision: 'rev-1', ceiling: null, spent: 1.25, reserved: 0,
                 old: 'none', delay: 20, fail: null, outcome: 'queued', retryAfterSeconds: null, conflictCurrent: false, limit: 0 }, over);
             localStorage.clear(); sessionStorage.clear();
-            writes.length = 0;
             localStorage.setItem(key, JSON.stringify(layout())); localStorage.setItem(key + '.auto', '1');
             writes.length = 0;
-            window.fx.before = localStorage.getItem(key);
         },
         mount(view, { theme = 'dark', width = 1400, items = [], fast = false, ...over } = {}) {
             window.fx.reset(over);
@@ -166,7 +163,6 @@ const setup = (async () => {
         },
         value: label => q('[aria-label="' + label + '"]')?.value ?? null,
         panel: () => !!q('[data-widget=briefing]'),
-        quiet: () => q('.jv-pagehead .jv-briefing-quiet')?.textContent ?? null,
         side: () => document.documentElement.scrollWidth > window.innerWidth + 1,
         reveal() { q('[aria-label="Home briefing"]')?.scrollIntoView({ block: 'center' }); },
         // Whether the editor and the rest of the Home briefing block fit their column: nothing is cut off or pushed outside it.

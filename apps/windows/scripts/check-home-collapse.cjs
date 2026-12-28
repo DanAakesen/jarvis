@@ -74,7 +74,6 @@ const setup = (async () => {
         alone: () => L.normalize(only(L.defaultLayout(), ['briefing'])),
     };
 
-    const state = { width: 1400, generation: 0 };
     const library = { tasks: { items: [] }, notes: { items: [] }, remote: false, connected: true, loading: false, error: '', refresh() { } };
     const chat = { state: { voice: false }, busy: false, dispatch() { } };
     const props = {
@@ -109,7 +108,6 @@ const setup = (async () => {
             localStorage.setItem(key + '.day', '1');
             writes.length = 0;
             window.fx.before = localStorage.getItem(key);
-            Object.assign(state, { width, generation: state.generation + 1 });
             document.documentElement.dataset.motion = 'reduced';
             if (!document.documentElement.hasAttribute('data-theme')) document.documentElement.setAttribute('data-theme', 'dark');
             observer?.disconnect();
@@ -122,7 +120,6 @@ const setup = (async () => {
             root.render(R.createElement(PageReadContext.Provider, { value: new PageReads('acct') },
                 R.createElement('div', { style: { width, flex: 'none', height: '100%', display: 'flex', flexDirection: 'column' } }, R.createElement(HomeView, props))));
         },
-        layout: kind => layouts[kind](),
         m() {
             const grid = q('.jv-widgets'), box = grid?.getBoundingClientRect(), tops = {};
             for (const section of document.querySelectorAll('.jv-widgets > [data-widget]')) tops[section.dataset.widget] = Math.round(section.getBoundingClientRect().top - box.top);

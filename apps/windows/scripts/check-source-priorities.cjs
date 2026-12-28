@@ -45,7 +45,6 @@ const setup = (async () => {
         const s = accounts[state.account];
         const [route, query] = req.path.split('?');
         const optIn = query === 'watchPriorities=1';
-        if (s.down) fail(503, 'Jarvis is unavailable.');
         if (route === '/settings/x-usage') return { month: '2026-07', watches: [] };
         if (route === '/settings' && req.method === 'GET') {
             if (optIn && s.kind === 'new') return { ...(s.marker === 'none' ? {} : { watchPriorities: s.marker }), settings: { xWatchlist: { watches: s.rows ?? s.x.map(w => ({ ...w })) } } };
@@ -84,8 +83,6 @@ const setup = (async () => {
         },
     };
     function Test() {
-        const [, bump] = R.useState(0);
-        state.bump = () => bump(n => n + 1);
         const view = state.view === 'x' ? R.createElement(XWatchlist, { key: state.account + state.key, account: state.account })
             : R.createElement(PreferencesForm, { key: state.account + state.key, account: state.account, onSaved: () => { } });
         return R.createElement('div', { className: 'jv jv-page jv-proactive-page', style: { position: 'fixed', inset: 0, overflow: 'auto', background: 'var(--page)' } },
@@ -112,7 +109,6 @@ const setup = (async () => {
             root = createRoot(document.body.appendChild(document.createElement('div')));
             root.render(R.createElement(Test));
         },
-        set(over) { Object.assign(state, over); state.bump(); },
         theme: name => document.documentElement.setAttribute('data-theme', name),
         click(label) { const el = button(label); if (!el) throw new Error('No button ' + label + ' in ' + document.body.innerText.slice(0, 400)); el.click(); },
         has: label => !!button(label),
@@ -146,7 +142,6 @@ const setup = (async () => {
         writes: () => requests.filter(r => r.method !== 'GET'),
         reads: () => requests.filter(r => r.method === 'GET').map(r => r.path),
         priorityCount: () => all('[aria-label=Priority], [aria-label^="Priority for"]').length,
-        loading: () => !!q('.jv-skeleton, [aria-busy=true]') || /Loading/.test(document.body.innerText),
         body: () => document.body.innerText,
         settle() { document.getAnimations().forEach(a => { try { a.finish(); } catch { } }); return true; },
         overflow: () => { const el = document.scrollingElement; const root = q('.jv-proactive-editor'); return { x: root.scrollWidth > root.clientWidth + 1, page: el.scrollWidth > el.clientWidth + 1 }; },

@@ -819,7 +819,6 @@ const check = async () => {
         assert.ok(head.toolsInStage && head.top && !head.sideScroll, name + ': the controls open the message and nothing clips or scrolls sideways: ' + words);
         assert.ok(head.gapAbove <= 12, name + ': the controls stay in the slim top padding: ' + words);
         assert.ok(head.toolsHeight < 2 * 26 || (!wide && count > 1 && head.toolsHeight < 3 * 26), name + ': the controls wrap only when the move group and the actions cannot share one row: ' + words);
-        if (wide || count === 1) assert.ok(head.toolsHeight < 2 * 26, name + ': the controls are one row: ' + words);
         const reading = await run('fx.reading()'), readingWords = name + ': ' + JSON.stringify(reading);
         await shot('header-' + name, 'Saturday has opened up.');
         if (shots && theme === 'dark' && count === 3) for (const label of ['Previous message', 'Look again']) {
@@ -842,7 +841,6 @@ const check = async () => {
     for (const wide of [false, true]) for (const theme of ['dark', 'light']) for (const [kind, count] of [['long', 1], ['long', 3], ['danish', 1], ['danish', 3], ['word', 1], ['word', 3]]) {
         const name = (wide ? 'wide' : '320') + '-' + theme + '-' + kind + '-' + count;
         await run('fx.reset()');
-        await run('fx.many(3)');
         if (kind === 'long') await run('(()=>{const all=fx.fixtures();fx.srv.items=[all[2],all[0],all[1]];})()');
         if (kind === 'danish') await run('fx.useDanish()');
         if (kind === 'word') await run('(()=>{fx.srv.items=[fx.make("w","A very long word","Check https://example.invalid/a/really/long/address/that/has/no/spaces/at/all/and/keeps/going/for/a/while/longer?with=parameters&and=more Supercalifragilisticexpialidocious" + " lands.".repeat(8),["lands"]),...fx.fixtures()];})()');

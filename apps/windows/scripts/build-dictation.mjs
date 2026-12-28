@@ -16,7 +16,6 @@ if(process.platform==="win32"){
   if(parakeet.status!==0)throw Error("Local dictation helper build failed.");
   const speech=join(system,"Microsoft.NET","assembly","GAC_MSIL","System.Speech","v4.0_4.0.0.0__31bf3856ad364e35","System.Speech.dll");
   if((statSync(target,{throwIfNoEntry:false})?.mtimeMs??0)<statSync(source).mtimeMs){
-    mkdirSync(dirname(target),{recursive:true});
     const result=spawnSync(compiler,["/nologo","/optimize+","/target:exe","/reference:System.Device.dll","/reference:"+speech,"/out:"+target,source],{stdio:"inherit",windowsHide:true});
     if(result.error)throw result.error;
     if(result.status!==0)process.exit(result.status??1);

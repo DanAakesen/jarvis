@@ -94,7 +94,6 @@ const probe=`window.__probe={
   },
   lines:()=>[...document.querySelectorAll(".jv-syn-line:not([data-past])")].map(e=>({state:e.dataset.state,
     text:e.querySelector(".jv-syn-line__label")?.textContent??""})),
-  messages:()=>[...document.querySelectorAll("[data-message]")].map(e=>e.dataset.message),
   compact:()=>{
     const el=document.querySelector(".jv-ic-compact");
     return el?{reply:el.querySelector(".jv-ic-compact__reply")?.textContent??"",text:el.textContent}:null;
@@ -194,7 +193,6 @@ async function scenario(h){
   const {probe,expect,send,sleep,rows}=h;
   const until=async(read,label)=>{for(let i=0;i<100;i++){if(await read())return;await sleep(100);}throw Error("Timed out: "+label);};
   const press=async(label,scope)=>{await until(()=>probe("click",label,scope),"press "+label);await sleep(150);};
-  const text=value=>probe("type",value);
   // Sends a message through the composer and returns the owner message id the server assigned.
   async function ask(value){
     const before=rows.length;
@@ -322,7 +320,6 @@ async function scenario(h){
     tool(started(base+1,"workspace_command",turn));tool(finished(base+1,"workspace_command",turn,"error"));
     tool(started(base+2,"calendar_search",turn));tool(finished(base+2,"calendar_search",turn));
     send("error",{error:serverError});h.close();
-    return turn;
   }
 
   // Failures: one turn with a good, a failed and a good step that ends in the server's own error text. The failed step
