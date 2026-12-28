@@ -93,18 +93,6 @@ export function createInboxCapture(options: {
     }
   }
 
-  async function existing(captureId: string, signal: AbortSignal): Promise<CaptureResult['items']> {
-    const items: Array<{ id: string; title: string }> = [];
-    for (let position = 0; position < 5; position += 1) {
-      const id = captureNoteId(captureId, position);
-      const row = await options.index?.get(id, signal);
-      if (!row?.path) continue;
-      const note = await options.store.read(row.path, signal);
-      if (note) items.push({ id, title: note.title });
-    }
-    return items;
-  }
-
   return async function capture(value: unknown, signal: AbortSignal): Promise<CaptureResult> {
     if (!validRawCapture(value)) {
       throw new InboxError('invalid', 'Send a unique captureId (16-64 letters, digits, dots, hyphens or underscores) and up to 4000 characters of text.');
@@ -119,65 +107,74 @@ export function createInboxCapture(options: {
       throw new InboxError('refused', 'Secrets and credentials cannot be saved to the Inbox.');
     }
     const at = now();
-    const firstId = captureNoteId(value.captureId, 0);
+    const ids = Array.from({ length: maxTriagedNotes }, (_value, position) => captureNoteId(value.captureId, position));
+    const firstId = ids[0]!;
     const reserved = options.index ? await bestEffort(() => options.index!.reserve(firstId, signal), signal) : undefined;
-    if (reserved && !reserved.inserted) {
-      // The first note is written last, so a row with a location means the whole capture landed.
-      if (reserved.row.path) {
-        const items = await existing(value.captureId, signal);
-        if (items.length > 0) return { items, triaged: false, repeated: true };
-      } else if (at.getTime() - reserved.row.createdAt.getTime() < inFlightMs) {
-        throw new InboxError('conflict', 'This capture is already being saved. Retry in a moment; it will not be saved twice.');
-      }
-    }
-    // Without a fresh reservation, check the stored Inbox item before triaging or creating it again. A capture
-    // that already landed is returned before the model is asked again.
-    if (!reserved?.inserted) {
-      const found = await options.store.findMany(
-        Array.from({ length: maxTriagedNotes }, (_value, position) => captureNoteId(value.captureId, position)), signal);
-      if (found.some((item) => item.id === firstId)) {
+    const unconfirmed = reserved !== undefined && !reserved.row.path;
+    const busy = unconfirmed && !reserved.inserted && at.getTime() - reserved.row.createdAt.getTime() < inFlightMs;
+    const items: Array<{ id: string; title: string }> = [];
+    try {
+      // The store says what landed; index rows can be missing. It is read before the model is asked again.
+      const found = (await options.store.findMany(ids, signal))
+        .sort((left, right) => ids.indexOf(left.id) - ids.indexOf(right.id));
+      // Position 0 is written last, so its presence means the whole capture landed.
+      if (found[0]?.id === firstId) {
         for (const item of found) {
-          if (options.index) await bestEffort(() => options.index!.complete(item.id, item.path, item.sha, signal), signal);
+          // A closed note is still part of the saved set, but must not return to the live index.
+          if (options.index && !item.closed) await bestEffort(() => options.index!.complete(item.id, item.path, item.sha, signal), signal);
         }
         return { items: found.map(({ id, title }) => ({ id, title })), triaged: false, repeated: true };
       }
-    }
+      if (busy) {
+        throw new InboxError('conflict', 'An earlier attempt is not confirmed yet. Retry in a minute with the same captureId; it will not be saved twice.');
+      }
+      items.push(...found.map(({ id, title }) => ({ id, title })));
 
-    let triaged = false;
-    let notes = (await triageCapture(text, undefined, signal)).notes;
-    if (allowTriage(at)) {
-      triaging += 1;
-      try {
-        const result = await triageCapture(text, options.model, AbortSignal.any([signal, AbortSignal.timeout(triageDeadline)]));
-        notes = result.notes;
-        triaged = result.triaged;
-      } catch (error) {
-        // Only the overall deadline or a disconnect stops the capture; a slow or failing model falls back to the raw text.
-        if (signal.aborted) throw error;
-      } finally { triaging -= 1; }
-    }
-    log('inbox.triage', { outcome: triaged ? 'model' : 'raw' });
+      let triaged = false;
+      let notes = (await triageCapture(text, undefined, signal)).notes;
+      // A new triage may split differently and reuse a position for another idea, so an interrupted capture is
+      // finished with the raw words alone at position 0.
+      if (found.length === 0 && allowTriage(at)) {
+        triaging += 1;
+        try {
+          const result = await triageCapture(text, options.model, AbortSignal.any([signal, AbortSignal.timeout(triageDeadline)]));
+          notes = result.notes;
+          triaged = result.triaged;
+        } catch (error) {
+          // Only the overall deadline or a disconnect stops the capture; a slow or failing model falls back to the raw text.
+          if (signal.aborted) throw error;
+        } finally { triaging -= 1; }
+      }
+      log('inbox.triage', { outcome: triaged ? 'model' : 'raw' });
 
-    const items: Array<{ id: string; title: string }> = [];
-    let writes = 0;
-    const source = value.source === undefined ? undefined : sourceLabels[value.source];
-    for (const position of [...notes.keys()].reverse()) {
-      const draft = notes[position]!;
-      const id = captureNoteId(value.captureId, position);
-      const { item, created } = await options.store.create({
-        title: draft.title,
-        ...(draft.note ? { note: draft.note } : {}),
-        quote: text,
-        ...(source === undefined ? {} : { source }),
-        ...(value.scope === undefined ? {} : { scope: value.scope }),
-        id,
-        at,
-      }, signal);
-      if (created) writes += 1;
-      if (options.index) await bestEffort(() => options.index!.complete(item.id, item.path, item.sha, signal), signal);
-      items.unshift({ id: item.id, title: item.title });
+      let writes = 0;
+      const source = value.source === undefined ? undefined : sourceLabels[value.source];
+      for (const position of [...notes.keys()].reverse()) {
+        const draft = notes[position]!;
+        const { item, created } = await options.store.create({
+          title: draft.title,
+          ...(draft.note ? { note: draft.note } : {}),
+          quote: text,
+          ...(source === undefined ? {} : { source }),
+          ...(value.scope === undefined ? {} : { scope: value.scope }),
+          id: ids[position]!,
+          at,
+        }, signal);
+        if (created) writes += 1;
+        if (options.index) await bestEffort(() => options.index!.complete(item.id, item.path, item.sha, signal), signal);
+        items.unshift({ id: item.id, title: item.title });
+      }
+      return { items, triaged, repeated: writes === 0 };
+    } catch (error) {
+      // An immediate retry must not be told this attempt is still running.
+      if (unconfirmed && !busy) {
+        await options.index!.forget(firstId, AbortSignal.timeout(5_000))
+          .catch(() => log('inbox.index_unavailable', { outcome: 'error' }));
+      }
+      // Once a note exists, a later note's refusal or conflict must not read as "nothing was written".
+      if (items.length === 0) throw error;
+      throw new InboxError('unavailable', 'Only part of this capture is confirmed as saved.', { cause: error });
     }
-    return { items, triaged, repeated: writes === 0 };
   }
 }
 

@@ -86,7 +86,7 @@ const savedItems = {
     additionalProperties: false,
   },
 };
-const notSaved = 'Not saved. Try again with the same captureId; it will not be saved twice.';
+const unconfirmed = 'Not confirmed as saved; some of it may already be in Jarvis Inbox. Retry with the same captureId; it will not be saved twice.';
 
 function titleList(items: ReadonlyArray<{ title: string }>): string {
   return items.map(({ title }) => title).join('; ');
@@ -402,7 +402,7 @@ export function createInboxRoutes(options: {
           if (error.code === 'conflict') return reply.code(409).send({ error: error.message });
         }
         request.log.warn({ msg: 'inbox.tool', tool: 'inbox_capture', outcome: 'error' }, 'inbox.tool');
-        return reply.code(503).send({ error: notSaved });
+        return reply.code(503).send({ error: unconfirmed });
       }
     });
 

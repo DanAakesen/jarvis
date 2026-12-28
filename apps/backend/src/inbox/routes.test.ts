@@ -8,7 +8,7 @@ import { VaultWriteConflictError, type VaultFile, type VaultTreeFile } from '../
 import { createInboxCapture } from './capture.js';
 import { createInboxIndex, type InboxIndexRow, type InboxIndexStore } from './item-index.js';
 import { createInboxModule } from './module.js';
-import { blobSha } from './note.js';
+import { blobSha, captureNoteId } from './note.js';
 import { createInboxRoutes } from './routes.js';
 import { createInboxStore, type InboxVault } from './store.js';
 
@@ -43,6 +43,18 @@ function memoryVault() {
     },
   };
   return { files, vault };
+}
+
+/** Fails the nth vault write; `stored` commits it first, like a write whose acknowledgment never arrives. */
+function failWrite(files: Map<string, string>, nth: number, { stored = false } = {}) {
+  let writes = 0;
+  const original = files.set.bind(files);
+  files.set = (key: string, value: string) => {
+    writes += 1;
+    if (writes !== nth) return original(key, value);
+    if (stored) original(key, value);
+    throw new Error('GitHub 503 for Inbox/private title.md');
+  };
 }
 
 function memoryIndexStore(now: () => Date): InboxIndexStore & { rows: Map<string, InboxIndexRow> } {
@@ -408,23 +420,81 @@ describe('inbox capture endpoint', () => {
     expect((await app.inject({ method: 'DELETE', url: '/inbox/credentials/aaaaaaaaaaaa', headers })).statusCode).toBe(403);
   });
 
-  it('says it was not saved when the vault fails, and a retry with the same id then saves once', async () => {
-    const { post, creds, files } = fixture();
+  it('does not confirm a save when the vault fails, and an immediate retry with the same id saves once', async () => {
+    const { post, creds, files } = fixture({ captureIndex: true });
     const { credential } = await creds.credentials.issue('Shortcut');
-    let calls = 0;
-    const original = files.set.bind(files);
-    files.set = (key: string, value: string) => {
-      calls += 1;
-      if (calls === 1) throw new Error('GitHub 503 for Inbox/private title.md');
-      return original(key, value);
-    };
+    failWrite(files, 1);
     const first = await post('/inbox/capture', { captureId, text: 'private thought' }, bearer(credential));
     expect(first.statusCode).toBe(503);
-    expect(first.json().error).toMatch(/^Not saved\./u);
+    expect(first.json().error).toMatch(/^Not confirmed as saved/u);
     expect(first.body).not.toContain('private');
     const second = await post('/inbox/capture', { captureId, text: 'private thought' }, bearer(credential));
     expect(second.statusCode).toBe(200);
     expect(files.size).toBe(1);
+  });
+
+  const splitInto = (...titles: string[]) => JSON.stringify({ notes: titles.map((title) => ({ title, note: '' })) });
+  const spoken = 'padel night and also the tax thing';
+
+  it('finishes an interrupted two-note capture with the raw words, however the model would split the retry', async () => {
+    let titles = ['Padel night', 'Tax question'];
+    const { post, creds, files } = fixture({ captureIndex: true, model: async () => splitInto(...titles) });
+    const { credential } = await creds.credentials.issue('Shortcut');
+    const send = () => post('/inbox/capture', { captureId, text: spoken, scope: 'personal' }, bearer(credential));
+    failWrite(files, 2);
+    expect((await send()).statusCode).toBe(503);
+    expect(files.size).toBe(1);
+
+    titles = ['Tax question', 'Padel night'];
+    const retries = await Promise.all([send(), send()]);
+    const saved = [{ id: captureNoteId(captureId, 0), title: spoken }, { id: captureNoteId(captureId, 1), title: 'Tax question' }];
+    expect(retries.map((retry) => retry.json().saved)).toEqual([saved, saved]);
+    expect(retries.map((retry) => retry.json().repeated).sort()).toEqual([false, true]);
+    expect(files.size).toBe(2);
+    expect([...files.values()].every((content) => content.includes(`"${spoken}"`) && content.includes('jarvis-inbox-scope:personal'))).toBe(true);
+  });
+
+  it('reports a capture whose last acknowledgment was lost as already saved', async () => {
+    const { post, creds, files } = fixture({ captureIndex: true, model: async () => splitInto('Padel night', 'Tax question') });
+    const { credential } = await creds.credentials.issue('Shortcut');
+    const send = () => post('/inbox/capture', { captureId, text: spoken }, bearer(credential));
+    failWrite(files, 2, { stored: true });
+    const first = await send();
+    expect(first.statusCode).toBe(503);
+    expect(first.json().error).toMatch(/^Not confirmed as saved/u);
+    expect((await send()).json()).toMatchObject({ repeated: true, saved: [{ title: 'Padel night' }, { title: 'Tax question' }] });
+    expect(files.size).toBe(2);
+  });
+
+  it('does not say nothing was written when a later note is refused after another was saved', async () => {
+    const { post, creds, files } = fixture({ captureIndex: true, model: async () => splitInto('password: hunter2hunter2', 'Tax question') });
+    const { credential } = await creds.credentials.issue('Shortcut');
+    const send = () => post('/inbox/capture', { captureId, text: spoken }, bearer(credential));
+    const first = await send();
+    expect(first.statusCode).toBe(503);
+    expect(first.json().error).toMatch(/^Not confirmed as saved/u);
+    expect((await send()).json()).toMatchObject({ saved: [{ title: spoken }, { title: 'Tax question' }] });
+    expect(files.size).toBe(2);
+  });
+
+  it('replays every stored note, closed or unindexed, and adds none for changed text under the same id', async () => {
+    let titles = ['Padel night', 'Tax question'];
+    const { post, creds, files, indexStore } = fixture({ captureIndex: true, model: async () => splitInto(...titles) });
+    const { credential } = await creds.credentials.issue('Shortcut');
+    const send = (text: string) => post('/inbox/capture', { captureId, text }, bearer(credential));
+    const saved = (await send(spoken)).json().saved;
+
+    indexStore!.rows.delete(captureNoteId(captureId, 1));
+    expect((await send(spoken)).json()).toMatchObject({ repeated: true, saved });
+
+    const [path, content] = [...files].find(([name]) => name.endsWith('Tax question.md'))!;
+    files.delete(path);
+    files.set(path.replace('Inbox/', 'Inbox/Closed/'), content);
+    indexStore!.rows.clear();
+    titles = ['Padel night', 'Tax question', 'A third idea'];
+    expect((await send('different words entirely')).json()).toMatchObject({ repeated: true, saved });
+    expect(files.size).toBe(2);
+    expect(indexStore!.rows.has(captureNoteId(captureId, 1))).toBe(false);
   });
 });
 
