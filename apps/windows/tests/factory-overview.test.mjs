@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { activeStep, ago, classifyOverview, clockTime, doneWindow, evidenceAge, facts, forDan, freshLabel, keepFailure, nowLine, openItems, openSummary, openTarget, progress, sampleOverview, stepName, stepStateName, toneCounts, validOverview, waitingCount, waitingFor } from "../src/factory/overview.ts";
+import { activeStep, ago, classifyOverview, clockTime, decisionCount, doneWindow, evidenceAge, facts, forDan, freshLabel, keepFailure, nowLine, openItems, openSummary, openTarget, progress, sampleOverview, stepName, stepStateName, toneCounts, validOverview, waitingCount, waitingFor } from "../src/factory/overview.ts";
 import { calm } from "../src/factory/delivery.ts";
 
 const item = (overview, number) => overview.items.find(entry => entry.issue.number === number);
@@ -128,6 +128,15 @@ test("A server's decisions stay decisions without labels, its cut list keeps the
   const newer = classifyOverview(serverReport([42], [2716]), board(card(42, ["awaiting-test", "needs-decision"]), closed));
   assert.deepEqual(newer.items.map(entry => [entry.issue.number, entry.tone]), [[42, "test"], [2716, "done"]]);
   assert.deepEqual(counted(newer), { needs_dan: 0, test: 1, working: 0, queued: 0, done: 1 });
+});
+
+test("Twenty-seven tests and no decision leave nothing to decide", () => {
+  const report = classifyOverview(serverReport([], Array.from({ length: 27 }, (_, index) => 3000 + index)));
+  assert.deepEqual([decisionCount(report.counts), report.counts.tests, waitingCount(report.counts)], [0, 27, 27]);
+  assert.deepEqual(toneCounts(report).slice(0, 2).map(entry => [entry.name, entry.count]), [["To decide", 0], ["Awaiting test", 27]]);
+  assert.equal(decisionCount(classifyOverview(serverReport([42], [2716])).counts), 1);
+  // With unread labels the wait is neither, and is not called a decision.
+  assert.deepEqual(toneCounts(classifyOverview(sampleOverview())).slice(0, 3).map(entry => [entry.name, entry.count]), [["To decide", 0], ["Awaiting test", 0], ["Not sorted", 1]]);
 });
 
 test("A test label never turns an unavailable item blue, while a delivered preview counts as one test", () => {

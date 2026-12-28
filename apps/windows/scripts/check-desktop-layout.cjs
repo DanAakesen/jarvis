@@ -109,12 +109,12 @@ void app.whenReady().then(async()=>{
  await run(()=>{const field=document.querySelector('#home-message');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(field,'');field.dispatchEvent(new Event('input',{bubbles:true}));});
  console.log("Home widgets, calendar views, layout editing and type-anywhere passed.");
  // The same layout commands work across dashboards without leaking a draft to another page.
- for(const [page,panel] of [["Proactive","Inbox"],["Factory","Shipped"],["Health","Day"],["Usage","Categories"]]){
+ for(const [page,panel,shown=panel] of [["Proactive","Inbox"],["Factory","Shipped","Merged"],["Health","Day"],["Usage","Categories"]]){
    await click(page);if(page==="Health")await click("Overview");await click("Edit "+page);
-   const name="Remove "+panel+" from "+page;
+   const name="Remove "+shown+" from "+page;
    await click(name);
    await click("Add panel");
-   await run(name=>[...document.querySelectorAll(".jv-menu-row")].find(b=>b.textContent===name).click(),panel);
+   await run(name=>[...document.querySelectorAll(".jv-menu-row")].find(b=>b.textContent===name).click(),shown);
    await click(name);await click("Cancel");
    assert(await run(title=>[...document.querySelectorAll("[data-layout-panel]")].some(el=>el.dataset.layoutPanel===title),panel),page+" restores the removed panel");
  }

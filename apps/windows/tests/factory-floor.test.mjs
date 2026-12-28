@@ -13,6 +13,14 @@ test("A release from the previous service claims only what its runs prove, and n
   assert.equal(releaseState({...releases.releases[0],state:"current"},releases),"current");
   assert.equal(releaseTitle(releases.releases[0],releases),"Keep the composer visible");
   assert.equal(releaseTitle(releases.releases[0],{...releases,graph:undefined}),undefined);
+
+  const run=(workflow,conclusion,releaseId="1")=>({id:workflow+conclusion,workflow,headSha:sha,status:"completed",conclusion,completedAt:"2026-12-27T00:40:00Z",releaseId});
+  const claimed=(...workflowRuns)=>releaseState(releases.releases[0],{...releases,workflowRuns});
+  assert.equal(claimed(run("Upload TestFlight build 387","success")),"unconfirmed","an upload is not a release");
+  assert.equal(claimed(run("Upload TestFlight build 387","failure")),"failed");
+  assert.equal(claimed(run("Deploy preview","success")),"unconfirmed");
+  assert.equal(claimed(run("Deploy","success"),run("Runner deploy","cancelled")),"unconfirmed","a partial deployment");
+  assert.equal(releaseState({...releases.releases[2]},{...releases,deployments:[]}),"unconfirmed","a stored release without evidence");
 });
 
 const task=(id,state,extra={})=>({id,projectId:"1",title:"Task "+id,request:"",state,agent:"codex",attemptCount:1,createdAt:"2026-01-0"+id+"T08:00:00Z",startedAt:"2026-01-01T09:00:00Z",...extra});

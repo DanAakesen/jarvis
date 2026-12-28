@@ -1,9 +1,10 @@
 import { CopyAction } from "../ui/CopyAction";
 import { copyOverview, IssueLabels } from "../factory/FactoryIssues";
 import { useFactoryOverview } from "../factory/DeliveryOverview";
-import { ago, evidenceAge, forDan, freshLabel, freshness, openItems, openSummary, openTarget, toneCounts, toneNames, waitingCount, type ShownItem, type ShownTone } from "../factory/overview";
+import { ago, evidenceAge, forDan, freshLabel, freshness, openItems, openSummary, openTarget, toneCounts, toneNames, type ShownItem, type ShownTone } from "../factory/overview";
 import { Columns } from "../design/Columns";
-import { Fragment, useContext, useState } from "react";
+import { usePageState } from "../design/PageMemory";
+import { Fragment, useContext } from "react";
 import { CheckCircle, Circle, CircleHalf, CircleNotch, Clock, Kanban, Question, TestTube, WarningCircle, XCircle } from "@phosphor-icons/react";
 import { Empty, Failed, Fresh, Loading, Widget, WidgetContext } from "../design/Widget";
 import { sampleProjects, type Project } from "../chat/factory-data";
@@ -36,7 +37,7 @@ function Checks({ item }: { item: ShownItem }) {
 /** The Home entry of the delivery overview: the same GitHub-backed report, order and tones as the Factory page. */
 export function FactoryWidget({ account, open }: { account: string | null; open: (location?: FactoryLocation) => void }) {
   const widget = useContext(WidgetContext)!;
-  const [chosen, setChosen] = useState("");
+  const [chosen, setChosen] = usePageState("factory.project", "");
   const projects = useHomeRead<Project[]>(account, "factoryProjects", {}, sampleProjects, validProjects);
   const project = projects.data?.find(p => p.id === chosen) ?? projects.data?.[0];
   const read = useFactoryOverview(account, project?.id ?? "0", !!project);
@@ -44,11 +45,12 @@ export function FactoryWidget({ account, open }: { account: string | null; open:
   const error = projects.error ?? (project ? read.error : undefined);
   const rows = overview ? openItems(overview) : [];
   const counts = overview ? toneCounts(overview) : [];
-  const waiting = overview ? waitingCount(overview.counts) : 0;
-  const summary = "Needs you " + waiting + ": " + counts.map(c => c.count + " " + c.name.toLowerCase()).join(", ");
+  // Unread labels leave decisions and tests unknown, so neither is read out as a number.
+  const summary = counts.filter(c => !read.labelsError || c.tone !== "needs_dan" && c.tone !== "test").map(c => c.count + " " + c.name.toLowerCase()).join(", ");
   // Zero is grey, so red and blue only appear when something of that kind waits.
   const legend = (tone: ShownTone, count: number | string, name = toneNames[tone]) => <span><i className="jv-key" style={{ "--c": count ? toneColours[tone] : "var(--ink-faint)" } as React.CSSProperties} />{name} <b>{count}</b></span>;
   const go = (item: ShownItem) => open({ projectId: project!.id, commandId: crypto.randomUUID(), ...openTarget(item) });
+  const openFactory = () => open(project && { projectId: project.id, commandId: crypto.randomUUID() });
   const notes = overview ? [overview.truncated ? "Showing the first " + overview.items.length + " of " + overview.counts.total + " issues." : "", read.labelsError ?? ""].filter(Boolean).join(" ") : "";
   return <Widget flush busy={read.loading && !!overview} sub={overview ? openSummary(overview) + (projects.data && projects.data.length > 1 ? " · " + project!.name : "") : undefined}
     fresh={overview ? <Fresh state={freshness(overview, !!read.error)}>{freshLabel(overview, !!read.error, !window.jarvisWindow)}</Fresh> : undefined}
@@ -56,15 +58,14 @@ export function FactoryWidget({ account, open }: { account: string | null; open:
     controls={<>{projects.data && projects.data.length > 1 ? <select className="jv-select" aria-label="Project" value={project?.id} onChange={e => setChosen(e.target.value)}>{projects.data.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select> : undefined}
       {rows.length > 0 && <CopyAction label="open Factory issues" value={() => copyOverview(rows, number => read.labels.get(number))} />}</>}>
     {error && !overview ? <Failed what="the delivery overview" error={error} retry={() => { projects.refresh(); read.refresh(); }} />
-      : projects.data && !project ? <Empty icon={<Kanban size={24} aria-hidden="true" />} title="No Factory project yet" action={<button type="button" className="jv-btn jv-btn--sm" onClick={() => open()}>Open Factory</button>} />
+      : projects.data && !project ? <Empty icon={<Kanban size={24} aria-hidden="true" />} title="No Factory project yet" action={<button type="button" className="jv-btn jv-btn--sm" onClick={openFactory}>Open Factory</button>} />
       : !overview ? <Loading rows={4} />
-      : !rows.length ? <Empty icon={<Kanban size={24} aria-hidden="true" />} title="Nothing open" action={<button type="button" className="jv-btn jv-btn--sm" onClick={() => open()}>Open Factory</button>}>No issue is waiting, being worked on or needs you.</Empty>
+      : !rows.length ? <Empty icon={<Kanban size={24} aria-hidden="true" />} title="Nothing open" action={<button type="button" className="jv-btn jv-btn--sm" onClick={openFactory}>Open Factory</button>}>No issue is waiting, being worked on or needs you.</Empty>
       : <>
         <div className="jv-factory-top">
           {widget.chart === "bars" && <div className="jv-split" role="img" aria-label={"Factory: " + summary}>{counts.filter(c => c.count).map(c => <i key={c.tone} style={{ "--v": c.count, "--c": toneColours[c.tone] } as React.CSSProperties} />)}</div>}
           <div className="jv-legend">
-            <span className="jv-needs" role="group" aria-label="Needs you">
-              <span>Needs you <b>{waiting}</b></span>
+            <span className="jv-needs" role="group" aria-label="Waiting for you">
               {legend("needs_dan", read.labelsError ? "–" : overview.counts.needsDan)}
               {legend("test", read.labelsError ? "–" : overview.counts.tests ?? 0)}
               {!!overview.counts.unverified && legend("needs_you", overview.counts.unverified, "Not sorted")}
