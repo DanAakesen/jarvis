@@ -189,6 +189,17 @@ describe('durable mail dispatch', () => {
     await store.complete(accountId,key,{value:{text:'synthetic'}});
     await store.release(accountId,key);
     expect(await store.find(accountId,key)).toEqual({fingerprint:revision,replay:{value:{text:'synthetic'}}});
+    // Unlocking frees the resource for the next writer while the first key stays reserved for its own completion.
+    const writer = randomUUID(), next = randomUUID();
+    expect(await store.reserve(accountId,writer,revision,resource)).toBe(true);
+    await store.unlock(other,writer);
+    expect(await store.reserve(accountId,next,revision,resource)).toBe(false);
+    await store.unlock(accountId,writer);
+    expect(await store.reserve(accountId,next,revision,resource)).toBe(true);
+    expect(await store.reserve(accountId,writer,revision)).toBe(false);
+    await store.complete(accountId,writer,{value:{results:[]}});
+    expect(await store.find(accountId,writer)).toEqual({fingerprint:revision,replay:{value:{results:[]}}});
+    await store.release(accountId,next);
     // The completed key no longer holds the resource, and a queued send survives a release of its own key.
     const send = {accountId,key:randomUUID(),draftId:'draft',revision};
     expect(await store.reserve(accountId,send.key,revision,resource)).toBe(true);
