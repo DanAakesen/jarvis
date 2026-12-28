@@ -173,6 +173,29 @@ final class ChatReplyDetailRecoveryTests: XCTestCase {
         XCTAssertFalse(recovery.isWaiting)
     }
 
+    func testAnOldLoginsFailedReadNeverTakesTheNextLoginsReply() async throws {
+        let recovery = ChatReplyDetailRecovery()
+        let second = try message(id: "432", stored: false)
+        let stored = try storedReply(id: "432")
+        _ = recovery.admits(try message(stored: false), isShown: false)
+        _ = recovery.admits(second, isShown: false)
+        var oldReads: [String] = []
+
+        await recovery.restore(read: { messageID, _ in
+            oldReads.append(messageID)
+            guard messageID == "431" else { return stored }
+            recovery.reset()
+            _ = recovery.admits(second, isShown: false)
+            throw HTTPTransportFailure.network
+        }) { _ in XCTFail("The account left") }
+        var restored: [String] = []
+        await recovery.restore(read: { _, _ in stored }) { restored.append($0.id) }
+
+        XCTAssertEqual(oldReads, ["431"])
+        XCTAssertEqual(restored, ["432"])
+        XCTAssertFalse(recovery.isWaiting)
+    }
+
     private func assertLaterStepFails(_ chat: JarvisChatClient, _ recovery: ChatReplyDetailRecovery) async {
         var replies = 0
         do {
@@ -221,8 +244,9 @@ final class ChatReplyDetailRecoveryTests: XCTestCase {
         return try JSONDecoder().decode(ChatMessage.self, from: Data(json.utf8))
     }
 
-    private func storedReply() throws -> ChatHistoryMessage {
-        try JSONDecoder().decode(ChatHistoryMessage.self, from: Data(DetailServer.storedRow.utf8))
+    private func storedReply(id: String = "431") throws -> ChatHistoryMessage {
+        let row = DetailServer.storedRow.replacingOccurrences(of: #""id":"431""#, with: #""id":"\#(id)""#)
+        return try JSONDecoder().decode(ChatHistoryMessage.self, from: Data(row.utf8))
     }
 }
 

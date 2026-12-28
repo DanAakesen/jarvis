@@ -51,7 +51,8 @@ public final class ChatReplyDetailRecovery {
             do {
                 stored = try await read(reply.messageID, reply.sessionID)
             } catch {
-                if account == self.account { reading.remove(reply) }
+                guard account == self.account else { return }
+                reading.remove(reply)
                 continue
             }
             guard account == self.account else { return }
