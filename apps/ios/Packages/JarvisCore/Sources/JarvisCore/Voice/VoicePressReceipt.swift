@@ -74,6 +74,16 @@ public struct VoiceHeldPress: Equatable, Sendable {
             self.epoch = epoch
             self.chatSessionID = chatSessionID
         }
+
+        /// The Chat a Realtime connection's presses belong to. A Retry brings back the same call, so it keeps that call's
+        /// own Chat; any other start takes only what a Chat staged for it. CarPlay has none, and a Chat named under
+        /// another signed-in session is never used.
+        public static func forConnection(
+            isRetry: Bool, fromCarPlay: Bool, epoch: Int?, staged: Self?, call: Self?
+        ) -> Self? {
+            guard !fromCarPlay, let origin = isRetry ? call : staged, origin.epoch == epoch else { return nil }
+            return origin
+        }
     }
 
     public let clientMessageID: String

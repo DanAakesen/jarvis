@@ -299,6 +299,8 @@ public actor VoiceSessionClient {
         baseURL: URL,
         transport: any WebSocketTransport,
         callSettings: VoiceCallSettings? = nil,
+        startsMuted: Bool = false,
+        cameraOn: Bool = false,
         clock: any ChatClock = ContinuousChatClock(),
         reconnectPolicy: VoiceReconnectPolicy = VoiceReconnectPolicy(),
         endAcknowledgementTimeout: Duration = .seconds(6),
@@ -310,6 +312,9 @@ public actor VoiceSessionClient {
         self.baseURL = baseURL
         self.transport = transport
         self.callSettings = callSettings
+        // A Retry's new connection announces the call's mute and running camera with its first `ready`.
+        self.isMuted = startsMuted
+        self.cameraState = cameraOn ? true : nil
         self.clock = clock
         self.reconnectPolicy = reconnectPolicy
         self.endAcknowledgementTimeout = endAcknowledgementTimeout

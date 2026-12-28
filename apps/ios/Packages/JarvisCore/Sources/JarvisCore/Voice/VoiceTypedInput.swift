@@ -69,6 +69,8 @@ public struct VoiceTypedInput: Equatable, Sendable {
         let submission: Submission
         /// Replies that existed when Send was pressed. Only these are silenced, never one that starts after it.
         let earlierResponseIDs: Set<String>
+        /// Where this press waited among the unconfirmed ones, when this Send is the retry of it.
+        var retryPosition: Int?
     }
 
     /// A bounded, ordered set: the oldest id leaves first, so a long call cannot grow it without end.
@@ -201,6 +203,7 @@ public struct VoiceTypedInput: Equatable, Sendable {
             earlier = nil
         }
         let id = earlier?.submission.clientMessageID ?? makeID()
+        let retryPosition = unconfirmed.firstIndex { $0.submission.clientMessageID == id }
         unconfirmed.removeAll { $0.submission.clientMessageID == id }
         let submission = Submission(
             clientMessageID: id,
@@ -210,17 +213,24 @@ public struct VoiceTypedInput: Equatable, Sendable {
         )
         pending = Sent(
             submission: submission,
-            earlierResponseIDs: earlier?.earlierResponseIDs ?? seenResponseIDs.all
+            earlierResponseIDs: earlier?.earlierResponseIDs ?? seenResponseIDs.all,
+            retryPosition: retryPosition
         )
         notice = nil
         return submission
     }
 
-    /// Nothing left the phone (typed input is not announced on this connection). The draft stays for another try.
+    /// Nothing left the phone this time (typed input is not announced on this connection). The draft stays for another
+    /// try. A refused retry says nothing about the first Send, which did leave: that press stays unconfirmed.
     public mutating func sendRefused(_ id: String) {
-        guard pending?.submission.clientMessageID == id else { return }
+        guard let sent = pending, sent.submission.clientMessageID == id else { return }
         pending = nil
-        notice = .notReady
+        if let position = sent.retryPosition {
+            unconfirmed.insert(sent, at: min(position, unconfirmed.count))
+            notice = .unconfirmed
+        } else {
+            notice = .notReady
+        }
     }
 
     /// The socket failed or stayed silent: the message may or may not be saved. It is never resent by itself.
