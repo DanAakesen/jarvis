@@ -4556,13 +4556,26 @@ final class JarvisChatModel: ObservableObject {
             generation = passiveGeneration
         }
         do {
-            let page = try await client.history()
+            let latest = try await client.history()
+            var joined = latest
+            // While the typed stream runs only Voice rows are taken, so nothing older is read for it.
+            if !(refresh == .liveUpdate && isSending) {
+                joined = try await ChatHistoryPagingState.joiningShownRows(
+                    latest, existingServerIDs: messages.filter { $0.sessionID != "local" }.map(\.id)
+                ) { before in
+                    guard !Task.isCancelled, self.isSessionValid,
+                          self.historyCoordinator.isCurrentGeneration(generation) else { throw CancellationError() }
+                    return try await client.history(before: before)
+                }
+            }
             let canApply = supersedingGeneration != nil
                 ? historyCoordinator.isCurrentGeneration(generation)
                 : historyCoordinator.canApplyPassiveRefresh(generation: generation)
             guard !Task.isCancelled, isSessionValid, canApply else { return nil }
             // The typed stream owns its optimistic rows until it finishes. Voice can still add new rows.
             let voiceOnly = refresh == .liveUpdate && isSending
+            // A send that began meanwhile leaves the rows read back to the read after its turn.
+            let page = voiceOnly ? latest : joined
             let existingServerIDs = messages.filter { $0.sessionID != "local" }.map(\.id)
             let canReplace = !voiceOnly && optimisticMessageID == nil
             let overlaps = ChatHistoryPagingState.latestPageOverlaps(

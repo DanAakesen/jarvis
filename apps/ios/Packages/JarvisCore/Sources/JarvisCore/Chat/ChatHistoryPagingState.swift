@@ -800,6 +800,36 @@ public struct ChatHistoryPagingState: Equatable, Sendable {
         return false
     }
 
+    /// Three new replies of the largest size, each with its request, so a longer gap stays a long gap.
+    private static let maximumCatchUpReads = 6
+
+    /// The service cuts a History page by size (#2913), so the latest one can hold only the newest large reply and not
+    /// reach the rows already shown. Reads on by its cursor until it does and returns them as one page. A full page,
+    /// or a gap longer than these reads, returns the latest page unchanged: a long gap, as before.
+    @MainActor
+    public static func joiningShownRows(
+        _ latest: ChatHistoryPage,
+        pageLimit: Int = 50,
+        existingServerIDs: [String],
+        readOlder: @MainActor (_ before: String) async throws -> ChatHistoryPage
+    ) async throws -> ChatHistoryPage {
+        func reachesShownRows(_ page: ChatHistoryPage) -> Bool {
+            latestPageOverlaps(
+                incomingIDs: page.messages.map(\.id), incomingNextCursor: page.nextCursor,
+                existingServerIDs: existingServerIDs
+            )
+        }
+        var joined = latest
+        var reads = 0
+        while !existingServerIDs.isEmpty, !reachesShownRows(joined), joined.messages.count < pageLimit,
+              reads < maximumCatchUpReads, let cursor = joined.nextCursor {
+            let older = try await readOlder(cursor)
+            joined = ChatHistoryPage(messages: older.messages + joined.messages, nextCursor: older.nextCursor)
+            reads += 1
+        }
+        return reachesShownRows(joined) ? joined : latest
+    }
+
     /// Unified history pages walk descending by numeric message ID; once a page reaches smaller IDs without
     /// containing the target, no older page can contain it.
     public static func hasPassedTarget(targetMessageID: String, pageMessageIDs: [String]) -> Bool {
@@ -824,7 +854,10 @@ public struct ChatHistoryPagingState: Equatable, Sendable {
         applyPage: @MainActor (_ page: ChatHistoryPage, _ replacing: Bool, _ older: Bool, _ paging: ChatHistoryPagingState) -> Bool
     ) async throws -> ChatReplyTargetResolution {
         var paging = initialPaging
-        let firstPage = try await fetchPage(pageLimit, nil)
+        let firstPage = try await joiningShownRows(
+            try await fetchPage(pageLimit, nil), pageLimit: pageLimit, existingServerIDs: existingServerIDs,
+            readOlder: { try await fetchPage(pageLimit, $0) }
+        )
         let firstIDs = firstPage.messages.map(\.id)
         let overlaps = latestPageOverlaps(
             incomingIDs: firstIDs,

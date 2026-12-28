@@ -73,6 +73,89 @@ final class ChatTranscriptTests: XCTestCase {
         return try JSONDecoder().decode(ChatHistoryPage.self, from: data)
     }
 
+    /// History as the service cuts it by size (#2913): the newest row is always whole, older rows follow only while
+    /// they fit (a large reply fills a page by itself), and `nextCursor` covers the rest.
+    private func sizeLimitedPage(largeIDs: Set<Int>, newest: Int, limit: Int, before: String?) throws -> ChatHistoryPage {
+        var id = (before.flatMap(Int.init) ?? newest + 1) - 1
+        var ids: [String] = []
+        var size = 0
+        while id > 0, ids.count < limit {
+            size += largeIDs.contains(id) ? 8 : 1
+            if !ids.isEmpty, size > 8 { break }
+            ids.insert(String(id), at: 0)
+            id -= 1
+        }
+        return try makeHistoryPage(ids: ids, nextCursor: id > 0 ? ids.first : nil)
+    }
+
+    @MainActor
+    func testThreeNewLargeRepliesKeepTheShownRowsWithoutAHole() async throws {
+        var paging = ChatHistoryPagingState()
+        paging.replaceHistory(nextCursor: "11")
+        var shown = Set(11...50)
+        var replaced = false
+        var reads: [String?] = []
+
+        let outcome = try await ChatHistoryPagingState.loadReplyTarget(
+            targetMessageID: "56",
+            existingServerIDs: (11...50).map(String.init),
+            initialPaging: paging,
+            fetchPage: { limit, before in
+                reads.append(before)
+                return try self.sizeLimitedPage(largeIDs: [52, 54, 56], newest: 56, limit: limit, before: before)
+            },
+            applyPage: { page, replacing, _, updated in
+                if replacing { shown = []; replaced = true }
+                shown.formUnion(page.messages.compactMap { Int($0.id) })
+                paging = updated
+                return true
+            }
+        )
+
+        XCTAssertEqual(outcome, .found)
+        XCTAssertFalse(replaced)
+        XCTAssertEqual(shown, Set(11...56))
+        XCTAssertEqual(paging.nextCursor, "11")
+        XCTAssertEqual(reads, [nil, "56", "55", "54", "53", "52"])
+    }
+
+    @MainActor
+    func testCatchUpReadsNothingForAContiguousOrLongGapAndStopsAtItsBound() async throws {
+        let shown = (11...50).map(String.init)
+        var reads = 0
+        func joined(_ head: ChatHistoryPage, largeIDs: Set<Int>, newest: Int) async throws -> [String] {
+            reads = 0
+            return try await ChatHistoryPagingState.joiningShownRows(head, existingServerIDs: shown) { before in
+                reads += 1
+                return try self.sizeLimitedPage(largeIDs: largeIDs, newest: newest, limit: 50, before: before)
+            }.messages.map(\.id)
+        }
+
+        // A short page that already reaches the shown rows, and a full page that does not, are taken as they are.
+        var head = try sizeLimitedPage(largeIDs: [45], newest: 52, limit: 50, before: nil)
+        _ = try await joined(head, largeIDs: [45], newest: 52)
+        XCTAssertEqual(reads, 0)
+        head = try makeHistoryPage(ids: (151...200).map(String.init), nextCursor: "151")
+        var ids = try await joined(head, largeIDs: [], newest: 200)
+        XCTAssertEqual(reads, 0)
+        XCTAssertEqual(ids, head.messages.map(\.id))
+        // Many large replies are a long gap: the reads stop and the latest page is used alone.
+        head = try sizeLimitedPage(largeIDs: Set(51...70), newest: 70, limit: 50, before: nil)
+        ids = try await joined(head, largeIDs: Set(51...70), newest: 70)
+        XCTAssertEqual(reads, 6)
+        XCTAssertEqual(ids, ["70"])
+        // A failed older read reaches the caller, which leaves the shown rows alone.
+        head = try sizeLimitedPage(largeIDs: [52, 54], newest: 54, limit: 50, before: nil)
+        do {
+            _ = try await ChatHistoryPagingState.joiningShownRows(head, existingServerIDs: shown) { _ in
+                throw JarvisClientError.networkFailure
+            }
+            XCTFail("Expected the read to fail")
+        } catch {
+            XCTAssertEqual(error as? JarvisClientError, .networkFailure)
+        }
+    }
+
     @MainActor
     func testReplyTargetOnRolloverSessionKeepsUnifiedOlderCursorAndLoadsAcrossPages() async throws {
         // Simulates a push reply in rollover session 99 (id 120) while earlier pages belong to session 12.
