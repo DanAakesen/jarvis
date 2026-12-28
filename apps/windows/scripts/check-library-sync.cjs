@@ -21,7 +21,8 @@ void app.whenReady().then(async()=>{
    const prefs={pinnedNotePaths:[],pinnedTaskIds:[],recentVisits:[],noteSort:"updated",taskSort:"due"};
    let l,releasePage,releaseNote,mode="wrong",version="a",body="# Test\\nBefore",visits=[];
    const task={id:"T",path:"A.md",line:4,text:"Plan",priority:"normal",version:"1",done:false};
-   let stale,reads=0;
+   let stale,reads=0,refuse=false;
+   const creates=[];
    let recovery={format:1,notes:[],tasks:[]};
    window.jarvisWindow={
      loadLibraryDrafts:async()=>({lease:"fixture",data:structuredClone(recovery)}),
@@ -53,6 +54,12 @@ void app.whenReady().then(async()=>{
            stale={...task};
            Object.assign(task,{done:input.done,version:String(Number(task.version)+1)});
            return {...task};
+         case "createTask":{
+           creates.push(input);
+           if(refuse)throw Error("Jarvis returned HTTP 503.");
+           return {id:"added-"+creates.length,path:"A.md",line:10+creates.length,version:"added-"+creates.length,done:false,
+             text:input.text,scope:input.scope,priority:input.priority,dueDate:input.due??null};
+         }
          case "folderOrder":return {orders:[]};
          case "preferenceOperations":visits.push(input.operations[0].path);return prefs;
          case "preferences":return prefs;
@@ -135,6 +142,19 @@ void app.whenReady().then(async()=>{
    Object.assign(task,{done:true,version:"7"});
    l.refresh();await wait(()=>l.tasks.rows[0].version==="7");
    check(l.tasks.rows[0].done,"newer task update was masked");
+   // A task is sent without a date unless one was chosen, through every way of adding one, and a retry stays the same.
+   const written=()=>creates.map(input=>input.text+":"+(input.due??"none"));
+   const add=async(title,date)=>{const count=creates.length;l.suggestTask(title,date,"Personal");await wait(()=>l.tasks.draft?.title===title);l.tasks.create();await wait(()=>creates.length>count&&!l.saving);};
+   await add("No day",null);await add("Unscheduled suggestion","");await add("Chosen day","2027-01-04");
+   refuse=true;await add("Kept for retry",null);
+   await wait(()=>l.error);
+   check(l.tasks.draft?.title==="Kept for retry"&&!l.tasks.draft.due,"failed add lost its draft");
+   refuse=false;l.saveTask();await wait(()=>!l.tasks.edits.size&&!l.saving);
+   l.homeTaskEntry.openFrom("header");l.homeTaskEntry.setValue("From Home");
+   l.homeTaskEntry.submit({widgetScope:"Work",libraryScope:"All"});await wait(()=>creates.length===6);
+   check(written().join()==="No day:none,Unscheduled suggestion:none,Chosen day:2027-01-04,Kept for retry:none,Kept for retry:none,From Home:none","create dates: "+written());
+   check(creates.every(input=>!("time" in input))&&creates[5].scope==="work","create payload: "+JSON.stringify(creates));
+   await wait(()=>l.addedTasks[0]==="A.md#added-6");
    resumed.unmount();
  })()`);
  console.log('Progressive index, out-of-order opens, close, receipt validation and conflict retention passed.');

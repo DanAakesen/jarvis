@@ -481,4 +481,9 @@ test("Home Tasks lists due work, then pins in their order, then other open tasks
   assert.deepEqual(list(tasks).undated, ["someday", "pinned-someday"]);
   const completed = list(tasks.map(row => row.id === "pinned-someday" ? { ...row, done: true } : row), ["pinned-someday"]);
   assert.ok(![...completed.pinned, ...completed.undated, ...completed.done].includes("pinned-someday"));
+  // A task just added without a date is listed although older work fills the list; the vault returns it last.
+  const busy = [...due(previewRows), ...ahead, task("older"), task("new"), task("newest")];
+  const added = ["newest", "new"];
+  const view = homeTasks({ tasks: busy, today, pinRank: () => -1, addedRank: row => added.indexOf(row.id) });
+  assert.deepEqual([view.undated.map(row => row.id), view.upcoming.length, view.more], [["newest", "new"], 0, ahead.length + 1]);
 });
