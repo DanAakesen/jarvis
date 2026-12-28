@@ -9,7 +9,7 @@ import { type Job, type MailStore, type Operation } from './mail-store.js';
 import { dispatch, getDraft, saveDraft } from './mail-drafts.js';
 import { digest, MiB, openMailbox } from './mail-session.js';
 import { bodyState, buildMime, envelope, gmailMessage, inertHtml, readMessage } from './mail-mime.js';
-import { changes, matchesView } from './mail-read.js';
+import { changes, matchesView, summarize } from './mail-read.js';
 import { selectedDraft, sendSelected, verifySelection } from './mail-selection.js';
 import type { ReplySuggestionPorts } from './mail-reply-suggestion.js';
 import { buildApp } from '../app.js';
@@ -598,15 +598,16 @@ describe('the message open on iPhone', () => {
     expect(JSON.stringify(h.record.mock.calls.map(call => (call as unknown[])[0]))).not.toMatch(/Plans|Dinner/u);
   });
 
-  it('refuses the revision from before mark-read and another conversation or account, and marks a partial read',async () => {
+  it('refuses a thread revision, the one from before mark-read and another conversation or account, and marks a partial read',async () => {
     const h = await phone();
     const answers: Awaited<ReturnType<typeof h.read>>[] = [];
     h.onTurn(async input => { answers.push(await h.read(input.messageId)); });
     const unread = envelope({...mail(),labelIds:['INBOX','UNREAD']},h.box).revision;
-    for (const wrong of [{revision:unread},{threadId:'t2'},{accountId:'f'.repeat(64)}]) {
+    const thread = summarize(h.box,[mail()]).revision;
+    for (const wrong of [{revision:unread},{revision:thread},{threadId:'t2'},{accountId:'f'.repeat(64)}]) {
       expect((await h.ask({mailSelection:{...h.selection,...wrong}})).statusCode).toBe(200);
     }
-    expect(answers.map(answer => answer.outcome)).toEqual(['refused','refused','refused']);
+    expect(answers.map(answer => answer.outcome)).toEqual(['refused','refused','refused','refused']);
     expect(JSON.stringify(answers)).not.toContain('Dinner');
     const damaged = mail();
     damaged.payload.parts[0]!.body.size += 7;
