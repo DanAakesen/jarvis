@@ -20,7 +20,10 @@ const schemas = {
     groups: z.array(z.object({ name: z.string(), cost: z.number(), previousCost: z.literal(0) })).max(50),
     groupCount: z.int().nonnegative(), groupKeys: z.array(z.string()).max(50), series: z.array(z.string()).max(6),
     daily: z.array(z.object({ date, complete: z.boolean(), total: z.number(), costs: z.array(z.number()) })).max(90),
+    // Optional: snapshots saved before exact days were kept must still restore.
+    dailyMicros: z.array(z.int()).max(90).optional(),
   }).refine(bill => bill.groupKeys.length === bill.groups.length && bill.daily.length === bill.days &&
+    (!bill.dailyMicros || bill.dailyMicros.length === bill.days) &&
     bill.daily.at(-1)?.date === bill.to && bill.daily.every((d, i) =>
       d.date === addDays(bill.from, i) && d.costs.length === bill.series.length)),
   subscription: z.object({ ...range, partial: z.boolean(), delayed: z.boolean(), total: z.number() }),
