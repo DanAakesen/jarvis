@@ -1,0 +1,631 @@
+import XCTest
+@testable import JarvisCore
+
+/// A small Gmail that answers like the service: revisions per change, a revision only for a fully reversible write,
+/// drafts blocking whole-thread changes, and a saved copy that can lag.
+private actor FakeGmail: JarvisMailAdapter {
+    struct Message {
+        var id: String
+        var labels: Set<String>
+        var from = "maja@example.com"
+    }
+
+    struct Conversation {
+        var messages: [Message]
+        var version = 1
+    }
+
+    nonisolated let accountId: String
+    nonisolated var mirror: any JarvisMailMirror { Mirror(gmail: self) }
+
+    init(accountId: String = "acct") {
+        self.accountId = accountId
+    }
+
+    private var order: [String] = []
+    private var conversations: [String: Conversation] = [:]
+    private var savedCopy: [String: Conversation]?
+    private(set) var actions: [String] = []
+    private(set) var sent: [String] = []
+    private var drafts: [String: [String: Any]] = [:]
+    private var receipts: [String: String] = [:]
+    var isOffline = false
+    var loseNextSend = false
+    private var account = "acct"
+    private var dropNextSend = false
+    private var isHoldingSend = false
+    private var nextUncertain = false
+
+    func add(_ thread: String, _ messages: [Message]) {
+        order.append(thread)
+        conversations[thread] = Conversation(messages: messages)
+    }
+
+    func deliver(_ thread: String, _ message: Message) {
+        conversations[thread]?.messages.append(message)
+        conversations[thread]?.version += 1
+    }
+
+    func change(_ thread: String, add: Set<String> = [], remove: Set<String> = []) {
+        guard var value = conversations[thread] else { return }
+        for index in value.messages.indices {
+            value.messages[index].labels.formUnion(add)
+            value.messages[index].labels.subtract(remove)
+        }
+        value.version += 1
+        conversations[thread] = value
+    }
+
+    func freezeSavedCopy() { savedCopy = conversations }
+    func setOffline(_ value: Bool) { isOffline = value }
+    func loseSendAnswer() { loseNextSend = true }
+    /// The next send never arrives and its answer is lost, so the service has no record of it.
+    func dropSend() { dropNextSend = true }
+    func holdSend() { isHoldingSend = true }
+    func releaseSend() { isHoldingSend = false }
+    func failSends() { receipts = receipts.mapValues { _ in "failed" } }
+    func switchAccount() { account = "other" }
+    /// The next action reaches Gmail but its answer is uncertain.
+    func makeNextUncertain() { nextUncertain = true }
+    func labels(of thread: String) -> Set<String> {
+        Set(conversations[thread]?.messages.flatMap(\.labels) ?? [])
+    }
+
+    private func online() throws {
+        if isOffline { throw JarvisMailError(.network, message: "offline") }
+    }
+
+    private func revision(_ id: String, _ value: Conversation) -> String { "\(id)-\(value.version)" }
+
+    private func decode<T: Decodable>(_ type: T.Type, _ object: [String: Any]) throws -> T {
+        try JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: object))
+    }
+
+    private func summary(_ id: String, _ value: Conversation) -> [String: Any] {
+        let labels = Set(value.messages.flatMap(\.labels))
+        let last = value.messages.last!
+        return ["threadId": id, "messageId": last.id, "revision": revision(id, value), "subject": "Subject \(id)",
+                "snippet": "Hi", "from": ["email": last.from, "name": "Maja"], "at": "2026-12-28T09:24:00Z",
+                "labelIds": Array(labels), "unread": labels.contains("UNREAD"), "starred": labels.contains("STARRED"),
+                "important": false, "hasAttachments": false, "count": value.messages.count]
+    }
+
+    private func body(_ id: String, _ value: Conversation) throws -> [String: Any] {
+        ["thread": summary(id, value), "messages": value.messages.map { message -> [String: Any] in
+            ["threadId": id, "messageId": message.id, "revision": "\(message.id)-\(value.version)",
+             "subject": "Subject \(id)", "from": ["email": message.from, "name": "Maja"], "at": "2026-12-28T09:24:00Z",
+             "labelIds": Array(message.labels), "to": [["email": "dan@example.com"]], "cc": [], "replyTo": [],
+             "text": "Hello", "attachments": []]
+        }]
+    }
+
+    private func page(_ source: [String: Conversation], _ place: JarvisMailPlace, unreadOnly: Bool,
+                      complete: Bool) throws -> JarvisMailPage {
+        let items = order.compactMap { id -> [String: Any]? in
+            guard let value = source[id] else { return nil }
+            let labels = Set(value.messages.flatMap(\.labels))
+            let row = JarvisMailLabelChange().applied(to: labels)
+            let matches = switch place {
+            case .folder(.inbox): row.contains("INBOX") && !row.contains("TRASH")
+            case .folder(.archive): !row.contains("INBOX") && !row.contains("TRASH")
+            case .folder(.trash): row.contains("TRASH")
+            default: false
+            }
+            guard matches, !unreadOnly || row.contains("UNREAD") else { return nil }
+            return summary(id, value)
+        }
+        var object: [String: Any] = ["items": items, "nextCursor": NSNull(), "syncCursor": NSNull(),
+                                     "stale": false, "fetchedAt": "2026-12-28T10:00:00Z"]
+        if complete { object["complete"] = true }
+        return try decode(JarvisMailPage.self, object)
+    }
+
+    func status() async throws -> JarvisMailStatus {
+        try online()
+        let all = ["read", "modify", "labels", "drafts", "send", "attachments", "assist"]
+        return try decode(JarvisMailStatus.self, [
+            "accountId": account, "state": "ready", "undoSeconds": 10,
+            "capabilities": Dictionary(uniqueKeysWithValues: all.map { ($0, true) }),
+        ])
+    }
+
+    func labels() async throws -> [JarvisMailLabel] { [] }
+
+    func threads(_ query: JarvisMailThreadsQuery) async throws -> JarvisMailPage {
+        try online()
+        return try page(conversations, query.place, unreadOnly: query.search == "is:unread", complete: false)
+    }
+
+    func home(_ filter: JarvisMailHomeFilter, cursor: String?, limit: Int) async throws -> JarvisMailPage {
+        try online()
+        return try page(conversations, .folder(.inbox), unreadOnly: filter == .unread, complete: false)
+    }
+
+    func savedPage(_ place: JarvisMailPlace, unreadOnly: Bool) throws -> JarvisMailPage {
+        try online()
+        return try page(savedCopy ?? conversations, place, unreadOnly: unreadOnly, complete: true)
+    }
+
+    func detail(threadId: String, messageId: String?) async throws -> JarvisMailDetail {
+        try online()
+        guard let value = conversations[threadId] else { throw JarvisMailError(.notFound, message: "gone") }
+        return try decode(JarvisMailDetail.self, body(threadId, value))
+    }
+
+    func savedDetail(_ threadId: String) throws -> JarvisMailDetail {
+        try online()
+        guard let value = (savedCopy ?? conversations)[threadId] else {
+            throw JarvisMailError(.notFound, message: "gone")
+        }
+        return try decode(JarvisMailDetail.self, body(threadId, value))
+    }
+
+    func changes(cursor: String) async throws -> JarvisMailChanges { throw JarvisMailError(.notFound, message: "-") }
+
+    func act(_ items: [JarvisMailActionItem], _ action: JarvisMailAction, labelId: String?,
+             key: String) async throws -> [JarvisMailActionResult] {
+        try online()
+        actions.append("\(action.rawValue) " + items.map { $0.threadId + ($0.messageId.map { "/" + $0 } ?? "") }
+            .joined(separator: ","))
+        let change = JarvisMailLabelChange(action, labelId: labelId)
+        return items.map { item in
+            func result(_ status: JarvisMailActionStatus, error: String? = nil, revision: String? = nil) -> JarvisMailActionResult {
+                JarvisMailActionResult(threadId: item.threadId, messageId: item.messageId, status: status,
+                                       error: error, revision: revision)
+            }
+            guard var value = conversations[item.threadId] else { return result(.failed) }
+            let indices = value.messages.indices.filter { item.messageId == nil || value.messages[$0].id == item.messageId }
+            let current = item.messageId.map { "\($0)-\(value.version)" } ?? revision(item.threadId, value)
+            guard current == item.expectedRevision else { return result(.conflict) }
+            if item.messageId == nil && value.messages.contains(where: { $0.labels.contains("DRAFT") }) {
+                return result(.conflict, error: "draft_present")
+            }
+            if indices.allSatisfy({ change.applied(to: value.messages[$0].labels) == value.messages[$0].labels }) {
+                return result(.unchanged, revision: current)
+            }
+            let reversible = indices.allSatisfy {
+                change.add.isDisjoint(with: value.messages[$0].labels) && change.remove.isSubset(of: value.messages[$0].labels)
+            }
+            for index in indices { value.messages[index].labels = change.applied(to: value.messages[index].labels) }
+            value.version += 1
+            conversations[item.threadId] = value
+            if nextUncertain {
+                nextUncertain = false
+                return result(.uncertain)
+            }
+            let next = item.messageId.map { "\($0)-\(value.version)" } ?? revision(item.threadId, value)
+            return result(.applied, revision: reversible ? next : nil)
+        }
+    }
+
+    private func draft(_ id: String) throws -> JarvisMailDraft {
+        guard let object = drafts[id] else { throw JarvisMailError(.notFound, message: "gone") }
+        return try decode(JarvisMailDraft.self, object)
+    }
+
+    private func addresses(_ values: [JarvisMailAddress]) -> [[String: Any]] { values.map { ["email": $0.email] } }
+
+    func createDraft(_ input: JarvisMailDraftCreate, key: String) async throws -> JarvisMailDraft {
+        try online()
+        let id = "draft\(drafts.count + 1)"
+        let recipients = input.to.map(addresses) ?? (input.mode == .reply ? [["email": "maja@example.com"]] : [])
+        drafts[id] = ["draftId": id, "revision": "\(id)-1", "mode": input.mode.rawValue, "to": recipients,
+                      "cc": input.cc.map(addresses) ?? [], "bcc": [], "subject": input.subject ?? "Re: Subject t1",
+                      "text": input.text ?? "", "attachments": []]
+        return try draft(id)
+    }
+
+    func getDraft(_ draftId: String) async throws -> JarvisMailDraft { try draft(draftId) }
+
+    func patchDraft(_ draftId: String, revision: String, _ patch: JarvisMailDraftPatch,
+                    key: String) async throws -> JarvisMailDraft {
+        try online()
+        guard var object = drafts[draftId], object["revision"] as? String == revision else {
+            throw JarvisMailError(.conflict, message: "changed", status: 409)
+        }
+        if let to = patch.to { object["to"] = addresses(to) }
+        if let text = patch.text { object["text"] = text }
+        if let subject = patch.subject { object["subject"] = subject }
+        object["revision"] = revision + "+"
+        drafts[draftId] = object
+        return try draft(draftId)
+    }
+
+    func upload(_ file: JarvisMailUpload, key: String) async throws -> JarvisMailAttachment {
+        throw JarvisMailError(.invalid, message: "-")
+    }
+
+    func download(messageId: String, attachmentId: String) async throws -> Data { Data() }
+
+    private func receipt(_ sendId: String, _ status: String) throws -> JarvisMailReceipt {
+        let until = ISO8601DateFormatter().string(from: Date().addingTimeInterval(10))
+        return try decode(JarvisMailReceipt.self, ["sendId": sendId, "status": status, "cancelUntil": until])
+    }
+
+    func send(draftId: String, revision: String, key: String) async throws -> JarvisMailReceipt {
+        try online()
+        while isHoldingSend { try await Task.sleep(for: .milliseconds(5)) }
+        if dropNextSend {
+            dropNextSend = false
+            throw JarvisMailError(.network, message: "lost", outcomeUnknown: true)
+        }
+        guard drafts[draftId]?["revision"] as? String == revision else {
+            throw JarvisMailError(.conflict, message: "changed", status: 409)
+        }
+        if receipts[key] == nil {
+            sent.append(revision)
+            receipts[key] = "queued"
+        }
+        if loseNextSend {
+            loseNextSend = false
+            throw JarvisMailError(.network, message: "lost", outcomeUnknown: true)
+        }
+        return try receipt(key, receipts[key]!)
+    }
+
+    func receipt(sendId: String) async throws -> JarvisMailReceipt {
+        try online()
+        guard let status = receipts[sendId] else { throw JarvisMailError(.notFound, message: "-", status: 404) }
+        return try receipt(sendId, status)
+    }
+
+    func cancel(sendId: String, key: String) async throws -> JarvisMailReceipt {
+        receipts[sendId] = "cancelled"
+        return try receipt(sendId, "cancelled")
+    }
+
+    func receiptByKey(_ key: String) async throws -> JarvisMailReceipt { try await receipt(sendId: key) }
+    func queuedSends() async throws -> [JarvisMailReceipt] { [] }
+    func sendLookup(draftId: String, revision: String) async throws -> JarvisMailReceipt? { nil }
+
+    func replySuggestion(threadId: String, messageId: String, revision: String, key: String) async throws -> String {
+        guard try await currentRevision(threadId: threadId, messageId: messageId) == revision else {
+            throw JarvisMailError(.conflict, message: "changed", status: 409)
+        }
+        return "Yes, Friday works."
+    }
+
+    private struct Mirror: JarvisMailMirror {
+        let gmail: FakeGmail
+        func state() async throws -> JarvisMailSyncState { throw JarvisMailError(.notFound, message: "-") }
+        func refresh() async throws -> JarvisMailSyncState { throw JarvisMailError(.throttled, message: "-") }
+        func refreshThread(_ threadId: String) async throws -> JarvisMailBodiesRefresh {
+            throw JarvisMailError(.notFound, message: "-")
+        }
+        func labels() async throws -> [JarvisMailLabel] { [] }
+        func threads(_ query: JarvisMailThreadsQuery) async throws -> JarvisMailPage {
+            try await gmail.savedPage(query.place, unreadOnly: query.search == "is:unread")
+        }
+        func home(_ filter: JarvisMailHomeFilter, cursor: String?, limit: Int) async throws -> JarvisMailPage {
+            try await gmail.savedPage(.folder(.inbox), unreadOnly: filter == .unread)
+        }
+        func detail(threadId: String) async throws -> JarvisMailDetail { try await gmail.savedDetail(threadId) }
+        func changes(cursor: String, limit: Int) async throws -> JarvisMailChanges {
+            throw JarvisMailError(.notFound, message: "-")
+        }
+        func download(messageId: String, attachmentId: String) async throws -> Data { Data() }
+    }
+}
+
+private final class MemorySends: JarvisMailPendingSendStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [JarvisMailPendingSend] = []
+    func load() -> [JarvisMailPendingSend] { lock.withLock { values } }
+    func save(_ sends: [JarvisMailPendingSend]) { lock.withLock { values = sends } }
+}
+
+private final class MemoryFollowed: JarvisMailFollowedSendKeeping, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: String] = [:]
+    func load() -> [String: String] { lock.withLock { values } }
+    func save(_ sends: [String: String]) { lock.withLock { values = sends } }
+}
+
+private typealias Message = FakeGmail.Message
+
+@MainActor
+final class JarvisMailStoreTests: XCTestCase {
+    private func connected(_ gmail: FakeGmail, pending: MemorySends = MemorySends(),
+                           followed: MemoryFollowed = MemoryFollowed()) async -> JarvisMailStore {
+        let backend = JarvisMailBackend(status: { try await gmail.status() },
+                                        adapter: { $0 == gmail.accountId ? gmail : FakeGmail(accountId: $0) },
+                                        pendingSends: pending, followedSends: followed)
+        let store = JarvisMailStore(backend: backend, sleep: { _ in throw CancellationError() })
+        await store.connect()
+        return store
+    }
+
+    private func reviewedDraft(_ store: JarvisMailStore) async throws {
+        store.composeNew(JarvisMailLink(to: ["a@example.com"], body: "Hi"))
+        let composer = try XCTUnwrap(store.composer)
+        let reviewed = await composer.review()
+        XCTAssertTrue(reviewed)
+    }
+
+    private func row(_ store: JarvisMailStore, _ id: String) throws -> JarvisMailRow {
+        try XCTUnwrap(store.rows.first { $0.threadId == id })
+    }
+
+    func testOnlyDansOpenMarksReadOnceAndAManualUnreadSticks() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX", "UNREAD"])])
+        let store = await connected(gmail)
+        await store.reload()
+        await store.refresh()
+        var actions = await gmail.actions
+        XCTAssertEqual(actions, [], "loading, reload and refresh never mark read")
+
+        await store.open(try row(store, "t1")).value
+        XCTAssertFalse(try row(store, "t1").isUnread)
+        await store.perform(.unread, on: ["t1"])?.value
+        await store.retryOpen()?.value
+        actions = await gmail.actions
+        XCTAssertEqual(actions, ["read t1", "unread t1"])
+        XCTAssertTrue(try row(store, "t1").isUnread)
+    }
+
+    func testAnOfflineOrFailedOpenLeavesItUnreadWithoutReplaying() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX", "UNREAD"])])
+        let store = await connected(gmail)
+        await gmail.setOffline(true)
+        await store.open(try row(store, "t1")).value
+        XCTAssertTrue(try row(store, "t1").isUnread)
+        XCTAssertTrue(store.isOffline)
+        store.closeConversation()
+        await gmail.setOffline(false)
+        await store.setOnline(true)
+        let actions = await gmail.actions
+        XCTAssertEqual(actions, [])
+        XCTAssertTrue(try row(store, "t1").isUnread)
+    }
+
+    func testArchiveRightAfterReadReadsAFreshRevisionAndOffersNoUnsafeUndo() async throws {
+        let gmail = FakeGmail()
+        // Read is not reversible here (one message already read), so its answer carries no revision.
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"]), Message(id: "m2", labels: ["INBOX", "UNREAD"]),
+                               Message(id: "m3", labels: ["SENT"])])
+        let store = await connected(gmail)
+        _ = store.perform(.read, on: ["t1"])
+        await store.perform(.archive, on: ["t1"])?.value
+        let labels = await gmail.labels(of: "t1")
+        XCTAssertFalse(labels.contains("INBOX"))
+        XCTAssertFalse(labels.contains("UNREAD"))
+        XCTAssertEqual(store.notice?.text, "Archived")
+        XCTAssertNil(store.notice?.action, "a partly reversible archive offers no Undo")
+        XCTAssertTrue(store.rows.isEmpty)
+    }
+
+    func testMailThatArrivedSinceTheLastChangeIsNeverActedOn() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"]), Message(id: "m2", labels: ["INBOX", "UNREAD"])])
+        let store = await connected(gmail)
+        await store.perform(.read, on: ["t1"])?.value
+        await gmail.deliver("t1", Message(id: "m3", labels: ["INBOX", "UNREAD"]))
+        await store.perform(.archive, on: ["t1"])?.value
+        let labels = await gmail.labels(of: "t1")
+        XCTAssertTrue(labels.contains("INBOX"))
+        XCTAssertEqual(store.notice?.text, "New mail arrived in this conversation, so nothing was changed.")
+        XCTAssertEqual(try row(store, "t1").count, 3)
+    }
+
+    func testUndoUsesTheReturnedRevisionAndNeverOverwritesALaterChange() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"])])
+        await gmail.add("t2", [Message(id: "m2", labels: ["INBOX"])])
+        let store = await connected(gmail)
+
+        await store.perform(.archive, on: ["t1"])?.value
+        guard case .undo(let first)? = store.notice?.action else { return XCTFail("no Undo") }
+        await store.undo(first)?.value
+        var labels = await gmail.labels(of: "t1")
+        XCTAssertTrue(labels.contains("INBOX"))
+
+        await store.perform(.trash, on: ["t2"])?.value
+        guard case .undo(let second)? = store.notice?.action else { return XCTFail("no Undo") }
+        await gmail.change("t2", add: ["STARRED"])
+        await store.undo(second)?.value
+        labels = await gmail.labels(of: "t2")
+        XCTAssertTrue(labels.contains("TRASH"), "a later change is left alone")
+        XCTAssertEqual(store.notice?.text, "Could not undo. It changed since, so it was left as it is.")
+    }
+
+    func testABatchWithAnUnsafeMemberOffersNoUndoForPartOfIt() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"])])
+        await gmail.add("t2", [Message(id: "m2", labels: ["INBOX"]), Message(id: "m3", labels: ["SENT"])])
+        let store = await connected(gmail)
+        await store.perform(.archive, on: ["t1", "t2"])?.value
+        XCTAssertEqual(store.notice?.text, "2 conversations. Archived")
+        XCTAssertNil(store.notice?.action)
+    }
+
+    func testAnUncertainChangeIsCalledUnconfirmedReadAgainAndNeverRepeated() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"])])
+        await gmail.add("t2", [Message(id: "m2", labels: ["INBOX"])])
+        let store = await connected(gmail)
+        await gmail.makeNextUncertain()
+        await store.perform(.archive, on: ["t1"])?.value
+        XCTAssertEqual(store.notice?.text, "Jarvis could not confirm that change. Check the conversation.")
+        XCTAssertNil(store.notice?.action)
+        XCTAssertEqual(store.rows.map(\.threadId), ["t2"], "Gmail shows it did happen")
+
+        await gmail.makeNextUncertain()
+        await store.perform(.trash, on: ["t2"])?.value
+        let actions = await gmail.actions
+        XCTAssertEqual(actions, ["archive t1", "trash t2"])
+    }
+
+    func testADraftInAConversationIsStillArchivedMessageByMessage() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"]), Message(id: "d1", labels: ["DRAFT"])])
+        let store = await connected(gmail)
+        await store.perform(.archive, on: ["t1"])?.value
+        let actions = await gmail.actions
+        XCTAssertEqual(actions, ["archive t1", "archive t1/m1"])
+        XCTAssertEqual(store.notice?.text, "Archived")
+    }
+
+    func testTheUnreadViewKeepsAnOpenedRowUntilTheFilterChanges() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX", "UNREAD"])])
+        let store = await connected(gmail)
+        await store.setFilter(.unread)
+        await store.open(try row(store, "t1")).value
+        store.closeConversation()
+        await store.reload()
+        XCTAssertEqual(store.visibleRows.map(\.threadId), ["t1"])
+        await store.setFilter(.all)
+        await store.setFilter(.unread)
+        XCTAssertEqual(store.visibleRows, [])
+    }
+
+    func testABehindSavedCopyDoesNotBringBackAnArchivedRow() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"])])
+        let store = await connected(gmail)
+        await gmail.freezeSavedCopy()
+        await store.perform(.archive, on: ["t1"])?.value
+        await store.reload()
+        XCTAssertEqual(store.rows, [])
+    }
+
+    func testSummarizeCarriesTheRevisionAfterReadingAndIsDroppedWhenDanMovesOn() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX", "UNREAD"])])
+        await gmail.add("t2", [Message(id: "m2", labels: ["INBOX"])])
+        let store = await connected(gmail)
+        await store.open(try row(store, "t1")).value
+        let shown = try XCTUnwrap(store.conversation?.latest)
+        let request = await store.chatRequest(summarizing: shown)
+        XCTAssertEqual(request?.words, "Summarize this message.")
+        XCTAssertEqual(request?.selection, JarvisMailSelection(accountId: "acct", threadId: "t1", messageId: "m1",
+                                                              revision: "m1-2"))
+        await store.open(try row(store, "t2")).value
+        let stale = await store.chatRequest(summarizing: shown)
+        XCTAssertNil(stale)
+    }
+
+    func testAReplyKeepsTypedTextAndSendsOnlyTheReviewedRevisionWithAWorkingCancel() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX", "UNREAD"])])
+        let store = await connected(gmail)
+        await store.open(try row(store, "t1")).value
+        store.reply(.reply, to: try XCTUnwrap(store.conversation?.latest))
+        let composer = try XCTUnwrap(store.composer)
+        XCTAssertNil(composer.draftId, "nothing is created until Dan writes")
+        // Reading changed the message revision; the suggestion reads it again.
+        await composer.suggest()
+        XCTAssertEqual(composer.body, "Yes, Friday works.")
+        composer.body = "My own words"
+        await composer.suggest()
+        XCTAssertEqual(composer.body, "My own words")
+        XCTAssertEqual(composer.suggestion, "Yes, Friday works.")
+        let reviewed = await composer.review()
+        XCTAssertTrue(reviewed)
+        XCTAssertEqual(JarvisMailFormat.addresses(composer.to)?.map(\.email), ["maja@example.com"])
+
+        await store.send()
+        XCTAssertNil(store.composer)
+        guard case .cancelSend(let sendId)? = store.sendNotice?.action else { return XCTFail("no cancel") }
+        await store.cancelSend(sendId)
+        XCTAssertEqual(store.sendNotice?.text, "Send cancelled")
+        XCTAssertEqual(store.composer?.body, "My own words")
+        let sent = await gmail.sent
+        XCTAssertEqual(sent.count, 1)
+    }
+
+    func testAChangeAfterReviewSendsNothingAndALostAnswerNeverSendsTwice() async throws {
+        let gmail = FakeGmail()
+        let store = await connected(gmail)
+        store.composeNew(JarvisMailLink(to: ["a@example.com"], body: "Hi"))
+        let composer = try XCTUnwrap(store.composer)
+        var reviewed = await composer.review()
+        XCTAssertTrue(reviewed)
+        composer.body = "Changed"
+        await store.send()
+        var sent = await gmail.sent
+        XCTAssertEqual(sent, [])
+        XCTAssertNotNil(composer.error)
+
+        reviewed = await composer.review()
+        XCTAssertTrue(reviewed)
+        await gmail.loseSendAnswer()
+        await store.send()
+        await store.recoverSends()
+        sent = await gmail.sent
+        XCTAssertEqual(sent.count, 1)
+    }
+
+    func testASendThatFailsWhileTheAppIsClosedIsReportedOnceAndNeverResent() async throws {
+        let gmail = FakeGmail()
+        let pending = MemorySends(), followed = MemoryFollowed()
+        let before = await connected(gmail, pending: pending, followed: followed)
+        try await reviewedDraft(before)
+        await before.send()
+        await gmail.failSends()
+
+        let after = await connected(gmail, pending: pending, followed: followed)
+        XCTAssertEqual(after.sendNotice?.text, "Not sent. Your draft is saved.")
+        XCTAssertNil(after.sendNotice?.action)
+        XCTAssertEqual(followed.load(), [:])
+        let sent = await gmail.sent
+        XCTAssertEqual(sent.count, 1)
+    }
+
+    func testAnUnrecordedSendIsNotCalledUnsentAndALateRetryNeverReachesAnotherAccount() async throws {
+        let gmail = FakeGmail()
+        let store = await connected(gmail)
+        try await reviewedDraft(store)
+        await gmail.dropSend()
+        await store.send()
+        let notice = try XCTUnwrap(store.sendNotice)
+        XCTAssertEqual(notice.text, "No send confirmation yet. Your draft is saved.")
+        var sent = await gmail.sent
+        XCTAssertEqual(sent, [])
+
+        await gmail.holdSend()
+        let retry = Task { await store.performNoticeAction(notice) }
+        try await Task.sleep(for: .milliseconds(30))
+        await gmail.switchAccount()
+        await store.connect()
+        await gmail.releaseSend()
+        await retry.value
+        sent = await gmail.sent
+        XCTAssertEqual(sent.count, 1, "the retry went out once, with its key")
+        XCTAssertNil(store.sendNotice, "its result is not shown on the other account")
+        XCTAssertEqual(store.accountId, "other")
+    }
+
+    func testSwipesNeverDeleteForGoodAndAFlickOnlyDoesTheShortMove() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX", "UNREAD"])])
+        let store = await connected(gmail)
+        var row = try row(store, "t1")
+        XCTAssertEqual(JarvisMailSwipe.released(offset: 72, velocity: 0, row: row), .read)
+        XCTAssertEqual(JarvisMailSwipe.released(offset: -72, velocity: 0, row: row), .archive)
+        XCTAssertEqual(JarvisMailSwipe.released(offset: -207, velocity: -2000, row: row), .archive)
+        XCTAssertEqual(JarvisMailSwipe.released(offset: -208, velocity: 0, row: row), .trash)
+        XCTAssertEqual(JarvisMailSwipe.released(offset: -40, velocity: -900, row: row), .archive)
+        XCTAssertNil(JarvisMailSwipe.released(offset: -40, velocity: 900, row: row), "flicking back cancels")
+        XCTAssertNil(JarvisMailSwipe.released(offset: -300, velocity: 0, row: row, isOffline: true))
+        row.labelIds = ["TRASH"]
+        XCTAssertEqual(JarvisMailSwipe.released(offset: -300, velocity: 0, row: row), .restore)
+        row.labelIds = ["SPAM"]
+        XCTAssertEqual(JarvisMailSwipe.released(offset: -80, velocity: 0, row: row), .unspam)
+        row.labelIds = []
+        XCTAssertEqual(JarvisMailSwipe.released(offset: -80, velocity: 0, row: row), .inbox)
+    }
+
+    func testAMailLinkNeverAddsHiddenRecipients() throws {
+        let link = try XCTUnwrap(JarvisMailLink(try XCTUnwrap(
+            URL(string: "mailto:a@example.com?subject=Hi%20there&bcc=x@example.com&cc=b@example.com&body=One%0D%0ATwo")
+        )))
+        XCTAssertEqual(link, JarvisMailLink(to: ["a@example.com"], cc: ["b@example.com"], subject: "Hi there",
+                                            body: "One\nTwo"))
+        XCTAssertNil(JarvisMailFormat.addresses("not an address"))
+        XCTAssertEqual(JarvisMailFormat.addresses("\"Holm, Maja\" <m@example.com>; b@example.com")?.map(\.email),
+                       ["m@example.com", "b@example.com"])
+    }
+}

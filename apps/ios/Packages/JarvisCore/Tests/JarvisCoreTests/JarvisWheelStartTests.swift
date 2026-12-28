@@ -14,10 +14,16 @@ final class JarvisWheelStartTests: XCTestCase {
         XCTAssertNil(JarvisWheelStart.middle(of: [1, 2]) { _ in false })
     }
 
-    func testTheMoreWheelOpensOnHealthWithFourTitlesEitherSide() {
+    func testTheMoreWheelStillOpensOnHealthWithMailAfterIt() {
         let order: [JarvisDestination] = [
-            .status, .proactive, .calendar, .notes, .health, .softwareFactory, .usage, .banking, .settings,
+            .status, .proactive, .calendar, .notes, .health, .mail, .softwareFactory, .usage, .banking, .settings,
         ]
         XCTAssertEqual(JarvisWheelStart.middle(of: order) { $0.isNavigable }, .health)
+    }
+
+    func testMailTakesTheOldestPinOnceAndStaysUnpinnedAfterDanRemovesIt() {
+        XCTAssertEqual(JarvisMailPin.firstPins([.calendar, .notes], maximum: 2, isDone: false), [.notes, .mail])
+        XCTAssertEqual(JarvisMailPin.firstPins([.calendar], maximum: 2, isDone: false), [.calendar, .mail])
+        XCTAssertNil(JarvisMailPin.firstPins([.calendar, .notes], maximum: 2, isDone: true))
     }
 }

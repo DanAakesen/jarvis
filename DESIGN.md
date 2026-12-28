@@ -62,6 +62,18 @@ Keep one Voice screen without provider or speech settings. Show the real connect
 
 A picture in a note (#2530, `ScreenPhoneNoteEmbed`): a line that holds only a picture embed (`![[Photo.jpg]]`, also after a list marker, or `![](Photo.png)`) is drawn as the picture, as wide as the note in its own proportions, with a hairline edge and a 12 pt corner, in the note page and in the note editor sheet. The line itself stays in the Markdown unchanged. A tap opens it full size in Quick Look; a hold offers Share and Remove from note, which takes the line out and leaves the file in the vault. While it loads its place breathes; when it cannot be loaded, a plain box shows the file name, never the embed text. An attached photo goes on a line of its own at the caret, so it shows at once. A PDF stays a line of text.
 
+## Mail (iPhone)
+
+Mail follows the approved inbox design in the current appearance. The header holds the folder title, the unread count beside it and the time the list was read; nothing is pressed there. A row shows the unread dot, sender, time, subject, attachment and star marks, preview and, in the Inbox, the Gmail label.
+
+The floating bar morphs with the page: **Folders**, All / Unread / Needs reply and Search on the list; bulk actions while selecting; Back, Archive (or Move to Inbox), Trash, Read/Unread and More on a conversation. The round button beside it composes, and replies on a conversation.
+
+Swiping right toggles Read/Unread from 72 pt. Swiping left archives from 72 pt and moves to Trash from 208 pt; a quick flick only ever archives. In Archive, Spam and Trash the short swipe moves back to the Inbox, and Trash has no further left move. A moved row flies out, the list closes the gap and a five-second Undo appears only when the whole change can be reversed. Hold a row for the same actions, Reply, Forward, Star, Label, Report spam and Select. Every swipe has a VoiceOver action. Reduce Motion acts without the flight.
+
+A conversation opens over the list and follows a swipe from the left edge back. Earlier messages are folded, the newest is open; remote images are never loaded. Dan's own opening of an unread conversation marks it read once; a manual Mark unread stays.
+
+Compose, reply and forward open a full sheet that saves to Gmail drafts. **Review and send** shows exactly what will be sent; Send shows a countdown with Undo. An unconfirmed send is named as unconfirmed, with Retry (same request, never a duplicate) or Check. Offline, saved mail stays readable and changes are refused with a short explanation.
+
 ## Gate, first run and notifications (iPhone)
 
 - **Gate screens** use the flat page with the still logo, never the orb. Opening: logo, "Jarvis", a thin 120 by 3 bar and the caption "Checking your sign-in". Sign-in: logo, name, one sentence, a note above the button for failed, offline or "This account is not allowed", and one 48 pt button low on the page (the Microsoft sign-in, or Try again, or Use another account). Lock: a dimmed logo, the Face ID tile, "Jarvis is locked", and a Try again or Use passcode button only where today's behaviour has one; the small print says when it locks again. The gate window follows the chosen appearance. Nothing pressable is at the top.

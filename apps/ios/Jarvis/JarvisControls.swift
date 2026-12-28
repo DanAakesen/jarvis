@@ -685,6 +685,8 @@ struct JarvisIconButton: View {
     var isAccent = false
     /// A button that floats on its own above the page (the floating plus): the float shadow under its surface.
     var isFloating = false
+    /// A drawn 46 pt floating action (Mail's compose and reply).
+    var isLarge = false
     let action: () -> Void
 
     var body: some View {
@@ -719,7 +721,7 @@ struct JarvisIconButton: View {
         JarvisControlGlyph(
             systemImage: systemImage, text: text, badge: badge, isBusy: isBusy,
             isDisabled: isDisabled, isSelected: isSelected, tint: tint, showsBackground: showsBackground,
-            isPrimary: isPrimary, isAccent: isAccent, isFloating: isFloating
+            isPrimary: isPrimary, isAccent: isAccent, isFloating: isFloating, isLarge: isLarge
         )
     }
 }
@@ -1526,6 +1528,7 @@ private struct JarvisControlGlyph: View {
     var isPrimary = false
     var isAccent = false
     var isFloating = false
+    var isLarge = false
 
     private var color: Color {
         let palette = design.palette
@@ -1557,8 +1560,8 @@ private struct JarvisControlGlyph: View {
             }
         }
         .padding(.horizontal, growsWithText ? theme.spacing.small : 0)
-        .frame(width: growsWithText ? nil : JarvisControlMetrics.iconButtonVisible, height: JarvisControlMetrics.iconButtonVisible)
-        .frame(minWidth: JarvisControlMetrics.iconButtonVisible)
+        .frame(width: growsWithText ? nil : visibleDiameter, height: visibleDiameter)
+        .frame(minWidth: visibleDiameter)
         .background {
             // A button floating on its own above the page is round; one in the page keeps the control corner.
             if isPrimary, isFloating {
@@ -1588,10 +1591,16 @@ private struct JarvisControlGlyph: View {
                     .accessibilityHidden(true)
             }
         }
-        .frame(width: growsWithText ? nil : JarvisControlMetrics.iconButtonDiameter, height: JarvisControlMetrics.iconButtonDiameter)
-        .frame(minWidth: JarvisControlMetrics.iconButtonDiameter)
+        .frame(width: growsWithText ? nil : hitDiameter, height: hitDiameter)
+        .frame(minWidth: hitDiameter)
         .contentShape(Rectangle())
     }
+
+    private var visibleDiameter: CGFloat {
+        isLarge ? JarvisShellMetrics.floatingBarHeight : JarvisControlMetrics.iconButtonVisible
+    }
+
+    private var hitDiameter: CGFloat { max(visibleDiameter, JarvisControlMetrics.iconButtonDiameter) }
 
     private var floatShadow: Color { .black.opacity(colorScheme == .dark ? 0.55 : 0.18) }
 }

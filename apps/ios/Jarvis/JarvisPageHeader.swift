@@ -43,6 +43,8 @@ struct JarvisPageHeader<Actions: View>: View {
     let info: AnyView?
     let topAction: AnyView?
     let actions: Actions
+    /// Passive text right after the title, such as Mail's unread count.
+    var beside: String?
 
     init(
         title: String,
@@ -100,13 +102,29 @@ struct JarvisPageHeader<Actions: View>: View {
     }
 
     private var titleView: some View {
-        Text(title)
-            .jarvisType(.title)
-            .foregroundStyle(design.palette.ink)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
-            .accessibilityAddTraits(.isHeader)
-            .accessibilityIdentifier("page.title")
+        HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
+            Text(title)
+                .jarvisType(.title)
+                .foregroundStyle(design.palette.ink)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("page.title")
+            if let beside {
+                Text(beside)
+                    .jarvisType(.caption)
+                    .foregroundStyle(design.palette.inkFaint)
+                    .lineLimit(1)
+                    .accessibilityIdentifier("page.beside")
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
+    }
+
+    /// The same header with passive text right after its title.
+    func beside(_ text: String?) -> Self {
+        var header = self
+        header.beside = text
+        return header
     }
 }
 

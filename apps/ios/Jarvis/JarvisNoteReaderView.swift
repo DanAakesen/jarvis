@@ -10,6 +10,8 @@ struct JarvisNoteBodyView: View {
     let markdown: String
     let titleForTarget: (String) -> String?
     let onOpenTarget: (String) -> Void
+    /// The app's handler, which opens `mailto:` in Jarvis's own compose.
+    @Environment(\.openURL) private var openURL
 
     private func inline(_ text: String) -> AttributedString {
         // Mark highlight boundaries before interpreting Markdown so emphasis and links can span them.
@@ -83,6 +85,10 @@ struct JarvisNoteBodyView: View {
         .environment(\.openURL, OpenURLAction { url in
             if let target = JarvisNoteLinks.target(of: url) {
                 onOpenTarget(target)
+                return .handled
+            }
+            if url.scheme?.lowercased() == "mailto" {
+                openURL(url)
                 return .handled
             }
             return .systemAction
