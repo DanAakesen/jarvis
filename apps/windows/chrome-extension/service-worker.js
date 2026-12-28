@@ -136,11 +136,25 @@ async function handleRequest(request) {
           !url.hostname || url.username || url.password) {
         throw new Error("not_allowed");
       }
-      const tab = await chrome.tabs.create({ url: url.href, active: true });
-      if (!Number.isSafeInteger(tab.windowId)) throw new Error("failed");
-      await chrome.windows.update(tab.windowId, { focused: true, drawAttention: true });
-      post({ id: request.id, type: "result", result: { opened: true, focused: true,
-        ...(identify && Number.isSafeInteger(tab.id) ? { tabId: `tab_${tab.id}` } : {}) } });
+      let tab;
+      try {
+        tab = await chrome.tabs.create({ url: url.href, active: true });
+      } catch {
+        post({ id: request.id, type: "error", error: "not_created" });
+        return;
+      }
+      // Creation is irreversible. A failed focus must never become a retryable protocol refusal.
+      let focused = false;
+      if (Number.isSafeInteger(tab.windowId)) {
+        try {
+          const window = await chrome.windows.update(tab.windowId, { focused: true, drawAttention: true });
+          focused = window?.id === tab.windowId && window.focused === true;
+        } catch {
+          // The host can still check the foreground independently.
+        }
+      }
+      post({ id: request.id, type: "result", result: { opened: true, focused,
+        ...(identify && Number.isSafeInteger(tab.id) && tab.id >= 0 ? { tabId: `tab_${tab.id}` } : {}) } });
       return;
     }
 

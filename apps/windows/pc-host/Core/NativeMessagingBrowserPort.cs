@@ -62,12 +62,18 @@ public sealed class NativeMessagingBrowserPort : IExtensionBrowserPort, IAsyncDi
                 response = await RequestAsync(new { type = "open_url", url = normalized }, cancellationToken)
                     .ConfigureAwait(false);
             }
+            // Only the explicit pre-create protocol refusal above can be retried. A tab that
+            // stayed behind another window still has an identity. Windows checks focus separately.
+            if (response.RootElement.GetProperty("type").GetString() == "error" &&
+                response.RootElement.TryGetProperty("error", out var error) && error.GetString() == "not_created")
+                throw new BrowserActionRefusedException("not_created");
             ThrowIfError(response.RootElement);
             if (response.RootElement.GetProperty("type").GetString() != "result" ||
                 !response.RootElement.TryGetProperty("result", out var result) ||
                 result.ValueKind != JsonValueKind.Object ||
                 !result.TryGetProperty("opened", out var opened) || opened.ValueKind != JsonValueKind.True ||
-                !result.TryGetProperty("focused", out var focused) || focused.ValueKind != JsonValueKind.True)
+                !result.TryGetProperty("focused", out var focused) ||
+                focused.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             {
                 throw new BrowserActionRefusedException("failed");
             }

@@ -42,11 +42,15 @@ test("a PC command runs in the helper and gets exactly one receipt", { skip: pro
     [["media", undefined, undefined, undefined], ["active_window", true, true, undefined], ["uia_snapshot", undefined, undefined, true]]);
   fake.say({ id, type: "result", result: { controlled: true, action: "mute" }, error: null });
   fake.say({ id, type: "result", result: { controlled: true, action: "mute" }, error: null });
+  const open = "77777777-7777-4777-8777-777777777777";
+  host.command({ id: open, command: "open_url", arguments: { url: "https://example.com/" }, expiresAt: Date.now() + 15000 });
+  fake.say({ id: open, type: "error", error: "not_created" });
   await tick();
   const receipts = posts.filter(([path]) => path.endsWith("/receipt"));
   assert.deepEqual(receipts.map(([path, body]) => [path.split("/")[4], body.type, body.error ?? body.result]), [
     ["33333333-3333-4333-8333-333333333333", "error", "not_allowed"],
     [id, "result", { controlled: true, action: "mute" }],
+    [open, "error", "not_created"],
   ]);
   host.stop();
 });
