@@ -39,6 +39,11 @@ public enum JarvisIconName: String, Sendable, CaseIterable {
     case flag
     case folder
     case hourglass
+    case paperclip
+    case star
+    case starFill = "star.fill"
+    case envelope
+    case sparkles
     case magnifyingGlass = "magnifyingglass"
     case minus
     case micFill = "mic.fill"

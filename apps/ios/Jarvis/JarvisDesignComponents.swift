@@ -727,9 +727,13 @@ struct JarvisToast: View {
     var action: (() -> Void)?
     var dismissLabel: String?
     var onDismiss: (() -> Void)?
+    /// Seconds left to act, drawn as a line that runs out under the toast.
+    var countdown: TimeInterval?
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var remaining: CGFloat = 1
 
     var body: some View {
         let palette = design.palette
@@ -766,6 +770,20 @@ struct JarvisToast: View {
         .padding(.leading, 14)
         .padding(.trailing, 6)
         .frame(minHeight: 44)
+        .overlay(alignment: .bottomLeading) {
+            if let countdown {
+                Rectangle().fill(palette.accent)
+                    .frame(height: 2)
+                    .scaleEffect(x: reduceMotion ? 1 : remaining, anchor: .leading)
+                    .task {
+                        remaining = 1
+                        JarvisMotion.animate(.linear(duration: countdown), profileScale: 1,
+                                             reduceMotion: reduceMotion) { remaining = 0 }
+                    }
+                    .accessibilityHidden(true)
+            }
+        }
+        .clipShape(shape)
         .background {
             JarvisFloatingFill(shape: shape)
                 .overlay { shape.strokeBorder(palette.lineStrong, lineWidth: 1) }
@@ -786,10 +804,27 @@ struct JarvisEmptyState: View {
     var action: (() -> Void)?
     var isActionDisabled = false
     var isPadded = true
+    /// A drawn page (Mail) centres a small symbol over the sentence.
+    var symbol: String?
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
         let palette = design.palette
+        if let symbol {
+            VStack(spacing: 10) {
+                Image(systemName: symbol).font(JarvisFont.glyph(size: 28)).accessibilityHidden(true)
+                Text(title).font(JarvisFont.font(size: 14)).multilineTextAlignment(.center)
+            }
+            .foregroundStyle(palette.inkFaint)
+            .padding(.horizontal, 40)
+            .frame(maxWidth: .infinity)
+            .accessibilityElement(children: .combine)
+        } else {
+            sentence(palette)
+        }
+    }
+
+    private func sentence(_ palette: JarvisDesignPalette) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(JarvisFont.font(size: 14.5, weight: .semibold)).foregroundStyle(palette.ink)
             if let message {

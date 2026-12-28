@@ -1001,6 +1001,8 @@ struct JarvisFloatingBarButton: View {
     var isExpanded = false
     var isDisabled = false
     var identifier = ""
+    /// A small caret after the icon for a button that opens a list.
+    var showsDisclosure = false
     let action: () -> Void
     @Environment(\.jarvisDesign) private var design
 
@@ -1010,6 +1012,10 @@ struct JarvisFloatingBarButton: View {
             HStack(spacing: 5) {
                 if let systemImage {
                     Image(systemName: systemImage).font(.system(size: 15, weight: .regular)).foregroundStyle(palette.inkMuted)
+                }
+                if showsDisclosure {
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(palette.inkFaint)
                 }
                 if showsTitle || systemImage == nil {
                     Text(title).font(JarvisFont.font(size: 12.5, weight: .semibold)).foregroundStyle(palette.ink)

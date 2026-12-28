@@ -1,7 +1,7 @@
 import Foundation
 
 public enum JarvisDraftKind: String, Codable, Sendable {
-    case note, event
+    case note, event, mail
 }
 
 /// One unsaved edit that is kept on the phone until the server has confirmed it.
@@ -59,7 +59,7 @@ public enum JarvisDraftStoreError: Error, Equatable, Sendable {
     case noAccount
 }
 
-/// The drafts of unsaved note and event edits, one file per draft in the app's own Application Support folder, in a
+/// The drafts of unsaved note, event and mail edits, one file per draft in the app's own Application Support folder, in a
 /// subfolder of the account that is bound. A file is written atomically and protected until the first unlock; the
 /// folder is excluded from the device backup. Without a bound account nothing is read, listed or written, and signing
 /// out only unbinds: the drafts stay on disk for the next sign-in of the same account.
