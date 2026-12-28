@@ -7,19 +7,14 @@ import JarvisCore
 @MainActor
 final class JarvisHealthDerived {
     let today: String
-    let format: JarvisHealthFormat
     let stepValues: [String: Double]
     let nights: [String: JarvisHealthSleepNight]
-    /// Hours asleep by the night's `sleep_date`.
-    let sleepHours: [String: Double]
-    let latestNight: JarvisHealthSleepNight?
     /// All recorded activities newest first.
     let sessions: [JarvisHealthSession]
     /// Counted workouts (gym and runs only) newest first.
     let countedSessions: [JarvisHealthSession]
-    /// Records of muscles trained, newest first, and the days they cover. Not workouts.
+    /// Records of muscles trained, newest first. Not workouts.
     let muscleLogs: [JarvisGymLogEntry]
-    let muscleDays: JarvisMuscleDays
     let loggedDays: Set<String>
     let kcal: [String: Double]
     let protein: [String: Double]
@@ -34,15 +29,11 @@ final class JarvisHealthDerived {
 
     init(_ snapshot: JarvisHealthSnapshot) {
         today = snapshot.today
-        format = JarvisHealthFormat(language: snapshot.language)
         stepValues = JarvisHealthSeries.stepValues(snapshot.data.steps.items)
         nights = JarvisHealthSleepNight.nights(from: snapshot.data.sleep.items)
-        sleepHours = nights.compactMapValues(\.total)
-        latestNight = nights.values.max { $0.date < $1.date }
         sessions = JarvisHealthSeries.sessions(snapshot.data.workouts.items, language: snapshot.language)
         countedSessions = sessions.filter { $0.kind.isCountedWorkout }
         muscleLogs = snapshot.data.muscleLogs
-        muscleDays = JarvisMuscleDays(snapshot.data.muscleLogs)
         loggedDays = JarvisHealthSeries.loggedDays(snapshot.data.nutritionDays.items)
         kcal = JarvisHealthNutritionDays.values(from: snapshot.data.nutritionDays.items, nutrient: .kcal)
         protein = JarvisHealthNutritionDays.values(from: snapshot.data.nutritionDays.items, nutrient: .protein)

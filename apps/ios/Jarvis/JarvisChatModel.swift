@@ -412,8 +412,6 @@ final class JarvisChatModel: ObservableObject {
     private var activeMessageID: String? { lifecycle.activeMessageID }
     private var turnAcceptance: AsyncStream<String>.Continuation?
     private var acceptedTurnID: Task<String?, Never>?
-    /// Root messages of the turns this device saw the server accept. See `foreignRunningTurnMessageID`.
-    private var ownedTurnMessageIDs = Set<String>()
     private var uploadedAttachmentIDs: [UUID: String] = [:]
     private var sentTurnAttachments: [ChatHistoryAttachment] = []
     private let photoLoader = JarvisChatPhotoLoader()
@@ -1499,19 +1497,6 @@ final class JarvisChatModel: ObservableObject {
             requestText: turn.text,
             restoredRevision: turn.restoredDraftRevision
         )
-    }
-
-    private func isOwnTurn(_ messageID: String) -> Bool {
-        ownedTurnMessageIDs.contains(messageID)
-            || (turnRecovery?.isOwnedTurn(messageID: messageID, epoch: sessionEpoch) ?? false)
-    }
-
-    /// The running turn another device started, which Retry never races. A turn is this device's own only when it saw
-    /// the server accept it; a turn found by a lookup, left after a refusal or kept across an app restart is another
-    /// device's, which fails safe.
-    var foreignRunningTurnMessageID: String? {
-        guard isSessionValid, lifecycle.isSending, let id = activeMessageID, !isOwnTurn(id) else { return nil }
-        return id
     }
 
     /// Adds the typed text to the reply that is running, mine or another device's: the turn shown now, or, before the
@@ -4453,7 +4438,6 @@ final class JarvisChatModel: ObservableObject {
                 }
                 turnMessageIDs.insert(message.id)
                 if wasUnaccepted {
-                    ownedTurnMessageIDs.insert(rootTurn.messageId)
                     turnRecovery?.recordOwnedTurn(messageID: rootTurn.messageId, epoch: sessionEpoch)
                     turnAcceptance?.yield(rootTurn.messageId)
                     turnAcceptance?.finish()

@@ -1,4 +1,3 @@
-import Charts
 import Foundation
 import JarvisCore
 import SwiftUI
@@ -119,16 +118,6 @@ struct JarvisHealthCopy {
 
     func text(_ key: JarvisHealthLocalizationKey) -> String {
         JarvisHealthLocalization.string(key, language: language)
-    }
-
-    func period(_ preset: JarvisHealthPeriodPreset) -> String {
-        switch preset {
-        case .today: text(.today)
-        case .yesterday: text(.yesterday)
-        case .sevenDays: text(.sevenDays)
-        case .fourteenDays: text(.fourteenDays)
-        case .thirtyDays: text(.thirtyDays)
-        }
     }
 }
 
@@ -444,7 +433,6 @@ struct JarvisHealthArea: View {
         value.canLog = gymModel != nil
         value.canLogMeal = client != nil
         value.client = client
-        value.dashboardLoadID = dashboardLoadID
         value.isRefreshing = isRefreshingFromPull
         return value
     }

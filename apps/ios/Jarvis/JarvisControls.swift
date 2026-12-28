@@ -12,7 +12,6 @@ enum JarvisControlMetrics {
     static let controlHeight = CGFloat(JarvisDesignTokens.Size.control)
     static let controlSmallHeight = CGFloat(JarvisDesignTokens.Size.controlSmall)
     static let hairline: CGFloat = 1
-    static var fallbackGlassTint: Color { JarvisDesignPalette.current.fillControl }
     static var controlInk: Color { JarvisDesignPalette.current.inkMuted }
     static let photoRemoveDiameter: CGFloat = 20
     static let photoRemoveGlyphSize: CGFloat = 10
@@ -26,12 +25,6 @@ enum JarvisControlMetrics {
     static let composerSurfaceFloor = 0.92
     static let voiceOrbStrokeWidth: CGFloat = 1.5
     static let labelledHorizontalPadding = CGFloat(JarvisDesignTokens.Space.s3)
-    static let labelledVerticalPadding: CGFloat = 6
-    static let periodSelectorHorizontalInset: CGFloat = 10
-    static let periodLensVerticalMargin: CGFloat = 6
-    static let periodLensMinimumHeight = JarvisSwiftUITheme.baseline.size.touchTarget - 2 * periodLensVerticalMargin
-    static let segmentedSelectionInset: CGFloat = 3
-    static let segmentedSelectionOpacity: Double = 0.08
     static let selectionPressScaleX: CGFloat = 0.97
     static let selectionPressScaleY: CGFloat = 0.94
     static let selectionResponseDuration: TimeInterval = 0.28
@@ -119,11 +112,6 @@ extension View {
     /// The same glass in any shape: list rows use it with their own corner pattern, so rows and buttons share one look.
     func jarvisGlassSurface<S: Shape>(in shape: S, tint: Color? = nil, hasAccentOutline: Bool = false) -> some View {
         modifier(JarvisGlassBackground(tint: tint, hasAccentOutline: hasAccentOutline, customShape: AnyShape(shape)))
-    }
-
-    /// Interactive glass in a capsule for the shared labelled buttons and tabs.
-    func jarvisGlassCapsule() -> some View {
-        modifier(JarvisGlassBackground(isInteractive: true))
     }
 
     /// Glass in a true circle for the shared icon and menu buttons.

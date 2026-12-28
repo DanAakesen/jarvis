@@ -7,7 +7,6 @@ enum JarvisCalendarMetrics {
     /// The day view (`JarvisCalendarDays`): one hour is 40 pt, so a half-hour event holds a line of the 11 pt
     /// title; the day scrolls.
     static let hourHeight: CGFloat = 40
-    static let firstVisibleHour: CGFloat = 7
     /// The hour gutter: wide enough for an hour label (`gridLabel`); it scales with the text. The all-day row has no
     /// label (#2455) and leaves the gutter empty.
     static let gutterWidth: CGFloat = 42
@@ -19,7 +18,6 @@ enum JarvisCalendarMetrics {
     static let eventInset: CGFloat = 1
     static let nowLineHeight: CGFloat = 1.5
     static let nowDot: CGFloat = 7
-    static let handleSize: CGFloat = 9
     /// The least height of an event block: one line of the title inside `blockInset`.
     static let minimumEventHeight: CGFloat = 21
     /// The text inset of every event block, on all sides (#2436).
@@ -72,7 +70,6 @@ enum JarvisCalendarMetrics {
     /// The inline editor.
     static let weekdayCircle: CGFloat = 30
     static let fieldLabelWidth: CGFloat = 68
-    static let editorNotesMinHeight: CGFloat = 56
     static let chipHeight: CGFloat = 24
     static let chipHitInset: CGFloat = 4
     static let fieldRowHeight: CGFloat = 32
@@ -83,7 +80,6 @@ enum JarvisCalendarMetrics {
     /// The day view shows this many consecutive days from the selected day (#2455: seven made each column too narrow).
     /// A sideways swipe moves by the same number.
     static let spanDays = 5
-    static let monthWeeks = 6
     static let searchDays = 365
     static let searchDaysBefore = 90
     static let defaultEventMinutes = CalendarEventDraft.defaultMinutes
@@ -122,12 +118,10 @@ struct JarvisCalendarFormat {
     }
 
     func weekdayShort(_ date: Date) -> String { text(date, .dateTime.weekday(.abbreviated)) }
-    func weekdayLetter(_ date: Date) -> String { text(date, .dateTime.weekday(.narrow)) }
     func dayNumber(_ date: Date) -> String { text(date, .dateTime.day()) }
     func monthName(_ date: Date) -> String { text(date, .dateTime.month(.wide)) }
     func year(_ date: Date) -> String { text(date, .dateTime.year()) }
     func fullDay(_ date: Date) -> String { text(date, .dateTime.weekday(.wide).day().month(.wide)) }
-    func shortDay(_ date: Date) -> String { text(date, .dateTime.day().month(.abbreviated)) }
     func weekdayAndDay(_ date: Date) -> String { text(date, .dateTime.weekday(.wide).day()) }
     func dayMonthYear(_ date: Date) -> String { text(date, .dateTime.weekday(.abbreviated).day().month(.abbreviated)) }
 
@@ -225,5 +219,4 @@ extension JarvisTodayCalendarEntry {
 
     var isAllDay: Bool { allDay == true }
     var isRepeating: Bool { recurringEventId != nil || recurrence?.isEmpty == false }
-    var isReadOnlyEvent: Bool { readOnly == true }
 }
