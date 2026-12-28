@@ -88,11 +88,16 @@ function unknownSender(value: string): MailUnknownSender {
 }
 /** Whether a sender is a verified address that a reply may be sent to. */
 export const verified = (from: MailSender): from is MailAddress => !('unknown' in from);
+type Versioned = Pick<RawMessage, 'id' | 'threadId' | 'historyId' | 'labelIds'>;
+export const messageRevision = (box: Mailbox, m: Versioned) =>
+  digest(box.accountId, m.threadId, m.id, m.historyId, [...m.labelIds].sort());
+export const threadRevision = (box: Mailbox, threadId: string, entries: Versioned[]) =>
+  digest(box.accountId, threadId, entries.map(m => [m.id, m.historyId, [...m.labelIds].sort()]));
 export function envelope(raw: RawMessage, box: Mailbox) {
   const field = (name: string) => header(raw.payload, name);
   const from: MailSender = addresses(field('from'))[0] ?? (raw.labelIds.includes('DRAFT') ? { email: box.email } : unknownSender(field('from')));
   return { messageId: raw.id, threadId: raw.threadId, labelIds: raw.labelIds,
-    revision: digest(box.accountId, raw.threadId, raw.id, raw.historyId, [...raw.labelIds].sort()),
+    revision: messageRevision(box, raw),
     at: new Date(Number(raw.internalDate)).toISOString(), subject: decodeWords(field('subject')), from,
     to: addresses(field('to')), cc: addresses(field('cc')), replyTo: addresses(field('reply-to')) };
 }

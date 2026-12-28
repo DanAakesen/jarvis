@@ -58,6 +58,8 @@ export interface InboxIndexStore {
   remove(itemIds: readonly string[], signal: AbortSignal): Promise<void>;
   /** Deletes a row only when it still matches the exact newly-created feedback snapshot, never deleting a newer row. */
   removeIfUnchanged?(itemId: string, match: GuardedRemoveMatch, signal: AbortSignal): Promise<boolean>;
+  /** Deletes a reservation only if it is the one made at createdAt and no location, nudge or rating was recorded since. */
+  releaseReservation?(itemId: string, createdAt: Date, signal: AbortSignal): Promise<boolean>;
   markNudged(itemId: string, at: Date, signal: AbortSignal, nudgeItemId?: string): Promise<boolean>;
   setFeedback(
     itemId: string,
@@ -192,6 +194,8 @@ export function createInboxIndex(options: {
     },
     /** First step of an idempotent capture. A row without a path means an earlier attempt's outcome is unknown: reread the vault by id before writing again. */
     reserve: (itemId: string, signal: AbortSignal) => store.reserve(itemId, signal),
+    release: (itemId: string, createdAt: Date, signal: AbortSignal) =>
+      store.releaseReservation ? store.releaseReservation(itemId, createdAt, signal) : Promise.resolve(false),
     complete: (itemId: string, path: string, sha: string, signal: AbortSignal) =>
       store.upsert({ itemId, path, sha }, signal),
     /** Called by the nudge pass when a nudge for the item was sent. */
