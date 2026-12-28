@@ -28,6 +28,8 @@ export interface GitHubSnapshot {
   readonly head: string;
   readonly tree: string;
   readonly files: ReadonlyMap<string, RemoteFile>;
+  /** Every non-folder tree path, including ones outside the policy whose content is never read. */
+  readonly paths: readonly string[];
 }
 
 export interface GitHubClient {

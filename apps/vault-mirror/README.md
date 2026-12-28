@@ -82,7 +82,7 @@ ignored. Its last-success time and failure count seed outcomes before state load
 after state loads, the runner retains the later success time and larger failure
 count from the status and archive. Busy runs preserve both values, early failures
 increment the carried count, and `ok`/`ok-noop` reset it and advance the success
-time.
+time, but only once the state archive recording them is saved.
 
 The runner sets `pull-only` before every sync. Each `ob` command uses the
 remaining 420-second run budget minus a 90-second reserve for the remaining
@@ -106,7 +106,10 @@ temporary files and atomic rename, verifies those paths, uploads, and returns to
 before planning on the next `on` run. A retry is applied only if the current file
 still matches its saved base; an already-landed write/delete is cleared without
 another upload, and a newer edit drops the stale retry so normal planning can
-reconcile it. A retry upload runs only when a mutation was applied. Fresh state
+reconcile it. Retries and upload checks find a file by its NFC identity and keep
+its on-disk spelling. If two spellings of one note exist, the retry and its base
+are kept, nothing is written and the note is reported as a path collision. A
+retry upload runs only when a mutation was applied. Fresh state
 suppresses all Obsidian writes even when configured `on`.
 
 The optional vault password is passed to `ob sync-setup` through its argument
@@ -155,14 +158,18 @@ sanitized to a skipped path, not exposed as an error message.
 
 Inventory paths are vault-relative, slash-separated and normalized to Unicode
 NFC. The engine also normalizes incoming keys, retaining original reader keys.
-NFC/NFD spellings on different sides represent the same path. Duplicate
+NFC/NFD spellings on different sides represent the same path, and a Git update
+or delete names the existing tree entry in its own spelling. Duplicate
 normalized keys within one map, or different live NFC spellings that collide under
 conservative Unicode caseless comparison, are skipped, never coalesced.
 File/descendant collisions across live inventories also skip affected approved paths,
-including descendants blocked by an excluded ancestor file.
+including descendants blocked by an excluded ancestor file. The runner passes
+every non-folder Git tree path (also excluded files and submodules) for this check
+without reading excluded content.
 Stale base-only spellings and file paths do not register live collisions; once
 absent from both live sides, those base entries can be forgotten.
-Content hashes are SHA-256 over UTF-8 after CRLF → LF; other text is preserved.
+Content hashes are SHA-256 over UTF-8 after CRLF → LF; other text, including a
+leading byte order mark, is preserved. Secret patterns are tested without that mark.
 Inventory sizes describe original bytes. Read bytes and hashes are checked before
 planning outgoing content; output text uses LF with a matching hash and size.
 All inventory records must be regular non-executable git mode `100644`.
@@ -182,7 +189,7 @@ A one-sided deletion propagates only when the survivor equals B; if the survivor
 was edited, the edit wins and recreates the missing side. With two different
 present files, a missing base is a conflict; one unchanged side accepts the
 changed side; two changed sides use the injected three-way merge. A clean merge
-writes identical merged content to both sides. An unclean merge, including a
+writes the merged content to each side that does not already have it. An unclean merge, including a
 two-sided change with no common base, resolves in Obsidian's favour and writes
 that content to GitHub. A conflicting note therefore never waits for an owner.
 
@@ -230,6 +237,9 @@ the same content to both. Tests use these explicit semantics.
 nonnegative integers within those maxima. Ordinary work is selected as whole
 paths up to each cap and the rest is deferred to the next ten-minute run; this
 prevents a normal backlog from becoming a permanent `guard-tripped` result.
+Pending retries spend the same Obsidian limits as the run's new plan and replan;
+retries over a limit (including any delete while `maxDeletes` is 0) keep their
+base, stay pending and are left out of planning.
 Deleting more than 10% of distinct base paths across both directions, an empty
 side versus at least ten approved files, or more than 20% of base paths missing
 on either side still empties **all** actions, including base updates. Threshold

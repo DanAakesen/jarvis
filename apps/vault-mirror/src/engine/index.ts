@@ -60,6 +60,10 @@ export function planReconcile(input: ReconcileInput): Plan {
   const O = index(input.O, true);
   const G = index(input.G, true);
   const B = index(input.B, false);
+  for (const occupied of input.occupiedPaths ?? []) {
+    const path = normalizePath(occupied);
+    if (isSafePath(path)) filePaths.add(foldPath(path));
+  }
   for (const path of filePaths) {
     const segments = path.split('/');
     for (let end = 1; end < segments.length; end++) {
@@ -119,10 +123,14 @@ export function planReconcile(input: ReconcileInput): Plan {
       const propagate = (text: string, sides: readonly ('O' | 'G')[]): void => {
         const normalized = normalizeContent(text);
         if (contentSize(normalized) > input.policy.maxNoteBytes) throw new Error('oversized');
-        if (input.policy.secretPatterns.some(pattern => pattern.test(normalized))) throw new Error('secret-match');
+        // A byte order mark must not hide a match from a start-anchored pattern.
+        const screened = normalized.replace(/^\uFEFF/u, '');
+        if (input.policy.secretPatterns.some(pattern => pattern.test(screened))) throw new Error('secret-match');
         const record = recordFor(normalized);
         for (const side of sides) {
           const present = side === 'O' ? o : g;
+          // A merge can equal one side already; that side needs no write.
+          if (present?.record.hash === record.hash) continue;
           pathActions.push({ kind: present ? `updateOn${side}` : `createOn${side}`, path, text: normalized, record });
         }
         pathActions.push({ kind: 'recordBase', path, record, text: normalized });
@@ -192,15 +200,17 @@ export function planReconcile(input: ReconcileInput): Plan {
   let selectedChangesOnO = 0;
   let selectedDeletesOnG = 0;
   let selectedDeletesOnO = 0;
+  const maxChangedOnO = Math.max(0, input.limits.maxChanged - (input.spentOnO?.changed ?? 0));
+  const maxDeletesOnO = Math.max(0, input.limits.maxDeletes - (input.spentOnO?.deleted ?? 0));
   for (const group of candidates) {
     const changesOnG = group.filter(action => action.kind.endsWith('OnG')).length;
     const changesOnO = group.filter(action => action.kind.endsWith('OnO')).length;
     const deletesOnG = group.filter(action => action.kind === 'deleteOnG').length;
     const deletesOnO = group.filter(action => action.kind === 'deleteOnO').length;
     if (selectedChangesOnG + changesOnG > input.limits.maxChanged ||
-        selectedChangesOnO + changesOnO > input.limits.maxChanged ||
+        selectedChangesOnO + changesOnO > maxChangedOnO ||
         selectedDeletesOnG + deletesOnG > input.limits.maxDeletes ||
-        selectedDeletesOnO + deletesOnO > input.limits.maxDeletes) {
+        selectedDeletesOnO + deletesOnO > maxDeletesOnO) {
       continue;
     }
     selected.push(...group);

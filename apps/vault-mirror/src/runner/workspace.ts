@@ -95,7 +95,7 @@ export async function snapshotWorkspace(root: string): Promise<WorkspaceSnapshot
     let text: string | undefined;
     try {
       if (value.includes(0)) throw new TypeError('Binary vault entry');
-      text = new TextDecoder('utf-8', { fatal: true }).decode(value);
+      text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(value);
     }
     catch { /* Invalid UTF-8 remains an unreadable record and cannot be written back. */ }
     bytes.set(path, value);

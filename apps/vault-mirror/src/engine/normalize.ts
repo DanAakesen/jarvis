@@ -1,6 +1,15 @@
 import { createHash } from 'node:crypto';
 
 export const normalizePath = (path: string): string => path.normalize('NFC');
+/** Original spellings by note identity (NFC). More than one under an identity is a collision. */
+export function spellingsByIdentity(paths: Iterable<string>): Map<string, string[]> {
+  const result = new Map<string, string[]>();
+  for (const path of paths) {
+    const identity = normalizePath(path);
+    result.set(identity, [...(result.get(identity) ?? []), path]);
+  }
+  return result;
+}
 export const foldPath = (path: string): string => normalizePath(path).toUpperCase().toLowerCase().normalize('NFC');
 export const normalizeContent = (text: string): string => text.replace(/\r\n/g, '\n');
 export const contentHash = (text: string): string =>

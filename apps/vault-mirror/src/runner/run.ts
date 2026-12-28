@@ -4,7 +4,7 @@ import { vaultMirrorStatusSchema } from '@jarvis/contracts';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { planReconcile } from '../engine/index.js';
-import { isSafePath, normalizePath } from '../engine/normalize.js';
+import { foldPath, isSafePath, normalizePath, spellingsByIdentity } from '../engine/normalize.js';
 import type { Action, FileRecord, GuardReason, Plan, ReconcileInput } from '../engine/types.js';
 import { GitHubMirrorError } from './github.js';
 import { mergeThreeWay } from './merge.js';
@@ -98,6 +98,12 @@ function parseNow(now: number): string {
   return new Date(now).toISOString();
 }
 
+/** What this run's pending retries used up, and the notes they leave for a later run. */
+interface PendingRetry {
+  readonly spentOnO: { readonly changed: number; readonly deleted: number };
+  readonly held: readonly string[];
+}
+
 async function planWithReaders(
   state: MirrorState,
   writeBack: RunOptions['config']['writeBack'],
@@ -106,11 +112,14 @@ async function planWithReaders(
   ours: WorkspaceSnapshot,
   github: Awaited<ReturnType<ReturnType<RunDependencies['createGitHub']>['snapshot']>>,
   now: number,
-  pendingPaths: ReadonlySet<string>,
+  retry: PendingRetry,
 ): Promise<Plan> {
-  const O = new Map([...ours.files].filter(([path]) => !pendingPaths.has(path)).map(([path, file]) => [path, file.record]));
-  const G = new Map([...github.files].filter(([path]) => !pendingPaths.has(path)).map(([path, file]) => [path, file]));
-  const B = new Map([...mapBaseRecords(state)].filter(([path]) => !pendingPaths.has(path)));
+  // A held note stays out of every inventory, however each side spells it.
+  const held = new Set(retry.held.map(foldPath));
+  const visible = ([path]: readonly [string, unknown]): boolean => !held.has(foldPath(path));
+  const O = new Map([...ours.files].filter(visible).map(([path, file]) => [path, file.record]));
+  const G = new Map([...github.files].filter(visible));
+  const B = new Map([...mapBaseRecords(state)].filter(visible));
   const input: ReconcileInput = {
     policy,
     writeBack,
@@ -120,8 +129,9 @@ async function planWithReaders(
     O,
     G,
     B,
-    conflictFirstSeenAt: new Map(Object.entries(state.conflictFirstSeenAt)
-      .filter(([path]) => !pendingPaths.has(path))),
+    occupiedPaths: github.paths,
+    spentOnO: retry.spentOnO,
+    conflictFirstSeenAt: new Map(Object.entries(state.conflictFirstSeenAt).filter(visible)),
     readContent(side, path) {
       if (side === 'O') {
         const text = ours.files.get(path)?.text;
@@ -160,14 +170,21 @@ async function applyPending(
   configHome: string,
   obsidian: ReturnType<RunDependencies['createObsidian']>,
   assertLease: () => Promise<void>,
-): Promise<void> {
+  limits: { maxChanged: number; maxDeletes: number },
+): Promise<PendingRetry> {
+  const spentOnO = { changed: 0, deleted: 0 };
+  const held: string[] = [];
   const entries = Object.entries(state.pendingWriteBack);
-  if (entries.length === 0) return;
+  if (entries.length === 0) return { spentOnO, held };
   const before = await snapshotWorkspace(workingCopy);
+  const local = spellingsByIdentity(before.files.keys());
   const applied: [string, PendingWrite][] = [];
   for (const [path, pending] of entries) {
     await assertLease();
-    const current = before.files.get(path)?.record;
+    const spellings = local.get(normalizePath(path)) ?? [];
+    // Two spellings of one note: keep the intent and base, and let the plan report the collision.
+    if (spellings.length > 1) continue;
+    const current = spellings[0] === undefined ? undefined : before.files.get(spellings[0])?.record;
     const base = state.base[path];
     const matches = (record: FileRecord | undefined, expected: StoredFile | undefined): boolean =>
       record === undefined ? expected === undefined :
@@ -190,9 +207,20 @@ async function applyPending(
       delete state.pendingWriteBack[path];
     }
   }
-  if (applied.length === 0) return;
+  // Retries share the run's Obsidian limits; the rest keep their base and wait.
+  const ready = applied.filter(([path, pending]) => {
+    const deleted = pending.kind === 'delete' ? 1 : 0;
+    if (spentOnO.changed >= limits.maxChanged || spentOnO.deleted + deleted > limits.maxDeletes) {
+      held.push(path);
+      return false;
+    }
+    spentOnO.changed++;
+    spentOnO.deleted += deleted;
+    return true;
+  });
+  if (ready.length === 0) return { spentOnO, held };
   const archiveActions: Action[] = [];
-  for (const [path, pending] of applied) {
+  for (const [path, pending] of ready) {
     if (pending.kind === 'write') {
       archiveActions.push(
         { kind: 'updateOnO', path, text: pending.file.text, record: pending.file },
@@ -207,26 +235,29 @@ async function applyPending(
   } catch {
     throw new RunFailure('state-corrupt', 'needs-attention');
   }
-  for (const [path, pending] of applied) {
+  for (const [path, pending] of ready) {
     if (pending.kind === 'write') await writeWorkspaceFile(workingCopy, path, pending.file.text);
     else await deleteWorkspaceFile(workingCopy, path);
   }
   await bidirectionalUpload(obsidian, assertLease);
   const after = await snapshotWorkspace(workingCopy);
-  for (const [path, pending] of applied) {
+  const confirmed = spellingsByIdentity(after.files.keys());
+  for (const [path, pending] of ready) {
+    const spellings = confirmed.get(normalizePath(path)) ?? [];
     if (pending.kind === 'delete') {
-      if (after.files.has(path)) throw new RunFailure('upload-failed');
+      if (spellings.length > 0) throw new RunFailure('upload-failed');
       delete state.base[path];
     } else {
-      const result = after.files.get(path);
+      const result = spellings.length === 1 ? after.files.get(spellings[0]!) : undefined;
       if (!result || result.record.hash !== pending.file.hash || result.record.size !== pending.file.size) {
-        await writeWorkspaceFile(workingCopy, path, pending.file.text);
+        if (spellings.length <= 1) await writeWorkspaceFile(workingCopy, path, pending.file.text);
         throw new RunFailure('upload-failed');
       }
       state.base[path] = pending.file;
     }
     delete state.pendingWriteBack[path];
   }
+  return { spentOnO, held };
 }
 
 function failedUploadReason(error: unknown): MirrorReason {
@@ -477,18 +508,21 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
       stateCorrupt = true;
       throw new RunFailure('state-corrupt');
     }
-    if (Object.keys(state.pendingWriteBack).length > 0 && options.config.writeBack === 'on') {
-      await applyPending(state, workspace.workingCopy, workspace.configHome, obsidian, assertLease);
+    // Pending notes this run will not write stay out of planning.
+    let retry: PendingRetry = {
+      spentOnO: { changed: 0, deleted: 0 },
+      held: options.config.writeBack === 'dry-run' ? Object.keys(state.pendingWriteBack) : [],
+    };
+    const limits = { maxChanged: options.config.maxChanged, maxDeletes: options.config.maxDeletes };
+    if (options.config.writeBack === 'on') {
+      retry = await applyPending(
+        state, workspace.workingCopy, workspace.configHome, obsidian, assertLease, limits,
+      );
     }
     const before = await snapshotWorkspace(workspace.workingCopy);
     const githubSnapshot = await github.snapshot(signal);
-    const pendingPaths = new Set(options.config.writeBack === 'dry-run'
-      ? Object.keys(state.pendingWriteBack)
-      : []);
     let plan = await planWithReaders(
-      state, options.config.writeBack,
-      { maxChanged: options.config.maxChanged, maxDeletes: options.config.maxDeletes },
-      secrets.policy, before, githubSnapshot, now(), pendingPaths,
+      state, options.config.writeBack, limits, secrets.policy, before, githubSnapshot, now(), retry,
     );
     conflictPaths = syncConflictState(state, plan);
     ownedPlan = plan;
@@ -515,9 +549,7 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
           if (!(error instanceof GitHubMirrorError) || error.reason !== 'push-rejected') throw error;
           const retrySnapshot = await github.snapshot(signal);
           plan = await planWithReaders(
-            state, options.config.writeBack,
-            { maxChanged: options.config.maxChanged, maxDeletes: options.config.maxDeletes },
-            secrets.policy, before, retrySnapshot, now(), pendingPaths,
+            state, options.config.writeBack, limits, secrets.policy, before, retrySnapshot, now(), retry,
           );
           conflictPaths = syncConflictState(state, plan);
           ownedPlan = plan;
@@ -567,9 +599,11 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
           }
           await bidirectionalUpload(obsidian, assertLease);
           const uploaded = await snapshotWorkspace(workspace.workingCopy);
+          const confirmed = spellingsByIdentity(uploaded.files.keys());
           if (writesToObsidian.some(action => {
-              const file = uploaded.files.get(action.path);
-              if (action.kind === 'deleteOnO') return file !== undefined;
+              const spellings = confirmed.get(action.path) ?? [];
+              if (action.kind === 'deleteOnO') return spellings.length > 0;
+              const file = spellings.length === 1 ? uploaded.files.get(spellings[0]!) : undefined;
               return !file || !('record' in action) || file.record.hash !== action.record.hash;
           })) throw new RunFailure('upload-failed');
           for (const action of writesToObsidian) delete state.pendingWriteBack[action.path];
@@ -579,7 +613,7 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
         counts.pushed = committedGithubActions.filter(action =>
           action.kind === 'createOnG' || action.kind === 'updateOnG').length;
         counts.deleted = committedGithubActions.filter(action => action.kind === 'deleteOnG').length +
-          (options.config.writeBack === 'on' && Object.keys(state.pendingWriteBack).length === 0
+          (options.config.writeBack === 'on'
             ? writesToObsidian.filter(action => action.kind === 'deleteOnO').length
             : 0);
         applyBaseActions(state, plan.actions);
@@ -595,18 +629,27 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
         }
       }
     }
-    if (outcome === 'ok' || outcome === 'ok-noop') {
-      lastSuccessAt = parseNow(now());
-      state.lastSuccessAt = lastSuccessAt;
-      state.consecutiveFailures = 0;
-      consecutiveFailures = 0;
-    } else {
+    const succeeded = outcome === 'ok' || outcome === 'ok-noop';
+    if (!succeeded) {
       state.consecutiveFailures = Math.max(state.consecutiveFailures, consecutiveFailures) + 1;
       consecutiveFailures = state.consecutiveFailures;
       failureCounted = true;
     }
     counts.pendingWriteBack = Object.keys(state.pendingWriteBack).length + approvedPending;
-    await writeState();
+    if (!succeeded) await writeState();
+    else {
+      // The streak and success time move only once the archive recording them is saved.
+      const earlier = { lastSuccessAt: state.lastSuccessAt, consecutiveFailures: state.consecutiveFailures };
+      const succeededAt = parseNow(now());
+      Object.assign(state, { lastSuccessAt: succeededAt, consecutiveFailures: 0 });
+      try { await writeState(); }
+      catch (error) {
+        Object.assign(state, earlier);
+        throw error;
+      }
+      lastSuccessAt = succeededAt;
+      consecutiveFailures = 0;
+    }
   } catch (error) {
     reason = reasonFor(error, signal, leaseLost);
     outcome = error instanceof RunFailure ? error.outcome : 'failed';

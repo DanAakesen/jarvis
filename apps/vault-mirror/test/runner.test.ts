@@ -1,0 +1,459 @@
+import { createHash, generateKeyPairSync } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, relative, resolve, sep } from 'node:path';
+import type { VaultMirrorStatus } from '@jarvis/contracts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { normalizeContent } from '../src/engine/normalize.js';
+import { validatePolicy } from '../src/engine/policy.js';
+import { createGitHubMirrorClient } from '../src/runner/github.js';
+import { createMirrorWorkspace } from '../src/runner/production.js';
+import { runMirror } from '../src/runner/run.js';
+import { decodeState, emptyState, encodeState, recordForState, type PendingWrite } from '../src/runner/state.js';
+import { VAULT_BRANCH, VAULT_REPOSITORY, type RunDependencies, type RunOptions } from '../src/runner/types.js';
+import { policyData, record } from './fixtures.js';
+
+const validated = validatePolicy(policyData);
+if (!validated.success) throw new Error('fixture-policy-invalid');
+const { policy } = validated;
+const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 })
+  .privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+
+const composed = 'Notes/Caf\u00e9.md';
+const decomposed = 'Notes/Cafe\u0301.md';
+const composedOther = 'Notes/Na\u00efve.md';
+const decomposedOther = 'Notes/Nai\u0308ve.md';
+const bom = '\uFEFF';
+// Enough unchanged notes that one deletion stays within the 10% base-deletion guard.
+const stable = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`Notes/stable-${i}.md`, 'unchanged\n']));
+// Every run writes and re-reads a temporary vault, which is slow on Windows.
+vi.setConfig({ testTimeout: 30_000 });
+
+type Files = Record<string, string>;
+const sha = (value: string | Buffer): string => createHash('sha1').update(value).digest('hex');
+const stored = (text: string) => recordForState(text, record(normalizeContent(text)));
+const write = (text: string): PendingWrite => ({ kind: 'write', file: stored(text) });
+const identity = (files: Iterable<string>, path: string): string[] =>
+  [...files].filter(candidate => candidate.normalize('NFC') === path);
+
+async function put(root: string, path: string, text: string): Promise<void> {
+  const target = resolve(root, ...path.split('/'));
+  await mkdir(dirname(target), { recursive: true });
+  await writeFile(target, text);
+}
+
+/** Synthetic vault: real runner and GitHub adapter over an in-memory repository, state blob and temp disk. */
+class World {
+  archive: Uint8Array | null = null;
+  status: VaultMirrorStatus | null = null;
+  git = new Map<string, string>();
+  gitOther: object[] = [];
+  treeChanges: { path: string; sha: string | null }[][] = [];
+  blobReads: string[] = [];
+  busy = false;
+  failUploads = false;
+  loseLease = false;
+  failVerify = false;
+  rejectRefUpdates = 0;
+  onRejected?: () => void;
+  onTree?: () => void;
+  onPull?: (workingCopy: string) => Promise<void>;
+  onUpload?: (workingCopy: string) => Promise<void>;
+  afterWriteBack?: (workingCopy: string) => Promise<void>;
+  private version = 0;
+  private staged: { path: string; sha: string | null }[] = [];
+  private readonly blobs = new Map<string, Buffer>();
+
+  constructor(private readonly root: string) {}
+
+  async seed(options: {
+    disk: Files; git: Files; base: Files; pending?: Record<string, PendingWrite>;
+    failures?: number; lastSuccessAt?: string;
+  }): Promise<void> {
+    const workspace = await createMirrorWorkspace(join(this.root, 'seed'));
+    for (const [path, text] of Object.entries(options.disk)) await put(workspace.workingCopy, path, text);
+    this.git = new Map(Object.entries(options.git));
+    this.treeChanges = [];
+    this.archive = await encodeState({
+      ...emptyState(),
+      initialized: true,
+      setupComplete: true,
+      base: Object.fromEntries(Object.entries(options.base).map(([path, text]) => [path, stored(text)])),
+      pendingWriteBack: options.pending ?? {},
+      consecutiveFailures: options.failures ?? 0,
+      lastSuccessAt: options.lastSuccessAt ?? null,
+    }, workspace.workingCopy, workspace.configHome);
+  }
+
+  async saved() {
+    const workspace = await createMirrorWorkspace(join(this.root, 'saved'));
+    const state = await decodeState(this.archive!, workspace.workingCopy, workspace.configHome);
+    const disk: Files = {};
+    for (const entry of await readdir(workspace.workingCopy, { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const path = resolve(entry.parentPath, entry.name);
+      disk[relative(workspace.workingCopy, path).split(sep).join('/')] = await readFile(path, 'utf8');
+    }
+    return { state, disk };
+  }
+
+  run(config: Partial<RunOptions['config']> = {}) {
+    return runMirror({
+      config: { githubAppId: '123456', writeBack: 'on', maxChanged: 25, maxDeletes: 3, ...config },
+      dependencies: this.dependencies(),
+    });
+  }
+
+  private dependencies(): RunDependencies {
+    return {
+      readSecrets: async () => ({
+        obsidianToken: 'synthetic-token', vaultName: 'Synthetic', policy, githubPrivateKey: privateKey,
+      }),
+      createGitHub: (key, approved) => createGitHubMirrorClient({
+        appId: '123456', privateKey: key, policy: approved, fetcher: this.fetcher,
+      }),
+      storage: {
+        readStatus: async () => this.status,
+        writeStatus: async status => { this.status = status; },
+        acquireLease: async () => this.busy ? { busy: true } : {
+          busy: false,
+          lease: {
+            archive: this.archive, etag: 'synthetic', checksum: null,
+            renew: async () => { if (this.loseLease) throw new Error('lease lost'); },
+            upload: async bytes => {
+              if (this.failUploads) throw new Error('upload failed');
+              this.archive = bytes;
+            },
+            release: async () => {},
+          },
+        },
+      },
+      createWorkspace: () => createMirrorWorkspace(join(this.root, 'run')),
+      createObsidian: ({ workingCopy }) => ({
+        setup: async () => {},
+        setMode: async () => {},
+        sync: async (_mode, operation) => {
+          await (operation === 'pull' ? this.onPull : this.onUpload)?.(workingCopy);
+        },
+      }),
+      afterWriteBack: async workingCopy => { await this.afterWriteBack?.(workingCopy); },
+    };
+  }
+
+  private readonly fetcher: typeof fetch = async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as {
+      content: string; tree: { path: string; sha: string | null }[];
+    } : undefined;
+    const reply = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
+    const repository = `/repos/${VAULT_REPOSITORY}`;
+    if (path === repository) {
+      return reply({ private: !this.failVerify, default_branch: VAULT_BRANCH });
+    }
+    if (path === `${repository}/installation`) return reply({ id: 1 });
+    if (path.endsWith('/access_tokens')) {
+      return reply({
+        token: 'synthetic', permissions: { contents: 'write' }, repositories: [{ full_name: VAULT_REPOSITORY }],
+      });
+    }
+    if (path === `${repository}/git/ref/heads/${VAULT_BRANCH}`) {
+      return reply({ object: { type: 'commit', sha: sha(`head-${this.version}`) } });
+    }
+    if (path === `${repository}/git/trees/${sha(`head-${this.version}`)}`) {
+      this.onTree?.();
+      const tree = [...this.git].map(([name, text]) => {
+        const bytes = Buffer.from(text);
+        this.blobs.set(sha(bytes), bytes);
+        return { path: name, mode: '100644', type: 'blob', sha: sha(bytes), size: bytes.byteLength };
+      });
+      return reply({ sha: sha(`tree-${this.version}`), truncated: false, tree: [...tree, ...this.gitOther] });
+    }
+    if (path.startsWith(`${repository}/git/blobs/`)) {
+      const id = path.slice(-40);
+      this.blobReads.push(id);
+      return reply({ encoding: 'base64', content: this.blobs.get(id)!.toString('base64') });
+    }
+    if (path === `${repository}/git/blobs`) {
+      const bytes = Buffer.from(body!.content);
+      this.blobs.set(sha(bytes), bytes);
+      return reply({ sha: sha(bytes) });
+    }
+    if (path === `${repository}/git/trees`) {
+      this.staged = body!.tree;
+      this.treeChanges.push(body!.tree);
+      return reply({ sha: sha(`staged-${this.version}`) });
+    }
+    if (path === `${repository}/git/commits`) return reply({ sha: sha(`commit-${this.version}`) });
+    if (path === `${repository}/git/refs/heads/${VAULT_BRANCH}`) {
+      if (this.rejectRefUpdates > 0) {
+        this.rejectRefUpdates--;
+        this.onRejected?.();
+        this.version++;
+        return reply({}, 422);
+      }
+      for (const change of this.staged) {
+        if (change.sha !== null) this.git.set(change.path, this.blobs.get(change.sha)!.toString('utf8'));
+        else if (!this.git.delete(change.path)) return reply({}, 422);
+      }
+      this.version++;
+      return reply({});
+    }
+    throw new Error('unexpected request');
+  };
+}
+
+const roots: string[] = [];
+async function world(): Promise<World> {
+  const root = await mkdtemp(join(tmpdir(), 'vault-mirror-test-'));
+  roots.push(root);
+  return new World(root);
+}
+afterEach(async () => {
+  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })));
+});
+
+describe('note identity', () => {
+  it('accepts a merge Obsidian already holds and still rolls back an unexpected change', async () => {
+    const vault = await world();
+    const merged = 'ONE\ntwo\nthree\nFOUR\n';
+    await vault.seed({
+      disk: { ...stable, 'Notes/Plan.md': merged },
+      git: { ...stable, 'Notes/Plan.md': 'ONE\ntwo\nthree\nfour\n', 'Notes/stable-1.md': 'inbound\n' },
+      base: { ...stable, 'Notes/Plan.md': 'one\ntwo\nthree\nfour\n' },
+    });
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', pushed: 1, writtenBack: 1 });
+    expect(vault.git.get('Notes/Plan.md')).toBe(merged);
+    const saved = await vault.saved();
+    expect(saved.disk['Notes/stable-1.md']).toBe('inbound\n');
+    expect(saved.state.base['Notes/Plan.md']?.text).toBe(merged);
+    expect(saved.state.base['Notes/stable-1.md']?.text).toBe('inbound\n');
+    expect((await vault.run()).status.outcome).toBe('ok-noop');
+
+    vault.git.set('Notes/stable-2.md', 'inbound\n');
+    vault.afterWriteBack = workingCopy => put(workingCopy, 'Notes/stable-3.md', 'unexpected\n');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'needs-attention', reason: 'guard-tripped' });
+    const rolledBack = await vault.saved();
+    expect(rolledBack.disk['Notes/stable-2.md']).toBe('unchanged\n');
+    expect(rolledBack.disk['Notes/stable-3.md']).toBe('unchanged\n');
+  });
+
+  it('skips notes whose path is occupied by a Git entry the policy excludes', async () => {
+    const vault = await world();
+    await vault.seed({
+      disk: {
+        ...stable, 'Notes/stable-0.md': 'edited\n', 'Notes/Projects/Idea.md': 'idea',
+        'Notes/Module/Note.md': 'note', 'Notes/Plan.md': 'plan',
+      },
+      git: { ...stable, 'Notes/Projects': 'excluded file', 'Notes/Plan.md/scan.png': 'excluded scan' },
+      base: stable,
+    });
+    vault.gitOther = [{ path: 'Notes/Module', mode: '160000', type: 'commit', sha: 'c'.repeat(40) }];
+    expect((await vault.run()).status).toMatchObject({ outcome: 'needs-attention', skipped: 3, pushed: 1 });
+    expect(vault.treeChanges.flat().map(change => change.path)).toEqual(['Notes/stable-0.md']);
+    expect(vault.blobReads).not.toContain(sha('excluded file'));
+    expect(vault.blobReads).not.toContain(sha('excluded scan'));
+  });
+
+  it('keeps UTF-8 byte order marks through both adapters and saved state', async () => {
+    const vault = await world();
+    await vault.seed({
+      disk: { ...stable, 'Notes/Disk.md': `${bom}disk\n`, 'Notes/Plain.md': 'plain\n' },
+      git: { ...stable, 'Notes/Git.md': `${bom}git\r\nline\r\n`, 'Notes/Mark.md': bom },
+      base: stable,
+    });
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', skipped: 0, pushed: 2, writtenBack: 2 });
+    expect(vault.git.get('Notes/Disk.md')).toBe(`${bom}disk\n`);
+    expect(vault.git.get('Notes/Plain.md')).toBe('plain\n');
+    const saved = await vault.saved();
+    expect(saved.disk['Notes/Git.md']).toBe(`${bom}git\nline\n`);
+    expect(saved.disk['Notes/Mark.md']).toBe(bom);
+    expect(saved.state.base['Notes/Disk.md']).toMatchObject({ text: `${bom}disk\n`, size: 8 });
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok-noop', skipped: 0 });
+  });
+
+  it('changes Git notes under their existing spelling, including after a replan', async () => {
+    const vault = await world();
+    await vault.seed({
+      disk: { ...stable, [composed]: 'edited\n' },
+      git: { ...stable, [decomposed]: 'old\n', [decomposedOther]: 'remove\n' },
+      base: { ...stable, [composed]: 'old\n', [composedOther]: 'remove\n' },
+    });
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', pushed: 1, deleted: 1 });
+    expect(identity(vault.git.keys(), composed)).toEqual([decomposed]);
+    expect(identity(vault.git.keys(), composedOther)).toEqual([]);
+
+    vault.onPull = workingCopy => put(workingCopy, composed, 'again\n');
+    vault.rejectRefUpdates = 1;
+    vault.onRejected = () => {
+      vault.git.delete(decomposed);
+      vault.git.set(composed, 'edited\n');
+    };
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', pushed: 1 });
+    expect(vault.treeChanges.at(-1)?.map(change => change.path)).toEqual([composed]);
+    expect(identity(vault.git.keys(), composed)).toEqual([composed]);
+
+    vault.git.set(decomposed, 'edited\n');
+    vault.onPull = workingCopy => put(workingCopy, composed, 'third\n');
+    const before = vault.treeChanges.length;
+    expect((await vault.run()).status).toMatchObject({ outcome: 'needs-attention', skipped: 1 });
+    expect(vault.treeChanges).toHaveLength(before);
+  });
+
+  it('confirms writes and deletes on decomposed filenames', async () => {
+    const vault = await world();
+    await vault.seed({
+      disk: { ...stable, [decomposed]: 'old\n', [decomposedOther]: 'remove\n' },
+      git: { ...stable, [composed]: 'new\n' },
+      base: { ...stable, [composed]: 'old\n', [composedOther]: 'remove\n' },
+    });
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 1, deleted: 1 });
+    const saved = await vault.saved();
+    expect(identity(Object.keys(saved.disk), composed)).toEqual([decomposed]);
+    expect(identity(Object.keys(saved.disk), composedOther)).toEqual([]);
+    expect(saved.disk[decomposed]).toBe('new\n');
+    expect(saved.state.base[composed]?.text).toBe('new\n');
+    expect(saved.state.pendingWriteBack).toEqual({});
+  });
+
+  it.each([
+    ['deleted note survives', {}, decomposed],
+    ['second spelling appears', { [composed]: 'new\n' }, composed],
+  ] as const)('does not confirm an upload when a %s', async (_name, git, extra) => {
+    const vault = await world();
+    await vault.seed({
+      disk: { ...stable, [decomposed]: 'old\n' },
+      git: { ...stable, ...git },
+      base: { ...stable, [composed]: 'old\n' },
+    });
+    vault.onUpload = workingCopy => put(workingCopy, extra, 'new\n');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'failed', reason: 'upload-failed' });
+    const saved = await vault.saved();
+    expect(saved.state.base[composed]?.text).toBe('old\n');
+    expect(Object.keys(saved.state.pendingWriteBack)).toEqual([composed]);
+  });
+});
+
+describe('pending retries', () => {
+  it('keeps pending notes out of dry-run under any spelling, then applies them', async () => {
+    const vault = await world();
+    await vault.seed({
+      disk: { ...stable, [decomposed]: 'stale\n', 'Notes/plan.md': 'stale\n' },
+      git: { ...stable, [composed]: 'newer\n', 'Notes/Plan.md': 'newer\n' },
+      base: { ...stable, [composed]: 'stale\n', 'Notes/Plan.md': 'stale\n' },
+      pending: { [composed]: write('newer\n'), 'Notes/Plan.md': write('newer\n') },
+    });
+    expect((await vault.run({ writeBack: 'dry-run' })).status.pendingWriteBack).toBe(2);
+    expect(vault.treeChanges).toEqual([]);
+    const held = await vault.saved();
+    expect(held.state.base[composed]?.text).toBe('stale\n');
+    expect(Object.keys(held.state.pendingWriteBack)).toEqual([composed, 'Notes/Plan.md']);
+
+    await vault.run();
+    expect(vault.treeChanges).toEqual([]);
+    const resumed = await vault.saved();
+    expect(identity(Object.keys(resumed.disk), composed)).toEqual([decomposed]);
+    expect(resumed.disk[decomposed]).toBe('newer\n');
+    expect(resumed.state.base[composed]?.text).toBe('newer\n');
+  });
+
+  it('retries a failed delete on a decomposed name without recreating the Git note', async () => {
+    const vault = await world();
+    await vault.seed({
+      disk: { ...stable, [decomposed]: 'bye\n' },
+      git: stable,
+      base: { ...stable, [composed]: 'bye\n' },
+      pending: { [composed]: { kind: 'delete' } },
+    });
+    expect((await vault.run()).status.outcome).toBe('ok-noop');
+    expect(vault.treeChanges).toEqual([]);
+    const saved = await vault.saved();
+    expect(identity(Object.keys(saved.disk), composed)).toEqual([]);
+    expect(saved.state.base[composed]).toBeUndefined();
+    expect(saved.state.pendingWriteBack).toEqual({});
+  });
+
+  it('keeps a newer edit or an ambiguous name instead of finishing a stale delete', async () => {
+    const vault = await world();
+    const failedDelete = {
+      git: stable,
+      base: { ...stable, [composed]: 'bye\n' },
+      pending: { [composed]: { kind: 'delete' } as const },
+    };
+    await vault.seed({ ...failedDelete, disk: { ...stable, [decomposed]: 'newer\n' } });
+    expect((await vault.run()).status.outcome).toBe('ok');
+    expect(vault.git.get(composed)).toBe('newer\n');
+    expect((await vault.saved()).disk[decomposed]).toBe('newer\n');
+
+    await vault.seed({ ...failedDelete, disk: { ...stable, [decomposed]: 'bye\n', [composed]: 'bye\n' } });
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'needs-attention', skipped: 1, pendingWriteBack: 1,
+    });
+    expect(vault.treeChanges).toEqual([]);
+    const saved = await vault.saved();
+    expect(identity(Object.keys(saved.disk), composed)).toHaveLength(2);
+    expect(saved.state.base[composed]?.text).toBe('bye\n');
+  });
+
+  it('shares one Obsidian budget between retries, the plan and a replan', async () => {
+    const vault = await world();
+    await vault.seed({
+      disk: { ...stable, 'Notes/Retry.md': 'old\n', 'Notes/stable-1.md': 'mine\n' },
+      git: { ...stable, 'Notes/Retry.md': 'new\n', 'Notes/stable-0.md': 'inbound\n' },
+      base: { ...stable, 'Notes/Retry.md': 'old\n' },
+      pending: { 'Notes/Retry.md': write('new\n') },
+    });
+    vault.rejectRefUpdates = 1;
+    expect((await vault.run({ maxChanged: 1 })).status).toMatchObject({
+      outcome: 'ok', pushed: 1, writtenBack: 0, deferredOnObsidian: 1,
+    });
+    const first = await vault.saved();
+    expect(first.disk['Notes/Retry.md']).toBe('new\n');
+    expect(first.disk['Notes/stable-0.md']).toBe('unchanged\n');
+    expect((await vault.run({ maxChanged: 1 })).status).toMatchObject({ outcome: 'ok', writtenBack: 1 });
+    expect((await vault.saved()).disk['Notes/stable-0.md']).toBe('inbound\n');
+  });
+
+  it('holds an older pending delete while deletes are disabled', async () => {
+    const vault = await world();
+    await vault.seed({
+      disk: { ...stable, 'Notes/Gone.md': 'gone\n' },
+      git: stable,
+      base: { ...stable, 'Notes/Gone.md': 'gone\n' },
+      pending: { 'Notes/Gone.md': { kind: 'delete' } },
+    });
+    expect((await vault.run({ maxDeletes: 0 })).status).toMatchObject({ outcome: 'ok-noop', pendingWriteBack: 1 });
+    expect(vault.treeChanges).toEqual([]);
+    const saved = await vault.saved();
+    expect(saved.disk['Notes/Gone.md']).toBe('gone\n');
+    expect(saved.state.base['Notes/Gone.md']?.text).toBe('gone\n');
+    expect(saved.state.pendingWriteBack).toEqual({ 'Notes/Gone.md': { kind: 'delete' } });
+  });
+});
+
+describe('run history', () => {
+  it.each([
+    ['final lease renewal', (vault: World) => { vault.onTree = () => { vault.loseLease = true; }; }],
+    ['both archive writes', (vault: World) => { vault.failUploads = true; }],
+  ])('keeps the failure streak and last success when the %s fails', async (_name, breakSave) => {
+    const vault = await world();
+    const earlier = '2026-01-01T00:00:00.000Z';
+    await vault.seed({ disk: stable, git: stable, base: stable, failures: 3, lastSuccessAt: earlier });
+    breakSave(vault);
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'failed', consecutiveFailures: 4, lastSuccessAt: earlier,
+    });
+    vault.busy = true;
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'skipped-busy', consecutiveFailures: 4, lastSuccessAt: earlier,
+    });
+    vault.busy = false;
+    vault.failVerify = true;
+    expect((await vault.run()).status).toMatchObject({ consecutiveFailures: 5, lastSuccessAt: earlier });
+
+    vault.failVerify = vault.failUploads = vault.loseLease = false;
+    delete vault.onTree;
+    const recovered = (await vault.run()).status;
+    expect(recovered).toMatchObject({ outcome: 'ok-noop', consecutiveFailures: 0 });
+    expect(recovered.lastSuccessAt).not.toBe(earlier);
+  });
+});
