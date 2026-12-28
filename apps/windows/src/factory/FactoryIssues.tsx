@@ -2,7 +2,7 @@ import { useCallback, useMemo } from "react";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { useFactoryRefresh, useTick } from "../chat/FactoryReadStatus";
 import { columns, sampleBoard, titleCase, validTasks, type Board, type BoardCard, type Job } from "../chat/factory-data";
-import { checkNames, needsTest, testLabel, toneNames, type ShownItem } from "./overview";
+import { checkNames, testLabel, toneNames, type ShownItem } from "./overview";
 
 const validLabels = (value: unknown): value is string[] => Array.isArray(value) && value.every(label => typeof label === "string");
 
@@ -40,15 +40,13 @@ function item(number: number | undefined, title: string, labels: string[] | unde
     number ? "Labels: " + (validLabels(labels) ? labels.join(", ") || "none" : "unavailable") : undefined, ...fields]
     .filter(Boolean).join(" · ").replace(/[\r\n\t]+/g, " ");
 }
-export function copyIssues(rows: { card: BoardCard; lane: string }[]) {
-  return rows.map(({ card: { issue, pr, task }, lane }) => {
-    const test = needsTest(issue);
-    return item(issue.number, issue.title, issue.labels, [
-      test ? toneNames.test : columns[lane], ...(test ? [] : [task?.agent ?? issue.worker, task?.activity]),
-      pr && (pr.draft ? "Draft PR #" : "PR #") + pr.number, pr?.checks,
-      issue.blockedBy?.length ? "Blocked by " + issue.blockedBy.map(n => "#" + n).join(", ") : undefined, issue.updatedAt,
-    ]);
-  }).join("\n");
+export function copyIssues(rows: { card: BoardCard; lane: string; test?: string }[]) {
+  return rows.map(({ card: { issue, pr, task }, lane, test }) => item(issue.number, issue.title, issue.labels, [
+    // A tagged test is told by what the Board says of it, never by the worker record that calls it ready.
+    test ?? columns[lane], ...(test ? [] : [task?.agent ?? issue.worker, task?.activity]),
+    pr && (pr.draft ? "Draft PR #" : "PR #") + pr.number, pr?.checks,
+    issue.blockedBy?.length ? "Blocked by " + issue.blockedBy.map(n => "#" + n).join(", ") : undefined, issue.updatedAt,
+  ])).join("\n");
 }
 export function copyOverview(items: ShownItem[], labels: (number: number) => string[] | undefined) {
   return items.map(({ issue, tone, headline, action, worker, pr, evidenceAt, stale }) => item(issue.number, issue.title, labels(issue.number), [
