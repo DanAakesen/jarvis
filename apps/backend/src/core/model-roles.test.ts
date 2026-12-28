@@ -58,7 +58,7 @@ describe('model roles across providers', () => {
     expect(roles.copilot.model).toBe('gpt-6.2-sol');
     expect(validateSettingsPatch({ roles: { copilot: { model: 'default' } } })?.roles?.copilot?.model).toBe('gpt-6.2-sol');
     expect(validateSettingsPatch({ copilot: { model: 'default' } })?.copilot?.model).toBe('gpt-6.2-sol');
-    expect(validateSettingsPatch({ copilot: { model: 'claude-sonnet-5.6' } })?.roles?.copilot?.model).toBe('claude-sonnet-5.6');
+    expect(validateSettingsPatch({ copilot: { model: 'claude-sonnet-5.5' } })?.roles?.copilot?.model).toBe('claude-sonnet-5.5');
     // Without discovered runner metadata, Codex offers no static fallback list and rejects writes.
     expect(modelsForRole(empty, 'codex')).toEqual([]);
     expect(codexTaskModels(empty)).toEqual([]);
@@ -90,6 +90,17 @@ describe('model roles across providers', () => {
     }), empty);
     expect(legacyNone.roles.codex).toEqual({ model: 'gpt-6.2-sol', reasoningEffort: 'default' });
     expect(legacyNone.codex).toEqual({ model: 'gpt-6.2-sol', reasoning: 'default' });
+  });
+
+  it('neither offers nor accepts a Copilot model the pinned runner cannot verify', () => {
+    const options = settingsOptionsForCatalogue(catalogue);
+    for (const offered of [
+      options.copilotModels, options.roles.copilot.models, options.taskOnlyModels.copilot.models,
+    ]) {
+      expect(offered).not.toContain('claude-sonnet-5.6');
+    }
+    expect(validateSettingsPatch({ copilot: { model: 'claude-sonnet-5.6' } })).toBeNull();
+    expect(validateSettingsPatch({ roles: { copilot: { model: 'claude-sonnet-5.6' } } })).toBeNull();
   });
 
   it('keeps a saved Copilot model that is no longer offered, without accepting it as a new choice', async () => {

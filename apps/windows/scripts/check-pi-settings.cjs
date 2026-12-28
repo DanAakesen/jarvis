@@ -21,10 +21,10 @@ void app.whenReady().then(async()=>{
      model,
      reasoningEffort,
      version,
-     models:["gpt-6.3-astra","claude-sonnet-5.6","gemini-4.0-fast"],
+     models:["gpt-6.3-astra","fixture-model-1.5","gemini-4.0-fast"],
      reasoningEffortsByModel:{
        "gpt-6.3-astra":["medium","high","xhigh"],
-       "claude-sonnet-5.6":["low","medium"],
+       "fixture-model-1.5":["low","medium"],
        "gemini-4.0-fast":["low","high"],
      },
    });
@@ -40,8 +40,8 @@ void app.whenReady().then(async()=>{
    const backgroundWrites=[];
    const makeBackground=(model,reasoningEffort,version)=>({
      available:true,model,reasoningEffort,version,
-     models:["claude-sonnet-5.6","gemini-4.0-fast"],
-     reasoningEffortsByModel:{"claude-sonnet-5.6":["low","medium"],"gemini-4.0-fast":["low","high"]},
+     models:["fixture-model-1.5","gemini-4.0-fast"],
+     reasoningEffortsByModel:{"fixture-model-1.5":["low","medium"],"gemini-4.0-fast":["low","high"]},
      health:{status:model?"unknown":"degraded",...(model?{}:{reason:"no_model"}),consecutiveFailures:0,lastSuccessAt:null,lastFailureAt:null},
    });
 
@@ -133,13 +133,13 @@ void app.whenReady().then(async()=>{
    const effortSelect=find('select[name="pi.reasoningEffort"]');
    const modelOptions=[...modelSelect.options].filter(o=>!o.disabled).map(o=>o.value);
    const initialEfforts=[...effortSelect.options].filter(o=>!o.disabled).map(o=>o.value);
-   if(modelOptions.join()!=="gpt-6.3-astra,claude-sonnet-5.6,gemini-4.0-fast")throw Error("Unexpected PI model options: "+modelOptions.join());
+   if(modelOptions.join()!=="gpt-6.3-astra,fixture-model-1.5,gemini-4.0-fast")throw Error("Unexpected PI model options: "+modelOptions.join());
    if(initialEfforts.join()!=="medium,high,xhigh")throw Error("Unexpected initial PI effort options: "+initialEfforts.join());
 
-   // 2. Switch model to claude-sonnet-5.6 (incompatible with high): no auto-save, no auto-default, Save disabled until explicit effort chosen.
+   // 2. Switch model to fixture-model-1.5 (incompatible with high): no auto-save, no auto-default, Save disabled until explicit effort chosen.
    modelSelect.focus();
    if(document.activeElement!==modelSelect)throw Error("PI model select not focusable");
-   selectByName("pi.model","claude-sonnet-5.6");
+   selectByName("pi.model","fixture-model-1.5");
    await wait(()=>effortSelect.value==="");
    const switchedEfforts=[...effortSelect.options].filter(o=>!o.disabled).map(o=>o.value);
    if(switchedEfforts.join()!=="low,medium")throw Error("Efforts not restricted by selected model: "+switchedEfforts.join());
@@ -155,8 +155,8 @@ void app.whenReady().then(async()=>{
    button("Save PI settings").focus();
    if(document.activeElement!==button("Save PI settings"))throw Error("Save PI settings button not focusable");
    await press("Save PI settings");
-   await wait(()=>piWrites.length===1&&(piRegion.textContent||"").includes("claude-sonnet-5.6")&&(piRegion.textContent||"").includes("Medium"));
-   if(JSON.stringify(piWrites[0])!==JSON.stringify({model:"claude-sonnet-5.6",reasoningEffort:"medium",expectedVersion:"rev-1"}))
+   await wait(()=>piWrites.length===1&&(piRegion.textContent||"").includes("fixture-model-1.5")&&(piRegion.textContent||"").includes("Medium"));
+   if(JSON.stringify(piWrites[0])!==JSON.stringify({model:"fixture-model-1.5",reasoningEffort:"medium",expectedVersion:"rev-1"}))
      throw Error("Unexpected paired save payload: "+JSON.stringify(piWrites[0]));
 
    // 4. 409 conflict -> refresh from server, clear stale draft, show conflict notice, zero retries.
@@ -239,12 +239,12 @@ void app.whenReady().then(async()=>{
    if(!own.textContent.includes("No model chosen yet")||!own.textContent.includes("Needs attention"))throw Error("Unchosen PI model not reported: "+own.textContent);
    if(!button("Save PI settings",true).disabled)throw Error("Save enabled with nothing chosen");
    const chatWrites=piWrites.length;
-   selectByName("pi-background.model","claude-sonnet-5.6");
+   selectByName("pi-background.model","fixture-model-1.5");
    await wait(()=>find('select[name="pi-background.reasoningEffort"]'));
    selectByName("pi-background.reasoningEffort","low");
    await press("Save PI settings");
    await wait(()=>backgroundWrites.length===1&&own.textContent.includes("PI settings saved."));
-   if(JSON.stringify(backgroundWrites[0])!==JSON.stringify({model:"claude-sonnet-5.6",reasoningEffort:"low",expectedVersion:"rev-b1.e1"}))
+   if(JSON.stringify(backgroundWrites[0])!==JSON.stringify({model:"fixture-model-1.5",reasoningEffort:"low",expectedVersion:"rev-b1.e1"}))
      throw Error("Unexpected PI model payload: "+JSON.stringify(backgroundWrites[0]));
    if(piWrites.length!==chatWrites)throw Error("Saving PI's model also wrote Chat's");
 
