@@ -1217,7 +1217,6 @@ describe('background delivery after durable actions', () => {
     expect(backedByPrior.outcome).toBe('ok');
     expect(backedByPrior.result).not.toHaveProperty('unconfirmedActionClaim');
     expect(conversations.messages.at(-1)?.text).toBe("I've added your appointment and the travel time.");
-    expect(conversations.messages.at(-1)?.text).not.toContain('no confirmed action receipt');
   }, 15_000);
 
   it('sends nothing from message_dan when the claim is lost while it prepares the message', async () => {

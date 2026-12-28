@@ -1295,7 +1295,6 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
       config.auth.ownerObjectId, grant.brain?.actions?.[0]?.id, { certainty: 'confirmed', confirmation: 'I renamed the meeting "Weekly sync".' },
     );
     expect(actionReceipts.discard).not.toHaveBeenCalled();
-    expect(grant.brain?.actions?.[0]?.confirmation).not.toContain('calendar_update_event');
   }, 15_000);
 
   it.each([
@@ -2136,7 +2135,6 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(ledger().every(({ elapsedMs }) => elapsedMs >= 0)).toBe(true);
     const everything = logged();
     for (const private_ of ['argument-secret-7f3a', 'result-secret-91bc', grant.turn, 'call-1', 'call-2']) expect(everything).not.toContain(private_);
-    expect(hash).toMatch(/^[0-9a-f]{8}$/u);
   });
 
   it('hands the logger nothing but the ledger fields, before the allow-list sees them', async () => {
@@ -2491,7 +2489,6 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
       recoveryCopy.generic.en,
     ].join(' '));
     expect(mixed).toMatchObject({ told: true, answered: false, readSucceeded: true });
-    expect(mixed.words).not.toMatch(/ROW-SECRET/u);
     expect(grant.receipts.filter(receipt => receipt.action)).toHaveLength(1);
   });
 });

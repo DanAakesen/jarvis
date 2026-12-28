@@ -94,10 +94,6 @@ function projectNotFound(selector: string, projects: readonly Project[]): Projec
 }
 
 function ambiguousProject(projects: readonly Project[]): ProjectClarification {
-  if (projects.length === 1) {
-    const project = projects[0]!;
-    return new ProjectClarification(`Do you mean project ${candidatesMessage([project])}? No changes were made.`, projects);
-  }
   return new ProjectClarification(
     `That could mean more than one project: ${candidatesMessage(projects)}. Which one do you mean? No changes were made.`,
     projects,

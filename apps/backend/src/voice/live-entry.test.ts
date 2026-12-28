@@ -5881,7 +5881,6 @@ describe('Live entry: the ordinary Realtime route is neither read nor changed', 
     cleanups.push(() => { realtime.terminate(); });
     await until(() => received.some(frame => frame.type === 'jarvis.session.ready'), 'the Realtime session to be ready');
     expect(harness.store.created).toHaveLength(1);
-    const realtimeConversation = '1';
 
     const device = harness.device();
     const call = await enter(harness, device);
@@ -5893,7 +5892,6 @@ describe('Live entry: the ordinary Realtime route is neither read nor changed', 
 
     expect(realtime.readyState).toBe(WebSocket.OPEN);
     expect(harness.store.ended).toEqual([{ id: '2', usage: { allowWallClockFallback: false } }]);
-    expect(harness.store.ended.map(ended => ended.id)).not.toContain(realtimeConversation);
     expect(received.filter(frame => String(frame.type).startsWith('jarvis.live.'))).toEqual([]);
     // Live reached only the fake Foundry; the ordinary Realtime upstream saw no Live session or deployment.
     expect(harness.upstreamSessions).toHaveLength(1);

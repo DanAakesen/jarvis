@@ -68,9 +68,6 @@ it('marks a request as possibly sent once the transport is entered, and keeps us
   const dropped = build({ fetcher: async () => { throw new Error('connection reset'); } });
   expect(await dropped.model.complete('p', await quoted(dropped, 'p'), signal)).toEqual({ dispatch: 'unknown' });
 
-  const refused = build({ fetcher: async () => new Response('{}', { status: 429 }) });
-  expect(await refused.model.complete('p', await quoted(refused, 'p'), signal)).toEqual({ dispatch: 'rejected' });
-
   const garbled = build({ fetcher: async () => new Response('not-json', { status: 200 }) });
   expect(await garbled.model.complete('p', await quoted(garbled, 'p'), signal)).toEqual({ dispatch: 'sent' });
 

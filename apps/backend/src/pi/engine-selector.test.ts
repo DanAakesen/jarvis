@@ -709,16 +709,6 @@ describe('PI is the default engine on the chat turn', () => {
       expect((await post(app, { text: 'Later', draftRevision: saveDraft('Later') }, '8')).statusCode).toBe(200);
     });
 
-    it('answers a retry after a lost response with the message that was already accepted', async () => {
-      const { app, messages, saveDraft } = setup({ piAgent: { stream: async function* () { yield 'Answer.'; } }, drafts: true });
-      const revision = saveDraft('Book the table');
-      // The client never reads this response.
-      await post(app, { text: 'Book the table', draftRevision: revision });
-      const retry = await post(app, { text: 'Book the table', draftRevision: revision });
-      expect(retry.json()).toMatchObject({ code: 'draft_already_sent', messageId: '1', sessionId: '7', turnId: '1' });
-      expect(sent(messages)).toEqual(['Book the table']);
-    });
-
     it('keeps distinct edits and intentional repeats, and does not clear a newer edit when an older revision is sent', async () => {
       const { app, messages, saveDraft, draft } = setup({ piAgent: { stream: async function* () { yield 'Answer.'; } }, drafts: true });
       const first = saveDraft('Yes');

@@ -173,8 +173,6 @@ describe('Factory overview tones and Dan actions', () => {
       [4, 'Pull request closed without merging'], [6, 'Checks are failing and the agent stopped'],
     ] as const) {
       expect(itemFor(overview, number)).toMatchObject({ tone: 'queued', headline, action: null });
-      expect(column('ready')).not.toContain(number);
-      expect(column('needs_dan')).not.toContain(number);
     }
     expect(column('backlog')).toEqual([1, 2, 3, 4]);
     expect(column('ready')).toEqual([]);

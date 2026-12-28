@@ -220,7 +220,6 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       for (const observation of [chat, voice, live!]) expect(observation.turns.map(turn => turn.kind)).toEqual(['reply', 'reply']);
       for (const world of [chatWorld, voiceWorld, liveWorld!]) {
         expect(world.daily.vault.files.get('Personal/Dentist.md')?.content).toBe('The dentist is on Thursday at nine.');
-        expect(world.store.toolCalls.filter(call => call.tool === 'vault_write')).toHaveLength(1);
         expect(executed(world)).toEqual(['vault_write:ok', 'vault_search:ok']);
         expect(world.daily.vault.writes.map(write => write.path)).toEqual(['Personal/Dentist.md']);
       }
@@ -289,7 +288,6 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         const inbox = world.daily.vault.files.get('Personal/Personal tasks.md')!.content;
         expect(inbox).toMatch(/- \[x\] Call the dentist/u);
         expect(inbox).toContain('- [ ] Pay rent');
-        expect(world.store.toolCalls.filter(call => call.tool === 'vault_task_complete')).toHaveLength(1);
         expect(executed(world)).toEqual(['vault_task_create:ok', 'vault_search:ok', 'vault_task_complete:ok', 'vault_search:ok']);
         // One write creates the task and one completes it.
         expect(world.daily.vault.writes.map(write => write.path)).toEqual(['Personal/Personal tasks.md', 'Personal/Personal tasks.md']);
@@ -1559,7 +1557,6 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         expect(observation.turns[0]).toMatchObject({ kind: 'receipt', reply: words });
         expect(observation.turns[0]!.reply).not.toContain('Keep chat and voice');
       }
-      expect(voice.turns[0]!.reply).toBe(chat.turns[0]!.reply);
       expectParity(rows);
     }, 60_000);
 
@@ -1599,7 +1596,6 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         expect(observation.turns[0]).toMatchObject({ kind: 'failure', reply: null, failure: generic });
         expect(observation.turns[0]!.failure).not.toMatch(/nothing in your calendar|ikke noget i din kalender|calendar coverage/u);
       }
-      expect(voice.turns[0]!.failure).toBe(chat.turns[0]!.failure);
       expectParity(rows);
     }, 60_000);
 

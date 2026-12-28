@@ -467,7 +467,6 @@ describe('GET /factory/workspace-artifacts/html/:artifactId', () => {
     const body = response.json() as Record<string, unknown>;
     expect(body.html).toBe(page(`revision ${expected}`));
     expect(Object.keys(body).sort()).toEqual([...legacyKeys].sort());
-    expect(Object.keys(body).every((key) => legacyKeys.includes(key))).toBe(true);
     expect(isHtmlArtifact(body)).toBe(true);
     expect(response.headers['cache-control']).toBe('private, no-store');
     expect(read).not.toHaveBeenCalled();

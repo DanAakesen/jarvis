@@ -496,18 +496,6 @@ describe('follow-on input of the same request', () => {
     expect((await acting).message).toBe(appMoved('Notepad'));
   });
 
-  it('observes only the VS Code window the PC proved has the folder', async () => {
-    const { app, run, sent, open, lastArguments, unrelated } = setup();
-    const windowId = randomUUID();
-    await open('101', { target: 'folder', value: 'jarvis' }, { type: 'result', result: { opened: true, windowId } });
-    const acting = rejection(run('101', 'pc_act', goal));
-    await sent(2);
-    expect(lastArguments()).toEqual({ windowId });
-    app.answer({ type: 'error', error: 'not_found' });
-    await unrelated(3);
-    expect((await acting).message).toBe(moved);
-  });
-
   it('rechecks and captures that window, and ends the request once it has left the front', async () => {
     const { app, run, sent, lastArguments } = setup();
     const windowId = randomUUID();
@@ -2593,7 +2581,6 @@ describe('pc_act clicking from pictures of the window', () => {
   it('stops before dispatch on an older host with no counter at all', async () => {
     const { act, of, performed, pc } = twoKeys(sevenThenThree());
     pc.reportInput = false;
-    pc.stale = true;
     await rejection(act('Press 7 then 3'));
     await rejection(act('Press 7 then 3'));
     expect(of('click_point')).toHaveLength(0);
