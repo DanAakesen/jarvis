@@ -85,6 +85,7 @@ enum LiveVoiceCopy {
         case .stopped: "Live was stopped. Start it again to continue."
         case .replaced: "A newer Live call took this call's place. Start again to continue."
         case .dropped: "The connection dropped. Start again to continue."
+        case .notRejoined: "Live could not rejoin your earlier call. Start again to go on."
         case .ended: "The call ended."
         case .briefingStale: "That Home message changed, so no call started."
         case .briefingUnavailable: "That Home message is not available, so no call started."

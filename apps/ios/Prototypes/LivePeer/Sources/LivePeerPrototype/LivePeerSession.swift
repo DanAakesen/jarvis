@@ -62,7 +62,7 @@ import JarvisCore
 //   any motion, and every press, hold, history and effect record stays. The lookup's own later `work.finished` refines it
 //   once (and never brings it back to the lists); a stale, duplicate, unmatched or bulk result, `unknown_work`, a timeout, a
 //   lost socket or provider motion says nothing of the kind. A complete `session.resumed` list speaks only for the retained
-//   lookups of its own grant.
+//   lookups of its own grant, except after a return: the host closed the earlier grant's runs, so they are settled too.
 // - Reply notices. The relay's `reply.unavailable` is told for any message this connection accepted, once, under its own
 //   conversation, never attached to a later press: `timeout` is the relay's word that nothing came (and the core's `.unanswered`
 //   for the newest press), `ambiguous` is only uncertainty about the reply (the storage outcome was lost), shown as such and
@@ -112,8 +112,14 @@ public protocol LiveBroker: AnyObject {
     /// quietly: a broker that cannot send it (an older host, a reference outside the host's grammar, or an offer on a socket
     /// that already carries a call) answers `.denied(.briefingUnavailable)` and nothing is offered. A host that no longer
     /// holds the message answers `.denied(.staleBriefing)`. Neither is retried without the message or with another one.
-    func connect(offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?) async
-        -> LiveConnectOutcome
+    /// `resume` asks to return to the conversation a dropped call left open. A host that no longer holds it answers
+    /// `.denied(.conversationUnavailable)` and starts nothing.
+    func connect(
+        offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?, resume: String?
+    ) async -> LiveConnectOutcome
+    /// Closes the channel without ending the call there, so the host keeps its conversation for Dan's return. The
+    /// default does nothing.
+    func drop()
     func send(_ frame: LiveControlFrame)
     /// Dan ended a call that is still connecting. A broker that can tell the host (an entry that has an End before
     /// `ready`) does so; the default does nothing, which is how the fixture broker and the existing tests behave.
@@ -128,8 +134,10 @@ public protocol LiveBroker: AnyObject {
 
 extension LiveBroker {
     public func connect(offerSDP: String) async -> LiveConnectOutcome {
-        await connect(offerSDP: offerSDP, share: nil, reserveVideo: false, homeBriefing: nil)
+        await connect(offerSDP: offerSDP, share: nil, reserveVideo: false, homeBriefing: nil, resume: nil)
     }
+
+    public func drop() {}
 
     public func cancelConnect() {}
 
@@ -470,6 +478,12 @@ public final class LivePeerSession {
     /// names another grant is not this call's, whatever session and epoch it carries.
     public var callGrantID: String? { identity == nil ? nil : grant }
 
+    /// The conversation a dropped call left open: Dan's next `start()` returns to it. Nil while a call runs, after an
+    /// actual end, and once the host said it cannot hand it back.
+    public var resumableConversationID: String? {
+        !endOffered && (phase == .ended || phase == .fellBack) ? knownSession : nil
+    }
+
     /// Work the broker keeps running without a media session: after a lost or replaced peer, and until it finishes,
     /// is stopped, or Dan hangs up. A host lookup is kept past a hangup too (the broker does not stop it), until the next
     /// session says whether it still runs.
@@ -499,6 +513,9 @@ public final class LivePeerSession {
         homeBriefing briefing: JarvisHomeBriefingRef? = nil
     ) async {
         guard phase == .idle || phase == .ended || phase == .fellBack else { return }
+        // A dropped call's conversation is asked for by name. A return that does not get through leaves it with the host
+        // for Dan's next start; only the host saying it is gone (or revoked, or replaced) ends it.
+        let resume = resumableConversationID
         generation += 1
         callSerial += 1
         let mine = generation
@@ -526,6 +543,12 @@ public final class LivePeerSession {
         setPhase(.connecting)
         var withVideo = offerVideo
         let declared = offerVideo ? share : nil
+        func startFailed(_ reason: LiveCode) {
+            guard resume != nil else { return fallBack(reason) }
+            homeBriefing = carriedBriefing
+            homeBriefingStatus = carriedBriefingStatus
+            finish(LiveEnd(reason: reason, reconnectable: true), keeping: .all)
+        }
         while true {
             let attempt = makeMedia()
             media = attempt
@@ -537,15 +560,15 @@ public final class LivePeerSession {
                 guard mine == generation else { attempt.close(); return }
                 if let broken = LiveOfferShape.check(offer) {
                     attempt.close()
-                    if mine == generation { fallBack(broken) }
+                    if mine == generation { startFailed(broken) }
                     return
                 }
                 outcome = await broker.connect(
                     offerSDP: offer, share: withVideo ? declared : nil, reserveVideo: withVideo && reserving,
-                    homeBriefing: briefing)
+                    homeBriefing: briefing, resume: resume)
             } catch {
                 attempt.close()
-                if mine == generation { fallBack(.localFailure) }
+                if mine == generation { startFailed(.localFailure) }
                 return
             }
             guard mine == generation else { abandon(outcome, attempt, call: call); return }
@@ -556,17 +579,31 @@ public final class LivePeerSession {
                 if let declared { onEvent(.shareRefused(declared, .videoNotPermitted)) }
             case let .denied(reason):
                 attempt.close()
-                // A revoked grant stops everything the broker kept; any other refusal says nothing about it.
-                finish(LiveEnd(reason: reason, reconnectable: false), keeping: reason == .revoked ? .none : .all)
+                let gone = reason == .revoked || reason == .conversationUnavailable
+                if resume != nil, !gone, reason != "replaced" {
+                    // The host may have claimed it for this offer; it keeps it only if the channel goes without End.
+                    broker.drop()
+                    return startFailed(reason)
+                }
+                // A revoked grant or a conversation the host no longer holds keeps none of its work; any other refusal
+                // says nothing about it. This end is actual, so Dan's words go to their Chat once.
+                finish(LiveEnd(reason: reason, reconnectable: false), keeping: gone ? .none : .all)
                 return
             case let .fallback(reason):
                 attempt.close()
-                fallBack(reason)
+                startFailed(reason)
                 return
             case let .ready(ready):
                 do { try await attempt.apply(answer: ready.sdpAnswer) } catch {
-                    abandon(outcome, attempt, call: call)
-                    if mine == generation { fallBack(.localFailure) }
+                    if resume != nil, mine == generation {
+                        // A hang-up would end the conversation; dropping the channel leaves it for Dan's next start.
+                        attempt.close()
+                        broker.drop()
+                        startFailed(.localFailure)
+                    } else {
+                        abandon(outcome, attempt, call: call)
+                        if mine == generation { fallBack(.localFailure) }
+                    }
                     return
                 }
                 guard mine == generation else { abandon(outcome, attempt, call: call); return }
@@ -624,7 +661,7 @@ public final class LivePeerSession {
                 let early = held
                 held = []
                 early.forEach(receive)
-                reconcileRetained()
+                reconcileRetained(returned: resume != nil)
                 return
             }
         }
@@ -1467,12 +1504,13 @@ public final class LivePeerSession {
     /// own grant's ledger only: for work kept under this grant, a provider call that is not listed is over, and a host
     /// lookup that is not listed is no longer running with an outcome the device does not know (the answer, if any, is in
     /// the host's store, not in a frame). Work kept under an earlier grant is not this list's to settle and stays as it
-    /// was: nothing is inferred about it.
-    private func reconcileRetained() {
+    /// was: nothing is inferred about it. A return (`returned`) is the exception: the host closed the earlier grant's
+    /// runs with the lost channel before it handed the conversation back, so its work is settled too.
+    private func reconcileRetained(returned: Bool) {
         let confirmed = resumedKeys ?? []
         resumedKeys = nil
         guard acceptsAudio, let grant else { return }
-        let unlisted = retained.subtracting(confirmed).filter { callGrant[$0] == grant }
+        let unlisted = retained.subtracting(confirmed).filter { returned || callGrant[$0] == grant }
         let gone = unlisted.filter { !$0.isHostLookup }.compactMap { known[$0] }.ordered()
         let unknown = unlisted.filter(\.isHostLookup).compactMap { known[$0] }.ordered()
         retained.subtract(unlisted)

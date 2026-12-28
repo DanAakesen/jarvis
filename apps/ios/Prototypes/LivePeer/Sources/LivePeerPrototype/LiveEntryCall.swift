@@ -16,8 +16,8 @@ import JarvisCore
 //  2. The host's own end (`jarvis.live.ended`) is not a broker frame. It is handed to the session as the end it is, under
 //     the grant and epoch of the call it names, so the session's own guards and its own handoff rules decide.
 //  3. A socket that closed with no word from the host is `transportLost()` after `typedPathLost`. The host ends the call
-//     when its socket closes (L2), so nothing reopens here: the next call is Dan's own `start()`, a new socket, and a new
-//     conversation.
+//     when its socket closes (L2) and keeps the conversation, so nothing reopens here: Dan's own `start()` opens a new
+//     socket and returns to that conversation, with a new grant.
 //
 // Nothing here touches capture. The microphone is enabled by the session when a call is live and nothing holds it, and a
 // socket is only opened by a `start()` Dan made.

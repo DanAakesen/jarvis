@@ -10,6 +10,8 @@ enum LiveVoiceFailure: Equatable {
     case couldNotStart, couldNotReach, notAvailable
     /// `replaced` is the host ending this call because a newer Live call took its place: the host's own reason, not a fault.
     case stopped, replaced, dropped, ended
+    /// The host no longer holds the dropped call's conversation, so nothing was started. Start again is a new call.
+    case notRejoined
     /// The host refused the Home message the call was opened for, before it created anything: the message changed, or it
     /// can no longer be found. No call started, and none starts by itself without the message.
     case briefingStale, briefingUnavailable
@@ -388,7 +390,16 @@ final class LiveVoiceCall {
         homeBriefing ref: JarvisHomeBriefingRef? = nil
     ) {
         guard canStart else { return }
-        captionState = LiveCaptions()
+        // Start again after a drop returns to the same conversation: its captions and Dan's mute stay. A Home message,
+        // another sign-in or an actual end makes a new call, which starts clean.
+        let returns = ref == nil && call?.session.resumableConversationID != nil
+            && epoch == VoiceScreenModel.shared.typedHandoffEpoch
+        if returns {
+            captionState.startSession()
+        } else {
+            captionState = LiveCaptions()
+            call?.session.setMuted(false)
+        }
         failure = nil
         briefingNotice = nil
         movedUnsentWords = false
@@ -670,9 +681,10 @@ final class LiveVoiceCall {
         case .revoked: .stopped
         case .staleBriefing: .briefingStale
         case .briefingUnavailable: .briefingUnavailable
+        case .conversationUnavailable: .notRejoined
         case "replaced": .replaced
         case .transportLost, .desynchronised: .dropped
-        default: .ended
+        default: end.reconnectable ? .dropped : .ended
         }
     }
 

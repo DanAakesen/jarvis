@@ -170,6 +170,7 @@ final class EntryRig {
     var nextSockets: [() -> FakeLiveSocket] = []
     var holdsOffers = false
     var holdsApply = false
+    var failsApply = false
     /// While set, the entry's wait for the host to answer a hangup does not end by itself: the window in which the host
     /// has not answered yet, until `releaseHangupWait()` stands in for the wait running out.
     var holdsHangupWait = false
@@ -209,6 +210,7 @@ final class EntryRig {
                 let made = FakeMedia()
                 made.holdsOffer = holdsOffers
                 made.holdsApply = holdsApply
+                if failsApply { made.applyError = FakeMedia.Failure.rejected }
                 medias.append(made)
                 return made
             },

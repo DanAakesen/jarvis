@@ -304,10 +304,15 @@ final class LiveEntryLoopbackTests: XCTestCase {
         XCTAssertEqual(rig.transports.count, 1)
     }
 
-    func testADroppedSocketEndsOnlyTheCallAtTheHostAndOnlyDansOwnStartOpensAnotherConversation() async throws {
+    func testADroppedSocketIsKeptByTheHostAndOnlyDansOwnStartReturnsToThatConversation() async throws {
         let rig = rig()
         let first = try await live(rig)
         let firstMedia = rig.media
+        rig.session.setDraft("Book a table for two.")
+        _ = try XCTUnwrap(rig.session.sendTyped())
+        _ = try await rig.untilHost("the first press to be stored") { $0.messages.count == 1 }
+        await rig.within("its receipt") { rig.session.typedHolds.isEmpty }
+        rig.session.setMuted(true)
 
         rig.dropAll()
         await rig.within("the call to be lost") { rig.session.phase == .ended }
@@ -318,27 +323,63 @@ final class LiveEntryLoopbackTests: XCTestCase {
         XCTAssertEqual(host.conversationsEnded, 0, "the conversation outlives the call: the host keeps it for Dan to return to")
         XCTAssertEqual(rig.ends.map(\.reason), [.transportLost])
         XCTAssertEqual(rig.ends.last?.reconnectable, true)
+        XCTAssertEqual(rig.session.resumableConversationID, first.jarvisSessionId)
 
         let microphone = firstMedia.microphoneCalls
         XCTAssertEqual(rig.transports.count, 1, "nothing reopened on its own")
         XCTAssertEqual(rig.medias.count, 1, "no peer was made without Dan's own start")
         XCTAssertEqual(firstMedia.microphoneCalls, microphone, "and nothing captured")
 
-        // This prototype's start is always a new call. The host ends the conversation it was keeping when a new call opens.
         let task = rig.start()
         await rig.within("the deliberate retry to be live") { rig.session.phase == .live && rig.transports.count == 2 }
         await task.value
-        let second = try await rig.untilHost("a second grant and the first conversation ended") { $0.grants.count == 2 && $0.conversationsEnded == 1 }
-        XCTAssertNotEqual(second.grants[1].jarvisSessionId, first.jarvisSessionId, "a deliberate start is a new conversation")
-        XCTAssertNotEqual(second.grants[1].grantId, first.grantId)
-        XCTAssertEqual(second.conversationsCreated, 2)
+        let second = try await rig.untilHost("a second grant") { $0.grants.count == 2 }
+        XCTAssertEqual(second.grants[1].jarvisSessionId, first.jarvisSessionId, "the same conversation")
+        XCTAssertNotEqual(second.grants[1].grantId, first.grantId, "with a grant of its own")
+        XCTAssertEqual(second.conversationsCreated, 1)
+        XCTAssertEqual(second.conversationsEnded, 0)
         XCTAssertEqual(rig.medias.count, 2)
-        XCTAssertEqual(rig.session.binding?.sessionId, second.grants[1].jarvisSessionId)
+        XCTAssertTrue(rig.session.isMuted)
+        XCTAssertFalse(rig.media.microphoneCalls.contains(true))
+
+        await rig.within("typing to be announced again") { rig.session.typed.isAvailable }
+        rig.session.setDraft("Make it three.")
+        _ = try XCTUnwrap(rig.session.sendTyped())
+        let followed = try await rig.untilHost("the follow-up to be stored") { $0.messages.count == 2 }
+        XCTAssertEqual(followed.messages.map(\.sessionId), [first.jarvisSessionId, first.jarvisSessionId])
+        XCTAssertEqual(followed.messages.map(\.text), ["Book a table for two.", "Make it three."], "nothing sent twice")
 
         // End it, so the host is not left holding a live call when it is reset for the next test.
         rig.call.hangUp()
         await rig.within("the retry to end") { rig.session.phase == .ended }
-        _ = try await rig.untilHost("both conversations to be ended") { $0.conversationsEnded == 2 }
+        _ = try await rig.untilHost("the conversation to be ended") { $0.conversationsEnded == 1 }
+    }
+
+    func testAReturnToAConversationTheHostNoLongerHoldsStartsNothingAndOffersTheWordsToItsChat() async throws {
+        let rig = rig()
+        let first = try await live(rig)
+        rig.session.setDraft("keep these words")
+        rig.dropAll()
+        await rig.within("the call to be lost") { rig.session.phase == .ended }
+        _ = try await rig.untilHost("the host to close the call") { $0.foundryCloses == [1] }
+        // Another device of the same owner starts a call, which ends the conversation the host was keeping.
+        _ = try await LoopbackHost.send("replace")
+        _ = try await rig.untilHost("the kept conversation to end") { $0.conversationsEnded == 1 }
+
+        let task = rig.start()
+        await rig.within("the return to be refused") { rig.ends.count == 2 }
+        await task.value
+        XCTAssertEqual(rig.ends.last?.reason, .conversationUnavailable)
+        XCTAssertEqual(rig.ends.last?.reconnectable, false)
+        XCTAssertNil(rig.session.resumableConversationID)
+        let offered = rig.events.compactMap { event -> LiveTypedHandoffOffer? in
+            if case let .ended(_, offer) = event { offer } else { nil }
+        }
+        XCTAssertEqual(offered.map(\.conversationID), [first.jarvisSessionId])
+        XCTAssertEqual(offered.first?.handoff.text, "keep these words")
+        let host = try await LoopbackHost.snapshot()
+        XCTAssertEqual(host.conversationsCreated, 2, "only the other device's call")
+        XCTAssertEqual(host.foundryCreates, 2, "nothing was created for the refused return")
     }
 
     func testAnotherDevicesEntryRevokesThisCallAndNothingRestartsIt() async throws {

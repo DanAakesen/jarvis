@@ -132,9 +132,11 @@ enum LiveEntryWire {
     /// only on the first offer of an entry socket (the client decides that), because the host ends the entry when a
     /// later offer changes or adds it.
     static func offer(
-        _ sdp: String, share: LiveShareSource? = nil, reserveVideo: Bool = false, homeBriefing: JarvisHomeBriefingRef? = nil
+        _ sdp: String, share: LiveShareSource? = nil, reserveVideo: Bool = false, homeBriefing: JarvisHomeBriefingRef? = nil,
+        resume: String? = nil
     ) throws -> String {
         var fields: [String: Any] = ["type": "jarvis.live.offer", "sdp": sdp]
+        if let resume { fields["jarvisSessionId"] = resume }
         if let share { fields["share"] = share.rawValue }
         if reserveVideo { fields["reserveVideo"] = true }
         if let homeBriefing { fields["homeBriefingRef"] = ["id": homeBriefing.id, "revision": homeBriefing.revision] }

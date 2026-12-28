@@ -86,6 +86,9 @@ final class FakeBroker: LiveBroker {
     var replies: [LiveConnectOutcome] = []
     var holdsReplies = false
     private(set) var offers: [String] = []
+    /// The conversation each offer asked to return to, in the order the offers were made; nil is a new call.
+    private(set) var resumes: [String?] = []
+    private(set) var drops = 0
     /// The `share` each offer declared, in the order the offers were made; nil is an audio-only offer.
     private(set) var shares: [LiveShareSource?] = []
     /// Whether each offer asked for a video reservation, in the order the offers were made.
@@ -98,15 +101,18 @@ final class FakeBroker: LiveBroker {
     var waitingCount: Int { waiting.count }
 
     func connect(
-        offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?
+        offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?, resume: String?
     ) async -> LiveConnectOutcome {
         offers.append(offerSDP)
+        resumes.append(resume)
         shares.append(share)
         reserves.append(reserveVideo)
         briefings.append(homeBriefing)
         if holdsReplies { return await withCheckedContinuation { waiting.append($0) } }
         return replies.isEmpty ? .fallback("create_failed") : replies.removeFirst()
     }
+
+    func drop() { drops += 1 }
 
     func send(_ frame: LiveControlFrame) { sent.append(frame) }
 

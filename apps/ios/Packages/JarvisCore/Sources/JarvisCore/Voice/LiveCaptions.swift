@@ -81,7 +81,13 @@ public struct LiveCaptions: Equatable, Sendable {
 
     public init() {}
 
-    /// True when the shown text changed.
+    /// A call that returns to the same conversation runs on a new provider session with its own timeline and event ids.
+    /// What was shown stays; the next words start their own entry.
+    public mutating func startSession() {
+        seenEventIDs = []
+        turns = [:]
+        lastSpoke = [:]
+    }
     @discardableResult
     public mutating func receive(_ fragment: LiveTranscriptFragment) -> Bool {
         if let eventID = fragment.eventID, !markEvent(eventID) { return false }

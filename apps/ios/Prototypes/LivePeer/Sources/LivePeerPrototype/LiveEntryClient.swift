@@ -11,11 +11,10 @@ import JarvisCore
 // or reads the token before an offer is asked for, so nothing captures or dials on a reconnect Dan did not start. It
 // never logs, and the token only exists as a local between the provider and the opening request's subprotocol.
 //
-// One socket is one conversation at the host. A first offer mints the conversation and its grant; a later offer on the
-// SAME open socket is a reconnect (same grant, new epoch); a socket that closed is gone for good, because the host ends
-// the call when its socket closes (no reconnect grace, L2), so the next call opens a new socket and gets a NEW
-// conversation. The session already offers the old conversation's unsent words and uncertain presses to its own Chat
-// when a different conversation answers.
+// One socket is one call at the host. A first offer mints a conversation and its grant; a later offer on the SAME open
+// socket is a reconnect (same grant, new epoch). A socket that closed ends its call, and the host keeps that
+// conversation for Dan's next start: its offer names it (`jarvisSessionId`) on a new socket and gets a new grant and
+// epoch. A host that no longer holds it says `conversation_unavailable` and starts nothing.
 
 /// What the client tells its owner, after a call was answered. Everything before that is the answer to `connect`.
 public enum LiveEntryEvent: Equatable, Sendable {
@@ -116,6 +115,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
     private var pendingShare: LiveShareSource?
     private var pendingReserve = false
     private var pendingHomeBriefing: JarvisHomeBriefingRef?
+    private var pendingResume: String?
     private var opening: Int?
     private var connectSerial = 0
 
@@ -138,7 +138,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
     // MARK: LiveBroker
 
     public func connect(
-        offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?
+        offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?, resume: String?
     ) async -> LiveConnectOutcome {
         // The next offer only after the previous one was answered or refused (L3). A socket that Dan ended while it was still
         // opening is not an offer in flight: it closes itself when it comes up, and a Start made since is not held for it.
@@ -167,8 +167,16 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             pendingShare = share
             pendingReserve = reserveVideo
             pendingHomeBriefing = homeBriefing
+            pendingResume = resume
             deliverOffer(on: link)
         }
+    }
+
+    /// Closes the socket without End, so the host keeps the conversation for Dan's return.
+    public func drop() {
+        guard let link, awaiter == nil else { return }
+        link.phase = .closed
+        finish(link)
     }
 
     public func send(_ frame: LiveControlFrame) {
@@ -311,6 +319,8 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         pendingReserve = false
         let briefing = pendingHomeBriefing
         pendingHomeBriefing = nil
+        let resume = pendingResume
+        pendingResume = nil
         // The Home message is Dan's explicit choice for this call, so it is never dropped and never sent where the host
         // would end the entry: only to a host that advertised it, in the host's token grammar, and only on the first offer
         // of a socket. An offer on a socket that already carries a call is a reconnect of that call, and the host ends the
@@ -334,7 +344,8 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             return
         }
         guard sdp.utf16.count <= link.maxSdpChars,
-              let text = try? LiveEntryWire.offer(sdp, share: share, reserveVideo: reserve, homeBriefing: briefing)
+              let text = try? LiveEntryWire.offer(
+                sdp, share: share, reserveVideo: reserve, homeBriefing: briefing, resume: resume)
         else {
             resolve(.denied(.invalidOffer))
             return
@@ -484,6 +495,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         pendingOffer = nil
         pendingShare = nil
         pendingHomeBriefing = nil
+        pendingResume = nil
         continuation.resume(returning: outcome)
     }
 }

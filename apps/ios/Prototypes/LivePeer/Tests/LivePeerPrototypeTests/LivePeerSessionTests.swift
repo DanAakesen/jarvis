@@ -76,6 +76,98 @@ final class LivePeerSessionTests: XCTestCase {
         XCTAssertEqual(rig.broker.sent.first?.epoch, 7)
     }
 
+    // MARK: Returning after a drop
+
+    private func handoffs(_ rig: Rig) -> [LiveTypedHandoffOffer] {
+        rig.events.compactMap { event in
+            switch event {
+            case let .typedHandoff(offer): offer
+            case let .ended(_, offer): offer
+            default: nil
+            }
+        }
+    }
+
+    func testAReturnAsksForTheSameConversationKeepsMuteAndSettlesWhatTheEarlierGrantRan() async {
+        let rig = await Rig.live()
+        rig.workStarted("d1", callId: "c1")
+        rig.lookupStarted()
+        rig.session.setMuted(true)
+        rig.session.transportLost()
+        XCTAssertEqual(rig.session.resumableConversationID, "js-1")
+
+        rig.broker.replies = [Rig.ready(grantId: "grant-2")]
+        await rig.session.start()
+
+        XCTAssertEqual(rig.broker.resumes, [nil, "js-1"])
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertTrue(rig.session.isMuted)
+        XCTAssertFalse(rig.media.microphoneCalls.contains(true))
+        XCTAssertTrue(rig.session.retainedWork.isEmpty, "the earlier grant's runs ended with its channel")
+        XCTAssertTrue(rig.events.contains { if case let .workFinished(work, outcome) = $0 { work.callId == "c1" && outcome == .sessionEnded } else { false } })
+        XCTAssertEqual(rig.session.outcomeUnknownLookups.map(\.callId), ["typed_m-7"])
+        rig.workStarted("d2", callId: "c2")
+        XCTAssertTrue(rig.session.work.isEmpty, "a frame of the earlier grant is not this call's")
+    }
+
+    func testAReturnThatDoesNotGetThroughKeepsTheConversationForTheNextStart() async {
+        let rig = await Rig.live()
+        rig.session.setDraft("keep these words")
+        rig.session.transportLost()
+
+        for outcome: LiveConnectOutcome in [.fallback(.transportLost), .denied("busy")] {
+            rig.broker.replies = [outcome]
+            await rig.session.start()
+            XCTAssertEqual(rig.session.phase, .ended)
+            XCTAssertEqual(rig.session.resumableConversationID, "js-1")
+        }
+        XCTAssertEqual(rig.broker.resumes, [nil, "js-1", "js-1"])
+        XCTAssertEqual(rig.broker.drops, 1, "a refused return lets the channel go without End, so the host keeps it")
+        XCTAssertTrue(handoffs(rig).isEmpty)
+        XCTAssertFalse(rig.events.contains { if case .fellBack = $0 { true } else { false } })
+        XCTAssertEqual(rig.session.draft, "keep these words")
+
+        rig.session.abandonResumption()
+        XCTAssertEqual(handoffs(rig).map(\.conversationID), ["js-1"])
+    }
+
+    func testAReturnTheHostCannotGrantOffersTheWordsOnceAndOnlyDansNextStartIsANewCall() async {
+        let rig = await Rig.live()
+        rig.session.setDraft("keep these words")
+        rig.session.transportLost()
+        rig.broker.replies = [.denied(.conversationUnavailable)]
+        await rig.session.start()
+
+        XCTAssertEqual(rig.session.phase, .ended)
+        XCTAssertNil(rig.session.resumableConversationID)
+        XCTAssertEqual(handoffs(rig).map(\.conversationID), ["js-1"])
+        XCTAssertEqual(rig.broker.offers.count, 2, "nothing starts by itself")
+
+        rig.broker.replies = [Rig.ready(session: "js-2", grantId: "grant-2")]
+        await rig.session.start()
+        XCTAssertEqual(rig.broker.resumes, [nil, "js-1", nil])
+        XCTAssertEqual(handoffs(rig).count, 1)
+    }
+
+    func testDansEndWhileAReturnIsPendingEndsItAndALateReadyIsHungUp() async {
+        let rig = await Rig.live()
+        rig.session.setDraft("words")
+        rig.session.transportLost()
+        rig.broker.holdsReplies = true
+        let back = Task { await rig.session.start() }
+        await rig.settle { rig.broker.waitingCount == 1 }
+
+        rig.session.hangUp()
+        XCTAssertNil(rig.session.resumableConversationID)
+        XCTAssertEqual(handoffs(rig).count, 1)
+
+        rig.broker.reply(Rig.ready(grantId: "grant-2"))
+        await back.value
+        XCTAssertEqual(rig.broker.sent.map(\.control), [.hangup])
+        XCTAssertEqual(rig.broker.sent.first?.grantId, "grant-2")
+        XCTAssertEqual(rig.session.phase, .ended)
+    }
+
     // MARK: Identity
 
     func testControlsCarryTheIdentityTheBrokerGaveAndAreNumberedApart() async {
@@ -1513,17 +1605,6 @@ final class LivePeerSessionTests: XCTestCase {
         XCTAssertTrue(rig.session.outcomeUnknownLookups.isEmpty)
         XCTAssertTrue(rig.events.contains(.workFinished(lookup, outcome: "answered")), "its own finish still says how it ended")
         XCTAssertTrue(rig.session.retainedWork.isEmpty, "and puts nothing back")
-    }
-
-    func testAListFromANewGrantSettlesOnlyTheWorkKeptUnderThatGrant() async {
-        let rig = await Rig.live()
-        rig.lookupStarted()
-        rig.receive("session.ended", #""reason":"peer_lost","reconnectable":true"#)
-        rig.broker.replies = [Rig.ready(epoch: 2, grantId: "grant-2")]
-        await rig.session.start()
-        XCTAssertEqual(rig.session.retainedWork, [lookup], "grant-2's list says nothing about a lookup kept under grant-1")
-        XCTAssertFalse(rig.events.contains(.lookupOutcomeUnknown(lookup)))
-        XCTAssertTrue(rig.session.outcomeUnknownLookups.isEmpty)
     }
 
     // MARK: A lookup whose finish never came

@@ -59,6 +59,8 @@ public struct LiveCode: RawRepresentable, Hashable, Sendable, ExpressibleByStrin
     /// created, and the offer is never repeated without the message or with a newer one.
     public static let staleBriefing: LiveCode = "stale_briefing"
     public static let briefingUnavailable: LiveCode = "briefing_unavailable"
+    /// The host's refusal of a return: it no longer holds that conversation for this sign-in. Nothing was created or ended.
+    public static let conversationUnavailable: LiveCode = "conversation_unavailable"
 }
 
 /// The ids the broker names calls with. Provider work has a `delegationId`. A lookup the host ran for a typed message

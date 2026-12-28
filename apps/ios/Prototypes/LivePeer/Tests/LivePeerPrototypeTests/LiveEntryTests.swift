@@ -740,9 +740,10 @@ final class LiveEntryTests: XCTestCase {
         XCTAssertEqual(rig.media.microphoneCalls, calls, "a drop never touches capture again")
     }
 
-    func testADeliberateRetryAfterADropIsANewSocketANewConversationAndOffersTheOldPressToItsOwnChat() async throws {
+    func testStartAgainAfterADropReturnsToTheSameConversationOnANewSocketAndKeepsThePress() async throws {
         let rig = await EntryRig.live()
         let first = rig.sockets[0]
+        XCTAssertNil(first.sentObject(0)["jarvisSessionId"], "a new call names nothing")
         let id = try await rig.press("no flights before 9", on: first)
         first.drop()
         await rig.until("ended") { rig.session.phase == .ended }
@@ -750,23 +751,66 @@ final class LiveEntryTests: XCTestCase {
         let task = rig.start()
         let second = await rig.untilSocket(2)
         await rig.untilSent(1, on: second)
+        XCTAssertEqual(second.sentObject(0)["jarvisSessionId"] as? String, "js-1")
         XCTAssertEqual(second.subprotocols, ["jarvis.voice.v2", "jarvis.auth.\(EntryRig.token)"], "the token is read again")
-        second.push(HostFrames.ready(session: "js-2", grant: "grant-2"))
+        second.push(HostFrames.ready(grant: "grant-2"))
         await task.value
 
         XCTAssertEqual(rig.tokenReads, 2)
         XCTAssertEqual(rig.session.phase, .live)
-        let offers = rig.events.compactMap { event -> LiveTypedHandoffOffer? in
-            if case let .typedHandoff(offer) = event { offer } else { nil }
-        }
-        XCTAssertEqual(offers.count, 1)
-        XCTAssertEqual(offers.first?.conversationID, "js-1")
-        XCTAssertEqual(offers.first?.holds.map(\.clientMessageID), [id])
+        XCTAssertEqual(rig.session.binding?.sessionId, "js-1")
+        XCTAssertEqual(rig.session.callGrantID, "grant-2")
+        XCTAssertEqual(rig.session.typedHolds.map(\.clientMessageID), [id], "still unresolved, never sent again")
+        XCTAssertEqual(rig.session.draft, "no flights before 9")
+        XCTAssertEqual(second.sentTypes, ["jarvis.live.offer"])
+        XCTAssertFalse(rig.events.contains { if case .typedHandoff = $0 { true } else { false } })
 
-        // The first conversation's receipt, even if it were to arrive on the new socket, settles nothing of the new call.
-        second.push(HostFrames.receipt(id))
-        await drain()
-        XCTAssertEqual(rig.session.typedHolds.map(\.clientMessageID), [id])
+        second.push(HostFrames.broker("state", #""state":"listening""#))
+        await rig.until("the earlier grant's frame is dropped") { rig.call.client.staleFrames == 1 }
+        XCTAssertEqual(rig.session.phase, .live)
+    }
+
+    func testAReturnTheHostRefusesEndsTheSocketOffersThePressOnceAndTheNextStartIsANewCall() async throws {
+        let rig = await EntryRig.live()
+        let id = try await rig.press("no flights before 9", on: rig.sockets[0])
+        rig.sockets[0].drop()
+        await rig.until("ended") { rig.session.phase == .ended }
+
+        let back = rig.start()
+        let second = await rig.untilSocket(2)
+        await rig.untilSent(1, on: second)
+        second.push(HostFrames.refused("denied", "conversation_unavailable"))
+        await back.value
+
+        XCTAssertEqual(rig.ends.last?.end.reason, .conversationUnavailable)
+        XCTAssertEqual(rig.ends.last?.end.reconnectable, false)
+        XCTAssertEqual(rig.ends.last?.offer?.conversationID, "js-1")
+        XCTAssertEqual(rig.ends.last?.offer?.holds.map(\.clientMessageID), [id])
+        await rig.until("End and close") { second.closeCodes == [1000] }
+        XCTAssertEqual(second.sentTypes, ["jarvis.live.offer", "jarvis.live.end"])
+
+        _ = rig.start()
+        let third = await rig.untilSocket(3)
+        await rig.untilSent(1, on: third)
+        XCTAssertNil(third.sentObject(0)["jarvisSessionId"])
+        rig.call.hangUp()
+    }
+
+    func testAReturnWhoseAnswerCannotBeAppliedDropsTheSocketWithoutEndSoTheHostKeepsIt() async {
+        let rig = await EntryRig.live()
+        rig.sockets[0].drop()
+        await rig.until("ended") { rig.session.phase == .ended }
+
+        rig.failsApply = true
+        let back = rig.start()
+        let second = await rig.untilSocket(2)
+        await rig.untilSent(1, on: second)
+        second.push(HostFrames.ready(grant: "grant-2"))
+        await back.value
+
+        await rig.until("closed") { second.closeCodes == [1000] }
+        XCTAssertEqual(second.sentTypes, ["jarvis.live.offer"], "neither a hang-up nor End")
+        XCTAssertEqual(rig.session.resumableConversationID, "js-1")
     }
 
     func testAPeerLossThenStartOnTheSameSocketIsAReconnectWithTheSameGrantAndANewEpoch() async throws {
