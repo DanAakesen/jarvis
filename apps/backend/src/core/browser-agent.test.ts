@@ -6,9 +6,9 @@ import {
   detectBrowserInterstitial, isNavigationOnlyGoal, navigationMatchesSnapshot,
   type BrowserAgent, type BrowserJevPlanner, type BrowserSnapshot, type BrowserTextModel,
 } from './browser-agent.js';
-import { ToolFailure, ToolRefusal } from './tool-registry.js';
+import { isWakeTool, ToolFailure, ToolRefusal } from './tool-registry.js';
 import { windowsTurn } from './windows-origin.js';
-import { createPcModule, pcTurn, type PcTurn } from '../pc/pc-tools.js';
+import { createPcModule, createdChromeTab, pcTurn, type PcTurn } from '../pc/pc-tools.js';
 import { DesktopPcChannel } from './desktop-pc.js';
 import { confirmToolCall } from './tool-calls.js';
 import { withConfirmationTurn } from './owner-interactions.js';
@@ -86,12 +86,16 @@ describe('a Chrome open the PC could not confirm may still have made the tab', (
     const channel = new DesktopPcChannel();
     const session = randomUUID();
     const sent: string[] = [];
+    const waiting: string[] = [];
+    let cancellations = 0;
     channel.connect('owner', session, (frame) => {
+      if (frame.event === 'pc-cancel') cancellations++;
       if (frame.event !== 'pc-command') return true;
       const { id, command, arguments: args } = frame.data;
       sent.push(command);
       const reply = host(command, args);
       if (reply !== 'hang') setImmediate(() => { channel.receipt('owner', session, id, reply); });
+      else waiting.push(id);
       return true;
     });
     channel.updateStatus('owner', session, { controlPaused: false, wakeWord: false, capabilities: ['chrome'] });
@@ -104,17 +108,70 @@ describe('a Chrome open the PC could not confirm may still have made the tab', (
     const signal = input.signal ?? live();
     const inTurn = <T>(turnId: string, run: () => Promise<T>) => withConfirmationTurn(turnId, () => pcTurn.run(turn, run));
     /** `browser_do`'s external open, as one request's model call. */
-    const search = (pageUrl = input.url ?? url, turnId = '301') => inTurn(turnId, () =>
-      createBrowserAgent(idle, text).runTask({ goal: 'Search Google for Mac mini M4', url: pageUrl }, request, signal))
+    const search = (pageUrl = input.url ?? url, turnId = '301', caller = signal) => inTurn(turnId, () =>
+      createBrowserAgent(idle, text).runTask({ goal: 'Search Google for Mac mini M4', url: pageUrl }, request, caller))
       .then(() => undefined, (error: unknown) => error);
     /** The same open asked straight of `pc_open`. */
     const open = (pageUrl = input.url ?? url, turnId = '301') => inTurn(turnId, () =>
       pcTools.get('pc_open')!.execute({ target: 'url', value: pageUrl }, request, signal))
       .then(() => undefined, (error: unknown) => error);
-    return { sent, search, open, count: (command: string) => sent.filter((sentCommand) => sentCommand === command).length };
+    const follow = () => inTurn('301', () => createBrowserAgent(idle, text).runTask({ goal: 'Click Continue' }, request, live()));
+    const answer = (reply: Record<string, unknown>) => channel.receipt('owner', session, waiting.shift()!, reply);
+    return { sent, turn, search, open, follow, answer, cancellations: () => cancellations,
+      count: (command: string) => sent.filter((sentCommand) => sentCommand === command).length };
   }
   const afterFailedOpen = (command: string, tabsReply: Record<string, unknown>) => command === 'open_url' ? failed : tabsReply;
   const confirmedOpen = { type: 'result', result: { opened: true, tab: 'tab_2' } };
+
+  it.each([
+    ['is behind another window', tab('tab_2', url, false), 'in front'],
+    ['is loading', tab('tab_2', '', true), 'loading'],
+    ['redirected', tab('tab_2', 'https://example.com/elsewhere', true), 'address'],
+    ['changed fragment', tab('tab_2', url + '#other', true), 'address'],
+    ['disappeared', tab('tab_3', url, true), 'find that tab'],
+  ] as const)('reports only creation when the new tab %s, ignoring an older matching search', async (_label, created, why) => {
+    const h = chrome(command => command === 'open_url' ? confirmedOpen : tabs(tab('tab_1', url, !created.focused), created));
+    const error = await h.search();
+    expect(error).toMatchObject({ outcomeUnknown: true, message: expect.stringContaining(why) });
+    expect(h.turn).toMatchObject({ unconfirmed: true, unverifiedResult: expect.stringContaining('Chrome created a tab'),
+      used: { document: { tabId: 'tab_2' } } });
+    expect(h.turn.unverifiedResult).not.toMatch(/google|mac|example|tab_/iu);
+    if (!created.focused) await expect(h.follow()).rejects.toBeInstanceOf(ToolRefusal);
+    await h.open();
+    expect(h.count('open_url')).toBe(1);
+    expect(h.sent.every(command => command === 'open_url' || command === 'browser_tabs')).toBe(true);
+  });
+
+  it('reads only the created tab and stops if the address changes between listing and inspection', async () => {
+    const h = chrome((command, args) => {
+      if (command === 'open_url') return confirmedOpen;
+      if (command === 'browser_tabs') return tabs(tab('tab_1', url, false), tab('tab_2', url, true));
+      expect(args.tabId).toBe('tab_2');
+      return { type: 'result', result: { ...snapshot, snapshotId: randomUUID(), tabId: 'tab_2', url: url + '&other=1' } };
+    });
+    expect(await h.search()).toMatchObject({ outcomeUnknown: true, message: expect.stringContaining('address') });
+    expect(h.sent).toEqual(['open_url', 'browser_tabs', 'browser_tabs', 'browser_snapshot']);
+  });
+
+  it('does not claim page content from a matching title and empty inspection', async () => {
+    const h = chrome(command => command === 'open_url' ? confirmedOpen : command === 'browser_tabs'
+      ? tabs(tab('tab_2', url, true)) : { type: 'result', result: { ...snapshot, snapshotId: randomUUID(), tabId: 'tab_2', url } });
+    expect(await h.search()).toMatchObject({ outcomeUnknown: true, message: expect.stringContaining('loading') });
+    expect(h.sent).toEqual(['open_url', 'browser_tabs', 'browser_tabs', 'browser_snapshot']);
+  });
+
+  it('keeps a native disconnect uncertain and blocks a second dispatch', async () => {
+    const h = chrome(() => ({ type: 'error', error: 'not_found' }));
+    expect(await h.search()).toMatchObject({ outcomeUnknown: true });
+    expect(await h.open()).toMatchObject({ outcomeUnknown: true });
+    expect(h.sent).toEqual(['open_url']);
+  });
+
+  it.each([{ opened: true }, { opened: true, tab: 'unknown' }])('never guesses the new tab on an older receipt %j', async result => {
+    const h = chrome(command => command === 'open_url' ? { type: 'result', result } : tabs(tab('tab_1', url, true)));
+    expect(await h.search()).toMatchObject({ outcomeUnknown: true, message: expect.stringContaining('identify') });
+    expect(h.sent).toEqual(['open_url']);
+  });
 
   it('the extension failing after it made the tab is an unknown outcome, never a plain failure and never a second open', async () => {
     const { sent, search } = chrome((command) => afterFailedOpen(command, { type: 'error', error: 'failed' }));
@@ -226,7 +283,7 @@ describe('a Chrome open the PC could not confirm may still have made the tab', (
     }
   });
 
-  it.each(['not_allowed', 'browser_off', 'user_input', 'paused'])('a real %s refusal stays a refusal with no tab read', async (code) => {
+  it.each(['not_created', 'not_allowed', 'browser_off', 'user_input', 'paused'])('a real %s refusal stays a refusal with no tab read', async (code) => {
     const { sent, search } = chrome(() => ({ type: 'error', error: code }));
     expect(await search()).toBeInstanceOf(ToolRefusal);
     expect(sent).toEqual(['open_url']);
@@ -241,6 +298,54 @@ describe('a Chrome open the PC could not confirm may still have made the tab', (
 
   describe('when the model repeats the open after the acknowledgement was lost', () => {
     const lost = (command: string) => afterFailedOpen(command, tabs(tab('tab_1', url, true)));
+
+    it.each(['first', 'joining'])('stopping the %s reader ends only that wait, leaving one live scan', async which => {
+      const h = chrome(command => command === 'open_url' ? failed : 'hang');
+      const stop = new AbortController();
+      const first = h.search(url, '301', which === 'first' ? stop.signal : live());
+      await vi.waitFor(() => expect(h.sent).toEqual(['open_url', 'browser_tabs']));
+      const second = h.search(url, '301', which === 'joining' ? stop.signal : live());
+      await new Promise(resolve => setImmediate(resolve));
+      stop.abort();
+      expect(await (which === 'first' ? first : second)).toMatchObject({ outcomeUnknown: true, message: unknownMessage });
+      expect(h.cancellations()).toBe(0);
+      expect(h.answer(tabs(tab('tab_1', url, true)))).toBe(true);
+      expect(await (which === 'first' ? second : first)).toMatchObject({ message: visibleMessage });
+      expect(h.sent).toEqual(['open_url', 'browser_tabs']);
+    });
+
+    it.each(['stop', 'timeout', 'unreadable'])('does not resend after %s, but honors the next message', async reason => {
+      const h = chrome(() => reason === 'unreadable' ? { type: 'result', result: { opened: 'yes' } } : 'hang');
+      const stop = new AbortController();
+      const first = h.search(url, '301', stop.signal);
+      await vi.waitFor(() => expect(h.sent).toEqual(['open_url']));
+      if (reason !== 'unreadable') stop.abort(reason === 'timeout' ? new DOMException('Deadline', 'TimeoutError') : undefined);
+      expect(await first).toMatchObject({ outcomeUnknown: true });
+      expect(await h.open()).toMatchObject({ outcomeUnknown: true });
+      expect(await h.search()).toMatchObject({ outcomeUnknown: true });
+      expect(h.sent).toEqual(['open_url']);
+      const later = h.open(url, '302');
+      await vi.waitFor(() => expect(h.sent).toEqual(['open_url', 'open_url']));
+      if (reason !== 'unreadable') {
+        expect(h.answer(confirmedOpen)).toBe(false);
+        expect(h.answer(confirmedOpen)).toBe(true);
+      }
+      await later;
+    });
+
+    it('checks that a wake cannot open a URL and a new process does not have the receipt', async () => {
+      expect(isWakeTool('pc_open')).toBe(false);
+      const agent = createBrowserAgent(idle, text);
+      const browser = createBrowserAgentModule(agent).tools.find(tool => tool.name === 'browser_do')!;
+      expect(browser.wakeRefusal?.({ goal: 'Open page', url })).toBeTruthy();
+      await expect(agent.runTask({ goal: 'Read page', url, mode: 'observe' }, {} as FastifyRequest, live()))
+        .rejects.toThrow('without navigating');
+      const h = chrome(lost);
+      await h.search();
+      const restarted = chrome(lost);
+      await restarted.search();
+      expect(restarted.count('open_url')).toBe(1);
+    });
 
     it('sends the navigation once and gives the same answer, with one tab scan, for a repeated browser_do', async () => {
       const { search, count } = chrome(lost);
@@ -275,7 +380,7 @@ describe('a Chrome open the PC could not confirm may still have made the tab', (
       expect(toBrowser.count('browser_tabs')).toBe(1);
     });
 
-    it('leaves the next request, another address, a refusal and a confirmed open as they were', async () => {
+    it('allows the next request, another address and a refusal, but does not repeat a confirmed open', async () => {
       const next = chrome(lost);
       await next.search();
       await next.search(url, '302');
@@ -295,10 +400,10 @@ describe('a Chrome open the PC could not confirm may still have made the tab', (
       const confirmed = chrome((command) => command === 'open_url' ? confirmedOpen : tabs(tab('tab_2', url, true)));
       await confirmed.search();
       await confirmed.open();
-      expect(confirmed.count('open_url')).toBe(2);
+      expect(confirmed.count('open_url')).toBe(1);
     });
 
-    it('lets a repeat that overlaps the first wait for it, taking an uncertain answer but not changing a confirmed one', async () => {
+    it('lets a repeat that overlaps the first wait for it without opening twice', async () => {
       const uncertain = chrome(lost);
       const both = await Promise.all([uncertain.search(), uncertain.open(), uncertain.search()]);
       expect(both.every((error) => (error as ToolFailure).outcomeUnknown === true)).toBe(true);
@@ -310,7 +415,7 @@ describe('a Chrome open the PC could not confirm may still have made the tab', (
 
       const confirmed = chrome((command) => command === 'open_url' ? confirmedOpen : tabs(tab('tab_2', url, true)));
       await Promise.all([confirmed.open(), confirmed.open()]);
-      expect(confirmed.count('open_url')).toBe(2);
+      expect(confirmed.count('open_url')).toBe(1);
     });
 
     it('shares one scan among any number of concurrent browser calls, and a direct pc_open reads none', async () => {
@@ -411,7 +516,7 @@ describe('a browser task keeps what already happened when Decision then stops it
     ...snapshot, tabId: 'tab_1', url: pageUrl, title, elements: [{ index: 0, role: 'button', name: 'Continue', value: '' }],
   });
   const opened = (seen: unknown) => ({
-    pc_open: { opened: true }, pc_browser_tabs: { tabs: [{ id: 'tab_1', title: 'Example', url, focused: true }], nextOffset: null }, pc_browser_snapshot: seen,
+    pc_open: { opened: true, [createdChromeTab]: 'tab_1' }, pc_browser_tabs: { tabs: [{ id: 'tab_1', title: 'Example', url, focused: true }], nextOffset: null }, pc_browser_snapshot: seen,
   });
 
   it('no first step after an observed open: opened, unverified, with the observed page and nothing clicked', async () => {
@@ -469,7 +574,7 @@ describe('an overtaken request does not pick a Chrome tab by what is in front', 
         if (takeover) newer = true;
         return { tabs, nextOffset: null };
       }
-      if (name === 'pc_open') return { opened: true };
+      if (name === 'pc_open') return { opened: true, [createdChromeTab]: front.id };
       if (name === 'pc_browser_act') return { acted: true, action: 'click' };
       return { ...snapshot, tabId: input.tabId, url, elements: [{ index: 0, role: 'button', name: 'Continue', value: '' }] };
     };
@@ -817,14 +922,14 @@ describe('browser automation progress cards do not archive into Voice Chat histo
 
     const savedVoiceWindows: Array<{ sourceItemId: string; title: string }> = [];
     const chromeTools: Record<string, unknown> = {
-      pc_open: { opened: true },
+      pc_open: { opened: true, [createdChromeTab]: 'tab_1' },
       pc_browser_tabs: { tabs: [{ id: 'tab_1', title: 'Example', url: 'https://example.com/', focused: true }], nextOffset: null },
       pc_browser_snapshot: {
         ...snapshot,
         tabId: 'tab_1',
         title: 'Example',
         url: 'https://example.com/',
-        elements: [],
+        elements: [{ index: 0, role: 'heading', name: 'Example', value: '' }],
       },
     };
     const appStub = {
@@ -856,7 +961,7 @@ describe('browser automation progress cards do not archive into Voice Chat histo
 
     const outcome = await voiceWindowTurn.run({ app: appStub as never, turnId: '701' }, () =>
       windowsTurn.run({ ownerId, clientId: 'client-1', surface: 'voice' }, async () => {
-        const result = await agent.runTask({ goal: 'Open https://example.com', url: 'https://example.com' }, browserReq, live());
+        const result = await agent.runTask({ goal: 'Open https://example.com and check the heading', url: 'https://example.com' }, browserReq, live());
         // A user-requested view on the same Voice turn still archives normally.
         await workspaceCommandTool.execute(
           {

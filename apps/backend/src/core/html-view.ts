@@ -365,11 +365,17 @@ export function createHtmlViewModule(artifacts: WorkspaceHtmlArtifactStore, work
         if (!pcOpen) return reply.code(503).send({ error: 'Chrome opening is unavailable' });
         const lifecycle = requestController(request, reply);
         try {
-          await pcOpen.execute({ target: 'url', value: request.body.url }, request, lifecycle.signal);
           reply.header('Cache-Control', 'no-store');
+          const result = await pcOpen.execute({ target: 'url', value: request.body.url }, request, lifecycle.signal);
+          if (!result || typeof result !== 'object' || !('opened' in result) || result.opened !== true) {
+            throw new ToolFailure('The PC did not confirm the open.', { outcomeUnknown: true });
+          }
           return { opened: true };
-        } catch {
-          if (lifecycle.signal.aborted) return reply.code(499).send({ error: 'Request cancelled' });
+        } catch (error) {
+          if (lifecycle.signal.aborted) return reply.code(499).send({ error: 'Request cancelled', outcomeUnknown: true });
+          if (!(error instanceof ToolRefusal) && (!(error instanceof ToolFailure) || error.outcomeUnknown)) {
+            return reply.code(503).send({ error: 'The link may have opened. Check Chrome before repeating.', outcomeUnknown: true });
+          }
           request.log.warn('workspace_artifact.html_open_url_failed');
           return reply.code(503).send({ error: 'Chrome could not open the URL' });
         } finally {

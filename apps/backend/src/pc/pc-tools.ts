@@ -102,10 +102,16 @@ const codexMoved = 'Codex is no longer in front, so Jarvis stopped. Check Codex 
 const codexAppName = /^(?:openai )?codex(?: \((?:beta|preview)\))?$/iu;
 const maxTurnTargets = 100;
 const pcRefused = 'The PC refused that action.';
-/** The PC answered an `open_url` with its general failure, which can follow a tab that did open. Typed so no caller reads its text. */
+interface ChromeTabScan {
+  result: Promise<ToolFailure>;
+  controller: AbortController;
+  waiters: number;
+}
+
+/** Only this generic extension error warrants a bounded look at the current tab list. */
 export class ChromeOpenUnconfirmed extends ToolFailure {
   // Private so the error stays plain data when it is serialized, and cannot refer back to itself.
-  #look: Promise<ToolFailure> | undefined;
+  #look: ChromeTabScan | undefined;
   #seen: ToolFailure | undefined;
 
   constructor() {
@@ -113,45 +119,54 @@ export class ChromeOpenUnconfirmed extends ToolFailure {
   }
 
   /** The one look at Chrome's tabs after this open, in flight or settled, so every caller of the request shares it. */
-  get look(): Promise<ToolFailure> | undefined { return this.#look; }
-  set look(value: Promise<ToolFailure> | undefined) { this.#look = value; }
+  get look(): ChromeTabScan | undefined { return this.#look; }
+  set look(value: ChromeTabScan | undefined) { this.#look = value; }
 
   /** The note a finished look earned, which is never this error itself. */
   get seen(): ToolFailure | undefined { return this.#seen; }
   set seen(value: ToolFailure | undefined) { this.#seen = value; }
 }
 
-/**
- * One request's uncertain `open_url` per full address, so that when the model repeats the call (by either tool) after a lost
- * acknowledgement the same outcome comes back and no second tab is made. It follows the request's own message id, so a new
- * request, another address, a refusal and a confirmed open are not touched. A repeat that overlaps an open still running waits for
- * it and then either takes its uncertain outcome or goes on as before.
- */
-function createUncertainUrlOpens(maxTurns: number) {
-  type Entry = { pending?: Promise<void> | undefined; unknown?: ChromeOpenUnconfirmed };
+// pc_open and browser_do share one dispatch per owner message and normalized address.
+// Background wakes cannot open URLs. Independent artifact clicks have no shared message id.
+function createUrlOpens(maxTurns: number) {
+  type Entry = { pending?: Promise<void> | undefined; repeat?: ToolFailure };
   const turns = new Map<string, Map<string, Entry>>();
   return async <T>(input: unknown, signal: AbortSignal, send: () => Promise<T>): Promise<T> => {
     const turn = currentConfirmationTurn();
     const url = isRecord(input) && input.target === 'url' && typeof input.value === 'string'
       ? validateUrl(input.value) : undefined;
-    if (!turn || !url) return send();
+    if (!url || !turn) return send();
+    if (signal.aborted) throw pcCancellation(signal);
     const entries = turns.get(turn) ?? new Map<string, Entry>();
     turns.set(turn, entries);
     if (turns.size > maxTurns) turns.delete(turns.keys().next().value!);
     for (let held = entries.get(url)?.pending; held; held = entries.get(url)?.pending) await untilAborted(held, signal);
-    const known = entries.get(url)?.unknown;
-    if (known) throw known.seen ?? known;
+    const known = entries.get(url)?.repeat;
+    if (known) {
+      const current = pcTurn.getStore();
+      if (current) current.used = heldWindow(current.target);
+      throw known instanceof ChromeOpenUnconfirmed ? known.seen ?? known : known;
+    }
     let settle!: () => void;
     const entry: Entry = { pending: new Promise<void>((resolve) => { settle = resolve; }) };
     entries.set(url, entry);
     try {
-      return await send();
+      const result = await send();
+      // Replaying the first success could also repeat the actions that followed navigation.
+      entry.repeat = new ToolFailure('The PC already acknowledged this open. I did not repeat it. Check the tab before continuing.', mayHaveHappened);
+      return result;
     } catch (error) {
-      if (error instanceof ChromeOpenUnconfirmed) entry.unknown = error;
+      if (error instanceof ToolFailure && error.outcomeUnknown) entry.repeat = error;
+      else if (!(error instanceof ToolRefusal || error instanceof ToolFailure)) {
+        // Cancellation after dispatch may race creation. A later call must not send again.
+        entry.repeat = new ToolFailure('Chrome may have opened the page. Check Chrome before repeating.', mayHaveHappened);
+        throw entry.repeat;
+      }
       throw error;
     } finally {
       entry.pending = undefined;
-      if (!entry.unknown && entries.get(url) === entry) entries.delete(url);
+      if (!entry.repeat) entries.delete(url);
       settle();
     }
   };
@@ -235,6 +250,24 @@ export type PcOpening = {
   readonly verified: Promise<PcWindowUse | undefined>; refused?: true; readonly newDocumentOf?: string;
 };
 export const pcTurn = new AsyncLocalStorage<PcTurn>();
+export const createdChromeTab = Symbol('createdChromeTab');
+
+/** Chat and Voice both use the PC turn's own account when PI's closing words contradict it. */
+export function noteChromeUnverified(message: string): void {
+  const turn = pcTurn.getStore();
+  if (!turn) return;
+  turn.unconfirmed = true;
+  turn.unverifiedResult ??= message;
+}
+
+/** An implicit continuation must not follow focus to a different Chrome tab. */
+export function heldChromeTab(): string | undefined {
+  const target = pcTurn.getStore()?.target;
+  if (!target) return undefined;
+  const document = heldWindow(target).document;
+  if ('unconfirmed' in target || (document && 'unverified' in document)) throw new ToolRefusal(unconfirmedOpen);
+  return document && 'tabId' in document ? document.tabId : undefined;
+}
 const isOvertaken = (): boolean => pcTurn.getStore()?.overtaken?.() === true;
 // A window or Chrome tab of its own proves where input goes, whatever a later request brings forward.
 const isPinned = (target: { windowId?: string | undefined; document?: PcDocument } | undefined): boolean =>
@@ -672,6 +705,7 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
     const error = response.error;
     if (error === 'not_allowed' && command.name === 'window_capture' && command.arguments.withText)
       throw new ToolRefusal('Update the Jarvis Windows app for paired picture and text capture, then retry. Nothing was clicked.');
+    if (name === 'open_url' && error === 'not_created') throw new ToolRefusal('Chrome could not create the tab.');
     if (error === 'not_allowed') throw new ToolRefusal(pcRefused);
     if (error === 'browser_off') throw new ToolRefusal('Chrome automation is off in the Jarvis app settings on the PC.');
     if (error === 'paused') throw new ToolRefusal(pcPaused);
@@ -697,6 +731,10 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
     // Dan used his mouse or keyboard after this request began, so the PC did not act.
     if (error === 'user_input') throw new ToolRefusal(interruptedInput);
     if (error === 'has_text') throw new ToolRefusal(notepadHoldsText);
+    // The native connection can be lost while the extension is already creating the tab.
+    if (error === 'not_found' && name === 'open_url') throw new ToolFailure(
+      'Chrome may have opened the page before the connection was lost. Check Chrome before repeating.', mayHaveHappened,
+    );
     if (error === 'not_found' && name.startsWith('browser_')) throw new ToolRefusal('Chrome or the requested local tab is unavailable.');
     if (error === 'not_found' && name === 'close_app') throw new ToolRefusal('No open window of that app was found; nothing was closed.');
     if (error === 'not_found' && name === 'open_app') throw new ToolRefusal('No installed app matched that name; nothing was launched.');
@@ -743,13 +781,18 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     ...tool,
     execute: (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
       if (!options.desktop) pc.bind(request.server.workspaceCommands.desktopPc);
+      const turn = pcTurn.getStore();
+      const held = heldWindow(turn?.target);
       startPcUse();
+      // The listing and inspection following an open do not release its tab to a later Voice follow-up.
+      if (turn && held.document && 'tabId' in held.document &&
+          (tool.name === 'pc_browser_tabs' || ((tool.name === 'pc_browser_snapshot' || tool.name === 'pc_browser_act') &&
+            isRecord(input) && input.tabId === held.document.tabId))) turn.used = held;
       const turnId = currentConfirmationTurn();
       const ledger = turnId ? ledgerOf(turnId) : new PcInputLedger();
       const run = () => pcLedger.run(ledger, () => pcActionScope()(() => tool.execute(input, request, signal)));
       // Nothing of this turn works on the PC before the apps it launched have their receipts.
       const launched = turnAppLaunches(request.server?.toolCallStore ?? undefined);
-      const turn = pcTurn.getStore();
       // A proven open answers Dan's words for that app, and stays true whatever happens next.
       const noteOpened = (app: string, receipt: unknown): void => {
         if (!provenOpen(receipt)) return;
@@ -769,6 +812,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
         : run();
       const failed = (error: unknown): never => {
         if (turn) turn.failedStep = true;
+        if (tool.name === 'pc_open' && isRecord(input) && input.target === 'url' && error instanceof ToolFailure && error.outcomeUnknown) {
+          noteChromeUnverified(error.message);
+        }
         throw error;
       };
       if (tool.name === 'pc_open' && isRecord(input) && input.target === 'app' && typeof input.value === 'string') {
@@ -815,7 +861,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     },
   });
   const targets = createTurnTargets();
-  const uncertainUrlOpens = createUncertainUrlOpens(maxTurnTargets);
+  const urlOpens = createUrlOpens(maxTurnTargets);
   // Windows a request has already sent input to, so its own later runs do not pull them in front again.
   const typedWindows = new Set<string>();
   // Window ids of the empty documents the PC made, with their app. Each is already a new tab and takes one write.
@@ -933,6 +979,10 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     // The tab identity is for holding input, not for the model.
     const { tab: namedTab, ...result } = receipt;
     const tab = typeof namedTab === 'string' ? namedTab : undefined;
+    // browser_do calls this tool in-process. Keep the created identity out of serialized tool results.
+    if (isRecord(input) && input.target === 'url' && tab && tab !== 'unknown' && tab !== 'none') {
+      Object.defineProperty(result, createdChromeTab, { value: tab });
+    }
     // A later open of this turn has replaced this one, so this receipt no longer says where follow-on input goes.
     const current = targets.get();
     if (current && current !== pending) {
@@ -1089,7 +1139,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           additionalProperties: false,
         },
         sensitive: true,
-        execute: (input, request, signal) => uncertainUrlOpens(input, signal, () => open(input, signal, request.log)),
+        execute: (input, request, signal) => urlOpens(input, signal, () => open(input, signal, request.log)),
       },
       {
         name: 'pc_close',
@@ -2361,7 +2411,7 @@ function openedTarget(result: Record<string, unknown>, tab: string | undefined, 
   const windowId = isWindowId(result.windowId) ? result.windowId : undefined;
   // Nothing shows which tab it is. A window in front is still the one this request named; a page, or a window left
   // in the background, is not confirmed, and a follow-up is held to it without typing.
-  if (tab === 'unknown') {
+  if (tab === 'unknown' || (page && (!tab || tab === 'none'))) {
     const unverified: PcDocument = { unverified: true };
     return windowId && !page && result.inFront !== false
       ? { windowId, shown: unverified }

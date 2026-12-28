@@ -9,7 +9,7 @@ import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
 import { coreModule } from './index.js';
-import { pcTurn } from '../pc/pc-tools.js';
+import { createdChromeTab, pcTurn } from '../pc/pc-tools.js';
 import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
 import { createConversationModule, type ConversationModuleOptions } from './conversation.js';
 import type { ConversationStore } from './conversation-store.js';
@@ -1041,7 +1041,7 @@ describe('Windows pane operations', () => {
 
   it('reports truthfully when navigation succeeded in Chrome or the internal browser and only a later step failed', async () => {
     const toolsMap = new Map<string, { execute: ReturnType<typeof vi.fn> }>([
-      ['pc_open', { execute: vi.fn(async () => ({ opened: true })) }],
+      ['pc_open', { execute: vi.fn(async () => ({ opened: true, [createdChromeTab]: 'tab-1' })) }],
       ['pc_browser_tabs', { execute: vi.fn(async () => ({ tabs: [{ id: 'tab-1', title: 'YouTube', url: 'https://www.youtube.com/', focused: true }], nextOffset: null })) }],
       ['pc_browser_snapshot', { execute: vi.fn(async () => { throw new ToolFailure('The PC could not complete that command.'); }) }],
     ]);
@@ -1068,7 +1068,7 @@ describe('Windows pane operations', () => {
     expect(caught).toBeInstanceOf(ToolFailure);
     expect((caught as ToolFailure).outcomeUnknown).toBe(true);
     expect((caught as ToolFailure).message).toBe(
-      'Opened https://www.youtube.com/ in the external browser (Chrome), but reading the page failed: The PC could not complete that command. Check the page before repeating.',
+      'Chrome created a tab, but reading the page failed: The PC could not complete that command. Check the page before repeating.',
     );
     expect(confirmToolCall('browser_do', 'error', {
       error: (caught as ToolFailure).message,
@@ -1086,7 +1086,7 @@ describe('Windows pane operations', () => {
     expect(listCaught).toBeInstanceOf(ToolFailure);
     expect((listCaught as ToolFailure).outcomeUnknown).toBe(true);
     expect((listCaught as ToolFailure).message).toBe(
-      'Opened https://www.youtube.com/ in the external browser (Chrome), but finding the opened tab failed: The PC could not complete that command. Check the page before repeating.',
+      'Chrome created a tab, but finding the opened tab failed: The PC could not complete that command. Check the page before repeating.',
     );
 
     // Internal browser opened the page, then inspect failed -> truthful post-navigation failure.
@@ -1982,7 +1982,7 @@ describe('Windows pane operations', () => {
 
     // 6. Chrome navigation-only open also completes deterministically on committed open + fresh non-empty matching snapshot.
     const chromeTools = new Map<string, { execute: ReturnType<typeof vi.fn> }>([
-      ['pc_open', { execute: vi.fn(async () => ({ opened: true })) }],
+      ['pc_open', { execute: vi.fn(async () => ({ opened: true, [createdChromeTab]: 'tab-1' })) }],
       ['pc_browser_tabs', { execute: vi.fn(async () => ({ tabs: [{ id: 'tab-1', title: 'YouTube', url: 'https://www.youtube.com/', focused: true }], nextOffset: null })) }],
       ['pc_browser_snapshot', { execute: vi.fn(async () => ({ tabId: 'tab-1', snapshotId: randomUUID(), title: 'YouTube', url: 'https://www.youtube.com/', elements: [{ index: 0, role: 'heading', name: 'YouTube', value: '' }] })) }],
     ]);
@@ -2024,7 +2024,7 @@ describe('opening one web destination through the Windows Decision fast path, in
     });
     const chromeTab = { id: '7', title: 'YouTube', url: 'https://www.youtube.com/', focused: true };
     const chrome = vi.fn(async (name: string, input: unknown) => {
-      if (name === 'pc_open') return { opened: true, input };
+      if (name === 'pc_open') return { opened: true, input, [createdChromeTab]: chromeTab.id };
       if (name === 'pc_browser_tabs') return { tabs: [chromeTab], nextOffset: null };
       if (name === 'pc_browser_snapshot') return page(chromeTab.id, chromeTab.url);
       throw Error(`Unexpected ${name}`);

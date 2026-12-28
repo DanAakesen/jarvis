@@ -418,18 +418,14 @@ export class FakePc {
   // ---- Chrome and its extension --------------------------------------------------------------------------------------------
 
   private openUrl(url: string): Result {
-    const existing = this.tabs.find((tab) => tab.url === url);
     for (const tab of this.tabs) tab.focused = false;
-    if (existing) existing.focused = true;
-    else {
-      const host = new URL(url).hostname;
-      this.tabs.push({ id: `tab-${this.nextTab}`, title: host, url, focused: true, elements: [
-        ['link', 'Home', ''], ['textbox', 'Search', ''], ['button', 'Search', ''],
-      ] });
-      this.nextTab += 1;
-    }
+    // The extension creates a new tab even when an older one already shows the same URL.
+    const id = `tab-${this.nextTab++}`;
+    this.tabs.push({ id, title: new URL(url).hostname, url, focused: true, elements: [
+      ['link', 'Home', ''], ['textbox', 'Search', ''], ['button', 'Search', ''],
+    ] });
     this.bringToFront('chrome');
-    return { opened: true };
+    return { opened: true, tab: id };
   }
 
   private tab(args: Args): ChromeTab {

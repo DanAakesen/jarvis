@@ -1597,7 +1597,7 @@ function watching(): Domain {
 const pcReads = new Set(['active_window', 'uia_snapshot', 'window_capture', 'clipboard_read', 'browser_tabs', 'browser_snapshot']);
 
 /** Dan's PC from his phone: the production PC, browser and watch tools against the in-process fake PC, with fake Jev and vision models. */
-function pcControl(): Domain {
+function pcControl(): Domain & { pc: FakePc } {
   const desktop = new DesktopPcChannel(10_000);
   const bridge = createPcModule({ desktop, pcActPlanner: createFakePcActPlanner(), pcActVisionModel: fakePcActVisionModel });
   const pc = new FakePc(desktop, { owner: parityOwner });
@@ -1653,6 +1653,7 @@ function pcControl(): Domain {
       } },
   ];
   return {
+    pc,
     options: {
       iphoneVoice: true,
       appOptions: { browserAgent: agent },
@@ -1960,6 +1961,35 @@ describe('action receipts in History', () => {
     expect(response.statusCode).toBe(200);
     return response.json<{ messages: Array<{ id: string; text: string; role: string; replyToTurnId?: string; toolCalls: unknown[] }> }>().messages;
   }
+
+  it.each(surfaces)('keeps a background Chrome open unverified in %s through replay', async surface => {
+    const domain = pcControl();
+    const world = await createParityWorld({
+      ...domain.options, live: surface === 'live',
+      onToolRun: tool => {
+        if (tool === 'pc_browser_tabs') domain.pc.tabs.forEach(tab => { tab.focused = false; });
+      },
+    });
+    try {
+      await domain.connect!(world);
+      const client = await speaker(surface, world);
+      const action = { ...domain.actions.find(a => a.tool === 'browser_do')!,
+        said: 'Search in Chrome for the forecast', args: { surface: 'chrome', goal: 'Search for the forecast', url: 'https://www.dmi.dk/vejr/' } };
+      let tools: readonly McpRecord[] = [];
+      world.foundry.enqueue(script(action, seen => { tools = seen; }));
+      const replay = await client.say(action.said, 1);
+      expect(tools.at(-1)?.outcome.body).toMatchObject({ outcome: 'error',
+        result: { outcomeUnknown: true, error: expect.stringContaining('Chrome created a tab') } });
+      await replay();
+      await client.end();
+      expect(domain.writes()).toEqual(['open_url']);
+      expect((await history(world))[0]?.toolCalls).toMatchObject([{ tool: 'browser_do', outcome: 'error', outcomeUnknown: true }]);
+      expect(world.store.toolCalls.map(call => call.result)).toEqual([{ redacted: true, outcomeUnknown: true }]);
+    } finally {
+      await world.close();
+      domain.close?.();
+    }
+  });
 
   it.each(surfaces)('keeps an unconfirmed %s send private and distinct from a definite failure through replay', async surface => {
     const action = mail().actions[0]!;
