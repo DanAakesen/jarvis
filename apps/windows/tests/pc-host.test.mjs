@@ -55,6 +55,95 @@ test("a PC command runs in the helper and gets exactly one receipt", { skip: pro
   host.stop();
 });
 
+test("a replayed PC command never runs twice, even after its receipt was lost", { skip: process.platform !== "win32" }, async () => {
+  const helpers = [], receipts = [];
+  const host = createPcHost({ userData: mkdtempSync(join(tmpdir(), "pc-host-")), appVersion: "1.0.0",
+    start: () => { helpers.push(helper()); return helpers.at(-1).child; } });
+  const connect = sessionId => host.attach(sessionId, async (path, body) => {
+    if (!path.endsWith("/receipt")) return;
+    receipts.push(body);
+    throw new Error("offline");
+  });
+  const request = digit => ({ id: `${digit.repeat(8)}-${digit.repeat(4)}-4${digit.repeat(3)}-8${digit.repeat(3)}-${digit.repeat(12)}`,
+    command: "open_url", arguments: { url: "https://example.com/" }, expiresAt: Date.now() + 15000 });
+  const open = request("2"), cancelled = request("3"), timedOut = request("4"), fresh = request("5");
+  const dropped = request("8"), signedOut = request("9");
+  await host.start();
+  connect("11111111-1111-4111-8111-111111111111");
+  host.command(open);
+  host.command(open); // Still running.
+  await tick();
+  helpers[0].say({ id: open.id, type: "result", result: { opened: true } });
+  await tick();
+  host.command(open); // Done, but the backend never got the receipt.
+  host.command({ ...open, arguments: { url: "https://example.org/" }, expiresAt: Date.now() + 20000 });
+  host.command(cancelled);
+  host.cancel(cancelled.id);
+  host.command(cancelled);
+  host.command({ ...timedOut, expiresAt: Date.now() + 5 });
+  await tick();
+  host.command(timedOut);
+  host.command(dropped); // Still running when the feed drops.
+  host.detach();
+  connect("66666666-6666-4666-8666-666666666666");
+  host.command(open);
+  host.command(cancelled);
+  host.command(dropped);
+  host.command(signedOut); // Still running at sign-out.
+  host.stop();
+  await host.start();
+  connect("77777777-7777-4777-8777-777777777777");
+  host.command(open);
+  host.command(signedOut);
+  host.command(fresh); // The same page asked for again is a new request.
+  await tick();
+  assert.deepEqual(helpers.flatMap(h => h.written).filter(m => m.type === "command").map(m => m.id),
+    [open.id, cancelled.id, timedOut.id, dropped.id, signedOut.id, fresh.id]);
+  // Nothing from the first answer is sent again, least of all to a later session.
+  assert.deepEqual(receipts.map(body => body.sessionId), ["11111111-1111-4111-8111-111111111111"]);
+  host.stop();
+});
+
+test("a running PC command stays guarded however many others pass, and after its late receipt", { skip: process.platform !== "win32" }, async () => {
+  const fake = helper(), receipts = [];
+  const host = createPcHost({ userData: mkdtempSync(join(tmpdir(), "pc-host-")), appVersion: "1.0.0", start: () => fake.child });
+  await host.start();
+  host.attach("11111111-1111-4111-8111-111111111111", async path => { if (path.endsWith("/receipt")) receipts.push(path.split("/")[4]); });
+  const open = { id: "22222222-2222-4222-8222-222222222222", command: "open_url", arguments: { url: "https://example.com/" }, expiresAt: Date.now() + 15000 };
+  host.command(open);
+  for (let i = 0; i < 1024; i++) {
+    const id = `33333333-3333-4333-8333-${String(i).padStart(12, "0")}`;
+    host.command({ id, command: "active_window", arguments: {}, expiresAt: Date.now() + 15000 });
+    fake.say({ id, type: "result", result: {} });
+    await new Promise(setImmediate);
+  }
+  host.command(open);
+  await tick();
+  assert.equal(fake.written.filter(m => m.command === "active_window").length, 1024);
+  assert.equal(fake.written.filter(m => m.id === open.id).length, 1);
+  fake.say({ id: open.id, type: "result", result: { opened: true } });
+  await tick();
+  host.command(open);
+  await tick();
+  assert.equal(fake.written.filter(m => m.id === open.id).length, 1);
+  assert.equal(receipts.filter(id => id === open.id).length, 1);
+  host.stop();
+});
+
+test("a command refused while the helper was away is not run when delivered again", { skip: process.platform !== "win32" }, async () => {
+  const fake = helper(), posts = [];
+  const host = createPcHost({ userData: mkdtempSync(join(tmpdir(), "pc-host-")), appVersion: "1.0.0", start: () => fake.child });
+  host.attach("11111111-1111-4111-8111-111111111111", async (path, body) => { posts.push([path, body]); });
+  const frame = { id: "22222222-2222-4222-8222-222222222222", command: "media", arguments: { action: "next" }, expiresAt: Date.now() + 15000 };
+  host.command(frame);
+  await host.start();
+  host.command(frame);
+  await tick();
+  assert.deepEqual(fake.written.filter(m => m.type === "command"), []);
+  assert.deepEqual(posts.filter(([path]) => path.endsWith("/receipt")).map(([, body]) => body.error), ["failed"]);
+  host.stop();
+});
+
 test("Dan's input count travels to the helper and back with the receipt", { skip: process.platform !== "win32" }, async () => {
   const fake = helper(), posts = [];
   const host = createPcHost({ userData: mkdtempSync(join(tmpdir(), "pc-host-")), appVersion: "1.0.0", start: () => fake.child });

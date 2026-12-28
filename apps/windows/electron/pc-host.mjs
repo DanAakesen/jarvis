@@ -21,13 +21,23 @@ export function pcSettings(value, fallbackModel = null) {
   return { controlPaused: value?.controlPaused === true, chrome: value?.chrome !== false, wakeWord: value?.wakeWord === true && !!model, wakeWordModelPath: model };
 }
 
-/** The desktop app as the PC host: it takes the backend's PC commands from the workspace feed, runs them in the helper
- *  program (the old PC bridge's executors, see `pc-host/`), and posts one receipt each. Nothing here needs a window. */
+/** The desktop app as the PC host: it takes the backend's PC commands from the workspace feed, runs each at most once in
+ *  the helper program (the old PC bridge's executors, see `pc-host/`), and posts one receipt each. Nothing here needs a window. */
 export function createPcHost({ userData, appVersion, emit = () => {}, onWake = () => {}, start = spawn }) {
   const present = () => start !== spawn || existsSync(executable);
   const file = join(userData, "pc-host.json");
   let settings, child, link, stopped = false, restart, state = { extension: false, wakeWord: false }, backoff = 1000, reported = "";
   const pending = new Map();
+  // `pending` guards a command while it runs; `taken` keeps the newest ids of those finished or refused, across reconnects,
+  // sign-out and helper restarts. The backend gives every request a new id, so a repeat is the same delivery again.
+  const taken = new Set();
+  function remember(id) {
+    taken.add(id);
+    if (taken.size > 1024) taken.delete(taken.values().next().value);
+  }
+  function settle(id) {
+    clearTimeout(pending.get(id).timer); pending.delete(id); remember(id);
+  }
 
   async function load() {
     if (settings) return settings;
@@ -56,7 +66,7 @@ export function createPcHost({ userData, appVersion, emit = () => {}, onWake = (
   async function answer(message) {
     const entry = pending.get(message.id);
     if (!entry) return;
-    pending.delete(message.id); clearTimeout(entry.timer);
+    settle(message.id);
     if (link !== entry.link) return;
     const body = { sessionId: entry.link.sessionId, ...(message.type === "result" && message.result && typeof message.result === "object"
       ? { type: "result", result: message.result }
@@ -98,8 +108,7 @@ export function createPcHost({ userData, appVersion, emit = () => {}, onWake = (
     async start() { stopped = false; await load(); run(); },
     stop() {
       stopped = true; clearTimeout(restart); link = undefined; reported = "";
-      for (const entry of pending.values()) clearTimeout(entry.timer);
-      pending.clear();
+      for (const id of pending.keys()) settle(id);
       const old = child; child = undefined;
       old?.stdin.end();
     },
@@ -107,16 +116,21 @@ export function createPcHost({ userData, appVersion, emit = () => {}, onWake = (
     attach(sessionId, post) { link = { sessionId, post }; reported = ""; void report(); },
     detach() {
       link = undefined; reported = "";
-      for (const [id, entry] of pending) { clearTimeout(entry.timer); write({ type: "cancel", id }); }
-      pending.clear(); write({ type: "voice_state", active: false });
+      for (const id of pending.keys()) { settle(id); write({ type: "cancel", id }); }
+      write({ type: "voice_state", active: false });
     },
     command(frame) {
       const current = link;
-      if (!current || !uuid.test(frame?.id ?? "") || !Number.isSafeInteger(frame.expiresAt) || frame.expiresAt <= Date.now() || pending.has(frame.id)) return;
-      const refuse = error => void current.post("/now/windows/pc/" + frame.id + "/receipt", { sessionId: current.sessionId, type: "error", error }).catch(() => {});
+      if (!current || !uuid.test(frame?.id ?? "") || !Number.isSafeInteger(frame.expiresAt) || frame.expiresAt <= Date.now()) return;
+      // A repeat is neither run nor answered: the first one may have acted, and a new answer could tell the backend it did not.
+      if (pending.has(frame.id) || taken.has(frame.id)) return;
+      const refuse = error => {
+        remember(frame.id);
+        void current.post("/now/windows/pc/" + frame.id + "/receipt", { sessionId: current.sessionId, type: "error", error }).catch(() => {});
+      };
       if (!commands.has(frame.command) || !frame.arguments || typeof frame.arguments !== "object" || Array.isArray(frame.arguments)) return refuse("not_allowed");
       if (!available() || pending.size >= 16) return refuse("failed");
-      const timer = setTimeout(() => { pending.delete(frame.id); write({ type: "cancel", id: frame.id }); }, Math.min(frame.expiresAt - Date.now(), 30000));
+      const timer = setTimeout(() => { settle(frame.id); write({ type: "cancel", id: frame.id }); }, Math.min(frame.expiresAt - Date.now(), 30000));
       pending.set(frame.id, { link: current, timer });
       write({ type: "command", id: frame.id, command: frame.command, arguments: frame.arguments,
         ...(frame.windowIdentity === true ? { windowIdentity: true } : {}),
@@ -126,9 +140,8 @@ export function createPcHost({ userData, appVersion, emit = () => {}, onWake = (
         ...(Number.isSafeInteger(frame.inputSince) ? { inputSince: frame.inputSince } : {}) });
     },
     cancel(id) {
-      const entry = pending.get(id);
-      if (!entry) return;
-      clearTimeout(entry.timer); pending.delete(id); write({ type: "cancel", id });
+      if (!pending.has(id)) return;
+      settle(id); write({ type: "cancel", id });
     },
     voiceState(active) { write({ type: "voice_state", active: active === true }); },
     async settings() { await load(); return view(); },
