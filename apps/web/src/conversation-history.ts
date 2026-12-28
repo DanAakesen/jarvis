@@ -225,9 +225,10 @@ function stableChatMessage(value: unknown, fallback: string): string {
   return typeof value === 'string' && stableChatMessages.has(value) ? value : fallback;
 }
 
-// The server stops a reply's progress frames at 1 MiB but always sends `done`, which carries the saved reply (its text came through
-// those frames, plus at most 8 blocks of 64 KiB). Reading stops only well above both, so a saved reply is never failed for its size.
-const maxChatStreamBytes = 4 * 1024 * 1024;
+// The server stops a reply's progress frames at 1 MiB but always sends `done`, which carries the saved reply. Its blocks and native
+// results fit 8 MiB as NVARCHAR (migration 0175), so up to 12 MiB as UTF-8, plus its words. Reading stops only above all of that.
+const maxChatStreamBytes = 16 * 1024 * 1024;
+const frameBoundary = /\r?\n\r?\n/u;
 
 async function chatResponse(
   getAccessToken: () => Promise<string>,
@@ -415,7 +416,9 @@ export async function sendChatTurn(
 
   let reader = response.body.getReader();
   const decoder = new TextDecoder();
-  let buffer = '';
+  // An unfinished frame is held in pieces and joined once, not rescanned on every chunk.
+  let pieces: string[] = [];
+  let tail = '';
   let receivedBytes = 0;
   let userMessage: ChatMessage | null = null;
   let assistantMessage: ChatMessage | null = null;
@@ -507,7 +510,8 @@ export async function sendChatTurn(
         }
         if (!response.body) throw new Error(clientFailureCopy.unreadable_reply.chat);
         reader = response.body.getReader();
-        buffer = '';
+        pieces = [];
+        tail = '';
         receivedBytes = 0;
         decoder.decode();
         onReplay?.();
@@ -518,13 +522,20 @@ export async function sendChatTurn(
       if (done) break;
       receivedBytes += value.byteLength;
       if (receivedBytes > maxChatStreamBytes) throw new Error(failureCopy.reply_too_long.chat);
-      buffer += decoder.decode(value, { stream: true });
-      const frames = buffer.split(/\r?\n\r?\n/u);
-      buffer = frames.pop() ?? '';
+      const text = decoder.decode(value, { stream: true });
+      pieces.push(text);
+      // Only new text, with the few characters a boundary can straddle, can end a frame.
+      const probe = tail + text;
+      tail = probe.slice(-3);
+      if (!frameBoundary.test(probe)) continue;
+      const frames = pieces.join('').split(frameBoundary);
+      const rest = frames.pop() ?? '';
+      pieces = [rest];
+      tail = rest.slice(-3);
       for (const frame of frames) processFrame(frame);
     }
-    buffer += decoder.decode();
-    if (buffer.trim()) processFrame(buffer);
+    const rest = pieces.join('') + decoder.decode();
+    if (rest.trim()) processFrame(rest);
   } catch (error) {
     onDeliveryUncertain?.();
     throw error;

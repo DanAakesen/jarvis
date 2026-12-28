@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { clientFailureCopy, failureCopy } from '@jarvis/contracts';
+import { clientFailureCopy, failureCopy, isChatBlock, isNativeResults } from '@jarvis/contracts';
 
 vi.mock('./backend-request', () => ({ backendFetch: vi.fn(), awaitWithSignal: vi.fn() }));
 
@@ -26,6 +26,50 @@ async function send(...frames: string[]) {
 }
 
 beforeEach(() => { vi.mocked(backendFetch).mockReset(); });
+
+/** Bytes arrive in odd-sized pieces, so multibyte characters are split between chunks. */
+function chunked(bytes: Uint8Array): Response {
+  let at = 0;
+  return new Response(new ReadableStream({
+    pull(controller) {
+      if (at >= bytes.length) controller.close();
+      else controller.enqueue(bytes.slice(at, at += 4093));
+    },
+  }));
+}
+
+/** Eight window tables and eight full schedules, each at what the shared contracts accept, in multibyte text. */
+function largestReply() {
+  const id = (index: number) => `00000000-0000-4000-8000-00000000000${index}`;
+  const blocks = Array.from({ length: 8 }, (_, index) => ({
+    version: 1, id: id(index), type: 'view' as const, windowId: `week${index}`, title: 'Træningsuge', summary: 'Ugens træning',
+    source: { label: 'Jarvis', issuedAt: '2026-12-28T10:00:00Z' },
+    data: { view: { version: 1, title: 'Træningsuge', renderer: 'table', source: { id: 'now', status: 'complete' },
+      data: { columns: ['Note'], rows: Array.from({ length: 128 }, () => ['Løbetur ved søen – roligt tempo. '.repeat(52)]) } } },
+  }));
+  const nativeResults = blocks.map((block) => ({
+    version: 1, blockId: block.id, kind: 'calendar-schedule', timeZone: 'Europe/Copenhagen', complete: true,
+    range: { start: '2026-12-28T00:00:00.000Z', end: '2027-01-04T00:00:00.000Z' },
+    events: Array.from({ length: 50 }, (_, event) => ({
+      eventId: String(event).padStart(1024, '€'), calendarId: '€'.repeat(512), readOnly: false, title: '€'.repeat(200),
+      location: '€'.repeat(200), allDay: false, start: '2026-12-28T08:00:00.000Z', end: '2026-12-28T09:00:00.000Z',
+    })),
+  }));
+  const validBlocks = blocks.filter((block) => isChatBlock(block));
+  expect(validBlocks).toHaveLength(8);
+  expect(isNativeResults(nativeResults, validBlocks)).toBe(true);
+  // Migration 0175: NVARCHAR stores two bytes per UTF-16 unit, up to 8 MiB.
+  expect(JSON.stringify({ blocks, nativeResults }).length * 2).toBeLessThanOrEqual(8 * 1024 * 1024);
+
+  const part = 'Her er ugen – roligt tempo og god søvn. '.repeat(200);
+  const text = part.repeat(40);
+  const wire = new TextEncoder().encode(user + frame('delta', { text: part }).repeat(40) + frame('done', {
+    id: '43', sessionId: '7', role: 'jarvis', text, model: 'pi', at: '2026-11-21T10:00:01.000Z', blocks, nativeResults,
+  }));
+  // Past the former 4 MiB stream cap.
+  expect(wire.length).toBeGreaterThan(4 * 1024 * 1024);
+  return { wire, text };
+}
 
 describe('a chat turn on the web', () => {
   it('targets the original turn when posting a follow-up', async () => {
@@ -100,6 +144,43 @@ describe('a chat turn on the web', () => {
 
   it('still stops a stream that runs far past what the server ever sends', async () => {
     const chunk = frame('delta', { text: 'a'.repeat(900_000) });
-    await expect(send(user, chunk, chunk, chunk, chunk, chunk)).rejects.toThrow(failureCopy.reply_too_long.chat);
+    await expect(send(user, ...Array<string>(20).fill(chunk))).rejects.toThrow(failureCopy.reply_too_long.chat);
+    expect(backendFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['streamed', 'reattached'])('delivers the largest validated reply once when %s in split chunks, without rescanning it', async (path) => {
+    const { wire, text } = largestReply();
+    if (path === 'reattached') {
+      vi.mocked(backendFetch).mockResolvedValueOnce(chunked(wire.subarray(0, wire.length - 1_000_000)));
+    }
+    vi.mocked(backendFetch).mockResolvedValueOnce(chunked(wire));
+    const split = vi.spyOn(String.prototype, 'split');
+    let streamed = '';
+    let message;
+    let scanned: number;
+    try {
+      message = await sendChatTurn(async () => 'token', config, session, 'hi', () => {}, (delta) => { streamed += delta; },
+        undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+        () => { streamed = ''; });
+      scanned = split.mock.contexts.reduce<number>((total, value) => total + String(value).length, 0);
+    } finally {
+      split.mockRestore();
+    }
+
+    expect(message).toMatchObject({ id: '43', text });
+    expect(streamed).toBe(text);
+    expect(scanned).toBeLessThan(wire.length * (path === 'streamed' ? 3 : 6));
+    const calls = vi.mocked(backendFetch).mock.calls;
+    expect(calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+    expect(calls).toHaveLength(path === 'streamed' ? 1 : 2);
+    if (path === 'reattached') expect(String(calls[1]![0])).toContain('/sessions/7/turns/42/events');
+  });
+
+  it('reports an unfinished reply that can no longer be reattached, without sending it again', async () => {
+    vi.mocked(backendFetch).mockResolvedValueOnce(stream(user, reply.slice(0, -10)))
+      .mockResolvedValueOnce(new Response('{}', { status: 404 }));
+    await expect(sendChatTurn(async () => 'token', config, session, 'hi', () => {}, () => {}))
+      .rejects.toThrow(clientFailureCopy.lost_track.chat);
+    expect(vi.mocked(backendFetch).mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
   });
 });
