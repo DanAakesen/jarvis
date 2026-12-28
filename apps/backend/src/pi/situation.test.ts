@@ -441,7 +441,6 @@ describe('PI situational state', () => {
     expect(committed.state.refs).toHaveLength(48);
     expect(committed.authoritativeRefs).toHaveLength(49);
     expect(committed.authoritativeRefs.filter(({ source }) => source === 'mail')).toHaveLength(1);
-    expect(committed.state.refs).toHaveLength(48);
     expect(committed.state.refs.filter(({ source }) => source === 'weather')).toHaveLength(8);
     expect(committed.state.sources.find(({ id }) => id === 'weather')?.refIds).toEqual([]);
     for (const source of committed.state.sources) {
@@ -1272,7 +1271,6 @@ describe('PI situational state', () => {
     await service.refresh('mail', signal());
     await service.synchronizeFollowUps(signal());
     const restored = await service.read(signal());
-    expect(restored.state?.refs.some(({ source }) => source === 'mail')).toBe(true);
     expect(restored.state?.refs.find(({ source }) => source === 'mail'))
       .toMatchObject({
         observedAt: at.toISOString(),

@@ -198,7 +198,6 @@ describe('standing watches inside the brain loop', () => {
     await t.queue.enqueue({ source: 'calendar', kind: 'calendar.clash', dedupeKey: 'c:2', summary: 'Calendar clash', occurredAt: t.now() }, t.now());
     brain.wake();
     t.clock.t = new Date('2026-11-16T09:30:00Z');
-    brain.wake();
     expect((await brain.tick(signal())).outcome).not.toBe('done');
     expect(t.gateway.wakes).toEqual([]);
     (t.vault as { read: unknown }).read = read;
