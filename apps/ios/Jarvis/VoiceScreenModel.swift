@@ -115,8 +115,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private let screenShareBridge = VoiceScreenShareBridge()
     @ObservationIgnored private var audioRouteObserver: AnyCancellable?
     @ObservationIgnored private var cameraBackgroundObserver: AnyCancellable?
-    /// Bound to one Live call: created when it starts and dropped by every path that ends it. Leaving the app ends the
-    /// call with any camera or screen share it has, so nothing keeps capturing behind another app or the lock screen.
+    /// Bound to one Live call: created when it starts and dropped by every path that ends it. It hears Dan leaving the app
+    /// and the phone locking (`liveAppLeft`, `LiveVoiceCall.phoneLocked`).
     @ObservationIgnored private var liveBackgroundObserver: AnyCancellable?
     /// Chat's "Enable video" opens Voice with the camera on: the screen starts it once the session is up.
     var startsWithCamera = false
@@ -750,20 +750,32 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         live.onChange = { [weak self] in self?.syncLive() }
         liveTracking = true
         liveUsageOffer.withdraw()
-        liveBackgroundObserver = NotificationCenter.default
-            .publisher(for: UIApplication.didEnterBackgroundNotification)
-            .sink { [weak self] _ in
-                Task { @MainActor in await self?.endLiveForLeavingApp() }
+        let notifications = NotificationCenter.default
+        liveBackgroundObserver = notifications.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .merge(with: notifications.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification))
+            .sink { [weak self] notification in
+                let locked = notification.name == UIApplication.protectedDataWillBecomeUnavailableNotification
+                Task { @MainActor in
+                    if locked { self?.live.phoneLocked() } else { await self?.liveAppLeft() }
+                }
             }
         live.start(origin: callLaunchOrigin, sharing: source, homeBriefing: homeBriefing)
     }
 
-    /// Leaving the app (another app, the Home Screen, the lock screen) ends the Live call that is starting or running,
-    /// and with it the camera, the screen share and the Live Activity: nothing keeps capturing in the background. It is
-    /// Dan's End, so what he typed goes to Chat. A call that already failed has nothing to end, and a Realtime call is
-    /// not touched.
-    private func endLiveForLeavingApp() async {
-        guard callModel == .live, liveTracking, live.isPreparing || live.isRunning else { return }
+    /// Dan left the app (another app, the Home Screen, the lock screen). A live call goes on with its audio, under the
+    /// same session, with Mute and End on its Live Activity; its camera stops. A call that is still starting ends as
+    /// Dan's End (`VoiceLiveLeaveAction`). A Realtime call is not touched.
+    private func liveAppLeft() async {
+        switch VoiceLiveLeaveAction.decide(
+            followsCall: callModel == .live && liveTracking, isLive: live.isLive,
+            isStarting: live.isPreparing || live.isRunning
+        ) {
+        case .nothing: return
+        case .keepAudio:
+            live.appLeft()
+            return
+        case .end: break
+        }
         var backgroundTask: UIBackgroundTaskIdentifier = .invalid
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "End Live call") {
             if backgroundTask != .invalid {
@@ -798,7 +810,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         } else {
             switch live.phase {
             case .connecting: next = .connecting
-            case .live: next = .listening
+            // A phone call, Siri or another app's recording holds the microphone: it is not listening.
+            case .live: next = live.isInterrupted ? .reconnecting(attempt: 0) : .listening
             case .degraded: next = .reconnecting(attempt: 0)
             // A start that failed before the call opened has a failure and no call; an old ended call the next start
             // still holds has neither, and is not the new one.
@@ -846,7 +859,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         liveBackgroundObserver = nil
         if live.hasEnded, !live.refusedHomeBriefing { liveUsageOffer.callEnded(isFault: failure != nil) }
         var message = LiveVoiceCopy.message(failure ?? .ended)
-        if live.movedToChat { message += " " + LiveVoiceCopy.inChat }
+        if live.movedUnsentWords { message += " " + LiveVoiceCopy.inChat }
+        if live.movedUnconfirmedPresses { message += " " + LiveVoiceCopy.unconfirmedInChat }
         if voiceState != .failed { voiceState = .failed }
         if isAudioReady { isAudioReady = false }
         if isMuted { isMuted = false }
@@ -857,7 +871,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         if microphoneOff { refreshMicrophonePermissionState() }
         let signedOut = failure == .signInRequired
         if signInRequired != signedOut { signInRequired = signedOut }
-        // What was typed went to Chat with the call (or was refused with the signed-in session): it never stays here.
+        // What was typed went to Chat with the call (or was refused with the signed-in session), or waits in a dropped call
+        // until a retry or Dan's End: it never stays here.
         if typedOffered || !typedDraft.text.isEmpty {
             liveSuppress = true
             typedDraft = ComposerDraft()
