@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { act, createElement } from "react";
+import { act, createElement, Fragment } from "react";
 import { createServer } from "vite";
 import { createFixture } from "../src/mail/fixture.ts";
 
@@ -39,9 +39,12 @@ async function withMailPage(run) {
     const fx = createFixture();
     const { MailView } = await vite.ssrLoadModule("/src/mail/MailView.tsx");
     const assist = await vite.ssrLoadModule("/src/mail/assist.ts");
+    const { useNotifications } = await vite.ssrLoadModule("/src/design/Feedback.tsx");
+    // The app's own notices, recorded without drawing them.
+    const Notices = () => { page.notices = useNotifications("owner").popups; return null; };
     const page = {
-      window, document, fx, assist,
-      mount: async () => act(async () => root.render(createElement(MailView, { account: "owner" }))),
+      window, document, fx, assist, notices: [],
+      mount: async () => act(async () => root.render(createElement(Fragment, null, createElement(MailView, { account: "owner" }), createElement(Notices)))),
       /** Leaves Mail and comes back, as a restored view does. */
       remount: async () => { await act(async () => root.unmount()); root = createRoot(document.querySelector("#root")); await page.mount(); },
       /** Lets the page's reads and their short click pauses finish. */
@@ -119,6 +122,27 @@ test("Dan's own opening marks an unread conversation read once; a restored view,
   assert.ok(document.querySelector(".jv-mail-editor"), "the draft opened in the editor");
   assert.deepEqual(sent, [], "nothing marked by opening a saved draft");
   assert.equal(fx.thread("drafted").unread, true);
+}));
+
+test("the page offers Undo only when the service proved what the action changed", options, () => withMailPage(async page => {
+  const { window, document, fx } = page;
+  window.jarvisWindow = { mail: (operation, input) => fx.transport(operation, input) };
+  await page.mount();
+  await page.settle();
+  const trash = async id => { await act(async () => document.querySelector("#mail-row-" + id + " [aria-label='Move to Trash']").click()); await page.settle(); };
+  const offered = () => page.notices.filter(notice => notice.undo);
+
+  await trash("t04");
+  assert.ok(fx.thread("t04").labelIds.has("TRASH"));
+  assert.deepEqual(offered(), [], "applied without a revision: nothing to undo with");
+
+  fx.controls.revisionOnApplied = true;
+  await trash("t07");
+  assert.deepEqual(offered().map(notice => notice.message), ["Moved to Trash"]);
+  await act(async () => offered()[0].undo());
+  await page.settle();
+  assert.equal(fx.thread("t07").labelIds.has("TRASH"), false);
+  assert.ok(fx.thread("t04").labelIds.has("TRASH"), "only the proven action is reversed");
 }));
 
 test("the rendered Reply with Jarvis button keeps one create through a double press and a lost acknowledgement", options, () => withMailPage(async page => {

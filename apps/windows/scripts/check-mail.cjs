@@ -22,6 +22,7 @@ const setup = (async () => {
     const { WidgetContext } = await import('/src/design/Widget.tsx');
     const { mailRuntime, resetMailRuntime } = await import('/src/mail/runtime.ts');
     const { getMailSelection, onMailAsk, openMailWith } = await import('/src/mail/assist.ts');
+    const { useNotifications } = await import('/src/design/Feedback.tsx');
     const { widgets } = await import('/src/home/home-layout.mjs');
 
     const events = [], selections = [], asks = [], links = [];
@@ -41,6 +42,9 @@ const setup = (async () => {
     const state = { generation: 0, width: 1180, widget: null, mail: true, view: 'Needs reply', off: [] };
     let root, unwire = () => { }, unask = () => { };
 
+    // The app's own notices, recorded without drawing them.
+    function Notices() { state.notices = useNotifications('acct').popups.map(notice => notice.message); return null; }
+
     function Page() {
         const [, bump] = R.useState(0);
         state.bump = () => bump(n => n + 1);
@@ -52,7 +56,8 @@ const setup = (async () => {
             : state.mail ? R.createElement(MailView, { account: 'acct' }) : R.createElement('div', { className: 'jv jv-page' }, R.createElement('h1', null, 'Somewhere else'));
         return R.createElement('div', { className: 'jv', style: { position: 'fixed', inset: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: 'var(--page)' } },
             R.createElement('div', { className: 'desktop-page-content', style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', width: state.width } }, body),
-            R.createElement(SendBar, { account: 'acct', openMail: () => { events.push('send bar open mail'); state.mail = true; state.widget = false; state.bump(); } }));
+            R.createElement(SendBar, { account: 'acct', openMail: () => { events.push('send bar open mail'); state.mail = true; state.widget = false; state.bump(); } }),
+            R.createElement(Notices));
     }
     async function mount(options = {}) {
         document.documentElement.dataset.motion = 'reduced';
@@ -1954,6 +1959,7 @@ const check = async () => {
     // Marking changes the revision of the message it is for. The open conversation is read again before Reply with Jarvis asks, so it asks about the message as it is.
     for (const width of [1180, 560]) {
         const at = width + ' px: ';
+        await run('(localStorage.removeItem("jarvis.windows.mail.replies.acct-a"), true)');
         await remount(width);
         await letter('Your order has shipped');
         await until('fx.runtime().fixture.thread("t03").unread === false', 'opening marked it read');
@@ -1971,7 +1977,7 @@ const check = async () => {
         assert.deepEqual(first.map(a => [a.messageId, a.status, a.sent === moved, a.held === moved]), [[mid, 200, true, true]], at + 'the service accepted the question at the message\'s new revision: ' + J(first));
         await until('document.querySelector(".jv-mail-editor").innerText.includes("Thanks for your message about")', 'the suggestion is written');
         assert.equal(await run('!!document.querySelector(".jv-mail-warn[role=alert]")'), false, at + 'no conflict was shown');
-        // A change made elsewhere after that is a real conflict: it is said, nothing is asked behind it, and Try again reads the message first and asks about what it read.
+        // A change made elsewhere after that is a real conflict: it is said, nothing is asked behind it, and Try again reads the message first.
         await run('(fx.runtime().fixture.thread("t03").messages[0].revision = "r-elsewhere", true)');
         await use('Reply with Jarvis');
         await until(showing('.jv-mail-warn[role=alert]'), 'the changed message is said, on screen');
@@ -1981,14 +1987,33 @@ const check = async () => {
         const footer = await footerReach('.jv-mail-edit');
         assert.ok(footer.some(b => b.name === 'Review and send') && footer.every(b => b.reaches), at + 'the actions stay in view with the conflict shown: ' + J(footer));
         assert.equal(await run('fx.runtime().fixture.controls.asked.length'), 1, at + 'the stale question was refused and not asked again by itself');
+        // The reply stays bound to the message it was started for: Try again reads the conversation once, asks nothing and says to reopen.
+        const detailReads = () => run('fx.runtime().fixture.controls.calls.filter(c => c.operation === "mailDetail").length');
+        const readsBefore = await detailReads();
         await run('fx.click("Try again")');
-        await until('fx.runtime().fixture.controls.asked.length === 2', 'Try again reached the service');
-        assert.equal((await run('fx.runtime().fixture.controls.asked[1]')).expectedRevision, 'r-elsewhere', at + 'Try again asked about the revision it read');
+        await until('fx.state.notices.some(m => m.startsWith("The original message changed or is unavailable. Reopen it"))', 'Try again said to reopen the message');
+        assert.equal(await detailReads(), readsBefore + 1, at + 'Try again read the conversation once before deciding');
+        await sleep(300);
+        assert.equal(await run('fx.runtime().fixture.controls.answers.length'), 2, at + 'nothing was asked about a revision the reply was not started for');
+        await eq('document.querySelector(".jv-mail-editor").innerText.includes("Thanks for your message about")', true, at + 'the written reply is kept');
+        // Reopening the conversation and resuming that reply asks about the message as it is now.
+        await original();
+        await run('fx.openRow("Your order has shipped")');
+        await until('!document.querySelector(".jv-mail-inline")', 'the row closed');
+        await letter('Your order has shipped');
+        await until('fx.runtime().fixture.thread("t03").unread === false && !!document.querySelector(".jv-mail-resume")', 'reopened, with the saved reply offered');
+        await use(await run('document.querySelector(".jv-mail-resume").title'));
+        await until('document.querySelector(".jv-mail-editor")?.innerText.includes("Thanks for your message about")', 'the same reply is back');
+        const current = await run('fx.runtime().fixture.thread("t03").messages[0].revision');
+        await use('Reply with Jarvis');
+        await until('fx.runtime().fixture.controls.asked.length === 2', 'the reopened reply reached the service');
+        assert.equal((await run('fx.runtime().fixture.controls.asked[1]')).expectedRevision, current, at + 'it asked about the message as it is now');
         const retried = await run('fx.runtime().fixture.controls.answers');
-        assert.deepEqual(retried.map(a => a.status), [200, 409, 200], at + 'one accepted, one real conflict, then one accepted after the re-read: ' + J(retried));
+        assert.deepEqual(retried.map(a => a.status), [200, 409, 200], at + 'one accepted, one real conflict, then one accepted after reopening: ' + J(retried));
         assert.deepEqual((await drafts()).map(d => d.messageId), [mid], at + 'one draft, on the same original');
+        await run('(localStorage.removeItem("jarvis.windows.mail.replies.acct-a"), true)');
     }
-    pass('Mark as unread then Reply with Jarvis (1180 and 560 px): the suggestion is asked about the message at its new revision with no conflict; a change made elsewhere is still said, is not asked again by itself, and Try again reads the message before it asks');
+    pass('Mark as unread then Reply with Jarvis (1180 and 560 px): the suggestion is asked about the message at its new revision with no conflict; a change made elsewhere is still said, is not asked again by itself, Try again reads once and asks to reopen, and the reopened reply asks about the current message with one draft');
 
     // 17m. One journey from the first click to Undo, at a wide and a narrow window, and what it keeps: open (which marks it read), Mark as unread, Reply with Jarvis (the service answers 200 at the
     // revision it holds, read from the fixture's own record and not from a spy), edit, attach a file, Review, Send (simulated: nothing is delivered inside the Undo window), Undo.
