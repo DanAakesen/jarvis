@@ -63,7 +63,7 @@ export function createInboxMcpRoutes(options: {
       if (error instanceof InboxError) return failure(error.message);
       request.log.warn({ msg: 'inbox.tool', tool, outcome: 'error' }, 'inbox.tool');
       return failure(tool === 'inbox_capture'
-        ? 'The inbox could not be reached. Nothing is confirmed as saved; retrying with the same captureId will not duplicate it.'
+        ? 'The inbox could not be reached. Nothing is confirmed as saved; the item may already be there. Retry with the same captureId so a saved item is found first.'
         : 'The inbox could not be reached. Nothing was changed.');
     }
   }
@@ -75,7 +75,7 @@ export function createInboxMcpRoutes(options: {
       description: [
         "Save one idea, ask or loose thought to Jarvis Inbox so Jarvis follows it up until Dan moves on it or bins it.",
         'One item per thought; call once per idea. title is a clear, specific headline. Give a note, a quote or both: note is Markdown in Dan\'s language (what and why, what is unclear, a likely next step; no status, priority or date fields) and quote is Dan\'s own words, kept verbatim, passed exactly as he said them. Set scope only when Dan explicitly gives Work or Personal context; otherwise omit it.',
-        'captureId is required: a unique key per thought (16-64 letters, digits, dots, hyphens or underscores). Retrying with the same captureId never saves twice, so retry after a lost response. Never include passwords, keys or tokens; they are refused.',
+        'captureId is required: a unique key per thought (16-64 letters, digits, dots, hyphens or underscores). If a call fails or its response is lost, retry with the same captureId so a saved item is found first; a new captureId makes a new item. Never include passwords, keys or tokens; they are refused.',
       ].join(' '),
       inputSchema: captureSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
