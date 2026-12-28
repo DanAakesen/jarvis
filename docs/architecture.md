@@ -581,7 +581,7 @@ A link-only test harness that no screen shows. `jarvis-widget://messages-proof` 
 
 `JarvisCore/Handoff/JarvisMessagesProof.swift` owns the state, in memory. It can build two URLs: `sms:` (no recipient or text) and x-callback-url for the shortcut named `Jarvis Messages Proof` with two fictional names, whose `x-success`, `x-cancel` and `x-error` links carry a new hand-off id. Only the newest hand-off can report, once. It remembers where it began: the signed-in session and, in a Live call, `LiveVoiceCall.liveStartNumber` (Dan's Start, so a restarted call differs even with the same conversation). If the call changed, the outcome is only "unconfirmed"; after another sign-in there is none. Messages counts as returned after the app went to the background and is uncovered again; Shortcuts answers within ten minutes, and only one `result` naming exactly one of the two names is a choice.
 
-The outcome is one `JarvisInAppNoticeCenter` notice on the phone. It is not a turn, a message or history, calls no model or backend, and reads no messages or contacts.
+The outcome is one `JarvisInAppNoticeCenter` notice on the phone. It is not a turn, a message or history, calls no model or backend, and reads no messages or contacts. A screen share goes on behind other apps, so **Open Messages** is disabled while one is on.
 
 ## Windows app
 

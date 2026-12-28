@@ -23,12 +23,12 @@ What Apple publicly supports:
 
 The no-send proof ([design](../architecture.md#iphone-messages-handoff-proof)) is **not accepted on device**. It runs in the TestFlight build but no screen links to it. The call test needs a build that keeps a Live call running when you leave the app; without that the call ends and the result is "Unconfirmed".
 
-**Call round trip, no setup.** Close any open sheet, then:
+**Call round trip, no setup.** Close any open sheet and keep screen sharing off (the button is disabled while it is on), then:
 
 | Do | Expect |
 | --- | --- |
 | Start a Live call. In Safari's address bar enter `jarvis-widget://messages-proof` and open it in Jarvis | A sheet over the call: "A Live call is on" |
-| Tap **Open Messages** | Messages opens with nothing filled in. Send nothing. Say something to Jarvis |
+| Tap **Open Messages** | Messages opens; Jarvis fills in nothing. Send nothing. Say something to Jarvis |
 | Return with **◀ Jarvis** at the top of Messages | The same call still on, and one notice: "Back from Messages, same call" |
 | Repeat, but tap **End** on the call's Live Activity before returning | One notice: "Unconfirmed: the call changed…" |
 | Repeat without a call | "Back from Messages. No Live call was on" |

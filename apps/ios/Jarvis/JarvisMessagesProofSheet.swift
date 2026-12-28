@@ -94,6 +94,10 @@ private struct JarvisMessagesProofSheet: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
+    private var isSharingScreen: Bool {
+        LiveVoiceCall.shared.isSharingScreen || VoiceScreenModel.shared.isScreenSharing
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing.medium) {
             Text("Messages handoff test")
@@ -102,14 +106,21 @@ private struct JarvisMessagesProofSheet: View {
                 .accessibilityAddTraits(.isHeader)
             JarvisNote(
                 title: LiveVoiceCall.shared.liveStartNumber == nil ? "No Live call is on" : "A Live call is on",
-                message: "Messages opens empty. Jarvis fills in and sends nothing."
+                message: "Jarvis opens Messages and fills in or sends nothing."
             )
             .accessibilityIdentifier("messagesProof.status")
+            if isSharingScreen {
+                JarvisNote(
+                    title: "Screen sharing is on", message: "Stop it first, or Jarvis would see your Messages.",
+                    isCritical: true
+                )
+            }
             if offersChooser, isAwaitingShortcut {
                 JarvisNote(title: "No answer from Shortcuts yet", message: "Nothing is confirmed.")
             }
             Spacer(minLength: 0)
             JarvisLargeButton(title: "Open Messages", identifier: "messagesProof.messages") { handOff(.messages) }
+                .disabled(isSharingScreen)
             if offersChooser {
                 JarvisLargeButton(
                     title: "Choose a fictional Kim in Shortcuts", role: .plain, identifier: "messagesProof.shortcut"
