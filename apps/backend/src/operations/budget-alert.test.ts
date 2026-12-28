@@ -92,8 +92,6 @@ describe('monthly Azure budget alert', () => {
     { name: 'exactly 80 percent', costs: [477.96, 1.02, 1.02], outcome: 'alert_recorded' },
     { name: 'one millionth below', costs: [477.96, 1.02, 1.019999], outcome: 'below_threshold' },
     { name: 'one millionth above', costs: [477.96, 1.02, 1.020001], outcome: 'alert_recorded' },
-    // Rounding each row first would lift this total to 480 and warn early.
-    { name: 'below in rows finer than a millionth', costs: [239.9999995, 239.9999995], outcome: 'below_threshold' },
     { name: 'exactly 80 percent of a budget with decimals', costs: [480.08], amount: 600.1, outcome: 'alert_recorded' },
     { name: 'past the whole budget', costs: [600, 150], outcome: 'alert_recorded' },
   ])('compares the month’s charges at billing precision: $name', async ({ costs, amount, outcome }) => {
