@@ -62,6 +62,10 @@ final class FactoryFloorTests: XCTestCase {
         // Failed checks stay visible on a test; an earlier crash is history.
         XCTAssertEqual(rows.map(\.note).suffix(2), [.checksFailed, .awaitingTest])
         XCTAssertTrue(FactoryFloor.taskRows(from: value, state: .running).isEmpty, "A stale claim is not running")
+        let testListedFirst = try board(needs: [
+            card(1, task: "10", labels: ["awaiting-test"]), card(5, task: "50", labels: ["needs-decision"]),
+        ])
+        XCTAssertEqual(FactoryFloor.taskRows(from: testListedFirst).map(\.id), [5, 1])
     }
 
     func testKeptDraftMovesToTheSelectedProjectAndSaysSoOnlyWhenItHadWords() {

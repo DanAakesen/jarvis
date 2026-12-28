@@ -45,7 +45,7 @@ public enum FactoryDeliveryReader {
         }
         try Task.checkCancellation()
         return JarvisDeliveryLoad(
-            data: JarvisWidgetBuilder.delivery(now: now, overviews: results.map(\.overview)),
+            data: JarvisWidgetBuilder.delivery(now: now, overviews: results.map(\.overview), listed: list.value.count),
             failure: list.failure ?? results.compactMap(\.failure).first
         )
     }
@@ -78,8 +78,9 @@ public struct FactoryDeliveryHomeState: Sendable {
 
     public init() {}
 
-    /// No work and no read yet mean no card; a first read that failed is said, so it does not look like no work.
-    public var isAvailable: Bool { couldNotLoad || data.map { !$0.isEmpty } ?? false }
+    /// No work and no read yet mean no card; a first read that failed is said, so it does not look like no work, and
+    /// so is a read that left projects out.
+    public var isAvailable: Bool { couldNotLoad || data.map { !$0.isEmpty || $0.scope != nil } ?? false }
 
     public func isStale(at now: Date) -> Bool {
         guard let data else { return couldNotLoad }

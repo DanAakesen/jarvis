@@ -6,18 +6,28 @@ import SwiftUI
 /// again. One read per project runs at a time; a new reason during it is met by one more read.
 @MainActor
 final class JarvisFactoryStore: ObservableObject {
-    @Published var context = FactoryViewContext()
+    @Published var context = FactoryViewContext() {
+        // Where Dan is; a slow lookup only moves him if he stayed there.
+        didSet {
+            guard context != oldValue else { return }
+            placeRevision += 1
+            unresolvedTaskID = nil
+        }
+    }
     @Published private(set) var projects: [FactoryProject] = []
     @Published private(set) var isLoadingProjects = true
     @Published private(set) var projectsFailed = false
     @Published private(set) var feeds: [String: FactoryProjectFeed] = [:]
     /// The latest read could not reach the server.
     @Published private(set) var isOffline = false
+    /// A task link whose project could not be found.
+    @Published private(set) var unresolvedTaskID: String?
 
     private var client: JarvisFactoryClient?
     private var loops: [String: Task<Void, Never>] = [:]
     private var generation = UUID()
     private var projectsRequest = UUID()
+    private var placeRevision = 0
     private var accessChanges: AnyCancellable?
 
     init() {
@@ -35,6 +45,7 @@ final class JarvisFactoryStore: ObservableObject {
         isLoadingProjects = true
         projectsFailed = false
         isOffline = false
+        unresolvedTaskID = nil
     }
 
     /// The Factory opened or came to the front: the list and every project must be read again.
@@ -84,16 +95,26 @@ final class JarvisFactoryStore: ObservableObject {
         if let projectID = context.projectID { require(projectID) }
     }
 
-    /// A task link opens the project that holds the task.
-    func showTask(_ taskID: String, client: JarvisFactoryClient?) async {
+    /// A task link opens the project that holds the task. A slow lookup never moves Dan after he went elsewhere or the
+    /// account changed, and an unknown project is said, never guessed. True when the task was opened.
+    func showTask(_ taskID: String, client: JarvisFactoryClient?) async -> Bool {
+        unresolvedTaskID = nil
+        let generation = generation
+        let place = placeRevision
         var projectID = feeds.first { entry in
             entry.value.board?.columns.contains { column in column.cards.contains { $0.task?.id == taskID } } == true
         }?.key
         if projectID == nil, let client {
             projectID = try? await client.task(id: taskID, eventLimit: 1).task.projectId
         }
-        context.showTask(taskID, projectID: projectID ?? context.projectID ?? projects.first?.id)
-        if let open = context.projectID { require(open) }
+        guard !Task.isCancelled, generation == self.generation, place == placeRevision else { return false }
+        guard let projectID else {
+            unresolvedTaskID = taskID
+            return false
+        }
+        context.showTask(taskID, projectID: projectID)
+        require(projectID)
+        return true
     }
 
     func update(_ project: FactoryProject) {

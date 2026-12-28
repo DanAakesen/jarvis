@@ -194,6 +194,9 @@ public enum JarvisTodayLocalizationKey: String, CaseIterable, Sendable {
     case deliveryOpenFactory = "today.delivery.openFactory"
     case deliveryOpenHint = "today.delivery.openHint"
     case deliveryUpdating = "today.delivery.updating"
+    case deliveryScope = "today.delivery.scope"
+    case deliveryQuietScoped = "today.delivery.quietScoped"
+    case deliveryAllProjects = "today.delivery.allProjects"
 }
 
 public enum JarvisTodayLocalization {

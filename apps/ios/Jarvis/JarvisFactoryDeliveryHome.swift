@@ -143,7 +143,7 @@ struct FactoryDeliveryHomeCard: View {
                 if let data = model.state.data {
                     let isStale = model.state.isStale(at: Date())
                     let isUpdating = model.state.isUpdating
-                    content(JarvisHomeDelivery(data), isStale: isStale || isUpdating)
+                    content(JarvisHomeDelivery(data), scope: data.scope, isStale: isStale || isUpdating)
                     if isUpdating {
                         JarvisFreshness(state: .partial, text: copy(.deliveryUpdating))
                             .padding(.horizontal, theme.spacing.large)
@@ -163,7 +163,7 @@ struct FactoryDeliveryHomeCard: View {
     }
 
     @ViewBuilder
-    private func content(_ delivery: JarvisHomeDelivery, isStale: Bool) -> some View {
+    private func content(_ delivery: JarvisHomeDelivery, scope: JarvisProjectScope?, isStale: Bool) -> some View {
         if delivery.decisions > 0 || delivery.tests > 0 {
             let layout = typeSize.isAccessibilitySize
                 ? AnyLayout(VStackLayout(spacing: theme.spacing.small))
@@ -190,6 +190,15 @@ struct FactoryDeliveryHomeCard: View {
                 JarvisDivider()
                 next(item, in: delivery)
             }
+            if let scope {
+                JarvisDivider()
+                scopeRow(JarvisTodayLocalization.string(.deliveryScope, text: scope.text, language: language))
+            }
+        } else if let scope {
+            // Part of the projects can never say that nothing needs him anywhere.
+            scopeRow(isStale
+                ? JarvisTodayLocalization.string(.deliveryScope, text: scope.text, language: language)
+                : JarvisTodayLocalization.string(.deliveryQuietScoped, text: scope.text, language: language))
         } else {
             // An old copy cannot say that nothing needs him.
             HStack(spacing: theme.spacing.small) {
@@ -199,14 +208,33 @@ struct FactoryDeliveryHomeCard: View {
                         .foregroundStyle(design.palette.inkMuted)
                 }
                 Spacer(minLength: 0)
-                Button(copy(.deliveryOpenFactory)) { onOpen(nil) }
-                    .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
-                    .frame(minHeight: theme.size.touchTarget)
-                    .accessibilityIdentifier("home.delivery.open")
+                openButton(copy(.deliveryOpenFactory))
             }
             .padding(.leading, theme.spacing.large)
             .padding(.trailing, theme.spacing.small)
         }
+    }
+
+    private func scopeRow(_ text: String) -> some View {
+        HStack(spacing: theme.spacing.small) {
+            Text(text)
+                .font(JarvisFont.font(size: 13))
+                .foregroundStyle(design.palette.inkMuted)
+                .multilineTextAlignment(.leading)
+                .accessibilityIdentifier("home.delivery.scope")
+            Spacer(minLength: 0)
+            openButton(copy(.deliveryAllProjects))
+        }
+        .padding(.leading, theme.spacing.large)
+        .padding(.trailing, theme.spacing.small)
+    }
+
+    /// Opens the Factory on every project.
+    private func openButton(_ title: String) -> some View {
+        Button(title) { onOpen(nil) }
+            .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+            .frame(minHeight: theme.size.touchTarget)
+            .accessibilityIdentifier("home.delivery.open")
     }
 
     private func next(_ item: JarvisDeliveryWidgetData.Item, in delivery: JarvisHomeDelivery) -> some View {

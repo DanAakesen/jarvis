@@ -192,3 +192,6 @@
 "today.delivery.openFactory" = "Open Factory";
 "today.delivery.openHint" = "Opens it in Factory";
 "today.delivery.updating" = "Updating";
+"today.delivery.scope" = "Counts cover %@.";
+"today.delivery.quietScoped" = "Nothing needs you in %@.";
+"today.delivery.allProjects" = "All projects";

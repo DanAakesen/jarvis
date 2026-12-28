@@ -205,6 +205,48 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(reads, 4)
     }
 
+    func testADecisionInAFourthProjectIsNeverReadAsAllQuiet() async throws {
+        actor Probe {
+            var ids = [String]()
+            func read(_ id: String) { ids.append(id) }
+        }
+        let list = ["1", "2", "3", "4"].map(project)
+        var bodies = [String: FactoryOverview]()
+        for id in ["1", "2", "3"] {
+            bodies[id] = try parse(overview(items: [], counts: (0, 0, 0, 0), awaitingTest: 0, project: id), project: id)
+        }
+        bodies["4"] = try parse(overview(
+            items: [item(4, tone: "needs_dan", action: "Decide")], counts: (1, 0, 0, 0), awaitingTest: 0, project: "4"
+        ), project: "4")
+        let probe = Probe()
+        let load = try await FactoryDeliveryReader.load(
+            now: checkedAt,
+            projects: { JarvisResolved(value: list, error: nil) },
+            overview: { [bodies] id in
+                await probe.read(id)
+                return JarvisResolved(value: bodies[id], error: nil)
+            },
+            board: { _ in XCTFail("No board needed"); return .init(value: nil, error: nil) }
+        )
+        let reads = await probe.ids.sorted()
+        XCTAssertEqual(reads, ["1", "2", "3"])
+        XCTAssertEqual(load.data.count(.needsDan), 0)
+
+        var home = FactoryDeliveryHomeState()
+        home.finish(home.begin(opening: true), .success(load))
+        XCTAssertTrue(home.isAvailable, "The card stays, to say what it covers")
+        XCTAssertEqual(
+            JarvisWidgetPhrase.deliveryAsOf(load.data, isStale: false, now: checkedAt, language: .default),
+            "3 of 4 projects")
+        var snapshot = JarvisWidgetSnapshot(delivery: .init(status: .ok, value: load.data))
+        snapshot.updateFactory(now: checkedAt, calendar: .current, language: .default, tasks: [], confirmations: [])
+        let entry = JarvisWidgetTimeline.plan(for: .snapshot(snapshot), topic: .delivery, now: checkedAt).entries[0]
+        XCTAssertEqual(entry.delivery, .content(load.data, isStale: false))
+        XCTAssertNotEqual(entry.factory, .empty)
+        XCTAssertEqual(snapshot.factory.value?.scope?.text, "3 of 4 projects")
+        XCTAssertEqual(snapshot.home.value?.scope?.text, "3 of 4 projects")
+    }
+
     private actor ReadCounter {
         var calls = 0
         func read() -> Int { calls += 1; return calls }
@@ -1218,6 +1260,23 @@ final class FactoryOverviewTests: XCTestCase {
         missing.finishRead(succeeded: false)
         XCTAssertEqual(missing.state, .unavailable)
         XCTAssertNil(missing.report)
+    }
+
+    func testLeavingAProjectStopsAskingForItsBoardAndItsOldCardsNoLongerDateTheFigures() throws {
+        var feed = FactoryProjectFeed()
+        feed.require(since: checkedAt, board: true)
+        XCTAssertNotNil(feed.beginRead())
+        feed.accept(try board(fetchedAt: "2026-03-10T07:00:00Z", stale: true))
+        feed.accept(try report([], counts: (0, 0, 0, 0), awaitingTest: 0))
+        feed.finishRead(succeeded: true)
+        XCTAssertEqual(feed.state, .partial)
+
+        feed.require(since: checkedAt.addingTimeInterval(30))
+        XCTAssertFalse(feed.wantsBoard)
+        XCTAssertNotNil(feed.beginRead())
+        feed.finishRead(succeeded: true)
+        XCTAssertEqual(feed.state, .current)
+        XCTAssertEqual(feed.checkedAt, checkedAt)
     }
 
     func testAnOlderServerWithoutTheBoardCountsNothingRatherThanTestsAsDecisions() throws {

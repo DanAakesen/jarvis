@@ -92,7 +92,8 @@ struct JarvisDeliveryMediumWidgetView: View {
                     countsLine(data, [.test])
                 }
                 if data.items.isEmpty {
-                    Text(JarvisWidgetCopy.deliveryNothingOpen.text(language: language))
+                    let nothing = JarvisWidgetCopy.deliveryNothingOpen.text(language: language)
+                    Text(data.scope.map { "\(nothing) in \($0.text)" } ?? nothing)
                         .font(JarvisWidgetType.text(12))
                         .foregroundStyle(JarvisWidgetTone.ink)
                     Spacer(minLength: 0)

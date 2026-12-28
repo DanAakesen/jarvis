@@ -202,7 +202,7 @@ public enum JarvisWidgetTimeline {
                 factory: JarvisWidgetPolicy.resolve(
                     snapshot.factory, topic: .factory, generatedAt: \.generatedAt,
                     isEmpty: {
-                        $0.isEmpty && $0.isStale != true
+                        $0.isEmpty && $0.isStale != true && $0.scope == nil
                             && date.timeIntervalSince($0.generatedAt) < JarvisWidgetPolicy.staleAfter(.factory)
                     },
                     isStale: { $0.isStale == true }, now: date
@@ -224,7 +224,7 @@ public enum JarvisWidgetTimeline {
             // An old or unchecked "nothing" is not an empty state: the widget draws it with its "As of" time.
             result.delivery = JarvisWidgetPolicy.resolve(snapshot.delivery, topic: .delivery, generatedAt: \.generatedAt,
                                                         isEmpty: {
-                $0.isEmpty && !$0.isStale
+                $0.isEmpty && !$0.isStale && $0.scope == nil
                     && date.timeIntervalSince($0.generatedAt) < JarvisWidgetPolicy.staleAfter(.delivery)
             }, now: date)
             let daily = JarvisWidgetPolicy.resolve(snapshot.gym, topic: .gym, generatedAt: \.generatedAt,

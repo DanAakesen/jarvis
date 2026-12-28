@@ -254,7 +254,8 @@ public enum JarvisWidgetBuilder {
                 let (left, right) = (order[$0.element.status] ?? 9, order[$1.element.status] ?? 9)
                 return left == right ? $0.offset < $1.offset : left < right
             }.map(\.element),
-            tests: decisions.count(.test)
+            tests: decisions.count(.test),
+            scope: decisions.scope
         )
     }
 
@@ -296,7 +297,8 @@ public enum JarvisWidgetBuilder {
     /// What needs the user (approvals and decisions) and what is running, taken from the Factory numbers so both always agree.
     public static func home(factory: JarvisFactoryWidgetData) -> JarvisHomeWidgetData {
         JarvisHomeWidgetData(generatedAt: factory.generatedAt, isStale: factory.isStale == true,
-                             approvals: factory.awaiting, running: factory.running, tests: factory.tests)
+                             approvals: factory.awaiting, running: factory.running, tests: factory.tests,
+                             scope: factory.scope)
     }
 
     /// The calendar entries that touch today or tomorrow, from a list the app already loaded. With the calendars the

@@ -175,7 +175,8 @@ public enum FactoryFloor {
     ) -> [FactoryFloorRow] {
         let rows = rows(from: board, report: report, search: search, agent: agent, state: state)
             .filter { $0.card.task != nil }
-        let needs = rows.filter(\.needsYou)
+        // Decisions before tests, then the rest by progress.
+        let needs = rows.filter(\.needsDecision) + rows.filter(\.isAwaitingTest)
         let rest = rows.filter { !$0.needsYou }.sorted(by: furtherAlong)
         return needs + rest
     }

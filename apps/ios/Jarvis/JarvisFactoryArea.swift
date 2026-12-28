@@ -236,8 +236,7 @@ struct JarvisFactoryArea: View {
             searching = false
             searchText = ""
             selectedState = ""
-            await store.showTask(taskID, client: client)
-            scrollTarget = "task-\(taskID)"
+            if await store.showTask(taskID, client: client) { scrollTarget = "task-\(taskID)" }
             guard !Task.isCancelled else { return }
             navigation.consumeFactoryTaskRequest(taskID)
         }
@@ -512,8 +511,21 @@ struct JarvisFactoryArea: View {
         let showsConnection = connection != .connected
         let showsError = (isReleases ? releaseError && releaseView != nil : feed?.state == .lastAvailable)
             || (store.projectsFailed && !store.projects.isEmpty)
-        if showsCached || showsConnection || showsError {
+        if showsCached || showsConnection || showsError || store.unresolvedTaskID != nil {
             VStack(spacing: theme.spacing.xSmall) {
+                if let taskID = store.unresolvedTaskID {
+                    JarvisStatusBanner(
+                        systemImage: "exclamationmark.circle",
+                        title: "Could not open that task.",
+                        message: "Its project was not found.",
+                        isBad: true,
+                        actionTitle: copy.text(.retry)
+                    ) {
+                        Task {
+                            if await store.showTask(taskID, client: client) { scrollTarget = "task-\(taskID)" }
+                        }
+                    }
+                }
                 if showsConnection {
                     JarvisStatusBanner(
                         systemImage: connection == .offline ? "wifi.slash" : "arrow.triangle.2.circlepath",

@@ -266,6 +266,8 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
     public var waiting: Int?
     /// Work waiting for Dan's test, also beyond the stored rows. Absent in snapshots written before it was stored.
     public var tests: Int?
+    /// Present when the decisions cover only some projects.
+    public var scope: JarvisProjectScope?
     /// Tasks finished on each of the last seven days, oldest first.
     public var doneLast7Days: [Int]
     public var tasks: [Task]
@@ -281,9 +283,11 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
         waiting: Int? = nil,
         doneLast7Days: [Int],
         tasks: [Task],
-        tests: Int? = nil
+        tests: Int? = nil,
+        scope: JarvisProjectScope? = nil
     ) {
         let days = JarvisWidgetSnapshot.days
+        self.scope = scope
         self.generatedAt = generatedAt
         self.isStale = isStale
         self.lastDay = lastDay
@@ -392,13 +396,19 @@ public struct JarvisHomeWidgetData: Codable, Equatable, Sendable {
     public var running: Int
     /// Work waiting for Dan's test, counted apart from `approvals`.
     public var tests: Int?
+    /// Present when the decisions cover only some projects.
+    public var scope: JarvisProjectScope?
 
-    public init(generatedAt: Date, isStale: Bool = false, approvals: Int, running: Int, tests: Int? = nil) {
+    public init(
+        generatedAt: Date, isStale: Bool = false, approvals: Int, running: Int, tests: Int? = nil,
+        scope: JarvisProjectScope? = nil
+    ) {
         self.generatedAt = generatedAt
         self.isStale = isStale
         self.approvals = max(approvals, 0)
         self.running = max(running, 0)
         self.tests = tests.map { max($0, 0) }
+        self.scope = scope
     }
 
     /// Decisions and tests together.

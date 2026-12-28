@@ -31,10 +31,11 @@ public struct FactoryProjectFeed: Equatable, Sendable {
 
     public init() {}
 
-    /// A new reason to read: the Factory opened or came to the front, Dan acted or GitHub changed.
+    /// A new reason to read: the Factory opened or came to the front, Dan acted or GitHub changed. `board` asks for
+    /// the board too, for the open project only.
     public mutating func require(since date: Date, board: Bool = false) {
         requiredSince = requiredSince.map { max($0, date) } ?? date
-        wantsBoard = wantsBoard || board
+        wantsBoard = board
     }
 
     /// The moment the next read must be at or after. Nil while one runs or nothing is owed; a failed read is only
@@ -73,12 +74,14 @@ public struct FactoryProjectFeed: Equatable, Sendable {
         guard report != nil || board != nil else { return failed && !isReading ? .unavailable : .loading }
         if failed && !isReading { return .lastAvailable }
         if requiredSince != confirmedFor { return .updating }
-        return report?.stale == true || board?.stale == true ? .partial : .current
+        // A board read while the project was open says nothing about its card afterwards.
+        return report?.stale == true || (wantsBoard && board?.stale == true) ? .partial : .current
     }
 
-    /// When the figures on screen were checked: the older of the two copies.
+    /// When the figures on screen were checked: the older of the copies being kept current.
     public var checkedAt: Date? {
-        [overview?.generatedAt, board?.fetchedAt].compactMap { $0.flatMap(FactoryOverviewTime.date) }.min()
+        [overview?.generatedAt, wantsBoard || overview == nil ? board?.fetchedAt : nil]
+            .compactMap { $0.flatMap(FactoryOverviewTime.date) }.min()
     }
 
     private static func isOlder(_ value: String, than current: String?) -> Bool {
