@@ -1198,7 +1198,7 @@ describe('Live entry: a dropped sideband, a stale reconnect and the orphan clean
   });
 
   it.each(['the sideband cannot be reattached', 'Foundry reports the connection lost'])(
-    'ends the whole call when %s and no new offer follows, so a new call can start',
+    'ends the call but keeps the conversation when %s and no new offer follows, so Dan can return to it',
     async loss => {
       const harness = await startHarness();
       const device = harness.device();
@@ -1217,13 +1217,19 @@ describe('Live entry: a dropped sideband, a stale reconnect and the orphan clean
       harness.clock.advance(1);
       await closed(device);
       expect(device.of('jarvis.live.ended')).toEqual([expect.objectContaining({ reason: 'session_lost', grantId: call.grantId })]);
-      await until(() => harness.store.ended.length === 1, 'the conversation to end');
+      await quiet();
+      expect(harness.store.ended).toEqual([]);
 
-      // Nothing waits for Foundry to confirm the first session: the next call opens at once.
+      // Nothing waits for Foundry to confirm the first session: the return opens at once, with a grant of its own.
       const next = harness.device();
-      const second = await enter(harness, next, 2);
-      expect(second.grantId).not.toBe(call.grantId);
-      expect(second.sessionId).not.toBe(call.sessionId);
+      await next.waitFor(() => next.state() === 'entry', 'the entry frame');
+      next.offer(offerSdp(2), { resume: call.jarvisSessionId });
+      await next.waitFor(() => next.state() === 'live', 'jarvis.live.ready');
+      expect(next.binding()).toMatchObject({ jarvisSessionId: call.jarvisSessionId, epoch: 1 });
+      expect(next.binding()!.grantId).not.toBe(call.grantId);
+      expect(harness.sid()).not.toBe(call.sessionId);
+      expect(harness.store.created).toHaveLength(1);
+      await until(() => harness.service.attached(harness.sid()), 'the sideband');
 
       // The unreachable session is never confirmed closed. Its cleanup gives up on its own without touching the new call.
       if (loss === 'the sideband cannot be reattached') {
@@ -1236,6 +1242,7 @@ describe('Live entry: a dropped sideband, a stale reconnect and the orphan clean
         expect(next.of('jarvis.live.ended')).toEqual([]);
         expect(next.state()).toBe('live');
       }
+      expect(harness.store.ended).toEqual([]);
     },
   );
 
@@ -1262,6 +1269,16 @@ describe('Live entry: a dropped sideband, a stale reconnect and the orphan clean
     }, 'the call to end after the work');
     expect(device.of('jarvis.live.ended')).toEqual([expect.objectContaining({ reason: 'session_lost' })]);
     expect(harness.cancels).toEqual([]);
+
+    // Returning to the kept conversation runs nothing again.
+    const back = harness.device();
+    await back.waitFor(() => back.state() === 'entry', 'the entry frame');
+    back.offer(offerSdp(2), { resume: call.jarvisSessionId });
+    await back.waitFor(() => back.state() === 'live', 'jarvis.live.ready');
+    await quiet();
+    expect(harness.started).toHaveLength(1);
+    expect(harness.store.created).toHaveLength(1);
+    expect(harness.store.ended).toEqual([]);
   });
 
   it('keeps an old epoch out of the new call: its end arrives after the new ready and is stale, and its controls are refused', async () => {
@@ -5667,6 +5684,14 @@ describe('Live entry: a lost socket is a lost call, not a lost conversation', ()
         await until(() => harness.store.ended.length === 1, 'the conversation to end');
         return { wanted: call.jarvisSessionId, as: iphoneToken };
       }],
+      ['a conversation the provider stopped for content', async harness => {
+        const device = at(harness, iphoneToken);
+        const call = await enter(harness, device);
+        harness.service.closeSession(call.sessionId, 'content');
+        await closed(device);
+        await until(() => harness.store.ended.length === 1, 'the conversation to end');
+        return { wanted: call.jarvisSessionId, as: iphoneToken };
+      }],
       ['a conversation another device replaced', async harness => {
         const first = at(harness, iphoneToken);
         const call = await enter(harness, first);
@@ -5861,14 +5886,126 @@ describe('Live entry: a lost socket is a lost call, not a lost conversation', ()
     expect(harness.started).toHaveLength(1);
   });
 
-  it('a conversation left open by a lost socket is ended when the service stops: it is no connection\'s to keep', async () => {
+  it.each(['socket', 'session'])('a conversation left open by a lost %s is ended when the service stops: it is no connection\'s to keep', async how => {
     const harness = await startHarness();
     const device = harness.device();
     const call = await enter(harness, device);
-    await lose(harness, device);
+    if (how === 'socket') await lose(harness, device);
+    else {
+      harness.service.closeSession(call.sessionId, 'connection_lost');
+      await device.waitFor(() => device.state() === 'between', 'the epoch to end');
+      await until(() => {
+        if (device.closedWith()) return true;
+        harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs);
+        return false;
+      }, 'session_lost');
+    }
     expect(harness.store.ended).toEqual([]);
     await harness.app.close();
     expect(harness.store.ended).toEqual([{ id: call.jarvisSessionId, usage: { allowWallClockFallback: false } }]);
+  });
+
+  it.each([
+    ['a return whose provider session cannot be created', 'return', 'create'],
+    ['a reconnect on the same socket whose provider session cannot be created', 'reconnect', 'create'],
+    ['a return whose provider session cannot be attached', 'return', 'attach'],
+  ] as const)('keeps the conversation after %s, closes what it opened, and the next offer returns to it', async (_name, how, fault) => {
+    const harness = await startHarness();
+    const first = harness.device();
+    const call = await enter(harness, first);
+    let asking = first;
+    if (how === 'return') {
+      await lose(harness, first);
+      asking = harness.device();
+      await entered(asking);
+    }
+    if (fault === 'create') harness.service.failNextCreate({ status: 503 });
+    else harness.service.failNextAttach(503);
+    asking.offer(offerSdp(2), { resume: call.jarvisSessionId });
+    await closed(asking);
+    expect(asking.of('jarvis.live.refused')).toEqual([expect.objectContaining({ status: 'fallback' })]);
+    expect(asking.of('jarvis.live.ended')).toEqual([]);
+    await until(() => harness.closes(call.sessionId) === 1, 'the first provider session to be told to close');
+    if (fault === 'attach') {
+      const orphan = harness.sid();
+      expect(orphan).not.toBe(call.sessionId);
+      await until(() => {
+        if (harness.closes(orphan) === 1) return true;
+        harness.clock.advance(250);
+        return false;
+      }, 'the closer\'s session.close');
+      harness.service.closeSession(orphan, 'close_requested');
+      await until(() => harness.logged('voice.live_entry.orphan_closed') === 1, 'the orphan close to be confirmed');
+    }
+    await quiet();
+    expect(harness.store.ended).toEqual([]);
+
+    const again = harness.device();
+    await returned(again, call.jarvisSessionId, 3);
+    expect(again.binding()).toMatchObject({ jarvisSessionId: call.jarvisSessionId });
+    expect(again.binding()!.grantId).not.toBe(call.grantId);
+    expect(harness.store.created).toHaveLength(1);
+    expect(harness.started).toEqual([]);
+    again.end();
+    await closed(again);
+    await until(() => harness.store.ended.length === 1, 'the conversation to end');
+    expect(harness.store.ended).toEqual([{ id: call.jarvisSessionId, usage: { allowWallClockFallback: false } }]);
+  });
+
+  it.each(['End', 'a hang-up the ended session refuses'])('%s while the host waits for a new offer is Dan ending the call: the conversation is not kept', async how => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    harness.service.closeSession(call.sessionId, 'connection_lost');
+    await device.waitFor(() => device.state() === 'between', 'the epoch to end');
+    if (how === 'End') device.end();
+    else {
+      const sent = device.control('jarvis.live.hangup', {});
+      await device.waitFor(() => device.results.has(sent), 'the refusal of the hang-up');
+      expect(device.results.get(sent)).toMatchObject({ result: { status: 'rejected', reason: 'not_live' } });
+      await until(() => {
+        if (device.closedWith()) return true;
+        harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs);
+        return false;
+      }, 'session_lost');
+    }
+    await closed(device);
+    await until(() => harness.store.ended.length === 1, 'the conversation to end');
+
+    const again = harness.device();
+    await entered(again);
+    again.offer(offerSdp(2), { resume: call.jarvisSessionId });
+    await again.waitFor(() => again.of('jarvis.live.refused').length === 1, 'the refusal');
+    expect(again.of('jarvis.live.refused')).toEqual([refusal]);
+    expect(harness.store.created).toHaveLength(1);
+  });
+
+  it('End while a return is still being answered ends the conversation, and the late provider session is closed', async () => {
+    const harness = await startHarness();
+    const first = harness.device();
+    const call = await enter(harness, first);
+    await lose(harness, first);
+
+    const held = harness.service.holdNextCreate();
+    harness.gates.push(held);
+    const second = harness.device();
+    await entered(second);
+    second.offer(offerSdp(2), { resume: call.jarvisSessionId });
+    await until(() => harness.binds.length === 2, 'the grant of the return to be minted');
+    second.end();
+    await closed(second);
+    held.release();
+    await until(() => harness.service.sessionIds().length === 2, 'the late Foundry session');
+    const late = harness.sid();
+    await until(() => harness.closes(late) === 1, 'the closer\'s session.close');
+    harness.service.closeSession(late, 'close_requested');
+    await until(() => harness.store.ended.length === 1, 'the conversation to end');
+
+    const third = harness.device();
+    await entered(third);
+    third.offer(offerSdp(3), { resume: call.jarvisSessionId });
+    await third.waitFor(() => third.of('jarvis.live.refused').length === 1, 'the refusal');
+    expect(third.of('jarvis.live.refused')).toEqual([refusal]);
   });
 });
 
@@ -7758,8 +7895,9 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       return false;
     }, 'session_lost');
     expect(device.of('jarvis.live.ended')).toEqual([expect.objectContaining({ reason: 'session_lost' })]);
-    await until(() => store.ended.length === 1, 'the conversation to end');
     await quiet(200);
+    // The call is over, the conversation is kept for Dan's return.
+    expect(store.ended).toEqual([]);
     expect(lines()).toEqual([
       'dan/-: Is the dentist booked?',
       'jarvis/-: Yes, it is on your calendar.',

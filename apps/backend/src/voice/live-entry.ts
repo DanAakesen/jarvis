@@ -97,7 +97,8 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  *
  * An epoch that ends reconnectably (a lost sideband or peer, an expiry) leaves the call open for a new offer. If none comes within
  * `bounds.reofferMs`, the host ends the call (`jarvis.live.ended` `session_lost`), so a client that does not reconnect is not left
- * holding a dead call. Work the broker kept running is waited for first. This does not wait for, or claim, the provider's closure.
+ * holding a dead call. Work the broker kept running is waited for first. This does not wait for, or claim, the provider's closure,
+ * and the conversation stays open for Dan's return (see "Returning after a lost connection").
  * `sessionConfig` is read once, for the first offer: a new offer on the same call reuses it, so a saved change never reaches a
  * running call. A new call (a new socket, including a return to a lost conversation) reads it again.
  *
@@ -153,13 +154,17 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * disconnect reports nothing. Dan's `jarvis.live.stop` (all work, one delegation or one retained call) also asks the link to stop
  * the motion those calls are still moving, after the broker has cancelled what was running; the receipt remains the only proof.
  *
- * Returning after a lost socket. A call is one socket's grant; the conversation it was in is not. A socket that closes without an End,
- * after the client has learned the conversation id (the `ready` it sent, or the id a return offer named), ends only that call: its grant,
- * Foundry session, stop link, runs and media consent are closed as for any end, and the conversation stays open and saved. A new socket
- * then chooses between two intentions and the wire says which: `jarvis.live.offer {sdp}` is a NEW call (it ends the conversation a lost
- * socket left open and starts another), and `jarvis.live.offer {sdp, jarvisSessionId}` is a RETURN to that conversation. A return is
+ * Returning after a lost connection. A call is one socket's grant; the conversation it was in is not. Three ends are a lost
+ * connection and nobody's decision: a socket that closes without an End (`socket`), a lost session that no new offer replaced
+ * (`session_lost`) and a return or reconnect the provider could not serve (a `fallback` answer, `provider_unavailable`). Once the
+ * client has learned the conversation id (the `ready` it sent, or the id a return offer named), each ends only that call: its grant,
+ * Foundry session, stop link, runs and media consent are closed as for any end, and the conversation stays open and saved. A call
+ * Dan hung up is never kept, even when its ended session refused the hang-up, and every other end (End, replaced, revoked, content,
+ * shutdown, a failure, an invalid frame) ends the conversation. A new socket then chooses between two intentions and the wire says
+ * which: `jarvis.live.offer {sdp}` is a NEW call (it ends the kept conversation and starts another), and
+ * `jarvis.live.offer {sdp, jarvisSessionId}` is a RETURN to that conversation. A return is
  * granted only to the same owner, the same device kind and the same login (owner session) that the host holds the conversation for, and
- * only when it is retained after a lost socket or is held by a call whose socket is half open (which is replaced, not ended). Anything
+ * only when it is retained after a lost connection or is held by a call whose socket is half open (which is replaced, not ended). Anything
  * else (an unknown, ended, replaced, revoked or other login's conversation, another device kind, another active call) is refused with
  * `jarvis.live.refused {status: "denied", reason: "conversation_unavailable"}`: nothing is created, replaced, ended or started, and
  * there is no silent new conversation. The new connection gets its own grant, Foundry session, stop link and media consent from its own
@@ -474,7 +479,11 @@ export const systemLiveClock: LiveClock = {
 const safeFailure = (error: unknown): string => (error instanceof Error ? error.name.replace(/[^A-Za-z0-9_]/gu, '').slice(0, 60) || 'Error' : 'unknown');
 
 type EndReason =
-  | 'end' | 'hangup' | 'content' | 'replaced' | 'revoked' | 'shutdown' | 'failed' | 'refused' | 'invalid' | 'typed' | 'socket' | 'session_lost';
+  | 'end' | 'hangup' | 'content' | 'replaced' | 'revoked' | 'shutdown' | 'failed' | 'refused' | 'invalid' | 'typed' | 'socket' | 'session_lost'
+  | 'provider_unavailable';
+
+// A lost connection or a provider that could not serve a return, never anyone's decision: the conversation waits for Dan's return.
+const RETAINABLE: ReadonlySet<EndReason> = new Set<EndReason>(['socket', 'session_lost', 'provider_unavailable']);
 
 // A reason the client is told about with `jarvis.live.ended`. A refused offer already said so, and a gone socket cannot hear.
 const NOTIFIED: ReadonlySet<EndReason> = new Set<EndReason>(['end', 'hangup', 'content', 'replaced', 'revoked', 'shutdown', 'failed', 'session_lost']);
@@ -495,6 +504,7 @@ const CLOSE: Readonly<Record<EndReason, readonly [number, string]>> = {
   typed: [1008, 'Invalid typed input'],
   socket: [1000, 'Socket closed'],
   session_lost: [1000, 'Live ended'],
+  provider_unavailable: [1000, 'Live refused'],
 };
 const CONTROL_TYPES: ReadonlySet<string> = new Set(['jarvis.live.stop', 'jarvis.live.share', 'jarvis.live.hangup']);
 const TYPED = 'jarvis.voice.input_text';
@@ -621,7 +631,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
   const newId = options.newId ?? randomUUID;
   const typedMode = options.typed ?? 'answered';
   // One active entry per owner (L1): a new first offer replaces it, and its work stops with it. At most ONE conversation is kept for a
-  // return after a lost socket, and only while no call is active: a new call, a return or a shutdown ends or takes it, so it never grows.
+  // return after a lost connection, and only while no call is active: a new call, a return or a shutdown ends or takes it, so it never grows.
   const slot: { active: ActiveCall | undefined; retained: RetainedConversation | undefined } = { active: undefined, retained: undefined };
   const settling = new Set<Promise<void>>();
 
@@ -704,6 +714,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     let readySent = false;
     // True when the call that replaces this one is taking its conversation over, so this call does not end it.
     let handedOver = false;
+    // Dan hung this call up. It stays ended even when the ended session refused the frame and the call is lost afterwards.
+    let hungUp = false;
     const ownerKey = ownerObjectId.toLowerCase();
     let stops: LiveGrantStops | undefined;
     // Cancels the typed turns still unfinished when Dan's Live Stop applies (`createLiveTypedWorkspace`).
@@ -963,8 +975,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       if (reason === 'end') captureBookingAnswers?.();
       finished = true;
       // Register the drain before abort or close can synchronously re-enter socketClosed and drop revocation.
-      // Only a lost socket can leave this conversation open for the owner's return.
-      const retain = reason === 'socket' && own !== undefined && (readySent || returned);
+      // Only a lost connection or an unreachable provider can leave this conversation open for the owner's return.
+      const retain = RETAINABLE.has(reason) && !hungUp && own !== undefined && (readySent || returned);
       teardown = retain || handedOver ? Promise.resolve() : endConversation(reason);
       // The grant's stop binding ends first, once and whatever ended the grant (replaced, revoked, End, failure, lost socket): nothing the
       // transport does while it closes can then be joined to a device receipt, a receipt after this is `not_stopped`, and Dan's stop of
@@ -1141,8 +1153,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       log.info({ outcome: result.status, reason: result.reason }, 'voice.live_entry.offer');
       send({ type: 'jarvis.live.refused', status: result.status, reason: result.reason });
       release();
-      // Nothing of Live exists for the device (or its grant is gone): it uses the ordinary Voice route.
-      if (result.status === 'fallback' || result.reason === 'replaced' || result.reason === 'revoked') finish('refused');
+      // Nothing of Live exists for the device (or its grant is gone): it uses the ordinary Voice route. A return or a reconnect the
+      // provider could not serve ends this call only, so Dan's next tap can return to the conversation.
+      if (result.status === 'fallback' && (readySent || returned)) finish('provider_unavailable');
+      else if (result.status === 'fallback' || result.reason === 'replaced' || result.reason === 'revoked') finish('refused');
     };
 
     // The one answer to an offer that asks to return to a conversation this host cannot hand back: the entry stays open, nothing was
@@ -1639,6 +1653,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         });
         return;
       }
+      if (frame.type === 'jarvis.live.hangup' && frame.grantId === grant?.grantId) hungUp = true;
       immediate = true;
       hangingUp = frame.type === 'jarvis.live.hangup';
       let outcome: LiveControlResult | undefined;
@@ -1954,7 +1969,7 @@ export function createLiveEntryModule(options: LiveEntryModuleOptions): BackendM
       };
       const host = createLiveEntryHost({ ...options, stopLink, windowsOrigin, homeBriefing: options.homeBriefing ?? (() => app.homeBriefing) });
       registerLiveEntryRoute(app, host);
-      // A conversation a lost socket left open for its owner is not any connection's to end, so the app's own shutdown ends it.
+      // A conversation a lost connection left open for its owner is not any connection's to end, so the app's own shutdown ends it.
       app.shutdownConnections.add(() => host.endRetained());
     },
   };
