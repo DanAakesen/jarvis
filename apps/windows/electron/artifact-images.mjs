@@ -160,7 +160,6 @@ export function createImageBroker({resolve=host=>dns.promises.lookup(host,{all:t
       while(active<cap.concurrent&&waiting.size){
         const entry=waiting.values().next().value;waiting.delete(entry);active++;stats.peakActive=Math.max(stats.peakActive,active);entry.go();
       }
-      stats.queued=waiting.size;
     };
     const refuse=reason=>{stats.refused++;stats.reasons[reason]=(stats.reasons[reason]||0)+1;return new ImageRefused(reason);};
     const keep=(key,result)=>{

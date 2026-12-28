@@ -21,7 +21,6 @@
 //     without a receipt or with a receipt already used is dropped and never reaches the renderer (`createMotionLedger`, shared/live-wire.mjs). It does not matter
 //     that the start settled, or that the call has since reconnected: the controls (stop, stopRetained, share, hangup) never wait for it.
 //   - Typed text is one message at a time on this socket; `accepted` means saved and nothing more (never dispatched, never heard). A message whose receipt
-//   - Typed text is one message at a time on this socket; `accepted` means saved and nothing more (never dispatched, never heard). A message whose receipt
 //     is lost, or whose call ends, is `unconfirmed` and its id stays in doubt across calls. While Dan shares on a call whose typed-ready frame said
 //     `acceptsVisualFrame: true`, the message carries one frame of that share (shared/voice-text-wire.mjs): it is uploaded first through the `frames` port, and only
 //     for the share that is running here (`jarvis.live.share.bound`, numbered per generation) and naming its `shareId`, so a frame read before a Stop, switch,
