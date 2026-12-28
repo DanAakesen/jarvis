@@ -260,6 +260,63 @@ final class JarvisRepositoryOrderingTests: XCTestCase {
         XCTAssertEqual(count, 1)
     }
 
+    func testReleasesAreDatedByTheirRequestOnReopeningSwitchingSlowAnswersAndOldCopies() async throws {
+        struct Offline: Error {}
+        let calls = Calls(), clock = Clock()
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { clock.now })
+        await cache.bind(account: "one")
+        let first = try Self.releases("1"), second = try Self.releases("2")
+        /// A new screen: its own repository over the same phone cache.
+        func open(_ view: FactoryReleaseView, offline: Bool = false) async -> [Date?] {
+            let repository = JarvisRepository<FactoryReleaseView>(
+                cache: cache, kind: .factory, scope: "releases:\(view.project.id)"
+            ) { _ in
+                _ = await calls.next()
+                if offline { throw Offline() }
+                clock.advance(15) // A slow answer.
+                return .modified(view, validator: nil)
+            }
+            var shown: [Date?] = []
+            for await (update, askedAt) in repository.datedUpdates() {
+                switch update {
+                case .cached, .fresh: shown.append(askedAt)
+                case .failed, .refreshing: break
+                }
+            }
+            return shown
+        }
+
+        let asked = clock.now
+        var shown = await open(first)
+        XCTAssertEqual(shown, [asked], "Dated by the request, not by the late answer")
+        clock.advance()
+        shown = await open(first)
+        XCTAssertEqual(shown, [asked], "Reopening shows the saved time")
+        var count = await calls.count
+        XCTAssertEqual(count, 1, "A fresh copy costs no request")
+        let askedSecond = clock.now
+        shown = await open(second)
+        XCTAssertEqual(shown, [askedSecond])
+        shown = await open(first)
+        XCTAssertEqual(shown, [asked], "Each project keeps its own time")
+
+        clock.advance(86_400)
+        shown = await open(first, offline: true)
+        XCTAssertEqual(shown, [asked], "A day-old copy keeps its time when the refresh fails")
+        let askedAgain = clock.now
+        shown = await open(first)
+        XCTAssertEqual(shown, [asked, askedAgain])
+        count = await calls.count
+        XCTAssertEqual(count, 4)
+    }
+
+    private static func releases(_ project: String) throws -> FactoryReleaseView {
+        try JSONDecoder().decode(FactoryReleaseView.self, from: Data(#"""
+        {"project":{"id":"\#(project)","name":"Example","repo":"example/example","defaultBranch":"main"},
+        "releases":[],"pullRequests":[],"workflowRuns":[],"deployments":[],"graph":null}
+        """#.utf8))
+    }
+
     func testAMissingPinReadsOnceAfterItArrivedAndNotForADeletedOrUnlistedTask() async throws {
         let calls = Calls(), clock = Clock()
         let storage = JarvisInMemoryCacheStorage()

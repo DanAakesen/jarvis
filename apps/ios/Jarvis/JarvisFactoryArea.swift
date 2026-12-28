@@ -110,7 +110,7 @@ struct JarvisFactoryArea: View {
     @State private var connection: FactoryConnectionState = .connected
     @State private var streamConnected = false
     @Environment(\.scenePhase) private var scenePhase
-    @State private var releasesLoadedAt: [String: Date] = [:]
+    @State private var releasesReadAt: [String: Date] = [:]
     @State private var boardEventFailures = 0
     @State private var boardRetrySeconds = 1
     @State private var refreshVersion = 0
@@ -148,15 +148,17 @@ struct JarvisFactoryArea: View {
     }
 
     /// Live only while the update stream is connected and everything on screen was read since the latest reason to
-    /// read it. Releases have no stream, so they never say Live.
+    /// read it. Releases have no stream, so they never say Live; they say when they were read, also while offline.
     private var freshness: (state: JarvisFreshnessState, text: String)? {
-        if connection == .offline || store.isOffline { return (.failed, copy.text(.offline)) }
-        if connection == .reconnecting { return (.partial, copy.text(.reconnecting)) }
+        let releasesRead = isReleases && releaseView != nil
+            ? projectID.flatMap { releasesReadAt[$0] }.map { JarvisFactoryTime.checked($0, language: language) }
+            : nil
+        func dated(_ word: String) -> String { releasesRead.map { "\(word), as of \($0)" } ?? word }
+        if connection == .offline || store.isOffline { return (.failed, dated(copy.text(.offline))) }
+        if connection == .reconnecting { return (.partial, dated(copy.text(.reconnecting))) }
         if isReleases {
             guard releaseView != nil else { return nil }
-            let asOf = projectID.flatMap { releasesLoadedAt[$0] }
-                .map { "As of \(JarvisFactoryTime.clock($0, language: language))" }
-            return (releaseError ? .partial : .stale, asOf ?? copy.text(.cached))
+            return (releaseError ? .partial : .stale, releasesRead.map { "As of \($0)" } ?? "Cached, time unknown")
         }
         let feeds = projectID.map { [store.feeds[$0]] } ?? store.projects.map { store.feeds[$0.id] }
         guard !feeds.isEmpty else { return nil }
@@ -648,13 +650,12 @@ struct JarvisFactoryArea: View {
             let repository: JarvisRepository<FactoryReleaseView> = await JarvisAppCache.repository(.factory, scope: "releases:\(projectID)") { _ in
                 .modified(try await client.releases(projectId: projectID), validator: nil)
             }
-            for await update in repository.updates(force: check) {
+            for await (update, askedAt) in repository.datedUpdates(force: check) {
                 guard !Task.isCancelled, contentRequest == request else { return }
                 switch update {
-                case .cached(let result, _): releaseViews[projectID] = result
-                case .fresh(let result):
+                case .cached(let result, _), .fresh(let result):
                     releaseViews[projectID] = result
-                    releasesLoadedAt[projectID] = Date()
+                    releasesReadAt[projectID] = askedAt
                 case .failed(let error, _): throw error
                 case .refreshing: break
                 }
