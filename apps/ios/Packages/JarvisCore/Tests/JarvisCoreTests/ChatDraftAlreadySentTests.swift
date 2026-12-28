@@ -1146,6 +1146,91 @@ final class ChatSubmissionPressTests: XCTestCase {
         let sent = await none.requests()
         XCTAssertTrue(sent.isEmpty)
     }
+
+    func testAHomeFollowUpSendsItsExactReferenceAndEveryRefusalStaysDistinct() async throws {
+        let ref = JarvisHomeBriefingRef(id: "brief-1", revision: "r7")
+        let refusals: [(Int, String, ChatHomeFollowUpRefusal)] = [
+            (409, "stale_briefing", .stale), (503, "briefing_unavailable", .unavailable),
+            (400, "invalid_briefing_request", .unsupported),
+        ]
+        for (status, code, refusal) in refusals {
+            let body = Data("{\"error\":\"\(code)\"}".utf8)
+            let transport = ScriptedTransport([.success(HTTPResponse(statusCode: status, body: body))])
+            do {
+                _ = try await pressChat(transport).sendTurn(
+                    sessionId: "12", text: "Ready", submissionId: id, homeBriefingRef: ref)
+                XCTFail("A refused Home message starts nothing")
+            } catch {
+                XCTAssertEqual(error as? JarvisChatClientError, .homeFollowUpRefused(refusal))
+            }
+            let requests = await transport.requests()
+            XCTAssertEqual(requests.count, 1, "never sent again without the reference")
+            let sent = try sentBody(requests[0])
+            XCTAssertEqual(sent["homeBriefingRef"] as? [String: String], ["id": "brief-1", "revision": "r7"])
+            XCTAssertNil(sent["windowsOrigin"])
+        }
+
+        let plain = ScriptedTransport([.success(HTTPResponse(statusCode: 503))])
+        do {
+            _ = try await pressChat(plain).sendTurn(sessionId: "12", text: "Ready")
+            XCTFail("Unavailable")
+        } catch {
+            XCTAssertEqual(error as? JarvisClientError, .serviceUnavailable, "an ordinary turn keeps its meaning")
+        }
+        let requests = await plain.requests()
+        XCTAssertNil(try sentBody(requests[0])["homeBriefingRef"])
+
+        let press = ChatHeldPress.begin(homeFollowUp: ChatHomeFollowUp(ref: ref, headline: "Leave at 14:10"))
+        let posted = press.posted(.init(kind: .turn, sessionID: "12"))
+        XCTAssertEqual(posted.homeFollowUp?.ref, ref, "a retry of a posted press still continues the same message")
+
+        let released = posted.releasingHomeFollowUp()
+        XCTAssertNil(released.homeFollowUp, "a retry after a refusal never repeats the refused message")
+        XCTAssertNotEqual(released.id, press.id, "without the message it is another request")
+        XCTAssertTrue(released.attempts.isEmpty)
+        let ordinary = ChatHeldPress.begin().posted(.init(kind: .turn, sessionID: "12"))
+        XCTAssertEqual(ordinary.releasingHomeFollowUp(), ordinary)
+    }
+
+    func testAnArmedHomeSendGoesOnlyWithExactlyTheQuestionItWasPressedFor() {
+        var composer = ComposerDraft()
+        composer.edit("Why?", revision: composer.revision)
+        var followUp = ChatHomeFollowUp(ref: JarvisHomeBriefingRef(id: "brief-1", revision: "r7"), headline: "Leave")
+        XCTAssertNil(followUp.armedStep(composer: composer, attachmentIDs: [], sessionID: "12"))
+        let file = UUID()
+        followUp.armed = ChatHomeFollowUp.Armed(composer: composer, attachmentIDs: [file], sessionID: "12")
+        func step(_ draft: ComposerDraft, files: [UUID]? = nil, session: String? = "12") -> ChatHomeFollowUp.ArmedStep? {
+            followUp.armedStep(composer: draft, attachmentIDs: files ?? [file], sessionID: session)
+        }
+        XCTAssertEqual(step(composer), .send)
+        XCTAssertEqual(step(composer, session: nil), .wait, "the conversation is not loaded yet")
+        XCTAssertEqual(step(composer, session: "13"), .disarm)
+        XCTAssertEqual(step(composer, files: []), .disarm, "a lost file never sends a smaller request")
+
+        var retyped = composer
+        retyped.edit("", revision: retyped.revision)
+        XCTAssertEqual(step(retyped), .disarm)
+        retyped.edit("Why?", revision: retyped.revision)
+        XCTAssertEqual(step(retyped), .disarm, "clearing and typing the same words again never revives the Send")
+
+        var rebuilt = ComposerDraft()
+        XCTAssertEqual(step(rebuilt), .disarm, "only a question left untouched may come back")
+        followUp.armed?.leftChat = true
+        XCTAssertEqual(step(rebuilt), .wait, "the saved draft is not back yet")
+        rebuilt.replace(with: "Why?")
+        XCTAssertEqual(step(rebuilt), .send, "the saved draft brought the same question back")
+        XCTAssertEqual(step(retyped), .disarm, "the same words typed again stay cancelled")
+        rebuilt.replace(with: "Buy milk")
+        XCTAssertEqual(step(rebuilt), .disarm)
+
+        followUp.awaitsDraft = true
+        XCTAssertEqual(step(composer), .disarm)
+        XCTAssertNil(followUp.chosen.armed)
+        XCTAssertEqual(JarvisChatClientError.serverEvent(code: "stale_briefing", message: "x").homeFollowUpRefusal, .stale)
+        XCTAssertEqual(
+            JarvisChatClientError.serverEvent(code: "briefing_unavailable", message: nil).homeFollowUpRefusal, .unavailable)
+        XCTAssertNil(JarvisChatClientError.serverEvent(code: "stopped", message: nil).homeFollowUpRefusal)
+    }
 }
 
 private func pressChat(_ transport: ScriptedTransport) throws -> JarvisChatClient {

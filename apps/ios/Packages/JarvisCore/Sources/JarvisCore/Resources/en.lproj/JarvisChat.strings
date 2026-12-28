@@ -32,6 +32,7 @@
 "chat.plus.cameraFrameUnavailable" = "The camera frame is not available yet.";
 "chat.plus.screenFrameUnavailable" = "The screen frame is not available yet.";
 "chat.plus.menuHint" = "Open camera, file, video, screen sharing, and chat language options.";
+"chat.plus.activity" = "Activity";
 "chat.done" = "Done";
 "chat.screenShareStarting" = "Starting screen sharing…";
 "chat.screenShareLive" = "Sharing your screen with Jarvis.";
@@ -100,6 +101,17 @@
 "chat.keptBehindOne" = "One more kept message waits behind this one, in order. It comes up when this one is retried or dismissed.";
 "chat.keptBehindMany" = "%ld more kept messages wait behind this one, in order. Each comes up when the one before it is retried or dismissed.";
 "chat.handoffPlusApart" = "Your draft in Chat has its own text or files, so what you pick from Home waits apart from it. Your draft is unchanged and nothing was sent. Use + here to add to that draft instead.";
+"chat.homeFollowUp" = "Home message";
+"chat.homeFollowUp.remove" = "Remove the Home message";
+"chat.homeFollowUp.queued" = "Sends with the Home message when this reply ends. If you leave Chat, it sends when you return.";
+"chat.homeFollowUp.queuedFiles" = "Sends with the Home message when this reply ends. Leaving Chat removes the files and cancels this send.";
+"chat.homeFollowUp.stale" = "That Home message has changed. Your draft is kept; send it again without the Home message.";
+"chat.homeFollowUp.staleRetry" = "That Home message has changed. Retry sends your question without it.";
+"chat.homeFollowUp.unavailable" = "Jarvis cannot use that Home message right now. Your draft is kept; send it again without the Home message.";
+"chat.homeFollowUp.unavailableRetry" = "Jarvis cannot use that Home message. Retry sends your question without it.";
+"chat.homeFollowUp.unsupported" = "This Jarvis server cannot continue a Home message yet. Your draft is kept; send it again without the Home message.";
+"chat.homeFollowUp.staleReply" = "That Home message changed, so Jarvis did not answer about it.";
+"chat.homeFollowUp.unavailableReply" = "Jarvis could not read that Home message, so it did not answer about it.";
 "chat.pickKeptApart" = "The message that file was picked for has changed, so the file waits apart from your draft. Your draft is unchanged and nothing was sent. Add it to a new message once your draft is sent or cleared.";
 "chat.pickSignedOut" = "You were signed out of Chat before that file arrived, so it was not added. Choose it again once you are signed in.";
 "chat.pickConversationChanged" = "Chat moved to a different conversation before that file arrived, so it was not added to either one. It waits apart from your draft, which is unchanged, and nothing was sent. Add it to a new message once your draft is sent or cleared.";

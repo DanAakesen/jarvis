@@ -30,21 +30,26 @@ struct JarvisHomeHeader: View {
 private struct HomeTaskUpdates: ViewModifier {
     let model: JarvisTodayModel
     @Environment(\.scenePhase) private var scenePhase
+    @State private var leftAt: Date?
 
     func body(content: Content) -> some View {
         content
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { reload() }
+                if phase == .background { leftAt = Date() }
+                if phase == .active, let leftAt {
+                    self.leftAt = nil
+                    reload(newerThan: leftAt)
+                }
             }
             .onChange(of: JarvisSharedNotes.shared.current.pinnedTaskIds) { old, new in
                 if JarvisNotesLogic.pinsNeedFreshTasks(old: old, new: new, tasks: model.taskData.value?.tasks) {
-                    reload()
+                    reload(newerThan: Date())
                 }
             }
     }
 
-    private func reload() {
-        Task { await model.refreshTasks(force: true) }
+    private func reload(newerThan: Date) {
+        Task { await model.refreshTasks(newerThan: newerThan) }
     }
 }
 
@@ -71,6 +76,7 @@ struct JarvisTodayScreen: View {
     @ObservedObject var model: JarvisTodayModel
     let language: JarvisAppLanguage
     let fixtureMode: Bool
+    let onColdStartData: (@MainActor () -> Void)?
     var dictationClient: JarvisClient? = nil
     let onChat: (JarvisChatHandoff) -> Void
     let onVoice: () -> Void
@@ -213,13 +219,14 @@ struct JarvisTodayScreen: View {
             }
             if pinAction == action { pinAction = nil }
         }
-        .task {
-            await model.refresh()
+        .onChange(of: model.progress.value != nil || model.steps.value != nil) { _, ready in
+            if ready { onColdStartData?() }
         }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await model.refresh() } }
-        }
-        .task {
+        .task(id: scenePhase == .active) {
+            guard scenePhase == .active else { return }
+            await model.refresh(force: onColdStartData != nil && !fixtureMode)
+            guard !Task.isCancelled else { return }
+            onColdStartData?()
             guard !fixtureMode else { return }
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
@@ -306,8 +313,7 @@ struct JarvisTodayScreen: View {
 
     private var freshnessState: JarvisFreshnessState {
         if model.isShowingOfflineCopy { return .stale }
-        let failed = (model.calendar.value == nil && model.calendar.failure == .failed)
-            || (model.taskData.value == nil && model.taskData.failure == .failed)
+        let failed = model.taskData.value == nil && model.taskData.failure == .failed
         return failed ? .failed : .live
     }
 
@@ -318,9 +324,26 @@ struct JarvisTodayScreen: View {
         JarvisHomeBriefingPanel(
             store: model.briefing,
             language: language,
+            holdsMessage: holdsBriefingMessage,
             onRetry: { Task { await model.briefing.reload() } },
-            openHealth: { onOpenHealth(.overview) }
+            openHealth: { onOpenHealth(.overview) },
+            onContinueInChat: continueInChat
         )
+    }
+
+    /// Chat takes the message as a chip for the next Send. Words typed here go with it, unsent.
+    private func continueInChat(_ item: JarvisHomeBriefingItem) {
+        dictation.stop()
+        let words = composerDraft.consume()
+        composerFocused = false
+        onChat(JarvisChatHandoff(text: words, homeFollowUp: ChatHomeFollowUp(ref: item.ref, headline: item.headline)))
+    }
+
+    /// Something else on Home has Dan's attention, so the briefing keeps the message he was reading. Covers from
+    /// above (search, More, workspace sheets) reach the card through `jarvisComposerCovered`.
+    private var holdsBriefingMessage: Bool {
+        sheet != nil || pendingPinDeletion != nil || taskCompletionFailed || composerFocused || canSend
+            || dictation.isListening || dictation.isTranscribing || capture.isBusy || voiceModel?.isMinimized == true
     }
 
     /// The Home message a Live call opened from here is for: the one Dan has selected on the card, only while the card is
@@ -328,14 +351,17 @@ struct JarvisTodayScreen: View {
     /// call is a plain one. Its id and revision go to Live; its text never does.
     private var briefingToDiscuss: JarvisHomeBriefingRef? {
         guard visibleSections.contains(.briefing), let item = model.briefing.selected,
-              model.briefing.isCurrent(item) else { return nil }
+              model.briefing.canFollowUp(item) else { return nil }
         return item.ref
     }
 
     /// Voice from Home. The message is staged just before Voice opens; only a call that is about to start in Live takes
-    /// it, and the root clears it when the navigation is refused.
+    /// it, and the root clears it when the navigation is refused. A refusal reads the briefing again.
     private func openVoice() {
-        voiceModel?.stageHomeBriefing(briefingToDiscuss)
+        let briefing = model.briefing
+        // A press just after a turn talks about the message he was reading.
+        briefing.settleRecentTurn()
+        voiceModel?.stageHomeBriefing(briefingToDiscuss) { Task { await briefing.reloadAfterRefusal() } }
         onVoice()
     }
 

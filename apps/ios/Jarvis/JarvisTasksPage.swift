@@ -18,6 +18,8 @@ struct JarvisTasksPage: View {
     let onPin: (VaultTask, Bool) -> Void
     let onChanged: () -> Void
     let onRefresh: () async -> Void
+    /// Reads the tasks again unless a copy fetched since that moment is already here.
+    let onRevalidate: (Date) async -> Void
     let onRetry: () -> Void
     let onOpenSource: (VaultTask) -> Void
 
@@ -30,6 +32,7 @@ struct JarvisTasksPage: View {
     @State private var draft: JarvisTaskDraft?
     @State private var isCreating = false
     @State private var openSwipe: JarvisOpenSwipeRow?
+    @State private var leftAt: Date?
     @FocusState private var composing: Bool
     #if DEBUG && targetEnvironment(simulator)
     @State private var fixtureApplied = false
@@ -124,12 +127,20 @@ struct JarvisTasksPage: View {
         .onChange(of: list?.items.map(\.id) ?? []) { _, ids in controller.prune(keeping: Set(ids)) }
         .onChange(of: scenePhase) { _, phase in
             // A complete or delete that is still waiting for its Undo is sent before the app can be closed.
-            if phase == .background { controller.flushPendingForBackground() }
+            if phase == .background {
+                controller.flushPendingForBackground()
+                leftAt = Date()
+            }
             // Another device may have changed tasks and pins while the app was away.
-            if phase == .active { Task { await onRefresh() } }
+            if phase == .active, let since = leftAt {
+                leftAt = nil
+                Task { await onRevalidate(since) }
+            }
         }
         .onChange(of: pinned) { old, new in
-            if JarvisNotesLogic.pinsNeedFreshTasks(old: old, new: new, tasks: list?.items) { Task { await onRefresh() } }
+            if JarvisNotesLogic.pinsNeedFreshTasks(old: old, new: new, tasks: list?.items) {
+                Task { await onRevalidate(Date()) }
+            }
         }
         .onDisappear { controller.flushPending() }
         .accessibilityIdentifier("notes.tasks.list")

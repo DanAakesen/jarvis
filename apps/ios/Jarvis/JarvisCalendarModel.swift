@@ -86,6 +86,8 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
     var truncated = false
     var failedCalendarIds: [String] = []
     @ObservationIgnored private var loadToken = 0
+    @ObservationIgnored private var calendarRead: Task<JarvisCalendarList, Error>?
+    @ObservationIgnored private var displayedWindow: JarvisCalendarWindow?
     var refreshStamp = 0
 
     var isSearching = false
@@ -143,7 +145,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
 
     /// Changes whenever something the load depends on changes; the page reloads on it.
     var loadKey: String {
-        "\(window.start.timeIntervalSince1970)-\(window.end.timeIntervalSince1970)-\(visibleIdsKey)-\(refreshStamp)"
+        "\(window.start.timeIntervalSince1970)-\(window.end.timeIntervalSince1970)-\(calendarsLoaded)-\(needsConsent)-\(visibleIdsKey)-\(refreshStamp)"
     }
 
     /// The days the day view shows, in order.
@@ -315,23 +317,36 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
     func name(of entry: JarvisTodayCalendarEntry) -> String? { info(for: entry)?.name }
 
     @MainActor func loadCalendars() async {
-        guard let source else { return }
+        guard let source else {
+            state = .failed
+            calendarsLoaded = true
+            return
+        }
+        // A notification, the calendar picker and the list can open together.
+        let read = calendarRead ?? Task { try await source.calendars() }
+        calendarRead = read
+        defer { if calendarRead == read { calendarRead = nil } }
         do {
-            let list = try await source.calendars()
+            let list = try await read.value
+            guard calendarRead == read else { return }
             calendars = list.calendars
             needsConsent = list.needsConsent
             calendarsFailed = false
         } catch {
+            guard calendarRead == read else { return }
             calendarsFailed = true
         }
         calendarsLoaded = true
     }
 
     func retryCalendars() {
-        Task {
-            await loadCalendars()
-            refresh()
-        }
+        calendarsLoaded = false
+    }
+
+    func stopLoading() {
+        calendarRead?.cancel()
+        calendarRead = nil
+        loadToken += 1
     }
     // MARK: Events
 
@@ -340,30 +355,53 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
             state = .failed
             return
         }
-        if !calendarsLoaded { await loadCalendars() }
+        guard calendarsLoaded, !Task.isCancelled else { return }
         let range = window
         let ids = needsConsent ? [] : visibleCalendarIds
-        if !calendars.isEmpty, ids.isEmpty {
-            events = []
-            state = .loaded
-            return
-        }
         loadToken += 1
         let token = loadToken
-        state = .loading
-        do {
-            let page = try await source.fetch(from: range.start, to: range.end, calendarIds: ids)
-            try Task.checkCancellation()
-            guard token == loadToken else { return }
-            events = page.entries
-            truncated = page.truncated
-            failedCalendarIds = page.failedCalendarIds
-            lastSynced = Date()
-            state = .loaded
-        } catch {
-            if Task.isCancelled || token != loadToken { return }
-            if case JarvisTodayDataError.offline = error { state = .offline } else { state = .failed }
+        let allHidden = !needsConsent && !calendars.isEmpty && ids.isEmpty
+        if allHidden || displayedWindow?.matches(range: range, calendars: ids) != true {
+            displayedWindow = nil
+            events = []
+            lastSynced = nil
+            truncated = false
+            failedCalendarIds = []
         }
+        if allHidden {
+            state = .loaded
+            lastSynced = Date()
+            return
+        }
+        state = .loading
+        let repository: JarvisRepository<JarvisCalendarWindow> = await JarvisAppCache.repository(.calendar, scope: "window") { _ in
+            let page = try await source.fetch(from: range.start, to: range.end, calendarIds: ids)
+            return .modified(.init(range: range, calendars: ids, page: page, readAt: Date()), validator: nil)
+        }
+        guard !Task.isCancelled, token == loadToken else { return }
+        // Keep external edits visible on every open, including a return inside the normal freshness window.
+        for await update in repository.updates(force: true) {
+            guard !Task.isCancelled, token == loadToken, range == window,
+                  ids == (needsConsent ? [] : visibleCalendarIds) else { return }
+            switch update {
+            case .cached(let copy, _):
+                if displayedWindow == nil, copy.matches(range: range, calendars: ids) { showWindow(copy) }
+            case .fresh(let copy):
+                showWindow(copy)
+                state = .loaded
+            case .failed(let error, _):
+                if case JarvisTodayDataError.offline = error { state = .offline } else { state = .failed }
+            case .refreshing: break
+            }
+        }
+    }
+
+    private func showWindow(_ copy: JarvisCalendarWindow) {
+        displayedWindow = copy
+        events = copy.page.entries
+        truncated = copy.page.truncated
+        failedCalendarIds = copy.page.failedCalendarIds
+        lastSynced = copy.readAt
     }
 
     /// Events from an earlier load are on screen but the last try failed.
@@ -372,8 +410,9 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
     func refresh() { refreshStamp += 1 }
 
     func didChange() async {
-        refresh()
+        loadToken += 1
         await onChanged()
+        refresh()
     }
 
     // MARK: Search
@@ -431,9 +470,13 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         guard let source else { return }
         do {
             let entry = try await source.event(id: target.eventID, calendarId: target.calendarID)
+            if let expected = target.calendarID, let actual = entry.calendarId, expected != actual {
+                throw JarvisCalendarSourceError.notFound
+            }
             // Which calendar is the main one decides whose stored edit this is.
             if !calendarsLoaded { await loadCalendars() }
-            await openEditor(entry)
+            guard !Task.isCancelled else { return }
+            await openEditor(entry, fromDetail: true)
         } catch {
             if Task.isCancelled { return }
             show(JarvisCalendarToast(
@@ -446,7 +489,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         Task { await createEditor(on: day, minutes: minutes, endMinutes: endMinutes) }
     }
 
-    @MainActor func openEditor(_ entry: JarvisTodayCalendarEntry) async {
+    @MainActor func openEditor(_ entry: JarvisTodayCalendarEntry, fromDetail: Bool = false) async {
         if isEditing(entry) { return }
         guard await prepareForNewEditor() else { return }
         let day = calendar.startOfDay(for: entry.start)
@@ -456,7 +499,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         case .month: format.monthGrid(of: selectedDay).contains(day)
         }
         if shown { selectedDay = day }
-        editor = makeSession(CalendarEventDraft(entry), readOnly: isReadOnly(entry), entry: entry)
+        editor = makeSession(CalendarEventDraft(entry), readOnly: isReadOnly(entry), entry: entry, fromDetail: fromDetail)
     }
 
     /// Opens a fresh event confirmed by exact `eventId` + `calendarId` from a Chat native result (#2588).
@@ -483,6 +526,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
             draft,
             readOnly: effectiveReadOnly,
             entry: entry,
+            fromDetail: true,
             calendarNameOverride: .some(matchedCalendar?.name)
         )
     }
@@ -551,6 +595,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
 
     private func makeSession(_ draft: CalendarEventDraft, readOnly: Bool,
                              entry: JarvisTodayCalendarEntry?,
+                             fromDetail: Bool = false,
                              calendarNameOverride: String?? = nil,
                              restoring: JarvisDraftRecord? = nil) -> JarvisCalendarEditSession {
         let resolvedCalendarName: String? = switch calendarNameOverride {
@@ -560,7 +605,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         let session = JarvisCalendarEditSession(
             draft: draft, source: source, calendar: calendar, readOnly: readOnly,
             calendarName: resolvedCalendarName, drafts: JarvisDraftStore.shared, restoring: restoring,
-            primaryCalendarID: primaryCalendarID,
+            primaryCalendarID: primaryCalendarID, openingDetail: fromDetail ? entry : nil,
             onSaved: { [weak self] in await self?.didChange() },
             onDeleted: { [weak self] undo in
                 guard let self else { return }

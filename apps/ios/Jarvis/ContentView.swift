@@ -38,6 +38,11 @@ struct ContentView: View {
     @StateObject private var keyboard = JarvisKeyboardObserver()
     private var workspaceRuntime: WorkspaceRuntime { sessionDependencies.workspaceRuntime }
     private var todayModel: JarvisTodayModel { sessionDependencies.todayModel }
+
+    /// Chat was refused a Home message, so Home reads the briefing again instead of offering it until it ages out.
+    private var rereadHomeBriefing: @MainActor (JarvisHomeBriefingRef?) -> Void {
+        { [briefing = todayModel.briefing] ref in Task { await briefing.reloadAfterRefusal(of: ref) } }
+    }
     private var chatClient: JarvisClient? { sessionDependencies.chatClient }
     private var startupError: String? { sessionDependencies.startupError }
     private let onColdStartData: (@MainActor () -> Void)?
@@ -58,6 +63,7 @@ struct ContentView: View {
     @State private var pendingSettingsPage: JarvisSettingsPageID?
     @State private var healthClient: JarvisHealthClient?
     @State private var usageClient: JarvisUsageClient?
+    @State private var usageProviders = JarvisProviderUsageStore()
     @State private var statusClient: JarvisStatusClient?
     @State private var proactiveClient: JarvisProactiveClient?
     /// Proactive settings live above the Proactive page so asynchronous saves and late edits survive
@@ -99,8 +105,7 @@ struct ContentView: View {
 #endif
     }
 
-    /// `onColdStartData` is passed only on a cold start: Home then loads fresh data once and reports when it has
-    /// settled, so the opening screen can end. It is never called by a timer.
+    /// Home reports its first useful result. A deep link needn't load Home behind its destination.
     @MainActor
     init(
         client: JarvisClient? = nil, sessionEpoch: Int = 0,
@@ -244,7 +249,7 @@ struct ContentView: View {
             guard scenePhase == .active, !fixtureMode, let notesClient else { return }
             while !Task.isCancelled {
                 await JarvisAppCache.bindIfNeeded()
-                await JarvisNoteDraftResender(transport: notesClient).resendAll()
+                await JarvisSharedNotes.shared.resendDrafts(notesClient)
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }
@@ -259,6 +264,7 @@ struct ContentView: View {
         .onDisappear { workspaceRuntime.resetSession() }
         .onChange(of: navigation.currentDestination, initial: true) { _, destination in
             JarvisApprovalNotificationCoordinator.shared.isChatOpen = destination == .chat
+            if destination != .today { onColdStartData?() }
         }
         .task(id: scenePhase == .active) {
             guard scenePhase == .active,
@@ -275,11 +281,6 @@ struct ContentView: View {
                 _ = await location.sync(using: settingsClient)
                 do { try await Task.sleep(for: .seconds(300)) } catch { return }
             }
-        }
-        .task {
-            guard let onColdStartData else { return }
-            if !fixtureMode { await todayModel.refresh(force: true) }
-            await onColdStartData()
         }
         .onReceive(navigation.navigationRequested) { request in
             prepareNavigation(to: request.to, from: request.from)
@@ -357,6 +358,7 @@ struct ContentView: View {
                                 turnRecovery: chatTurnRecovery,
                                 sessionEpoch: sessionEpoch,
                                 handoff: $chatHandoff,
+                                onHomeFollowUpRefused: rereadHomeBriefing,
                                 onNavigate: { navigate(to: $0) }
                             )
                             .id(sessionEpoch)
@@ -389,6 +391,7 @@ struct ContentView: View {
                         workspaceRuntime.resetSession()
                         proactiveSettingsModel.resetSession()
                         ownerControls.resetSession()
+                        usageProviders = JarvisProviderUsageStore()
                         pendingNotePath = nil
                         await voiceModel.resetForNewSession()
                         guard !Task.isCancelled else { return }
@@ -594,6 +597,7 @@ struct ContentView: View {
                 model: todayModel,
                 language: language,
                 fixtureMode: fixtureMode,
+                onColdStartData: onColdStartData,
                 dictationClient: chatClient,
                 onChat: { handoff in
                     chatHandoff = handoff
@@ -625,7 +629,7 @@ struct ContentView: View {
                 openRequest: $calendarOpenRequest,
                 quickAction: $quickAction
             ) {
-                await todayModel.refresh(force: true)
+                await JarvisAppCache.invalidateAll(.calendar)
             }
         } else if destination == .chat {
             JarvisChatScreen(
@@ -642,6 +646,7 @@ struct ContentView: View {
                 turnRecovery: chatTurnRecovery,
                 sessionEpoch: sessionEpoch,
                 handoff: $chatHandoff,
+                onHomeFollowUpRefused: rereadHomeBriefing,
                 onNavigate: { navigate(to: $0) }
             )
         } else if destination == .notes {
@@ -675,6 +680,7 @@ struct ContentView: View {
         } else if destination == .usage {
             JarvisUsageArea(
                 client: usageClient,
+                providers: usageProviders,
                 proactiveClient: proactiveClient,
                 language: language,
                 onRetryConfiguration: { remakeInsightsClients() },
@@ -1148,7 +1154,6 @@ struct ContentView: View {
                     synced: JarvisSyncedWorkoutSource(client: health)
                 )
             }
-            if let notes { dependencies.calendar = notes.calendarSource }
         }
         return dependencies
     }
@@ -1204,7 +1209,6 @@ struct ContentView: View {
         /// Home observes this itself; forwarding its changes would redraw every page.
         let delivery = FactoryDeliveryHomeModel()
         private var workspaceRuntimeChange: AnyCancellable?
-        private var todayModelChange: AnyCancellable?
 
         init(
             chatClient: JarvisClient?,
@@ -1220,7 +1224,6 @@ struct ContentView: View {
             self.todayModel = todayModel
             let publisher = objectWillChange
             workspaceRuntimeChange = workspaceRuntime.objectWillChange.sink { _ in publisher.send() }
-            todayModelChange = todayModel.objectWillChange.sink { _ in publisher.send() }
         }
 
         static func make(

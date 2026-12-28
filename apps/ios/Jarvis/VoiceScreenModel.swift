@@ -218,6 +218,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// a Live start that took it: Start voice again is a plain call and says so, because the message may be another by
     /// then. Leaving Voice or the session, or Dan's End, drops it, so it is never offered later or to another call.
     private var stagedHomeBriefing: JarvisHomeBriefingRef?
+    /// Tells Home that the call could not use the message it staged, once, so Home reads its briefing again.
+    @ObservationIgnored private var homeBriefingRefusal = JarvisHomeBriefingRefusal()
     /// The originating Chat of the running call, copied onto every press made in it.
     private var callLaunchOrigin: VoiceHeldPress.LaunchOrigin?
     var typedHandoffRevision: Int { typedHandoffInbox.revision }
@@ -785,6 +787,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         isSyncingLive = true
         defer { isSyncingLive = false }
         if captions != live.captions { captions = live.captions }
+        // A message lost mid-call leaves the call open, so Home hears of it here, not only when a start is refused.
+        homeBriefingRefusal.report(
+            lost: live.refusedHomeBriefing || (live.isRunning && live.briefingNotice != nil))
         let next: VoiceSessionState
         if live.hasEnded {
             next = .failed
@@ -1846,9 +1851,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     /// Home names the message Dan has selected just before it opens Voice. Only a call that has not started takes it, so
     /// a call already running is never given one; nothing stages a message that is not there.
-    func stageHomeBriefing(_ ref: JarvisHomeBriefingRef?) {
-        stagedHomeBriefing = (sessionClient == nil && !isStarting && !startResolver.isResolving
-            && !live.isPreparing && !live.isRunning) ? ref : nil
+    func stageHomeBriefing(_ ref: JarvisHomeBriefingRef?, onRefused: (@MainActor () -> Void)? = nil) {
+        let canStage = sessionClient == nil && !isStarting && !startResolver.isResolving
+            && !live.isPreparing && !live.isRunning
+        stagedHomeBriefing = canStage ? ref : nil
+        if canStage { homeBriefingRefusal = JarvisHomeBriefingRefusal(onRefused) }
     }
 
     func clearHomeBriefing() {

@@ -576,6 +576,32 @@ final class JarvisClientTransportTests: XCTestCase {
         }
     }
 
+    func testChatNowBarShowsOnlyForWorkThatNeedsDanOrUnreadableActivity() throws {
+        let now = ISO8601DateFormatter().string(from: Date())
+        let quiet = BackgroundTaskPresentation(tasks: [
+            BackgroundTaskRecord(jobId: "1", kind: "research", title: "Running", status: .running,
+                                 startedAt: now, updatedAt: now),
+            BackgroundTaskRecord(jobId: "2", kind: "image", title: "Quiet failure", status: .failed,
+                                 startedAt: now, updatedAt: now),
+        ])
+        func feed(_ category: String, confirmations: String = "") throws -> JarvisNowFeed {
+            let body = #"{"running":[],"items":[{"id":"1","category":"\#(category)","title":"Item","at":"\#(now)"}],"#
+                + #""updatedAt":"\#(now)","confirmations":[\#(confirmations)]}"#
+            return try JSONDecoder().decode(JarvisNowFeed.self, from: Data(body.utf8))
+        }
+        func title(_ feed: JarvisNowFeed?, isUnavailable: Bool = false) -> String? {
+            JarvisNowBar.title(needsYou: JarvisNowBar.needsYouCount(feed: feed, tasks: quiet),
+                               isUnavailable: isUnavailable)
+        }
+
+        XCTAssertNil(title(nil))
+        XCTAssertNil(title(try feed("release")))
+        XCTAssertEqual(title(try feed("release"), isUnavailable: true), "Now unavailable · Retry")
+        let approval = #"{"id":"c","actionKind":"delete","summary":"Delete","expiresAt":"\#(now)"}"#
+        XCTAssertEqual(title(try feed("release", confirmations: approval)), "Needs you · 1")
+        XCTAssertEqual(title(try feed("alert"), isUnavailable: true), "Needs you · 1")
+    }
+
     func testOwnerCanReadEditAndReopenBothTargetPages() async throws {
         for training in [true, false] {
             let kind = training ? "training" : "nutrition"
@@ -626,6 +652,34 @@ final class JarvisClientTransportTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testCalendarWindowOnlyRestoresTheSameSelectionAndKeepsPartialResults() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let range = DateInterval(start: now, duration: 86400)
+        let page = JarvisCalendarEventsPage(
+            entries: [.init(id: "1", title: "Test", start: now, end: range.end, calendarId: "a", readOnly: true)],
+            truncated: true, failedCalendarIds: ["b"]
+        )
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { now })
+        await cache.bind(account: "test")
+        let repository = JarvisRepository<JarvisCalendarWindow>(cache: cache, kind: .calendar, scope: "window") { _ in
+            .modified(.init(range: range, calendars: ["a", "b"], page: page, readAt: now), validator: nil)
+        }
+        _ = await repository.resolve(force: true)
+        let offline = JarvisRepository<JarvisCalendarWindow>(cache: cache, kind: .calendar, scope: "window") { _ in
+            throw JarvisTodayDataError.offline
+        }
+        let read = await offline.resolve(force: true)
+        let copy = try XCTUnwrap(read.value)
+        XCTAssertEqual(read.error as? JarvisTodayDataError, .offline)
+        XCTAssertEqual(copy.page, page)
+        XCTAssertTrue(copy.matches(range: range, calendars: ["a", "b"]))
+        XCTAssertFalse(copy.matches(range: range, calendars: ["b"]))
+        XCTAssertFalse(copy.matches(range: .init(start: range.end, duration: 86400), calendars: ["a", "b"]))
+        await cache.invalidateAll(kind: .calendar)
+        let afterEdit = await offline.cachedValue()
+        XCTAssertNil(afterEdit)
     }
 
     func testCalendarReadDecodesCalendarFieldsAndWritesCarryTheCalendarId() async throws {
@@ -1980,6 +2034,40 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(requests.map(\.url.path), ["/api/status", "/api/status"])
         XCTAssertTrue(requests.allSatisfy { $0.headers["Cache-Control"] == "no-cache" })
         XCTAssertTrue(requests.allSatisfy { $0.headers["If-None-Match"] == nil })
+    }
+
+    func testNoteChangesRetireTheWarmOpenTaskListForMoveDuplicateAndUndo() async throws {
+        let original = "Personal/Plan.md"
+        let moved = "Work/Plan.md"
+        let copy = "Work/Plan 2.md"
+        func page(_ paths: [String]) -> HTTPResponse {
+            let items = paths.map { path -> [String: Any] in
+                let id = String(repeating: path == original ? "1" : path == moved ? "2" : "3", count: 64)
+                return ["id": id, "text": "Check status", "done": false, "priority": "normal",
+                        "path": path, "line": 2, "version": id, "scope": path == original ? "personal" : "work"]
+            }
+            return jsonResponse(status: 200, body: ["items": items, "total": paths.count, "truncated": false,
+                                                      "today": "2026-12-01", "readAt": "2026-12-01T10:00:00Z"])
+        }
+        let pages = [[original], [moved], [moved, copy], [moved], [moved, copy]]
+        let transport = FakeHTTPTransport(pages.map { .response(page($0)) })
+        let notes = JarvisNotesClient(client: try makeClient(transport: transport))
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { Date(timeIntervalSince1970: 1_795_344_000) })
+        await cache.bind(account: "test")
+        let tasks = JarvisRepository<VaultTaskList>(cache: cache, kind: .tasks, scope: "open") {
+            try await notes.fetchOpenTasks(validator: $0)
+        }
+        for (index, paths) in pages.enumerated() {
+            if index > 0 { await cache.invalidateAll(kind: .notes) }
+            let list = await tasks.resolve()
+            XCTAssertEqual(list.value?.items.map(\.path), paths)
+            await cache.invalidate(kind: .notes, scope: "pins")
+            let warm = await tasks.resolve()
+            XCTAssertEqual(warm.value, list.value)
+        }
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, pages.count)
+        XCTAssertTrue(requests.allSatisfy { $0.url.path == "/api/vault/tasks" && $0.url.query == "state=open" })
     }
 
     func testReopeningWarmPersonalFolderShowsAnOutsideWriteWithoutPullToRefresh() async throws {

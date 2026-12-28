@@ -1,21 +1,53 @@
 import JarvisCore
 import SwiftUI
+import UIKit.UIGestureRecognizerSubclass
 
 /// The Home briefing card on Home: the same message, in the same order, that the Windows Home and the Lock Screen
 /// widget show. It replaces the old Today card. It draws what `JarvisHomeBriefingStore` holds and never asks for a new
-/// briefing: stepping between messages is local, and a vote or a dismissal is the one write.
+/// briefing: stepping and turning between messages is local, and a vote or a dismissal is the one write.
 struct JarvisHomeBriefingPanel: View {
     let store: JarvisHomeBriefingStore
     let language: JarvisAppLanguage
+    /// True while something else on Home has Dan's attention (a sheet, typing, a call): the message stays.
+    var holdsMessage = false
     let onRetry: () -> Void
     let openHealth: () -> Void
+    let onContinueInChat: (JarvisHomeBriefingItem) -> Void
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.accessibilitySwitchControlEnabled) private var switchControl
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.jarvisBackgroundPaused) private var backgroundPaused
+    @Environment(\.jarvisComposerCovered) private var covered
+    @State private var isTouched = false
+    @State private var isInView = true
 
     private func copy(_ key: JarvisTodayLocalizationKey) -> String {
         JarvisTodayLocalization.string(key, language: language)
+    }
+
+    // MARK: Turning
+
+    private var motionOff: Bool { reduceMotion || theme.motion.scale <= 0 }
+
+    /// Under VoiceOver or Switch Control a turn would move what the next double tap acts on, so it never turns there.
+    private var isAssisted: Bool { voiceOver || switchControl }
+
+    private var wantsTurns: Bool { store.wantsTurns(motionOff: motionOff) }
+
+    private var isTurning: Bool {
+        store.items.count > 1 && wantsTurns && !isAssisted && !holdsMessage && !covered && !backgroundPaused
+            && scenePhase == .active && isInView && !isTouched && store.pending.isEmpty && store.notice == nil
+    }
+
+    /// Restarts the reading time whenever a hold ends or another message is shown.
+    private struct Turn: Equatable {
+        let isTurning: Bool
+        let ref: JarvisHomeBriefingRef?
     }
 
     /// The card has no title and no header row: the message starts at the top left and the answer buttons lie over the
@@ -33,10 +65,23 @@ struct JarvisHomeBriefingPanel: View {
             }
         }, foot: {
             Spacer(minLength: 0)
+            if store.phase == .ready, let item = store.selected, store.canFollowUp(item) {
+                JarvisLabelledButton(title: copy(.briefingContinueChat), systemImage: "bubble.left",
+                                     identifier: "today.briefing.chat", isCompact: true) { continueInChat(item) }
+            }
             JarvisLabelledButton(title: copy(.openHealthBriefing), trailingSystemImage: "chevron.right",
                                  identifier: "today.briefing.openHealth", isCompact: true, action: openHealth)
         })
         .overlay(alignment: .topTrailing) { overlayActions }
+        // A finger on the card (reading, scrolling or pressing) holds the message.
+        .gesture(JarvisTouchObserver { isTouched = $0 })
+        .onScrollVisibilityChange(threshold: 0.5) { isInView = $0 }
+        .task(id: Turn(isTurning: isTurning, ref: store.selected?.ref)) {
+            if isTurning { await store.turnAfterDwell() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { store.expire() }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(copy(.panelBriefing))
         .accessibilityIdentifier("today.panel")
@@ -129,25 +174,39 @@ struct JarvisHomeBriefingPanel: View {
     // MARK: Message
 
     private func message(_ item: JarvisHomeBriefingItem) -> some View {
-        let runs = JarvisHomeBriefingSelection.accents(for: item)
-        return VStack(alignment: .leading, spacing: theme.spacing.small) {
+        VStack(alignment: .leading, spacing: theme.spacing.small) {
             VStack(alignment: .leading, spacing: theme.spacing.small) {
-                JarvisCornerText(
-                    paragraphs: [
-                        .init(role: .heading, color: design.palette.ink, runs: runs.headline.map(cornerRun)),
-                        .init(role: .body, color: design.palette.inkMuted, runs: runs.body.map(cornerRun)),
-                    ],
-                    accent: design.palette.accentInk, corner: corner, paragraphSpacing: theme.spacing.xSmall,
-                    label: [runs.headline, runs.body].map { $0.map(\.text).joined() }.filter { !$0.isEmpty }
-                        .joined(separator: ", "),
-                    identifier: "today.briefing.item"
-                )
-                .frame(maxWidth: .infinity, alignment: .leading)
+                // The other messages are measured unseen, so a turn never changes the card's height or moves what
+                // is under it.
+                ZStack(alignment: .topLeading) {
+                    ForEach(store.items.filter { $0.id != item.id }, id: \.id) { other in
+                        text(other, identifier: "").hidden().accessibilityHidden(true)
+                    }
+                    text(item, identifier: "today.briefing.item")
+                        .id(item.id)
+                        .transition(.opacity)
+                }
+                .jarvisMotion(.base, value: item.id)
                 footer(item)
             }
             .jarvisStale(store.isShowingOldItems)
             issue
         }
+    }
+
+    private func text(_ item: JarvisHomeBriefingItem, identifier: String) -> some View {
+        let runs = JarvisHomeBriefingSelection.accents(for: item)
+        return JarvisCornerText(
+            paragraphs: [
+                .init(role: .heading, color: design.palette.ink, runs: runs.headline.map(cornerRun)),
+                .init(role: .body, color: design.palette.inkMuted, runs: runs.body.map(cornerRun)),
+            ],
+            accent: design.palette.accentInk, corner: corner, paragraphSpacing: theme.spacing.xSmall,
+            label: [runs.headline, runs.body].map { $0.map(\.text).joined() }.filter { !$0.isEmpty }
+                .joined(separator: ", "),
+            identifier: identifier
+        )
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func cornerRun(_ run: JarvisHomeBriefingSelection.Run) -> JarvisCornerText.Run {
@@ -174,7 +233,7 @@ struct JarvisHomeBriefingPanel: View {
             JarvisIconButton(
                 title: copy(.briefingPrevious), systemImage: "chevron.left", identifier: "today.briefing.previous",
                 showsBackground: false
-            ) { store.step(-1) }
+            ) { step(-1) }
             Text(JarvisTodayLocalization.string(
                 .briefingPosition, String(store.selectedIndex + 1), String(store.items.count), language: language
             ))
@@ -185,8 +244,35 @@ struct JarvisHomeBriefingPanel: View {
             JarvisIconButton(
                 title: copy(.briefingNext), systemImage: "chevron.right", identifier: "today.briefing.next",
                 showsBackground: false
-            ) { store.step(1) }
+            ) { step(1) }
+            if !isAssisted {
+                JarvisIconButton(
+                    title: copy(wantsTurns ? .briefingPause : .briefingPlay),
+                    systemImage: wantsTurns ? "pause" : "play", identifier: "today.briefing.turns", showsBackground: false
+                ) {
+                    let turns = !wantsTurns
+                    store.settleRecentTurn()
+                    store.setTurns(turns)
+                }
+            }
         }
+    }
+
+    private func step(_ offset: Int) {
+        store.settleRecentTurn()
+        store.step(offset)
+    }
+
+    private func continueInChat(_ rendered: JarvisHomeBriefingItem) {
+        let item = store.settleRecentTurn() ? store.selected ?? rendered : rendered
+        guard store.canFollowUp(item) else { return }
+        onContinueInChat(item)
+    }
+
+    /// A press right after a turn lands on the message that was there before (see `settleRecentTurn`).
+    private func answer(_ action: JarvisHomeBriefingAction, _ item: JarvisHomeBriefingItem) {
+        let id = store.settleRecentTurn() ? store.selected?.id ?? item.id : item.id
+        Task { await store.act(action, on: id) }
     }
 
     private func answering(_ item: JarvisHomeBriefingItem) -> some View {
@@ -197,17 +283,17 @@ struct JarvisHomeBriefingPanel: View {
                 title: copy(.briefingHelpful), systemImage: item.feedback == .up ? "hand.thumbsup.fill" : "hand.thumbsup",
                 identifier: "today.briefing.up", isDisabled: !canAnswer || busy, isSelected: item.feedback == .up,
                 showsBackground: false
-            ) { Task { await store.act(.up, on: item.id) } }
+            ) { answer(.up, item) }
             JarvisIconButton(
                 title: copy(.briefingNotHelpful),
                 systemImage: item.feedback == .down ? "hand.thumbsdown.fill" : "hand.thumbsdown",
                 identifier: "today.briefing.down", isDisabled: !canAnswer || busy, isSelected: item.feedback == .down,
                 showsBackground: false
-            ) { Task { await store.act(.down, on: item.id) } }
+            ) { answer(.down, item) }
             JarvisIconButton(
                 title: copy(.briefingDismiss), systemImage: "xmark", identifier: "today.briefing.dismiss",
                 isDisabled: !canAnswer || busy, showsBackground: false
-            ) { Task { await store.act(.dismiss, on: item.id) } }
+            ) { answer(.dismiss, item) }
         }
     }
 
@@ -219,5 +305,43 @@ struct JarvisHomeBriefingPanel: View {
         case .latest: copy(.briefingNoticeLatest)
         case .gone: copy(.briefingNoticeGone)
         }
+    }
+}
+
+/// Reports whether a finger is on the view and never claims the touch, so buttons and scrolling work as before.
+private struct JarvisTouchObserver: UIGestureRecognizerRepresentable {
+    let onChange: @MainActor (Bool) -> Void
+
+    final class Recognizer: UIGestureRecognizer {
+        var onChange: (@MainActor (Bool) -> Void)?
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) { onChange?(true) }
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { finishIfLifted(event) }
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { finishIfLifted(event) }
+
+        private func finishIfLifted(_ event: UIEvent) {
+            let touches = event.touches(for: self) ?? []
+            if touches.allSatisfy({ $0.phase == .ended || $0.phase == .cancelled }) { state = .failed }
+        }
+
+        override func reset() {
+            super.reset()
+            onChange?(false)
+        }
+
+        override func canPrevent(_ other: UIGestureRecognizer) -> Bool { false }
+        override func canBePrevented(by other: UIGestureRecognizer) -> Bool { false }
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> Recognizer {
+        let recognizer = Recognizer(target: nil, action: nil)
+        recognizer.cancelsTouchesInView = false
+        recognizer.delaysTouchesEnded = false
+        recognizer.onChange = onChange
+        return recognizer
+    }
+
+    func updateUIGestureRecognizer(_ recognizer: Recognizer, context: Context) {
+        recognizer.onChange = onChange
     }
 }

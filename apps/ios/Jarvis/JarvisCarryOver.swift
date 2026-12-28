@@ -65,4 +65,6 @@ struct JarvisChatHandoff: Equatable {
     let text: String
     var mealPhoto: Data? = nil
     var action: JarvisComposerPlusAction?
+    /// Continue in Chat from Home: the next message carries this one; `text` waits in the composer and nothing is sent.
+    var homeFollowUp: ChatHomeFollowUp? = nil
 }

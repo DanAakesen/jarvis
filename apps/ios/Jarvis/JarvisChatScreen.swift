@@ -82,6 +82,7 @@ private final class ChatWarmOpenLiveContext {
 
 struct JarvisChatScreen: View {
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisDesign) private var design
     @Environment(\.scenePhase) private var scenePhase
@@ -91,6 +92,7 @@ struct JarvisChatScreen: View {
     @State private var expandedChatBlock: ExpandedChatBlock?
     @State private var pendingNativeResult: ChatNativeResult?
     @State private var pendingActivityTaskID: String?
+    @State private var restoresKeyboardAfterActivity = false
     @StateObject private var dictation = ChatDictation()
     @State private var fileImporterPresented = false
     @State private var photosPickerPresented = false
@@ -154,6 +156,7 @@ struct JarvisChatScreen: View {
         turnRecovery: JarvisChatTurnRecoveryStore? = nil,
         sessionEpoch: Int = 0,
         handoff: Binding<JarvisChatHandoff?> = .constant(nil),
+        onHomeFollowUpRefused: @escaping @MainActor (JarvisHomeBriefingRef?) -> Void = { _ in },
         onNavigate: @escaping (JarvisDestination) -> Void
     ) {
         let chatModel = JarvisChatModel(
@@ -162,7 +165,8 @@ struct JarvisChatScreen: View {
             startupError: startupError,
             replyTarget: replyTarget,
             turnRecovery: turnRecovery,
-            sessionEpoch: sessionEpoch
+            sessionEpoch: sessionEpoch,
+            onHomeFollowUpRefused: onHomeFollowUpRefused
         )
         _model = StateObject(wrappedValue: chatModel)
         dictationClient = client
@@ -295,11 +299,16 @@ struct JarvisChatScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
         .onChange(of: notificationContextError, initial: true) { _, _ in syncWarmOpenContext() }
-        .task(id: isActiveSession && (handoff?.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission)) ? handoff?.id : nil) {
+        .task(id: isActiveSession && isHandoffDue ? handoff?.id : nil) {
             // Observe the root-owned action directly, even when navigation renders
             // Chat before its parent refreshes. Readiness replaces the old 10s poll.
-            guard !Task.isCancelled, isActiveSession, let pending = handoff,
-                  pending.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission) else { return }
+            guard !Task.isCancelled, isActiveSession, let pending = handoff, isHandoffDue else { return }
+            if let followUp = pending.homeFollowUp {
+                model.continueHomeMessage(followUp, words: pending.text, handoffID: pending.id)
+                composerFocused = true
+                handoff = nil
+                return
+            }
             if let photo = pending.mealPhoto {
                 // Joins the composer only when it is free; beside any other draft it is a request of its own.
                 if model.placeMealPhoto(photo) { composerFocused = true }
@@ -361,7 +370,7 @@ struct JarvisChatScreen: View {
                             currentReplyRevision: { context.replyOpenRevision },
                             clearInitialReplyTarget: { chatModel.clearInitialReplyTarget() },
                             loadPrimary: { onReplyTargetApplied in
-                                await chatModel.loadPrimaryOutcome(onReplyTargetApplied: onReplyTargetApplied)
+                                await chatModel.loadPrimaryOutcome(startsActivityStream: true, onReplyTargetApplied: onReplyTargetApplied)
                             },
                             onReplyAcknowledged: { acknowledged in
                                 context.onReplyTargetOpened?(acknowledged)
@@ -580,10 +589,12 @@ struct JarvisChatScreen: View {
     private func teardownForDeparture() {
         expandedChatBlock = nil
         showsCameraScreen = false
+        restoresKeyboardAfterActivity = false
         presentedSheet = nil
         warmOpenContext.isActiveSession = false
         warmOpenOrchestrator.teardown()
         dictation.stop()
+        model.leaveHomeQuestion()
         model.suspendObservation()
         model.stopLiveStream()
         // A running call keeps the share it is watching when Chat is left; sign-out ends it for both.
@@ -676,7 +687,12 @@ struct JarvisChatScreen: View {
     }
 
     private func activitySheetDismissed() {
-        guard let taskID = pendingActivityTaskID else { return }
+        let restoresKeyboard = restoresKeyboardAfterActivity
+        restoresKeyboardAfterActivity = false
+        guard let taskID = pendingActivityTaskID else {
+            if restoresKeyboard { composerFocused = true }
+            return
+        }
         pendingActivityTaskID = nil
         navigation.openFactoryTask(taskID)
     }
@@ -834,8 +850,7 @@ struct JarvisChatScreen: View {
                         inspectedTurn: inspectedTurn,
                         expandedBlockDataIDs: model.expandedBlockDataIDs,
                         selectedTimestampID: selectedTimestampID,
-                        showsNowBar: !composerFocused,
-                        nowTitle: model.nowTitle,
+                        nowBarTitle: dockedNowTitle,
                         pendingAttachmentCount: model.pendingAttachments.count,
                         composerFocused: composerFocused
                     ),
@@ -1009,10 +1024,10 @@ struct JarvisChatScreen: View {
                 }
                 attachmentStrip(model.keptRequestAttachments, identifierPrefix: "chat.keptPhoto", removable: false)
             }
-            if !composerFocused {
-                nowDock.jarvisTypeBoundary()
+            if let title = dockedNowTitle {
+                nowDock(title).jarvisTypeBoundary()
             }
-            if let voiceModel, voiceModel.isMinimized, !model.pendingAttachments.isEmpty {
+            if let voiceModel, voiceModel.isMinimized, composerKeepsExtras {
                 VoiceMiniBar(model: voiceModel, onRestore: { onNavigate(.voice) })
                     .jarvisPadding(.horizontal, .large)
             }
@@ -1028,7 +1043,7 @@ struct JarvisChatScreen: View {
                     rimState: rimState,
                     isRimAnimated: !model.fixtureMode,
                     waveformLevels: dictation.isListening ? dictation.levels : nil,
-                    voice: model.pendingAttachments.isEmpty ? voiceModel : nil,
+                    voice: composerKeepsExtras ? nil : voiceModel,
                     announcesVoiceStatus: presentedSheet == nil && !navigation.isSidebarOpen,
                     onRestoreVoice: { onNavigate(.voice) },
                     sends: sendRevision,
@@ -1042,15 +1057,72 @@ struct JarvisChatScreen: View {
                         trailingButton
                     }
                 )
+                .onChange(of: draft.wrappedValue.text.isEmpty) { _, _ in model.composerEmptinessChanged() }
             }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.dock")
     }
 
+    /// The Home line shows at once, so no question typed here goes without it unseen. Words from Home wait for the saved
+    /// draft, so they never overwrite it. Other plus actions run at once, and typed words wait for the conversation.
+    private var isHandoffDue: Bool {
+        guard let pending = handoff else { return false }
+        if pending.homeFollowUp != nil { return pending.text.isEmpty || (model.sharedDraft?.isRestoreSettled ?? true) }
+        return pending.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission)
+    }
+
+    /// The composer holds files or a Home message, so a minimised call stands above it instead of in its place.
+    private var composerKeepsExtras: Bool {
+        !model.pendingAttachments.isEmpty || model.homeFollowUp != nil
+    }
+
     @ViewBuilder
     private var composerAttachments: some View {
+        if let followUp = model.homeFollowUp {
+            homeFollowUpLine(followUp).jarvisTypeBoundary()
+        }
         attachmentStrip(model.pendingAttachments, identifierPrefix: "chat.pendingPhoto", removable: true)
+    }
+
+    /// One quiet line at the top of the composer naming the Home message the next question continues, starting where the
+    /// typed text starts. With the field right below, the line's spare height folds into the field's own top inset.
+    private func homeFollowUpLine(_ followUp: ChatHomeFollowUp) -> some View {
+        let stacked = dynamicTypeSize.isAccessibilitySize
+        let layout = stacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+            : AnyLayout(HStackLayout(spacing: theme.spacing.xSmall))
+        let meetsField = model.pendingAttachments.isEmpty && (composerFocused || dictation.isListening)
+        return HStack(spacing: 0) {
+            layout {
+                HStack(spacing: theme.spacing.xSmall) {
+                    JarvisIcon(systemName: "bubble.left")
+                        .accessibilityHidden(true)
+                    Text(followUp.headline)
+                        .lineLimit(stacked ? 2 : 1)
+                        .accessibilityLabel("\(copy(.homeFollowUp)): \(followUp.headline)")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if followUp.awaitsDraft {
+                    JarvisLabelledButton(
+                        title: copy(.keptRequestAddToMessage), systemImage: "plus",
+                        identifier: "chat.homeFollowUp.add", isCompact: true,
+                        accessibilityTitle: "Add the Home message to this draft", role: .ghost
+                    ) { model.attachHomeFollowUp() }
+                    .fixedSize(horizontal: !stacked, vertical: false)
+                }
+            }
+            JarvisComposerIconButton(
+                title: copy(.homeFollowUpRemove), systemImage: "xmark", identifier: "chat.homeFollowUp.remove",
+                iconSize: CGFloat(JarvisDesignTokens.Size.iconSmall)
+            ) { model.removeHomeFollowUp() }
+        }
+        .jarvisType(.caption)
+        .foregroundStyle(design.palette.inkMuted)
+        .padding(.leading, JarvisChatScreenMetrics.chatComposerTextInset)
+        .padding(.bottom, meetsField ? -JarvisChatScreenMetrics.chatComposerTextInset : 0)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chat.homeFollowUp")
     }
 
     /// The unsent files of the draft (removable) or of a request kept apart (not removable here: Dismiss drops the whole
@@ -1209,8 +1281,16 @@ struct JarvisChatScreen: View {
             onAction: { action in
                 model.endPlusChoice()
                 performPlusAction(action)
-            }
+            },
+            // Not a message action: a Home choice still waiting for its files is left as it is.
+            onOpenActivity: { deferred(openActivity) }
         )
+    }
+
+    /// The Now bar and the + menu open the same sheet, which reads Activity itself when it appears.
+    private func openActivity() {
+        restoresKeyboardAfterActivity = composerFocused
+        presentedSheet = .activity(.activity)
     }
 
     private func performPlusAction(_ action: JarvisComposerPlusAction) {
@@ -1405,32 +1485,37 @@ struct JarvisChatScreen: View {
         return ""
     }
 
+    /// The keyboard takes the Now bar's room. Nil draws no bar, so there is no gap and nothing for VoiceOver.
+    private var dockedNowTitle: String? {
+        composerFocused ? nil : model.nowTitle
+    }
+
     /// Now keeps its place while earlier messages are read, only unseen, so starting to scroll never moves them.
-    private var nowDock: some View {
-        nowBar
+    private func nowDock(_ title: String) -> some View {
+        nowBar(title)
             .opacity(readingHistory ? 0 : 1)
             .allowsHitTesting(!readingHistory)
             .accessibilityHidden(readingHistory)
             .jarvisMotion(.base, value: readingHistory)
     }
 
-    private var nowBar: some View {
+    /// The floating bar's surface is the only ground and border; the ghost button draws none of its own.
+    private func nowBar(_ title: String) -> some View {
         JarvisLabelledButton(
-            title: model.nowTitle,
+            title: title,
             systemImage: model.needsYouCount > 0 ? "bell.badge" : "bell",
             trailingSystemImage: "chevron.up",
             identifier: "chat.now",
             isFullWidth: true,
             isLeading: true,
-            accessibilityTitle: "Now, \(model.nowTitle)"
-        ) {
-            presentedSheet = .activity(.activity)
-            Task { await model.refreshActivity() }
-        }
+            accessibilityTitle: "Now, \(title)",
+            role: .ghost,
+            action: openActivity
+        )
         .background {
-            JarvisFloatingFill(shape: RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous),
-                               color: design.palette.surface)
-                .frame(height: JarvisControlMetrics.controlHeight)
+            JarvisFloatingSurface(shape: RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous))
+                // At accessibility sizes the title wraps, so the surface grows with the button.
+                .frame(height: dynamicTypeSize.isAccessibilitySize ? nil : JarvisControlMetrics.controlHeight)
         }
         .jarvisPadding(.horizontal, .large)
     }

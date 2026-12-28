@@ -23,30 +23,39 @@ public enum FactoryDeliveryReader {
     public static func load(
         now: Date,
         projects: @Sendable () async -> JarvisResolved<[FactoryProject]>,
-        overview: @Sendable (String) async -> JarvisResolved<FactoryOverview>,
-        board: @Sendable (String) async -> JarvisResolved<FactoryBoard>
+        overview: @escaping @Sendable (String) async -> JarvisResolved<FactoryOverview>,
+        board: @escaping @Sendable (String) async -> JarvisResolved<FactoryBoard>
     ) async throws -> JarvisDeliveryLoad {
         let list = try await read(projects)
-        var failure = list.failure
-        var overviews: [FactoryOverview] = []
-        for project in list.value.prefix(maximumProjects) {
-            let result = try await read { await overview(project.id) }
-            failure = failure ?? result.failure
-            var labels: FactoryBoard?
-            if !result.value.namesTests {
-                let older = try await read { await board(project.id) }
-                labels = older.value
-                failure = failure ?? older.failure
+        // Projects are independent. Keep the server's order for ties and failure reporting, even when
+        // a later project answers first. Only older overviews need a second read for the test labels.
+        typealias ProjectResult = (index: Int, overview: FactoryOverview, failure: (any Error)?)
+        let results = try await withThrowingTaskGroup(of: ProjectResult.self) { group in
+            for (index, project) in list.value.prefix(maximumProjects).enumerated() {
+                group.addTask {
+                    let result = try await read { await overview(project.id) }
+                    guard !result.value.namesTests else { return (index, result.value.separatingTests(), result.failure) }
+                    let labels = try await read { await board(project.id) }
+                    return (index, result.value.separatingTests(labels.value), result.failure ?? labels.failure)
+                }
             }
-            overviews.append(result.value.separatingTests(labels))
+            var results = [ProjectResult]()
+            for try await result in group { results.append(result) }
+            return results.sorted { $0.index < $1.index }
         }
-        return JarvisDeliveryLoad(data: JarvisWidgetBuilder.delivery(now: now, overviews: overviews), failure: failure)
+        try Task.checkCancellation()
+        return JarvisDeliveryLoad(
+            data: JarvisWidgetBuilder.delivery(now: now, overviews: results.map(\.overview)),
+            failure: list.failure ?? results.compactMap(\.failure).first
+        )
     }
 
     private static func read<Value: Sendable>(
         _ resolve: () async -> JarvisResolved<Value>
     ) async throws -> (value: Value, failure: (any Error)?) {
+        try Task.checkCancellation()
         var resolved = await resolve()
+        try Task.checkCancellation()
         // The entry changed while it was read; asking again reads the change.
         if resolved.superseded { resolved = await resolve() }
         guard let value = resolved.value else { throw resolved.error ?? JarvisClientError.networkFailure }

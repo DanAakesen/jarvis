@@ -2467,6 +2467,21 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(ledger.undispatchedRetry, "New session draft")
     }
 
+    func testTheChosenHomeMessageSurvivesAChatRebuildButNeverAnotherSession() {
+        var ledger = ChatTurnRecoveryLedger<String>(initialEpoch: 1)
+        let followUp = ChatHomeFollowUp(ref: JarvisHomeBriefingRef(id: "brief-1", revision: "r7"), headline: "Leave")
+        ledger.setHomeFollowUp(followUp, epoch: 1)
+        XCTAssertFalse(ledger.activate(epoch: 1), "the same session keeps it")
+        XCTAssertEqual(ledger.homeFollowUp, followUp)
+        ledger.activate(epoch: 2)
+        XCTAssertNil(ledger.homeFollowUp)
+        ledger.setHomeFollowUp(followUp, epoch: 1)
+        XCTAssertNil(ledger.homeFollowUp, "a late write from the old session is refused")
+        ledger.setHomeFollowUp(followUp, epoch: 2)
+        ledger.invalidate()
+        XCTAssertNil(ledger.homeFollowUp)
+    }
+
     func testPrimaryHistoryLoadRespectsObservationSuspensionAndPreAckBeforeHandoff() {
         var coordinator = ChatHistoryLoadCoordinator()
 

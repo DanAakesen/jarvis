@@ -81,6 +81,70 @@ public struct ChatSubmissionReceipt: Equatable, Sendable {
     }
 }
 
+/// The Home message Dan continued in Chat. Its id and revision go to the server; its headline only labels the chip.
+public struct ChatHomeFollowUp: Equatable, Sendable {
+    /// Send was pressed while a reply ran: that exact question goes with the message once the reply has ended.
+    public struct Armed: Equatable, Sendable {
+        public let words: String
+        public let attachmentIDs: [UUID]
+        public let sessionID: String?
+        /// The composer as Send left it. Any edit moves these on, even one that types the same words again.
+        private let revision: UUID
+        private let editCount: Int
+        /// He left Chat with the question untouched: the saved draft may bring it back into a new composer.
+        public var leftChat = false
+
+        public init(composer: ComposerDraft, attachmentIDs: [UUID], sessionID: String?) {
+            words = composer.text
+            revision = composer.revision
+            editCount = composer.editCount
+            self.attachmentIDs = attachmentIDs
+            self.sessionID = sessionID
+        }
+
+        fileprivate func holds(_ composer: ComposerDraft) -> Bool {
+            composer.revision == revision && composer.editCount == editCount
+        }
+    }
+
+    public enum ArmedStep: Equatable, Sendable {
+        /// The composer still holds exactly what Send was pressed for.
+        case send
+        /// The saved draft or the conversation is not back yet.
+        case wait
+        /// The question was changed, moved conversation or is no longer the one: only a new Send sends it.
+        case disarm
+    }
+
+    public let ref: JarvisHomeBriefingRef
+    public let headline: String
+    /// Chosen while Chat held another draft: it joins the next question, or that draft with Add to message.
+    public var awaitsDraft = false
+    /// The composer words this message travels with, as Chat last left them. A saved draft with other words steps in.
+    public var words = ""
+    public var armed: Armed?
+
+    public init(ref: JarvisHomeBriefingRef, headline: String) {
+        self.ref = ref
+        self.headline = headline
+    }
+
+    /// The message alone, as a request carries it.
+    public var chosen: ChatHomeFollowUp { ChatHomeFollowUp(ref: ref, headline: headline) }
+
+    /// What the armed Send does now, or nil when none is armed.
+    public func armedStep(composer: ComposerDraft, attachmentIDs: [UUID], sessionID: String?) -> ArmedStep? {
+        guard let armed else { return nil }
+        guard !awaitsDraft, attachmentIDs == armed.attachmentIDs else { return .disarm }
+        if let pressed = armed.sessionID, pressed != sessionID { return sessionID == nil ? .wait : .disarm }
+        if armed.holds(composer) { return .send }
+        // Only the saved draft putting the same words back into a new composer is still the same question.
+        guard armed.leftChat, !composer.lastEditByOwner else { return .disarm }
+        if composer.text.isEmpty { return .wait }
+        return composer.text == armed.words ? .send : .disarm
+    }
+}
+
 /// One press of Send or Steer that has not been confirmed yet: its id, and every post that carried it. The id is kept
 /// across an explicit retry of the same held press so the server can name the stored message instead of storing it again.
 /// A press that is pressed again with new words, or after an edit, is a new press with a new id.
@@ -109,19 +173,29 @@ public struct ChatHeldPress: Equatable, Sendable {
 
     public let id: ChatSubmissionID
     public private(set) var attempts: [Attempt]
+    /// The Home message this request continues. Every retry, kept or queued copy of the request keeps it.
+    public let homeFollowUp: ChatHomeFollowUp?
 
-    private init(id: ChatSubmissionID, attempts: [Attempt]) {
+    private init(id: ChatSubmissionID, attempts: [Attempt], homeFollowUp: ChatHomeFollowUp?) {
         self.id = id
         self.attempts = attempts
+        self.homeFollowUp = homeFollowUp
     }
 
-    public static func begin() -> ChatHeldPress {
-        ChatHeldPress(id: .mint(), attempts: [])
+    public static func begin(homeFollowUp: ChatHomeFollowUp? = nil) -> ChatHeldPress {
+        ChatHeldPress(id: .mint(), attempts: [], homeFollowUp: homeFollowUp)
+    }
+
+    /// The press to keep once the server refused its Home message: without the message it is another request, so it
+    /// gets a new id and no earlier post can prove it stored.
+    public func releasingHomeFollowUp() -> ChatHeldPress {
+        homeFollowUp == nil ? self : .begin()
     }
 
     /// The press after one more post carrying its id.
     public func posted(_ attempt: Attempt) -> ChatHeldPress {
-        attempts.contains(attempt) ? self : ChatHeldPress(id: id, attempts: attempts + [attempt])
+        attempts.contains(attempt)
+            ? self : ChatHeldPress(id: id, attempts: attempts + [attempt], homeFollowUp: homeFollowUp)
     }
 
     /// Whether a `submission_received` answer proves this press was stored. It needs the same id, a post this press
