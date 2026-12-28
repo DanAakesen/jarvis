@@ -285,7 +285,6 @@ describe('owner food logging', () => {
     const model = vi.fn<ApprovalModelPort>().mockResolvedValue('{"verdict":"approve","confidence":0.99}');
     const { turn, estimate, confirm, nutrition } = setup('chat', model);
     await estimate(turn('Log my pasta'), 600);
-    const originalResolve = nutrition.resolveEstimate.bind(nutrition);
     nutrition.resolveEstimate = async () => null;
     expect(await confirm(turn('OK'))).toMatchObject({
       status: 'stale',
@@ -293,6 +292,5 @@ describe('owner food logging', () => {
       reason: 'The food estimate is no longer pending.',
       presentation: 'Meal not logged. That food estimate is no longer pending.',
     });
-    nutrition.resolveEstimate = originalResolve;
   });
 });

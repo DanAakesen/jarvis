@@ -156,7 +156,6 @@ describe('the brain test switch', () => {
     const response = await call('GET', ownerToken);
     expect(response.statusCode).toBe(200);
     const body = response.json();
-    expect(typeof body.cost.preflightWorstCaseDkk).toBe('number');
     expect(Number.isFinite(body.cost.preflightWorstCaseDkk)).toBe(true);
     expect(body.cost.preflightWorstCaseDkk).toBeGreaterThan(0);
     expect(body.cost.preflightWorstCaseDkk).toBeLessThan(100);

@@ -157,7 +157,6 @@ export interface ParsedPriorityItem {
 
 export function parseP0Priorities(hits: readonly VaultSearchHit[]): ParsedPriorityItem[] {
   const p0Hits = hits.filter((hit) => isP0Path(hit.path));
-  if (p0Hits.length === 0) return [];
 
   const items: ParsedPriorityItem[] = [];
   const seen = new Set<string>();
@@ -335,7 +334,6 @@ export async function readPiWatchesSnapshot(deps: PiWatchesDeps, signal: AbortSi
         const hits = await readVaultPathHits(deps.vaultIndex, 'p0.md', signal);
         parsedPriorities = parseP0Priorities(hits);
       } catch {
-        parsedPriorities = [];
         prioritiesUnavailable = true;
       }
     }
