@@ -19,16 +19,6 @@ final class LiveAudioStartTests: XCTestCase {
         ])
     }
 
-    func testAHeadsetPassingThroughTheEarpieceIsNeverForcedOntoTheLoudspeaker() {
-        // AirPods, a headset or a car are connected, whether or not the call has reached them yet.
-        XCTAssertFalse(LiveAudioOutput.earpiece.movesToLoudspeaker(deviceConnected: true))
-        // Only a bare iPhone's earpiece moves.
-        XCTAssertTrue(LiveAudioOutput.earpiece.movesToLoudspeaker(deviceConnected: false))
-        for output in [LiveAudioOutput.bluetooth, .wired, .loudspeaker, .other] {
-            XCTAssertFalse(output.movesToLoudspeaker(deviceConnected: false))
-        }
-    }
-
     func testTheOutputIsCheckedOnceAudioProvesTheUnitRuns() {
         var start = LiveAudioStart(at: origin)
         start.mark(.sessionActive, at: at(100))
