@@ -208,6 +208,22 @@ struct PendingDispatchedSubmission {
 typealias JarvisBackgroundTaskLease = ChatBackgroundTaskLease
 typealias JarvisChatTurnRecoveryStore = ChatTurnRecoveryStore<PendingDispatchedSubmission>
 
+extension ChatTurnRecoveryStore where PendingPayload == PendingDispatchedSubmission {
+    /// Mail's Summarize, kept here rather than in Chat's single hand-off, so a second tap before Chat takes the first
+    /// never replaces it. Each tap is a request of its own, with its email and a new press id, that Chat sends once it
+    /// is free: never into a running reply, the composer or the shared draft. Nil for another account session.
+    @discardableResult
+    func askAboutMail(_ request: JarvisMailChatRequest, epoch: Int) -> UUID? {
+        guard ChatSteeringContinuationPolicy.keptRequestIsSendable(text: request.words) else { return nil }
+        return keepRequest(PendingDispatchedSubmission(
+            sessionID: nil, text: request.words, attachments: [], visualFrame: nil, draftRevision: nil,
+            priorServerMessageIDs: [],
+            failureMessage: JarvisChatLocalization.string(.mailAskWaits, language: .en),
+            press: .begin(mailSelection: request.selection)
+        ), epoch: epoch, sendsWhenIdle: true)
+    }
+}
+
 extension ChatBackgroundTaskLease {
     func install(_ identifier: UIBackgroundTaskIdentifier) {
         guard identifier != .invalid else { return }
@@ -1612,30 +1628,13 @@ final class JarvisChatModel: ObservableObject {
         keepHandoffRequest(text, visualFrame: visualFrame, voicePress: nil) != nil
     }
 
-    /// Mail's Summarize: the words and the exact message they are about, as a request of their own in this one Chat.
-    /// It goes at once when Chat is idle, otherwise by itself once the running reply ends, never into that reply. The
-    /// composer, its files and the shared draft are not touched, and the words are never sent without the selection:
-    /// a send that fails waits apart for Retry or Dismiss.
-    func askAboutMail(words: String, selection: JarvisMailSelection) {
-        guard isSessionValid, ChatSteeringContinuationPolicy.keptRequestIsSendable(text: words) else { return }
-        keepRequest(PendingDispatchedSubmission(
-            sessionID: sessionID, text: words, attachments: [], visualFrame: nil, draftRevision: nil,
-            priorServerMessageIDs: [], failureMessage: chatCopy(.mailAskWaits),
-            press: .begin(mailSelection: selection)
-        ), sendsWhenIdle: true)
-        sendWaitingRequest()
-    }
-
     /// Only a loaded Chat on screen with no running, unaccepted or unconfirmed turn takes a waiting request, and the
     /// take removes it, so it never goes twice.
     private func sendWaitingRequest() {
         guard isSessionValid, !lifecycle.isObservationSuspended, isReadyForHandoff, !lifecycle.isSending,
               !hasActiveSharedPreAckSubmission, !hasPendingDispatchedSubmission,
-              currentKeptRequests.contains(where: \.sendsWhenIdle) else { return }
-        let next = turnRecovery == nil
-            ? localKeptRequests.takeWaiting() : turnRecovery?.takeWaitingRequest(epoch: sessionEpoch)
+              let next = turnRecovery?.takeWaitingRequest(epoch: sessionEpoch) else { return }
         refreshKeptRequests()
-        guard let next else { return }
         startTurn(text: next.text, attachments: next.attachments, visualFrame: nil, draftRevision: nil,
                   press: next.press, targetSessionID: next.sessionID)
     }
@@ -1677,12 +1676,12 @@ final class JarvisChatModel: ObservableObject {
     }
 
     @discardableResult
-    private func keepRequest(_ payload: PendingDispatchedSubmission, sendsWhenIdle: Bool = false) -> UUID? {
+    private func keepRequest(_ payload: PendingDispatchedSubmission) -> UUID? {
         let id: UUID?
         if let turnRecovery {
-            id = turnRecovery.keepRequest(payload, epoch: sessionEpoch, sendsWhenIdle: sendsWhenIdle)
+            id = turnRecovery.keepRequest(payload, epoch: sessionEpoch)
         } else {
-            id = localKeptRequests.keep(payload, sendsWhenIdle: sendsWhenIdle)
+            id = localKeptRequests.keep(payload)
         }
         refreshKeptRequests()
         return id
@@ -1834,6 +1833,8 @@ final class JarvisChatModel: ObservableObject {
     /// request is never refused, so it always waits for the reply to end.
     var canRetryFailedTurn: Bool {
         guard isSessionValid, let turn = retryCandidate, !hasActiveSharedPreAckSubmission else { return false }
+        // A waiting question sends itself once Chat is free; sending it earlier could open a second conversation.
+        if retryCandidateIsKept, keptRequests.first?.sendsWhenIdle == true { return false }
         if retryCandidateIsKept, !ChatSteeringContinuationPolicy.keptRequestIsSendable(text: turn.text) { return false }
         return retryAvailability(for: turn) != .afterReplyEnds
     }

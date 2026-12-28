@@ -405,7 +405,6 @@ struct ContentView: View {
                         usageProviders = JarvisProviderUsageStore()
                         pendingNotePath = nil
                         mailLink = nil
-                        if chatHandoff?.mail != nil { chatHandoff = nil }
                         sessionDependencies.mailStore?.reset()
                         await voiceModel.resetForNewSession()
                         guard !Task.isCancelled else { return }
@@ -656,7 +655,7 @@ struct ContentView: View {
             JarvisMailArea(store: mailStore, language: language, pendingLink: $mailLink) { request in
                 // A confirmation that arrives after Dan left Mail never pulls him into Chat.
                 guard navigation.currentDestination == .mail else { return }
-                chatHandoff = JarvisChatHandoff(text: "", mail: request)
+                chatTurnRecovery.askAboutMail(request, epoch: sessionEpoch)
                 navigate(to: .chat)
             }
         } else if destination == .chat {

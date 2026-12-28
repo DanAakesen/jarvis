@@ -67,6 +67,4 @@ struct JarvisChatHandoff: Equatable {
     var action: JarvisComposerPlusAction?
     /// Continue in Chat from Home: the next message carries this one; `text` waits in the composer and nothing is sent.
     var homeFollowUp: ChatHomeFollowUp? = nil
-    /// Summarize from Mail: Chat sends these words with this exact mail selection, never as an ordinary message.
-    var mail: JarvisMailChatRequest? = nil
 }
