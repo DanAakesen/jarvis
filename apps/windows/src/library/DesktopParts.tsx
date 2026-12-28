@@ -1,7 +1,29 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Loading, type LoadShape } from "../design/Loading";
-import { ArrowDown, ArrowUp, Trash, WarningCircle } from "@phosphor-icons/react";
-import type { Library } from "./useLibrary";
+import { ArrowDown, ArrowUp, PushPin, Trash, WarningCircle } from "@phosphor-icons/react";
+import type { Library, Task } from "./useLibrary";
+
+/** A pinned or unpinned row moves to another group and is drawn anew. This puts the keyboard back on its pin. */
+export function usePinFocus(root: RefObject<HTMLElement | null>, pins: string[]) {
+  const wanted = useRef("");
+  useLayoutEffect(() => {
+    const id = wanted.current;
+    wanted.current = "";
+    if (id && document.activeElement === document.body) root.current?.querySelector<HTMLElement>(`[data-pin="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
+  }, [pins]);
+  return (id: string) => { wanted.current = id; };
+}
+
+/** Pins or unpins the task on its own row, without opening or completing it. */
+export function PinTaskButton({ library, task, onPin }: { library: Library; task: Task; onPin: (id: string) => void }) {
+  // A completed task cannot be pinned; the empty place keeps its row in line with the others.
+  if (task.done) return <span className="jv-icon-btn jv-icon-btn--sm" style={{ visibility: "hidden" }} aria-hidden="true" />;
+  const pinned = library.taskPinned(task);
+  return <button type="button" className={"jv-icon-btn jv-icon-btn--sm" + (pinned ? " is-on" : "")} data-pin={task.id} aria-pressed={pinned}
+    aria-label={(pinned ? "Unpin task: " : "Pin task: ") + task.title} title={pinned ? "Unpin task" : "Pin task"}
+    onClick={() => { onPin(task.id); library.pinTask(task); }}>
+    <PushPin size={13} weight={pinned ? "fill" : "regular"} aria-hidden="true" /></button>;
+}
 
 /** The freshness mark in the page header of Notes and Tasks: where the records come from and how current they are. */
 export function VaultFresh({ library }: { library: Library }) {
