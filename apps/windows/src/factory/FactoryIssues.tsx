@@ -44,7 +44,7 @@ export function copyIssues(rows: { card: BoardCard; lane: string }[]) {
   return rows.map(({ card: { issue, pr, task }, lane }) => {
     const test = needsTest(issue);
     return item(issue.number, issue.title, issue.labels, [
-      test ? toneNames.test : lane === "needs_dan" ? toneNames.needs_dan : columns[lane], ...(test ? [] : [task?.agent ?? issue.worker, task?.activity]),
+      test ? toneNames.test : columns[lane], ...(test ? [] : [task?.agent ?? issue.worker, task?.activity]),
       pr && (pr.draft ? "Draft PR #" : "PR #") + pr.number, pr?.checks,
       issue.blockedBy?.length ? "Blocked by " + issue.blockedBy.map(n => "#" + n).join(", ") : undefined, issue.updatedAt,
     ]);

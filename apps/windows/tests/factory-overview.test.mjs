@@ -133,7 +133,10 @@ test("A server's decisions stay decisions without labels, its cut list keeps the
 test("Twenty-seven tests and no decision leave nothing to decide", () => {
   const report = classifyOverview(serverReport([], Array.from({ length: 27 }, (_, index) => 3000 + index)));
   assert.deepEqual([decisionCount(report.counts), report.counts.tests, waitingCount(report.counts)], [0, 27, 27]);
+  assert.deepEqual(toneCounts(report).slice(0, 2).map(entry => [entry.name, entry.count]), [["To decide", 0], ["Awaiting test", 27]]);
   assert.equal(decisionCount(classifyOverview(serverReport([42], [2716])).counts), 1);
+  // With unread labels the wait is neither, and is not called a decision.
+  assert.deepEqual(toneCounts(classifyOverview(sampleOverview())).slice(0, 3).map(entry => [entry.name, entry.count]), [["To decide", 0], ["Awaiting test", 0], ["Not sorted", 1]]);
 });
 
 test("A test label never turns an unavailable item blue, while a delivered preview counts as one test", () => {
