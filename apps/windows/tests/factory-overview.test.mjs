@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { activeStep, ago, classifyOverview, clockTime, decisionCount, doneWindow, evidenceAge, facts, forDan, freshLabel, keepFailure, nowLine, openItems, openSummary, openTarget, progress, sampleOverview, stepName, stepStateName, toneCounts, validOverview, waitingCount, waitingFor } from "../src/factory/overview.ts";
+import { activeStep, ago, boardTest, classifyOverview, clockTime, decisionCount, doneWindow, evidenceAge, facts, forDan, freshLabel, keepFailure, nowLine, openItems, openSummary, openTarget, progress, sampleOverview, stepName, stepStateName, toneCounts, validOverview, waitingCount, waitingFor } from "../src/factory/overview.ts";
 import { calm } from "../src/factory/delivery.ts";
 
 const item = (overview, number) => overview.items.find(entry => entry.issue.number === number);
@@ -137,6 +137,23 @@ test("Twenty-seven tests and no decision leave nothing to decide", () => {
   assert.equal(decisionCount(classifyOverview(serverReport([42], [2716])).counts), 1);
   // With unread labels the wait is neither, and is not called a decision.
   assert.deepEqual(toneCounts(classifyOverview(sampleOverview())).slice(0, 3).map(entry => [entry.name, entry.count]), [["To decide", 0], ["Awaiting test", 0], ["Not sorted", 1]]);
+});
+
+test("The Board offers only a ready test, and says nothing the report does not", () => {
+  const overview = serverReport([42], [2716]);
+  const held = (number, tone, headline) => ({ ...item(sampleOverview(), 53), tone, headline, issue: { number, url: "https://github.com/example/jarvis/issues/" + number, title: "Issue " + number } });
+  overview.items.push(held(2720, "working", "Merged — deploying to production"), held(2721, "queued", "The deployment of the merged work failed"), held(2722, "queued", "Deferred"), held(2723, "queued", "Blocked by #2720"));
+  Object.assign(overview.counts, { working: 1, queued: 3, total: 6 });
+  const report = classifyOverview(overview);
+  const before = new Date(Date.parse(report.items[0].evidenceAt) - 1000).toISOString();
+  const place = (number, updatedAt = before, from = report) => { const test = boardTest(from, { number, updatedAt }); return [test.state, test.column]; };
+  assert.deepEqual(place(2716), ["ready", "needs_dan"]);
+  assert.deepEqual(place(42), ["decision", "needs_dan"]);
+  assert.deepEqual(place(2720), ["held", "in_progress"]);
+  for (const number of [2721, 2722, 2723]) assert.deepEqual(place(number), ["held", "backlog"]);
+  assert.deepEqual(place(9999), ["unknown", "needs_dan"], "not in the report");
+  assert.equal(boardTest(undefined, { number: 2716, updatedAt: before }).state, "unknown", "no report");
+  assert.equal(place(2716, new Date(Date.parse(report.items[0].evidenceAt) + 1000).toISOString())[0], "unknown", "changed after the report");
 });
 
 test("A test label never turns an unavailable item blue, while a delivered preview counts as one test", () => {

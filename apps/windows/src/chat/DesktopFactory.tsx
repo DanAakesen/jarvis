@@ -1,5 +1,5 @@
 import { CopyAction } from "../ui/CopyAction";
-import { allTasks, copyIssues, copyTasks, IssueLabels, useFactoryBoard, useTaskLabels } from "../factory/FactoryIssues";
+import { allTasks, copyIssues, copyTasks, IssueLabels, useTaskLabels } from "../factory/FactoryIssues";
 import { usePageState, usePageTopic } from "../design/PageMemory";
 import { LayoutTools, PanelGrid, PanelSlot, usePageLayout, type PageLayout } from "../design/PanelLayout";
 import { Columns } from "../design/Columns";
@@ -12,7 +12,8 @@ import type { Project, Releases } from "./factory-data";
 import { releaseName, releaseState, releaseTitle, stateLook } from "../factory/release-state";
 import { tone } from "./FactoryDelivery";
 import { agentRunning, calm } from "../factory/delivery";
-import { needsTest, toneNames } from "../factory/overview";
+import { boardTest, needsTest, toneNames, type BoardTest } from "../factory/overview";
+import { useFactoryOverview } from "../factory/DeliveryOverview";
 import { FactoryState, useFactoryRefresh, useLastAvailable, useProjectReleases, useTick } from "./FactoryReadStatus";
 import { FactoryCreate, FactoryDetail, stateName, stateTone } from "./FactoryTask";
 import { FloorView } from "../factory/FloorView";
@@ -44,36 +45,51 @@ function GitHubLink({ repo, kind, id, children }: { repo: string; kind: "issues"
 }
 const Status = ({ state, live, children }: { state: string; live?: boolean; children: ReactNode }) => <span className={"jv-status jv-status--" + state + (live ? " jv-status--live" : "")}><i className="jv-led" />{children}</span>;
 
+const testWords: Record<BoardTest["state"], string> = { ready: toneNames.test, decision: toneNames.needs_dan, held: "Not ready to test", unknown: "Test not confirmed" };
+const testGroup = (test?: BoardTest) => test?.state === "ready" ? 1 : test?.state === "unknown" ? 2 : 0;
+
 function BoardView({ account, project, query, tick, onOpen }: ViewProps) {
-  const read = useLastAvailable(useFactoryBoard(account, project.id, tick));
+  // The report Home and the Floor read says which tagged tests are ready to try; it brings the board with it.
+  const overview = useFactoryOverview(account, project.id), read = overview.board;
+  useTick(tick, overview.refresh);
   useEffect(() => { window.dispatchEvent(new Event("jarvis-factory-visible")); }, [query, read.data]);
   const search = query.trim().toLowerCase(), board = read.data;
   if (!board) return <section className="jv-panel jv-fac-fill"><FactoryState read={read} what="the board" /></section>;
-  // A test waits on Dan, so it is listed under Needs you only, whatever column its other labels or its task put it in.
-  const tests = board.columns.flatMap(c => c.cards).filter(c => needsTest(c.issue));
+  const placed = board.columns.flatMap(column => column.cards.map(card => {
+    const test = needsTest(card.issue) ? boardTest(overview.data, card.issue) : undefined;
+    return { ...card, column: test?.column ?? column.id, test };
+  }));
   return <>
     <div className="jv-fac-line">{read.error && <FactoryState read={read} what="the board" />}
+      {overview.error && <p className="jv-fac-note is-bad" role="alert">Could not refresh which tests are ready. <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={overview.refresh}>Retry</button></p>}
       <span className={"jv-fresh" + (board.stale || read.error ? " is-stale" : "")}>{!window.jarvisWindow ? "Sample data" : (board.stale || read.error ? "Showing the last available board, read " : "GitHub ") + when(board.fetchedAt)}</span>
-      <span className="jv-grow" /><span className="jv-sub">Columns follow the GitHub issue · Done shows the last 14 days</span></div>
+      <span className="jv-grow" /><span className="jv-sub">Columns follow the GitHub issue and test readiness · Done shows the last 14 days</span></div>
     <div className="jv-kb">{Object.entries(columns).map(([id, name]) => {
-      const own = (board.columns.find(c => c.id === id)?.cards ?? []).filter(c => !needsTest(c.issue));
-      const all = id === "needs_dan" ? [...own, ...tests] : own;
-      const cards = all.filter(c => /^#\d+$/.test(search) ? search === "#" + c.issue.number : !search || c.issue.title.toLowerCase().includes(search) || String(c.issue.number) === search.replace(/^#/, ""));
-      const testing = id === "needs_dan" ? cards.filter(c => needsTest(c.issue)).length : 0, deciding = id === "needs_dan" ? cards.length - testing : 0;
-      // Decisions and tests share a column but never a number: the header counts the decisions, tests follow under their own count.
-      const title = testing && !deciding ? toneNames.test : name, covers = testing && deciding ? name + " and awaiting test" : title;
-      return <section className="jv-panel jv-kb__col" key={id} data-stage={id} data-waits={deciding ? "decide" : testing ? "test" : undefined} aria-label={covers}>
-        <header className="jv-panel__head"><h3>{title}</h3><span className="jv-count">{deciding || cards.length}</span><span className="jv-grow" />
-          <CopyAction label={covers + " issues"} disabled={!cards.length} value={() => copyIssues(cards.map(card => ({ card, lane: id })))} /></header>
+      const cards = placed.filter(c => c.column === id).sort((a, b) => testGroup(a.test) - testGroup(b.test))
+        .filter(c => /^#\d+$/.test(search) ? search === "#" + c.issue.number : !search || c.issue.title.toLowerCase().includes(search) || String(c.issue.number) === search.replace(/^#/, ""));
+      const ready = cards.filter(c => c.test?.state === "ready").length, unsure = cards.filter(c => c.test?.state === "unknown").length;
+      const deciding = id === "needs_dan" ? cards.length - ready - unsure : 0;
+      // Decisions, ready tests and unconfirmed tests share a column but never a number.
+      const testsOnly = ready > 0 && !deciding, title = testsOnly ? toneNames.test : name;
+      const covers = [title, !testsOnly && ready ? "awaiting test" : "", unsure ? "tests not confirmed" : ""].filter(Boolean).join(", ").replace(/, ([^,]*)$/, " and $1");
+      return <section className="jv-panel jv-kb__col" key={id} data-stage={id} data-waits={deciding ? "decide" : ready ? "test" : undefined} aria-label={covers}>
+        <header className="jv-panel__head"><h3>{title}</h3><span className="jv-count">{id !== "needs_dan" ? cards.length : testsOnly ? ready : deciding}</span><span className="jv-grow" />
+          <CopyAction label={covers + " issues"} disabled={!cards.length} value={() => copyIssues(cards.map(card => ({ card, lane: id,
+            test: card.test && (card.test.state === "held" ? name + " · not ready to test: " + card.test.item!.headline : testWords[card.test.state]) })))} /></header>
         <div className="jv-kb__list jv-scroll">
-          {cards.map(({ issue, pr, task }, index) => {
-            const test = needsTest(issue), decide = !test && id === "needs_dan", running = !test && !!task && agentRunning(task);
+          {cards.map(({ issue, pr, task, test }, index) => {
+            const offered = test?.state === "ready", held = test?.state === "held", unconfirmed = test?.state === "unknown";
+            const decide = id === "needs_dan" && (!test || test.state === "decision"), running = !test && !!task && agentRunning(task);
+            const why = held ? test.item!.headline : !unconfirmed ? "" : overview.data ? "The delivery report does not cover it yet" : overview.error ? "The delivery report could not be read" : "Checking whether it is ready";
+            const note = [test?.item?.stale ? "Stale" : "", why].filter(Boolean).join(" · ");
             return <Fragment key={issue.number}>
-              {testing > 0 && deciding > 0 && index === deciding && <div className="jv-row" role="heading" aria-level={4}><Status state="test">{testing} awaiting test</Status></div>}
-              <article className={"jv-kb__card" + (test ? " is-test" : decide ? " is-you" : running ? " is-run" : "")} data-focused-issue={search === "#" + issue.number && !board.stale ? issue.number : undefined}>
-                <div className="jv-row jv-wrap"><em>#{issue.number}</em>{(test || decide) && <Status state={test ? "test" : "decision"}>{test ? toneNames.test : toneNames.needs_dan}</Status>}{task && <span className="jv-fac-tag">{titleCase(task.agent)}</span>}
+              {!testsOnly && ready > 0 && index === deciding && <div className="jv-row" role="heading" aria-level={4}><Status state="test">{ready} awaiting test</Status></div>}
+              {unsure > 0 && index === deciding + ready && <div className="jv-row" role="heading" aria-level={4}><Status state="idle">{unsure} {unsure === 1 ? "test" : "tests"} not confirmed</Status></div>}
+              <article className={"jv-kb__card" + (offered ? " is-test" : decide ? " is-you" : running ? " is-run" : "")} data-focused-issue={search === "#" + issue.number && !board.stale ? issue.number : undefined}>
+                <div className="jv-row jv-wrap"><em>#{issue.number}</em>{(test || decide) && <Status state={offered ? "test" : decide ? "decision" : "idle"}>{test ? testWords[test.state] : toneNames.needs_dan}</Status>}{task && <span className="jv-fac-tag">{titleCase(task.agent)}</span>}
                   <span className="jv-row jv-end"><GitHubLink repo={project.repo} kind="issues" id={issue.number} />{pr && <GitHubLink repo={project.repo} kind="pull" id={pr.number} />}</span></div>
                 {task ? <button type="button" className="jv-link" aria-label={"Open task " + issue.title} onClick={() => onOpen(task.id)}><b>{issue.title}</b></button> : <b>{issue.title}</b>}
+                {note && <small>{note}</small>}
                 {!test && task?.activity && <small className={running ? "jv-wait" : undefined}>{task.activity}</small>}
                 {pr && <small><GitPullRequest size={12} aria-hidden="true" />{pr.draft ? "Draft " : ""}PR {pr.number}<span className="jv-grow" /><Status state={calm(tone(pr.checks), decide)}>{pr.checks}</Status></small>}
                 {issue.blockedBy.length > 0 && <small><Warning size={12} aria-hidden="true" />Blocked by {issue.blockedBy.map(n => "#" + n).join(", ")}</small>}
