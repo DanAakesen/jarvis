@@ -5,7 +5,6 @@ import XCTest
 @MainActor
 final class JarvisGuardedAutosaveTests: XCTestCase {
     typealias Field = JarvisGuardedAutosave<Int, Int>
-    typealias Write = JarvisGuardedWrite<Int, Int>
 
     func testReadingNeverWritesAndAStagedEditWaitsForCommit() async {
         let probe = WriteProbe()

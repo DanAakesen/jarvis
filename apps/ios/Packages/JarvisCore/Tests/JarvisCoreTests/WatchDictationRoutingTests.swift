@@ -281,7 +281,6 @@ final class WatchDictationRoutingTests: XCTestCase {
             XCTFail("Expected setup guidance")
         } catch {
             XCTAssertEqual(error as? WatchFailure, .dictationSetup)
-            XCTAssertNotEqual(error as? WatchFailure, .signInRequired)
         }
     }
 

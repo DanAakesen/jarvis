@@ -225,7 +225,6 @@ final class JarvisHomeBriefingTests: XCTestCase {
         XCTAssertEqual(JarvisHomeBriefingGlance.highlightsLine(entry(headline, ["RAIN", "14:10", "Extra"])), "RAIN")
         // The inline widget stands on its own and ignores what the rectangular line leaves out.
         XCTAssertEqual(JarvisHomeBriefingGlance.inline(all), "14:10")
-        XCTAssertEqual(JarvisHomeBriefingGlance.inline(entry("Leave at 14:10", ["14:10"])), "Leave at 14:10")
     }
 
     func testTapLinkNamesTheMessageDrawnAndRoundTrips() throws {

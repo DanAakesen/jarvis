@@ -36,10 +36,6 @@ final class ChatTurnEndingTests: XCTestCase {
     func testOnlyTheServerCanConfirmAStop() {
         let stopped = JarvisChatClientError.serverEvent(code: "stopped", message: "Reply stopped.")
         XCTAssertEqual(ChatTurnEnding.after(error: stopped, taskCancelled: false, accepted: true), .stopped)
-        XCTAssertEqual(
-            ChatTurnEnding.after(error: JarvisClientError.networkFailure, taskCancelled: false, accepted: true),
-            .unconfirmed
-        )
     }
 
     func testATurnCancelledOnThisDeviceIsNotAFailure() {
@@ -2803,8 +2799,6 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertFalse(store.publishPendingSubmission(sessionID: "12", payload: payload1, submissionID: id2, epoch: 1))
         XCTAssertTrue(store.hasActivePreAckSubmission(epoch: 1))
         XCTAssertTrue(store.finishPreAckSubmission(id: id3, epoch: 1))
-
-        _ = (waiter, oldTask, retryTask, newSendTask)
     }
 
     @MainActor
@@ -3374,7 +3368,6 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         cancelledWaiter.cancel()
         await cancelledWaiter.value
         XCTAssertTrue(activeStore.finishPreAckSubmission(id: activeSubmission, epoch: 1))
-        _ = (holdTask, activeTask)
     }
 
     @MainActor

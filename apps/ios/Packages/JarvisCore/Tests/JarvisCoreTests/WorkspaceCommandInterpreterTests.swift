@@ -895,7 +895,6 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         // Scenario A: Active Voice/CarPlay publishes true, goes .inactive (stalled false POST), then .background
         // with keepStreamOpen=true. Background suspension MUST protect the existing pending downgrade under a
         // bounded lease with zero duplicate POST, skip duplicate lock suspension, and keep the Voice stream open.
-        harness.available = true
         let initialTask = publisher.enqueue(
             origin: origin,
             force: true,
@@ -949,9 +948,7 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         }
 
         let cycle1Done = AsyncGate()
-        let token1 = UUID()
         _ = suspension.beginSuspension(
-            token: token1,
             endLease: {
                 Task { @MainActor in
                     harness.leasesEnded += 1
@@ -1035,7 +1032,6 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
 
         let cycle2Done = AsyncGate()
         _ = suspension.beginSuspension(
-            token: UUID(),
             endLease: {
                 Task { @MainActor in
                     harness.leasesEnded += 1
@@ -1193,7 +1189,6 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         // subsequent foreground true MUST restore.
         let gate1Entered = AsyncGate()
         let gate1Release = AsyncGate()
-        harness.available = true
         let blocker1 = publisher.enqueue(
             origin: origin,
             force: true,
@@ -1495,7 +1490,6 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         await e3TaskA.value
         XCTAssertEqual(harness.maxSimultaneousPosts, 1)
         XCTAssertEqual(harness.published, [false, true, false])
-        XCTAssertEqual(harness.backendFinalAvailable, false)
         XCTAssertEqual(publisher.state.lastPublishedLookupsAvailable, false)
         XCTAssertNil(publisher.state.pendingPublish)
         XCTAssertEqual(harness.statusSuccesses, 0, "Superseded foreground e1 must not emit stale success status")
@@ -1589,7 +1583,6 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         await e3TaskB.value
         XCTAssertEqual(harness.maxSimultaneousPosts, 1)
         XCTAssertEqual(harness.published, [false, true, false, true, false])
-        XCTAssertEqual(harness.backendFinalAvailable, false)
         XCTAssertEqual(publisher.state.lastPublishedLookupsAvailable, false)
         XCTAssertNil(publisher.state.pendingPublish)
 
@@ -1831,9 +1824,7 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
             return XCTFail("setLocked(true) must protect s2 forced false even while an ack-only cycle is active")
         }
         let lease2Done = AsyncGate()
-        let lockTokenS2 = UUID()
         _ = suspension.beginSuspension(
-            token: lockTokenS2,
             endLease: {
                 Task { @MainActor in
                     leaseRecorder.lease2Ended += 1
@@ -1906,7 +1897,6 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         }
         let lease3Done = AsyncGate()
         _ = suspension.beginSuspension(
-            token: UUID(),
             endLease: {
                 Task { @MainActor in
                     leaseRecorder.lease3Ended += 1
@@ -1960,7 +1950,6 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
 
         let lease4Done = AsyncGate()
         _ = suspension.beginSuspension(
-            token: UUID(),
             endLease: {
                 Task { @MainActor in
                     leaseRecorder.lease4Ended += 1
@@ -2096,7 +2085,6 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         let extraWork2Release = AsyncGate()
         let lease2Done = AsyncGate()
         _ = suspension.beginSuspension(
-            token: UUID(),
             endLease: {
                 Task { @MainActor in
                     recorder.lease2Ends += 1
@@ -2141,7 +2129,6 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
 
         let lease3Done = AsyncGate()
         _ = suspension.beginSuspension(
-            token: UUID(),
             endLease: {
                 Task { @MainActor in
                     recorder.lease3Ends += 1

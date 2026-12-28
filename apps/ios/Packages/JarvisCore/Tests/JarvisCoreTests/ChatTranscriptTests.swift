@@ -523,18 +523,12 @@ final class ChatTranscriptTests: XCTestCase {
         // Gap 1A: Early cancellation of load() on a surviving model clears isLoading and permits retry/loadOlder/passive refresh.
         do {
             var coordinator = ChatHistoryLoadCoordinator()
-            var didLoad = true
-            var isLoading = true
             let generation = coordinator.beginPrimaryLoad()
 
             let cleanup = coordinator.finishPrimaryLoad(generation, completed: false)
             XCTAssertTrue(cleanup.clearLoading)
             XCTAssertTrue(cleanup.allowInitialLoadRetry)
-            if cleanup.clearLoading { isLoading = false }
-            if cleanup.allowInitialLoadRetry { didLoad = false }
 
-            XCTAssertFalse(isLoading)
-            XCTAssertFalse(didLoad)
             XCTAssertFalse(coordinator.isPrimaryLoadActive)
             XCTAssertNotNil(coordinator.beginPassiveRefreshGeneration())
             XCTAssertNotNil(coordinator.beginOlderLoad(cursor: "71"))
