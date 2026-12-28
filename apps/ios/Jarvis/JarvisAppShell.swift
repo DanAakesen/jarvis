@@ -54,7 +54,7 @@ enum JarvisShellMetrics {
     static let wheelBackingFloor = 0.84
     static let liftDelay = 0.38
     static let unpinDelay = 0.42
-    static let floatingBarHeight: CGFloat = 46
+    static let floatingBarHeight = JarvisControlMetrics.floatingBarHeight
 }
 
 /// How the More wheel marks its selected title, from the row's distance to the selection line in rows (0 on the

@@ -8,6 +8,9 @@ enum JarvisControlMetrics {
     /// 20 pt glyph (#2436). Every icon button, the floating plus and Search in the header share these.
     static let iconButtonDiameter: CGFloat = 44
     static let iconButtonVisible = CGFloat(JarvisDesignTokens.Size.iconButton)
+    /// The floating bar's height, and the drawn size of the large floating action beside it. Here rather than with the
+    /// shell's metrics, because the Voice activity extension compiles these controls without the shell.
+    static let floatingBarHeight: CGFloat = 46
     static let iconButtonGlyph = CGFloat(JarvisDesignTokens.Size.iconButtonGlyph)
     static let controlHeight = CGFloat(JarvisDesignTokens.Size.control)
     static let controlSmallHeight = CGFloat(JarvisDesignTokens.Size.controlSmall)
@@ -1597,7 +1600,7 @@ private struct JarvisControlGlyph: View {
     }
 
     private var visibleDiameter: CGFloat {
-        isLarge ? JarvisShellMetrics.floatingBarHeight : JarvisControlMetrics.iconButtonVisible
+        isLarge ? JarvisControlMetrics.floatingBarHeight : JarvisControlMetrics.iconButtonVisible
     }
 
     private var hitDiameter: CGFloat { max(visibleDiameter, JarvisControlMetrics.iconButtonDiameter) }
