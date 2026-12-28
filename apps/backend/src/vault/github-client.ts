@@ -120,6 +120,26 @@ export interface VaultCommitHistoryAccess {
   commitDetails(sha: string, signal: AbortSignal): Promise<VaultCommitDetails>;
 }
 
+export interface VaultWriteRevision {
+  /** Changes whenever a write through this client settles; work that reads the vault is only current for one value. */
+  writeRevision(): number;
+}
+
+/** Counts failed writes too: a lost reply can hide a commit that landed. */
+export function countVaultWrites<T extends object>(client: T): T & Partial<VaultWriteRevision> {
+  let revision = 0;
+  const methods = client as Record<string, ((...args: unknown[]) => Promise<unknown>) | undefined>;
+  for (const name of ['write', 'move', 'delete', 'rewriteTree', 'recoverRename']) {
+    const method = methods[name];
+    if (!method) continue;
+    methods[name] = async (...args) => {
+      try { return await method.apply(client, args); }
+      finally { revision += 1; }
+    };
+  }
+  return Object.assign(client, { writeRevision: () => revision });
+}
+
 export class VaultAppNotInstalledError extends Error {
   constructor() {
     super('The GitHub App is not installed on DanAakesen/vault with Contents access.');
@@ -782,7 +802,7 @@ export function createGitHubVaultClient(options: {
     blobAccess,
     historyAccess,
   );
-  return withBlobs;
+  return countVaultWrites(withBlobs);
 }
 
 /** A read-only view of the configured Vault. It cannot issue Contents write tokens or perform writes. */

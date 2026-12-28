@@ -277,7 +277,8 @@ public final class JarvisClient: Sendable {
                 case 401:
                     await requireSignIn()
                     throw JarvisClientError.signInRequired
-                case 403:
+                // Mail answers 403 for Gmail access too, so a caller may ask to read the body and decide.
+                case 403 where !additionalSuccessStatuses.contains(403):
                     throw JarvisClientError.notOwner
                 case let status where additionalSuccessStatuses.contains(status):
                     return response
