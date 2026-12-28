@@ -1038,10 +1038,6 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
               value: backendIdentity.properties.clientId
             }
             {
-              name: 'KEY_VAULT_URI'
-              value: keyVault.properties.vaultUri
-            }
-            {
               name: 'FOUNDRY_PROJECT_ENDPOINT'
               value: 'https://${foundryAccount.name}.services.ai.azure.com/api/projects/${foundryProject.name}'
             }

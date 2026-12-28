@@ -207,7 +207,6 @@ export function normalizeVoiceSpeed(value) {
   const steps = Math.round(value / voiceSpeedOptions.step);
   const normalized = Number((steps * voiceSpeedOptions.step).toFixed(2));
   if (Math.abs(normalized - value) > 1e-6) return null;
-  if (normalized < voiceSpeedOptions.min || normalized > voiceSpeedOptions.max) return null;
   return normalized;
 }
 

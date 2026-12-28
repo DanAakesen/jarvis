@@ -23,13 +23,6 @@ const config = {
 
 beforeEach(() => {
   getSecret.mockReset();
-  getSecret.mockImplementation(async (name: string) => ({
-    value: name === 'vault-mirror-policy' ? JSON.stringify(policyData)
-      : name === 'obsidian-vault' ? 'synthetic-vault'
-        : name === 'github-app-private-key' ? 'synthetic-private-key'
-          : name === 'obsidian-auth-token' ? 'synthetic-token'
-            : undefined,
-  }));
 });
 
 describe('Key Vault failure classification', () => {

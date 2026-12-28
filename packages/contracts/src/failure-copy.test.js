@@ -11,7 +11,6 @@ const mayHaveHappened = 'it may already have happened, so check before you try a
 
 test('every failure sentence is plain, short, in the first person and one sentence, and Chat and Voice say it the same way', () => {
   for (const [kind, copy] of Object.entries(failureCopy)) {
-    // What Dan reads and what Dan hears is the same sentence, so a failure reads and sounds alike.
     assert.equal(copy.voice, copy.chat, `${kind} is said the same way in Chat and Voice`);
     assert.doesNotMatch(copy.chat, internalNames, `${kind}: ${copy.chat}`);
     assert.match(copy.chat, /[.]$/u, `${kind} ends in a full stop`);

@@ -78,7 +78,6 @@ def job_identity(job: dict) -> tuple[str, str]:
         or not identity_resource_id.rsplit("/", 1)[-1].casefold().startswith("id-jarvis-vault-mirror-")
         or len(registries) != 1
         or not same_resource_id(registries[0].get("identity"), identity_resource_id)
-        or not REQUIRED_ENV.issubset(env)
         or any(not isinstance(env.get(key), str) or not env[key] for key in REQUIRED_ENV)
     ):
         raise ProbeError("vault_mirror_identity_configuration_mismatch")
@@ -249,7 +248,6 @@ def probe(
     if not isinstance(identity, dict) or identity.get("clientId") != configured_client_id:
         raise ProbeError("vault_mirror_identity_client_mismatch")
     deadline = time.monotonic() + wait_seconds
-    execution = None
     while True:
         items = az(subscription, "containerapp", "job", "execution", "list",
                    "--name", JOB_NAME, "--resource-group", group)
@@ -276,7 +274,6 @@ def probe(
     execution_image = containers[0].get("image") if len(containers) == 1 else None
     if execution_image != job_result["image"]:
         raise ProbeError("vault_mirror_execution_image_mismatch")
-    runner = None
     while True:
         try:
             runner = parse_runner_log(read_logs(subscription, group, str(execution_result["name"])))
