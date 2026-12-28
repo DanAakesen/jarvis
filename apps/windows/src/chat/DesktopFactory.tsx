@@ -9,7 +9,7 @@ import { ArrowClockwise, ArrowUpRight, CaretLeft, GitBranch, GitPullRequest, Kan
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { columns, sampleJobs, sampleProjects, states, titleCase, validProjects, validTasks } from "./factory-data";
 import type { Project, Releases } from "./factory-data";
-import { releaseState, releaseTitle } from "../factory/release-state";
+import { releaseName, releaseState, releaseTitle, stateLook } from "../factory/release-state";
 import { tone } from "./FactoryDelivery";
 import { agentRunning, calm } from "../factory/delivery";
 import { needsTest, toneNames } from "../factory/overview";
@@ -123,16 +123,6 @@ function TaskList({ account, project, tick, onOpen }: ViewProps) {
 }
 
 const runTone = (run: { status: string; conclusion?: string }) => run.conclusion === "cancelled" ? "idle" : run.conclusion ? tone(run.conclusion) : run.status === "completed" ? "idle" : "caution";
-/** What the deployment evidence says about a release; the stored status only records what the producer saw. */
-const releaseStates: Record<string, { label: string; tone: string }> = {
-  current: { label: "current", tone: "positive" }, released: { label: "released", tone: "positive" },
-  superseded: { label: "superseded", tone: "idle" }, deploying: { label: "deploying", tone: "caution" },
-  failed: { label: "failed", tone: "critical" }, cancelled: { label: "cancelled", tone: "idle" },
-  unconfirmed: { label: "unconfirmed", tone: "caution" }, merged: { label: "merged", tone: "idle" },
-};
-const stateLook = (state: string) => releaseStates[state] ?? releaseStates.unconfirmed!;
-/** The release's title, or when the change was recorded. */
-const releaseName = (r: Releases["releases"][number], v: Releases) => releaseTitle(r, v) ?? "Change from " + new Date(r.createdAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
 function ReleaseView({ layout, account, project, query, tick, onOpen }: ViewProps & { layout: PageLayout }) {
   const read = useProjectReleases(account, project.id);
