@@ -179,7 +179,6 @@
   line-height: var(--line-tight);
 }
 
-.proactive-new,
 .proactive-item-heading > span:not(.proactive-urgency) {
   padding: var(--space-1) var(--space-2);
   border-radius: var(--radius-pill);
@@ -315,11 +314,6 @@
   font-weight: 650;
 }
 
-.proactive-earlier-row > p {
-  margin: 0 0 0 var(--space-1);
-  color: var(--text-muted);
-}
-
 .proactive-source-row,
 .proactive-runs-list > li {
   display: flex;
@@ -386,14 +380,6 @@
   gap: var(--space-2);
 }
 
-@media (pointer: coarse) {
-  .proactive-budget a {
-    display: flex;
-    align-items: center;
-    min-height: 44px;
-  }
-}
-
 .proactive-runs-list > li {
   justify-content: flex-start;
 }
@@ -457,48 +443,6 @@
 
 .proactive-settings textarea {
   min-height: 6rem;
-}
-
-.proactive-settings .proactive-source-settings {
-  display: grid;
-  gap: var(--space-2);
-  margin: var(--space-4) 0;
-  padding: 0;
-  border: 0;
-}
-
-.proactive-source-settings legend,
-.proactive-feeds legend {
-  margin-bottom: var(--space-2);
-  font-weight: 650;
-}
-
-.proactive-source-settings .choice {
-  min-height: 44px;
-}
-
-.proactive-feeds {
-  display: grid;
-  gap: var(--space-2);
-  margin: var(--space-4) 0;
-  padding: 0;
-  border: 0;
-}
-
-.proactive-feed-field {
-  display: grid;
-  gap: var(--space-2);
-}
-
-.proactive-feed-input {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-}
-
-.proactive-feed-input input {
-  flex: 1 1 260px;
-  min-width: 0;
 }
 
 .proactive-sign-in {

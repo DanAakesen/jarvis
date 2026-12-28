@@ -5,6 +5,5 @@
   gap: var(--space-4);
   align-items: start;
 }
-.nutrition-targets-grid .settings-explanation { margin-top: 0; }
 .nutrition-targets .settings-actions { align-items: center; }
 .nutrition-targets .settings-actions .primary-button { margin-top: 0; }

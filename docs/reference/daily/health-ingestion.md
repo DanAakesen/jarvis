@@ -49,8 +49,6 @@ Existing writes reject older `accepted_at` snapshots from replacing newer per-ke
 
 No real historical replay or complete-day guarantee is claimed. Current hard limits are not permission to exceed the source-compatible contract.
 
-Use **Health Auto Export**, not Health Sync. The live exporter version, payload acceptance and app-specific setup remain unverified.
-
 ## Protected device-capability management
 
 `SqlHealthCapabilities` generates a random 256-bit bearer in a redacted prepared handle. SQL stores only its SHA-256 reference, configured owner, device, scopes, expiry, revocation and reserved replacement reference. The existing owner-authenticated route is the only issuance/rotation/revocation interface; no CLI, second authentication service or operator grant exists. The credential can be created only after the explicit flag is enabled.

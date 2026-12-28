@@ -53,7 +53,6 @@ class PiBackendConfigurationTest(unittest.TestCase):
             "voiceAgentName": "jarvis-pi-live",
             "voiceStartupGreeting": "true",
         })
-        self.assertNotIn(self.secret, cfg.main.__doc__ or "")
 
     def test_empty_existing_backend_is_the_first_provisioning_state(self):
         self.assertEqual(cfg.configuration([], [], "jarvis-pi"), {

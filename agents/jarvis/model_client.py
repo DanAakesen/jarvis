@@ -721,8 +721,6 @@ class AzureOpenAIResponsesClient(StreamingModelClient):
                 output_tokens=output_tokens,
                 event_id=str(uuid4()),
             )
-        except asyncio.CancelledError:
-            raise
         except Exception as exc:
             logger.warning(
                 "Foundry model usage was not recorded; error=%s", type(exc).__name__
@@ -821,8 +819,6 @@ class AzureOpenAIResponsesClient(StreamingModelClient):
                     event_id=str(uuid4()), image_reservation=reservation,
                 )
                 current_image_reservation.set(None)
-            except asyncio.CancelledError:
-                raise
             except Exception as exc:
                 logger.warning("Rejected image hold was not released; error=%s", type(exc).__name__)
         caption_messages = tuple(
@@ -1428,8 +1424,6 @@ class AzureOpenAIResponsesClient(StreamingModelClient):
                                     if image_request and current_image_reservation.get() else {}
                                 ),
                             )
-                        except asyncio.CancelledError:
-                            raise
                         except Exception as exc:
                             logger.warning(
                                 "Foundry model usage was not recorded; error=%s",
@@ -1821,10 +1815,6 @@ class AzureOpenAIResponsesClient(StreamingModelClient):
                             })
                         elif (
                             multiple_calendar_events and name == "calendar_create_event"
-                            and (
-                                role != "smoke"
-                                or round_number < SMOKE_MAX_TOOL_ROUNDS
-                            )
                             and "calendar_create_events" in definitions
                         ):
                             model_input.append({

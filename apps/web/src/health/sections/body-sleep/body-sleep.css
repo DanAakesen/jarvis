@@ -82,6 +82,3 @@
 @media (max-width: 359px) {
   .body-sleep-detail dl { grid-template-columns: minmax(0, 1fr); }
 }
-@media (pointer: coarse) {
-  .body-sleep :is(.body-sleep-table > summary, .body-sleep-empty a) { min-height: 44px; }
-}
