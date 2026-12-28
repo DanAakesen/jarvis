@@ -348,7 +348,7 @@ export function ConversationHistory({
   const dragDepth = useRef(0);
   const [fileDrag, setFileDrag] = useState(false);
   const attachments = useChatAttachments(tokenProvider, config);
-  const { ready: readyFiles, uploading: uploadingFiles, take: takeFiles, restore: restoreFiles, discard: discardFiles, add: addFiles } = attachments;
+  const { ready: readyFiles, uploading: uploadingFiles, take: takeFiles, restore: restoreFiles, discard: discardFiles, add: addFiles, isEmpty: noFiles } = attachments;
   const transcript = useRef<HTMLDivElement>(null);
   const followedTranscript = useRef<HTMLDivElement | null>(null);
   const inputBar = useRef<HTMLDivElement>(null);
@@ -784,6 +784,10 @@ export function ConversationHistory({
     draftValue.current = '';
     setDraft('');
     setTurnError('');
+    // Sending the same words and files again replaces the unsaved attempt, so it cannot be restored twice.
+    const sent = files.map((file) => file.id).join();
+    setFailedTurns((current) => current.filter((turn) => turn.messageId !== undefined || turn.text !== text ||
+      (turn.attachments ?? []).map((file) => file.id).join() !== sent));
     setHasSent(true);
     setSentCount((count) => count + 1);
     // A new message needs its reply visible: bring history back and follow the latest content.
@@ -838,6 +842,24 @@ export function ConversationHistory({
     event.preventDefault();
     submitText(draftValue.current, false, true);
   }
+
+  /** An unsaved turn's words and files return together, and only to an untouched composer. */
+  const restoreTurn = useCallback((turn: QueuedMessage) => {
+    if (draftValue.current || !noFiles()) return;
+    draftValue.current = turn.text;
+    setDraft(turn.text);
+    restoreFiles(turn.attachments ?? []);
+  }, [noFiles, restoreFiles]);
+
+  /** Removing a file deletes its upload, so no failed turn may offer it again. */
+  const removeFile = (key: number) => {
+    const id = attachments.items.find((item) => item.key === key)?.id;
+    attachments.remove(key);
+    if (id) {
+      setFailedTurns((current) => current.map((turn) => turn.attachments
+        ? { ...turn, attachments: turn.attachments.filter((file) => file.id !== id) } : turn));
+    }
+  };
 
   const runTurn = useCallback(async (queued: QueuedMessage) => {
     const { text } = queued;
@@ -966,11 +988,7 @@ export function ConversationHistory({
         setStreamedAcknowledgment('');
         setReload((value) => value + 1);
       } else {
-        if (!draftValue.current) {
-          draftValue.current = text;
-          setDraft(text);
-        }
-        restoreFiles(queuedFiles);
+        restoreTurn(queued);
       }
 
     } finally {
@@ -982,7 +1000,7 @@ export function ConversationHistory({
       turnInFlight.current = false;
       setSending(false);
     }
-  }, [session, config, camera, screenShare, restoreFiles, tokenProvider, ensureChatSession]);
+  }, [session, config, camera, screenShare, restoreTurn, tokenProvider, ensureChatSession]);
 
   useEffect(() => {
     if (queuePaused || sending || voiceActive || turnInFlight.current || queue.length === 0) return;
@@ -1031,9 +1049,18 @@ export function ConversationHistory({
         {stopped
           ? <p className="chat-status" role="status">{turn.error}</p>
           : <p className="chat-error" role="alert">{turn.error}</p>}
+        {!turn.messageId && !voiceActive && !composerHolds(turn) && <>
+          <button className="secondary-button" type="button" disabled={composerInUse}
+            onClick={() => { restoreTurn(turn); input.current?.focus(); }}>Restore message</button>
+          {composerInUse && <p className="chat-status">Send or clear your current draft to restore this message.</p>}
+        </>}
       </li>
     );
   }
+
+  const composerInUse = Boolean(draft) || attachments.items.length > 0;
+  const composerHolds = (turn: FailedTurn) => draft === turn.text &&
+    (turn.attachments ?? []).every((file) => attachments.items.some((item) => item.id === file.id));
 
   const displayedVoiceUsage = new Set<string>();
   // Only Jarvis's newest reply carries the settled rim glow; while a turn runs, the live bubble has the running light.
@@ -1262,6 +1289,7 @@ export function ConversationHistory({
             <li className="conversation-message" data-speaker="dan" tabIndex={0}>
               <strong className="message-author visually-hidden">Dan</strong>
               <p>{turn.text}</p>
+              {turn.attachments?.length ? <p className="queued-state">{`${turn.attachments.length} ${turn.attachments.length === 1 ? 'file' : 'files'} attached`}</p> : null}
             </li>
             {failedTurnFeedback(turn)}
           </ol>
@@ -1438,7 +1466,7 @@ export function ConversationHistory({
         }}
         onSubmit={(event) => void sendMessage(event)}>
         <label className="visually-hidden" htmlFor="message">Message Jarvis</label>
-        <ComposerAttachments items={attachments.items} problems={attachments.problems} showErrors={false} onRemove={attachments.remove}
+        <ComposerAttachments items={attachments.items} problems={attachments.problems} showErrors={false} onRemove={removeFile}
           getAccessToken={tokenProvider} config={config} />
         <textarea
           ref={input}

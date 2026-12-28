@@ -129,6 +129,9 @@ export function useChatAttachments(getAccessToken: () => Promise<string>, config
     return ready.map((item) => ({ id: item.id!, name: item.name, contentType: item.contentType, size: item.size }));
   }, [commit]);
 
+  /** Read at call time, so a late reply sees files added after its turn began. */
+  const isEmpty = useCallback(() => itemsRef.current.length === 0, []);
+
   /** Puts attachments of a message that was not saved back into the composer. */
   const restore = useCallback((attachments: readonly ChatAttachment[]) => {
     commit((current) => [
@@ -146,5 +149,5 @@ export function useChatAttachments(getAccessToken: () => Promise<string>, config
   const ready = items.filter((item) => item.status === 'ready').length;
   const counted = items.filter((item) => item.status !== 'failed').length;
 
-  return { items, problems, uploading, ready, full: counted >= MAX_ATTACHMENTS, add, remove, discard, take, restore };
+  return { items, problems, uploading, ready, full: counted >= MAX_ATTACHMENTS, add, remove, discard, take, restore, isEmpty };
 }

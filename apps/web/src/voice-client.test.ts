@@ -64,6 +64,10 @@ class VoiceSocketFixture extends EventTarget {
   }
 
   close(code?: number, reason?: string): void {
+    // The browser's own rule: anything else throws InvalidAccessError and closes nothing.
+    if (code !== undefined && code !== 1000 && (code < 3000 || code > 4999)) {
+      throw new DOMException('Invalid close code', 'InvalidAccessError');
+    }
     if (this.readyState === CLOSED) return;
     this.closes.push(code === undefined ? {} : reason === undefined ? { code } : { code, reason });
     this.readyState = CLOSED;
@@ -86,6 +90,13 @@ async function until(check: () => boolean, label: string): Promise<void> {
     await new Promise(resolve => setTimeout(resolve, 0));
   }
   throw new Error(`Timed out waiting for ${label}`);
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((onValue, onError) => { resolve = onValue; reject = onError; });
+  return { promise, resolve, reject };
 }
 
 function makeClient(failEnd = false) {
@@ -166,7 +177,7 @@ describe('BrowserVoiceClient terminal ownership', () => {
   it.each([
     ['server failure', false, false],
     ['send failure', true, true],
-  ])('uses 1011 and never reports Ended for %s', async (_name, failEnd, sendFails) => {
+  ])('uses a browser-valid failure code and never reports Ended for %s', async (_name, failEnd, sendFails) => {
     const fixture = makeClient(failEnd);
     fixture.client.start();
     await until(() => {
@@ -192,7 +203,47 @@ describe('BrowserVoiceClient terminal ownership', () => {
 
     expect(fixture.ended).toBe(0);
     expect(fixture.statuses.at(-1)).toBe('error');
-    expect(fixture.socket.closes).toEqual([{ code: 1011, reason: 'Voice end failed' }]);
+    expect(fixture.socket.closes).toEqual([{ code: 4011, reason: 'Voice end failed' }]);
+  });
+
+  it.each([
+    ['arrives', false],
+    ['is refused', true],
+  ])('ignores a token that %s after Stop, and a new start still connects', async (_name, refused) => {
+    const tokens: Array<ReturnType<typeof deferred<string>>> = [];
+    const sockets: VoiceSocketFixture[] = [];
+    const statuses: VoiceStatus[] = [];
+    const client = new BrowserVoiceClient({
+      backendUrl: 'https://fixture.example.invalid/api',
+      getAccessToken: () => {
+        const token = deferred<string>();
+        tokens.push(token);
+        return token.promise;
+      },
+      onStatus: status => statuses.push(status),
+      createAudio: () => new VoiceAudioFixture(),
+      createSocket: () => {
+        const socket = new VoiceSocketFixture();
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    client.start();
+    await until(() => tokens.length === 1, 'token request');
+    client.stop();
+    client.start();
+    await until(() => tokens.length === 2, 'second token request');
+    const before = statuses.length;
+
+    if (refused) tokens[0]!.reject(new Error('signed out'));
+    else tokens[0]!.resolve('old.token');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(sockets).toHaveLength(0);
+    expect(statuses).toHaveLength(before);
+    expect(statuses.filter(status => status === 'error')).toHaveLength(1);
+
+    tokens[1]!.resolve('new.token');
+    await until(() => sockets[0]?.readyState === OPEN, 'new voice socket');
   });
 
   it('closes with 1000 and releases ownership only after Jarvis Ended', async () => {

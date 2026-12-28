@@ -4,8 +4,8 @@ import { Loader } from '../Loader';
 import { copenhagenDate } from '../health/period';
 import { formatDateOnly, formatTimeOnly } from '../format/date-time';
 import {
-  addVaultTask, editVaultTask, loadVaultTasks, setVaultTaskDone, VaultTaskConflict, VaultTasksUnavailable, vaultTaskRecovery,
-  type VaultTask, type VaultTaskRead,
+  addVaultTask, editVaultTask, loadVaultTasks, setVaultTaskDone, VaultTaskConflict, VaultTaskUnconfirmed, VaultTasksUnavailable, vaultTaskRecovery,
+  type VaultTask, type VaultTaskRead, type VaultTaskWrite,
 } from './tasks-data';
 import './TasksPanel.css';
 
@@ -31,6 +31,36 @@ function failureMessage(error: unknown): string {
 }
 
 const sourceName = (path: string) => path.split('/').at(-1)?.replace(/\.md$/iu, '') || path;
+const words = (text: string) => text.replace(/\s+/gu, ' ').trim();
+
+/** A repeating task's next occurrence takes its line; that task and every later one in the note move down one. */
+function withNextOccurrence(items: VaultTask[], completed: VaultTask, write: VaultTaskWrite, next: VaultTask): VaultTask[] {
+  return items.flatMap((item) => {
+    if (item.path !== completed.path || item.line < completed.line) return [item];
+    if (item.id !== completed.id) return [{ ...item, line: item.line + 1 }];
+    // The successor's server id is the completed row's old one, so it gets its own key while both are listed.
+    return [{ ...next, id: `next:${next.id}:${next.version}` }, { ...item, line: write.line, version: write.version }];
+  });
+}
+
+/** A create whose outcome is unknown, checked against the vault before another create is suggested. */
+interface UnconfirmedTask {
+  attempt: number;
+  text: string;
+  scope: 'personal' | 'work';
+  due: string;
+  time: string;
+  check: 'checking' | 'found' | 'missing' | 'failed';
+}
+
+function unconfirmedMessage({ text, check }: UnconfirmedTask): string {
+  switch (check) {
+    case 'checking': return `Jarvis could not confirm that “${text}” was saved. Checking your vault…`;
+    case 'found': return `“${text}” is in your task list. Add it again only if you want a second copy.`;
+    case 'missing': return `“${text}” was not found in your vault. You can add it again.`;
+    case 'failed': return `Jarvis could not confirm that “${text}” was saved, or check your vault. Look for it before adding it again.`;
+  }
+}
 
 function sortByDue(left: VaultTask, right: VaultTask): number {
   return (left.dueDate ?? '').localeCompare(right.dueDate ?? '') ||
@@ -234,6 +264,10 @@ export function TasksPanel({ id, backendUrl, getAccessToken, initialQuery = '', 
   const [draftDate, setDraftDate] = useState('');
   const [draftTime, setDraftTime] = useState('');
   const [addError, setAddError] = useState('');
+  const [unconfirmed, setUnconfirmed] = useState<UnconfirmedTask | null>(null);
+  const attempts = useRef(0);
+  /** Changes whenever rows may have moved to other lines: a fresh read or a repeating completion. */
+  const layout = useRef(0);
   const [editId, setEditId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<EditDraft>({ text: '', date: '', time: '', priority: 'normal' });
   const [editSaving, setEditSaving] = useState(false);
@@ -299,6 +333,7 @@ export function TasksPanel({ id, backendUrl, getAccessToken, initialQuery = '', 
       void loadVaultTasks(backendUrl, getAccessToken, query, searching ? 'all' : 'open', controller.signal)
         .then((value) => {
           if (!controller.signal.aborted) {
+            layout.current += 1;
             setResult(value);
             versions.current.clear();
             setState('loaded');
@@ -363,21 +398,49 @@ export function TasksPanel({ id, backendUrl, getAccessToken, initialQuery = '', 
     const { signal } = writes.current;
     // After our own write the line changed, so the next change (Undo) must carry the version that write returned.
     const current = { ...task, version: versions.current.get(task.id) ?? task.version };
+    const sentLayout = layout.current;
+    const revert = () => {
+      setDoneOverride((value) => {
+        const next = new Map(value);
+        next.delete(task.id);
+        return next;
+      });
+      stopLinger(task.id);
+    };
+    const refresh = () => {
+      quietReload.current = true;
+      retry();
+    };
     void setVaultTaskDone(backendUrl, getAccessToken, current, done, signal)
-      .then((write) => { versions.current.set(task.id, write.version); })
+      .then((write) => {
+        if (signal.aborted) return;
+        if (write.line === current.line) {
+          versions.current.set(task.id, write.version);
+          return;
+        }
+        // A repeating completion moved lines: keep Undo on the completed occurrence and shift the rest.
+        const { nextTask } = write;
+        if (nextTask && layout.current === sentLayout) {
+          layout.current += 1;
+          versions.current.set(task.id, write.version);
+          setResult((value) => value && { ...value, items: withNextOccurrence(value.items, current, write, nextTask) });
+          const source = editSource.current;
+          if (source && source.path === current.path && source.line > current.line) editSource.current = { ...source, line: source.line + 1 };
+          return;
+        }
+        // The list changed while saving, so this id may now name another line.
+        revert();
+        refresh();
+      })
       .catch((cause: unknown) => {
         if (signal.aborted) return;
-        setDoneOverride((current) => {
-          const next = new Map(current);
-          next.delete(task.id);
-          return next;
-        });
-        stopLinger(task.id);
+        revert();
         if (cause instanceof VaultTaskConflict) {
           setNotice('That task changed in your vault, so the list was refreshed. Nothing was saved.');
           retry();
         } else {
           setNotice(failureMessage(cause));
+          if (cause instanceof VaultTaskUnconfirmed) refresh();
         }
       })
       .finally(() => { if (!signal.aborted) markPending(task.id, false); });
@@ -435,6 +498,10 @@ export function TasksPanel({ id, backendUrl, getAccessToken, initialQuery = '', 
           retry();
         } else {
           setEditError(failureMessage(cause));
+          if (cause instanceof VaultTaskUnconfirmed) {
+            quietReload.current = true;
+            retry();
+          }
         }
       })
       .finally(() => {
@@ -445,7 +512,8 @@ export function TasksPanel({ id, backendUrl, getAccessToken, initialQuery = '', 
   };
 
   const openAdd = () => {
-    setDraftScope(scope === 'work' ? 'work' : 'personal');
+    // A retained draft keeps its list; only a new one follows the list being shown.
+    if (!draft.trim() && !draftDate && !draftTime) setDraftScope(scope === 'work' ? 'work' : 'personal');
     setAddError('');
     setAdding(true);
   };
@@ -454,14 +522,35 @@ export function TasksPanel({ id, backendUrl, getAccessToken, initialQuery = '', 
     setAddError('');
     addButton.current?.focus();
   };
+  const sameAsUnconfirmed = unconfirmed !== null && words(draft) === unconfirmed.text && draftScope === unconfirmed.scope;
+  const checkingDraft = sameAsUnconfirmed && unconfirmed.check === 'checking';
+  /** Reads the vault before another create is suggested, since the first one may have been saved. */
+  const checkUnconfirmed = (attempt: Omit<UnconfirmedTask, 'check'>) => {
+    const { signal } = writes.current;
+    const settle = (check: UnconfirmedTask['check']) => setUnconfirmed((value) =>
+      value?.attempt === attempt.attempt ? { ...attempt, check } : value);
+    setUnconfirmed({ ...attempt, check: 'checking' });
+    void loadVaultTasks(backendUrl, getAccessToken, attempt.text, 'all', signal)
+      .then((read) => {
+        if (signal.aborted) return;
+        const match = read.items.find((item) => words(item.text) === attempt.text && isWork(item) === (attempt.scope === 'work') &&
+          (item.dueDate ?? '') === attempt.due && (item.dueTime ?? '') === attempt.time);
+        settle(match ? 'found' : read.truncated ? 'failed' : 'missing');
+        if (match) setFresh(match.id);
+        quietReload.current = true;
+        retry();
+      })
+      .catch(() => { if (!signal.aborted) settle('failed'); });
+  };
   const submitAdd = (event: FormEvent) => {
     event.preventDefault();
     const text = draft.trim();
-    if (text.length < 2 || saving) return;
+    if (text.length < 2 || saving || checkingDraft) return;
     const due = draftDate || (draftTime ? (result?.today ?? copenhagenDate()) : '');
     const { signal } = writes.current;
     setSaving(true);
     setAddError('');
+    setUnconfirmed(null);
     void addVaultTask(backendUrl, getAccessToken, {
       text, scope: draftScope, ...(due ? { due } : {}), ...(due && draftTime ? { time: draftTime } : {}),
     }, signal)
@@ -478,7 +567,12 @@ export function TasksPanel({ id, backendUrl, getAccessToken, initialQuery = '', 
         retry();
       })
       .catch((cause: unknown) => {
-        if (!signal.aborted) setAddError(failureMessage(cause));
+        if (signal.aborted) return;
+        if (cause instanceof VaultTaskUnconfirmed) {
+          checkUnconfirmed({ attempt: ++attempts.current, text: words(text), scope: draftScope, due, time: due ? draftTime : '' });
+        } else {
+          setAddError(failureMessage(cause));
+        }
       })
       .finally(() => { if (!signal.aborted) setSaving(false); });
   };
@@ -516,7 +610,9 @@ export function TasksPanel({ id, backendUrl, getAccessToken, initialQuery = '', 
             <input ref={draftInput} type="text" value={draft} maxLength={200} autoComplete="off" placeholder="New task" disabled={saving}
               onChange={(event) => setDraft(event.target.value)} />
           </label>
-          <button className="tasks-panel-save" type="submit" disabled={saving || draft.trim().length < 2}>{saving ? 'Adding' : 'Add'}</button>
+          <button className="tasks-panel-save" type="submit" disabled={saving || checkingDraft || draft.trim().length < 2}>
+            {saving ? 'Adding' : sameAsUnconfirmed && unconfirmed.check !== 'missing' ? 'Add again' : 'Add'}
+          </button>
         </div>
         <div className="tasks-panel-add-options">
           <div className="tasks-panel-choice" role="group" aria-label="Save to">
@@ -535,6 +631,10 @@ export function TasksPanel({ id, backendUrl, getAccessToken, initialQuery = '', 
           </div>
         </div>
         {addError && <p className="tasks-panel-notice" role="alert">{addError}</p>}
+        {unconfirmed && <div className="tasks-panel-error" role="alert">
+          <p>{unconfirmedMessage(unconfirmed)}</p>
+          {unconfirmed.check === 'failed' && <button className="tasks-panel-retry" type="button" onClick={() => checkUnconfirmed(unconfirmed)}>Check again</button>}
+        </div>}
       </form>}
       <div className="tasks-panel-scope" role="group" aria-label="Show tasks from">
         {scopes.map(({ id: key, label }) => <button key={key} className="tasks-panel-toggle" type="button" aria-pressed={scope === key}
