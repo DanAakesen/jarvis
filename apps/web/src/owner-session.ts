@@ -238,10 +238,6 @@ async function mintOwnerSessionLocked(
     storeMintWait(origin, { retryAt: now + 60 * 60_000, failures: 0 });
     return;
   }
-  if (response.status === 429 || response.status === 503 || !response.ok) {
-    recordMintFailure(origin);
-    return;
-  }
   if (response.status !== 201) {
     recordMintFailure(origin);
     return;

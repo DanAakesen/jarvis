@@ -14,7 +14,6 @@
 !agents/pi/skills/*/
 !agents/pi/skills/*/SKILL.md
 !agents/jarvis/
-!agents/jarvis/presence-instructions.json
 !agents/jarvis/identity-contract.json
 !apps/
 !apps/backend/

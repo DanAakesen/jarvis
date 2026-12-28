@@ -446,8 +446,6 @@ class LazyManagedRuntime:
                                 await sdk.conversations.delete(owned_id)
                         except Exception:
                             pass  # Best effort; never delete another or guessed conversation.
-        except asyncio.CancelledError:
-            raise
         except Exception as error:
             cause = (sanitize_provider_cause(getattr(error, "provider_cause", None))
                      or provider_cause(error))

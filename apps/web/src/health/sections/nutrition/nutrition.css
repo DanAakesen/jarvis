@@ -3,22 +3,6 @@
   gap: var(--space-4);
   font-variant-numeric: tabular-nums;
 }
-.health-nutrition > h2 { margin: 0; }
-.nutrition-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  gap: var(--space-2);
-}
-.nutrition-controls label {
-  display: grid;
-  gap: var(--space-1);
-  min-width: 0;
-}
-.nutrition-controls input {
-  min-width: 0;
-  width: 100%;
-}
 .health-nutrition > .health-section-tabs {
   width: 100%;
   max-width: 100%;
@@ -72,10 +56,6 @@
   gap: var(--space-1);
 }
 .nutrition-meal-macros {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-1) var(--space-2);
-  margin-inline-start: calc(var(--space-2) * -1);
   color: var(--text-muted);
   font-size: var(--type-small);
 }
@@ -110,54 +90,6 @@
 .nutrition-record > p {
   margin: var(--space-2) 0 0;
   font-size: var(--type-small);
-}
-.nutrition-group-heading {
-  display: grid;
-  gap: var(--space-2);
-}
-.nutrition-group-heading h3, .nutrition-group-subtotal {
-  margin: 0;
-}
-.nutrition-group-subtotal {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-1) var(--space-3);
-  max-width: none;
-  color: var(--text-muted);
-  font-size: var(--type-small);
-}
-.nutrition-weekly-list {
-  display: grid;
-  gap: var(--space-3);
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.nutrition-weekly-list > li {
-  display: grid;
-  gap: var(--space-2);
-  padding-block: var(--space-3);
-  border-bottom: 1px solid var(--rule);
-}
-.nutrition-weekly-list > li > div {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2) var(--space-3);
-}
-.nutrition-weekly-list dl {
-  display: grid;
-  gap: var(--space-2);
-  margin: 0;
-  font-size: var(--type-small);
-}
-.nutrition-weekly-list dl > div {
-  display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  gap: var(--space-2);
-}
-.nutrition-weekly-list dd {
-  margin: 0;
-  overflow-wrap: anywhere;
 }
 .nutrition-filter {
   display: grid;
@@ -270,11 +202,7 @@
 .nutrition-meal-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .nutrition-meal-fields ul { display: grid; gap: var(--space-1); margin: 0; padding-inline-start: var(--space-4); }
 .nutrition-meal-fields li { overflow-wrap: anywhere; }
-@media (pointer: fine) {
-  .nutrition-controls .secondary-button { min-height: 38px; }
-}
 @media (max-width: 480px) {
-  .nutrition-controls { display: grid; grid-template-columns: max-content minmax(0, 1fr); }
   .nutrition-today-card { --tile-body-min: 20rem; }
   .nutrition-today-values { grid-template-columns: minmax(0, 1fr); text-align: start; }
   .nutrition-period-averages, .nutrition-meal-fields { grid-template-columns: minmax(0, 1fr); }

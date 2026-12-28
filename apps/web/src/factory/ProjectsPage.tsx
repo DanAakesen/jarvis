@@ -540,7 +540,6 @@ export function ProjectsPage({ backendUrl, getAccessToken, projectDefaults }: Pr
             {repositoryFetchedAt && (
               <p className="repository-freshness">Repository list refreshed {repositoryDate(repositoryFetchedAt)}.</p>
             )}
-            {repositoryState === 'loading' && <StateMessage variant="loading" loaderVariant="rows" message="Loading existing repositories" />}
             {repositoryState === 'error' && (
               <StateMessage variant="error" className="projects-feedback" message={repositoryError}
                 actionLabel="Retry repository list" onAction={retry} />
