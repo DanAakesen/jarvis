@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createBrowserAgent, createBrowserAgentModule, createFoundryBrowserTextModel, createJevBrowserPlanner,
   detectBrowserInterstitial, isNavigationOnlyGoal, navigationMatchesSnapshot,
@@ -9,7 +9,7 @@ import {
 import { isWakeTool, ToolFailure, ToolRefusal } from './tool-registry.js';
 import { windowsTurn } from './windows-origin.js';
 import { createPcModule, createdChromeTab, pcTurn, type PcTurn } from '../pc/pc-tools.js';
-import { DesktopPcChannel } from './desktop-pc.js';
+import { DesktopPcChannel, pcNotOpen } from './desktop-pc.js';
 import { confirmToolCall } from './tool-calls.js';
 import { withConfirmationTurn } from './owner-interactions.js';
 import { WorkspaceCommandBroker } from './workspace-commands.js';
@@ -42,14 +42,35 @@ describe('the browser planner refuses a goal that mentions a password or a card,
 describe('a browser task whose progress window cannot be shown', () => {
   const ownerId = 'owner-1';
 
-  async function setup(connect: (broker: WorkspaceCommandBroker, commands: string[]) => void, signal: AbortSignal = live()) {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  /** `answers` gives how long the screen takes to acknowledge each window in turn; past its end it never answers. */
+  function setup(answers: readonly number[] | 'no screen', options: { signal?: AbortSignal; pcClosed?: true; maxRunMs?: number } = {}) {
     const broker = new WorkspaceCommandBroker();
-    const commands: string[] = [];
-    connect(broker, commands);
+    const sent: string[] = [];
+    const acks: string[] = [];
+    if (answers !== 'no screen') {
+      let windows = 0;
+      const screen = broker.connect(ownerId, (event, data) => {
+        if (event === 'workspace-cancel') sent.push('cancel');
+        if (event !== 'workspace-command') return true;
+        const { command } = data as { command: { commandId: string; operation: string } };
+        sent.push(command.operation);
+        const delay = answers[windows++];
+        if (delay !== undefined) {
+          setTimeout(() => acks.push(broker.acknowledge(ownerId, screen.sessionId, command.commandId, true).status), delay);
+        }
+        return true;
+      });
+    }
     const act = vi.fn(async () => ({ acted: true, action: 'click' }));
     let reads = 0;
     const tools: Record<string, (input: unknown) => Promise<unknown>> = {
-      pc_browser_tabs: async () => ({ tabs: [{ id: 'tab_1', title: 'Example', url: 'https://example.com/', focused: true }], nextOffset: null }),
+      pc_browser_tabs: async () => {
+        if (options.pcClosed) throw new ToolRefusal(pcNotOpen);
+        return { tabs: [{ id: 'tab_1', title: 'Example', url: 'https://example.com/', focused: true }], nextOffset: null };
+      },
       pc_browser_snapshot: async () => ({
         ...snapshot, snapshotId: `snapshot-${reads += 1}`, url: 'https://example.com/',
         elements: [{ index: 0, role: 'button', name: act.mock.calls.length ? 'Done' : 'Search', value: '' }],
@@ -63,47 +84,90 @@ describe('a browser task whose progress window cannot be shown', () => {
     const agent = createBrowserAgent(
       { decide: async () => ({ operation: 'click', confidence: 1, targetIndex: 0, completesGoal: true }) },
       { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+      options.maxRunMs ? { maxRunMs: options.maxRunMs } : {},
     );
-    return { act, commands, run: () => agent.runTask({ goal: 'Click Search' }, request, signal) };
+    return { act, sent, acks, run: () => agent.runTask({ goal: 'Click Search' }, request, options.signal ?? live()) };
   }
 
-  const silentScreen = (broker: WorkspaceCommandBroker, commands: string[]) => {
-    broker.connect(ownerId, (event, data) => {
-      if (event === 'workspace-command') commands.push((data as { command: { operation: string } }).command.operation);
-      return true;
-    });
-  };
+  async function expectSettledAt(result: Promise<unknown>, ms: number): Promise<void> {
+    let settled = false;
+    void result.then(() => { settled = true; }, () => { settled = true; });
+    await vi.advanceTimersByTimeAsync(ms - 1);
+    expect(settled, `before ${ms} ms`).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled, `at ${ms} ms`).toBe(true);
+  }
 
-  it('does the work once and stops sending the window after a screen never acknowledges it', async () => {
-    vi.useFakeTimers();
-    try {
-      const task = await setup(silentScreen);
-      const result = task.run();
-      await vi.advanceTimersByTimeAsync(10_000);
-      await expect(result).resolves.toMatchObject({ status: 'completed', tabId: 'tab_1', actionOutcome: 'clicked' });
-      expect(task.act).toHaveBeenCalledOnce();
-      expect(task.commands).toEqual(['create']);
-    } finally {
-      vi.useRealTimers();
-    }
+  it.each([
+    ['uses a screen that answers for every window', [200, 200], 400, ['create', 'update']],
+    ['waits one second for a silent screen, then sends it nothing more', [], 1_000, ['create', 'cancel']],
+    ['waits one second when a screen stops answering', [100], 1_100, ['create', 'update', 'cancel']],
+  ])('%s', async (_name, answers, ms, sent) => {
+    const task = setup(answers);
+    const result = task.run();
+    await expectSettledAt(result, ms);
+    await expect(result).resolves.toMatchObject({ status: 'completed', tabId: 'tab_1', actionOutcome: 'clicked' });
+    expect(task.act).toHaveBeenCalledOnce();
+    expect(task.sent).toEqual(sent);
+    expect(vi.getTimerCount(), 'no wait left behind').toBe(0);
   });
 
-  it('still stops on Stop while it waits for the screen, without acting', async () => {
-    const stop = new AbortController();
-    const task = await setup(silentScreen, stop.signal);
+  it('does not wait at all without a screen', async () => {
+    const task = setup('no screen');
+    await expect(task.run()).resolves.toMatchObject({ status: 'completed' });
+    expect(task.act).toHaveBeenCalledOnce();
+  });
+
+  it('accepts an answer that comes after the wait without sending or clicking again', async () => {
+    const task = setup([3_000]);
     const result = task.run();
-    await vi.waitFor(() => expect(task.commands).toEqual(['create']));
+    await expectSettledAt(result, 1_000);
+    await expect(result).resolves.toMatchObject({ status: 'completed' });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(task.acks).toEqual(['accepted']);
+    expect(task.sent).toEqual(['create', 'cancel']);
+    expect(task.act).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    ['before the click', [], 500, 0, 'Browser task stopped before completion.'],
+    ['after the click', [100], 600, 1, 'then stopped by Dan before later steps finished'],
+  ])('lets Stop end the wait %s', async (_name, answers, stopAt, clicks, message) => {
+    const stop = new AbortController();
+    const task = setup(answers, { signal: stop.signal });
+    const rejected = expect(task.run()).rejects.toThrow(message);
+    await vi.advanceTimersByTimeAsync(stopAt);
     stop.abort();
-    await expect(result).rejects.toThrow('Browser task stopped before completion.');
+    // After a click the stopped state is still offered to the screen, under the same one-second limit.
+    await vi.advanceTimersByTimeAsync(clicks ? 1_000 : 0);
+    await rejected;
+    expect(task.act).toHaveBeenCalledTimes(clicks);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps the task deadline while it waits for the screen', async () => {
+    // The deadline is a native timer that fake time does not move, so it is set short here.
+    const task = setup([], { maxRunMs: 50 });
+    await expect(task.run()).rejects.toThrow('reached its time limit');
     expect(task.act).not.toHaveBeenCalled();
+    expect(task.sent).toEqual(['create', 'cancel']);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not open a window or act when the PC cannot be reached', async () => {
+    const task = setup([], { pcClosed: true });
+    await expect(task.run()).rejects.toThrow('Jarvis is not open on the PC.');
+    expect(task.act).not.toHaveBeenCalled();
+    expect(task.sent).toEqual([]);
   });
 
   it('still refuses when Windows access for the request has ended', async () => {
-    const task = await setup(silentScreen);
+    const task = setup([]);
     const origin = { clientId: '11111111-1111-4111-8111-111111111111', ownerId, surface: 'desktop' as const, held: () => false };
     await expect(windowsTurn.run(origin, task.run)).rejects.toThrow('Windows access for this request ended');
     expect(task.act).not.toHaveBeenCalled();
-    expect(task.commands).toEqual([]);
+    expect(task.sent).toEqual([]);
   });
 });
 

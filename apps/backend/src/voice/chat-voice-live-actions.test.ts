@@ -866,7 +866,7 @@ const timedEvent = (start: string, end: string, extra: Record<string, unknown>) 
   ({ status: 'confirmed', start: { dateTime: start }, end: { dateTime: end }, ...extra });
 
 /** The iPhone as Jarvis sees it: it acknowledges each command and uploads a lookup's card before the tool reads it. */
-async function connectPhone(world: ParityWorld, commands: Result[], refusal?: string) {
+async function connectPhone(world: ParityWorld, commands: Result[], answer: 'applies' | 'refuses' | 'never' = 'applies') {
   const headers = { authorization: 'Bearer a.b.c' };
   const places = (command: Result) => {
     if (command.ordinal) return [{ name: 'Bike Shed South', address: 'Example Lane 2', travelSeconds: 600 }];
@@ -880,10 +880,11 @@ async function connectPhone(world: ParityWorld, commands: Result[], refusal?: st
     if (event !== 'workspace-command') return true;
     const { command } = data as unknown as { command: Result };
     commands.push(command);
+    if (answer === 'never') return true;
     const found = command.operation === 'apple-maps' ? places(command) : undefined;
     queueMicrotask(async () => {
-      if (refusal) {
-        world.app.workspaceCommands.acknowledge(parityOwner, phone.sessionId, command.commandId, false, refusal, 'refused');
+      if (answer === 'refuses') {
+        world.app.workspaceCommands.acknowledge(parityOwner, phone.sessionId, command.commandId, false, 'Plain text is not shown as a window.', 'refused');
         return;
       }
       world.app.workspaceCommands.acknowledge(parityOwner, phone.sessionId, command.commandId, true, undefined, undefined,
@@ -1897,7 +1898,7 @@ async function history(world: ParityWorld) {
 
 /** The progress window only reports the task: without a screen for it the PC still does the work once and says what it saw. */
 describe('browser_do asked from the iPhone, by the state of that phone\'s screen stream', () => {
-  const streams = ['connected', 'off', 'refusing the window', 'lost as the click runs', 'no screen at all',
+  const streams = ['connected', 'off', 'refusing the window', 'never answering', 'lost as the click runs', 'no screen at all',
     'off, and the PC is closed', 'lost as the click runs, and the PC drops'] as const;
   type Stream = typeof streams[number];
 
@@ -1935,7 +1936,7 @@ describe('browser_do asked from the iPhone, by the state of that phone\'s screen
             return true;
           });
           const phone = await connectPhone(world, onPhone,
-            stream === 'refusing the window' ? 'Plain text is not shown as a window.' : undefined);
+            stream === 'refusing the window' ? 'refuses' : stream === 'never answering' ? 'never' : 'applies');
           drop = () => phone.close();
         }
         const voice = await speaker(surface, world);
@@ -1979,6 +1980,7 @@ describe('browser_do asked from the iPhone, by the state of that phone\'s screen
         expect(progress(elsewhere).length > 0, 'window on another screen').toBe(onOtherScreen);
         if (stream === 'connected') expect(progress(onPhone).at(-1)?.view.data.content).toContain('Result: Goal independently verified');
         if (stream === 'refusing the window') expect(progress(onPhone), 'a refused window is not sent again').toHaveLength(1);
+        if (stream === 'never answering') expect(progress(onPhone), 'a stalled window is not sent again').toHaveLength(1);
         await voice.end();
       } finally {
         await world.close();

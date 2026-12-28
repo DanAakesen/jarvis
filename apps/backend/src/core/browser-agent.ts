@@ -53,6 +53,8 @@ declare module 'fastify' {
 }
 
 const jevTimeoutMs = 1_200;
+/** How long one progress window delivery may hold up the task. The window is optional, so this is far below the broker's wait. */
+const progressDeliveryMs = 1_000;
 const maxResponseBytes = 256 * 1024;
 const maxSteps = 20;
 const maxRunMs = 30_000;
@@ -2180,13 +2182,16 @@ async function publishProgress(
       ].join('\n'),
     },
   };
+  // Aborting makes the broker cancel the command on the screen and drop its own wait, so nothing is left pending.
+  const stalled = new AbortController();
+  const grace = setTimeout(() => stalled.abort(), progressDeliveryMs);
   try {
     await request.server.workspaceCommands.execute(request.server.ownerObjectId, {
       commandId: randomUUID(),
       operation: created.value ? 'update' : 'create',
       viewId,
       view,
-    }, signal, { archiveInVoiceHistory: false, holdingScreenOnly: true });
+    }, AbortSignal.any([signal, stalled.signal]), { archiveInVoiceHistory: false, holdingScreenOnly: true });
     created.value = true;
   } catch (error) {
     // The window's own delivery state says nothing about the browser work, so Stop and the time limit end it as themselves.
@@ -2199,6 +2204,8 @@ async function publishProgress(
     }
     if (error instanceof ToolRefusal || error instanceof ToolFailure) throw error;
     throw new ToolFailure('Browser progress could not be shown in the workspace.');
+  } finally {
+    clearTimeout(grace);
   }
 }
 
