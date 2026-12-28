@@ -622,19 +622,21 @@ describe('the message open on iPhone', () => {
 
   it('ends with a stop and is never carried into a steered follow-up',async () => {
     const h = await phone();
-    let followUp: {read: string; note: string | undefined} | undefined;
+    let original = '';
+    let followUp: {read: string; earlier: string; note: string | undefined} | undefined;
     h.onTurn(async input => {
       if (input.steering) {
-        followUp = {read:(await h.read(input.messageId)).outcome,note:input.mailNote};
+        followUp = {read:(await h.read(input.messageId)).outcome,earlier:(await h.read(original)).outcome,note:input.mailNote};
         return;
       }
+      original = input.messageId;
       const header = {'x-jarvis-turn-id':input.messageId};
       expect((await h.post('steer',{text:'Also the next one',mailSelection:h.selection,mailSurface:'iphone'},
         'phone-session','owner.token.fixture',header)).statusCode).toBe(400);
       expect((await h.post('steer',{text:'Also the next one'},'phone-session','owner.token.fixture',header)).statusCode).toBe(202);
     });
     expect((await h.ask()).statusCode).toBe(200);
-    expect(followUp).toEqual({read:'refused',note:undefined});
+    expect(followUp).toEqual({read:'refused',earlier:'refused',note:undefined});
     let stopped: string | undefined;
     let cancel: ReturnType<typeof h.post> | undefined;
     h.onTurn(async (input,turnSignal) => {

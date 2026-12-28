@@ -833,8 +833,8 @@ return {
           () => !origin || !!app.workspaceCommands.resolveWindowsContextUpdate(origin, request.body.windowsOrigin));
       }
       const selection = request.body.mailSelection;
-      // The iPhone names itself instead of a Windows origin. It signs in with its own owner session, and a session that a
-      // Windows app or browser is using never passes as the phone.
+      // The iPhone names itself instead of a Windows origin. It signs in with its own owner session; one whose connected
+      // stream or snapshot shows a Windows app, browser or other device is refused.
       const phoneMail = request.body.mailSurface === 'iphone';
       const onPhone = phoneMail && !request.body.windowsOrigin && !!request.ownerSession && !!owner &&
         !!app.workspaceCommands.phoneVoiceOrigin(owner, request.ownerSession.id, true)?.ownerSessionId;
@@ -1499,6 +1499,8 @@ return {
                 });
               }
               activeTurn.consumedThrough = nextFollowUp.message.id;
+              // A follow-up is its own request: the iPhone selection ends with the message that carried it.
+              releaseSelectedMail(turnMessageId);
               turnMessageId = nextFollowUp.message.id;
               turnMotion = nextFollowUp.expectedMotion;
               turnText = nextFollowUp.message.text;
