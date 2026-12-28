@@ -28,6 +28,7 @@ import {
   type LiveStopLinkFactory,
 } from './live-device-stop.js';
 import { closeLiveSession, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
+import { tellInterrupted, type LiveSpokenRequest } from './live-interrupted.js';
 import type { LiveTypedSend } from './live-spoken-words.js';
 import type { VoiceFrameCaptioner } from './iphone-vision.js';
 import {
@@ -54,6 +55,7 @@ import {
   type LiveConnectResult,
   type LiveControlResult,
   type LiveGrantedToolCall,
+  type LiveLedgerEntry,
   type LiveLifecycleEvent,
   type LiveOrphanOutcome,
   type LiveSidebandPort,
@@ -172,6 +174,7 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * sent to a model or tool again. The same press sent again on the same conversation is `saved` and never runs twice. The host keeps at
  * most one retained conversation, in memory, with no time bound: it ends when a new call starts, when a return takes it, or when the
  * service stops. A restart or another replica loses it, and logout leaves it unreachable until the next new call.
+ * A request the loss cut off, with no saved answer, is told once in History under Dan's words (`live-interrupted.ts`).
  *
  * The stop of one typed lookup. The broker lists the Jarvis turn Dan typed as a host lookup under `typed_<messageId>` (no provider `delegationId`,
  * no `responseId`) and Dan stops just that one from either device with `jarvis.live.stop {target: {kind: 'retained_work', epoch, callId}}`,
@@ -314,6 +317,8 @@ LiveTransportOptions,
   readonly typedMessageSent?: (epoch: number) => LiveTypedSend | undefined;
   /** Called once a typed answer is written, or queued, to that epoch's model as append `eventId`, before any later provider event. */
   readonly typedAnswerHandedOff?: (epoch: number, eventId: string, itemizedBooking?: true) => void;
+  /** Dan's stored words for a delegated request, so a lost connection can be told under them; nothing when none were stored. */
+  readonly spokenRequest?: (epoch: number, delegationId: string) => Promise<LiveSpokenRequest | undefined> | undefined;
 };
 
 export interface LiveEntryBindContext {
@@ -635,10 +640,14 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
   const slot: { active: ActiveCall | undefined; retained: RetainedConversation | undefined } = { active: undefined, retained: undefined };
   const settling = new Set<Promise<void>>();
 
+  // Notices of work a lost connection cut off still being written; a conversation is not ended under one.
+  const notices = new Set<Promise<void>>();
+
   const endRetained = async (): Promise<void> => {
     const retained = slot.retained;
     slot.retained = undefined;
     if (!retained) return;
+    await Promise.allSettled([...notices]);
     try {
       await retained.store.endSession(retained.id, { allowWallClockFallback: false });
     } catch (error) {
@@ -720,6 +729,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     let stops: LiveGrantStops | undefined;
     // Cancels the typed turns still unfinished when Dan's Live Stop applies (`createLiveTypedWorkspace`).
     let stopTyped: ReturnType<typeof createLiveTypedWorkspace>['stop'] | undefined;
+    // Set with the transport: tell what a lost connection cut off (`live-interrupted.ts`).
+    let tellCutOff: ((calls: (entry: LiveLedgerEntry) => boolean, typed: boolean) => Promise<void>) | undefined;
     // The Windows origin this call's first offer named and the host verified, with the offer's own words for it (`key`), so a reconnect
     // offer can only repeat them. Set once, when the grant is minted; no later offer rebinds it, and the client's words are never a stamp.
     let windowsContext: VerifiedOfferContext | undefined;
@@ -977,7 +988,11 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       // Register the drain before abort or close can synchronously re-enter socketClosed and drop revocation.
       // Only a lost connection or an unreachable provider can leave this conversation open for the owner's return.
       const retain = RETAINABLE.has(reason) && !hungUp && own !== undefined && (readySent || returned);
-      teardown = retain || handedOver ? Promise.resolve() : endConversation(reason);
+      // A lost connection cuts work off, also when a return replaces a half-open call; Dan ending the call does not. Read before
+      // anything is aborted or closed, which would end it like any other work of the session.
+      const lost = !hungUp && (RETAINABLE.has(reason) || (reason === 'replaced' && handedOver));
+      const cutOff = lost ? tellCutOff?.(entry => entry.outcome === 'running' || entry.outcome === 'detached' || entry.outcome === 'answered', true) : undefined;
+      teardown = retain ? Promise.resolve() : handedOver ? cutOff ?? Promise.resolve() : endConversation(reason);
       // The grant's stop binding ends first, once and whatever ended the grant (replaced, revoked, End, failure, lost socket): nothing the
       // transport does while it closes can then be joined to a device receipt, a receipt after this is `not_stopped`, and Dan's stop of
       // its motion refuses. A reconnect of the same grant never reaches here, and the Windows app's own Stop is not this link's to end.
@@ -1102,6 +1117,12 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       }
       hold(() => typed?.lifecycle(event));
       if (event.kind === 'ended' && event.reconnectable) awaitReoffer();
+      // Calls a lost session ended before they were kept; the next session never knows of them.
+      if (event.kind === 'ended' && !hungUp && event.reason !== 'hangup' && event.reason !== 'content' && event.reason !== 'revoked' &&
+          event.unfinishedCallIds.length) {
+        const ended = new Set(event.unfinishedCallIds);
+        void tellCutOff?.(entry => entry.epoch === event.epoch && ended.has(entry.callId) && entry.outcome === 'session_ended', false);
+      }
     };
 
     const connect = async (sdp: string, video: OfferVideo): Promise<void> => {
@@ -1341,7 +1362,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             cancel(identity, tool, epoch);
           };
         }
-        const { observeProvider, onLifecycle: observeLifecycle, pendingAnswers: pendingSpoken, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, typedMessageSent, typedAnswerHandedOff, ...transportBindings } = bindings;
+        const { observeProvider, onLifecycle: observeLifecycle, pendingAnswers: pendingSpoken, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, typedMessageSent, typedAnswerHandedOff, spokenRequest, ...transportBindings } = bindings;
         pendingAnswers = pendingSpoken;
         captureBookingAnswers = bindings.captureBookingAnswers;
         beforeTypedSave = saidFirst;
@@ -1412,6 +1433,11 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           bounds,
           sessionConfig: callGrant => callSession ??= options.sessionConfig(callGrant, { windows: windowsContext !== undefined, ...(windowsContext ? { origin: windowsContext.origin } : {}) }),
           client: frame => { hold(() => { send(frame); }); },
+          // Work kept past a lost session answers nobody there, so what Dan asked gets one line unless its answer was saved.
+          onRetained: result => {
+            transportBindings.onRetained?.(result);
+            void tellCutOff?.(entry => entry.epoch === result.epoch && entry.callId === result.callId, false);
+          },
           // The usage hook sees every event first: Foundry's `session.closed` often arrives after the call ended, and `lifecycle` drops it then.
           onLifecycle: event => {
             recorder.lifecycle(event);
@@ -1438,6 +1464,26 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           onError: (error, where) => { log.warn({ where, failure: safeFailure(error) }, 'voice.live_entry.error'); },
         });
         transport = created;
+        tellCutOff = (wanted, withTyped) => {
+          const view = created.snapshot();
+          const calls = view.ledger.filter(wanted);
+          // A typed turn still listed here has not finished, whatever its lookup already says: its answer may still be saving.
+          const cutTyped = withTyped ? [...typedTurns].flatMap(([callId, turn]) => {
+            const outcome = view.lookups.find(item => item.callId === callId)?.outcome;
+            return turn.dispatched && !turn.cancelled && outcome !== 'stopped' && outcome !== 'session_ended'
+              ? [callId.slice(TYPED_CALL_PREFIX.length)] : [];
+          }) : [];
+          if (!calls.length && !cutTyped.length) return Promise.resolve();
+          const notice = tellInterrupted({
+            store, owner: ownerKey, sessionId: jarvisSessionId, calls, spokenRequest, typed: cutTyped,
+            writes: [...typedWrites, ...(pendingAnswers?.() ?? [])],
+            written: () => options.messagesChanged?.(),
+            onError: error => { log.warn({ where: 'interrupted_notice', failure: safeFailure(error) }, 'voice.live_entry.error'); },
+          });
+          notices.add(notice);
+          void notice.finally(() => notices.delete(notice));
+          return notice;
+        };
         if (options.vision?.openShare && typedMode === 'answered') {
           visuals = createLiveTypedVisuals({
             captioner: options.vision,

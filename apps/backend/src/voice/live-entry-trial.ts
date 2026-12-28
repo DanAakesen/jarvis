@@ -248,6 +248,8 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     },
   });
   const answerTo = (turnId: string) => `jarvis:${turnId}`;
+  // The one reply a spoken request is saved under, its answer or the line that says a lost connection cut it off.
+  const answerKey = (turnId: string) => `live-answer:${createHash('sha256').update(`${context.grant.grantId}:${turnId}`).digest('hex')}`;
   // Dan's verified words (spoken or typed) enter the history as his turn starts, and PI's own successful answer as the reply to it.
   // Whether Dan HEARD that answer is not known on Live, so a Jarvis line is what Jarvis answered.
   // A SPOKEN answer is also stored once in the conversation, below, as PI's own result.
@@ -370,7 +372,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
         text,
         model: LIVE_ANSWER_MODEL,
         replyToTurnId: asked.messageId,
-        sourceItemId: `live-answer:${createHash('sha256').update(`${context.grant.grantId}:${asked.turnId}`).digest('hex')}`,
+        sourceItemId: answerKey(asked.turnId),
       };
       try {
         const message = await context.store.addMessage(input).catch(error => {
@@ -533,6 +535,12 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       }
     },
     pendingAnswers: () => [...answered.values()],
+    spokenRequest: (epoch, delegationId) => {
+      const turnId = liveTurnId(epoch, delegationId);
+      return spoken.get(turnId)?.then(
+        words => ({ messageId: words.messageId, answerKey: answerKey(turnId), answered: answered.get(turnId) }),
+        () => undefined);
+    },
     // A typed message follows what was said before it.
     beforeTypedSave: () => { replies.flush(); return writes; },
     typedAnswerStored: (turnId, messageId) => { history.stored('jarvis', answerTo(turnId), messageId); },

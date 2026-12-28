@@ -8,6 +8,10 @@ import { manualClock } from './live-foundry-fake.testkit.js';
 import { createMemoryConversationStore } from './parity-memory-store.testkit.js';
 import { PROPOSED_LIVE_BOUNDS } from './live-webrtc.js';
 import { liveTurn, voiceTurn } from './parity-turns.testkit.js';
+import { LIVE_INTERRUPTED_STARTED } from './live-interrupted.js';
+
+const interruptedLines = (world: Awaited<ReturnType<typeof createParityWorld>>) =>
+  world.store.messages.filter(message => message.text === LIVE_INTERRUPTED_STARTED).length;
 
 afterEach(closeParityWorlds);
 
@@ -63,7 +67,7 @@ async function readBookingAnswers(world: Awaited<ReturnType<typeof createParityW
   const { messages } = response.json<Awaited<ReturnType<typeof world.store.getHistory>>>();
   const cards = messages.filter(message => message.blocks?.some(block => block.type === 'voice-window'));
   expect(cards).toMatchObject([{ replyToTurnId: messages[0]!.id, nativeResults: [{ kind: 'calendar', events: [{ eventId: 'booked' }] }] }]);
-  const answers = messages.filter(message => message.role === 'jarvis' && !cards.includes(message));
+  const answers = messages.filter(message => message.role === 'jarvis' && !cards.includes(message) && message.text !== LIVE_INTERRUPTED_STARTED);
   expect(search.json().results.filter((hit: { role: string }) => hit.role === 'jarvis')
     .map((hit: { messageId: string }) => hit.messageId)).toEqual(answers.map(answer => answer.id));
   for (const answer of answers) {
@@ -1075,7 +1079,7 @@ it.each(['end', 'hangup', 'lost ack', 'deadline', 'revoke after End', 'stop', 's
         blocked = true;
         await gate.promise;
       }
-      if (input.sourceItemId?.startsWith('live-answer:')) {
+      if (input.sourceItemId?.startsWith('live-answer:') && input.text !== LIVE_INTERRUPTED_STARTED) {
         attempts.push(input.sourceItemId);
         if (reason === 'lost ack' && attempts.length === 1) {
           await add(input);
@@ -1118,6 +1122,8 @@ it.each(['end', 'hangup', 'lost ack', 'deadline', 'revoke after End', 'stop', 's
     const answers = messages.filter(message => message.role === 'jarvis' && message.text.includes('(Middag)'));
     expect(answers).toHaveLength(allowed ? 1 : 0);
     if (allowed) expect(answers[0]).toMatchObject({ model: 'pi', replyToTurnId: messages[0]!.id });
+    if (reason === 'socket') await until(() => interruptedLines(world) === 1, 'interrupted line');
+    expect(interruptedLines(world)).toBe(reason === 'socket' ? 1 : 0);
     expect(posts()).toBe(2);
     expect(world.foundry.requests.filter(request => request.kind !== 'warmup')).toHaveLength(1);
   }, 30_000,
@@ -1137,9 +1143,10 @@ for (const mode of ['spoken', 'typed'] as const) it.each(['end', 'hangup', 'revo
       throw Object.assign(new Error('insert rejected'), { number: 547 });
     };
     const save = world.store.addTypedAnswer!;
-    world.store.addTypedAnswer = input => intercept(() => save(input));
+    world.store.addTypedAnswer = input => input.text === LIVE_INTERRUPTED_STARTED ? save(input) : intercept(() => save(input));
     const add = world.store.addMessage.bind(world.store);
-    world.store.addMessage = input => input.sourceItemId?.startsWith('live-answer:') ? intercept(() => add(input)) : add(input);
+    world.store.addMessage = input => input.sourceItemId?.startsWith('live-answer:') && input.text !== LIVE_INTERRUPTED_STARTED
+      ? intercept(() => add(input)) : add(input);
     const live = await world.openLive('iphone');
     const { device } = live;
     world.foundry.enqueue({ steps: [...batch, { hold: 'before-final' }] });
@@ -1172,6 +1179,8 @@ for (const mode of ['spoken', 'typed'] as const) it.each(['end', 'hangup', 'revo
     if (deliberate) await until(() => !!world.store.sessions[0]?.endedAt, 'answer drain ended');
     const retry = reason === 'end' || reason === 'hangup';
     expect(await readBookingAnswers(world)).toHaveLength(retry ? 1 : 0);
+    if (reason === 'socket') await until(() => interruptedLines(world) === 1, 'interrupted line');
+    expect(interruptedLines(world)).toBe(reason === 'socket' ? 1 : 0);
     expect(attempts).toBe(retry ? 2 : deliberate ? 1 : 0);
     expect(posts()).toBe(2);
   }, 90_000,
@@ -1188,9 +1197,12 @@ for (const mode of ['spoken', 'typed'] as const) it.each(['socket', 'replacement
       await gate.promise;
       throw new Error('insert rejected');
     };
-    world.store.addTypedAnswer = reject;
+    savePressReplies(world);
+    const save = world.store.addTypedAnswer!;
+    world.store.addTypedAnswer = input => input.text === LIVE_INTERRUPTED_STARTED ? save(input) : reject();
     const add = world.store.addMessage.bind(world.store);
-    world.store.addMessage = input => input.sourceItemId?.startsWith('live-answer:') ? reject() : add(input);
+    world.store.addMessage = input => input.sourceItemId?.startsWith('live-answer:') && input.text !== LIVE_INTERRUPTED_STARTED
+      ? reject() : add(input);
     const live = await world.openLive('iphone');
     const { device } = live;
     world.foundry.enqueue({ steps: [...batch, ...(reason === 'stop' ? [{ hold: 'before-answer' }] : [])], failWith: 'server_error' });
@@ -1227,7 +1239,9 @@ for (const mode of ['spoken', 'typed'] as const) it.each(['socket', 'replacement
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(attempts).toBe(reason === 'stop' ? 0 : 1);
     expect(posts()).toBe(2);
-    expect(world.store.messages.filter(m => m.role === 'jarvis')).toEqual([]);
+    if (reason === 'socket') await until(() => interruptedLines(world) === 1, 'interrupted line');
+    expect(world.store.messages.filter(m => m.role === 'jarvis').map(m => m.text))
+      .toEqual(reason === 'socket' ? [LIVE_INTERRUPTED_STARTED] : []);
     if (mode === 'typed') expect(live.outputs()).toEqual([]);
     else if (reason === 'stop') {
       expect(live.outputs()).toMatchObject([{ output: { ok: false, status: 'interrupted_after_dispatch', uncertainEffect: true } }]);
