@@ -30,6 +30,11 @@
 
 The [earlier Chat test](https://github.com/DanAakesen/jarvis/issues/2800) used the development client and revision `0001118`. Notepad showed one insertion within 11 seconds and Jarvis confirmed it once, with two opens recorded. Jarvis reported failure despite a matching Chrome search title. Calculator stayed at 0. [Repeated presses](https://github.com/DanAakesen/jarvis/issues/2900) and [background tabs](https://github.com/DanAakesen/jarvis/issues/2901) remain open.
 
+**Windows latency remains open.** [Trace the two waits separately](docs/reference/logs.md#timing-a-windows-action).
+
+- **Chat, 28 December.** The first Calculator request spent 22.01 s in the managed agent. Resuming took 11.22 s, including 7.83 s waiting for the container. The agent returned text without calling a PC tool. The same session started warm in 0.50 s on retry and reached Windows. The trace does not explain why the first turn skipped the action.
+- **Voice, 27 December.** The agent was warm. Of the 23.82 s between opening Notepad and dispatching input, 17.25 s elapsed between tool discovery and asking to open the app again. Verify that the [dictation change](https://github.com/DanAakesen/jarvis/pull/2890) avoids this round trip in a real Voice turn. Compare the next resumed and warm requests separately.
+
 - **Chat and Voice.** The installed [ARM64 preview](https://github.com/DanAakesen/jarvis/pull/2881) is `FE7042CB` from `42df879c3`. Its archive matches the package. Launch it from Start. Check that refreshing Home keeps the selected message, a dismissal on iPhone marks the selection as changed on the next Windows refresh and the orb leaves long answers readable. Reopen the first Synapse result after a follow-up and compare its item names with History. Switch emails and ask Voice about the selected subject.
 - **PC actions.** Repeat in Chat and Voice on the installed preview. Check for one Chrome search tab and an accurate report. Start Calculator at zero and check for one 7, both with a launch request and with the window already open. Dictate “hej dan” into a blank Notepad tab. Check launch reuse, one insertion and one final report. Measure time from speech to visible text. In a separate two-line note, start at the end and ask for Ctrl+Home then Shift+End. Only the first line should be selected. Check that manual input stops automation.
 
