@@ -102,7 +102,12 @@ const codexMoved = 'Codex is no longer in front, so Jarvis stopped. Check Codex 
 const codexAppName = /^(?:openai )?codex(?: \((?:beta|preview)\))?$/iu;
 const maxTurnTargets = 100;
 const pcRefused = 'The PC refused that action.';
-const chromeOpenUnconfirmed = 'Chrome may have opened the page, but the PC could not confirm it. Check Chrome before repeating.';
+/** The PC answered an `open_url` with its general failure, which can follow a tab that did open. Typed so no caller reads its text. */
+export class ChromeOpenUnconfirmed extends ToolFailure {
+  constructor() {
+    super('Chrome may have opened the page, but the PC could not confirm it. Check Chrome before repeating.', mayHaveHappened);
+  }
+}
 const olderDocumentNote = 'The Jarvis app on this PC cannot make a new document, so nothing was typed and nothing may be typed there. Reopen Jarvis on the PC to update it, then ask again.';
 const unprovenDocumentNote = 'No new empty document could be confirmed, so nothing was typed and nothing may be typed there.';
 const noNewDocument = 'No new empty document was made, so nothing was typed. Tell Dan, and do not type it into another window of that app.';
@@ -658,7 +663,7 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
     }
     // The Chrome extension makes the tab before it brings the window forward, so its general failure can follow a page
     // that did open. Retrying could open it twice, and "failed" would deny a tab Dan can see.
-    if (name === 'open_url') throw new ToolFailure(chromeOpenUnconfirmed, mayHaveHappened);
+    if (name === 'open_url') throw new ChromeOpenUnconfirmed();
     throw new ToolFailure(pcCommandFailed);
   }
   if (response.type !== 'result' || !validResult(name, response.result)) throw new ToolFailure(pcUnreadable, mayHaveHappened);

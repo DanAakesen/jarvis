@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { assertImplicitWindowsTargetAllowed, assertScrollStopStillMeant, scrollStopCue, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { pcActionScope, pcNotOpen } from './desktop-pc.js';
-import { pcTurn, startPcUse } from '../pc/pc-tools.js';
+import { ChromeOpenUnconfirmed, pcTurn, startPcUse } from '../pc/pc-tools.js';
 import { refuseGmailComputerAccess } from './gmail-access-policy.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
@@ -1832,6 +1832,47 @@ function authorizedDan(request: FastifyRequest): boolean {
     request.principal?.objectId === request.server.ownerObjectId;
 }
 
+/** One read of the tab list after an open the PC could not confirm; past this the outcome simply stays unknown. */
+const unconfirmedOpenReadMs = 4_000;
+
+/**
+ * After an external open the PC could not confirm, reads the tab list once and, only when Chrome's single focused tab shows
+ * exactly the requested address, says that it is visible. That is no proof this request made the tab or of what the page
+ * holds, so the outcome stays unknown and nothing is opened, clicked, typed or snapshotted. Any other result, refusal, stop
+ * or read failure returns the unknown outcome as it was; no other tab's address or title is ever reported.
+ */
+async function focusedTabShowsOpen(
+  executor: BrowserExecutor,
+  url: string,
+  signal: AbortSignal,
+  unknown: ChromeOpenUnconfirmed,
+): Promise<ToolFailure> {
+  const requested = safeUrl(url);
+  const overtaken = () => (pcTurn.getStore() as { overtaken?: () => boolean } | undefined)?.overtaken?.() === true;
+  if (!requested || signal.aborted || overtaken()) return unknown;
+  const reading = AbortSignal.any([signal, AbortSignal.timeout(unconfirmedOpenReadMs)]);
+  let tabs: readonly BrowserTab[];
+  try {
+    tabs = await executor.listTabs(reading);
+  } catch {
+    return unknown;
+  }
+  // A newer request can take the PC while the list is read, and the list can come back after the stop or the time limit.
+  if (reading.aborted || overtaken()) return unknown;
+  const focused = tabs.filter((tab) => tab.focused);
+  if (focused.length !== 1) return unknown;
+  try {
+    if (new URL(focused[0]!.url).href !== requested) return unknown;
+  } catch {
+    return unknown;
+  }
+  const address = cleanObservedText(redactObservedUrl(requested), 160);
+  return new ToolFailure(
+    `Chrome's focused tab shows ${address}, the requested address, but the open was not confirmed, so I do not know whether this request made that tab or what the page holds. Nothing was clicked, typed or read there. Do not open it again; say only that the address is visible.`,
+    { outcomeUnknown: true },
+  );
+}
+
 async function chooseTab(
   executor: BrowserExecutor,
   input: BrowserClauseInput,
@@ -1844,7 +1885,12 @@ async function chooseTab(
       progress.phase = 'opening';
       if (!signal.aborted) progress.inFlight = 'open';
     }
-    await executor.openUrl(input.url, signal);
+    try {
+      await executor.openUrl(input.url, signal);
+    } catch (error) {
+      if (error instanceof ChromeOpenUnconfirmed) throw await focusedTabShowsOpen(executor, input.url, signal, error);
+      throw error;
+    }
     if (progress) {
       progress.inFlight = undefined;
       progress.navigatedUrl = safeUrl(input.url) ?? input.url;
