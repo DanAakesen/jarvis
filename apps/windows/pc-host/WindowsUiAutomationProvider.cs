@@ -177,6 +177,7 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         var queue = new Queue<(AutomationElement Element, int Depth)>();
         queue.Enqueue((root, 0));
         var visited = 0;
+        var cut = false;
 
         while (queue.Count > 0 && visited < MaxVisitedElements && started.Elapsed < ObservationLimit)
         {
@@ -195,13 +196,14 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
                     queue.Enqueue((child, depth + 1));
                     child = Walker.GetNextSibling(child, ControlFacts);
                 }
+                cut |= child is not null;
             }
             catch (ElementNotAvailableException)
             {
             }
         }
 
-        return View(handle, application, controls, sameTabs);
+        return View(handle, application, controls, sameTabs) with { Complete = !cut && queue.Count == 0 };
     }
 
     public UiAutomationView? ObserveWindow(CancellationToken cancellationToken)
@@ -211,6 +213,40 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         return handle == IntPtr.Zero
             ? null
             : View(handle, ApplicationOf(AutomationElement.FromHandle(handle)), [], null);
+    }
+
+    public UiAutomationView? ObserveControl(UiAutomationControl control, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var handle = GetForegroundWindow();
+        return handle != IntPtr.Zero && control.NativeElement is AutomationElement element
+            ? Search(handle, element, cancellationToken)
+            : null;
+    }
+
+    // The app looks the element up itself, which costs far less than reading every control on the way to it. Every
+    // element answering to the id counts, hidden or disabled too; none or several are left to a whole reading.
+    internal UiAutomationView? Search(IntPtr handle, AutomationElement element, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var root = AutomationElement.FromHandle(handle);
+            var sameId = new PropertyCondition(AutomationElement.RuntimeIdProperty, element.GetRuntimeId());
+            // A search cannot be stopped once sent, so it is waited for no longer than a reading may take.
+            var search = Task.Run(() =>
+            {
+                using (ControlFacts.Activate()) return root.FindAll(TreeScope.Descendants, sameId);
+            }, cancellationToken);
+            if (!search.Wait((int)ObservationLimit.TotalMilliseconds, cancellationToken) || search.Result.Count != 1)
+                return null;
+            var controls = new List<UiAutomationControl>();
+            AddControl(search.Result[0], controls);
+            return View(handle, ApplicationOf(root), controls, null);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            return null;
+        }
     }
 
     private static UiAutomationView View(IntPtr handle, string application,

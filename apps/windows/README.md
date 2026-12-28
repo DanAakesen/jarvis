@@ -46,6 +46,10 @@ Save As, work as usual. A window that cannot be read to the end gets no press an
 button is opened as usual and gets no `windowId`. Only send the field to a helper that knows it; an older one refuses
 the command.
 
+Before input on a chosen control, the helper checks it again. When the snapshot read the whole window in time, the app
+is asked for that one control; when none or several answer, or the window reads too slowly, the whole window is read
+again. Either way the control must still be the same, enabled and visible in the same front window.
+
 To see where a slow launch spent its time, read `%LOCALAPPDATA%\Jarvis\PcHost\launch-timing.log`. Each confirmed
 launch adds one line with the UTC time the helper took it up and the milliseconds until the app was found
 (`foundMs`), its start was requested (`spawnedMs`) and the window wait ended (`doneMs`). No app name or title is
