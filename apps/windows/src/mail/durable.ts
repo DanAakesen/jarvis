@@ -429,11 +429,18 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
           since = box.mark(); epoch = box.meta.epoch;
           detail = await ask(a, () => rDetail(a, box, threadId));
         }
-        catch (error) { if (kept && soft(error)) { learn(a, kept.detail); return kept.detail; } throw error; }
+        catch (error) { if (kept && soft(error)) { learn(a, kept.detail); return { ...kept.detail, saved: true }; } throw error; }
         learn(a, detail);
         const copy = ready(box, detail);
         if (live(box, epoch) && isDetail(copy)) { await attempt(() => box.putDetail(copy, since, true)); if (live(box, epoch)) follow(box, threadId); }
         return detail;
+      },
+
+      async current(threadId) {
+        const box = await mine();
+        if (!box) return inner.detail(threadId);
+        await align(a, box);
+        return reread(a, box, threadId);
       },
 
       changes: async cursor => {
@@ -540,16 +547,25 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     return adapter;
   }
   const invalidateLabels = (box: Box) => { if (box.meta.labels) { box.meta.labels.at = 0; box.save(); } };
-  async function reread(a: Acct, box: Box, id: string) {
-    const since = box.mark(), epoch = box.meta.epoch;
-    let detail: Detail;
-    // A write used an exact Gmail revision, so the answer is read from Gmail's own side (the mirror may not have followed yet).
-    try { detail = prepared(await ask(a, () => a.inner.detail(id))); }
-    catch (error) { if (error instanceof MailError && error.code === "not-found" && live(box, epoch)) { box.remove(id); follow(box, id); } throw error; }
-    if (live(box, epoch) && isDetail(detail)) {
-      if (box.meta.source === "mirror") detail = await carry(box, detail);
-      learn(a, detail); await box.putDetail(detail, since, true); if (live(box, epoch)) follow(box, id);
-    }
+  // A read under way is shared while nothing here has changed since it began, so the read after a write and the next change's check ask Gmail once.
+  const rereading = new Map<string, { since: number; promise: Promise<Detail> }>();
+  function reread(a: Acct, box: Box, id: string): Promise<Detail> {
+    const key = a.id + "\n" + id, since = box.mark(), under = rereading.get(key);
+    if (under && under.since === since) return under.promise;
+    const promise = (async () => {
+      const epoch = box.meta.epoch;
+      let detail: Detail;
+      // A write used an exact Gmail revision, so the answer is read from Gmail's own side (the mirror may not have followed yet).
+      try { detail = prepared(await ask(a, () => a.inner.detail(id))); }
+      catch (error) { if (error instanceof MailError && error.code === "not-found" && live(box, epoch)) { box.remove(id); follow(box, id); } throw error; }
+      if (live(box, epoch) && isDetail(detail)) {
+        if (box.meta.source === "mirror") detail = await carry(box, detail);
+        learn(a, detail); await box.putDetail(detail, since, true); if (live(box, epoch)) follow(box, id);
+      }
+      return detail;
+    })().finally(() => { if (rereading.get(key)?.promise === promise) rereading.delete(key); });
+    rereading.set(key, { since, promise });
+    return promise;
   }
   /** A body the mirror stated (a damaged or unread one) is kept as stated: a later read never upgrades it to a complete one. */
   async function carry(box: Box, detail: Detail): Promise<Detail> {

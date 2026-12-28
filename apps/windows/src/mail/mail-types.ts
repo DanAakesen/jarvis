@@ -41,7 +41,8 @@ export type Message = {
   bodyState?: "ready" | "pending" | "unavailable";
 };
 export type ContentGap = { status: "alternative" | "partial" | "unavailable"; parts: { part: "text" | "html"; reason: "incomplete" | "invalid" | "unsupported_encoding" | "too_large" | "missing" }[] };
-export type Detail = { thread: Thread; messages: Message[] };
+/** `saved`: the service could not be asked, so this is the copy kept on this PC. It is shown, but it is not a load that may change anything. */
+export type Detail = { thread: Thread; messages: Message[]; saved?: true };
 
 export type Status = {
   accountId: string | null;
@@ -146,6 +147,8 @@ export interface MailAdapter {
   drafts(cursor?: string): Promise<Page>;
   home(filter: HomeFilter, limit: number): Promise<Page>;
   detail(threadId: string, messageId?: string): Promise<Detail>;
+  /** The conversation as Gmail holds it now, never a saved or mirrored copy, for the revision the next change names. Absent when `detail` is already that. */
+  current?(threadId: string): Promise<Detail>;
   changes(cursor: string): Promise<Changes>;
   /** Dan's explicit request to read a truncated message again: the service re-reads Gmail once for that conversation (bounded, rate limited) and the saved result is read back. Absent when there is no mirror. */
   recover?(threadId: string): Promise<Reread>;
