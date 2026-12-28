@@ -429,7 +429,7 @@ struct JarvisTaskEditorSheet: View {
 
     let client: JarvisNotesClient
     let copy: JarvisNotesCopy
-    let onSaved: () -> Void
+    let onSaved: (VaultTaskWrite) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @FocusState private var titleFocused: Bool
@@ -446,7 +446,7 @@ struct JarvisTaskEditorSheet: View {
     @State private var optionsOpen = false
     @State private var discardPresented = false
 
-    init(client: JarvisNotesClient, copy: JarvisNotesCopy, scope: VaultTaskScope, onSaved: @escaping () -> Void) {
+    init(client: JarvisNotesClient, copy: JarvisNotesCopy, scope: VaultTaskScope, onSaved: @escaping (VaultTaskWrite) -> Void) {
         self.client = client
         self.copy = copy
         self.onSaved = onSaved
@@ -587,9 +587,10 @@ struct JarvisTaskEditorSheet: View {
         titleFocused = false
         defer { saving = false }
         do {
-            _ = try await client.createTask(text: trimmed, scope: scope, due: editedDue, time: editedTime, priority: priority)
+            let added = try await client.createTask(
+                text: trimmed, scope: scope, due: editedDue, time: editedTime, priority: priority)
             await JarvisAppCache.invalidateAll(.tasks)
-            onSaved()
+            onSaved(added)
             dismiss()
         } catch {
             guard !Task.isCancelled else { return }

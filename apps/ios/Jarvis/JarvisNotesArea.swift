@@ -286,7 +286,7 @@ struct JarvisNotesArea: View {
                     }
                 )
             case .newTask:
-                JarvisTaskEditorSheet(client: client, copy: copy, scope: .work) {
+                JarvisTaskEditorSheet(client: client, copy: copy, scope: .work) { _ in
                     sheet = nil
                     successConfirmation = JarvisSuccessConfirmation(message: copy.saved)
                     refreshVersion += 1
@@ -465,7 +465,7 @@ struct JarvisNotesArea: View {
                 let repository: JarvisRepository<VaultTaskList> = await JarvisAppCache.repository(.tasks, scope: "open") {
                     try await client.fetchOpenTasks(validator: $0)
                 }
-                for await update in repository.updates(force: force, newerThan: newerThan) {
+                for await update in repository.updates(force: force, newerThan: preferences.taskRequirement(since: newerThan)) {
                     guard !Task.isCancelled, loadRequest == request, selectedTab == tab else { return }
                     switch update {
                     case .cached(let value, _), .fresh(let value): taskList = value

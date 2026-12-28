@@ -100,6 +100,11 @@
 "factory.focus.noDecisions" = "No decisions are open in this project.";
 "factory.focus.noTests" = "Nothing is waiting for your test in this project.";
 "factory.focus.showAll" = "Show all delivery";
+"factory.focus.unlisted" = "%ld not listed here.";
+"factory.focus.elsewhere" = "%ld more in other projects.";
+"factory.focus.projectUnavailable" = "Project unavailable";
+"factory.focus.projectUnavailableMessage" = "The Factory no longer lists the project this work is in.";
+"factory.focus.otherProjects" = "Show another project";
 "factory.agentLabel" = "Agent";
 "factory.model" = "Model";
 "factory.reasoning" = "Reasoning";

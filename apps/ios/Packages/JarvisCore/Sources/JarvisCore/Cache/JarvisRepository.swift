@@ -78,6 +78,7 @@ public actor JarvisCache {
     }
     private struct Pending {
         var task: Task<any Sendable, any Error>?
+        var startedAt = Date.distantPast
         var readers: Set<UUID> = []
     }
     private var pending: [RefreshID: Pending] = [:]
@@ -136,15 +137,24 @@ public actor JarvisCache {
         pending[id, default: Pending()].readers.insert(reader)
     }
 
+    /// Joins the running request for `id`, or starts one, and says when the answering request began. With `after`,
+    /// a request that began earlier is only waited for, and the next one is started or joined.
     fileprivate func sharedRefresh<Value: Sendable>(
-        _ id: RefreshID, operation: @escaping @Sendable () async throws -> Value
-    ) async throws -> Value {
+        _ id: RefreshID, after: Date?, operation: @escaping @Sendable (_ requestedAt: Date) async throws -> Value
+    ) async throws -> (Value, Date) {
+        if let after, let entry = pending[id], let earlier = entry.task, entry.startedAt < after {
+            _ = await earlier.result
+            if pending[id]?.task == earlier { pending[id]?.task = nil }
+        }
         guard var entry = pending[id], !Task.isCancelled else { throw CancellationError() }
-        let task = entry.task ?? Task<any Sendable, any Error> { try await operation() }
-        entry.task = task
-        pending[id] = entry
-        guard let result = try await task.value as? Value else { throw JarvisClientError.networkFailure }
-        return result
+        if entry.task == nil {
+            let requestedAt = now()
+            entry.startedAt = requestedAt
+            entry.task = Task<any Sendable, any Error> { try await operation(requestedAt) }
+            pending[id] = entry
+        }
+        guard let result = try await entry.task?.value as? Value else { throw JarvisClientError.networkFailure }
+        return (result, entry.startedAt)
     }
 
     fileprivate func leave(_ id: RefreshID, reader: UUID) {
@@ -219,14 +229,22 @@ public actor JarvisCache {
         return await storage.read(account: account, key: key)
     }
 
-    func write(data: Data, validator: String?, key: String, session: UUID, revision: UUID? = nil) async {
+    /// An entry is stamped with the moment its request began: it holds nothing changed after that for certain.
+    func write(
+        data: Data, validator: String?, key: String, session: UUID, revision: UUID? = nil, requestedAt: Date? = nil
+    ) async {
         guard isCurrent(session), revision == nil || revisions[key] == revision, let account else { return }
-        await persist(.write(account: account, key: key, entry: .init(data: data, fetchedAt: now(), validator: validator)))
+        let entry = JarvisCacheEntry(data: data, fetchedAt: requestedAt ?? now(), validator: validator)
+        await persist(.write(account: account, key: key, entry: entry))
     }
 
-    func touch(_ entry: JarvisCacheEntry, key: String, session: UUID, revision: UUID) async {
-        await write(data: entry.data, validator: entry.validator, key: key, session: session, revision: revision)
+    func touch(_ entry: JarvisCacheEntry, key: String, session: UUID, revision: UUID, requestedAt: Date) async {
+        await write(
+            data: entry.data, validator: entry.validator, key: key, session: session, revision: revision,
+            requestedAt: requestedAt)
     }
+
+    fileprivate func timestamp() -> Date { now() }
 
     /// Drops one entry after a write that changed it, so the next open fetches instead of showing the old list.
     public func invalidate(kind: JarvisRepositoryKind, scope: String = "") async {
@@ -257,6 +275,8 @@ public actor JarvisCache {
 /// Stale-while-revalidate access to one data type. Views read from here, never from the network client.
 public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Sendable {
     public typealias Fetch = @Sendable (_ validator: String?) async throws -> JarvisFetchResult<Value>
+    /// The moment a copy must have been asked for, judged from what it holds; nil when the copy will do.
+    public typealias Requirement = @Sendable (Value) -> Date?
 
     private let cache: JarvisCache
     private let key: String
@@ -284,14 +304,15 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
 
     /// Updates for one page open. Fresh cache: one `cached` update and no request. Stale cache: `cached`, then a quiet
     /// refresh. No cache: `refreshing`, then `fresh` or `failed`. `force` (pull to refresh) always refreshes.
-    /// `newerThan` wants a copy fetched at or after that moment: an older one is refreshed even while fresh, and unlike
-    /// `force` the refresh joins an identical one already running.
-    public func updates(force: Bool = false, newerThan: Date? = nil) -> AsyncStream<JarvisRepositoryUpdate<Value>> {
+    /// `newerThan` wants a copy asked for at or after a moment: an older one is refreshed even while fresh, and unlike
+    /// `force` the refresh joins an identical one already running. An answer that began too early is shown and then
+    /// asked for once more.
+    public func updates(force: Bool = false, newerThan: Requirement? = nil) -> AsyncStream<JarvisRepositoryUpdate<Value>> {
         updates(force: force, newerThan: newerThan, superseded: nil)
     }
 
     private func updates(
-        force: Bool, newerThan: Date? = nil, superseded: SupersededFlag?
+        force: Bool, newerThan: Requirement? = nil, superseded: SupersededFlag?
     ) -> AsyncStream<JarvisRepositoryUpdate<Value>> {
         AsyncStream { continuation in
             let task = Task {
@@ -347,7 +368,7 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
     }
 
     private func run(
-        force: Bool, newerThan: Date?, superseded: SupersededFlag?,
+        force: Bool, newerThan: Requirement?, superseded: SupersededFlag?,
         continuation: AsyncStream<JarvisRepositoryUpdate<Value>>.Continuation
     ) async {
         let signpost = JarvisSignpost.begin("open", key)
@@ -365,7 +386,7 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
     }
 
     private func readRevision(
-        _ session: UUID, force: Bool, newerThan: Date?, superseded: SupersededFlag?,
+        _ session: UUID, force: Bool, newerThan: Requirement?, superseded: SupersededFlag?,
         continuation: AsyncStream<JarvisRepositoryUpdate<Value>>.Continuation
     ) async {
         let revision = await cache.revision(for: key, replacingFor: sharesRefresh && force ? session : nil)
@@ -384,9 +405,10 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         await cache.leave(id, reader: reader)
     }
 
+    /// `after` marks the one follow-up of a read whose answer began before what `newerThan` asked for.
     private func read(
-        _ session: UUID, id: JarvisCache.RefreshID, force: Bool, newerThan: Date?, superseded: SupersededFlag?,
-        continuation: AsyncStream<JarvisRepositoryUpdate<Value>>.Continuation
+        _ session: UUID, id: JarvisCache.RefreshID, force: Bool, newerThan: Requirement?, after: Date? = nil,
+        superseded: SupersededFlag?, continuation: AsyncStream<JarvisRepositoryUpdate<Value>>.Continuation
     ) async {
         let revision = id.revision
         let cache = self.cache
@@ -401,8 +423,9 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         let entry = await cache.read(key, session: session)
         let value = entry.flatMap { try? JSONDecoder().decode(Value.self, from: $0.data) }
         var isFresh = false
-        if freshness > 0, let entry, value != nil {
-            isFresh = await cache.age(of: entry) < freshness && newerThan.map { entry.fetchedAt >= $0 } != false
+        if freshness > 0, let entry, let value {
+            let required = after ?? newerThan?(value)
+            isFresh = await cache.age(of: entry) < freshness && required.map { entry.fetchedAt >= $0 } != false
         }
         guard await stillCurrent() else { return }
         if let value {
@@ -415,29 +438,40 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         defer { JarvisSignpost.end("refresh", refresh) }
         do {
             let validator = value == nil ? nil : entry?.validator
-            let operation: @Sendable () async throws -> Value = { [fetch, refreshTimeout] in
+            let operation: @Sendable (Date) async throws -> Value = { [fetch, refreshTimeout] requestedAt in
                 let result = try await withDeadline(refreshTimeout) { try await fetch(validator) }
                 try Task.checkCancellation()
                 switch result {
                 case .modified(let fresh, let validator):
                     if let data = try? JSONEncoder().encode(fresh) {
-                        await cache.write(data: data, validator: validator, key: key, session: session, revision: revision)
+                        await cache.write(
+                            data: data, validator: validator, key: key, session: session, revision: revision,
+                            requestedAt: requestedAt)
                     }
                     return fresh
                 case .notModified:
                     guard let entry, let value else { throw JarvisClientError.networkFailure }
-                    await cache.touch(entry, key: key, session: session, revision: revision)
+                    await cache.touch(entry, key: key, session: session, revision: revision, requestedAt: requestedAt)
                     return value
                 }
             }
             let fresh: Value
+            let requestedAt: Date
             if sharesRefresh {
-                fresh = try await cache.sharedRefresh(id, operation: operation)
+                (fresh, requestedAt) = try await cache.sharedRefresh(id, after: after, operation: operation)
             } else {
-                fresh = try await operation()
+                requestedAt = await cache.timestamp()
+                fresh = try await operation(requestedAt)
             }
             guard await stillCurrent() else { return }
             continuation.yield(.fresh(fresh))
+            // Only a request begun after that moment can satisfy it, so there is nothing to ask before then.
+            if after == nil, let required = newerThan?(fresh), requestedAt < required,
+               await cache.timestamp() >= required {
+                await read(
+                    session, id: id, force: false, newerThan: newerThan, after: required, superseded: superseded,
+                    continuation: continuation)
+            }
         } catch {
             guard await stillCurrent() else { return }
             continuation.yield(.failed(error, cached: value))

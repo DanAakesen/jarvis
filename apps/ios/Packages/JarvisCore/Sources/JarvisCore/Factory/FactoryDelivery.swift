@@ -115,11 +115,26 @@ public struct FactoryWorkFocus: Equatable, Hashable, Sendable {
     public let projectID: String?
     public let tone: FactoryOverviewTone
     public let issue: Int?
+    /// How many of the same kind wait in other projects, so one project's list is not read as all of them.
+    public let elsewhere: Int
 
-    public init(projectID: String?, tone: FactoryOverviewTone, issue: Int? = nil) {
+    public init(projectID: String?, tone: FactoryOverviewTone, issue: Int? = nil, elsewhere: Int = 0) {
         self.projectID = projectID
         self.tone = tone
         self.issue = issue
+        self.elsewhere = elsewhere
+    }
+
+    /// Home named a project the loaded list does not have: it is reported, never swapped for another project.
+    public func isUnlisted(in projectIDs: [String]) -> Bool {
+        projectID.map { !projectIDs.contains($0) } ?? false
+    }
+
+    /// The project the Factory keeps selected once it has the list: the current one while it is listed or Home asked
+    /// for it, else the first.
+    public static func selection(_ current: String, listed: [String], focus: FactoryWorkFocus?) -> String {
+        if listed.contains(current) || (!current.isEmpty && focus?.projectID == current) { return current }
+        return listed.first ?? ""
     }
 }
 
@@ -130,20 +145,27 @@ public struct JarvisHomeDelivery: Equatable, Sendable {
     public let tests: Int
     /// The work to open first: a decision, else a test.
     public let next: JarvisDeliveryWidgetData.Item?
+    private let projects: [JarvisDeliveryWidgetData.ProjectCounts]
     private let testProjectID, decisionProjectID: String?
 
     public init(_ data: JarvisDeliveryWidgetData) {
         decisions = data.count(.needsDan)
         tests = data.count(.test)
         next = data.items.first { $0.tone == .needsDan || $0.tone == .test }
+        projects = data.projects ?? []
+        // A long list can leave out every test or decision a project holds; its counts still say which one to open.
         testProjectID = data.testIssues?.first.flatMap { $0.split(separator: "#").first.map(String.init) }
-            ?? data.items.first { $0.tone == .test }?.projectId
+            ?? projects.first { $0.tests > 0 }?.id
         decisionProjectID = data.items.first { $0.tone == .needsDan }?.projectId
+            ?? projects.first { $0.decisions > 0 }?.id
     }
 
-    /// Where a count leads: that kind of work in the first project that holds some.
-    public func focus(on tone: FactoryOverviewTone) -> FactoryWorkFocus {
-        FactoryWorkFocus(projectID: tone == .test ? testProjectID : decisionProjectID, tone: tone)
+    /// Where a count or the next item leads: that kind of work in the project it names, else the first that holds some.
+    public func focus(on tone: FactoryOverviewTone, projectID: String? = nil, issue: Int? = nil) -> FactoryWorkFocus {
+        let projectID = projectID ?? (tone == .test ? testProjectID : decisionProjectID)
+        let here = projects.first { $0.id == projectID }.map { tone == .test ? $0.tests : $0.decisions }
+        let elsewhere = here.map { max((tone == .test ? tests : decisions) - $0, 0) }
+        return FactoryWorkFocus(projectID: projectID, tone: tone, issue: issue, elsewhere: elsewhere ?? 0)
     }
 
     /// The issue's own title as a headline, without issue numbers.
@@ -161,6 +183,22 @@ public extension FactoryOverview {
     func items(focusedOn focus: FactoryWorkFocus) -> [FactoryOverviewItem] {
         let matching = items(in: focus.tone)
         return matching.filter { $0.issue.number == focus.issue } + matching.filter { $0.issue.number != focus.issue }
+    }
+
+    /// The count of one kind of work, which also covers items a long list left out.
+    func count(of tone: FactoryOverviewTone) -> Int {
+        switch tone {
+        case .needsDan: counts.needsDan
+        case .test: counts.tests ?? 0
+        case .working: counts.working
+        case .queued: counts.queued
+        case .done: counts.done
+        }
+    }
+
+    /// How much of one kind of work the list leaves out: none listed is not the same as none waiting.
+    func unlisted(of tone: FactoryOverviewTone) -> Int {
+        max(count(of: tone) - items(in: tone).count, 0)
     }
 }
 

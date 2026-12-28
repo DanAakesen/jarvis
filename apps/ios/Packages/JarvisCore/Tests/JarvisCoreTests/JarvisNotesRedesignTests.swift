@@ -349,27 +349,67 @@ final class JarvisNotesRedesignTests: XCTestCase {
 
         // Another device renames the task and gives it today's date: the pin gets a key this list does not hold.
         let edited = openTask("call", line: 2, due: "2026-12-28", version: "v2")
-        let before = preferences.pinnedTaskIds
+        var arrivals = JarvisTaskPinArrivals()
+        arrivals.pinsChanged(to: preferences.pinnedTaskIds, at: Date(timeIntervalSince1970: 0))
         preferences.apply(.init(.replaceTask, from: undated.pinKey, to: edited.pinKey))
-        XCTAssertTrue(JarvisNotesLogic.pinsNeedFreshTasks(old: before, new: preferences.pinnedTaskIds, tasks: [other, undated]))
+        arrivals.pinsChanged(to: preferences.pinnedTaskIds, at: Date(timeIntervalSince1970: 60))
+        XCTAssertEqual(arrivals.readNeeded(for: [other, undated]), Date(timeIntervalSince1970: 60))
         XCTAssertEqual(homeIDs([other, edited], pinned: preferences.pinnedTaskIds), ["call", "soon"])
 
         preferences.apply(.init(.unpinTask, id: edited.pinKey))
+        arrivals.pinsChanged(to: preferences.pinnedTaskIds, at: Date(timeIntervalSince1970: 120))
+        XCTAssertNil(arrivals.readNeeded(for: [other]))
         XCTAssertEqual(preferences.pinnedTaskIds, [])
         XCTAssertEqual(homeIDs([other, edited], pinned: preferences.pinnedTaskIds), ["call", "soon"])
         XCTAssertEqual(homeIDs([other, openTask("call", line: 2, due: "2026-12-28", version: "v3", done: true)]), ["soon"])
     }
 
-    func testOnlyANewPinForAnUnreadTaskReadsTasksAgain() {
+    func testAPinAsksForOneReadAfterItArrivedOnlyWhileNoLoadedTaskMatches() {
         let known = openTask("known", line: 1)
-        func needs(_ old: [String], _ new: [String], _ tasks: [VaultTask]?) -> Bool {
-            JarvisNotesLogic.pinsNeedFreshTasks(old: old, new: new, tasks: tasks)
+        var arrivals = JarvisTaskPinArrivals()
+        let first = Date(timeIntervalSince1970: 100), second = Date(timeIntervalSince1970: 200)
+        XCTAssertNil(arrivals.readNeeded(for: [known]))
+        arrivals.pinsChanged(to: [known.pinKey, "Personal/Tasks.md#gone"], at: first)
+        XCTAssertEqual(arrivals.readNeeded(for: [known]), first)
+
+        // A later arrival asks for a later read; the pins already here keep their own moment.
+        arrivals.pinsChanged(to: ["Personal/Tasks.md#new", "Personal/Tasks.md#gone", known.pinKey], at: second)
+        XCTAssertEqual(arrivals.readNeeded(for: [known]), second)
+        arrivals.pinsChanged(to: ["Personal/Tasks.md#gone", known.pinKey], at: Date(timeIntervalSince1970: 300))
+        XCTAssertEqual(arrivals.readNeeded(for: [known]), first)
+        arrivals.pinsChanged(to: [known.pinKey], at: second)
+        XCTAssertNil(arrivals.readNeeded(for: [known]))
+    }
+
+    func testATaskJustAddedOnHomeShowsWithoutExpandingOrReordering() {
+        let due = [openTask("overdue", line: 1, due: "2026-12-27"), openTask("today1", line: 2, due: "2026-12-28"),
+                   openTask("today2", line: 3, due: "2026-12-28")]
+        let soon = ["2026-12-29", "2026-12-30", "2026-12-31"].enumerated().map {
+            openTask("soon\($0.offset + 1)", line: $0.offset + 4, due: $0.element)
         }
-        XCTAssertTrue(needs([], ["Personal/Tasks.md#elsewhere"], [known]))
-        XCTAssertFalse(needs([], [known.pinKey], [known]))
-        XCTAssertFalse(needs(["a#1", "b#2"], ["b#2", "a#1"], [known]))
-        XCTAssertFalse(needs(["a#1"], [], [known]))
-        XCTAssertFalse(needs([], ["a#1"], nil), "A first read is already on its way")
+        let older = openTask("older", line: 7)
+        let added = openTask("new", line: 8, version: "n1")
+        let write = VaultTaskWrite(
+            scope: nil, id: added.id, path: added.path, line: added.line, done: false, version: added.version)
+        func folded(_ tasks: [VaultTask], _ write: VaultTaskWrite?, pinned: [String] = []) -> [String] {
+            let list = JarvisNotesLogic.homeTasks(tasks, today: "2026-12-28", pinned: pinned, added: write)
+            return list.tasks.prefix(list.folded).map(\.id)
+        }
+
+        let all = due + soon + [older, added]
+        XCTAssertEqual(folded(all, write), ["overdue", "today1", "today2", "new"])
+        XCTAssertEqual(folded(all, nil), ["overdue", "today1", "today2"], "The next visit orders it as usual")
+        XCTAssertEqual(folded(soon + [older, added], write), ["soon1", "soon2", "new"])
+        XCTAssertEqual(folded([older, added], write), ["older", "new"])
+        XCTAssertEqual(folded(all, write, pinned: [older.pinKey]), ["overdue", "today1", "today2", "older", "new"])
+        XCTAssertEqual(folded(all, write, pinned: [added.pinKey]), ["overdue", "today1", "today2", "new"])
+
+        // Another line inserted above moves it; its note and text still find it.
+        let moved = openTask("new-moved", line: 9, version: "n1")
+        XCTAssertEqual(folded(due + soon + [older, moved], write), ["overdue", "today1", "today2", "new-moved"])
+        let list = JarvisNotesLogic.homeTasks(all, today: "2026-12-28", pinned: [], added: write)
+        XCTAssertEqual(list.tasks.count, all.count)
+        XCTAssertEqual(list.tasks.map(\.id).filter { $0 == "new" }, ["new"])
     }
 
     func testSavePolicyNeverWritesAnUnchangedNoteAndNamesAnUntitledOne() throws {

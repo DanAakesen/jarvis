@@ -1,6 +1,7 @@
 import Foundation
 
-/// One stored cache entry: the encoded value, when it was fetched and the validator (ETag) the server sent.
+/// One stored cache entry: the encoded value, when the request that fetched it began and the validator (ETag) the
+/// server sent.
 public struct JarvisCacheEntry: Codable, Equatable, Sendable {
     public let data: Data
     public let fetchedAt: Date

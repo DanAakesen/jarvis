@@ -13,6 +13,7 @@ import Observation
     }
     private var journal = Journal()
     private(set) var current = JarvisNotesPreferences()
+    @ObservationIgnored private(set) var taskPinArrivals = JarvisTaskPinArrivals()
     private var validator: String?
     private var loaded = false
     private var epoch = UUID()
@@ -81,6 +82,7 @@ import Observation
         var next = journal.server
         for change in journal.pending { next.apply(change) }
         next.appliedSequence = nil
+        taskPinArrivals.pinsChanged(to: next.pinnedTaskIds, at: Date())
         if next != current {
             current = next
             NotificationCenter.default.post(name: .jarvisNotePinsChanged, object: nil)
@@ -103,6 +105,13 @@ import Observation
     func setTaskPinned(_ key: String, pinned: Bool, client: JarvisNotesClient?) async -> Bool {
         await change(.init(pinned ? .pinTask : .unpinTask, id: key), client: client)
         return current.pinnedTaskIds.contains(key) == pinned
+    }
+
+    /// The open tasks must have been asked for after this: a moment the caller names, or the arrival of a pin they do
+    /// not hold.
+    func taskRequirement(since: Date? = nil) -> @Sendable (VaultTaskList) -> Date? {
+        let arrivals = taskPinArrivals
+        return { list in [since, arrivals.readNeeded(for: list.items)].compactMap { $0 }.max() }
     }
 
     func refresh(_ client: JarvisNotesClient) async {
@@ -167,6 +176,7 @@ import Observation
         validator = nil
         journal = Journal()
         current = JarvisNotesPreferences()
+        taskPinArrivals = JarvisTaskPinArrivals()
         try? FileManager.default.removeItem(at: file)
     }
 }

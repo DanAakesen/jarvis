@@ -18,8 +18,8 @@ struct JarvisTasksPage: View {
     let onPin: (VaultTask, Bool) -> Void
     let onChanged: () -> Void
     let onRefresh: () async -> Void
-    /// Reads the tasks again unless a copy fetched since that moment is already here.
-    let onRevalidate: (Date) async -> Void
+    /// Reads the tasks again if the copy at hand predates that moment or a pin it does not hold.
+    let onRevalidate: (Date?) async -> Void
     let onRetry: () -> Void
     let onOpenSource: (VaultTask) -> Void
 
@@ -137,9 +137,9 @@ struct JarvisTasksPage: View {
                 Task { await onRevalidate(since) }
             }
         }
-        .onChange(of: pinned) { old, new in
-            if JarvisNotesLogic.pinsNeedFreshTasks(old: old, new: new, tasks: list?.items) {
-                Task { await onRevalidate(Date()) }
+        .onChange(of: pinned) { _, _ in
+            if JarvisSharedNotes.shared.taskPinArrivals.readNeeded(for: list?.items ?? []) != nil {
+                Task { await onRevalidate(nil) }
             }
         }
         .onDisappear { controller.flushPending() }

@@ -25,30 +25,34 @@ struct JarvisHomeHeader: View {
     }
 }
 
-/// Tasks and pins also change on other devices: read them again on return, and when a new pin names a task this phone
-/// has not read.
+/// Tasks and pins also change on other devices: read them again on return, and when a pin names a task this phone
+/// does not hold. A new visit also drops the just-added task from the folded card.
 private struct HomeTaskUpdates: ViewModifier {
     let model: JarvisTodayModel
+    @Binding var addedTask: VaultTaskWrite?
     @Environment(\.scenePhase) private var scenePhase
     @State private var leftAt: Date?
 
     func body(content: Content) -> some View {
         content
             .onChange(of: scenePhase) { _, phase in
-                if phase == .background { leftAt = Date() }
+                if phase == .background {
+                    leftAt = Date()
+                    addedTask = nil
+                }
                 if phase == .active, let leftAt {
                     self.leftAt = nil
                     reload(newerThan: leftAt)
                 }
             }
-            .onChange(of: JarvisSharedNotes.shared.current.pinnedTaskIds) { old, new in
-                if JarvisNotesLogic.pinsNeedFreshTasks(old: old, new: new, tasks: model.taskData.value?.tasks) {
-                    reload(newerThan: Date())
+            .onChange(of: JarvisSharedNotes.shared.current.pinnedTaskIds) { _, _ in
+                if JarvisSharedNotes.shared.taskPinArrivals.readNeeded(for: model.taskData.value?.tasks ?? []) != nil {
+                    reload(newerThan: nil)
                 }
             }
     }
 
-    private func reload(newerThan: Date) {
+    private func reload(newerThan: Date?) {
         Task { await model.refreshTasks(newerThan: newerThan) }
     }
 }
@@ -111,6 +115,8 @@ struct JarvisTodayScreen: View {
 
     @State private var healthSyncState: JarvisHealthSyncState?
     @State private var listExpanded = false
+    /// The task added from this card, kept in view until the next visit.
+    @State private var addedTask: VaultTaskWrite?
     @State private var sheet: Sheet?
     /// The card order on this device (#2689). The arrange sheet edits a draft that is saved only on Done.
     @State private var layout = JarvisHomeLayoutStore().load()
@@ -185,7 +191,7 @@ struct JarvisTodayScreen: View {
             await overview
         }
         .modifier(HomeDeliveryUpdates(delivery: delivery, client: deliveryClient, fixtureMode: fixtureMode))
-        .modifier(HomeTaskUpdates(model: model))
+        .modifier(HomeTaskUpdates(model: model, addedTask: $addedTask))
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom, spacing: 0) { composer }
         .toolbar(.hidden, for: .navigationBar)
@@ -376,7 +382,7 @@ struct JarvisTodayScreen: View {
     /// Overdue, today, the other pins, then upcoming and undated work: every loaded open task, each once.
     private var homeTasks: JarvisHomeTaskList {
         JarvisNotesLogic.homeTasks(model.taskData.value?.tasks ?? [], today: model.taskData.value?.today ?? "",
-                                   pinned: JarvisSharedNotes.shared.current.pinnedTaskIds)
+                                   pinned: JarvisSharedNotes.shared.current.pinnedTaskIds, added: addedTask)
     }
 
     private var tasksPanel: some View {
@@ -835,7 +841,8 @@ struct JarvisTodayScreen: View {
         case .newTask:
             if let client = model.notesClient {
                 let strings = JarvisNotesCopy(language: language)
-                JarvisTaskEditorSheet(client: client, copy: strings, scope: .work) {
+                JarvisTaskEditorSheet(client: client, copy: strings, scope: .work) { added in
+                    addedTask = added
                     successConfirmation = JarvisSuccessConfirmation(message: strings.saved)
                 }
                 // Also after Cancel: an unconfirmed save may have added the task.

@@ -49,6 +49,194 @@ final class JarvisRepositoryOrderingTests: XCTestCase {
         func next() -> Int { count += 1; return count }
     }
 
+    private final class Clock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var time = Date(timeIntervalSince1970: 1_000)
+        var now: Date { lock.withLock { time } }
+
+        @discardableResult
+        func advance(_ seconds: TimeInterval = 10) -> Date {
+            lock.withLock {
+                time = time.addingTimeInterval(seconds)
+                return time
+            }
+        }
+    }
+
+    private static func task(_ name: String) -> VaultTask {
+        VaultTask(id: name, text: name, done: false, dueDate: nil, dueTime: nil, dueAt: nil, priority: .normal,
+                  path: "Personal/Tasks.md", line: 1, heading: nil, version: name)
+    }
+
+    /// A list the server cut off at 500: a pinned task can exist without being in it.
+    private static func list(_ names: [String]) -> VaultTaskList {
+        let filler = (names.count..<500).map { task("filler\($0)") }
+        return VaultTaskList(items: names.map(task) + filler, readAt: "2026-12-28T12:00:00Z", today: "2026-12-28",
+                             total: 600, truncated: true)
+    }
+
+    private static func pins(_ names: [String], at time: Date, after earlier: JarvisTaskPinArrivals = .init())
+        -> JarvisTaskPinArrivals {
+        var arrivals = earlier
+        arrivals.pinsChanged(to: names.map { task($0).pinKey }, at: time)
+        return arrivals
+    }
+
+    /// The names of the first tasks of each answer a page sees, in order.
+    private static func visit(
+        _ repository: JarvisRepository<VaultTaskList>, _ arrivals: JarvisTaskPinArrivals = .init()
+    ) async -> [[String]] {
+        var seen: [[String]] = []
+        for await update in repository.updates(newerThan: { arrivals.readNeeded(for: $0.items) }) {
+            let value: VaultTaskList? = switch update {
+            case .cached(let value, _): value
+            case .fresh(let value): value
+            case .failed, .refreshing: nil
+            }
+            guard let value else { continue }
+            let names = value.items.map(\.id).filter { !$0.hasPrefix("filler") }
+            if seen.last != names { seen.append(names) }
+        }
+        return seen
+    }
+
+    func testPinsArrivingDuringAReadShareOneFollowUpAfterIt() async throws {
+        let gate = Gate(), calls = Calls(), clock = Clock()
+        defer { gate.open() }
+        let storage = JarvisInMemoryCacheStorage()
+        let cache = JarvisCache(storage: storage, now: { clock.now })
+        await cache.bind(account: "one")
+        let repository = JarvisRepository<VaultTaskList>(cache: cache, kind: .tasks, scope: "open") { _ in
+            let call = await calls.next()
+            if call == 1 { await gate.pause() }
+            return .modified(Self.list(call == 1 ? ["old"] : ["old", "first", "second"]), validator: "\(call)")
+        }
+        let running = Task { await Self.visit(repository) }
+        try await gate.wait()
+        // Two pins arrive back to back while that read is still on its way.
+        let first = Self.pins(["first"], at: clock.advance())
+        let second = Self.pins(["first", "second"], at: clock.advance(), after: first)
+        let onePin = Task { await Self.visit(repository, first) }
+        let twoPins = Task { await Self.visit(repository, second) }
+        _ = try? await withDeadline(.milliseconds(50)) { await running.value }
+        let started = clock.advance()
+        gate.open()
+
+        let shown = await running.value
+        XCTAssertEqual(shown, [["old"]])
+        for page in [onePin, twoPins] {
+            let seen = await page.value
+            XCTAssertEqual(seen.last, ["old", "first", "second"])
+        }
+        let count = await calls.count
+        XCTAssertEqual(count, 2)
+        let stored = await storage.read(account: "one", key: JarvisRepositoryKind.tasks.key(scope: "open"))
+        XCTAssertEqual(stored?.fetchedAt, started)
+    }
+
+    func testAReadThatAlreadyHoldsTheNewPinAsksOnlyOnce() async throws {
+        let gate = Gate(), calls = Calls(), clock = Clock()
+        defer { gate.open() }
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { clock.now })
+        await cache.bind(account: "one")
+        let repository = JarvisRepository<VaultTaskList>(cache: cache, kind: .tasks, scope: "open") { _ in
+            _ = await calls.next()
+            await gate.pause()
+            return .modified(Self.list(["new"]), validator: "1")
+        }
+        let running = Task { await Self.visit(repository) }
+        try await gate.wait()
+        let pinned = Self.pins(["new"], at: clock.advance())
+        let joining = Task { await Self.visit(repository, pinned) }
+        _ = try? await withDeadline(.milliseconds(50)) { await running.value }
+        gate.open()
+
+        let seen = await joining.value
+        XCTAssertEqual(seen, [["new"]])
+        _ = await running.value
+        let count = await calls.count
+        XCTAssertEqual(count, 1)
+    }
+
+    func testAMissingPinReadsOnceAfterItArrivedAndNotForADeletedOrUnlistedTask() async throws {
+        let calls = Calls(), clock = Clock()
+        let storage = JarvisInMemoryCacheStorage()
+        let cache = JarvisCache(storage: storage, now: { clock.now })
+        await cache.bind(account: "one")
+        let answers = [["old"], ["old", "windows"], ["old", "windows"]]
+        let repository = JarvisRepository<VaultTaskList>(cache: cache, kind: .tasks, scope: "open") { _ in
+            let call = await calls.next()
+            return .modified(Self.list(answers[min(call, answers.count) - 1]), validator: "\(call)")
+        }
+        // A cold first visit reads once, although one pin names a task the cut list will never hold.
+        let unlisted = Self.pins(["unlisted"], at: clock.advance())
+        let cold = await Self.visit(repository, unlisted)
+        XCTAssertEqual(cold, [["old"]])
+        var count = await calls.count
+        XCTAssertEqual(count, 1)
+
+        // Back from Chat: Windows made and pinned a task while the cached list was still fresh.
+        let pinned = Self.pins(["unlisted", "windows"], at: clock.advance(), after: unlisted)
+        clock.advance()
+        let returning = await Self.visit(repository, pinned)
+        XCTAssertEqual(returning, [["old"], ["old", "windows"]])
+        clock.advance()
+        let again = await Self.visit(repository, pinned)
+        XCTAssertEqual(again, [["old", "windows"]])
+        count = await calls.count
+        XCTAssertEqual(count, 2)
+    }
+
+    func testAReadThatBeganBeforeThePinIsNotTrustedOnTheNextVisit() async throws {
+        let gate = Gate(), calls = Calls(), clock = Clock()
+        defer { gate.open() }
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { clock.now })
+        await cache.bind(account: "one")
+        let repository = JarvisRepository<VaultTaskList>(cache: cache, kind: .tasks, scope: "open") { _ in
+            let call = await calls.next()
+            if call == 1 { await gate.pause() }
+            return .modified(Self.list(call == 1 ? ["old"] : ["old", "windows"]), validator: "\(call)")
+        }
+        let prefetch = Task { await Self.visit(repository) }
+        try await gate.wait()
+        let pinned = Self.pins(["windows"], at: clock.advance())
+        clock.advance()
+        gate.open()
+        _ = await prefetch.value
+
+        let next = await Self.visit(repository, pinned)
+        XCTAssertEqual(next, [["old"], ["old", "windows"]])
+        let count = await calls.count
+        XCTAssertEqual(count, 2)
+    }
+
+    func testAnAccountChangeEndsAPinFollowUpAndTheNextAccountReadsItsOwnTasks() async throws {
+        let gate = Gate(), calls = Calls(), clock = Clock()
+        defer { gate.open() }
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { clock.now })
+        await cache.bind(account: "one")
+        let repository = JarvisRepository<VaultTaskList>(cache: cache, kind: .tasks, scope: "open") { _ in
+            let call = await calls.next()
+            if call == 1 { await gate.pause() }
+            return .modified(Self.list([call == 1 ? "theirs" : "mine"]), validator: "\(call)")
+        }
+        let running = Task { await Self.visit(repository) }
+        try await gate.wait()
+        let pinned = Self.pins(["windows"], at: clock.advance())
+        let waiting = Task { await Self.visit(repository, pinned) }
+        _ = try? await withDeadline(.milliseconds(50)) { await running.value }
+        await cache.bind(account: "two")
+        gate.open()
+
+        let earlier = await running.value, abandoned = await waiting.value
+        XCTAssertEqual(earlier + abandoned, [])
+        clock.advance()
+        let next = await Self.visit(repository)
+        XCTAssertEqual(next, [["mine"]])
+        let count = await calls.count
+        XCTAssertEqual(count, 2)
+    }
+
     func testRevalidationSinceAReturnFetchesOnceAndJoinsARunningRead() async throws {
         let left = Date()
         let gate = Gate(), calls = Calls()
@@ -65,7 +253,7 @@ final class JarvisRepositoryOrderingTests: XCTestCase {
         }
         @Sendable func latest(_ newerThan: Date?) async -> Int? {
             var latest: Int?
-            for await update in repository.updates(newerThan: newerThan) {
+            for await update in repository.updates(newerThan: { _ in newerThan }) {
                 if case .cached(let value, _) = update { latest = value }
                 if case .fresh(let value) = update { latest = value }
             }

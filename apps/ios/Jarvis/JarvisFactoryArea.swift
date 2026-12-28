@@ -292,10 +292,41 @@ struct JarvisFactoryArea: View {
                 )
                 .padding(.horizontal, theme.spacing.large)
             }
+        } else if isUnlistedFocus {
+            unlistedProject
         } else if isReleases {
             releasesContent
         } else {
             boardContent
+        }
+    }
+
+    /// Home asked for work in a project the list does not have: say so instead of showing another project's work.
+    private var isUnlistedFocus: Bool {
+        !projectLoading && deliveryFocus?.isUnlisted(in: projects.map(\.id)) == true
+    }
+
+    private var unlistedProject: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: theme.spacing.small) {
+                JarvisFailureNotice(
+                    title: copy.text(.focusProjectUnavailable),
+                    message: copy.text(.focusProjectUnavailableMessage),
+                    actionTitle: copy.text(.retry)
+                ) {
+                    Task {
+                        await loadProjects(force: true)
+                        if !isUnlistedFocus { await loadSelectedContent(force: true) }
+                    }
+                }
+                JarvisLabelledButton(
+                    title: copy.text(.focusOtherProjects), identifier: "factory.focus.otherProjects", isCompact: true
+                ) {
+                    deliveryFocus = nil
+                    selectedProjectID = projects.first?.id ?? ""
+                }
+            }
+            .padding(.horizontal, theme.spacing.large)
         }
     }
 
@@ -585,9 +616,8 @@ struct JarvisFactoryArea: View {
                 switch update {
                 case .cached(let result, _), .fresh(let result):
                     projects = result
-                    if !result.contains(where: { $0.id == selectedProjectID }) {
-                        selectedProjectID = result.first?.id ?? ""
-                    }
+                    selectedProjectID = FactoryWorkFocus.selection(
+                        selectedProjectID, listed: result.map(\.id), focus: deliveryFocus)
                 case .failed(let error, _): throw error
                 case .refreshing: break
                 }

@@ -169,7 +169,7 @@ struct FactoryDeliveryHomeCard: View {
             .padding(theme.spacing.medium)
             if let item = delivery.next {
                 JarvisDivider()
-                next(item)
+                next(item, in: delivery)
             }
         } else {
             // An old copy cannot say that nothing needs him.
@@ -190,13 +190,13 @@ struct FactoryDeliveryHomeCard: View {
         }
     }
 
-    private func next(_ item: JarvisDeliveryWidgetData.Item) -> some View {
+    private func next(_ item: JarvisDeliveryWidgetData.Item, in delivery: JarvisHomeDelivery) -> some View {
         let isTest = item.tone == .test
         var details = [copy(isTest ? .deliveryReady : .deliveryDecide)]
         if isTest, item.line.hasPrefix(FactoryAwaitingTest.failedChecks) { details.append(copy(.deliveryChecksFailed)) }
         if let area = item.area { details.append(area) }
         return Button {
-            onOpen(FactoryWorkFocus(projectID: item.projectId, tone: item.tone, issue: item.id))
+            onOpen(delivery.focus(on: item.tone, projectID: item.projectId, issue: item.id))
         } label: {
             HStack(spacing: theme.spacing.small) {
                 VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {

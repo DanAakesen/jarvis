@@ -136,6 +136,25 @@ extension VaultTask {
     public var pinKey: String { "\(path)#\(version)" }
 }
 
+/// When each task pin reached this phone. The open tasks may have been read before a pin made on another device
+/// arrived, or before a rename or reschedule gave a pinned task its new key, so a pin naming none of them asks for one
+/// read from after that moment. A pin of a deleted or unlisted task asks only that once (#2904).
+public struct JarvisTaskPinArrivals: Equatable, Sendable {
+    private var arrived: [String: Date] = [:]
+
+    public init() {}
+
+    public mutating func pinsChanged(to pins: [String], at now: Date) {
+        arrived = Dictionary(pins.map { ($0, arrived[$0] ?? now) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// The moment the open tasks must have been asked for after, or nil when every pin names one of them.
+    public func readNeeded(for tasks: [VaultTask]) -> Date? {
+        let listed = Set(tasks.map(\.pinKey))
+        return arrived.filter { !listed.contains($0.key) }.values.max()
+    }
+}
+
 /// The rows of Home's Tasks card.
 public struct JarvisHomeTaskList: Equatable, Sendable {
     /// Overdue, today, the other pins, then upcoming and undated work, each task once.
@@ -147,9 +166,11 @@ public struct JarvisHomeTaskList: Equatable, Sendable {
 extension JarvisNotesLogic {
     /// Home's Tasks card: overdue and today, then the other pins in their stored order, then upcoming and undated work.
     /// Upcoming and undated work only fills what is left of the preview. When two or more rows are left and upcoming
-    /// work would fill them all, the last one goes to an undated task, so a task without a date is not hidden.
+    /// work would fill them all, the last one goes to an undated task, so a task without a date is not hidden. A task
+    /// just added on Home (`added`) is shown too: as the last folded row when it would otherwise be hidden.
     public static func homeTasks(
-        _ tasks: [VaultTask], today: String, pinned: [String], preview: Int = JarvisTodayExpansion.cap
+        _ tasks: [VaultTask], today: String, pinned: [String], added: VaultTaskWrite? = nil,
+        preview: Int = JarvisTodayExpansion.cap
     ) -> JarvisHomeTaskList {
         let groups = taskGroups(tasks, today: today)
         let due = groups.overdue + groups.today
@@ -163,16 +184,17 @@ extension JarvisNotesLogic {
         if spare >= 2, upcoming.count >= spare, !undated.isEmpty {
             upcoming.insert(undated.removeFirst(), at: spare - 1)
         }
-        let rows = due + pins + upcoming + undated
-        return JarvisHomeTaskList(tasks: rows, folded: min(rows.count, max(preview, due.count + pins.count)))
-    }
-
-    /// Another device can pin a task this phone has not read yet, or rename or reschedule a pinned one, which gives
-    /// its pin a new key. True when a newly arrived pin names no loaded task, so the open tasks should be read again.
-    public static func pinsNeedFreshTasks(old: [String], new: [String], tasks: [VaultTask]?) -> Bool {
-        guard let tasks else { return false }
-        let added = Set(new).subtracting(old)
-        return !added.isSubset(of: tasks.map(\.pinKey))
+        var rows = due + pins + upcoming + undated
+        var folded = min(rows.count, max(preview, due.count + pins.count))
+        // Its line may move in the note before the read, so the note and text identify it when the id no longer does.
+        if let added, let index = rows.firstIndex(where: { $0.id == added.id })
+            ?? rows.lastIndex(where: { $0.pinKey == "\(added.path)#\(added.version)" }),
+           index >= folded {
+            let position = max(due.count + pins.count, preview - 1)
+            rows.insert(rows.remove(at: index), at: position)
+            folded = position + 1
+        }
+        return JarvisHomeTaskList(tasks: rows, folded: folded)
     }
 
     /// Sections for the Tasks page. Pinned tasks lead, in their pinned order, and are not repeated below.

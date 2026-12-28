@@ -45,8 +45,16 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
         static let maxLine = 120
     }
 
+    public struct ProjectCounts: Codable, Equatable, Sendable {
+        public var id: String
+        public var decisions: Int
+        public var tests: Int
+    }
+
     public static let maxItems = 3
 
+    /// What each project holds for Dan, from its full counts. Absent in snapshots written before it was stored.
+    public var projects: [ProjectCounts]?
     /// When the backend built the overview, not when the phone asked: a backend that stopped rechecking shows as stale.
     public var generatedAt: Date
     /// The backend could not recheck GitHub on its last attempt.
@@ -68,8 +76,10 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
 
     public init(
         generatedAt: Date, isStale: Bool = false, needsDan: Int, working: Int, queued: Int, done: Int, items: [Item],
-        tests: Int = 0, testIssues: [String]? = nil, failingTests: [String]? = nil, heldIssues: [String]? = nil
+        tests: Int = 0, testIssues: [String]? = nil, failingTests: [String]? = nil, heldIssues: [String]? = nil,
+        projects: [ProjectCounts]? = nil
     ) {
+        self.projects = projects
         self.generatedAt = generatedAt
         self.isStale = isStale
         self.needsDan = max(needsDan, 0)
@@ -157,6 +167,9 @@ public extension JarvisWidgetBuilder {
             failingTests: testKeys(where: \.hasFailedChecks),
             heldIssues: overviews.flatMap { overview in
                 overview.issuesNotOfferedForTest.map { "\(overview.project.id)#\($0)" }
+            },
+            projects: overviews.map {
+                .init(id: $0.project.id, decisions: $0.counts.needsDan, tests: $0.counts.tests ?? 0)
             }
         )
     }

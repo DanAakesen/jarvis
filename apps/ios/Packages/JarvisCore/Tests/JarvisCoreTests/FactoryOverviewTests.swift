@@ -24,12 +24,12 @@ final class FactoryOverviewTests: XCTestCase {
 
     private func overview(
         items: [String], counts: (Int, Int, Int, Int), total declaredTotal: Int? = nil, awaitingTest: Int? = nil,
-        truncated: Bool = false
+        truncated: Bool = false, project: String = "1"
     ) -> Data {
         let total = declaredTotal ?? counts.0 + counts.1 + counts.2 + counts.3
         let tests = awaitingTest.map { ",\"awaitingTest\":\($0)" } ?? ""
         return Data("""
-        {"project":{"id":"1","repo":"example/example"},"generatedAt":"2026-03-10T12:00:00Z","reconciledAt":null,\
+        {"project":{"id":"\(project)","repo":"example/example"},"generatedAt":"2026-03-10T12:00:00Z","reconciledAt":null,\
         "reason":"request","stale":false,"doneWindowHours":72,\
         "counts":{"needsDan":\(counts.0),"working":\(counts.1),"queued":\(counts.2),"done":\(counts.3),\
         "total":\(total)\(tests)},"items":[\(items.joined(separator: ","))],"truncated":\(truncated),"drift":[]}
@@ -645,6 +645,47 @@ final class FactoryOverviewTests: XCTestCase {
         let fourth = FactoryWorkFocus(projectID: "1", tone: .needsDan, issue: 4)
         XCTAssertEqual(separated.items(focusedOn: fourth).map(\.id), [4, 3])
         XCTAssertEqual(separated.items(focusedOn: home.focus(on: .test)).map(\.id), [2688])
+    }
+
+    func testHomeDeliveryCountsOpenTheProjectHoldingThemEvenWhenItsListIsCut() throws {
+        func separated(_ project: String, _ rows: [String], _ needsDan: Int, _ tests: Int) throws -> FactoryOverview {
+            let body = overview(
+                items: rows, counts: (needsDan, 0, 0, 0), awaitingTest: tests, truncated: true, project: project)
+            return try parse(body, project: project).separatingTests()
+        }
+        let decision = try separated("1", [item(3, tone: "needs_dan", action: "Answer")], 1, 0)
+        let cut = try separated("2", [], 26, 26)
+        let home = JarvisHomeDelivery(
+            JarvisWidgetBuilder.delivery(now: checkedAt, overviews: [decision, cut]))
+        XCTAssertEqual([home.decisions, home.tests], [1, 26])
+        XCTAssertEqual(home.focus(on: .test), FactoryWorkFocus(projectID: "2", tone: .test))
+        XCTAssertEqual(home.focus(on: .needsDan), FactoryWorkFocus(projectID: "1", tone: .needsDan))
+        // None listed is not none waiting.
+        XCTAssertEqual([cut.count(of: .test), cut.unlisted(of: .test), cut.items.count], [26, 26, 0])
+        XCTAssertEqual([cut.count(of: .needsDan), cut.unlisted(of: .needsDan)], [0, 0])
+        XCTAssertEqual(decision.unlisted(of: .needsDan), 0)
+
+        // With tests in two projects the listed one opens, and says how many wait elsewhere.
+        let listed = try separated("3", [item(5, tone: "needs_dan", action: "Try it", awaitingTest: true)], 6, 6)
+        let split = JarvisHomeDelivery(
+            JarvisWidgetBuilder.delivery(now: checkedAt, overviews: [decision, cut, listed]))
+        XCTAssertEqual(split.tests, 32)
+        XCTAssertEqual(split.focus(on: .test), FactoryWorkFocus(projectID: "3", tone: .test, elsewhere: 26))
+        XCTAssertEqual(
+            split.focus(on: .test, projectID: "3", issue: 5),
+            FactoryWorkFocus(projectID: "3", tone: .test, issue: 5, elsewhere: 26))
+        XCTAssertEqual([listed.count(of: .test), listed.unlisted(of: .test)], [6, 5])
+    }
+
+    func testAStaleProjectLinkKeepsItsProjectAndIssueInsteadOfAnotherProjectsWork() {
+        let focus = FactoryWorkFocus(projectID: "gone", tone: .test, issue: 2688)
+        XCTAssertTrue(focus.isUnlisted(in: ["1", "2"]))
+        XCTAssertEqual(FactoryWorkFocus.selection("gone", listed: ["1", "2"], focus: focus), "gone")
+        XCTAssertEqual(FactoryWorkFocus.selection("2", listed: ["1", "2"], focus: focus), "2")
+        XCTAssertEqual(FactoryWorkFocus.selection("gone", listed: ["1", "2"], focus: nil), "1")
+        XCTAssertEqual(FactoryWorkFocus.selection("", listed: ["1"], focus: nil), "1")
+        XCTAssertFalse(focus.isUnlisted(in: ["gone"]))
+        XCTAssertFalse(FactoryWorkFocus(projectID: nil, tone: .test).isUnlisted(in: ["1"]))
     }
 
     func testHomeDeliveryWithOnlyDecisionsOnlyTestsOrNothingForDan() async throws {

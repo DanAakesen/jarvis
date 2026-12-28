@@ -19,6 +19,7 @@ struct FactoryDeliveryView: View {
     @State private var showsAll = false
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.openURL) private var openURL
 
     private static let collapsedLimit = 6
 
@@ -45,14 +46,15 @@ struct FactoryDeliveryView: View {
 
     private var heading: (title: String, count: Int) {
         switch focus?.tone {
-        case .needsDan: (copy.text(.focusDecisions), overview.counts.needsDan)
-        case .test: (copy.text(.focusTests), overview.counts.tests ?? 0)
+        case .needsDan: (copy.text(.focusDecisions), overview.count(of: .needsDan))
+        case .test: (copy.text(.focusTests), overview.count(of: .test))
         default: ("Delivery", overview.counts.total)
         }
     }
 
     var body: some View {
         let rows = visible
+        let unlisted = focus.map { overview.unlisted(of: $0.tone) } ?? 0
         VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
             JarvisGroupHeading(title: heading.title, count: heading.count)
             if focus == nil {
@@ -60,7 +62,8 @@ struct FactoryDeliveryView: View {
                     .padding(.horizontal, theme.spacing.xSmall)
             }
             if rows.isEmpty {
-                FactoryQuietLine(text: emptyText)
+                // Work the list left out is not the same as no work.
+                if unlisted == 0 { FactoryQuietLine(text: emptyText) }
             } else {
                 JarvisPanel(isFlush: true) {
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
@@ -84,7 +87,8 @@ struct FactoryDeliveryView: View {
                     .padding(.horizontal, theme.spacing.xSmall)
                 }
             }
-            if focus != nil {
+            if let focus {
+                focusNotes(focus, unlisted: unlisted)
                 JarvisLabelledButton(
                     title: copy.text(.focusShowAll), identifier: "factory.delivery.showAll", isCompact: true,
                     action: onShowAll
@@ -99,6 +103,32 @@ struct FactoryDeliveryView: View {
         .accessibilityIdentifier("factory.delivery")
     }
 
+    /// What this project's list does not show: items a long list left out, and the same kind in other projects.
+    @ViewBuilder
+    private func focusNotes(_ focus: FactoryWorkFocus, unlisted: Int) -> some View {
+        if unlisted > 0 {
+            FactoryQuietLine(text: counted(.focusUnlisted, unlisted))
+            if focus.tone == .test, let url = testsOnGitHub {
+                JarvisLabelledButton(
+                    title: copy.text(.openInGitHub), identifier: "factory.delivery.github", isCompact: true
+                ) { openURL(url) }
+                .padding(.horizontal, theme.spacing.xSmall)
+            }
+        }
+        if focus.elsewhere > 0 {
+            FactoryQuietLine(text: counted(.focusElsewhere, focus.elsewhere))
+        }
+    }
+
+    private func counted(_ key: JarvisFactoryLocalizationKey, _ count: Int) -> String {
+        String(format: copy.text(key), locale: copy.language.locale, count)
+    }
+
+    private var testsOnGitHub: URL? {
+        let query = "is%3Aissue+is%3Aopen+label%3A\(FactoryAwaitingTest.label)"
+        return URL(string: "https://github.com/\(overview.project.repo)/issues?q=\(query)")
+    }
+
     private var emptyText: String {
         switch focus?.tone {
         case .needsDan: copy.text(.focusNoDecisions)
@@ -111,7 +141,8 @@ struct FactoryDeliveryView: View {
     private var footer: some View {
         HStack(spacing: theme.spacing.small) {
             JarvisFreshness(state: isStale ? .stale : .live, text: checkedText)
-            if overview.truncated {
+            // Totals of everything would say nothing about one kind of work.
+            if focus == nil, overview.truncated {
                 Text("Showing \(overview.items.count) of \(overview.counts.total)")
                     .font(JarvisFont.font(size: 12))
                     .foregroundStyle(design.palette.inkFaint)

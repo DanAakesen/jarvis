@@ -204,7 +204,7 @@ final class JarvisTodayModel: ObservableObject {
         return try? await JarvisManualWorkoutSource(client: client).saved(since: since)
     }
 
-    /// Reads the open tasks; `newerThan` asks again only when the copy at hand is older than that.
+    /// Reads the open tasks; the copy at hand is used unless it predates `newerThan` or a pin it does not hold.
     func refreshTasks(newerThan: Date? = nil) async {
         guard !isFixture else { return }
         await loadTasks(force: false, newerThan: newerThan)
@@ -348,7 +348,10 @@ final class JarvisTodayModel: ObservableObject {
         let repository: JarvisRepository<VaultTaskList> = await JarvisAppCache.repository(.tasks, scope: "open") {
             try await client.fetchOpenTasks(validator: $0)
         }
-        for await update in repository.updates(force: force, newerThan: newerThan) {
+        // Pins loaded on this phone also decide whether the cached tasks are new enough.
+        await JarvisSharedNotes.shared.prepare()
+        let requirement = JarvisSharedNotes.shared.taskRequirement(since: newerThan)
+        for await update in repository.updates(force: force, newerThan: requirement) {
             if Task.isCancelled { return }
             switch update {
             case .cached(let value, _), .fresh(let value):
