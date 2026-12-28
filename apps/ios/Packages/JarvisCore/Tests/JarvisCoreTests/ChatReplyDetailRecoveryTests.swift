@@ -48,36 +48,80 @@ final class ChatReplyDetailRecoveryTests: XCTestCase {
         let chat = try client(server)
         let recovery = ChatReplyDetailRecovery()
         for try await event in try await chat.sendTurn(sessionId: "12", text: "Hi") {
-            if case .done(let reply) = event { _ = recovery.detail(of: reply) }
+            if case .done(let reply) = event { XCTAssertTrue(recovery.admits(reply, isShown: false)) }
         }
         XCTAssertTrue(recovery.isWaiting)
 
-        recovery.showed(messageIDs: try await chat.history().messages.map(\.id))
+        for row in try await chat.history().messages {
+            recovery.showed(sessionID: row.sessionId, messageID: row.id)
+        }
         await recovery.restore(read: { _, _ in XCTFail("Already shown"); return nil }) { _ in XCTFail("Already shown") }
 
         XCTAssertFalse(recovery.isWaiting)
     }
 
-    func testACopyWithoutDetailKeepsWhatIsShownAndOnlyOmittedRepliesAreRead() async throws {
+    func testAReattachedReplayNeverReplacesTheRowHistoryLoaded() async throws {
+        let server = DetailServer(turn: "", replay: userFrame + frame("continued", omitted("431")) + failureFrame)
+        let chat = try client(server)
         let recovery = ChatReplyDetailRecovery()
-        let stored = try storedReply()
+        recovery.showed(sessionID: "12", messageID: "431")
 
-        let whole = recovery.detail(of: try message(stored: true))
-        XCTAssertEqual(whole.blocks, stored.blocks)
-        let replayed = recovery.detail(
-            of: try message(stored: false), shownBlocks: whole.blocks, shownResults: whole.nativeResults
+        do {
+            for try await event in try await chat.reattachTurn(sessionId: "12", messageId: "430") {
+                if case .continued(let reply) = event { XCTAssertFalse(recovery.admits(reply, isShown: true)) }
+            }
+            XCTFail("Expected the later step to fail")
+        } catch {}
+        await recovery.restore(read: { _, _ in XCTFail("Already complete"); return nil }) { _ in XCTFail("Kept") }
+
+        let calls = await server.calls
+        XCTAssertEqual(calls, [eventsCall])
+    }
+
+    func testOnlyACopyForARowWithoutItsDetailIsAdmitted() throws {
+        let recovery = ChatReplyDetailRecovery()
+
+        XCTAssertTrue(recovery.admits(try message(stored: false), isShown: false))
+        XCTAssertTrue(recovery.admits(try message(stored: false), isShown: true))
+        XCTAssertTrue(recovery.admits(try message(stored: true), isShown: true))
+        XCTAssertFalse(recovery.isWaiting)
+        XCTAssertFalse(recovery.admits(try message(stored: false), isShown: true))
+        XCTAssertFalse(recovery.admits(try message(stored: true), isShown: true))
+        XCTAssertFalse(recovery.isWaiting)
+
+        // The same id in another conversation is another reply, and a row the transcript dropped is read again.
+        recovery.showed(sessionID: "13", messageID: "900")
+        XCTAssertTrue(recovery.admits(try message(id: "900", stored: false), isShown: true))
+        XCTAssertTrue(recovery.admits(try message(stored: false), isShown: false))
+        XCTAssertTrue(recovery.isWaiting)
+    }
+
+    func testShortHistoryPagesAreFollowedByTheirCursor() async throws {
+        let row = try storedReply()
+        var cursors: [String?] = []
+
+        let outcome = try await ChatHistoryPagingState.loadReplyTarget(
+            targetMessageID: "431", existingServerIDs: [], initialPaging: ChatHistoryPagingState(),
+            fetchPage: { _, before in
+                cursors.append(before)
+                switch before {
+                case nil: return ChatHistoryPage(messages: [], nextCursor: "433")
+                case "433": return ChatHistoryPage(messages: [], nextCursor: "432")
+                default: return ChatHistoryPage(messages: [row], nextCursor: nil)
+                }
+            },
+            applyPage: { _, _, _, _ in true }
         )
 
-        XCTAssertEqual(replayed.blocks, stored.blocks)
-        XCTAssertEqual(replayed.nativeResults, stored.nativeResults)
-        XCTAssertFalse(recovery.isWaiting)
+        XCTAssertEqual(outcome, .found)
+        XCTAssertEqual(cursors, [nil, "433", "432"])
     }
 
     func testAFailedReadWaitsForTheNextTurnAndAMissingReplyIsLetGo() async throws {
         let server = DetailServer(turn: "")
         let chat = try client(server)
         let recovery = ChatReplyDetailRecovery()
-        _ = recovery.detail(of: try message(stored: false))
+        _ = recovery.admits(try message(stored: false), isShown: false)
         var restored: [String] = []
 
         await server.setOffline(true)
@@ -87,8 +131,9 @@ final class ChatReplyDetailRecoveryTests: XCTestCase {
         await server.setOffline(false)
         await recovery.restore(read: { try await chat.storedMessage(id: $0, sessionId: $1) }) { restored.append($0.id) }
         XCTAssertEqual(restored, ["431"])
+        XCTAssertFalse(recovery.admits(try message(stored: false), isShown: true))
 
-        _ = recovery.detail(of: try message(id: "900", stored: false))
+        _ = recovery.admits(try message(id: "900", stored: false), isShown: false)
         await recovery.restore(read: { try await chat.storedMessage(id: $0, sessionId: $1) }) { restored.append($0.id) }
         XCTAssertEqual(restored, ["431"])
         XCTAssertFalse(recovery.isWaiting)
@@ -96,7 +141,7 @@ final class ChatReplyDetailRecoveryTests: XCTestCase {
 
     func testAReplyBeingReadIsNotReadAgain() async throws {
         let recovery = ChatReplyDetailRecovery()
-        _ = recovery.detail(of: try message(stored: false))
+        _ = recovery.admits(try message(stored: false), isShown: false)
         let (gate, open) = AsyncStream<Void>.makeStream()
         var reads = 0
         let first = Task {
@@ -117,7 +162,7 @@ final class ChatReplyDetailRecoveryTests: XCTestCase {
 
     func testNothingReadForAnAccountThatLeftIsShown() async throws {
         let recovery = ChatReplyDetailRecovery()
-        _ = recovery.detail(of: try message(stored: false))
+        _ = recovery.admits(try message(stored: false), isShown: false)
         let stored = try storedReply()
 
         await recovery.restore(read: { _, _ in
@@ -135,7 +180,7 @@ final class ChatReplyDetailRecoveryTests: XCTestCase {
                 if case .continued(let reply) = event {
                     XCTAssertTrue(reply.detailOmitted)
                     XCTAssertEqual(reply.text, "Here is the week.")
-                    _ = recovery.detail(of: reply)
+                    _ = recovery.admits(reply, isShown: false)
                     replies += 1
                 }
             }

@@ -4466,21 +4466,25 @@ final class JarvisChatModel: ObservableObject {
                 progressUpdates.append(text)
                 streamingText = ChatWorkProgress.removingUpdate(text, from: streamingText)
             case .interrupted(let message):
-                var row = savedReplyRow(message)
-                row.interrupted = true
-                addOrReplace(row)
+                if admitsReply(message) {
+                    var row = JarvisChatRow(message)
+                    row.interrupted = true
+                    addOrReplace(row)
+                }
                 streamingText = ""
                 // Preserve interim updates across steering within the same turn.
                 // An interrupted round can continue with a steering message on the same turn.
             case .continued(let message):
-                addOrReplace(savedReplyRow(message))
+                if admitsReply(message) { addOrReplace(JarvisChatRow(message)) }
                 streamingText = ""
             case .superseded:
                 streamingText = ""
             case .done(let message):
-                var reply = savedReplyRow(message)
-                reply.confirmedCalendarWrite = confirmsCalendarWrite(for: message)
-                addOrReplace(reply)
+                if admitsReply(message) {
+                    var reply = JarvisChatRow(message)
+                    reply.confirmedCalendarWrite = confirmsCalendarWrite(for: message)
+                    addOrReplace(reply)
+                }
                 if let completedTurn = lifecycle.activeTurn {
                     turnRecovery?.clearRememberedTurn(matching: completedTurn, epoch: sessionEpoch)
                 }
@@ -4510,16 +4514,11 @@ final class JarvisChatModel: ObservableObject {
         throw JarvisChatClientError.streamEnded
     }
 
-    /// The row for a reply the stream saved, keeping detail already shown when this copy came without it.
-    private func savedReplyRow(_ message: ChatMessage) -> JarvisChatRow {
-        var row = JarvisChatRow(message)
-        let shown = messages.first { $0.id == message.id }
-        let detail = replyDetail.detail(
-            of: message, shownBlocks: shown?.blocks ?? [], shownResults: shown?.nativeResults ?? []
+    /// A stream copy never replaces the row that already has this reply's detail.
+    private func admitsReply(_ message: ChatMessage) -> Bool {
+        replyDetail.admits(
+            message, isShown: messages.contains { $0.id == message.id && $0.sessionID == message.sessionId }
         )
-        row.blocks = detail.blocks
-        row.nativeResults = detail.nativeResults
-        return row
     }
 
     /// Reads the saved replies a turn delivered without their detail, however it ended. Only their rows change. A
@@ -4528,7 +4527,8 @@ final class JarvisChatModel: ObservableObject {
         guard isSessionValid, !lifecycle.isObservationSuspended, replyDetail.isWaiting, let client else { return }
         Task { [weak self, replyDetail] in
             await replyDetail.restore(read: { try await client.storedMessage(id: $0, sessionId: $1) }) { stored in
-                guard let self, self.isSessionValid, self.messages.contains(where: { $0.id == stored.id }) else {
+                guard let self, self.isSessionValid,
+                      self.messages.contains(where: { $0.id == stored.id && $0.sessionID == stored.sessionId }) else {
                     return
                 }
                 self.addOrReplace(JarvisChatRow(stored))
@@ -4608,7 +4608,7 @@ final class JarvisChatModel: ObservableObject {
         let incoming = page.messages
             .filter { $0.channel == .voice || (!voiceOnly && $0.channel == .chat) }
             .map(JarvisChatRow.init)
-        replyDetail.showed(messageIDs: incoming.map(\.id))
+        for row in incoming { replyDetail.showed(sessionID: row.sessionID, messageID: row.id) }
         if replacing {
             setMessages(ChatTranscript.merging(incoming, into: [], by: \.order) ?? [])
         } else if let merged = ChatTranscript.merging(incoming, into: messages, by: \.order) {

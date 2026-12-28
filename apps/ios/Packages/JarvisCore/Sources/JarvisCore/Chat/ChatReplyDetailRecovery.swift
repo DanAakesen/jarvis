@@ -2,31 +2,40 @@
 /// under the same id. Each is read there once the turn is over, unless a History page showed it first.
 @MainActor
 public final class ChatReplyDetailRecovery {
-    private var waiting: [String: String] = [:]
-    private var reading: Set<String> = []
+    private struct Reply: Hashable {
+        let sessionID: String
+        let messageID: String
+    }
+
+    private var waiting: Set<Reply> = []
+    private var complete: Set<Reply> = []
+    private var reading: Set<Reply> = []
     private var account = 0
 
     public nonisolated init() {}
 
     public var isWaiting: Bool { !waiting.isEmpty }
 
-    /// The detail to show for a delivered reply, given what is already shown under its id. A copy without detail never
-    /// removes detail already read, and a reply with none yet is left to read.
-    public func detail(
-        of message: ChatMessage, shownBlocks: [ChatBlock] = [], shownResults: [ChatNativeResult] = []
-    ) -> (blocks: [ChatBlock], nativeResults: [ChatNativeResult]) {
+    /// Whether a copy the stream delivered becomes its reply's row. `isShown` says a row for this reply is on screen.
+    /// One that already has the reply's detail is kept: it is at least as new as any replay, and is not read again.
+    public func admits(_ message: ChatMessage, isShown: Bool) -> Bool {
+        let reply = Reply(sessionID: message.sessionId, messageID: message.id)
+        if isShown, complete.contains(reply) { return false }
         if message.detailOmitted {
-            if !shownBlocks.isEmpty { return (shownBlocks, shownResults) }
-            waiting[message.id] = message.sessionId
+            complete.remove(reply)
+            waiting.insert(reply)
         } else {
-            waiting[message.id] = nil
+            complete.insert(reply)
+            waiting.remove(reply)
         }
-        return (message.blocks, message.nativeResults)
+        return true
     }
 
-    /// History rows carry their detail, so a reply among them needs no read.
-    public func showed(messageIDs: [String]) {
-        for id in messageIDs { waiting[id] = nil }
+    /// A History row carries its reply's detail.
+    public func showed(sessionID: String, messageID: String) {
+        let reply = Reply(sessionID: sessionID, messageID: messageID)
+        complete.insert(reply)
+        waiting.remove(reply)
     }
 
     /// Reads each waiting reply that is not being read already. A failed read waits for the next turn or History page;
@@ -36,18 +45,19 @@ public final class ChatReplyDetailRecovery {
         show: (ChatHistoryMessage) -> Void
     ) async {
         let account = self.account
-        for (messageID, sessionID) in waiting.sorted(by: { $0.key < $1.key }) {
-            guard waiting[messageID] != nil, reading.insert(messageID).inserted else { continue }
+        for reply in waiting.sorted(by: { $0.messageID < $1.messageID }) {
+            guard waiting.contains(reply), reading.insert(reply).inserted else { continue }
             let stored: ChatHistoryMessage?
             do {
-                stored = try await read(messageID, sessionID)
+                stored = try await read(reply.messageID, reply.sessionID)
             } catch {
-                if account == self.account { reading.remove(messageID) }
+                if account == self.account { reading.remove(reply) }
                 continue
             }
             guard account == self.account else { return }
-            reading.remove(messageID)
-            guard waiting.removeValue(forKey: messageID) != nil, let stored else { continue }
+            reading.remove(reply)
+            guard waiting.remove(reply) != nil, let stored else { continue }
+            complete.insert(reply)
             show(stored)
         }
     }
@@ -55,7 +65,8 @@ public final class ChatReplyDetailRecovery {
     /// The account left: nothing read for it is shown.
     public func reset() {
         account += 1
-        waiting = [:]
+        waiting = []
+        complete = []
         reading = []
     }
 }
