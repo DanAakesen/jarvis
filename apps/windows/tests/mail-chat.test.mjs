@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createElement } from "react";
+import { act, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 import { createChatTransport } from "../electron/chat-transport.mjs";
@@ -11,16 +12,24 @@ import { createFixture } from "../src/mail/fixture.ts";
 import { createAdapter } from "../src/mail/adapter.ts";
 import { createComposer } from "../src/mail/compose.ts";
 
+// jsdom belongs to the repository's web workspace; a Windows-only checkout can point NODE_PATH at it.
+const require = createRequire(new URL("../../web/package.json", import.meta.url));
+let dom;
+try { dom = require.resolve("jsdom"); } catch { /* Windows-only checkout */ }
+
+/** The real Chat hook, without the views and voice it does not need here. */
+const chatVite = () => createServer({
+  configFile: false, envDir: false, logLevel: "silent", root: fileURLToPath(new URL("..", import.meta.url)),
+  cacheDir: join(tmpdir(), "jarvis-mail-chat-test"), server: { middlewareMode: true, watch: null, hmr: false, ws: false },
+  optimizeDeps: { noDiscovery: true, include: [] },
+  plugins: [{ name: "omit-unrelated-views", enforce: "pre",
+    resolveId: id => ["../library/useLibrary", "./ToolActivity", "./useDesktopVoice", "./useLiveTrialVoice"].includes(id) ? "\0views" : null,
+    load: id => id === "\0views" ? `export const localDate=()=>'', mergeActivity=()=>[], useLiveTrialVoice=(o,c,realtime)=>({...realtime,sendText:(id,text,look,mail)=>realtime.sendText(id,text,mail)}),
+      useDesktopVoice=()=>({sendText:async (...args)=>{window.voice.push(args);return {status:'rejected',reason:'busy'};}});` : null }],
+});
+
 test("Mail assist stays a distinct turn through Chat submission even if the selection moves", async () => {
-  const vite = await createServer({
-    configFile: false, envDir: false, logLevel: "silent", root: fileURLToPath(new URL("..", import.meta.url)),
-    cacheDir: join(tmpdir(), "jarvis-mail-chat-test"), server: { middlewareMode: true, watch: null, hmr: false, ws: false },
-    optimizeDeps: { noDiscovery: true, include: [] },
-    plugins: [{ name: "omit-unrelated-views", enforce: "pre",
-      resolveId: id => ["../library/useLibrary", "./ToolActivity", "./useDesktopVoice", "./useLiveTrialVoice"].includes(id) ? "\0views" : null,
-      load: id => id === "\0views" ? `export const localDate=()=>'', mergeActivity=()=>[], useLiveTrialVoice=(o,c,realtime)=>({...realtime,sendText:(id,text,look,mail)=>realtime.sendText(id,text,mail)}),
-        useDesktopVoice=()=>({sendText:async (...args)=>{window.voice.push(args);return {status:'rejected',reason:'busy'};}});` : null }],
-  });
+  const vite = await chatVite();
   const old = globalThis.window;
   try {
     const calls = [], steers = [];
@@ -111,4 +120,57 @@ test("Mail assist stays a distinct turn through Chat submission even if the sele
     initialChat.voiceText = null;
     assert.deepEqual(voice.map(args => args.slice(1)), [[improve, b], [improve, b]]);
   } finally { globalThis.window = old; await vite.close(); }
+});
+
+test("a selected-email question refused as a conflict on Send again claims nothing about storage and is never sent a third time",
+  { skip: !dom && "requires the repository's web workspace dependencies" }, async () => {
+  const { window } = new (require(dom).JSDOM)("<div id='root'></div>", { url: "https://example.test" });
+  const posts = [];
+  const transport = createChatTransport(async (method, path, body) => {
+    if (path === "/conversation/sessions") return Response.json({ id: "14" });
+    posts.push(body);
+    if (posts.length === 1) throw new Error("The server could not confirm the change.");
+    // After a service update, an older receipt without the email selection no longer matches this request.
+    return Response.json({ error: "conflict", code: "submission_conflict", submissionId: body.submissionId }, { status: 409 });
+  }, () => {});
+  const known = { workspace: async () => ({ text: "", revision: 1 }), sendChat: transport.send, resumeChat: async () => false };
+  window.jarvisWindow = new Proxy(known, { get: (api, name) => api[name] ?? (String(name).startsWith("on") ? () => () => {} : undefined) });
+  const saved = Object.getOwnPropertyDescriptors(globalThis);
+  const globals = { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true };
+  for (const [name, value] of Object.entries(globals)) Object.defineProperty(globalThis, name, { value, configurable: true });
+  const vite = await chatVite();
+  let root;
+  try {
+    const { createRoot } = await import("react-dom/client");
+    const { usePreviewChat, unconfirmedSendNotice, conflictNotice, conflictMailNote } = await vite.ssrLoadModule("/src/chat/usePreviewChat.ts");
+    let chat;
+    root = createRoot(window.document.querySelector("#root"));
+    const settle = async run => act(async () => { run?.(); for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve)); });
+    await act(async () => root.render(createElement(() => { chat = usePreviewChat([], "owner"); return null; })));
+    const email = { accountId: "acct-a", threadId: "t01", messageId: "t01m1", revision: "r1" };
+
+    await settle(() => assert.equal(chat.sendMail("Summarize this message.", email), true));
+    assert.equal(chat.error, unconfirmedSendNotice);
+    assert.deepEqual(chat.kept.map(k => [k.text, k.context, k.canRetry]), [["Summarize this message.", "Mail message", true]]);
+    const [{ id }] = chat.kept;
+
+    await settle(() => chat.retryHeld(id));
+    assert.equal(posts.length, 2);
+    assert.equal(posts[1].submissionId, posts[0].submissionId);
+    assert.deepEqual(posts[1].mailSelection, email);
+    assert.equal(chat.error, conflictNotice + conflictMailNote);
+    assert.match(chat.error, /may already have it\. Nothing was sent again.*Check the conversation before sending again\./);
+    assert.doesNotMatch(chat.error, /not stored/i);
+
+    await settle(() => chat.retryHeld(id));
+    assert.equal(posts.length, 2, "the refused id is never posted again");
+  } finally {
+    await act(async () => root?.unmount());
+    await vite.close();
+    window.close();
+    for (const name of Object.keys(globals)) {
+      if (saved[name]) Object.defineProperty(globalThis, name, saved[name]);
+      else delete globalThis[name];
+    }
+  }
 });

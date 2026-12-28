@@ -77,8 +77,11 @@ export const keptAttachedNotice=" Anything attached was not sent again and stays
  *  said to be saved in the conversation, never that anything succeeded. The conversation shows it. */
 export const receivedNotice=(received:{kind:"turn"|"steer";inThisConversation:boolean;answered?:boolean})=>
   "Jarvis already received this "+(received.kind==="steer"?"follow-up":"message")+(received.inThisConversation?"":" in another conversation")+", so nothing was sent again. It is saved there; "+(received.answered?"an answer to it is saved there too.":"Jarvis may not have answered it yet.");
-/** The server holds a different message under this press, so nothing was stored. Everything stays and nothing is sent again by itself. */
-export const conflictNotice="Jarvis holds a different message under this send, so this one was not stored. Your text, files and Home message are kept and nothing was sent again. Check the conversation, then send it again if you still want to.";
+/** The server refuses this press id: it holds it for different content, or an older record cannot show it was this message (one without the
+ *  Mail selection). So nothing is claimed about storage. The box, files and Home message are left as they are and nothing is sent again by itself. */
+export const conflictNotice="Jarvis could not confirm this message and may already have it. Nothing was sent again, and your draft, files and Home message are unchanged. Check the conversation before sending again.";
+/** A Mail selection is never carried into a later message. */
+export const conflictMailNote=" To ask about that email again, open it first.";
 /** The server said it may hold this press, but its answer did not match what this app sent (other conversation, other message, no proof). It is an unconfirmed send: nothing is released or replayed. */
 export const unprovenNotice="Jarvis said it may already hold this message, but that answer did not match what was sent, so nothing was changed. Your text, files and Home message are kept and nothing was sent again. Check the conversation before you send it again.";
 /** Files or a Home message that belonged to a message that was not confirmed are never carried silently into a different one. */
@@ -640,9 +643,9 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     setError(current=>current.startsWith(supersededNotice)||current.startsWith(supersededGapNotice)?current:receivedNotice(proof)+(kept?keptAttachedNotice:""));
     void history();
   };
-  // The server holds a different message under this press id. Nothing was stored; everything stays, the press is no longer held (a deliberate
-  // new press gets a fresh id anyway), and nothing is sent again.
-  const conflicted=(mine:Press)=>{release(mine.id);settle(mine.ticket,"released",owner);setError(conflictNotice);};
+  // The server refuses this press id (`conflictNotice`). Everything stays; the press is no longer held (a deliberate new press gets a fresh id
+  // anyway), and nothing is sent again.
+  const conflicted=(mine:Press)=>{release(mine.id);settle(mine.ticket,"released",owner);setError(conflictNotice+(mine.mail?conflictMailNote:""));};
   // A held press whose answer never came is looked for by its own id on the owner's reads: the active turn it opened, or the stored
   // message that names it, also after its reply finished or another device started a later one. Storage only. Nothing is posted, no reply
   // is attached and no Stop or Steer target moves. A message without this id (an older server, another device's identical words, a press still
