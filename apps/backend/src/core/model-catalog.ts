@@ -29,7 +29,7 @@ const fallback: ModelDeployment[] = [
   },
   {
     name: 'gpt-6-luna', model: 'gpt-6-luna', version: '2026-09-22', sku: 'GlobalStandard',
-    capacity: 50, capabilities: ['chat', 'responses', 'image'],
+    capacity: 300, capabilities: ['chat', 'responses', 'image'],
     reasoningEfforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
   },
 ];
