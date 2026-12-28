@@ -90,6 +90,8 @@ struct JarvisTodayScreen: View {
     /// Set by the Dictate widget or control; Home starts listening and clears it.
     @Binding var startCapture: Bool
     var onOpenChat: () -> Void = {}
+    /// The Tasks card's way to the whole list.
+    var onOpenTasks: () -> Void = {}
     /// The + above Dictate (#2523): the root opens the page that owns the action.
     var onQuickAction: (JarvisQuickAction) -> Void = { _ in }
     /// The delivery overview (#2688). Without a Factory client the card stays off Home.
@@ -368,23 +370,21 @@ struct JarvisTodayScreen: View {
     // MARK: Tasks panel
 
     /// Overdue, today, the other pins, then upcoming and undated work: every loaded open task, each once.
-    private var homeTasks: [VaultTask] {
-        guard let data = model.taskData.value else { return [] }
-        return JarvisNotesLogic.homeTasks(data.tasks, today: data.today,
-                                          pinned: JarvisSharedNotes.shared.current.pinnedTaskIds)
+    private var homeTasks: JarvisHomeTaskList {
+        JarvisNotesLogic.homeTasks(model.taskData.value?.tasks ?? [], today: model.taskData.value?.today ?? "",
+                                   pinned: JarvisSharedNotes.shared.current.pinnedTaskIds)
     }
 
     private var tasksPanel: some View {
-        let tasks = homeTasks
-        let expansion = JarvisTodayExpansion(total: tasks.count, isExpanded: listExpanded)
+        let list = homeTasks
         let section = model.taskData
-        let visible = Array(tasks.prefix(expansion.visible))
+        let visible = listExpanded ? list.tasks : Array(list.tasks.prefix(list.folded))
         return JarvisPanel(title: copy(.panelTasks), isFlush: true) {
             if let data = section.value { JarvisCount(data.total) }
         } content: {
             VStack(spacing: 0) {
-                if section.value != nil {
-                    if tasks.isEmpty {
+                if let data = section.value {
+                    if list.tasks.isEmpty {
                         JarvisEmptyState(
                             title: copy(.noOpenTasks), message: copy(.noOpenTasksMessage),
                             actionTitle: model.notesClient == nil ? nil : JarvisNotesCopy(language: language).newTask,
@@ -395,7 +395,8 @@ struct JarvisTodayScreen: View {
                             if task.id != visible.first?.id { JarvisDivider() }
                             taskRow(task)
                         }
-                        taskFooter(hidden: expansion.hidden)
+                        // The server cuts very long lists, so the count can name more than any list shows.
+                        taskFooter(hidden: list.tasks.count - list.folded, unlisted: max(data.total - list.tasks.count, 0))
                     }
                 } else if section.isLoading {
                     JarvisSkeletonLine(width: nil).padding(theme.spacing.large).accessibilityLabel(copy(.loading))
@@ -414,32 +415,49 @@ struct JarvisTodayScreen: View {
         .accessibilityIdentifier("today.due")
     }
 
-    @ViewBuilder private func taskFooter(hidden: Int) -> some View {
-        let canAdd = model.notesClient != nil
-        if hidden > 0 || canAdd {
+    @ViewBuilder private func taskFooter(hidden: Int, unlisted: Int) -> some View {
+        if unlisted > 0, listExpanded || hidden == 0 {
             JarvisDivider()
-            HStack(spacing: theme.spacing.small) {
-                if hidden > 0 {
-                    Button(listExpanded ? copy(.showLess)
-                           : JarvisTodayLocalization.string(.showMore, count: hidden, language: language)) {
-                        listExpanded.toggle()
-                    }
-                    .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
-                    .frame(minHeight: theme.size.touchTarget)
-                    .accessibilityIdentifier("today.list.expand")
-                }
-                Spacer(minLength: 0)
-                if canAdd {
-                    Button { sheet = .newTask } label: {
-                        Label(JarvisNotesCopy(language: language).newTask, systemImage: JarvisTaskMetrics.plus)
-                    }
-                    .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
-                    .frame(minHeight: theme.size.touchTarget)
-                    .accessibilityIdentifier("today.task.new")
-                }
-            }
-            .padding(.horizontal, theme.spacing.small)
+            Text(JarvisTodayLocalization.string(.tasksUnlisted, count: unlisted, language: language))
+                .font(JarvisFont.font(size: 12))
+                .foregroundStyle(design.palette.inkMuted)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, theme.spacing.medium)
+                .padding(.vertical, theme.spacing.small)
+                .accessibilityIdentifier("today.task.unlisted")
         }
+        JarvisDivider()
+        // With accessibility text sizes the three actions stand under each other.
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+            : AnyLayout(HStackLayout(spacing: theme.spacing.small))
+        layout {
+            if hidden > 0 {
+                Button(listExpanded ? copy(.showLess)
+                       : JarvisTodayLocalization.string(.showMore, count: hidden, language: language)) {
+                    listExpanded.toggle()
+                }
+                .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                .frame(minHeight: theme.size.touchTarget)
+                .accessibilityIdentifier("today.list.expand")
+            }
+            Button(copy(.allTasks), action: onOpenTasks)
+                .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                .frame(minHeight: theme.size.touchTarget)
+                .accessibilityIdentifier("today.task.all")
+            if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
+            if model.notesClient != nil {
+                Button { sheet = .newTask } label: {
+                    Label(JarvisNotesCopy(language: language).newTask, systemImage: JarvisTaskMetrics.plus)
+                }
+                .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                .frame(minHeight: theme.size.touchTarget)
+                .accessibilityIdentifier("today.task.new")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, theme.spacing.small)
     }
 
     private func taskRow(_ task: VaultTask) -> some View {

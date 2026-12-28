@@ -140,6 +140,8 @@ public enum JarvisTodayLocalizationKey: String, CaseIterable, Sendable {
     case notAvailable = "today.notAvailable"
     case couldNotLoadNamed = "today.couldNotLoadNamed"
     case noOpenTasksMessage = "today.noOpenTasks.message"
+    case allTasks = "today.tasks.all"
+    case tasksUnlisted = "today.tasks.unlisted"
     case calendarFailed = "today.calendarFailed"
     case tasksFailed = "today.tasksFailed"
     case openCalendar = "today.openCalendar"

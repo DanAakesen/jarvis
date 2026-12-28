@@ -268,7 +268,38 @@ final class JarvisNotesRedesignTests: XCTestCase {
     }
 
     private func homeIDs(_ tasks: [VaultTask], pinned: [String] = []) -> [String] {
-        JarvisNotesLogic.homeTasks(tasks, today: "2026-12-28", pinned: pinned).map(\.id)
+        JarvisNotesLogic.homeTasks(tasks, today: "2026-12-28", pinned: pinned).tasks.map(\.id)
+    }
+
+    /// The rows on the folded card.
+    private func foldedIDs(_ tasks: [VaultTask], pinned: [String] = []) -> [String] {
+        let list = JarvisNotesLogic.homeTasks(tasks, today: "2026-12-28", pinned: pinned)
+        return list.tasks.prefix(list.folded).map(\.id)
+    }
+
+    func testFoldedHomeKeepsEveryDueAndPinnedTaskAndFillsOnlySpareRows() {
+        let due = [openTask("overdue", line: 1, due: "2026-12-27"), openTask("today1", line: 2, due: "2026-12-28"),
+                   openTask("today2", line: 3, due: "2026-12-28")]
+        let other = [openTask("soon", line: 4, due: "2026-12-30"), openTask("undated", line: 5)]
+        let fourth = openTask("pinned", line: 6, version: "v1")
+        var preferences = JarvisNotesPreferences()
+        preferences.apply(.init(.pinTask, id: fourth.pinKey))
+        XCTAssertEqual(foldedIDs(due + other + [fourth], pinned: preferences.pinnedTaskIds),
+                       ["overdue", "today1", "today2", "pinned"])
+
+        // Moved to today it is still one row, now with the due work.
+        let moved = openTask("pinned", line: 6, due: "2026-12-28", version: "v2")
+        preferences.apply(.init(.replaceTask, from: fourth.pinKey, to: moved.pinKey))
+        XCTAssertEqual(foldedIDs(due + other + [moved], pinned: preferences.pinnedTaskIds),
+                       ["overdue", "today1", "today2", "pinned"])
+        XCTAssertEqual(homeIDs(due + other + [moved], pinned: preferences.pinnedTaskIds),
+                       ["overdue", "today1", "today2", "pinned", "soon", "undated"])
+
+        // Without deadlines the pins lead, and upcoming and undated work fills the rest of the three rows.
+        let pins = (1...4).map { openTask("pin\($0)", line: 10 + $0) }
+        XCTAssertEqual(foldedIDs(other + pins, pinned: pins.map(\.pinKey)), ["pin1", "pin2", "pin3", "pin4"])
+        XCTAssertEqual(foldedIDs(other + [pins[0]], pinned: [pins[0].pinKey]), ["pin1", "soon", "undated"])
+        XCTAssertEqual(foldedIDs(other), ["soon", "undated"])
     }
 
     func testHomeTasksShowDueWorkThenPinsThenUpcomingAndUndatedOnce() {

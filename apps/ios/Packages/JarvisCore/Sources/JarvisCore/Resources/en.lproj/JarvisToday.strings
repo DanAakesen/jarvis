@@ -121,6 +121,8 @@
 "today.notAvailable" = "Not available";
 "today.couldNotLoadNamed" = "Could not load %@";
 "today.noOpenTasks.message" = "Tasks you add show up here, with or without a date.";
+"today.tasks.all" = "All tasks";
+"today.tasks.unlisted" = "%ld not listed. Search in Tasks for the rest.";
 "today.calendarFailed" = "Calendar events could not be loaded.";
 "today.tasksFailed" = "Tasks could not be loaded.";
 "today.openCalendar" = "Open Calendar";

@@ -614,6 +614,10 @@ struct ContentView: View {
                 captureDictation: captureDictation,
                 startCapture: $dictateRequested,
                 onOpenChat: { navigate(to: .chat) },
+                onOpenTasks: {
+                    notesSelectedTab = .tasks
+                    navigate(to: .notes)
+                },
                 onQuickAction: openQuickAction,
                 factoryClient: factoryClient,
                 delivery: sessionDependencies.delivery,

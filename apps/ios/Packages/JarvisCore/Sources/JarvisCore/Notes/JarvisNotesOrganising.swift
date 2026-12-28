@@ -136,13 +136,21 @@ extension VaultTask {
     public var pinKey: String { "\(path)#\(version)" }
 }
 
+/// The rows of Home's Tasks card.
+public struct JarvisHomeTaskList: Equatable, Sendable {
+    /// Overdue, today, the other pins, then upcoming and undated work, each task once.
+    public let tasks: [VaultTask]
+    /// How many rows show before the card is expanded: every overdue, today and pinned task, and at least the preview.
+    public let folded: Int
+}
+
 extension JarvisNotesLogic {
-    /// Home's Tasks card: overdue and today, then the other pins in their stored order, then upcoming and undated work,
-    /// each task once. When two or more preview rows are left for that last group and upcoming work would fill them
-    /// all, the last of those rows goes to an undated task, so a task without a date is not hidden by dated ones.
+    /// Home's Tasks card: overdue and today, then the other pins in their stored order, then upcoming and undated work.
+    /// Upcoming and undated work only fills what is left of the preview. When two or more rows are left and upcoming
+    /// work would fill them all, the last one goes to an undated task, so a task without a date is not hidden.
     public static func homeTasks(
         _ tasks: [VaultTask], today: String, pinned: [String], preview: Int = JarvisTodayExpansion.cap
-    ) -> [VaultTask] {
+    ) -> JarvisHomeTaskList {
         let groups = taskGroups(tasks, today: today)
         let due = groups.overdue + groups.today
         var seen = Set(due.map(\.id))
@@ -150,11 +158,13 @@ extension JarvisNotesLogic {
         let pins = pinned.flatMap { byKey[$0] ?? [] }.filter { seen.insert($0.id).inserted }
         var upcoming = groups.upcoming.filter { !seen.contains($0.id) }
         var undated = groups.noDate.filter { !seen.contains($0.id) }
+        // A pinned task that became due is already among `due`, so it counts once.
         let spare = preview - due.count - pins.count
         if spare >= 2, upcoming.count >= spare, !undated.isEmpty {
             upcoming.insert(undated.removeFirst(), at: spare - 1)
         }
-        return due + pins + upcoming + undated
+        let rows = due + pins + upcoming + undated
+        return JarvisHomeTaskList(tasks: rows, folded: min(rows.count, max(preview, due.count + pins.count)))
     }
 
     /// Another device can pin a task this phone has not read yet, or rename or reschedule a pinned one, which gives
