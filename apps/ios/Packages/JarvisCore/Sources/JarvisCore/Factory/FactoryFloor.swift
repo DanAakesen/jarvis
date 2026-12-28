@@ -35,17 +35,29 @@ public struct FactoryFloorRow: Identifiable, Equatable, Sendable {
     public let card: FactoryBoardCard
     /// Labelled for a test the delivery overview does not offer: deferred, blocked or not deployed.
     public let isHeldTest: Bool
+    /// What a delivery report at least as new as the board says about the issue; it outranks the labels.
+    public let reportTone: FactoryOverviewTone?
 
-    public init(column: FactoryBoardColumnID, card: FactoryBoardCard, heldTests: Set<Int> = []) {
+    public init(
+        column: FactoryBoardColumnID, card: FactoryBoardCard, heldTests: Set<Int> = [],
+        reportTone: FactoryOverviewTone? = nil
+    ) {
         self.column = column
         self.card = card
-        isHeldTest = heldTests.contains(card.issue.number) && FactoryAwaitingTest.marks(card.issue)
+        self.reportTone = reportTone
+        isHeldTest = reportTone == nil && heldTests.contains(card.issue.number) && FactoryAwaitingTest.marks(card.issue)
     }
 
     public var id: Int { card.issue.number }
     /// Waiting for the owner's test (blue), as opposed to a decision (red).
-    public var isAwaitingTest: Bool { !isHeldTest && FactoryAwaitingTest.marks(card.issue) }
-    public var needsYou: Bool { !isHeldTest && (column == .needsDan || isAwaitingTest) }
+    public var isAwaitingTest: Bool {
+        if let reportTone { return reportTone == .test }
+        return !isHeldTest && FactoryAwaitingTest.marks(card.issue)
+    }
+    public var needsYou: Bool {
+        if let reportTone { return reportTone == .needsDan || reportTone == .test }
+        return !isHeldTest && (column == .needsDan || isAwaitingTest)
+    }
     public var needsDecision: Bool { needsYou && !isAwaitingTest }
     public var checks: FactoryChecksOutcome { FactoryChecksOutcome(card.pr?.checks) }
 
@@ -129,7 +141,59 @@ public enum FactoryDraftProject {
     }
 }
 
+/// The Board's named sections. Decisions and tests are apart, so no count mixes them.
+public enum FactoryBoardSectionID: String, CaseIterable, Sendable {
+    case decisions, tests, inProgress, inReview, ready, backlog, done
+}
+
 public enum FactoryFloor {
+    /// Every card, with what waits for Dan placed by the delivery report when it was built after the issue last
+    /// changed, so a decision answered since an older board is not still drawn as one and a held test is not counted.
+    /// An issue changed since the report keeps what its labels say.
+    public static func rows(
+        from board: FactoryBoard, report: FactoryOverview?,
+        search: String = "", agent: FactoryAgent? = nil, state: FactoryTaskState? = nil
+    ) -> [FactoryFloorRow] {
+        let checked = report.flatMap { FactoryOverviewTime.date($0.generatedAt) }
+        let tones = Dictionary(
+            (report?.items ?? []).map { ($0.issue.number, $0.tone) }, uniquingKeysWith: { first, _ in first })
+        return filtered(board, search: search, agent: agent, state: nil).map { row in
+            guard let tone = tones[row.id], let checked,
+                  let changed = FactoryOverviewTime.date(row.card.issue.updatedAt), checked >= changed,
+                  tone == .needsDan || tone == .test || row.column == .needsDan else { return row }
+            return FactoryFloorRow(column: column(row.column, reported: tone), card: row.card, reportTone: tone)
+        }
+        .filter { row in
+            state.map { !row.isAwaitingTest && row.card.task?.state == $0 } ?? true
+        }
+    }
+
+    /// The non-empty sections in order. A held test waits in Backlog: it is neither a decision nor a test.
+    public static func sections(_ rows: [FactoryFloorRow]) -> [(id: FactoryBoardSectionID, rows: [FactoryFloorRow])] {
+        let grouped = Dictionary(grouping: rows) { row -> FactoryBoardSectionID in
+            switch row.column {
+            case .needsDan: row.isAwaitingTest ? .tests : row.needsDecision ? .decisions : .backlog
+            case .inProgress: .inProgress
+            case .inReview: .inReview
+            case .ready: .ready
+            case .backlog: .backlog
+            case .done: .done
+            }
+        }
+        return FactoryBoardSectionID.allCases.compactMap { id in grouped[id].map { (id, $0) } }
+    }
+
+    private static func column(
+        _ column: FactoryBoardColumnID, reported tone: FactoryOverviewTone
+    ) -> FactoryBoardColumnID {
+        switch tone {
+        case .needsDan, .test: .needsDan
+        case .working: column == .inReview || column == .done ? column : .inProgress
+        case .queued: column == .needsDan ? .backlog : column
+        case .done: .done
+        }
+    }
+
     /// Every card in the board's column order, for the Board.
     public static func boardRows(
         from board: FactoryBoard,

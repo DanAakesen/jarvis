@@ -6,28 +6,35 @@ import SwiftUI
 /// through the cache the Factory page uses, with each project's board for the test labels. The backend reconciles
 /// GitHub itself, so these are reads of one source and never a second one.
 enum FactoryDeliveryLoader {
-    static func projects(client: JarvisFactoryClient, force: Bool = false) async -> JarvisResolved<[FactoryProject]> {
+    static func projects(
+        client: JarvisFactoryClient, force: Bool = false, newerThan: Date? = nil, cacheOnly: Bool = false
+    ) async -> JarvisResolved<[FactoryProject]> {
         let repository: JarvisRepository<[FactoryProject]> = await JarvisAppCache.repository(
             .factory, scope: "projects"
         ) { try await client.fetchProjects(validator: $0) }
-        return await repository.resolve(force: force)
+        return await repository.resolve(cacheOnly: cacheOnly, force: force, newerThan: newerThan)
     }
 
-    static func load(client: JarvisFactoryClient, now: Date = Date(), force: Bool = false) async throws -> JarvisDeliveryLoad {
+    static func load(
+        client: JarvisFactoryClient, now: Date = Date(), force: Bool = false, newerThan: Date? = nil,
+        cacheOnly: Bool = false
+    ) async throws -> JarvisDeliveryLoad {
         try await FactoryDeliveryReader.load(
             now: now,
-            projects: { await projects(client: client, force: force) },
+            projects: {
+                await projects(client: client, force: force, newerThan: newerThan, cacheOnly: cacheOnly)
+            },
             overview: { (projectID: String) async -> JarvisResolved<FactoryOverview> in
                 let repository: JarvisRepository<FactoryOverview> = await JarvisAppCache.repository(
                     .factory, scope: "overview:\(projectID)"
                 ) { try await client.fetchOverview(projectId: projectID, validator: $0) }
-                return await repository.resolve(force: force)
+                return await repository.resolve(cacheOnly: cacheOnly, force: force, newerThan: newerThan)
             },
             board: { (projectID: String) async -> JarvisResolved<FactoryBoard> in
                 let repository: JarvisRepository<FactoryBoard> = await JarvisAppCache.repository(
                     .factory, scope: projectID
                 ) { try await client.fetchBoard(projectId: projectID, validator: $0) }
-                return await repository.resolve(force: force)
+                return await repository.resolve(cacheOnly: cacheOnly, force: force, newerThan: newerThan)
             }
         )
     }
@@ -57,18 +64,24 @@ final class FactoryDeliveryHomeModel: ObservableObject {
 
     var isAvailable: Bool { state.isAvailable }
 
-    /// Call when Home appears, when the app returns to the foreground and when account access changes. Without account
+    /// Call when Home appears, when the app returns to the foreground and when account access changes. `opening`
+    /// shows the copy on the phone at once, marked as updating, and reads again however fresh it is. Without account
     /// access the summary is dropped, so nothing old stays on Home; without a client there is nothing to read.
-    func load(client: JarvisFactoryClient?, force: Bool = false) async {
+    func load(client: JarvisFactoryClient?, force: Bool = false, opening: Bool = false) async {
         guard !JarvisComposition.accountAccessSuspended else {
             state.clear()
             return
         }
         guard let client else { return }
-        let request = state.begin()
+        let since = opening ? Date() : nil
+        let request = state.begin(opening: opening)
+        if opening, state.data == nil,
+           let cached = try? await FactoryDeliveryLoader.load(client: client, cacheOnly: true) {
+            state.showCached(cached, for: request)
+        }
         let result: Result<JarvisDeliveryLoad, any Error>
         do {
-            result = .success(try await FactoryDeliveryLoader.load(client: client, force: force))
+            result = .success(try await FactoryDeliveryLoader.load(client: client, force: force, newerThan: since))
         } catch {
             result = .failure(error)
         }
@@ -90,7 +103,7 @@ struct HomeDeliveryUpdates: ViewModifier {
         content
             .task(id: scenePhase == .active) {
                 guard scenePhase == .active else { return }
-                await delivery.load(client: client)
+                await delivery.load(client: client, opening: true)
                 guard !fixtureMode else { return }
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .seconds(60)) } catch { return }
@@ -104,7 +117,7 @@ struct HomeDeliveryUpdates: ViewModifier {
     }
 
     private func reload() {
-        Task { await delivery.load(client: client) }
+        Task { await delivery.load(client: client, opening: true) }
     }
 }
 
@@ -129,8 +142,14 @@ struct FactoryDeliveryHomeCard: View {
             JarvisPanel(title: copy(.sectionDelivery), isFlush: true) {
                 if let data = model.state.data {
                     let isStale = model.state.isStale(at: Date())
-                    content(JarvisHomeDelivery(data), isStale: isStale)
-                    if isStale {
+                    let isUpdating = model.state.isUpdating
+                    content(JarvisHomeDelivery(data), isStale: isStale || isUpdating)
+                    if isUpdating {
+                        JarvisFreshness(state: .partial, text: copy(.deliveryUpdating))
+                            .padding(.horizontal, theme.spacing.large)
+                            .padding(.bottom, theme.spacing.medium)
+                            .accessibilityIdentifier("home.delivery.updating")
+                    } else if isStale {
                         freshness(data)
                             .padding(.horizontal, theme.spacing.large)
                             .padding(.bottom, theme.spacing.medium)

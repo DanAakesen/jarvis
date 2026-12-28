@@ -191,3 +191,4 @@
 "today.delivery.loadFailed" = "Factory could not be loaded.";
 "today.delivery.openFactory" = "Open Factory";
 "today.delivery.openHint" = "Opens it in Factory";
+"today.delivery.updating" = "Updating";

@@ -340,14 +340,17 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
 
     /// One-shot access for loaders that assemble several reads into a single screen. `cacheOnly` returns the cached
     /// value without any request (instant first paint). Otherwise the call waits for the refresh and keeps the cached
-    /// value when it fails, reporting the failure beside it.
-    public func resolve(cacheOnly: Bool = false, force: Bool = false) async -> JarvisResolved<Value> {
+    /// value when it fails, reporting the failure beside it. `newerThan` refreshes a copy asked for before that moment,
+    /// joining an identical read already running.
+    public func resolve(cacheOnly: Bool = false, force: Bool = false, newerThan: Date? = nil) async -> JarvisResolved<Value> {
         if cacheOnly { return JarvisResolved(value: await cachedValue(), error: nil) }
         guard let session = await cache.session() else { return JarvisResolved(value: nil, error: nil) }
         var value: Value?
         var error: (any Error)?
         let superseded = SupersededFlag()
-        for await update in updates(force: force, superseded: superseded) {
+        var required: Requirement?
+        if let newerThan { required = { (_: Value) -> Date? in newerThan } }
+        for await update in updates(force: force, newerThan: required, superseded: superseded) {
             switch update {
             case .cached(let cached, _):
                 value = cached

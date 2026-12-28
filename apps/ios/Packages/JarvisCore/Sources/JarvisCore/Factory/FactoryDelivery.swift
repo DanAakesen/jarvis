@@ -72,6 +72,8 @@ public struct FactoryDeliveryHomeState: Sendable {
     public private(set) var data: JarvisDeliveryWidgetData?
     public private(set) var isLastAvailable = false
     public private(set) var couldNotLoad = false
+    /// Home was opened and the read it asked for has not answered yet, so what shows is from before.
+    public private(set) var isUpdating = false
     private var request = 0
 
     public init() {}
@@ -84,13 +86,22 @@ public struct FactoryDeliveryHomeState: Sendable {
         return isLastAvailable || data.isStale || now.timeIntervalSince(data.generatedAt) > Self.overdueAfter
     }
 
-    public mutating func begin() -> Int {
+    public mutating func begin(opening: Bool = false) -> Int {
         request += 1
+        if opening { isUpdating = true }
         return request
+    }
+
+    /// The copy on the phone, shown while the newer read runs. It never replaces an answer already on screen.
+    public mutating func showCached(_ load: JarvisDeliveryLoad, for request: Int) {
+        guard request == self.request, data == nil else { return }
+        data = load.data
+        couldNotLoad = false
     }
 
     public mutating func finish(_ request: Int, _ result: Result<JarvisDeliveryLoad, any Error>) {
         guard request == self.request else { return }
+        isUpdating = false
         switch result {
         case .success(let load):
             data = load.data
@@ -106,6 +117,7 @@ public struct FactoryDeliveryHomeState: Sendable {
         data = nil
         isLastAvailable = false
         couldNotLoad = false
+        isUpdating = false
     }
 }
 
