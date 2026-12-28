@@ -316,11 +316,13 @@ describe('the list readouts the real tools declare', () => {
   it('tells Factory releases by version and state, and says a full list may have older ones behind it', () => {
     const list = (count: number) => ({
       project: { id: '1', name: 'Jarvis', repo: 'REPO-SECRET' },
-      releases: Array.from({ length: count }, (_, index) => ({ id: `r${index}`, version: `2026.11.${count - index}`, sha: 'SHA-SECRET', status: index === 0 ? 'deploying' : 'released' })),
+      releases: Array.from({ length: count }, (_, index) => ({ id: `r${index}`, version: `2026.11.${count - index}`, title: `2026.11.${count - index}`, sha: 'SHA-SECRET', createdAt: '2026-11-02T12:00:00Z', state: index === 0 ? 'deploying' : 'released' })),
     });
     expect(factoryReleasesReadout(list(2), {}, 'en')).toBe('I found 2 Factory releases. 2026.11.2, deploying. 2026.11.1, released.');
     expect(factoryReleasesReadout(list(2), {}, 'da')).toBe('Jeg fandt 2 Factory-udgivelser. 2026.11.2, udrulles. 2026.11.1, udgivet.');
     expect(factoryReleasesReadout(list(2), {}, 'en')).not.toMatch(/SECRET/u);
+    const untitled = { releases: [{ id: 'r', title: null, version: 'SHA-SECRET', sha: 'SHA-SECRET', createdAt: '2026-11-02T12:00:00Z', state: 'merged' }] };
+    expect(factoryReleasesReadout(untitled, {}, 'en')).toBe('I found 1 Factory release. the release from Monday 2 November, merged, no deployment recorded.');
     expect(factoryReleasesReadout(list(0), {}, 'en')).toBe('I found no Factory releases.');
     expect(factoryReleasesReadout(list(RELEASE_LIST_LIMIT), {}, 'en')).toContain(`The list was cut off at ${RELEASE_LIST_LIMIT} Factory releases, so there may be more.`);
     expect(factoryReleasesReadout([], {}, 'en')).toBeUndefined();

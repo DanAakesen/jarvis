@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import type { Project } from './projects.js';
+import { describeReleases } from './release-delivery.js';
 
 /** The most releases one read returns, newest first. A list this long may have more behind it. */
 export const RELEASE_LIST_LIMIT = 50;
@@ -165,6 +166,7 @@ export function registerReleaseViewRoutes(app: FastifyInstance) {
         defaultBranch: project.default_branch,
       },
       ...data,
+      releases: describeReleases(data, graph, Date.now()),
       graph,
     });
   });
