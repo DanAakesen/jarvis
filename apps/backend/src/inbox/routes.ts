@@ -86,7 +86,7 @@ const savedItems = {
     additionalProperties: false,
   },
 };
-const unconfirmed = 'Not confirmed as saved; some of it may already be in Jarvis Inbox. Retry with the same captureId; it will not be saved twice.';
+const unconfirmed = 'Not confirmed as saved; some of it may already be in Jarvis Inbox. Retry with the same captureId so saved notes are checked first.';
 
 function titleList(items: ReadonlyArray<{ title: string }>): string {
   return items.map(({ title }) => title).join('; ');

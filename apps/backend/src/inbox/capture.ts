@@ -110,8 +110,14 @@ export function createInboxCapture(options: {
     const ids = Array.from({ length: maxTriagedNotes }, (_value, position) => captureNoteId(value.captureId, position));
     const firstId = ids[0]!;
     const reserved = options.index ? await bestEffort(() => options.index!.reserve(firstId, signal), signal) : undefined;
-    const unconfirmed = reserved !== undefined && !reserved.row.path;
-    const busy = unconfirmed && !reserved.inserted && at.getTime() - reserved.row.createdAt.getTime() < inFlightMs;
+    const busy = reserved !== undefined && !reserved.inserted && !reserved.row.path &&
+      at.getTime() - reserved.row.createdAt.getTime() < inFlightMs;
+    // Drops the reservation this attempt made, only while it is still empty.
+    const release = async () => {
+      if (!reserved?.inserted) return;
+      await options.index!.release(firstId, reserved.row.createdAt, AbortSignal.timeout(5_000))
+        .catch(() => log('inbox.index_unavailable', { outcome: 'error' }));
+    };
     const items: Array<{ id: string; title: string }> = [];
     try {
       // The store says what landed; index rows can be missing. It is read before the model is asked again.
@@ -123,10 +129,12 @@ export function createInboxCapture(options: {
           // A closed note is still part of the saved set, but must not return to the live index.
           if (options.index && !item.closed) await bestEffort(() => options.index!.complete(item.id, item.path, item.sha, signal), signal);
         }
+        // A closed note is not completed above, so its placeholder would otherwise stay.
+        await release();
         return { items: found.map(({ id, title }) => ({ id, title })), triaged: false, repeated: true };
       }
       if (busy) {
-        throw new InboxError('conflict', 'An earlier attempt is not confirmed yet. Retry in a minute with the same captureId; it will not be saved twice.');
+        throw new InboxError('conflict', 'An earlier attempt with this captureId is not confirmed yet. Retry in a minute with the same captureId.');
       }
       items.push(...found.map(({ id, title }) => ({ id, title })));
 
@@ -167,10 +175,7 @@ export function createInboxCapture(options: {
       return { items, triaged, repeated: writes === 0 };
     } catch (error) {
       // An immediate retry must not be told this attempt is still running.
-      if (unconfirmed && !busy) {
-        await options.index!.forget(firstId, AbortSignal.timeout(5_000))
-          .catch(() => log('inbox.index_unavailable', { outcome: 'error' }));
-      }
+      await release();
       // Once a note exists, a later note's refusal or conflict must not read as "nothing was written".
       if (items.length === 0) throw error;
       throw new InboxError('unavailable', 'Only part of this capture is confirmed as saved.', { cause: error });

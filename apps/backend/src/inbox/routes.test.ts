@@ -88,6 +88,11 @@ function memoryIndexStore(now: () => Date): InboxIndexStore & { rows: Map<string
     },
     async upsertMany(values, signal) { for (const value of values) await store.upsert(value, signal); },
     async remove(ids) { for (const id of ids) rows.delete(id); },
+    async releaseReservation(itemId, createdAt) {
+      const row = rows.get(itemId);
+      if (!row || row.path || row.lastNudgedAt || row.lastFeedback || row.createdAt.getTime() !== createdAt.getTime()) return false;
+      return rows.delete(itemId);
+    },
     async removeIfUnchanged(itemId, match) {
       const row = rows.get(itemId);
       if (!row) return false;

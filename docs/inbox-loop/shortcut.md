@@ -22,7 +22,7 @@ In the Shortcuts app create a shortcut named **Inbox** with these actions in ord
 1. **Dictate Text** (or **Ask for Input**, type Text). Language: your usual one; Danish and English both work.
 2. **Format Date**: current date, custom format `yyyyMMddHHmmssSSS`.
 3. **Get Random Number** between 100000 and 999999.
-4. **Text**: the formatted date, a hyphen, then the random number. This is the capture key; a retry with the same key never saves twice.
+4. **Text**: the formatted date, a hyphen, then the random number. This is the capture key; reuse it when retrying so saved notes are found first.
 5. **Get Contents of URL**
    - URL: `https://<your Jarvis backend host>/inbox/capture` (the same host the Jarvis app uses)
    - Method: `POST`
