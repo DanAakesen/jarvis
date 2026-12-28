@@ -354,7 +354,7 @@ final class JarvisDeploymentOptionsTests: XCTestCase {
                 codexOptions
             )
         }
-        let copilotOptions = ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "claude-opus-5.5", "gemini-4-neon"]
+        let copilotOptions = ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "claude-sonnet-5.6", "gemini-4-neon"]
         XCTAssertEqual(
             JarvisDeploymentOptionsLogic.selectableCompatibleNames(
                 forRole: "copilot",

@@ -182,7 +182,7 @@ describe('set_task_model Codex discovery', () => {
     const switchToCodex = taskModelRequest(
       catalogue,
       { 'roles.codex.model': '"gpt-9-future"' },
-      { agent: 'copilot', modelOverride: 'claude-opus-5.5', reasoningOverride: 'high' },
+      { agent: 'copilot', modelOverride: 'claude-sonnet-5.6', reasoningOverride: 'high' },
     );
     const badEffortForNewDefault = await caught(setTaskModel.execute(
       { taskId: '42', agent: 'codex', reasoning: 'high' },
@@ -295,7 +295,7 @@ describe('create_task project default_agent validation', () => {
 
     // Codex-default project rejects Copilot-only model when agent is omitted.
     const crossAgentOnCodex = await caught(createTaskTool.execute(
-      { projectId: '2', prompt: 'Fix bug', model: 'claude-opus-5.5' },
+      { projectId: '2', prompt: 'Fix bug', model: 'claude-sonnet-5.6' },
       makeRequest('codex'),
       new AbortController().signal,
     ));

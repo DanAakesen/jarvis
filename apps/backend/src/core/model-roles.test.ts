@@ -58,7 +58,7 @@ describe('model roles across providers', () => {
     expect(roles.copilot.model).toBe('gpt-6.2-sol');
     expect(validateSettingsPatch({ roles: { copilot: { model: 'default' } } })?.roles?.copilot?.model).toBe('gpt-6.2-sol');
     expect(validateSettingsPatch({ copilot: { model: 'default' } })?.copilot?.model).toBe('gpt-6.2-sol');
-    expect(validateSettingsPatch({ copilot: { model: 'claude-opus-5.5' } })?.roles?.copilot?.model).toBe('claude-opus-5.5');
+    expect(validateSettingsPatch({ copilot: { model: 'claude-sonnet-5.6' } })?.roles?.copilot?.model).toBe('claude-sonnet-5.6');
     // Without discovered runner metadata, Codex offers no static fallback list and rejects writes.
     expect(modelsForRole(empty, 'codex')).toEqual([]);
     expect(codexTaskModels(empty)).toEqual([]);
@@ -90,6 +90,18 @@ describe('model roles across providers', () => {
     }), empty);
     expect(legacyNone.roles.codex).toEqual({ model: 'gpt-6.2-sol', reasoningEffort: 'default' });
     expect(legacyNone.codex).toEqual({ model: 'gpt-6.2-sol', reasoning: 'default' });
+  });
+
+  it('keeps a saved Copilot model that is no longer offered, without accepting it as a new choice', async () => {
+    for (const key of ['roles.copilot.model', 'copilot.model']) {
+      const saved = await readSettings(settings({
+        [key]: '"claude-delisted-model"',
+        'roles.copilot.reasoning_effort': '"high"',
+      }), catalogue);
+      expect(saved.roles.copilot).toEqual({ model: 'claude-delisted-model', reasoningEffort: 'high' });
+      expect(saved.copilot.model).toBe('claude-delisted-model');
+    }
+    expect(validateSettingsPatch({ copilot: { model: 'claude-delisted-model' } })).toBeNull();
   });
 
   it('uses discovered runner Codex models and per-model efforts without hardcoding while keeping 6.2 Astra explicit-only', async () => {
