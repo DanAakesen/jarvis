@@ -456,6 +456,8 @@ export interface ConversationStore {
     readonly excludeLiveTranscripts?: boolean;
     /** The owner's object ID. Only then are the owner's submission receipts attached to their messages; any other caller gets none. */
     readonly submissionOwner?: string;
+    /** Stored text and metadata a page may hold. The newest message always comes whole; `nextCursor` reaches the rest. */
+    readonly maxBytes?: number;
   }): Promise<ConversationHistoryPage>;
   searchMessages?(
     input: ConversationSearchInput,

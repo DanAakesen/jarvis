@@ -939,6 +939,102 @@ describe('conversation blocks in the message store', () => {
       .query('DELETE dbo.messages WHERE jarvis_session_id = @session');
   });
 
+  it('pages large saved replies by size without losing a row, a block, a file, a receipt or the live transcript mark', async () => {
+    const appConfig = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
+    const owner = appConfig.auth.ownerObjectId;
+    const budget = 8 * 1024 * 1024;
+    const store = createConversationStore(pool);
+    const session = await store.createSession({ channel: 'chat', language: 'en' });
+    // About 4 MiB of NVARCHAR per reply: eight tables as large as a window block may be.
+    const largeBlocks = () => Array.from({ length: 8 }, () => ({
+      version: 1, id: randomUUID(), type: 'view', windowId: 'large', title: 'Large', summary: 'Large',
+      source: { label: 'Jarvis', issuedAt: '2026-12-28T10:00:00.000Z' },
+      data: { view: { version: 1, renderer: 'table', title: 'Large', source: { id: 'now', status: 'complete' },
+        data: { columns: ['Value'], rows: Array.from({ length: 128 }, () => ['x'.repeat(2_000)]) } } },
+    } as const));
+    const attachmentId = randomUUID();
+    await pool.request().input('id', sql.VarChar(36), attachmentId).input('owner', sql.UniqueIdentifier, owner)
+      .query(`INSERT dbo.conversation_attachments (id, owner_object_id, file_name, content_type, size_bytes, sha256, blob_name, status, expires_at)
+        VALUES (@id, @owner, N'plan.txt', N'text/plain', 4, REPLICATE('a', 64), N'attachments/plan', N'ready', DATEADD(day, 1, SYSUTCDATETIME()))`);
+    for (let exchange = 0; exchange < 6; exchange += 1) {
+      const text = `Question ${exchange}`;
+      const dan = await store.addMessage({ sessionId: session.id, role: 'dan', text, model: null,
+        submission: { owner, id: randomUUID(), kind: 'turn', payloadHash: submissionPayloadHash(text, []) },
+        ...(exchange === 1 ? { attachmentIds: [attachmentId], attachmentOwnerObjectId: owner, attachmentRetentionDays: 1 } : {}) });
+      if (exchange === 3) {
+        await createToolCallStore(pool).record({ messageId: dan!.id, tool: 'synthetic_check', arguments: {}, result: {}, outcome: 'ok' });
+      }
+      await store.addMessage({ sessionId: session.id, role: 'jarvis', text: `Answer ${exchange}`, model: 'pi', blocks: largeBlocks() });
+    }
+
+    const scope = { sessionId: session.id, submissionOwner: owner };
+    const full = await store.getHistory({ ...scope, limit: 12 });
+    expect([full.messages.length, full.nextCursor]).toEqual([12, null]);
+    expect(full.messages[2]!.attachments.map(file => file.name)).toEqual(['plan.txt']);
+    expect(full.messages[6]!.toolCalls.map(call => call.tool)).toEqual(['synthetic_check']);
+    expect(full.messages.filter(message => message.submissionId)).toHaveLength(6);
+
+    const pages = [];
+    let before: string | undefined;
+    do {
+      const page = await store.getHistory({ ...scope, limit: 50, maxBytes: budget, ...(before === undefined ? {} : { before }) });
+      expect(page.messages.length).toBeGreaterThan(0);
+      expect(page.messages.reduce((bytes, message) => bytes + 2 * JSON.stringify(message.blocks ?? []).length, 0))
+        .toBeLessThanOrEqual(budget);
+      if (page.nextCursor !== null) expect(page.nextCursor).toBe(page.messages[0]!.id);
+      pages.unshift(page.messages);
+      before = page.nextCursor ?? undefined;
+    } while (before !== undefined);
+    expect(pages.length).toBeGreaterThan(2);
+    expect(pages.flat()).toEqual(full.messages);
+
+    // One message larger than the whole budget is still returned complete.
+    const single = await store.getHistory({ ...scope, limit: 50, maxBytes: 1 });
+    expect(single.messages).toEqual([full.messages.at(-1)]);
+    expect(single.nextCursor).toBe(full.messages.at(-1)!.id);
+
+    const app = buildApp(appConfig, undefined, {
+      modules: [createConversationModule()], conversationStore: store,
+      auth: async () => ({ objectId: owner, tenantId: appConfig.auth.tenantId, displayName: 'Owner' }),
+    });
+    try {
+      const response = await app.inject({ method: 'GET', url: `/conversation/history?sessionId=${session.id}`,
+        headers: { authorization: 'Bearer a.b.c' } });
+      expect(response.statusCode).toBe(200);
+      expect(response.rawPayload.length).toBeLessThan(budget);
+      const body = response.json() as { messages: { id: string; blocks?: unknown }[]; nextCursor: string };
+      const newest = pages.at(-1)!;
+      expect(body.messages.map(message => message.id)).toEqual(newest.map(message => message.id));
+      expect(body.messages.at(-1)!.blocks).toEqual(newest.at(-1)!.blocks);
+      expect(body.nextCursor).toBe(newest[0]!.id);
+    } finally { await app.close(); }
+
+    const voice = await store.createSession({ channel: 'voice', language: 'en' });
+    await store.addMessage({ sessionId: voice.id, role: 'dan', text: 'Book it', model: null });
+    await store.addMessage({ sessionId: voice.id, role: 'jarvis', text: 'Booked.', model: 'pi',
+      sourceItemId: `live-speech:unverified:${randomUUID()}` });
+    expect((await store.getHistory({ sessionId: voice.id, limit: 50, maxBytes: 1 })).messages)
+      .toEqual([expect.objectContaining({ provenance: 'live_transcript' })]);
+
+    // Ordinary pages are the same with and without the limit.
+    const common = await store.createSession({ channel: 'chat', language: 'en' });
+    await pool.request().input('session', sql.BigInt, BigInt(common.id))
+      .query(`INSERT dbo.messages (jarvis_session_id, role, text)
+        SELECT TOP (60) @session, N'dan', N'Small' FROM sys.all_objects`);
+    const ordinary = await store.getHistory({ sessionId: common.id, limit: 50, maxBytes: budget });
+    expect(ordinary).toEqual(await store.getHistory({ sessionId: common.id, limit: 50 }));
+    expect([ordinary.messages.length, ordinary.nextCursor]).toEqual([50, ordinary.messages[0]!.id]);
+    const older = await store.getHistory({ sessionId: common.id, limit: 50, maxBytes: budget, before: ordinary.nextCursor! });
+    expect([older.messages.length, older.nextCursor]).toEqual([10, null]);
+
+    const ids = [session.id, voice.id, common.id].map(Number).join(', ');
+    await pool.request().batch(`
+      DELETE dbo.conversation_attachments WHERE id = '${attachmentId}';
+      DELETE dbo.conversation_submissions WHERE session_id IN (${ids});
+      DELETE t FROM dbo.tool_calls t JOIN dbo.messages m ON m.id = t.message_id WHERE m.jarvis_session_id IN (${ids});
+      DELETE dbo.messages WHERE jarvis_session_id IN (${ids});`);
+  });
+
   it('keeps 64000 bytes for all other metadata and caps a reply at 8 blocks and 8 MiB', async () => {
     const { id: sessionId } = await createConversationStore(pool).createSession({ channel: 'chat', language: 'en' });
     // Metadata of exactly `bytes` NVARCHAR bytes holding `blocks` entries, the ninth of which may be any JSON value.

@@ -389,6 +389,9 @@ const historySchema = {
   additionalProperties: false,
 };
 
+// One History response. It is the largest metadata one reply may store (migration 0175), counted as NVARCHAR.
+const historyPageByteLimit = 8 * 1024 * 1024;
+
 function streamEvent(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
@@ -2067,6 +2070,7 @@ return {
       const submissionOwner = draftOwner(request);
       const page = await app.conversationStore.getHistory({
         limit,
+        maxBytes: historyPageByteLimit,
         ...(before === undefined ? {} : { before }),
         ...(sessionId || session?.runtimeTest ? { sessionId: resolvedSessionId! } : {}),
         ...(!sourceMessageId && !sessionId ? { excludeRuntimeTests: true } : {}),
