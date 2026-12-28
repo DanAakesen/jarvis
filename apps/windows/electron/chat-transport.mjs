@@ -28,9 +28,11 @@ export async function* readEvents(body, maxLength=2_000_000) {
         }
         if(lines.length)yield {name,data:JSON.parse(lines.join("\n"))};
       }
-      pieces=[buffer];length=buffer.length;
+      pieces=[buffer];length=buffer.length;tail=buffer.slice(-3);
     }
-    if(length>maxLength) throw new Error("A chat event exceeded the supported size.");
+    // A separator that has only partly arrived is not part of the event, so chunking cannot change what fits.
+    const arriving=tail.match(/(?:\r?\n\r?|\r)$/)?.[0].length??0;
+    if(length-arriving>maxLength) throw new Error("A chat event exceeded the supported size.");
   }
 }
 export function createChatTransport(request, emit, origins){

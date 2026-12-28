@@ -13,6 +13,24 @@ test("split UTF-8 SSE framing supports CRLF, LF, comments, multiple records and 
   const out=[];for await(const event of readEvents(body))out.push(event);
   assert.deepEqual(out,[{name:"commentary",data:{text:"dansk ø"}},{name:"food_invitation",data:null}]);
 });
+test("chunking does not change what fits the size limit, also when the separator arrives in parts",async()=>{
+  const payload='event: done\r\ndata: {"text":"👍å漢"}',size=encoder.encode(payload).length;
+  const read=async(parts,limit)=>{
+    const out=[];
+    const body=new ReadableStream({start(c){for(const part of parts)c.enqueue(part);c.close();}});
+    for await(const event of readEvents(body,limit))out.push(event.data.text);
+    return out;
+  };
+  for(const separator of ["\n\n","\r\n\n","\n\r\n","\r\n\r\n"]){
+    const bytes=encoder.encode(payload+separator);
+    const splits=[...bytes.keys()].map(at=>[bytes.subarray(0,at),bytes.subarray(at)]);
+    for(const parts of [...splits,[...bytes].map(byte=>Uint8Array.of(byte))]){
+      assert.deepEqual(await read(parts,payload.length),["👍å漢"]);
+      await assert.rejects(read(parts,payload.length-1),/exceeded the supported size/);
+    }
+    for(let end=size;end<bytes.length;end++)assert.deepEqual(await read([bytes.subarray(0,end)],payload.length),[]);
+  }
+});
 test("a large saved reply is delivered once; an oversized or unfinished one is reported and never sent again",async()=>{
   const done=size=>"event: done\ndata: "+JSON.stringify({id:"82",text:"x".repeat(size)})+"\n\n";
   const run=async reply=>{
