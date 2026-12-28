@@ -1832,14 +1832,18 @@ function authorizedDan(request: FastifyRequest): boolean {
     request.principal?.objectId === request.server.ownerObjectId;
 }
 
-/** One read of the tab list after an open the PC could not confirm; past this the outcome simply stays unknown. */
+/** The one look at Chrome's tabs after an open the PC could not confirm. It is a single scan, but may take several list pages. */
 const unconfirmedOpenReadMs = 4_000;
+/** The extension cuts a tab address at this length, so an address that long cannot be proven to be exactly the one asked for. */
+const maxTabUrlLength = 2_048;
 
 /**
- * After an external open the PC could not confirm, reads the tab list once and, only when Chrome's single focused tab shows
- * exactly the requested address, says that it is visible. That is no proof this request made the tab or of what the page
- * holds, so the outcome stays unknown and nothing is opened, clicked, typed or snapshotted. Any other result, refusal, stop
- * or read failure returns the unknown outcome as it was; no other tab's address or title is ever reported.
+ * After an external open the PC could not confirm, scans Chrome's tab list once (several pages at most, all inside one time
+ * limit) and, only when Chrome's single focused tab shows exactly the requested address, says that it was visible when
+ * checked. That is no proof this request made the tab, of what the page holds or that it still shows now, so the outcome stays
+ * unknown and nothing is opened, clicked, typed or snapshotted. Any other result, refusal, stop or read failure returns the
+ * unknown outcome as it was. No address or title is reported, and the scan is made once per uncertain open: a repeat of the
+ * same call in the request gets the same answer.
  */
 async function focusedTabShowsOpen(
   executor: BrowserExecutor,
@@ -1847,30 +1851,36 @@ async function focusedTabShowsOpen(
   signal: AbortSignal,
   unknown: ChromeOpenUnconfirmed,
 ): Promise<ToolFailure> {
+  if (unknown.checked) return unknown.checked;
   const requested = safeUrl(url);
   const overtaken = () => (pcTurn.getStore() as { overtaken?: () => boolean } | undefined)?.overtaken?.() === true;
   if (!requested || signal.aborted || overtaken()) return unknown;
   const reading = AbortSignal.any([signal, AbortSignal.timeout(unconfirmedOpenReadMs)]);
+  const settled = (outcome: ToolFailure): ToolFailure => {
+    if (!signal.aborted && !overtaken()) unknown.checked = outcome;
+    return outcome;
+  };
   let tabs: readonly BrowserTab[];
   try {
     tabs = await executor.listTabs(reading);
   } catch {
-    return unknown;
+    return settled(unknown);
   }
   // A newer request can take the PC while the list is read, and the list can come back after the stop or the time limit.
-  if (reading.aborted || overtaken()) return unknown;
+  if (reading.aborted || overtaken()) return settled(unknown);
   const focused = tabs.filter((tab) => tab.focused);
-  if (focused.length !== 1) return unknown;
-  try {
-    if (new URL(focused[0]!.url).href !== requested) return unknown;
-  } catch {
-    return unknown;
+  if (focused.length !== 1 || requested.length >= maxTabUrlLength || focused[0]!.url.length >= maxTabUrlLength) {
+    return settled(unknown);
   }
-  const address = cleanObservedText(redactObservedUrl(requested), 160);
-  return new ToolFailure(
-    `Chrome's focused tab shows ${address}, the requested address, but the open was not confirmed, so I do not know whether this request made that tab or what the page holds. Nothing was clicked, typed or read there. Do not open it again; say only that the address is visible.`,
+  try {
+    if (new URL(focused[0]!.url).href !== requested) return settled(unknown);
+  } catch {
+    return settled(unknown);
+  }
+  return settled(new ToolFailure(
+    'When I checked, Chrome\'s focused tab showed the requested address, but the open was not confirmed, so I do not know whether this request made that tab or what the page holds, and it may have changed since. Nothing was clicked, typed or read there and I did not open it again; say only that the address was visible.',
     { outcomeUnknown: true },
-  );
+  ));
 }
 
 async function chooseTab(

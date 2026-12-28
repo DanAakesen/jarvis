@@ -11,6 +11,7 @@ import { windowsTurn } from './windows-origin.js';
 import { createPcModule, pcTurn, type PcTurn } from '../pc/pc-tools.js';
 import { DesktopPcChannel } from './desktop-pc.js';
 import { confirmToolCall } from './tool-calls.js';
+import { withConfirmationTurn } from './owner-interactions.js';
 
 const live = () => new AbortController().signal;
 const snapshot = { tabId: 'tab_1', snapshotId: '2ed79a11-b638-5283-84d6-a362ee8fc50f', title: 'Wikipedia', url: 'https://en.wikipedia.org/', elements: [] } as BrowserSnapshot;
@@ -76,8 +77,7 @@ describe('a Chrome open the PC could not confirm may still have made the tab', (
   const tab = (id: string, pageUrl: string, focused: boolean, title = 'Google Search') => ({ id, title, url: pageUrl, focused });
   const tabs = (...list: unknown[]) => ({ type: 'result', result: { tabs: list, nextOffset: null } });
   const unknownMessage = 'Chrome may have opened the page, but the PC could not confirm it. Check Chrome before repeating.';
-  const visibleMessage = (address: string) =>
-    `Chrome's focused tab shows ${address}, the requested address, but the open was not confirmed, so I do not know whether this request made that tab or what the page holds. Nothing was clicked, typed or read there. Do not open it again; say only that the address is visible.`;
+  const visibleMessage = 'When I checked, Chrome\'s focused tab showed the requested address, but the open was not confirmed, so I do not know whether this request made that tab or what the page holds, and it may have changed since. Nothing was clicked, typed or read there and I did not open it again; say only that the address was visible.';
 
   type Host = (command: string, args: Record<string, unknown>) => Record<string, unknown> | 'hang';
 
@@ -91,7 +91,7 @@ describe('a Chrome open the PC could not confirm may still have made the tab', (
       const { id, command, arguments: args } = frame.data;
       sent.push(command);
       const reply = host(command, args);
-      if (reply !== 'hang') queueMicrotask(() => { channel.receipt('owner', session, id, reply); });
+      if (reply !== 'hang') setImmediate(() => { channel.receipt('owner', session, id, reply); });
       return true;
     });
     channel.updateStatus('owner', session, { controlPaused: false, wakeWord: false, capabilities: ['chrome'] });
@@ -101,12 +101,20 @@ describe('a Chrome open the PC could not confirm may still have made the tab', (
       server: { ownerObjectId: owner, workspaceCommands: { execute: async () => undefined }, jarvisTools: { get: (name: string) => pcTools.get(name) } },
     } as unknown as FastifyRequest;
     const turn = { overtaken: input.overtaken ?? (() => false) } as PcTurn;
-    const search = (goal = 'Search Google for Mac mini M4') => pcTurn.run(turn, () =>
-      createBrowserAgent(idle, text).runTask({ goal, url: input.url ?? url }, request, input.signal ?? live()))
+    const signal = input.signal ?? live();
+    const inTurn = <T>(turnId: string, run: () => Promise<T>) => withConfirmationTurn(turnId, () => pcTurn.run(turn, run));
+    /** `browser_do`'s external open, as one request's model call. */
+    const search = (pageUrl = input.url ?? url, turnId = '301') => inTurn(turnId, () =>
+      createBrowserAgent(idle, text).runTask({ goal: 'Search Google for Mac mini M4', url: pageUrl }, request, signal))
       .then(() => undefined, (error: unknown) => error);
-    return { sent, search };
+    /** The same open asked straight of `pc_open`. */
+    const open = (pageUrl = input.url ?? url, turnId = '301') => inTurn(turnId, () =>
+      pcTools.get('pc_open')!.execute({ target: 'url', value: pageUrl }, request, signal))
+      .then(() => undefined, (error: unknown) => error);
+    return { sent, search, open, count: (command: string) => sent.filter((sentCommand) => sentCommand === command).length };
   }
   const afterFailedOpen = (command: string, tabsReply: Record<string, unknown>) => command === 'open_url' ? failed : tabsReply;
+  const confirmedOpen = { type: 'result', result: { opened: true, tab: 'tab_2' } };
 
   it('the extension failing after it made the tab is an unknown outcome, never a plain failure and never a second open', async () => {
     const { sent, search } = chrome((command) => afterFailedOpen(command, { type: 'error', error: 'failed' }));
@@ -117,24 +125,29 @@ describe('a Chrome open the PC could not confirm may still have made the tab', (
     expect(sent).toEqual(['open_url', 'browser_tabs']);
   });
 
-  it('says only that the address is visible when Chrome\'s one focused tab shows exactly it, and shows no other tab', async () => {
+  it('says only that the address was visible when Chrome\'s one focused tab shows exactly it, with no address or other tab', async () => {
     const { sent, search } = chrome((command) => afterFailedOpen(command, tabs(
       tab('tab_1', 'https://mybank.example/accounts', false, 'My bank'), tab('tab_2', url, true),
     )));
     const error = await search();
     expect(error).toBeInstanceOf(ToolFailure);
-    expect(error).toMatchObject({ outcomeUnknown: true, message: visibleMessage(url) });
-    expect((error as ToolFailure).message).not.toMatch(/bank|tab_/iu);
+    expect(error).toMatchObject({ outcomeUnknown: true, message: visibleMessage });
+    expect((error as ToolFailure).message).not.toMatch(/bank|tab_|google|mac/iu);
     expect(sent).toEqual(['open_url', 'browser_tabs']);
     // What Chat and PI hand on keeps that wording and does not say "Not done."
-    expect(confirmToolCall('browser_do', 'error', { error: (error as ToolFailure).message, outcomeUnknown: true })).toBe(visibleMessage(url));
+    expect(confirmToolCall('browser_do', 'error', { error: (error as ToolFailure).message, outcomeUnknown: true })).toBe(visibleMessage);
   });
 
-  it('keeps a very long address inside the failure limit', async () => {
+  it('proves a long address only while the extension cannot have cut it', async () => {
     const long = `https://www.google.com/search?q=${'a'.repeat(1_900)}#frag`;
-    const { search } = chrome((command) => afterFailedOpen(command, tabs(tab('tab_1', long, true))), { url: long });
-    const error = await search();
-    expect(error).toMatchObject({ outcomeUnknown: true, message: expect.stringMatching(/^Chrome's focused tab shows https:\/\/www\.google\.com\//u) });
+    const exact = chrome((command) => afterFailedOpen(command, tabs(tab('tab_1', long, true))), { url: long });
+    expect(await exact.search()).toMatchObject({ message: visibleMessage });
+
+    // At the 2048-character cut the tab's address could be the start of a longer one.
+    const cut = `https://www.google.com/search?q=${'a'.repeat(2_048 - 32)}`;
+    expect(cut).toHaveLength(2_048);
+    const truncated = chrome((command) => afterFailedOpen(command, tabs(tab('tab_1', cut, true))), { url: cut });
+    expect(await truncated.search()).toMatchObject({ message: unknownMessage });
   });
 
   it.each([
@@ -154,6 +167,26 @@ describe('a Chrome open the PC could not confirm may still have made the tab', (
     const error = await search();
     expect(error).toMatchObject({ outcomeUnknown: true, message: unknownMessage });
     expect(sent).toEqual(['open_url', 'browser_tabs']);
+  });
+
+  it('reads one scan that may span several list pages, and gives up on one that never ends', async () => {
+    const pages = (focusedOn: number[]): Host => (command, args) => {
+      if (command === 'open_url') return failed;
+      const page = Number(args.offset ?? 0);
+      return { type: 'result', result: { tabs: [tab(`tab_${page}`, page === 1 ? url : 'https://example.com/', focusedOn.includes(page))], nextOffset: page < 2 ? page + 1 : null } };
+    };
+    const matching = chrome(pages([1]));
+    expect(await matching.search()).toMatchObject({ message: visibleMessage });
+    expect(matching.sent).toEqual(['open_url', 'browser_tabs', 'browser_tabs', 'browser_tabs']);
+
+    const twoInFront = chrome(pages([1, 2]));
+    expect(await twoInFront.search()).toMatchObject({ message: unknownMessage });
+
+    const endless = chrome((command, args) => command === 'open_url' ? failed
+      : { type: 'result', result: { tabs: [tab('tab_1', 'https://example.com/', false)], nextOffset: Number(args.offset ?? 0) + 1 } });
+    expect(await endless.search()).toMatchObject({ message: unknownMessage });
+    // The listing's own page limit stops it.
+    expect(endless.count('browser_tabs')).toBe(250);
   });
 
   it('does not look at the tabs once Dan stopped the request or a newer request took the PC', async () => {
@@ -200,12 +233,81 @@ describe('a Chrome open the PC could not confirm may still have made the tab', (
   });
 
   it('makes no extra tab read after an open the PC confirmed', async () => {
-    const { sent, search } = chrome((command) => command === 'open_url'
-      ? { type: 'result', result: { opened: true, tab: 'tab_2' } }
-      : tabs(tab('tab_2', url, true)));
+    const { sent, search } = chrome((command) => command === 'open_url' ? confirmedOpen : tabs(tab('tab_2', url, true)));
     // The task's own look for the opened tab and the snapshot's check, as before; the unanswered snapshot ends it.
     expect(await search()).toBeInstanceOf(ToolFailure);
     expect(sent).toEqual(['open_url', 'browser_tabs', 'browser_tabs', 'browser_snapshot']);
+  });
+
+  describe('when the model repeats the open after the acknowledgement was lost', () => {
+    const lost = (command: string) => afterFailedOpen(command, tabs(tab('tab_1', url, true)));
+
+    it('sends the navigation once and gives the same answer, with one tab scan, for a repeated browser_do', async () => {
+      const { search, count } = chrome(lost);
+      const first = await search();
+      const repeat = await search();
+      expect(first).toMatchObject({ outcomeUnknown: true, message: visibleMessage });
+      expect(repeat).toMatchObject({ outcomeUnknown: true, message: visibleMessage });
+      expect(count('open_url')).toBe(1);
+      expect(count('browser_tabs')).toBe(1);
+    });
+
+    it('does not scan again for a scan that found nothing either', async () => {
+      const { search, count } = chrome((command) => afterFailedOpen(command, tabs(tab('tab_1', 'https://example.com/', true))));
+      await search();
+      expect(await search()).toMatchObject({ message: unknownMessage });
+      expect(count('open_url')).toBe(1);
+      expect(count('browser_tabs')).toBe(1);
+    });
+
+    it('holds across the other tool in both directions', async () => {
+      const toPc = chrome(lost);
+      await toPc.search();
+      expect(await toPc.open()).toMatchObject({ outcomeUnknown: true, message: visibleMessage });
+      expect(toPc.count('open_url')).toBe(1);
+
+      const toBrowser = chrome(lost);
+      expect(await toBrowser.open()).toMatchObject({ outcomeUnknown: true, message: unknownMessage });
+      // The browser tool still has its one look, and no second navigation.
+      expect(await toBrowser.search()).toMatchObject({ outcomeUnknown: true, message: visibleMessage });
+      expect(await toBrowser.search()).toMatchObject({ message: visibleMessage });
+      expect(toBrowser.count('open_url')).toBe(1);
+      expect(toBrowser.count('browser_tabs')).toBe(1);
+    });
+
+    it('leaves the next request, another address, a refusal and a confirmed open as they were', async () => {
+      const next = chrome(lost);
+      await next.search();
+      await next.search(url, '302');
+      expect(next.count('open_url')).toBe(2);
+
+      const other = chrome(lost);
+      await other.search();
+      await other.open(`${url}&hl=da`);
+      await other.open(`${url}#results`);
+      expect(other.count('open_url')).toBe(3);
+
+      const refused = chrome(() => ({ type: 'error', error: 'not_allowed' }));
+      await refused.search();
+      await refused.open();
+      expect(refused.count('open_url')).toBe(2);
+
+      const confirmed = chrome((command) => command === 'open_url' ? confirmedOpen : tabs(tab('tab_2', url, true)));
+      await confirmed.search();
+      await confirmed.open();
+      expect(confirmed.count('open_url')).toBe(2);
+    });
+
+    it('lets a repeat that overlaps the first wait for it, taking an uncertain answer but not changing a confirmed one', async () => {
+      const uncertain = chrome(lost);
+      const both = await Promise.all([uncertain.search(), uncertain.open(), uncertain.search()]);
+      expect(both.every((error) => (error as ToolFailure).outcomeUnknown === true)).toBe(true);
+      expect(uncertain.count('open_url')).toBe(1);
+
+      const confirmed = chrome((command) => command === 'open_url' ? confirmedOpen : tabs(tab('tab_2', url, true)));
+      await Promise.all([confirmed.open(), confirmed.open()]);
+      expect(confirmed.count('open_url')).toBe(2);
+    });
   });
 });
 

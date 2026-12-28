@@ -104,9 +104,48 @@ const maxTurnTargets = 100;
 const pcRefused = 'The PC refused that action.';
 /** The PC answered an `open_url` with its general failure, which can follow a tab that did open. Typed so no caller reads its text. */
 export class ChromeOpenUnconfirmed extends ToolFailure {
+  /** What the one look at Chrome's tabs after this open made of it, so a repeat in the same turn reuses it instead of looking again. */
+  checked?: ToolFailure;
+
   constructor() {
     super('Chrome may have opened the page, but the PC could not confirm it. Check Chrome before repeating.', mayHaveHappened);
   }
+}
+
+/**
+ * One request's uncertain `open_url` per full address, so that when the model repeats the call (by either tool) after a lost
+ * acknowledgement the same outcome comes back and no second tab is made. It follows the request's own message id, so a new
+ * request, another address, a refusal and a confirmed open are not touched. A repeat that overlaps an open still running waits for
+ * it and then either takes its uncertain outcome or goes on as before.
+ */
+function createUncertainUrlOpens(maxTurns: number) {
+  type Entry = { pending?: Promise<void> | undefined; unknown?: ChromeOpenUnconfirmed };
+  const turns = new Map<string, Map<string, Entry>>();
+  return async <T>(input: unknown, signal: AbortSignal, send: () => Promise<T>): Promise<T> => {
+    const turn = currentConfirmationTurn();
+    const url = isRecord(input) && input.target === 'url' && typeof input.value === 'string'
+      ? validateUrl(input.value) : undefined;
+    if (!turn || !url) return send();
+    const entries = turns.get(turn) ?? new Map<string, Entry>();
+    turns.set(turn, entries);
+    if (turns.size > maxTurns) turns.delete(turns.keys().next().value!);
+    for (let held = entries.get(url)?.pending; held; held = entries.get(url)?.pending) await untilAborted(held, signal);
+    const known = entries.get(url)?.unknown;
+    if (known) throw known.checked ?? known;
+    let settle!: () => void;
+    const entry: Entry = { pending: new Promise<void>((resolve) => { settle = resolve; }) };
+    entries.set(url, entry);
+    try {
+      return await send();
+    } catch (error) {
+      if (error instanceof ChromeOpenUnconfirmed) entry.unknown = error;
+      throw error;
+    } finally {
+      entry.pending = undefined;
+      if (!entry.unknown && entries.get(url) === entry) entries.delete(url);
+      settle();
+    }
+  };
 }
 const olderDocumentNote = 'The Jarvis app on this PC cannot make a new document, so nothing was typed and nothing may be typed there. Reopen Jarvis on the PC to update it, then ask again.';
 const unprovenDocumentNote = 'No new empty document could be confirmed, so nothing was typed and nothing may be typed there.';
@@ -758,6 +797,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     },
   });
   const targets = createTurnTargets();
+  const uncertainUrlOpens = createUncertainUrlOpens(maxTurnTargets);
   // Windows a request has already sent input to, so its own later runs do not pull them in front again.
   const typedWindows = new Set<string>();
   // Window ids of the empty documents the PC made, with their app. Each is already a new tab and takes one write.
@@ -1031,7 +1071,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           additionalProperties: false,
         },
         sensitive: true,
-        execute: (input, request, signal) => open(input, signal, request.log),
+        execute: (input, request, signal) => uncertainUrlOpens(input, signal, () => open(input, signal, request.log)),
       },
       {
         name: 'pc_close',
