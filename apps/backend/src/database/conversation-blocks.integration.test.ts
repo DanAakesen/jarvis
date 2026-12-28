@@ -892,6 +892,108 @@ describe('conversation blocks in the message store', () => {
     await expect(store.addMessage({ sessionId: session.id, role: 'jarvis', text: 'hi', model: null, blocks: [] })).rejects.toThrow('Invalid message blocks');
     await expect(store.addMessage({ sessionId: session.id, role: 'jarvis', text: 'hi', model: null, blocks: [{ ...block, type: 'html' } as never] })).rejects.toThrow('Invalid message blocks');
   });
+
+  it('saves the largest supported Chat replies and reads them back unchanged on another replica', async () => {
+    const store = createConversationStore(pool);
+    const session = await store.createSession({ channel: 'chat', language: 'en' });
+    const turn = await store.addMessage({ sessionId: session.id, role: 'dan', text: 'Show everything', model: null });
+    const at = '2026-12-28T10:00:00.000Z';
+    const window = () => ({
+      version: 1, id: randomUUID(), type: 'view', windowId: 'large', title: 'Large', summary: 'Large',
+      source: { label: 'Jarvis', issuedAt: at },
+      data: { view: { version: 1, renderer: 'table', title: 'Large', source: { id: 'now', status: 'complete' },
+        data: { columns: ['Value'], rows: Array.from({ length: 128 }, () => ['æøå 🌱 "\\ ' + 'x'.repeat(1_990)]) } } },
+    } as const);
+    const blocks = Array.from({ length: 8 }, window);
+    const nativeResults = blocks.map(block => ({
+      version: 1, blockId: block.id, kind: 'calendar-schedule', timeZone: 'Europe/Copenhagen', complete: true,
+      range: { start: at, end: '2026-12-29T10:00:00.000Z' },
+      events: Array.from({ length: 50 }, (_, i) => ({
+        eventId: String(i).padStart(1_024, 'e'), calendarId: 'c'.repeat(512), readOnly: true,
+        title: '"'.repeat(200), location: 'ø'.repeat(200), allDay: false, start: at, end: at,
+      })),
+    } as const));
+    const reply = { sessionId: session.id, role: 'jarvis' as const, model: null };
+    const largest = await store.addMessage({ ...reply, text: 'All of it.', blocks, nativeResults, replyToTurnId: turn!.id });
+
+    // One ordinary card within its own 64 KiB block limit already needs more than 64000 bytes as NVARCHAR.
+    const card = finalizeChatBlock({
+      version: 1, type: 'view', title: 'Card', source: { label: 'Jarvis' }, summary: 'Card',
+      data: { view: { version: 1, renderer: 'detail', title: 'Card', source: { id: 'now', status: 'complete' },
+        data: { fields: Array.from({ length: 24 }, (_, i) => ({ label: String(i), value: 'x'.repeat(1_800) })) } } },
+    });
+    const single = await store.addMessage({ ...reply, text: 'One card.', blocks: [card] });
+    const detached = { ...window(), windowId: 'detached' };
+    expect(await store.saveChatWindow!(randomUUID(), turn!.id, 'chat-window:large', detached)).toBe(true);
+
+    const history = await createConversationStore(pool).getHistory({ sessionId: session.id, limit: 10 });
+    expect(history.messages.slice(1).map(message => [message.text, message.blocks])).toEqual([
+      ['All of it.', blocks], ['One card.', [card]], ['Large', [detached]],
+    ]);
+    expect(history.messages[1]!.nativeResults).toEqual(nativeResults);
+    expect([largest!.id, single!.id]).toEqual(history.messages.slice(1, 3).map(message => message.id));
+    const stored = await pool.request().input('id', sql.BigInt, BigInt(largest!.id))
+      .query<{ bytes: string }>('SELECT CONVERT(varchar(20), DATALENGTH(metadata)) AS bytes FROM dbo.messages WHERE id = @id');
+    expect(Number(stored.recordset[0]!.bytes)).toBeGreaterThan(5_000_000);
+    await pool.request().input('session', sql.BigInt, BigInt(session.id))
+      .query('DELETE dbo.messages WHERE jarvis_session_id = @session');
+  });
+
+  it('keeps 64000 bytes for all other metadata and caps a reply at 8 blocks and 8 MiB', async () => {
+    const { id: sessionId } = await createConversationStore(pool).createSession({ channel: 'chat', language: 'en' });
+    // Metadata of exactly `bytes` NVARCHAR bytes holding `blocks` entries.
+    const envelope = (blocks: number, bytes: number) => {
+      const build = (padding: number) => JSON.stringify({ blocks: Array.from({ length: blocks }, () => ({})), x: 'x'.repeat(padding) });
+      return build(bytes / 2 - build(0).length);
+    };
+    const insert = (role: string, metadata: string) => pool.request().input('session', sql.BigInt, BigInt(sessionId))
+      .input('role', sql.NVarChar(16), role).input('metadata', sql.NVarChar(sql.MAX), metadata)
+      .query("INSERT dbo.messages (jarvis_session_id, role, text, metadata) VALUES (@session, @role, N'x', @metadata)");
+
+    await insert('dan', envelope(1, 64_000));
+    await insert('jarvis', envelope(0, 64_000));
+    await insert('jarvis', envelope(8, 64_002));
+    await insert('jarvis', envelope(1, 8_388_608));
+    for (const [role, metadata] of [
+      ['dan', envelope(1, 64_002)], ['jarvis', envelope(0, 64_002)], ['jarvis', envelope(9, 64_002)],
+      ['jarvis', envelope(1, 8_388_610)],
+    ] as const) await expect(insert(role, metadata)).rejects.toThrow(/CK_messages_metadata/u);
+    await pool.request().input('session', sql.BigInt, BigInt(sessionId))
+      .query('DELETE dbo.messages WHERE jarvis_session_id = @session');
+  });
+
+  it('refuses to roll back the reply size limit while a larger reply exists and keeps the Voice window allowance', async () => {
+    const name = '0175_reply_metadata_size.sql';
+    const wanted = ['0001_core_tables.sql', '0040_message_visual_context.sql', '0104_voice_window_message_size.sql', name];
+    const small = `jarvis_ci_${randomUUID().replaceAll('-', '')}`;
+    await administrator.request().batch(`CREATE DATABASE [${small}];`);
+    const connection = new sql.ConnectionPool({ ...configuration, database: small });
+    try {
+      await connection.connect();
+      const migrations = (await readMigrations()).filter(migration => wanted.includes(migration.name));
+      expect(await applyMigrations(connection, migrations)).toEqual(wanted);
+      await connection.request().batch("INSERT dbo.jarvis_sessions (channel, language) VALUES (N'chat', N'en');");
+      const insert = (type: string) => connection.request()
+        .input('metadata', sql.NVarChar(sql.MAX), JSON.stringify({ blocks: [{ type, value: 'x'.repeat(40_000) }] }))
+        .query("INSERT dbo.messages (jarvis_session_id, role, text, metadata) VALUES (1, N'jarvis', N'x', @metadata)");
+      const down = await readDownMigration(name);
+
+      await insert('view');
+      await insert('voice-window');
+      await expect(revertMigration(connection, migrations, down)).rejects.toThrow(/Existing replies exceed the earlier message size limit/u);
+      await insert('view');
+      await connection.request().batch("DELETE dbo.messages WHERE JSON_VALUE(metadata, '$.blocks[0].type') = N'view'");
+
+      expect(await revertMigration(connection, migrations, down)).toBe(name);
+      await expect(insert('view')).rejects.toThrow(/CK_messages_metadata/u);
+      await insert('voice-window');
+      expect(await applyMigrations(connection, migrations)).toEqual([name]);
+      await insert('view');
+    } finally {
+      await connection.close();
+      await administrator.request().batch(`ALTER DATABASE [${small}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${small}];`);
+    }
+  });
 });
 
 describe('voice usage finalization in the conversation store', () => {
