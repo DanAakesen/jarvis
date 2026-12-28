@@ -21,7 +21,7 @@ void app.whenReady().then(async()=>{
    const prefs={pinnedNotePaths:[],pinnedTaskIds:[],recentVisits:[],noteSort:"updated",taskSort:"due"};
    let l,releasePage,releaseNote,mode="wrong",version="a",body="# Test\\nBefore",visits=[];
    const task={id:"T",path:"A.md",line:4,text:"Plan",priority:"normal",version:"1",done:false};
-   let stale,scan,broken=false,reads=0,refuse=false,account="sample";
+   let stale,scan,cached,broken=false,reads=0,refuse=false,account="sample";
    const creates=[],phone=[],held={};
    // Holds the next request of this kind until the returned function is called.
    const hold=name=>{let release;held[name]=new Promise(resolve=>release=resolve);return release;};
@@ -47,6 +47,8 @@ void app.whenReady().then(async()=>{
          case "tasks":{
            reads++;
            if(broken)throw Error("Jarvis returned HTTP 503.");
+           // Unreachable: Windows answers from its offline copy unless a fresh answer is asked for.
+           if(cached){if(input.fresh)throw Error("Jarvis could not reach the server.");return {items:structuredClone(cached)};}
            if(scan)return {items:structuredClone(await scan)};
            // The list is the one the server had when asked, however late the answer arrives.
            const items=structuredClone([stale??task,...phone]),gate=held.tasks;held.tasks=null;
@@ -207,12 +209,34 @@ void app.whenReady().then(async()=>{
    finishScan();await wait(()=>row("Second from iPhone")?.done);
    await sync();await sync();
    check(row("Third from iPhone")&&reads===asked+2,"completion beside a held read: "+(reads-asked));
+   // The follow-up fails (HTTP 503) after an older scan answered first: a later preference sync recovers it.
+   runScan();
+   phone.push(phoneTask("V","Made before an outage","v1"));prefs.pinnedTaskIds=["A.md#v1",...prefs.pinnedTaskIds];
+   asked=reads;await sync();broken=true;finishScan();await pause();
+   check(reads===asked+2&&!row("Made before an outage"),"failed follow-up: "+(reads-asked));
+   broken=false;await sync();await wait(()=>row("Made before an outage"));
+   await sync();
+   check(l.taskPinned(row("Made before an outage"))&&reads===asked+3,"recovery: "+(reads-asked));
+   // A completion elsewhere whose read fails is not forgotten.
+   Object.assign(phone[3],{done:true,version:"v2"});prefs.pinnedTaskIds=prefs.pinnedTaskIds.filter(id=>id!=="A.md#v1");
+   broken=true;asked=reads;await sync();
+   check(reads===asked+1&&!row("Made before an outage").done,"failed completion read: "+(reads-asked));
+   broken=false;await sync();await wait(()=>row("Made before an outage").done);
+   await sync();check(reads===asked+2,"completion recovery: "+(reads-asked));
+   // An unreachable server is answered from the offline copy, which must not pass for the re-read.
+   cached=structuredClone([task,...phone]);
+   phone.push(phoneTask("W","Made during an outage","w1"));prefs.pinnedTaskIds=["A.md#w1",...prefs.pinnedTaskIds];
+   asked=reads;for(let i=0;i<3;i++)await sync();
+   const during=reads-asked;
+   cached=undefined;await sync();await wait(()=>row("Made during an outage"));
+   await sync();
+   check(l.taskPinned(row("Made during an outage"))&&during===3&&reads===asked+4,"unreachable server: "+during+" then "+(reads-asked));
    // A failed re-read is not repeated at once: the next preference sync tries once more, then stops.
    broken=true;prefs.pinnedTaskIds=["A.md#never",...prefs.pinnedTaskIds];
    asked=reads;await sync();await pause();
    check(reads===asked+1&&l.tasksError,"failed re-read: "+(reads-asked));
    broken=false;for(let i=0;i<3;i++)await sync();
-   check(reads===asked+2&&!l.tasksError,"retry after a failure: "+(reads-asked));
+   check(reads===asked+3&&!l.tasksError,"two answered reads after a failure: "+(reads-asked));
    // A pin without a listed task (deleted, completed or beyond the list) is read for twice, never again.
    prefs.pinnedTaskIds=["A.md#gone",...prefs.pinnedTaskIds];
    asked=reads;for(let i=0;i<4;i++)await sync();

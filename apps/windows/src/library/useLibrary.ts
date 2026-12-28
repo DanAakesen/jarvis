@@ -285,7 +285,7 @@ export function useLibrary(account: string | null) {
   // After a confirmed change, a list asked for before it is out of date.
   function refresh(){tasksShown.current=tasksAsked.current;setRevision(n=>n+1);}
   function showTasks(at:number,items:RemoteTask[]){
-    if(at<=tasksShown.current)return;
+    if(at<=tasksShown.current)return false;
     tasksShown.current=at;
     const rows=items.map(fromTask);
     for(const [id,change] of confirmedTasks.current){
@@ -294,21 +294,26 @@ export function useLibrary(account: string | null) {
       confirmedTasks.current.delete(id);
     }
     localTasks.setItems(rows);setListedFor(account);setTasksError("");
+    return true;
   }
-  async function askTasks(){
+  async function askTasks(fresh=false){
     tasksPending.current++;
     try{
-      const result=await api!.workspace<{items:RemoteTask[]}>("tasks",{state:"all"});
+      const result=await api!.workspace<{items:RemoteTask[]}>("tasks",{state:"all",...(fresh?{fresh}:{})});
       setTasksAnswers(n=>n+1);
       return result;
     }finally{tasksPending.current--;}
   }
+  /** Reads the tasks alone and says whether a new list is shown. The offline copy does not count as one. */
   async function readTasks(){
     const at=++tasksAsked.current,owner=generation.current;
     try{
-      const result=await askTasks();
-      if(owner===generation.current)showTasks(at,result.items);
-    }catch(e){if(owner===generation.current&&at>tasksShown.current)setTasksError(e instanceof Error?e.message:"Could not load tasks.");}
+      const result=await askTasks(true);
+      return owner===generation.current&&showTasks(at,result.items);
+    }catch(e){
+      if(owner===generation.current&&at>tasksShown.current)setTasksError(e instanceof Error?e.message:"Could not load tasks.");
+      return false;
+    }
   }
   const [prefs,setPrefs]=useState<Preferences>(()=>api?defaultPreferences:{...defaultPreferences,pinnedNotePaths:sampleNotes.filter(n=>n.pinned).map(n=>n.id)});
   const notePins=prefs.pinnedNotePaths;
@@ -393,11 +398,18 @@ export function useLibrary(account: string | null) {
     const rows=new Map(localTasks.items.map(task=>[taskPinId(task),task]));
     const missing=pins.filter(id=>!rows.has(id)&&(chasedPins.current.get(id)??0)<2);
     // A task still shown open that lost its pin elsewhere may have been completed or changed there.
-    const dropped=[...droppedPins.current].some(id=>!pins.includes(id)&&rows.get(id)?.done===false);
+    const dropped=[...droppedPins.current].filter(id=>!pins.includes(id)&&rows.get(id)?.done===false);
     droppedPins.current.clear();
-    if(!missing.length&&!dropped)return;
-    for(const id of missing)chasedPins.current.set(id,(chasedPins.current.get(id)??0)+1);
-    void readTasks();
+    if(!missing.length&&!dropped.length)return;
+    const count=(step:number)=>{for(const id of missing)chasedPins.current.set(id,(chasedPins.current.get(id)??0)+step);};
+    count(1);
+    const owner=generation.current;
+    // A read that fails is no attempt: it is made again at the next preference sync, never at once.
+    void readTasks().then(shown=>{
+      if(shown||owner!==generation.current)return;
+      count(-1);
+      for(const id of dropped)droppedPins.current.add(id);
+    });
   },[prefs.pinnedTaskIds,listedFor,tasksAnswers]);
   function visit(id:string){
     const openedAt=new Date().toISOString();
