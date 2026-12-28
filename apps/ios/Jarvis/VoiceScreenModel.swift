@@ -65,6 +65,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
     var isScreenSharing: Bool { screenBroadcast != nil }
     private(set) var stoppedScreenID: String?
+    @ObservationIgnored private var callScreenShare = VoiceCallScreenShare()
     /// A Realtime call watches the shared screen itself from its start until it ends, also while minimised. A Live
     /// call reads only the broadcast it asked for, so it takes nothing from Chat.
     var watchesSharedScreen: Bool { callModel == .realtime && (isStarting || isSessionActive) }
@@ -567,11 +568,13 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         liveUsageOffer.withdraw()
         startedFromCarPlay = fromCarPlay
         sessionHandoffEpoch = typedHandoffInbox.currentEpoch
-        // A new call starts unmuted with no earlier media. A Retry (`resolvingModel` false) brings back the same call,
-        // so it keeps Dan's mute, a camera still running and what he sent.
+        // A new call starts unmuted with no earlier captions or media. A Retry (`resolvingModel` false) brings back the
+        // same call, so it keeps Dan's mute, a camera still running, the captions and what he sent.
         if resolvingModel {
             isMuted = false
             sentMedia = []
+            captions = VoiceCaptions()
+            callScreenShare = VoiceCallScreenShare()
         }
         callLaunchOrigin = VoiceHeldPress.LaunchOrigin.forConnection(
             isRetry: !resolvingModel, fromCarPlay: fromCarPlay, epoch: typedHandoffInbox.currentEpoch,
@@ -612,8 +615,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                 microphoneDenied = true
                 refreshMicrophonePermissionState()
                 voiceState = .failed
-                liveActivitySessionID = nil
                 markRetryFailedIfNeeded()
+                releaseFailedCall()
                 return
             }
             guard sessionGeneration == generation else { return }
@@ -679,14 +682,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             voiceState = .failed
             markRetryFailedIfNeeded()
             let failedClient = sessionClient
-            sessionClient = nil
-            resetTypedInput()
-            liveActivitySessionID = nil
-            self.httpClient = nil
-            releaseCamera()
-            updateLiveStream()
-            closePhoto()
-            stopAudio()
+            releaseFailedCall()
             await liveActivity.end()
             if let failedClient { try? await failedClient.end() }
         }
@@ -756,6 +752,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         isAudioReady = false
         isMuted = false
         sentMedia = []
+        captions = VoiceCaptions()
         connectionPresentationState = connectionPresentationMachine.apply(.connected)
         voiceState = .connecting
         let source: LiveShareSource? = startsWithCamera ? .camera : nil
@@ -1185,7 +1182,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         resetTypedInput()
         stoppedWhileMinimized = false
         sessionStartedAt = nil
-        releaseCapture()
+        releaseCapture(ownScreenShareOnly: endingClient == nil)
         do {
             try await VoiceCallEnd.end(endingClient)
         } catch {
@@ -1214,8 +1211,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     /// Stops everything that listens, watches or plays for a Realtime call. The caller owns the connection.
-    private func releaseCapture() {
-        requestStopScreenSharing()
+    /// `ownScreenShareOnly` is for an End with no connection left: it stops only the broadcast that call watched.
+    private func releaseCapture(ownScreenShareOnly: Bool = false) {
+        if ownScreenShareOnly { stopCallScreenShare() } else { requestStopScreenSharing() }
         stopScreenShareMonitoring()
         stopAudio()
         releaseCamera()
@@ -1223,6 +1221,31 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         updateLiveStream()
         closePhoto()
         sentMedia = []
+    }
+
+    /// A failed call holds nothing afterwards: no camera, audio or screen broadcast of its own and no connection state,
+    /// and what was typed goes to Chat. Captions and sent pictures stay for a Retry of the same call.
+    private func releaseFailedCall() {
+        stopCallScreenShare()
+        stopScreenShareMonitoring()
+        releaseCamera()
+        sessionClient = nil
+        httpClient = nil
+        voiceSessionID = nil
+        activeResponseID = nil
+        liveActivitySessionID = nil
+        updateLiveStream()
+        closePhoto()
+        stopAudio()
+        resetTypedInput()
+    }
+
+    private func stopCallScreenShare() {
+        if let id = callScreenShare.takeBroadcastToStop(running: screenShareBridge.shareID) {
+            stoppedScreenID = id
+            screenShareBridge.requestStop()
+        }
+        setScreenShare(nil)
     }
 
     private func releaseCamera() {
@@ -1469,6 +1492,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private func setScreenShare(_ id: String?) {
         guard screenBroadcast?.shareID != id else { return }
         screenBroadcast = id.map { VoiceScreenBroadcast(shareID: $0) }
+        callScreenShare.watch(id)
         updateLiveStream()
         guard let sessionClient, let voiceSessionID else { return }
         Task { try? await sessionClient.setScreenShare(id, sessionID: voiceSessionID) }
@@ -2284,20 +2308,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         defer { isEnding = false }
         sessionGeneration += 1
         isStarting = false
-        liveActivitySessionID = nil
-        requestStopScreenSharing()
-        stopScreenShareMonitoring()
-        releaseCamera()
-        updateLiveStream()
-        let failedClient = sessionClient
-        sessionClient = nil
-        httpClient = nil
-        voiceSessionID = nil
-        activeResponseID = nil
-        resetTypedInput()
-        closePhoto()
         if errorMessage == nil { errorMessage = JarvisVoiceLocalization.string(.unavailable) }
-        stopAudio()
+        let failedClient = sessionClient
+        releaseFailedCall()
         await liveActivity.end()
         if let failedClient { try? await failedClient.end() }
     }

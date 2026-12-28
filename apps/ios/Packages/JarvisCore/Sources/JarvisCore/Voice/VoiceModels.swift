@@ -57,6 +57,25 @@ public struct VoiceCallSettings: Equatable, Sendable {
     }
 }
 
+/// The screen broadcast a Realtime call has watched, kept across its reconnects and Retries. A call that fails stops that
+/// broadcast only while it is still the one running, never one it did not watch: a newer one or another party's.
+public struct VoiceCallScreenShare: Equatable, Sendable {
+    private var watched: String?
+
+    public init() {}
+
+    /// A nil id (a reconnect, or nothing running) keeps the broadcast already watched.
+    public mutating func watch(_ shareID: String?) {
+        if let shareID { watched = shareID }
+    }
+
+    /// The broadcast to stop as the call gives up its media, once; nil when the running one is not this call's.
+    public mutating func takeBroadcastToStop(running: String?) -> String? {
+        defer { watched = nil }
+        return running == watched ? watched : nil
+    }
+}
+
 /// One verified broadcast on one connection. Invalidation survives a lingering heartbeat after Stop.
 @MainActor
 public final class VoiceScreenBroadcast {
