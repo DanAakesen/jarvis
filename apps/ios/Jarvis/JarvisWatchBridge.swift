@@ -532,6 +532,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             })
         case .history:
             let chat = JarvisChatClient(client: client)
+            let epoch = generation
             if let data = r.data {
                 guard let decoded = try? JSONDecoder().decode(JarvisReplyNotificationTarget.self, from: data),
                       let target = JarvisReplyNotificationTarget(
@@ -539,40 +540,15 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
                       ) else {
                     throw WatchFailure.invalidRequest
                 }
-                var before: String?
-                var history: [ChatHistoryMessage] = []
-                var pages = 0
-                var found = false
-                repeat {
-                    let page = try await chat.history(limit: 100, before: before, sessionId: target.sessionID)
-                    history += page.messages
-                    pages += 1
-                    found = page.messages.contains { $0.id == target.messageID }
-                    before = page.nextCursor
-                } while !found && before != nil && pages < 100
-                let unique = history.reduce(into: [String: ChatHistoryMessage]()) { result, message in
-                    result[message.id] = message
-                }
-                let ordered = ChatHistoryOrdering.ordered(Array(unique.values))
-                guard found, let index = ordered.firstIndex(where: { $0.id == target.messageID }) else {
-                    return try encode([WatchHistoryMessage]())
-                }
-                let start = max(0, index - 3)
-                let end = min(ordered.count, index + 4)
-                return try encode(ordered[start..<end].map {
-                    WatchHistoryMessage(id: $0.id, role: $0.role, text: $0.text)
+                return try encode(try await WatchChatHistory.around(
+                    target.messageID, isCurrent: { self.generation == epoch }
+                ) { limit, before in
+                    try await chat.history(limit: limit, before: before, sessionId: target.sessionID)
                 })
             }
-            let history = try await chat.history(limit: 20).messages
-            var compact = ChatHistoryOrdering.ordered(history).suffix(6).map {
-                WatchHistoryMessage(id: $0.id, role: $0.role, text: $0.text)
-            }
-            while !compact.isEmpty {
-                let data = try encode(compact)
-                if data.count <= WatchLimits.payloadBytes { return data }
-                compact.removeFirst()
-            }
-            return try encode([WatchHistoryMessage]())
+            return try encode(try await WatchChatHistory.recent(isCurrent: { self.generation == epoch }) { limit, before in
+                try await chat.history(limit: limit, before: before)
+            })
         case .sendTurn:
             guard chatTask == nil, !startingChat else { throw WatchFailure.busy }
             startingChat = true; defer { startingChat = false }
