@@ -246,10 +246,10 @@ public extension JarvisWidgetPhrase {
         return parts.joined(separator: " \u{00b7} ")
     }
 
-    /// The backend's needs-Dan bucket reads as decisions, because "Needs you" is the total that includes tests.
+    /// The backend's needs-Dan bucket, with its tests counted apart, is "Needs you".
     static func label(_ tone: FactoryOverviewTone, language: JarvisAppLanguage) -> String {
         let copy: JarvisWidgetCopy = switch tone {
-        case .needsDan: .decisionsTitle
+        case .needsDan: .needsYou
         case .test: .awaitingTest
         case .working: .working
         case .queued: .queued

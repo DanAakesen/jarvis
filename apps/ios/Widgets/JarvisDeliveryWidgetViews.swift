@@ -27,10 +27,12 @@ struct JarvisDeliverySmallWidgetView: View {
         let language = entry.language
         JarvisWidgetStateView(state: entry.delivery, language: language, emptyCopy: .emptyDelivery) { data, stale in
             VStack(alignment: .leading, spacing: 0) {
-                JarvisWidgetHeader(
-                    title: JarvisWidgetCopy.delivery.text(language: language),
-                    trailing: JarvisWidgetPhrase.deliveryAsOf(data, isStale: stale, now: entry.date, language: language)
-                )
+                JarvisWidgetHeader(title: JarvisWidgetCopy.delivery.text(language: language))
+                if let age = JarvisWidgetPhrase.deliveryAsOf(
+                    data, isStale: stale, now: entry.date, language: language
+                ) {
+                    JarvisWidgetAgeLine(text: age)
+                }
                 row(
                     JarvisWidgetCopy.needsYou.text(language: language), count: data.needsDan,
                     dot: data.needsDan > 0 ? dotColour(.needsDan) : JarvisWidgetTone.inkFaint,
@@ -100,9 +102,7 @@ struct JarvisDeliveryMediumWidgetView: View {
                 } else {
                     JarvisWidgetDivider()
                     ForEach(data.items) { item in
-                        Link(destination: JarvisWidgetLink.url(for: FactoryWorkFocus(
-                            projectID: item.projectId, tone: item.tone, issue: item.id
-                        ))) {
+                        Link(destination: JarvisWidgetLink.url(forItem: item)) {
                             JarvisDeliveryItemRow(item: item)
                         }
                         .frame(maxHeight: .infinity)

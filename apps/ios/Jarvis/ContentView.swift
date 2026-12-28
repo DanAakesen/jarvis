@@ -311,10 +311,11 @@ struct ContentView: View {
             guard let destination = JarvisWidgetLink.destination(for: opened.url) else { return }
             // Existing installed Notes widgets now present Upcoming; keep their URL compatible.
             if destination == .notes { notesSelectedTab = .tasks }
-            // The Factory overview widgets open the group or item they were tapped on, else every project.
+            // A Factory widget link names the group or item it advertised. One that names none opens every project,
+            // never whichever was open last.
             if let focus = JarvisWidgetLink.factoryFocus(for: opened.url) {
                 navigation.requestFactoryFocus(focus)
-            } else if opened.url.host == JarvisWidgetTopic.delivery.rawValue {
+            } else if destination == .softwareFactory {
                 sessionDependencies.factory.context.showProjects()
             }
             // The Dictate widget and control open Home already listening.

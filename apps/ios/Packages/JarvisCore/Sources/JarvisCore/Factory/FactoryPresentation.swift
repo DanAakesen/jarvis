@@ -385,46 +385,44 @@ public enum JarvisFactoryPresentation {
         }
     }
 
-    /// The service says what the evidence shows. A service from before that sends only the producer's status, which
-    /// stays "building" for most commits, so only outcomes its own runs and deployments prove are repeated.
+    /// The service says what the evidence shows, and its state always wins. A service or saved copy from before it has
+    /// only a stored status, which any successful deployment sets, staging and TestFlight receipts included. So
+    /// "released" needs a successful production deploy and nothing else recorded failed, cancelled or unfinished.
     public static func releaseState(
         _ release: FactoryRelease, in view: FactoryReleaseView, now: Date = Date()
     ) -> FactoryReleaseState {
         if let reported = release.state { return FactoryReleaseState(rawValue: reported) ?? .unconfirmed }
-        let runs = view.workflowRuns.filter { $0.releaseId == release.id }
-        let recorded = view.deployments.filter { $0.releaseId == release.id }
-        // TestFlight receipt checks recorded the current main commit, so those records prove nothing.
-        let deployments = recorded.filter { $0.environment.caseInsensitiveCompare("ios-testflight") != .orderedSame }
-        var outcomes: [(at: Date, succeeded: Bool)] = []
-        var running = false
-        func record(_ result: String?, at: String?) {
+        // The newest result of each deploy workflow, environment and TestFlight upload; nil while it runs.
+        var newest: [String: (at: Date, result: String?)] = [:]
+        func record(_ target: String, _ result: String?, at: String?) {
             let time = at.flatMap(JarvisFactoryLocalization.date) ?? .distantPast
-            switch result {
-            case "success": outcomes.append((time, true))
-            case "failure": outcomes.append((time, false))
-            case nil: running = running || now.timeIntervalSince(time) <= 3 * 60 * 60
-            default: break
-            }
+            if newest[target].map({ time >= $0.at }) != false { newest[target] = (time, result) }
         }
-        for run in runs
-        where run.workflow.range(of: #"\bdeploy\b"#, options: [.regularExpression, .caseInsensitive]) != nil {
-            record(run.status == "completed" ? run.conclusion ?? "cancelled" : nil, at: run.completedAt ?? run.startedAt)
+        for run in view.workflowRuns where run.releaseId == release.id {
+            let name = run.workflow.lowercased()
+            let isUpload = name.hasPrefix("upload testflight build ")
+            guard isUpload || name.range(of: #"\bdeploy\b"#, options: .regularExpression) != nil else { continue }
+            record(
+                isUpload ? "upload" : "run:\(name)", run.status == "completed" ? run.conclusion ?? "unknown" : nil,
+                at: run.completedAt ?? run.startedAt)
         }
-        for deployment in deployments {
-            let settled = ["success", "failure"].contains(deployment.status)
-            record(settled ? deployment.status : nil, at: deployment.at)
+        for deployment in view.deployments where deployment.releaseId == release.id {
+            let environment = deployment.environment.lowercased()
+            // Receipt checks recorded the current main commit, not the build's source.
+            guard environment != "ios-testflight" else { continue }
+            record(
+                "environment:\(environment)",
+                ["success", "failure"].contains(deployment.status) ? deployment.status : nil, at: deployment.at)
         }
-        if running { return .deploying }
-        if let newest = outcomes.max(by: { $0.at < $1.at }) { return newest.succeeded ? .released : .failed }
-        if runs.contains(where: { $0.workflow.hasPrefix("Upload TestFlight build ") && $0.conclusion == "success" }) {
+        if newest.values.contains(where: { $0.result == "failure" }) { return .failed }
+        if newest.contains(where: {
+            $0.key != "upload" && $0.value.result == nil && now.timeIntervalSince($0.value.at) <= 3 * 60 * 60
+        }) { return .deploying }
+        let production = ["run:deploy", "run:runner deploy", "environment:production"]
+        if production.contains(where: { newest[$0] != nil }), newest.values.allSatisfy({ $0.result == "success" }) {
             return .released
         }
-        if deployments.isEmpty && !recorded.isEmpty { return .unconfirmed }
-        switch release.status {
-        case .released: return .released
-        case .failed: return .failed
-        case .building, .deploying, nil: return .unconfirmed
-        }
+        return release.status == .failed ? .failed : .unconfirmed
     }
 
     public static func releaseStateKey(_ state: FactoryReleaseState) -> JarvisFactoryLocalizationKey {

@@ -336,13 +336,65 @@ public enum JarvisWidgetLink {
         return FactoryWorkFocus(projectID: project, tone: tone, issue: issue)
     }
 
-    /// The Factory overview widgets open their decisions, else their tests, directly.
-    public static func url(for topic: JarvisWidgetTopic, entry: JarvisWidgetEntry) -> URL {
-        if topic == .delivery, case .content(let data, _) = entry.delivery {
-            let home = JarvisHomeDelivery(data)
-            if home.decisions > 0 { return url(for: home.focus(on: .needsDan)) }
-            if home.tests > 0 { return url(for: home.focus(on: .test)) }
+    /// A widget tap opens the project holding the work it leads with (#2761), never whichever was open last. Without
+    /// exactly one such project it carries the topic only, which opens every project.
+    public static func url(for kind: JarvisWidgetKind, entry: JarvisWidgetEntry) -> URL {
+        switch kind {
+        case .deliverySmall, .deliveryMedium:
+            if case .content(let data, _) = entry.delivery,
+               let url = workURL(decisions: data.needsDan, tests: data.count(.test), in: data) {
+                return url
+            }
+        case .factoryStatus, .factoryMedium, .factoryLarge, .lockFactory:
+            if case .content(let factory, _) = entry.factory, let data = read(behind: factory, in: entry),
+               let url = workURL(decisions: factory.count(.awaiting), tests: factory.count(.test), in: data) {
+                return url
+            }
+        default:
+            break
         }
-        return url(for: topic)
+        return url(for: kind.topic)
+    }
+
+    /// The item a delivery row shows. Without its project the app would have to guess one, so every project opens.
+    public static func url(forItem item: JarvisDeliveryWidgetData.Item) -> URL {
+        guard let project = item.projectId else { return url(for: .delivery) }
+        return url(for: FactoryWorkFocus(projectID: project, tone: item.tone, issue: item.id))
+    }
+
+    /// The decision or test a Factory widget row shows. Nil for every other row, which then opens what the widget does.
+    public static func url(forRow row: JarvisFactoryWidgetData.Task, entry: JarvisWidgetEntry) -> URL? {
+        let tone: FactoryOverviewTone
+        let prefix: String
+        switch row.status {
+        case .awaiting: (tone, prefix) = (.needsDan, "decision")
+        case .test: (tone, prefix) = (.test, "test")
+        default: return nil
+        }
+        guard case .content(let factory, _) = entry.factory, let data = read(behind: factory, in: entry),
+              let item = data.items.filter({ $0.tone == tone }).enumerated()
+                  .first(where: { row.id == "\(prefix)-\($0.offset)" })?.element,
+              row.title == "#\(item.id) \(item.title)" else { return nil }
+        return url(forItem: item)
+    }
+
+    /// The delivery copy the Factory figures were built from; a newer or older one says nothing about them.
+    private static func read(
+        behind factory: JarvisFactoryWidgetData, in entry: JarvisWidgetEntry
+    ) -> JarvisDeliveryWidgetData? {
+        guard case .content(let data, _) = entry.delivery, data.generatedAt == factory.generatedAt else { return nil }
+        return data
+    }
+
+    /// The decisions, else the tests, when one project holds all of them. A count that also holds approvals, which
+    /// belong to no project, is not located.
+    private static func workURL(decisions: Int, tests: Int, in data: JarvisDeliveryWidgetData) -> URL? {
+        let tone: FactoryOverviewTone = decisions > 0 ? .needsDan : .test
+        let count = decisions > 0 ? decisions : tests
+        guard count > 0, count == data.count(tone) else { return nil }
+        let holders = (data.projects ?? []).filter { (tone == .needsDan ? $0.decisions : $0.tests) > 0 }
+        guard holders.count == 1, let project = holders.first else { return nil }
+        let listed = data.items.filter { $0.tone == tone && $0.projectId == project.id }
+        return url(for: FactoryWorkFocus(projectID: project.id, tone: tone, issue: count == 1 ? listed.first?.id : nil))
     }
 }

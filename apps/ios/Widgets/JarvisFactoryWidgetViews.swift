@@ -18,11 +18,11 @@ private func agedQuietLine(_ data: JarvisFactoryWidgetData, stale: Bool, entry: 
     }
 }
 
-/// The needs-you bucket reads "Decisions", because "Needs you" is the total that includes tests.
+/// "Needs you" is decisions only; tests have their own row (#2761).
 private func title(_ status: JarvisFactoryWidgetData.Status) -> JarvisWidgetCopy {
     switch status {
     case .running: .running
-    case .awaiting: .decisionsTitle
+    case .awaiting: .needsYou
     case .test: .awaitingTest
     case .review: .review
     case .failed: .failed
@@ -43,7 +43,8 @@ private func countColour(_ status: JarvisFactoryWidgetData.Status, _ count: Int)
     }
 }
 
-/// While something needs Dan the header says what the total is made of, else it keeps the design's counts.
+/// With something for Dan the header only names the widget and its age, and the counts line holds the figures; else it
+/// keeps the design's counts.
 private func factoryHeader(
     _ data: JarvisFactoryWidgetData, stale: Bool, entry: JarvisWidgetEntry
 ) -> JarvisWidgetHeader {
@@ -53,70 +54,61 @@ private func factoryHeader(
         return JarvisWidgetHeader(title: name, trailing: JarvisWidgetPhrase.factoryCounts(data, language: language))
     }
     let short = JarvisWidgetCopy.factory.text(language: language)
-    return JarvisWidgetHeader(
-        title: asOf(data, stale: stale, entry: entry).map { "\(short) \u{00b7} \($0)" } ?? name,
-        trailingText: JarvisWidgetNeedsYou.breakdown(decisions: data.count(.awaiting), tests: data.count(.test))
-    )
+    return JarvisWidgetHeader(title: asOf(data, stale: stale, entry: entry).map { "\(short) \u{00b7} \($0)" } ?? name)
 }
 
-/// The total beside what runs, is in review and failed. Review gives way on a narrow phone.
+/// What needs Dan and what waits for a test, each only when it is not zero, then what runs, is in review and failed.
+/// Review, then running and failed, give way on a narrow phone.
 @ViewBuilder
 private func countsLine(_ data: JarvisFactoryWidgetData, language: JarvisAppLanguage) -> some View {
     if data.needsYouTotal > 0 {
         ViewThatFits(in: .horizontal) {
             countsRow(data, [.running, .review, .failed], language: language)
             countsRow(data, [.running, .failed], language: language)
+            countsRow(data, [.failed], language: language)
+            countsRow(data, [], language: language)
         }
     }
 }
 
 private func countsRow(
-    _ data: JarvisFactoryWidgetData, _ statuses: [JarvisFactoryWidgetData.Status], language: JarvisAppLanguage
+    _ data: JarvisFactoryWidgetData, _ others: [JarvisFactoryWidgetData.Status], language: JarvisAppLanguage
 ) -> some View {
-    let total = JarvisWidgetNeedsYou.colour(decisions: data.count(.awaiting), tests: data.count(.test))
+    let waiting = [JarvisFactoryWidgetData.Status.awaiting, .test].filter { data.count($0) > 0 }
     return HStack(spacing: 10) {
-        JarvisWidgetNeedsYou.count(
-            data.needsYouTotal, JarvisWidgetCopy.needsYou.text(language: language), dot: total, number: total
-        )
-        .accessibilityIdentifier("widget.factory.count.needsYou")
-        ForEach(statuses, id: \.self) { status in
+        ForEach(waiting + others, id: \.self) { status in
             let count = data.count(status)
             JarvisWidgetNeedsYou.count(
                 count, title(status).text(language: language),
                 dot: dotColour(status, count), number: countColour(status, count)
             )
-            .accessibilityIdentifier("widget.factory.count.\(status.rawValue)")
+            .accessibilityIdentifier("widget.factory.count.\(status == .awaiting ? "needsYou" : status.rawValue)")
         }
         Spacer(minLength: 0)
     }
 }
 
-/// Status list (small): the total that needs Dan, its two parts and what runs, then the other states on one line.
+/// Status list (small): what needs Dan, what waits for a test and what runs, then the other states on one line.
 struct JarvisFactoryStatusWidgetView: View {
     let entry: JarvisWidgetEntry
 
     var body: some View {
         let language = entry.language
         JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, stale in
-            let total = JarvisWidgetNeedsYou.colour(decisions: data.count(.awaiting), tests: data.count(.test))
             VStack(alignment: .leading, spacing: 2) {
-                JarvisWidgetHeader(
-                    title: JarvisWidgetCopy.factory.text(language: language),
-                    trailing: asOf(data, stale: stale, entry: entry)
-                )
-                row(
-                    .needsYou, count: data.needsYouTotal,
-                    dot: data.needsYouTotal > 0 ? total : JarvisWidgetTone.inkFaint, number: total,
-                    weight: .semibold, language: language
-                )
-                .accessibilityIdentifier("widget.factory.count.needsYou")
-                ForEach([JarvisFactoryWidgetData.Status.test, .awaiting, .running], id: \.self) { status in
+                JarvisWidgetHeader(title: JarvisWidgetCopy.factory.text(language: language))
+                if let age = asOf(data, stale: stale, entry: entry) {
+                    JarvisWidgetAgeLine(text: age)
+                }
+                ForEach([JarvisFactoryWidgetData.Status.awaiting, .test, .running], id: \.self) { status in
                     let count = data.count(status)
                     row(
                         title(status), count: count,
-                        dot: dotColour(status, count), number: countColour(status, count), language: language
+                        dot: dotColour(status, count), number: countColour(status, count),
+                        weight: status == .awaiting ? .semibold : .regular, language: language
                     )
-                    .accessibilityIdentifier("widget.factory.count.\(status.rawValue)")
+                    .accessibilityIdentifier(
+                        "widget.factory.count.\(status == .awaiting ? "needsYou" : status.rawValue)")
                 }
                 otherStates(data, language: language)
                     .font(JarvisWidgetType.text(11))
@@ -185,7 +177,10 @@ struct JarvisFactoryDoneWidgetView: View {
                         .font(JarvisWidgetType.text(30, .semibold))
                         .tracking(-0.6)
                         .foregroundStyle(JarvisWidgetTone.ink)
-                    if let age = asOf(data, stale: stale, entry: entry) {
+                    // The done count comes from every task, so only its age applies, not the projects the report read.
+                    if let age = JarvisWidgetPhrase.asOf(
+                        data.generatedAt, isStale: stale, now: entry.date, language: language
+                    ) {
                         Text(age)
                             .font(JarvisWidgetType.text(11.5))
                             .foregroundStyle(JarvisWidgetTone.ink)
@@ -211,6 +206,8 @@ struct JarvisFactoryDoneWidgetView: View {
 private struct JarvisFactoryTaskRow: View {
     let task: JarvisFactoryWidgetData.Task
     let language: JarvisAppLanguage
+    /// The decision or test the row shows.
+    let link: URL?
 
     /// "Needs you · Expires at 17:47": a task that waits on the user says so before its own line.
     private var stateLine: String {
@@ -219,23 +216,31 @@ private struct JarvisFactoryTaskRow: View {
         return "\(label) \u{00b7} \(task.detail)"
     }
 
+    private var lines: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(task.title)
+                .font(JarvisWidgetType.text(12.5, .semibold))
+                .foregroundStyle(JarvisWidgetTone.ink)
+                .lineLimit(1)
+            Text(stateLine)
+                .font(JarvisWidgetType.text(11))
+                .foregroundStyle(JarvisWidgetTone.ink)
+                .lineLimit(1)
+        }
+        .privacySensitive()
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("widget.factory.task.\(task.id)")
+    }
+
     var body: some View {
         HStack(spacing: 9) {
             Circle().fill(JarvisWidgetPalette.status(task.status)).frame(width: 7, height: 7)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(task.title)
-                    .font(JarvisWidgetType.text(12.5, .semibold))
-                    .foregroundStyle(JarvisWidgetTone.ink)
-                    .lineLimit(1)
-                Text(stateLine)
-                    .font(JarvisWidgetType.text(11))
-                    .foregroundStyle(JarvisWidgetTone.ink)
-                    .lineLimit(1)
+            if let link {
+                Link(destination: link) { lines }
+            } else {
+                lines
             }
-            .privacySensitive()
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("widget.factory.task.\(task.id)")
             Spacer(minLength: 4)
             if let action = task.action { actionButton(action) }
         }
@@ -301,7 +306,9 @@ struct JarvisFactoryMediumWidgetView: View {
     private func taskList(_ data: JarvisFactoryWidgetData, limit: Int) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(data.tasks.prefix(limit)) { task in
-                JarvisFactoryTaskRow(task: task, language: entry.language)
+                JarvisFactoryTaskRow(
+                    task: task, language: entry.language,
+                    link: JarvisWidgetLink.url(forRow: task, entry: entry))
             }
         }
     }
@@ -319,7 +326,8 @@ struct JarvisFactoryLargeWidgetView: View {
                 countsLine(data, language: language)
                 JarvisWidgetDivider()
                 ForEach(data.tasks.prefix(5)) { task in
-                    JarvisFactoryTaskRow(task: task, language: language)
+                    JarvisFactoryTaskRow(
+                        task: task, language: language, link: JarvisWidgetLink.url(forRow: task, entry: entry))
                         .frame(maxHeight: .infinity, alignment: .leading)
                 }
                 if data.tasks.isEmpty {
