@@ -508,6 +508,8 @@ public sealed class ExternalWindowControlProjectorTests
         var snapshot = executor.Observe(CancellationToken.None);
 
         Assert.Equal(view.Identity, executor.EnsureCurrentWindow(snapshot.SnapshotId, CancellationToken.None));
+        // Checking the window does not read its controls again.
+        Assert.Equal((1, 1), (provider.ObserveCalls, provider.WindowCalls));
         Assert.True(executor.Act(snapshot.SnapshotId, 0, UiAutomationAction.Type, "x", confirmed: true, CancellationToken.None));
         Assert.Equal(view.Identity, provider.Target);
         snapshot = executor.Observe(CancellationToken.None);
@@ -573,11 +575,18 @@ public sealed class ExternalWindowControlProjectorTests
         public UiAutomationView? CurrentView { get; set; } = initialView;
         public Action? OnObserve { get; set; }
         public int ObserveCalls { get; private set; }
+        public int WindowCalls { get; private set; }
         public int ActCalls { get; private set; }
         public WindowIdentity Target { get; private set; }
         public bool HasText { get; set; }
 
         public bool HoldsText(UiAutomationControl control) => HasText;
+
+        public UiAutomationView? ObserveWindow(CancellationToken cancellationToken)
+        {
+            WindowCalls++;
+            return CurrentView is { } view ? view with { Controls = [] } : null;
+        }
 
         public UiAutomationView? Observe(CancellationToken cancellationToken)
         {

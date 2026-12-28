@@ -51,6 +51,9 @@ public interface IUiAutomationProvider
     // The reading input is bound to. It also holds the window's selected tabs, such as the Chrome tab.
     UiAutomationView? ObserveForInput(CancellationToken cancellationToken) => Observe(cancellationToken);
 
+    // Which window is in front. Its controls may be left unread.
+    UiAutomationView? ObserveWindow(CancellationToken cancellationToken) => Observe(cancellationToken);
+
     // Whether the control is an editor that already has text, which setting its value would replace.
     bool HoldsText(UiAutomationControl control) => false;
     bool HasSelection() => true;
@@ -150,7 +153,8 @@ public sealed class UiAutomationExecutor
     internal UiAutomationFreshness TryVerifyWindow(
         string snapshotId,
         CancellationToken cancellationToken,
-        out UiAutomationView? currentView)
+        out UiAutomationView? currentView,
+        bool readControls = true)
     {
         cancellationToken.ThrowIfCancellationRequested();
         currentView = null;
@@ -161,7 +165,9 @@ public sealed class UiAutomationExecutor
             return UiAutomationFreshness.ExpiredOrMissing;
         }
 
-        var current = _provider.Observe(cancellationToken);
+        var current = readControls
+            ? _provider.Observe(cancellationToken)
+            : _provider.ObserveWindow(cancellationToken);
         if (current is null || current.Application != snapshot.View.Application ||
             current.WindowId != snapshot.View.WindowId || current.Identity != snapshot.View.Identity)
         {
@@ -294,8 +300,8 @@ public sealed class UiAutomationExecutor
     /// <summary>The snapshot's window, for input that has to re-check it at the last moment.</summary>
     public WindowIdentity EnsureCurrentWindow(string snapshotId, CancellationToken cancellationToken)
     {
-        if (TryVerifyWindow(snapshotId, cancellationToken, out var view) != UiAutomationFreshness.Current ||
-            view is null)
+        if (TryVerifyWindow(snapshotId, cancellationToken, out var view, readControls: false) !=
+                UiAutomationFreshness.Current || view is null)
             throw new UiAutomationRefusedException("stale");
         return view.Identity;
     }

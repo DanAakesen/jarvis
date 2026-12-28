@@ -24,6 +24,23 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
     private static readonly TimeSpan ObservationLimit = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan TabSearchLimit = TimeSpan.FromMilliseconds(500);
     private static readonly TreeWalker Walker = TreeWalker.ControlViewWalker;
+    // Fetched in the one call that reaches an element. Asked one by one, a busy window runs out of the reading's time.
+    private static readonly CacheRequest ControlFacts = Fetching(
+        [AutomationElement.NameProperty, AutomationElement.ControlTypeProperty, AutomationElement.IsEnabledProperty,
+            AutomationElement.IsOffscreenProperty, AutomationElement.IsPasswordProperty, ValuePattern.IsReadOnlyProperty],
+        [InvokePattern.Pattern, TogglePattern.Pattern, SelectionItemPattern.Pattern, ValuePattern.Pattern,
+            ScrollPattern.Pattern]);
+    private static readonly CacheRequest TabFacts = Fetching(
+        [AutomationElement.ControlTypeProperty, AutomationElement.AutomationIdProperty,
+            AutomationElement.IsOffscreenProperty], []);
+
+    private static CacheRequest Fetching(AutomationProperty[] properties, AutomationPattern[] patterns)
+    {
+        var request = new CacheRequest();
+        foreach (var property in properties) request.Add(property);
+        foreach (var pattern in patterns) request.Add(pattern);
+        return request;
+    }
 
     public static bool IsSensitiveControlFocused()
     {
@@ -79,11 +96,15 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
     {
         private readonly Stopwatch _started = Stopwatch.StartNew();
 
-        public bool IsShown(AutomationElement element) => !element.Current.IsOffscreen;
+        // Only the root was not reached through Children, so it has nothing fetched.
+        private AutomationElement.AutomationElementInformation Facts(AutomationElement element) =>
+            ReferenceEquals(element, window) ? element.Current : element.Cached;
+
+        public bool IsShown(AutomationElement element) => !Facts(element).IsOffscreen;
 
         // The automation id of a XAML tab strip's button, which unlike its name is the same in every language.
         public bool IsAddTabButton(AutomationElement element) =>
-            element.Current.ControlType == ControlType.Button && element.Current.AutomationId == "AddButton";
+            Facts(element).ControlType == ControlType.Button && Facts(element).AutomationId == "AddButton";
 
         public void Press(AutomationElement element) =>
             ((InvokePattern)element.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
@@ -118,13 +139,14 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         // Not limited by the search's time: the check before input reads the same children later.
         public IEnumerable<AutomationElement> Children(AutomationElement element)
         {
-            for (var child = Walker.GetFirstChild(element); child is not null; child = Walker.GetNextSibling(child))
+            for (var child = Walker.GetFirstChild(element, TabFacts); child is not null;
+                 child = Walker.GetNextSibling(child, TabFacts))
                 yield return child;
         }
 
         public TabElement Kind(AutomationElement element)
         {
-            var type = element.Current.ControlType;
+            var type = Facts(element).ControlType;
             if (type == ControlType.Document) return TabElement.Document;
             if (type == ControlType.Tab) return TabElement.TabList;
             return type == ControlType.TabItem ? TabElement.Tab : TabElement.Other;
@@ -141,16 +163,13 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
     {
         cancellationToken.ThrowIfCancellationRequested();
         var handle = GetForegroundWindow();
-        if (handle == IntPtr.Zero) return null;
+        return handle == IntPtr.Zero ? null : Read(handle, cancellationToken, holdTabs);
+    }
 
+    internal UiAutomationView Read(IntPtr handle, CancellationToken cancellationToken, bool holdTabs)
+    {
         var root = AutomationElement.FromHandle(handle);
-        var processId = root.Current.ProcessId;
-        var processName = Process.GetProcessById(processId).ProcessName.ToLowerInvariant();
-        var application = processName switch
-        {
-            "code" => "vscode",
-            _ => processName,
-        };
+        var application = ApplicationOf(root);
         // Held before the controls are read, so a tab switch during the reading fails the check as well.
         var sameTabs = holdTabs ? HoldShownTab(root, cancellationToken) : null;
         var started = Stopwatch.StartNew();
@@ -168,13 +187,13 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
             {
                 if (depth > 0) AddControl(element, controls);
                 if (depth >= MaxTreeDepth) continue;
-                var child = Walker.GetFirstChild(element);
+                var child = Walker.GetFirstChild(element, ControlFacts);
                 while (child is not null && queue.Count < MaxVisitedElements &&
                        started.Elapsed < ObservationLimit)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     queue.Enqueue((child, depth + 1));
-                    child = Walker.GetNextSibling(child);
+                    child = Walker.GetNextSibling(child, ControlFacts);
                 }
             }
             catch (ElementNotAvailableException)
@@ -182,8 +201,31 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
             }
         }
 
-        return new UiAutomationView(application, handle.ToInt64().ToString(), controls,
+        return View(handle, application, controls, sameTabs);
+    }
+
+    public UiAutomationView? ObserveWindow(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var handle = GetForegroundWindow();
+        return handle == IntPtr.Zero
+            ? null
+            : View(handle, ApplicationOf(AutomationElement.FromHandle(handle)), [], null);
+    }
+
+    private static UiAutomationView View(IntPtr handle, string application,
+        IReadOnlyList<UiAutomationControl> controls, Func<bool>? sameTabs) =>
+        new(application, handle.ToInt64().ToString(), controls,
             WindowsCommandExecutor.Identify(handle) ?? default, sameTabs);
+
+    private static string ApplicationOf(AutomationElement root)
+    {
+        var processName = Process.GetProcessById(root.Current.ProcessId).ProcessName.ToLowerInvariant();
+        return processName switch
+        {
+            "code" => "vscode",
+            _ => processName,
+        };
     }
 
     public void Act(
@@ -334,14 +376,14 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
     {
         try
         {
-            var current = element.Current;
-            if (!current.IsEnabled || current.IsOffscreen) return;
+            var facts = element.Cached;
+            if (!facts.IsEnabled || facts.IsOffscreen) return;
 
-            var name = new string((current.Name ?? string.Empty)
+            var name = new string((facts.Name ?? string.Empty)
                 .Where(character => !char.IsControl(character))
                 .Take(256)
                 .ToArray()).Trim();
-            var isPassword = current.IsPassword;
+            var isPassword = facts.IsPassword;
             var canClick = HasPattern(element, InvokePattern.Pattern) ||
                 HasPattern(element, TogglePattern.Pattern) ||
                 HasPattern(element, SelectionItemPattern.Pattern);
@@ -351,16 +393,16 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
 
             controls.Add(new UiAutomationControl(
                 ControlIdOf(element),
-                canType && current.ControlType == ControlType.Document ? "edit" : Role(current.ControlType),
+                canType && facts.ControlType == ControlType.Document ? "edit" : Role(facts.ControlType),
                 name,
-                current.IsEnabled,
-                current.IsOffscreen,
+                facts.IsEnabled,
+                facts.IsOffscreen,
                 isPassword || UiAutomationPolicy.IsSensitiveControl(name),
                 canClick,
                 canType,
                 canScroll,
                 element,
-                ObserveCheckedState && !isPassword ? TryObserveChecked(element, current.ControlType) : null));
+                ObserveCheckedState && !isPassword ? TryObserveChecked(element, facts.ControlType) : null));
         }
         catch (ElementNotAvailableException)
         {
@@ -400,11 +442,11 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
     private static string ControlIdOf(AutomationElement element) => string.Join("-", element.GetRuntimeId());
 
     private static bool HasPattern(AutomationElement element, AutomationPattern pattern) =>
-        element.TryGetCurrentPattern(pattern, out _);
+        element.TryGetCachedPattern(pattern, out _);
 
     private static bool HasWritableValue(AutomationElement element) =>
-        element.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern) &&
-        !((ValuePattern)pattern).Current.IsReadOnly;
+        element.TryGetCachedPattern(ValuePattern.Pattern, out var pattern) &&
+        !((ValuePattern)pattern).Cached.IsReadOnly;
 
     private static string Role(ControlType controlType)
     {
