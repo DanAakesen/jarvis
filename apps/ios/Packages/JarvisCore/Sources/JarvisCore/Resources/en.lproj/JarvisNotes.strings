@@ -266,6 +266,8 @@
 "notes.pinned" = "Pinned";
 "notes.pin" = "Pin note";
 "notes.unpin" = "Unpin note";
+"notes.pinTask" = "Pin task";
+"notes.unpinTask" = "Unpin task";
 "notes.browseFolders" = "Browse folders";
 "notes.raw" = "Raw";
 "notes.formatted" = "Formatted";

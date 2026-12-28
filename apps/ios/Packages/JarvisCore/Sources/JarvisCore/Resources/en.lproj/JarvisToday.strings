@@ -21,7 +21,7 @@
 "today.showMore" = "Show %ld more";
 "today.nothingPlanned" = "Nothing planned";
 "today.nothingToday" = "Nothing today";
-"today.nothingDue" = "No upcoming tasks";
+"today.noOpenTasks" = "No open tasks";
 "today.calendarUnavailable" = "Calendar is not connected to the app yet, so no events are shown. Ask Jarvis in chat for your calendar.";
 "today.tasksUnavailable" = "Tasks unavailable";
 "today.markDone" = "Mark done";
@@ -88,11 +88,10 @@
 "today.backToToday" = "Home";
 "today.page" = "Home";
 "today.panel.today" = "Today";
-"today.panel.due" = "Due by today";
+"today.panel.tasks" = "Tasks";
 "today.events.one" = "1 event";
 "today.events.many" = "%ld events";
 "today.allDay" = "All day";
-"today.dueYesterday" = "Yesterday";
 "today.vital.sleep" = "Sleep";
 "today.activity.title" = "Activity";
 "today.activity.burnedSoFar" = "Burned so far";
@@ -119,7 +118,7 @@
 "today.briefing.openHealth" = "Open Health Briefing";
 "today.notAvailable" = "Not available";
 "today.couldNotLoadNamed" = "Could not load %@";
-"today.nothingDue.message" = "Tasks with a due date show up here.";
+"today.noOpenTasks.message" = "Tasks you add show up here, with or without a date.";
 "today.calendarFailed" = "Calendar events could not be loaded.";
 "today.tasksFailed" = "Tasks could not be loaded.";
 "today.openCalendar" = "Open Calendar";

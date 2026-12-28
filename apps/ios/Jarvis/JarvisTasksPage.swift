@@ -125,6 +125,11 @@ struct JarvisTasksPage: View {
         .onChange(of: scenePhase) { _, phase in
             // A complete or delete that is still waiting for its Undo is sent before the app can be closed.
             if phase == .background { controller.flushPendingForBackground() }
+            // Another device may have changed tasks and pins while the app was away.
+            if phase == .active { Task { await onRefresh() } }
+        }
+        .onChange(of: pinned) { old, new in
+            if JarvisNotesLogic.pinsNeedFreshTasks(old: old, new: new, tasks: list?.items) { Task { await onRefresh() } }
         }
         .onDisappear { controller.flushPending() }
         .accessibilityIdentifier("notes.tasks.list")
@@ -290,6 +295,7 @@ struct JarvisTasksPage: View {
             .id(task.id)
         } else {
             let isPinned = pinned.contains(task.pinKey)
+            let pinTitle = isPinned ? copy.unpinTask : copy.pinTask
             JarvisTaskListRow(
                 task: task,
                 detail: JarvisTaskFormat.scope(task.scope, copy: copy),
@@ -297,11 +303,15 @@ struct JarvisTasksPage: View {
                 isLate: isLate, isLocked: locked, completeLabel: copy.complete,
                 identifier: "notes.task.row.\(task.id)",
                 onToggle: { controller.requestComplete(task, title: JarvisTaskTitle.plain(task.text), context) },
-                onOpen: { open(task) }
+                onOpen: { open(task) },
+                pin: JarvisTaskPinControl(
+                    isPinned: isPinned, title: pinTitle, identifier: "notes.task.row.\(task.id).pin",
+                    isDisabled: locked
+                ) { onPin(task, !isPinned) }
             )
             .jarvisTaskSwipe(leading: leadingActions(task), trailing: trailingActions(task), isEnabled: !locked)
             .contextMenu {
-                Button(isPinned ? copy.unpin : copy.pin, systemImage: isPinned ? JarvisTaskMetrics.unpin : JarvisTaskMetrics.pin) {
+                Button(pinTitle, systemImage: isPinned ? JarvisTaskMetrics.unpin : JarvisTaskMetrics.pin) {
                     onPin(task, !isPinned)
                 }
                 Button(copy.openNote, systemImage: JarvisTaskMetrics.sourceIcon) { onOpenSource(task) }

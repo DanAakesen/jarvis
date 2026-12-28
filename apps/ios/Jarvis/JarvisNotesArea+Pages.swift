@@ -90,7 +90,13 @@ extension JarvisNotesArea {
             client: client, copy: copy, list: taskList, loadError: loadError, retryUnavailable: loadRetryUnavailable,
             scope: $taskScope, sort: taskSort, pinned: pinnedTaskIDs,
             onSort: { mode in Task { await preferences.change(.init(.taskSort, value: mode.rawValue), client: client) } },
-            onPin: { task, pinned in Task { await setTaskPinned(task.pinKey, pinned: pinned) } },
+            onPin: { task, pinned in
+                Task {
+                    if await preferences.setTaskPinned(task.pinKey, pinned: pinned, client: client) { return }
+                    notice = copy[.saveFailed]
+                    noticePresented = true
+                }
+            },
             onChanged: { refreshVersion += 1 },
             onRefresh: { await loadSelectedTab(force: true) },
             onRetry: refreshCurrent,

@@ -137,6 +137,34 @@ extension VaultTask {
 }
 
 extension JarvisNotesLogic {
+    /// Home's Tasks card: overdue and today, then the other pins in their stored order, then upcoming and undated work,
+    /// each task once. When two or more preview rows are left for that last group and upcoming work would fill them
+    /// all, the last of those rows goes to an undated task, so a task without a date is not hidden by dated ones.
+    public static func homeTasks(
+        _ tasks: [VaultTask], today: String, pinned: [String], preview: Int = JarvisTodayExpansion.cap
+    ) -> [VaultTask] {
+        let groups = taskGroups(tasks, today: today)
+        let due = groups.overdue + groups.today
+        var seen = Set(due.map(\.id))
+        let byKey = Dictionary(grouping: groups.upcoming + groups.noDate, by: \.pinKey)
+        let pins = pinned.flatMap { byKey[$0] ?? [] }.filter { seen.insert($0.id).inserted }
+        var upcoming = groups.upcoming.filter { !seen.contains($0.id) }
+        var undated = groups.noDate.filter { !seen.contains($0.id) }
+        let spare = preview - due.count - pins.count
+        if spare >= 2, upcoming.count >= spare, !undated.isEmpty {
+            upcoming.insert(undated.removeFirst(), at: spare - 1)
+        }
+        return due + pins + upcoming + undated
+    }
+
+    /// Another device can pin a task this phone has not read yet, or rename or reschedule a pinned one, which gives
+    /// its pin a new key. True when a newly arrived pin names no loaded task, so the open tasks should be read again.
+    public static func pinsNeedFreshTasks(old: [String], new: [String], tasks: [VaultTask]?) -> Bool {
+        guard let tasks else { return false }
+        let added = Set(new).subtracting(old)
+        return !added.isSubset(of: tasks.map(\.pinKey))
+    }
+
     /// Sections for the Tasks page. Pinned tasks lead, in their pinned order, and are not repeated below.
     public static func taskSections(
         _ tasks: [VaultTask], today: String, sort: JarvisTaskSort,
@@ -145,13 +173,11 @@ extension JarvisNotesLogic {
         let open = tasks.filter { task in
             !task.done && (scope == .all || (scope == .work) == (task.scope == .work))
         }
-        let byKey = Dictionary(open.map { ($0.pinKey, $0) }, uniquingKeysWith: { first, _ in first })
+        // Identical lines in one note share a pin key; each of them is pinned and none drops off the page.
+        let byKey = Dictionary(grouping: open, by: \.pinKey)
         var seen = Set<String>()
-        let pinnedTasks = pinned.compactMap { key -> VaultTask? in
-            guard let task = byKey[key], seen.insert(key).inserted else { return nil }
-            return task
-        }
-        let rest = open.filter { !seen.contains($0.pinKey) }
+        let pinnedTasks = pinned.flatMap { byKey[$0] ?? [] }.filter { seen.insert($0.id).inserted }
+        let rest = open.filter { !seen.contains($0.id) }
         var sections: [JarvisTaskSection] = []
         if !pinnedTasks.isEmpty { sections.append(JarvisTaskSection(kind: .pinned, tasks: pinnedTasks)) }
         switch sort {

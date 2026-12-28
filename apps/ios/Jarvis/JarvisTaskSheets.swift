@@ -596,7 +596,10 @@ struct JarvisTaskEditorSheet: View {
             if let error = error as? JarvisNotesClientError {
                 switch error {
                 case .taskConflict: problem = .changed
-                case .writeOutcomeUnknown: problem = .unknown
+                case .writeOutcomeUnknown:
+                    problem = .unknown
+                    // The task may exist now, so the lists read it again.
+                    await JarvisAppCache.invalidateAll(.tasks)
                 default: problem = .failed(copy[.saveFailed])
                 }
             } else {

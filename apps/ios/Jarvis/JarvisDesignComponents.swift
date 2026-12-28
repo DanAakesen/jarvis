@@ -958,8 +958,39 @@ enum JarvisTaskPriority: Sendable {
     case high, medium, normal
 }
 
+/// The pin of an open task row (#2904). The pin is shared with every device.
+struct JarvisTaskPinControl {
+    let isPinned: Bool
+    /// "Pin task" or "Unpin task".
+    let title: String
+    let identifier: String
+    var isDisabled = false
+    let action: () -> Void
+}
+
+/// Pin or unpin at the end of a task row: a quiet outline until pinned, then filled in the accent.
+struct JarvisTaskPinButton: View {
+    let pin: JarvisTaskPinControl
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        Button(action: pin.action) {
+            Image(systemName: pin.isPinned ? "pin.fill" : "pin")
+                .font(JarvisFont.font(size: 13, weight: .medium))
+                .foregroundStyle(pin.isPinned ? design.palette.accent : design.palette.inkFaint)
+                .frame(width: 32, height: JarvisSwiftUITheme.baseline.size.touchTarget)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(pin.isDisabled)
+        .accessibilityLabel(pin.title)
+        .accessibilityIdentifier(pin.identifier)
+    }
+}
+
 /// A task row (`.jv-task`, phone size 46 pt): priority mark, checkbox, title (500) with an optional second line,
-/// and meta in ink-faint, critical when late. Done rows strike the title through.
+/// meta in ink-faint, critical when late, and the pin. Done rows strike the title through. With accessibility text
+/// sizes the title wraps and the meta moves under it.
 struct JarvisTaskRow: View {
     let title: String
     var detail: String?
@@ -970,7 +1001,12 @@ struct JarvisTaskRow: View {
     var isNotSent = false
     var identifier = ""
     let onToggle: () -> Void
+    /// Makes the text a button that opens the task.
+    var onOpen: (() -> Void)?
+    var openIdentifier = ""
+    var pin: JarvisTaskPinControl?
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         let palette = design.palette
@@ -988,25 +1024,47 @@ struct JarvisTaskRow: View {
             .accessibilityLabel(title)
             .accessibilityAddTraits(isDone ? .isSelected : [])
             .accessibilityIdentifier(identifier)
+            if let onOpen {
+                Button(action: onOpen) { summary.contentShape(Rectangle()) }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier(openIdentifier)
+            } else {
+                summary
+            }
+            if let pin { JarvisTaskPinButton(pin: pin) }
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, pin == nil ? 12 : 4)
+        .frame(minHeight: 46)
+    }
+
+    private var summary: some View {
+        let palette = design.palette
+        let wraps = typeSize.isAccessibilitySize
+        return HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)
                     .font(JarvisFont.font(size: 14, weight: .medium))
                     .foregroundStyle(isDone ? palette.inkFaint : palette.ink)
                     .strikethrough(isDone, color: palette.inkFaint)
-                    .lineLimit(1)
+                    .lineLimit(wraps ? nil : 1)
+                    .multilineTextAlignment(.leading)
                 if let detail {
                     Text(detail).font(JarvisFont.font(size: 11.5)).foregroundStyle(palette.inkFaint).lineLimit(1)
                 }
+                if wraps { metaText }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if isNotSent { JarvisNotSentMark() }
-            if let meta {
-                Text(meta).font(JarvisFont.font(size: 12)).monospacedDigit()
-                    .foregroundStyle(isLate ? palette.critical : palette.inkFaint)
-            }
+            if !wraps { metaText }
         }
-        .padding(.horizontal, 12)
-        .frame(minHeight: 46)
+    }
+
+    @ViewBuilder private var metaText: some View {
+        if let meta {
+            Text(meta).font(JarvisFont.font(size: 12)).monospacedDigit()
+                .foregroundStyle(isLate ? design.palette.critical : design.palette.inkFaint)
+        }
     }
 }
 

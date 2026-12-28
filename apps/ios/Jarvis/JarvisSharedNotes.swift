@@ -97,6 +97,12 @@ import Observation
         if let client { Task { await self.refresh(client) } }
     }
 
+    /// Pins or unpins a task. False when the change could not be kept on this device, so the screen can say so.
+    func setTaskPinned(_ key: String, pinned: Bool, client: JarvisNotesClient?) async -> Bool {
+        await change(.init(pinned ? .pinTask : .unpinTask, id: key), client: client)
+        return current.pinnedTaskIds.contains(key) == pinned
+    }
+
     func refresh(_ client: JarvisNotesClient) async {
         let session = epoch
         await prepare()

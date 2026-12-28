@@ -25,15 +25,39 @@ struct JarvisHomeHeader: View {
     }
 }
 
-/// Home: the numbers of the day, the Home briefing card (the same message the Windows Home and the Lock Screen show), what is due, and the composer that carries a draft into
+/// Tasks and pins also change on other devices: read them again on return, and when a new pin names a task this phone
+/// has not read.
+private struct HomeTaskUpdates: ViewModifier {
+    let model: JarvisTodayModel
+    @Environment(\.scenePhase) private var scenePhase
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { reload() }
+            }
+            .onChange(of: JarvisSharedNotes.shared.current.pinnedTaskIds) { old, new in
+                if JarvisNotesLogic.pinsNeedFreshTasks(old: old, new: new, tasks: model.taskData.value?.tasks) {
+                    reload()
+                }
+            }
+    }
+
+    private func reload() {
+        Task { await model.refreshTasks(force: true) }
+    }
+}
+
+/// Home: the numbers of the day, the Home briefing card (the same message the Windows Home and the Lock Screen show), the open tasks, and the composer that carries a draft into
 /// Chat and Voice.
 struct JarvisTodayScreen: View {
     private enum Sheet: Identifiable {
-        case taskDetail(VaultTask), pinnedNote(VaultNote), arrange
+        case taskDetail(VaultTask), newTask, pinnedNote(VaultNote), arrange
 
         var id: String {
             switch self {
             case .taskDetail(let task): "task.detail.\(task.id)"
+            case .newTask: "task.new"
             case .pinnedNote(let note): "note." + note.path
             case .arrange: "home.arrange"
             }
@@ -143,7 +167,7 @@ struct JarvisTodayScreen: View {
         }
         .environment(\.timeZone, calendar.timeZone)
         .refreshable {
-            async let pins: Void = model.refreshPinnedNotes(force: true)
+            async let pins: Void = refreshPins()
             async let overview: Void = reloadDelivery()
             healthSyncState = await onSyncAppleHealth?()
             guard !Task.isCancelled else { return }
@@ -152,6 +176,7 @@ struct JarvisTodayScreen: View {
             await overview
         }
         .modifier(HomeDeliveryUpdates(delivery: delivery, client: deliveryClient, fixtureMode: fixtureMode))
+        .modifier(HomeTaskUpdates(model: model))
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom, spacing: 0) { composer }
         .toolbar(.hidden, for: .navigationBar)
@@ -228,7 +253,7 @@ struct JarvisTodayScreen: View {
             JarvisTodayActivityCard(model: model, language: language, openTraining: { onOpenHealth(.training) })
         case .briefing: todayPanel
         case .delivery: FactoryDeliveryHomeCard(model: delivery, language: language, onOpen: onOpenFactory)
-        case .due: duePanel
+        case .due: tasksPanel
         case .pinnedNotes: pinnedNotes
         }
     }
@@ -238,7 +263,7 @@ struct JarvisTodayScreen: View {
         case .activity: copy(.sectionActivity)
         case .briefing: copy(.sectionBriefing)
         case .delivery: copy(.sectionDelivery)
-        case .due: copy(.panelDue)
+        case .due: copy(.panelTasks)
         case .pinnedNotes: copy(.pinnedNotes)
         }
     }
@@ -288,10 +313,6 @@ struct JarvisTodayScreen: View {
 
     // MARK: Today panel
 
-    private var taskLists: JarvisTodayTaskLists? { model.taskData.value?.lists }
-
-    private var todayKey: String { JarvisTodayTaskLists.dayKey(model.now, calendar: calendar) }
-
     /// The Home briefing card: the shared store's message, the one the Windows Home and the Lock Screen show.
     private var todayPanel: some View {
         JarvisHomeBriefingPanel(
@@ -318,90 +339,106 @@ struct JarvisTodayScreen: View {
         onVoice()
     }
 
-    // MARK: Due panel
+    // MARK: Tasks panel
 
-    private var dueTasks: [VaultTask] { taskLists?.today ?? [] }
+    /// Overdue, today, the other pins, then upcoming and undated work: every loaded open task, each once.
+    private var homeTasks: [VaultTask] {
+        guard let data = model.taskData.value else { return [] }
+        return JarvisNotesLogic.homeTasks(data.tasks, today: data.today,
+                                          pinned: JarvisSharedNotes.shared.current.pinnedTaskIds)
+    }
 
-    private var duePanel: some View {
-        let tasks = dueTasks
+    private var tasksPanel: some View {
+        let tasks = homeTasks
         let expansion = JarvisTodayExpansion(total: tasks.count, isExpanded: listExpanded)
         let section = model.taskData
-        return JarvisPanel(title: copy(.panelDue), isFlush: true) {
-            if section.value != nil { JarvisCount(tasks.count) }
+        let visible = Array(tasks.prefix(expansion.visible))
+        return JarvisPanel(title: copy(.panelTasks), isFlush: true) {
+            if let data = section.value { JarvisCount(data.total) }
         } content: {
             VStack(spacing: 0) {
                 if section.value != nil {
                     if tasks.isEmpty {
-                        JarvisEmptyState(title: copy(.nothingDue), message: copy(.nothingDueMessage))
-                            .padding(theme.spacing.large)
-                    }
-                    ForEach(Array(tasks.prefix(expansion.visible).enumerated()), id: \.element.id) { index, task in
-                        if index > 0 { JarvisDivider() }
-                        taskRow(task)
-                    }
-                    if expansion.hidden > 0 {
-                        JarvisDivider()
-                        Button(listExpanded ? copy(.showLess) : copy(.showMore)) { listExpanded.toggle() }
-                            .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
-                            .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget)
-                            .accessibilityIdentifier("today.list.expand")
+                        JarvisEmptyState(
+                            title: copy(.noOpenTasks), message: copy(.noOpenTasksMessage),
+                            actionTitle: model.notesClient == nil ? nil : JarvisNotesCopy(language: language).newTask,
+                            actionImage: JarvisTaskMetrics.plus, action: { sheet = .newTask }
+                        )
+                    } else {
+                        ForEach(visible) { task in
+                            if task.id != visible.first?.id { JarvisDivider() }
+                            taskRow(task)
+                        }
+                        taskFooter(hidden: expansion.hidden)
                     }
                 } else if section.isLoading {
                     JarvisSkeletonLine(width: nil).padding(theme.spacing.large).accessibilityLabel(copy(.loading))
                 } else if section.failure == .unavailable {
                     JarvisEmptyState(title: copy(.tasksUnavailable)).padding(theme.spacing.large)
                 } else {
-                    JarvisFailureNotice(title: copy(.loadFailed), message: copy(.tasksFailed),
+                    JarvisFailureNotice(title: copy(section.failure == .offline ? .tileOffline : .loadFailed),
+                                        message: copy(.tasksFailed),
                                         actionTitle: copy(.retry)) { Task { await model.refreshTasks() } }
                         .padding(theme.spacing.large)
                 }
             }
+            .jarvisMotion(.base, value: visible.map(\.id))
         }
         .jarvisStale(section.value != nil && section.failure != nil)
         .accessibilityIdentifier("today.due")
     }
 
+    @ViewBuilder private func taskFooter(hidden: Int) -> some View {
+        let canAdd = model.notesClient != nil
+        if hidden > 0 || canAdd {
+            JarvisDivider()
+            HStack(spacing: theme.spacing.small) {
+                if hidden > 0 {
+                    Button(listExpanded ? copy(.showLess)
+                           : JarvisTodayLocalization.string(.showMore, count: hidden, language: language)) {
+                        listExpanded.toggle()
+                    }
+                    .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                    .frame(minHeight: theme.size.touchTarget)
+                    .accessibilityIdentifier("today.list.expand")
+                }
+                Spacer(minLength: 0)
+                if canAdd {
+                    Button { sheet = .newTask } label: {
+                        Label(JarvisNotesCopy(language: language).newTask, systemImage: JarvisTaskMetrics.plus)
+                    }
+                    .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                    .frame(minHeight: theme.size.touchTarget)
+                    .accessibilityIdentifier("today.task.new")
+                }
+            }
+            .padding(.horizontal, theme.spacing.small)
+        }
+    }
+
     private func taskRow(_ task: VaultTask) -> some View {
         let strings = JarvisNotesCopy(language: language)
-        let due = dueMeta(task)
+        let today = model.taskData.value?.today ?? ""
         let priority: JarvisTaskPriority = task.priority == .high ? .high : task.priority == .medium ? .medium : .normal
+        let isPinned = JarvisSharedNotes.shared.current.pinnedTaskIds.contains(task.pinKey)
+        let isPending = pendingTaskIDs.contains(task.id)
         return JarvisTaskRow(
             title: JarvisTaskTitle.plain(task.text),
             detail: task.scope == .work ? strings.work : strings.personal,
-            meta: due.text,
+            meta: JarvisTaskMeta.text(for: task, today: today, language: language),
             priority: priority,
-            isLate: due.isLate,
+            isLate: task.dueDate.map { $0 < today } ?? false,
             identifier: "today.task.done." + task.id,
-            onToggle: { Task { await completeTask(task) } }
+            onToggle: { Task { await completeTask(task) } },
+            onOpen: { present(.taskDetail(task)) },
+            openIdentifier: "today.task." + task.id,
+            pin: JarvisTaskPinControl(
+                isPinned: isPinned, title: isPinned ? strings.unpinTask : strings.pinTask,
+                identifier: "today.task.pin." + task.id, isDisabled: isPending
+            ) { Task { await setPinned(task, !isPinned) } }
         )
-        .opacity(pendingTaskIDs.contains(task.id) ? 0.55 : 1)
-        .contentShape(Rectangle())
-        .onTapGesture { present(.taskDetail(task)) }
+        .opacity(isPending ? 0.55 : 1)
         .accessibilityAction(named: copy(.markDone)) { Task { await completeTask(task) } }
-        .accessibilityIdentifier("today.task." + task.id)
-    }
-
-    private func dueMeta(_ task: VaultTask) -> (text: String?, isLate: Bool) {
-        guard let day = task.dueDate else { return (nil, false) }
-        if day < todayKey {
-            let yesterday = calendar.date(byAdding: .day, value: -1, to: model.now)
-                .map { JarvisTodayTaskLists.dayKey($0, calendar: calendar) }
-            if day == yesterday { return (copy(.dueYesterday), true) }
-            return (Self.shortDay(day), true)
-        }
-        if let time = task.dueTime {
-            return (JarvisNotesLocalization.formattedDueTime(time, language: language), false)
-        }
-        return (nil, false)
-    }
-
-    private static func shortDay(_ day: String) -> String? {
-        guard let date = parseDate(day) else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_GB")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.setLocalizedDateFormatFromTemplate("dMMM")
-        return formatter.string(from: date)
     }
 
     // MARK: Pinned notes
@@ -484,6 +521,18 @@ struct JarvisTodayScreen: View {
             await Task.yield()
             sheet = value
         }
+    }
+
+    private func setPinned(_ task: VaultTask, _ pinned: Bool) async {
+        if await JarvisSharedNotes.shared.setTaskPinned(task.pinKey, pinned: pinned, client: model.notesClient) { return }
+        taskCompletionError = copy(.saveFailed)
+        taskCompletionFailed = true
+    }
+
+    /// Pins made on another device arrive with the pull, before the pinned notes are read again.
+    private func refreshPins() async {
+        if !fixtureMode, let client = model.notesClient { await JarvisSharedNotes.shared.refresh(client) }
+        await model.refreshPinnedNotes(force: true)
     }
 
     private func completeTask(_ task: VaultTask) async {
@@ -735,6 +784,15 @@ struct JarvisTodayScreen: View {
                 onChanged: { Task { await model.refreshTasks() } },
                 onClose: { sheet = nil }
             )
+        case .newTask:
+            if let client = model.notesClient {
+                let strings = JarvisNotesCopy(language: language)
+                JarvisTaskEditorSheet(client: client, copy: strings, scope: .work) {
+                    successConfirmation = JarvisSuccessConfirmation(message: strings.saved)
+                }
+                // Also after Cancel: an unconfirmed save may have added the task.
+                .onDisappear { Task { await model.refreshTasks() } }
+            }
         case .pinnedNote(let note):
             if let client = model.notesClient {
                 JarvisNoteEditorSheet(

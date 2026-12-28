@@ -26,7 +26,20 @@ struct JarvisTodaySection<Value: Equatable>: Equatable {
 struct JarvisTodayTaskData: Equatable {
     let tasks: [VaultTask]
     let today: String
-    var lists: JarvisTodayTaskLists { JarvisTodayTaskLists(tasks: tasks, today: today) }
+    /// Open tasks in the Vault, which can be more than `tasks` when the server cut the list.
+    let total: Int
+
+    init(tasks: [VaultTask], today: String, total: Int? = nil) {
+        self.tasks = tasks
+        self.today = today
+        self.total = total ?? tasks.filter { !$0.done }.count
+    }
+
+    /// The list once a task has been completed here, until the next read.
+    func removing(_ id: String) -> Self {
+        let kept = tasks.filter { $0.id != id }
+        return Self(tasks: kept, today: today, total: total - (tasks.count - kept.count))
+    }
 }
 
 struct JarvisTodayDependencies {
@@ -204,15 +217,16 @@ final class JarvisTodayModel: ObservableObject {
         return try? await JarvisManualWorkoutSource(client: client).saved(since: since)
     }
 
-    func refreshTasks() async {
+    /// `force` revalidates a fresh cache, for changes made on another device.
+    func refreshTasks(force: Bool = false) async {
         guard !isFixture else { return }
-        await loadTasks(force: false)
+        await loadTasks(force: force)
     }
 
     func complete(_ task: VaultTask) async throws {
         if isFixture {
             guard let data = taskData.value else { throw JarvisTodayFailure.unavailable }
-            taskData.value = JarvisTodayTaskData(tasks: data.tasks.filter { $0.id != task.id }, today: data.today)
+            taskData.value = data.removing(task.id)
             return
         }
         guard let client = dependencies.notes else { throw JarvisTodayFailure.unavailable }
@@ -225,9 +239,7 @@ final class JarvisTodayModel: ObservableObject {
             await loadTasks(force: true)
             throw error
         }
-        if let data = taskData.value {
-            taskData.value = JarvisTodayTaskData(tasks: data.tasks.filter { $0.id != task.id }, today: data.today)
-        }
+        if let data = taskData.value { taskData.value = data.removing(task.id) }
         await JarvisAppCache.invalidateAll(.tasks)
         await loadTasks(force: true)
     }
@@ -363,7 +375,8 @@ final class JarvisTodayModel: ObservableObject {
             .tasks, scope: "open", force: force, into: \.taskData,
             fetch: { try await client.fetchOpenTasks(validator: $0) },
             map: { (list: VaultTaskList) in
-                JarvisTodayTaskData(tasks: list.items, today: JarvisTodayTaskLists.dayKey(self.dependencies.now()))
+                JarvisTodayTaskData(tasks: list.items, today: JarvisTodayTaskLists.dayKey(self.dependencies.now()),
+                                    total: list.total)
             }
         )
     }

@@ -105,6 +105,8 @@ public enum JarvisNotesLocalizationKey: String, CaseIterable, Sendable {
     case pinned = "notes.pinned"
     case pin = "notes.pin"
     case unpin = "notes.unpin"
+    case pinTask = "notes.pinTask"
+    case unpinTask = "notes.unpinTask"
     case browseFolders = "notes.browseFolders"
     case raw = "notes.raw"
     case formatted = "notes.formatted"

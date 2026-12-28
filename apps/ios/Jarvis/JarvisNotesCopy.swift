@@ -47,6 +47,8 @@ struct JarvisNotesCopy {
     var pinned: String { text(.pinned) }
     var pin: String { text(.pin) }
     var unpin: String { text(.unpin) }
+    var pinTask: String { text(.pinTask) }
+    var unpinTask: String { text(.unpinTask) }
     var browseFolders: String { text(.browseFolders) }
     var raw: String { text(.raw) }
     var formatted: String { text(.formatted) }

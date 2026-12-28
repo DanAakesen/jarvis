@@ -727,9 +727,12 @@ struct JarvisDesignGallery: View {
         JarvisReply(text: "Done. The dentist is now Thursday at 14:00, and you will get a reminder on Wednesday at 18:00.",
                     meta: "Jarvis · 09:41")
         JarvisPanel(isFlush: true) {
-            JarvisTaskRow(title: "Renew passport", detail: "Personal", meta: "Thu", priority: .high) {}
+            JarvisTaskRow(title: "Renew passport", detail: "Personal", meta: "Thu", priority: .high, onToggle: {},
+                          pin: JarvisTaskPinControl(isPinned: true, title: "Unpin task", identifier: "gallery.task.pin") {})
             JarvisDivider()
-            JarvisTaskRow(title: "Draft Q1 budget", detail: "Work", meta: "Yesterday", priority: .medium, isLate: true) {}
+            JarvisTaskRow(title: "Draft Q1 budget", detail: "Work", meta: "Yesterday", priority: .medium, isLate: true,
+                          onToggle: {},
+                          pin: JarvisTaskPinControl(isPinned: false, title: "Pin task", identifier: "gallery.task.unpinned") {})
             JarvisDivider()
             JarvisTaskRow(title: "Book flights", meta: "Mon", isDone: true) {}
         }
