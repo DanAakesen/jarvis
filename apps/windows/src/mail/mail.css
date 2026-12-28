@@ -175,7 +175,6 @@
 .jv-mail-file:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .jv-mail-file span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .jv-mail-file small { color: var(--ink-faint); font-size: 11px; flex: none; }
-.jv-mail-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 
 .jv-mail-write { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3); border-radius: var(--radius-card); background: var(--surface-raised); box-shadow: 0 0 0 1px var(--line-strong); min-width: 0; }
 .jv-mail-write.is-page { flex: 1; min-height: 0; border-radius: 0; box-shadow: none; background: transparent; padding: var(--space-3) var(--space-4); }
@@ -230,7 +229,6 @@
 .jv-mail-name:focus-visible { outline: 2px solid var(--focus); }
 
 /* Inside a conversation the reply is part of the same surface: no card, no boxed fields, one left edge (--rp-l) for the fields, the toolbar, the text and the review, and a footer on the same line as the letter's. */
-.jv-mail-inline .jv-mail-write { padding: var(--space-3) 0 0; gap: var(--space-2); }
 .jv-mail-inline .jv-mail-write > :not(.jv-mail-edit):not(.jv-mail-step), .jv-mail-inline .jv-mail-edit > :not(.jv-mail-footer):not(.jv-mail-scroll), .jv-mail-inline .jv-mail-step > :not(.jv-mail-footer):not(.jv-mail-scroll) { margin-inline: var(--rp-l) var(--rp-r); }
 .jv-mail-inline .jv-mail-edit, .jv-mail-inline .jv-mail-step { flex: 1; min-height: 0; gap: var(--space-2); }
 /* The fields, the editor and the review scroll on their own; the footer under them does not, so Send, Keep editing and Close stay in view at the lowest height with the longest addresses. The small padding keeps a focus ring from being cut off at the scroll edge. */

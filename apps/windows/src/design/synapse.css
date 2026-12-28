@@ -180,7 +180,7 @@ html[data-transparency="solid"] .jv.jv-chat.is-synapse {
   cursor: pointer;
 }
 
-/* Room for the voice band above the composer; the second class outranks the shared voicing padding. */
+/* Room for the voice band above the composer. */
 .jv.jv-chat.is-synapse.is-voicing .jv-chatscroll {
   padding-bottom: 198px;
 }
@@ -823,10 +823,6 @@ html[data-transparency="solid"] .jv.jv-chat.is-synapse {
   border-radius: 8px;
 }
 
-.jv .jv-syn-win__body .ws-document svg.result-chart {
-  height: 160px;
-}
-
 /* Back to now ----------------------------------------------------------------------------------- */
 .jv .jv-syn-now {
   appearance: none;
@@ -908,11 +904,6 @@ html[data-transparency="solid"] .jv.jv-chat.is-synapse {
 }
 
 /* Studio takes the right column while it is open. ------------------------------------------------ */
-.jv.jv-chat.is-synapse:has(.jv-ic-studio) .jv-stage,
-.jv.jv-chat.is-synapse:has(.jv-ic-studio) .jv-reading {
-  display: contents;
-}
-
 .jv.jv-chat.is-synapse .jv-ic-studio {
   position: absolute;
   top: 52px;
@@ -947,7 +938,6 @@ html[data-transparency="solid"] .jv.jv-chat.is-synapse {
 }
 
 .jv .jv-syn-mods.jv-syn-drawer {
-  left: 10px;
   justify-content: flex-start;
 }
 

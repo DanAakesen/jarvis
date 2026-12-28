@@ -9,7 +9,6 @@ import {
   type Outcome,
   type ToolCall,
 } from "./tool-activity";
-import "./tool-activity.css";
 
 export { mergeActivity, openedUnverified, placeTools };
 export type { ActivityMessage, Group, ToolCall };

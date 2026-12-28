@@ -72,7 +72,6 @@ html[data-theme=light] .jv-wg::before { box-shadow: inset 0 0 0 1px var(--line-s
 .jv-chat--widget .jv-dock { bottom: 10px; width: calc(100% - 20px); border-radius: 16px; }
 .jv-chat--widget .jv-dock__row textarea { font-size: 14px; }
 .jv-chat--widget .jv-chat__jump { bottom: 70px; }
-.jv-chat--widget .jv-tools { width: 100%; }
 
 /* Voice in the widget keeps the voice orb and its functions; the frame and the controls are the design system's. */
 .jv-wg .voice-view { padding: 0 16px 14px; }

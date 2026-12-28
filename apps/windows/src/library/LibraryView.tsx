@@ -2,7 +2,6 @@ import { NotesDesktop } from "./NotesDesktop";
 import { TasksDesktop } from "./TasksDesktop";
 import { WidgetNotes, WidgetTasks } from "./WidgetLibrary";
 import type { Library } from "./useLibrary";
-import "./library.css";
 
 /** Notes in the full window, or the compact list of the widget. A note opened beside another page uses NoteDetail (SearchPane). */
 export function NotesView({ library, full = false }: { library: Library; full?: boolean }) {
