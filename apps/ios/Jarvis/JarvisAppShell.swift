@@ -210,7 +210,7 @@ extension EnvironmentValues {
 /// Status, Usage and Banking at the ends, and Settings last as an ordinary title (#2436: it was a gear).
 enum JarvisMorePages {
     static let order: [JarvisDestination] = [
-        .status, .proactive, .calendar, .notes, .health, .softwareFactory, .usage, .banking, .settings,
+        .status, .proactive, .calendar, .notes, .health, .mail, .softwareFactory, .usage, .banking, .settings,
     ]
     /// Where the wheel opens: the middle title of `order` (`JarvisWheelStart`), whatever page is current.
     static var opensOn: JarvisDestination {
@@ -231,6 +231,7 @@ enum JarvisMorePages {
         case .calendar: "calendar"
         case .notes: JarvisDestination.notes.symbolName
         case .health: "heart"
+        case .mail: JarvisDestination.mail.symbolName
         case .softwareFactory: "server.rack"
         case .usage: "chart.bar"
         case .banking: "creditcard"
@@ -265,6 +266,15 @@ struct JarvisNavigationPins {
 
     static func removing(_ destination: JarvisDestination, from raw: String) -> String {
         decode(raw).filter { $0 != destination }.map(\.rawValue).joined(separator: ",")
+    }
+
+    static func pinMailOnce(defaults: UserDefaults = .standard) {
+        guard let pins = JarvisMailPin.firstPins(
+            decode(defaults.string(forKey: storageKey) ?? ""), maximum: JarvisShellMetrics.maximumPins,
+            isDone: defaults.bool(forKey: JarvisMailPin.flagKey)
+        ) else { return }
+        defaults.set(pins.map(\.rawValue).joined(separator: ","), forKey: storageKey)
+        defaults.set(true, forKey: JarvisMailPin.flagKey)
     }
 }
 
@@ -327,6 +337,7 @@ struct JarvisBottomNavigation: View {
         .padding(.bottom, bottomInset)
         .contentShape(Rectangle())
         .onTapGesture { editing = nil }
+        .onAppear { JarvisNavigationPins.pinMailOnce() }
         .jarvisMotion(.fast, value: editing)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Main")

@@ -7,6 +7,7 @@ public enum JarvisDestination: String, CaseIterable, Hashable, Identifiable, Sen
     case voice
     case notes
     case health
+    case mail
     case workspaces
     case softwareFactory
     case banking
@@ -16,7 +17,7 @@ public enum JarvisDestination: String, CaseIterable, Hashable, Identifiable, Sen
     case settings
 
     public static let sidebarItems: [JarvisDestination] = [
-        .proactive, .status, .usage, .banking, .softwareFactory, .health, .notes, .calendar, .chat, .today,
+        .proactive, .status, .usage, .banking, .softwareFactory, .mail, .health, .notes, .calendar, .chat, .today,
     ]
 
     public var id: String { rawValue }
@@ -29,6 +30,7 @@ public enum JarvisDestination: String, CaseIterable, Hashable, Identifiable, Sen
         case .voice: "Voice"
         case .notes: "Notes"
         case .health: "Health"
+        case .mail: "Mail"
         case .workspaces: "Workspaces"
         case .softwareFactory: "Software Factory"
         case .banking: "Banking"
@@ -44,6 +46,7 @@ public enum JarvisDestination: String, CaseIterable, Hashable, Identifiable, Sen
         switch self {
         case .today: key = .todayTitle
         case .calendar: return "Calendar"
+        case .mail: return "Mail"
         case .chat: key = .chatTitle
         case .voice: key = .voiceTitle
         case .workspaces: key = .workspacesTitle
@@ -67,6 +70,7 @@ public enum JarvisDestination: String, CaseIterable, Hashable, Identifiable, Sen
         case .voice: "waveform"
         case .notes: "book.closed"
         case .health: "dumbbell"
+        case .mail: "envelope"
         case .workspaces: "square.stack.3d.up"
         case .softwareFactory: "hammer"
         case .banking: "creditcard"

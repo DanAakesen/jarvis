@@ -1203,6 +1203,7 @@ final class WorkspaceRuntime: ObservableObject {
         case "workspaces", "folio": .workspaces
         case "status": .status
         case "health", "daily": .health
+        case "mail": .mail
         default: nil
         }
     }

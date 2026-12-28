@@ -13,6 +13,8 @@ struct ContentView: View {
     @StateObject private var healthSyncModel = JarvisHealthSyncModel()
     @Namespace private var carryOver
     @State private var chatHandoff: JarvisChatHandoff?
+    /// A `mailto:` link waiting for Mail to open it as a new message.
+    @State private var mailLink: JarvisMailLink?
     /// Chat turn recovery is owned above ContentView by the gate model so sign-out and 401 expiry invalidate it
     /// synchronously even when off Chat or while `signOutGeneration` replaces the shell.
     private let injectedChatTurnRecovery: JarvisChatTurnRecoveryStore?
@@ -217,6 +219,13 @@ struct ContentView: View {
         .environment(\.jarvisOpenSwipeRow, $openSwipeRow)
         .environment(\.jarvisOwnerControls, ownerControls)
         .environment(\.jarvisOpenLiveUsage, { openLiveUsage() })
+        // `mailto:` links open Jarvis's own compose; every other link keeps the system's handling.
+        .environment(\.openURL, OpenURLAction { url in
+            guard let link = JarvisMailLink(url) else { return .systemAction }
+            mailLink = link
+            navigate(to: .mail)
+            return .handled
+        })
         .preferredColorScheme(themeColorScheme)
         .task(id: scenePhase == .active) {
             guard scenePhase == .active, !fixtureMode, let settingsClient else { return }
@@ -393,6 +402,8 @@ struct ContentView: View {
                         ownerControls.resetSession()
                         usageProviders = JarvisProviderUsageStore()
                         pendingNotePath = nil
+                        mailLink = nil
+                        sessionDependencies.mailStore?.reset()
                         await voiceModel.resetForNewSession()
                         guard !Task.isCancelled else { return }
                         appliedSessionEpoch = sessionEpoch
@@ -638,6 +649,9 @@ struct ContentView: View {
             ) {
                 await JarvisAppCache.invalidateAll(.calendar)
             }
+        } else if destination == .mail, let mailStore = sessionDependencies.mailStore {
+            // Summarize stays unavailable until Chat can carry the exact mail selection (`onSummarize`).
+            JarvisMailArea(store: mailStore, language: language, pendingLink: $mailLink)
         } else if destination == .chat {
             JarvisChatScreen(
                 client: chatClient,
@@ -1213,6 +1227,8 @@ struct ContentView: View {
         let settingsClient: JarvisSettingsClient?
         let workspaceRuntime: WorkspaceRuntime
         let todayModel: JarvisTodayModel
+        /// Lives above the Mail page, so its folder, open draft and sends survive visits elsewhere.
+        let mailStore: JarvisMailStore?
         /// Home observes this itself; forwarding its changes would redraw every page.
         let delivery = FactoryDeliveryHomeModel()
         private var workspaceRuntimeChange: AnyCancellable?
@@ -1229,6 +1245,11 @@ struct ContentView: View {
             self.settingsClient = settingsClient
             self.workspaceRuntime = workspaceRuntime
             self.todayModel = todayModel
+            self.mailStore = chatClient.map {
+                JarvisMailStore(backend: JarvisMailBackend(client: $0),
+                                snapshots: JarvisMailCacheSnapshots(cache: JarvisAppCache.shared),
+                                drafts: JarvisMailDraftFiles())
+            }
             let publisher = objectWillChange
             workspaceRuntimeChange = workspaceRuntime.objectWillChange.sink { _ in publisher.send() }
         }
