@@ -616,7 +616,7 @@ resource gpt6LunaVisionDeployment 'Microsoft.CognitiveServices/accounts/deployme
   ]
   sku: {
     name: 'GlobalStandard'
-    capacity: 50
+    capacity: 300
   }
   properties: {
     model: {
