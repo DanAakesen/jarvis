@@ -14,6 +14,7 @@ import { taskStates, type TaskState } from './task-lifecycle.js';
 import { factoryTasksReadout } from './task-readout.js';
 import { workStatusReadout } from './work-status-readout.js';
 import { factoryReleasesReadout } from './release-readout.js';
+import { describeReleases, type ReleaseSummary } from './release-delivery.js';
 import { factoryProjectsReadout } from './project-readout.js';
 import { deploymentReadout, factoryTaskReadout } from './factory-readouts.js';
 import { projectFields, type Project, type UpdateProject } from './projects.js';
@@ -253,6 +254,11 @@ async function issueWorkerChoice(input: IssueWorkerInput, request: FastifyReques
     if (reasoning && !isOption(reasoning, levels)) throw new ToolRefusal(`Unsupported reasoning. Valid levels: ${optionsList(levels)}.`);
   }
   return { agent, ...(model ? { model } : {}), ...(reasoning ? { reasoning } : {}) };
+}
+
+/** The stored status only records what the producer saw, so the model is given the evidence-based state instead. */
+function toolRelease(release: ReleaseSummary) {
+  return { ...release, status: undefined };
 }
 
 function assertSqlBigInt(value: string): void {
@@ -523,22 +529,12 @@ async function resolveCreateIssueProject(
         refuse('That reply did not clearly select the project I asked about. Nothing was written.');
       }
       const resolved = selected;
-      if (!resolved) {
-        action.confirmation.cancel();
-        pending?.delete(source.sessionId);
-        throw new ToolRefusal('That reply did not clearly select the project I asked about. Nothing was written.');
-      }
       if (!action.candidates.some((candidate) => candidate.id === resolved.id &&
           candidate.repo.toLocaleLowerCase('en-US') === resolved.repo.toLocaleLowerCase('en-US'))) {
         refuse('That is a different project from the clarification. Nothing was written.');
       }
     }
     const resolved = selected;
-    if (!resolved) {
-      action.confirmation.cancel();
-      pending?.delete(source.sessionId);
-      throw new ToolRefusal('The project clarification could not be verified. Nothing was written.');
-    }
     const candidate = action.candidates.find(({ id }) => id === resolved.id);
     if (!candidate) {
       action.confirmation.cancel();
@@ -779,11 +775,6 @@ async function confirmIssueCreation(
   await requireIssueWritePermission(request, action.repository, action.publicAttachment !== undefined);
   // Re-check after the permission lookup: only one confirm may consume the staged issue.
   if (!stillPending()) throw new ToolRefusal(approvalNotPending);
-  if (verdict !== 'approve') {
-    action.confirmation.consume(verdict, signal);
-    actions.delete(confirmationCode);
-    throw new ToolRefusal('Cancelled; nothing was written.');
-  }
   if (action.project) {
     await revalidateProject(action.project, action.repository, request.server.projectStore ?? null);
   }
@@ -1327,7 +1318,7 @@ export const factoryTools: readonly JarvisTool[] = [
       const records = await store.read(project.id);
       return {
         project: { id: project.id, name: project.name, repo: project.repo },
-        releases: records.releases,
+        releases: describeReleases(records, null, Date.now()).map(toolRelease),
       };
     },
   },
@@ -1349,11 +1340,11 @@ export const factoryTools: readonly JarvisTool[] = [
       if (!projectId) throw new ToolRefusal('Release not found.');
       const project = await activeProject(projectId, request);
       const records = await store.read(project.id);
-      const release = records.releases.find(({ id }) => id === releaseId);
+      const release = describeReleases(records, null, Date.now()).find(({ id }) => id === releaseId);
       if (!release) throw new ToolRefusal('Release not found.');
       return {
         project: { id: project.id, name: project.name, repo: project.repo },
-        release,
+        release: toolRelease(release),
         workflowRuns: records.workflowRuns.filter(({ releaseId: linkedReleaseId }) => linkedReleaseId === release.id),
         deployments: records.deployments.filter(({ releaseId: linkedReleaseId }) => linkedReleaseId === release.id),
       };

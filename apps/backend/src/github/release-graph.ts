@@ -1,4 +1,4 @@
-import type { ReleaseGraphReader, GitGraph, GitGraphBranch, GitGraphCommit } from '../factory/release-view.js';
+import { RELEASE_LIST_LIMIT, type ReleaseGraphReader, type GitGraph, type GitGraphBranch, type GitGraphCommit } from '../factory/release-view.js';
 import type { GitHubAppTokenIssuer } from '../github-app.js';
 
 const githubApi = 'https://api.github.com';
@@ -131,18 +131,20 @@ export function createGitHubReleaseGraphReader(
         ...listedBranches.filter(({ name }) => name === defaultBranch),
         ...listedBranches.filter(({ name }) => name !== defaultBranch).slice(0, maxBranches - 1),
       ];
-      const histories: { branch: GitGraphBranch; commits: GitGraphCommit[] }[] = [];
+      const histories: { branch: GitGraphBranch; commits: GitGraphCommit[]; limit: number }[] = [];
       for (let index = 0; index < selected.length; index += 4) {
         const batch = selected.slice(index, index + 4);
         histories.push(...await Promise.all(batch.map(async (branch) => {
+          // The default branch reaches as far back as the release list, so every listed release can be named.
+          const limit = branch.name === defaultBranch ? RELEASE_LIST_LIMIT : commitsPerBranch;
           const url = new URL(`${base}/commits`);
           url.searchParams.set('sha', branch.name);
-          url.searchParams.set('per_page', String(commitsPerBranch));
+          url.searchParams.set('per_page', String(limit));
           const value = await request(url.toString(), token, signal);
-          if (!Array.isArray(value) || value.length > commitsPerBranch) {
+          if (!Array.isArray(value) || value.length > limit) {
             throw new Error('GitHub commit response is invalid');
           }
-          return { branch, commits: value.map(parseCommit) };
+          return { branch, commits: value.map(parseCommit), limit };
         })));
       }
       const commits = new Map<string, GitGraphCommit>();
@@ -155,7 +157,7 @@ export function createGitHubReleaseGraphReader(
       }));
       return {
         fetchedAt: new Date(now()).toISOString(),
-        truncated: branchResponse.length === 100 || histories.some(({ commits: history }) => history.length === commitsPerBranch),
+        truncated: branchResponse.length === 100 || histories.some(({ commits: history, limit }) => history.length === limit),
         branches,
         commits: [...commits.values()].sort((left, right) => left.committedAt.localeCompare(right.committedAt)),
       };

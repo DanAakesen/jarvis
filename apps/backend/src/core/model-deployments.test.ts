@@ -155,7 +155,6 @@ function createFakeArmFetcher(state: FakeArmState): typeof fetch {
       getDeploymentCalls += 1;
       if (overrideState) {
         found.properties.provisioningState = overrideState;
-        return jsonResponse(found);
       }
       return jsonResponse(found);
     }

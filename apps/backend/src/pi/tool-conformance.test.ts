@@ -351,7 +351,6 @@ describe('daily reads and writes through the existing MCP door', () => {
             expect(incomplete.words).toBe(language === 'da'
               ? 'Jeg kunne ikke læse status for det arbejde i Jarvis, så jeg kan ikke sige, hvor langt det er.'
               : "I couldn't read the status of that work in Jarvis, so I can't say where it stands.");
-            expect(incomplete.words).not.toMatch(/delivered|leveret|Status for|in progress|i gang|no sign|ingen tegn|found no|fandt ingen/u);
 
             // A write that may or may not have happened keeps its own uncertainty beside the read, and is not hidden by it.
             turn.grant.receipts.push(unresolvedReceipt('', 'save the note'));

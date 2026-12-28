@@ -383,8 +383,6 @@ export const visionModelRatesDkkPerMillionTokens: ReadonlyMap<string, { input: n
 
 const roleCapabilities: Partial<Record<ModelRole, readonly ModelCapability[]>> = {
   chat: ['chat', 'responses'],
-  vision: ['image'],
-  voice: ['realtime'],
   embedding: ['embeddings'],
 };
 

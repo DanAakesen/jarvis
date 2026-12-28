@@ -687,7 +687,6 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
         answerKey: `typed-answer:${turn.messageId as string}`,
         clientMessageId: turn.clientMessageId,
         messageId: turn.messageId as string,
-        ...(turn.joins !== undefined ? { joins: turn.joins } : {}),
         text,
         jarvisSessionId: options.jarvisSessionId,
         epoch: turn.epoch,
@@ -779,7 +778,6 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
       void Promise.resolve(options.onUndispatched({
         clientMessageId: turn.clientMessageId,
         messageId,
-        ...(turn.joins !== undefined ? { joins: turn.joins } : {}),
         jarvisSessionId: options.jarvisSessionId,
         epoch: turn.epoch,
         grantId: turn.grantId,

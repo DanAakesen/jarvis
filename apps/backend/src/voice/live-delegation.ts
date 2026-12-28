@@ -481,7 +481,6 @@ export function createLiveDelegationAdapter(options: LiveDelegationAdapterOption
         isCurrent: () => !slot.settled && !slot.controller.signal.aborted,
         dispatched: () => { slot.dispatched = true; },
       });
-      if (slot.settled) return;
       answer(slot, output);
     } catch (error) {
       options.onError?.(error, slot.identity);

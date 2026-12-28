@@ -575,9 +575,6 @@ it('preserves per-watch feed receipts and distinct standing references across tw
     signal,
   );
 
-  // Poll once so Q1 has a verified feed while Q2 stays uncovered.
-  await picture.poll({ enqueue: async () => {} }, signal);
-
   const feedEvent: QueuedEvent = {
     id: 'ev-alpha',
     source: 'news',

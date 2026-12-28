@@ -87,7 +87,7 @@ async function applyMapping(transaction: sql.Transaction, mapping: GithubWebhook
   if (mapping.kind === 'workflow_run') {
     request
       .input('runId', sql.BigInt, mapping.id)
-      .input('workflow', sql.NVarChar(255), mapping.name)
+      .input('workflow', sql.NVarChar(255), mapping.recordedName ?? mapping.name)
       .input('deploymentWorkflow', sql.Bit, mapping.deploymentWorkflow ?? false)
       .input('trigger', sql.NVarChar(32), mapping.event)
       .input('branch', sql.NVarChar(255), mapping.branch)
@@ -155,9 +155,14 @@ async function applyMapping(transaction: sql.Transaction, mapping: GithubWebhook
           UPDATE dbo.releases SET version = CONVERT(nvarchar(100), @runNumber) WHERE id = @releaseId;
         IF @releaseId IS NOT NULL AND @status = N'completed' AND @runChanged = 1
           AND @conclusion <> N'cancelled' AND @deploymentWorkflow = 1
+          -- Deploy creates no GitHub deployment, so the production deploy's own result is what settles the release.
           UPDATE dbo.releases SET
             status = CASE WHEN status = N'released' THEN status
-              WHEN @conclusion = N'failure' THEN N'failed' ELSE N'building' END
+              WHEN @conclusion = N'failure' THEN N'failed'
+              WHEN @workflow = N'Deploy' THEN N'released' ELSE N'building' END,
+            released_at = CASE WHEN status <> N'released' AND @conclusion = N'success' AND @workflow = N'Deploy'
+              THEN CASE WHEN @completedAt > created_at THEN @completedAt ELSE created_at END
+              ELSE released_at END
           WHERE id = @releaseId;
       END;`);
     return undefined;
@@ -204,7 +209,8 @@ async function applyMapping(transaction: sql.Transaction, mapping: GithubWebhook
       VALUES (@releaseId, @deploymentId, @environment, @status, @at);
       SET @changed = 1;
     END;
-    IF @changed = 1
+    IF @changed = 1 AND @environment <> N'ios-testflight'
+      -- A TestFlight receipt check reports the current main commit, not the build it checked.
       UPDATE dbo.releases SET
         status = CASE WHEN @status = N'success' THEN N'released'
           WHEN @status = N'failure' THEN N'failed' ELSE N'deploying' END,

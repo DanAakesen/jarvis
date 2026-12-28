@@ -277,8 +277,7 @@ export function createWebSearchModule(options: WebSearchModuleOptions): BackendM
         const call = AbortSignal.any([controller.signal, signal]);
         const runAttempt = (): Promise<WebSearchResponse> => {
           const searched = options.provider!.search(searchRequest, call);
-          // A provider that ignores the signal must not hold the turn past the limit; its late rejection is not an unhandled one.
-          searched.catch(() => undefined);
+          // A provider that ignores the signal must not hold the turn past the limit; the race handles its late rejection.
           return Promise.race([searched, deadline]);
         };
 

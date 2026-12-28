@@ -40,6 +40,9 @@ export function createReleaseViewStore(pool: sql.ConnectionPool): ReleaseViewSto
     },
     async read(projectId) {
       const requests = () => databaseReadRequest(pool).input('projectId', sql.BigInt, BigInt(projectId));
+      // Deployment evidence of the listed releases is read even when newer runs have pushed it past the latest 100.
+      const listed = `SELECT TOP (${RELEASE_LIST_LIMIT}) id FROM dbo.releases
+          WHERE project_id = @projectId ORDER BY created_at DESC, id DESC`;
       const [releases, pullRequests, workflowRuns, deployments] = await Promise.all([
         requests().query<ReleaseRow>(`SELECT TOP (${RELEASE_LIST_LIMIT}) CONVERT(varchar(19), r.id) AS id, version, sha, status,
           created_at AS createdAt, released_at AS releasedAt
@@ -49,20 +52,24 @@ export function createReleaseViewStore(pool: sql.ConnectionPool): ReleaseViewSto
           CONVERT(varchar(19), pr.task_id) AS taskId
           FROM dbo.pull_requests AS pr
           WHERE pr.project_id = @projectId ORDER BY pr.opened_at DESC, pr.id DESC;`),
-        requests().query<WorkflowRunRow>(`SELECT TOP (100) CONVERT(varchar(19), wr.github_run_id) AS id,
+        requests().query<WorkflowRunRow>(`SELECT CONVERT(varchar(19), wr.github_run_id) AS id,
           wr.workflow, wr.[trigger] AS [trigger], wr.head_sha AS headSha, wr.status, wr.conclusion,
           wr.started_at AS startedAt, wr.completed_at AS completedAt,
           CONVERT(varchar(19), wr.release_id) AS releaseId, pr.number AS pullRequestNumber,
           CONVERT(varchar(19), pr.task_id) AS taskId
           FROM dbo.workflow_runs AS wr
           LEFT JOIN dbo.pull_requests AS pr ON pr.id = wr.pull_request_id
-          WHERE wr.project_id = @projectId
+          WHERE wr.id IN (
+            SELECT id FROM (SELECT TOP (100) id FROM dbo.workflow_runs WHERE project_id = @projectId
+              ORDER BY COALESCE(started_at, completed_at) DESC, github_run_id DESC) AS recent
+            UNION
+            SELECT id FROM dbo.workflow_runs WHERE project_id = @projectId AND release_id IN (${listed})
+              AND (workflow LIKE N'%deploy%' OR workflow LIKE N'Upload TestFlight build %' OR workflow = N'Release'))
           ORDER BY COALESCE(wr.started_at, wr.completed_at) DESC, wr.github_run_id DESC;`),
-        requests().query<DeploymentRow>(`SELECT TOP (100) CONVERT(varchar(19), d.github_deployment_id) AS id,
+        requests().query<DeploymentRow>(`SELECT TOP (200) CONVERT(varchar(19), d.github_deployment_id) AS id,
           CONVERT(varchar(19), d.release_id) AS releaseId, d.environment, d.status, d.at
           FROM dbo.deployments AS d
-          INNER JOIN dbo.releases AS r ON r.id = d.release_id
-          WHERE r.project_id = @projectId ORDER BY d.at DESC, d.github_deployment_id DESC;`),
+          WHERE d.release_id IN (${listed}) ORDER BY d.at DESC, d.github_deployment_id DESC;`),
       ]);
 
       return {

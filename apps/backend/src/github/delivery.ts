@@ -308,20 +308,12 @@ export function createGitHubDeliveryHandler(
           }
           return { kind: 'awaiting_policy' };
         }
-        if (guardedCreate.value.kind === 'duplicate') {
-          pull = await findOpenPullRequest(
-            fetchImpl, repositoryPath, repository, branch, defaultBranch, owner!, token, undefined, task.workCommitSha,
-          );
-          if (!pull) throw new Error('GitHub could not verify the task pull request after a duplicate create');
-        }
+        pull = await findOpenPullRequest(
+          fetchImpl, repositoryPath, repository, branch, defaultBranch, owner!, token, undefined, task.workCommitSha,
+        );
+        if (!pull) throw new Error('GitHub could not verify the task pull request after a duplicate create');
       }
     } catch {
-      return {
-        kind: 'refused',
-        reason: 'GitHub could not verify or open the task pull request. Check repository access and retry the task.',
-      };
-    }
-    if (!pull) {
       return {
         kind: 'refused',
         reason: 'GitHub could not verify or open the task pull request. Check repository access and retry the task.',
@@ -382,7 +374,6 @@ async function prepareReusedPullRequest(
       !new RegExp(`(?:^|\\n)Fixes #${issueNumber}(?:\\s|$)`, 'iu').test(updated.body)) {
       throw new Error('GitHub pull request body could not be updated');
     }
-    pull.body = updated.body;
   }
 
   if (!pull.draft) return;
@@ -397,7 +388,6 @@ async function prepareReusedPullRequest(
     updatedPullRequest.isDraft !== false) {
     throw new Error('GitHub pull request could not be marked ready for review');
   }
-  pull.draft = false;
 }
 
 async function recordOpenedPull(
