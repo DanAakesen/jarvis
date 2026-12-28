@@ -30,7 +30,7 @@ import { memoryActionReceipts, memoryConversations, memoryVault, scriptedGateway
 import { createBrainComms } from './comms.js';
 import { composePiBrain, type PiBrainComposition } from './composition.js';
 import { createDecisionLog } from './decision-log.js';
-import { createDirectBrain, servedSelectedModel } from './direct.js';
+import { createDirectBrain, servedSelectedModel, slimDiscovery } from './direct.js';
 import type { PiDoorFactory } from './door.js';
 import { brainHealth } from './health.js';
 import { holdWhileRehearsing } from './rehearsal.js';
@@ -71,6 +71,8 @@ async function setup(replies: Reply[] = [], options: {
   beforeEffect?: () => void;
   /** Adds the PI-only wake tools, which the composed backend registers beside the gateway. */
   brainTools?: boolean;
+  /** Makes each probe's definition as long as a real tool's. */
+  probeDetail?: string;
   /** Takes the transport and its tool door from the backend composition instead. */
   compose?: (fetcher: typeof fetch, turns: ReturnType<typeof createMemoryPiStore>) => PiBrainComposition;
 } = {}) {
@@ -83,7 +85,7 @@ async function setup(replies: Reply[] = [], options: {
   const store = createMemoryPiStore(now);
   const ran: string[] = [];
   const probes: JarvisTool[] = ['list_projects', 'create_issue'].map((name) => ({
-    name, description: `Probe ${name}. Keyword: probe.`,
+    name, description: `Probe ${name}. Keyword: probe.${options.probeDetail ? ` ${options.probeDetail}` : ''}`,
     ...(name === 'create_issue' ? { receipt: { intent: () => 'create a probe issue', changed: () => 'I created a probe issue.' } } : {}),
     inputSchema: { type: 'object', properties: { title: { type: 'string' } }, additionalProperties: false },
     execute: async (_input, request) => { options.beforeEffect?.(); ran.push(`${name}:${String(request.headers['x-jarvis-message-id'])}`); return { ok: true }; },
@@ -756,6 +758,71 @@ describe('Home cards from a direct wake', () => {
     expect(result.ok).toBe(true);
     expect(prior).toEqual(voted ? [[walk, 'Time for the walk', 'dismissed'], [dinner, 'Dinner is on tonight', 'down']] : []);
     expect(await home.feed()).toEqual(['The walk moved to 15:00', ...(voted ? [] : ['Dinner is on tonight']), 'Lunch is close']);
+  });
+});
+
+describe('replaying overlapping tool searches', () => {
+  interface Entry { name: string; parameters?: object; definitionAbove?: true }
+  const find = (query: string) => call('find_tools', { query });
+  const searches = (body: Body) => outputs(body).map(output => JSON.parse(output) as
+    { tool: string; result: { tools: Entry[]; otherMatches: unknown[] } }).filter(reply => reply.tool === 'find_tools');
+
+  it('sends each definition once per request, so a wake that was too large now fits and acts once', async () => {
+    const steps = [
+      [find('probe'), find('probe issue')], [find('probe'), find('list projects')], [find('probe')],
+      [call('call_tool', { name: 'create_issue', arguments: { title: 'Follow up' } })], [say('Raised it.')],
+    ];
+    // A provider that can never admit a request this far beyond the first one, however long the wake waits.
+    let ceiling = Infinity;
+    const t = await setup([], { probeDetail: 'Invented detail. '.repeat(150), fallback: body => {
+      const bytes = Buffer.byteLength(JSON.stringify(body));
+      if (ceiling === Infinity) ceiling = bytes + 16_000;
+      return bytes > ceiling ? throttled(600_000) : answered(steps.shift()!);
+    } });
+
+    const result = await t.wake();
+
+    expect(result).toMatchObject({ ok: true, text: 'Raised it.' });
+    expect(t.sent).toHaveLength(5);
+    expect(t.ran.filter(entry => entry.startsWith('create_issue'))).toHaveLength(1);
+    const found = searches(t.sent.at(-1)!.body);
+    expect(found).toHaveLength(5);
+    const whole = new Set<string>();
+    for (const entry of found.flatMap(reply => reply.result.tools)) {
+      if (entry.parameters) expect(whole.has(entry.name)).toBe(false);
+      else {
+        expect(entry).toEqual({ name: entry.name, definitionAbove: true });
+        expect(whole.has(entry.name)).toBe(true);
+      }
+      whole.add(entry.name);
+    }
+    // The repeated search keeps its names, their order and everything beside the definitions.
+    expect(found[2]!.result.tools.map(tool => tool.name)).toEqual(found[0]!.result.tools.map(tool => tool.name));
+    expect(found[2]!.result.otherMatches).toEqual(found[0]!.result.otherMatches);
+    expect(found[2]!.result.tools).toContainEqual({ name: 'create_issue', definitionAbove: true });
+    // What was already sent is never rewritten, so a cached prefix stays.
+    for (const [index, request] of t.sent.entries()) {
+      const before = t.sent[index - 1]?.body.input ?? [];
+      expect(request.body.input.slice(0, before.length)).toEqual(before);
+    }
+  });
+
+  it('keeps everything that is not an exact repeat of the definition this wake holds', () => {
+    const held = new Map<string, string>();
+    const whole = (name: string, description = 'Does it.') => ({ name, description, parameters: { type: 'object' } });
+    const reply = (tools: unknown[], extra = {}) => JSON.stringify({ tool: 'find_tools', outcome: 'ok',
+      result: { tools, otherMatches: [{ name: 'c', description: 'Short.' }], note: 'GitHub is stale.', ...extra } });
+    // Nothing overlaps: another name with the same schema, a changed definition and a short entry's first whole copy.
+    for (const text of [reply([whole('a'), whole('b')]), reply([whole('d'), whole('a', 'Changed.'), whole('c')]),
+      // Back to the first form: the copy above is no longer the current one.
+      reply([whole('a')])]) expect(slimDiscovery(text, held)).toBe(text);
+    expect(slimDiscovery(reply([whole('a'), whole('e')]), held)).toBe(reply([{ name: 'a', definitionAbove: true }, whole('e')]));
+
+    const repeat = reply([whole('a')]);
+    for (const text of ['Unknown tool.', repeat.slice(0, -1), JSON.stringify(JSON.parse(repeat), null, 1),
+      reply([whole('a')], { truncated: true }), repeat.replace('"ok"', '"error"'), repeat.replace('find_tools', 'call_tool')]) {
+      expect(slimDiscovery(text, held)).toBe(text);
+    }
   });
 });
 

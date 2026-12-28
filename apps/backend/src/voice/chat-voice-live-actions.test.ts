@@ -20,7 +20,7 @@ import {
   createFakeBrowserPlanner, createFakePcActPlanner, createFakeVisionModel, createFakeVisionUsage, ensureWorkspaceTab, fakeBrowserTextModel,
   fakePcActVisionModel,
 } from '../pi/conformance/groups/pc-stubs.testkit.js';
-import { dayKey } from '../proactive/time.js';
+import { dayKey, nextCopenhagenDayStart } from '../proactive/time.js';
 import { createVisionWatchModule, VisionWatchService } from '../vision/watch.js';
 import {
   attachmentIds, createOwnerInteractionsFake, createSettingsFake, seededJobIds, type createBackgroundJobFake, type createContainerAppScalerFake,
@@ -1850,6 +1850,7 @@ async function perform(surface: Surface, build: () => Domain): Promise<Said[]> {
 afterAll(closeParityWorlds);
 
 afterEach(() => {
+  vi.useRealTimers();
   // Also covers a world that failed to start, which never reaches the domain's `close`.
   globalThis.fetch = nativeFetch;
   expect(refusedFetches.splice(0), 'refused fetch destinations').toEqual([]);
@@ -2228,8 +2229,16 @@ describe('everyday actions through Chat, Voice and Live', () => {
     ['PI records, search and storage queues', piRecords],
     ['a delete still waiting for its answer', pendingDelete],
   ] as const)('%s run once and end the same way', { timeout: 600_000 }, async (_name, build) => {
+    // Seeded and newly written notes carry the day, so a midnight between surfaces would read as a difference between them.
+    // Each surface starts at the same instant, well before Copenhagen midnight. Only the date is faked and it keeps moving,
+    // so waits, timers and sockets behave as usual.
+    const start = Math.min(Date.now(), nextCopenhagenDayStart(new Date()).getTime() - 30 * 60_000);
+    vi.useFakeTimers({ toFake: ['Date'], shouldAdvanceTime: true });
     const outcomes: Said[][] = [];
-    for (const surface of surfaces) outcomes.push(await perform(surface, build));
+    for (const surface of surfaces) {
+      vi.setSystemTime(start);
+      outcomes.push(await perform(surface, build));
+    }
     const [chat, ...others] = outcomes as [Said[], Said[], Said[]];
     for (const [other, said] of others.entries()) {
       for (const [index, expected] of chat.entries()) expect.soft(said[index], `${surfaces[other + 1]} differs from chat at ${expected.tool}`).toEqual(expected);
