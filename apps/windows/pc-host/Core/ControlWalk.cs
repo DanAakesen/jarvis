@@ -1,0 +1,68 @@
+using System.Windows.Automation;
+
+namespace Jarvis.PcHost.Core;
+
+// Which elements of a window a reading takes in.
+internal static class ControlWalk
+{
+    internal const int MaxElements = 1_000, MaxDepth = 12;
+
+    /// <summary>
+    /// Visits everything under the root, breadth first. True only when nothing was left out: nothing beyond the depth,
+    /// size or time a reading takes, and nothing gone while it was read.
+    /// </summary>
+    internal static bool Read<T>(T root, Func<T, T?> firstChild, Func<T, T?> nextSibling, Func<T, bool> visit,
+        Func<bool> outOfTime, CancellationToken cancellationToken) where T : class
+    {
+        var queue = new Queue<(T Element, int Depth)>([(root, 0)]);
+        var visited = 0;
+        var complete = true;
+        while (queue.Count > 0 && visited < MaxElements && !outOfTime())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var (element, depth) = queue.Dequeue();
+            visited++;
+            try
+            {
+                if (depth > 0 && !visit(element)) complete = false;
+                if (depth >= MaxDepth)
+                {
+                    // Its children are never asked for, so the window was not read to the end.
+                    complete = false;
+                    continue;
+                }
+                var child = firstChild(element);
+                while (child is not null && queue.Count < MaxElements && !outOfTime())
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    queue.Enqueue((child, depth + 1));
+                    child = nextSibling(child);
+                }
+                complete &= child is null;
+            }
+            catch (ElementNotAvailableException)
+            {
+                complete = false;
+            }
+        }
+        return complete && queue.Count == 0;
+    }
+
+    /// <summary>
+    /// The element a lookup by id may use in place of a reading: the only one with the id, and one the reading would
+    /// have taken in, so a control at most <see cref="MaxDepth"/> levels below the root. Otherwise null.
+    /// </summary>
+    internal static T? OnlyReadable<T>(IReadOnlyList<T> matches, T root, Func<T, bool> isControl, Func<T, T?> parent,
+        Func<T, T, bool> same) where T : class
+    {
+        if (matches is not [var only] || !isControl(only)) return null;
+        var below = only;
+        for (var depth = 1; depth <= MaxDepth; depth++)
+        {
+            if (parent(below) is not { } above) return null;
+            if (same(above, root)) return only;
+            below = above;
+        }
+        return null;
+    }
+}

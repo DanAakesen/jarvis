@@ -42,7 +42,9 @@ public sealed record UiAutomationView(
     string WindowId,
     IReadOnlyList<UiAutomationControl> Controls,
     WindowIdentity Identity = default,
-    Func<bool>? SameTabs = null);
+    Func<bool>? SameTabs = null,
+    // False when the reading left anything out: past its depth, size or time, or gone while it was read.
+    bool Complete = false);
 
 public interface IUiAutomationProvider
 {
@@ -53,6 +55,10 @@ public interface IUiAutomationProvider
 
     // Which window is in front. Its controls may be left unread.
     UiAutomationView? ObserveWindow(CancellationToken cancellationToken) => Observe(cancellationToken);
+
+    // The front window with only this control, read afresh. Null when only a whole reading can tell: no element or
+    // several answer to its id, a reading would not take it in, or the app does not answer in time.
+    UiAutomationView? ObserveControl(UiAutomationControl control, CancellationToken cancellationToken) => null;
 
     // Whether the control is an editor that already has text, which setting its value would replace.
     bool HoldsText(UiAutomationControl control) => false;
@@ -154,7 +160,7 @@ public sealed class UiAutomationExecutor
         string snapshotId,
         CancellationToken cancellationToken,
         out UiAutomationView? currentView,
-        bool readControls = true)
+        Func<CancellationToken, UiAutomationView?>? observe = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         currentView = null;
@@ -165,9 +171,7 @@ public sealed class UiAutomationExecutor
             return UiAutomationFreshness.ExpiredOrMissing;
         }
 
-        var current = readControls
-            ? _provider.Observe(cancellationToken)
-            : _provider.ObserveWindow(cancellationToken);
+        var current = (observe ?? _provider.Observe)(cancellationToken);
         if (current is null || current.Application != snapshot.View.Application ||
             current.WindowId != snapshot.View.WindowId || current.Identity != snapshot.View.Identity)
         {
@@ -187,7 +191,11 @@ public sealed class UiAutomationExecutor
         bool requireUniqueRuntimeId = false)
     {
         currentControl = null;
-        var windowFreshness = TryVerifyWindow(snapshotId, cancellationToken, out var view);
+        // A window read whole can be searched for the one control; otherwise it is read whole again.
+        Func<CancellationToken, UiAutomationView?>? search = _snapshot?.View.Complete == true
+            ? token => _provider.ObserveControl(selected, token) ?? _provider.Observe(token)
+            : null;
+        var windowFreshness = TryVerifyWindow(snapshotId, cancellationToken, out var view, search);
         if (windowFreshness != UiAutomationFreshness.Current || view is null)
             return windowFreshness;
 
@@ -300,7 +308,7 @@ public sealed class UiAutomationExecutor
     /// <summary>The snapshot's window, for input that has to re-check it at the last moment.</summary>
     public WindowIdentity EnsureCurrentWindow(string snapshotId, CancellationToken cancellationToken)
     {
-        if (TryVerifyWindow(snapshotId, cancellationToken, out var view, readControls: false) !=
+        if (TryVerifyWindow(snapshotId, cancellationToken, out var view, _provider.ObserveWindow) !=
                 UiAutomationFreshness.Current || view is null)
             throw new UiAutomationRefusedException("stale");
         return view.Identity;

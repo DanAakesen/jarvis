@@ -1,4 +1,5 @@
 using System.Text;
+using System.Windows.Automation;
 using Jarvis.PcHost.Core;
 using Xunit;
 
@@ -93,5 +94,135 @@ public sealed class ControlContinuityTests
         Assert.Throws<UiAutomationRefusedException>(() =>
             executor.Act(first.SnapshotId, 0, UiAutomationAction.Click, null, false, default));
         Assert.Empty(provider.Clicks);
+    }
+
+    private sealed class Node
+    {
+        public Node(params Node[] children)
+        {
+            Children = children;
+            foreach (var child in children) child.Parent = this;
+        }
+
+        public Node[] Children { get; }
+        public Node? Parent { get; private set; }
+        public Node? First => Children.FirstOrDefault();
+        public Node? Next => Parent is { } parent && Array.IndexOf(parent.Children, this) + 1 is var at &&
+            at < parent.Children.Length ? parent.Children[at] : null;
+
+        // A root with a single line of elements down to the given depth, and its deepest element.
+        public static (Node Root, Node Deepest) Line(int depth)
+        {
+            var deepest = new Node();
+            var root = deepest;
+            for (var level = 0; level < depth; level++) root = new Node(root);
+            return (root, deepest);
+        }
+    }
+
+    [Theory]
+    [InlineData("whole", true)]
+    [InlineData("to the depth", false)]
+    [InlineData("gone while visited", false)]
+    [InlineData("gone while listed", false)]
+    [InlineData("out of time", false)]
+    [InlineData("too many", false)]
+    public void AReadingIsCompleteOnlyWhenNothingWasLeftOut(string window, bool complete)
+    {
+        var last = new Node();
+        var root = window switch
+        {
+            "to the depth" => Node.Line(ControlWalk.MaxDepth).Root,
+            "too many" => new Node([.. Enumerable.Range(0, ControlWalk.MaxElements).Select(_ => new Node())]),
+            _ => new Node(new Node(new Node()), last),
+        };
+        var visited = 0;
+
+        var read = ControlWalk.Read(root,
+            node => node.First,
+            node => window == "gone while listed" ? throw new ElementNotAvailableException() : node.Next,
+            node => { visited++; return !(window == "gone while visited" && node == last); },
+            () => window == "out of time" && visited > 0,
+            default);
+
+        Assert.Equal(complete, read);
+    }
+
+    [Theory]
+    [InlineData("one", true)]
+    [InlineData("deepest read", true)]
+    [InlineData("too deep", false)]
+    [InlineData("elsewhere", false)]
+    [InlineData("not a control", false)]
+    [InlineData("none", false)]
+    [InlineData("two", false)]
+    public void OnlyAnElementAReadingWouldTakeInStandsForOne(string match, bool accepted)
+    {
+        var (root, deepest) = Node.Line(match switch
+        {
+            "deepest read" => ControlWalk.MaxDepth,
+            "too deep" => ControlWalk.MaxDepth + 1,
+            _ => 1,
+        });
+        Node[] matches = match switch
+        {
+            "none" => [],
+            "two" => [deepest, new Node()],
+            _ => [deepest],
+        };
+
+        var found = ControlWalk.OnlyReadable(matches, match == "elsewhere" ? new Node() : root,
+            _ => match != "not a control", node => node.Parent, (one, other) => one == other);
+
+        Assert.Equal(accepted ? deepest : null, found);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStalledCallIsNotRepeatedAndWhatComesBackLateIsDropped(bool failsLate)
+    {
+        var calls = new BoundedCall();
+        using var release = new ManualResetEventSlim();
+        var sent = 0;
+        string Stalled()
+        {
+            Interlocked.Increment(ref sent);
+            release.Wait();
+            return failsLate ? throw new InvalidOperationException() : "late";
+        }
+        var brief = TimeSpan.FromMilliseconds(50);
+
+        Assert.Null(calls.Try(Stalled, brief, default));
+        Assert.Null(calls.Try(Stalled, brief, default));
+        Assert.Equal(1, Volatile.Read(ref sent));
+
+        release.Set();
+        string? answer = null;
+        Assert.True(SpinWait.SpinUntil(
+            () => (answer = calls.Try(() => "fresh", TimeSpan.FromSeconds(5), default)) is not null,
+            TimeSpan.FromSeconds(5)));
+        Assert.Equal("fresh", answer);
+    }
+
+    [Fact]
+    public void CancellingEndsTheWaitAndSendsNothingMore()
+    {
+        var calls = new BoundedCall();
+        using var release = new ManualResetEventSlim();
+        using var stop = new CancellationTokenSource();
+        var sent = 0;
+        string Stalled()
+        {
+            sent++;
+            stop.Cancel();
+            release.Wait();
+            return "late";
+        }
+
+        Assert.Throws<OperationCanceledException>(() => calls.Try(Stalled, TimeSpan.FromSeconds(30), stop.Token));
+        Assert.Throws<OperationCanceledException>(() => calls.Try(Stalled, TimeSpan.FromSeconds(30), stop.Token));
+        Assert.Equal(1, sent);
+        release.Set();
     }
 }

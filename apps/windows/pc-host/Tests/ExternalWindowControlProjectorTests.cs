@@ -519,6 +519,44 @@ public sealed class ExternalWindowControlProjectorTests
     }
 
     [Theory]
+    [InlineData("unchanged", null, 1)]
+    // Read too slowly to search, so the whole window is read again.
+    [InlineData("cut short", null, 2)]
+    // A search that cannot tell, as for a replaced or doubled element, leaves it to a whole reading.
+    [InlineData("replaced", "stale", 2)]
+    [InlineData("doubled", "stale", 2)]
+    [InlineData("renamed", "stale", 1)]
+    [InlineData("disabled", "stale", 1)]
+    [InlineData("another process", "stale", 1)]
+    public void LegacyUiAutomationExecutor_SearchesAWindowReadToTheEndForTheChosenControl(
+        string change, string? refusal, int readings)
+    {
+        var seven = Control("7", "button", "Seven");
+        var view = View("calculator", "9009", seven)
+            with { Identity = new WindowIdentity(9009, 7, 1), Complete = change != "cut short" };
+        var provider = new SyntheticUiAutomationProvider(view);
+        var executor = new UiAutomationExecutor(provider);
+        var snapshot = executor.Observe(CancellationToken.None);
+        // What the window holds by the press, and what a search for the control's id finds in it.
+        (provider.CurrentView, provider.Found) = change switch
+        {
+            "replaced" => (view with { Controls = [Control("8", "button", "Seven")] }, null),
+            "doubled" => (view with { Controls = [seven, seven] }, null),
+            "renamed" => (view, view with { Controls = [seven with { Name = "Eight" }] }),
+            "disabled" => (view, view with { Controls = [] }),
+            "another process" => (view, view with { Identity = view.Identity with { ProcessId = 8 } }),
+            _ => (view, view),
+        };
+        void Press() => executor.Act(
+            snapshot.SnapshotId, 0, UiAutomationAction.Click, null, confirmed: false, CancellationToken.None);
+
+        if (refusal is null) Press();
+        else Assert.Equal(refusal, Assert.Throws<UiAutomationRefusedException>(Press).Code);
+
+        Assert.Equal((readings, refusal is null ? 1 : 0), (provider.ObserveCalls, provider.ActCalls));
+    }
+
+    [Theory]
     [InlineData("notepad", false, true, false, "has_text")]
     [InlineData("notepad", false, false, false, null)]
     // An approval, such as one for a risky-sounding name, never allows replacing what is there.
@@ -582,6 +620,10 @@ public sealed class ExternalWindowControlProjectorTests
 
         public bool HoldsText(UiAutomationControl control) => HasText;
 
+        public UiAutomationView? Found { get; set; }
+
+        public UiAutomationView? ObserveControl(UiAutomationControl control, CancellationToken cancellationToken) =>
+            Found;
         public UiAutomationView? ObserveWindow(CancellationToken cancellationToken)
         {
             WindowCalls++;

@@ -19,8 +19,7 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
 {
     // Keep extra cross-process state queries out of ordinary PC commands.
     internal bool ObserveCheckedState { get; init; }
-    private const int MaxVisitedElements = 1_000;
-    private const int MaxTreeDepth = 12;
+    private readonly BoundedCall _search = new();
     private static readonly TimeSpan ObservationLimit = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan TabSearchLimit = TimeSpan.FromMilliseconds(500);
     private static readonly TreeWalker Walker = TreeWalker.ControlViewWalker;
@@ -174,34 +173,13 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         var sameTabs = holdTabs ? HoldShownTab(root, cancellationToken) : null;
         var started = Stopwatch.StartNew();
         var controls = new List<UiAutomationControl>();
-        var queue = new Queue<(AutomationElement Element, int Depth)>();
-        queue.Enqueue((root, 0));
-        var visited = 0;
+        var complete = ControlWalk.Read(root,
+            element => Walker.GetFirstChild(element, ControlFacts),
+            element => Walker.GetNextSibling(element, ControlFacts),
+            element => AddControl(element, controls),
+            () => started.Elapsed >= ObservationLimit, cancellationToken);
 
-        while (queue.Count > 0 && visited < MaxVisitedElements && started.Elapsed < ObservationLimit)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var (element, depth) = queue.Dequeue();
-            visited++;
-            try
-            {
-                if (depth > 0) AddControl(element, controls);
-                if (depth >= MaxTreeDepth) continue;
-                var child = Walker.GetFirstChild(element, ControlFacts);
-                while (child is not null && queue.Count < MaxVisitedElements &&
-                       started.Elapsed < ObservationLimit)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    queue.Enqueue((child, depth + 1));
-                    child = Walker.GetNextSibling(child, ControlFacts);
-                }
-            }
-            catch (ElementNotAvailableException)
-            {
-            }
-        }
-
-        return View(handle, application, controls, sameTabs);
+        return View(handle, application, controls, sameTabs) with { Complete = complete };
     }
 
     public UiAutomationView? ObserveWindow(CancellationToken cancellationToken)
@@ -211,6 +189,35 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         return handle == IntPtr.Zero
             ? null
             : View(handle, ApplicationOf(AutomationElement.FromHandle(handle)), [], null);
+    }
+
+    public UiAutomationView? ObserveControl(UiAutomationControl control, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var handle = GetForegroundWindow();
+        return handle != IntPtr.Zero && control.NativeElement is AutomationElement element
+            ? Search(handle, element, cancellationToken)
+            : null;
+    }
+
+    // The app looks the element up itself, which costs far less than reading every control on the way to it. An app
+    // too slow to answer within a reading's time is left to the whole reading, as before.
+    internal UiAutomationView? Search(IntPtr handle, AutomationElement element, CancellationToken cancellationToken) =>
+        _search.Try(() => Find(handle, element), ObservationLimit, cancellationToken);
+
+    private UiAutomationView? Find(IntPtr handle, AutomationElement element)
+    {
+        var root = AutomationElement.FromHandle(handle);
+        // Every element with the id counts, hidden and disabled ones too.
+        var sameId = new PropertyCondition(AutomationElement.RuntimeIdProperty, element.GetRuntimeId());
+        AutomationElementCollection matches;
+        using (ControlFacts.Activate()) matches = root.FindAll(TreeScope.Descendants, sameId);
+        var found = ControlWalk.OnlyReadable(matches.Cast<AutomationElement>().ToArray(), root,
+            match => match.Current.IsControlElement, below => Walker.GetParent(below), Automation.Compare);
+        var controls = new List<UiAutomationControl>();
+        return found is not null && AddControl(found, controls)
+            ? View(handle, ApplicationOf(root), controls, null)
+            : null;
     }
 
     private static UiAutomationView View(IntPtr handle, string application,
@@ -372,12 +379,13 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
             ((ValuePattern)value).Current.Value.Length == 0;
     }
 
-    private void AddControl(AutomationElement element, ICollection<UiAutomationControl> controls)
+    // False when the element went away while it was read.
+    private bool AddControl(AutomationElement element, ICollection<UiAutomationControl> controls)
     {
         try
         {
             var facts = element.Cached;
-            if (!facts.IsEnabled || facts.IsOffscreen) return;
+            if (!facts.IsEnabled || facts.IsOffscreen) return true;
 
             var name = new string((facts.Name ?? string.Empty)
                 .Where(character => !char.IsControl(character))
@@ -389,7 +397,7 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
                 HasPattern(element, SelectionItemPattern.Pattern);
             var canType = HasWritableValue(element);
             var canScroll = HasPattern(element, ScrollPattern.Pattern);
-            if (!canClick && !canType && !canScroll) return;
+            if (!canClick && !canType && !canScroll) return true;
 
             controls.Add(new UiAutomationControl(
                 ControlIdOf(element),
@@ -403,9 +411,11 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
                 canScroll,
                 element,
                 ObserveCheckedState && !isPassword ? TryObserveChecked(element, facts.ControlType) : null));
+            return true;
         }
         catch (ElementNotAvailableException)
         {
+            return false;
         }
     }
 
