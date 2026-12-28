@@ -3,6 +3,11 @@ import { failureCopy } from '@jarvis/contracts';
 
 const frameName = /^(?:id: [^\n]*\n)?event: ([a-z_]+)\n/u;
 const errorFrame = (message: string): string => `event: error\ndata: ${JSON.stringify({ error: message })}\n\n`;
+// Unsaved progress and saved replies are bounded apart, so a large stored reply never cancels the turn that follows it.
+const progressByteLimit = 1024 * 1024;
+// UTF-16 units of `continued` and `interrupted` replies kept for replay. Any one stored reply fits: the store accepts 4 Mi
+// units of blocks and native results (migration 0175) and a round streams at most 512 KiB of words.
+const savedReplyLimit = 6 * 1024 * 1024;
 
 /** One execution, multiple disposable transports. Completed replies also live in SQL history. */
 export class RecoverableChat {
@@ -11,6 +16,7 @@ export class RecoverableChat {
   private readonly listeners = new Set<() => void>();
   private ended = false;
   private bytes = 0;
+  private savedUnits = 0;
   private overflowed = false;
   /** The `done` frame of a saved reply is published: nothing after it may call the turn failed. */
   private delivered = false;
@@ -24,19 +30,35 @@ export class RecoverableChat {
     if (this.ended || this.overflowed) return false;
     const name = frameName.exec(frame)?.[1];
     // A saved reply is never reported as failed afterwards: a late error frame is dropped, and the `done` frame itself always fits.
-    // The clients read up to 4 MiB of a reply stream (web `maxChatStreamBytes`, iPhone `maximumStreamBytes`), which covers this cap plus `done`.
     if (this.delivered && name === 'error') return true;
-    this.bytes += Buffer.byteLength(frame);
-    if (this.bytes > 1024 * 1024 && name !== 'done') {
+    if (name === 'done') {
+      this.delivered = true;
+      this.frames.push(frame);
+    } else if (name === 'continued' || name === 'interrupted') {
+      this.frames.push(this.savedReply(frame));
+    } else if ((this.bytes += Buffer.byteLength(frame)) > progressByteLimit) {
       this.overflowed = true;
       this.controller.abort();
       this.frames.push(errorFrame(failureCopy.reply_too_long.chat));
     } else {
       this.frames.push(frame);
-      if (name === 'done') this.delivered = true;
     }
     for (const wake of this.listeners) wake();
     return !this.overflowed;
+  }
+
+  /** Past the replay allowance a stored reply keeps its words and says that its blocks and native results were left out. */
+  private savedReply(frame: string): string {
+    if (this.savedUnits + frame.length <= savedReplyLimit) {
+      this.savedUnits += frame.length;
+      return frame;
+    }
+    const start = frame.indexOf('\ndata: ') + '\ndata: '.length;
+    const reply = JSON.parse(frame.slice(start)) as Record<string, unknown>;
+    if (reply.blocks === undefined && reply.nativeResults === undefined) return frame;
+    delete reply.blocks;
+    delete reply.nativeResults;
+    return `${frame.slice(0, start)}${JSON.stringify({ ...reply, detailOmitted: true })}\n\n`;
   }
 
   async run(source: AsyncIterable<string>): Promise<void> {

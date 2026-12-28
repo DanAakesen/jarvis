@@ -65,4 +65,36 @@ describe('RecoverableChat', () => {
     expect(text).toContain('event: done');
     expect(text).not.toContain('event: error');
   });
+
+  const saved = (event: string, id: string, size: number) =>
+    frame(event, { id, text: 'kept words', blocks: [{ value: 'x'.repeat(size) }], nativeResults: [{ blockId: id }] });
+
+  it.each(['continued', 'interrupted'])('keeps a large saved %s reply whole and lets the next turn finish', async event => {
+    const chat = new RecoverableChat('7', '42');
+    const all = [user, saved(event, '43', 3 * 1024 * 1024), frame('delta', { text: 'Next' }), done];
+    await chat.run(frames(...all));
+    expect(chat.controller.signal.aborted).toBe(false);
+    expect(await replay(chat)).toBe(all.join(''));
+    expect(await replay(chat)).toBe(all.join(''));
+  });
+
+  it('still caps unsaved progress after a saved reply', async () => {
+    const chat = new RecoverableChat('7', '42');
+    const progress = frame('delta', { text: 'x'.repeat(600 * 1024) });
+    await chat.run(frames(user, saved('continued', '43', 2 * 1024 * 1024), progress, progress, done));
+    const text = await replay(chat);
+    expect(chat.controller.signal.aborted).toBe(true);
+    expect(text).toContain('event: continued');
+    expect(text).toContain(frame('error', { error: failureCopy.reply_too_long.chat }));
+    expect(text).not.toContain('event: done');
+  });
+
+  it('past the replay allowance keeps a saved reply\'s words, says its detail was omitted and lets the turn finish', async () => {
+    const chat = new RecoverableChat('7', '42');
+    const [first, second, third] = ['43', '45', '47'].map(id => saved('continued', id, 2.5 * 1024 * 1024));
+    await chat.run(frames(user, first!, second!, third!, done));
+    const text = await replay(chat);
+    expect(chat.controller.signal.aborted).toBe(false);
+    expect(text).toBe(`${user}${first}${second}${frame('continued', { id: '47', text: 'kept words', detailOmitted: true })}${done}`);
+  });
 });

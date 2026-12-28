@@ -3,7 +3,7 @@ import type { FastifyRequest } from 'fastify';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { randomUUID } from 'node:crypto';
-import { isChatBlock } from '@jarvis/contracts';
+import { failureCopy, isChatBlock } from '@jarvis/contracts';
 import { createHtmlViewModule } from './html-view.js';
 import { createImageGenerationModule } from './image-generation.js';
 import { createImageRunnerStub } from '../pi/conformance/groups/workspace-services.testkit.js';
@@ -11,7 +11,7 @@ import type { BackendModule } from '../modules.js';
 import { ChatBlockBuffer, deliverChatWindow, finalizeChatBlock, showInChatTool } from './chat-blocks.js';
 import { createConversationModule } from './conversation.js';
 import { PiGatewayError } from '../pi/errors.js';
-import type { ConversationAgent } from './chat-agent.js';
+import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
 import { ToolRefusal } from './tool-registry.js';
 
@@ -29,7 +29,7 @@ const forecastInput = {
 };
 
 function setup(
-  agentTurn: (app: ReturnType<typeof buildApp>) => AsyncGenerator<string>,
+  agentTurn: (app: ReturnType<typeof buildApp>, input: ConversationAgentInput) => AsyncGenerator<string>,
   channel: 'chat' | 'voice' = 'chat',
   notification?: {
     readonly awaitApproval: (turnMessageId: string) => Promise<void>;
@@ -47,10 +47,12 @@ function setup(
         voiceMinutes: null, toolCalls: [], attachments: [] })),
       nextCursor: null,
     }),
-    addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null; blocks?: unknown }) => {
+    addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null; blocks?: unknown;
+      nativeResults?: unknown }) => {
       const message = {
         id: String(messages.length + 1), sessionId: input.sessionId, role: input.role, text: input.text, model: input.model,
         at: new Date(), ...(input.blocks === undefined ? {} : { blocks: input.blocks }),
+        ...(input.nativeResults === undefined ? {} : { nativeResults: input.nativeResults }),
       };
       messages.push(message as ConversationMessage);
       if (input.role === 'jarvis') notification?.onAssistantStored?.();
@@ -60,7 +62,7 @@ function setup(
     getDanMessageIdBySourceItemId: async () => null,
     readRecentUserMessages: async () => [],
   } as unknown as ConversationStore;
-  const agent: ConversationAgent = { stream: () => agentTurn(running.app!) };
+  const agent: ConversationAgent = { stream: input => agentTurn(running.app!, input) };
   const app = buildApp(config, undefined, {
     modules: [createConversationModule(), ...modules],
     auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
@@ -333,6 +335,59 @@ describe('chat turn with blocks', () => {
     expect(done.data.blocks).toHaveLength(1);
     expect(messages.at(-1)).toMatchObject({ role: 'jarvis', text: 'Here is Friday in Copenhagen.' });
     expect(messages.at(-1)!.blocks).toEqual(done.data.blocks);
+  });
+
+  it.each(['continued', 'interrupted'])('streams the largest %s reply whole, answers the steer once and repeats nothing on reattach', async event => {
+    const headers = { authorization: 'Bearer a.b.c' };
+    const at = '2026-12-28T10:00:00.000Z';
+    // The web client's reproduction: eight window tables and eight full schedules in multibyte text, each as large as the contracts accept.
+    const windows = Array.from({ length: 8 }, (_, index) => {
+      const view = { version: 1, renderer: 'table', title: 'Træningsuge', source: { id: 'now', status: 'complete' },
+        data: { columns: ['Note'], rows: Array.from({ length: 128 }, () => ['Løbetur ved søen – roligt tempo. '.repeat(52)]) } } as const;
+      return { view, block: { version: 1, type: 'view', windowId: `week${index}`, id: randomUUID(), title: 'Træningsuge',
+        summary: 'Ugens træning', source: { label: 'Jarvis', issuedAt: at }, data: { view } } as const };
+    });
+    const schedule = { kind: 'calendar-schedule', timeZone: 'Europe/Copenhagen', complete: true,
+      range: { start: at, end: '2027-01-04T00:00:00.000Z' },
+      events: Array.from({ length: 50 }, (_, index) => ({ eventId: String(index).padStart(1024, '€'), calendarId: '€'.repeat(512),
+        readOnly: false, title: '€'.repeat(200), location: '€'.repeat(200), allDay: false, start: at, end: at })) } as const;
+    const words = 'Her er ugen – roligt tempo og god søvn. '.repeat(200);
+    const asked: (string | undefined)[] = [];
+    const { app, messages } = setup(async function* (server, input) {
+      asked.push(input.messageId);
+      if (input.steering) { yield 'Second answer.'; return; }
+      for (const { view, block } of windows) {
+        expect(isChatBlock(block)).toBe(true);
+        expect(server.chatBlocks.add('7', block, Date.now(), '1')).toBe(true);
+        server.nativeResults.bindWindow(server.ownerObjectId, '1', block.windowId, view, schedule);
+        server.nativeResults.syncDeliveredChatWindow(server.ownerObjectId, '1', block.windowId, view, block);
+      }
+      for (let part = 0; part < 40; part += 1) yield words;
+      const steered = await server.inject({ method: 'POST', url: '/conversation/sessions/7/steer', headers, payload: { text: 'And tomorrow?' } });
+      expect(steered.statusCode).toBe(202);
+      // A round that fails with a follow-up waiting is saved as interrupted; one that finishes is continued.
+      if (event === 'interrupted') throw new PiGatewayError('pi_unavailable', 'unreachable', { detail: 'http_503' });
+    });
+
+    const first = await app.inject({ method: 'POST', url: '/conversation/sessions/7/turns', headers, payload: { text: 'Show everything' } });
+    const frames = first.body.split('\n\n').filter(Boolean);
+    expect(frames.map(frame => frame.slice('event: '.length, frame.indexOf('\n'))))
+      .toEqual(['user', ...Array<string>(40).fill('delta'), event, 'delta', 'done']);
+    const saved = frames.at(-3)!;
+    const reply = JSON.parse(saved.slice(saved.indexOf('data: ') + 'data: '.length)) as { blocks: unknown; nativeResults: unknown };
+    expect(Buffer.byteLength(saved)).toBeGreaterThan(4 * 1024 * 1024);
+    expect(saved.length).toBeLessThan(6 * 1024 * 1024);
+    expect(reply.blocks).toEqual(windows.map(window => window.block));
+    expect(reply.nativeResults).toEqual(windows.map(({ block }) => ({ version: 1, blockId: block.id, ...schedule })));
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const again = await app.inject({ method: 'GET', url: '/conversation/sessions/7/turns/1/events', headers });
+      expect(again.body === first.body).toBe(true);
+    }
+    expect(asked).toEqual(['1', '2']);
+    expect(messages.map(message => [message.sessionId, message.role, message.text])).toEqual([['7', 'dan', 'Show everything'],
+      ['7', 'dan', 'And tomorrow?'], ['7', 'jarvis', event === 'interrupted' ? failureCopy.unreachable.chat : words.repeat(40)],
+      ['7', 'jarvis', 'Second answer.']]);
   });
 
   it('does not show an obsolete block an older round settled late under the reply of the corrected request', async () => {
