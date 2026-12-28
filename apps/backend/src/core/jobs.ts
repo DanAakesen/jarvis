@@ -473,12 +473,14 @@ export const getJobTool: JarvisTool = {
   },
 };
 
+// A query names a job by words of its title. A one-letter word must be a whole word, and a query without words names nothing.
 function matchingJobs(jobs: readonly BackgroundJob[], query: string): BackgroundJob[] {
-  const words = query.toLowerCase().split(/\s+/u).filter((word) => word.length > 1);
-  if (words.length === 0) return [...jobs];
+  const words = query.toLowerCase().split(/\s+/u).filter((word) => word.length > 0);
+  if (words.length === 0) return [];
   return jobs.filter((job) => {
     const title = job.title.toLowerCase();
-    return words.every((word) => title.includes(word));
+    const titleWords = new Set(title.split(/[^\p{L}\p{N}]+/u));
+    return words.every((word) => (word.length > 1 ? title.includes(word) : titleWords.has(word)));
   });
 }
 
@@ -503,7 +505,8 @@ export const cancelJobTool: JarvisTool = {
     if (jobId) {
       target = running.find((job) => job.jobId.toLowerCase() === jobId.toLowerCase());
     } else {
-      const matches = matchingJobs(running, query ?? '');
+      // With nothing named, the only running job is meant.
+      const matches = query === undefined ? running : matchingJobs(running, query);
       if (matches.length > 1) {
         throw new ToolRefusal(`Several running jobs match: ${matches.map((job) => job.title).join('; ')}. Ask Dan which one.`);
       }

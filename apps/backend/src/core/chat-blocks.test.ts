@@ -34,6 +34,7 @@ function setup(
   notification?: {
     readonly awaitApproval: (turnMessageId: string) => Promise<void>;
     readonly onAssistantStored?: () => void;
+    readonly onNotify?: () => void;
   },
   modules: BackendModule[] = [],
 ) {
@@ -66,7 +67,7 @@ function setup(
     auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
     conversationStore: store, piAgent: agent,
     ...(notification ? {
-      notifyReply: () => {},
+      notifyReply: () => { notification.onNotify?.(); },
       awaitReplyNotificationApproval: notification.awaitApproval,
     } : {}),
   });
@@ -89,6 +90,24 @@ function toolRequest(app: ReturnType<typeof buildApp>, headers: Record<string, s
 }
 
 describe('chat block buffer', () => {
+  it('saves and pushes nothing when Stop lands during the reply-notification wait (#2913 BA-108)', async () => {
+    let release!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    const awaitApproval = vi.fn(() => waiting);
+    const onNotify = vi.fn();
+    const { app, turn, messages } = setup(async function* () { yield 'Sunny on Friday.'; }, 'chat', { awaitApproval, onNotify });
+    const running = turn();
+    await vi.waitFor(() => expect(awaitApproval).toHaveBeenCalled());
+    const stop = await app.inject({
+      method: 'POST', url: '/conversation/sessions/7/turns/1/cancel', payload: {}, headers: { authorization: 'Bearer a.b.c' },
+    });
+    expect(stop.json()).toEqual({ cancelled: true });
+    release();
+    expect((await running).at(-1)).toMatchObject({ name: 'error', data: { code: 'stopped' } });
+    expect(messages.map(message => message.role)).toEqual(['dan']);
+    expect(onNotify).not.toHaveBeenCalled();
+  });
+
   it('hands blocks over once and caps one reply', () => {
     const buffer = new ChatBlockBuffer();
     const block = finalizeChatBlock(forecastInput);

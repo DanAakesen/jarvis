@@ -1341,6 +1341,8 @@ return {
                   return words === undefined ? undefined : pcReport(pc, words);
                 };
                 let next = readNext();
+                // Only the agent's own end completes the turn; a stop may have left a write in flight without its receipt.
+                let completed = false;
                 while (true) {
                   const result = await Promise.race([
                     next.then(chunk => ({ chunk })),
@@ -1353,6 +1355,7 @@ return {
                   // A stop was acknowledged while this chunk was still coming: nothing of the stopped turn reaches the stream.
                   if (controller.signal.aborted) break;
                   if (chunk.done) {
+                    completed = true;
                     const receipt = pcReceipt();
                     if (receipt && !uiDraftCommitToken) {
                       const text = (partial ? '\n\n' : '') + receipt;
@@ -1403,7 +1406,7 @@ return {
                   app.uiNavigation.settlePiDraftSaveFromReceipts(
                     uiDraftCommitToken,
                     uiDraftWriteReceipts,
-                    { turnCompleted: true },
+                    { turnCompleted: completed },
                   );
                 }
                 } finally {
@@ -1545,12 +1548,15 @@ return {
             if (app.replyNotificationsEnabled) {
               await app.awaitReplyNotificationApproval(turnMessageId);
             }
+            // That wait can be long. A Stop during it saves and pushes nothing more; writes already done keep their receipts.
+            if (controller.signal.aborted) break;
             const assistantMessage = await store.addMessage({
               sessionId,
               role: 'jarvis',
               text: partial,
               model: piRequested && turnFastPathReply === undefined ? 'pi' : null,
               replyToTurnId: userMessage.id,
+              signal: controller.signal,
               ...(replyBlocks.length > 0 ? { blocks: replyBlocks } : {}),
               ...(replyNativeResults && replyNativeResults.length > 0 ? { nativeResults: replyNativeResults } : {}),
               ...(app.replyNotificationsEnabled ? {
