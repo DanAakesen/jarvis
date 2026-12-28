@@ -176,7 +176,6 @@ export function NotesArea({ backendUrl, getAccessToken }: AreaProps) {
         const latest = await client.read(current.path, controller.signal);
         if (!alive.current) return;
         if (latest.content !== current.draft) {
-          setEditor({ ...current, original: current.draft, created: false, revisionMissing: true });
           setConflict(new NoteConflict(latest.sha, latest.content));
           setFeedback('');
         } else {

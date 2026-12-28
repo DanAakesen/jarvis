@@ -62,8 +62,6 @@ export function voicePresentation({ status, message, microphone, muted, activity
       return present('reconnecting', 'Reconnecting', message, 'idle', message === 'Voice connection ended. Reconnecting…');
     case 'stopping':
       return present('stopping', 'Ending voice', message, 'idle');
-    default:
-      break;
   }
 
   if (microphone !== 'live' || status === 'ready') {

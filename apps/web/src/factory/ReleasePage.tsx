@@ -97,14 +97,12 @@ function markerDescription(marker: MarkerState): string {
 
 function GraphLegend() {
   return (
-    <>
-      <ul className="release-graph-legend" aria-label="Graph state markers">
-        <li><span className="graph-key graph-key-pr" aria-hidden="true" />Pull request</li>
-        <li><span className="graph-key graph-key-checks" aria-hidden="true" />Checks</li>
-        <li><span className="graph-key graph-key-release" aria-hidden="true" />Release</li>
-        <li><span className="graph-key graph-key-deployment" aria-hidden="true" />Deployment</li>
-      </ul>
-    </>
+    <ul className="release-graph-legend" aria-label="Graph state markers">
+      <li><span className="graph-key graph-key-pr" aria-hidden="true" />Pull request</li>
+      <li><span className="graph-key graph-key-checks" aria-hidden="true" />Checks</li>
+      <li><span className="graph-key graph-key-release" aria-hidden="true" />Release</li>
+      <li><span className="graph-key graph-key-deployment" aria-hidden="true" />Deployment</li>
+    </ul>
   );
 }
 
@@ -307,9 +305,7 @@ export function ReleasePage({ backendUrl, getAccessToken }: AreaProps) {
               </div>
             </>
           ) : (
-            <>
-              <h2 id="selected-release-heading">Release not found</h2>
-            </>
+            <h2 id="selected-release-heading">Release not found</h2>
           )}
         </section>
       )}

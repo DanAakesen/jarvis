@@ -424,7 +424,6 @@ export async function streamNowFeed(options: NowFeedStreamOptions): Promise<void
       }
     } catch (error) {
       if (signal.aborted) return;
-      if (error instanceof NowFeedStreamError) throw error;
       if (!(error instanceof TypeError)) throw error;
     }
     onStatus('reconnecting');
