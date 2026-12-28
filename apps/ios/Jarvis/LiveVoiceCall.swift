@@ -66,7 +66,9 @@ final class LiveVoiceCall {
 
     private(set) var failure: LiveVoiceFailure?
     private(set) var isPreparing = false
-    private(set) var movedToChat = false
+    /// What this call handed to Chat: words Dan had not sent, and presses whose outcome nobody knows.
+    private(set) var movedUnsentWords = false
+    private(set) var movedUnconfirmedPresses = false
     /// The Home message the call was opened for had changed or gone, and the host said so for Dan's first ask: either that
     /// ask was withheld before it was sent, or it was sent and then interrupted (`LiveBriefingNotice`). Set from the host's
     /// own frames, the first loss only, until Dan dismisses it or the next call starts. A message that was taken shows nothing.
@@ -384,7 +386,8 @@ final class LiveVoiceCall {
         captionState = LiveCaptions()
         failure = nil
         briefingNotice = nil
-        movedToChat = false
+        movedUnsentWords = false
+        movedUnconfirmedPresses = false
         endReported = false
         callShare = source
         isPreviewHidden = false
@@ -398,14 +401,18 @@ final class LiveVoiceCall {
         changed()
     }
 
-    /// End a running call, or cancel one that is still preparing.
+    /// End a running call, or cancel one that is still preparing. A call that dropped could still resume; Dan's End gives
+    /// that up, so what he typed and any press without a confirmed outcome reach Chat now.
     func end() {
         captionState = LiveCaptions()
         if isPreparing {
             leave()
             return
         }
-        guard isRunning else { return }
+        guard isRunning else {
+            call?.abandonResumption()
+            return
+        }
         endVideo()
         if let call { hangUp(call) }
         refresh(force: true)
@@ -478,7 +485,8 @@ final class LiveVoiceCall {
         epoch = nil
         captionState = LiveCaptions()
         failure = nil
-        movedToChat = false
+        movedUnsentWords = false
+        movedUnconfirmedPresses = false
         fingerprint = ""
         changed()
     }
@@ -669,7 +677,8 @@ final class LiveVoiceCall {
         guard let session = call?.session else { return }
         if let epoch, VoiceScreenModel.shared.depositLiveHandoff(offer.handoff, epoch: epoch) {
             session.confirmTypedHandoff(offer.id)
-            movedToChat = true
+            if !offer.handoff.text.isEmpty { movedUnsentWords = true }
+            if !offer.handoff.presses.isEmpty { movedUnconfirmedPresses = true }
         } else {
             session.refuseTypedHandoff(offer.id)
         }

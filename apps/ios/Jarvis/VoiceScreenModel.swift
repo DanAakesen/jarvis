@@ -859,7 +859,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         liveBackgroundObserver = nil
         if live.hasEnded, !live.refusedHomeBriefing { liveUsageOffer.callEnded(isFault: failure != nil) }
         var message = LiveVoiceCopy.message(failure ?? .ended)
-        if live.movedToChat { message += " " + LiveVoiceCopy.inChat }
+        if live.movedUnsentWords { message += " " + LiveVoiceCopy.inChat }
+        if live.movedUnconfirmedPresses { message += " " + LiveVoiceCopy.unconfirmedInChat }
         if voiceState != .failed { voiceState = .failed }
         if isAudioReady { isAudioReady = false }
         if isMuted { isMuted = false }
@@ -870,7 +871,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         if microphoneOff { refreshMicrophonePermissionState() }
         let signedOut = failure == .signInRequired
         if signInRequired != signedOut { signInRequired = signedOut }
-        // What was typed went to Chat with the call (or was refused with the signed-in session): it never stays here.
+        // What was typed went to Chat with the call (or was refused with the signed-in session), or waits in a dropped call
+        // until a retry or Dan's End: it never stays here.
         if typedOffered || !typedDraft.text.isEmpty {
             liveSuppress = true
             typedDraft = ComposerDraft()

@@ -5,6 +5,8 @@ import LivePeerPrototype
 /// and never a call's text, a frame or a log line: the camera's counts are numbers and the track's state only.
 enum LiveVoiceCopy {
     static let inChat = "Your unsent words are in Chat."
+    /// A press without a confirmed outcome is never called unsent: the host may have it.
+    static let unconfirmedInChat = "A message from this call may not have arrived. Check Chat before sending it again."
     static let ambiguous = "A reply may exist. Check the conversation in Chat."
     static let checkUsage = "Check Live usage"
     static let dismissUsageCheck = "Dismiss"
