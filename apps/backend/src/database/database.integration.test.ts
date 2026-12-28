@@ -1381,6 +1381,15 @@ describe('real SQL Server migration contract', () => {
         expect(await store.get('ffffffff', signal)).toBeNull();
         await store.remove(['eeeeeeee'], signal);
         await store.remove(['aaaaaaaa', 'cccccccc'], signal);
+        // A reservation is released only as made: not a newer one, not one that gained a rating or a location.
+        const { row: held } = await store.reserve('ffffffff', signal);
+        expect(await store.releaseReservation('ffffffff', new Date(held.createdAt.getTime() - 1), signal)).toBe(false);
+        expect(await store.releaseReservation('ffffffff', held.createdAt, signal)).toBe(true);
+        const { row: rated } = await store.reserve('ffffffff', signal);
+        expect(await store.setFeedback('ffffffff', 'up', at, signal)).toBe(true);
+        expect(await store.releaseReservation('ffffffff', rated.createdAt, signal)).toBe(false);
+        expect(await store.releaseReservation('bbbbbbbb', (await store.get('bbbbbbbb', signal))!.createdAt, signal)).toBe(false);
+        await store.remove(['ffffffff'], signal);
         expect((await store.all(signal)).map((row) => row.itemId)).toEqual(['bbbbbbbb']);
       } finally {
         await pool.request().batch(nudgeDown);
