@@ -1,11 +1,13 @@
 import { useReflow } from "../design/useReflow";
 import { tick } from "../design/motion";
-import { useCallback, useContext, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
+import { useCallback, useContext, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
 import { Check, CheckCircle, NotePencil, Plus, PushPin, SlidersHorizontal, X } from "@phosphor-icons/react";
 import { clock, Empty, Failed, Fresh, Loading, Widget, WidgetContext } from "../design/Widget";
 import type { Library, Scope, Task } from "../library/useLibrary";
+import { PinTaskButton, usePinFocus } from "../library/DesktopParts";
 import { addDays, dayKey, weekStart } from "./home-data.mjs";
 import { pinnedNotes, readNotesView, writeNotesView, type NotesView } from "./home-notes.mjs";
+import { homeTasks } from "./home-tasks.mjs";
 import {
   homeTaskPlaceholder,
   MAX_TASK_TITLE,
@@ -14,13 +16,13 @@ import {
 import { useHomeRead } from "./useHomeRead";
 
 const shortDay = (day: string) => new Date(day + "T12:00:00").toLocaleDateString(undefined, { weekday: "short", day: "numeric" });
-// How many tasks that are not due yet the widget lists after today's: the next ones, soonest first.
-const upcomingShown = 8;
 
-export function TasksWidget({ library, today, scope, setScope, inspect, create }: {
-  library: Library; today: string; scope: Scope; setScope: (scope: Scope) => void; inspect: (id: string) => void; create: (title?: string) => void;
+export function TasksWidget({ library, today, scope, setScope, inspect, create, openAll }: {
+  library: Library; today: string; scope: Scope; setScope: (scope: Scope) => void; inspect: (id: string) => void; create: (title?: string) => void; openAll: () => void;
 }) {
-  const list = useReflow<HTMLDivElement>(library.tasks.items, ".jv-task");
+  const pins = library.prefs.pinnedTaskIds;
+  const list = useReflow<HTMLDivElement>(useMemo(() => [library.tasks.items, pins], [library.tasks.items, pins]), ".jv-task");
+  const focusPin = usePinFocus(list, pins);
   const widget = useContext(WidgetContext);
   // The parts of a row the owner left on in the widget's menu.
   const off = widget?.off ?? [], show = (part: string) => !off.includes(part);
@@ -91,11 +93,8 @@ export function TasksWidget({ library, today, scope, setScope, inspect, create }
 
   const inScope = (task: Task) => scope === "All" || library.taskScope(task) === scope;
   const all = library.tasks.items.filter(inScope);
-  const due = all.filter(task => !task.done && task.due && task.due <= today).sort((a, b) => a.due.localeCompare(b.due) || a.time.localeCompare(b.time));
-  const done = all.filter(task => task.done && task.due === today);
-  const late = due.filter(task => task.due < today), now_ = due.filter(task => task.due === today), overdue = late.length;
-  const later = all.filter(task => !task.done && task.due > today).sort((a, b) => a.due.localeCompare(b.due) || (a.time || "99").localeCompare(b.time || "99"));
-  const upcoming = later.slice(0, upcomingShown);
+  const view = homeTasks({ tasks: all, today, pinRank: task => library.taskPinned(task) ? pins.indexOf(library.taskPinId(task)) : -1 });
+  const overdue = view.overdue.length;
   const sunday = addDays(weekStart(today), 6);
   const week = all.filter(task => !task.done && task.due && task.due <= sunday).length;
   const now = clock(new Date());
@@ -114,12 +113,14 @@ export function TasksWidget({ library, today, scope, setScope, inspect, create }
     <button type="button" className="jv-check" role="checkbox" aria-checked={task.done} aria-label={(task.done ? "Reopen " : "Complete ") + task.title} onClick={event => tick(event.currentTarget, !task.done, () => { void library.toggleTask(task.id); })}><Check size={12} weight="bold" aria-hidden="true" /></button>
     <button type="button" className="jv-task__title jv-grow jv-trunc jv-link" onClick={() => inspect(task.id)}>{task.title}</button>
     {show("list") && <span className="jv-chip">{library.taskScope(task)}</span>}
-    {show("due") && <span className={"jv-task__meta" + (!task.done && (task.due < today || task.due === today && !!task.time && task.time < now) ? " is-late" : "")}>{when(task)}{!task.done && task.due < today && <span className="jv-sr"> overdue</span>}</span>}
+    {show("due") && !!task.due && <span className={"jv-task__meta" + (!task.done && (task.due < today || task.due === today && !!task.time && task.time < now) ? " is-late" : "")}>{when(task)}{!task.done && task.due < today && <span className="jv-sr"> overdue</span>}</span>}
+    <PinTaskButton library={library} task={task} onPin={focusPin} />
   </div>;
   const scoped = scope === "All" ? "" : scope.toLowerCase() + " ";
-  const any = due.length + done.length + upcoming.length > 0;
-  return <Widget flush sub="due by today" count={due.length} busy={library.loading && any}
-    fresh={library.remote && !library.connected ? <Fresh state="stale">Offline copy</Fresh> : undefined}
+  const ahead = view.pinned.length + view.upcoming.length + view.undated.length + view.more;
+  const any = overdue + view.today.length + view.done.length + ahead > 0;
+  return <Widget flush sub="open" count={view.open} busy={library.loading && any}
+    fresh={library.remote && !library.connected ? <Fresh state="stale">Offline copy</Fresh> : library.tasksError && any ? <Fresh state="stale">Not updated</Fresh> : undefined}
     controls={<><div className="jv-seg" role="group" aria-label="Task scope" data-control="choice">{(["All", "Work", "Personal"] as const).map(s =>
       <button type="button" key={s} aria-pressed={s === scope} onClick={() => setScope(s)}>{s}</button>)}</div>
       <button ref={headerAddBtn} type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="New task" aria-expanded={entryVisible} aria-controls={entryVisible ? entryId : undefined} data-tip={scope === "All" ? "New task" : "New " + scope.toLowerCase() + " task"} onClick={() => openEntry("header")}><Plus size={15} aria-hidden="true" /></button></>}
@@ -184,16 +185,19 @@ export function TasksWidget({ library, today, scope, setScope, inspect, create }
         ))}
       </div>
     )}
-    {/* Today first, then what comes next under its own heading, so an empty day still shows the tasks ahead. */}
-    {due.length || done.length || upcoming.length ? <div ref={list} className="jv-scroll jv-tasks">
-        {group("Overdue", late)}
-        {group("Today", [...now_, ...done], upcoming.length ? "No " + scoped + "tasks due today" : undefined)}
-        {group("Upcoming", upcoming)}
-        {later.length > upcoming.length && <p className="jv-task jv-task--none">{later.length - upcoming.length} more later</p>}
+    {/* Due work first, then the pins, then the rest under its own heading, so an empty day still shows what is open. */}
+    {any ? <div ref={list} className="jv-scroll jv-tasks">
+        {group("Overdue", view.overdue)}
+        {group("Today", [...view.today, ...view.done], ahead ? "No " + scoped + "tasks due today" : undefined)}
+        {group("Pinned", view.pinned)}
+        {group("Upcoming", view.upcoming)}
+        {group("No date", view.undated)}
+        {view.more > 0 && <p className="jv-task jv-task--none"><button type="button" className="jv-link" onClick={openAll}>{view.more} more in Tasks</button></p>}
       </div>
       : library.loading ? <Loading rows={4} />
-      : <Empty icon={<CheckCircle size={24} aria-hidden="true" />} title={scope === "All" ? "No tasks with a date" : "No " + scoped + "tasks with a date"} action={!entryVisible && <button ref={emptyAddBtn} type="button" className="jv-btn jv-btn--sm" onClick={() => openEntry("empty")}><Plus size={14} aria-hidden="true" />New task</button>}>
-        {scope === "All" ? "Tasks with a date appear here: today's first, then the next ones." : "No " + scope.toLowerCase() + " tasks are due or coming up."}</Empty>}
+      : library.tasksError ? <Failed what="tasks" error={library.tasksError} retry={library.refresh} />
+      : <Empty icon={<CheckCircle size={24} aria-hidden="true" />} title={"No open " + scoped + "tasks"} action={!entryVisible && <button ref={emptyAddBtn} type="button" className="jv-btn jv-btn--sm" onClick={() => openEntry("empty")}><Plus size={14} aria-hidden="true" />New task</button>}>
+        {scope === "All" ? "Tasks you add appear here." : "Tasks in " + scope + " appear here."}</Empty>}
   </Widget>;
 }
 

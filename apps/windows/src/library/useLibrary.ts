@@ -270,13 +270,23 @@ export function useLibrary(account: string | null) {
   const opening=useRef(0);
   const requestedNote=useRef<string|null>(null);
   const [loadError,setLoadError]=useState("");
+  const [tasksError,setTasksError]=useState("");
   const [revision,setRevision]=useState(0);
   // Counts the times the vault changed the open note by completing a task, so the editor takes the new text in place.
   const [noteCarry,setNoteCarry]=useState(0);
   function refresh(){setRevision(n=>n+1);}
   const [prefs,setPrefs]=useState<Preferences>(()=>api?defaultPreferences:{...defaultPreferences,pinnedNotePaths:sampleNotes.filter(n=>n.pinned).map(n=>n.id)});
   const notePins=prefs.pinnedNotePaths;
-  async function preference(op:Record<string,unknown>) {
+  const shownPins=useRef(prefs.pinnedTaskIds);
+  shownPins.current=prefs.pinnedTaskIds;
+  // A read that began before a preference write finished must not put the old pins back.
+  const prefsWrites=useRef(0);
+  async function readPrefs(){
+    const at=prefsWrites.current;
+    const next=await api!.workspace<Preferences>("preferences");
+    return at===prefsWrites.current?next:null;
+  }
+  async function preference(op:Record<string,unknown>):Promise<boolean> {
     if(!api){
       setPrefs(prev=>{
         if(op.op==="noteSort"&&["updated","title","manual"].includes(String(op.value)))return {...prev,noteSort:op.value as Preferences["noteSort"]};
@@ -284,16 +294,25 @@ export function useLibrary(account: string | null) {
         if(op.op==="orderNotes"&&Array.isArray(op.paths))return {...prev,pinnedNotePaths:op.paths};
         if(op.op==="orderTasks"&&Array.isArray(op.ids))return {...prev,pinnedTaskIds:op.ids};
         return prev;
-      });return;
+      });return true;
     }
     const run=generation.current;
-    try{const next=await api.workspace<Preferences>("preferenceOperations",{operations:[op]});if(generation.current===run)setPrefs(next);}
-    catch(e){if(generation.current===run)setError(e instanceof Error?e.message:"Could not sync preferences.");}
+    prefsWrites.current++;
+    try{const next=await api.workspace<Preferences>("preferenceOperations",{operations:[op]});if(generation.current===run){prefsWrites.current++;setPrefs(next);}return true;}
+    catch(e){if(generation.current===run)setError(e instanceof Error?e.message:"Could not sync preferences.");return false;}
   }
   useEffect(()=>{
     if(!api || !account)return;
     let active=true;
-    async function sync(){if(document.hidden)return;try{const next=await api!.workspace<Preferences>("preferences");if(active)setPrefs(next);}catch(e){if(active)setError(e instanceof Error?e.message:"Could not sync preferences.");}}
+    async function sync(){
+      if(document.hidden)return;
+      try{
+        const next=await readPrefs();if(!active||!next)return;
+        // Pins changed on another device, so a task may have been edited or completed there too.
+        if(next.pinnedTaskIds.join("\n")!==shownPins.current.join("\n"))reload();
+        setPrefs(next);
+      }catch(e){if(active)setError(e instanceof Error?e.message:"Could not sync preferences.");}
+    }
     let lastRead=Date.now(), delayed=0;
     const reload=()=>{
       clearTimeout(delayed);
@@ -309,7 +328,7 @@ export function useLibrary(account: string | null) {
   useEffect(()=>{
     if(!api) return;
     let active=true;
-    setLoading(!!account);setLoadError("");
+    setLoading(!!account);setLoadError("");setTasksError("");
     if(!account){setOrders({});setConflict(null);localNotes.setItems([]);localTasks.setItems([]);setDirectories([]);setPrefs(defaultPreferences);clearNoteTrail();localNotes.reset();localTasks.reset();return;}
     async function readLibrary(){
       const get=api!.workspace;
@@ -330,8 +349,9 @@ export function useLibrary(account: string | null) {
           localTasks.setItems(rows);
         }),
         get<{orders:{parent:string;folders:string[]}[]}>("folderOrder").then(result=>{if(active)setOrders(Object.fromEntries(result.orders.map(o=>[o.parent,o.folders])));}),
-        get<Preferences>("preferences").then(x=>{if(active)setPrefs(x);})]);
-      if(active){setLoading(false);const failed=results.find(x=>x.status==="rejected");if(failed?.status==="rejected")setLoadError(String(failed.reason?.message??"Could not load the library."));}
+        readPrefs().then(x=>{if(active&&x)setPrefs(x);})]);
+      if(active){setLoading(false);const failed=results.find(x=>x.status==="rejected");if(failed?.status==="rejected")setLoadError(String(failed.reason?.message??"Could not load the library."));
+        const tasksRead=results[2];if(tasksRead.status==="rejected")setTasksError(String(tasksRead.reason?.message??"Could not load tasks."));}
     }
     void readLibrary();
     return ()=>{active=false;};
@@ -732,7 +752,14 @@ export function useLibrary(account: string | null) {
   function pinTask(task:Task){
     if(task.done || remote&&!task.version)return;
     const id=taskPinId(task), pinned=taskPinned(task);
-    if(remote){void preference({op:pinned?"unpinTask":"pinTask",id});return;}
+    if(remote){
+      const run=generation.current;
+      // The row keeps the saved state; the change is kept on this PC and sent again with the next preference sync.
+      void preference({op:pinned?"unpinTask":"pinTask",id}).then(saved=>{
+        if(!saved&&run===generation.current)notify((pinned?"Unpin":"Pin")+" not confirmed. Jarvis tries again on the next sync.",{error:true,tag:"task-pin"});
+      });
+      return;
+    }
     setPrefs(p=>({...p,pinnedTaskIds:pinned?p.pinnedTaskIds.filter(key=>key!==id):[id,...p.pinnedTaskIds.filter(key=>key!==id)]}));
   }
   function copyTask(){
@@ -851,7 +878,7 @@ export function useLibrary(account: string | null) {
     notify(message,{task:{id,done,version:task.version}});
   }
   return {
-    account,remote,connected,queued,editsKept,error:error||loadError||recoveryError,loading,saving,revision,noteCarry,refresh:()=>{setError("");refresh();},directories,orders,createFolder,changeFolder,orderFolders,deleteRecord,deleteNote,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
+    account,remote,connected,queued,editsKept,error:error||loadError||recoveryError,tasksError,loading,saving,revision,noteCarry,refresh:()=>{setError("");refresh();},directories,orders,createFolder,changeFolder,orderFolders,deleteRecord,deleteNote,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
     notes,
     tasks,
     folder,branches,setBranches,

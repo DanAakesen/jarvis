@@ -445,3 +445,40 @@ test("the Activity Day view links a workout only when there is one, draws no bar
     assert.deepEqual(classes.filter(name => /^jv-(day|goal)(__|$)/.test(name)), []);
   } finally { await vite.close(); }
 });
+
+test("Home Tasks lists due work, then pins in their order, then other open tasks with a place for one without a date", async () => {
+  const { homeTasks, previewRows } = await import("../src/home/home-tasks.mjs");
+  const today = "2026-12-28";
+  const task = (id, due = "", extra = {}) => ({ id, due, time: "", done: false, ...extra });
+  const list = (tasks, pins = []) => {
+    const view = homeTasks({ tasks, today, pinRank: row => row.done ? -1 : pins.indexOf(row.id) });
+    const ids = rows => rows.map(row => row.id);
+    return { overdue: ids(view.overdue), today: ids(view.today), pinned: ids(view.pinned), upcoming: ids(view.upcoming), undated: ids(view.undated), done: ids(view.done), more: view.more, open: view.open };
+  };
+  const tasks = [task("later", "2027-01-04"), task("someday"), task("pinned-late", "2026-12-20"), task("now", today, { time: "10:00" }),
+    task("pinned-someday"), task("soon", "2026-12-29"), task("pinned-next", "2027-01-01"), task("done", today, { done: true })];
+
+  // A pinned task that is due stays in its due group; every open task appears once.
+  assert.deepEqual(list(tasks, ["pinned-someday", "pinned-late", "pinned-next"]), {
+    overdue: ["pinned-late"], today: ["now"], pinned: ["pinned-someday", "pinned-next"], upcoming: ["soon", "later"], undated: ["someday"], done: ["done"], more: 0, open: 7 });
+  // Only future and undated work still fills the list, and neither is given a date.
+  const ahead = [...Array.from({ length: 12 }, (_, i) => task("u" + i, "2027-01-" + String(i + 1).padStart(2, "0"))), task("n1"), task("n2")];
+  const compact = list(ahead);
+  assert.deepEqual([compact.upcoming.length, compact.undated, compact.more], [previewRows - 1, ["n1"], 6]);
+  assert.ok(ahead.every(row => row.id.startsWith("u") || row.due === ""));
+  // One spare row goes to the next date; none leaves only due and pinned work, with the rest counted.
+  const due = n => Array.from({ length: n }, (_, i) => task("late" + i, "2026-12-01"));
+  assert.deepEqual([list([...due(previewRows - 1), ...ahead]).upcoming, list([...due(previewRows - 1), ...ahead]).undated], [["u0"], []]);
+  const full = list([...due(previewRows + 1), ...ahead, task("kept")], ["kept"]);
+  assert.deepEqual([full.overdue.length, full.pinned, full.upcoming, full.undated, full.more], [previewRows + 1, ["kept"], [], [], 14]);
+  // No upcoming work: undated tasks take every spare row.
+  assert.equal(list(Array.from({ length: 10 }, (_, i) => task("d" + i))).undated.length, previewRows);
+
+  // Rescheduling keeps the pin on the one row in its new group; unpinning keeps the task; completing removes it.
+  const moved = tasks.map(row => row.id === "pinned-someday" ? { ...row, due: today } : row);
+  const after = list(moved, ["pinned-someday", "pinned-next"]);
+  assert.deepEqual([after.today, after.pinned], [["pinned-someday", "now"], ["pinned-next"]]);
+  assert.deepEqual(list(tasks).undated, ["someday", "pinned-someday"]);
+  const completed = list(tasks.map(row => row.id === "pinned-someday" ? { ...row, done: true } : row), ["pinned-someday"]);
+  assert.ok(![...completed.pinned, ...completed.undated, ...completed.done].includes("pinned-someday"));
+});
