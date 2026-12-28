@@ -217,7 +217,7 @@ struct ContentView: View {
         .environment(\.jarvisOpenSwipeRow, $openSwipeRow)
         .environment(\.jarvisOwnerControls, ownerControls)
         .environment(\.jarvisOpenLiveUsage, { openLiveUsage() })
-        .jarvisMessagesProof(openedURL: openedURL) { voiceModel.conversationID }
+        .jarvisMessagesProof(openedURL: openedURL, session: sessionEpoch)
         .preferredColorScheme(themeColorScheme)
         .task(id: scenePhase == .active) {
             guard scenePhase == .active, !fixtureMode, let settingsClient else { return }

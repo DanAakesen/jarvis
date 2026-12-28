@@ -180,6 +180,9 @@ final class LiveVoiceCall {
         return isLive ? call?.session.binding?.sessionId : nil
     }
 
+    /// Dan's Start behind the live call, so a later call is told apart even when it continues the same conversation.
+    var liveStartNumber: Int? { isLive ? attempt : nil }
+
     /// The work the call has seen start and not finish: its own, the lookups for typed messages and what the host kept
     /// running through a reconnect. A watch registration is left out. Voice only shows it; nothing is said or asked.
     var runningWork: Set<String> {

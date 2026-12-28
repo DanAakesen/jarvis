@@ -549,6 +549,7 @@ private final class JarvisGateModel: ObservableObject {
         guard !Self.isNavigationFixture, !isSigningOut else { return }
         isSigningOut = true
         openedNotification = nil
+        openedLink = nil
         linkAccessMayHaveChanged()
         JarvisComposition.setAccountAccessSuspended(true)
         chatTurnRecovery.invalidate()

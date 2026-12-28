@@ -2,10 +2,11 @@ import Foundation
 import XCTest
 @testable import JarvisCore
 
-/// The no-send Messages proof (#2910), driven the way Shortcuts answers: it opens a callback Jarvis gave it and
-/// appends `result` or `errorMessage`.
+/// The no-send Messages proof (#2910), driven the way iOS drives it: the app leaves and returns, `openURL` completes
+/// late or not at all, and Shortcuts opens a callback Jarvis gave it with `result` or `errorMessage` appended.
 final class JarvisMessagesProofTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
+    private let call = JarvisMessagesProof.Origin(session: 1, call: 4)
 
     private func parameters(_ url: URL) -> [String: String] {
         let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
@@ -16,32 +17,76 @@ final class JarvisMessagesProofTests: XCTestCase {
         try XCTUnwrap(URL(string: try XCTUnwrap(parameters(request)[name]) + query))
     }
 
-    func testOnlyTheFixedShortcutRunsAndItsAnswerConfirmsTheChoice() throws {
-        var proof = JarvisMessagesProof()
-        let request = proof.start(conversationID: "call-1", now: now)
-
-        XCTAssertTrue(request.absoluteString.hasPrefix("shortcuts://x-callback-url/run-shortcut?"))
-        XCTAssertEqual(parameters(request)["name"], "Jarvis Messages Proof")
-        XCTAssertEqual(parameters(request)["text"], "Proof Kim home\nProof Kim work")
-        XCTAssertEqual(proof.outcome, .waiting)
-        XCTAssertEqual(proof.conversationID, "call-1")
-
-        let answer = try callback("x-success", of: request, appending: "?result=Proof%20Kim%20work")
-        XCTAssertNil(JarvisWidgetLink.destination(for: answer), "the answer must leave Dan on the page he was on")
-        XCTAssertTrue(proof.open(answer, now: now.addingTimeInterval(20)))
-        XCTAssertEqual(proof.outcome, .chosen("Proof Kim work"))
-
-        proof.didOpenMessages(accepted: true)
-        XCTAssertEqual(proof.openedMessages, true)
-
-        let again = proof.start(conversationID: nil, now: now)
-        XCTAssertNil(proof.openedMessages)
-        XCTAssertTrue(proof.open(try callback("x-success", of: again, appending: "?result=Proof+Kim+home"), now: now))
-        XCTAssertEqual(proof.outcome, .chosen("Proof Kim home"))
+    private func open(
+        _ proof: inout JarvisMessagesProof, _ url: URL, current: JarvisMessagesProof.Origin? = nil,
+        after seconds: TimeInterval = 0
+    ) -> JarvisMessagesProof.LinkEffect {
+        proof.open(url, linkID: UUID(), current: current ?? call, now: now.addingTimeInterval(seconds))
     }
 
-    func testAnAnswerThatIsNotOneClearChoiceNeverPicksOne() throws {
+    private func outcome(_ effect: JarvisMessagesProof.LinkEffect) -> JarvisMessagesProof.Outcome? {
+        if case .report(let report) = effect { return report.outcome }
+        return nil
+    }
+
+    func testMessagesOpensEmptyAndTheReturnIsReportedOnceToTheSameCall() {
+        var proof = JarvisMessagesProof()
+        XCTAssertEqual(proof.start(.messages, from: call, now: now).absoluteString, "sms:")
+        XCTAssertNil(proof.returned(current: call), "Control Center is not a return from Messages")
+
+        proof.leftApp()
+        let report = proof.returned(current: call)
+        XCTAssertEqual(report?.outcome, .returned)
+        XCTAssertEqual(report?.startedInCall, true)
+        XCTAssertNil(proof.returned(current: call))
+
+        let noCall = JarvisMessagesProof.Origin(session: 1, call: nil)
+        _ = proof.start(.messages, from: noCall, now: now)
+        proof.leftApp()
+        XCTAssertEqual(proof.returned(current: noCall)?.startedInCall, false)
+    }
+
+    func testAnEndedOrNewCallIsUnconfirmedAndAnotherSignInHearsNothing() {
+        for later in [nil, 5] as [Int?] {
+            var proof = JarvisMessagesProof()
+            _ = proof.start(.messages, from: call, now: now)
+            proof.leftApp()
+            XCTAssertEqual(proof.returned(current: .init(session: 1, call: later))?.outcome, .unconfirmed)
+            XCTAssertNil(proof.returned(current: call), "the old call hears nothing afterwards")
+        }
+
+        var proof = JarvisMessagesProof()
+        _ = proof.start(.messages, from: call, now: now)
+        proof.leftApp()
+        XCTAssertNil(proof.returned(current: .init(session: 2, call: 4)))
+    }
+
+    func testALateCompletionOfAnEarlierHandOffChangesNothing() throws {
+        var proof = JarvisMessagesProof()
+        let earlier = UUID()
+        _ = proof.start(.shortcut, from: call, now: now, id: earlier)
+        let current = UUID()
+        let request = proof.start(.shortcut, from: call, now: now, id: current)
+
+        XCTAssertNil(proof.didOpen(earlier, accepted: false, current: call))
+        XCTAssertNil(proof.didOpen(current, accepted: true, current: call))
+        let answer = try callback("x-success", of: request, appending: "?result=Proof%20Kim%20home")
+        XCTAssertEqual(outcome(open(&proof, answer)), .chosen("Proof Kim home"))
+
+        let failing = UUID()
+        _ = proof.start(.messages, from: call, now: now, id: failing)
+        XCTAssertEqual(proof.didOpen(failing, accepted: false, current: call)?.outcome, .notOpened)
+        XCTAssertNil(proof.didOpen(failing, accepted: false, current: call))
+        proof.leftApp()
+        XCTAssertNil(proof.returned(current: call))
+    }
+
+    func testOnlyTheFixedShortcutRunsAndOnlyOneClearResultIsAChoice() throws {
         let answers: [(String, JarvisMessagesProof.Outcome)] = [
+            ("?result=Proof%20Kim%20work", .chosen("Proof Kim work")),
+            ("?result=Proof+Kim+home", .chosen("Proof Kim home")),
+            ("?result=Proof%20Kim%20work&result=Proof%20Kim%20home", .unsupportedAnswer),
+            ("?result=Proof%20Kim%20work&result=Proof%20Kim%20work", .unsupportedAnswer),
             ("?result=Proof%20Kim%20home%0AProof%20Kim%20work", .severalChosen),
             ("?result=Somebody%20Else", .unsupportedAnswer),
             ("?result=Proof%20Kim%20home%0ASomebody%20Else", .unsupportedAnswer),
@@ -50,75 +95,73 @@ final class JarvisMessagesProofTests: XCTestCase {
         ]
         for (query, expected) in answers {
             var proof = JarvisMessagesProof()
-            let request = proof.start(conversationID: nil, now: now)
-            XCTAssertTrue(proof.open(try callback("x-success", of: request, appending: query), now: now))
-            XCTAssertEqual(proof.outcome, expected, query)
-            proof.didOpenMessages(accepted: true)
-            XCTAssertNil(proof.openedMessages, "Messages follows only a confirmed single choice")
+            let request = proof.start(.shortcut, from: call, now: now)
+            XCTAssertTrue(request.absoluteString.hasPrefix("shortcuts://x-callback-url/run-shortcut?"))
+            XCTAssertEqual(parameters(request)["name"], "Jarvis Messages Proof")
+            XCTAssertEqual(parameters(request)["text"], "Proof Kim home\nProof Kim work")
+            let answer = try callback("x-success", of: request, appending: query)
+            XCTAssertNil(JarvisWidgetLink.destination(for: answer), "the answer leaves Dan on his page")
+            XCTAssertEqual(outcome(open(&proof, answer)), expected, query)
         }
     }
 
-    func testCancelErrorAndAShortcutThatNeverAnswersConfirmNothing() throws {
+    func testCancelErrorLateAndMovedOnAnswersPickNothing() throws {
         var proof = JarvisMessagesProof()
-        var request = proof.start(conversationID: nil, now: now)
-        XCTAssertTrue(proof.open(try callback("x-cancel", of: request), now: now))
-        XCTAssertEqual(proof.outcome, .cancelled)
+        var request = proof.start(.shortcut, from: call, now: now)
+        XCTAssertEqual(outcome(open(&proof, try callback("x-cancel", of: request))), .cancelled)
 
-        request = proof.start(conversationID: nil, now: now)
+        request = proof.start(.shortcut, from: call, now: now)
         let long = String(repeating: "x", count: 300)
         let error = try callback("x-error", of: request, appending: "?errorMessage=Not%20allowed%0A\(long)")
-        XCTAssertTrue(proof.open(error, now: now))
-        XCTAssertEqual(proof.outcome, .failed("Not allowed " + String(repeating: "x", count: 148)))
+        XCTAssertEqual(outcome(open(&proof, error)), .failed("Not allowed " + String(repeating: "x", count: 68)))
 
-        // A missing shortcut sends no callback Apple documents: the request just stays unconfirmed.
-        request = proof.start(conversationID: nil, now: now)
-        XCTAssertTrue(proof.open(try XCTUnwrap(URL(string: "jarvis-widget://messages-proof")), now: now))
-        XCTAssertEqual(proof.outcome, .waiting)
+        // A missing shortcut sends no callback Apple documents: the hand-off stays unconfirmed.
+        request = proof.start(.shortcut, from: call, now: now)
+        proof.leftApp()
+        XCTAssertNil(proof.returned(current: call))
+        XCTAssertTrue(proof.isAwaitingShortcut)
 
-        proof.shortcutsDidNotOpen()
-        XCTAssertEqual(proof.outcome, .shortcutsUnavailable)
-        XCTAssertFalse(proof.open(try callback("x-success", of: request, appending: "?result=Proof%20Kim%20home"), now: now))
-        XCTAssertEqual(proof.outcome, .shortcutsUnavailable)
+        let success = try callback("x-success", of: request, appending: "?result=Proof%20Kim%20home")
+        XCTAssertEqual(
+            outcome(open(&proof, success, after: JarvisMessagesProof.answerWindow + 1)), .unconfirmed
+        )
+        XCTAssertEqual(open(&proof, success), .ignore, "a hand-off reports once")
+
+        request = proof.start(.shortcut, from: call, now: now)
+        let moved = try callback("x-success", of: request, appending: "?result=Proof%20Kim%20home")
+        XCTAssertEqual(outcome(open(&proof, moved, current: .init(session: 1, call: 5))), .unconfirmed)
     }
 
-    func testOnlyTheFirstAnswerToTheCurrentRequestCounts() throws {
+    func testLinksOpenTheHarnessOnceAndNeverStartAHandOff() throws {
         var proof = JarvisMessagesProof()
-        let older = proof.start(conversationID: nil, now: now)
-        let current = proof.start(conversationID: nil, now: now)
+        let bare = try XCTUnwrap(URL(string: "jarvis-widget://messages-proof"))
+        let first = UUID()
+        XCTAssertEqual(proof.open(bare, linkID: first, current: call, now: now), .show(chooser: false))
+        XCTAssertEqual(proof.open(bare, linkID: first, current: call, now: now), .ignore)
+        XCTAssertEqual(open(&proof, bare), .show(chooser: false))
+        let chooser = try XCTUnwrap(URL(string: "jarvis-widget://messages-proof/chooser"))
+        XCTAssertEqual(open(&proof, chooser), .show(chooser: true))
 
-        XCTAssertFalse(proof.open(try callback("x-success", of: older, appending: "?result=Proof%20Kim%20home"), now: now))
-        XCTAssertEqual(proof.outcome, .waiting)
-
-        let first = try callback("x-success", of: current, appending: "?result=Proof%20Kim%20work")
-        XCTAssertTrue(proof.open(first, now: now))
-        XCTAssertFalse(proof.open(first, now: now), "a repeated callback does nothing")
-        XCTAssertFalse(proof.open(try callback("x-cancel", of: current), now: now))
-        XCTAssertEqual(proof.outcome, .chosen("Proof Kim work"))
-
-        let late = proof.start(conversationID: nil, now: now)
-        XCTAssertTrue(proof.open(
-            try callback("x-success", of: late, appending: "?result=Proof%20Kim%20home"),
-            now: now.addingTimeInterval(JarvisMessagesProof.answerWindow + 1)
-        ))
-        XCTAssertEqual(proof.outcome, .tooLate)
-
-        var restarted = JarvisMessagesProof()
-        XCTAssertTrue(restarted.open(first, now: now))
-        XCTAssertEqual(restarted.outcome, .unmatched)
-    }
-
-    func testOtherLinksAreLeftAlone() throws {
         let id = UUID().uuidString
-        var proof = JarvisMessagesProof()
         for link in [
             "jarvis-widget://chat",
-            "https://messages-proof/success/\(id)",
-            "jarvis-widget://messages-proof/success/not-a-request",
+            "https://messages-proof",
+            "jarvis-widget://messages-proof/open",
             "jarvis-widget://messages-proof/send/\(id)",
-            "jarvis-widget://messages-proof/success/\(id)/extra",
+            "jarvis-widget://messages-proof/success/\(id)",
         ] {
-            XCTAssertFalse(proof.open(try XCTUnwrap(URL(string: link)), now: now), link)
+            XCTAssertEqual(open(&proof, try XCTUnwrap(URL(string: link))), .ignore, link)
         }
-        XCTAssertNil(proof.outcome)
+        proof.leftApp()
+        XCTAssertNil(proof.returned(current: call))
+        XCTAssertFalse(proof.isAwaitingShortcut)
+
+        // A callback cannot answer a Messages hand-off, and a relaunched app has nothing to answer.
+        let messages = UUID()
+        _ = proof.start(.messages, from: call, now: now, id: messages)
+        let forged = try XCTUnwrap(URL(string: "jarvis-widget://messages-proof/cancel/\(messages.uuidString)"))
+        XCTAssertEqual(open(&proof, forged), .ignore)
+        var relaunched = JarvisMessagesProof()
+        XCTAssertEqual(open(&relaunched, forged), .ignore)
     }
 }

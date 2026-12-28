@@ -577,7 +577,11 @@ The iPhone keeps a note or calendar edit that is not yet confirmed by the server
 
 ## iPhone Messages handoff proof
 
-`jarvis-widget://messages-proof` opens a no-send test over the current page; it passes the same held-link gate as a widget tap and navigates nowhere. `JarvisCore/Handoff/JarvisMessagesProof.swift` owns it: the one URL it builds runs the shortcut named `Jarvis Messages Proof` through x-callback-url with two fictional names, and its `x-success`, `x-cancel` and `x-error` links carry a new request id in the path. Only the first answer to the current request within ten minutes counts, and only an answer naming exactly one of the two is a confirmed choice. State lives in memory under the signed-in shell, so sign-out or a relaunch drops it and a later answer records nothing. After a confirmed choice it can open Messages with `sms:`, which carries no recipient or text and returns nothing. It reads no messages or contacts, sends nothing and calls no backend or model. The voice call is only read (`VoiceScreenModel.conversationID`) to say whether the answer arrived in the same call conversation.
+A link-only test harness that no screen shows. `jarvis-widget://messages-proof` opens it over the current page through the same held-link gate as a widget tap, each delivered link is taken once, and sign-out drops the held link with the harness. `jarvis-widget://messages-proof/chooser` adds the synthetic Shortcut chooser. A link never starts a hand-off; only Dan's tap does.
+
+`JarvisCore/Handoff/JarvisMessagesProof.swift` owns the state, in memory. It can build two URLs: `sms:` (no recipient or text) and x-callback-url for the shortcut named `Jarvis Messages Proof` with two fictional names, whose `x-success`, `x-cancel` and `x-error` links carry a new hand-off id. Only the newest hand-off can report, once. It remembers where it began: the signed-in session and, in a Live call, `LiveVoiceCall.liveStartNumber` (Dan's Start, so a restarted call differs even with the same conversation). If the call changed, the outcome is only "unconfirmed"; after another sign-in there is none. Messages counts as returned after the app went to the background and is uncovered again; Shortcuts answers within ten minutes, and only one `result` naming exactly one of the two names is a choice.
+
+The outcome is one `JarvisInAppNoticeCenter` notice on the phone. It is not a turn, a message or history, calls no model or backend, and reads no messages or contacts.
 
 ## Windows app
 

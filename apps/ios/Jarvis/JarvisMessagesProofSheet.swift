@@ -2,39 +2,94 @@ import JarvisCore
 import SwiftUI
 
 extension View {
-    /// The no-send Messages proof (#2910). No screen shows it; it opens only for `jarvis-widget://messages-proof` and
-    /// that proof's own answers, over wherever Dan is, so the page and call underneath are untouched.
-    /// `conversationID` is read only by the sheet, so the shell does not redraw with a running call.
-    func jarvisMessagesProof(
-        openedURL: JarvisOpenedURL?, conversationID: @escaping @MainActor () -> String?
-    ) -> some View {
-        modifier(JarvisMessagesProofPresenter(openedURL: openedURL, conversationID: conversationID))
+    /// The no-send Messages proof (#2910): a test harness that no screen links to. Only `jarvis-widget://messages-proof`
+    /// shows it, over wherever Dan is. The outcome comes back as one local notice; it is never a turn or a message.
+    func jarvisMessagesProof(openedURL: JarvisOpenedURL?, session: Int) -> some View {
+        modifier(JarvisMessagesProofPresenter(openedURL: openedURL, session: session))
     }
 }
 
 private struct JarvisMessagesProofPresenter: ViewModifier {
     let openedURL: JarvisOpenedURL?
-    let conversationID: @MainActor () -> String?
-    /// Lives with the signed-in shell: signing out drops the request, so no later answer can reach another account.
+    let session: Int
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.jarvisBackgroundPaused) private var isCovered
+    @Environment(\.openURL) private var openURL
+    /// Lives with the signed-in shell: signing out drops it.
     @State private var proof = JarvisMessagesProof()
     @State private var isPresented = false
+    @State private var offersChooser = false
+
+    /// Read only from actions, so the shell does not redraw with a running call.
+    private var origin: JarvisMessagesProof.Origin {
+        .init(session: session, call: LiveVoiceCall.shared.liveStartNumber)
+    }
 
     func body(content: Content) -> some View {
         content
-            .onChange(of: openedURL) { _, opened in
-                guard let opened, proof.open(opened.url, now: Date()) else { return }
-                isPresented = true
+            // `initial` takes a link the gate released before this view was there; the proof takes each link once.
+            .onChange(of: openedURL, initial: true) { _, opened in
+                guard let opened else { return }
+                switch proof.open(opened.url, linkID: opened.id, current: origin, now: Date()) {
+                case .ignore: break
+                case .show(let chooser):
+                    offersChooser = chooser
+                    isPresented = true
+                case .report(let report): post(report)
+                }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background { proof.leftApp() }
+            }
+            .onChange(of: scenePhase == .active && !isCovered) { _, onScreen in
+                if onScreen { post(proof.returned(current: origin)) }
             }
             .sheet(isPresented: $isPresented) {
-                JarvisMessagesProofSheet(proof: $proof, conversationID: conversationID)
+                JarvisMessagesProofSheet(
+                    offersChooser: offersChooser, isAwaitingShortcut: proof.isAwaitingShortcut, handOff: handOff
+                )
             }
+    }
+
+    private func handOff(_ target: JarvisMessagesProof.Target) {
+        let id = UUID()
+        let url = proof.start(target, from: origin, now: Date(), id: id)
+        // The sheet goes first, so Dan comes back to the call itself.
+        isPresented = false
+        openURL(url) { accepted in
+            post(proof.didOpen(id, accepted: accepted, current: origin))
+        }
+    }
+
+    private func post(_ report: JarvisMessagesProof.Report?) {
+        guard let report else { return }
+        JarvisInAppNoticeCenter.shared.post(text: text(for: report), kind: .reply)
+    }
+
+    private func text(for report: JarvisMessagesProof.Report) -> String {
+        let app = report.target == .messages ? "Messages" : "Shortcuts"
+        switch report.outcome {
+        case .returned:
+            return report.startedInCall
+                ? "Back from Messages, same call. Jarvis sent nothing."
+                : "Back from Messages. No Live call was on. Jarvis sent nothing."
+        case .notOpened: return "\(app) didn't open. Nothing was handed off."
+        case .chosen(let name): return "Your shortcut chose \(name). Nothing was sent."
+        case .severalChosen: return "Uncertain: more than one chosen. Nothing was picked."
+        case .nothingChosen: return "Nothing was chosen."
+        case .unsupportedAnswer: return "Unsupported answer. Nothing was picked."
+        case .cancelled: return "Cancelled in Shortcuts. Nothing was picked."
+        case .failed(let message):
+            return message.isEmpty ? "Shortcuts reported an error." : "Shortcuts reported: \(message)"
+        case .unconfirmed: return "Unconfirmed: the call changed or the answer came too late."
+        }
     }
 }
 
 private struct JarvisMessagesProofSheet: View {
-    @Binding var proof: JarvisMessagesProof
-    let conversationID: @MainActor () -> String?
-    @Environment(\.openURL) private var openURL
+    let offersChooser: Bool
+    let isAwaitingShortcut: Bool
+    let handOff: (JarvisMessagesProof.Target) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -45,78 +100,25 @@ private struct JarvisMessagesProofSheet: View {
                 .jarvisType(.title)
                 .foregroundStyle(design.palette.ink)
                 .accessibilityAddTraits(.isHeader)
-            JarvisNote(title: status.title, message: status.message, isCritical: status.isCritical)
-                .accessibilityIdentifier("messagesProof.status")
-            if let callNote {
-                Text(callNote).jarvisType(.caption).foregroundStyle(design.palette.inkMuted)
+            JarvisNote(
+                title: LiveVoiceCall.shared.liveStartNumber == nil ? "No Live call is on" : "A Live call is on",
+                message: "Messages opens empty. Jarvis fills in and sends nothing."
+            )
+            .accessibilityIdentifier("messagesProof.status")
+            if offersChooser, isAwaitingShortcut {
+                JarvisNote(title: "No answer from Shortcuts yet", message: "Nothing is confirmed.")
             }
             Spacer(minLength: 0)
-            if case .chosen? = proof.outcome {
-                JarvisLargeButton(title: "Open Messages", identifier: "messagesProof.messages") { openMessages() }
+            JarvisLargeButton(title: "Open Messages", identifier: "messagesProof.messages") { handOff(.messages) }
+            if offersChooser {
+                JarvisLargeButton(
+                    title: "Choose a fictional Kim in Shortcuts", role: .plain, identifier: "messagesProof.shortcut"
+                ) { handOff(.shortcut) }
             }
-            JarvisLargeButton(
-                title: proof.outcome == nil ? "Choose in Shortcuts" : "Run again",
-                role: .plain,
-                identifier: "messagesProof.run"
-            ) { run() }
             JarvisLargeButton(title: "Close", role: .text, identifier: "messagesProof.close") { dismiss() }
         }
         .padding(theme.spacing.large)
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
-    }
-
-    private var status: (title: String, message: String?, isCritical: Bool) {
-        if proof.openedMessages == true {
-            return ("Handed off to Messages", "Jarvis can't see or confirm anything there, and sends nothing.", false)
-        }
-        if proof.openedMessages == false {
-            return ("Messages didn't open", "Nothing was handed off.", true)
-        }
-        guard let outcome = proof.outcome else {
-            return ("Two matches for “Proof Kim”", "Jarvis won't guess. Both are made up. Nothing is sent.", false)
-        }
-        switch outcome {
-        case .waiting:
-            return ("Handed to Shortcuts", "Nothing is confirmed yet. If the shortcut is missing, add it and run again.", false)
-        case .shortcutsUnavailable:
-            return ("Shortcuts didn't open", "Nothing was handed off.", true)
-        case .chosen(let name):
-            return ("Chosen: \(name)", "Confirmed by your shortcut. Nothing was sent.", false)
-        case .severalChosen:
-            return ("Uncertain: more than one chosen", "Nothing was picked.", true)
-        case .nothingChosen:
-            return ("Nothing chosen", nil, false)
-        case .unsupportedAnswer:
-            return ("Unsupported answer", "It was not one of the two names, so it was not kept.", true)
-        case .cancelled:
-            return ("Cancelled in Shortcuts", "Nothing was picked.", false)
-        case .failed(let message):
-            return ("Shortcuts reported an error", message.isEmpty ? nil : message, true)
-        case .tooLate:
-            return ("Answer came too late", "It was not used.", true)
-        case .unmatched:
-            return ("No matching request", "Jarvis made no request this answer belongs to. Nothing was recorded.", true)
-        }
-    }
-
-    private var callNote: String? {
-        guard let origin = proof.conversationID else { return nil }
-        return origin == conversationID()
-            ? "Same call conversation as when you started."
-            : "The call you started this in is no longer the current one."
-    }
-
-    private func run() {
-        let url = proof.start(conversationID: conversationID(), now: Date())
-        openURL(url) { accepted in
-            if !accepted { proof.shortcutsDidNotOpen() }
-        }
-    }
-
-    private func openMessages() {
-        openURL(JarvisMessagesProof.messagesURL) { accepted in
-            proof.didOpenMessages(accepted: accepted)
-        }
     }
 }
