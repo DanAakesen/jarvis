@@ -21,6 +21,14 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-28 · Give PI time to act and keep repeated tool searches small ([#2893](https://github.com/DanAakesen/jarvis/pull/2893))
+
+Check an eligible event again when it enters its last hour, even if an earlier assessment failed. Use the same rule for a timely X check when claiming work and reserving the turn. A vault watch due at the same time can run alongside it. Count the X check once and preserve spending limits, spacing and urgency conditions.
+
+Two live runs hit the provider's token rate limit. Tool discovery accounted for 50% and 61% of their tool result bytes. Within one direct background run, keep the first full tool definition in the request and refer back to it only when the name and definition match exactly. Preserve changed definitions, warnings, order and earlier responses. Chat and Voice keep their existing behaviour.
+
+Offline examples reduced discovery bytes by 41–42% for overlapping searches. Distinct searches stayed the same size. A simulated provider rejection became one completed action. Measure real input tokens and completed actions after release. Tool result sizes are recorded before this reduction.
+
 ### 2026-12-27 · Keep useful Home insights and pace routine PI work ([#2891](https://github.com/DanAakesen/jarvis/pull/2891))
 
 This supersedes the 9 December decision to remove pacing. The daily spending allowance for background work stays in place. Routine work now also draws from turns released throughout the day. The `paced` outcome means the next turn is still to come.
