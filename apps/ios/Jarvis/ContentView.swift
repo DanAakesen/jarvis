@@ -15,6 +15,8 @@ struct ContentView: View {
     @State private var chatHandoff: JarvisChatHandoff?
     /// A `mailto:` link waiting for Mail to open it as a new message.
     @State private var mailLink: JarvisMailLink?
+    /// The height of the minimised call or its notice over the current page.
+    @State private var callDockHeight: CGFloat = 0
     /// Chat turn recovery is owned above ContentView by the gate model so sign-out and 401 expiry invalidate it
     /// synchronously even when off Chat or while `signOutGeneration` replaces the shell.
     private let injectedChatTurnRecovery: JarvisChatTurnRecoveryStore?
@@ -340,6 +342,18 @@ struct ContentView: View {
             // A call is a mode of Chat. The same dock stays available for minimising to other pages.
             let showsNavigation = !keyboard.isVisible
             let navigationTop = size.height - safeAreaInsets.bottom - JarvisShellMetrics.navHeight
+            // Home and Chat show the minimised call in their composer's place; other pages above the navigation.
+            let showsCallBar = ![.chat, .today].contains(navigation.currentDestination) && voiceModel.isMinimized
+            let showsCallNotice = ![.chat, .today, .voice].contains(navigation.currentDestination)
+                && (voiceModel.stoppedWhileMinimized || voiceModel.liveUsageCheckOffered)
+            let callDock = JarvisCallDockLayout(
+                height: showsCallBar || showsCallNotice ? Double(callDockHeight) : 0,
+                safeAreaBottom: Double(safeAreaInsets.bottom),
+                navigationHeight: Double(JarvisShellMetrics.navHeight),
+                isKeyboardVisible: keyboard.isVisible,
+                restingGap: Double(VoiceScreenMetrics.voiceControlBottomInset),
+                keyboardGap: Double(JarvisSwiftUITheme.baseline.spacing.small)
+            )
             return ZStack(alignment: .trailing) {
                 // The stack hosts only nested pushes (Factory task detail, note editor). The visible root screen
                 // is chosen directly from the root-owned destination, so a root-level destination can never fail
@@ -389,8 +403,10 @@ struct ContentView: View {
                 // ScreenPhoneNoteOpen draw, while lists scroll on under the dock's fade. A safe-area inset on the
                 // stack does not reach pushed pages, so each page applies the clearance itself. The stack stops at the
                 // home indicator, where the fade is densest, so the pages see no system bottom inset of their own.
+                // While a minimised call or its notice is over a page, the page clears that too.
                 .padding(.bottom, showsNavigation ? safeAreaInsets.bottom : 0)
-                .environment(\.jarvisDockClearance, showsNavigation ? JarvisShellMetrics.navHeight : 0)
+                .environment(\.jarvisDockClearance,
+                             (showsNavigation ? JarvisShellMetrics.navHeight : 0) + CGFloat(callDock.pageClearance))
                 .environment(\.jarvisCarryOver, carryOver)
                 .task(id: sessionEpoch) {
                     if appliedSessionEpoch != sessionEpoch {
@@ -460,30 +476,18 @@ struct ContentView: View {
                 .jarvisComposerCovered(navigation.isSidebarOpen || shell.isSearchPresented
                     || workspaceSheet.wrappedValue != nil)
 
-                // Home and Chat show the minimised call in their composer's place; other pages above the navigation.
-                if ![.chat, .today].contains(navigation.currentDestination) && voiceModel.isMinimized {
-                    VoiceMiniBar(model: voiceModel) {
-                        voiceModel.restore()
-                        navigate(to: .voice)
-                    }
-                    .jarvisPadding(.horizontal, .large)
+                if showsCallBar || showsCallNotice {
+                    JarvisShellCallDock(
+                        model: voiceModel, showsBar: showsCallBar, showsNotice: showsCallNotice,
+                        onRestore: {
+                            voiceModel.restore()
+                            navigate(to: .voice)
+                        },
+                        onOpenVoice: { navigate(to: .voice) }
+                    )
+                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: { callDockHeight = $0 })
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .padding(.bottom, safeAreaInsets.bottom + VoiceScreenMetrics.voiceControlBottomInset
-                        + (showsNavigation ? JarvisShellMetrics.navHeight : 0))
-                    .accessibilityHidden(navigation.isSidebarOpen)
-                }
-                // A call that stopped while minimised leaves its notice in the bar's place, and a Live call that
-                // ended on a fault leaves its usage check beside it.
-                if ![.chat, .today, .voice].contains(navigation.currentDestination)
-                    && (voiceModel.stoppedWhileMinimized || voiceModel.liveUsageCheckOffered) {
-                    VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
-                        VoiceStoppedNotice(model: voiceModel, announces: true) { navigate(to: .voice) }
-                        LiveUsageNotice(model: voiceModel)
-                    }
-                    .jarvisPadding(.horizontal, .large)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .padding(.bottom, safeAreaInsets.bottom + VoiceScreenMetrics.voiceControlBottomInset
-                        + (showsNavigation ? JarvisShellMetrics.navHeight : 0))
+                    .padding(.bottom, CGFloat(callDock.bottomPadding))
                     .accessibilityHidden(navigation.isSidebarOpen)
                 }
 
@@ -1384,6 +1388,30 @@ private struct JarvisWindowInsetsReader: UIViewRepresentable {
                                           bottom: insets.bottom, trailing: insets.right))
             }
         }
+    }
+}
+
+/// The minimised call above the navigation on pages without a composer, or the notice left when it stopped there.
+private struct JarvisShellCallDock: View {
+    let model: VoiceScreenModel
+    let showsBar: Bool
+    let showsNotice: Bool
+    let onRestore: () -> Void
+    let onOpenVoice: () -> Void
+
+    var body: some View {
+        VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
+            if showsBar {
+                VoiceMiniBar(model: model, onRestore: onRestore)
+            }
+            // A call that stopped while minimised leaves its notice in the bar's place, and a Live call that ended on
+            // a fault leaves its usage check beside it.
+            if showsNotice {
+                VoiceStoppedNotice(model: model, announces: true, onOpen: onOpenVoice)
+                LiveUsageNotice(model: model)
+            }
+        }
+        .jarvisPadding(.horizontal, .large)
     }
 }
 
