@@ -104,12 +104,21 @@ const maxTurnTargets = 100;
 const pcRefused = 'The PC refused that action.';
 /** The PC answered an `open_url` with its general failure, which can follow a tab that did open. Typed so no caller reads its text. */
 export class ChromeOpenUnconfirmed extends ToolFailure {
-  /** What the one look at Chrome's tabs after this open made of it, so a repeat in the same turn reuses it instead of looking again. */
-  checked?: ToolFailure;
+  // Private so the error stays plain data when it is serialized, and cannot refer back to itself.
+  #look: Promise<ToolFailure> | undefined;
+  #seen: ToolFailure | undefined;
 
   constructor() {
     super('Chrome may have opened the page, but the PC could not confirm it. Check Chrome before repeating.', mayHaveHappened);
   }
+
+  /** The one look at Chrome's tabs after this open, in flight or settled, so every caller of the request shares it. */
+  get look(): Promise<ToolFailure> | undefined { return this.#look; }
+  set look(value: Promise<ToolFailure> | undefined) { this.#look = value; }
+
+  /** The note a finished look earned, which is never this error itself. */
+  get seen(): ToolFailure | undefined { return this.#seen; }
+  set seen(value: ToolFailure | undefined) { this.#seen = value; }
 }
 
 /**
@@ -131,7 +140,7 @@ function createUncertainUrlOpens(maxTurns: number) {
     if (turns.size > maxTurns) turns.delete(turns.keys().next().value!);
     for (let held = entries.get(url)?.pending; held; held = entries.get(url)?.pending) await untilAborted(held, signal);
     const known = entries.get(url)?.unknown;
-    if (known) throw known.checked ?? known;
+    if (known) throw known.seen ?? known;
     let settle!: () => void;
     const entry: Entry = { pending: new Promise<void>((resolve) => { settle = resolve; }) };
     entries.set(url, entry);

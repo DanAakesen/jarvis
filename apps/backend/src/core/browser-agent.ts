@@ -1842,8 +1842,9 @@ const maxTabUrlLength = 2_048;
  * limit) and, only when Chrome's single focused tab shows exactly the requested address, says that it was visible when
  * checked. That is no proof this request made the tab, of what the page holds or that it still shows now, so the outcome stays
  * unknown and nothing is opened, clicked, typed or snapshotted. Any other result, refusal, stop or read failure returns the
- * unknown outcome as it was. No address or title is reported, and the scan is made once per uncertain open: a repeat of the
- * same call in the request gets the same answer.
+ * unknown outcome as it was. No address or title is reported. The scan is made once per uncertain open and is shared while it
+ * runs and afterwards, so overlapping or repeated calls of the request get the same answer; a scan cut short by a stop or a
+ * newer request is not kept.
  */
 async function focusedTabShowsOpen(
   executor: BrowserExecutor,
@@ -1851,36 +1852,59 @@ async function focusedTabShowsOpen(
   signal: AbortSignal,
   unknown: ChromeOpenUnconfirmed,
 ): Promise<ToolFailure> {
-  if (unknown.checked) return unknown.checked;
+  // Taken before any await, so a caller arriving while the scan is in flight joins it instead of making its own.
+  if (unknown.look) return unknown.look;
   const requested = safeUrl(url);
-  const overtaken = () => (pcTurn.getStore() as { overtaken?: () => boolean } | undefined)?.overtaken?.() === true;
-  if (!requested || signal.aborted || overtaken()) return unknown;
-  const reading = AbortSignal.any([signal, AbortSignal.timeout(unconfirmedOpenReadMs)]);
-  const settled = (outcome: ToolFailure): ToolFailure => {
-    if (!signal.aborted && !overtaken()) unknown.checked = outcome;
+  if (!requested || signal.aborted || tabsOvertaken()) return unknown;
+  const look: Promise<ToolFailure> = scanFocusedTab(executor, requested, signal, unknown).then(({ outcome, finished }) => {
+    if (!finished) {
+      if (unknown.look === look) unknown.look = undefined;
+    } else if (outcome !== unknown) {
+      unknown.seen = outcome;
+    }
     return outcome;
-  };
-  let tabs: readonly BrowserTab[];
+  });
+  unknown.look = look;
+  return look;
+}
+
+const tabsOvertaken = () => (pcTurn.getStore() as { overtaken?: () => boolean } | undefined)?.overtaken?.() === true;
+
+/** One scan of the tab list. `finished` is false when a stop or a newer request cut it short, so it must not be kept. */
+async function scanFocusedTab(
+  executor: BrowserExecutor,
+  requested: string,
+  signal: AbortSignal,
+  unknown: ChromeOpenUnconfirmed,
+): Promise<{ outcome: ToolFailure; finished: boolean }> {
+  const reading = AbortSignal.any([signal, AbortSignal.timeout(unconfirmedOpenReadMs)]);
+  let tabs: readonly BrowserTab[] | undefined;
   try {
     tabs = await executor.listTabs(reading);
   } catch {
-    return settled(unknown);
+    tabs = undefined;
   }
   // A newer request can take the PC while the list is read, and the list can come back after the stop or the time limit.
-  if (reading.aborted || overtaken()) return settled(unknown);
-  const focused = tabs.filter((tab) => tab.focused);
-  if (focused.length !== 1 || requested.length >= maxTabUrlLength || focused[0]!.url.length >= maxTabUrlLength) {
-    return settled(unknown);
-  }
+  const finished = !signal.aborted && !tabsOvertaken();
+  const focused = tabs && !reading.aborted && finished ? tabs.filter((tab) => tab.focused) : [];
+  const shown = focused.length === 1 && requested.length < maxTabUrlLength && focused[0]!.url.length < maxTabUrlLength &&
+    sameAddress(focused[0]!.url, requested);
+  if (!shown) return { outcome: unknown, finished };
+  return {
+    outcome: new ToolFailure(
+      'When I checked, Chrome\'s focused tab showed the requested address, but the open was not confirmed, so I do not know whether this request made that tab or what the page holds, and it may have changed since. Nothing was clicked, typed or read there and I did not open it again; say only that the address was visible.',
+      { outcomeUnknown: true },
+    ),
+    finished,
+  };
+}
+
+function sameAddress(tabUrl: string, requested: string): boolean {
   try {
-    if (new URL(focused[0]!.url).href !== requested) return settled(unknown);
+    return new URL(tabUrl).href === requested;
   } catch {
-    return settled(unknown);
+    return false;
   }
-  return settled(new ToolFailure(
-    'When I checked, Chrome\'s focused tab showed the requested address, but the open was not confirmed, so I do not know whether this request made that tab or what the page holds, and it may have changed since. Nothing was clicked, typed or read there and I did not open it again; say only that the address was visible.',
-    { outcomeUnknown: true },
-  ));
 }
 
 async function chooseTab(

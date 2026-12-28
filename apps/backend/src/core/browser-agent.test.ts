@@ -303,10 +303,93 @@ describe('a Chrome open the PC could not confirm may still have made the tab', (
       const both = await Promise.all([uncertain.search(), uncertain.open(), uncertain.search()]);
       expect(both.every((error) => (error as ToolFailure).outcomeUnknown === true)).toBe(true);
       expect(uncertain.count('open_url')).toBe(1);
+      // One scan for both browser calls, and the direct pc_open alone reads nothing.
+      expect(uncertain.count('browser_tabs')).toBe(1);
+      expect((both[0] as ToolFailure).message).toBe(visibleMessage);
+      expect((both[2] as ToolFailure).message).toBe(visibleMessage);
 
       const confirmed = chrome((command) => command === 'open_url' ? confirmedOpen : tabs(tab('tab_2', url, true)));
       await Promise.all([confirmed.open(), confirmed.open()]);
       expect(confirmed.count('open_url')).toBe(2);
+    });
+
+    it('shares one scan among any number of concurrent browser calls, and a direct pc_open reads none', async () => {
+      const many = chrome(lost);
+      const results = await Promise.all([many.search(), many.search(), many.search()]);
+      expect(results.map((error) => (error as ToolFailure).message)).toEqual([visibleMessage, visibleMessage, visibleMessage]);
+      expect(many.count('open_url')).toBe(1);
+      expect(many.count('browser_tabs')).toBe(1);
+
+      const alone = chrome(lost);
+      expect(await alone.open()).toMatchObject({ message: unknownMessage });
+      expect(await alone.open()).toMatchObject({ message: unknownMessage });
+      expect(alone.sent).toEqual(['open_url']);
+    });
+
+    it('lets a call that arrives while the scan is waiting for the tab list join it', async () => {
+      let joined: Promise<unknown> | undefined;
+      const h: ReturnType<typeof chrome> = chrome((command) => {
+        if (command === 'browser_tabs' && !joined) joined = h.search();
+        return lost(command);
+      });
+      const first = await h.search();
+      expect(first).toMatchObject({ message: visibleMessage });
+      expect(await joined).toMatchObject({ message: visibleMessage });
+      expect(h.count('open_url')).toBe(1);
+      expect(h.count('browser_tabs')).toBe(1);
+    });
+
+    it('gives every caller the same evidence when the focus changes, and serializes an ambiguous scan', async () => {
+      let reads = 0;
+      const moving = chrome((command) => {
+        if (command === 'open_url') return failed;
+        reads += 1;
+        // Only the first read sees the address in front; a second scan would see something else.
+        return tabs(tab('tab_1', url, reads === 1), tab('tab_2', 'https://example.com/', reads !== 1));
+      });
+      const seen = await Promise.all([moving.search(), moving.search(), moving.open()]);
+      // The direct pc_open reads nothing, so it only says the outcome is unknown.
+      expect(seen.map((error) => (error as ToolFailure).message)).toEqual([visibleMessage, visibleMessage, unknownMessage]);
+      expect(reads).toBe(1);
+
+      reads = 0;
+      const ambiguous = chrome((command) => command === 'open_url' ? failed : tabs(tab('tab_1', url, reads++ === 0), tab('tab_2', url, true)));
+      const results = await Promise.all([ambiguous.search(), ambiguous.search()]);
+      expect(results.map((error) => (error as ToolFailure).message)).toEqual([unknownMessage, unknownMessage]);
+      expect(ambiguous.count('browser_tabs')).toBe(1);
+      expect(await ambiguous.search()).toMatchObject({ message: unknownMessage });
+      expect(ambiguous.count('browser_tabs')).toBe(1);
+    });
+
+    it('stays plain data whatever the outcome, with no address or tab in it', async () => {
+      const outcomes = [
+        await chrome(lost).search(),
+        await chrome((command) => afterFailedOpen(command, tabs())).search(),
+        await chrome((command) => afterFailedOpen(command, tabs(tab('tab_1', 'https://mybank.example/accounts', true, 'My bank')))).search(),
+        await chrome(lost).open(),
+      ];
+      for (const error of outcomes) {
+        const serialized = JSON.stringify(error);
+        expect(JSON.parse(serialized)).toEqual({ name: 'ToolFailure', outcomeUnknown: true });
+        expect(serialized).not.toMatch(/google|mac|bank|tab_/iu);
+      }
+      const retried = chrome(lost);
+      await retried.search();
+      expect(JSON.parse(JSON.stringify(await retried.open()))).toEqual({ name: 'ToolFailure', outcomeUnknown: true });
+    });
+
+    it('does not keep a scan that a newer request cut short, and scans again once the request is live', async () => {
+      let newer = false;
+      let cutOnce = true;
+      const cut = chrome((command) => {
+        if (command === 'browser_tabs' && cutOnce) { cutOnce = false; newer = true; }
+        return lost(command);
+      }, { overtaken: () => newer });
+      expect(await cut.search()).toMatchObject({ message: unknownMessage });
+      newer = false;
+      expect(await cut.search()).toMatchObject({ message: visibleMessage });
+      expect(cut.count('open_url')).toBe(1);
+      expect(cut.count('browser_tabs')).toBe(2);
     });
   });
 });
