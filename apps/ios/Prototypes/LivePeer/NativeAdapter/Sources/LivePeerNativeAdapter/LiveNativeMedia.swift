@@ -23,11 +23,11 @@ import WebRTC
 // What this adapter decides, and what it leaves to the host:
 // - Audio. It puts the library in manual audio mode (`useManualAudio`) with the audio unit off until the broker's
 //   answer is applied, so connecting, a refused call and an early End never start the microphone. The one thing it
-//   does to AVAudioSession itself is move a bare iPhone from the earpiece to the loudspeaker; `LiveAudioHandoff` is
-//   where the host stops Voice's capture engine before the audio unit starts and takes the session back after it
-//   stopped. Activation happens before the library starts its voice unit, which can move the route again and has no
-//   callback, so the call's statistics are read until they show audio running and the earpiece is checked once more.
-//   That start is logged as one content-free line (`LiveAudioStart.summary`).
+//   does to AVAudioSession itself is move a bare iPhone from the earpiece to the loudspeaker, never with another audio
+//   device connected; `LiveAudioHandoff` is where the host stops Voice's capture engine before the audio unit starts and
+//   takes the session back after it stopped. Activation happens before the library starts its voice unit, which can
+//   move the route again and has no callback, so the call's statistics are read until they show audio running and the
+//   output is checked once more. That start is logged as one content-free line (`LiveAudioStart.summary`).
 // - Events. The library reports interruptions, route changes, media-services loss, connection state and raw data-channel
 //   messages. They are passed on as `LiveNativeEvent`; `LivePeerSession.handleNative(_:)` is the proposed mapping.
 // - It does not decode data-channel messages, name provider events or decide what a speech segment is.
@@ -399,7 +399,7 @@ public final class LiveNativeMedia: LiveMedia {
         peer?.transceivers.filter { $0.mediaType == .audio }.forEach { $0.receiver.track?.isEnabled = playbackEnabled }
     }
 
-    /// Reads the call's own statistics until audio is shown running and Jarvis has been played, at most a minute.
+    /// Reads the call's own statistics until audio is shown running and Jarvis has sounded, at most a minute.
     private func watchAudioStart() {
         audioWatch?.cancel()
         audioWatch = Task { [weak self] in
@@ -412,12 +412,12 @@ public final class LiveNativeMedia: LiveMedia {
         }
     }
 
-    /// False once there is nothing left to read.
+    /// False once there is nothing left to read, or a newer call owns the audio.
     private func readAudioStart() async -> Bool {
         guard !closed, !released, let peer else { return false }
         let records = await readStatistics(peer)
-        guard !closed, !released, !Task.isCancelled else { return false }
-        if let records, audioStart.read(records, output: Self.currentOutput()) { bridge.preferLoudspeaker() }
+        guard !closed, !released, !Task.isCancelled, audioTake == Self.latestAudioTake else { return false }
+        if let records, audioStart.read(records, output: liveAudioOutput()) { bridge.preferLoudspeaker() }
         return !audioStart.isSettled
     }
 
@@ -432,19 +432,6 @@ public final class LiveNativeMedia: LiveMedia {
         audioStartLogged = true
         if let activatedAt = bridge.activatedAt { audioStart.mark(.sessionActive, at: activatedAt) }
         Self.audioLog.notice("Live audio start ms \(self.audioStart.summary, privacy: .public)")
-    }
-
-    /// The output as a class. An earpiece anywhere in the route counts, as it does for the loudspeaker rule.
-    private static func currentOutput() -> LiveAudioOutput {
-        let ports = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType)
-        if ports.contains(.builtInReceiver) { return .earpiece }
-        guard let port = ports.first else { return .other }
-        switch port {
-        case .builtInSpeaker: return .loudspeaker
-        case .headphones, .lineOut, .usbAudio: return .wired
-        case .bluetoothHFP, .bluetoothA2DP, .bluetoothLE: return .bluetooth
-        default: return .other
-        }
     }
 
     // MARK: Video
@@ -559,9 +546,10 @@ public final class LiveNativeMedia: LiveMedia {
         guard !closed, !released else { return }
         switch event {
         case .connection(.connected): audioStart.mark(.connected)
+        case .audioRouteChanged where tookAudio: audioStart.route(liveAudioOutput())
         case let .dataMessage(data, isBinary: false): audioStart.providerEvent(data)
         case .audioInterruptionEnded where tookAudio:
-            // The library restarts its voice unit after this, so the earpiece is checked again once audio runs.
+            // The library restarts its voice unit after this, so the output is checked again once audio runs.
             audioStart.interruptionEnded()
             watchAudioStart()
         default: break
@@ -647,6 +635,19 @@ private func statsRecord(_ statistics: RTCStatistics) -> LiveStatsRecord {
     // Older library builds name the kind `mediaType`.
     let kind = statistics.values["kind"] as? String ?? statistics.values["mediaType"] as? String
     return LiveStatsRecord(type: statistics.type, kind: kind, numbers: numbers)
+}
+
+/// The current output as a class. An earpiece anywhere in the route counts, as it does for the loudspeaker rule.
+private func liveAudioOutput() -> LiveAudioOutput {
+    let ports = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType)
+    if ports.contains(.builtInReceiver) { return .earpiece }
+    guard let port = ports.first else { return .other }
+    switch port {
+    case .builtInSpeaker: return .loudspeaker
+    case .headphones, .lineOut, .usbAudio: return .wired
+    case .bluetoothHFP, .bluetoothA2DP, .bluetoothLE: return .bluetooth
+    default: return .other
+    }
 }
 
 /// Passes on the picture size a preview draws.
@@ -747,10 +748,13 @@ final class LiveNativeBridge: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
     }
 
     /// Voice chat puts a bare iPhone on the earpiece. Live has no speaker button, so it plays on the loudspeaker there,
-    /// as Realtime does. Only the earpiece is moved: headphones, AirPods and every other output keep the route.
+    /// as Realtime does. Only a bare iPhone is moved: the speaker override beats a headset, so nothing is forced while
+    /// any audio device is connected, not even while it passes through the earpiece on its way into the call.
     func preferLoudspeaker() {
         let audio = AVAudioSession.sharedInstance()
-        guard audio.currentRoute.outputs.contains(where: { $0.portType == .builtInReceiver }) else { return }
+        // With the call's category, every input but the built-in microphone belongs to a connected device.
+        let connected = audio.availableInputs?.contains { $0.portType != .builtInMic } ?? false
+        guard liveAudioOutput().movesToLoudspeaker(deviceConnected: connected) else { return }
         try? audio.overrideOutputAudioPort(.speaker)
     }
 
