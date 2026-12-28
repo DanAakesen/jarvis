@@ -1898,7 +1898,7 @@ describe('structured log export', () => {
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
     const sink = { ...sdk, trackTrace: vi.fn() };
     const logger = createLogger({ logLevel: 'info' }, sink, output);
-    const step = { step: 4, action: 'type', outcome: 'completed' };
+    const step = { step: 4, action: 'blocked', outcome: 'refused', reason: 'name_missing' };
     logger.info({
       ...step,
       goal: 'goal-secret',
@@ -1906,10 +1906,11 @@ describe('structured log export', () => {
       text: 'typed-secret',
       screenshot: 'image-secret',
     }, 'pc_act.step');
-    logger.info({ step: 21, action: 'unknown-secret', outcome: 'unknown-secret' }, 'pc_act.step');
+    logger.info({ step: 21, action: 'unknown-secret', outcome: 'unknown-secret', reason: 'unknown-secret' }, 'pc_act.step');
 
     expect(JSON.parse(records[0]!)).toMatchObject({ ...step, msg: 'pc_act.step' });
     expect(JSON.parse(records[1]!)).toMatchObject({ msg: 'pc_act.step' });
+    expect(JSON.parse(records[1]!)).not.toHaveProperty('reason');
     expect(sink.trackTrace).toHaveBeenCalledWith(expect.objectContaining({
       message: 'pc_act.step', properties: { service: 'jarvis-backend', ...step },
     }));

@@ -12,6 +12,7 @@ import { pcToolRoutes } from './action-registry.js';
 import { createPcModule, PcDispatcher, pcReport, pcTurn, pcUsedWindow, type LegacyPcHost, type PcTurn, type PcWindowUse } from './pc-tools.js';
 import { createFoundryScreenVisionModel } from '../vision/foundry-model.js';
 import { createJevPcActPlanner, maxGoalLength } from './pc-act.js';
+import { PcActionPlan, PcInputLedger, sameControlName } from './input-ledger.js';
 import { createPcPointModel, readPoint, type PcPoint, type PcPointModel } from './vision-act.js';
 
 const logger = { info: () => undefined };
@@ -2195,7 +2196,8 @@ describe('pc_act clicking from pictures of the window', () => {
   }
 
   // Decision as production answers it: it names Dan's word "seven" as the written name of the control shown as "7".
-  function numeralPlanner(written: string, shown = '7') {
+  function numeralPlanner(written: string, shown = '7',
+    said: { intent?: string; written?: string; intentConfidence?: number } = {}) {
     return createJevPcActPlanner(
       async () => ({ provider: 'jev', endpoint: new URL('https://decision.invalid'), token: 'test', model: 'fake' }),
       async (_, init) => {
@@ -2210,8 +2212,9 @@ describe('pc_act clicking from pictures of the window', () => {
         return Response.json({ answers: {
           operation: answer(state.previousActions.length ? 'done' : 'click'),
           target: answer(picked('target', (value) => value.includes(`named "${shown}"`))),
-          written_name: answer(picked('written_name', (value) => value === JSON.stringify(written))),
-          owner_intent: answer(owner.named ? 'named' : owner.ordered ? 'ordered' : 'description'),
+          written_name: answer(picked('written_name', (value) => value === JSON.stringify(said.written ?? written))),
+          owner_intent: { ...answer(said.intent ?? (owner.named ? 'named' : owner.ordered ? 'ordered' : 'description')),
+            confidence: said.intentConfidence ?? 0.99 },
           times: answer('once'), completes: answer('yes'),
         } });
       },
@@ -2248,6 +2251,160 @@ describe('pc_act clicking from pictures of the window', () => {
       if (!presses) expect(pcReport(turn, turn.refusal!)).toMatch(/^Opened Calculator\. .*did not click "Otte"/u);
     });
 
+  // Synthetic answers to the real parser, for what the live request logged: refused before any input, after window_text.
+  it.each([
+    ['named, as the digit', {}, 'completed', undefined],
+    ['named, as the digit and its role', { written: '7 button' }, 'completed', undefined],
+    ['named, with no written name', { written: 'none' }, 'refused', 'name_missing'],
+    ['described, with a written name', { intent: 'description' }, 'refused', 'name_conflict'],
+    ['an unsure intent', { intentConfidence: 0.3 }, 'refused', 'intent_unsure'],
+    ['an intent of none', { intent: 'none' }, 'refused', 'intent_none'],
+  ] as const)('on "click the 7 button" the parser gives %s', async (_, said, outcome, reason) => {
+    const steps: unknown[] = [];
+    const h = start([], { pcPointModel: undefined, pcActPlanner: numeralPlanner('7', 'Seven', said),
+      onPcActStep: (step: unknown) => steps.push(step) }, 'In the open Calculator window, click the 7 button.');
+    h.pc.elements = [{ index: 0, role: 'button', name: 'Seven' }, { index: 1, role: 'button', name: 'Eight' }];
+    const result = await h.tool('pc_act', { goal: 'click the 7 button' }).catch((error: unknown) => error);
+
+    expect(h.of('uia_act')).toHaveLength(outcome === 'completed' ? 1 : 0);
+    expect(steps.at(-1)).toMatchObject({ outcome: outcome === 'completed' ? 'completed' : 'refused' });
+    if (reason) {
+      expect(steps.at(-1)).toMatchObject({ action: 'blocked', reason });
+      expect((result as Error).message).toContain('original PC request');
+    }
+  });
+
+  // The point model may spell a key otherwise than Dan, or the window, does. Decision's named word binds the press.
+  it.each([
+    ['a typed digit and the point in words', 'Press 7', '7', '7', 'Seven'],
+    ['a typed digit and the point with its role', 'Press 7', '7', '7', '7 button'],
+    ['a spoken number and the window in words', 'Press seven', 'seven', 'Seven', '7'],
+    ['a spoken number and the point in words', 'Press seven', 'seven', '7', 'Seven'],
+    ['a spoken English number with its role', 'Press the seven key', 'seven key', 'Seven', '7'],
+    ['a spoken Danish number with its role', 'Tryk på to knappen', 'to knappen', 'To', '2'],
+    ['a Danish number word that is also a word', 'Tryk på to', 'to', 'To', '2'],
+  ])('presses once for %s', async (_, said, written, shown, target) => {
+    const h = start([{ ...point(10, 20, target), plan: [target], completes: true }, finished],
+      { pcActPlanner: numeralPlanner(written, shown) }, said);
+    h.pc.labels = [[shown, 10, 20], ['8', 40, 20]];
+
+    expect(await h.act(said)).toMatchObject({ status: 'completed' });
+    expect(h.of('click_point')).toEqual([expect.objectContaining({ x: 10, y: 20 })]);
+  });
+
+  it.each([
+    ['another key than the one named', 'Press 7', '7', '7', [['7', 10, 20], ['8', 40, 20]], 'Eight', 40],
+    ['an unrelated label that is also a Danish number word', 'Press 2', '2', '2', [['2', 10, 20], ['To', 40, 20]], '2', 40],
+    ['the other of two labels of one key', 'Press 7', '7', '7', [['7', 10, 20], ['Seven', 40, 20]], 'Seven', 40],
+  ] as const)('never presses %s', async (_, said, written, shown, labels, target, x) => {
+    const h = start([{ ...point(x, 20, target), plan: [target], completes: true }, finished],
+      { pcActPlanner: numeralPlanner(written, shown) }, said);
+    h.pc.labels = labels.map(([text, at, y]) => [text, at, y] as [string, number, number]);
+
+    await rejection(h.act(said));
+    expect(h.of('click_point')).toEqual([]);
+  });
+
+  // The acceptance sentence: Decision may name "7" or "7 button", and the click model may spell the key three ways.
+  it.each([['7'], ['7 button']].flatMap(written => [['7'], ['Seven'], ['7 button']].map(target => [written[0]!, target[0]!])))(
+    'presses once for "In the open Calculator window, click the 7 button." named "%s", pointed at "%s"',
+    async (written, target) => {
+      const said = 'In the open Calculator window, click the 7 button.';
+      const h = start([{ ...point(10, 20, target), plan: [target], completes: true }, finished],
+        { pcActPlanner: numeralPlanner(written, '7') }, said);
+      h.pc.labels = [['7', 10, 20], ['8', 40, 20]];
+
+      expect(await h.act(said)).toMatchObject({ status: 'completed' });
+      expect(h.of('click_point')).toEqual([expect.objectContaining({ x: 10, y: 20 })]);
+    });
+
+  it('never presses the other key when the role-bearing name is for 7', async () => {
+    const said = 'In the open Calculator window, click the 7 button.';
+    const h = start([{ ...point(40, 20, '8'), plan: ['8'], completes: true }, finished],
+      { pcActPlanner: numeralPlanner('7 button', '7') }, said);
+    h.pc.labels = [['7', 10, 20], ['8', 40, 20]];
+
+    await rejection(h.act(said));
+    expect(h.of('click_point')).toEqual([]);
+  });
+
+  it('says which check refused the intent before a click on the picture path', async () => {
+    const steps: unknown[] = [];
+    const refuse = async () => ({
+      operation: 'blocked', confidence: 1, intent: { kind: 'none' }, refusal: 'name_missing',
+    });
+    const h = start([{ ...point(10, 20, '7'), plan: ['7'] }, finished],
+      { pcActPlanner: { decide: refuse } as never, onPcActStep: (step: unknown) => steps.push(step) }, 'Press 7');
+    h.pc.labels = [['7', 10, 20]];
+
+    expect((await rejection(h.act('Press 7'))).message).toContain('original PC request');
+    expect(h.of('click_point')).toEqual([]);
+    expect(steps.at(-1)).toMatchObject({ outcome: 'refused', reason: 'name_missing' });
+  });
+
+  it('clicks the key Dan named by digit when the window names it in words', async () => {
+    const said = 'In the open Calculator window, click the 7 button.';
+    const h = start([], { pcPointModel: undefined, pcActPlanner: numeralPlanner('7', 'Seven') }, said);
+    h.pc.elements = [{ index: 0, role: 'button', name: 'Seven' }, { index: 1, role: 'button', name: 'Eight' }];
+    expect(await h.tool('pc_act', { goal: 'click the 7 button' })).toMatchObject({ status: 'completed' });
+    expect(h.of('uia_act').map((args) => args.elementIndex)).toEqual([0]);
+  });
+
+  it.each([
+    ['a list in words', ['seven'], '7'],
+    ['a target in words', ['7'], 'Seven'],
+    ['a list naming the key as a button', ['7 button'], '7'],
+  ] as const)('presses the key once when the point model spells it differently: %s', async (_, plan, target) => {
+    const said = 'Open the calculator and press seven.';
+    const { tool, pc, of } = start([{ ...point(10, 20, target), plan: [...plan], completes: true }, finished],
+      { pcActPlanner: numeralPlanner('seven') }, said);
+    pc.labels = [['Calculator', 10, 5], ['7', 10, 20], ['8', 40, 20]];
+
+    await tool('pc_open', { target: 'app', value: 'calculator' });
+    expect(await tool('pc_act', { goal: 'press seven' })).toMatchObject({ status: 'completed' });
+    expect(of('click_point')).toEqual([expect.objectContaining({ x: 10, y: 20 })]);
+  });
+
+  it('never clicks another digit than the one listed', async () => {
+    const { tool, pc, of } = start([{ ...point(40, 20, 'Eight'), plan: ['seven'], completes: true }, finished],
+      { pcActPlanner: numeralPlanner('seven') }, 'Open the calculator and press seven.');
+    pc.labels = [['7', 10, 20], ['8', 40, 20]];
+
+    await tool('pc_open', { target: 'app', value: 'calculator' });
+    await rejection(tool('pc_act', { goal: 'press seven' }));
+    expect(of('click_point')).toEqual([]);
+  });
+
+  describe('on a lift panel, not a calculator', () => {
+    const panel = (points: PcPoint[], labels: [string, number, number][], pick?: number) => {
+      const h = start(points, pick === undefined ? {} : { pcActPlanner: { decide: async () => ({
+        intent: { kind: 'description' as const }, operation: 'click' as const, confidence: 1, targetIndex: pick,
+        label: '7', completes: true,
+      }) } as never }, 'Press 7');
+      h.pc.labels = labels;
+      if (pick === undefined) h.decisions.push({ label: '7', completes: true });
+      return h;
+    };
+    const seven = (x: number, y = 20) => ({ ...point(x, y, '7'), plan: ['7'], completes: true });
+
+    it.each([[10, 1], [40, 0]])('with an adjacent 17, a click at x=%i sends %i click(s)', async (x, sends) => {
+      const h = panel([seven(x), finished], [['7', 10, 20], ['17', 40, 20]]);
+      await h.act('Press 7').catch(() => undefined);
+      expect(h.of('click_point')).toHaveLength(sends);
+    });
+
+    it('refuses to choose between two labels of one key', async () => {
+      const h = panel([seven(10), finished], [['7', 10, 20], ['Seven', 70, 20]]);
+      await rejection(h.act('Press 7'));
+      expect(h.of('click_point')).toEqual([]);
+    });
+
+    it.each([[10, 0], [70, 1]])('with the chosen one of two labels, a click at x=%i sends %i click(s)', async (x, sends) => {
+      const h = panel([seven(x), finished], [['7', 10, 20], ['Seven', 70, 20]], 1);
+      await h.act('Press 7').catch(() => undefined);
+      expect(h.of('click_point')).toEqual(sends ? [expect.objectContaining({ x: 70, y: 20 })] : []);
+    });
+  });
   type PicturePc = ReturnType<typeof start>['pc'];
   const sevenThenThree = (): PcPoint[] => [{ ...point(10, 20, '7'), plan: ['7', '3'] }, point(40, 20, '3', 2), finished];
 
@@ -2938,6 +3095,69 @@ describe('pc_act clicking from pictures of the window', () => {
   });
 });
 
+describe('the shown name of a control that Dan named with its role', () => {
+  const plan = (request: string, labels: string[]) => {
+    const actions = new PcActionPlan();
+    actions.observe(request, labels);
+    return actions;
+  };
+
+  it.each([
+    ['click the 7 button', '7 button', '7', '7'],
+    ['press the seven key', 'seven key', 'Seven', 'Seven'],
+    ['tryk på to knappen', 'to knappen', 'To', 'To'],
+  ])('binds "%s" as the exact shown reference', (request, named, shown, expected) => {
+    expect(plan(request, [shown]).reference(named, shown)).toBe(expected);
+  });
+
+  it.each([
+    ['another occurrence', 'click 7 then click the 7 button', '7 button', '7'],
+    ['a role that is part of another name', 'click the 7 menu', '7 menu', '7'],
+    ['a different digit', 'click the 8 button', '8 button', '7'],
+    ['a word that is not a role', 'click 7 times', '7 times', '7'],
+  ])('keeps Dan\'s own phrase for %s', (_, request, named, shown) => {
+    expect(plan(request, [shown]).reference(named, shown)).toBe(named);
+  });
+
+  it('cannot bind an excluded occurrence through the shown reference', () => {
+    const actions = plan('Do not click the 7 button. Click 8.', ['7', '8']);
+    const only8 = Object.values(actions.intentOptions())
+      .find(intent => intent.kind === 'order' && intent.requested.every(ref => ref.value === '8'));
+    expect(only8).toBeDefined();
+    const reference = actions.reference('7 button', '7');
+    expect(actions.bind('click', reference, 1, undefined, undefined, 'independent', only8)).toBe(false);
+    expect(actions.bind('click', '8', 1, true, undefined, 'independent', only8)).toBe(true);
+  });
+});
+
+describe('names that mean one control', () => {
+  it.each([['7', 'Seven'], ['syv', '7'], ['7 button', 'Seven'], ['Seven key', 'seven']])(
+    'treats "%s" and "%s" as one', (one, other) => {
+      expect(sameControlName(one, other)).toBe(true);
+    });
+
+  it.each([
+    ['7', 'Eight'], ['7', '17'], ['Seven', 'Seventh'], ['Save', 'Save as'], ['Send button', 'Reply button'],
+    ['Plus', '+'], ['Times', '×'], ['Minus', '-'], ['Divide', '/'], ['Button 7', '7'], ['Save button', 'Save'],
+    ['7 menu', '7'],
+  ])('keeps "%s" and "%s" apart', (one, other) => {
+    expect(sameControlName(one, other)).toBe(false);
+  });
+
+  const point = (label: string, x: number) => ({ kind: 'point' as const, app: 'lift', label, x, y: 2 });
+
+  it.each([
+    ['in order, however each is spelled', ['7', '3', 'seven'], ['7', '3', '7'], 3],
+    ['not out of order', ['7', '3', 'seven'], ['3'], 0],
+  ])('holds a list to its next click %s', (_, plan, labels, made) => {
+    const ledger = new PcInputLedger();
+    const claims = labels.map((label, at) => ledger.claim(point(label, at + 1), 'press 7, 3, 7', {
+      wholeRequest: true, planned: { plan, step: at + 1 },
+    }));
+    expect(claims.filter(claim => typeof claim === 'object')).toHaveLength(made);
+    if (made === 0) expect(claims[0]).toBe('unplanned');
+  });
+});
 describe('one requested input has one effect, even when nothing shows it', () => {
   const button = (index: number, name: string) => ({ index, role: 'button', name });
   const click = (targetIndex: number, declared: { times?: number; completes?: boolean } = {}) =>

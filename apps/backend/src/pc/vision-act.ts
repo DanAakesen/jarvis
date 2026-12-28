@@ -8,7 +8,7 @@ import { keySequencesFor } from '../core/keyboard-actions.js';
 import { blockedMessage, interruptedInput, ownerSpans, PcInputLedger, planKey, sameControlName, textKey, type PcClickIntent, type PcInput } from './input-ledger.js';
 import {
   afterInput,
-  refusedOwnerIntent,
+  OwnerIntentRefusal,
   checkPcActGoal,
   irreversibleActionPattern,
   logStep,
@@ -209,7 +209,7 @@ async function decideClick(planner: PcActPlanner, request: string, snapshot: PcA
   }, signal);
   if (choice && !isJevFailure(choice) && choice.intent?.kind === 'none') {
     ledger.actions.refuse();
-    throw new ToolRefusal(refusedOwnerIntent);
+    throw new OwnerIntentRefusal(choice.refusal ?? 'intent_none');
   }
   if (!choice || isJevFailure(choice) || !(choice.confidence >= jevChoiceConfidenceThreshold) ||
       choice.operation !== 'click') throw new ToolRefusal(disagreed);
@@ -217,10 +217,12 @@ async function decideClick(planner: PcActPlanner, request: string, snapshot: PcA
   if (choice.targetIndex !== undefined && !element) throw new ToolRefusal(disagreed);
   const name = element?.name || choice.label;
   if (name && choice.label && !sameControlName(name, choice.label)) throw new ToolRefusal(disagreed);
-  const duplicate = name && snapshot.elements.filter(item => planKey(item.name) === planKey(name)).length > 1;
+  const duplicate = name && snapshot.elements.filter(item => sameControlName(item.name, name)).length > 1;
   if (duplicate && !element?.bounds) throw new ToolRefusal(disagreed);
   return { name, intent: choice.intent, bounds: duplicate ? element?.bounds : undefined, times: choice.times ?? 1, completes: choice.completes,
-    ...(name && choice.label && planKey(name) !== planKey(choice.label) ? { written: choice.label } : {}) };
+    ...(name && choice.label && planKey(name) !== planKey(choice.label) ? { written: choice.label } : {}),
+    // Dan's own word for it, bound to his message even when the name and the point spell the control otherwise.
+    ...(choice.label && (choice.intent?.kind === 'named' || choice.intent?.kind === 'order') ? { named: choice.label } : {}) };
 }
 
 /** A list constrains the order. Only Decision can authorize the next distinct control and its count. */
@@ -406,18 +408,18 @@ export async function runVisionAct(
       const prior = ledger.planned(goal, wholeRequest);
       const made = prior?.made ?? 0;
       const list = prior?.targets ?? point.plan ?? [point.target];
-      const first = list.findIndex(item => planKey(item) === planKey(point.target));
+      const first = list.findIndex(item => sameControlName(item, point.target));
       // A repeated control before another distinct step can be out of order (A A B vs A B A).
       // Ask for the next operation again in that case, keeping the original count and duplicate identity.
-      const checkOrder = made > first && list.slice(made + 1).some(item => planKey(item) !== planKey(point.target));
+      const checkOrder = made > first && list.slice(made + 1).some(item => !sameControlName(item, point.target));
       const requested = !ledger.sealed && first >= 0 && (!ledger.hasClicks || prior) &&
-        made < list.length && planKey(list[made]!) === planKey(point.target) && (point.step ?? 1) === made + 1;
+        made < list.length && sameControlName(list[made]!, point.target) && (point.step ?? 1) === made + 1;
       const decide = () => decideClick(options.planner, ownerMessage ?? goal,
         text.words.length ? visibleChoices(text) : frame!.snapshot, ledger.history(), deadline, ledger);
       let selected = requested ? await ledger.clickIntent(goal, wholeRequest, first, decide) : undefined;
       if (selected) {
         const separate = selected.bounds && selected.times === 1 && list.filter(item =>
-          planKey(item) === planKey(point.target)).length > 1;
+          sameControlName(item, point.target)).length > 1;
         if (separate && ownerSpans(requestText, point.target).length < 2) throw new ToolRefusal(disagreed);
         if (made > first && (checkOrder || separate)) {
           const next = await ledger.clickIntent(goal, wholeRequest, made, decide);
@@ -478,7 +480,10 @@ export async function runVisionAct(
         checkLocation(point, text, selected, frame!.ocr);
         // A cached first occurrence's "more follows" does not describe the final repeat (5 + 5).
         const lastRepeat = made > first && made + 1 === list.length && selected.times > 1 && completes === true;
-        if (!ledger.actions.bind('click', selected.written ?? target, selected.times, lastRepeat ? undefined : selected.completes,
+        const named = selected.written ??
+          (selected.named !== undefined && sameControlName(selected.named, target) ? selected.named : target);
+        const reference = selected.name ? ledger.actions.reference(named, selected.name) : named;
+        if (!ledger.actions.bind('click', reference, selected.times, lastRepeat ? undefined : selected.completes,
           JSON.stringify(selected.bounds), 'independent', selected.intent))
           throw new ToolRefusal(disagreed);
         let currentId = snapshotId;
@@ -521,11 +526,12 @@ export async function runVisionAct(
       // part of the message may mean the last click of that part, unless the list asks for this same one again.
       const listed = ledger.planned(goal, wholeRequest);
       const next = listed?.targets[listed.made];
-      if (completes && next !== undefined && (coversAll || planKey(next) === planKey(target))) {
+      if (completes && next !== undefined && (coversAll || sameControlName(next, target))) {
         return unverified(step, 'It also judged that the last click, though it had listed more, so it stopped.');
       }
     } catch (error) {
-      logStep(options.onStep, step, operation, error instanceof ToolRefusal ? 'refused' : 'error');
+      logStep(options.onStep, step, operation, error instanceof ToolRefusal ? 'refused' : 'error',
+        error instanceof OwnerIntentRefusal ? error.reason : undefined);
       const stale = error instanceof ToolRefusal && error.message === staleControl;
       // However it ends here, the clicks that went out are not shown to have done the request.
       if (clicks.length) ledger.seal();

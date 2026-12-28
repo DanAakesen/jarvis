@@ -1453,6 +1453,8 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (['click', 'type', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked']
       .includes(String(input.action))) fields.action = input.action;
     if (['completed', 'refused', 'error'].includes(String(input.outcome))) fields.outcome = input.outcome;
+    if (['intent_unsure', 'intent_none', 'name_conflict', 'name_missing', 'plan_mismatch']
+      .includes(String(input.reason))) fields.reason = input.reason;
   }
   if (input.msg === 'pc_act.document_stop') {
     if (['cancelled', 'write_unconfirmed', 'window_changed', 'pc_refused', 'before_decision', 'decision_unavailable',
