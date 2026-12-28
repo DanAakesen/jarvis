@@ -186,13 +186,16 @@ extension JarvisNotesLogic {
         }
         var rows = due + pins + upcoming + undated
         var folded = min(rows.count, max(preview, due.count + pins.count))
-        // Its line may move in the note before the read, so the note and text identify it when the id no longer does.
-        if let added, let index = rows.firstIndex(where: { $0.id == added.id })
-            ?? rows.lastIndex(where: { $0.pinKey == "\(added.path)#\(added.version)" }),
-           index >= folded {
-            let position = max(due.count + pins.count, preview - 1)
-            rows.insert(rows.remove(at: index), at: position)
-            folded = position + 1
+        // An id is the note and line number, which another line can take over, so only the saved note and text identify
+        // the added task: at its old id first, then wherever it moved. A task that is gone promotes nothing.
+        if let added {
+            let isAdded = { (task: VaultTask) in task.path == added.path && task.version == added.version }
+            if let index = rows.firstIndex(where: { $0.id == added.id && isAdded($0) }) ?? rows.lastIndex(where: isAdded),
+               index >= folded {
+                let position = max(due.count + pins.count, preview - 1)
+                rows.insert(rows.remove(at: index), at: position)
+                folded = position + 1
+            }
         }
         return JarvisHomeTaskList(tasks: rows, folded: folded)
     }

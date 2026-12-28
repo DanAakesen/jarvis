@@ -105,6 +105,8 @@
 "factory.focus.projectUnavailable" = "Project unavailable";
 "factory.focus.projectUnavailableMessage" = "The Factory no longer lists the project this work is in.";
 "factory.focus.otherProjects" = "Show another project";
+"factory.focus.searchGitHub" = "Search GitHub";
+"factory.focus.broaderSearch" = "GitHub's search can include issues not counted here.";
 "factory.agentLabel" = "Agent";
 "factory.model" = "Model";
 "factory.reasoning" = "Reasoning";

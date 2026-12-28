@@ -404,9 +404,15 @@ final class JarvisNotesRedesignTests: XCTestCase {
         XCTAssertEqual(folded(all, write, pinned: [older.pinKey]), ["overdue", "today1", "today2", "older", "new"])
         XCTAssertEqual(folded(all, write, pinned: [added.pinKey]), ["overdue", "today1", "today2", "new"])
 
-        // Another line inserted above moves it; its note and text still find it.
+        // Another line inserted above moves it and takes over its old id; its note and text still find it.
         let moved = openTask("new-moved", line: 9, version: "n1")
+        let intruder = openTask("new", line: 8, version: "other")
         XCTAssertEqual(folded(due + soon + [older, moved], write), ["overdue", "today1", "today2", "new-moved"])
+        XCTAssertEqual(folded(due + soon + [older, intruder, moved], write), ["overdue", "today1", "today2", "new-moved"])
+        XCTAssertEqual(folded(soon + [older, intruder, moved], write), ["soon1", "soon2", "new-moved"])
+        // Gone before the read, it promotes nothing, whatever now has its id.
+        XCTAssertEqual(folded(due + soon + [older, intruder], write), ["overdue", "today1", "today2"])
+        XCTAssertEqual(folded(soon + [older, intruder], write), folded(soon + [older, intruder], nil))
         let list = JarvisNotesLogic.homeTasks(all, today: "2026-12-28", pinned: [], added: write)
         XCTAssertEqual(list.tasks.count, all.count)
         XCTAssertEqual(list.tasks.map(\.id).filter { $0 == "new" }, ["new"])

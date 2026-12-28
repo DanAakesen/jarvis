@@ -688,6 +688,33 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertFalse(FactoryWorkFocus(projectID: nil, tone: .test).isUnlisted(in: ["1"]))
     }
 
+    func testAnEmptyProjectListKeepsAStaleLinkAndOffersAnotherProjectOnlyWhenThereIsOne() {
+        let focus = FactoryWorkFocus(projectID: "gone", tone: .test, issue: 2688)
+        XCTAssertEqual(FactoryProjectsNotice(focus: focus, listed: []), .unlisted(offersAnother: false))
+        XCTAssertEqual(FactoryWorkFocus.selection("gone", listed: [], focus: focus), "gone")
+        XCTAssertEqual(FactoryProjectsNotice(focus: focus, listed: ["1"]), .unlisted(offersAnother: true))
+        XCTAssertNil(FactoryProjectsNotice(focus: focus, listed: ["gone"]))
+        XCTAssertEqual(FactoryProjectsNotice(focus: nil, listed: []), .empty)
+        XCTAssertEqual(FactoryProjectsNotice(focus: FactoryWorkFocus(projectID: nil, tone: .test), listed: []), .empty)
+        XCTAssertNil(FactoryProjectsNotice(focus: nil, listed: ["1"]))
+    }
+
+    func testACutListWithHeldWorkCountsOnlyTheTestsTheBackendCounts() throws {
+        let body = overview(
+            items: [
+                item(3, tone: "needs_dan", action: "Answer"),
+                item(5, tone: "needs_dan", action: "Try it", awaitingTest: true),
+                // Labelled for a test but blocked: the backend lists it as queued and leaves it out of the tests.
+                item(7, tone: "queued"),
+            ],
+            counts: (4, 0, 1, 0), awaitingTest: 3, truncated: true
+        )
+        let separated = try parse(body).separatingTests()
+        XCTAssertEqual([separated.count(of: .test), separated.unlisted(of: .test)], [3, 2])
+        XCTAssertEqual([separated.count(of: .needsDan), separated.unlisted(of: .needsDan)], [1, 0])
+        XCTAssertEqual(separated.items(focusedOn: .init(projectID: "1", tone: .test)).map(\.id), [5])
+    }
+
     func testHomeDeliveryWithOnlyDecisionsOnlyTestsOrNothingForDan() async throws {
         func home(_ row: String, counts: (Int, Int, Int, Int), awaitingTest: Int) async throws -> JarvisHomeDelivery {
             let value = try parse(overview(items: [row], counts: counts, awaitingTest: awaitingTest))

@@ -138,6 +138,23 @@ public struct FactoryWorkFocus: Equatable, Hashable, Sendable {
     }
 }
 
+/// What stands in for project content once the Factory has read the project list.
+public enum FactoryProjectsNotice: Equatable, Sendable {
+    /// Home named a project the list does not have. Another one is offered only when there is one.
+    case unlisted(offersAnother: Bool)
+    case empty
+
+    public init?(focus: FactoryWorkFocus?, listed: [String]) {
+        if focus?.isUnlisted(in: listed) == true {
+            self = .unlisted(offersAnother: !listed.isEmpty)
+        } else if listed.isEmpty {
+            self = .empty
+        } else {
+            return nil
+        }
+    }
+}
+
 /// The two things the Home delivery card asks of Dan, from the figures the Delivery widgets show. `needsDan` there
 /// already holds decisions only, so the tests are not taken from it again.
 public struct JarvisHomeDelivery: Equatable, Sendable {

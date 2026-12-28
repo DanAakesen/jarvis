@@ -284,16 +284,19 @@ struct JarvisFactoryArea: View {
             loadingView(releases: isReleases)
         } else if projectsError && projects.isEmpty {
             failureView { Task { await loadProjects(force: true) } }
-        } else if projects.isEmpty {
-            ScrollView {
-                JarvisEmptyState(
-                    title: copy.text(.emptyProjects),
-                    message: "Add a project in the Factory to put work on the line."
-                )
-                .padding(.horizontal, theme.spacing.large)
+        } else if let notice = projectsNotice {
+            switch notice {
+            case .unlisted(let offersAnother):
+                unlistedProject(offersAnother: offersAnother)
+            case .empty:
+                ScrollView {
+                    JarvisEmptyState(
+                        title: copy.text(.emptyProjects),
+                        message: "Add a project in the Factory to put work on the line."
+                    )
+                    .padding(.horizontal, theme.spacing.large)
+                }
             }
-        } else if isUnlistedFocus {
-            unlistedProject
         } else if isReleases {
             releasesContent
         } else {
@@ -301,12 +304,13 @@ struct JarvisFactoryArea: View {
         }
     }
 
-    /// Home asked for work in a project the list does not have: say so instead of showing another project's work.
-    private var isUnlistedFocus: Bool {
-        !projectLoading && deliveryFocus?.isUnlisted(in: projects.map(\.id)) == true
+    /// A project Home asked for that the list does not have is reported, also when the list is empty, instead of
+    /// another project's work being shown.
+    private var projectsNotice: FactoryProjectsNotice? {
+        projectLoading ? nil : FactoryProjectsNotice(focus: deliveryFocus, listed: projects.map(\.id))
     }
 
-    private var unlistedProject: some View {
+    private func unlistedProject(offersAnother: Bool) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: theme.spacing.small) {
                 JarvisFailureNotice(
@@ -316,14 +320,17 @@ struct JarvisFactoryArea: View {
                 ) {
                     Task {
                         await loadProjects(force: true)
-                        if !isUnlistedFocus { await loadSelectedContent(force: true) }
+                        if projectsNotice == nil { await loadSelectedContent(force: true) }
                     }
                 }
-                JarvisLabelledButton(
-                    title: copy.text(.focusOtherProjects), identifier: "factory.focus.otherProjects", isCompact: true
-                ) {
-                    deliveryFocus = nil
-                    selectedProjectID = projects.first?.id ?? ""
+                if offersAnother {
+                    JarvisLabelledButton(
+                        title: copy.text(.focusOtherProjects), identifier: "factory.focus.otherProjects",
+                        isCompact: true
+                    ) {
+                        deliveryFocus = nil
+                        selectedProjectID = projects.first?.id ?? ""
+                    }
                 }
             }
             .padding(.horizontal, theme.spacing.large)

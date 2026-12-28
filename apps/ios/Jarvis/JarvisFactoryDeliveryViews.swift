@@ -108,9 +108,11 @@ struct FactoryDeliveryView: View {
     private func focusNotes(_ focus: FactoryWorkFocus, unlisted: Int) -> some View {
         if unlisted > 0 {
             FactoryQuietLine(text: counted(.focusUnlisted, unlisted))
+            // The label search is wider than the backend's count, which leaves out held and undeployed work.
             if focus.tone == .test, let url = testsOnGitHub {
+                FactoryQuietLine(text: copy.text(.focusBroaderSearch))
                 JarvisLabelledButton(
-                    title: copy.text(.openInGitHub), identifier: "factory.delivery.github", isCompact: true
+                    title: copy.text(.focusSearchGitHub), identifier: "factory.delivery.github", isCompact: true
                 ) { openURL(url) }
                 .padding(.horizontal, theme.spacing.xSmall)
             }

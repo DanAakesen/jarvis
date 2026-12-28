@@ -108,6 +108,8 @@ public enum JarvisFactoryLocalizationKey: String, CaseIterable, Sendable {
     case focusProjectUnavailable = "factory.focus.projectUnavailable"
     case focusProjectUnavailableMessage = "factory.focus.projectUnavailableMessage"
     case focusOtherProjects = "factory.focus.otherProjects"
+    case focusSearchGitHub = "factory.focus.searchGitHub"
+    case focusBroaderSearch = "factory.focus.broaderSearch"
     case agentLabel = "factory.agentLabel"
     case model = "factory.model"
     case reasoning = "factory.reasoning"
