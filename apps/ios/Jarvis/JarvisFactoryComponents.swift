@@ -22,6 +22,7 @@ enum JarvisFactoryLayout {
 enum JarvisFactoryGlyph {
     static let close = "xmark"
     static let send = "arrow.up"
+    static let back = "chevron.left"
     static let more = "ellipsis"
     static let folder = "folder"
     static let check = "checkmark"
@@ -258,85 +259,6 @@ struct FactorySheetHeader: View {
         }
         .padding(.horizontal, theme.spacing.large)
         .padding(.vertical, theme.spacing.small)
-    }
-}
-
-/// The four figures on the Floor in one panel, split by hairlines.
-struct FactoryKpiCell: Identifiable {
-    /// Red is a decision, blue is a test; the words always say which.
-    enum Tone { case plain, quiet, alert, test }
-
-    struct Line: Identifiable {
-        let text: String
-        let tone: Tone
-        var id: String { text }
-
-        init(_ text: String, tone: Tone = .quiet) {
-            self.text = text
-            self.tone = tone
-        }
-    }
-
-    let id: String
-    let label: String
-    let value: String
-    let lines: [Line]
-    var valueTone: Tone = .plain
-}
-
-struct FactoryKpiStrip: View {
-    let cells: [FactoryKpiCell]
-    @Environment(\.jarvisDesign) private var design
-    @Environment(\.jarvisTheme) private var theme
-
-    private func color(_ tone: FactoryKpiCell.Tone) -> Color {
-        let palette = design.palette
-        let factory = JarvisPalette.shared.factoryColors
-        return switch tone {
-        case .plain: palette.ink
-        case .quiet: palette.inkFaint
-        case .alert: factory.color(.decision)
-        case .test: factory.color(.test)
-        }
-    }
-
-    var body: some View {
-        let palette = design.palette
-        JarvisPanel(isFlush: true) {
-            HStack(alignment: .top, spacing: 0) {
-                ForEach(Array(cells.enumerated()), id: \.element.id) { index, cell in
-                    VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
-                        Text(cell.label)
-                            .jarvisType(.micro)
-                            .foregroundStyle(palette.inkMuted)
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.8)
-                        Text(cell.value)
-                            .jarvisType(.numMD)
-                            .foregroundStyle(color(cell.valueTone))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.7)
-                        ForEach(cell.lines) { line in
-                            Text(line.text)
-                                .jarvisType(.micro)
-                                .foregroundStyle(color(line.tone))
-                                .lineLimit(2)
-                                .minimumScaleFactor(0.8)
-                        }
-                    }
-                    .padding(.horizontal, theme.spacing.small)
-                    .padding(.vertical, theme.spacing.medium)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .overlay(alignment: .trailing) {
-                        if index < cells.count - 1 {
-                            Rectangle().fill(palette.line).frame(width: JarvisFactoryLayout.hairline)
-                        }
-                    }
-                    .accessibilityElement(children: .combine)
-                }
-            }
-        }
-        .accessibilityIdentifier("factory.kpis")
     }
 }
 

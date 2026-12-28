@@ -206,154 +206,12 @@ struct FactoryQuietLine: View {
     }
 }
 
-/// The Floor: the four figures, the agents, what needs the owner and what is running.
-struct FactoryFloorView: View {
-    /// Where the Floor scrolls to when Home asked for some work.
-    static let focusAnchor = "delivery-focus"
-
-    let board: FactoryBoard
-    let projectName: String
-    let searchText: String
-    @Binding var selectedAgent: String
-    let context: FactoryTaskContext
-    @Binding var expandedTaskID: String?
-    let onNewTask: () -> Void
-    let onClearFilters: () -> Void
-    var delivery: FactoryOverview?
-    var deliveryIsLastAvailable = false
-    /// The overview could not be read and there is no earlier copy, so what GitHub knows is unknown, not empty.
-    var deliveryUnavailable = false
-    var onOpenTask: (String) -> Void = { _ in }
-    /// The work Home asked to see, shown above the Floor until Show all.
-    var focus: FactoryWorkFocus?
-    var onShowAll: () -> Void = {}
-    @Environment(\.jarvisTheme) private var theme
-
-    private var copy: JarvisFactoryCopy { context.copy }
-    private var agent: FactoryAgent? { FactoryAgent(rawValue: selectedAgent) }
-    private var heldTests: Set<Int> { delivery?.issuesNotOfferedForTest ?? [] }
-    private var every: (needsYou: [FactoryFloorRow], running: [FactoryFloorRow]) {
-        FactoryFloor.floorRows(from: board, heldTests: heldTests)
-    }
-    private var shown: (needsYou: [FactoryFloorRow], running: [FactoryFloorRow]) {
-        FactoryFloor.floorRows(from: board, search: searchText, agent: agent, heldTests: heldTests)
-    }
-    private var isFiltering: Bool {
-        agent != nil || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    var body: some View {
-        let summary = FactoryFloor.summary(from: board, heldTests: heldTests)
-        let all = every.needsYou + every.running
-        VStack(alignment: .leading, spacing: theme.spacing.medium) {
-            if focus != nil { deliverySection.id(Self.focusAnchor) }
-            FactoryKpiStrip(cells: [
-                FactoryKpiCell(
-                    id: "running", label: "On the line", value: "\(summary.running)",
-                    lines: [.init("\(summary.coding) coding")]
-                ),
-                FactoryKpiCell(
-                    id: "needs", label: "Needs you", value: "\(summary.needsYou)",
-                    lines: needsLines(summary),
-                    valueTone: summary.decisions > 0 ? .alert : summary.tests > 0 ? .test : .plain
-                ),
-                FactoryKpiCell(
-                    id: "merged", label: "Merged today", value: "\(summary.mergedToday)", lines: [.init("Deploying —")]
-                ),
-                FactoryKpiCell(id: "cost", label: "Cost today", value: "—", lines: [.init("Unavailable")]),
-            ])
-            if all.isEmpty {
-                JarvisEmptyState(
-                    title: copy.text(.emptyBoard),
-                    message: "Create a task to put work on the line.",
-                    actionTitle: copy.text(.newTask),
-                    actionImage: JarvisFactoryGlyph.plus,
-                    action: onNewTask
-                )
-            } else {
-                FactoryChipRow(
-                    options: [FactoryChipRow.Option(id: "", title: "\(copy.text(.all)) \(all.count)")]
-                        + FactoryFloor.agentCounts(all).filter { $0.count > 0 }.map {
-                            FactoryChipRow.Option(id: $0.agent.rawValue, title: "\(copy.agent($0.agent)) \($0.count)")
-                        },
-                    selectedID: selectedAgent,
-                    trailing: projectName,
-                    identifierPrefix: "factory.agent"
-                ) { selectedAgent = $0 }
-                if shown.needsYou.isEmpty && shown.running.isEmpty {
-                    FactoryQuietLine(text: copy.text(.noSearchResults))
-                } else {
-                    group(
-                        title: "Needs you", rows: shown.needsYou,
-                        emptyText: isFiltering ? nil : "Nothing is waiting on you.",
-                        isLate: shown.needsYou.contains(where: \.needsDecision)
-                    )
-                    group(title: copy.text(.running), rows: shown.running, emptyText: isFiltering ? nil : "Nothing is running right now.")
-                }
-                let hidden = every.needsYou.filter { row in !shown.needsYou.contains { $0.id == row.id } }
-                if !hidden.isEmpty { hiddenLine(hidden) }
-            }
-            if focus == nil { deliverySection }
-        }
-    }
-
-    @ViewBuilder private var deliverySection: some View {
-        if let delivery {
-            FactoryDeliveryView(
-                overview: delivery, isLastAvailable: deliveryIsLastAvailable, copy: copy, onOpenTask: onOpenTask,
-                focus: focus, onShowAll: onShowAll
-            )
-        } else if deliveryUnavailable {
-            VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-                JarvisGroupHeading(title: "Delivery")
-                FactoryQuietLine(text: "Delivery is unavailable. Pull to refresh.")
-            }
-            .accessibilityIdentifier("factory.delivery.unavailable")
-        } else if focus != nil {
-            JarvisSkeletonLine(width: nil).accessibilityLabel(copy.text(.loading))
-        }
-    }
-
-    private func needsLines(_ summary: FactoryFloorSummary) -> [FactoryKpiCell.Line] {
-        guard summary.needsYou > 0 else { return [.init("\(summary.failing) failing")] }
-        var lines: [FactoryKpiCell.Line] = [
-            .init(FactoryAwaitingTest.tests(summary.tests), tone: summary.tests > 0 ? .test : .quiet),
-            .init(FactoryAwaitingTest.decisions(summary.decisions), tone: summary.decisions > 0 ? .alert : .quiet),
-        ]
-        if summary.failing > 0 { lines.append(.init("\(summary.failing) failing")) }
-        return lines
-    }
-
-    private func hiddenLine(_ rows: [FactoryFloorRow]) -> FactoryHiddenNeedsLine {
-        FactoryHiddenNeedsLine(
-            decisions: rows.filter(\.needsDecision).count,
-            tests: rows.filter(\.isAwaitingTest).count,
-            onClear: onClearFilters
-        )
-    }
-
-    @ViewBuilder
-    private func group(title: String, rows: [FactoryFloorRow], emptyText: String?, isLate: Bool = false) -> some View {
-        if rows.isEmpty {
-            if let emptyText {
-                VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-                    JarvisGroupHeading(title: title, count: 0)
-                    FactoryQuietLine(text: emptyText)
-                }
-            }
-        } else {
-            VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-                JarvisGroupHeading(title: title, count: rows.count, isLate: isLate)
-                FactoryTaskRows(rows: rows, context: context, expandedTaskID: $expandedTaskID)
-            }
-        }
-    }
-}
-
 /// Tasks: every card that has a task behind it, the ones that need the owner first.
 struct FactoryTasksView: View {
     let board: FactoryBoard
+    var report: FactoryOverview?
     let searchText: String
+    @Binding var selectedAgent: String
     @Binding var selectedState: String
     let context: FactoryTaskContext
     @Binding var expandedTaskID: String?
@@ -363,10 +221,12 @@ struct FactoryTasksView: View {
     private var copy: JarvisFactoryCopy { context.copy }
 
     var body: some View {
-        let all = FactoryFloor.taskRows(from: board)
+        let all = FactoryFloor.taskRows(from: board, report: report)
         let shown = FactoryFloor.taskRows(
-            from: board, search: searchText, state: FactoryTaskState(rawValue: selectedState)
+            from: board, report: report, search: searchText, agent: FactoryAgent(rawValue: selectedAgent),
+            state: FactoryTaskState(rawValue: selectedState)
         )
+        let agents = FactoryFloor.agentCounts(all).filter { $0.count > 0 }
         let hidden = all.filter { row in row.needsYou && !shown.contains { $0.id == row.id } }
         VStack(alignment: .leading, spacing: theme.spacing.medium) {
             if all.isEmpty {
@@ -375,6 +235,17 @@ struct FactoryTasksView: View {
                     message: "Cards without a task are on the Board."
                 )
             } else {
+                if agents.count > 1 {
+                    FactoryChipRow(
+                        options: [FactoryChipRow.Option(id: "", title: "\(copy.text(.all)) \(all.count)")]
+                            + agents.map {
+                                FactoryChipRow.Option(id: $0.agent.rawValue, title: "\(copy.agent($0.agent)) \($0.count)")
+                            },
+                        selectedID: selectedAgent,
+                        trailing: nil,
+                        identifierPrefix: "factory.agent"
+                    ) { selectedAgent = $0 }
+                }
                 FactoryChipRow(
                     options: [FactoryChipRow.Option(id: "", title: "\(copy.text(.all)) \(all.count)")]
                         + FactoryTaskState.allCases.compactMap { state -> FactoryChipRow.Option? in

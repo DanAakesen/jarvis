@@ -740,7 +740,8 @@ struct ContentView: View {
                     )
                 },
                 previewState: factoryScreenshot?.state,
-                liveUpdatesEnabled: !factoryFixtureMode
+                liveUpdatesEnabled: !factoryFixtureMode,
+                store: sessionDependencies.factory
             )
         } else if destination == .settings {
             JarvisSettingsArea(
@@ -1216,6 +1217,8 @@ struct ContentView: View {
         let todayModel: JarvisTodayModel
         /// Home observes this itself; forwarding its changes would redraw every page.
         let delivery = FactoryDeliveryHomeModel()
+        /// Observed by the Factory page alone, and kept so a return finds the same project and rows.
+        let factory = JarvisFactoryStore()
         private var workspaceRuntimeChange: AnyCancellable?
 
         init(

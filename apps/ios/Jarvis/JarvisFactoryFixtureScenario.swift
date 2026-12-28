@@ -40,7 +40,7 @@ enum JarvisFactoryFixtureScenario {
         }
 #endif
         let transport = try TaskHistoryFixtureTransport(
-            base: FixtureTransport(scenario: scenario),
+            scenario: scenario,
             history: history,
             mergeable: state == .merge
         )
@@ -497,7 +497,7 @@ enum JarvisFactoryFixtureScenario {
 
 /// Task detail and the board can load independently when a notification opens a task.
 private struct TaskHistoryFixtureTransport: HTTPTransport {
-    let base: FixtureTransport
+    let scenario: Data
     let history: Data
     var mergeable = false
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
@@ -536,30 +536,35 @@ private struct TaskHistoryFixtureTransport: HTTPTransport {
             return try await FixtureTransport(scenario: scenario).send(request)
         }
         if request.url.path == "/api/factory/tasks/21" {
-            guard let scenario = try JSONSerialization.jsonObject(with: history) as? [String: Any],
-                  let interactions = scenario["interactions"] as? [[String: Any]] else {
-                throw FixtureTransportError.invalidScenario
-            }
-            var query: [String: String] = [:]
-            for item in URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? [] {
-                guard let value = item.value, query[item.name] == nil else {
-                    throw FixtureTransportError.requestMismatch
-                }
-                query[item.name] = value
-            }
-            let matches = interactions.filter {
-                $0["method"] as? String == request.method.rawValue &&
-                $0["path"] as? String == request.url.path &&
-                ($0["query"] as? [String: String] ?? [:]) == query
-            }
-            guard matches.count == 1 else { throw FixtureTransportError.requestMismatch }
-            // FixtureTransport is ordered and single-use; select this page before replaying it.
-            let page = try JSONSerialization.data(withJSONObject: [
-                "version": scenario["version"] ?? 1, "interactions": matches
-            ])
-            return try await FixtureTransport(scenario: page).send(request)
+            return try await replay(request, from: history)
         }
-        return try await base.send(request)
+        return try await replay(request, from: scenario)
+    }
+
+    /// FixtureTransport is ordered and single-use. Picking the matching interaction first lets a page read it again,
+    /// and lets reads that run side by side arrive in any order.
+    private func replay(_ request: HTTPRequest, from data: Data) async throws -> HTTPResponse {
+        guard let scenario = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let interactions = scenario["interactions"] as? [[String: Any]] else {
+            throw FixtureTransportError.invalidScenario
+        }
+        var query: [String: String] = [:]
+        for item in URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? [] {
+            guard let value = item.value, query[item.name] == nil else {
+                throw FixtureTransportError.requestMismatch
+            }
+            query[item.name] = value
+        }
+        let matches = interactions.filter {
+            $0["method"] as? String == request.method.rawValue &&
+            $0["path"] as? String == request.url.path &&
+            ($0["query"] as? [String: String] ?? [:]) == query
+        }
+        guard matches.count == 1 else { throw FixtureTransportError.requestMismatch }
+        let page = try JSONSerialization.data(withJSONObject: [
+            "version": scenario["version"] ?? 1, "interactions": matches
+        ])
+        return try await FixtureTransport(scenario: page).send(request)
     }
 
     private var deliveryStatusResponse: String {
@@ -635,7 +640,7 @@ private struct TaskHistoryFixtureTransport: HTTPTransport {
             )
         }
 #endif
-        return try await base.stream(request)
+        return try await FixtureTransport(scenario: scenario).stream(request)
     }
 }
 

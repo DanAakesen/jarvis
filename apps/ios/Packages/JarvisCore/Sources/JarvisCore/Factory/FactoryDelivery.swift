@@ -141,13 +141,6 @@ public struct FactoryWorkFocus: Equatable, Hashable, Sendable {
     public func isUnlisted(in projectIDs: [String]) -> Bool {
         projectID.map { !projectIDs.contains($0) } ?? false
     }
-
-    /// The project the Factory keeps selected once it has the list: the current one while it is listed or Home asked
-    /// for it, else the first.
-    public static func selection(_ current: String, listed: [String], focus: FactoryWorkFocus?) -> String {
-        if listed.contains(current) || (!current.isEmpty && focus?.projectID == current) { return current }
-        return listed.first ?? ""
-    }
 }
 
 /// What stands in for project content once the Factory has read the project list.

@@ -35,53 +35,20 @@ final class FactoryFloorTests: XCTestCase {
         return try JSONDecoder().decode(FactoryBoard.self, from: Data(json.utf8))
     }
 
-    func testFloorSortsRunningFurthestAlongAndKeepsNeedsYouFirst() throws {
+    func testTasksKeepWhatNeedsDanFirstThenTheFurthestAlong() throws {
         let boardWithPR = try board(
             needs: [card(5, task: "50", state: "NeedsAttention", ended: "crashed")],
             progress: [card(1, task: "10"), card(2, task: "20", pr: "pending")],
             review: [card(3, task: "30", pr: "success")]
         )
-        let rows = FactoryFloor.floorRows(from: boardWithPR)
-        XCTAssertEqual(rows.needsYou.map(\.id), [5])
-        XCTAssertEqual(rows.running.map(\.id), [3, 2, 1])
-        XCTAssertEqual(rows.needsYou[0].note, .sessionCrashed)
-        XCTAssertEqual(rows.running[0].note, .checksPassed)
-        XCTAssertEqual(rows.running[2].note, .noPullRequest)
+        let rows = FactoryFloor.taskRows(from: boardWithPR)
+        XCTAssertEqual(rows.map(\.id), [5, 3, 2, 1])
+        XCTAssertEqual(rows.map(\.note), [.sessionCrashed, .checksPassed, .checksPending, .noPullRequest])
         let quiet = try board(review: [card(4, task: "40", pr: "none")])
-        XCTAssertEqual(FactoryFloor.floorRows(from: quiet).running[0].note, .pullRequestOpen)
+        XCTAssertEqual(FactoryFloor.taskRows(from: quiet)[0].note, .pullRequestOpen)
     }
 
-    func testSummaryCountsOnlyWhatTheBoardCanSay() throws {
-        let now = ISO8601DateFormatter().date(from: "2026-03-10T12:00:00Z")!
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "UTC")!
-        let floorBoard = try board(
-            needs: [card(5, task: "50", state: "NeedsAttention", pr: "failure"), card(6, task: "60", state: "NeedsAttention")],
-            progress: [card(1, task: "10"), card(2, task: "20", pr: "pending")],
-            review: [card(3, task: "30", state: "Paused", pr: "success")],
-            done: [
-                card(7, pr: "success", closedAt: "2026-03-10T08:00:00Z"),
-                card(8, pr: "success", closedAt: "2026-03-09T08:00:00Z"),
-                card(9, closedAt: "2026-03-10T09:00:00Z"),
-            ]
-        )
-        let summary = FactoryFloor.summary(from: floorBoard, now: now, calendar: calendar)
-        XCTAssertEqual(summary, FactoryFloorSummary(running: 3, coding: 1, needsYou: 2, failing: 1, mergedToday: 1))
-        XCTAssertEqual(summary.running, FactoryFloor.floorRows(from: floorBoard).running.count)
-
-        // A technical failure outside "Needs you" still counts as failing; a restarted task does not.
-        let mixed = try board(
-            needs: [card(11, task: "110", state: "NeedsAttention")],
-            progress: [
-                card(12, task: "120", state: "NeedsAttention", ended: "crashed"),
-                card(13, task: "130", ended: "crashed"),
-            ]
-        )
-        let figures = FactoryFloor.summary(from: mixed, now: now, calendar: calendar)
-        XCTAssertEqual([figures.needsYou, figures.failing], [1, 1])
-    }
-
-    func testACardWaitingForATestNeedsYouAfterDecisionsAndIsNeitherOnTheLineNorFailing() throws {
+    func testACardWaitingForATestComesAfterDecisionsAndIsNeverADecisionOrRunning() throws {
         let value = try board(
             needs: [card(5, task: "50", state: "NeedsAttention", labels: ["needs-decision"])],
             progress: [
@@ -89,27 +56,12 @@ final class FactoryFloorTests: XCTestCase {
                 card(2, task: "20", state: "NeedsAttention", ended: "crashed", labels: ["awaiting-test"]),
             ]
         )
-        let rows = FactoryFloor.floorRows(from: value)
-        XCTAssertEqual(rows.needsYou.map(\.id), [5, 1, 2])
-        XCTAssertEqual(rows.needsYou.map(\.needsDecision), [true, false, false])
+        let rows = FactoryFloor.rows(from: value, report: nil)
+        XCTAssertEqual(rows.map(\.id), [5, 1, 2])
+        XCTAssertEqual(rows.map(\.needsDecision), [true, false, false])
         // Failed checks stay visible on a test; an earlier crash is history.
-        XCTAssertEqual(rows.needsYou.map(\.note).suffix(2), [.checksFailed, .awaitingTest])
-        XCTAssertTrue(rows.running.isEmpty)
+        XCTAssertEqual(rows.map(\.note).suffix(2), [.checksFailed, .awaitingTest])
         XCTAssertTrue(FactoryFloor.taskRows(from: value, state: .running).isEmpty, "A stale claim is not running")
-        let summary = FactoryFloor.summary(from: value, now: Date(), calendar: Calendar(identifier: .gregorian))
-        XCTAssertEqual(
-            [summary.needsYou, summary.decisions, summary.tests, summary.running, summary.failing], [3, 1, 2, 0, 1]
-        )
-        let counts = FactoryFloor.columnCounts(value)
-        XCTAssertEqual(counts.first { $0.column == .needsDan }?.count, 3)
-        XCTAssertEqual(counts.first { $0.column == .inProgress }?.count, 0)
-    }
-
-    func testAHeldTestLabelAddsNothingToNeedsYou() throws {
-        let value = try board(needs: [card(1, labels: ["awaiting-test"]), card(2, labels: ["awaiting-test"])])
-        let summary = FactoryFloor.summary(from: value, heldTests: [2])
-        XCTAssertEqual([summary.needsYou, summary.tests, summary.decisions], [1, 1, 0])
-        XCTAssertEqual(FactoryFloor.floorRows(from: value, heldTests: [2]).needsYou.map(\.id), [1])
     }
 
     func testKeptDraftMovesToTheSelectedProjectAndSaysSoOnlyWhenItHadWords() {

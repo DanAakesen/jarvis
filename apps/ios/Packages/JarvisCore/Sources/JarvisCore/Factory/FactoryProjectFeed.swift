@@ -131,6 +131,21 @@ public struct FactoryViewContext: Equatable, Sendable {
         segment = .tasks
         expandedTaskID = taskID
     }
+
+    /// A project that is gone closes itself; one Home or a widget asked for is reported instead of swapped.
+    public mutating func reconcile(listed: [String]) {
+        if let projectID, focus == nil, !listed.contains(projectID) { showProjects() }
+    }
+}
+
+public extension FactoryOverviewItem {
+    /// The same search as the board: "#12" names an issue, anything else is part of the title.
+    func matches(_ search: String) -> Bool {
+        let text = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return true }
+        if text.hasPrefix("#") { return Int(text.dropFirst()) == issue.number }
+        return issue.title.localizedCaseInsensitiveContains(text)
+    }
 }
 
 public extension FactoryOverviewCopy {

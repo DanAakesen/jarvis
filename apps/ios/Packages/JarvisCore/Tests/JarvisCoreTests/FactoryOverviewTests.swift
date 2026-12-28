@@ -680,10 +680,14 @@ final class FactoryOverviewTests: XCTestCase {
     func testAStaleProjectLinkKeepsItsProjectAndIssueInsteadOfAnotherProjectsWork() {
         let focus = FactoryWorkFocus(projectID: "gone", tone: .test, issue: 2688)
         XCTAssertTrue(focus.isUnlisted(in: ["1", "2"]))
-        XCTAssertEqual(FactoryWorkFocus.selection("gone", listed: ["1", "2"], focus: focus), "gone")
-        XCTAssertEqual(FactoryWorkFocus.selection("2", listed: ["1", "2"], focus: focus), "2")
-        XCTAssertEqual(FactoryWorkFocus.selection("gone", listed: ["1", "2"], focus: nil), "1")
-        XCTAssertEqual(FactoryWorkFocus.selection("", listed: ["1"], focus: nil), "1")
+        var context = FactoryViewContext()
+        context.apply(focus, listed: ["1", "2"])
+        context.reconcile(listed: ["1", "2"])
+        XCTAssertEqual([context.projectID, context.expandedIssue.map(String.init)], ["gone", "2688"])
+        context.showProjects()
+        context.open("gone")
+        context.reconcile(listed: ["1", "2"])
+        XCTAssertNil(context.projectID, "A project Dan left that is gone closes itself")
         XCTAssertFalse(focus.isUnlisted(in: ["gone"]))
         XCTAssertFalse(FactoryWorkFocus(projectID: nil, tone: .test).isUnlisted(in: ["1"]))
     }
@@ -691,7 +695,6 @@ final class FactoryOverviewTests: XCTestCase {
     func testAnEmptyProjectListKeepsAStaleLinkAndOffersAnotherProjectOnlyWhenThereIsOne() {
         let focus = FactoryWorkFocus(projectID: "gone", tone: .test, issue: 2688)
         XCTAssertEqual(FactoryProjectsNotice(focus: focus, listed: []), .unlisted(offersAnother: false))
-        XCTAssertEqual(FactoryWorkFocus.selection("gone", listed: [], focus: focus), "gone")
         XCTAssertEqual(FactoryProjectsNotice(focus: focus, listed: ["1"]), .unlisted(offersAnother: true))
         XCTAssertNil(FactoryProjectsNotice(focus: focus, listed: ["gone"]))
         XCTAssertEqual(FactoryProjectsNotice(focus: nil, listed: []), .empty)
