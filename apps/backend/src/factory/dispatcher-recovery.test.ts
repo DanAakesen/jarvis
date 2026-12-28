@@ -44,6 +44,40 @@ describe('continuing a Factory task that needs attention', () => {
     expect(recordStarted).toHaveBeenCalledOnce();
   });
 
+  it('pauses a start under way once it has a session, and leaves later starts alone', async () => {
+    let accept!: (value: { sessionId: string; invocationId: string }) => void;
+    const startTask = vi.fn().mockImplementationOnce(() => new Promise(resolve => { accept = resolve; }))
+      .mockResolvedValue({ sessionId: 'next', invocationId: 'next' });
+    const claim = (taskId: string) => ({ kind: 'claimed', task: {
+      taskId, agent: 'codex', request: 'Fix it', modelOverride: null, reasoningOverride: null,
+      sandboxSize: '1x2', tech: 'node', repository: 'example/project', defaultBranch: 'main', branch: 'fix',
+    } });
+    const claimNext = vi.fn().mockResolvedValueOnce(claim('1')).mockResolvedValueOnce(claim('2'))
+      .mockResolvedValue({ kind: 'idle', nextAttemptAt: null });
+    const pause = vi.fn().mockResolvedValue({ status: 'idle' });
+    const transition = vi.fn(async (taskId: string, state: string) => ({ kind: 'ok', task: { id: taskId, state } }));
+    const dispatcher = new TaskDispatcher(
+      { claimNext, recordStarted: vi.fn().mockResolvedValue('sandbox'), endTaskSessions: vi.fn().mockResolvedValue([]),
+        getControlTarget: vi.fn().mockResolvedValue({ sessionStatus: 'Active', invocationId: 'i', foundrySessionId: 's', agentName: 'a' }),
+      } as unknown as DispatcherStore,
+      { get: vi.fn(async (id: string) => ({ id, state: 'Running' })), transition } as unknown as TaskStore,
+      { read: async () => ({}) } as SettingsStore,
+      () => ({ startTask, pause, resume: vi.fn(), steer: vi.fn(), cancel: vi.fn(), deleteSession: vi.fn(), status: vi.fn() }),
+      { setCompletionHandler: vi.fn(), track: vi.fn(), untrack: vi.fn(), hasTrackedSessions: () => false } as unknown as SandboxHeartbeat,
+      { subscribe: () => () => {} } as unknown as TaskEventHub,
+    );
+    dispatcher.start();
+    await vi.waitFor(() => expect(startTask).toHaveBeenCalledOnce());
+    expect(dispatcher.pauseStarting()).toEqual(['1']);
+    accept({ sessionId: 'first', invocationId: 'first' });
+    await vi.waitFor(() => expect(startTask).toHaveBeenCalledTimes(2));
+    await dispatcher.stop();
+    expect(pause).toHaveBeenCalledExactlyOnceWith('s');
+    expect(transition).toHaveBeenCalledWith('1', 'Paused');
+    expect(transition).not.toHaveBeenCalledWith('2', 'PauseRequested');
+    expect(dispatcher.pauseStarting()).toEqual([]);
+  });
+
   it('starts again only for a NeedsAttention task that ended normally without a pull request', async () => {
     const workspace = { repository: 'example/project', defaultBranch: 'main', branch: 'jarvis/task-25' };
     const stoppedTask = {

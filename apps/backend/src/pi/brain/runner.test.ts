@@ -600,13 +600,13 @@ describe('Dan\'s "Stop" ends the running pass (#2762)', () => {
     await t.enqueue(event(1));
     const tick = t.tick();
     await thinking();
-    expect(await work.stopAll(uuid(99))).toEqual({ stopped: 0, partial: 0, failures: [] });
+    expect(await work.stopAll(uuid(99))).toEqual({ stopped: 0, partial: 0, unconfirmed: [], failures: [] });
     expect(hold.signal.aborted).toBe(false);
-    expect(await work.stopAll(owner)).toEqual({ stopped: 1, partial: 0, failures: [] });
+    expect(await work.stopAll(owner)).toEqual({ stopped: 1, partial: 0, unconfirmed: [], failures: [] });
     await expect(tick).resolves.toMatchObject({ outcome: 'stopped', claimed: 1 });
     expect(await stored(t)).toEqual({ calendar: 'stopped by owner' });
     expect(await t.proactive.spend.monthTotal('2026-11')).toBeGreaterThan(0);
-    expect(await work.stopAll(owner)).toEqual({ stopped: 0, partial: 0, failures: [] });
+    expect(await work.stopAll(owner)).toEqual({ stopped: 0, partial: 0, unconfirmed: [], failures: [] });
 
     hold.on = false;
     t.advance(HOUR);
@@ -619,7 +619,7 @@ describe('Dan\'s "Stop" ends the running pass (#2762)', () => {
     expect(t.gateway.wakes[1]!.body).toContain('Meeting 2');
     expect(t.gateway.wakes[1]!.body).not.toContain('Meeting 1');
     // A pass that has ended on its own is not reported as stopped.
-    expect(await work.stopAll(owner)).toEqual({ stopped: 0, partial: 0, failures: [] });
+    expect(await work.stopAll(owner)).toEqual({ stopped: 0, partial: 0, unconfirmed: [], failures: [] });
   });
 
   it('reports only part when a write already landed: its receipt is told and its resume handle never redoes it', async () => {
@@ -633,7 +633,7 @@ describe('Dan\'s "Stop" ends the running pass (#2762)', () => {
     const tick = t.tick();
     await thinking();
     await vi.waitFor(async () => expect(await stored(t)).toHaveProperty('action', 'open'));
-    expect(await work.stopAll(owner)).toEqual({ stopped: 0, partial: 1, failures: [] });
+    expect(await work.stopAll(owner)).toEqual({ stopped: 0, partial: 1, unconfirmed: [], failures: [] });
     await tick;
     expect(await hold.run!.holdsLease!()).toBe(false);
     expect(sentToDan(t).map(message => message.text)).toEqual([expect.stringContaining('Added the booking.')]);
@@ -684,7 +684,7 @@ describe('Dan\'s "Stop" ends the running pass (#2762)', () => {
     await vi.waitFor(() => expect(reading).toBe(true));
     const stopping = work.stopAll(owner);
     release();
-    expect(await stopping).toEqual({ stopped: 1, partial: 0, failures: [] });
+    expect(await stopping).toEqual({ stopped: 1, partial: 0, unconfirmed: [], failures: [] });
     await expect(tick).resolves.toMatchObject({ outcome: 'stopped' });
     expect(t.gateway.wakes).toHaveLength(0);
     expect(await t.proactive.spend.monthTotal('2026-11')).toBe(0);
@@ -699,7 +699,7 @@ describe('Dan\'s "Stop" ends the running pass (#2762)', () => {
     const slot = { trigger: 'scheduled' as const, slot: '2026-11-16T07:00', now: t.now() };
     const look = t.brain.runScheduled((await t.proactive.runs.claim(slot))!, signal());
     await thinking();
-    expect(await work.stopAll(owner)).toEqual({ stopped: 1, partial: 0, failures: [] });
+    expect(await work.stopAll(owner)).toEqual({ stopped: 1, partial: 0, unconfirmed: [], failures: [] });
     await look;
     expect(await t.proactive.runs.latest()).toMatchObject({ status: 'cancelled', reason: 'owner_stopped' });
     expect(sentToDan(t)).toHaveLength(0);
@@ -720,7 +720,7 @@ describe('Dan\'s "Stop" ends the running pass (#2762)', () => {
       (await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now() }))!, signal());
     await vi.waitFor(() => expect(reviews).toBe(1));
     // The look itself is done; only its review is left to end.
-    expect(await work.stopAll(owner)).toEqual({ stopped: 0, partial: 1, failures: [] });
+    expect(await work.stopAll(owner)).toEqual({ stopped: 0, partial: 1, unconfirmed: [], failures: [] });
     await look;
     t.advance(HOUR);
     await t.tick();
@@ -734,7 +734,7 @@ describe('Dan\'s "Stop" ends the running pass (#2762)', () => {
     } });
     const tick = late.tick();
     await vi.waitFor(() => expect(reflections).toBe(1));
-    expect(await work.stopAll(owner)).toEqual({ stopped: 1, partial: 0, failures: [] });
+    expect(await work.stopAll(owner)).toEqual({ stopped: 1, partial: 0, unconfirmed: [], failures: [] });
     await expect(tick).resolves.toMatchObject({ outcome: 'stopped' });
     late.advance(HOUR);
     await late.tick();

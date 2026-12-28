@@ -7,7 +7,7 @@ import type { FastifyBaseLogger, FastifyRequest } from 'fastify';
 import WebSocket from 'ws';
 import type { ConversationStore } from '../core/conversation-store.js';
 import { createLiveUsageRecorder, type LiveUsageSink } from '../core/live-usage.js';
-import { stopOtherOwnerWork, type OwnerWork, type OwnerWorkRegistry } from '../core/owner-work.js';
+import { conversationNotice, stopOtherOwnerWork, type OwnerWork, type OwnerWorkRegistry } from '../core/owner-work.js';
 import {
   markVoicePressUndispatched,
   saveTypedAnswer,
@@ -434,6 +434,8 @@ export interface LiveEntryHostOptions {
   readonly usage?: LiveUsageSink;
   /** The app's running work for each owner (#2762), which this call joins and Dan's Stop all here also ends. */
   readonly ownerWork?: () => OwnerWorkRegistry | undefined;
+  /** Tells the apps to reread Chat, after what a Stop could not confirm was written into the call's conversation. */
+  readonly messagesChanged?: () => void;
 }
 
 type LiveEntryLog = Pick<FastifyBaseLogger, 'info' | 'warn'>;
@@ -733,6 +735,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     let saysStopHere: (() => boolean) | undefined;
     // This call's part of Dan's Stop all when he says or presses it in another place.
     const ownWork: OwnerWork = {
+      gap: { key: 'call', en: 'work in another call', da: 'arbejde i et andet opkald' },
       stop: owner => (owner === ownerKey ? stopAllHere(true) : 0),
       saysStop: owner => owner === ownerKey && saysStopHere?.() === true,
     };
@@ -1684,7 +1687,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // Dan's Stop all here ends his other running work too (#2762); this call's own is already ended.
     const stopOwnerElsewhere = () => {
       const registry = options.ownerWork?.();
-      if (registry) void stopOtherOwnerWork(registry, ownerKey, ownWork, log, 'en');
+      if (registry) void stopOtherOwnerWork(registry, ownerKey, ownWork, log, 'en',
+        conversationNotice(store, () => options.messagesChanged?.(), () => own?.id, 'en'));
     };
 
     // Dan's standalone spoken "Stop" is Stop all.
@@ -2027,7 +2031,8 @@ export function createLiveEntryModule(options: LiveEntryModuleOptions): BackendM
         isRevoked: grant => app.workspaceCommands.windowsBrowser.isRevoked(grant),
         revoke: grant => { app.workspaceCommands.windowsBrowser.revokeGrant(grant); },
       };
-      const host = createLiveEntryHost({ ...options, stopLink, windowsOrigin, homeBriefing: options.homeBriefing ?? (() => app.homeBriefing), ownerWork: options.ownerWork ?? (() => app.ownerWork) });
+      const host = createLiveEntryHost({ ...options, stopLink, windowsOrigin, homeBriefing: options.homeBriefing ?? (() => app.homeBriefing), ownerWork: options.ownerWork ?? (() => app.ownerWork),
+        messagesChanged: options.messagesChanged ?? (() => app.nowEventHub.publish({ type: 'refresh' })) });
       registerLiveEntryRoute(app, host);
       // A conversation a lost socket left open for its owner is not any connection's to end, so the app's own shutdown ends it.
       app.shutdownConnections.add(() => host.endRetained());

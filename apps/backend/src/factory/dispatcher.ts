@@ -201,6 +201,8 @@ export class TaskDispatcher implements TaskController {
   private reconciliationCursor: string | undefined;
   private reconciliationRetryPending = false;
   private unsubscribe: (() => void) | undefined;
+  /** Starts under way, from claim or resume until the session is recorded: they cannot be paused yet (#2762). */
+  private readonly starts = new Set<{ readonly taskId: string; pause: boolean }>();
 
   constructor(
     private readonly store: DispatcherStore,
@@ -427,6 +429,26 @@ export class TaskDispatcher implements TaskController {
     });
   }
 
+  pauseStarting(): string[] {
+    for (const start of this.starts) start.pause = true;
+    return [...new Set([...this.starts].map(start => start.taskId))];
+  }
+
+  /** Opens a start; the function returned closes it and pauses the task if Dan's "Stop" came while it was starting. */
+  private beginStart(taskId: string): () => Promise<void> {
+    const start = { taskId, pause: false };
+    this.starts.add(start);
+    return async () => {
+      this.starts.delete(start);
+      if (start.pause) await this.control(taskId, { action: 'pause' }).catch(this.onError);
+    };
+  }
+
+  private async whileStarting<T>(taskId: string, work: () => Promise<T>): Promise<T> {
+    const finish = this.beginStart(taskId);
+    try { return await work(); } finally { await finish(); }
+  }
+
   async control(taskId: string, command: TaskControlCommand): Promise<TaskControlResult> {
     let task = await this.tasks.get(taskId, 1, 0);
     if (!task) return { kind: 'not-found' };
@@ -518,23 +540,26 @@ export class TaskDispatcher implements TaskController {
 
     if (command.action === 'resume') {
       if (!pausedSession || !target) return { kind: 'invalid-transition' };
-      const resumed = await this.tasks.transition(taskId, 'Running');
-      if (resumed.kind !== 'ok') return transitionResult(resumed.kind);
-      let accepted: InvocationAccepted | undefined;
-      try {
-        accepted = await this.clientFor(target.agentName).resume(
-          target.foundrySessionId,
-          await this.taskRequest(taskId, { ...task, ...target }),
-        );
-        const running = await this.store.recordResumedTurn(target, accepted);
-        this.heartbeat.track(running);
-        this.scheduleReconciliation(this.reconciliationIntervalMs);
-        return { kind: 'ok', task: resumed.task };
-      } catch {
-        if (accepted) await this.clientFor(target.agentName).cancel(accepted.invocationId).catch(this.onError);
-        await this.tasks.transition(taskId, 'NeedsAttention').catch(this.onError);
-        return { kind: 'failed' };
-      }
+      const session = target;
+      return this.whileStarting(taskId, async (): Promise<TaskControlResult> => {
+        const resumed = await this.tasks.transition(taskId, 'Running');
+        if (resumed.kind !== 'ok') return transitionResult(resumed.kind);
+        let accepted: InvocationAccepted | undefined;
+        try {
+          accepted = await this.clientFor(session.agentName).resume(
+            session.foundrySessionId,
+            await this.taskRequest(taskId, { ...task, ...session }),
+          );
+          const running = await this.store.recordResumedTurn(session, accepted);
+          this.heartbeat.track(running);
+          this.scheduleReconciliation(this.reconciliationIntervalMs);
+          return { kind: 'ok', task: resumed.task };
+        } catch {
+          if (accepted) await this.clientFor(session.agentName).cancel(accepted.invocationId).catch(this.onError);
+          await this.tasks.transition(taskId, 'NeedsAttention').catch(this.onError);
+          return { kind: 'failed' };
+        }
+      });
     }
 
     if (task.state !== 'Ready' && task.state !== 'Running' && task.state !== 'Paused' &&
@@ -663,6 +688,7 @@ export class TaskDispatcher implements TaskController {
     if (failure) return failure;
     if (claimResult.kind !== 'claimed') return { kind: 'unavailable' };
     const claim = claimResult.task;
+    const finishStart = this.beginStart(task.id);
     let accepted: InvocationAccepted | undefined;
     try {
       if (steering) {
@@ -704,6 +730,8 @@ export class TaskDispatcher implements TaskController {
       this.onStartFailure({ taskId: claim.taskId, reason: 'recovery_start_failed' });
       this.onError(error);
       return { kind: 'failed' };
+    } finally {
+      await finishStart();
     }
   }
 
@@ -838,7 +866,7 @@ export class TaskDispatcher implements TaskController {
         return;
       }
       try {
-        await this.startClaim(result.task);
+        await this.whileStarting(result.task.taskId, () => this.startClaim(result.task));
       } catch (error) {
         this.onError(error);
         this.schedule(new Date(this.now() + this.leaseSeconds * 1000).toISOString());

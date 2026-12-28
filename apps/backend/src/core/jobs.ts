@@ -63,6 +63,8 @@ interface TrackedJob {
 /** Tracks local cancellation while SQL owns the durable job state and history. */
 export class BackgroundJobRegistry {
   private readonly jobs = new Map<string, TrackedJob>();
+  /** How many times Dan's "Stop" has run, so a job still being saved then is ended when it appears. */
+  private stops = 0;
 
   constructor(
     private readonly hub: JarvisActivityHub,
@@ -95,6 +97,7 @@ export class BackgroundJobRegistry {
       startedAt: at,
       updatedAt: at,
     };
+    const stops = this.stops;
     await this.store?.create(job);
     const initialStep: BackgroundJobStep = {
       status: job.status,
@@ -110,6 +113,8 @@ export class BackgroundJobRegistry {
     };
     this.jobs.set(jobId, tracked);
     this.publish(tracked.job);
+    // A Stop while this job was being saved ends it before it starts its work.
+    if (stops !== this.stops && cancel) await this.abort(tracked);
     return this.handle(tracked);
   }
 
@@ -239,15 +244,29 @@ export class BackgroundJobRegistry {
     return 'cancelled';
   }
 
-  /** Cancels the jobs running in this process now that can be cancelled (Dan's "Stop", #2762), never one started later. */
-  async cancelRunning(): Promise<number> {
-    const running = [...this.jobs.values()].filter(tracked => tracked.job.status === 'running' && tracked.cancel);
-    const cancelled = await Promise.all(running.map(async tracked => {
-      if (!await this.update(tracked, { status: 'cancelled' })) return false;
-      tracked.cancel!();
-      return true;
+  /**
+   * Cancels the jobs running in this process now (Dan's "Stop", #2762), and any still being saved, never one started later.
+   * Returns the running ones it could not confirm: not cancellable, or their cancellation not recorded.
+   */
+  async cancelRunning(): Promise<{ stopped: number; unconfirmed: BackgroundJob[] }> {
+    this.stops += 1;
+    const running = [...this.jobs.values()].filter(tracked => tracked.job.status === 'running');
+    let stopped = 0;
+    const unconfirmed: BackgroundJob[] = [];
+    await Promise.all(running.map(async tracked => {
+      if (!tracked.cancel) unconfirmed.push(tracked.job);
+      else {
+        try { if (await this.abort(tracked)) stopped += 1; } catch { unconfirmed.push(tracked.job); }
+      }
     }));
-    return cancelled.filter(Boolean).length;
+    return { stopped, unconfirmed };
+  }
+
+  // The work is aborted before the record is written, so a failed write cannot leave it running.
+  private abort(tracked: TrackedJob): Promise<boolean> {
+    const recorded = this.update(tracked, { status: 'cancelled' });
+    tracked.cancel!();
+    return recorded;
   }
 
   async setResultDelivery(jobId: string, resultDelivery: BackgroundJobResultDelivery): Promise<void> {

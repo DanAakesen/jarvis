@@ -494,6 +494,7 @@ export function createBrain(options: BrainOptions) {
     return pass = started;
   }
   options.ownerWork?.add({
+    gap: { key: 'pi', en: 'a background check by PI', da: 'et baggrundstjek fra PI' },
     async stop(owner) {
       const current = pass;
       if (!current || current.stop.signal.aborted || owner !== options.owner.toLowerCase()) return 0;

@@ -212,6 +212,8 @@ export type TaskControlResult =
 
 export interface TaskController {
   control(taskId: string, command: TaskControlCommand): Promise<TaskControlResult>;
+  /** Marks each start under way to be paused once it has a session, and names those tasks (Dan's "Stop", #2762). */
+  pauseStarting?(): readonly string[];
 }
 
 export type TaskEventHub = EventHub<TaskEventMessage>;

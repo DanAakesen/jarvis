@@ -5,7 +5,9 @@ import { createLogger } from '../logging.js';
 import { buildApp, type BuildAppOptions } from '../app.js';
 import { createMemoryConversationStore } from '../voice/parity-memory-store.testkit.js';
 import { createConversationModule } from './conversation.js';
-import { createOwnerWork } from './owner-work.js';
+import { createOwnerWork, stopNotice, stopOtherOwnerWork, STOP_NOTICE_QUIET_MS } from './owner-work.js';
+import { BackgroundJobRegistry } from './jobs.js';
+import type { BackgroundJobStore } from '../database/background-job-store.js';
 
 const config = loadConfig({ NODE_ENV: 'test' });
 const owner = config.auth.ownerObjectId;
@@ -26,10 +28,69 @@ describe('a Stop ends the work running for one owner (#2762)', () => {
     const stopping = registry.stopAll('DAN', mine);
     registry.add({ stop: () => { asked.push('newer'); return 1; } });
     release();
-    expect(await stopping).toEqual({ stopped: 2, partial: 1, failures: [expect.any(Error)] });
+      expect(await stopping).toEqual({
+        stopped: 2, partial: 1, unconfirmed: [expect.objectContaining({ key: 'other' })], failures: [expect.any(Error)],
+      });
     expect(asked).toEqual(['slow', 'broken']);
     expect(registry.saysStop('dan')).toBe(false);
     expect(registry.saysStop('someone-else')).toBe(true);
+  });
+
+  it('tells each unconfirmed thing once, also when a source never answers, and nothing when all stopped', async () => {
+      let at = 0;
+      const registry = createOwnerWork({ answerMs: 20, now: () => at });
+      let task: 'stuck' | 'stopped' = 'stuck';
+      registry.add({
+        gap: { key: 'jobs', en: 'background jobs', da: 'baggrundsjob' },
+        stop: () => (task === 'stuck' ? new Promise<number>(() => {}) : 1),
+      });
+      registry.add({ stop: () => ({ stopped: 0, unconfirmed: [{ key: 'task:7', en: 'the Factory task “Login”', da: 'x' }] }) });
+      const tell = vi.fn(async () => {});
+      const log = { info: vi.fn(), warn: vi.fn() };
+      // Two devices heard the same word at once.
+      await Promise.all([
+        stopOtherOwnerWork(registry, 'dan', undefined, log, 'en', tell),
+        stopOtherOwnerWork(registry, 'DAN', undefined, log, 'en', tell),
+      ]);
+      expect(tell.mock.calls).toEqual([[
+        'Your Stop is not confirmed for background jobs, the Factory task “Login”. It may still be running.',
+      ]]);
+      expect(log.warn).toHaveBeenCalledWith({ where: 'owner_stop', failure: 'StopUnanswered' }, 'voice.live_entry.error');
+      at += STOP_NOTICE_QUIET_MS;
+      task = 'stopped';
+      await stopOtherOwnerWork(registry, 'dan', undefined, log, 'en', tell);
+      expect(tell).toHaveBeenLastCalledWith(
+        'Your Stop is not confirmed for the Factory task “Login”. It may still be running.');
+      expect(stopNotice(['a', 'b', 'c', 'd'].map(key => ({ key, en: key, da: key })), 'da'))
+        .toBe('Dit stop er ikke bekræftet for a, b, c og 1 mere. Det kan stadig være i gang.');
+
+      const quiet = createOwnerWork();
+      quiet.add({ stop: () => 3 });
+      tell.mockClear();
+      await stopOtherOwnerWork(quiet, 'dan', undefined, log, 'en', tell);
+      expect(tell).not.toHaveBeenCalled();
+  });
+
+  it('ends a job still being saved, and says which running job it could not end', async () => {
+      let save!: () => void;
+      const saving = new Promise<void>(resolve => { save = resolve; });
+      let creates = 0;
+      const registry = new BackgroundJobRegistry({ publish: () => {} } as never, Date.now, {
+        create: async () => { creates += 1; if (creates === 2) await saving; },
+        update: async job => job,
+      } as BackgroundJobStore);
+      await registry.start('image', 'Immovable', 1);
+      const cancel = vi.fn();
+      const late = registry.start('image', 'Still saving', 1, cancel);
+      await expect(registry.cancelRunning()).resolves.toEqual({
+        stopped: 0, unconfirmed: [expect.objectContaining({ title: 'Immovable' })],
+      });
+      save();
+      await late;
+      expect(cancel).toHaveBeenCalledOnce();
+      const newer = vi.fn();
+      await registry.start('image', 'After the Stop', 1, newer);
+      expect(newer).not.toHaveBeenCalled();
   });
 
   it('ends the owner\'s Chat turn and never another principal\'s, and the next turn runs', async () => {
@@ -58,7 +119,7 @@ describe('a Stop ends the work running for one owner (#2762)', () => {
       const theirs = turn('b.b.b', 'Theirs');
       await vi.waitFor(() => expect(releases.size).toBe(2), { timeout: 10_000 });
 
-      expect(await app.ownerWork.stopAll(owner)).toEqual({ stopped: 1, partial: 0, failures: [] });
+      expect(await app.ownerWork.stopAll(owner)).toEqual({ stopped: 1, partial: 0, unconfirmed: [], failures: [] });
       expect((await mine).body).toContain('"code":"stopped"');
       releases.get('Theirs')!();
       expect((await theirs).body).toContain('Done: Theirs');
@@ -72,21 +133,27 @@ describe('a Stop ends the work running for one owner (#2762)', () => {
     }
   });
 
-  it('cancels running jobs, pauses running Factory tasks and stops moving scrolls, but nothing of another owner', async () => {
+  it('cancels running jobs, pauses every running Factory task and stops moving scrolls, but nothing of another owner', async () => {
     const started = new Date(Date.now() - 60_000).toISOString();
-    const controls: unknown[] = [];
-    const list = vi.fn(async () => [
-      { id: '1', state: 'Running', startedAt: started },
-      { id: '2', state: 'Running', startedAt: new Date(Date.now() + 60_000).toISOString() },
-      { id: '3', state: 'Running', startedAt: started },
-    ]);
+    const task = (id: string, state = 'Running', startedAt = started) => ({ id, title: `T${id}`, state, startedAt });
+    // More than one page, so nothing beyond the first is left running.
+    const tasks = [task('1'), task('2', 'Running', new Date(Date.now() + 60_000).toISOString()), task('3'), task('4'), task('9'),
+      ...Array.from({ length: 500 }, (_, index) => task(String(100 + index))), task('50', 'PauseRequested')];
+    const controls: string[] = [];
+    const list = vi.fn(async ({ state, limit, offset }: { state?: string; limit: number; offset: number }) =>
+      tasks.filter(entry => entry.state === state).slice(offset, offset + limit));
     const app = buildApp(config, createLogger({ ...config, logLevel: 'silent' }), {
       auth: async () => ({ objectId: owner, tenantId: config.auth.tenantId, displayName: 'Dan' }),
-      taskStore: { list } as unknown as NonNullable<BuildAppOptions['taskStore']>,
-      taskController: { control: async (id, command) => {
-        controls.push([id, command]);
-        return id === '3' ? { kind: 'invalid-transition' } : { kind: 'ok', task: {} as never };
-      } },
+      taskStore: { list, get: async (id: string) => (id === '3' ? { state: 'Done' } : null) } as unknown as
+        NonNullable<BuildAppOptions['taskStore']>,
+      taskController: {
+        pauseStarting: () => ['9'],
+        control: async id => {
+          controls.push(id);
+          return id === '3' ? { kind: 'invalid-transition' }
+            : { kind: 'ok', task: { state: id === '4' ? 'PauseRequested' : 'Paused' } as never };
+        },
+      },
     });
     try {
       await app.ready();
@@ -114,18 +181,21 @@ describe('a Stop ends the work running for one owner (#2762)', () => {
       await scrolling(other);
       sent.length = 0;
 
-      expect(await app.ownerWork.stopAll(other)).toEqual({ stopped: 1, partial: 0, failures: [] });
+      expect(await app.ownerWork.stopAll(other)).toEqual({ stopped: 1, partial: 0, unconfirmed: [], failures: [] });
       expect([cancelled, controls]).toEqual([[], []]);
       expect(sent.map(frame => frame.owner)).toEqual([other]);
       sent.length = 0;
 
       const stopping = app.ownerWork.stopAll(owner);
       await app.backgroundJobs.start('image', 'Newer poster', 2, () => { cancelled.push('newer'); });
-      // The task that refused the pause is reported as not wholly stopped, never as stopped.
-      expect(await stopping).toEqual({ stopped: 3, partial: 1, failures: [] });
+      const outcome = await stopping;
+      // The job, the scroll and the tasks read as Paused. Task 3 had already finished, so none of it runs.
+      expect(outcome).toMatchObject({ stopped: 1 + 501 + 1, partial: 1, failures: [] });
+      expect(outcome.unconfirmed.map(gap => gap.en).sort()).toEqual(
+        ['the Factory task “T4”', 'the Factory task “T50”', 'the Factory task “T9”']);
       expect(cancelled).toEqual(['poster']);
-      expect(controls).toEqual([['1', { action: 'pause' }], ['3', { action: 'pause' }]]);
-      expect(list).toHaveBeenCalledWith({ state: 'Running', limit: 100, offset: 0 });
+      // Not the newer task, the one still starting or the one already asked to pause.
+      expect(controls.filter(id => ['2', '9', '50'].includes(id))).toEqual([]);
       expect(sent).toEqual([{ owner, input: expect.objectContaining({ action: 'scroll', mode: 'stop' }) }]);
       expect((await app.backgroundJobs.list()).map(job => [job.title, job.status])).toEqual(
         expect.arrayContaining([['Poster', 'cancelled'], ['Newer poster', 'running']]));

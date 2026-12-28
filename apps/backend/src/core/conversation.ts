@@ -522,6 +522,7 @@ return {
     });
     // Dan's "Stop" (#2762) ends each of the owner's running turns, as its cancel route does, and no turn admitted after it.
     app.ownerWork.add({
+      gap: { key: 'chat', en: 'a Chat reply', da: 'et chatsvar' },
       stop: owner => {
         let stopped = 0;
         for (const turn of activeTurns.values()) {

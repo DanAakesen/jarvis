@@ -11,14 +11,19 @@ import { closeParityWorlds, createParityWorld, until, type ParityWorld, type Voi
 
 afterEach(closeParityWorlds);
 
-async function everythingRunning() {
+async function everythingRunning(pause: 'Paused' | 'PauseRequested' = 'Paused') {
   const stops: string[] = [];
   const clock = manualClock();
   const world = await createParityWorld({
     live: true, liveClock: clock,
     appOptions: {
-      taskStore: { list: async () => [{ id: '7', state: 'Running', startedAt: '2026-01-01T00:00:00.000Z' }] } as unknown as NonNullable<BuildAppOptions['taskStore']>,
-      taskController: { control: async (id, command) => { stops.push(`task ${id} ${command.action}`); return { kind: 'ok', task: {} as never }; } },
+      taskStore: { list: async ({ state }: { state?: string }) => (state === 'Running'
+        ? [{ id: '7', title: 'Fix login', state, startedAt: '2026-01-01T00:00:00.000Z' }] : []) } as unknown as
+        NonNullable<BuildAppOptions['taskStore']>,
+      taskController: { control: async (id, command) => {
+        stops.push(`task ${id} ${command.action}`);
+        return { kind: 'ok', task: { state: pause } as never };
+      } },
     },
   });
   // The Chat turn is at the model; PI takes one at a time, so the two call lookups wait behind it, all three running.
@@ -93,6 +98,30 @@ describe('Dan\'s "Stop" ends his running work on every surface', () => {
     await stoppedChat(chat);
     await until(() => stops.length === 2, 'the job and the task');
     expect(stops.sort()).toEqual(['job', 'task 7 pause']);
+  }, 90_000);
+
+  it('tells once, in the idle call that heard it, what is not confirmed, and later work and stops leave it alone', async () => {
+    const { world, chat, voice, live, stops } = await everythingRunning('PauseRequested');
+    const idle = await world.openVoice({ scope: 'windows' });
+    const notices = () => world.store.messages.filter(message => message.text.startsWith('Your Stop is not confirmed'));
+    idle.say('Stop.', { delegate: false });
+    await until(() => notices().length === 1, 'the notice');
+    expect(notices()).toMatchObject([{ sessionId: idle.sessionId, role: 'jarvis',
+      text: 'Your Stop is not confirmed for the Factory task “Fix login”. It may still be running.' }]);
+    await stoppedChat(chat);
+    await until(() => live.outputs().length === 1, 'the Live lookup to end');
+    await until(() => voice.commentary().some(line => ENDED.test(line.content)), 'the Voice lookup to end');
+    expect(stops.sort()).toEqual(['job', 'task 7 pause']);
+
+    // The same Stop from a second device right after adds nothing.
+    await live.device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+    await until(() => stops.filter(stop => stop === 'task 7 pause').length === 2, 'the second Stop');
+    await arrive();
+    expect(notices()).toHaveLength(1);
+
+    world.foundry.enqueue({ steps: [{ say: 'Nothing today.' }] });
+    expect((await world.chat.turn('What is next?')).events.some(event => event.name === 'done')).toBe(true);
+    expect(notices()).toHaveLength(1);
   }, 90_000);
 
   it('heard by one call while Jarvis says "stop" in another stops nothing', async () => {

@@ -40,7 +40,7 @@ import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import type { OwnerGreetingContinuity, SpokenGreetingBrief } from '../pi/greeting-continuity.js';
 import { isVoiceServerToolName, refuseVoiceToolCall, voiceToolIdentity, voiceToolIdentityMatches } from './tool-contract.js';
 import { scrollMotionAtCue } from '../core/reflex.js';
-import { stopOtherOwnerWork, type OwnerWork } from '../core/owner-work.js';
+import { conversationNotice, stopOtherOwnerWork, type OwnerWork } from '../core/owner-work.js';
 import { createVoiceCorrections } from './correction.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
 import { handOffToPi } from './tool-policy.js';
@@ -2769,6 +2769,7 @@ function registerVoiceRoute(
 
     // This call's part of Dan's "Stop" said or pressed elsewhere (#2762). What he is still saying into this call is newer.
     const ownWork: OwnerWork = {
+      gap: { key: 'call', en: 'work in another call', da: 'arbejde i et andet opkald' },
       stop: owner => (owner === ownerKey
         ? stopThrough(currentInput && !currentInput.committed ? currentInput.sequence - 1 : turnSequence)
         : 0),
@@ -2784,7 +2785,8 @@ function registerVoiceRoute(
       if (!stop) return;
       const followed = /[\p{L}\p{N}]/u.test(text.slice(stop.to));
       log.info({ stopped: stopThrough(followed ? group.sequence - 1 : group.sequence), language }, 'voice.work_stopped');
-      void stopOtherOwnerWork(app.ownerWork, ownerKey, ownWork, log, language);
+      void stopOtherOwnerWork(app.ownerWork, ownerKey, ownWork, log, language,
+        conversationNotice(store, () => app.nowEventHub.publish({ type: 'refresh' }), () => sessionId, language));
     };
 
     /**

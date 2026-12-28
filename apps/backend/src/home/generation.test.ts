@@ -92,6 +92,29 @@ it('generates the first assessment when PI daily allowance is already spent, and
   expect(f.model.complete).toHaveBeenCalledTimes(1);
 });
 
+it('ends the run Dan stops before it publishes, and runs it again only when asked or the material changes', async () => {
+  const f = await fixture();
+  const generator = f.generator();
+  let signalled: AbortSignal | undefined;
+  f.model.complete.mockImplementationOnce(async (_prompt, _quote, abort) => {
+    signalled = abort;
+    await new Promise<void>(resolve => abort.addEventListener('abort', () => resolve(), { once: true }));
+    return f.reply();
+  });
+  const running = generator.tick();
+  await vi.waitFor(() => expect(signalled).toBeDefined());
+  expect(await generator.stopRunning()).toBe(1);
+  expect(await running).toEqual({ result: 'skipped', reason: 'owner_stopped' });
+  expect((await f.briefing.read(signal)).items).toEqual([]);
+  // The paid request is still recorded as spend, and nothing is backing off.
+  expect(await f.home()).toBeCloseTo(0.02, 4);
+  f.advance(20 * minute);
+  expect(await generator.tick()).toEqual({ result: 'skipped', reason: 'held' });
+  expect(await generator.stopRunning()).toBe(0);
+  await f.observe('The trail opening moved to the day after tomorrow.');
+  expect((await generator.tick()).result).toBe('published');
+});
+
 it('refreshes on a material change, renews after expiry and reports dismissal, expiry and empty states', async () => {
   const f = await fixture();
   const generator = f.generator();
