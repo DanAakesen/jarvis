@@ -274,20 +274,43 @@ export function useLibrary(account: string | null) {
   const [tasksError,setTasksError]=useState("");
   // The last tasks added on this PC, newest first, so Home's short list still shows them.
   const [addedTasks,setAddedTasks]=useState<string[]>([]);
+  // Answers can arrive out of order: a task list is shown only when it was asked for after the one on screen.
+  const tasksAsked=useRef(0),tasksShown=useRef(0);
+  const [listedFor,setListedFor]=useState<string|null>(null);
+  const chasedPins=useRef(new Map<string,number>()),pinsBefore=useRef<string[]>([]);
   const [revision,setRevision]=useState(0);
   // Counts the times the vault changed the open note by completing a task, so the editor takes the new text in place.
   const [noteCarry,setNoteCarry]=useState(0);
-  function refresh(){setRevision(n=>n+1);}
+  // After a confirmed change, a list asked for before it is out of date.
+  function refresh(){tasksShown.current=tasksAsked.current;setRevision(n=>n+1);}
+  function showTasks(at:number,items:RemoteTask[]){
+    if(at<=tasksShown.current)return;
+    tasksShown.current=at;
+    const rows=items.map(fromTask);
+    for(const [id,change] of confirmedTasks.current){
+      const index=rows.findIndex(t=>t.id===id);
+      if(index>=0 && rows[index].version===change.before && rows[index].done!==change.saved.done)rows[index]=change.saved;
+      confirmedTasks.current.delete(id);
+    }
+    localTasks.setItems(rows);setListedFor(account);setTasksError("");
+  }
+  async function readTasks(){
+    const at=++tasksAsked.current,owner=generation.current;
+    try{
+      const result=await api!.workspace<{items:RemoteTask[]}>("tasks",{state:"all"});
+      if(owner===generation.current)showTasks(at,result.items);
+    }catch(e){if(owner===generation.current&&at>tasksShown.current)setTasksError(e instanceof Error?e.message:"Could not load tasks.");}
+  }
   const [prefs,setPrefs]=useState<Preferences>(()=>api?defaultPreferences:{...defaultPreferences,pinnedNotePaths:sampleNotes.filter(n=>n.pinned).map(n=>n.id)});
   const notePins=prefs.pinnedNotePaths;
-  const shownPins=useRef(prefs.pinnedTaskIds);
-  shownPins.current=prefs.pinnedTaskIds;
-  // A read that began before a preference write finished must not put the old pins back.
-  const prefsWrites=useRef(0);
+  // Nor may an older preference read, or one that began before a write finished, put old pins back.
+  const prefsAsked=useRef(0),prefsShown=useRef(0);
   async function readPrefs(){
-    const at=prefsWrites.current;
+    const at=++prefsAsked.current;
     const next=await api!.workspace<Preferences>("preferences");
-    return at===prefsWrites.current?next:null;
+    if(at<=prefsShown.current)return null;
+    prefsShown.current=at;
+    return next;
   }
   async function preference(op:Record<string,unknown>):Promise<boolean> {
     if(!api){
@@ -300,8 +323,8 @@ export function useLibrary(account: string | null) {
       });return true;
     }
     const run=generation.current;
-    prefsWrites.current++;
-    try{const next=await api.workspace<Preferences>("preferenceOperations",{operations:[op]});if(generation.current===run){prefsWrites.current++;setPrefs(next);}return true;}
+    prefsShown.current=prefsAsked.current;
+    try{const next=await api.workspace<Preferences>("preferenceOperations",{operations:[op]});if(generation.current===run){prefsShown.current=prefsAsked.current;setPrefs(next);}return true;}
     catch(e){if(generation.current===run)setError(e instanceof Error?e.message:"Could not sync preferences.");return false;}
   }
   useEffect(()=>{
@@ -310,10 +333,7 @@ export function useLibrary(account: string | null) {
     async function sync(){
       if(document.hidden)return;
       try{
-        const next=await readPrefs();if(!active||!next)return;
-        // Pins changed on another device, so a task may have been edited or completed there too.
-        if(next.pinnedTaskIds.join("\n")!==shownPins.current.join("\n"))reload();
-        setPrefs(next);
+        const next=await readPrefs();if(active&&next)setPrefs(next);
       }catch(e){if(active)setError(e instanceof Error?e.message:"Could not sync preferences.");}
     }
     let lastRead=Date.now(), delayed=0;
@@ -335,31 +355,37 @@ export function useLibrary(account: string | null) {
     if(!account){setOrders({});setConflict(null);localNotes.setItems([]);localTasks.setItems([]);setDirectories([]);setPrefs(defaultPreferences);clearNoteTrail();localNotes.reset();localTasks.reset();return;}
     async function readLibrary(){
       const get=api!.workspace;
+      const tasksAt=++tasksAsked.current;
       const loadNotes=async()=>{
         const records = await collectNotes(offset => get<{notes:Summary[];hasMore:boolean}>("notes", {sort:"updated",offset,limit:100}), () => active,
           page=>localNotes.setItems(previous=>previous.length?previous:page));
         if(active) localNotes.setItems(records);
       };
       const results=await Promise.allSettled([loadNotes(),get<{directories:string[]}>("noteTree").then(x=>{if(active)setDirectories(x.directories);}),
-        get<{items:RemoteTask[]}>("tasks",{state:"all"}).then(x=>{
-          if(!active)return;
-          const rows=x.items.map(fromTask);
-          for(const [id,change] of confirmedTasks.current){
-            const index=rows.findIndex(t=>t.id===id);
-            if(index>=0 && rows[index].version===change.before && rows[index].done!==change.saved.done)rows[index]=change.saved;
-            confirmedTasks.current.delete(id);
-          }
-          localTasks.setItems(rows);
-        }),
+        get<{items:RemoteTask[]}>("tasks",{state:"all"}).then(x=>{if(active)showTasks(tasksAt,x.items);}),
         get<{orders:{parent:string;folders:string[]}[]}>("folderOrder").then(result=>{if(active)setOrders(Object.fromEntries(result.orders.map(o=>[o.parent,o.folders])));}),
         readPrefs().then(x=>{if(active&&x)setPrefs(x);})]);
       if(active){setLoading(false);const failed=results.find(x=>x.status==="rejected");if(failed?.status==="rejected")setLoadError(String(failed.reason?.message??"Could not load the library."));
-        const tasksRead=results[2];if(tasksRead.status==="rejected")setTasksError(String(tasksRead.reason?.message??"Could not load tasks."));}
+        const tasksRead=results[2];if(tasksRead.status==="rejected"&&tasksAt>tasksShown.current)setTasksError(String(tasksRead.reason?.message??"Could not load tasks."));}
     }
     void readLibrary();
     return ()=>{active=false;};
   },[account,api,revision]);
-  useEffect(()=>{generation.current++;opening.current++;requestedNote.current=null;setError("");setAddedTasks([]);return ()=>{generation.current++;opening.current++;};},[account]);
+  useEffect(()=>{generation.current++;opening.current++;requestedNote.current=null;setError("");setAddedTasks([]);setListedFor(null);chasedPins.current.clear();return ()=>{generation.current++;opening.current++;};},[account]);
+  // Pins and tasks are read separately, so a pin can arrive before the list that holds its task. Read the tasks
+  // again, at most twice per pin: a deleted, completed or unlisted task keeps its pin without a list row.
+  useEffect(()=>{
+    const before=pinsBefore.current,pins=prefs.pinnedTaskIds;
+    pinsBefore.current=pins;
+    if(!api||!account||listedFor!==account||!online())return;
+    const rows=new Map(localTasks.items.map(task=>[taskPinId(task),task]));
+    const missing=pins.filter(id=>!rows.has(id)&&(chasedPins.current.get(id)??0)<2);
+    // A task still shown open that lost its pin elsewhere may have been completed or changed there.
+    const dropped=before.some(id=>!pins.includes(id)&&rows.get(id)?.done===false);
+    if(!missing.length&&!dropped)return;
+    for(const id of missing)chasedPins.current.set(id,(chasedPins.current.get(id)??0)+1);
+    void readTasks();
+  },[prefs.pinnedTaskIds,listedFor]);
   function visit(id:string){
     const openedAt=new Date().toISOString();
     if(api)void preference({op:"visit",path:id,openedAt});
@@ -760,6 +786,8 @@ export function useLibrary(account: string | null) {
     const id=taskPinId(task), pinned=taskPinned(task);
     if(remote){
       const run=generation.current;
+      // Unpinning here says nothing new about the task.
+      if(pinned)pinsBefore.current=pinsBefore.current.filter(key=>key!==id);
       // The row keeps the saved state; the change is kept on this PC and sent again with the next preference sync.
       void preference({op:pinned?"unpinTask":"pinTask",id}).then(saved=>{
         if(!saved&&run===generation.current)notify((pinned?"Unpin":"Pin")+" not confirmed. Jarvis tries again on the next sync.",{error:true,tag:"task-pin"});
