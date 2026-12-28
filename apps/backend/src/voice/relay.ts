@@ -40,7 +40,7 @@ import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import type { OwnerGreetingContinuity, SpokenGreetingBrief } from '../pi/greeting-continuity.js';
 import { isVoiceServerToolName, refuseVoiceToolCall, voiceToolIdentity, voiceToolIdentityMatches } from './tool-contract.js';
 import { scrollMotionAtCue } from '../core/reflex.js';
-import { stopRunningSharedScroll } from '../core/scroll-stop.js';
+import { stopOtherOwnerWork, type OwnerWork } from '../core/owner-work.js';
 import { createVoiceCorrections } from './correction.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
 import { handOffToPi } from './tool-policy.js';
@@ -737,6 +737,8 @@ function registerVoiceRoute(
     });
     let unregisterVisionVoice: (() => void) | undefined;
     let unregisterWorkControl: (() => void) | undefined;
+    let leaveOwnerWork: (() => void) | undefined;
+    const ownerKey = ownerObjectId.toLowerCase();
     let activityFinished = false;
     let lastActivityPublishAt: number | undefined;
     let activityState: 'listening' | 'thinking' | 'speaking' | 'interrupted' | 'reconnecting' | null = null;
@@ -2744,16 +2746,10 @@ function registerVoiceRoute(
         .filter(isLookupSlot)
         .map(slot => ({ callId: slot.entry.callId, responseId: batch.responseId, delegationId: slot.entry.callId })));
 
-    // Dan's standalone spoken "Stop" (#2762) is Stop all for this call: every turn's work up to this one ends, lookups, controls and
-    // answers waiting to be spoken alike, and so does the scroll on his shared tab. What he says after the Stop in the same turn may
-    // still run. The call goes on, and an effect already sent is reported as uncertain, never undone.
-    const stopOnSpokenStop = (group: InputGroup, text: string): void => {
-      const before = lastSpokenTurn && (group.speechAt ?? group.lastDeltaAt) - lastSpokenTurn.committedAt <= LIVE_SENTENCE_PAUSE_MS
-        ? lastSpokenTurn.text : '';
-      const stop = spokenStops(text, before).filter(sentence => sentence.index === 0 || sentence.index === sentence.count - 1).at(-1);
-      if (!stop) return;
-      const followed = /[\p{L}\p{N}]/u.test(text.slice(stop.to));
-      stoppedThrough = Math.max(stoppedThrough, followed ? group.sequence - 1 : group.sequence);
+    // Ends the work of every turn up to `through` as Stop all does: lookups, controls and answers waiting to be spoken. A later
+    // turn runs on, the call goes on, and an effect already sent is reported as uncertain, never undone.
+    const stopThrough = (through: number): number => {
+      stoppedThrough = Math.max(stoppedThrough, through);
       const ends = (batch: ActiveToolBatch) => batch.owner.sequence <= stoppedThrough;
       const running = [...activeToolBatches].filter(ends);
       for (const batch of running) stopBatch(batch);
@@ -2763,11 +2759,32 @@ function registerVoiceRoute(
       const unspoken = owedResumes.filter(ends);
       owedResumes = owedResumes.filter(batch => !ends(batch));
       if (getActiveUiNavSession()) app.uiNavigation.cancelPendingForSession(ownerObjectId, uiNavSessionId, 'barge_in');
-      const origin = resolveDispatchWindowsOrigin(group.windowsOrigin ?? windowsOrigin);
-      void stopRunningSharedScroll(request, origin, controller.signal)
-        .catch((error: unknown) => log.warn({ failure: safeFailure(error), language }, 'voice.tool_failed'));
-      log.info({ stopped: new Set([...running, ...unspoken]).size, channel: 'voice', language }, 'voice.work_stopped');
-      refreshActivity('work_stopped');
+      const stopped = new Set([...running, ...unspoken]).size;
+      if (stopped > 0) refreshActivity('work_stopped');
+      return stopped;
+    };
+
+    const playbackSaysStop = (): boolean => (activeResponseId !== undefined && repliesSayingStop.has(activeResponseId)) ||
+      playbackSpans.some(span => span.until + PLAYBACK_TAIL_GRACE_MS > clock.now() && repliesSayingStop.has(span.responseId));
+
+    // This call's part of Dan's "Stop" said or pressed elsewhere (#2762). What he is still saying into this call is newer.
+    const ownWork: OwnerWork = {
+      stop: owner => (owner === ownerKey
+        ? stopThrough(currentInput && !currentInput.committed ? currentInput.sequence - 1 : turnSequence)
+        : 0),
+      saysStop: owner => owner === ownerKey && playbackSaysStop(),
+    };
+
+    // Dan's standalone spoken "Stop" ends this call's work up to its turn and all his other running work. What he says after
+    // the Stop in the same turn may still run.
+    const stopOnSpokenStop = (group: InputGroup, text: string): void => {
+      const before = lastSpokenTurn && (group.speechAt ?? group.lastDeltaAt) - lastSpokenTurn.committedAt <= LIVE_SENTENCE_PAUSE_MS
+        ? lastSpokenTurn.text : '';
+      const stop = spokenStops(text, before).filter(sentence => sentence.index === 0 || sentence.index === sentence.count - 1).at(-1);
+      if (!stop) return;
+      const followed = /[\p{L}\p{N}]/u.test(text.slice(stop.to));
+      log.info({ stopped: stopThrough(followed ? group.sequence - 1 : group.sequence), language }, 'voice.work_stopped');
+      void stopOtherOwnerWork(app.ownerWork, ownerKey, ownWork, log, language);
     };
 
     /**
@@ -3353,6 +3370,7 @@ function registerVoiceRoute(
           if (sessionId && workControl) {
             unregisterWorkControl = workControl.register(sessionId, { activeWork, stopWork }, { ownerId: ownerObjectId });
           }
+          leaveOwnerWork = app.ownerWork.add(ownWork);
           const flushedStatus = statusAnnouncer?.flush() ?? false;
           if (optedIn) {
             startupGreeting.cancel();
@@ -3381,8 +3399,7 @@ function registerVoiceRoute(
       if (type === 'input_audio_buffer.speech_started') {
         const allowInterrupt = canInterruptActiveResponse();
         // Read before the cut below clears the playback record.
-        const overStopSpeech = (activeResponseId !== undefined && repliesSayingStop.has(activeResponseId)) ||
-          playbackSpans.some(span => span.until + PLAYBACK_TAIL_GRACE_MS > clock.now() && repliesSayingStop.has(span.responseId));
+        const overStopSpeech = playbackSaysStop() || app.ownerWork.saysStop(ownerKey, ownWork);
         if (allowInterrupt) {
           interruptPlayback('speech_started');
         } else {
@@ -3960,6 +3977,8 @@ function registerVoiceRoute(
       unregisterVisionVoice = undefined;
       unregisterWorkControl?.();
       unregisterWorkControl = undefined;
+      leaveOwnerWork?.();
+      leaveOwnerWork = undefined;
       unsubscribeProactiveContext?.();
       unsubscribeProactiveContext = undefined;
       if (activeOutput) {

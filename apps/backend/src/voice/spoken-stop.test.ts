@@ -6,7 +6,7 @@ describe('a standalone spoken Stop (#2762)', () => {
   it.each([
     'Stop.', 'stop', 'Stop!', 'Okay, stop.', 'Jarvis, stop now.', 'Stop, stop!', 'No, stop.', 'Stop all.', 'Stop everything, please.',
     'Stop all the tasks.', 'Stop nu.', 'Vent, stop lige.', 'Hov, stop.', 'Stop alt.', 'Stop det hele.', 'Nej, stop, tak.', 'Thanks. Stop.',
-    'Stop. Check my calendar.',
+    'Stop. Check my calendar.', 'Okay, now stop',
   ])('takes %j as Stop', text => {
     expect(spokenStops(text).length).toBeGreaterThan(0);
   });
@@ -32,17 +32,23 @@ describe('a standalone spoken Stop (#2762)', () => {
   const listen = () => {
     const timers: { fire: () => void; delay: number; live: boolean }[] = [];
     const stops: string[] = [];
+    let now = 0;
+    let elsewhere = false;
     const words = createLiveSpokenWords({
       stop: {
-        clock: { after: (delay, fire) => { const timer = { fire, delay, live: true }; timers.push(timer); return () => { timer.live = false; }; } },
+        clock: { now: () => now, after: (delay, fire) => { const timer = { fire, delay, live: true }; timers.push(timer); return () => { timer.live = false; }; } },
         onStop: () => stops.push('stop'),
+        saidElsewhere: () => elsewhere,
       },
     });
     const say = (delta: string, start_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 300 });
     const jarvis = (delta: string, start_ms: number) => words.observe({ type: 'session.output_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
     const delegate = (id: string, offset_ms: number) => words.observe({ type: 'session.delegation.created', offset_ms, delegation: { id } });
     const settle = () => { for (const timer of timers.splice(0)) if (timer.live) timer.fire(); };
-    return { words, stops, say, jarvis, delegate, settle, waiting: () => timers.filter(timer => timer.live).map(timer => timer.delay) };
+    return {
+      words, stops, say, jarvis, delegate, settle, waiting: () => timers.filter(timer => timer.live).map(timer => timer.delay),
+      advance: (ms: number) => { now += ms; }, hearElsewhere: (saying: boolean) => { elsewhere = saying; },
+    };
   };
 
   it('waits out a sentence that may still go on, a little longer when it is not closed', () => {
@@ -122,6 +128,31 @@ describe('a standalone spoken Stop (#2762)', () => {
     expect(call.stops).toEqual(['stop']);
     call.delegate('d', 2_000);
     expect(call.words.read('d')).toEqual({ status: 'words', text: 'Check my mail.' });
+  });
+
+  it('ignores Jarvis saying “stop” in another call, and says for a moment when it says it here', () => {
+    const call = listen();
+    call.hearElsewhere(true);
+    call.say(' Stop.', 1_000);
+    call.hearElsewhere(false);
+    call.settle();
+    expect(call.stops).toEqual([]);
+    expect(call.words.saysStop()).toBe(false);
+    call.jarvis('Just say stop.', 3_000);
+    expect(call.words.saysStop()).toBe(true);
+    call.advance(10_000);
+    expect(call.words.saysStop()).toBe(false);
+  });
+
+  it('after a Stop all from elsewhere, gives a later delegation nothing Dan had finished saying, and keeps what he is saying', () => {
+    const call = listen();
+    call.say(' Send the mail.', 1_000);
+    call.say(' And check', 2_000);
+    call.words.cutHeard();
+    call.say(' my calendar.', 2_400);
+    call.delegate('d', 3_500);
+    expect(call.words.read('d')).toEqual({ status: 'words', text: 'And check my calendar.' });
+    expect(call.stops).toEqual([]);
   });
 
   it('decides a waiting Stop before something newer, and nothing once the call ends', () => {

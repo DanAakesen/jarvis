@@ -334,7 +334,9 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   const wordsIn = (epoch: number): LiveSpokenWords => {
     let words = transcripts.get(epoch);
     if (!words) {
-      transcripts.set(epoch, words = createLiveSpokenWords({ stop: { clock: speech.clock, onStop: () => context.spokenStop(epoch) } }));
+      transcripts.set(epoch, words = createLiveSpokenWords({
+        stop: { clock: speech.clock, onStop: () => context.spokenStop(epoch), saidElsewhere: context.saidElsewhere },
+      }));
     }
     return words;
   };
@@ -527,6 +529,8 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     observeProvider: (event, epoch) => { wordsIn(epoch).observe(event); cuesIn(epoch).observe(event); replies.observe(event, epoch); diagnostics.provider(event, epoch); },
     stopPending: () => { sharedView.conditions.stopAll(); },
     flushSpokenStop: () => { for (const words of transcripts.values()) words.flushStop(); },
+    cutHeard: () => { for (const words of transcripts.values()) words.cutHeard(); },
+    saysStop: () => [...transcripts.values()].some(words => words.saysStop()),
     captureBookingAnswers() {
       for (const run of activeAsks) {
         if (!run.isCurrent() || run.signal.aborted || run.replyStopped?.()) continue;

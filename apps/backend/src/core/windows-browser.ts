@@ -25,6 +25,7 @@ type Pending = {
   kind: WindowsBrowserRequest['kind'];
   grant?: string;
   continuousScrollStart?: boolean;
+  continuousScrollStop?: boolean;
   overtaken?: () => boolean;
   settle: (success: boolean, value?: unknown, ended?: Ended) => void;
   cancel: () => void;
@@ -567,6 +568,29 @@ export class WindowsBrowserChannel {
     }, signal, grant);
   }
 
+  /**
+   * Stops every continuous scroll of this owner that moves now (Dan's "Stop", #2762), whoever started it. A tab with a stop
+   * already on its way is left to it.
+   */
+  async stopRunningMotions(owner: string, signal: AbortSignal = AbortSignal.timeout(10_000)): Promise<number> {
+    const moving = [...this.scrollStates.values()]
+      .filter(entry => entry.owner.toLowerCase() === owner.toLowerCase() &&
+        this.scrollState(entry.owner, entry.session, entry.tabId, entry.grant)?.continuousScrollActive === true)
+      .map(entry => ({ ...entry }));
+    // Turns stopped beside this one cancel their pending commands first, which frees the tab.
+    await Promise.resolve();
+    const sent = await Promise.allSettled(moving
+      .filter(entry => this.scrollStates.get(this.scrollStateKey(entry.owner, entry.session, entry.tabId, entry.grant))
+        ?.lastContinuousStartOpId === entry.lastContinuousStartOpId &&
+        ![...this.pending.values()].some(call => call.continuousScrollStop && call.session === entry.session && call.tabId === entry.tabId))
+      .map(entry => this.request(entry.owner, entry.session, {
+        kind: 'act', tabId: entry.tabId, input: { tabId: entry.tabId, snapshotId: entry.snapshotId, action: 'scroll', mode: 'stop' },
+      }, signal, entry.grant)));
+    const failed = sent.find(result => result.status === 'rejected');
+    if (failed) throw failed.reason;
+    return sent.length;
+  }
+
   recordScrollAct(
     owner: string,
     session: string,
@@ -914,6 +938,7 @@ export class WindowsBrowserChannel {
         ...(grant ? { grant } : {}),
         ...(overtaken ? { overtaken } : {}),
         ...(continuousScrollStart ? { continuousScrollStart: true } : {}),
+        ...(continuousScrollStop ? { continuousScrollStop: true } : {}),
         settle,
         cancel: revoke,
       });

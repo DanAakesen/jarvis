@@ -239,6 +239,17 @@ export class BackgroundJobRegistry {
     return 'cancelled';
   }
 
+  /** Cancels the jobs running in this process now that can be cancelled (Dan's "Stop", #2762), never one started later. */
+  async cancelRunning(): Promise<number> {
+    const running = [...this.jobs.values()].filter(tracked => tracked.job.status === 'running' && tracked.cancel);
+    const cancelled = await Promise.all(running.map(async tracked => {
+      if (!await this.update(tracked, { status: 'cancelled' })) return false;
+      tracked.cancel!();
+      return true;
+    }));
+    return cancelled.filter(Boolean).length;
+  }
+
   async setResultDelivery(jobId: string, resultDelivery: BackgroundJobResultDelivery): Promise<void> {
     const normalizedId = jobId.toLowerCase();
     if (!jobIdPattern.test(normalizedId)) return;

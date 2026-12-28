@@ -249,6 +249,10 @@ interface ActiveChatTurn {
   readonly ownerSessionId?: string;
   /** The owner and lowercase ID of the client submission that opened the turn. Only that owner is told the ID. */
   readonly submission?: { readonly owner: string; readonly id: string };
+  /** The lowercase object id of the owner whose turn this is. */
+  readonly ownerKey: string;
+  /** Dan's "Stop" (#2762) arrived before the turn had its reply to abort. */
+  stopRequested?: boolean;
   rootMessageId: string;
   phase: 'model' | 'tools' | 'finishing';
   consumedThrough: string;
@@ -515,6 +519,20 @@ return {
     };
     app.addHook('onClose', async () => {
       for (const turn of recoverableTurns.values()) turn.controller.abort();
+    });
+    // Dan's "Stop" (#2762) ends each of the owner's running turns, as its cancel route does, and no turn admitted after it.
+    app.ownerWork.add({
+      stop: owner => {
+        let stopped = 0;
+        for (const turn of activeTurns.values()) {
+          const reply = recoverableTurns.get(turn.rootMessageId);
+          if (turn.ownerKey !== owner || turn.stopRequested || reply?.finished || reply?.controller.signal.aborted) continue;
+          turn.stopRequested = true;
+          reply?.controller.abort(ownerStopped);
+          stopped += 1;
+        }
+        return stopped;
+      },
     });
     // `submissionId` names the press that opened the turn, so a client reattaching after a lost response recognises its own Send by
     // the ID it minted. `own` cannot: every turn from the same owner, on any device, is `own`. Left out for a turn that carried no
@@ -890,6 +908,7 @@ return {
         ...(turnWindowsOrigin ? { windowsOrigin: turnWindowsOrigin } : {}),
         ...(request.ownerSession ? { ownerSessionId: request.ownerSession.id } : {}),
         ...(turnSubmission ? { submission: { owner: turnSubmission.owner, id: submissionKey(turnSubmission.id) } } : {}),
+        ownerKey: request.principal!.objectId.toLowerCase(),
         rootMessageId: '',
         phase: 'model',
         consumedThrough: '',
@@ -967,6 +986,8 @@ return {
       const recovery = new RecoverableChat(sessionId, userMessage.id);
       recoverableTurns.set(userMessage.id, recovery);
       const controller = recovery.controller;
+      // Stopped while its message was still being stored: nothing of the turn runs.
+      if (activeTurn.stopRequested) controller.abort(ownerStopped);
       // The execution belongs to the turn, not a subscriber or an elapsed-time cap.
       const otherResults = new Set<string>();
       const unsubscribeToolProgress = app.jarvisActivityHub.subscribe(event => {
@@ -1021,6 +1042,7 @@ return {
           ? { code: 'stopped', error: failureCopy.stopped.chat }
           : { error: piRequested ? cutOffCopy() : failureCopy.cut_off.chat });
         try {
+          controller.signal.throwIfAborted();
           // Chat goes to PI with no blanket Decision pre-classification; PI explicitly calls control_windows on
           // authenticated Windows turns when a Windows app or shared-browser control action is needed.
           // Two targeted checks run first. A continuous scroll outlives the turn that started it, so a plain new

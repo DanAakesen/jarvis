@@ -129,14 +129,20 @@ export interface LiveSpokenWords {
   pendingStop(): Promise<void> | undefined;
   /** Decides a waiting "Stop" now, before something newer than it starts. */
   flushStop(): void;
+  /** Stop all from outside these words: what Dan finished saying before it asks for nothing more. */
+  cutHeard(): void;
+  /** Whether Jarvis has just said "stop" here, so another microphone hearing that is not Dan. */
+  saysStop(): boolean;
   /** The call ended: nothing more is detected. */
   end(): void;
 }
 
 export interface LiveStopOptions {
-  readonly clock: Pick<LiveClock, 'after'>;
+  readonly clock: Pick<LiveClock, 'after' | 'now'>;
   /** Dan said "Stop": everything Stop all ends must end. */
   readonly onStop: () => void;
+  /** Whether Jarvis is saying "stop" in another of Dan's calls now. */
+  readonly saidElsewhere?: () => boolean;
 }
 
 export interface LiveFragment {
@@ -184,6 +190,8 @@ export const LIVE_STOP_OPEN_MS = LIVE_SENTENCE_PAUSE_MS;
 const STOP_BREAK_MS = 700;
 // Jarvis saying "stop" this close before Dan's "Stop" may be its own voice heard back.
 const ECHO_MS = 1_500;
+// How long, on the host's clock, another call's microphone may still hear Jarvis say "stop".
+const ECHO_ELSEWHERE_MS = 5_000;
 export const ENDS_SENTENCE = /[.!?…]["'”’»)\]]*\s*$/u;
 export const BEGINS_SENTENCE = /^[\s"'“‘«(-]*[\p{Lu}\p{N}]/u;
 // A comma, a number and the pronoun "I" are no sign of a new sentence.
@@ -236,6 +244,7 @@ export function createLiveSpokenWords(options: { readonly stop?: LiveStopOptions
   // A possible "Stop" still being waited out, and the ones judged not a command (by their first fragment).
   let pending: { readonly last: LiveFragment; readonly settled: Promise<void>; fire(): void; cancel(): void } | undefined;
   const ignoredStops = new Set<LiveFragment>();
+  let jarvisStopAt: number | undefined;
   let ended = false;
   // Each typed turn's boundary (a hand-off, or an unanswered message) with the latest place on the timeline heard of by then and,
   // once known, where it starts on it; and how many of them each delegation was first seen after.
@@ -369,12 +378,14 @@ export function createLiveSpokenWords(options: { readonly stop?: LiveStopOptions
   const waitOut = (first: LiveFragment, last: LiveFragment, rest: string, delay: number) => {
     let resolve!: () => void;
     const settled = new Promise<void>(done => { resolve = done; });
+    // Read as the words arrive: what Jarvis was saying in another call then.
+    const elsewhere = options.stop!.saidElsewhere?.() === true;
     const fire = () => {
       cancel();
       // Jarvis's own words heard back, or words older than something Dan has said since, are not a command.
       const heard = output.filter(said => said.start < last.end && said.end > first.start - ECHO_MS).map(said => said.text).join('');
       const older = input.slice(0, input.indexOf(first)).some(fragment => fragment.start > last.end && fragment.text.trim());
-      if (SAYS_STOP.test(heard) || older) {
+      if (SAYS_STOP.test(heard) || older || elsewhere) {
         ignoredStops.add(first);
       } else {
         stopped = { start: first.start, last, rest };
@@ -459,6 +470,7 @@ export function createLiveSpokenWords(options: { readonly stop?: LiveStopOptions
         if (!fragment) return;
         output.push(fragment);
         latest = Math.max(latest, fragment.end);
+        if (options.stop && SAYS_STOP.test(output.slice(-3).map(said => said.text).join(''))) jarvisStopAt = options.stop.clock.now();
       } else if (event.type === 'session.delegation.created') {
         const id = record(event.delegation)?.id;
         const offset = millis(event.offset_ms);
@@ -477,6 +489,11 @@ export function createLiveSpokenWords(options: { readonly stop?: LiveStopOptions
     window,
     pendingStop: () => (pending ? (async () => { while (pending) await pending.settled; })() : undefined),
     flushStop: () => { pending?.fire(); },
+    cutHeard: () => {
+      const last = byStart(input).filter(fragment => ENDS_SENTENCE.test(fragment.text)).at(-1);
+      if (last && (!stopped || last.start > stopped.start)) stopped = { start: last.start, last, rest: '' };
+    },
+    saysStop: () => !!options.stop && jarvisStopAt !== undefined && options.stop.clock.now() - jarvisStopAt < ECHO_ELSEWHERE_MS,
     end: () => {
       ended = true;
       pending?.cancel();

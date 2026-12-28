@@ -7,7 +7,7 @@ import type { FastifyBaseLogger, FastifyRequest } from 'fastify';
 import WebSocket from 'ws';
 import type { ConversationStore } from '../core/conversation-store.js';
 import { createLiveUsageRecorder, type LiveUsageSink } from '../core/live-usage.js';
-import { stopRunningSharedScroll } from '../core/scroll-stop.js';
+import { stopOtherOwnerWork, type OwnerWork, type OwnerWorkRegistry } from '../core/owner-work.js';
 import {
   markVoicePressUndispatched,
   saveTypedAnswer,
@@ -312,6 +312,10 @@ LiveTransportOptions,
   readonly typedAnswerHandedOff?: (epoch: number, eventId: string, itemizedBooking?: true) => void;
   /** Dan's Stop all, tapped or spoken: ends the join's waiting work that the broker does not hold (shared-view watches). */
   readonly stopPending?: () => void;
+  /** A Stop all that was not said in this call's words: what Dan finished saying before it asks for nothing more. */
+  readonly cutHeard?: () => void;
+  /** Whether Jarvis is saying "stop" in this call now. */
+  readonly saysStop?: () => boolean;
   /** Called before a typed message is taken, so a spoken "Stop" still being waited out ends only what came before it. */
   readonly flushSpokenStop?: () => void;
 };
@@ -348,10 +352,12 @@ export interface LiveEntryBindContext {
   /** Whether Dan is sharing this source right now (camera or screen), read from the transport's own record and never from a frame. False before the transport exists. */
   readonly sharing: (source: LiveShareSource) => boolean;
   /**
-   * Dan's standalone spoken "Stop" (#2762), read by the join from its transcript of provider session `epoch`: what Stop all ends,
-   * ends, and the scroll on his shared tab stops. A replaced session's words are ignored and the call goes on.
+   * Dan's standalone spoken "Stop" (#2762), read by the join from its transcript of provider session `epoch`: what Stop all ends
+   * here ends, and so does his other running work. A replaced session's words are ignored and the call goes on.
    */
   readonly spokenStop: (epoch: number) => void;
+  /** Whether Jarvis is saying "stop" in another of Dan's calls now, so this microphone hearing it is not Dan. */
+  readonly saidElsewhere: () => boolean;
   /**
    * The Home briefing this call's first offer named, already found current at the offer (see the header). Absent for a call that named
    * none. The join resolves it again for the ask it binds it to, and says what happened through `report`.
@@ -426,6 +432,8 @@ export interface LiveEntryHostOptions {
    * Absent: nothing is recorded.
    */
   readonly usage?: LiveUsageSink;
+  /** The app's running work for each owner (#2762), which this call joins and Dan's Stop all here also ends. */
+  readonly ownerWork?: () => OwnerWorkRegistry | undefined;
 }
 
 type LiveEntryLog = Pick<FastifyBaseLogger, 'info' | 'warn'>;
@@ -721,6 +729,14 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // The join's own waiting work, ended by every Stop all, and its waiting spoken "Stop", decided before a typed message.
     let stopPending: (() => void) | undefined;
     let flushSpokenStop: (() => void) | undefined;
+    let cutHeard: (() => void) | undefined;
+    let saysStopHere: (() => boolean) | undefined;
+    // This call's part of Dan's Stop all when he says or presses it in another place.
+    const ownWork: OwnerWork = {
+      stop: owner => (owner === ownerKey ? stopAllHere(true) : 0),
+      saysStop: owner => owner === ownerKey && saysStopHere?.() === true,
+    };
+    let leaveOwnerWork: (() => void) | undefined;
     // The Windows origin this call's first offer named and the host verified, with the offer's own words for it (`key`), so a reconnect
     // offer can only repeat them. Set once, when the grant is minted; no later offer rebinds it, and the client's words are never a stamp.
     let windowsContext: VerifiedOfferContext | undefined;
@@ -988,6 +1004,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         log.warn({ where: 'stop_link', failure: safeFailure(error) }, 'voice.live_entry.error');
       }
       cancelReoffer?.();
+      leaveOwnerWork?.();
       // Before `abort`, which would discard the frames a return to this conversation may still need.
       visuals?.close(retain || (reason === 'replaced' && handedOver));
       abort.abort();
@@ -1294,6 +1311,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           mail: mailForTurn,
           sharing: source => transport?.snapshot().sharing.includes(source) ?? false,
           spokenStop,
+          saidElsewhere: () => options.ownerWork?.()?.saysStop(ownerKey, ownWork) === true,
           ...(named ? { homeBriefing: { ref: named.briefing.ref, port: named.port, report: reportBriefing } } : {}),
         });
         if (verified) {
@@ -1341,9 +1359,11 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             cancel(identity, tool, epoch);
           };
         }
-        const { observeProvider, onLifecycle: observeLifecycle, pendingAnswers: pendingSpoken, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, typedMessageSent, typedAnswerHandedOff, stopPending: endPending, flushSpokenStop: flushStop, ...transportBindings } = bindings;
+        const { observeProvider, onLifecycle: observeLifecycle, pendingAnswers: pendingSpoken, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, typedMessageSent, typedAnswerHandedOff, stopPending: endPending, flushSpokenStop: flushStop, cutHeard: cutWords, saysStop: jarvisSaysStop, ...transportBindings } = bindings;
         stopPending = endPending;
         flushSpokenStop = flushStop;
+        cutHeard = cutWords;
+        saysStopHere = jarvisSaysStop;
         pendingAnswers = pendingSpoken;
         captureBookingAnswers = bindings.captureBookingAnswers;
         beforeTypedSave = saidFirst;
@@ -1440,6 +1460,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           onError: (error, where) => { log.warn({ where, failure: safeFailure(error) }, 'voice.live_entry.error'); },
         });
         transport = created;
+        leaveOwnerWork = options.ownerWork?.()?.add(ownWork);
         if (options.vision?.openShare && typedMode === 'answered') {
           visuals = createLiveTypedVisuals({
             captioner: options.vision,
@@ -1650,16 +1671,28 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       return stopDeviceMotion(target);
     };
 
-    // Dan's standalone spoken "Stop" is Stop all. It also stops the scroll on the shared tab, whoever started it, as it always has.
+    // Everything Stop all ends in this call, which goes on. `elsewhere` says it was not said in this call's own words.
+    const stopAllHere = (elsewhere: boolean): number => {
+      if (finished || hangingUp || !transport) return 0;
+      if (elsewhere) cutHeard?.();
+      const outcome = transport.stopAllWork();
+      if (outcome.status === 'rejected') return 0;
+      void stopBeyondBroker({ kind: 'all_work' });
+      return outcome.status === 'applied' ? outcome.stoppedCallIds.length : 0;
+    };
+
+    // Dan's Stop all here ends his other running work too (#2762); this call's own is already ended.
+    const stopOwnerElsewhere = () => {
+      const registry = options.ownerWork?.();
+      if (registry) void stopOtherOwnerWork(registry, ownerKey, ownWork, log, 'en');
+    };
+
+    // Dan's standalone spoken "Stop" is Stop all.
     const spokenStop = (epoch: number) => {
       if (finished || hangingUp || !transport || transport.snapshot().epoch !== epoch) return;
       try {
-        const outcome = transport.stopAllWork();
-        if (outcome.status === 'rejected') return;
-        log.info({ stopped: outcome.status === 'applied' ? outcome.stoppedCallIds.length : 0, channel: 'voice', language: 'en' }, 'voice.work_stopped');
-        void stopBeyondBroker({ kind: 'all_work' }).then(async () => {
-          if (connection.request) await stopRunningSharedScroll(connection.request, windowsOriginNow(), abort.signal);
-        }).catch((error: unknown) => { log.info({ failure: safeFailure(error) }, 'voice.live_entry.device_stop_not_sent'); });
+        log.info({ stopped: stopAllHere(false), language: 'en' }, 'voice.work_stopped');
+        stopOwnerElsewhere();
       } catch (error) {
         fail(error);
       }
@@ -1691,6 +1724,11 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       if (frame.type === 'jarvis.live.stop' && outcome && outcome.status !== 'rejected' && !outcome.duplicate) {
         const target = frame.target !== null && typeof frame.target === 'object' ? frame.target as Readonly<Record<string, unknown>> : undefined;
         if (target) void stopBeyondBroker(target);
+        // The pressed Stop all is the same command as the spoken one; a targeted stop stays in this call.
+        if (target?.kind === 'all_work') {
+          cutHeard?.();
+          stopOwnerElsewhere();
+        }
       }
       // A hangup or content close ends the call after its control result went out, not before.
       const reason = pendingFinish;
@@ -1989,7 +2027,7 @@ export function createLiveEntryModule(options: LiveEntryModuleOptions): BackendM
         isRevoked: grant => app.workspaceCommands.windowsBrowser.isRevoked(grant),
         revoke: grant => { app.workspaceCommands.windowsBrowser.revokeGrant(grant); },
       };
-      const host = createLiveEntryHost({ ...options, stopLink, windowsOrigin, homeBriefing: options.homeBriefing ?? (() => app.homeBriefing) });
+      const host = createLiveEntryHost({ ...options, stopLink, windowsOrigin, homeBriefing: options.homeBriefing ?? (() => app.homeBriefing), ownerWork: options.ownerWork ?? (() => app.ownerWork) });
       registerLiveEntryRoute(app, host);
       // A conversation a lost socket left open for its owner is not any connection's to end, so the app's own shutdown ends it.
       app.shutdownConnections.add(() => host.endRetained());

@@ -3793,7 +3793,7 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
   it.each([
     ['stop all work', { kind: 'all_work' }],
     ['that delegation\'s Stop', { kind: 'work', delegationId: 'delegation-1' }],
-  ])('%s ends the scroll a finished Live call left running, and leaves Dan\'s other scroll alone', async (_name, target) => {
+  ])('%s ends the scroll a finished Live call left running; only Stop all also ends one started elsewhere', async (_name, target) => {
     const w = await world();
     const device = windowsDevice(w.harness);
     const live = await enter(w.harness, device);
@@ -3817,17 +3817,21 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
     expect(w.app.frames).toHaveLength(2);
 
     const stop = device.control('jarvis.live.stop', { target });
-    await until(() => w.app.frames.length === 3, 'the stop command to reach the app');
+    // Stop all is owner-wide (#2762): the unrelated scroll gets its own single stop, and a targeted stop leaves it moving.
+    const all = target.kind === 'all_work';
+    await until(() => w.app.frames.length === (all ? 4 : 3), 'the stop command to reach the app');
     expect(w.app.frames[2]).toMatchObject({ kind: 'act', tabId: m1.tabId, input: { action: 'scroll', mode: 'stop' } });
+    if (all) expect(w.app.frames[3]).toMatchObject({ kind: 'act', tabId: loose, input: { action: 'scroll', mode: 'stop' } });
     await device.waitFor(() => device.results.has(stop), 'the stop result');
     // Nothing of the call was still running; only the app's receipt says the page stopped.
     expect(effects(device)).toEqual([]);
     expect(await post(w.harness, w.app, String(w.app.frames[2]!.id), m1.tabId, true, stoppedReceipt)).toBe(204);
+    if (all) expect(await post(w.harness, w.app, String(w.app.frames[3]!.id), loose, true, stoppedReceipt)).toBe(204);
     await device.waitFor(() => effects(device).length === 1, 'the effect frame');
     expect(effects(device)[0]).toMatchObject({ callId: 'call-1', effect: 'device_stopped', receiptId: String(w.app.frames[2]!.id) });
     await quiet();
-    expect(w.app.frames).toHaveLength(3);
-    expect(w.channel.scrollState(ownerId, w.app.sessionId, loose, SHARE)?.continuousScrollActive).toBe(true);
+    expect(w.app.frames).toHaveLength(all ? 4 : 3);
+    expect(w.channel.scrollState(ownerId, w.app.sessionId, loose, SHARE)?.continuousScrollActive).toBe(!all);
     expect(device.closedWith()).toBeUndefined();
   });
 
@@ -9598,7 +9602,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       await held.device.waitFor(() => held.device.results.has(id), 'the stop result');
       held.decide();
       await quiet();
-      expect(held.modes()).toEqual(['continuous']);
+      // Stop all itself stops the running scroll (#2762); the typed stop sends none of its own.
+      expect(held.modes()).toEqual(['continuous', 'stop']);
       expect(held.provider.runs).toEqual([]);
       expect(messages(held)).toEqual([['dan', 'Stop scrolling.']]);
     });
@@ -9624,7 +9629,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       await until(() => held.provider.runs.length === 2, 'the next Jarvis turn');
       held.device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
       await until(() => held.provider.runs[1]!.aborted, 'the stopped turn');
-      expect(held.modes()).toEqual(['continuous']);
+      await until(() => held.modes().length === 2, 'the running scroll to be stopped');
+      expect(held.modes()).toEqual(['continuous', 'stop']);
     });
 
     it('never dispatches a typed message Dan stopped after the call reconnected under it', async () => {
@@ -9931,7 +9937,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       held.decide();
       await quiet();
       expect(held.provider.runs).toEqual([]);
-      expect(held.modes()).toEqual(['continuous']);
+      expect(held.modes()).toEqual(['continuous', 'stop']);
       expect(held.store.messages.map(message => [message.role, message.text])).toEqual([['dan', 'Open the first result.'], ['dan', 'Then open Notes.']]);
     });
 
