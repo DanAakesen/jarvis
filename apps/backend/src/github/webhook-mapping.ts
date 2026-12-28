@@ -357,9 +357,11 @@ export function mapGithubWebhook(event: string, value: unknown): GithubWebhookMa
     const runNumber = number(workflowRun?.run_number);
     const status = runStatus(workflowRun?.status);
     const path = text(workflowRun?.path, 512) ?? '';
-    // A skipped deployment workflow deployed nothing, so it must not count as a successful one.
-    const result = workflowRun?.conclusion === 'skipped' && /deploy/iu.test(path)
-      ? 'cancelled' : conclusion(workflowRun?.conclusion);
+    // GitHub calls these successful, but none of them shows that anything was deployed, uploaded or released.
+    const delivery = /deploy|\/ios-testflight\.ya?ml/iu.test(path) || name === 'Release';
+    const raw = workflowRun?.conclusion;
+    const result = delivery && (raw === 'skipped' || raw === 'neutral' || raw === 'stale') ? null
+      : delivery && raw === 'startup_failure' ? 'failure' : conclusion(raw);
     const startedAt = workflowRun?.run_started_at == null ? null : timestamp(workflowRun.run_started_at);
     const completionTime = workflowRun?.completed_at ?? (status === 'completed' ? workflowRun?.updated_at : null);
     const completedAt = completionTime == null ? null : timestamp(completionTime);

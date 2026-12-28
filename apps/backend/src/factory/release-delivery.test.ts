@@ -90,9 +90,72 @@ describe('describeReleases', () => {
     expect(states(mixed)).toEqual(['1:current', '2:failed']);
   });
 
-  it('accepts a TestFlight upload of the exact commit as delivery', () => {
-    const [uploaded] = describeReleases(records([release(1, 2)], [run(1, 2, 'success', 'Upload TestFlight build 376')]), null, now);
+  it.each(['cancelled', null] as const)('never calls a partly deployed commit current or released (%s)', (other) => {
+    const [partial, older] = describeReleases(records(
+      [release(1, 6, { status: 'released', releasedAt: hoursAgo(5) }), release(2, 9)],
+      [run(1, 6, 'success'), run(1, 5, other, 'Runner deploy'), run(2, 9, 'success')],
+    ), null, now);
 
-    expect(uploaded).toMatchObject({ state: 'released', title: 'TestFlight build 376', detail: 'Uploaded to TestFlight as build 376' });
+    expect(partial).toMatchObject({
+      state: 'unconfirmed', deliveredAt: null, status: 'building', releasedAt: null,
+      detail: `Deploy succeeded; Runner deploy ${other ? 'was cancelled' : 'never reported a result'}`,
+    });
+    // The newer backend is deployed, so the older one is not current either.
+    expect(older!.state).toBe('released');
+  });
+
+  it('completes a partial release through a later success and keeps the backend current over a newer runner', () => {
+    expect(states(records(
+      [release(1, 1), release(2, 6)],
+      [run(1, 1, 'success', 'Runner deploy'), run(2, 6, 'success'), run(2, 6, 'cancelled', 'Runner deploy')],
+    ))).toEqual(['1:released', '2:current']);
+  });
+
+  it('reads a TestFlight upload as uploaded only, never as available or released', () => {
+    const upload = 'Upload TestFlight build 376';
+    // The successful upload is the oldest, so it covers none of the later attempts.
+    const [uploaded, failed, cancelled, silent] = describeReleases(records(
+      [release(1, 40, { status: 'released', releasedAt: hoursAgo(39) }), release(2, 2), release(3, 3), release(4, 30)],
+      [run(1, 40, 'success', upload), run(2, 2, 'failure', upload), run(3, 3, 'cancelled', upload), run(4, 30, null, upload)],
+    ), null, now);
+
+    expect(uploaded).toMatchObject({
+      state: 'unconfirmed', title: 'TestFlight build 376', deliveredAt: null, status: 'building', releasedAt: null,
+      detail: 'Uploaded to TestFlight as build 376; Apple availability is not confirmed',
+    });
+    expect([failed, cancelled, silent].map((item) => [item!.state, item!.detail])).toEqual([
+      ['failed', 'TestFlight upload run for build 376 failed'],
+      ['cancelled', 'TestFlight upload run for build 376 was cancelled'],
+      ['unconfirmed', 'TestFlight upload run for build 376 never reported a result'],
+    ]);
+    expect(states(records(
+      [release(1, 1), release(2, 2)], [run(1, 1, 'success', upload), run(2, 2, 'failure', upload)],
+    ))).toEqual(['1:unconfirmed', '2:superseded']);
+  });
+
+  it('never leaves a Release workflow failure as merely merged, or its success as deployed', () => {
+    const [failed, built, other] = describeReleases(records(
+      [release(1, 1), release(2, 2), release(3, 3)],
+      [run(1, 1, 'failure', 'Release'), run(2, 2, 'success', 'Release'), run(3, 3, 'success', 'Post-deploy smoke')],
+    ), null, now);
+
+    expect([failed, built, other].map((item) => [item!.state, item!.detail])).toEqual([
+      ['failed', 'Release workflow failed'],
+      ['merged', 'Release workflow succeeded; no deployment is recorded'],
+      ['merged', 'No deployment is recorded for this change'],
+    ]);
+  });
+
+  it('counts a deploy run without a result, and a non-production deployment, as unconfirmed', () => {
+    const data = records(
+      [release(1, 1), release(2, 2)],
+      [{ ...run(1, 1, 'success'), conclusion: null }],
+      [{ id: 'd', releaseId: '2', environment: 'staging', status: 'success', at: hoursAgo(2) }],
+    );
+
+    expect(describeReleases(data, null, now).map(({ state, detail }) => [state, detail])).toEqual([
+      ['unconfirmed', 'Deploy finished without a result'],
+      ['unconfirmed', 'Deployment to staging succeeded; no production deployment is recorded'],
+    ]);
   });
 });

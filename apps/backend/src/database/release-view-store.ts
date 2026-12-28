@@ -64,7 +64,7 @@ export function createReleaseViewStore(pool: sql.ConnectionPool): ReleaseViewSto
               ORDER BY COALESCE(started_at, completed_at) DESC, github_run_id DESC) AS recent
             UNION
             SELECT id FROM dbo.workflow_runs WHERE project_id = @projectId AND release_id IN (${listed})
-              AND (workflow LIKE N'%deploy%' OR workflow LIKE N'Upload TestFlight build %'))
+              AND (workflow LIKE N'%deploy%' OR workflow LIKE N'Upload TestFlight build %' OR workflow = N'Release'))
           ORDER BY COALESCE(wr.started_at, wr.completed_at) DESC, wr.github_run_id DESC;`),
         requests().query<DeploymentRow>(`SELECT TOP (200) CONVERT(varchar(19), d.github_deployment_id) AS id,
           CONVERT(varchar(19), d.release_id) AS releaseId, d.environment, d.status, d.at

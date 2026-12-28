@@ -61,16 +61,23 @@ async function build() {
 }
 
 describe('GitHub webhook signals for the proactive queue', () => {
-  it('records a skipped deployment run as not deployed, unlike other skipped checks', () => {
-    const conclusionOf = (path: string) => mapGithubWebhook('workflow_run', {
+  it('records a deploy, release or TestFlight run that did nothing as having no result, unlike other checks', () => {
+    const conclusionOf = (path: string, result: string, name = 'Runner deploy') => mapGithubWebhook('workflow_run', {
       action: 'completed', repository,
       workflow_run: {
-        id: 9, name: 'Runner deploy', path, event: 'push', head_branch: 'main', head_sha: 'b'.repeat(40),
-        run_number: 1, status: 'completed', conclusion: 'skipped', pull_requests: [],
+        id: 9, name, path, event: 'push', head_branch: 'main', head_sha: 'b'.repeat(40),
+        run_number: 1, status: 'completed', conclusion: result, pull_requests: [],
       },
     });
-    expect(conclusionOf('.github/workflows/runner-deploy.yml')).toMatchObject({ conclusion: 'cancelled' });
-    expect(conclusionOf('.github/workflows/ci.yml')).toMatchObject({ conclusion: 'success' });
+    for (const result of ['skipped', 'neutral', 'stale']) {
+      expect(conclusionOf('.github/workflows/runner-deploy.yml', result)).toMatchObject({ conclusion: null });
+      expect(conclusionOf('.github/workflows/ios-testflight.yml', result, 'Upload TestFlight build 1'))
+        .toMatchObject({ conclusion: null });
+      expect(conclusionOf('.github/workflows/publish.yml', result, 'Release')).toMatchObject({ conclusion: null });
+      expect(conclusionOf('.github/workflows/ci.yml', result, 'CI')).toMatchObject({ conclusion: 'success' });
+    }
+    expect(conclusionOf('.github/workflows/deploy.yml', 'startup_failure', 'Deploy'))
+      .toMatchObject({ conclusion: 'failure' });
   });
 
   it('carries only a same-repository GitHub URL as a direct event reference', () => {
