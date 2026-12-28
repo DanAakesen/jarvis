@@ -158,7 +158,6 @@ export function useVisionWatch(
             stoppedRef.current?.(failure.message);
             setRequested(false);
             setEnded(true);
-            setDelivered(false);
             return;
           }
           if (!(failure?.status === 429)) failures += 1;
@@ -166,7 +165,6 @@ export function useVisionWatch(
             stoppedRef.current?.(`Watching stopped: ${failure?.message ?? 'Jarvis could not capture the shared image.'}`);
             setRequested(false);
             setEnded(true);
-            setDelivered(false);
             return;
           }
         }

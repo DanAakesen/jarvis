@@ -362,7 +362,6 @@ export function createKnowledgeScene(host: HTMLElement, graph: KnowledgeGraph, c
       settling = layout.step();
       syncLines();
       if (following) aimAtCloud(false);
-      moving = true;
     }
     if (following) followCloud();
     if (flight) {
@@ -371,7 +370,6 @@ export function createKnowledgeScene(host: HTMLElement, graph: KnowledgeGraph, c
       camera.position.lerpVectors(flight.from, flight.to, eased);
       controls.target.lerpVectors(flight.fromTarget, flight.toTarget, eased);
       if (t >= 1) flight = null;
-      moving = true;
     }
     if (!reducedMotion) {
       pointMaterial.uniforms.time!.value = now / 1000;

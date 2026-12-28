@@ -32,7 +32,6 @@ function NumberField({ id, label, value, unit, min, max, step = 1, problem, disa
   );
 }
 
-/** A 0–1 value as a slider with its number beside it. */
 function RangeField({ id, label, value, min, max, step, disabled, onChange, low, high, format }: {
   id: string; label: string; value: number; min: number; max: number; step: number; disabled: boolean;
   onChange: (value: number) => void; low: string; high: string; format?: (value: number) => string;

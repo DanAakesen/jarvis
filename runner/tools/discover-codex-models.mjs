@@ -57,7 +57,6 @@ export function buildCodexCatalogue({
   assert.ok(Array.isArray(acpModels) && acpModels.length > 0,
     'ACP session/new must advertise at least one selectable Codex model');
 
-  const acpModelSet = new Set(acpModels.filter(isCodexModelId));
   const bundledById = new Map();
   for (const entry of bundled.models) {
     if (!entry || typeof entry !== 'object') continue;
@@ -71,12 +70,6 @@ export function buildCodexCatalogue({
   const seenIds = new Set();
   for (const id of acpModels) {
     if (bundledById.has(id) && !seenIds.has(id)) {
-      seenIds.add(id);
-      orderedIds.push(id);
-    }
-  }
-  for (const id of bundledById.keys()) {
-    if (acpModelSet.has(id) && !seenIds.has(id)) {
       seenIds.add(id);
       orderedIds.push(id);
     }

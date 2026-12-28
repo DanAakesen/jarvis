@@ -29,7 +29,6 @@ type ThemePalette = {
   inset: string;
   metal: string;
   seam: string;
-  amber: string;
   /** The bright amber glow shared with the chat orb's brain (--glass-glow-warm). */
   warm: string;
   hemisphere: string;
@@ -69,7 +68,6 @@ function readStagePalette(): ThemePalette {
     inset: color('inset'),
     metal: color('metal'),
     seam: color('seam'),
-    amber: color('amber'),
     warm: style.getPropertyValue('--glass-glow-warm').trim() || '#ffb45c',
     hemisphere: color('hemisphere'),
     ground: color('ground'),
@@ -229,7 +227,6 @@ function createJarvisStageSceneWithRenderer(
     mesh.rotation.x = -Math.PI / 2;
     mesh.position.y = y;
     parent.add(mesh);
-    return mesh;
   }
   horizontalRing(platform, 2.95, 0.042, metal, -0.03);
   horizontalRing(platform, 2.72, 0.014, glow, 0.01);
@@ -722,7 +719,6 @@ function createJarvisStageSceneWithRenderer(
     contextLost = false;
     setTheme();
     resizePending = true;
-    reflectionDirty = true;
     if (document.hidden) {
       onContextRestored();
       return;

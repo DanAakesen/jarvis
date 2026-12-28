@@ -154,7 +154,6 @@ export function NutritionTargetsSettings({ backendUrl, getAccessToken }: {
         </>
       )}
       {ready && parsed && (
-        <>
           <form aria-labelledby="nutrition-targets-heading" aria-busy={saving} noValidate onSubmit={(event) => { void save(event); }}>
             <div className="nutrition-targets-grid">
               {nutritionTargetKeys.map((key) => {
@@ -185,7 +184,6 @@ export function NutritionTargetsSettings({ backendUrl, getAccessToken }: {
               </p>
             </div>
           </form>
-        </>
       )}
     </CollapsibleSection>
   );

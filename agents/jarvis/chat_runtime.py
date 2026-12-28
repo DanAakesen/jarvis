@@ -267,8 +267,6 @@ async def _configured_backend_http_timeout(
         if response.status_code != 200 or len(response.content) > 65_536:
             raise RuntimeError("Agent settings are unavailable")
         return _backend_http_timeout(response.json())
-    except asyncio.CancelledError:
-        raise
     except Exception as exc:
         log_latency("chat_backend_timeout_fallback", time.monotonic(), outcome=type(exc).__name__)
         return int(BACKEND_HTTP_TIMEOUT_SECONDS)
@@ -632,8 +630,6 @@ def register_chat_invocation(
                 if len(encoded) > 2 * MAX_OUTPUT_BYTES:
                     raise RuntimeError("Managed metadata exceeds the existing response bound")
                 return JSONResponse(result, headers={"Cache-Control": "no-store"})
-            except asyncio.CancelledError:
-                raise
             except Exception as exc:
                 return JSONResponse(
                     {"status": "down", "reason": chat_failure_code(exc)}, status_code=503,
@@ -818,8 +814,6 @@ def register_chat_invocation(
             current_chat_runtime_test.set(None)
             memory_plan = current_memory_plan.get()
             current_memory_plan.set(None)
-        except asyncio.CancelledError:
-            raise
         except Exception:
             return JSONResponse({"error": "Chat authorization is unavailable"}, status_code=503)
         finally:
@@ -889,8 +883,6 @@ def register_chat_invocation(
                                     match.group(1), visual, chat_session_id,
                                     message_id, backend_http_timeout,
                                 )
-                            except asyncio.CancelledError:
-                                raise
                             except Exception:
                                 caption = None
                             visual_result["captionMs"] = round(
@@ -921,8 +913,6 @@ def register_chat_invocation(
                                 match.group(1), visual, chat_session_id,
                                 message_id, backend_http_timeout,
                             )
-                        except asyncio.CancelledError:
-                            raise
                         except Exception:
                             current_image = None
                     if current_image is not None:
@@ -1122,8 +1112,6 @@ def register_chat_invocation(
                     done["smokeToolCalls"] = smoke_calls
                 completed = True
                 yield f"event: done\ndata: {json.dumps(done)}\n\n"
-            except asyncio.CancelledError:
-                raise
             except Exception as exc:
                 code = chat_failure_code(exc)
                 from managed_copilot import ManagedChatError
