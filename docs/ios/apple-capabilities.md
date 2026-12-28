@@ -12,3 +12,30 @@ Portal capability, checked-in entitlement, successful signing and device accepta
 | Associated Domains, Push to Talk, WeatherKit | Owner-reported portal enablement. Target coverage and service integration need verification before implementation. |
 
 See the [checked-in target definitions](../../apps/ios/project.yml), [integration contract](integration-contract.md), and [current TestFlight checks](../../PLAN.md#next-steps-and-blockers). Never put team, signing-key or real device identifiers here.
+
+## Shortcuts and Messages handoff
+
+What Apple publicly supports:
+
+- [x-callback-url](https://support.apple.com/guide/shortcuts/use-x-callback-url-apdcd7f20a6f/ios): an app runs a named shortcut and gets `x-success` (with `result`), `x-cancel` or `x-error` (with `errorMessage`). No callback is documented for a missing shortcut.
+- [`sms:` links](https://developer.apple.com/library/archive/featuredarticles/iPhoneURLScheme_Reference/SMSLinks/SMSLinks.html) open Messages. They carry no message text and Messages reports nothing back.
+- Shortcuts 26 added Messages [Find Conversation and Find Message](https://support.apple.com/en-gu/125148). The proof does not use them, because they read real messages.
+
+The no-send proof ([design](../architecture.md#iphone-messages-handoff-proof)) is **not accepted on device**. Setup, once, in Shortcuts on the iPhone:
+
+1. Create a shortcut named exactly `Jarvis Messages Proof`.
+2. Add **Split Text**: split **Shortcut Input** by **New Lines**.
+3. Add **Choose from List** on the split text, with Select Multiple off.
+4. Add **Stop and Output** with **Chosen Item**.
+
+Test, then return to Jarvis after each step:
+
+| Do | Expect |
+| --- | --- |
+| Open `jarvis-widget://messages-proof` (in Safari, or with a one-action **Open URLs** shortcut), tap **Choose in Shortcuts**, pick a name | "Chosen: …" over the page you left |
+| Tap **Open Messages** | Messages opens with nothing filled in; Jarvis says it cannot see what happens there |
+| **Run again**, then cancel the list | "Cancelled in Shortcuts" |
+| Turn Select Multiple on, run again, pick both | "Uncertain: more than one chosen" |
+| Rename the shortcut, run again | Nothing is confirmed (still "Handed to Shortcuts", or the error Shortcuts reports) |
+
+With a Live call running, the sheet also says whether you are still in the same call conversation.
