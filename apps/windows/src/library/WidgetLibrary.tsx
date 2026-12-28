@@ -3,7 +3,7 @@ import { Loading } from "../design/Loading";
 import { tick } from "../design/motion";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { DateInput, DateTimeInput, TimeInput } from "../design/DateInput";
-import { ArrowUpRight, Bell, CaretLeft, Check, CheckCircle, FileText, FolderSimple, MagnifyingGlass, NoteBlank, PencilSimple, Plus, PushPin, WarningCircle, X } from "@phosphor-icons/react";
+import { ArrowUpRight, Bell, Book, CaretLeft, Check, CheckCircle, FileText, FolderSimple, MagnifyingGlass, PencilSimple, Plus, PushPin, WarningCircle, X } from "@phosphor-icons/react";
 import { resolveNoteLink } from "../../shared/markdown-links.mjs";
 import { DeleteRecord } from "./DesktopParts";
 import { gymSession, liftError, readLifts, sessions, sessionTitle } from "./gym-note";
@@ -202,7 +202,7 @@ export function WidgetNotes({ library }: { library: Library }) {
       </div>}
       {!!search && indexed.error && <div className="jv-wg__grp is-late" role="alert">{indexed.error}<button type="button" onClick={indexed.retry}>Retry search</button></div>}
       {!!search && indexed.pending && <Loading rows={4} />}
-      {!listed.length && !indexed.pending && !(search && indexed.error) && <Empty library={library} icon={<NoteBlank aria-hidden="true" />}>
+      {!listed.length && !indexed.pending && !(search && indexed.error) && <Empty library={library} icon={<Book aria-hidden="true" />}>
         <strong>{search ? "No matching notes" : folder ? "No notes in this folder" : "No notes yet"}</strong></Empty>}
     </div>
     <button type="button" className="jv-wg__quick" onClick={library.newNote}><Plus size={16} aria-hidden="true" /><span>New note</span></button>

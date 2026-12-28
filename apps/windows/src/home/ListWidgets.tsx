@@ -1,7 +1,7 @@
 import { useReflow } from "../design/useReflow";
 import { tick } from "../design/motion";
 import { useCallback, useContext, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
-import { Check, CheckCircle, NotePencil, Plus, PushPin, SlidersHorizontal, X } from "@phosphor-icons/react";
+import { Book, Check, CheckCircle, Plus, PushPin, SlidersHorizontal, X } from "@phosphor-icons/react";
 import { clock, Empty, Failed, Fresh, Loading, Widget, WidgetContext } from "../design/Widget";
 import type { Library, Scope, Task } from "../library/useLibrary";
 import { addDays, dayKey, weekStart } from "./home-data.mjs";
@@ -248,6 +248,6 @@ export function NotesWidget({ account, library, today, inspect, create, openNote
           {show("text") && body && <span className="jv-note__text jv-trunc">{body.slice(0, 120)}</span>}
           {show("folder") && <span className="jv-note__meta">{(pinned.has(note.path) || local.find(item => item.id === note.path)?.pinned) && <PushPin size={11} weight="fill" aria-label="Pinned" />}<span className="jv-trunc">{note.folder.replaceAll("/", " / ") || "Vault"}</span></span>}
         </button>; })}</div>
-      : <Empty icon={<NotePencil size={24} aria-hidden="true" />} title="No notes yet" action={<button type="button" className="jv-btn jv-btn--sm" onClick={create}><Plus size={14} aria-hidden="true" />New note</button>}>Notes you write or change appear here.</Empty>}
+      : <Empty icon={<Book size={24} aria-hidden="true" />} title="No notes yet" action={<button type="button" className="jv-btn jv-btn--sm" onClick={create}><Plus size={14} aria-hidden="true" />New note</button>}>Notes you write or change appear here.</Empty>}
   </Widget>;
 }
