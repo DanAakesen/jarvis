@@ -65,7 +65,7 @@ describe('the PC tools fail cleanly when Dan’s PC is not there', () => {
   it.each(pcTools)('%s fails with a plain message when the PC answers its generic error', async (name) => {
     const done = await failing(name, 'pc-failing');
     expect(done.outcome).toBe('error');
-    expect(done.message).toMatch(/could not complete/iu);
+    expect(done.message).toMatch(name === 'pc_open' ? /may have opened the page/iu : /could not complete/iu);
   });
 
   it.each(pcTools)('%s fails with a plain message when the PC answers something unreadable', async (name) => {

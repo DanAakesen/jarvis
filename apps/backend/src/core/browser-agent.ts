@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { assertImplicitWindowsTargetAllowed, assertScrollStopStillMeant, scrollStopCue, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { pcActionScope, pcNotOpen } from './desktop-pc.js';
-import { pcTurn, startPcUse } from '../pc/pc-tools.js';
+import { ChromeOpenUnconfirmed, pcTurn, startPcUse } from '../pc/pc-tools.js';
 import { refuseGmailComputerAccess } from './gmail-access-policy.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
@@ -1832,6 +1832,81 @@ function authorizedDan(request: FastifyRequest): boolean {
     request.principal?.objectId === request.server.ownerObjectId;
 }
 
+/** The one look at Chrome's tabs after an open the PC could not confirm. It is a single scan, but may take several list pages. */
+const unconfirmedOpenReadMs = 4_000;
+/** The extension cuts a tab address at this length, so an address that long cannot be proven to be exactly the one asked for. */
+const maxTabUrlLength = 2_048;
+
+/**
+ * After an external open the PC could not confirm, scans Chrome's tab list once (several pages at most, all inside one time
+ * limit) and, only when Chrome's single focused tab shows exactly the requested address, says that it was visible when
+ * checked. That is no proof this request made the tab, of what the page holds or that it still shows now, so the outcome stays
+ * unknown and nothing is opened, clicked, typed or snapshotted. Any other result, refusal, stop or read failure returns the
+ * unknown outcome as it was. No address or title is reported. The scan is made once per uncertain open and is shared while it
+ * runs and afterwards, so overlapping or repeated calls of the request get the same answer; a scan cut short by a stop or a
+ * newer request is not kept.
+ */
+async function focusedTabShowsOpen(
+  executor: BrowserExecutor,
+  url: string,
+  signal: AbortSignal,
+  unknown: ChromeOpenUnconfirmed,
+): Promise<ToolFailure> {
+  // Taken before any await, so a caller arriving while the scan is in flight joins it instead of making its own.
+  if (unknown.look) return unknown.look;
+  const requested = safeUrl(url);
+  if (!requested || signal.aborted || tabsOvertaken()) return unknown;
+  const look: Promise<ToolFailure> = scanFocusedTab(executor, requested, signal, unknown).then(({ outcome, finished }) => {
+    if (!finished) {
+      if (unknown.look === look) unknown.look = undefined;
+    } else if (outcome !== unknown) {
+      unknown.seen = outcome;
+    }
+    return outcome;
+  });
+  unknown.look = look;
+  return look;
+}
+
+const tabsOvertaken = () => (pcTurn.getStore() as { overtaken?: () => boolean } | undefined)?.overtaken?.() === true;
+
+/** One scan of the tab list. `finished` is false when a stop or a newer request cut it short, so it must not be kept. */
+async function scanFocusedTab(
+  executor: BrowserExecutor,
+  requested: string,
+  signal: AbortSignal,
+  unknown: ChromeOpenUnconfirmed,
+): Promise<{ outcome: ToolFailure; finished: boolean }> {
+  const reading = AbortSignal.any([signal, AbortSignal.timeout(unconfirmedOpenReadMs)]);
+  let tabs: readonly BrowserTab[] | undefined;
+  try {
+    tabs = await executor.listTabs(reading);
+  } catch {
+    tabs = undefined;
+  }
+  // A newer request can take the PC while the list is read, and the list can come back after the stop or the time limit.
+  const finished = !signal.aborted && !tabsOvertaken();
+  const focused = tabs && !reading.aborted && finished ? tabs.filter((tab) => tab.focused) : [];
+  const shown = focused.length === 1 && requested.length < maxTabUrlLength && focused[0]!.url.length < maxTabUrlLength &&
+    sameAddress(focused[0]!.url, requested);
+  if (!shown) return { outcome: unknown, finished };
+  return {
+    outcome: new ToolFailure(
+      'When I checked, Chrome\'s focused tab showed the requested address, but the open was not confirmed, so I do not know whether this request made that tab or what the page holds, and it may have changed since. Nothing was clicked, typed or read there and I did not open it again; say only that the address was visible.',
+      { outcomeUnknown: true },
+    ),
+    finished,
+  };
+}
+
+function sameAddress(tabUrl: string, requested: string): boolean {
+  try {
+    return new URL(tabUrl).href === requested;
+  } catch {
+    return false;
+  }
+}
+
 async function chooseTab(
   executor: BrowserExecutor,
   input: BrowserClauseInput,
@@ -1844,7 +1919,12 @@ async function chooseTab(
       progress.phase = 'opening';
       if (!signal.aborted) progress.inFlight = 'open';
     }
-    await executor.openUrl(input.url, signal);
+    try {
+      await executor.openUrl(input.url, signal);
+    } catch (error) {
+      if (error instanceof ChromeOpenUnconfirmed) throw await focusedTabShowsOpen(executor, input.url, signal, error);
+      throw error;
+    }
     if (progress) {
       progress.inFlight = undefined;
       progress.navigatedUrl = safeUrl(input.url) ?? input.url;
