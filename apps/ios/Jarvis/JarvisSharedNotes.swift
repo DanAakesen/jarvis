@@ -13,7 +13,7 @@ import Observation
     }
     private var journal = Journal()
     private(set) var current = JarvisNotesPreferences()
-    @ObservationIgnored private(set) var taskPinArrivals = JarvisTaskPinArrivals()
+    @ObservationIgnored private(set) var taskPinChanges = JarvisTaskPinChanges()
     private var validator: String?
     private var loaded = false
     private var epoch = UUID()
@@ -78,11 +78,11 @@ import Observation
         try? location.setResourceValues(attributes)
     }
 
-    private func project() {
+    private func project(fromServer: Bool = false) {
         var next = journal.server
         for change in journal.pending { next.apply(change) }
         next.appliedSequence = nil
-        taskPinArrivals.pinsChanged(to: next.pinnedTaskIds, at: Date())
+        taskPinChanges.pinsChanged(to: next.pinnedTaskIds, at: Date(), fromServer: fromServer)
         if next != current {
             current = next
             NotificationCenter.default.post(name: .jarvisNotePinsChanged, object: nil)
@@ -107,11 +107,11 @@ import Observation
         return current.pinnedTaskIds.contains(key) == pinned
     }
 
-    /// The open tasks must have been asked for after this: a moment the caller names, or the arrival of a pin they do
-    /// not hold.
+    /// The open tasks must have been asked for after this: a moment the caller names, or a pin change they disagree
+    /// with.
     func taskRequirement(since: Date? = nil) -> @Sendable (VaultTaskList) -> Date? {
-        let arrivals = taskPinArrivals
-        return { list in [since, arrivals.readNeeded(for: list.items)].compactMap { $0 }.max() }
+        let changes = taskPinChanges
+        return { list in [since, changes.readNeeded(for: list.items)].compactMap { $0 }.max() }
     }
 
     func refresh(_ client: JarvisNotesClient) async {
@@ -131,7 +131,7 @@ import Observation
                         try persist(next)
                         journal = next
                         validator = tag
-                        project()
+                        project(fromServer: true)
                     }
                 }
                 while session == epoch, let change = journal.pending.first {
@@ -144,8 +144,10 @@ import Observation
                     try persist(next)
                     journal = next
                     validator = nil
-                    project()
+                    project(fromServer: true)
                 }
+                // Also after an unchanged answer, so a page whose required read failed asks again.
+                if session == epoch { NotificationCenter.default.post(name: .jarvisNotePreferencesSynced, object: nil) }
             } catch {
                 // A failed or interrupted write keeps the same device, sequence and operation for the next refresh.
             }
@@ -176,7 +178,7 @@ import Observation
         validator = nil
         journal = Journal()
         current = JarvisNotesPreferences()
-        taskPinArrivals = JarvisTaskPinArrivals()
+        taskPinChanges = JarvisTaskPinChanges()
         try? FileManager.default.removeItem(at: file)
     }
 }

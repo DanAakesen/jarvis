@@ -349,16 +349,16 @@ final class JarvisNotesRedesignTests: XCTestCase {
 
         // Another device renames the task and gives it today's date: the pin gets a key this list does not hold.
         let edited = openTask("call", line: 2, due: "2026-12-28", version: "v2")
-        var arrivals = JarvisTaskPinArrivals()
-        arrivals.pinsChanged(to: preferences.pinnedTaskIds, at: Date(timeIntervalSince1970: 0))
+        var changes = JarvisTaskPinChanges()
+        changes.pinsChanged(to: preferences.pinnedTaskIds, at: Date(timeIntervalSince1970: 0))
         preferences.apply(.init(.replaceTask, from: undated.pinKey, to: edited.pinKey))
-        arrivals.pinsChanged(to: preferences.pinnedTaskIds, at: Date(timeIntervalSince1970: 60))
-        XCTAssertEqual(arrivals.readNeeded(for: [other, undated]), Date(timeIntervalSince1970: 60))
+        changes.pinsChanged(to: preferences.pinnedTaskIds, at: Date(timeIntervalSince1970: 60), fromServer: true)
+        XCTAssertEqual(changes.readNeeded(for: [other, undated]), Date(timeIntervalSince1970: 60))
         XCTAssertEqual(homeIDs([other, edited], pinned: preferences.pinnedTaskIds), ["call", "soon"])
 
         preferences.apply(.init(.unpinTask, id: edited.pinKey))
-        arrivals.pinsChanged(to: preferences.pinnedTaskIds, at: Date(timeIntervalSince1970: 120))
-        XCTAssertNil(arrivals.readNeeded(for: [other]))
+        changes.pinsChanged(to: preferences.pinnedTaskIds, at: Date(timeIntervalSince1970: 120))
+        XCTAssertNil(changes.readNeeded(for: [other]))
         XCTAssertEqual(preferences.pinnedTaskIds, [])
         XCTAssertEqual(homeIDs([other, edited], pinned: preferences.pinnedTaskIds), ["call", "soon"])
         XCTAssertEqual(homeIDs([other, openTask("call", line: 2, due: "2026-12-28", version: "v3", done: true)]), ["soon"])
@@ -366,19 +366,41 @@ final class JarvisNotesRedesignTests: XCTestCase {
 
     func testAPinAsksForOneReadAfterItArrivedOnlyWhileNoLoadedTaskMatches() {
         let known = openTask("known", line: 1)
-        var arrivals = JarvisTaskPinArrivals()
+        var changes = JarvisTaskPinChanges()
         let first = Date(timeIntervalSince1970: 100), second = Date(timeIntervalSince1970: 200)
-        XCTAssertNil(arrivals.readNeeded(for: [known]))
-        arrivals.pinsChanged(to: [known.pinKey, "Personal/Tasks.md#gone"], at: first)
-        XCTAssertEqual(arrivals.readNeeded(for: [known]), first)
+        XCTAssertNil(changes.readNeeded(for: [known]))
+        XCTAssertNil(changes.readNeeded(for: nil))
+        changes.pinsChanged(to: [known.pinKey, "Personal/Tasks.md#gone"], at: first)
+        XCTAssertEqual(changes.readNeeded(for: [known]), first)
 
         // A later arrival asks for a later read; the pins already here keep their own moment.
-        arrivals.pinsChanged(to: ["Personal/Tasks.md#new", "Personal/Tasks.md#gone", known.pinKey], at: second)
-        XCTAssertEqual(arrivals.readNeeded(for: [known]), second)
-        arrivals.pinsChanged(to: ["Personal/Tasks.md#gone", known.pinKey], at: Date(timeIntervalSince1970: 300))
-        XCTAssertEqual(arrivals.readNeeded(for: [known]), first)
-        arrivals.pinsChanged(to: [known.pinKey], at: second)
-        XCTAssertNil(arrivals.readNeeded(for: [known]))
+        changes.pinsChanged(to: ["Personal/Tasks.md#new", "Personal/Tasks.md#gone", known.pinKey], at: second)
+        XCTAssertEqual(changes.readNeeded(for: [known]), second)
+        changes.pinsChanged(to: ["Personal/Tasks.md#gone", known.pinKey], at: Date(timeIntervalSince1970: 300))
+        XCTAssertEqual(changes.readNeeded(for: [known]), first)
+        changes.pinsChanged(to: [known.pinKey], at: second)
+        XCTAssertNil(changes.readNeeded(for: [known]))
+    }
+
+    func testAPinRemovedElsewhereAsksForOneReadWhileTheRowsStillHoldItsTask() {
+        let done = openTask("done", line: 1), kept = openTask("kept", line: 2)
+        var changes = JarvisTaskPinChanges()
+        let pinned = Date(timeIntervalSince1970: 100), removed = Date(timeIntervalSince1970: 200)
+        changes.pinsChanged(to: [done.pinKey, kept.pinKey], at: pinned)
+
+        // Unpinned on this phone: the task is still open and nothing needs reading.
+        changes.pinsChanged(to: [done.pinKey], at: removed)
+        XCTAssertNil(changes.readNeeded(for: [done, kept]))
+
+        // Completed on another device: rows that still hold it, or none loaded yet, need a read from after that.
+        changes.pinsChanged(to: [], at: removed, fromServer: true)
+        XCTAssertEqual(changes.readNeeded(for: [done, kept]), removed)
+        XCTAssertEqual(changes.readNeeded(for: nil), removed)
+        XCTAssertNil(changes.readNeeded(for: [kept]))
+
+        // Pinned again, it is no longer a removal.
+        changes.pinsChanged(to: [done.pinKey], at: Date(timeIntervalSince1970: 300), fromServer: true)
+        XCTAssertNil(changes.readNeeded(for: [done, kept]))
     }
 
     func testATaskJustAddedOnHomeShowsWithoutExpandingOrReordering() {

@@ -204,10 +204,11 @@ final class JarvisTodayModel: ObservableObject {
         return try? await JarvisManualWorkoutSource(client: client).saved(since: since)
     }
 
-    /// Reads the open tasks; the copy at hand is used unless it predates `newerThan` or a pin it does not hold.
-    func refreshTasks(newerThan: Date? = nil) async {
+    /// Reads the open tasks; the copy at hand is used unless it predates `newerThan` or disagrees with a pin change.
+    /// With `onlyIfRequired` its age does not count.
+    func refreshTasks(newerThan: Date? = nil, onlyIfRequired: Bool = false) async {
         guard !isFixture else { return }
-        await loadTasks(force: false, newerThan: newerThan)
+        await loadTasks(force: false, newerThan: newerThan, onlyIfRequired: onlyIfRequired)
     }
 
     func complete(_ task: VaultTask) async throws {
@@ -340,7 +341,7 @@ final class JarvisTodayModel: ObservableObject {
         }
     }
 
-    private func loadTasks(force: Bool, newerThan: Date? = nil) async {
+    private func loadTasks(force: Bool, newerThan: Date? = nil, onlyIfRequired: Bool = false) async {
         guard let client = dependencies.notes else {
             taskData = Self.merged(taskData, .failure(.unavailable))
             return
@@ -351,7 +352,7 @@ final class JarvisTodayModel: ObservableObject {
         // Pins loaded on this phone also decide whether the cached tasks are new enough.
         await JarvisSharedNotes.shared.prepare()
         let requirement = JarvisSharedNotes.shared.taskRequirement(since: newerThan)
-        for await update in repository.updates(force: force, newerThan: requirement) {
+        for await update in repository.updates(force: force, newerThan: requirement, onlyIfRequired: onlyIfRequired) {
             if Task.isCancelled { return }
             switch update {
             case .cached(let value, _), .fresh(let value):

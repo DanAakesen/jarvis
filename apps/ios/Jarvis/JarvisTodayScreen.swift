@@ -25,8 +25,8 @@ struct JarvisHomeHeader: View {
     }
 }
 
-/// Tasks and pins also change on other devices: read them again on return, and when a pin names a task this phone
-/// does not hold. A new visit also drops the just-added task from the folded card.
+/// Tasks and pins also change on other devices: read them again on return, and after a preferences sync while the card
+/// disagrees with a pin change. A new visit also drops the just-added task from the folded card.
 private struct HomeTaskUpdates: ViewModifier {
     let model: JarvisTodayModel
     @Binding var addedTask: VaultTaskWrite?
@@ -42,18 +42,15 @@ private struct HomeTaskUpdates: ViewModifier {
                 }
                 if phase == .active, let leftAt {
                     self.leftAt = nil
-                    reload(newerThan: leftAt)
+                    Task { await model.refreshTasks(newerThan: leftAt) }
                 }
             }
-            .onChange(of: JarvisSharedNotes.shared.current.pinnedTaskIds) { _, _ in
-                if JarvisSharedNotes.shared.taskPinArrivals.readNeeded(for: model.taskData.value?.tasks ?? []) != nil {
-                    reload(newerThan: nil)
+            // A sync that changed nothing also retries a required read that failed.
+            .onReceive(NotificationCenter.default.publisher(for: .jarvisNotePreferencesSynced)) { _ in
+                if JarvisSharedNotes.shared.taskPinChanges.readNeeded(for: model.taskData.value?.tasks) != nil {
+                    Task { await model.refreshTasks(onlyIfRequired: true) }
                 }
             }
-    }
-
-    private func reload(newerThan: Date?) {
-        Task { await model.refreshTasks(newerThan: newerThan) }
     }
 }
 

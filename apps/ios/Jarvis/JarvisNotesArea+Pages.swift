@@ -99,7 +99,7 @@ extension JarvisNotesArea {
             },
             onChanged: { refreshVersion += 1 },
             onRefresh: { await loadSelectedTab(force: true) },
-            onRevalidate: { await loadSelectedTab(newerThan: $0) },
+            onRevalidate: { await loadSelectedTab(newerThan: $0, onlyIfRequired: $0 == nil) },
             onRetry: refreshCurrent,
             onOpenSource: { task in Task { await openNote(path: task.path) } }
         )

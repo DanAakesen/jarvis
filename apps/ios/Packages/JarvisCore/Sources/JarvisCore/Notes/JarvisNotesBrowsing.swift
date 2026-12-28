@@ -2,6 +2,8 @@ import Foundation
 
 public extension Notification.Name {
     static let jarvisNotePinsChanged = Notification.Name("jarvis.note-pins-changed")
+    /// The shared preferences reached the server and are current, whether or not anything changed.
+    static let jarvisNotePreferencesSynced = Notification.Name("jarvis.note-preferences-synced")
 }
 
 extension JarvisNotesPresentation {

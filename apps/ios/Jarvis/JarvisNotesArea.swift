@@ -376,7 +376,7 @@ struct JarvisNotesArea: View {
         return error == .signInRequired || error == .notOwner
     }
 
-    func loadSelectedTab(force: Bool = false, newerThan: Date? = nil) async {
+    func loadSelectedTab(force: Bool = false, newerThan: Date? = nil, onlyIfRequired: Bool = false) async {
         let request = UUID()
         loadRequest = request
         let tab = selectedTab
@@ -389,9 +389,12 @@ struct JarvisNotesArea: View {
         guard !Task.isCancelled, loadRequest == request, selectedTab == tab else { return }
         await preferences.prepare()
         guard !Task.isCancelled, loadRequest == request, selectedTab == tab else { return }
-        loadError = nil
-        loadRetryUnavailable = false
-        signInUnavailable = false
+        // A retry behind the page keeps its failure on show until a read succeeds.
+        if !onlyIfRequired {
+            loadError = nil
+            loadRetryUnavailable = false
+            signInUnavailable = false
+        }
         let sections: [JarvisNotesReadSection]
         switch tab {
         case .notes:
@@ -406,7 +409,9 @@ struct JarvisNotesArea: View {
             }
             for section in sections {
                 group.addTask {
-                    await loadSection(section, client: client, force: force, newerThan: newerThan, request: request, tab: tab)
+                    await loadSection(
+                        section, client: client, force: force, newerThan: newerThan, onlyIfRequired: onlyIfRequired,
+                        request: request, tab: tab)
                 }
             }
         }
@@ -418,6 +423,7 @@ struct JarvisNotesArea: View {
         client: JarvisNotesClient,
         force: Bool,
         newerThan: Date? = nil,
+        onlyIfRequired: Bool = false,
         request: UUID,
         tab: JarvisNotesTab
     ) async {
@@ -465,10 +471,18 @@ struct JarvisNotesArea: View {
                 let repository: JarvisRepository<VaultTaskList> = await JarvisAppCache.repository(.tasks, scope: "open") {
                     try await client.fetchOpenTasks(validator: $0)
                 }
-                for await update in repository.updates(force: force, newerThan: preferences.taskRequirement(since: newerThan)) {
+                let requirement = preferences.taskRequirement(since: newerThan)
+                for await update in repository.updates(
+                    force: force, newerThan: requirement, onlyIfRequired: onlyIfRequired
+                ) {
                     guard !Task.isCancelled, loadRequest == request, selectedTab == tab else { return }
                     switch update {
-                    case .cached(let value, _), .fresh(let value): taskList = value
+                    case .cached(let value, let isStale):
+                        taskList = value
+                        if !isStale { loadError = nil }
+                    case .fresh(let value):
+                        taskList = value
+                        loadError = nil
                     case .failed(let error, _): throw error
                     case .refreshing: break
                     }

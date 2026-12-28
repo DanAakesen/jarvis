@@ -136,22 +136,34 @@ extension VaultTask {
     public var pinKey: String { "\(path)#\(version)" }
 }
 
-/// When each task pin reached this phone. The open tasks may have been read before a pin made on another device
-/// arrived, or before a rename or reschedule gave a pinned task its new key, so a pin naming none of them asks for one
-/// read from after that moment. A pin of a deleted or unlisted task asks only that once (#2904).
-public struct JarvisTaskPinArrivals: Equatable, Sendable {
+/// What happened to task pins and when it reached this phone (#2904). The open tasks may have been read before it: a
+/// pin naming none of them (made, renamed or rescheduled elsewhere), or a pin another device removed, as completing
+/// the task does, that they still hold. Either asks for one read from after that moment, so a pin of a deleted or
+/// unlisted task, or of a task unpinned but still open, asks only that once.
+public struct JarvisTaskPinChanges: Equatable, Sendable {
     private var arrived: [String: Date] = [:]
+    private var removed: [String: Date] = [:]
 
     public init() {}
 
-    public mutating func pinsChanged(to pins: [String], at now: Date) {
-        arrived = Dictionary(pins.map { ($0, arrived[$0] ?? now) }, uniquingKeysWith: { first, _ in first })
+    /// `fromServer` marks a change another device made; this phone's own changes read their tasks themselves.
+    public mutating func pinsChanged(to pins: [String], at now: Date, fromServer: Bool = false) {
+        let kept = Dictionary(pins.map { ($0, arrived[$0] ?? now) }, uniquingKeysWith: { first, _ in first })
+        if fromServer {
+            for key in arrived.keys where kept[key] == nil { removed[key] = now }
+        }
+        for key in kept.keys { removed[key] = nil }
+        arrived = kept
     }
 
-    /// The moment the open tasks must have been asked for after, or nil when every pin names one of them.
-    public func readNeeded(for tasks: [VaultTask]) -> Date? {
+    /// The moment the open tasks must have been asked for after, or nil when they agree with every change.
+    /// `tasks` is nil while none are loaded.
+    public func readNeeded(for tasks: [VaultTask]?) -> Date? {
+        guard let tasks else { return (Array(arrived.values) + Array(removed.values)).max() }
         let listed = Set(tasks.map(\.pinKey))
-        return arrived.filter { !listed.contains($0.key) }.values.max()
+        let missing = arrived.filter { !listed.contains($0.key) }.values
+        let lingering = removed.filter { listed.contains($0.key) }.values
+        return (Array(missing) + Array(lingering)).max()
     }
 }
 

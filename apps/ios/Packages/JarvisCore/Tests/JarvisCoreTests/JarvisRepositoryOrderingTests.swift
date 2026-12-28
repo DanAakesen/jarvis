@@ -75,29 +75,131 @@ final class JarvisRepositoryOrderingTests: XCTestCase {
                              total: 600, truncated: true)
     }
 
-    private static func pins(_ names: [String], at time: Date, after earlier: JarvisTaskPinArrivals = .init())
-        -> JarvisTaskPinArrivals {
-        var arrivals = earlier
-        arrivals.pinsChanged(to: names.map { task($0).pinKey }, at: time)
-        return arrivals
+    private static func pins(_ names: [String], at time: Date, after earlier: JarvisTaskPinChanges = .init())
+        -> JarvisTaskPinChanges {
+        var changes = earlier
+        changes.pinsChanged(to: names.map { task($0).pinKey }, at: time)
+        return changes
+    }
+
+    private static func names(_ list: VaultTaskList) -> [String] {
+        list.items.map(\.id).filter { !$0.hasPrefix("filler") }
     }
 
     /// The names of the first tasks of each answer a page sees, in order.
     private static func visit(
-        _ repository: JarvisRepository<VaultTaskList>, _ arrivals: JarvisTaskPinArrivals = .init()
+        _ repository: JarvisRepository<VaultTaskList>, _ changes: JarvisTaskPinChanges = .init(),
+        onlyIfRequired: Bool = false
     ) async -> [[String]] {
         var seen: [[String]] = []
-        for await update in repository.updates(newerThan: { arrivals.readNeeded(for: $0.items) }) {
+        let updates = repository.updates(
+            newerThan: { changes.readNeeded(for: $0.items) }, onlyIfRequired: onlyIfRequired)
+        for await update in updates {
             let value: VaultTaskList? = switch update {
             case .cached(let value, _): value
             case .fresh(let value): value
             case .failed, .refreshing: nil
             }
             guard let value else { continue }
-            let names = value.items.map(\.id).filter { !$0.hasPrefix("filler") }
-            if seen.last != names { seen.append(names) }
+            if seen.last != names(value) { seen.append(names(value)) }
         }
         return seen
+    }
+
+    /// What Home and Tasks do after a healthy preferences sync, changed or not.
+    private static func sync(
+        _ repository: JarvisRepository<VaultTaskList>, _ changes: JarvisTaskPinChanges, showing rows: [String]
+    ) async -> [String] {
+        guard changes.readNeeded(for: list(rows).items) != nil else { return rows }
+        return await visit(repository, changes, onlyIfRequired: true).last ?? rows
+    }
+
+    private static func scripted(
+        _ cache: JarvisCache, _ calls: Calls, _ answer: @escaping @Sendable (Int) async throws -> [String]
+    ) -> JarvisRepository<VaultTaskList> {
+        JarvisRepository(cache: cache, kind: .tasks, scope: "open") { _ in
+            let call = await calls.next()
+            return .modified(list(try await answer(call)), validator: "\(call)")
+        }
+    }
+
+    func testAFailedRequiredReadIsRetriedByTheNextSyncAndThenLeftAlone() async throws {
+        let calls = Calls(), clock = Clock()
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { clock.now })
+        await cache.bind(account: "one")
+        let repository = Self.scripted(cache, calls) { call in
+            if call == 2 { throw JarvisClientError.serviceUnavailable }
+            return [call == 1 ? "draft" : "final"]
+        }
+        var changes = Self.pins(["draft"], at: clock.now)
+        var rows = await Self.visit(repository, changes).last ?? []
+        XCTAssertEqual(rows, ["draft"])
+
+        // Edited on the PC: the pin moves to the new text. Another pin names a task no list will ever hold.
+        changes.pinsChanged(
+            to: [Self.task("final").pinKey, Self.task("gone").pinKey], at: clock.advance(), fromServer: true)
+        clock.advance()
+        rows = await Self.sync(repository, changes, showing: rows)
+        XCTAssertEqual(rows, ["draft"], "The older rows stay when the read fails")
+
+        // The next preferences answer is unchanged.
+        clock.advance()
+        rows = await Self.sync(repository, changes, showing: rows)
+        XCTAssertEqual(rows, ["final"])
+
+        // The orphan pin asks nothing more, however old the copy gets.
+        clock.advance(3_600)
+        for _ in 0..<3 { rows = await Self.sync(repository, changes, showing: rows) }
+        XCTAssertEqual(rows, ["final"])
+        let count = await calls.count
+        XCTAssertEqual(count, 3)
+    }
+
+    func testACompletionElsewhereDuringAStaleReadLeavesTheRowsOnTheNextSync() async throws {
+        let gate = Gate(), calls = Calls(), clock = Clock()
+        defer { gate.open() }
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { clock.now })
+        await cache.bind(account: "one")
+        let repository = Self.scripted(cache, calls) { call in
+            if call == 2 { await gate.pause() }
+            if call == 3 { throw JarvisClientError.serviceUnavailable }
+            return call < 3 ? ["done", "kept"] : ["kept"]
+        }
+        var changes = Self.pins(["done", "kept"], at: clock.now)
+        var rows = await Self.visit(repository, changes).last ?? []
+        clock.advance(600)
+        let beforeCompletion = changes
+        let stale = Task { await Self.visit(repository, beforeCompletion) }
+        try await gate.wait()
+
+        // Completed on the PC: its pin goes while that read is still on the way, and the follow-up fails.
+        changes.pinsChanged(to: [Self.task("kept").pinKey], at: clock.advance(), fromServer: true)
+        let completed = changes, shown = rows
+        let syncing = Task { await Self.sync(repository, completed, showing: shown) }
+        _ = try? await withDeadline(.milliseconds(50)) { await syncing.value }
+        clock.advance()
+        gate.open()
+        rows = await syncing.value
+        _ = await stale.value
+        XCTAssertEqual(rows, ["done", "kept"])
+
+        clock.advance()
+        rows = await Self.sync(repository, changes, showing: rows)
+        XCTAssertEqual(rows, ["kept"])
+        clock.advance(3_600)
+        rows = await Self.sync(repository, changes, showing: rows)
+        var count = await calls.count
+        XCTAssertEqual(count, 4)
+
+        // Unpinning a task that stays open reads once.
+        changes.pinsChanged(to: [], at: clock.advance(), fromServer: true)
+        for _ in 0..<3 {
+            clock.advance()
+            rows = await Self.sync(repository, changes, showing: rows)
+        }
+        XCTAssertEqual(rows, ["kept"])
+        count = await calls.count
+        XCTAssertEqual(count, 5)
     }
 
     func testPinsArrivingDuringAReadShareOneFollowUpAfterIt() async throws {
