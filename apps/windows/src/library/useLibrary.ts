@@ -275,9 +275,10 @@ export function useLibrary(account: string | null) {
   // The last tasks added on this PC, newest first, so Home's short list still shows them.
   const [addedTasks,setAddedTasks]=useState<string[]>([]);
   // Answers can arrive out of order: a task list is shown only when it was asked for after the one on screen.
-  const tasksAsked=useRef(0),tasksShown=useRef(0);
+  const tasksAsked=useRef(0),tasksShown=useRef(0),tasksPending=useRef(0);
+  const [tasksAnswers,setTasksAnswers]=useState(0);
   const [listedFor,setListedFor]=useState<string|null>(null);
-  const chasedPins=useRef(new Map<string,number>()),pinsBefore=useRef<string[]>([]);
+  const chasedPins=useRef(new Map<string,number>()),pinsBefore=useRef<string[]>([]),droppedPins=useRef(new Set<string>());
   const [revision,setRevision]=useState(0);
   // Counts the times the vault changed the open note by completing a task, so the editor takes the new text in place.
   const [noteCarry,setNoteCarry]=useState(0);
@@ -294,10 +295,18 @@ export function useLibrary(account: string | null) {
     }
     localTasks.setItems(rows);setListedFor(account);setTasksError("");
   }
+  async function askTasks(){
+    tasksPending.current++;
+    try{
+      const result=await api!.workspace<{items:RemoteTask[]}>("tasks",{state:"all"});
+      setTasksAnswers(n=>n+1);
+      return result;
+    }finally{tasksPending.current--;}
+  }
   async function readTasks(){
     const at=++tasksAsked.current,owner=generation.current;
     try{
-      const result=await api!.workspace<{items:RemoteTask[]}>("tasks",{state:"all"});
+      const result=await askTasks();
       if(owner===generation.current)showTasks(at,result.items);
     }catch(e){if(owner===generation.current&&at>tasksShown.current)setTasksError(e instanceof Error?e.message:"Could not load tasks.");}
   }
@@ -362,7 +371,7 @@ export function useLibrary(account: string | null) {
         if(active) localNotes.setItems(records);
       };
       const results=await Promise.allSettled([loadNotes(),get<{directories:string[]}>("noteTree").then(x=>{if(active)setDirectories(x.directories);}),
-        get<{items:RemoteTask[]}>("tasks",{state:"all"}).then(x=>{if(active)showTasks(tasksAt,x.items);}),
+        askTasks().then(x=>{if(active)showTasks(tasksAt,x.items);}),
         get<{orders:{parent:string;folders:string[]}[]}>("folderOrder").then(result=>{if(active)setOrders(Object.fromEntries(result.orders.map(o=>[o.parent,o.folders])));}),
         readPrefs().then(x=>{if(active&&x)setPrefs(x);})]);
       if(active){setLoading(false);const failed=results.find(x=>x.status==="rejected");if(failed?.status==="rejected")setLoadError(String(failed.reason?.message??"Could not load the library."));
@@ -371,21 +380,25 @@ export function useLibrary(account: string | null) {
     void readLibrary();
     return ()=>{active=false;};
   },[account,api,revision]);
-  useEffect(()=>{generation.current++;opening.current++;requestedNote.current=null;setError("");setAddedTasks([]);setListedFor(null);chasedPins.current.clear();return ()=>{generation.current++;opening.current++;};},[account]);
+  useEffect(()=>{generation.current++;opening.current++;requestedNote.current=null;setError("");setAddedTasks([]);setListedFor(null);chasedPins.current.clear();droppedPins.current.clear();return ()=>{generation.current++;opening.current++;};},[account]);
   // Pins and tasks are read separately, so a pin can arrive before the list that holds its task. Read the tasks
   // again, at most twice per pin: a deleted, completed or unlisted task keeps its pin without a list row.
   useEffect(()=>{
-    const before=pinsBefore.current,pins=prefs.pinnedTaskIds;
+    const pins=prefs.pinnedTaskIds;
+    for(const id of pinsBefore.current)if(!pins.includes(id))droppedPins.current.add(id);
     pinsBefore.current=pins;
-    if(!api||!account||listedFor!==account||!online())return;
+    // The server shares one vault scan between reads made together, so the next one waits until the read on
+    // its way has answered: sent beside it, it would only repeat the same older list.
+    if(!api||!account||listedFor!==account||tasksPending.current||!online())return;
     const rows=new Map(localTasks.items.map(task=>[taskPinId(task),task]));
     const missing=pins.filter(id=>!rows.has(id)&&(chasedPins.current.get(id)??0)<2);
     // A task still shown open that lost its pin elsewhere may have been completed or changed there.
-    const dropped=before.some(id=>!pins.includes(id)&&rows.get(id)?.done===false);
+    const dropped=[...droppedPins.current].some(id=>!pins.includes(id)&&rows.get(id)?.done===false);
+    droppedPins.current.clear();
     if(!missing.length&&!dropped)return;
     for(const id of missing)chasedPins.current.set(id,(chasedPins.current.get(id)??0)+1);
     void readTasks();
-  },[prefs.pinnedTaskIds,listedFor]);
+  },[prefs.pinnedTaskIds,listedFor,tasksAnswers]);
   function visit(id:string){
     const openedAt=new Date().toISOString();
     if(api)void preference({op:"visit",path:id,openedAt});
