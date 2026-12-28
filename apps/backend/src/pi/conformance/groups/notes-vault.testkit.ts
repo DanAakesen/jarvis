@@ -6,7 +6,7 @@ import {
 } from '../../../database/memory-store.js';
 import { blobSha } from '../../../inbox/note.js';
 import {
-  MAX_VAULT_FILE_BYTES, VaultFileTooLargeError, VaultWriteConflictError, type VaultCommit, type VaultTreeFile, type createGitHubVaultClient,
+  countVaultWrites, MAX_VAULT_FILE_BYTES, VaultFileTooLargeError, VaultWriteConflictError, type VaultCommit, type VaultTreeFile, type createGitHubVaultClient,
 } from '../../../vault/github-client.js';
 
 /**
@@ -39,7 +39,7 @@ export function createMemoryVault(): MemoryVault {
     const content = files.get(path);
     return content === undefined ? undefined : blobSha(content);
   };
-  return {
+  const vault: MemoryVault = {
     files,
     shaOf,
     seed(path, content) { files.set(path, content); },
@@ -102,6 +102,7 @@ export function createMemoryVault(): MemoryVault {
       return { commit: commit(changes[0]!.path, message), result };
     },
   };
+  return countVaultWrites(vault);
 }
 
 interface IndexedNote {

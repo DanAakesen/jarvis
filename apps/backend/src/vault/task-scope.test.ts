@@ -6,6 +6,7 @@ import { ToolRefusal } from '../core/tool-registry.js';
 import { createMemoryVault, createVaultIndexFake } from '../pi/conformance/groups/notes-vault.testkit.js';
 import { defaultProactiveSettings } from '../proactive/store.js';
 import { createTodosSource } from '../proactive/sources/todos.js';
+import { readVaultTasks } from '../proactive/todo-discovery.js';
 import { VaultWriteConflictError } from './github-client.js';
 import { createVaultModule } from './index.js';
 import { applyPreferenceOperations, emptyNotesPreferences, type VaultPreferenceChange } from './notes-preferences.js';
@@ -62,6 +63,64 @@ function fixture(path: string, content: string, options: { now?: () => Date } = 
   };
   return { app, vault, vaultModule, list, edit, completeRoute, completeTool, onPreferenceChange, preferences };
 }
+
+describe('task reads after a write', () => {
+  const path = 'Personal/Check.md';
+
+  it.each(['edit', 'complete', 'create'] as const)('never hands a scan begun before a task %s to a later reader', async operation => {
+    const { app, vault, list, edit, completeRoute, preferences } = fixture(path, '# Example\n- [ ] Read book\n');
+    let release = () => {};
+    try {
+      const [task] = await list();
+      preferences.pinnedTaskIds = [path + '#' + task.version];
+      vault.seed(path, '# Changed heading\n- [ ] Read book\n'); // The next list has to read the note again.
+      const read = vault.read;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      let captured = () => {};
+      const oldContentRead = new Promise<void>(resolve => { captured = resolve; });
+      vi.spyOn(vault, 'read').mockImplementationOnce(async (...args) => {
+        const file = await read(...args);
+        captured();
+        await held;
+        return file;
+      });
+      const older = list();
+      await oldContentRead;
+
+      const write = operation === 'edit' ? await edit(task, { newText: 'Read another book' })
+        : operation === 'complete' ? await completeRoute(task, true)
+          : await app.inject({ url: '/vault/tasks', method: 'POST', headers, payload: { text: 'Read another book' } });
+      expect(write.statusCode).toBe(200);
+
+      const newer = list();
+      // Its own scan finishes while the older one is still held; a joined scan cannot.
+      await Promise.race([newer, new Promise(resolve => setTimeout(resolve, 500))]);
+      release();
+      const items = await newer;
+      expect(items).toEqual(expect.arrayContaining([expect.objectContaining(
+        operation === 'complete' ? { text: 'Read book', done: true } : { text: 'Read another book', done: false })]));
+      expect(items).toHaveLength(operation === 'create' ? 2 : 1);
+      if (operation === 'edit') expect(preferences.pinnedTaskIds).toEqual([path + '#' + items[0].version]);
+
+      await older;
+      const reads = vi.mocked(vault.read).mock.calls.length;
+      expect(await list()).toEqual(items);
+      expect(vault.read).toHaveBeenCalledTimes(reads); // The older scan did not replace the newer parsed notes.
+    } finally {
+      release();
+      await app.close();
+    }
+  });
+
+  it('still shares one scan between readers when nothing was written', async () => {
+    const vault = createMemoryVault();
+    vault.seed(path, '- [ ] Read book\n');
+    const signal = AbortSignal.timeout(5_000);
+    const first = readVaultTasks(vault, signal);
+    expect(readVaultTasks(vault, signal)).toBe(first);
+    await first;
+  });
+});
 
 describe('task scope edits', () => {
   it('unpins completion and reopens without reviving either stored version', async () => {
