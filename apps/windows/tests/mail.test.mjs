@@ -556,19 +556,25 @@ test("open: a new message that arrives after the read is never changed by the ne
   assert.ok(store.state.items.find(t => t.threadId === "t03").unread, "the row and its new arrival are shown");
 });
 
-test("open: a refused or lost read stays quiet, leaves the mail unread and is never sent again", async () => {
-  for (const fault of ["failed", "uncertain"]) {
+test("open: a refused or lost read, or a thread holding a draft, stays quiet and unread and is never sent again", async () => {
+  for (const fault of ["failed", "uncertain", "draft"]) {
     const r = openRig(), { fx, store, sent } = r;
-    fx.controls.actionFault.set("t03", fault);
+    if (fault === "draft") {
+      const t = fx.thread("t03");
+      t.messages.push({ ...t.messages[0], messageId: "t03d", revision: "rd", labelIds: ["DRAFT"] });
+      t.labelIds.add("DRAFT");
+    } else fx.controls.actionFault.set("t03", fault);
     await store.init();
     await r.opened("t03");
     await flush();
-    assert.deepEqual([store.state.items.find(t => t.threadId === "t03").unread, store.state.detail.thread.unread, store.state.notice], [true, true, null]);
+    assert.deepEqual([store.state.items.find(t => t.threadId === "t03").unread, store.state.detail.thread.unread, store.state.notice], [true, true, null], fault);
+    assert.deepEqual(store.state.detail.messages.filter(m => m.labelIds.includes("UNREAD")).map(m => m.messageId), ["t03m1"], fault);
     fx.controls.actionFault.delete("t03");
     await store.sync();
+    await store.load({ fresh: true });
     await store.open("t03", undefined, { fresh: true });
     await flush();
-    assert.deepEqual(sent, ["read t03"]);
+    assert.deepEqual(sent, ["read t03"], fault);
   }
 });
 
