@@ -39,12 +39,6 @@ public struct JarvisReplyNotificationTarget: Codable, Equatable, Sendable {
         return Self(sessionID: sessionID, messageID: messageID)
     }
 
-    public func encode(to encoder: Encoder) throws {
-        var values = encoder.container(keyedBy: CodingKeys.self)
-        try values.encode(sessionID, forKey: .sessionID)
-        try values.encode(messageID, forKey: .messageID)
-    }
-
     public init?(userInfo: [AnyHashable: Any]) {
         guard let sessionID = userInfo["sessionID"] as? String,
               let messageID = userInfo["messageID"] as? String else {

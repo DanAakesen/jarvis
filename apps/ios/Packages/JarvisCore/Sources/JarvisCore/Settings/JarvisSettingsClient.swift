@@ -382,17 +382,6 @@ public struct JarvisMemoryPage: Codable, Equatable, Sendable {
         self.rawCount = rawCount
         nextOffset = try container.decodeIfPresent(Int.self, forKey: .nextOffset) ?? offset + rawCount
     }
-
-    public func encode(to encoder: any Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(items, forKey: .items)
-        try container.encode(count, forKey: .count)
-        try container.encode(limit, forKey: .limit)
-        try container.encode(offset, forKey: .offset)
-        try container.encode(hasMore, forKey: .hasMore)
-        try container.encode(rawCount, forKey: .rawCount)
-        try container.encode(nextOffset, forKey: .nextOffset)
-    }
 }
 
 public struct JarvisOwnerProfile: Codable, Equatable, Sendable {
@@ -1147,7 +1136,6 @@ public enum JarvisSettingsLogic {
         }
         return proactiveRedirectSearchTerms.contains { candidate in
             let candidateTokens = searchTokens(candidate, locale: language.locale)
-            guard !candidateTokens.isEmpty else { return false }
             // Keep bare "watch" from hijacking Watch queries; require explicit "x" for "x watch".
             if candidateTokens == ["x", "watch"], !queryTokens.contains("x") {
                 return false
@@ -1178,7 +1166,6 @@ public enum JarvisSettingsLogic {
         text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: locale)
             .split { !$0.isLetter && !$0.isNumber }
             .map(String.init)
-            .filter { !$0.isEmpty }
     }
 
     private static func tokenMatchesWord(_ token: String, _ word: String) -> Bool {

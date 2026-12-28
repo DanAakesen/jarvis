@@ -116,7 +116,6 @@ public final class JarvisGuardedAutosave<Value: Equatable & Sendable, Revision: 
         if draft == nil { draftBase = saved.revision }
         draft = value
         if status == .conflict { return }
-        if case .notSaved = status { status = .idle }
         if status != .saving { status = .idle }
         switch timing {
         case .now: pauseTask?.cancel(); pauseTask = nil; kick()
@@ -287,6 +286,5 @@ public final class JarvisGuardedAutosave<Value: Equatable & Sendable, Revision: 
                 return
             }
         }
-        if started == generation, status == .saving { status = .idle }
     }
 }

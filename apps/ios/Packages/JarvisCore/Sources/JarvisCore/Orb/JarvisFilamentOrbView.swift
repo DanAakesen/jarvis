@@ -494,7 +494,6 @@ private struct CGOrbContext: JarvisOrbDrawingSurface {
         cg.setStrokeColor(red: CGFloat(color.r / 255), green: CGFloat(color.g / 255), blue: CGFloat(color.b / 255),
                           alpha: CGFloat(effective))
         cg.setLineWidth(CGFloat(max(0.1, width)))
-        cg.setLineCap(.round)
         cg.addPath(path.cgPath)
         cg.strokePath()
     }

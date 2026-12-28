@@ -819,11 +819,6 @@ public struct JarvisUsageSummary: Equatable, Sendable {
     }
     private static func featureName(forRole role: String) -> String {
         switch role {
-        case "chat": "Chat"
-        case "voice": "Voice"
-        case "vision": "Vision"
-        case "research": "Research"
-        case "embeddings": "Embeddings"
         case "smoke": "Smoke checks"
         default: role.prefix(1).uppercased() + role.dropFirst()
         }
@@ -833,9 +828,6 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         switch source {
         case "sandbox": "Factory"
         case "jarvis_model": "Chat"
-        case "voice": "Voice"
-        case "codex": "Codex"
-        case "copilot": "Copilot"
         default: source.prefix(1).uppercased() + source.dropFirst()
         }
     }

@@ -168,7 +168,6 @@ public struct WatchTaskEditorRecord: Codable, Equatable, Sendable {
                 var next = recovered
                 if next.phase == .editing, next.source?.version != task.version {
                     next.phase = .requiresRefresh
-                    try next.validate()
                     try Self.write(next, to: fileURL)
                 }
                 record = next
@@ -292,7 +291,6 @@ public struct WatchTaskEditorRecord: Codable, Equatable, Sendable {
     }
 
     private func persist(_ next: WatchTaskEditorRecord) throws {
-        try next.validate()
         try Self.write(next, to: fileURL)
         record = next
     }

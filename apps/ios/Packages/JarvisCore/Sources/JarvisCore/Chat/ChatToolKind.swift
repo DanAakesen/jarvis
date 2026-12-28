@@ -27,7 +27,6 @@ public enum ChatToolKind: String, CaseIterable, Equatable, Sendable {
 
     private static let exact: [String: Self] = [
         "az_group_list": .deployment,
-        "manage_model_deployment": .deployment,
         "manage_repository": .configuration,
         "active_window": .read,
         "pc_active_window": .read,

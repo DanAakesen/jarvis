@@ -243,7 +243,6 @@
 "chat.transcript.jumpToLatest" = "Jump to latest";
 "chat.composer.hideKeyboard" = "Hide keyboard";
 
-// TEST-ONLY chat engine switch (PI). Remove at cutover.
 "chat.block.sourceLine" = "%@ · Issued %@";
 "chat.block.partial" = "Partial result";
 "chat.block.actions" = "Block actions";

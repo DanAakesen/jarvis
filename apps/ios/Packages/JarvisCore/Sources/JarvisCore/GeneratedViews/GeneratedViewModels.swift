@@ -404,11 +404,6 @@ public enum GeneratedView: Codable, Equatable, Sendable {
     case unsupportedVersion(version: JSONValue, raw: JSONValue)
     case unknown(renderer: String, raw: JSONValue)
 
-    private enum Keys: String, CodingKey {
-        case version
-        case renderer
-    }
-
     public init(from decoder: Decoder) throws {
         let raw = try JSONValue(from: decoder)
         let root = try GeneratedViewValidator.object(raw, path: "view")

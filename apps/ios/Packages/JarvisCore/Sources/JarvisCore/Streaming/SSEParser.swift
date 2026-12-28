@@ -101,7 +101,6 @@ public struct SSEParser: Sendable {
     private mutating func dispatch(into events: inout [ServerSentEvent]) {
         guard !dataLines.isEmpty else {
             eventName = nil
-            dataLines.removeAll(keepingCapacity: true)
             return
         }
         events.append(ServerSentEvent(

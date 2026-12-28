@@ -94,7 +94,6 @@ public struct JarvisHealthQuery: Encodable, Sendable {
         let periodlessSource = source == .sync || source == .workout || source == .heartRate || source == .lifts
         guard (period == nil) == periodlessSource,
               source == .metrics || source == .heartRate || metric == nil,
-              (source == .workout || source == .heartRate) || workoutId == nil,
               (source == .workout || source == .heartRate) == (workoutId != nil),
               source == .lifts || lastPerExercise == nil,
               limit.map({ (1...(source == .lifts ? 100 : 500)).contains($0) }) ?? true else {
@@ -633,7 +632,6 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
             queryItems: query,
             idempotent: true
         )
-        if response.statusCode == 400 { throw JarvisClientError.httpStatus(400) }
         guard response.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
         let result: JarvisWorkoutPage = try decode(response.body)
         guard result.items.count <= limit, result.items.allSatisfy(\.isValid) else {

@@ -478,7 +478,6 @@ public enum JarvisNotesLogic {
         }).lowercased()
             .split(whereSeparator: { !$0.isASCII || !$0.isLetter && !$0.isNumber })
             .joined(separator: "-")
-            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         guard !slug.isEmpty else { return nil }
         let path = folder.isEmpty ? "\(slug).md" : "\(folder)/\(slug).md"
         return validNotePath(path) ? path : nil
@@ -1669,7 +1668,6 @@ public final class JarvisProactiveInboxModel {
         self.init(
             undoDuration: undoDuration,
             loadItems: { scope in try await notesClient.inboxItems(scope: scope) },
-            loadClosedItems: { scope in try await notesClient.inboxItems(scope: scope, includeClosed: true) },
             loadItemsPage: { scope in try await notesClient.inboxPage(scope: scope) },
             loadClosedPage: { scope in try await notesClient.inboxPage(scope: scope, includeClosed: true) },
             loadDetail: { id in try await notesClient.inboxItem(id: id) },
@@ -2022,7 +2020,6 @@ public final class JarvisProactiveInboxModel {
         let feedbackToken = beginFeedbackMutation(for: detail.id)
         detailErrors[detail.id] = nil
         actionError = nil
-        defer { endFeedbackMutation(for: detail.id, token: feedbackToken) }
 
         do {
             let update = try await feedbackSender(detail.id, rating, detail.sha)

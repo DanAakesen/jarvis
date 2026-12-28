@@ -12,9 +12,6 @@ public struct WatchFactoryDraft: Hashable, Sendable {
         self.request = request.trimmingCharacters(in: .whitespacesAndNewlines)
         self.agent = agent
     }
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(projectID); hasher.combine(title); hasher.combine(request); hasher.combine(agent.rawValue)
-    }
     public var isValid: Bool {
         request.utf8.count <= 8_000 && FactoryTaskSubmission(
             projectId: projectID, title: title, request: request, agent: agent

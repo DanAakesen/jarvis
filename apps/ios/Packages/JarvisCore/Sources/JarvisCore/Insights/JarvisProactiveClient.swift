@@ -374,8 +374,6 @@ public struct JarvisProactiveSchedule: Codable, Equatable, Sendable {
         Self.isValidBriefingOrder(morning: briefingTimes.morning, evening: briefingTimes.evening)
             && Self.isValidDigestList(digestTimes)
     }
-
-    private enum CodingKeys: String, CodingKey { case briefingTimes, digestTimes }
 }
 
 /// What the stream counted today against the owner's X post allowance; `received` is nil when it could not be read.

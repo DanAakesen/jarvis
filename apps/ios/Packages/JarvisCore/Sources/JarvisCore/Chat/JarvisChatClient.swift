@@ -537,8 +537,6 @@ public final class JarvisChatClient: Sendable {
                 if case .httpStatus(404) = error { throw JarvisChatClientError.turnNotFound }
                 guard Self.isRetryable(error) else { throw error }
                 try await waitForNextAttempt(since: start)
-            } catch is CancellationError {
-                throw CancellationError()
             }
         }
     }

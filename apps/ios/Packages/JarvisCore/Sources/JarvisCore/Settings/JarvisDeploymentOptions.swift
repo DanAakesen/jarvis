@@ -335,18 +335,6 @@ public struct JarvisDeploymentPatchPayload: Equatable, Sendable, Encodable {
     public let version: String?
     public let versionUpgradeOption: String?
     public let raiPolicyName: String?
-
-    private enum CodingKeys: String, CodingKey {
-        case capacity, version, versionUpgradeOption, raiPolicyName
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encodeIfPresent(capacity, forKey: .capacity)
-        try container.encodeIfPresent(version, forKey: .version)
-        try container.encodeIfPresent(versionUpgradeOption, forKey: .versionUpgradeOption)
-        try container.encodeIfPresent(raiPolicyName, forKey: .raiPolicyName)
-    }
 }
 
 public enum JarvisDeploymentOptionsLogic {
