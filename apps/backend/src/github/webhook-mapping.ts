@@ -90,6 +90,8 @@ type WorkflowRunMapping = {
   readonly repository: string;
   readonly id: number;
   readonly name: string;
+  /** The name kept on the run record where it must differ from `name`, so that only a proven upload reads as one. */
+  readonly recordedName?: string;
   readonly deploymentWorkflow?: boolean;
   readonly event: string;
   readonly branch: string;
@@ -367,11 +369,19 @@ export function mapGithubWebhook(event: string, value: unknown): GithubWebhookMa
     const completedAt = completionTime == null ? null : timestamp(completionTime);
     if (!id || !name || !eventName || !branch || !headSha || !runNumber || !status || result === undefined ||
         startedAt === undefined || completedAt === undefined) return undefined;
+    // ios-testflight.yml titles an upload after its own run number; a receipt check names the older build it reads.
+    const uploadTitle = `Upload TestFlight build ${runNumber}`;
+    const upload = /^\.github\/workflows\/ios-testflight\.ya?ml(?:@.*)?$/iu.test(path) &&
+      eventName === 'workflow_dispatch' && [name, text(workflowRun?.display_title, 255)].includes(uploadTitle);
+    const recordedName = upload ? uploadTitle
+      : /^Upload TestFlight build \d+$/iu.test(name)
+        ? text(object(payload.workflow)?.name, 255) || path || 'Unnamed workflow' : name;
     return {
       kind: 'workflow_run',
       repository: repo,
       id,
       name,
+      ...(recordedName !== name ? { recordedName } : {}),
       deploymentWorkflow: /^\.github\/workflows\/deploy[^/]*\.ya?ml(?:@.*)?$/iu.test(path),
       event: eventName,
       branch,

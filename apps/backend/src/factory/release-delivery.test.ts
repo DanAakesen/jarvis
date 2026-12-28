@@ -128,9 +128,23 @@ describe('describeReleases', () => {
       ['cancelled', 'TestFlight upload run for build 376 was cancelled'],
       ['unconfirmed', 'TestFlight upload run for build 376 never reported a result'],
     ]);
+    // A later upload proves nothing about an earlier commit, so its failure stays.
     expect(states(records(
       [release(1, 1), release(2, 2)], [run(1, 1, 'success', upload), run(2, 2, 'failure', upload)],
-    ))).toEqual(['1:unconfirmed', '2:superseded']);
+    ))).toEqual(['1:unconfirmed', '2:failed']);
+  });
+
+  it('never makes a preview, staging or runner-only history current', () => {
+    const data = records(
+      [release(1, 1), release(2, 2), release(3, 3)],
+      [run(1, 1, 'success', 'Deploy preview'), run(2, 2, 'success', 'Deploy staging'), run(3, 3, 'success')],
+    );
+    expect(states(data)).toEqual(['1:unconfirmed', '2:unconfirmed', '3:current']);
+    expect(describeReleases(data, null, now)[0]!.detail)
+      .toBe('Deploy preview succeeded; no production deployment is recorded');
+    expect(states(records(
+      [release(1, 1), release(2, 2)], [run(1, 1, 'success', 'Runner deploy'), run(2, 2, 'success', 'Runner deploy')],
+    ))).toEqual(['1:released', '2:released']);
   });
 
   it('never leaves a Release workflow failure as merely merged, or its success as deployed', () => {
