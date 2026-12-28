@@ -160,8 +160,6 @@ describe('Codex catalogue HTTP contract and ordinary-path isolation', () => {
         const body = response.json() as Record<string, unknown>;
         expect(isModelCatalogue(body)).toBe(true);
         expect(Object.keys(body).every((k) => ['source', 'deployments', 'reason'].includes(k))).toBe(true);
-        expect(body).not.toHaveProperty('codex');
-        expect(body).not.toHaveProperty('codexReason');
       }
       expect(baseRead).toHaveBeenNthCalledWith(1);
       expect(baseRead).toHaveBeenNthCalledWith(2, { fresh: true });

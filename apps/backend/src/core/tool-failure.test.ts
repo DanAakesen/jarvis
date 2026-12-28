@@ -87,7 +87,6 @@ describe('a tool whose request was delivered and then dropped', () => {
     expect(service.sideEffects()).toBe(1);
     expect(body.outcome).toBe('error');
     expect(body.confirmation).toBe('The connection dropped before it finished, so it may or may not have gone through. Check before trying again.');
-    expect(body.confirmation).not.toMatch(/Not done|could not reach/u);
     expect(body.result).toEqual({ error: body.confirmation, outcomeUnknown: true });
     expect(stored).toEqual([expect.objectContaining({ outcome: 'error' })]);
     expect(logged).toEqual([expect.objectContaining({
