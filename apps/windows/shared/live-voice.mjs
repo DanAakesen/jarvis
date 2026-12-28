@@ -61,8 +61,8 @@ export const liveStopMessages = Object.freeze({
   unknown: "Jarvis does not list that item as running.",
   refused: "Jarvis refused the stop.",
   all: Object.freeze({
-    none: "Stop sent. Nothing was running in this call.",
-    nothing: "Stop sent. Nothing was running in this call.",
+    none: "Jarvis reports no work to stop.",
+    nothing: "Jarvis found nothing running.",
     unconfirmed: "Jarvis did not answer. Work may still be running.",
   }),
   movement: "Movement is not confirmed.",
