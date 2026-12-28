@@ -9,7 +9,7 @@ import { registerSseShutdown } from './sse.js';
 import { briefingTurn, BriefingTurnError, type BriefingTurn } from '../home/briefing.js';
 import { homeBriefingRefSchema, type HomeBriefingRef, mailSelectionSchema, type MailSelection } from '@jarvis/contracts';
 import { bindSelectedMail, mailNote, releaseSelectedMail } from '../google/mail-selection.js';
-import { bindWindowsTurn, releaseWindowsTurn, windowsOriginSchema, type WindowsOriginInput, type WindowsTurnOrigin } from './windows-origin.js';
+import { bindWindowsTurn, releaseWindowsMail, releaseWindowsTurn, windowsOriginSchema, type WindowsOriginInput, type WindowsTurnOrigin } from './windows-origin.js';
 import { forgetSharedScreen, rememberSharedScreen } from './shared-screen.js';
 import type { FastifyRequest } from 'fastify';
 import { chatBlockLimits, nativeResultsSchema, uiNavigationHeaders, type ConversationSearchPage } from '@jarvis/contracts';
@@ -479,10 +479,11 @@ return {
     };
     // Answered before every other refusal, so a retry after a lost response, a stale target or a finished turn still learns what was
     // accepted. Nothing here compares text with earlier messages: only the client's own ID names an earlier press.
-    const priorSubmission = async (scope: SubmissionScope | undefined, text: string, attachmentIds: readonly string[]) => {
+    const priorSubmission = async (scope: SubmissionScope | undefined, text: string, attachmentIds: readonly string[],
+      mail?: MailSelection) => {
       if (!scope || !text) return undefined;
       const receipt = await app.conversationStore!.readSubmission!(scope.owner, submissionKey(scope.id));
-      const decision = decideSubmission(receipt ?? undefined, submissionPayloadHash(text, attachmentIds));
+      const decision = decideSubmission(receipt ?? undefined, submissionPayloadHash(text, attachmentIds, mail));
       return 'accept' in decision ? undefined : submissionAnswer(scope.id, decision);
     };
     // The same answer when the store's own transaction found the ID already used, which only a concurrent request can cause.
@@ -493,8 +494,8 @@ return {
         ? submissionAnswer(scope.id, { conflict: true, reason: error.reason }) : undefined;
     };
     const submissionInput = (scope: SubmissionScope | undefined, kind: SubmissionKind, text: string,
-      attachmentIds: readonly string[], turnId?: string) => scope ? { submission: {
-      owner: scope.owner, id: submissionKey(scope.id), kind, payloadHash: submissionPayloadHash(text, attachmentIds),
+      attachmentIds: readonly string[], turnId?: string, mail?: MailSelection) => scope ? { submission: {
+      owner: scope.owner, id: submissionKey(scope.id), kind, payloadHash: submissionPayloadHash(text, attachmentIds, mail),
       ...(turnId === undefined ? {} : { turnId }),
     } } : {};
     const ownerStopped = new DOMException('Chat reply was stopped', 'AbortError');
@@ -772,7 +773,8 @@ return {
       const turnStartedAt = performance.now();
       const store = app.conversationStore;
       const submission = submissionScope(request, request.body.submissionId);
-      const priorTurn = await priorSubmission(submission, request.body.text.trim(), request.body.attachmentIds ?? []);
+      const priorTurn = await priorSubmission(submission, request.body.text.trim(), request.body.attachmentIds ?? [],
+        request.body.mailSelection);
       if (priorTurn) return reply.code(409).send(priorTurn);
       const explicitEngine = request.body.engine;
       const origin = request.body.windowsOrigin && request.principal
@@ -924,7 +926,7 @@ return {
           model: null,
           ...(owner && request.body.draftRevision !== undefined && !session.runtimeTest
             ? { draft: draftToSend(app, owner, request.body.draftRevision) } : {}),
-          ...submissionInput(turnSubmission, 'turn', text, attachmentIds),
+          ...submissionInput(turnSubmission, 'turn', text, attachmentIds, undefined, selection),
           ...(sourceItemId === undefined ? {} : { sourceItemId }),
           ...(visualContext ? { visualContext: persistedVisualContext(visualContext) } : {}),
           ...(attachmentIds.length > 0 ? {
@@ -1498,8 +1500,9 @@ return {
                 });
               }
               activeTurn.consumedThrough = nextFollowUp.message.id;
-              // A follow-up is its own request: the iPhone selection ends with the message that carried it.
+              // A follow-up is its own request: a Mail selection ends with the message that carried it.
               releaseSelectedMail(turnMessageId);
+              releaseWindowsMail(turnMessageId);
               turnMessageId = nextFollowUp.message.id;
               turnMotion = nextFollowUp.expectedMotion;
               turnText = nextFollowUp.message.text;
