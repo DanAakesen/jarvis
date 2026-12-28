@@ -285,6 +285,43 @@ final class PiRuntimeTests: XCTestCase {
         try await olderClient.end()
     }
 
+    func testARetryConnectionAnnouncesTheCallsMuteAndRunningCameraAtReady() async throws {
+        let base = try XCTUnwrap(URL(string: "https://jarvis.example"))
+        let ready = #"{"type":"jarvis.session.ready","sessionId":7}"#
+        let typed = #"{"type":"jarvis.voice.input_text.ready","maxChars":4000,"interruptResponse":true,"acceptsMicrophoneSuspended":true}"#
+        func sent(startsMuted: Bool, cameraOn: Bool) async throws -> [String] {
+            let socket = VoiceEndSocket()
+            let client = VoiceSessionClient(
+                baseURL: base, transport: socket, startsMuted: startsMuted, cameraOn: cameraOn)
+            try await client.start(accessToken: "a.b.c")
+            await socket.emit(ready)
+            await socket.emit(typed)
+            let announced = cameraOn ? #"{"on":true,"type":"jarvis.camera.state"}"# : #"{"type":"jarvis.microphone.active"}"#
+            var seen = await socket.waitForText(announced, timeout: .seconds(5))
+            XCTAssertTrue(seen)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            seen = false
+            while !seen, ContinuousClock.now < deadline {
+                do {
+                    try await client.sendInputText(clientMessageID: "retry-1", text: "Hi", captureSuspended: true)
+                    seen = true
+                } catch { try await Task.sleep(for: .milliseconds(5)) }
+            }
+            XCTAssertTrue(seen)
+            return await socket.sentTexts()
+        }
+
+        let kept = try await sent(startsMuted: true, cameraOn: true)
+        XCTAssertTrue(kept.contains(#"{"type":"jarvis.microphone.muted"}"#))
+        XCTAssertFalse(kept.contains(#"{"type":"jarvis.microphone.active"}"#), "a muted call is never announced open")
+        XCTAssertTrue(kept.contains(#"{"on":true,"type":"jarvis.camera.state"}"#))
+        XCTAssertFalse(try XCTUnwrap(kept.last).contains("microphoneSuspended"), "Dan's mute is not a suspension")
+
+        let fresh = try await sent(startsMuted: false, cameraOn: false)
+        XCTAssertFalse(fresh.contains { $0.contains("jarvis.camera.state") }, "a stopped camera is never announced")
+        XCTAssertTrue(try XCTUnwrap(fresh.last).contains("microphoneSuspended"))
+    }
+
     func testVoiceTerminalStateTableNeverResurrectsAFailedSession() {
         struct Row {
             let events: [VoiceSessionEvent]

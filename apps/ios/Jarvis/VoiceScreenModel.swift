@@ -220,7 +220,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private var stagedHomeBriefing: JarvisHomeBriefingRef?
     /// Tells Home that the call could not use the message it staged, once, so Home reads its briefing again.
     @ObservationIgnored private var homeBriefingRefusal = JarvisHomeBriefingRefusal()
-    /// The originating Chat of the running call, copied onto every press made in it.
+    /// The originating Chat of the call, copied onto every press made in it and kept for a Retry of that call.
     private var callLaunchOrigin: VoiceHeldPress.LaunchOrigin?
     var typedHandoffRevision: Int { typedHandoffInbox.revision }
     /// How long a sent message waits for the relay's receipt before the outcome is called unknown.
@@ -567,9 +567,16 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         liveUsageOffer.withdraw()
         startedFromCarPlay = fromCarPlay
         sessionHandoffEpoch = typedHandoffInbox.currentEpoch
-        // Only a Chat of this same signed-in session may have named the call's originating Chat.
-        callLaunchOrigin = fromCarPlay
-            ? nil : stagedLaunchOrigin.flatMap { $0.epoch == typedHandoffInbox.currentEpoch ? $0 : nil }
+        // A new call starts unmuted with no earlier media. A Retry (`resolvingModel` false) brings back the same call,
+        // so it keeps Dan's mute, a camera still running and what he sent.
+        if resolvingModel {
+            isMuted = false
+            sentMedia = []
+        }
+        callLaunchOrigin = VoiceHeldPress.LaunchOrigin.forConnection(
+            isRetry: !resolvingModel, fromCarPlay: fromCarPlay, epoch: typedHandoffInbox.currentEpoch,
+            staged: stagedLaunchOrigin, call: callLaunchOrigin
+        )
         stagedLaunchOrigin = nil
         stagedHomeBriefing = nil
         JarvisWatchBridge.shared.stopDictation()
@@ -620,6 +627,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                 baseURL: baseURL,
                 transport: URLSessionWebSocketTransport(),
                 callSettings: callSettings,
+                startsMuted: isMuted,
+                cameraOn: isCameraEnabled,
                 onMessage: { [weak self] message in
                     // Deliver buffers and their completion to the player in socket order.
                     DispatchQueue.main.async { [weak self] in
@@ -674,6 +683,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             resetTypedInput()
             liveActivitySessionID = nil
             self.httpClient = nil
+            releaseCamera()
+            updateLiveStream()
+            closePhoto()
             stopAudio()
             await liveActivity.end()
             if let failedClient { try? await failedClient.end() }
@@ -743,6 +755,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         signInRequired = false
         isAudioReady = false
         isMuted = false
+        sentMedia = []
         connectionPresentationState = connectionPresentationMachine.apply(.connected)
         voiceState = .connecting
         let source: LiveShareSource? = startsWithCamera ? .camera : nil
@@ -1205,6 +1218,14 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         requestStopScreenSharing()
         stopScreenShareMonitoring()
         stopAudio()
+        releaseCamera()
+        visualInputUnavailable = false
+        updateLiveStream()
+        closePhoto()
+        sentMedia = []
+    }
+
+    private func releaseCamera() {
         cameraBackgroundObserver = nil
         camera?.stop()
         camera = nil
@@ -1213,10 +1234,6 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         isCameraInterrupted = false
         isTorchOn = false
         cameraUnavailable = false
-        visualInputUnavailable = false
-        updateLiveStream()
-        closePhoto()
-        sentMedia = []
     }
 
     /// Account access ended (expired, revoked, signed out, or a request was refused), so the call stops now and not at
@@ -1815,7 +1832,6 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         typedInput.reset()
         typedDraft = ComposerDraft()
         typedOffered = false
-        callLaunchOrigin = nil
     }
 
     /// Chat adopts the handoff once. A Chat of another session epoch takes nothing.
@@ -2271,17 +2287,13 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         liveActivitySessionID = nil
         requestStopScreenSharing()
         stopScreenShareMonitoring()
-        cameraBackgroundObserver = nil
-        camera?.stop()
-        camera = nil
-        isCameraEnabled = false
+        releaseCamera()
         updateLiveStream()
         let failedClient = sessionClient
         sessionClient = nil
         httpClient = nil
         voiceSessionID = nil
         activeResponseID = nil
-        isMuted = false
         resetTypedInput()
         closePhoto()
         if errorMessage == nil { errorMessage = JarvisVoiceLocalization.string(.unavailable) }
