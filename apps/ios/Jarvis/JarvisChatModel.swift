@@ -281,7 +281,6 @@ final class JarvisChatModel: ObservableObject {
     private var unconfirmedTurnID: String?
     @Published private(set) var replyFocusRequest: JarvisChatFocusRequest?
     @Published private(set) var prependAnchor: JarvisChatPrependAnchor?
-    var replyTargetMessageID: String? { replyFocusRequest?.messageID }
     /// Retry keeps what was sent, including its attachments.
     @Published private(set) var failedTurn: FailedTurn?
 
@@ -412,8 +411,6 @@ final class JarvisChatModel: ObservableObject {
     private var activeMessageID: String? { lifecycle.activeMessageID }
     private var turnAcceptance: AsyncStream<String>.Continuation?
     private var acceptedTurnID: Task<String?, Never>?
-    /// Root messages of the turns this device saw the server accept. See `foreignRunningTurnMessageID`.
-    private var ownedTurnMessageIDs = Set<String>()
     private var uploadedAttachmentIDs: [UUID: String] = [:]
     private var sentTurnAttachments: [ChatHistoryAttachment] = []
     private let photoLoader = JarvisChatPhotoLoader()
@@ -541,11 +538,6 @@ final class JarvisChatModel: ObservableObject {
     /// Nil while nothing needs Dan and Activity is readable, so Chat draws no Now bar.
     var nowTitle: String? {
         JarvisNowBar.title(needsYou: needsYouCount, isUnavailable: activityError != nil)
-    }
-
-    @discardableResult
-    func load() async -> Bool {
-        await loadPrimaryOutcome() == .completed
     }
 
     @discardableResult
@@ -1501,19 +1493,6 @@ final class JarvisChatModel: ObservableObject {
         )
     }
 
-    private func isOwnTurn(_ messageID: String) -> Bool {
-        ownedTurnMessageIDs.contains(messageID)
-            || (turnRecovery?.isOwnedTurn(messageID: messageID, epoch: sessionEpoch) ?? false)
-    }
-
-    /// The running turn another device started, which Retry never races. A turn is this device's own only when it saw
-    /// the server accept it; a turn found by a lookup, left after a refusal or kept across an app restart is another
-    /// device's, which fails safe.
-    var foreignRunningTurnMessageID: String? {
-        guard isSessionValid, lifecycle.isSending, let id = activeMessageID, !isOwnTurn(id) else { return nil }
-        return id
-    }
-
     /// Adds the typed text to the reply that is running, mine or another device's: the turn shown now, or, before the
     /// server has accepted this phone's own request, that request's turn. The text leaves the composer at once, so a
     /// second press has nothing to repeat. A reply that ends or changes first gives the text back; it is never started
@@ -1880,7 +1859,6 @@ final class JarvisChatModel: ObservableObject {
             checkKeptVoicePress()
             return
         }
-        guard canRetryFailedTurn, retryCandidate != nil else { return }
         performRetry()
     }
 
@@ -4431,7 +4409,6 @@ final class JarvisChatModel: ObservableObject {
                 let wasUnaccepted = lifecycle.activeTurn == nil
                 let ackTurn = ActiveChatTurn(sessionId: message.sessionId, messageId: message.id)
                 let ackAction = lifecycle.recordUserAcknowledgement(turn: ackTurn, token: token)
-                guard ackAction != .ignore else { throw CancellationError() }
                 let rootTurn: ActiveChatTurn
                 switch ackAction {
                 case .ignore:
@@ -4453,7 +4430,6 @@ final class JarvisChatModel: ObservableObject {
                 }
                 turnMessageIDs.insert(message.id)
                 if wasUnaccepted {
-                    ownedTurnMessageIDs.insert(rootTurn.messageId)
                     turnRecovery?.recordOwnedTurn(messageID: rootTurn.messageId, epoch: sessionEpoch)
                     turnAcceptance?.yield(rootTurn.messageId)
                     turnAcceptance?.finish()

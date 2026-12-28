@@ -194,7 +194,6 @@ struct JarvisFactoryTaskDetailView: View {
                     systemImage: "arrow.clockwise",
                     identifier: "factory.progress.refresh",
                     isBusy: deliveryLoading,
-                    isDisabled: deliveryLoading,
                     showsBackground: false
                 ) { Task { await refreshDeliveryStatus(taskID: task.id, task: task) } }
             }
@@ -766,11 +765,6 @@ struct JarvisFactoryTaskDetailView: View {
         if currentID == "checks" { visibleCount = 4 }
         if currentID == "review" { visibleCount = 5 }
         if currentID == "merge_queue" { visibleCount = 6 }
-        if currentID == "merged" { visibleCount = 4 }
-        if delivery?.flowStep == nil, task.pullRequest != nil,
-           let checks = delivery?.pullRequest?.checks ?? task.checkConclusion ?? task.checks {
-            visibleCount = max(visibleCount, ["passed", "success", "successful"].contains(checks.lowercased()) ? 5 : 4)
-        }
         let visibleIDs = currentID == "merged"
             ? ["queued", "working", "pull_request", "merged"]
             : Array(ids.prefix(visibleCount))

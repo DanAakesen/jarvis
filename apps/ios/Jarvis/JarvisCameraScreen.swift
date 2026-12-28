@@ -371,9 +371,6 @@ struct JarvisCameraDelivery {
 }
 
 struct JarvisCameraScreen: View {
-    /// The camera Voice already runs, when video is on. It is reused and left running.
-    var sharedCapture: VoiceCameraCapture?
-    var sharedInterrupted = false
     let onUse: (Data) -> Void
     private var delivery: JarvisCameraDelivery?
 
@@ -398,8 +395,6 @@ struct JarvisCameraScreen: View {
     }
 
     init(sharedCapture: VoiceCameraCapture? = nil, sharedInterrupted: Bool = false, onUse: @escaping (Data) -> Void) {
-        self.sharedCapture = sharedCapture
-        self.sharedInterrupted = sharedInterrupted
         self.onUse = onUse
         _model = StateObject(
             wrappedValue: JarvisCameraModel(sharedCapture: sharedCapture, sharedInterrupted: sharedInterrupted)

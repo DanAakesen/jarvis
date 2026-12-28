@@ -543,7 +543,6 @@ public struct JarvisOutreachRecord: Decodable, Equatable, Sendable, Identifiable
     public static func label(_ value: String?) -> String {
         guard let value else { return "" }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
         var text = ""
         var inSeparator = false
         for character in trimmed {

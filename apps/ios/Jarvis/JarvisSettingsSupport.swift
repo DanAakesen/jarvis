@@ -3,7 +3,6 @@ import SwiftUI
 
 enum JarvisSettingsMetrics {
     static let rowMinimumHeight: CGFloat = 52
-    static let iconSize: CGFloat = 18
 }
 
 func jarvisSettingsOptionTitle(_ value: String, language: JarvisAppLanguage) -> String {
@@ -85,7 +84,6 @@ enum JarvisSettingsCopy {
     }
     static let loading = "Loading settings"
     static let loadFailed = "Settings did not load."
-    static let offline = "Offline. Showing the last settings."
     static let noMatch = "No setting matches."
     static let unavailable = "Not available yet"
     static let footnote = "Local agents and the Windows page (devices, tray, dictation) belong to the PC and are set there."
@@ -115,7 +113,6 @@ enum JarvisSettingsCopy {
     static let similarity = "Similarity"
     static let graphSimilarity = "Graph similarity"
     static let memoryUnavailable = "Memory settings are not in this account's settings yet."
-    static let proactive = "Proactive"
     static let proactiveSearchTitle = "Proactive settings"
     static let proactiveSearchNote = "Sources, X updates, budget, location and routine in Proactive"
     static let savedMemories = "Saved memories"
@@ -270,19 +267,14 @@ enum JarvisSettingsCopy {
     static let liveNotAvailableNote = "Live 1.2 is not available right now."
     static let voiceModelUnavailableNote = "\(liveNotAvailableNote) Applies on the next call."
     static let voiceModelStoredLiveUnavailableNote = "Live 1.2 is chosen but not available right now, so Voice will not start. Choose Realtime 2.1 to talk."
-    static let location = "Location"
-    static let locationNote = "Background location for Proactive"
     static let appleHealth = "Apple Health"
     static let appleHealthNote = "Upload key for health data"
     static let signedIn = "Signed in"
     static let connectionsCount = "connections"
     static let connectionOne = "connection"
     static let appearanceNote = "Theme, mode and surfaces"
-    static let proactiveNote = "Checks, sources and budget"
     static let savedMemoriesNote = "What Jarvis has kept"
     static let modelsNote = "Chat, PI, Voice, roles and deployments"
-    static let roleModelsNote = "A model for each role"
-    static let deploymentsNote = "Model deployments"
     static let limitsNote = "Parallel tasks and budgets"
     static let factoryNote = "Owner, branch and agent"
 
@@ -296,7 +288,6 @@ enum JarvisSettingsCopy {
     static let requestModel = "Request model"
     static let detailedOptions = "Detailed options"
     static let hideDetailedOptions = "Hide detailed options"
-    static let optionalSettings = "Optional settings"
     static let versionUpgradeOption = "Version upgrade"
     static let contentFilter = "Content filter"
     static let openActivity = "Open Activity"
@@ -307,5 +298,4 @@ enum JarvisSettingsCopy {
     static let provisioningNotSelectableNote = "Pending deployments become selectable in Role models after provisioning succeeds and Settings refreshes."
     static let ambiguousModelNote = "Multiple versions or SKUs match this model. Choose exact options below."
     static let removeDeploymentMessage = "Sends a removal request to Activity for approval. Active deployments used by Jarvis or any role are protected until switched away."
-    static let noEditableFields = "No editable fields"
 }

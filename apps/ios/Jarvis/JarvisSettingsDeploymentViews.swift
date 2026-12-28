@@ -689,8 +689,6 @@ final class JarvisDeploymentsController {
 
 /// Cohesive Deployments section embedded inside `JarvisSettingsModelsPage`.
 struct JarvisSettingsDeploymentsSection: View {
-    @Environment(\.jarvisTheme) private var theme
-    @Environment(\.jarvisDesign) private var design
     let controller: JarvisDeploymentsController
     let client: JarvisSettingsClient?
     let language: JarvisAppLanguage
@@ -769,7 +767,6 @@ struct JarvisSettingsDeploymentsSection: View {
 }
 
 private struct JarvisDeploymentRequestPanel: View {
-    @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisDesign) private var design
     @Bindable var controller: JarvisDeploymentsController
     let client: JarvisSettingsClient?
@@ -1083,7 +1080,6 @@ private struct JarvisDeploymentRequestPanel: View {
 }
 
 private struct JarvisDeploymentListPanel: View {
-    @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisDesign) private var design
     @Bindable var controller: JarvisDeploymentsController
     let client: JarvisSettingsClient?

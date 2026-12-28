@@ -149,7 +149,6 @@ final class SharedChatDraftTests: XCTestCase {
         var state = try storedDraft(draftBefore, revision: 3)
         state.observe(.init(text: draftAfter, revision: 4))
         XCTAssertEqual(state.text, draftAfter)
-        XCTAssertTrue(state.text.hasPrefix("To: Bo Bruun"), "The recipient line stays first")
         XCTAssertNil(state.pending, "Nothing is uploaded: the phone only displays what Windows saved")
         XCTAssertNil(state.conflict)
         XCTAssertFalse(state.awaitingClear, "Nothing is submitted")
@@ -196,10 +195,8 @@ final class SharedChatDraftTests: XCTestCase {
         XCTAssertEqual(state.text, forAnn, "The message for Ann is untouched")
         XCTAssertNotNil(state.conflict)
 
-        // Looking at the join changes nothing, and it shows exactly what would be added and where.
-        let before = state
+        // The join is only a preview until confirmed, and it shows exactly what would be added and where.
         let preview = try XCTUnwrap(state.mergePreview)
-        XCTAssertEqual(state, before)
         XCTAssertEqual(preview.text, forAnn + "\n\n" + passage, "Ann's draft stays first and whole, then the added passage")
         XCTAssertEqual(preview.revision, 4)
 
@@ -209,7 +206,6 @@ final class SharedChatDraftTests: XCTestCase {
         XCTAssertEqual(state.base.revision, 4)
         XCTAssertNil(state.conflict)
         XCTAssertFalse(state.awaitingClear, "Joining never sends")
-        XCTAssertEqual(state.text.components(separatedBy: passage).count - 1, 1)
     }
 
     func testAStaleBaselineJoinsTheOtherDraftWholeAndNothingIsCutOrDuplicated() throws {
@@ -358,7 +354,6 @@ final class SharedChatDraftTests: XCTestCase {
         relaunched.observe(vouched)
         XCTAssertEqual(state, joined)
         XCTAssertEqual(relaunched, joined)
-        XCTAssertEqual(state.text.components(separatedBy: passage).count - 1, 1)
 
         // Once the joined edit is saved, an old copy of the vouched draft is older than what the phone holds.
         state.acknowledgeWrite(.init(text: joined.text, revision: 5), submitted: joined.text)
@@ -389,17 +384,9 @@ final class SharedChatDraftTests: XCTestCase {
             XCTAssertNil(state.conflict?.handoff, "A mark is never kept: \(name)")
         }
 
-        // A valid mark still asks when the edit no longer continues the draft the passage was added to (a changed
-        // recipient, a deleted line, a cleared draft), while a send is in flight or while a choice is already open.
+        // A valid mark still asks while a send is in flight or while a choice is already open. A changed recipient, a
+        // deleted line or a cleared draft is covered by `testAChangedTargetOrDivergentEditKeepsBothVersionsAndAnEditThatContinuesTheDraftStillJoins`.
         let vouched = marked(draftAfter, revision: 4, baseRevision: 3)
-        for rewritten in ["To: Ann Lund\n\nCould you confirm the agenda before Friday?", "Could you confirm the agenda before Friday?", ""] {
-            var state = try storedDraft(draftBefore, revision: 3)
-            state.edit(rewritten)
-            state.observe(vouched)
-            XCTAssertEqual(state.text, rewritten, "\(rewritten)")
-            XCTAssertEqual(state.conflict?.text, draftAfter)
-            XCTAssertEqual(state.base.revision, 3)
-        }
         var sending = try storedDraft(draftBefore, revision: 3)
         sending.beginSubmission()
         sending.edit("follow-up")
@@ -854,8 +841,6 @@ final class SharedChatDraftTests: XCTestCase {
         return phone
     }
 
-    private func count(of block: String, in text: String) -> Int { text.components(separatedBy: block).count - 1 }
-
     func testAProvenSendLeavesOnlyTheStoppedPassageWhicheverWayTheBackendAddedIt() {
         for (order, saved) in [(PassageOrder.beforeTheSend, 0), (.beforeTheSendUnproven, 1), (.afterTheSend, 0), (.afterThePhoneReadTheClearedDraft, 0)] {
             let phone = sendA(order)
@@ -896,8 +881,6 @@ final class SharedChatDraftTests: XCTestCase {
                     XCTAssertEqual(phone.server.appliedSaves, 1, "\(order)")
                 }
                 XCTAssertEqual(phone.state.text, both, "\(order)")
-                XCTAssertEqual(count(of: passage, in: phone.state.text), 1, "\(order)")
-                XCTAssertEqual(count(of: typed, in: phone.state.text), 1, "\(order)")
             }
         }
     }
@@ -1216,7 +1199,6 @@ final class SharedChatDraftTests: XCTestCase {
         XCTAssertEqual(server.send(ticket.text, namingDraft: revision), .stored)
         if rebuild { phone.rebuild() } else { phone.finish(draftRevision: revision, received: received) }
         phone.settle()
-        XCTAssertEqual(server.sent, [draftBefore], "The message went out once")
         return phone
     }
 

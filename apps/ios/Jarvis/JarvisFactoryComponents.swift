@@ -14,8 +14,6 @@ enum JarvisFactoryLayout {
     static let closeTouch: CGFloat = 44
     static let formLabel: CGFloat = 64
     static let fieldMinHeight: CGFloat = 40
-    static let sendSize: CGFloat = 32
-    static let bottomClearance: CGFloat = 24
 }
 
 /// Symbol names the Factory screens draw directly.
@@ -24,13 +22,11 @@ enum JarvisFactoryGlyph {
     static let send = "arrow.up"
     static let more = "ellipsis"
     static let folder = "folder"
-    static let check = "checkmark"
     static let chevronDown = "chevron.down"
     static let chevronRight = "chevron.right"
     static let github = "arrow.up.right"
     static let plus = "plus"
     static let search = "magnifyingglass"
-    static let filter = "line.3.horizontal.decrease"
 }
 
 enum JarvisFactoryTime {
@@ -124,7 +120,6 @@ struct FactoryRowLabel: View {
         switch row.note {
         case .checksFailed, .sessionCrashed, .sessionExpired: return palette.critical
         case .checksPassed: return palette.positive
-        case .awaitingTest: return factory.color(.test)
         case .needsYou: return factory.color(.decision)
         case .activity: return factory.color(row.needsDecision ? .decision : .working)
         default: return palette.inkMuted

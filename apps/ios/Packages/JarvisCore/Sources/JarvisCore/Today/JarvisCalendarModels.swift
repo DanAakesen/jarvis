@@ -322,8 +322,6 @@ public struct JarvisCalendarEventMoveSession: Equatable, Sendable {
         nextToken &+= 1
         activeEventID = eventID
         activeToken = nextToken
-        translationWidth = 0
-        translationHeight = 0
         return nextToken
     }
 

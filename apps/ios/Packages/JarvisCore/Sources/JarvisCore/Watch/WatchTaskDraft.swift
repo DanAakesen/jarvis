@@ -200,12 +200,6 @@ public struct WatchTaskSubmissionState: Codable, Equatable, Sendable {
         uncertain = false
     }
 
-    static func restore(from data: Data) throws -> Self {
-        var value = try JSONDecoder().decode(Self.self, from: data)
-        try value.restoreAfterProcessDeath()
-        return value
-    }
-
     mutating func restoreAfterProcessDeath() throws {
         if sending {
             sending = false

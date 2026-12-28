@@ -94,7 +94,6 @@ struct JarvisBarChart: View {
     let points: [JarvisChartPoint]
     var goal: Double?
     var highlightsLast = true
-    var unit = ""
     var height: CGFloat = 120
     @Environment(\.jarvisDesign) private var design
 

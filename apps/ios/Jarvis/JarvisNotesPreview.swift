@@ -3,20 +3,6 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
-#Preview("Noter · Dansk") {
-    @Previewable @State var selectedTab: JarvisNotesTab = .notes
-    NavigationStack {
-        JarvisNotesArea(
-            client: JarvisNotesPreview.makeClient(),
-            language: .en,
-            onRetryConfiguration: {},
-            selectedTab: $selectedTab
-        )
-    }
-    .environmentObject(JarvisNavigationModel())
-    .environment(\.locale, JarvisAppLanguage.en.locale)
-}
-
 #Preview("Notes · English") {
     @Previewable @State var selectedTab: JarvisNotesTab = .notes
     NavigationStack {

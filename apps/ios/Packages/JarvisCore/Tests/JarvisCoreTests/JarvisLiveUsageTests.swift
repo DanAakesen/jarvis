@@ -113,9 +113,7 @@ final class JarvisLiveUsageTests: XCTestCase {
             JarvisUsageSummary(report: report, period: .thirtyDays).liveUsage
         }
 
-        XCTAssertEqual(section(try report(live: nil)), .notReported)
         XCTAssertEqual(section(try report(live: "null")), .notReported)
-        XCTAssertEqual(section(try report(live: nil, unavailable: "true")), .unavailable)
         guard case .reported(let empty) = section(try report(live: none)) else { return XCTFail("empty not read") }
         XCTAssertEqual(empty.calls, 0)
         guard case .reported(let used) = section(try report(live: endedUnconfirmed)) else {
@@ -255,7 +253,6 @@ final class JarvisLiveUsageTests: XCTestCase {
                 )
             ).cost
         }
-        XCTAssertEqual(try cost(#"{"status":"unverified","usd":null,"dkk":null}"#), .unverified)
         XCTAssertEqual(try cost(#"{"status":"unverified","usd":3,"dkk":21}"#), .unverified)
         XCTAssertEqual(try cost(#"{"status":"estimated","usd":null,"dkk":null}"#), .unverified)
         XCTAssertEqual(

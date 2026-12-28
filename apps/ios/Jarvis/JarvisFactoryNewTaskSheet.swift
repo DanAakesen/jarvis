@@ -382,7 +382,7 @@ struct FactoryNewTaskCard: View {
     }
 }
 
-/// The bar that replaces the tabs while the New task card is open: Dictate, Cancel and the one main action.
+/// The bar that replaces the tabs while the New task card is open: Cancel and the one main action.
 struct FactoryNewTaskBar: View {
     @ObservedObject var draft: FactoryNewTaskModel
     let copy: JarvisFactoryCopy
@@ -408,15 +408,6 @@ struct FactoryNewTaskBar: View {
 
     private var bar: some View {
         JarvisFloatingBar(isHug: true, showsSearch: false) {
-            JarvisIconButton(
-                title: "Dictate",
-                systemImage: "mic",
-                identifier: "factory.newTask.dictate",
-                isDisabled: true,
-                hint: "Dictation is not available in the Factory yet.",
-                showsBackground: false
-            ) {}
-            JarvisFloatingBarSeparator()
             JarvisFloatingBarButton(
                 title: copy.text(.cancel),
                 systemImage: nil,

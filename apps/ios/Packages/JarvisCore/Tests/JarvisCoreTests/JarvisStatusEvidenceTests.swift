@@ -116,10 +116,6 @@ final class JarvisStatusEvidenceTests: XCTestCase {
             ]
         )
         XCTAssertEqual(JarvisStatusLogic.detailEvidence(for: entry), "Runtime turn")
-        XCTAssertNotEqual(
-            JarvisStatusLogic.detailEvidence(for: entry),
-            String(describing: JarvisStatusLogic.reason(for: entry))
-        )
     }
 
     func testMirrorDecodingRetainsLastRunOutcomeAndReadReason() throws {

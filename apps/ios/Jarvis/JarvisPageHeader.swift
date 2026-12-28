@@ -1,13 +1,6 @@
 import JarvisCore
 import SwiftUI
 
-enum JarvisDashboardCardMetrics {
-    /// Fallback tint for cards: the design's surface.
-    static func defaultTone(_ colorScheme: ColorScheme) -> Color {
-        JarvisDesignPalette.current.surface
-    }
-}
-
 /// Where a page header is drawn. On iPhone nothing to press sits at the top: the header at the top shows the title
 /// and passive information, and the back button and actions of the same header move into a floating bar at the
 /// bottom, within thumb reach. `.inline` draws everything in one row (previews and the gallery).
@@ -46,7 +39,6 @@ struct JarvisPageHeader<Actions: View>: View {
     @Environment(\.jarvisHeaderSlot) private var slot
     @Environment(\.jarvisSearchPlacement) private var searchPlacement
     let title: String
-    let language: JarvisAppLanguage
     let leading: AnyView?
     let info: AnyView?
     let topAction: AnyView?
@@ -61,7 +53,6 @@ struct JarvisPageHeader<Actions: View>: View {
         @ViewBuilder actions: () -> Actions
     ) {
         self.title = title
-        self.language = language
         self.leading = leading
         self.info = info
         self.topAction = topAction
@@ -336,8 +327,6 @@ struct JarvisSectionHeadline<Accessory: View>: View {
         self.accessory = accessory()
     }
 
-    @Environment(\.jarvisDesign) private var design
-
     var body: some View {
         HStack(alignment: .center, spacing: theme.spacing.small) {
             JarvisSectionTitle(title: title)
@@ -490,14 +479,6 @@ struct JarvisPageHeroCard<Accessory: View, Content: View>: View {
     let title: String
     let accessory: Accessory
     let content: Content
-    private var fillsHeight = false
-
-    /// Stretches the card to the height its parent offers, so cards in a carousel share one height.
-    func fillingHeight(_ fills: Bool = true) -> Self {
-        var copy = self
-        copy.fillsHeight = fills
-        return copy
-    }
 
     init(title: String, @ViewBuilder accessory: () -> Accessory, @ViewBuilder content: () -> Content) {
         self.title = title
@@ -512,7 +493,7 @@ struct JarvisPageHeroCard<Accessory: View, Content: View>: View {
             }
             content
         }
-        .frame(maxWidth: .infinity, maxHeight: fillsHeight ? .infinity : nil, alignment: .topLeading)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
         .padding(theme.spacing.large)
         .jarvisDashboardSurface()
         .accessibilityElement(children: .contain)
@@ -740,7 +721,6 @@ struct JarvisPageLoadingView: View {
 
 /// The loading rule's quiet pulse (#2424) on each text placeholder. Never apply to a card or page surface.
 private struct JarvisLoadingShimmer: ViewModifier {
-    @Environment(\.jarvisTheme) private var theme
     var forceReducedMotion = false
     /// Scrolled out of sight pauses the pulse; `JarvisBreathing` pauses it offscreen, in the background and with
     /// Reduce Motion.

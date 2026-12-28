@@ -165,7 +165,6 @@ public struct JarvisCalendarRecurrenceDraft: Equatable, Sendable, Codable {
         let editedCount = count
         let editedWeekdays = weekdays
         let editedCustomWeekdays = hasCustomWeekdayClauses
-        let editedState = wasEdited
 
         originalRules = latest.originalRules
         originalChoice = latest.originalChoice
@@ -178,7 +177,6 @@ public struct JarvisCalendarRecurrenceDraft: Equatable, Sendable, Codable {
         count = endEdited ? editedCount : latest.count
         weekdays = weekdaysEdited ? editedWeekdays : latest.weekdays
         hasCustomWeekdayClauses = weekdaysEdited ? editedCustomWeekdays : latest.hasCustomWeekdayClauses
-        wasEdited = editedState
     }
 
     public mutating func setWeekdays(_ values: [Int]) {

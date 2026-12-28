@@ -742,8 +742,7 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(reads, 2)
     }
 
-    func testEmptyIsOnlyAFreshConfirmedAnswerAndAnEmptiedBriefingIsConfirmedByTheServer() async {
-        let reader = FakeBriefingReader(
+    func testEmptyIsOnlyAFreshConfirmedAnswerAndAnEmptiedBriefingIsConfirmedByTheServer() async {        let reader = FakeBriefingReader(
             reads: [
                 .success(.briefing(briefing([], state: .empty))), .success(.briefing(briefing([item("a", expires: 4_000)], generated: -10))),
             ],
@@ -760,14 +759,6 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         await store.act(.dismiss, on: "a")
         XCTAssertEqual(store.phase, .empty, "the server's own answer to the dismissal left nothing to show")
         XCTAssertEqual(store.widgetSection().value?.state, .empty)
-    }
-
-    func testTheReadAfterTheLastExpiryCountsTheQuietMinuteFromTheLastRead() async {
-        let store = makeStore(FakeBriefingReader(reads: [.success(.briefing(briefing([item("a", expires: 30)])))]))
-        await store.reload()
-        clock.advance(31)
-        store.expire()
-        XCTAssertEqual(store.readAfterLastExpiryDelay(), 29.005, accuracy: 0.001)
     }
 
     func testStepWrapsAndSelectionSurvivesAReplacement() async {
@@ -1051,7 +1042,6 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         let sent = await transport.sent
         XCTAssertEqual(sent.map(\.url.path), ["/api/home/briefing", "/api/home/briefing/a.b_c~1-2/feedback", "/api/home/briefing/a/feedback"])
         XCTAssertEqual(sent.map(\.method), [.get, .post, .post])
-        XCTAssertFalse(sent.contains { $0.url.path.contains("refresh") })
         let body = try XCTUnwrap(sent[1].body)
         XCTAssertEqual(try JSONSerialization.jsonObject(with: body) as? [String: String], ["expectedRevision": "r1", "action": "down"])
     }

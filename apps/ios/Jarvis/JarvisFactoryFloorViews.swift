@@ -20,7 +20,6 @@ struct FactoryTaskRows: View {
     @Binding var expandedTaskID: String?
     var showsLabels = false
     @Environment(\.openURL) private var openURL
-    @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
     private enum Chunk: Identifiable {
@@ -173,7 +172,6 @@ struct FactoryHiddenNeedsLine: View {
     let decisions: Int
     let tests: Int
     let onClear: () -> Void
-    @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
     var body: some View {

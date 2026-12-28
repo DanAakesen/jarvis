@@ -298,56 +298,6 @@ extension View {
     }
 }
 
-/// Notes and task rows share the same open, pin and confirmed-delete interactions.
-struct JarvisNoteActionRow<Content: View>: View {
-    let title: String
-    var accessibilityValue = ""
-    let identifier: String
-    let pinTitle: String
-    let pinImage: String
-    let deleteTitle: String
-    var isPinned = false
-    var isDisabled = false
-    var extraActionTitle: String?
-    var onExtra: (() -> Void)?
-    let onOpen: () -> Void
-    let onPin: () -> Void
-    let onDelete: () -> Void
-    @ViewBuilder let content: () -> Content
-
-    private var actions: [JarvisSwipeAction] {
-        let pin = JarvisSwipeAction(id: identifier + ".pin", title: pinTitle, systemImage: pinImage, perform: onPin)
-        if isPinned { return [pin] }
-        return [pin, .init(id: identifier + ".delete", title: deleteTitle, systemImage: "trash",
-                            isDestructive: true, perform: onDelete)]
-    }
-
-    var body: some View {
-        JarvisRowButton(identifier: identifier, action: onOpen, content: content)
-            .accessibilityLabel(title)
-            .accessibilityValue(accessibilityValue)
-            .modifier(JarvisOptionalAccessibilityAction(title: isPinned ? deleteTitle : nil, action: isDisabled ? nil : onDelete))
-            .modifier(JarvisOptionalAccessibilityAction(title: extraActionTitle, action: isDisabled ? nil : onExtra))
-            .disabled(isDisabled)
-            .jarvisSwipeRow(trailing: actions, isEnabled: !isDisabled)
-    }
-}
-
-/// An accessibility action that exists only when the row has one, such as Complete on a task row.
-private struct JarvisOptionalAccessibilityAction: ViewModifier {
-    let title: String?
-    let action: (() -> Void)?
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if let title, let action {
-            content.accessibilityAction(named: Text(title), action)
-        } else {
-            content
-        }
-    }
-}
-
 /// A horizontal hairline for row separators drawn in an overlay, where `Divider` would pick the wrong axis.
 struct JarvisHairline: View {
     var body: some View {

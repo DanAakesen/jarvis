@@ -167,7 +167,6 @@ final class JarvisDraftStoreTests: XCTestCase {
         let savedNote = await server.note(at: "Inbox/a.md")
         let saved = try XCTUnwrap(savedNote)
         XCTAssertEqual(saved.content, edited)
-        XCTAssertEqual(saved.content.components(separatedBy: "![[photo.jpg]]").count, 2)
         let writes = await server.saveCount
         XCTAssertEqual(writes, 1)
     }

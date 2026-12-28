@@ -25,8 +25,4 @@ extension JarvisNotePageView {
         }
     }
 }
-#else
-extension JarvisNotePageView {
-    func applyScreenshotState() async {}
-}
 #endif

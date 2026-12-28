@@ -168,7 +168,6 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(requests.map(\.url.path), ["/api/inbox/items", "/api/inbox/items"])
         XCTAssertEqual(requests[0].url.query, "limit=200")
         XCTAssertEqual(requests[1].url.query, "limit=200&scope=personal")
-        XCTAssertFalse(requests.contains { $0.url.query?.contains("includeClosed") == true }, "closed notes are asked for only when wanted")
     }
 
     func testInboxPageKeepsTheServersCutFlagAndSaysItsOwnCut() async throws {
@@ -1957,9 +1956,7 @@ final class JarvisClientTransportTests: XCTestCase {
         do {
             _ = try await task.value
             XCTFail("Expected cancellation")
-        } catch is CancellationError {
-            XCTAssertTrue(true)
-        }
+        } catch is CancellationError {}
     }
 
     func testWatchCredentialsUseOwnerAuthenticationWithoutReplacingOwnerToken() async throws {

@@ -128,9 +128,7 @@ struct JarvisSettingsFields {
 
 /// The shared pushed page: a scrolling body, a status line, and the floating bottom bar with Back and Undo.
 struct JarvisSettingsPage<Content: View>: View {
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.jarvisTheme) private var theme
     let title: String
     var model: JarvisSettingsSaveModel?
     var tag: String?
@@ -178,7 +176,6 @@ struct JarvisSettingsGroupPanel<Content: View>: View {
     let title: String
     var note: String?
     @ViewBuilder let content: () -> Content
-    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {

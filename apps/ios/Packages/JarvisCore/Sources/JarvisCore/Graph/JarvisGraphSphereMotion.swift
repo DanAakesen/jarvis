@@ -319,7 +319,6 @@ public struct JarvisGraphSphereState: Sendable {
     public mutating func recenter(motion: JarvisGraphSphereMotion) {
         userZoom = 1
         focus(on: nil, motion: motion)
-        if motion.isStill { settle() }
     }
 
     /// The yaw and pitch that bring a direction to the front.

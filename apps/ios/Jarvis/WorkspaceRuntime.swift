@@ -542,7 +542,6 @@ final class WorkspaceRuntime: ObservableObject {
                 case .connectionInterrupted:
                     activeSessionID = nil
                     resetSnapshotPublishingForNewStreamOrSession()
-                    phoneCommands.connectionInterrupted()
                     cancelDeviceLookups()
                     connectionStatus = .reconnecting
                 case .settingsChanged:
@@ -765,11 +764,9 @@ final class WorkspaceRuntime: ObservableObject {
             guard let view = knownViews[action.windowId] else { return false }
             present(viewId: action.windowId, view: view)
         case .close:
-            guard knownViews[action.windowId] != nil else { return false }
             knownViews.removeValue(forKey: action.windowId)
             dismiss(viewId: action.windowId)
         case .minimise:
-            guard knownViews[action.windowId] != nil else { return false }
             dismiss(viewId: action.windowId)
         }
         if let sessionId = activeSessionID {
@@ -1174,11 +1171,6 @@ final class WorkspaceRuntime: ObservableObject {
 
     private func updateConnectionStatus(for error: any Error, origin: WorkspaceConnectionOrigin) {
         guard matches(origin) else { return }
-        if let workspaceError = error as? JarvisWorkspaceClientError,
-           workspaceError == .staleConnection || workspaceError == .noActiveConnection {
-            connectionStatus = .stale
-            return
-        }
         if let clientError = error as? JarvisClientError {
             switch clientError {
             case .signInRequired, .notOwner:

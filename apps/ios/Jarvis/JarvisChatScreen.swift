@@ -9,11 +9,7 @@ enum JarvisChatScreenMetrics {
     static let chatMessageMaximumWidth: CGFloat = 360
     static let chatComposerSpacing: CGFloat = 10
     static let chatComposerTextInset: CGFloat = 14
-    static let chatUserBubbleBorderOpacity: Double = 0.34
-    static let chatUserBubbleBorderWidth: CGFloat = 1
     static let chatSheetCornerRadius: CGFloat = 28
-    static let chatGlassOpacity: CGFloat = 0.16
-    static let chatBubbleVerticalInset: CGFloat = 4
     static let chatComposerPhotoSize: CGFloat = 76
     static let chatMessagePhotoSize: CGFloat = 220
     static let chatMergePreviewMaxHeight: CGFloat = 160
@@ -81,7 +77,6 @@ private final class ChatWarmOpenLiveContext {
 }
 
 struct JarvisChatScreen: View {
-    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisDesign) private var design
@@ -132,11 +127,6 @@ struct JarvisChatScreen: View {
     @State private var warmOpenOrchestrator: ChatWarmOpenOrchestrator
     @State private var warmOpenContext: ChatWarmOpenLiveContext
     @State private var didOpenInitialActivitySheet = false
-
-    private var reduceMotion: Bool {
-        systemReduceMotion || (JarvisChatFeedbackFixtureTransport.isEnabled &&
-            ProcessInfo.processInfo.arguments.contains("--ui-test-chat-follow-reduced-motion"))
-    }
 
     init(
         client: JarvisClient?,
@@ -1467,14 +1457,6 @@ struct JarvisChatScreen: View {
         } else {
             model.stopLiveStream()
         }
-    }
-
-    private var addAttachmentHint: String {
-        if model.fixtureMode { return copy(.attachmentsUnavailable) }
-        if model.pendingAttachments.count >= ChatAttachmentLimits.maximumCount {
-            return copy(.removeAttachmentHint)
-        }
-        return ""
     }
 
     private var sendHint: String {

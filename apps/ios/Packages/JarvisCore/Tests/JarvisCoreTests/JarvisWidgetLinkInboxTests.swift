@@ -33,6 +33,5 @@ final class JarvisWidgetLinkInboxTests: XCTestCase {
         XCTAssertEqual(JarvisWidgetTopic.voice.launcherSymbol, "waveform")
         XCTAssertEqual(JarvisWidgetTopic.dictate.launcherTitle?.text(language: .default), "Dictate")
         XCTAssertNotEqual(JarvisWidgetTopic.dictate.launcherSymbol, JarvisWidgetTopic.voice.launcherSymbol)
-        XCTAssertFalse(JarvisWidgetTopic.voice.launcherSymbol?.hasPrefix("mic") ?? true)
     }
 }

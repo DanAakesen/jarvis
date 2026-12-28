@@ -938,10 +938,8 @@ struct JarvisFloatingBar<Content: View>: View {
     var hasContent = true
     var showsSearch = true
     let content: Content
-    @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisShell) private var shell
     @Environment(\.jarvisSearchPlacement) private var placement
-    @Environment(\.colorScheme) private var colorScheme
 
     init(isHug: Bool = false, hasContent: Bool = true, showsSearch: Bool = true, @ViewBuilder content: () -> Content) {
         self.isHug = isHug
@@ -953,7 +951,6 @@ struct JarvisFloatingBar<Content: View>: View {
     private var hasSearch: Bool { showsSearch && placement == .bar && shell != nil }
 
     var body: some View {
-        let palette = design.palette
         HStack(spacing: isHug ? 6 : 4) {
             if hasContent { content }
             if hasSearch {

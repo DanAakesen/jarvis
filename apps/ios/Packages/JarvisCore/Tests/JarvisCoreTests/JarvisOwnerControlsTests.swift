@@ -1684,7 +1684,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
     @MainActor
     func testAFindingThumbIsGuardedByTheVoteTheOwnerSawSoAStaleTapAndANewerLaterVoteChangeNothing() async throws {
         let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
-        await server.setEmitsRevisions(true)
         await server.seedFinding(Self.findingID, feedback: nil)
         let owner = try makeClient(server)
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: owner))
@@ -1742,7 +1741,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
     @MainActor
     func testAFindingThumbIsNeverSentWhenTheLinkedVoteIsNotKnownAndALaterTapWorks() async throws {
         let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
-        await server.setEmitsRevisions(true)
         await server.seedFinding(Self.findingID, feedback: nil)
         let owner = try makeClient(server)
         let proactive = JarvisProactiveClient(client: owner)
@@ -1812,7 +1810,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
     @MainActor
     func testAFindingThumbOnAMessageOutsideTheRecentListStaysGuardedByTheExactLookup() async throws {
         let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
-        await server.setEmitsRevisions(true)
         await server.seedFinding(Self.findingID, feedback: nil)
         await server.hideFromList("m1")
         let owner = try makeClient(server)
@@ -1841,7 +1838,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
 
         // A message that was shown and has since left the list is judged by the lookup, not by its absence.
         let shownThenGone = OutreachServerDouble(rowsJSON: linkedRowsJSON)
-        await shownThenGone.setEmitsRevisions(true)
         await shownThenGone.seedFinding(Self.findingID, feedback: nil)
         let goneOwner = try makeClient(shownThenGone)
         let goneModel = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: goneOwner))
@@ -1860,7 +1856,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
     @MainActor
     func testAFindingConfirmedUnlinkedIsSentWithNullAndALinkThatAppearedMeanwhileIsRefusedWithNothingSaved() async throws {
         let server = OutreachServerDouble(rowsJSON: "[]")
-        await server.setEmitsRevisions(true)
         await server.seedFinding(Self.findingID, feedback: nil)
         let owner = try makeClient(server)
         let proactive = JarvisProactiveClient(client: owner)
@@ -1907,7 +1902,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
     @MainActor
     func testAMessageThatWasShownAndIsNoLongerLinkedIsAChangeAndTheFindingIsNotWrittenAsUnlinked() async throws {
         let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
-        await server.setEmitsRevisions(true)
         await server.seedFinding(Self.findingID, feedback: nil)
         let owner = try makeClient(server)
         let proactive = JarvisProactiveClient(client: owner)
@@ -1922,7 +1916,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
 
         // The link disappears after the thumb was prepared: the server refuses it, possibly with no message to show.
         let second = OutreachServerDouble(rowsJSON: linkedRowsJSON)
-        await second.setEmitsRevisions(true)
         await second.seedFinding(Self.findingID, feedback: nil)
         await second.setConflictOmitsCurrent(true)
         let secondOwner = try makeClient(second)
@@ -1945,7 +1938,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
     @MainActor
     func testALinkThatVanishesMidSaveGets409WithoutCurrentKeepsTheDraftAndOnlyTheNextTapLooksItUpAgain() async throws {
         let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
-        await server.setEmitsRevisions(true)
         await server.seedFinding(Self.findingID, feedback: nil)
         await server.setConflictOmitsCurrent(true)
         let owner = try makeClient(server)
@@ -1995,7 +1987,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
     @MainActor
     func testASavedLinkedWriteWhoseReadBackFailedStaysSavedIsNeverReplayedAndTheNextVoteLooksTheItemUpAgain() async throws {
         let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
-        await server.setEmitsRevisions(true)
         await server.seedFinding(Self.findingID, feedback: nil)
         await server.setReadBackFailure(true)
         let owner = try makeClient(server)
@@ -2041,7 +2032,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
     @MainActor
     func testTheSameFindingThumbAfterANotSavedWriteKeepsItsNullGuardSoALinkAppearingMeanwhileStillRefuses() async throws {
         let server = OutreachServerDouble(rowsJSON: "[]")
-        await server.setEmitsRevisions(true)
         await server.seedFinding(Self.findingID, feedback: nil)
         let owner = try makeClient(server)
         let proactive = JarvisProactiveClient(client: owner)
@@ -2074,7 +2064,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
     func testAFindingThumbPreparationThatLosesItsAccountIsCancelledAndSendsNothing() async throws {
         // A message shown with a different revision needs the list to be compared; losing the account there cancels.
         let guarded = OutreachServerDouble(rowsJSON: linkedRowsJSON)
-        await guarded.setEmitsRevisions(true)
         await guarded.seedFinding(Self.findingID, feedback: nil)
         let guardedOwner = try makeClient(guarded)
         let guardedProactive = JarvisProactiveClient(client: guardedOwner)
@@ -2212,7 +2201,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
     @MainActor
     func testATapAppliesToTheVoteThatWasShownSoANewerVoteWithNoNoteIsNeverOverwritten() async throws {
         let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
-        await server.setEmitsRevisions(true)
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
         await model.loadOutreach()
         let shown = try XCTUnwrap(model.outreach.value?.first { $0.id == "m2" })
@@ -2307,7 +2295,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
     @MainActor
     func testAVoteMadeElsewhereBeforeTheWriteGets409KeepsTheDraftReadsBothAndAnExplicitReplaceIsSentWithTheNewRevision() async throws {
         let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
-        await server.setEmitsRevisions(true)
         await server.seedFinding(Self.findingID, feedback: nil)
         let owner = try makeClient(server)
         let model = JarvisOwnerControlsModel(
@@ -2382,7 +2369,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
     @MainActor
     func testAFindingThumbCarriesTheMessagesRevisionAndAVoteElsewhereGets409WithNothingSaved() async throws {
         let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
-        await server.setEmitsRevisions(true)
         await server.seedFinding(Self.findingID, feedback: nil)
         let owner = try makeClient(server)
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: owner))
@@ -2435,7 +2421,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
     @MainActor
     func testARetryThatBeganUnderARevisionIsNeverSentWithoutOneWhenTheServerLosesIt() async throws {
         let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
-        await server.setEmitsRevisions(true)
         await server.seedFinding(Self.findingID, feedback: nil)
         await server.setLinkedFailure(true)
         let owner = try makeClient(server)
@@ -2479,7 +2464,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
     @MainActor
     func testTheSameFindingThumbAfterARolledBackSaveKeepsItsRevisionSoANewerVoteIsNeverWrittenOver() async throws {
         let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
-        await server.setEmitsRevisions(true)
         await server.seedFinding(Self.findingID, feedback: nil)
         let owner = try makeClient(server)
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: owner))

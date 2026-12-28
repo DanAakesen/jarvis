@@ -369,7 +369,6 @@ public struct ChatFollowState: Equatable, Sendable {
             return .none
         }
         self = ChatFollowState()
-        self.isEnabled = true
         self.isSceneActive = isSceneActive
         self.followsCarPlayVoice = followsCarPlayVoice
         return isSceneActive ? .followLatest : .none
@@ -387,7 +386,6 @@ public struct ChatFollowState: Equatable, Sendable {
         self.isSceneActive = isSceneActive
         self.isEnabled = isEnabled
         guard isActive else { return .none }
-        olderFocus = .none
         jumpedToLatest()
         return (isEnabled && isSceneActive) ? .followLatest : .none
     }

@@ -26,7 +26,6 @@ private enum VoiceVideoMetrics {
     static let tileExpandInset: CGFloat = 4
     static let tileButtonsInset: CGFloat = 2
 
-    static let frameInset: CGFloat = 12
     static let barInset: CGFloat = 10
     static let barGap: CGFloat = 6
     static let topInset: CGFloat = 10
@@ -39,8 +38,6 @@ private enum VoiceVideoMetrics {
     static let messageGap: CGFloat = 12
     static let messageButtonGap: CGFloat = 8
     static let startingIcon: CGFloat = 34
-
-    static let grow = Animation.smooth(duration: 0.42)
 }
 
 private func videoText(_ key: JarvisVoiceLocalizationKey) -> String {

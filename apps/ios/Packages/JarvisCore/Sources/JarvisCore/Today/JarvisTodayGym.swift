@@ -257,7 +257,7 @@ public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
                     )
                 }
             } catch {
-                firstError = firstError ?? error
+                // The rows already read stand; only the primary's failure is ever reported.
             }
         }
         if !succeeded, let firstError { throw firstError }

@@ -224,15 +224,6 @@ struct JarvisChatFollowLatest: ViewModifier {
                 update { $0.keyboardOpened() }
                 scheduleFollowBottom(materialize: false)
             }
-            .onChange(of: isEnabled) { _, enabled in
-                work.cancel()
-                follow.alignmentRetries = 0
-                let action = update {
-                    $0.enabledChanged(
-                        isEnabled: enabled, isSceneActive: scenePhase == .active, followsCarPlayVoice: followsCarPlayVoice)
-                }
-                if action == .followLatest { scheduleFollowBottom(materialize: true) }
-            }
             .onChange(of: focusRequest, initial: true) { _, request in
                 handleFocusRequest(request)
             }

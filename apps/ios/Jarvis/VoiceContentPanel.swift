@@ -79,14 +79,6 @@ private struct VoiceSummarySizing: PreferenceKey {
     }
 }
 
-struct VoiceWindowBand: PreferenceKey {
-    static let coordinateSpace = "sidebarReveal"
-    static var defaultValue: ClosedRange<CGFloat>? { nil }
-    static func reduce(value: inout ClosedRange<CGFloat>?, nextValue: () -> ClosedRange<CGFloat>?) {
-        value = nextValue() ?? value
-    }
-}
-
 private struct VoiceVisualCarousel: View {
     @ObservedObject var runtime: WorkspaceRuntime
     let language: JarvisAppLanguage
@@ -168,7 +160,6 @@ private struct VoiceVisualCarousel: View {
             let width = max(1, geometry.size.width)
             let stride = width
             let index = entries.firstIndex { $0.id == selectedID } ?? 0
-            let frame = geometry.frame(in: .named(VoiceWindowBand.coordinateSpace))
             let drag = max(index == entries.count - 1 ? 0 : -stride,
                            min(index == 0 ? 0 : stride, horizontalDrag))
 
@@ -203,7 +194,6 @@ private struct VoiceVisualCarousel: View {
                 },
                 resize: toggleExpanded
             ))
-            .preference(key: VoiceWindowBand.self, value: frame.minY...frame.maxY)
             .onChange(of: selectedID, initial: true) { _, id in
                 guard let visual = entries.first(where: { $0.id == id }) else { return }
                 AccessibilityNotification.Announcement(visual.view.workspaceTitle(language: language)).post()

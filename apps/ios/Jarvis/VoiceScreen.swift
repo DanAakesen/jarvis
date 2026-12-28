@@ -943,7 +943,6 @@ struct VoiceMiniBar: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
-    @Environment(\.colorScheme) private var colorScheme
     let model: VoiceScreenModel
     var announcesStatus = false
     let onRestore: () -> Void

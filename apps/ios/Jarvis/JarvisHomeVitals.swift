@@ -14,6 +14,5 @@ struct JarvisHomeSleep: Equatable {
 
 /// Drawing measures taken from the Home screen.
 enum JarvisHomeMetrics {
-    static let skeletonShortWidth: CGFloat = 160
     static let flightRise: CGFloat = -240
 }

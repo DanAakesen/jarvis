@@ -44,7 +44,6 @@ struct JarvisQuickActionsButton: View {
     let onDictate: () -> Void
     let onAction: (JarvisQuickAction) -> Void
 
-    @Environment(\.jarvisDesign) private var design
     @State private var isOpen = false
     /// Dictate starts once the popover is gone, so the microphone and the dictation state never race its dismissal.
     @State private var dictateAfterDismiss = false

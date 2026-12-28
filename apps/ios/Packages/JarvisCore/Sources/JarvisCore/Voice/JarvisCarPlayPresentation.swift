@@ -105,10 +105,8 @@ public enum JarvisCarPlayPresentation {
                     reduceMotion: false
                 )
                 var frame = animator.advance(by: subDelta, input)
-                if substeps > 1 {
-                    for _ in 1..<substeps {
-                        frame = animator.advance(by: subDelta, input)
-                    }
+                for _ in 1..<substeps {
+                    frame = animator.advance(by: subDelta, input)
                 }
                 raw.append(frame)
             }
@@ -237,7 +235,6 @@ public enum JarvisCarPlayPresentation {
         maximumItemCount: Int
     ) -> [ListSection<Item>] {
         var remaining = max(0, maximumItemCount)
-        guard remaining > 0 else { return [] }
         var result: [ListSection<Item>] = []
         for section in sections {
             guard remaining > 0 else { break }

@@ -350,7 +350,6 @@ public final class JarvisPiSettingsModel {
     @ObservationIgnored private let onFailure: @MainActor (Error) -> Void
     @ObservationIgnored private let onSaved: @MainActor () -> Void
     @ObservationIgnored private let now: @Sendable () -> Date
-    @ObservationIgnored private var completedSaves = 0
 
     public init(
         client: JarvisSettingsClient?,
@@ -470,7 +469,6 @@ public final class JarvisPiSettingsModel {
         if isSaving || isLoading { return }
         if !force, saved != nil { return }
 
-        let saveEpochAtStart = completedSaves
         let previousRefreshError = refreshError
         let previousLoadState = loadState
         isLoading = true
@@ -483,7 +481,6 @@ public final class JarvisPiSettingsModel {
 
         do {
             let fresh = try await loader()
-            guard saveEpochAtStart == completedSaves, !isSaving else { return }
             let previousVersion = saved?.version
             let hadStagedChanges = hasStagedChanges
             let shouldSyncDraft = saved == nil
@@ -509,13 +506,11 @@ public final class JarvisPiSettingsModel {
                 break
             }
         } catch let error where JarvisPiSettingsLogic.isCancellation(error) {
-            guard saveEpochAtStart == completedSaves, !isSaving else { return }
             refreshError = previousRefreshError
             if saved == nil, loadState == .loading {
                 loadState = previousLoadState == .loading ? .idle : previousLoadState
             }
         } catch {
-            guard saveEpochAtStart == completedSaves, !isSaving else { return }
             if error is SharedAssignment {
                 dropSelection(shared: true)
                 return
@@ -606,7 +601,6 @@ public final class JarvisPiSettingsModel {
                 await reconcileAfterUnknownEffect(attempted: patch)
                 return
             }
-            completedSaves += 1
             saved = fresh
             stagedModel = fresh.model
             stagedReasoningEffort = fresh.reasoningEffort
@@ -647,7 +641,6 @@ public final class JarvisPiSettingsModel {
         }
         do {
             let fresh = try await loader()
-            completedSaves += 1
             saved = fresh
             stagedModel = fresh.model
             stagedReasoningEffort = fresh.reasoningEffort
@@ -691,7 +684,6 @@ public final class JarvisPiSettingsModel {
         }
         do {
             let fresh = try await loader()
-            completedSaves += 1
             saved = fresh
             loadState = .loaded
             readOnly = false

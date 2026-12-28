@@ -1692,7 +1692,6 @@ private struct JarvisProactiveInboxSection: View {
         let isActive: Bool
     }
 
-    let notesClient: JarvisNotesClient
     let language: JarvisAppLanguage
     let refreshToken: Int
     /// Typed into the floating bar by the page; filters the loaded notes.
@@ -1714,7 +1713,6 @@ private struct JarvisProactiveInboxSection: View {
         searchText: String,
         onOpenNote: @escaping (String) -> Void
     ) {
-        self.notesClient = notesClient
         self.language = language
         self.refreshToken = refreshToken
         self.searchText = searchText

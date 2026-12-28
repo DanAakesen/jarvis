@@ -566,16 +566,6 @@ private struct WorkspaceCommandEvent: Decodable {
     private struct RawDelivery: Decodable {
         let id: String?
         let artifactVersion: Int?
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            id = try? container.decodeIfPresent(String.self, forKey: .id)
-            artifactVersion = try? container.decodeIfPresent(Int.self, forKey: .artifactVersion)
-        }
-
-        enum CodingKeys: String, CodingKey {
-            case id, artifactVersion
-        }
     }
 
     init(from decoder: Decoder) throws {

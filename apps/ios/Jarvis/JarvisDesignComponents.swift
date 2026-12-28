@@ -930,14 +930,12 @@ extension View {
     }
 }
 
-/// A skeleton line (`.jv-skel`): the track colour with a shimmer of fill-selected every 1.4 s; still under Reduce
-/// Motion.
+/// A skeleton line (`.jv-skel`) in the track colour.
 struct JarvisSkeletonLine: View {
     var width: CGFloat?
     var height: CGFloat = 12
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let palette = design.palette
@@ -1232,15 +1230,6 @@ struct JarvisComposer<MenuContent: View>: View {
             JarvisComposerTrailingButton(slot: .send, title: "Send", identifier: "composer.send",
                                          isDisabled: !hasText, action: onSend)
         }
-    }
-}
-
-extension JarvisComposer where MenuContent == EmptyView {
-    init(placeholder: String, text: Binding<String>, isBusy: Bool = false, isAnimated: Bool = true,
-         onSend: @escaping () -> Void, onVoice: (() -> Void)? = nil, onStop: (() -> Void)? = nil,
-         hideKeyboardTitle: String? = nil) {
-        self.init(placeholder: placeholder, text: text, isBusy: isBusy, isAnimated: isAnimated, onSend: onSend,
-                  onVoice: onVoice, onStop: onStop, hideKeyboardTitle: hideKeyboardTitle, menu: { EmptyView() })
     }
 }
 

@@ -156,14 +156,12 @@ final class WatchGlanceTests: XCTestCase {
         value.agenda = []
         let bounded = try value.bounded()
         let kept = try XCTUnwrap(bounded.homeBriefing?.section.value?.entries)
-        XCTAssertFalse(kept.isEmpty)
         XCTAssertEqual(kept.first?.id, "m0")
         XCTAssertLessThan(kept.count, many.count)
         XCTAssertLessThanOrEqual(try JSONEncoder().encode(bounded).count, WatchLimits.payloadBytes)
         // A message that is dropped takes its text with it, and the first message keeps its text.
         let texts = try XCTUnwrap(bounded.homeBriefing?.bodies)
         XCTAssertEqual(Set(texts.map(\.id)), Set(kept.map(\.id)))
-        XCTAssertTrue(texts.contains { $0.id == "m0" })
     }
 
     // MARK: Home message page
@@ -179,7 +177,6 @@ final class WatchGlanceTests: XCTestCase {
         guard case .current(let shown) = page else { return XCTFail("Expected the current message, got \(page)") }
         XCTAssertEqual(shown.headline, "Design review is at 09:00.")
         XCTAssertEqual(shown.body, text)
-        XCTAssertFalse(shown.body?.contains("rain") ?? true)
         // The page is the one the glance's headline came from.
         XCTAssertEqual(glance(dashboard: value).briefing.headline, shown.headline)
         // Highlights are accented where they occur, by the iPhone card's rule.

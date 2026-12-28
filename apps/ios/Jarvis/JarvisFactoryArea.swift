@@ -779,7 +779,6 @@ struct JarvisFactoryArea: View {
                 }
             } catch {
                 guard !Task.isCancelled else { return }
-                streamConnected = false
                 boardEventFailures += 1
                 let failedOffline = JarvisFactoryConnectionPolicy.isNetworkFailure(error)
                     && boardEventFailures >= JarvisFactoryConnectionPolicy.offlineAfterFailures

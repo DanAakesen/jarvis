@@ -289,7 +289,6 @@ public struct WatchLiftInput: Codable, Equatable, Sendable {
               case .number(let weight)? = record["weightKg"],
               case .number(let repCount)? = record["reps"],
               case .number(let setCount)? = record["sets"],
-              repCount.isFinite, setCount.isFinite,
               (1...1000).contains(repCount), (1...100).contains(setCount),
               repCount.rounded() == repCount, setCount.rounded() == setCount else { return nil }
         self.init(exercise: name, kilograms: weight, reps: Int(repCount), sets: Int(setCount))

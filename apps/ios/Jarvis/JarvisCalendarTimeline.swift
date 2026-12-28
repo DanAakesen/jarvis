@@ -721,8 +721,6 @@ struct JarvisCalendarBlankPress: UIViewRepresentable {
     func updateUIView(_ view: TouchSurface, context: Context) {
         view.onBegin = onBegin
         view.update = update
-        view.press?.minimumPressDuration = JarvisCalendarMetrics.eventMoveHoldDuration
-        view.press?.allowableMovement = JarvisCalendarMetrics.eventMoveAllowableMovement
         if view.lastResetGeneration != resetGeneration {
             view.lastResetGeneration = resetGeneration
             if view.activeToken != nil || view.press?.state == .began || view.press?.state == .changed {

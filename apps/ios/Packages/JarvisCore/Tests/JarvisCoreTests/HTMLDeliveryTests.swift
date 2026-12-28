@@ -57,7 +57,6 @@ final class HTMLDeliveryTests: XCTestCase {
 
         let hidden = tracker.hidden(presentedViewId: "view-1")
         XCTAssertEqual(([exact] + others).excluding(hidden).map(\.id), others.map(\.id))
-        XCTAssertEqual(([exact] + others).excluding(hidden).count, others.count)
         XCTAssertEqual(
             others.excluding(hidden).map { $0.artifactVersion }, others.map { $0.artifactVersion },
             "Older and newer versions of the same visual stay in Chat"
