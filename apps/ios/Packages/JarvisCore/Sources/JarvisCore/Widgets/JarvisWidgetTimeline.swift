@@ -202,7 +202,7 @@ public enum JarvisWidgetTimeline {
                 factory: JarvisWidgetPolicy.resolve(
                     snapshot.factory, topic: .factory, generatedAt: \.generatedAt,
                     isEmpty: {
-                        $0.isEmpty && $0.isStale != true
+                        $0.isEmpty && $0.isStale != true && $0.scope == nil
                             && date.timeIntervalSince($0.generatedAt) < JarvisWidgetPolicy.staleAfter(.factory)
                     },
                     isStale: { $0.isStale == true }, now: date
@@ -224,7 +224,7 @@ public enum JarvisWidgetTimeline {
             // An old or unchecked "nothing" is not an empty state: the widget draws it with its "As of" time.
             result.delivery = JarvisWidgetPolicy.resolve(snapshot.delivery, topic: .delivery, generatedAt: \.generatedAt,
                                                         isEmpty: {
-                $0.isEmpty && !$0.isStale
+                $0.isEmpty && !$0.isStale && $0.scope == nil
                     && date.timeIntervalSince($0.generatedAt) < JarvisWidgetPolicy.staleAfter(.delivery)
             }, now: date)
             let daily = JarvisWidgetPolicy.resolve(snapshot.gym, topic: .gym, generatedAt: \.generatedAt,
@@ -309,5 +309,40 @@ public enum JarvisWidgetLink {
     /// Whether the link should also start Dictate once Home is showing.
     public static func startsDictate(_ url: URL) -> Bool {
         url.scheme == scheme && url.host == JarvisWidgetTopic.dictate.rawValue
+    }
+
+    /// One kind of work of one project, or one item of it (#2761). Only ids travel, never text.
+    public static func url(for focus: FactoryWorkFocus) -> URL {
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = JarvisWidgetTopic.delivery.rawValue
+        components.queryItems = [
+            focus.projectID.map { URLQueryItem(name: "project", value: $0) },
+            URLQueryItem(name: "tone", value: focus.tone.rawValue),
+            focus.issue.map { URLQueryItem(name: "issue", value: String($0)) },
+        ].compactMap { $0 }
+        return components.url ?? url(for: .delivery)
+    }
+
+    public static func factoryFocus(for url: URL) -> FactoryWorkFocus? {
+        guard url.scheme == scheme, url.host == JarvisWidgetTopic.delivery.rawValue,
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
+        func value(_ name: String) -> String? { items.first { $0.name == name }?.value }
+        guard let tone = value("tone").flatMap(FactoryOverviewTone.init(rawValue:)) else { return nil }
+        let project = value("project")
+        if let project, !isValidFactoryID(project) { return nil }
+        let issue = value("issue").flatMap { Int($0) }
+        if let issue, issue < 1 { return nil }
+        return FactoryWorkFocus(projectID: project, tone: tone, issue: issue)
+    }
+
+    /// The Factory overview widgets open their decisions, else their tests, directly.
+    public static func url(for topic: JarvisWidgetTopic, entry: JarvisWidgetEntry) -> URL {
+        if topic == .delivery, case .content(let data, _) = entry.delivery {
+            let home = JarvisHomeDelivery(data)
+            if home.decisions > 0 { return url(for: home.focus(on: .needsDan)) }
+            if home.tests > 0 { return url(for: home.focus(on: .test)) }
+        }
+        return url(for: topic)
     }
 }

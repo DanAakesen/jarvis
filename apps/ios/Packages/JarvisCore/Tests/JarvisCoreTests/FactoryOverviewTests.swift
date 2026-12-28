@@ -205,6 +205,48 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(reads, 4)
     }
 
+    func testADecisionInAFourthProjectIsNeverReadAsAllQuiet() async throws {
+        actor Probe {
+            var ids = [String]()
+            func read(_ id: String) { ids.append(id) }
+        }
+        let list = ["1", "2", "3", "4"].map(project)
+        var bodies = [String: FactoryOverview]()
+        for id in ["1", "2", "3"] {
+            bodies[id] = try parse(overview(items: [], counts: (0, 0, 0, 0), awaitingTest: 0, project: id), project: id)
+        }
+        bodies["4"] = try parse(overview(
+            items: [item(4, tone: "needs_dan", action: "Decide")], counts: (1, 0, 0, 0), awaitingTest: 0, project: "4"
+        ), project: "4")
+        let probe = Probe()
+        let load = try await FactoryDeliveryReader.load(
+            now: checkedAt,
+            projects: { JarvisResolved(value: list, error: nil) },
+            overview: { [bodies] id in
+                await probe.read(id)
+                return JarvisResolved(value: bodies[id], error: nil)
+            },
+            board: { _ in XCTFail("No board needed"); return .init(value: nil, error: nil) }
+        )
+        let reads = await probe.ids.sorted()
+        XCTAssertEqual(reads, ["1", "2", "3"])
+        XCTAssertEqual(load.data.count(.needsDan), 0)
+
+        var home = FactoryDeliveryHomeState()
+        home.finish(home.begin(opening: true), .success(load))
+        XCTAssertTrue(home.isAvailable, "The card stays, to say what it covers")
+        XCTAssertEqual(
+            JarvisWidgetPhrase.deliveryAsOf(load.data, isStale: false, now: checkedAt, language: .default),
+            "3 of 4 projects")
+        var snapshot = JarvisWidgetSnapshot(delivery: .init(status: .ok, value: load.data))
+        snapshot.updateFactory(now: checkedAt, calendar: .current, language: .default, tasks: [], confirmations: [])
+        let entry = JarvisWidgetTimeline.plan(for: .snapshot(snapshot), topic: .delivery, now: checkedAt).entries[0]
+        XCTAssertEqual(entry.delivery, .content(load.data, isStale: false))
+        XCTAssertNotEqual(entry.factory, .empty)
+        XCTAssertEqual(snapshot.factory.value?.scope?.text, "3 of 4 projects")
+        XCTAssertEqual(snapshot.home.value?.scope?.text, "3 of 4 projects")
+    }
+
     private actor ReadCounter {
         var calls = 0
         func read() -> Int { calls += 1; return calls }
@@ -680,10 +722,14 @@ final class FactoryOverviewTests: XCTestCase {
     func testAStaleProjectLinkKeepsItsProjectAndIssueInsteadOfAnotherProjectsWork() {
         let focus = FactoryWorkFocus(projectID: "gone", tone: .test, issue: 2688)
         XCTAssertTrue(focus.isUnlisted(in: ["1", "2"]))
-        XCTAssertEqual(FactoryWorkFocus.selection("gone", listed: ["1", "2"], focus: focus), "gone")
-        XCTAssertEqual(FactoryWorkFocus.selection("2", listed: ["1", "2"], focus: focus), "2")
-        XCTAssertEqual(FactoryWorkFocus.selection("gone", listed: ["1", "2"], focus: nil), "1")
-        XCTAssertEqual(FactoryWorkFocus.selection("", listed: ["1"], focus: nil), "1")
+        var context = FactoryViewContext()
+        context.apply(focus, listed: ["1", "2"])
+        context.reconcile(listed: ["1", "2"])
+        XCTAssertEqual([context.projectID, context.expandedIssue.map(String.init)], ["gone", "2688"])
+        context.showProjects()
+        context.open("gone")
+        context.reconcile(listed: ["1", "2"])
+        XCTAssertNil(context.projectID, "A project Dan left that is gone closes itself")
         XCTAssertFalse(focus.isUnlisted(in: ["gone"]))
         XCTAssertFalse(FactoryWorkFocus(projectID: nil, tone: .test).isUnlisted(in: ["1"]))
     }
@@ -691,7 +737,6 @@ final class FactoryOverviewTests: XCTestCase {
     func testAnEmptyProjectListKeepsAStaleLinkAndOffersAnotherProjectOnlyWhenThereIsOne() {
         let focus = FactoryWorkFocus(projectID: "gone", tone: .test, issue: 2688)
         XCTAssertEqual(FactoryProjectsNotice(focus: focus, listed: []), .unlisted(offersAnother: false))
-        XCTAssertEqual(FactoryWorkFocus.selection("gone", listed: [], focus: focus), "gone")
         XCTAssertEqual(FactoryProjectsNotice(focus: focus, listed: ["1"]), .unlisted(offersAnother: true))
         XCTAssertNil(FactoryProjectsNotice(focus: focus, listed: ["gone"]))
         XCTAssertEqual(FactoryProjectsNotice(focus: nil, listed: []), .empty)
@@ -1118,5 +1163,195 @@ final class FactoryOverviewTests: XCTestCase {
         let old = try decoder.decode(JarvisWidgetSnapshot.self, from: JSONSerialization.data(withJSONObject: object))
         XCTAssertEqual(old.delivery.status, .loading)
         XCTAssertNil(old.delivery.value)
+    }
+
+    // MARK: Factory freshness and one source per count (#2761)
+
+    private func report(
+        _ items: [String], counts: (Int, Int, Int, Int), awaitingTest: Int, at time: String = "2026-03-10T12:00:00Z"
+    ) throws -> FactoryOverview {
+        let body = String(decoding: overview(items: items, counts: counts, awaitingTest: awaitingTest), as: UTF8.self)
+        return try parse(Data(body.replacingOccurrences(
+            of: "\"generatedAt\":\"2026-03-10T12:00:00Z\"", with: "\"generatedAt\":\"\(time)\""
+        ).utf8))
+    }
+
+    /// Dan's screenshot: the phone's board predated two answered decisions and counted a deferred test.
+    private func answeredSinceTheBoard() throws -> (board: FactoryBoard, report: FactoryOverview) {
+        let old = try board([
+            2634: ["needs-decision"], 2762: ["needs-decision"], 1: ["awaiting-test"], 2: ["awaiting-test"],
+            2730: ["awaiting-test", "deferred"],
+        ], fetchedAt: "2026-03-10T07:00:00Z")
+        let flagged = [1, 2].map { item($0, tone: "needs_dan", action: "Try it", awaitingTest: true) }
+        let fresh = try report(
+            flagged + [item(2634, tone: "working"), item(2762, tone: "queued"), item(2730, tone: "queued")],
+            counts: (2, 1, 2, 0), awaitingTest: 2
+        )
+        return (old, fresh)
+    }
+
+    func testAnOlderBoardNeverRedrawsAnsweredDecisionsOrCountsHeldTests() throws {
+        let value = try answeredSinceTheBoard()
+        let labelsOnly = FactoryFloor.sections(FactoryFloor.rows(from: value.board, report: nil))
+        XCTAssertEqual(labelsOnly.map(\.id), [.decisions, .tests])
+        XCTAssertEqual(labelsOnly.map(\.rows.count), [2, 3])
+
+        var feed = FactoryProjectFeed()
+        feed.accept(value.board)
+        feed.accept(value.report)
+        let shown = try XCTUnwrap(feed.report)
+        XCTAssertEqual([shown.count(of: .needsDan), shown.count(of: .test)], [0, 2])
+        let rows = FactoryFloor.rows(from: value.board, report: shown)
+        let sections = FactoryFloor.sections(rows)
+        XCTAssertEqual(sections.map(\.id), [.tests, .inProgress, .backlog])
+        XCTAssertEqual(sections.map { $0.rows.map(\.id) }, [[1, 2], [2634], [2762, 2730]])
+        XCTAssertFalse(rows.contains(where: \.needsDecision))
+        XCTAssertEqual(rows.filter(\.needsYou).map(\.id), [1, 2])
+    }
+
+    func testAReportOlderThanTheBoardLeavesTheLabelsInCharge() throws {
+        let newBoard = try board([1: ["awaiting-test"], 2: ["needs-decision"]])
+        let older = try report(
+            [item(1, tone: "working"), item(2, tone: "working")], counts: (0, 2, 0, 0), awaitingTest: 0,
+            at: "2026-03-10T07:00:00Z"
+        )
+        let sections = FactoryFloor.sections(FactoryFloor.rows(from: newBoard, report: older.separatingTests()))
+        XCTAssertEqual(sections.map(\.id), [.decisions, .tests])
+        XCTAssertEqual(sections.map { $0.rows.map(\.id) }, [[2], [1]])
+    }
+
+    func testAProjectFeedNeverCallsAnOlderCopyCurrentAndReadsOncePerReason() throws {
+        let opened = checkedAt
+        let answered = checkedAt.addingTimeInterval(30)
+        let before = try report([item(3, tone: "needs_dan", action: "Decide")], counts: (1, 0, 0, 0), awaitingTest: 0)
+        let after = try report(
+            [item(3, tone: "working")], counts: (0, 1, 0, 0), awaitingTest: 0, at: "2026-03-10T12:01:00Z"
+        )
+        var feed = FactoryProjectFeed()
+        XCTAssertEqual(feed.state, .loading)
+        XCTAssertNil(feed.beginRead())
+        feed.require(since: opened)
+        feed.accept(before)
+        XCTAssertEqual(feed.state, .updating)
+        XCTAssertEqual(feed.beginRead(), opened)
+        XCTAssertNil(feed.beginRead(), "One read at a time")
+        feed.require(since: answered)
+        XCTAssertNil(feed.beginRead())
+        feed.finishRead(succeeded: true)
+        XCTAssertEqual(feed.state, .updating, "The read began before Dan answered")
+        XCTAssertEqual(feed.beginRead(), answered)
+        feed.accept(after)
+        feed.finishRead(succeeded: true)
+        XCTAssertEqual(feed.state, .current)
+        XCTAssertNil(feed.beginRead(), "No read without a reason")
+
+        feed.accept(before)
+        XCTAssertEqual(feed.report?.count(of: .needsDan), 0, "A late older answer never brings the decision back")
+
+        feed.require(since: answered.addingTimeInterval(30))
+        XCTAssertNotNil(feed.beginRead())
+        feed.finishRead(succeeded: false)
+        XCTAssertEqual(feed.state, .lastAvailable)
+        XCTAssertNil(feed.beginRead(), "A failure waits for a new reason")
+
+        var missing = FactoryProjectFeed()
+        missing.require(since: opened)
+        XCTAssertNotNil(missing.beginRead())
+        missing.finishRead(succeeded: false)
+        XCTAssertEqual(missing.state, .unavailable)
+        XCTAssertNil(missing.report)
+    }
+
+    func testLeavingAProjectStopsAskingForItsBoardAndItsOldCardsNoLongerDateTheFigures() throws {
+        var feed = FactoryProjectFeed()
+        feed.require(since: checkedAt, board: true)
+        XCTAssertNotNil(feed.beginRead())
+        feed.accept(try board(fetchedAt: "2026-03-10T07:00:00Z", stale: true))
+        feed.accept(try report([], counts: (0, 0, 0, 0), awaitingTest: 0))
+        feed.finishRead(succeeded: true)
+        XCTAssertEqual(feed.state, .partial)
+
+        feed.require(since: checkedAt.addingTimeInterval(30))
+        XCTAssertFalse(feed.wantsBoard)
+        XCTAssertNotNil(feed.beginRead())
+        feed.finishRead(succeeded: true)
+        XCTAssertEqual(feed.state, .current)
+        XCTAssertEqual(feed.checkedAt, checkedAt)
+    }
+
+    func testAnOlderServerWithoutTheBoardCountsNothingRatherThanTestsAsDecisions() throws {
+        var feed = FactoryProjectFeed()
+        feed.accept(try parse(overview(items: [item(1, tone: "needs_dan", action: "Try it")], counts: (1, 0, 0, 0))))
+        XCTAssertNil(feed.report)
+        feed.accept(try board([1: ["awaiting-test"]]))
+        XCTAssertEqual(feed.report?.count(of: .needsDan), 0)
+        XCTAssertEqual(feed.report?.count(of: .test), 1)
+    }
+
+    func testADeepLinkOpensTheExactSubsetOfItsProjectAndAReturnKeepsIt() {
+        let link = JarvisWidgetLink.url(for: FactoryWorkFocus(projectID: "2", tone: .test, issue: 2858))
+        XCTAssertEqual(link.absoluteString, "jarvis-widget://delivery?project=2&tone=test&issue=2858")
+        XCTAssertEqual(JarvisWidgetLink.destination(for: link), .softwareFactory)
+        XCTAssertEqual(
+            JarvisWidgetLink.factoryFocus(for: link), FactoryWorkFocus(projectID: "2", tone: .test, issue: 2858))
+        XCTAssertNil(JarvisWidgetLink.factoryFocus(for: JarvisWidgetLink.url(for: .delivery)))
+        for bad in ["jarvis-widget://delivery?tone=test&project=x", "jarvis-widget://delivery?tone=test&issue=0",
+                    "jarvis-widget://notes?tone=test"] {
+            XCTAssertNil(JarvisWidgetLink.factoryFocus(for: URL(string: bad)!), bad)
+        }
+        var context = FactoryViewContext()
+        XCTAssertNil(context.projectID)
+        context.apply(FactoryWorkFocus(projectID: "2", tone: .test, issue: 10, elsewhere: 3), listed: ["1", "2"])
+        XCTAssertEqual(context.projectID, "2")
+        XCTAssertEqual(context.segment, .floor)
+        XCTAssertEqual(context.expandedGroups, [.test])
+        XCTAssertEqual(context.expandedIssue, 10)
+        XCTAssertEqual(context.focus?.elsewhere, 3)
+        context.segment = .board
+        context.expandedSections = [.backlog]
+        context.open("2")
+        XCTAssertEqual(context.segment, .board, "The same project keeps where Dan was")
+        XCTAssertEqual(context.expandedSections, [.backlog])
+        context.open("1")
+        XCTAssertEqual(context.segment, .floor)
+        XCTAssertNil(context.focus)
+        XCTAssertEqual(context.expandedGroups, [.needsDan, .test])
+        context.apply(FactoryWorkFocus(projectID: nil, tone: .needsDan), listed: ["2"])
+        XCTAssertEqual(context.projectID, "1", "Without a project the open one stays")
+        context.showProjects()
+        XCTAssertNil(context.projectID)
+        context.showTask("21", projectID: "2")
+        XCTAssertEqual([context.projectID, context.expandedTaskID], ["2", "21"])
+        XCTAssertEqual(context.segment, .tasks)
+    }
+
+    func testOpeningHomeShowsTheSavedCountsAsUpdatingAndNeverOverAnAnswer() async throws {
+        let saved = try await readDelivery(mixedOverview())
+        var state = FactoryDeliveryHomeState()
+        let opened = state.begin(opening: true)
+        state.showCached(saved, for: opened)
+        XCTAssertEqual(state.data?.needsDan, 1)
+        XCTAssertTrue(state.isUpdating)
+        let quiet = try await readDelivery(parse(overview(items: [], counts: (0, 0, 0, 0), awaitingTest: 0)))
+        state.finish(opened, .success(quiet))
+        XCTAssertEqual(state.data?.needsDan, 0)
+        XCTAssertFalse(state.isUpdating)
+        let periodic = state.begin()
+        state.showCached(saved, for: periodic)
+        XCTAssertEqual(state.data?.needsDan, 0, "A saved copy never replaces an answer on screen")
+        XCTAssertFalse(state.isUpdating)
+    }
+
+    func testAReadOlderThanTheOpeningIsReadAgainEvenWhileFresh() async {
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "test")
+        let counter = ReadCounter()
+        let repository = JarvisRepository<Int>(cache: cache, kind: .factory, scope: "overview:1") { _ in
+            .modified(await counter.read(), validator: nil)
+        }
+        let first = await repository.resolve()
+        let warm = await repository.resolve()
+        let opening = await repository.resolve(newerThan: Date())
+        XCTAssertEqual([first.value, warm.value, opening.value], [1, 1, 2])
     }
 }

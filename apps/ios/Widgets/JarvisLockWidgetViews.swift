@@ -142,7 +142,8 @@ struct JarvisLockFactoryWidgetView: View {
 
     /// "All quiet" only while the figures are current and nothing waits, failed or is stuck.
     private func second(_ data: JarvisFactoryWidgetData, stale: Bool) -> String {
-        let age = JarvisWidgetPhrase.asOf(data.generatedAt, isStale: stale, now: entry.date, language: entry.language)
+        let age = JarvisWidgetPhrase.asOf(
+            data.generatedAt, scope: data.scope, isStale: stale, now: entry.date, language: entry.language)
         return JarvisWidgetPhrase.factoryAttention(data, asOf: age, language: entry.language)
             ?? JarvisWidgetCopy.allQuiet.text(language: entry.language)
     }

@@ -180,7 +180,7 @@
 "today.arrange.title" = "Arrange Home";
 "today.section.activity" = "Health and activity";
 "today.section.briefing" = "Briefing";
-"today.section.delivery" = "Delivery";
+"today.section.delivery" = "Factory";
 "today.delivery.decisions.one" = "1 decision";
 "today.delivery.decisions.many" = "%ld decisions";
 "today.delivery.tests" = "%ld awaiting test";
@@ -188,6 +188,10 @@
 "today.delivery.ready" = "Ready for your test";
 "today.delivery.checksFailed" = "Checks failed";
 "today.delivery.quiet" = "Nothing needs you.";
-"today.delivery.loadFailed" = "Delivery could not be loaded.";
+"today.delivery.loadFailed" = "Factory could not be loaded.";
 "today.delivery.openFactory" = "Open Factory";
 "today.delivery.openHint" = "Opens it in Factory";
+"today.delivery.updating" = "Updating";
+"today.delivery.scope" = "Counts cover %@.";
+"today.delivery.quietScoped" = "Nothing needs you in %@.";
+"today.delivery.allProjects" = "All projects";

@@ -311,6 +311,12 @@ struct ContentView: View {
             guard let destination = JarvisWidgetLink.destination(for: opened.url) else { return }
             // Existing installed Notes widgets now present Upcoming; keep their URL compatible.
             if destination == .notes { notesSelectedTab = .tasks }
+            // The Factory overview widgets open the group or item they were tapped on, else every project.
+            if let focus = JarvisWidgetLink.factoryFocus(for: opened.url) {
+                navigation.requestFactoryFocus(focus)
+            } else if opened.url.host == JarvisWidgetTopic.delivery.rawValue {
+                sessionDependencies.factory.context.showProjects()
+            }
             // The Dictate widget and control open Home already listening.
             if JarvisWidgetLink.startsDictate(opened.url) { dictateRequested = true }
             navigate(to: destination)
@@ -639,7 +645,12 @@ struct ContentView: View {
                 factoryClient: factoryClient,
                 delivery: sessionDependencies.delivery,
                 onOpenFactory: { focus in
-                    if let focus { navigation.requestFactoryFocus(focus) }
+                    if let focus {
+                        navigation.requestFactoryFocus(focus)
+                    } else {
+                        // Home's way in without a kind of work starts at every project.
+                        sessionDependencies.factory.context.showProjects()
+                    }
                     navigate(to: .softwareFactory)
                 },
                 onOpenHealth: {
@@ -759,7 +770,8 @@ struct ContentView: View {
                     )
                 },
                 previewState: factoryScreenshot?.state,
-                liveUpdatesEnabled: !factoryFixtureMode
+                liveUpdatesEnabled: !factoryFixtureMode,
+                store: sessionDependencies.factory
             )
         } else if destination == .settings {
             JarvisSettingsArea(
@@ -1237,6 +1249,8 @@ struct ContentView: View {
         let mailStore: JarvisMailStore?
         /// Home observes this itself; forwarding its changes would redraw every page.
         let delivery = FactoryDeliveryHomeModel()
+        /// Observed by the Factory page alone, and kept so a return finds the same project and rows.
+        let factory = JarvisFactoryStore()
         private var workspaceRuntimeChange: AnyCancellable?
 
         init(

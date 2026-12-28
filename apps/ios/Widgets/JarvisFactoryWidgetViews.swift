@@ -3,9 +3,10 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
-/// "As of 12:00" once the figures are not current.
+/// "As of 12:00" once the figures are not current, and "3 of 5 projects" when they cover only some.
 private func asOf(_ data: JarvisFactoryWidgetData, stale: Bool, entry: JarvisWidgetEntry) -> String? {
-    JarvisWidgetPhrase.asOf(data.generatedAt, isStale: stale, now: entry.date, language: entry.language)
+    JarvisWidgetPhrase.asOf(
+        data.generatedAt, scope: data.scope, isStale: stale, now: entry.date, language: entry.language)
 }
 
 /// "0 need you · As of 12:00" under the task rows once the figures are not current. While something needs Dan the

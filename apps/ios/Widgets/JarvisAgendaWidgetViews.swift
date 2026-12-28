@@ -20,10 +20,11 @@ enum JarvisWidgetAgenda {
         return JarvisWidgetNeedsYou.colour(decisions: data.approvals, tests: data.tests ?? 0)
     }
 
-    /// "As of 12:00" once the decision count is not current.
+    /// "As of 12:00" once the decision count is not current, and its scope when it covers only some projects.
     static func decisionsAsOf(_ entry: JarvisWidgetEntry) -> String? {
         guard case .content(let data, let stale) = entry.home else { return nil }
-        return JarvisWidgetPhrase.asOf(data.generatedAt, isStale: stale, now: entry.date, language: entry.language)
+        return JarvisWidgetPhrase.asOf(
+            data.generatedAt, scope: data.scope, isStale: stale, now: entry.date, language: entry.language)
     }
 
     /// The count and, when it is not current, its age, as one line.

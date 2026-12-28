@@ -33,19 +33,21 @@ public enum FactoryRowNote: Equatable, Sendable {
 public struct FactoryFloorRow: Identifiable, Equatable, Sendable {
     public let column: FactoryBoardColumnID
     public let card: FactoryBoardCard
-    /// Labelled for a test the delivery overview does not offer: deferred, blocked or not deployed.
-    public let isHeldTest: Bool
+    /// What a delivery report built after the issue last changed says about it; it outranks the labels.
+    public let reportTone: FactoryOverviewTone?
 
-    public init(column: FactoryBoardColumnID, card: FactoryBoardCard, heldTests: Set<Int> = []) {
+    public init(column: FactoryBoardColumnID, card: FactoryBoardCard, reportTone: FactoryOverviewTone? = nil) {
         self.column = column
         self.card = card
-        isHeldTest = heldTests.contains(card.issue.number) && FactoryAwaitingTest.marks(card.issue)
+        self.reportTone = reportTone
     }
 
     public var id: Int { card.issue.number }
     /// Waiting for the owner's test (blue), as opposed to a decision (red).
-    public var isAwaitingTest: Bool { !isHeldTest && FactoryAwaitingTest.marks(card.issue) }
-    public var needsYou: Bool { !isHeldTest && (column == .needsDan || isAwaitingTest) }
+    public var isAwaitingTest: Bool { reportTone.map { $0 == .test } ?? FactoryAwaitingTest.marks(card.issue) }
+    public var needsYou: Bool {
+        reportTone.map { $0 == .needsDan || $0 == .test } ?? (column == .needsDan || isAwaitingTest)
+    }
     public var needsDecision: Bool { needsYou && !isAwaitingTest }
     public var checks: FactoryChecksOutcome { FactoryChecksOutcome(card.pr?.checks) }
 
@@ -90,25 +92,6 @@ public struct FactoryFloorRow: Identifiable, Equatable, Sendable {
             return .pullRequestOpen
         }
     }
-
-    /// Whether the card is on the line: in progress or in review. The Floor's "On the line" figure and its
-    /// Running list both use this one rule.
-    public var isOnTheLine: Bool { !isAwaitingTest && (column == .inProgress || column == .inReview) }
-}
-
-/// The four figures on the Floor, derived from the board the app already has. Cost and token totals and the
-/// number of deployments are not on the board, so they are not part of it.
-public struct FactoryFloorSummary: Equatable, Sendable {
-    public let running: Int
-    public let coding: Int
-    /// Decisions and tests together: everything that waits for the owner.
-    public let needsYou: Int
-    public let failing: Int
-    public let mergedToday: Int
-    /// The part of `needsYou` that waits for a test rather than a decision.
-    public var tests = 0
-
-    public var decisions: Int { needsYou - tests }
 }
 
 /// Which project a New task draft starts in when the card opens. A kept draft never silently stays on a project
@@ -129,73 +112,73 @@ public enum FactoryDraftProject {
     }
 }
 
+/// The Board's named sections. Decisions and tests are apart, so no count mixes them.
+public enum FactoryBoardSectionID: String, CaseIterable, Sendable {
+    case decisions, tests, inProgress, inReview, ready, backlog, done
+}
+
 public enum FactoryFloor {
-    /// Every card in the board's column order, for the Board.
-    public static func boardRows(
-        from board: FactoryBoard,
-        search: String = "",
-        agent: FactoryAgent? = nil,
-        state: FactoryTaskState? = nil
+    /// Every card, with what waits for Dan placed by the delivery report when it was built after the issue last
+    /// changed, so a decision answered since an older board is not still drawn as one and a held test is not counted.
+    /// An issue changed since the report keeps what its labels say.
+    public static func rows(
+        from board: FactoryBoard, report: FactoryOverview?,
+        search: String = "", agent: FactoryAgent? = nil, state: FactoryTaskState? = nil
     ) -> [FactoryFloorRow] {
-        filtered(board, search: search, agent: agent, state: state)
+        let checked = report.flatMap { FactoryOverviewTime.date($0.generatedAt) }
+        let tones = Dictionary(
+            (report?.items ?? []).map { ($0.issue.number, $0.tone) }, uniquingKeysWith: { first, _ in first })
+        return filtered(board, search: search, agent: agent, state: nil).map { row in
+            guard let tone = tones[row.id], let checked,
+                  let changed = FactoryOverviewTime.date(row.card.issue.updatedAt), checked >= changed,
+                  tone == .needsDan || tone == .test || row.column == .needsDan else { return row }
+            return FactoryFloorRow(column: column(row.column, reported: tone), card: row.card, reportTone: tone)
+        }
+        .filter { row in
+            state.map { !row.isAwaitingTest && row.card.task?.state == $0 } ?? true
+        }
     }
-    /// Cards that need the owner first, then the ones in progress or review, furthest along first.
-    public static func floorRows(
-        from board: FactoryBoard,
-        search: String = "",
-        agent: FactoryAgent? = nil,
-        state: FactoryTaskState? = nil,
-        heldTests: Set<Int> = []
-    ) -> (needsYou: [FactoryFloorRow], running: [FactoryFloorRow]) {
-        let rows = filtered(board, search: search, agent: agent, state: state, heldTests: heldTests)
-        let needs = rows.filter(\.needsYou)
-        let running = rows.filter(\.isOnTheLine)
-        return (needs, running.sorted(by: furtherAlong))
+
+    /// The non-empty sections in order. A held test waits in Backlog: it is neither a decision nor a test.
+    public static func sections(_ rows: [FactoryFloorRow]) -> [(id: FactoryBoardSectionID, rows: [FactoryFloorRow])] {
+        let grouped = Dictionary(grouping: rows) { row -> FactoryBoardSectionID in
+            switch row.column {
+            case .needsDan: row.isAwaitingTest ? .tests : row.needsDecision ? .decisions : .backlog
+            case .inProgress: .inProgress
+            case .inReview: .inReview
+            case .ready: .ready
+            case .backlog: .backlog
+            case .done: .done
+            }
+        }
+        return FactoryBoardSectionID.allCases.compactMap { id in grouped[id].map { (id, $0) } }
+    }
+
+    private static func column(
+        _ column: FactoryBoardColumnID, reported tone: FactoryOverviewTone
+    ) -> FactoryBoardColumnID {
+        switch tone {
+        case .needsDan, .test: .needsDan
+        case .working: column == .inReview || column == .done ? column : .inProgress
+        case .queued: column == .needsDan ? .backlog : column
+        case .done: .done
+        }
     }
 
     /// Every card that has a task behind it, needs-you first, then by progress.
     public static func taskRows(
         from board: FactoryBoard,
+        report: FactoryOverview? = nil,
         search: String = "",
         agent: FactoryAgent? = nil,
         state: FactoryTaskState? = nil
     ) -> [FactoryFloorRow] {
-        let rows = filtered(board, search: search, agent: agent, state: state).filter { $0.card.task != nil }
-        let needs = rows.filter(\.needsYou)
+        let rows = rows(from: board, report: report, search: search, agent: agent, state: state)
+            .filter { $0.card.task != nil }
+        // Decisions before tests, then the rest by progress.
+        let needs = rows.filter(\.needsDecision) + rows.filter(\.isAwaitingTest)
         let rest = rows.filter { !$0.needsYou }.sorted(by: furtherAlong)
         return needs + rest
-    }
-
-    public static func summary(
-        from board: FactoryBoard, now: Date = Date(), calendar: Calendar = .current, heldTests: Set<Int> = []
-    ) -> FactoryFloorSummary {
-        let rows = board.columns.flatMap { column in
-            column.cards.map { FactoryFloorRow(column: column.id, card: $0, heldTests: heldTests) }
-        }
-        let running = rows.filter(\.isOnTheLine)
-        let needs = rows.filter(\.needsYou)
-        // Counted over every open card: a technical failure that needs no decision is still failing, also on a card
-        // waiting for a test. A crash counts only while the task is stopped on it, so a restarted task does not, and
-        // is history once the card waits for a test.
-        let failing = rows.filter {
-            guard $0.column != .done, $0.card.task?.state != .cancelled else { return false }
-            return $0.checks == .failed || (!FactoryAwaitingTest.marks($0.card.issue) && $0.card.task?.state == .needsAttention
-                && $0.card.task?.latestSessionEndReason == FactorySessionEndReason.crashed.rawValue)
-        }
-        // The board carries no merged flag, so a done card counts only when a pull request is linked to it and
-        // its task was not cancelled; an issue closed by hand does not.
-        let merged = rows.filter {
-            $0.column == .done && $0.card.pr != nil && $0.card.task?.state != .cancelled
-                && closedToday($0.card.issue.closedAt, now: now, calendar: calendar)
-        }
-        return FactoryFloorSummary(
-            running: running.count,
-            coding: running.filter { $0.card.pr == nil }.count,
-            needsYou: needs.count,
-            failing: failing.count,
-            mergedToday: merged.count,
-            tests: needs.filter(\.isAwaitingTest).count
-        )
     }
 
     /// How many of the rows each agent has, for the agent chips.
@@ -209,32 +192,14 @@ public enum FactoryFloor {
         card.task?.agent ?? FactoryAgent(rawValue: card.issue.worker?.lowercased() ?? "")
     }
 
-    /// The number of cards in each board column, in the board's order, for the count strip.
-    public static func columnCounts(_ board: FactoryBoard) -> [(column: FactoryBoardColumnID, count: Int)] {
-        let rows = filtered(board, search: "", agent: nil, state: nil)
-        return JarvisFactoryPresentation.boardColumnOrder.map { id in
-            (id, rows.filter { $0.column == id }.count)
-        }
-    }
-
     private static func filtered(
-        _ board: FactoryBoard, search: String, agent: FactoryAgent?, state: FactoryTaskState?,
-        heldTests: Set<Int> = []
+        _ board: FactoryBoard, search: String, agent: FactoryAgent?, state: FactoryTaskState?
     ) -> [FactoryFloorRow] {
         JarvisFactoryPresentation.cards(from: board, segment: .floor, search: search, agent: agent, state: state)
-            .map { FactoryFloorRow(column: $0.column, card: $0.card, heldTests: heldTests) }
+            .map { FactoryFloorRow(column: $0.column, card: $0.card) }
     }
 
     private static func furtherAlong(_ left: FactoryFloorRow, _ right: FactoryFloorRow) -> Bool {
         left.progress != right.progress ? left.progress > right.progress : left.id < right.id
-    }
-
-    private static func closedToday(_ value: String?, now: Date, calendar: Calendar) -> Bool {
-        guard let value else { return false }
-        let plain = ISO8601DateFormatter()
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions.insert(.withFractionalSeconds)
-        guard let date = plain.date(from: value) ?? fractional.date(from: value) else { return false }
-        return calendar.isDate(date, inSameDayAs: now)
     }
 }

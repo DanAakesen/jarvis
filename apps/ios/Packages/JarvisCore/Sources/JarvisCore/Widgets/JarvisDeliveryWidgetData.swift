@@ -1,5 +1,19 @@
 import Foundation
 
+/// Set only when a summary covers some of the listed projects, so a part is never read as all of them.
+public struct JarvisProjectScope: Codable, Equatable, Sendable {
+    public let covered: Int
+    public let total: Int
+
+    public init(covered: Int, total: Int) {
+        self.covered = covered
+        self.total = total
+    }
+
+    /// "3 of 5 projects".
+    public var text: String { "\(covered) of \(total) projects" }
+}
+
 /// What the Delivery widgets show (#2688): the four counts of the GitHub-backed delivery overview and the few items
 /// that most need a look, as display text only. The backend decides every tone, step and priority; the widget never
 /// combines sources itself.
@@ -55,6 +69,8 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
 
     /// What each project holds for Dan, from its full counts. Absent in snapshots written before it was stored.
     public var projects: [ProjectCounts]?
+    /// Present when more projects are listed than were read.
+    public var scope: JarvisProjectScope?
     /// When the backend built the overview, not when the phone asked: a backend that stopped rechecking shows as stale.
     public var generatedAt: Date
     /// The backend could not recheck GitHub on its last attempt.
@@ -77,9 +93,10 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
     public init(
         generatedAt: Date, isStale: Bool = false, needsDan: Int, working: Int, queued: Int, done: Int, items: [Item],
         tests: Int = 0, testIssues: [String]? = nil, failingTests: [String]? = nil, heldIssues: [String]? = nil,
-        projects: [ProjectCounts]? = nil
+        projects: [ProjectCounts]? = nil, scope: JarvisProjectScope? = nil
     ) {
         self.projects = projects
+        self.scope = scope
         self.generatedAt = generatedAt
         self.isStale = isStale
         self.needsDan = max(needsDan, 0)
@@ -110,8 +127,9 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
 
 public extension JarvisWidgetBuilder {
     /// Merges the overviews of up to a few projects into the widget's counts and its top items. The generation time is
-    /// the oldest of them, so one project that stopped rechecking cannot hide behind a fresh one.
-    static func delivery(now: Date, overviews: [FactoryOverview]) -> JarvisDeliveryWidgetData {
+    /// the oldest of them, so one project that stopped rechecking cannot hide behind a fresh one. `listed` is how many
+    /// projects exist, when not all were read.
+    static func delivery(now: Date, overviews: [FactoryOverview], listed: Int? = nil) -> JarvisDeliveryWidgetData {
         func toneRank(_ tone: FactoryOverviewTone) -> Int { FactoryOverviewTone.allCases.firstIndex(of: tone) ?? 0 }
         // Same order as the backend: an item with no priority sits between normal and low.
         func priorityRank(_ priority: FactoryOverviewPriority?) -> Int {
@@ -170,7 +188,8 @@ public extension JarvisWidgetBuilder {
             },
             projects: overviews.map {
                 .init(id: $0.project.id, decisions: $0.counts.needsDan, tests: $0.counts.tests ?? 0)
-            }
+            },
+            scope: listed.flatMap { $0 > overviews.count ? .init(covered: overviews.count, total: $0) : nil }
         )
     }
 }
@@ -203,7 +222,19 @@ public extension JarvisWidgetPhrase {
         _ data: JarvisDeliveryWidgetData, isStale: Bool, now: Date, language: JarvisAppLanguage,
         calendar: Calendar = .current
     ) -> String? {
-        asOf(data.generatedAt, isStale: isStale || data.isStale, now: now, language: language, calendar: calendar)
+        asOf(
+            data.generatedAt, scope: data.scope, isStale: isStale || data.isStale, now: now, language: language,
+            calendar: calendar)
+    }
+
+    /// What follows a count: the scope of a limited read and the time of an old one, so neither reads as all clear.
+    static func asOf(
+        _ checkedAt: Date, scope: JarvisProjectScope?, isStale: Bool, now: Date, language: JarvisAppLanguage,
+        calendar: Calendar = .current
+    ) -> String? {
+        let age = asOf(checkedAt, isStale: isStale, now: now, language: language, calendar: calendar)
+        guard let scope else { return age }
+        return [scope.text, age].compactMap { $0 }.joined(separator: " \u{00b7} ")
     }
 
     /// "Checks 4/7 · High · Windows": where the work is, how urgent and in which area.

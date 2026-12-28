@@ -45,7 +45,7 @@ public enum FactoryDeliveryReader {
         }
         try Task.checkCancellation()
         return JarvisDeliveryLoad(
-            data: JarvisWidgetBuilder.delivery(now: now, overviews: results.map(\.overview)),
+            data: JarvisWidgetBuilder.delivery(now: now, overviews: results.map(\.overview), listed: list.value.count),
             failure: list.failure ?? results.compactMap(\.failure).first
         )
     }
@@ -72,25 +72,37 @@ public struct FactoryDeliveryHomeState: Sendable {
     public private(set) var data: JarvisDeliveryWidgetData?
     public private(set) var isLastAvailable = false
     public private(set) var couldNotLoad = false
+    /// Home was opened and the read it asked for has not answered yet, so what shows is from before.
+    public private(set) var isUpdating = false
     private var request = 0
 
     public init() {}
 
-    /// No work and no read yet mean no card; a first read that failed is said, so it does not look like no work.
-    public var isAvailable: Bool { couldNotLoad || data.map { !$0.isEmpty } ?? false }
+    /// No work and no read yet mean no card; a first read that failed is said, so it does not look like no work, and
+    /// so is a read that left projects out.
+    public var isAvailable: Bool { couldNotLoad || data.map { !$0.isEmpty || $0.scope != nil } ?? false }
 
     public func isStale(at now: Date) -> Bool {
         guard let data else { return couldNotLoad }
         return isLastAvailable || data.isStale || now.timeIntervalSince(data.generatedAt) > Self.overdueAfter
     }
 
-    public mutating func begin() -> Int {
+    public mutating func begin(opening: Bool = false) -> Int {
         request += 1
+        if opening { isUpdating = true }
         return request
+    }
+
+    /// The copy on the phone, shown while the newer read runs. It never replaces an answer already on screen.
+    public mutating func showCached(_ load: JarvisDeliveryLoad, for request: Int) {
+        guard request == self.request, data == nil else { return }
+        data = load.data
+        couldNotLoad = false
     }
 
     public mutating func finish(_ request: Int, _ result: Result<JarvisDeliveryLoad, any Error>) {
         guard request == self.request else { return }
+        isUpdating = false
         switch result {
         case .success(let load):
             data = load.data
@@ -106,6 +118,7 @@ public struct FactoryDeliveryHomeState: Sendable {
         data = nil
         isLastAvailable = false
         couldNotLoad = false
+        isUpdating = false
     }
 }
 
@@ -128,13 +141,6 @@ public struct FactoryWorkFocus: Equatable, Hashable, Sendable {
     /// Home named a project the loaded list does not have: it is reported, never swapped for another project.
     public func isUnlisted(in projectIDs: [String]) -> Bool {
         projectID.map { !projectIDs.contains($0) } ?? false
-    }
-
-    /// The project the Factory keeps selected once it has the list: the current one while it is listed or Home asked
-    /// for it, else the first.
-    public static func selection(_ current: String, listed: [String], focus: FactoryWorkFocus?) -> String {
-        if listed.contains(current) || (!current.isEmpty && focus?.projectID == current) { return current }
-        return listed.first ?? ""
     }
 }
 

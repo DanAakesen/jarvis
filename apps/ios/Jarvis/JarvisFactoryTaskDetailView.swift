@@ -177,7 +177,7 @@ struct JarvisFactoryTaskDetailView: View {
             HStack(alignment: .center, spacing: theme.spacing.small) {
                 if mergeAllowed, let pull = delivery?.pullRequest {
                     JarvisStatusMark(kind: .positive, title: delivery?.headline ?? copy.state(task.state))
-                    Text("PR #\(pull.number) into \(delivery?.baseBranch ?? "the base branch")")
+                    Text(verbatim: "PR #\(pull.number) into \(delivery?.baseBranch ?? "the base branch")")
                         .font(JarvisFont.font(size: 12))
                         .foregroundStyle(palette.inkMuted)
                         .lineLimit(1)

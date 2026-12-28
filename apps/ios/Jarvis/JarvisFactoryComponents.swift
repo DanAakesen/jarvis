@@ -20,6 +20,7 @@ enum JarvisFactoryLayout {
 enum JarvisFactoryGlyph {
     static let close = "xmark"
     static let send = "arrow.up"
+    static let back = "chevron.left"
     static let more = "ellipsis"
     static let folder = "folder"
     static let chevronDown = "chevron.down"
@@ -103,12 +104,15 @@ struct FactoryTag: View {
     }
 }
 
-/// What a row says about a task: the issue and title, the agent, the pull request, and what is happening now.
+/// What a row says about a task: its title and what is happening now. The opened card also names its issue, pull
+/// request, agent and labels.
 struct FactoryRowLabel: View {
     let row: FactoryFloorRow
     let copy: JarvisFactoryCopy
     var showsNote = true
-    var showsLabels = false
+    /// Off in a section that already says the kind.
+    var showsKind = true
+    var showsReference = false
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
@@ -128,61 +132,49 @@ struct FactoryRowLabel: View {
 
     var body: some View {
         let palette = design.palette
-        HStack(alignment: .top, spacing: theme.spacing.small) {
-            VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-                HStack(alignment: .firstTextBaseline, spacing: theme.spacing.compact) {
-                    Text("#\(card.issue.number)")
-                        .font(JarvisFont.font(size: 12, weight: .medium, mono: true))
-                        .foregroundStyle(palette.inkFaint)
-                    Text(card.issue.title)
-                        .font(JarvisFont.font(size: 14, weight: .medium))
-                        .foregroundStyle(palette.ink)
-                        .multilineTextAlignment(.leading)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                tagLine
+        VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+            Text(JarvisHomeDelivery.headline(card.issue.title))
+                .font(JarvisFont.font(size: 14, weight: .medium))
+                .foregroundStyle(palette.ink)
+                .multilineTextAlignment(.leading)
+                .lineLimit(showsReference ? nil : 3)
+                .fixedSize(horizontal: false, vertical: true)
+            if showsKind && row.isAwaitingTest {
+                JarvisStatusTag(tone: .factory(.test), title: FactoryOverviewCopy.tone(.test))
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            // On a card awaiting a test the blue tag says so; the note is left for what is new, such as failed checks.
+            // The blue tag or section already says a test; the note is left for what is new, such as failed checks.
             if showsNote, row.note != .awaitingTest {
                 Text(copy.note(row.note))
                     .font(JarvisFont.font(size: 12, weight: .medium))
                     .foregroundStyle(noteColor)
-                    .multilineTextAlignment(.trailing)
+                    .multilineTextAlignment(.leading)
                     .lineLimit(2)
-                    .frame(maxWidth: JarvisFactoryLayout.noteWidth, alignment: .trailing)
-            }
-        }
-        .contentShape(Rectangle())
-    }
-
-    private var tagLine: some View {
-        let palette = design.palette
-        return HStack(spacing: theme.spacing.compact) {
-            if row.isAwaitingTest {
-                JarvisStatusTag(tone: .factory(.test), title: FactoryOverviewCopy.tone(.test))
-            }
-            if let agent = FactoryFloor.agentOf(card) { FactoryTag(text: copy.agent(agent)) }
-            if let pr = card.pr {
-                Text("PR #\(pr.number)")
-                    .font(JarvisFont.font(size: 12, mono: true))
-                    .foregroundStyle(palette.inkMuted)
             }
             ForEach(card.issue.blockedBy, id: \.self) { blocker in
                 Text(String(format: copy.text(.blockedBy), blocker))
                     .font(JarvisFont.font(size: 12))
                     .foregroundStyle(palette.caution)
             }
-            if showsLabels {
-                // The tag above replaces the test label, and the legacy decision label would read as a decision.
-                let labels = row.isAwaitingTest
-                    ? card.issue.labels.filter { !["needs-decision", FactoryAwaitingTest.label].contains($0.lowercased()) }
-                    : card.issue.labels
-                ForEach(labels.prefix(3), id: \.self) { label in FactoryTag(text: label) }
+            if showsReference {
+                Text(verbatim: reference)
+                    .font(JarvisFont.font(size: 12, mono: true))
+                    .foregroundStyle(palette.inkMuted)
+                    .multilineTextAlignment(.leading)
             }
         }
-        .lineLimit(1)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    /// The issue, pull request, agent and labels, shown on the opened card only.
+    private var reference: String {
+        var parts = ["#\(card.issue.number)"]
+        if let pr = card.pr { parts.append("PR #\(pr.number)") }
+        if let agent = FactoryFloor.agentOf(card) { parts.append(copy.agent(agent)) }
+        // The kind already replaces the test label, and the legacy decision label would read as a decision.
+        let hidden = row.isAwaitingTest ? ["needs-decision", FactoryAwaitingTest.label] : []
+        parts += card.issue.labels.filter { !hidden.contains($0.lowercased()) }.prefix(3)
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -253,85 +245,6 @@ struct FactorySheetHeader: View {
         }
         .padding(.horizontal, theme.spacing.large)
         .padding(.vertical, theme.spacing.small)
-    }
-}
-
-/// The four figures on the Floor in one panel, split by hairlines.
-struct FactoryKpiCell: Identifiable {
-    /// Red is a decision, blue is a test; the words always say which.
-    enum Tone { case plain, quiet, alert, test }
-
-    struct Line: Identifiable {
-        let text: String
-        let tone: Tone
-        var id: String { text }
-
-        init(_ text: String, tone: Tone = .quiet) {
-            self.text = text
-            self.tone = tone
-        }
-    }
-
-    let id: String
-    let label: String
-    let value: String
-    let lines: [Line]
-    var valueTone: Tone = .plain
-}
-
-struct FactoryKpiStrip: View {
-    let cells: [FactoryKpiCell]
-    @Environment(\.jarvisDesign) private var design
-    @Environment(\.jarvisTheme) private var theme
-
-    private func color(_ tone: FactoryKpiCell.Tone) -> Color {
-        let palette = design.palette
-        let factory = JarvisPalette.shared.factoryColors
-        return switch tone {
-        case .plain: palette.ink
-        case .quiet: palette.inkFaint
-        case .alert: factory.color(.decision)
-        case .test: factory.color(.test)
-        }
-    }
-
-    var body: some View {
-        let palette = design.palette
-        JarvisPanel(isFlush: true) {
-            HStack(alignment: .top, spacing: 0) {
-                ForEach(Array(cells.enumerated()), id: \.element.id) { index, cell in
-                    VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
-                        Text(cell.label)
-                            .jarvisType(.micro)
-                            .foregroundStyle(palette.inkMuted)
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.8)
-                        Text(cell.value)
-                            .jarvisType(.numMD)
-                            .foregroundStyle(color(cell.valueTone))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.7)
-                        ForEach(cell.lines) { line in
-                            Text(line.text)
-                                .jarvisType(.micro)
-                                .foregroundStyle(color(line.tone))
-                                .lineLimit(2)
-                                .minimumScaleFactor(0.8)
-                        }
-                    }
-                    .padding(.horizontal, theme.spacing.small)
-                    .padding(.vertical, theme.spacing.medium)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .overlay(alignment: .trailing) {
-                        if index < cells.count - 1 {
-                            Rectangle().fill(palette.line).frame(width: JarvisFactoryLayout.hairline)
-                        }
-                    }
-                    .accessibilityElement(children: .combine)
-                }
-            }
-        }
-        .accessibilityIdentifier("factory.kpis")
     }
 }
 
