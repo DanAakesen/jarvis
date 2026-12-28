@@ -186,7 +186,6 @@ describe('GET /now/events workspace-ready handshake (#2563)', () => {
     const windowsReady = await windowsStream.nextEvent();
     expect(isNowSseEvent(windowsReady)).toBe(true);
     expect(windowsReady.event).toBe('workspace-ready');
-    if (windowsReady.event !== 'workspace-ready') throw new Error('expected workspace-ready');
     expect(windowsReady.data.windowsControlVersion).toBe(2);
     expect(windowsReady.data.windowsTurnOrigin).toBe(true);
     expect(windowsReady.data.windowsVoiceTab).toBe(false);
@@ -283,7 +282,6 @@ describe('GET /now/events workspace-ready handshake (#2563)', () => {
       const ready = await stream.nextEvent();
       expect(isNowSseEvent(ready)).toBe(true);
       expect(ready.event).toBe('workspace-ready');
-      if (ready.event !== 'workspace-ready') throw new Error('expected workspace-ready');
       expect(ready.data.windowsControlVersion).toBeUndefined();
       expect(ready.data.windowsTurnOrigin).toBeUndefined();
       expect(ready.data.windowsVoiceTab).toBeUndefined();

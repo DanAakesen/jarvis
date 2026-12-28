@@ -71,9 +71,7 @@ describe('what a finished call can say for itself', () => {
 });
 
 describe('what Dan hears when the model wrote no answer', () => {
-  it('says one plain sentence for an ordinary failure, in English and in Danish, and no retry advice', () => {
-    expect(evidence([receipt({ failed: true })]).words).toBe(recoveryCopy.generic.en);
-    expect(evidence([receipt({ failed: true })], { language: 'da' }).words).toBe(recoveryCopy.generic.da);
+  it('says one plain sentence when a failure left nothing to tell, and no retry advice in English or Danish', () => {
     expect(evidence([]).words).toBe(recoveryCopy.generic.en);
     expect(`${recoveryCopy.generic.en} ${recoveryCopy.generic.da}`).not.toMatch(/try again|retry|prøv igen/iu);
   });

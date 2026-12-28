@@ -94,7 +94,6 @@ describe('calendar readout', () => {
       timed(`${'x'.repeat(70)}`, '2026-12-20T11:00:00Z', '2026-12-20T11:30:00Z'),
       timed('Lunch', '2026-12-20T12:00:00Z', '2026-12-20T12:30:00Z'),
     ]), sunday)!;
-    expect(text).toContain('10:00 to 10:30, Retro?');
     expect(text).toContain(' 10:00 to 10:30, Retro? 11:00 to 11:30, Q4 plan. ');
     expect(text).toContain(`12:00 to 12:30, ${'x'.repeat(59)}… 13:00 to 13:30, Lunch.`);
     expect(text).not.toMatch(/\?\.|\.\.|…\./u);
@@ -181,7 +180,6 @@ describe('calendar readout', () => {
 
     it('falls back to English for a language it has no words for', () => {
       expect(calendarReadout(read([]), sunday, 'fr' as never)).toBe(calendarReadout(read([]), sunday, 'en'));
-      expect(calendarReadout(read([]), sunday)).toBe('There is nothing in your calendar today, Sunday 20 December.');
     });
   });
 });

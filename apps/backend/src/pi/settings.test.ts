@@ -197,11 +197,9 @@ interface FakeFoundryState {
   nextVersion: number;
   requests: Array<{ method: string; path: string; body?: unknown }>;
   onPostCreateStatus?: string[];
-  onBeforePin?: (state: FakeFoundryState) => void;
   onPostBodyMutate?: (body: Record<string, unknown>) => Record<string, unknown>;
   postVersionStatus?: number;
   patchPinStatus?: number;
-  failStatus?: number;
 }
 
 function makeVersion(version: string, overrides: Partial<FakeVersion> = {}): FakeVersion {
@@ -243,13 +241,6 @@ function createFakeFoundry(initial: Partial<FakeFoundryState> = {}) {
     const body = typeof init?.body === 'string' && init.body.length > 0 ? JSON.parse(init.body) as Record<string, unknown> : undefined;
     state.requests.push({ method, path, body });
 
-    if (state.failStatus) {
-      return new Response(JSON.stringify({ error: { message: 'foundry error' } }), {
-        status: state.failStatus,
-        headers: { 'content-type': 'application/json' },
-      });
-    }
-
     if (method === 'GET' && path === '/agents/jarvis-pi') {
       const latestKey = Object.keys(state.versions).sort((a, b) => Number(a) - Number(b)).at(-1) ?? null;
       const rules = state.splitTraffic
@@ -275,7 +266,6 @@ function createFakeFoundry(initial: Partial<FakeFoundryState> = {}) {
           headers: { 'content-type': 'application/json' },
         });
       }
-      state.onBeforePin?.(state);
       const selector = (body?.agent_endpoint as { version_selector?: { version_selection_rules?: Array<{ agent_version?: string }> } } | undefined)?.version_selector;
       const target = selector?.version_selection_rules?.[0]?.agent_version;
       if (target) state.pinnedVersion = target;
@@ -398,7 +388,6 @@ describe('PI model discovery and pricing', () => {
 describe('createPiSettingsService', () => {
   it('does not seed verified Terra billing before initial confirmed sync, verifies real KEEP start/end block and description, and tracks alias underlying ARM model', async () => {
     const { fetchImpl } = createFakeFoundry({
-      pinnedVersion: '4',
       versions: {
         '4': makeVersion('4', {
           definition: {
@@ -449,7 +438,6 @@ describe('createPiSettingsService', () => {
 
   it('keeps dynamic selection open to unpriced eligible Responses deployments and never matches an unresolved alias name as verified pricing', async () => {
     const { fetchImpl } = createFakeFoundry({
-      pinnedVersion: '4',
       versions: {
         '4': makeVersion('4', {
           definition: {
@@ -527,7 +515,6 @@ describe('createPiSettingsService', () => {
   it('creates a new verified version preserving live instructions, real KEEP start/end block, description, tools, skills, extra fields, and metadata, polls until active, pins, and verifies readback', async () => {
     const { state, fetchImpl } = createFakeFoundry({
       pinnedVersion: null,
-      versions: { '4': makeVersion('4') },
       onPostCreateStatus: ['creating', 'active'],
     });
     let changedCalls = 0;
@@ -598,7 +585,6 @@ describe('createPiSettingsService', () => {
 
     for (const badInstructions of malformedCases) {
       const { state, fetchImpl } = createFakeFoundry({
-        pinnedVersion: '4',
         versions: {
           '4': makeVersion('4', {
             definition: { ...makeVersion('4').definition, instructions: badInstructions },
@@ -624,7 +610,6 @@ describe('createPiSettingsService', () => {
 
     // Provider mutating description on POST readback fails closed before pinning.
     const { state, fetchImpl } = createFakeFoundry({
-      pinnedVersion: '4',
       onPostBodyMutate: (body) => ({ ...body, description: 'mutated description' }),
     });
     const service = createPiSettingsService({
@@ -720,7 +705,6 @@ describe('createPiSettingsService', () => {
     // Poll timeout -> 503 unavailable before pinning.
     {
       const { state, fetchImpl } = createFakeFoundry({
-        pinnedVersion: '4',
         onPostCreateStatus: ['creating'],
       });
       const service = createPiSettingsService({
@@ -868,7 +852,6 @@ describe('createPiSettingsService', () => {
     const delays: number[] = [];
     let attempts = 0;
     const { fetchImpl } = createFakeFoundry({
-      pinnedVersion: '4',
       versions: {
         '4': makeVersion('4', {
           definition: { ...makeVersion('4').definition, model: 'pi-luna-alias', reasoning: { effort: 'high' } },

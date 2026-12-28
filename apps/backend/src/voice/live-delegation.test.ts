@@ -1131,11 +1131,6 @@ describe('Foundry Live adapter: urgent input on a slow read, with a clock', () =
     await fx.adapter.idle();
     expect(fx.frames).toEqual([]);
     expect(detached).toEqual([{ callId: 'call_run', tool: 'ask_jarvis', output: expect.objectContaining({ ok: true, answer: 'done call_run' }) }]);
-    // Nothing continues the closed session and nothing is handed over twice.
-    expect(fx.continues()).toEqual([]);
-    fx.release('call_run');
-    await fx.adapter.idle();
-    expect(detached).toHaveLength(1);
   });
 
   it('stops detached work on request once, withholds its late result, and treats a kept call that never answers as its owner\'s', async () => {

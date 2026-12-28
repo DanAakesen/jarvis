@@ -30,10 +30,8 @@ interface IncomingCall {
 }
 
 interface PhoneCall {
-  readonly sessionId: string;
   readonly mediaTicket: string;
   readonly callbackTicket: string;
-  readonly expiresAt: number;
   readonly timer: NodeJS.Timeout;
   callConnectionId?: string;
   ending?: boolean;
@@ -221,10 +219,8 @@ export function createPhoneCallModule(options: PhoneCallModuleOptions): PhoneCal
     }, MAX_CALL_LIFETIME_MS);
     timer.unref();
     const call: PhoneCall = {
-      sessionId: session.sessionId,
       mediaTicket,
       callbackTicket,
-      expiresAt,
       timer,
     };
     activeCalls.set(session.sessionId, call);

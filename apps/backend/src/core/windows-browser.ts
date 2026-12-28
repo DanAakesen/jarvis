@@ -333,7 +333,6 @@ export class WindowsBrowserChannel {
 
   private rememberConfirmedStop(record: ConfirmedStop): void {
     const key = this.confirmedStopKey(record.owner, record.session, record.tabId);
-    this.confirmedStops.delete(key);
     this.confirmedStops.set(key, record);
   }
 

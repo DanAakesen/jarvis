@@ -961,11 +961,9 @@ function mergeSettings(stored: Partial<Settings>, catalogue: ModelCatalogue = fa
     }
     const legacy = role === 'chat'
       ? { model: stored.jarvis?.model, reasoningEffort: stored.jarvis?.reasoning }
-      : role === 'voice'
-        ? {}
-        : role === 'copilot'
-          ? { model: stored.copilot?.model }
-          : {};
+      : role === 'copilot'
+        ? { model: stored.copilot?.model }
+        : {};
     const saved = stored.roles?.[role];
     const rawModel = saved?.model ?? legacy.model ?? merged.roles[role].model;
     const model = role === 'voice' &&

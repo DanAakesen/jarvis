@@ -299,7 +299,6 @@ export function registerFactoryCleanupRoute(app: FastifyInstance): void {
             if (!isFactoryBoard(board)) throw new Error('Invalid factory board response');
             return board;
           });
-          stale = stale || cachedBoard.stale;
           const refreshedSource = cachedBoard.source
             ? { ...cachedBoard.source, stale: cachedBoard.stale }
             : app.factoryBoardCache.getCachedSource(project.id, { allowStale: true });

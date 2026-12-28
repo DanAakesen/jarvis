@@ -411,7 +411,6 @@ function toSafeWholeUnits(value: unknown): number | undefined {
     return undefined;
   }
   const floored = Math.floor(value);
-  if (!Number.isSafeInteger(floored) || floored < 0) return undefined;
   return floored === 0 ? 0 : floored;
 }
 

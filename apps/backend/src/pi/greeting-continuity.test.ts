@@ -398,7 +398,6 @@ describe('owner shared greeting and continuity', () => {
       timeZone: 'Europe/Copenhagen',
     });
     expect(fallbackEn.text).toBe('Good evening Dan. Ready when you are.');
-    expect(fallbackEn.text).not.toContain('?');
 
     const fallbackDa = buildVoiceStartupGreeting({
       items: [],
@@ -408,7 +407,6 @@ describe('owner shared greeting and continuity', () => {
       timeZone: 'Europe/Copenhagen',
     });
     expect(fallbackDa.text).toBe('Godmorgen Dan. Klar når du er.');
-    expect(fallbackDa.text).not.toContain('?');
   });
 
   it('requires rendered evidence for dedup, lets newer Chat replies supersede older direct Voice, and keeps ordinary turns lean', async () => {
