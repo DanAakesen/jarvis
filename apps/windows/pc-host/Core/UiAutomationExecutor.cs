@@ -53,6 +53,9 @@ public interface IUiAutomationProvider
     // The reading input is bound to. It also holds the window's selected tabs, such as the Chrome tab.
     UiAutomationView? ObserveForInput(CancellationToken cancellationToken) => Observe(cancellationToken);
 
+    // The window in front, to tell one app's readings from another's.
+    IntPtr FrontWindow => default;
+
     // Which window is in front. Its controls may be left unread.
     UiAutomationView? ObserveWindow(CancellationToken cancellationToken) => Observe(cancellationToken);
 
@@ -90,6 +93,7 @@ public sealed class UiAutomationExecutor
     private const int MaxElements = 100;
     private readonly IUiAutomationProvider _provider;
     private readonly Func<DateTimeOffset> _clock;
+    private readonly StoppableReads _reads = new();
     private volatile SnapshotState? _snapshot;
 
     public UiAutomationExecutor(IUiAutomationProvider provider)
@@ -171,7 +175,8 @@ public sealed class UiAutomationExecutor
             return UiAutomationFreshness.ExpiredOrMissing;
         }
 
-        var current = (observe ?? _provider.Observe)(cancellationToken);
+        var current = _reads.Run(snapshot.View.Identity.Handle,
+            () => (observe ?? _provider.Observe)(cancellationToken), cancellationToken);
         if (current is null || current.Application != snapshot.View.Application ||
             current.WindowId != snapshot.View.WindowId || current.Identity != snapshot.View.Identity)
         {
@@ -240,9 +245,10 @@ public sealed class UiAutomationExecutor
             ? index
             : null;
 
-    internal void RequireSameTabs(string snapshotId)
+    internal void RequireSameTabs(string snapshotId, CancellationToken cancellationToken)
     {
-        if (_snapshot is { } snapshot && snapshot.Id == snapshotId && snapshot.View.SameTabs?.Invoke() == false)
+        if (_snapshot is { } snapshot && snapshot.Id == snapshotId && snapshot.View.SameTabs is { } sameTabs &&
+            !_reads.Run(snapshot.View.Identity.Handle, sameTabs, cancellationToken))
             throw new UiAutomationRefusedException("stale");
     }
 
@@ -286,7 +292,8 @@ public sealed class UiAutomationExecutor
         cancellationToken.ThrowIfCancellationRequested();
         var previous = _namesakes;
         _namesakes = null;
-        var view = _provider.ObserveForInput(cancellationToken);
+        var view = _reads.Run(_provider.FrontWindow,
+            () => _provider.ObserveForInput(cancellationToken), cancellationToken);
         if (view is null) throw new UiAutomationRefusedException("not_found");
         if (!UiAutomationPolicy.IsAllowedApplication(view.Application))
             throw new UiAutomationRefusedException("not_allowed");

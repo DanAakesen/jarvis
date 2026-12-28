@@ -55,6 +55,8 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         }
     }
 
+    public IntPtr FrontWindow => GetForegroundWindow();
+
     public UiAutomationView? Observe(CancellationToken cancellationToken) => Read(cancellationToken, holdTabs: false);
 
     public UiAutomationView? ObserveForInput(CancellationToken cancellationToken) =>

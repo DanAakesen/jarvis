@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using System.Windows.Automation;
 using Jarvis.PcHost.Core;
@@ -224,5 +225,98 @@ public sealed class ControlContinuityTests
         Assert.Throws<OperationCanceledException>(() => calls.Try(Stalled, TimeSpan.FromSeconds(30), stop.Token));
         Assert.Equal(1, sent);
         release.Set();
+    }
+
+    // Apps that answer no reading while frozen. Input goes through the guard the real provider uses.
+    private sealed class Apps : IUiAutomationProvider, IDisposable
+    {
+        private readonly ConcurrentDictionary<IntPtr, ManualResetEventSlim> _frozen = new();
+        private int _readings;
+        public readonly List<IntPtr> Pressed = [];
+        public IntPtr Front { get; set; } = 1;
+        public int Readings => Volatile.Read(ref _readings);
+        public IntPtr FrontWindow => Front;
+
+        public void Freeze(IntPtr window) => _frozen[window] = new();
+
+        public void Thaw(IntPtr window)
+        {
+            if (_frozen.TryRemove(window, out var gate)) gate.Set();
+        }
+
+        private void Answer(IntPtr window)
+        {
+            if (_frozen.TryGetValue(window, out var gate)) gate.Wait();
+        }
+
+        public UiAutomationView Observe(CancellationToken cancellationToken)
+        {
+            var window = Front;
+            Interlocked.Increment(ref _readings);
+            Answer(window);
+            return new("calculator", window.ToString(), [Button("7")], new(window, 2, 3),
+                () => { Answer(window); return true; });
+        }
+
+        public void Act(UiAutomationControl control, UiAutomationAction action, string? value, WindowIdentity target,
+            CancellationToken cancellationToken, Action? stillTargeted = null) => InputGuard.Run(target, () => Front,
+            handle => new WindowIdentity(handle, 2, 3), () => Pressed.Add(target.Handle), cancellationToken,
+            stillTargeted);
+
+        public void Dispose()
+        {
+            foreach (var window in _frozen.Keys) Thaw(window);
+        }
+    }
+
+    private static CancellationToken Soon() => new CancellationTokenSource(TimeSpan.FromMilliseconds(100)).Token;
+
+    [Fact]
+    public void AStoppedCommandLeavesAFrozenAppAndNothingReachesItLater()
+    {
+        using var apps = new Apps();
+        var executor = new UiAutomationExecutor(apps);
+        void Press(string snapshotId, CancellationToken stop) =>
+            executor.Act(snapshotId, 0, UiAutomationAction.Click, null, false, stop);
+        var first = executor.Observe(default).SnapshotId;
+
+        apps.Freeze(1);
+        Assert.ThrowsAny<OperationCanceledException>(() => Press(first, Soon()));
+        Assert.ThrowsAny<OperationCanceledException>(() => executor.RequireSameTabs(first, Soon()));
+        Assert.ThrowsAny<OperationCanceledException>(() => executor.Observe(Soon()));
+        // Stuck apps are read once each, however often they are asked.
+        Assert.ThrowsAny<OperationCanceledException>(() => Press(first, Soon()));
+        Assert.Equal(2, apps.Readings);
+
+        // Another app is read and pressed as usual.
+        apps.Front = 2;
+        Press(executor.Observe(default).SnapshotId, default);
+        Assert.Equal([2], apps.Pressed);
+
+        apps.Thaw(1);
+        apps.Front = 1;
+        Press(executor.Observe(default).SnapshotId, default);
+        Assert.Equal([2, 1], apps.Pressed);
+    }
+
+    [Fact]
+    public void OnlyAFewFrozenAppsAreLeftBeingRead()
+    {
+        using var apps = new Apps();
+        var executor = new UiAutomationExecutor(apps);
+        for (var window = 1; window <= 4; window++)
+        {
+            apps.Front = window;
+            apps.Freeze(window);
+            Assert.ThrowsAny<OperationCanceledException>(() => executor.Observe(Soon()));
+        }
+
+        apps.Front = 5;
+        Assert.ThrowsAny<OperationCanceledException>(() => executor.Observe(Soon()));
+        Assert.Equal(4, apps.Readings);
+
+        apps.Thaw(1);
+        Assert.NotNull(executor.Observe(default));
+        Assert.Equal(5, apps.Readings);
     }
 }
