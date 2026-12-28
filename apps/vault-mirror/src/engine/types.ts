@@ -32,6 +32,8 @@ export interface ReconcileInput {
   readonly B: ReadonlyMap<string, BaseRecord>;
   /** Files that exist on a side but are not listed above; they only block colliding note paths. */
   readonly occupiedPaths?: Iterable<string>;
+  /** Folders on each live side, in that side's spelling; a new note needs exactly one place to go. */
+  readonly folders?: { readonly O: Iterable<string>; readonly G: Iterable<string> };
   /** Obsidian writes already made this run by pending retries; they count against the same limits. */
   readonly spentOnO?: { readonly changed: number; readonly deleted: number };
   /** Also persists first-seen times for conflicts without a base record. */

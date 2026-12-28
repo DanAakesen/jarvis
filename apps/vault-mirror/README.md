@@ -34,8 +34,9 @@ infrastructure or the previous release was not accepted (a backend-only deploy
 after an accepted release skips it with a notice): it verifies the ten-minute
 schedule, waits for a fresh terminal execution and prints only the runner's
 fixed-count terminal JSON. An ordinary `needs-attention` is a warning, but
-`guard-tripped` is a readiness failure because the all-or-nothing plan applied
-nothing. No execution, configuration drift, `failed` or missing logs also
+`guard-tripped` is a readiness failure: a plan guard applied nothing, or a
+pending delete is blocked because `maxDeletes` is 0 (other work still applied).
+No execution, configuration drift, `failed` or missing logs also
 fails readiness. It starts no job and changes no secret, policy or state.
 
 ## Runtime
@@ -80,9 +81,13 @@ At startup, the runner best-effort reads the previous status with a five-second
 timeout, 32 KiB limit and strict schema validation. Missing or invalid status is
 ignored. Its last-success time and failure count seed outcomes before state loads;
 after state loads, the runner retains the later success time and larger failure
-count from the status and archive. Busy runs preserve both values, early failures
-increment the carried count, and `ok`/`ok-noop` reset it and advance the success
-time, but only once the state archive recording them is saved.
+count from the status and archive, except that a success the archive saved after
+the last published status replaces that status's failure count. Busy runs
+preserve both values, early failures increment the carried count, and
+`ok`/`ok-noop` reset it and advance the success time, but only once the state
+archive recording them is saved. If publishing status fails, the runner tries
+once more with `failed` / `unexpected`, counts that run once and keeps the saved
+success time. Saved work is neither undone nor repeated.
 
 The runner sets `pull-only` before every sync. Each `ob` command uses the
 remaining 420-second run budget minus a 90-second reserve for the remaining
@@ -107,10 +112,11 @@ before planning on the next `on` run. A retry is applied only if the current fil
 still matches its saved base; an already-landed write/delete is cleared without
 another upload, and a newer edit drops the stale retry so normal planning can
 reconcile it. Retries and upload checks find a file by its NFC identity and keep
-its on-disk spelling. If two spellings of one note exist, the retry and its base
-are kept, nothing is written and the note is reported as a path collision. A
-retry upload runs only when a mutation was applied. Fresh state
-suppresses all Obsidian writes even when configured `on`.
+its on-disk spelling. If two spellings of one note, or of a folder a retried new
+note needs, exist, the retry and its base are kept, nothing is written and the
+note is reported as a path collision. A retry upload runs only when a mutation
+was applied, and a completed retry counts in `writtenBack` or `deleted`. Fresh
+state suppresses all Obsidian writes even when configured `on`.
 
 The optional vault password is passed to `ob sync-setup` through its argument
 array because the pinned CLI exposes no password environment-variable or stdin
@@ -134,8 +140,9 @@ docker run --rm \
 
 These tests use synthetic values and in-memory services; they do not contact
 Azure, GitHub or Obsidian. The pinned CLI's config filters and timeout recovery
-are verified from the `0.0.14` package source and tests. The production job runs
-the pull command on every run and the upload command whenever it writes back.
+were checked against the `0.0.14` package source; no test here runs the CLI
+wrapper. The production job runs the pull command on every run and the upload
+command whenever it writes back.
 
 ## Inputs and policy
 
@@ -159,7 +166,10 @@ sanitized to a skipped path, not exposed as an error message.
 Inventory paths are vault-relative, slash-separated and normalized to Unicode
 NFC. The engine also normalizes incoming keys, retaining original reader keys.
 NFC/NFD spellings on different sides represent the same path, and a Git update
-or delete names the existing tree entry in its own spelling. Duplicate
+or delete names the existing tree entry in its own spelling. A new note goes into
+the written side's existing folders using their spelling at every level,
+including empty working-copy folders; if a folder on the way has two spellings on
+that side, the note is skipped as a path collision. Duplicate
 normalized keys within one map, or different live NFC spellings that collide under
 conservative Unicode caseless comparison, are skipped, never coalesced.
 File/descendant collisions across live inventories also skip affected approved paths,
@@ -215,8 +225,8 @@ and a second rejection ends the run as `push-rejected`. The commit message is
 the fixed text `Update vault mirror`, and the request sets no author or
 committer, so GitHub uses the App installation's identity. After a crash, the
 next run reads fresh snapshots and replans rather than
-resuming a stale plan. Engine tests exhaust 216 synthetic O/G/B states; runner
-tests cover retries and partial completion.
+resuming a stale plan. `test/policy.test.ts` covers approval and planner rules;
+`test/runner.test.ts` covers note identity, retries, limits and run history.
 
 ## Write-back and guards
 
@@ -228,8 +238,8 @@ not mode-gated.
 
 Two acceptance-property wordings conflict with the explicit decision table:
 “no write action in dry-run” means **no Obsidian write**, not no GitHub upload;
-“no path in both directions” excludes the required **clean merge**, which writes
-the same content to both. Tests use these explicit semantics.
+“no path in both directions” excludes the required **clean merge**, which can
+write the same content to both. The code follows these explicit semantics.
 
 `maxChanged` counts all proposed file mutations per direction, including deletes;
 `maxDeletes` counts deletes per direction. Runner configuration defaults them to
@@ -239,7 +249,11 @@ paths up to each cap and the rest is deferred to the next ten-minute run; this
 prevents a normal backlog from becoming a permanent `guard-tripped` result.
 Pending retries spend the same Obsidian limits as the run's new plan and replan;
 retries over a limit (including any delete while `maxDeletes` is 0) keep their
-base, stay pending and are left out of planning.
+base, stay pending and are left out of planning. They are reported in
+`pendingWriteBack` and the Obsidian proposed and deferred counts. A delete held
+because `maxDeletes` is 0 cannot finish on its own, so the run reports
+`needs-attention` / `guard-tripped` with `max-deletes-O` and does not advance
+`lastSuccessAt`; other notes still sync.
 Deleting more than 10% of distinct base paths across both directions, an empty
 side versus at least ten approved files, or more than 20% of base paths missing
 on either side still empties **all** actions, including base updates. Threshold
@@ -298,8 +312,7 @@ but the inspected CLI source appears to reject `sync-setup --json` without one
 unless the service response supplies it. First setup without the optional
 password secret may fail; this is unverified.
 
-The purity test scans every engine source import using the TypeScript AST,
-allowing only engine-local imports, Zod and the named SHA-256 `createHash`
-primitive. It rejects network, filesystem, subprocess, time/random imports,
-dynamic imports and ambient effect APIs. ESLint also denies ambient I/O/time
-and randomness. Do not add runtime orchestration to `src/engine`.
+ESLint denies ambient I/O, time and randomness globals in `src/engine`. Keep
+engine imports to engine-local modules, Zod and the SHA-256 `createHash`
+primitive; no test enforces this. Do not add runtime orchestration to
+`src/engine`.

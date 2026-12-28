@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, relative, resolve, sep } from 'node:path';
-import { contentHash, contentSize, isSafePath, normalizeContent, normalizePath } from '../engine/normalize.js';
+import { contentHash, contentSize, isSafePath, normalizeContent, normalizePath, placeInFolders, spellingsByIdentity } from '../engine/normalize.js';
 import type { FileRecord } from '../engine/types.js';
 
 export interface WorkspaceFile {
@@ -11,16 +11,20 @@ export interface WorkspaceFile {
 
 export interface WorkspaceSnapshot {
   readonly files: ReadonlyMap<string, WorkspaceFile>;
+  /** Folders as spelled on disk, including empty ones. */
+  readonly folders: ReadonlySet<string>;
   readonly bytes: ReadonlyMap<string, Buffer>;
 }
 
-async function walk(root: string, directory = root): Promise<string[]> {
+async function walk(root: string, directory = root, folders?: Set<string>): Promise<string[]> {
   const files: string[] = [];
   for (const entry of await readdir(directory, { withFileTypes: true })) {
     const path = resolve(directory, entry.name);
     if (entry.isSymbolicLink()) throw new TypeError('Unsafe working-copy entry');
-    if (entry.isDirectory()) files.push(...await walk(root, path));
-    else if (entry.isFile()) files.push(relative(root, path).split(sep).join('/'));
+    if (entry.isDirectory()) {
+      folders?.add(relative(root, path).split(sep).join('/'));
+      files.push(...await walk(root, path, folders));
+    } else if (entry.isFile()) files.push(relative(root, path).split(sep).join('/'));
   }
   return files;
 }
@@ -88,7 +92,8 @@ async function existingFile(root: string, path: string): Promise<string> {
 export async function snapshotWorkspace(root: string): Promise<WorkspaceSnapshot> {
   const files = new Map<string, WorkspaceFile>();
   const bytes = new Map<string, Buffer>();
-  for (const path of await walk(root)) {
+  const folders = new Set<string>();
+  for (const path of await walk(root, root, folders)) {
     const target = await existingFile(root, path);
     const value = await readFile(target);
     const info = await stat(target);
@@ -108,13 +113,16 @@ export async function snapshotWorkspace(root: string): Promise<WorkspaceSnapshot
       ...(text === undefined ? {} : { text }),
     });
   }
-  return { files, bytes };
+  return { files, folders, bytes };
 }
 
 export async function writeWorkspaceFile(root: string, path: string, text: string): Promise<void> {
-  const aliases = (await walk(root)).filter(candidate => normalizePath(candidate) === normalizePath(path));
+  const folders = new Set<string>();
+  const aliases = (await walk(root, root, folders)).filter(candidate => normalizePath(candidate) === normalizePath(path));
   if (aliases.length > 1) throw new TypeError('Ambiguous vault path');
-  const target = await ensureParent(root, aliases[0] ?? path, true);
+  const spelled = aliases[0] ?? placeInFolders(path, spellingsByIdentity(folders));
+  if (spelled === undefined) throw new TypeError('Ambiguous vault folder');
+  const target = await ensureParent(root, spelled, true);
   const temporary = resolve(dirname(target), `.jarvis-mirror-${randomUUID()}`);
   try {
     await writeFile(temporary, text, { encoding: 'utf8', mode: 0o600, flag: 'wx' });

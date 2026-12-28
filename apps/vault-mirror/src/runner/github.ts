@@ -2,7 +2,7 @@ import { createPrivateKey } from 'node:crypto';
 import { SignJWT } from 'jose';
 import { createHash } from 'node:crypto';
 import { contentHash, isApprovedPath } from '../engine/index.js';
-import { contentSize, spellingsByIdentity } from '../engine/normalize.js';
+import { contentSize, foldersOf, placeInFolders, spellingsByIdentity } from '../engine/normalize.js';
 import type { ValidatedPolicy } from '../engine/policy.js';
 import type { GitHubClient, GitHubSnapshot, RemoteFile } from './types.js';
 import { VAULT_BRANCH, VAULT_REPOSITORY } from './types.js';
@@ -286,10 +286,13 @@ export function createGitHubMirrorClient(options: {
       const changes: { path: string; mode: '100644'; type: 'blob'; sha: string | null }[] = [];
       // Actions carry NFC paths; a change must name the existing entry in its own spelling.
       const spellings = spellingsByIdentity(snapshot.files.keys());
+      const folders = spellingsByIdentity(foldersOf(snapshot.paths));
       const target = (path: string): string => {
         const existing = spellings.get(path) ?? [];
-        if (existing.length > 1) throw new GitHubMirrorError('unexpected');
-        return existing[0] ?? path;
+        const spelled = existing.length === 0 ? placeInFolders(path, folders) :
+          existing.length === 1 ? existing[0] : undefined;
+        if (spelled === undefined) throw new GitHubMirrorError('unexpected');
+        return spelled;
       };
       for (const action of actions) {
         if (action.kind === 'createOnG' || action.kind === 'updateOnG') {

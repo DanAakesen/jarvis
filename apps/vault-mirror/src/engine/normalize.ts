@@ -10,6 +10,30 @@ export function spellingsByIdentity(paths: Iterable<string>): Map<string, string
   }
   return result;
 }
+/** Every folder above these files, in its own spelling. */
+export function foldersOf(paths: Iterable<string>): Set<string> {
+  const folders = new Set<string>();
+  for (const path of paths) {
+    for (let end = path.indexOf('/'); end >= 0; end = path.indexOf('/', end + 1)) folders.add(path.slice(0, end));
+  }
+  return folders;
+}
+/**
+ * Where a new note goes on a side that already has some of its folders: their spelling is kept at every level.
+ * Undefined when a folder on the way has two spellings. `folders` is indexed by `spellingsByIdentity`.
+ */
+export function placeInFolders(path: string, folders: ReadonlyMap<string, readonly string[]>): string | undefined {
+  const segments = normalizePath(path).split('/');
+  let parent: string | undefined;
+  let depth = 0;
+  for (; depth < segments.length - 1; depth++) {
+    const spellings = folders.get(segments.slice(0, depth + 1).join('/'));
+    if (spellings === undefined) break;
+    if (spellings.length > 1) return undefined;
+    parent = spellings[0];
+  }
+  return [...(parent === undefined ? [] : [parent]), ...segments.slice(depth)].join('/');
+}
 export const foldPath = (path: string): string => normalizePath(path).toUpperCase().toLowerCase().normalize('NFC');
 export const normalizeContent = (text: string): string => text.replace(/\r\n/g, '\n');
 export const contentHash = (text: string): string =>

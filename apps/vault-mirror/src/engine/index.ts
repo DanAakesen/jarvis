@@ -1,4 +1,4 @@
-import { contentHash, contentSize, foldPath, isSafePath, isWindowsCompatiblePath, normalizeContent, normalizePath } from './normalize.js';
+import { contentHash, contentSize, foldPath, isSafePath, isWindowsCompatiblePath, normalizeContent, normalizePath, placeInFolders, spellingsByIdentity } from './normalize.js';
 import { isApprovedPath } from './policy.js';
 import type { Action, BaseRecord, FileRecord, GuardReason, Plan, ReconcileInput, Side, SkipReason } from './types.js';
 
@@ -101,6 +101,10 @@ export function planReconcile(input: ReconcileInput): Plan {
     hash: contentHash(text), size: contentSize(text), mode: '100644',
   });
   const writeBackEnabled = input.writeBack === 'on' && !input.baseFreshlyInitialized;
+  const folders = {
+    O: spellingsByIdentity(input.folders?.O ?? []),
+    G: spellingsByIdentity(input.folders?.G ?? []),
+  };
   const candidates: Action[][] = [];
 
   for (const path of paths) {
@@ -131,6 +135,7 @@ export function planReconcile(input: ReconcileInput): Plan {
           const present = side === 'O' ? o : g;
           // A merge can equal one side already; that side needs no write.
           if (present?.record.hash === record.hash) continue;
+          if (!present && placeInFolders(path, folders[side]) === undefined) throw new Error('path-collision');
           pathActions.push({ kind: present ? `updateOn${side}` : `createOn${side}`, path, text: normalized, record });
         }
         pathActions.push({ kind: 'recordBase', path, record, text: normalized });
@@ -166,8 +171,8 @@ export function planReconcile(input: ReconcileInput): Plan {
       }
     } catch (error) {
       const reason = error instanceof Error ? error.message : '';
-      skip(path, reason === 'secret-match' || reason === 'oversized' || reason === 'content-mismatch'
-        ? reason : 'content-unavailable');
+      skip(path, reason === 'secret-match' || reason === 'oversized' || reason === 'content-mismatch' ||
+        reason === 'path-collision' ? reason : 'content-unavailable');
       continue;
     }
     if (resolved) counts.resolvedInObsidianFavor++;

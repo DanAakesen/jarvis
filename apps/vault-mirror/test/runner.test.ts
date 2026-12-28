@@ -8,6 +8,7 @@ import { normalizeContent } from '../src/engine/normalize.js';
 import { validatePolicy } from '../src/engine/policy.js';
 import { createGitHubMirrorClient } from '../src/runner/github.js';
 import { createMirrorWorkspace } from '../src/runner/production.js';
+import { ObCommandError } from '../src/runner/obsidian.js';
 import { runMirror } from '../src/runner/run.js';
 import { decodeState, emptyState, encodeState, recordForState, type PendingWrite } from '../src/runner/state.js';
 import { VAULT_BRANCH, VAULT_REPOSITORY, type RunDependencies, type RunOptions } from '../src/runner/types.js';
@@ -55,6 +56,8 @@ class World {
   loseLease = false;
   failVerify = false;
   rejectRefUpdates = 0;
+  failStatusWrites = 0;
+  uploads = 0;
   onRejected?: () => void;
   onTree?: () => void;
   onPull?: (workingCopy: string) => Promise<void>;
@@ -114,7 +117,13 @@ class World {
       }),
       storage: {
         readStatus: async () => this.status,
-        writeStatus: async status => { this.status = status; },
+        writeStatus: async status => {
+          if (this.failStatusWrites > 0) {
+            this.failStatusWrites--;
+            throw new Error('status write failed');
+          }
+          this.status = status;
+        },
         acquireLease: async () => this.busy ? { busy: true } : {
           busy: false,
           lease: {
@@ -133,6 +142,7 @@ class World {
         setup: async () => {},
         setMode: async () => {},
         sync: async (_mode, operation) => {
+          if (operation === 'upload') this.uploads++;
           await (operation === 'pull' ? this.onPull : this.onUpload)?.(workingCopy);
         },
       }),
@@ -315,6 +325,61 @@ describe('note identity', () => {
     expect(saved.state.pendingWriteBack).toEqual({});
   });
 
+  it.each(['Git', 'Obsidian'] as const)('puts a new note into the existing decomposed folders on %s', async side => {
+    const vault = await world();
+    // Composed everywhere on the other side; decomposed, composed, decomposed on the written side.
+    const folder = 'Notes/Caf\u00e9/\u00c9t\u00e9/V\u00e9lo';
+    const existing = 'Notes/Cafe\u0301/\u00c9t\u00e9/Ve\u0301lo';
+    const added: Files = {
+      [`${folder}/new.md`]: `${bom}new\n`,
+      [`${folder}/Nouveau/deep.md`]: 'deep\n',
+      [`${folder}/hidden.md`]: `${bom}synthetic-sensitive\n`,
+      'Notes/Na\u00eff/first.md': 'first\n',
+    };
+    const source: Files = { ...stable, [`${folder}/old.md`]: 'old\n', ...added };
+    const target: Files = { ...stable, [`${existing}/old.md`]: 'old\n' };
+    // Git has no empty folders, so only the Obsidian side gets one.
+    if (side === 'Obsidian') {
+      vault.onPull = async workingCopy => { await mkdir(join(workingCopy, 'Notes', 'Nai\u0308f'), { recursive: true }); };
+    }
+    await vault.seed({
+      disk: side === 'Obsidian' ? target : source,
+      git: side === 'Git' ? target : source,
+      base: { ...stable, [`${folder}/old.md`]: 'old\n' },
+    });
+    expect((await vault.run()).status).toMatchObject({ outcome: 'needs-attention', reason: 'secret-match', skipped: 1 });
+    const written = side === 'Git' ? Object.fromEntries(vault.git) : (await vault.saved()).disk;
+    expect(written[`${existing}/new.md`]).toBe(`${bom}new\n`);
+    expect(written[`${existing}/Nouveau/deep.md`]).toBe('deep\n');
+    expect(written[`${side === 'Git' ? 'Notes/Na\u00eff' : 'Notes/Nai\u0308f'}/first.md`]).toBe('first\n');
+    expect(Object.keys(written).filter(path => path.normalize('NFC').startsWith(`${folder}/`))
+      .every(path => path.startsWith(`${existing}/`))).toBe(true);
+    expect((await vault.run()).status).toMatchObject({ pushed: 0, writtenBack: 0, deleted: 0, skipped: 1 });
+  });
+
+  it.each(['Git', 'Obsidian'] as const)('refuses a new note when %s has two spellings of its folder', async side => {
+    const vault = await world();
+    const incoming = { 'Notes/Caf\u00e9/new.md': 'new\n', 'Notes/Caf\u00e9/Sub/new.md': 'sub\n' };
+    const source = { ...stable, 'Notes/Caf\u00e9/a.md': 'edited\n', 'Notes/Caf\u00e9/b.md': 'b\n', ...incoming };
+    const target = { ...stable, 'Notes/Cafe\u0301/a.md': 'a\n', 'Notes/Caf\u00e9/b.md': 'b\n' };
+    await vault.seed({
+      disk: side === 'Obsidian' ? target : source,
+      git: side === 'Git' ? target : source,
+      base: { ...stable, 'Notes/Caf\u00e9/a.md': 'a\n', 'Notes/Caf\u00e9/b.md': 'b\n' },
+      // An earlier run may already hold one of them as a pending Obsidian write.
+      pending: side === 'Obsidian' ? { 'Notes/Caf\u00e9/new.md': write('new\n') } : {},
+    });
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'needs-attention', skipped: 2, pendingWriteBack: side === 'Obsidian' ? 1 : 0,
+    });
+    const saved = await vault.saved();
+    const written = side === 'Git' ? Object.fromEntries(vault.git) : saved.disk;
+    expect(Object.keys(written).filter(path => !(path in stable)).sort())
+      .toEqual(['Notes/Cafe\u0301/a.md', 'Notes/Caf\u00e9/b.md']);
+    expect(written['Notes/Cafe\u0301/a.md']).toBe('edited\n');
+    expect(saved.state.base['Notes/Caf\u00e9/new.md']).toBeUndefined();
+  });
+
   it.each([
     ['deleted note survives', {}, decomposed],
     ['second spelling appears', { [composed]: 'new\n' }, composed],
@@ -364,7 +429,7 @@ describe('pending retries', () => {
       base: { ...stable, [composed]: 'bye\n' },
       pending: { [composed]: { kind: 'delete' } },
     });
-    expect((await vault.run()).status.outcome).toBe('ok-noop');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', deleted: 1 });
     expect(vault.treeChanges).toEqual([]);
     const saved = await vault.saved();
     expect(identity(Object.keys(saved.disk), composed)).toEqual([]);
@@ -404,7 +469,7 @@ describe('pending retries', () => {
     });
     vault.rejectRefUpdates = 1;
     expect((await vault.run({ maxChanged: 1 })).status).toMatchObject({
-      outcome: 'ok', pushed: 1, writtenBack: 0, deferredOnObsidian: 1,
+      outcome: 'ok', pushed: 1, writtenBack: 1, deferredOnObsidian: 1,
     });
     const first = await vault.saved();
     expect(first.disk['Notes/Retry.md']).toBe('new\n');
@@ -413,24 +478,102 @@ describe('pending retries', () => {
     expect((await vault.saved()).disk['Notes/stable-0.md']).toBe('inbound\n');
   });
 
-  it('holds an older pending delete while deletes are disabled', async () => {
+  it.each([
+    ['deletes are disabled', { maxDeletes: 0 }, undefined, {
+      outcome: 'needs-attention', reason: 'guard-tripped', guardReasons: ['max-deletes-O'],
+      consecutiveFailures: 1, lastSuccessAt: null, deleted: 0, writtenBack: 0,
+      changedOnObsidian: 1, deletedOnObsidian: 1,
+    }],
+    ['an earlier delete used the limit', { maxDeletes: 1 }, 'delete', {
+      outcome: 'ok', deleted: 1, writtenBack: 0, changedOnObsidian: 2, deletedOnObsidian: 2,
+    }],
+    ['an earlier write used the limit', { maxChanged: 1 }, 'write', {
+      outcome: 'ok', deleted: 0, writtenBack: 1, changedOnObsidian: 2, deletedOnObsidian: 1,
+    }],
+  ] as const)('reports a held delete and finishes it once when %s', async (_name, limits, earlier, expected) => {
     const vault = await world();
+    const first: Files = earlier ? { 'Notes/First.md': 'first\n' } : {};
     await vault.seed({
-      disk: { ...stable, 'Notes/Gone.md': 'gone\n' },
-      git: stable,
-      base: { ...stable, 'Notes/Gone.md': 'gone\n' },
-      pending: { 'Notes/Gone.md': { kind: 'delete' } },
+      disk: { ...stable, ...first, 'Notes/Gone.md': 'gone\n' },
+      git: { ...stable, ...(earlier === 'write' ? { 'Notes/First.md': 'newer\n' } : {}) },
+      base: { ...stable, ...first, 'Notes/Gone.md': 'gone\n' },
+      pending: {
+        ...(earlier ? {
+          'Notes/First.md': earlier === 'write' ? write('newer\n') : { kind: 'delete' } as const,
+        } : {}),
+        'Notes/Gone.md': { kind: 'delete' },
+      },
     });
-    expect((await vault.run({ maxDeletes: 0 })).status).toMatchObject({ outcome: 'ok-noop', pendingWriteBack: 1 });
+    expect((await vault.run(limits)).status).toMatchObject({
+      ...expected, pendingWriteBack: 1, deferredOnObsidian: 1,
+    });
+    const held = await vault.saved();
+    expect(held.disk['Notes/Gone.md']).toBe('gone\n');
+    expect(held.state.base['Notes/Gone.md']?.text).toBe('gone\n');
+    expect(held.state.pendingWriteBack).toEqual({ 'Notes/Gone.md': { kind: 'delete' } });
+
+    const uploads = vault.uploads;
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'ok', deleted: 1, pendingWriteBack: 0, consecutiveFailures: 0,
+    });
+    const done = await vault.saved();
+    expect(done.disk['Notes/Gone.md']).toBeUndefined();
+    expect(done.state.base['Notes/Gone.md']).toBeUndefined();
+    expect(done.state.pendingWriteBack).toEqual({});
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok-noop', deleted: 0 });
+    expect(vault.uploads).toBe(uploads + 1);
     expect(vault.treeChanges).toEqual([]);
-    const saved = await vault.saved();
-    expect(saved.disk['Notes/Gone.md']).toBe('gone\n');
-    expect(saved.state.base['Notes/Gone.md']?.text).toBe('gone\n');
-    expect(saved.state.pendingWriteBack).toEqual({ 'Notes/Gone.md': { kind: 'delete' } });
   });
 });
 
 describe('run history', () => {
+  it.each([
+    ['the first status write', 1],
+    ['both status writes', 2],
+  ])('keeps saved work and an honest history when %s fails', async (_name, failures) => {
+    const vault = await world();
+    await vault.seed({
+      disk: { ...stable, 'Notes/Mine.md': 'edited\n', 'Notes/Gone.md': 'gone\n' },
+      git: { ...stable, 'Notes/Mine.md': 'old\n', 'Notes/Theirs.md': 'theirs\n' },
+      base: { ...stable, 'Notes/Mine.md': 'old\n', 'Notes/Gone.md': 'gone\n' },
+      pending: { 'Notes/Gone.md': { kind: 'delete' } },
+      failures: 3,
+    });
+    const pullFails = async () => { throw new ObCommandError('pull-failed'); };
+    vault.onPull = pullFails;
+    expect((await vault.run()).status).toMatchObject({ outcome: 'failed', consecutiveFailures: 4 });
+
+    delete vault.onPull;
+    vault.failStatusWrites = failures;
+    const result = await vault.run();
+    expect(result.exitCode).toBe(1);
+    expect(result.status).toMatchObject({
+      outcome: 'failed', reason: 'unexpected', consecutiveFailures: 1,
+      pushed: 1, writtenBack: 1, deleted: 1, pendingWriteBack: 0,
+    });
+    const succeededAt = result.status.lastSuccessAt;
+    expect(succeededAt).not.toBeNull();
+    // A failed second write leaves the earlier status published.
+    expect(vault.status?.consecutiveFailures).toBe(failures === 1 ? 1 : 4);
+    const changes = vault.treeChanges.length;
+    const uploads = vault.uploads;
+
+    vault.onPull = pullFails;
+    expect((await vault.run()).status).toMatchObject({
+      consecutiveFailures: failures === 1 ? 2 : 1, lastSuccessAt: succeededAt,
+    });
+    delete vault.onPull;
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'ok-noop', consecutiveFailures: 0, pushed: 0, writtenBack: 0, deleted: 0,
+    });
+    expect(vault.treeChanges).toHaveLength(changes);
+    expect(vault.uploads).toBe(uploads);
+    expect(vault.git.get('Notes/Mine.md')).toBe('edited\n');
+    const saved = await vault.saved();
+    expect(saved.disk['Notes/Theirs.md']).toBe('theirs\n');
+    expect(saved.disk['Notes/Gone.md']).toBeUndefined();
+  });
+
   it.each([
     ['final lease renewal', (vault: World) => { vault.onTree = () => { vault.loseLease = true; }; }],
     ['both archive writes', (vault: World) => { vault.failUploads = true; }],

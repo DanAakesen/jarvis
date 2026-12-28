@@ -4,7 +4,7 @@ import { vaultMirrorStatusSchema } from '@jarvis/contracts';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { planReconcile } from '../engine/index.js';
-import { foldPath, isSafePath, normalizePath, spellingsByIdentity } from '../engine/normalize.js';
+import { foldersOf, foldPath, isSafePath, normalizePath, placeInFolders, spellingsByIdentity } from '../engine/normalize.js';
 import type { Action, FileRecord, GuardReason, Plan, ReconcileInput } from '../engine/types.js';
 import { GitHubMirrorError } from './github.js';
 import { mergeThreeWay } from './merge.js';
@@ -98,10 +98,17 @@ function parseNow(now: number): string {
   return new Date(now).toISOString();
 }
 
-/** What this run's pending retries used up, and the notes they leave for a later run. */
+/** What this run's pending retries changed in Obsidian, and what they leave for a later run. */
 interface PendingRetry {
-  readonly spentOnO: { readonly changed: number; readonly deleted: number };
+  readonly applied: { readonly changed: number; readonly deleted: number };
+  /** Retries the run's limits did not allow. */
+  readonly deferred: { readonly changed: number; readonly deleted: number };
+  /** Pending notes left out of planning. */
   readonly held: readonly string[];
+}
+
+function noRetry(held: readonly string[] = []): PendingRetry {
+  return { applied: { changed: 0, deleted: 0 }, deferred: { changed: 0, deleted: 0 }, held };
 }
 
 async function planWithReaders(
@@ -130,7 +137,8 @@ async function planWithReaders(
     G,
     B,
     occupiedPaths: github.paths,
-    spentOnO: retry.spentOnO,
+    folders: { O: ours.folders, G: foldersOf(github.paths) },
+    spentOnO: retry.applied,
     conflictFirstSeenAt: new Map(Object.entries(state.conflictFirstSeenAt).filter(visible)),
     readContent(side, path) {
       if (side === 'O') {
@@ -172,20 +180,23 @@ async function applyPending(
   assertLease: () => Promise<void>,
   limits: { maxChanged: number; maxDeletes: number },
 ): Promise<PendingRetry> {
-  const spentOnO = { changed: 0, deleted: 0 };
+  const applied = { changed: 0, deleted: 0 };
+  const deferred = { changed: 0, deleted: 0 };
   const held: string[] = [];
   const entries = Object.entries(state.pendingWriteBack);
-  if (entries.length === 0) return { spentOnO, held };
+  if (entries.length === 0) return { applied, deferred, held };
   const before = await snapshotWorkspace(workingCopy);
   const local = spellingsByIdentity(before.files.keys());
-  const applied: [string, PendingWrite][] = [];
+  const folders = spellingsByIdentity(before.folders);
+  const due: [string, PendingWrite][] = [];
   for (const [path, pending] of entries) {
     await assertLease();
     const spellings = local.get(normalizePath(path)) ?? [];
-    // Two spellings of one note: keep the intent and base, and let the plan report the collision.
-    if (spellings.length > 1) continue;
-    const current = spellings[0] === undefined ? undefined : before.files.get(spellings[0])?.record;
     const base = state.base[path];
+    // Two spellings of the note, or of a folder it would be created in: keep intent and base for the plan to report.
+    if (spellings.length > 1 || pending.kind === 'write' && spellings.length === 0 && !base &&
+      placeInFolders(path, folders) === undefined) continue;
+    const current = spellings[0] === undefined ? undefined : before.files.get(spellings[0])?.record;
     const matches = (record: FileRecord | undefined, expected: StoredFile | undefined): boolean =>
       record === undefined ? expected === undefined :
         expected !== undefined && record.hash === expected.hash && record.mode === expected.mode;
@@ -194,7 +205,7 @@ async function applyPending(
         state.base[path] = pending.file;
         delete state.pendingWriteBack[path];
       } else if (matches(current, base)) {
-        applied.push([path, pending]);
+        due.push([path, pending]);
       } else {
         delete state.pendingWriteBack[path];
       }
@@ -202,23 +213,22 @@ async function applyPending(
       delete state.base[path];
       delete state.pendingWriteBack[path];
     } else if (matches(current, base)) {
-      applied.push([path, pending]);
+      due.push([path, pending]);
     } else {
       delete state.pendingWriteBack[path];
     }
   }
   // Retries share the run's Obsidian limits; the rest keep their base and wait.
-  const ready = applied.filter(([path, pending]) => {
+  const ready = due.filter(([path, pending]) => {
     const deleted = pending.kind === 'delete' ? 1 : 0;
-    if (spentOnO.changed >= limits.maxChanged || spentOnO.deleted + deleted > limits.maxDeletes) {
-      held.push(path);
-      return false;
-    }
-    spentOnO.changed++;
-    spentOnO.deleted += deleted;
-    return true;
+    const full = applied.changed >= limits.maxChanged || applied.deleted + deleted > limits.maxDeletes;
+    const total = full ? deferred : applied;
+    total.changed++;
+    total.deleted += deleted;
+    if (full) held.push(path);
+    return !full;
   });
-  if (ready.length === 0) return { spentOnO, held };
+  if (ready.length === 0) return { applied, deferred, held };
   const archiveActions: Action[] = [];
   for (const [path, pending] of ready) {
     if (pending.kind === 'write') {
@@ -257,7 +267,7 @@ async function applyPending(
     }
     delete state.pendingWriteBack[path];
   }
-  return { spentOnO, held };
+  return { applied, deferred, held };
 }
 
 function failedUploadReason(error: unknown): MirrorReason {
@@ -318,6 +328,7 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
   let reason: MirrorReason | undefined;
   let lastSuccessAt: string | null = null;
   let consecutiveFailures = 0;
+  let publishedAt: string | undefined;
   let failureCounted = false;
   let conflictPaths: string[] = [];
   let state: MirrorState | undefined;
@@ -336,25 +347,31 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
   let deletedOnObsidian = 0;
   let deferredOnGitHub = 0;
   let deferredOnObsidian = 0;
+  let retry = noRetry();
   const invalidPendingPaths = new Set<string>();
   const skippedCount = (plan?: Plan): number => {
     const planned = new Set(plan?.skipped.map(item => normalizePath(item.path)) ?? []);
     return (plan?.counters.skipped ?? 0) +
       [...invalidPendingPaths].filter(path => !planned.has(normalizePath(path))).length;
   };
+  // A delete held because deletes are disabled cannot finish on its own.
+  const deleteRefused = (): boolean => options.config.maxDeletes === 0 && retry.deferred.deleted > 0;
   const applyPlanCounters = (plan: Plan): void => {
     counts.approved = plan.counters.approved;
     counts.skipped = skippedCount(plan);
     counts.conflicts = plan.counters.conflicts;
     counts.credentialMatches = plan.counters.credentialMatches;
     approvedPending = plan.counters.pendingWriteBack;
-    guardReasons = Object.keys(plan.counters.guardReasons).sort() as GuardReason[];
+    guardReasons = [...new Set<GuardReason>([
+      ...Object.keys(plan.counters.guardReasons) as GuardReason[],
+      ...(deleteRefused() ? ['max-deletes-O' as const] : []),
+    ])].sort();
     changedOnGitHub = plan.counters.changedOnG;
-    changedOnObsidian = plan.counters.changedOnO;
+    changedOnObsidian = plan.counters.changedOnO + retry.applied.changed + retry.deferred.changed;
     deletedOnGitHub = plan.counters.deletedOnG;
-    deletedOnObsidian = plan.counters.deletedOnO;
+    deletedOnObsidian = plan.counters.deletedOnO + retry.applied.deleted + retry.deferred.deleted;
     deferredOnGitHub = plan.counters.deferredOnG;
-    deferredOnObsidian = plan.counters.deferredOnO;
+    deferredOnObsidian = plan.counters.deferredOnO + retry.deferred.changed;
   };
 
   const status = (): RunResult['status'] => vaultMirrorStatusSchema.parse({
@@ -434,6 +451,7 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
       if (previousStatus) {
         lastSuccessAt = previousStatus.lastSuccessAt;
         consecutiveFailures = previousStatus.consecutiveFailures;
+        publishedAt = previousStatus.finishedAt;
       }
     } catch { /* Status history is best-effort. */ }
     const secrets = await dependencies.readSecrets(signal);
@@ -474,10 +492,15 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
       }
     }
     counts.skipped = invalidPendingPaths.size;
+    // A success saved after the last published status ended its failure streak, even if that report was lost.
+    const unreported = publishedAt !== undefined && state.lastSuccessAt !== null &&
+      Date.parse(state.lastSuccessAt) > Date.parse(publishedAt);
+    consecutiveFailures = unreported
+      ? state.consecutiveFailures
+      : Math.max(consecutiveFailures, state.consecutiveFailures);
     if (state.lastSuccessAt && (!lastSuccessAt || Date.parse(state.lastSuccessAt) > Date.parse(lastSuccessAt))) {
       lastSuccessAt = state.lastSuccessAt;
     }
-    consecutiveFailures = Math.max(consecutiveFailures, state.consecutiveFailures);
     state.lastSuccessAt = lastSuccessAt;
     state.consecutiveFailures = consecutiveFailures;
     workspace ??= await dependencies.createWorkspace(signal);
@@ -509,15 +532,14 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
       throw new RunFailure('state-corrupt');
     }
     // Pending notes this run will not write stay out of planning.
-    let retry: PendingRetry = {
-      spentOnO: { changed: 0, deleted: 0 },
-      held: options.config.writeBack === 'dry-run' ? Object.keys(state.pendingWriteBack) : [],
-    };
+    retry = noRetry(options.config.writeBack === 'dry-run' ? Object.keys(state.pendingWriteBack) : []);
     const limits = { maxChanged: options.config.maxChanged, maxDeletes: options.config.maxDeletes };
     if (options.config.writeBack === 'on') {
       retry = await applyPending(
         state, workspace.workingCopy, workspace.configHome, obsidian, assertLease, limits,
       );
+      counts.writtenBack = retry.applied.changed - retry.applied.deleted;
+      counts.deleted = retry.applied.deleted;
     }
     const before = await snapshotWorkspace(workspace.workingCopy);
     const githubSnapshot = await github.snapshot(signal);
@@ -607,12 +629,12 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
               return !file || !('record' in action) || file.record.hash !== action.record.hash;
           })) throw new RunFailure('upload-failed');
           for (const action of writesToObsidian) delete state.pendingWriteBack[action.path];
-          counts.writtenBack = writesToObsidian.filter(action =>
+          counts.writtenBack += writesToObsidian.filter(action =>
             action.kind === 'createOnO' || action.kind === 'updateOnO').length;
         }
         counts.pushed = committedGithubActions.filter(action =>
           action.kind === 'createOnG' || action.kind === 'updateOnG').length;
-        counts.deleted = committedGithubActions.filter(action => action.kind === 'deleteOnG').length +
+        counts.deleted += committedGithubActions.filter(action => action.kind === 'deleteOnG').length +
           (options.config.writeBack === 'on'
             ? writesToObsidian.filter(action => action.kind === 'deleteOnO').length
             : 0);
@@ -623,11 +645,16 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
           outcome = 'needs-attention';
           reason = planReason;
         } else {
-          outcome = plan.actions.length > 0 || counts.pushed > 0 || counts.writtenBack > 0
+          outcome = plan.actions.length > 0 || counts.pushed > 0 || counts.writtenBack > 0 || counts.deleted > 0
             ? 'ok' : 'ok-noop';
           reason = undefined;
         }
       }
+    }
+    // Report it like a newly proposed delete under the same limit; the other notes have still synced.
+    if (deleteRefused()) {
+      outcome = 'needs-attention';
+      reason = 'guard-tripped';
     }
     const succeeded = outcome === 'ok' || outcome === 'ok-noop';
     if (!succeeded) {
@@ -685,6 +712,8 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
     try {
       await dependencies.storage.writeStatus(finalStatus, AbortSignal.timeout(10_000));
     } catch {
+      // Saved work stands. Only the report failed, so a run not already counted counts once.
+      if (outcome !== 'failed' && outcome !== 'needs-attention') consecutiveFailures++;
       reason = 'unexpected';
       outcome = 'failed';
       finalStatus = status();
