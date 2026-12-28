@@ -16,7 +16,7 @@ private enum JarvisMailMessageMetrics {
 struct JarvisMailMessagePage: View {
     let store: JarvisMailStore
     let conversation: JarvisMailConversation
-    let onSummarize: ((JarvisMailMessage) -> Void)?
+    let onSummarize: (JarvisMailMessage) -> Void
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -172,17 +172,11 @@ struct JarvisMailMessagePage: View {
                     JarvisChip(title: "Reply with Jarvis", systemImage: "sparkles", identifier: "mail.replyWithJarvis") {
                         store.reply(.reply, to: message, suggest: true)
                     }
-                    JarvisChip(title: "Summarize", identifier: "mail.summarize") { onSummarize?(message) }
-                        .disabled(onSummarize == nil || store.isPreparingChat)
+                    JarvisChip(title: "Summarize", identifier: "mail.summarize") { onSummarize(message) }
+                        .disabled(store.isPreparingChat)
                 }
                 .padding(.horizontal, JarvisMailMessageMetrics.inset)
                 .padding(.top, theme.spacing.medium)
-                if onSummarize == nil {
-                    Text("Summarize isn't available yet: Chat can't open this exact message in this version.")
-                        .jarvisType(.micro)
-                        .foregroundStyle(palette.inkFaint)
-                        .padding(.horizontal, JarvisMailMessageMetrics.inset)
-                }
             }
         }
         .padding(.bottom, theme.spacing.large)
