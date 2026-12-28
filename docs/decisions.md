@@ -21,6 +21,14 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-28 · Verify uncertain Chrome opens without repeating the search ([#2899](https://github.com/DanAakesen/jarvis/pull/2899))
+
+Treat Chrome’s generic failure to acknowledge an external URL open as uncertain. For an explicit external browser request, check once whether the single focused tab showed the exact requested address, including its query and fragment. Share the bounded tab scan across overlapping and repeated browser calls. Report only what was visible at the time, without returning addresses or titles, claiming creation or page contents, or sending follow-on input. Keep the uncertain result per message and full normalized URL so retries through either browser or PC tools do not open a second tab. Preserve fresh requests, other URLs, confirmed opens, refusals and the internal browser.
+
+### 2026-12-28 · Match spoken digits to the intended Windows control ([#2898](https://github.com/DanAakesen/jarvis/pull/2898))
+
+Bind a named press to the original request when the point model spells the same digit differently. A digit or number word followed by “button”, “key”, “knap” or “knappen” can use the shorter visible label only when both refer to the same unhandled occurrence in the request. Check the physical position against the selected label and require the selected control's bounds when labels compete. Keep operators distinct and preserve order, exclusions and counts. Record which of five intent checks refused an input without logging the request or screen text.
+
 ### 2026-12-28 · Increase Luna capacity within the existing quota ([#2896](https://github.com/DanAakesen/jarvis/pull/2896))
 
 Repeated provider rate limits interrupted background runs even after smaller tool searches and timely retries. With the owner's approval, allocate 300 GlobalStandard units to the shared `gpt-6-luna` deployment, up from 50. Use existing quota and keep the model version, deployment type, output settings, retry policy, monthly budgets and daily turn allowance unchanged. Completing more work can use more of the existing budget.
