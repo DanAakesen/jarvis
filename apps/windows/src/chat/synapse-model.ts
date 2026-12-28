@@ -294,28 +294,40 @@ export function leavingResults(results: readonly ShownResult[], drawnAt: Readonl
   return results.filter(result => !result.minimised && !result.pinned && !(spoken && now - (drawnAt.get(result.id) ?? 0) < SPOKEN_GRACE)).map(result => result.id);
 }
 
-const HEADER = 52;
-
-/** The variables synapse.css reads: the column widths, where the orb sits and how older turns fade under it. */
+/**
+ * The variables synapse.css reads: the column widths and the orb's two places. It stands large in the free space above a
+ * short conversation; docked, it sits in a band under the header that the conversation never enters.
+ */
 export function synapseFrame(width: number, height: number, columns: Columns, studio: boolean): Record<string, string> {
   const left = columns.left;
   const right = studio && !columns.narrow ? clamp(width * .42, 340, 660) : columns.right;
   const middle = width - left - right;
   const cy = Math.round(height * .36);
   const orb = clamp(Math.min(height * .43, middle * .62), 220, 350);
+  const short = height < 700;
   const px = (value: number) => Math.round(value) + "px";
   return {
     "--syn-lw": px(left),
     "--syn-rw": px(right),
     "--syn-cy": px(cy),
     "--syn-orb": px(orb),
+    "--syn-band": px(short ? 72 : 88),
+    "--syn-dock": px(short ? 60 : 72),
     "--syn-chat": px(Math.min(760, middle - 32)),
-    // Measured from the top of the conversation, which starts under the header.
-    "--syn-fa": px(Math.max(30, cy - orb * .5 - HEADER)),
-    "--syn-fb": px(cy + 10 - HEADER),
-    "--syn-fm": px(cy + orb * .5 - HEADER),
-    "--syn-fc": px(Math.min(cy + orb * .66 - HEADER, height - HEADER - 140)),
   };
+}
+
+export type OrbStage = "hero" | "docked";
+/** How far below its centre the large orb reaches: its ring at the widest activity scale. */
+const HERO_REACH = .65;
+
+/**
+ * The large orb only stands where the whole conversation fits under it. Anything taller docks it, so it never covers a
+ * result. Undocking needs some spare room, so a line that comes and goes does not move it back and forth.
+ */
+export function orbStage({ scrollable, contentTop, cy, orb, stage }: { scrollable: boolean; contentTop?: number; cy: number; orb: number; stage: OrbStage }): OrbStage {
+  if (contentTop === undefined) return "hero";
+  return !scrollable && contentTop >= cy + orb * HERO_REACH + (stage === "docked" ? 32 : 0) ? "hero" : "docked";
 }
 
 export function senseStatus(feed: boolean, { inCall, liveCall, shared }: { inCall: boolean; liveCall: boolean; shared: boolean }): string {

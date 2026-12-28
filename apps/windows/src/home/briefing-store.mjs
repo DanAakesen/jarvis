@@ -57,14 +57,14 @@ export const quietWords = {
   old: "This server does not offer Home yet.", offline: "Offline.", error: "Home could not be read.",
 };
 
-/** @param {{call:(operation:string,input:object)=>Promise<any>,now?:()=>number,schedule?:(run:()=>void,ms:number)=>any,cancel?:(handle:any)=>void,awake?:()=>boolean}} deps */
-export function createBriefingStore({ call, now = Date.now, schedule = (run, ms) => setTimeout(run, ms), cancel = handle => clearTimeout(handle), awake = awakeNow }) {
+/** @param {{call:(operation:string,input:object)=>Promise<any>,now?:()=>number,schedule?:(run:()=>void,ms:number)=>any,cancel?:(handle:any)=>void,awake?:()=>boolean,onDismissed?:(id:string)=>void}} deps */
+export function createBriefingStore({ call, now = Date.now, schedule = (run, ms) => setTimeout(run, ms), cancel = handle => clearTimeout(handle), awake = awakeNow, onDismissed = () => {} }) {
   /** @type {BriefingState} */
   let state = { loading: false, refreshing: false, server: null, failure: null, items: [], generatedAt: null, readAt: null, pending: {}, notice: "", paused: false, coolUntil: 0, lastRefresh: null, status: null, statusFailure: null, statusLoading: false, watching: false, watchEnd: null, saving: false, ceilingNotice: "", ceilingHold: false, holdUntil: 0 };
   const listeners = new Set(), passives = new Set();
   // Messages the owner dismissed: whatever read arrives later, slower or older, they do not come back.
   const gone = new Set();
-  let disposed = false, epoch = 0, reading = null, refreshing = null, failedAt = 0, expiry = null, cool = null, retry = null;
+  let disposed = false, outdated = false, epoch = 0, reading = null, readingEpoch = 0, refreshing = null, failedAt = 0, expiry = null, cool = null, retry = null;
   // Status reads: `statusSeq` drops answers that were overtaken by a save, a stop or a newer read; `reloadedFor` makes one canonical read per newer instant.
   let statusReading = null, statusSeq = 0, statusAt = 0, statusFailedAt = 0, reloadedFor = null, saving = null;
   // A wait the server named for a 429 or 503 on a free read: no read of the briefing or its status is sent before it ends, not even the owner's Reload.
@@ -104,7 +104,7 @@ export function createBriefingStore({ call, now = Date.now, schedule = (run, ms)
     if (state.generatedAt && feed.generatedAt && Date.parse(feed.generatedAt) < Date.parse(state.generatedAt)) return false;
     // An unavailable service says nothing about the messages already shown: they stay, marked as not confirmed, until they expire or a read succeeds.
     if (feed.state === "unavailable" && live(state.items, now()).length) { failedAt = now(); set({ loading: false, failure: "error" }); return true; }
-    failedAt = 0;
+    failedAt = 0; outdated = false;
     set({ server: feed.state, items: live(feed.items, now()).filter(item => !gone.has(item.id)), generatedAt: feed.state === "unavailable" ? state.generatedAt : feed.generatedAt, readAt: now(), failure: null, loading: false });
     return true;
   }
@@ -116,7 +116,7 @@ export function createBriefingStore({ call, now = Date.now, schedule = (run, ms)
   function load() {
     if (reading) return reading;
     if (held()) return Promise.resolve();
-    const mark = epoch;
+    const mark = readingEpoch = epoch;
     set({ loading: state.server === null });
     reading = (async () => {
       try {
@@ -139,10 +139,19 @@ export function createBriefingStore({ call, now = Date.now, schedule = (run, ms)
 
   /** Read when the widget is shown: not when the memory copy is still good, and not straight after a failure. */
   function ensure() {
-    if (disposed || reading) return reading ?? Promise.resolve();
+    if (disposed) return Promise.resolve();
+    // A read that began before a refusal is dropped when it lands, so one more follows it.
+    if (reading) return outdated && readingEpoch !== epoch ? reading.then(ensure) : reading;
     const age = state.readAt === null ? Infinity : now() - state.readAt;
-    if (age < (state.items.length ? fresh : quiet) || failedAt && now() - failedAt < afterFailure) return Promise.resolve();
+    if (!outdated && age < (state.items.length ? fresh : quiet) || failedAt && now() - failedAt < afterFailure) return Promise.resolve();
     return load();
+  }
+
+  /** The server refused a follow-up about a message held here: however young the copy is, it is read again, and a read already under way
+   * is dropped. A page on screen does not wait for another visit; with none, the next `ensure` reads. */
+  function outdate() {
+    outdated = true; epoch++;
+    if (listeners.size > passives.size && awake()) void ensure();
   }
 
   /** The owner asked for a new look. One request whose answer carries the current briefing: no second read. Again only after the pause the server names. */
@@ -372,7 +381,7 @@ export function createBriefingStore({ call, now = Date.now, schedule = (run, ms)
       } else {
         let feed = null;
         try { feed = parseBriefing(result); } catch { /* not the feed: read it once */ }
-        if (feed && action === "dismiss") forget(id);
+        if (feed && action === "dismiss") { forget(id); onDismissed(id); }
         epoch++;
         if (!feed || !adopt(feed, epoch)) again = true;
       }
@@ -385,12 +394,14 @@ export function createBriefingStore({ call, now = Date.now, schedule = (run, ms)
     if (action === "dismiss" && state.status && !disposed) void readStatus(true);
   }
 
-  /** Before a follow-up: the message must still be in the server's current briefing. Reads once when the memory copy is old.
-   * Returns the message as it is now, or null when it is gone, changed away or cannot be confirmed. */
+  /** Before a follow-up: the message must still be in the server's current briefing. Reads once when the memory copy is old or outdated.
+   * Returns the message as it is now, or null when it is gone, says something else than the owner pressed on, or cannot be confirmed. */
   async function confirm(id) {
+    const seen = state.items.find(other => other.id === id);
     await ensure();
     const item = state.items.find(other => other.id === id);
-    return item && followUpReady(state, item, now()) ? item : null;
+    const reworded = seen && item && (item.headline !== seen.headline || item.body !== seen.body);
+    return item && !reworded && !outdated && followUpReady(state, item, now()) ? item : null;
   }
 
   return {
@@ -401,7 +412,7 @@ export function createBriefingStore({ call, now = Date.now, schedule = (run, ms)
       if (passive) passives.add(listener);
       return () => { listeners.delete(listener); passives.delete(listener); if (listeners.size === passives.size) stopWatch(); };
     },
-    ensure, refresh, act, confirm, retry: () => { if (held()) return Promise.resolve(); failedAt = 0; epoch++; return load(); },
+    ensure, refresh, act, confirm, outdate, retry: () => { if (held()) return Promise.resolve(); failedAt = 0; epoch++; return load(); },
     readStatus: force => readStatus(force === true), saveCeiling,
     setPaused: paused => set({ paused }),
     notify: notice => set({ notice }),
@@ -416,7 +427,7 @@ export function createBriefingStore({ call, now = Date.now, schedule = (run, ms)
 
 /** The message Home hands to a Chat follow-up: exactly the item that was open when the owner asked, frozen so no later item replaces it. */
 export function createHandoff(onChange = () => {}) {
-  /** @type {{id:string,revision:string,headline:string,body:string}|null} */
+  /** @type {{id:string,revision:string,headline:string,body:string,changed?:boolean}|null} */
   let frozen = null, selections = 0;
   const listeners = new Set();
   const emit = () => { for (const listener of [...listeners]) listener(); onChange(); };
@@ -426,11 +437,19 @@ export function createHandoff(onChange = () => {}) {
     selection: () => selections,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     begin(item) { selections++; frozen = Object.freeze({ id: item.id, revision: item.revision, headline: item.headline, body: item.body }); emit(); },
-    /** A vote changes the revision of the same message. The follow-up moves to it only when the words are exactly the same. */
-    reconcile(items) {
-      const found = frozen && items.find(item => item.id === frozen.id);
-      if (!frozen || !found || found.revision === frozen.revision || found.headline !== frozen.headline || found.body !== frozen.body) return;
-      frozen = Object.freeze({ ...frozen, revision: found.revision });
+    /** A vote changes the revision of the same message. The follow-up moves to it only when the words are exactly the same.
+     * When a successful read no longer has those words, the selection stays, marked `changed`: its old reference is refused by the
+     * server, so Dan's words never go without the message he chose unless he removes it. */
+    reconcile(items, answered = false) {
+      if (!frozen) return;
+      const found = items.find(item => item.id === frozen.id);
+      const same = !!found && found.headline === frozen.headline && found.body === frozen.body;
+      const revision = same ? found.revision : frozen.revision;
+      // Offline, held or unavailable says nothing new about the message.
+      const changed = answered ? !same : !!frozen.changed;
+      if (revision === frozen.revision && changed === !!frozen.changed) return;
+      const { changed: _was, ...kept } = frozen;
+      frozen = Object.freeze({ ...kept, revision, ...(changed ? { changed } : {}) });
       emit();
     },
     /** With a selection number, clears only that selection: a newer one chosen meanwhile stays. */
@@ -447,8 +466,10 @@ const announce = () => { for (const listener of [...followListeners]) listener()
 /** The frozen message of a Chat follow-up in progress for the signed-in owner, or null. A composer shows it so the owner sees what the follow-up is about. */
 export const currentFollowUp = () => owned?.handoff.get() ?? null;
 export const forgetFollowUp = selection => owned?.handoff.clear(selection);
+/** The server called a follow-up's message stale or unavailable, so Home reads again before it shows or sends it. */
+export const outdateBriefing = () => owned?.store.outdate();
 /** A Voice call named this message and it went stale or unavailable: no follow-up for that message stays selected, so nothing later carries it. */
-export const forgetFollowUpOf = id => owned?.handoff.clearMessage(id);
+export const forgetFollowUpOf = id => { owned?.handoff.clearMessage(id); outdateBriefing(); };
 /** Which selection the follow-up is, for `forgetFollowUp`, so a turn forgets its own message and never a newer one. */
 export const followUpSelection = () => owned?.handoff.selection() ?? 0;
 /** The exact reference a Chat turn carries for that owner, or null. Never another owner's.
@@ -462,8 +483,12 @@ export function subscribeFollowUp(listener) { followListeners.add(listener); ret
 export function briefingFor(owner, call) {
   if (owned?.owner !== owner) {
     owned?.store.dispose();
-    const store = createBriefingStore({ call }), handoff = createHandoff(announce);
-    store.subscribe(() => handoff.reconcile(store.getState().items), { passive: true });
+    // A dismissed message is let go, so a later Chat turn does not carry it and get refused.
+    const handoff = createHandoff(announce), store = createBriefingStore({ call, onDismissed: handoff.clearMessage });
+    store.subscribe(() => {
+      const { items, server, failure } = store.getState();
+      handoff.reconcile(items, failure === null && (server === "ready" || server === "empty"));
+    }, { passive: true });
     owned = { owner, store, handoff };
     announce();
   }

@@ -48,7 +48,7 @@ export function ChatComposer({
   onOpenVoice?: () => void;
   /** The ask field of the widget's mini bar: one line, no attachments. */
   bar?: boolean;
-  /** Fires on real typing so the shared Chat field can respond gently. */
+  /** Fires on real input, typed text or a paste, so the orb can wake. */
   onActivity?: () => void;
   /** Inline voice controls rendered inside the composer bar in Interactive mode so typing to the call stays available. */
   inlineVoice?: ReactNode;
@@ -189,7 +189,7 @@ export function ChatComposer({
   // The Home message a follow-up is about. It is shown so the owner sees it, and nothing is sent with it until they send.
   const followUp=useSyncExternalStore(subscribeFollowUp,currentFollowUp);
   const draftControls=<>
-      {followUp&&<div className="composer-files" aria-label="Home message for this follow-up"><span><ChatCircle size={14}/>{followUp.headline}<IconButton label="Remove the Home message" onClick={()=>forgetFollowUp()}><X size={12}/></IconButton></span></div>}
+      {followUp&&<div className="composer-files" aria-label="Home message for this follow-up"><span><ChatCircle size={14}/>{followUp.headline}<IconButton label="Remove the Home message" onClick={()=>forgetFollowUp()}><X size={12}/></IconButton></span>{followUp.changed&&<small role="status">That Home message has changed. Remove it to send without it.</small>}</div>}
       {!!chat.attachments.items.length&&<div className="composer-files" aria-label="Files to send" aria-busy={chat.attachments.uploading}>{chat.attachments.items.map(item=><span key={item.key}><File size={14}/>{item.file.name}<IconButton disabled={chat.attachments.uploading} label={"Remove "+item.file.name} onClick={()=>chat.attachments.clear([item.key])}><X size={12}/></IconButton></span>)}</div>}
       {chat.conflict && <div role="alert">Your draft changed on another device. <Button type="button" onClick={()=>chat.chooseDraft(false)}>Use other draft</Button><Button type="button" onClick={()=>chat.chooseDraft(true)}>Keep mine</Button><details><summary>Compare</summary><p>{chat.conflict.text}</p></details></div>}
       {!!chat.kept.length&&<ul className="composer-kept" aria-label="Messages Jarvis did not confirm, oldest first">{chat.kept.map((request,index)=>{
@@ -221,6 +221,6 @@ export function ChatComposer({
   return <ComposerDock id={full?"home-message":"widget-message"} field={composer} bind={focusComposer} text={text} voiceStarting={chat.voiceStarting} busy={busy} live={chat.live} dictating={dictating} dictationSend={dictationSend} slot={slot} stopBeside={stopBeside} sendLabel={sendLabel}
     more={open} setMore={setMenu} menuLabel={monitors?"Choose a screen":undefined} plus={plus} menu={menu} menuItems={menuItems} choose={choose} menuDisabled={attachmentsFull}
     send={send} stop={()=>dispatch({type:"stop"})} voice={onVoice} toggleDictation={toggleDictation} cancelDictation={()=>dispatch({type:"cancel-capture"})}
-    draft={value=>{onActivity?.();dispatch({type:"draft",text:value});}} paste={files=>chat.attachments.add(files)} reduced={reduced}
+    draft={value=>{if(value.trim())onActivity?.();dispatch({type:"draft",text:value});}} paste={files=>{onActivity?.();chat.attachments.add(files);}} reduced={reduced}
     inlineVoice={inlineVoice} voiceActive={state.voice} voiceBand={voiceBand} sendBlocked={voiceBlocked?(voiceHint||"Jarvis is confirming your last message."):undefined} placeholder={inlineVoice||state.voice?"Message Jarvis in Voice":undefined}><ShareStatus/>{picked}{draftControls}</ComposerDock>;
 }

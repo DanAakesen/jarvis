@@ -106,6 +106,7 @@ const setup = (async () => {
             const layout = layouts[kind]();
             localStorage.setItem(key, JSON.stringify(layout));
             localStorage.setItem(key + '.auto', '1');
+            localStorage.setItem(key + '.day', '1');
             writes.length = 0;
             window.fx.before = localStorage.getItem(key);
             Object.assign(state, { width, generation: state.generation + 1 });

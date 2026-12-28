@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { COLUMNS, columnWidths, leavingResults, observeLiveRows, observeStep, persistedSteps, readShares, belongsToQuestion, resizedShares, senseStatus, settleSteps, sourceFor,
+import { COLUMNS, columnWidths, leavingResults, observeLiveRows, observeStep, orbStage, persistedSteps, readShares, belongsToQuestion, resizedShares, senseStatus, settleSteps, sourceFor,
   sourceUse, stepDuration, stepNote, turnOf, turnSteps, widthRange, writeShares } from "../src/chat/synapse-model.ts";
 import { toolStepEvent } from "../shared/tool-step.mjs";
 import { groupExchanges } from "../src/chat/chat-exchanges.ts";
@@ -125,6 +125,16 @@ test("column widths keep the conversation readable and remember Dan's choice as 
   writeShares(shares, storage);
   assert.deepEqual(readShares(storage), shares);
   assert.deepEqual(readShares({ getItem: () => "not json" }), {});
+});
+
+test("the orb is only large where the whole conversation fits under it, and docks above anything taller", () => {
+  const place = { cy: 324, orb: 350, stage: "hero", scrollable: false };
+  assert.equal(orbStage({ ...place }), "hero", "an empty chat");
+  assert.equal(orbStage({ ...place, contentTop: 640 }), "hero", "one short turn low on the page");
+  assert.equal(orbStage({ ...place, contentTop: 200 }), "docked", "a result that would reach the large orb");
+  assert.equal(orbStage({ ...place, contentTop: 640, scrollable: true }), "docked", "anything that scrolls");
+  assert.equal(orbStage({ ...place, stage: "docked", contentTop: 560 }), "docked", "undocking waits for spare room");
+  assert.equal(orbStage({ ...place, stage: "docked", contentTop: 600 }), "hero");
 });
 
 test("a new question moves earlier results to chips, but keeps pinned ones and the one just spoken", () => {

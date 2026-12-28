@@ -131,26 +131,48 @@ html[data-transparency="solid"] .jv.jv-chat.is-synapse {
   padding: 0 16px;
 }
 
-/* Conversation: older turns fade under the orb and come back when the reader scrolls up ---------- */
+/* Conversation: it starts under the orb's band, so no answer is ever behind the orb ------------------------- */
+@property --syn-feather {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes jv-syn-feather {
+  to { --syn-feather: 24px; }
+}
+
 .jv.jv-chat.is-synapse .jv-chatscroll {
-  --syn-foot: 130px;
+  /* What the composer covers at the foot; lines fade out there. */
+  --syn-foot: calc(var(--jv-dock-h, 64px) + 16px);
   position: relative;
   z-index: 2;
-  margin: 0 var(--syn-rw, 0px) 0 var(--syn-lw, 0px);
-  padding: 4px 16px 150px;
+  margin: var(--syn-band, 88px) var(--syn-rw, 0px) 0 var(--syn-lw, 0px);
+  padding: 16px 16px 150px;
   /* Chat holds its own position, following or reading back. Browser anchoring would move a follower as late text lands, which reads as scrolling away. */
   overflow-anchor: none;
   /* The scrollbar keeps its room on both sides and only its colour changes, so reading back never re-wraps the thread. */
   scrollbar-width: thin;
   scrollbar-gutter: stable both-edges;
   scrollbar-color: transparent transparent;
-  -webkit-mask-image: linear-gradient(to bottom, transparent, rgb(0 0 0 / 0.1) var(--syn-fa, 30px), rgb(0 0 0 / 0.22) var(--syn-fb, 90px), rgb(0 0 0 / 0.44) var(--syn-fm, 160px), black var(--syn-fc, 220px), black calc(100% - var(--syn-foot)), transparent calc(100% - 48px));
-  mask-image: linear-gradient(to bottom, transparent, rgb(0 0 0 / 0.1) var(--syn-fa, 30px), rgb(0 0 0 / 0.22) var(--syn-fb, 90px), rgb(0 0 0 / 0.44) var(--syn-fm, 160px), black var(--syn-fc, 220px), black calc(100% - var(--syn-foot)), transparent calc(100% - 48px));
+  /* A short feather at the top, only while content continues above: it grows with the scroll once the top padding has
+     passed, so a resting start stays crisp. At 24px it ends where a jump to an exchange lands. */
+  -webkit-mask-image: linear-gradient(to bottom, transparent, rgb(0 0 0 / 0.3) calc(var(--syn-feather) * 0.4), rgb(0 0 0 / 0.75) calc(var(--syn-feather) * 0.7), black var(--syn-feather), black calc(100% - var(--syn-foot) - 12px), transparent calc(100% - var(--syn-foot) + 24px));
+  mask-image: linear-gradient(to bottom, transparent, rgb(0 0 0 / 0.3) calc(var(--syn-feather) * 0.4), rgb(0 0 0 / 0.75) calc(var(--syn-feather) * 0.7), black var(--syn-feather), black calc(100% - var(--syn-foot) - 12px), transparent calc(100% - var(--syn-foot) + 24px));
+  animation: jv-syn-feather linear both;
+  animation-timeline: scroll(self);
+  animation-range: 16px 40px;
+  /* It follows the scroll position, not time, so the reduced-motion duration override must not reach it. */
+  animation-duration: auto !important;
+}
+
+@media (forced-colors: active), (prefers-contrast: more) {
+  .jv.jv-chat.is-synapse .jv-chatscroll {
+    animation-name: none;
+  }
 }
 
 .jv.jv-chat.is-synapse[data-reading="true"] .jv-chatscroll {
-  -webkit-mask-image: linear-gradient(to bottom, transparent, black 22px, black calc(100% - var(--syn-foot)), transparent calc(100% - 48px));
-  mask-image: linear-gradient(to bottom, transparent, black 22px, black calc(100% - var(--syn-foot)), transparent calc(100% - 48px));
   scrollbar-color: var(--line-strong) transparent;
 }
 
@@ -160,7 +182,6 @@ html[data-transparency="solid"] .jv.jv-chat.is-synapse {
 
 /* Room for the voice band above the composer; the second class outranks the shared voicing padding. */
 .jv.jv-chat.is-synapse.is-voicing .jv-chatscroll {
-  --syn-foot: 182px;
   padding-bottom: 198px;
 }
 
@@ -222,12 +243,7 @@ html[data-transparency="solid"] .jv.jv-chat.is-synapse {
   line-height: 22px;
   color: var(--ink);
   overflow-wrap: anywhere;
-  text-shadow: 0 0 6px var(--page), 0 0 14px var(--page);
   user-select: text;
-}
-
-.jv.jv-chat.is-synapse .jv-reply .jarvis-markdown :is(pre, table, .md-table, figure) {
-  text-shadow: none;
 }
 
 .jv.jv-chat.is-synapse .jv-reply .jarvis-markdown > p:first-child {
@@ -314,7 +330,7 @@ html[data-transparency="solid"] .jv.jv-chat.is-synapse {
   text-align: center;
 }
 
-/* Orb ------------------------------------------------------------------------------------------- */
+/* Orb: large in the free space above a short conversation, docked in its band under the header otherwise -- */
 .jv .jv-syn-orb {
   --syn-scale: 1;
   position: absolute;
@@ -325,7 +341,13 @@ html[data-transparency="solid"] .jv.jv-chat.is-synapse {
   height: var(--syn-orb, 280px);
   transform: translate(-50%, -50%);
   pointer-events: none;
-  transition: opacity 0.3s, left 0.3s var(--syn-ease);
+  transition: opacity 0.35s, left 0.3s var(--syn-ease), top 0.55s var(--syn-ease), width 0.55s var(--syn-ease), height 0.55s var(--syn-ease);
+}
+
+.jv .jv-syn-orb[data-stage="docked"] {
+  top: calc(52px + var(--syn-band, 88px) / 2);
+  width: var(--syn-dock, 72px);
+  height: var(--syn-dock, 72px);
 }
 
 .jv .jv-syn-orb[data-activity="listening"] { --syn-scale: 1.1; }
@@ -334,9 +356,10 @@ html[data-transparency="solid"] .jv.jv-chat.is-synapse {
 .jv .jv-syn-orb[data-activity="speaking"] { --syn-scale: 1.08; }
 .jv .jv-syn-orb[data-voice="true"][data-activity="idle"] { --syn-scale: 1.05; }
 
+/* Reading back only quietens it; it stays where it is and stays the way into a call. */
 .jv .jv-syn-orb[data-reading="true"][data-activity] {
-  --syn-scale: 0.64;
-  opacity: 0.55;
+  --syn-scale: 0.9;
+  opacity: 0.7;
 }
 
 .jv .jv-syn-orb__button {
@@ -352,8 +375,8 @@ html[data-transparency="solid"] .jv.jv-chat.is-synapse {
   cursor: pointer;
 }
 
-.jv .jv-syn-orb[data-reading="true"] .jv-syn-orb__button {
-  pointer-events: none;
+.jv .jv-syn-orb[data-stage="docked"] .jv-syn-orb__button:hover:not(:disabled) .jv-syn-orb__box {
+  filter: brightness(1.25);
 }
 
 .jv .jv-syn-orb__button:focus-visible {
@@ -361,12 +384,27 @@ html[data-transparency="solid"] .jv.jv-chat.is-synapse {
   outline-offset: -12%;
 }
 
+.jv .jv-syn-orb[data-stage="docked"] .jv-syn-orb__button:focus-visible {
+  outline-offset: 0;
+}
+
 .jv .jv-syn-orb__box {
   display: block;
   width: 100%;
   height: 100%;
   transform: scale(var(--syn-scale));
-  transition: transform 0.6s var(--syn-ease);
+  transition: transform 0.6s var(--syn-ease), filter 0.2s;
+}
+
+/* The voice's shared tab and lookups sit beside the docked orb, not on it. */
+.jv.jv-chat.is-synapse[data-stage="docked"] > .voice-context {
+  right: calc(var(--syn-rw, 0px) + (100% - var(--syn-lw, 0px) - var(--syn-rw, 0px)) / 2 + var(--syn-band, 88px) / 2);
+  height: var(--syn-band, 88px);
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  justify-content: center;
+  overflow: hidden auto;
 }
 
 .jv .jv-syn-orb__box .orb-canvas,
