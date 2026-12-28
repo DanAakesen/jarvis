@@ -10,6 +10,10 @@ const progressByteLimit = 1024 * 1024;
 const savedByteLimit = 13 * 1024 * 1024;
 // Windows also refuses one event past 6 Mi JavaScript characters.
 const eventUnitLimit = 6 * 1024 * 1024;
+// Finished turns keep their replay for a late reattach. V8 holds a string at up to two bytes per character; past this the
+// oldest saved ones give it up and a reattach reads history. Twenty turns this small stay under it, so they always keep theirs.
+const finishedReplayByteLimit = 64 * 1024 * 1024;
+const smallReplayBytes = 2 * 1024 * 1024;
 
 /** One execution, multiple disposable transports. Completed replies also live in SQL history. */
 export class RecoverableChat {
@@ -19,13 +23,37 @@ export class RecoverableChat {
   private ended = false;
   private bytes = 0;
   private savedBytes = 0;
+  private characters = 0;
   private overflowed = false;
   /** The `done` frame of a saved reply is published: nothing after it may call the turn failed. */
   private delivered = false;
+  /** A confirmation card the reply's history does not carry. */
+  private invited = false;
+  private dropped = false;
 
   constructor(readonly sessionId: string, readonly messageId: string) {}
 
   get finished(): boolean { return this.ended; }
+
+  /** The replay was given up, so this turn can no longer be reattached. */
+  get released(): boolean { return this.dropped; }
+
+  get heldBytes(): number { return this.characters * 2; }
+
+  /** Gives up the replay only when history holds the whole reply and nobody is reading it. */
+  release(): boolean {
+    // An unsaved, failed or stopped turn has no `done`, and its words may exist nowhere else.
+    if (!this.ended || !this.delivered || this.invited || this.listeners.size > 0 || this.heldBytes <= smallReplayBytes) return false;
+    this.frames.length = 0;
+    this.characters = 0;
+    this.dropped = true;
+    return true;
+  }
+
+  private keep(frame: string): void {
+    this.frames.push(frame);
+    this.characters += frame.length;
+  }
 
   /** Append source-bound progress to the same ordered replay as the final reply. */
   publish(frame: string): boolean {
@@ -34,14 +62,15 @@ export class RecoverableChat {
     // A saved reply is never reported as failed afterwards: a late error frame is dropped, and `done` is always sent.
     if (this.delivered && name === 'error') return true;
     if (name === 'done' || name === 'continued' || name === 'interrupted') {
-      this.frames.push(this.savedReply(frame));
+      this.keep(this.savedReply(frame));
       if (name === 'done') this.delivered = true;
     } else if ((this.bytes += Buffer.byteLength(frame)) > progressByteLimit) {
       this.overflowed = true;
       this.controller.abort();
-      this.frames.push(errorFrame(failureCopy.reply_too_long.chat));
+      this.keep(errorFrame(failureCopy.reply_too_long.chat));
     } else {
-      this.frames.push(frame);
+      this.keep(frame);
+      if (name === 'food_invitation') this.invited = true;
     }
     for (const wake of this.listeners) wake();
     return !this.overflowed;
@@ -68,7 +97,7 @@ export class RecoverableChat {
         if (!this.publish(frame)) break;
       }
     } catch (error) {
-      if (!this.delivered) this.frames.push(errorFrame(failureCopy.cut_off.chat));
+      if (!this.delivered) this.keep(errorFrame(failureCopy.cut_off.chat));
       throw error;
     } finally {
       this.ended = true;
@@ -102,5 +131,16 @@ export class RecoverableChat {
     });
     flush();
     return stream;
+  }
+}
+
+/** Oldest first, until finished turns hold no more than the limit. A running turn is neither counted nor touched. */
+export function releaseFinishedReplays(turns: Iterable<RecoverableChat>): void {
+  const finished = [...turns].filter(turn => turn.finished);
+  let held = finished.reduce((total, turn) => total + turn.heldBytes, 0);
+  for (const turn of finished) {
+    if (held <= finishedReplayByteLimit) return;
+    const bytes = turn.heldBytes;
+    if (turn.release()) held -= bytes;
   }
 }

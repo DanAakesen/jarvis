@@ -10,6 +10,7 @@ import { createImageRunnerStub } from '../pi/conformance/groups/workspace-servic
 import type { BackendModule } from '../modules.js';
 import { ChatBlockBuffer, deliverChatWindow, finalizeChatBlock, showInChatTool } from './chat-blocks.js';
 import { createConversationModule } from './conversation.js';
+import { submissionPayloadHash } from './conversation-submissions.js';
 import { PiGatewayError } from '../pi/errors.js';
 import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
@@ -36,6 +37,7 @@ function setup(
     readonly onAssistantStored?: () => void;
   },
   modules: BackendModule[] = [],
+  storeExtras: Partial<ConversationStore> = {},
 ) {
   const messages: (ConversationMessage & { blocks?: unknown })[] = [];
   const running: { app?: ReturnType<typeof buildApp> } = {};
@@ -61,6 +63,7 @@ function setup(
     getDanMessagesAfter: async () => [],
     getDanMessageIdBySourceItemId: async () => null,
     readRecentUserMessages: async () => [],
+    ...storeExtras,
   } as unknown as ConversationStore;
   const agent: ConversationAgent = { stream: input => agentTurn(running.app!, input) };
   const app = buildApp(config, undefined, {
@@ -429,6 +432,72 @@ describe('chat turn with blocks', () => {
     expect(stored.blocks).toEqual(windows.map(window => window.block));
     expect(stored.nativeResults).toHaveLength(8);
   });
+
+  it('after many large replies gives up only the oldest finished replay: the reply is in history and nothing runs twice', async () => {
+    const headers = { authorization: 'Bearer a.b.c' };
+    const { windows, attach } = largestReply();
+    const submissionId = '00000000-0000-4000-8000-0000000000b1';
+    let asked = 0;
+    let failWrite = false;
+    const stored: ConversationMessage[] = [];
+    const { app, messages } = setup(async function* (server, input) {
+      asked += 1;
+      if (failWrite) { yield 'Words that were never saved.'; return; }
+      // Both rounds of a steered turn answer with the largest reply.
+      attach(server, input.messageId!);
+      yield input.steering ? 'Second.' : 'First.';
+      if (input.steering) return;
+      expect((await server.inject({ method: 'POST', url: '/conversation/sessions/7/steer', headers, payload: { text: 'Again' } })).statusCode).toBe(202);
+    }, 'chat', undefined, [], {
+      // The receipt of the first press, as SQL would hold it for a retry.
+      readSubmission: async () => stored.length ? { kind: 'turn', sessionId: '7', messageId: '1', turnId: '1',
+        payloadHash: submissionPayloadHash('Show everything', []) } : null,
+      addMessage: async input => {
+        if (failWrite && input.role === 'jarvis') throw new Error('write failed');
+        const message = { id: String(messages.length + 1), at: new Date(), ...input } as unknown as ConversationMessage;
+        messages.push(message);
+        stored.push(message);
+        return message;
+      },
+    });
+    const send = (payload: object) => app.inject({ method: 'POST', url: '/conversation/sessions/7/turns', headers, payload });
+    const events = (turn: string) => app.inject({ method: 'GET', url: `/conversation/sessions/7/turns/${turn}/events`, headers });
+
+    const first = await send({ text: 'Show everything', submissionId });
+    expect(first.body).toContain('event: done');
+    failWrite = true;
+    const unsavedTurn = String(messages.length + 1);
+    const unsaved = await send({ text: 'This write fails' });
+    expect(unsaved.body).toContain('event: error');
+    failWrite = false;
+    // Six turns of two maximum replies pass 64 MiB, so the first turn gives up its replay.
+    let newest = '';
+    for (let index = 0; index < 6; index += 1) {
+      newest = String(messages.length + 1);
+      expect((await send({ text: `Large ${index}` })).body).toContain('event: done');
+    }
+
+    const gone = await events('1');
+    expect([gone.statusCode, gone.json().error]).toEqual([404,
+      'This reply cannot be reattached. Check saved conversation and action status before trying again.']);
+    expect((await events(newest)).statusCode).toBe(200);
+    const kept = await events(unsavedTurn);
+    expect(kept.body).toBe(unsaved.body);
+    expect(kept.body).toContain('Words that were never saved.');
+
+    const before = [asked, messages.length];
+    const retried = await send({ text: 'Show everything', submissionId });
+    expect([retried.statusCode, retried.json().code, retried.json().messageId, retried.json().turnId])
+      .toEqual([409, 'submission_received', '1', undefined]);
+    const stopped = await app.inject({ method: 'POST', url: '/conversation/sessions/7/turns/1/cancel', headers });
+    expect(stopped.json()).toEqual({ cancelled: false });
+    expect([asked, messages.length]).toEqual(before);
+
+    const history = await app.inject({ method: 'GET', url: '/conversation/history?sessionId=7&limit=100', headers });
+    const saved = (history.json() as { messages: { id: string; role: string; blocks?: unknown }[] }).messages
+      .find(message => message.role === 'jarvis')!;
+    expect(saved.blocks).toEqual(windows.map(window => window.block));
+  }, 180_000);
 
   it('does not show an obsolete block an older round settled late under the reply of the corrected request', async () => {
     const { app, turn, messages } = setup(async function* (server) {

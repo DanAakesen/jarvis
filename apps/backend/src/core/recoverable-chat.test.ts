@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { failureCopy } from '@jarvis/contracts';
-import { RecoverableChat } from './recoverable-chat.js';
+import { releaseFinishedReplays, RecoverableChat } from './recoverable-chat.js';
 
 const frame = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 const user = frame('user', { id: '42' });
@@ -112,5 +112,58 @@ describe('RecoverableChat', () => {
     const over = new RecoverableChat('7', '42');
     await over.run(frames(user, saved('done', '43', 6 * 1024 * 1024)));
     expect(await replay(over)).toBe(`${user}${withoutDetail('done', '43')}`);
+  });
+
+  // About 12 MiB held: V8 keeps a string at up to two bytes per character.
+  const big = (id: string) => saved('done', id, 6 * 1024 * 1024 - 1024);
+  const turnOf = async (id: string, ...values: string[]) => {
+    const chat = new RecoverableChat('7', id);
+    await chat.run(frames(...values));
+    return chat;
+  };
+  const held = (turns: RecoverableChat[]) => turns.reduce((total, turn) => total + turn.heldBytes, 0);
+  const limit = 64 * 1024 * 1024;
+
+  it('holds at most 64 MiB of finished turns, giving up the oldest saved ones first', async () => {
+    const turns: RecoverableChat[] = [];
+    for (let index = 0; index < 20; index += 1) {
+      turns.push(await turnOf(String(index), user, big(String(index))));
+      releaseFinishedReplays(turns);
+      expect(held(turns)).toBeLessThanOrEqual(limit);
+    }
+    expect(turns.map(turn => turn.released)).toEqual(turns.map((_, index) => index < 15));
+    expect(await replay(turns[19]!)).toBe(`${user}${big('19')}`);
+  });
+
+  it('never gives up a turn that is running, being read, unsaved, holding an invitation or small', async () => {
+    const running = new RecoverableChat('7', 'running');
+    const more = Promise.withResolvers<void>();
+    const run = running.run((async function* () { yield user; yield saved('continued', '1', 6 * 1024 * 1024 - 1024); await more.promise; })());
+    const read = await turnOf('read', user, big('2'));
+    const reader = read.stream();
+    // The write of the answer failed: the words streamed before it exist only here.
+    const unsaved = await turnOf('unsaved', user, saved('continued', '3', 6 * 1024 * 1024 - 1024),
+      frame('delta', { text: 'only here' }), frame('error', { error: 'lost' }));
+    const invited = await turnOf('invited', user, frame('food_invitation', { id: 'x' }), big('4'));
+    const small = await turnOf('small', user, saved('done', '5', 512 * 1024));
+    const newer: RecoverableChat[] = [];
+    for (let index = 0; index < 8; index += 1) newer.push(await turnOf(`new-${index}`, user, big(`n${index}`)));
+    const all = [running, read, unsaved, invited, small, ...newer];
+    releaseFinishedReplays(all);
+    expect([running, read, unsaved, invited, small].map(turn => turn.released)).toEqual([false, false, false, false, false]);
+    // Release stops at the limit: the 37 MiB that only memory or a reader still needs leaves room for the two newest.
+    expect(newer.map(turn => turn.released)).toEqual(newer.map((_, index) => index < 6));
+    expect(held(all.filter(turn => turn !== running))).toBeLessThanOrEqual(limit);
+    expect(await replay(unsaved)).toContain('only here');
+
+    const closed = new Promise(resolve => reader.once('close', resolve));
+    reader.destroy();
+    await closed;
+    // Its reader is gone, so it is now the oldest that may go.
+    newer.push(await turnOf('after', user, big('a')));
+    releaseFinishedReplays([...all, newer.at(-1)!]);
+    expect(read.released).toBe(true);
+    more.resolve();
+    await run;
   });
 });
