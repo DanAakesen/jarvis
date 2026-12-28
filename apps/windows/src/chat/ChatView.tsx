@@ -609,7 +609,7 @@ export function ChatView({
     {full&&<header className="jv-pagehead">
       <h1>Chat</h1>
       {!beside&&!state.voice&&!chat.live&&<span className="jv-sub">Sample conversation</span>}
-      {chat.live?<span className={"jv-fresh"+(chat.error?" is-failed":"")} title={chat.error||undefined}>{chat.error?"Connection problem":"Connected"}</span>:<span className="jv-fresh is-stale">Preview</span>}
+      {chat.live?<span className={"jv-fresh"+(chat.error&&!chat.errorIsNotice?" is-failed":"")} title={chat.error||undefined}>{chat.error&&!chat.errorIsNotice?"Connection problem":"Connected"}</span>:<span className="jv-fresh is-stale">Preview</span>}
       <span className="jv-grow"/>
       {narrow&&<>{toggleDrawer("sources")}{toggleDrawer("actions")}</>}
       {minimised.length>0&&<div className="jv-syn-tray" role="group" aria-label="Minimised results">{minimised.map(result=><button type="button" key={result.id} className="jv-syn-chip" title={result.view.title} onClick={()=>workspace!.focus(result.id)}><ResultIcon renderer={result.view.renderer} size={13}/><span>{result.view.title}</span></button>)}</div>}
