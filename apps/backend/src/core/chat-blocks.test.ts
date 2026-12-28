@@ -90,6 +90,30 @@ function toolRequest(app: ReturnType<typeof buildApp>, headers: Record<string, s
   return { server: app, headers, principal: null } as unknown as FastifyRequest;
 }
 
+/** The web client's reproduction: eight window tables and eight full schedules in multibyte text, each as large as the contracts accept. */
+function largestReply() {
+  const at = '2026-12-28T10:00:00.000Z';
+  const windows = Array.from({ length: 8 }, (_, index) => {
+    const view = { version: 1, renderer: 'table', title: 'Træningsuge', source: { id: 'now', status: 'complete' },
+      data: { columns: ['Note'], rows: Array.from({ length: 128 }, () => ['Løbetur ved søen – roligt tempo. '.repeat(52)]) } } as const;
+    return { view, block: { version: 1, type: 'view', windowId: `week${index}`, id: randomUUID(), title: 'Træningsuge',
+      summary: 'Ugens træning', source: { label: 'Jarvis', issuedAt: at }, data: { view } } as const };
+  });
+  const schedule = { kind: 'calendar-schedule', timeZone: 'Europe/Copenhagen', complete: true,
+    range: { start: at, end: '2027-01-04T00:00:00.000Z' },
+    events: Array.from({ length: 50 }, (_, index) => ({ eventId: String(index).padStart(1024, '€'), calendarId: '€'.repeat(512),
+      readOnly: false, title: '€'.repeat(200), location: '€'.repeat(200), allDay: false, start: at, end: at })) } as const;
+  const attach = (server: ReturnType<typeof buildApp>, turnId: string) => {
+    for (const { view, block } of windows) {
+      expect(isChatBlock(block)).toBe(true);
+      expect(server.chatBlocks.add('7', block, Date.now(), turnId)).toBe(true);
+      server.nativeResults.bindWindow(server.ownerObjectId, turnId, block.windowId, view, schedule);
+      server.nativeResults.syncDeliveredChatWindow(server.ownerObjectId, turnId, block.windowId, view, block);
+    }
+  };
+  return { windows, schedule, attach };
+}
+
 describe('chat block buffer', () => {
   it('hands blocks over once and caps one reply', () => {
     const buffer = new ChatBlockBuffer();
@@ -339,29 +363,13 @@ describe('chat turn with blocks', () => {
 
   it.each(['continued', 'interrupted'])('streams the largest %s reply whole, answers the steer once and repeats nothing on reattach', async event => {
     const headers = { authorization: 'Bearer a.b.c' };
-    const at = '2026-12-28T10:00:00.000Z';
-    // The web client's reproduction: eight window tables and eight full schedules in multibyte text, each as large as the contracts accept.
-    const windows = Array.from({ length: 8 }, (_, index) => {
-      const view = { version: 1, renderer: 'table', title: 'Træningsuge', source: { id: 'now', status: 'complete' },
-        data: { columns: ['Note'], rows: Array.from({ length: 128 }, () => ['Løbetur ved søen – roligt tempo. '.repeat(52)]) } } as const;
-      return { view, block: { version: 1, type: 'view', windowId: `week${index}`, id: randomUUID(), title: 'Træningsuge',
-        summary: 'Ugens træning', source: { label: 'Jarvis', issuedAt: at }, data: { view } } as const };
-    });
-    const schedule = { kind: 'calendar-schedule', timeZone: 'Europe/Copenhagen', complete: true,
-      range: { start: at, end: '2027-01-04T00:00:00.000Z' },
-      events: Array.from({ length: 50 }, (_, index) => ({ eventId: String(index).padStart(1024, '€'), calendarId: '€'.repeat(512),
-        readOnly: false, title: '€'.repeat(200), location: '€'.repeat(200), allDay: false, start: at, end: at })) } as const;
+    const { windows, schedule, attach } = largestReply();
     const words = 'Her er ugen – roligt tempo og god søvn. '.repeat(200);
     const asked: (string | undefined)[] = [];
     const { app, messages } = setup(async function* (server, input) {
       asked.push(input.messageId);
       if (input.steering) { yield 'Second answer.'; return; }
-      for (const { view, block } of windows) {
-        expect(isChatBlock(block)).toBe(true);
-        expect(server.chatBlocks.add('7', block, Date.now(), '1')).toBe(true);
-        server.nativeResults.bindWindow(server.ownerObjectId, '1', block.windowId, view, schedule);
-        server.nativeResults.syncDeliveredChatWindow(server.ownerObjectId, '1', block.windowId, view, block);
-      }
+      attach(server, '1');
       for (let part = 0; part < 40; part += 1) yield words;
       const steered = await server.inject({ method: 'POST', url: '/conversation/sessions/7/steer', headers, payload: { text: 'And tomorrow?' } });
       expect(steered.statusCode).toBe(202);
@@ -388,6 +396,38 @@ describe('chat turn with blocks', () => {
     expect(messages.map(message => [message.sessionId, message.role, message.text])).toEqual([['7', 'dan', 'Show everything'],
       ['7', 'dan', 'And tomorrow?'], ['7', 'jarvis', event === 'interrupted' ? failureCopy.unreachable.chat : words.repeat(40)],
       ['7', 'jarvis', 'Second answer.']]);
+  });
+
+  it('keeps repeated large steered replies within what the readers take, and history has the omitted detail under the same id', async () => {
+    const headers = { authorization: 'Bearer a.b.c' };
+    const { windows, attach } = largestReply();
+    let round = 0;
+    const { app } = setup(async function* (server, input) {
+      round += 1;
+      if (round < 5) {
+        attach(server, input.messageId!);
+        const steered = await server.inject({ method: 'POST', url: '/conversation/sessions/7/steer', headers, payload: { text: `Again ${round}` } });
+        expect(steered.statusCode).toBe(202);
+      }
+      yield `Answer ${round}.`;
+    });
+
+    const stream = await app.inject({ method: 'POST', url: '/conversation/sessions/7/turns', headers, payload: { text: 'Show everything' } });
+    const replies = stream.body.split('\n\n').filter(frame => /^event: (continued|done)\n/u.test(frame))
+      .map(frame => JSON.parse(frame.slice(frame.indexOf('data: ') + 'data: '.length)) as
+        { id: string; text: string; blocks?: unknown; nativeResults?: unknown; detailOmitted?: boolean });
+    expect(replies.map(reply => [reply.text, reply.detailOmitted ?? false, Array.isArray(reply.blocks)])).toEqual([
+      ['Answer 1.', false, true], ['Answer 2.', false, true], ['Answer 3.', false, true], ['Answer 4.', true, false],
+      ['Answer 5.', false, false]]);
+    expect(replies[3]).not.toHaveProperty('nativeResults');
+    expect(stream.rawPayload.length).toBeLessThan(16 * 1024 * 1024);
+
+    const history = await app.inject({ method: 'GET', url: '/conversation/history?sessionId=7&limit=100', headers });
+    const stored = (history.json() as { messages: { id: string; text: string; blocks?: unknown; nativeResults?: unknown[] }[] })
+      .messages.find(message => message.id === replies[3]!.id)!;
+    expect(stored.text).toBe('Answer 4.');
+    expect(stored.blocks).toEqual(windows.map(window => window.block));
+    expect(stored.nativeResults).toHaveLength(8);
   });
 
   it('does not show an obsolete block an older round settled late under the reply of the corrected request', async () => {

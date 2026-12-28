@@ -3,11 +3,13 @@ import { failureCopy } from '@jarvis/contracts';
 
 const frameName = /^(?:id: [^\n]*\n)?event: ([a-z_]+)\n/u;
 const errorFrame = (message: string): string => `event: error\ndata: ${JSON.stringify({ error: message })}\n\n`;
-// Unsaved progress and saved replies are bounded apart, so a large stored reply never cancels the turn that follows it.
+// A reattach replays the whole turn on one connection, and the web and iPhone readers stop one past 16 MiB. Unsaved
+// progress keeps its 1 MiB. Whole saved replies share 13 MiB, which holds any one stored reply, and the remainder covers
+// the words of later replies sent without their detail.
 const progressByteLimit = 1024 * 1024;
-// UTF-16 units of `continued` and `interrupted` replies kept for replay. Any one stored reply fits: the store accepts 4 Mi
-// units of blocks and native results (migration 0175) and a round streams at most 512 KiB of words.
-const savedReplyLimit = 6 * 1024 * 1024;
+const savedByteLimit = 13 * 1024 * 1024;
+// Windows also refuses one event past 6 Mi JavaScript characters.
+const eventUnitLimit = 6 * 1024 * 1024;
 
 /** One execution, multiple disposable transports. Completed replies also live in SQL history. */
 export class RecoverableChat {
@@ -16,7 +18,7 @@ export class RecoverableChat {
   private readonly listeners = new Set<() => void>();
   private ended = false;
   private bytes = 0;
-  private savedUnits = 0;
+  private savedBytes = 0;
   private overflowed = false;
   /** The `done` frame of a saved reply is published: nothing after it may call the turn failed. */
   private delivered = false;
@@ -29,13 +31,11 @@ export class RecoverableChat {
   publish(frame: string): boolean {
     if (this.ended || this.overflowed) return false;
     const name = frameName.exec(frame)?.[1];
-    // A saved reply is never reported as failed afterwards: a late error frame is dropped, and the `done` frame itself always fits.
+    // A saved reply is never reported as failed afterwards: a late error frame is dropped, and `done` is always sent.
     if (this.delivered && name === 'error') return true;
-    if (name === 'done') {
-      this.delivered = true;
-      this.frames.push(frame);
-    } else if (name === 'continued' || name === 'interrupted') {
+    if (name === 'done' || name === 'continued' || name === 'interrupted') {
       this.frames.push(this.savedReply(frame));
+      if (name === 'done') this.delivered = true;
     } else if ((this.bytes += Buffer.byteLength(frame)) > progressByteLimit) {
       this.overflowed = true;
       this.controller.abort();
@@ -47,10 +47,11 @@ export class RecoverableChat {
     return !this.overflowed;
   }
 
-  /** Past the replay allowance a stored reply keeps its words and says that its blocks and native results were left out. */
+  /** A stored reply goes out whole while it fits. After that it keeps its words and id, and history has its detail. */
   private savedReply(frame: string): string {
-    if (this.savedUnits + frame.length <= savedReplyLimit) {
-      this.savedUnits += frame.length;
+    const bytes = Buffer.byteLength(frame);
+    if (frame.length <= eventUnitLimit && this.savedBytes + bytes <= savedByteLimit) {
+      this.savedBytes += bytes;
       return frame;
     }
     const start = frame.indexOf('\ndata: ') + '\ndata: '.length;

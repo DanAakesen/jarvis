@@ -66,8 +66,9 @@ describe('RecoverableChat', () => {
     expect(text).not.toContain('event: error');
   });
 
-  const saved = (event: string, id: string, size: number) =>
-    frame(event, { id, text: 'kept words', blocks: [{ value: 'x'.repeat(size) }], nativeResults: [{ blockId: id }] });
+  const saved = (event: string, id: string, size: number, fill = 'x') =>
+    frame(event, { id, text: 'kept words', blocks: [{ value: fill.repeat(size) }], nativeResults: [{ blockId: id }] });
+  const withoutDetail = (event: string, id: string) => frame(event, { id, text: 'kept words', detailOmitted: true });
 
   it.each(['continued', 'interrupted'])('keeps a large saved %s reply whole and lets the next turn finish', async event => {
     const chat = new RecoverableChat('7', '42');
@@ -89,12 +90,27 @@ describe('RecoverableChat', () => {
     expect(text).not.toContain('event: done');
   });
 
-  it('past the replay allowance keeps a saved reply\'s words, says its detail was omitted and lets the turn finish', async () => {
+  it('keeps a whole turn under the 16 MiB the web and iPhone read, counting multibyte replies and done', async () => {
     const chat = new RecoverableChat('7', '42');
-    const [first, second, third] = ['43', '45', '47'].map(id => saved('continued', id, 2.5 * 1024 * 1024));
-    await chat.run(frames(user, first!, second!, third!, done));
+    const progress = frame('delta', { text: 'x'.repeat(900 * 1024) });
+    // 1.5 Mi characters but 4.5 MiB on the wire: two fit in the 13 MiB for whole replies.
+    const reply = (event: string, id: string) => saved(event, id, 1.5 * 1024 * 1024, '€');
+    const first = reply('continued', '43'), second = reply('interrupted', '45');
+    await chat.run(frames(user, progress, first, second, reply('continued', '47'), reply('done', '49')));
     const text = await replay(chat);
     expect(chat.controller.signal.aborted).toBe(false);
-    expect(text).toBe(`${user}${first}${second}${frame('continued', { id: '47', text: 'kept words', detailOmitted: true })}${done}`);
+    expect(text).toBe(`${user}${progress}${first}${second}${withoutDetail('continued', '47')}${withoutDetail('done', '49')}`);
+    expect(Buffer.byteLength(text)).toBeLessThan(16 * 1024 * 1024);
+  });
+
+  it('sends the largest stored reply whole and withholds the detail of an event Windows would refuse', async () => {
+    const largest = saved('done', '43', 4 * 1024 * 1024 - 1024, '€');
+    const chat = new RecoverableChat('7', '42');
+    await chat.run(frames(user, largest));
+    expect(await replay(chat)).toBe(`${user}${largest}`);
+
+    const over = new RecoverableChat('7', '42');
+    await over.run(frames(user, saved('done', '43', 6 * 1024 * 1024)));
+    expect(await replay(over)).toBe(`${user}${withoutDetail('done', '43')}`);
   });
 });
