@@ -116,7 +116,7 @@ export interface AzureCostReaderOptions {
 export interface AzureCostReader {
   readonly scope?: string;
   readonly resources?: { billScope?: string; budgetResourceId?: string };
-  /** `groupKeys` and `dailyMicros` (each day's unrounded cost) stay on the server. */
+  /** `groupKeys` and `dailyMicros` (each day's cost in millionths) stay on the server. */
   bill(period: AzureUsagePeriod, grouping: AzureCostGrouping, now: Date, signal: AbortSignal):
     Promise<AzureBill & { groupKeys: string[]; dailyMicros: number[] }>;
   subscription(period: AzureUsagePeriod, now: Date, signal: AbortSignal): Promise<AzureTotal>;
@@ -133,6 +133,17 @@ const money = (value: number) => Math.round(value / 100) / 10_000;
 /** Whether spend, in millionths, has reached a percent of the budget. The alert and Usage both decide with this. */
 export const reachesPercent = (spentMicros: number, amount: number, percent: number) =>
   spentMicros * 100 >= micro(amount) * percent;
+
+/**
+ * Each UTC day's charges in millionths, added before rounding. The alert asks Azure for one total per day and Usage for
+ * the same day split into groups; rounding the parts one by one could put them on different sides of a threshold.
+ */
+export function dailyMicroTotals<Day>(charges: Iterable<readonly [day: Day, cost: number]>): Map<Day, number> {
+  const totals = new Map<Day, number>();
+  for (const [day, cost] of charges) totals.set(day, (totals.get(day) ?? 0) + cost);
+  for (const [day, total] of totals) totals.set(day, micro(total));
+  return totals;
+}
 
 export function localDay(at: Date, timeZone: string): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(at);
@@ -309,7 +320,7 @@ async function azureStep<T>(step: AzureUsageFailure, kind: 'auth' | 'transport' 
   }
 }
 
-interface CostRow { meter?: string; day: string | null; key: string; cost: number; currency: string; status?: string }
+interface CostRow { meter?: string; day: string | null; key: string; cost: number; raw: number; currency: string; status?: string }
 
 function usageDay(value: unknown): string {
   if (!Number.isInteger(value)) throw new AzureUsageError('unexpected_date');
@@ -340,7 +351,7 @@ function costRows(result: unknown, from: string, to: string, dimension?: string 
     const day = date < 0 ? null : usageDay(row[date]);
     if (day !== null && (day < from || day > to)) throw new AzureUsageError('unexpected_date');
     const key = group < 0 ? '' : row[group] == null ? '' : String(row[group]);
-    return { day, key, ...(meter >= 0 ? { meter: String(row[meter] ?? '') } : {}), cost: micro(row[cost]), currency: row[currency], ...(status < 0 ? {} : { status: String(row[status]) }) };
+    return { day, key, ...(meter >= 0 ? { meter: String(row[meter] ?? '') } : {}), cost: micro(row[cost]), raw: row[cost], currency: row[currency], ...(status < 0 ? {} : { status: String(row[status]) }) };
   });
   const nextLink = typeof data.nextLink === 'string' && data.nextLink ? data.nextLink : null;
   return { rows, nextLink };
@@ -587,16 +598,16 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
         byDay.set(row.day!, costs);
       }
       const billedThrough = [...byDay.keys()].sort().at(-1) ?? null;
-      const dailyMicros: number[] = [];
-      const daily = Array.from({ length: days.days }, (_, index) => {
+      const dayMicros = dailyMicroTotals(current.map(row => [row.day!, row.raw] as const));
+      const dailyMicros = Array.from({ length: days.days }, (_, index) => dayMicros.get(addDays(days.from, index)) ?? 0);
+      const daily = dailyMicros.map((total, index) => {
         const date = addDays(days.from, index);
         const costs = byDay.get(date) ?? series.map(() => 0);
-        dailyMicros[index] = costs.reduce((sum, value) => sum + value, 0);
         return {
           date,
           // The current UTC day is still being charged, and Azure posts a day's cost hours later.
           complete: date < utcToday && billedThrough !== null && date <= billedThrough,
-          total: money(dailyMicros[index]),
+          total: money(total),
           costs: costs.map(money),
         };
       });
@@ -606,7 +617,7 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
         to: days.to,
         days: days.days,
         billedThrough,
-        total: money(current.reduce((sum, row) => sum + row.cost, 0)),
+        total: money(dailyMicros.reduce((sum, value) => sum + value, 0)),
         previous: null, previousAvailable: false,
         // Join comparisons by full dimension (resource names alone can collide). Never send these keys to a client.
         groupKeys: ranked.slice(0, groupLimit).map(group => group.key),
@@ -703,9 +714,9 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
           if (!actual.length) return withoutCoverage();
           if (actual.some(row => row.day === null)) throw new AzureUsageError('cost_columns');
           if (actual.some(row => row.currency !== currency)) throw new AzureUsageError('unexpected_currency');
-          for (const row of actual) spentByDay.set(row.day!, (spentByDay.get(row.day!) ?? 0) + row.cost);
+          for (const [day, cost] of dailyMicroTotals(actual.map(row => [row.day!, row.raw] as const))) spentByDay.set(day, cost);
           billedThrough = [...spentByDay.keys()].sort().at(-1)!;
-          spent = actual.reduce((sum, row) => sum + row.cost, 0);
+          spent = [...spentByDay.values()].reduce((sum, value) => sum + value, 0);
         } catch (error) {
           if (signal.aborted || (error instanceof AzureUsageError && error.kind === 'protocol')) throw error;
           if (error instanceof UsageNotConnected) {

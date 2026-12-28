@@ -225,15 +225,17 @@ describe('Azure Usage across revisions', () => {
     expect(reader.calls).toEqual([]);
   });
 
-  // #2912: a restart computes the budget from the stored bill, so the exact days must be stored with it.
+  // #2912: a restart computes the budget from the stored bill, so its daily millionths must be stored with it.
   it.each([false, true])('computes the budget from a restored bill without a cost query (saved without exact days: %s)',
     async legacy => {
       const store = memory();
       const older: AzureUsageStore = { ...store, write: (group, slot, version, payload) => store.write(group, slot, version,
         legacy && payload ? payload.replace(/,"dailyMicros":\[[^\]]*\]/u, '') : payload) };
+      // 99.999999 of 100: each rounded day shows 50, and rounding each service would lift the 19th to 50 too.
       const rows = () => Response.json({ properties: {
         columns: ['PreTaxCost', 'UsageDate', 'ServiceName', 'Currency'].map(name => ({ name })),
-        rows: [[49.99996, 20261218, 'Compute', 'DKK'], [49.99996, 20261219, 'Compute', 'DKK']],
+        rows: [[50, 20261218, 'Compute', 'DKK'],
+          [24.9999995, 20261219, 'Compute', 'DKK'], [24.9999995, 20261219, 'Storage', 'DKK']],
       } });
       await server(older, { respond: step => step === 'bill' ? rows()
         : step === 'budget' ? new Response(null, { status: 500 }) : undefined }).read();
@@ -243,8 +245,8 @@ describe('Azure Usage across revisions', () => {
       expect(restarted.calls).not.toContain('bill');
       expect(restarted.calls).not.toContain('actual');
       // An older snapshot holds only the rounded days until its next refresh.
-      expect(budget).toMatchObject({ status: 'ok', spent: 99.9999, alert: 'forecast_over',
-        ...(legacy ? {} : { forecast: { total: 101.9999, reachedOn: '2026-12-20' } }) });
+      expect(budget).toMatchObject({ status: 'ok', spent: 100,
+        ...(legacy ? {} : { alert: 'forecast_over', forecast: { total: 102, reachedOn: '2026-12-20' } }) });
       const again = server(store);
       expect((await again.read()).budget).toEqual(budget);
       expect(again.calls).not.toContain('budget');

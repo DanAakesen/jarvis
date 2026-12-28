@@ -133,8 +133,9 @@ describe('Azure budget', () => {
 
   // #2912: the bill shows four decimals. Usage must decide from the exact days behind them, as the alert does.
   const yearEnd = new Date('2026-12-31T12:00:00Z');
+  // Rows are [cost, day]. Each gets its own service, as Azure splits a day when Usage groups it.
   const yearEndBill = (rows: number[][]) => costResponse(['PreTaxCost', 'UsageDate', 'ServiceName', 'Currency'],
-    rows.map(([cost, day]) => [cost, day, 'Apps', 'DKK']));
+    rows.map(([cost, day], index) => [cost, day, 'Service ' + index, 'DKK']));
   async function usageFromBill(amount: number, rows: number[][], ...forecast: Response[]) {
     const { azure, fetcher } = reader(yearEndBill(rows), budget(amount), ...forecast);
     const bill = await azure.bill('current_month', 'service', yearEnd, signal);
@@ -143,21 +144,25 @@ describe('Azure budget', () => {
     return result;
   }
 
+  // `daily` is the alert's ungrouped answer; `services` is the same days split as Usage's grouped query returns them.
   it.each([
-    { name: 'just below, shown as 480', rows: [[479.999999, 20261231]], alert: 'none', outcome: 'below_threshold' },
-    { name: 'exactly 80 percent', rows: [[477.96, 20261229], [1.02, 20261230], [1.02, 20261231]],
+    { name: 'just below, shown as 480', daily: [[479.999999, 20261231]], alert: 'none', outcome: 'below_threshold' },
+    { name: 'exactly 80 percent', daily: [[477.96, 20261229], [1.02, 20261230], [1.02, 20261231]],
       alert: 'threshold_reached', outcome: 'alert_recorded' },
-    { name: 'just above', rows: [[480.000001, 20261231]], alert: 'threshold_reached', outcome: 'alert_recorded' },
-    { name: 'exactly 80 percent in rows finer than a millionth', rows: [[239.9999995, 20261230], [239.9999995, 20261231]],
+    { name: 'just above', daily: [[480.000001, 20261231]], alert: 'threshold_reached', outcome: 'alert_recorded' },
+    { name: 'a day below 80 percent whose services would each round up', daily: [[479.999999, 20261231]],
+      services: [[239.9999995, 20261231], [239.9999995, 20261231]], alert: 'none', outcome: 'below_threshold' },
+    { name: 'a day at 80 percent whose services would each round down', daily: [[480, 20261231]],
+      services: [[159.9999994, 20261231], [159.9999994, 20261231], [160.0000012, 20261231]],
       alert: 'threshold_reached', outcome: 'alert_recorded' },
-    { name: 'just below the whole budget, shown as 600', rows: [[599.999999, 20261231]],
+    { name: 'just below the whole budget, shown as 600', daily: [[599.999999, 20261231]],
       alert: 'threshold_reached', outcome: 'alert_recorded' },
-    { name: 'the whole budget', rows: [[600, 20261231]], alert: 'over_budget', outcome: 'alert_recorded' },
-  ])('shows on Usage the state the alert decided on: $name', async ({ rows, alert, outcome }) => {
-    expect(await usageFromBill(600, rows)).toMatchObject({ alert });
+    { name: 'the whole budget', daily: [[600, 20261231]], alert: 'over_budget', outcome: 'alert_recorded' },
+  ])('shows on Usage the state the alert decided on: $name', async ({ daily, services = daily, alert, outcome }) => {
+    expect(await usageFromBill(600, services)).toMatchObject({ alert });
     const monitor = createArmBudgetReader({ resourceId: budgetResourceId, getToken: async () => 'fixture',
       fetcher: vi.fn<typeof fetch>().mockResolvedValueOnce(budget(600)).mockResolvedValueOnce(
-        costResponse(['PreTaxCost', 'UsageDate', 'Currency'], rows.map(([cost, day]) => [cost, day, 'DKK']))) });
+        costResponse(['PreTaxCost', 'UsageDate', 'Currency'], daily.map(([cost, day]) => [cost, day, 'DKK']))) });
     expect(await recordBudgetThresholdIfReached(monitor, { record: async () => true }, signal, () => yearEnd)).toBe(outcome);
   });
 
