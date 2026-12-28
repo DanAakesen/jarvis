@@ -477,15 +477,21 @@ describe('inbox capture endpoint', () => {
     expect(files.size).toBe(2);
   });
 
-  it('replays every stored note, closed or unindexed, and adds none for changed text under the same id', async () => {
+  it('replays the stored originals, renamed, closed or unindexed, and adds none for changed text under the same id', async () => {
     let titles = ['Padel night', 'Tax question'];
     const { post, creds, files, indexStore } = fixture({ captureIndex: true, model: async () => splitInto(...titles) });
     const { credential } = await creds.credentials.issue('Shortcut');
     const send = (text: string) => post('/inbox/capture', { captureId, text }, bearer(credential));
     const saved = (await send(spoken)).json().saved;
 
+    // The index still holds the first note's old path, which a stranger now occupies; the sibling has no row.
+    const [oldPath, original] = [...files].find(([name]) => name.endsWith('Padel night.md'))!;
+    const renamed = oldPath.replace('Padel night', 'Padel evening');
+    files.set(renamed, original);
+    files.set(oldPath, '# Stranger\n\nUnrelated.\n\n<!-- jarvis-inbox:99999999 -->\n');
     indexStore!.rows.delete(captureNoteId(captureId, 1));
     expect((await send(spoken)).json()).toMatchObject({ repeated: true, saved });
+    expect(indexStore!.rows.get(captureNoteId(captureId, 0))?.path).toBe(renamed);
 
     const [path, content] = [...files].find(([name]) => name.endsWith('Tax question.md'))!;
     files.delete(path);
@@ -493,7 +499,7 @@ describe('inbox capture endpoint', () => {
     indexStore!.rows.clear();
     titles = ['Padel night', 'Tax question', 'A third idea'];
     expect((await send('different words entirely')).json()).toMatchObject({ repeated: true, saved });
-    expect(files.size).toBe(2);
+    expect(files.size).toBe(3);
     expect(indexStore!.rows.has(captureNoteId(captureId, 1))).toBe(false);
   });
 });
