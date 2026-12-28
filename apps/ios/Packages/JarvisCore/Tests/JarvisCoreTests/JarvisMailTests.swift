@@ -74,62 +74,121 @@ final class JarvisMailTests: XCTestCase {
         XCTAssertEqual(requests[2].headers["Accept"], "application/octet-stream")
     }
 
-    func testOpeningIsReadOnlyAndTheFollowUpActionAndUndoUseTheNewRevision() async throws {
+    // MARK: Actions and Undo
+
+    func testASwipeUndoSendsTheProvenRevisionWithoutReadingAnything() async throws {
         let server = MailServer([
             .ok(Self.detail(revision: Self.rev1)),
-            .ok(#"{"results":[{"threadId":"t1","status":"applied"}]}"#),
-            // The read applied no new revision, so the next action reads it first.
-            .ok(Self.detail(revision: Self.rev2)),
-            .ok(#"{"results":[{"threadId":"t1","status":"applied"}]}"#),
-            .ok(Self.detail(revision: Self.rev1)),
-            .ok(#"{"results":[{"threadId":"t1","status":"conflict","error":"conflict"}]}"#),
+            .ok(#"{"results":[{"threadId":"t1","status":"applied","revision":"\#(Self.rev2)"}]}"#),
+            .ok(#"{"results":[{"threadId":"t1","status":"applied","revision":"\#(Self.rev1)"}]}"#),
         ])
         let mail = try mailClient(server)
         let opened = try await mail.detail(threadId: "t1")
-        var requests = await server.requests
-        XCTAssertEqual(requests.map(\.method), [.get])
+        let archived = try await mail.act(
+            [JarvisMailActionItem(threadId: "t1", expectedRevision: opened.thread.revision)], .archive)
+        let undone = try await mail.undo(try XCTUnwrap(JarvisMailUndo(after: .archive, results: archived)))
+        XCTAssertEqual(undone.map(\.status), [.applied])
 
-        let read = try await mail.act(
-            [JarvisMailActionItem(threadId: "t1", expectedRevision: opened.thread.revision)], .read)
-        XCTAssertNil(read.first?.revision)
-
-        let fresh = try await mail.currentRevision(threadId: "t1")
-        let archived = try await mail.act([JarvisMailActionItem(threadId: "t1", expectedRevision: fresh)], .archive)
-        let undo = try XCTUnwrap(JarvisMailUndo(after: .archive, results: archived))
-        let undone = try await mail.undo(undo)
-        XCTAssertEqual(undone.map(\.status), [.conflict])
-        XCTAssertNil(JarvisMailUndo(after: .archive, results: undone))
-
-        requests = await server.requests
-        XCTAssertEqual(requests.map(\.method), [.get, .post, .get, .post, .get, .post])
-        XCTAssertEqual(try json(requests[3]),
-                       ["action": "archive", "items": [["threadId": "t1", "expectedRevision": Self.rev2]]] as NSDictionary)
-        XCTAssertEqual(try json(requests[5]),
-                       ["action": "inbox", "items": [["threadId": "t1", "expectedRevision": Self.rev1]]] as NSDictionary)
-        let keys = [1, 3, 5].compactMap { requests[$0].headers["Idempotency-Key"] }
-        XCTAssertEqual(Set(keys).count, 3)
-        XCTAssertTrue(keys.allSatisfy { UUID(uuidString: $0) != nil })
+        let requests = await server.requests
+        XCTAssertEqual(requests.map(\.method), [.get, .post, .post])
+        XCTAssertEqual(try json(requests[2]),
+                       ["action": "inbox", "items": [["threadId": "t1", "expectedRevision": Self.rev2]]] as NSDictionary)
+        XCTAssertNotEqual(requests[1].headers["Idempotency-Key"], requests[2].headers["Idempotency-Key"])
     }
 
-    func testBulkUndoReportsAThreadThatIsGoneAndRestoresTheRest() async throws {
+    func testAStaleUndoConflictsOnceAndReadsNothing() async throws {
         let server = MailServer([
-            .ok(#"{"results":[{"threadId":"t1","status":"applied"},{"threadId":"gone","status":"applied"}]}"#),
-        ], byPath: [
-            "/api/mail/threads/t1": .ok(Self.detail(revision: Self.rev2)),
-            "/api/mail/threads/gone": .status(404, #"{"error":"missing","message":"missing"}"#),
-            "/api/mail/actions": .ok(#"{"results":[{"threadId":"t1","status":"applied"}]}"#),
+            .ok(#"{"results":[{"threadId":"t1","status":"applied","revision":"\#(Self.rev2)"}]}"#),
+            .ok(#"{"results":[{"threadId":"t1","status":"conflict","error":"conflict"}]}"#),
         ])
         let mail = try mailClient(server)
-        let trashed = try await mail.act([
-            JarvisMailActionItem(threadId: "t1", expectedRevision: Self.rev1),
-            JarvisMailActionItem(threadId: "gone", expectedRevision: Self.rev1),
-        ], .trash)
+        let trashed = try await mail.act([JarvisMailActionItem(threadId: "t1", expectedRevision: Self.rev1)], .trash)
         let undone = try await mail.undo(try XCTUnwrap(JarvisMailUndo(after: .trash, results: trashed)))
-        XCTAssertEqual(undone.map(\.threadId), ["t1", "gone"])
-        XCTAssertEqual(undone.map(\.status), [.applied, .failed])
-        XCTAssertEqual(undone.last?.error, "missing")
-        let last = await server.requests.last
-        XCTAssertEqual(try json(try XCTUnwrap(last))["action"] as? String, "restore")
+        XCTAssertEqual(undone.map(\.status), [.conflict])
+        XCTAssertNil(JarvisMailUndo(after: .restore, results: undone))
+        let requests = await server.requests
+        XCTAssertEqual(requests.map(\.method), [.post, .post])
+    }
+
+    func testAChangeWithoutProofHasNoUndoAndOnlyANewEditReadsTheRevision() async throws {
+        let server = MailServer([
+            .ok(#"{"results":[{"threadId":"t1","status":"applied"}]}"#),
+            .ok(Self.detail(revision: Self.rev2)),
+        ])
+        let mail = try mailClient(server)
+        let read = try await mail.act([JarvisMailActionItem(threadId: "t1", expectedRevision: Self.rev1)], .read)
+        XCTAssertNil(JarvisMailUndo(after: .read, results: read))
+        var requests = await server.requests
+        XCTAssertEqual(requests.map(\.method), [.post])
+
+        let fresh = try await mail.currentRevision(threadId: "t1")
+        XCTAssertEqual(fresh, Self.rev2)
+        requests = await server.requests
+        XCTAssertEqual(requests.map(\.method), [.post, .get])
+    }
+
+    func testUndoNamesOnlyProvenChangesAndNeverOffersAPartAsTheWhole() {
+        let proven = JarvisMailActionResult(threadId: "t1", messageId: "m1", status: .applied, revision: Self.rev2)
+        let untouched = [
+            JarvisMailActionResult(threadId: "t2", status: .unchanged, revision: Self.rev1),
+            JarvisMailActionResult(threadId: "t3", status: .conflict, error: "draft_present"),
+            JarvisMailActionResult(threadId: "t4", status: .failed, error: "missing"),
+        ]
+        let undo = JarvisMailUndo(after: .addLabel, labelId: "Label_1", results: [proven] + untouched)
+        XCTAssertEqual(undo?.action, .removeLabel)
+        XCTAssertEqual(undo?.labelId, "Label_1")
+        XCTAssertEqual(undo?.items,
+                       [JarvisMailActionItem(threadId: "t1", messageId: "m1", expectedRevision: Self.rev2)])
+        XCTAssertNil(JarvisMailUndo(after: .archive, results: untouched))
+        for unsure in [JarvisMailActionResult(threadId: "t5", status: .applied),
+                       JarvisMailActionResult(threadId: "t5", status: .uncertain, error: "uncertain")] {
+            XCTAssertNil(JarvisMailUndo(after: .archive, results: [unsure]))
+            XCTAssertNil(JarvisMailUndo(after: .archive, results: [proven, unsure]))
+        }
+    }
+
+    func testAReceiptForAnotherTargetIsAnUnknownOutcome() async throws {
+        let server = MailServer([
+            .ok(#"{"results":[{"threadId":"other","status":"applied","revision":"\#(Self.rev2)"}]}"#),
+            .ok(#"{"results":[{"threadId":"t1","messageId":"m2","status":"applied","revision":"\#(Self.rev2)"}]}"#),
+            .ok(#"{"results":[]}"#),
+        ])
+        let mail = try mailClient(server)
+        for _ in 0..<3 {
+            do {
+                _ = try await mail.act(
+                    [JarvisMailActionItem(threadId: "t1", messageId: "m1", expectedRevision: Self.rev1)], .trash)
+                XCTFail("Expected the receipt to be refused")
+            } catch let error as JarvisMailError {
+                XCTAssertTrue(error.outcomeUnknown)
+            }
+        }
+    }
+
+    func testALostActionIsReplayedWithTheSameKeyAndTheSameBytes() async throws {
+        let server = MailServer([
+            .failure(.network),
+            .ok(#"{"results":[{"threadId":"t1","messageId":"m1","status":"applied","revision":"\#(Self.rev2)"}]}"#),
+        ])
+        let mail = try mailClient(server)
+        let items = [JarvisMailActionItem(threadId: "t1", messageId: "m1", expectedRevision: Self.rev1)]
+        let key = JarvisMailKey.new()
+        do {
+            _ = try await mail.act(items, .addLabel, labelId: "Label_1", key: key)
+            XCTFail("Expected a lost answer")
+        } catch let error as JarvisMailError {
+            XCTAssertTrue(error.outcomeUnknown)
+        }
+        let replayed = try await mail.act(items, .addLabel, labelId: "Label_1", key: key)
+        XCTAssertEqual(JarvisMailUndo(after: .addLabel, labelId: "Label_1", results: replayed)?.items.map(\.expectedRevision),
+                       [Self.rev2])
+
+        let requests = await server.requests
+        XCTAssertEqual(requests.compactMap { $0.headers["Idempotency-Key"] }, [key, key])
+        // The service compares the body, so its key order may not depend on the app launch.
+        let body = #"{"action":"add_label","items":[{"expectedRevision":"\#(Self.rev1)","messageId":"m1","#
+            + #""threadId":"t1"}],"labelId":"Label_1"}"#
+        XCTAssertEqual(requests.map { String(decoding: $0.body ?? Data(), as: UTF8.self) }, [body, body])
     }
 
     // MARK: Failures
@@ -371,24 +430,22 @@ private enum MailReply: Sendable {
     case receipt(String)
 }
 
-/// Answers in order; `byPath` answers requests whose order is not fixed.
+/// Answers in order.
 private actor MailServer: HTTPTransport {
     private var replies: [MailReply]
-    private let byPath: [String: MailReply]
     private(set) var requests: [HTTPRequest] = []
 
-    init(_ replies: [MailReply], byPath: [String: MailReply] = [:]) {
+    init(_ replies: [MailReply]) {
         self.replies = replies
-        self.byPath = byPath
     }
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
         requests.append(request)
-        let reply: MailReply
-        if !replies.isEmpty { reply = replies.removeFirst() }
-        else if let fixed = byPath[request.url.path] { reply = fixed }
-        else { XCTFail("Unexpected \(request.url.path)"); throw HTTPTransportFailure.network }
-        switch reply {
+        guard !replies.isEmpty else {
+            XCTFail("Unexpected \(request.url.path)")
+            throw HTTPTransportFailure.network
+        }
+        switch replies.removeFirst() {
         case .ok(let body): return HTTPResponse(statusCode: 200, body: Data(body.utf8))
         case .status(let status, let body): return HTTPResponse(statusCode: status, body: Data(body.utf8))
         case .failure(let failure): throw failure

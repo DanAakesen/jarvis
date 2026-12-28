@@ -51,7 +51,9 @@ public enum JarvisMailActionStatus: String, Decodable, Sendable {
     case applied, unchanged, conflict, failed, uncertain
 }
 
-/// One answer per target. The service returns no new revision for `applied`: read it before the next action.
+/// One answer per target. On `applied`, `revision` is present only when the service proved that the opposite action
+/// restores every message of the target; without it offer no Undo, and read the conversation before the next action.
+/// On `unchanged` it is the revision that was sent.
 public struct JarvisMailActionResult: Decodable, Equatable, Sendable {
     public let threadId: String
     public let messageId: String?
@@ -68,23 +70,25 @@ public struct JarvisMailActionResult: Decodable, Equatable, Sendable {
     }
 }
 
-/// The reverse of one action, for the targets it really changed. `nil` when nothing was applied.
+/// The exact reverse of one action, from its own results. It names only targets that changed, at the revisions that
+/// action left, so anything changed later is a `conflict` instead of being overwritten. `nil` when nothing changed,
+/// or when a change is `uncertain` or unproven: a part of an action is never offered as the whole.
 public struct JarvisMailUndo: Equatable, Sendable {
-    public struct Target: Equatable, Sendable {
-        public let threadId: String
-        public let messageId: String?
-        public let revision: String?
-    }
     public let action: JarvisMailAction
     public let labelId: String?
-    public let targets: [Target]
+    public let items: [JarvisMailActionItem]
 
     public init?(after action: JarvisMailAction, labelId: String? = nil, results: [JarvisMailActionResult]) {
-        let applied = results.filter { $0.status == .applied }
-        guard !applied.isEmpty else { return nil }
+        let changed = results.filter { $0.status == .applied || $0.status == .uncertain }
+        let proven = changed.compactMap { result -> JarvisMailActionItem? in
+            guard result.status == .applied, let revision = result.revision else { return nil }
+            return JarvisMailActionItem(threadId: result.threadId, messageId: result.messageId,
+                                        expectedRevision: revision)
+        }
+        guard !proven.isEmpty, proven.count == changed.count else { return nil }
         self.action = action.inverse
         self.labelId = labelId
-        targets = applied.map { Target(threadId: $0.threadId, messageId: $0.messageId, revision: $0.revision) }
+        items = proven
     }
 }
 

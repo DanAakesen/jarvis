@@ -65,59 +65,6 @@ public final class JarvisMailClient: JarvisMailAdapter {
         return results
     }
 
-    public func undo(_ undo: JarvisMailUndo, key: String) async throws -> [JarvisMailActionResult] {
-        var resolved = [Int: JarvisMailActionItem]()
-        var failed = [Int: JarvisMailActionResult]()
-        // At most four reads at once, like the service's own Gmail reads.
-        try await withThrowingTaskGroup(of: (Int, JarvisMailActionItem?, JarvisMailActionResult?).self) { group in
-            var next = 0
-            func start() {
-                guard next < undo.targets.count else { return }
-                let index = next
-                let target = undo.targets[index]
-                next += 1
-                group.addTask { [self] in
-                    do {
-                        let revision: String
-                        if let known = target.revision { revision = known }
-                        else { revision = try await currentRevision(threadId: target.threadId, messageId: target.messageId) }
-                        return (index, JarvisMailActionItem(threadId: target.threadId, messageId: target.messageId,
-                                                            expectedRevision: revision), nil)
-                    } catch let error as JarvisMailError where [.notFound, .content, .tooLarge].contains(error.code) {
-                        return (index, nil, JarvisMailActionResult(threadId: target.threadId, messageId: target.messageId,
-                                                                   status: .failed, error: error.reason ?? error.code.rawValue))
-                    }
-                }
-            }
-            for _ in 0..<4 { start() }
-            while let (index, item, failure) = try await group.next() {
-                resolved[index] = item
-                failed[index] = failure
-                start()
-            }
-        }
-        let order = resolved.keys.sorted()
-        if !order.isEmpty {
-            let results = try await act(order.compactMap { resolved[$0] }, undo.action, labelId: undo.labelId, key: key)
-            for (index, result) in zip(order, results) { failed[index] = result }
-        }
-        return undo.targets.indices.compactMap { failed[$0] }
-    }
-
-    public func currentRevision(threadId: String, messageId: String?) async throws -> String {
-        let detail: JarvisMailDetail
-        do { detail = try await self.detail(threadId: threadId, messageId: messageId) }
-        catch let error as JarvisMailError where error.code == .content {
-            // The saved copy names the same revision without reading the damaged part.
-            detail = try await mirror.detail(threadId: threadId)
-        }
-        guard let messageId else { return detail.thread.revision }
-        guard let message = detail.messages.first(where: { $0.messageId == messageId }) else {
-            throw JarvisMailError(.notFound, message: "That message is no longer there.", status: 404, reason: "missing")
-        }
-        return message.revision
-    }
-
     public func createDraft(_ input: JarvisMailDraftCreate, key: String) async throws -> JarvisMailDraft {
         try Self.require(input.mode == .compose ? input.threadId == nil && input.messageId == nil : input.messageId != nil)
         try Self.require(input.threadId.map(Self.validID) != false && input.messageId.map(Self.validID) != false)
@@ -414,8 +361,12 @@ public final class JarvisMailClient: JarvisMailAdapter {
                         outcomeUnknown: write)
     }
 
+    // The service fingerprints the body to recognise a repeated key, and Swift's default key order changes between
+    // app launches.
     private static func encode(_ value: some Encodable) throws -> Data {
-        try JSONEncoder().encode(value)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(value)
     }
 
     private static func decoded<Value: Decodable>(_ type: Value.Type, from data: Data, write: Bool = false) throws -> Value {

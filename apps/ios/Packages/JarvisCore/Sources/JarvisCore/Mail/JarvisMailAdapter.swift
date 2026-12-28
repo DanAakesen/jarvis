@@ -59,12 +59,9 @@ public protocol JarvisMailAdapter: Sendable {
     func detail(threadId: String, messageId: String?) async throws -> JarvisMailDetail
     func changes(cursor: String) async throws -> JarvisMailChanges
 
+    /// Repeating the same items and action with the same key returns the first answer without writing again.
     func act(_ items: [JarvisMailActionItem], _ action: JarvisMailAction, labelId: String?,
              key: String) async throws -> [JarvisMailActionResult]
-    /// Reads each missing revision, then applies the reverse action. A target that cannot be read is `failed`.
-    func undo(_ undo: JarvisMailUndo, key: String) async throws -> [JarvisMailActionResult]
-    /// The revision Gmail holds now, for a follow-up action or reply after a change. A read only.
-    func currentRevision(threadId: String, messageId: String?) async throws -> String
 
     func createDraft(_ input: JarvisMailDraftCreate, key: String) async throws -> JarvisMailDraft
     func getDraft(_ draftId: String) async throws -> JarvisMailDraft
@@ -128,7 +125,18 @@ public extension JarvisMailAdapter {
         try await self.undo(undo, key: JarvisMailKey.new())
     }
 
-    func currentRevision(threadId: String) async throws -> String {
-        try await currentRevision(threadId: threadId, messageId: nil)
+    /// One attempt at the revisions the undone action left. Nothing is read first: a later change is a `conflict`.
+    func undo(_ undo: JarvisMailUndo, key: String) async throws -> [JarvisMailActionResult] {
+        try await act(undo.items, undo.action, labelId: undo.labelId, key: key)
+    }
+
+    /// The revision Gmail holds now. For a new edit or reply only, never to reverse an earlier action.
+    func currentRevision(threadId: String, messageId: String? = nil) async throws -> String {
+        let detail = try await detail(threadId: threadId, messageId: messageId)
+        guard let messageId else { return detail.thread.revision }
+        guard let message = detail.messages.first(where: { $0.messageId == messageId }) else {
+            throw JarvisMailError(.notFound, message: "That message is no longer there.", status: 404, reason: "missing")
+        }
+        return message.revision
     }
 }
