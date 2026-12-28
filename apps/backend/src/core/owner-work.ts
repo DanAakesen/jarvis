@@ -46,8 +46,8 @@ export interface OwnerWorkRegistry {
   /** `except` is the caller's own work, which it has already ended itself. */
   stopAll(owner: string, except?: OwnerWork): Promise<StopOutcome>;
   saysStop(owner: string, except?: OwnerWork): boolean;
-  /** The gaps not already told for a Stop just before this one, such as the same word heard by a second device. */
-  untold(owner: string, gaps: readonly StopGap[]): readonly StopGap[];
+  /** Sends a notice for the gaps a Stop just before this one did not tell: one whose notice could not be sent is told again. */
+  notify(owner: string, gaps: readonly StopGap[], send: (news: readonly StopGap[]) => Promise<void>): Promise<void>;
 }
 
 /** How long a Stop waits for a source before telling Dan it is unconfirmed. */
@@ -73,6 +73,8 @@ export function createOwnerWork(options: { readonly answerMs?: number; readonly 
   const now = options.now ?? Date.now;
   const works = new Set<OwnerWork>();
   const told = new Map<string, number>();
+  // One notice at a time per owner, so one still being written is never mistaken for one Dan got.
+  const telling = new Map<string, Promise<void>>();
   return {
     add(work) {
       works.add(work);
@@ -105,23 +107,27 @@ export function createOwnerWork(options: { readonly answerMs?: number; readonly 
       return { stopped, partial, unconfirmed, failures };
     },
     saysStop: (owner, except) => [...works].some(work => work !== except && work.saysStop?.(owner.toLowerCase()) === true),
-    untold(owner, gaps) {
-      const at = now();
-      for (const [key, until] of told) if (until <= at) told.delete(key);
-      return gaps.filter(gap => {
-        const key = `${owner.toLowerCase()}:${gap.key}`;
-        if (told.has(key)) return false;
-        told.set(key, at + STOP_NOTICE_QUIET_MS);
-        return true;
+    notify(owner, gaps, send) {
+      const who = owner.toLowerCase();
+      const turn = (telling.get(who) ?? Promise.resolve()).then(async () => {
+        const at = now();
+        for (const [key, until] of told) if (until <= at) told.delete(key);
+        const news = gaps.filter(gap => !told.has(`${who}:${gap.key}`));
+        if (news.length === 0) return;
+        await answered(send(news), answerMs);
+        for (const gap of news) told.set(`${who}:${gap.key}`, now() + STOP_NOTICE_QUIET_MS);
       });
+      telling.set(who, turn.catch(() => undefined));
+      return turn;
     },
   };
 }
 
 /** One short, truthful line: what was not confirmed as stopped. It never says anything was undone. */
 export function stopNotice(gaps: readonly StopGap[], language: 'en' | 'da'): string {
-  const names = gaps.slice(0, 3).map(gap => gap[language]).join(', ');
-  const more = gaps.length - 3;
+  const all = [...new Set(gaps.map(gap => gap[language]))];
+  const names = all.slice(0, 3).join(', ');
+  const more = all.length - 3;
   if (language === 'da') {
     return `Dit stop er ikke bekræftet for ${names}${more > 0 ? ` og ${more} mere` : ''}. Det kan stadig være i gang.`;
   }
@@ -156,10 +162,8 @@ export async function stopOtherOwnerWork(
   if (stopped > 0) log.info({ stopped, language }, 'voice.work_stopped');
   if (partial > 0 || unconfirmed.length > 0) log.warn({ where: 'owner_stop', failure: 'PartialStop' }, 'voice.live_entry.error');
   for (const failure of failures) log.warn({ where: 'owner_stop', failure: errorName(failure) }, 'voice.live_entry.error');
-  if (!tell) return;
-  const news = registry.untold(owner, unconfirmed);
-  if (news.length === 0) return;
-  await tell(stopNotice(news, language))
+  if (!tell || unconfirmed.length === 0) return;
+  await registry.notify(owner, unconfirmed, news => tell(stopNotice(news, language)))
     .catch(error => log.warn({ where: 'owner_stop_notice', failure: errorName(error) }, 'voice.live_entry.error'));
 }
 
@@ -183,9 +187,13 @@ export function addBackgroundOwnerWork(app: App): void {
     gap: { key: 'factory', en: 'Factory tasks', da: 'Factory-opgaver' },
     stop: owner => (isOwner(owner) ? pauseRunningTasks(app) : 0),
   });
+  const scrollGap: StopGap = { key: 'scroll', en: 'scrolling on your PC', da: 'rulning på din pc' };
   app.ownerWork.add({
-    gap: { key: 'scroll', en: 'a scroll on your screen', da: 'en rulning på din skærm' },
-    stop: owner => app.workspaceCommands.windowsBrowser.stopRunningMotions(owner),
+    gap: scrollGap,
+    stop: async owner => {
+      const { stopped, unconfirmed } = await app.workspaceCommands.windowsBrowser.stopRunningMotions(owner);
+      return { stopped, unconfirmed: unconfirmed.map(motion => ({ ...scrollGap, key: `scroll:${motion}` })) };
+    },
   });
 }
 

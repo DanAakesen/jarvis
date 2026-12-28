@@ -5,7 +5,8 @@ import { createLogger } from '../logging.js';
 import { buildApp, type BuildAppOptions } from '../app.js';
 import { createMemoryConversationStore } from '../voice/parity-memory-store.testkit.js';
 import { createConversationModule } from './conversation.js';
-import { createOwnerWork, stopNotice, stopOtherOwnerWork, STOP_NOTICE_QUIET_MS } from './owner-work.js';
+import { createOwnerWork, addBackgroundOwnerWork, stopNotice, stopOtherOwnerWork, STOP_NOTICE_QUIET_MS } from './owner-work.js';
+import { WindowsBrowserChannel } from './windows-browser.js';
 import { BackgroundJobRegistry } from './jobs.js';
 import type { BackgroundJobStore } from '../database/background-job-store.js';
 
@@ -202,5 +203,111 @@ describe('a Stop ends the work running for one owner (#2762)', () => {
     } finally {
       await app.close();
     }
+  });
+});
+
+const running = { acted: true, action: 'scroll', scrollState: 'running' };
+const stopped = { acted: true, action: 'scroll', scrollState: 'stopped' };
+type Reply = readonly [success: boolean, value: unknown];
+
+/** The real Windows channel with scrolls moving on it; `reply` answers each stop, or holds it when it returns nothing. */
+async function scrolls(reply: () => Reply | undefined) {
+  const registry = createOwnerWork();
+  const channel = new WindowsBrowserChannel();
+  addBackgroundOwnerWork({
+    ownerWork: registry, ownerObjectId: owner, workspaceCommands: { windowsBrowser: channel },
+    backgroundJobs: { cancelRunning: async () => ({ stopped: 0, unconfirmed: [] }) },
+  } as never);
+  /** The tab of every stop frame the PC was sent. */
+  const stops: string[] = [];
+  const held: Array<(answer: Reply) => void> = [];
+  const scroll = async (who = owner) => {
+    const session = randomUUID();
+    const tab = `web-${randomUUID()}`;
+    const grant = randomUUID();
+    const close = channel.connect(who, session, frame => {
+      if (frame.kind !== 'act') return true;
+      const receipt = ([success, value]: Reply) => { channel.receipt(who, session, frame.id, frame.tabId, success, value); };
+      const stop = 'mode' in frame.input && frame.input.mode === 'stop';
+      if (stop) stops.push(tab);
+      const answer = stop ? reply() : [true, running] as const;
+      if (answer) setImmediate(() => receipt(answer));
+      else held.push(receipt);
+      return true;
+    });
+    channel.recordSnapshot(who, session, tab, grant, { supportsContinuousScroll: true, snapshotId: 'snap', url: 'https://example.test/' });
+    await channel.request(who, session, {
+      kind: 'act', tabId: tab, input: { tabId: tab, snapshotId: 'snap', elementIndex: 0, action: 'scroll', direction: 'down', mode: 'continuous' },
+    }, new AbortController().signal, grant);
+    const motionId = channel.scrollState(who, session, tab, grant)!.motion!.motionId;
+    return {
+      tab, close,
+      moving: () => channel.isMotionRunning(who, session, tab, grant, motionId),
+      /** The stop a Live call sends for its own motion just before the owner-wide one, fired and only logged. */
+      stopOwn: () => { void channel.stopMotion(who, { session, tabId: tab, grant, motionId }, new AbortController().signal).catch(() => {}); },
+    };
+  };
+  const tell = vi.fn<(text: string) => Promise<void>>(async () => {});
+  const log = { info: vi.fn(), warn: vi.fn() };
+  const stop = () => stopOtherOwnerWork(registry, owner, undefined, log, 'en', tell);
+  return { registry, scroll, stops, held, tell, log, stop };
+}
+
+const unconfirmedScroll = 'Your Stop is not confirmed for scrolling on your PC. It may still be running.';
+
+describe('a Stop says when the PC may still be scrolling (#2762)', () => {
+  describe.each([['beside the call\'s own stop', true], ['on its own', false]] as const)('%s', (_name, ownStop) => {
+    it.each<[string, Reply, boolean]>([
+      ['refuses', [false, { reason: 'covered' }], true],
+      ['answers without acting', [true, { acted: false }], true],
+      ['still reports it running', [true, running], true],
+      ['confirms', [true, stopped], false],
+    ])('sends one stop and tells only when the PC %s', async (_case, reply, unconfirmed) => {
+      const pc = await scrolls(() => reply);
+      const page = await pc.scroll();
+      if (ownStop) page.stopOwn();
+      await pc.stop();
+      expect(pc.stops).toEqual([page.tab]);
+      expect(page.moving()).toBe(unconfirmed);
+      expect(pc.tell.mock.calls).toEqual(unconfirmed ? [[unconfirmedScroll]] : []);
+    });
+  });
+
+  it('does not take a closed connection for a stopped scroll', async () => {
+    const pc = await scrolls(() => undefined);
+    const page = await pc.scroll();
+    page.stopOwn();
+    const stopping = pc.stop();
+    page.close();
+    await stopping;
+    expect(pc.tell.mock.calls).toEqual([[unconfirmedScroll]]);
+  });
+
+  it('waits for the stop on its way without delaying other work, and leaves a newer scroll and another owner moving', async () => {
+    const pc = await scrolls(() => undefined);
+    const page = await pc.scroll();
+    const theirs = await pc.scroll(other);
+    page.stopOwn();
+    const elsewhere = vi.fn(() => 0);
+    pc.registry.add({ stop: elsewhere });
+    const stopping = pc.stop();
+    expect(elsewhere).toHaveBeenCalledOnce();
+    const newer = await pc.scroll();
+    pc.held[0]!([true, stopped]);
+    await stopping;
+    expect(pc.stops).toEqual([page.tab]);
+    expect([page.moving(), newer.moving(), theirs.moving()]).toEqual([false, true, true]);
+    expect(pc.tell).not.toHaveBeenCalled();
+  });
+
+  it('keeps one notice for two Stops, and sends it again when the first could not be written', async () => {
+    const pc = await scrolls(() => [true, { acted: false }]);
+    await pc.scroll();
+    pc.tell.mockRejectedValueOnce(new Error('offline'));
+    await Promise.all([pc.stop(), pc.stop()]);
+    expect(pc.tell.mock.calls).toEqual([[unconfirmedScroll], [unconfirmedScroll]]);
+    expect(pc.log.warn).toHaveBeenCalledWith({ where: 'owner_stop_notice', failure: 'Error' }, 'voice.live_entry.error');
+    await pc.stop();
+    expect(pc.tell).toHaveBeenCalledTimes(2);
   });
 });

@@ -26,6 +26,8 @@ type Pending = {
   grant?: string;
   continuousScrollStart?: boolean;
   continuousScrollStop?: boolean;
+  /** Resolves when the command ends, however it ends and within its own deadline, after what it changed is recorded. */
+  finished: Promise<void>;
   overtaken?: () => boolean;
   settle: (success: boolean, value?: unknown, ended?: Ended) => void;
   cancel: () => void;
@@ -570,25 +572,36 @@ export class WindowsBrowserChannel {
 
   /**
    * Stops every continuous scroll of this owner that moves now (Dan's "Stop", #2762), whoever started it. A tab with a stop
-   * already on its way is left to it.
+   * already on its way gets no second one: that stop is waited for. A scroll counts as stopped only when it no longer runs on
+   * the connection it ran on; any other may still be scrolling and is named by its motion.
    */
-  async stopRunningMotions(owner: string, signal: AbortSignal = AbortSignal.timeout(10_000)): Promise<number> {
+  async stopRunningMotions(
+    owner: string, signal: AbortSignal = AbortSignal.timeout(10_000),
+  ): Promise<{ readonly stopped: number; readonly unconfirmed: readonly string[] }> {
     const moving = [...this.scrollStates.values()]
       .filter(entry => entry.owner.toLowerCase() === owner.toLowerCase() &&
         this.scrollState(entry.owner, entry.session, entry.tabId, entry.grant)?.continuousScrollActive === true)
-      .map(entry => ({ ...entry }));
+      .map(entry => ({ ...entry, connection: this.connections.get(entry.session) }));
     // Turns stopped beside this one cancel their pending commands first, which frees the tab.
     await Promise.resolve();
-    const sent = await Promise.allSettled(moving
-      .filter(entry => this.scrollStates.get(this.scrollStateKey(entry.owner, entry.session, entry.tabId, entry.grant))
-        ?.lastContinuousStartOpId === entry.lastContinuousStartOpId &&
-        ![...this.pending.values()].some(call => call.continuousScrollStop && call.session === entry.session && call.tabId === entry.tabId))
-      .map(entry => this.request(entry.owner, entry.session, {
-        kind: 'act', tabId: entry.tabId, input: { tabId: entry.tabId, snapshotId: entry.snapshotId, action: 'scroll', mode: 'stop' },
-      }, signal, entry.grant)));
-    const failed = sent.find(result => result.status === 'rejected');
-    if (failed) throw failed.reason;
-    return sent.length;
+    const unconfirmed: string[] = [];
+    await Promise.all(moving.map(async entry => {
+      const { session, tabId, grant, lastContinuousStartOpId: motionId } = entry;
+      // Only the motion that ran when Dan said Stop: a newer one on the tab is new work.
+      const running = () => this.scrollState(entry.owner, session, tabId, grant)?.continuousScrollActive === true &&
+        this.scrollStates.get(this.scrollStateKey(entry.owner, session, tabId, grant))?.lastContinuousStartOpId === motionId;
+      const onItsWay = [...this.pending.values()]
+        .find(call => call.continuousScrollStop && call.session === session && call.tabId === tabId);
+      if (onItsWay) await onItsWay.finished;
+      else if (running()) {
+        await this.request(entry.owner, session, {
+          kind: 'act', tabId, input: { tabId, snapshotId: entry.snapshotId, action: 'scroll', mode: 'stop' },
+        }, signal, grant).catch(() => undefined);
+      }
+      // A closed connection forgets its motions without saying that the PC stopped.
+      if (running() || this.connections.get(session) !== entry.connection) unconfirmed.push(motionId ?? tabId);
+    }));
+    return { stopped: moving.length - unconfirmed.length, unconfirmed };
   }
 
   recordScrollAct(
@@ -830,6 +843,8 @@ export class WindowsBrowserChannel {
       throw new ToolRefusal('That passage cannot be read again.');
     }
     const startedAt = performance.now();
+    let finish!: () => void;
+    const finished = new Promise<void>(done => { finish = done; });
     return new Promise((resolve, reject) => {
       let sent = false;
       const stopAs = (ended: Ended) => () => {
@@ -841,6 +856,8 @@ export class WindowsBrowserChannel {
       const timer = setTimeout(stopAs('timeout'), expiresAt - Date.now());
       const settle = (success: boolean, value?: unknown, ended: Ended = 'receipt') => {
         if (!this.pending.delete(id)) return;
+        // Whoever waits for this runs only once the receipt below is recorded.
+        finish();
         clearTimeout(timer);
         signal.removeEventListener('abort', stop);
         const valueRecord = value && typeof value === 'object' && !Array.isArray(value)
@@ -939,6 +956,7 @@ export class WindowsBrowserChannel {
         ...(overtaken ? { overtaken } : {}),
         ...(continuousScrollStart ? { continuousScrollStart: true } : {}),
         ...(continuousScrollStop ? { continuousScrollStop: true } : {}),
+        finished,
         settle,
         cancel: revoke,
       });
