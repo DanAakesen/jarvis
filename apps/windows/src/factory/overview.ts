@@ -33,6 +33,8 @@ export const testsSorted = (overview: Overview) => overview.counts.awaitingTest 
 export const forDan = (tone: ShownTone) => tone === "needs_dan" || tone === "test" || tone === "needs_you";
 /** The one "Needs you" total: every decision, test and unsorted wait. */
 export const waitingCount = (counts: ShownOverview["counts"]) => counts.needsDan + (counts.tests ?? 0) + (counts.unverified ?? 0);
+/** What may be a decision. Tests are counted apart, so they never read as something to decide. */
+export const decisionCount = (counts: ShownOverview["counts"]) => counts.needsDan + (counts.unverified ?? 0);
 const waits = (tone: ShownTone) => tone === "queued" || tone === "test" || tone === "needs_you";
 export const stepNames: Record<OverviewStepId, string> = { queued: "Queued", coding: "Coding", pull_request: "PR open", checks: "Checks", review: "Review", merged: "Merged", released: "Released" };
 export const priorityNames = { high: "High", normal: "Normal", low: "Low" } as const;

@@ -7,9 +7,9 @@ import { actionName, controls, FactoryDetail, stateName } from "../chat/FactoryT
 import { Menu, MenuRow } from "../design/Menu";
 import { isMenuKey, menuPoint } from "../library/note-menu.mjs";
 import { FactoryState, useFactoryRefresh, useProjectReleases } from "../chat/FactoryReadStatus";
-import { clockTime, forDan, freshLabel, freshness, testAction, waitingCount, waitingFor } from "./overview";
+import { clockTime, decisionCount, forDan, freshLabel, freshness, testAction, waitingCount, waitingFor } from "./overview";
+import { releaseName, releaseState, stateLook } from "./release-state";
 import { refreshDim, refreshLine } from "../design/Loading";
-import { tone } from "../chat/FactoryDelivery";
 import { sampleJobs, titleCase, validTasks, type Job, type Project } from "../chat/factory-data";
 import { FloorVisit, PageReadContext } from "../ui/useWorkspaceRead";
 import { advice, agentRunning, calm, fallbackStages, floorStatusError, floorRows, onTheLine, previewDelivery, stageIds, stageNames, validStatus, type Delivery, type FloorRow } from "./delivery";
@@ -150,7 +150,8 @@ export function FloorView({ describe, layout, account, project, query, onOpen, o
   const lastLine = floor.error && floor.at ? "Last available · " + clockTime(floor.at) : undefined;
   const counts = overview.data?.counts;
   const waiting = counts && waitingCount(counts);
-  const asks = overview.data?.items.filter(item => forDan(item.tone)).map(item => "#" + item.issue.number).join(" · ");
+  const decisions = counts && decisionCount(counts);
+  const asks = overview.data?.items.filter(item => forDan(item.tone) && item.tone !== "test").map(item => "#" + item.issue.number).join(" · ");
   const coding = (row: FloorRow) => row.step === "working" && row.ball !== "test" && (row.task.state !== "Running" || agentRunning(row.task));
   const tests = count(row => row.ball === "test");
   const costs = rows.map(row => row.task.usageSummary?.costDkk).filter((cost): cost is number => typeof cost === "number");
@@ -166,14 +167,14 @@ export function FloorView({ describe, layout, account, project, query, onOpen, o
         <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{working.length}</Roll> : "–"}</span><span className="jv-unit">running</span></div>
         <div className="jv-kpi__foot"><span>{agents || "No agent is running"}</span></div></div>
       <div className="jv-kpi"><div className="jv-kpi__label"><Warning aria-hidden="true" />Needs you<span className="jv-grow" />{overview.data && freshness(overview.data, !!overview.error) && <span className="jv-fresh is-stale" title={overview.error}>{freshLabel(overview.data, !!overview.error, !window.jarvisWindow)}</span>}</div>
-        <div className="jv-kpi__value"><span className="num-lg">{waiting === undefined ? "–" : <Roll>{waiting}</Roll>}</span><span className="jv-unit">{waiting === 1 ? "issue" : "issues"}</span></div>
+        <div className="jv-kpi__value"><span className="num-lg">{decisions === undefined ? "–" : <Roll>{decisions}</Roll>}</span><span className="jv-unit">{counts?.unverified ? "waiting" : decisions === 1 ? "decision" : "decisions"}</span></div>
         <div className="jv-kpi__foot jv-wrap">{!counts || !waiting ? <span>{counts ? "Nothing needs you" : "–"}</span> : <>
           <span className="jv-row jv-wrap">
-            {(counts.needsDan > 0 || !!counts.tests) && <span className={"jv-status jv-status--" + (counts.needsDan ? "decision" : "idle")}><i className="jv-led" />{counts.needsDan} to decide</span>}
+            {counts.needsDan > 0 && <span className="jv-status jv-status--decision"><i className="jv-led" />{counts.needsDan} to decide</span>}
             {!!counts.tests && <span className="jv-status jv-status--test"><i className="jv-led" />{counts.tests} awaiting test</span>}
             {!!counts.unverified && <span className="jv-status jv-status--idle"><i className="jv-led" />{counts.unverified} not sorted</span>}
           </span>
-          <span className="jv-trunc" title={asks}>{asks}</span></>}</div></div>
+          {asks && <span className="jv-trunc" title={asks}>{asks}</span>}</>}</div></div>
       <div className="jv-kpi"><div className="jv-kpi__label"><Timer aria-hidden="true" />Waiting on GitHub</div>
         <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{count(row => row.ball === "wait" && row.step !== "queued")}</Roll> : "–"}</span><span className="jv-unit">tasks</span></div>
         <div className="jv-kpi__foot"><span>Checks, review or merge queue</span></div></div>
@@ -232,18 +233,19 @@ export function FloorView({ describe, layout, account, project, query, onOpen, o
     <div className="jv-floor__lower">
       <PanelSlot title="Selected task" w={8}>{selected ? <FloorVisit.Provider value={floor.visit}><FactoryDetail key={selected.task.id} account={account} id={selected.task.id} shared={overview} onOpen={() => onOpen(selected.task.id)} ask={ask?.id === selected.task.id ? ask : undefined} /></FloorVisit.Provider>
         : <section className="jv-panel jv-ftask" aria-label="Selected task"><div className="jv-empty"><CaretRight aria-hidden="true" /><strong>No task selected</strong><span>Select a task on the line to steer it and follow its events.</span></div></section>}</PanelSlot>
-      <PanelSlot title="Shipped" w={4}><section className="jv-panel jv-shipped" aria-label="Shipped">
-        <header className={"jv-panel__head" + (shipped.loading && shipped.data ? refreshLine : "")}><h3>Shipped</h3><span className="jv-sub">merged pull requests</span><span className="jv-grow" />{shipped.error && shipped.data && <span className="jv-fresh is-stale" title={shipped.error}>Last available</span>}<button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={onReleases}>Releases</button></header>
+      <PanelSlot title="Shipped" w={4}><section className="jv-panel jv-shipped" aria-label="Merged">
+        <header className={"jv-panel__head" + (shipped.loading && shipped.data ? refreshLine : "")}><h3>Merged</h3><span className="jv-sub">pull requests</span><span className="jv-grow" />{shipped.error && shipped.data && <span className="jv-fresh is-stale" title={shipped.error}>Last available</span>}<button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={onReleases}>Releases</button></header>
         {!shipped.data ? <FactoryState read={shipped} what="the merged pull requests" /> : <div className={"jv-scroll" + (shipped.loading && !shipped.revalidating ? refreshDim : "")}>
           {merged.map(pull => {
-            const release = shipped.data!.releases.find(item => item.sha === pull.headSha);
+            const data = shipped.data!, release = data.releases.find(item => item.sha === pull.headSha);
+            const look = release && stateLook(releaseState(release, data));
             const line = <><span className="jv-sub jv-num">#{pull.number}</span><span className="jv-mono jv-trunc jv-grow">{pull.branch}</span>
-              <span className={"jv-status jv-status--" + (release ? calm(tone(release.status)) : "idle")}><i className="jv-led" />{release ? release.version + " " + release.status : "merged"}</span></>;
+              <span className={"jv-status jv-status--" + (look ? calm(look.tone) : "idle")} title={release && [releaseName(release, data), release.detail].filter(Boolean).join(" · ")}><i className="jv-led" />{look ? look.label : "merged"}</span></>;
             return pull.taskId ? <button type="button" key={pull.id} className="jv-shiprow" aria-label={"Open the task of pull request " + pull.number} onClick={() => onOpen(pull.taskId!)}>{line}</button> : <div key={pull.id} className="jv-shiprow">{line}</div>;
           })}
           {!merged.length && <div className="jv-empty"><GitMerge aria-hidden="true" /><strong>Nothing merged yet</strong></div>}
         </div>}
-        <footer className="jv-panel__foot"><span>The release is the one built from the same commit.</span></footer>
+        <footer className="jv-panel__foot"><span>The state is the release of the same commit; without one only the merge is known.</span></footer>
       </section></PanelSlot>
     </div>
   </PanelGrid>;
