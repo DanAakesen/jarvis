@@ -275,6 +275,17 @@ type LogFields = Record<string, string | number | boolean>;
 const isBackground = (event: QueuedEvent) => !isOwnerEvent(event) && !isDigestChange(event);
 
 /**
+ * Where the last hour before its subject starts, for an event that concerns the owner. From then it no longer waits for the
+ * day's pace, so a brain holding it for the pace also looks again then.
+ */
+function lastHourFrom(event: QueuedEvent): number | undefined {
+  const subjectAt = event.signals?.subjectAt?.getTime();
+  return subjectAt !== undefined &&
+    (isOwnerEvent(event) || event.signals?.ownerDirect === true || event.signals?.importance === 'high')
+    ? subjectAt - URGENT_BYPASS_IMMINENT_HORIZON_MS : undefined;
+}
+
+/**
  * Whether an event's wake runs whatever the day's pace, within the daily cap: reminders, unfinished actions, failures,
  * critical and imminent changes, held messages, and a follow-up or owner event that has reached its time without a review.
  * A failed or already reviewed change follows the pace, so a provider outage cannot spend the day on retries.
@@ -283,9 +294,8 @@ function dueNow(event: QueuedEvent, at: Date, actBy: Date | undefined): boolean 
   if (event.kind === 'action.resume' || event.source === 'reminder' || event.source === 'alert' ||
       (event.source === 'github' && isOwnerEvent(event)) || event.signals?.importance === 'critical' ||
       returnedHold(event.heldOutreach)) return true;
-  const untilSubject = (event.signals?.subjectAt?.getTime() ?? NaN) - at.getTime();
-  if (untilSubject >= 0 && untilSubject <= URGENT_BYPASS_IMMINENT_HORIZON_MS &&
-      (isOwnerEvent(event) || event.signals?.ownerDirect === true || event.signals?.importance === 'high')) return true;
+  const lastHour = lastHourFrom(event);
+  if (lastHour !== undefined && lastHour <= at.getTime() && at.getTime() <= lastHour + URGENT_BYPASS_IMMINENT_HORIZON_MS) return true;
   const unreviewed = event.heldOutreach === undefined || event.heldOutreach === 'fresh review pending';
   return unreviewed && (event.source === 'followup' || (actBy !== undefined && actBy <= at));
 }
@@ -518,10 +528,8 @@ export function createBrain(options: BrainOptions) {
     await waitForLook(current, screened.nextForcedAt ?? null, extraDue && extraDue > current ? extraDue : null,
       screened.deferred ?? 0, schedule);
     const release = nextReleaseAt(slot.allowed, slot.used, current, effectiveProactiveSchedule(schedule).briefingTimes.morning);
-    const due = events.flatMap(event => {
-      const by = actByOf(screened, event);
-      return by && by > current ? [by.getTime()] : [];
-    });
+    const due = events.flatMap(event => [actByOf(screened, event)?.getTime(), lastHourFrom(event)]
+      .filter((time): time is number => time !== undefined && time > current.getTime()));
     wake(new Date(Math.max(Math.min(release.getTime(), ...due), lastWakeAt + MIN_WAKE_GAP_MS)));
   }
 
@@ -1712,10 +1720,12 @@ export function createBrain(options: BrainOptions) {
         return result('daily_budget');
       }
     }
-    // Ordinary work follows the day's pace. What is due now, a digest window and a permitted X check do not.
-    const xPromptCheck = queueDue && xWatchPromptAllowed && waking.every(isBackground) && waking.some(isPromptXWatchEvent);
+    // Ordinary work follows the day's pace. What is due now, a digest window and a permitted X check do not. The reservation
+    // asks the same question about the X check, so a due watch riding along cannot turn a yes here into a refusal there.
+    const permittedXCheck = (events: readonly QueuedEvent[]) =>
+      xWatchPromptAllowed && events.every(isBackground) && events.some(isPromptXWatchEvent);
     const openWindow = digestWindow(current, settings.schedule);
-    if (!xPromptCheck && !waking.some(event =>
+    if (!permittedXCheck(waking) && !waking.some(event =>
       (openWindow && isDigestChange(event)) || dueNow(event, current, actByOf(screened, event))) &&
         slotStatus.used >= releasedBy(slotStatus.allowed, current,
           effectiveProactiveSchedule(settings.schedule).briefingTimes.morning)) {
@@ -1788,9 +1798,10 @@ export function createBrain(options: BrainOptions) {
     const triggering = survivors.filter((event) => wakesNow(screened, event));
     const wokenBy = triggering.length > 0 ? triggering : survivors;
     const allBackground = !extraNow && wokenBy.length > 0 && wokenBy.every(isBackground);
-    const xWatchPromptWake = allBackground && wokenBy.some(isPromptXWatchEvent) && (
+    // Beside a due watch, a permitted X check is still that check: it counts against the day's X allowance.
+    const xWatchPromptWake = (extraNow && permittedXCheck(triggering)) || (allBackground && wokenBy.some(isPromptXWatchEvent) && (
       wokenBy.every(isPromptXWatchEvent) || xWatchPromptAllowed
-    );
+    ));
     const backgroundOnly = allBackground && !xWatchPromptWake;
     const activationSource = digest ? 'digest' : sourceNames.length === 1
       ? sourceNames[0]!
