@@ -100,6 +100,16 @@ public protocol JarvisMailMirror: Sendable {
     func download(messageId: String, attachmentId: String) async throws -> Data
 }
 
+public extension JarvisMailMirror {
+    func home(_ filter: JarvisMailHomeFilter, limit: Int = 30) async throws -> JarvisMailPage {
+        try await home(filter, cursor: nil, limit: limit)
+    }
+
+    func changes(cursor: String) async throws -> JarvisMailChanges {
+        try await changes(cursor: cursor, limit: 200)
+    }
+}
+
 public extension JarvisMailAdapter {
     func home(_ filter: JarvisMailHomeFilter, limit: Int = 30) async throws -> JarvisMailPage {
         try await home(filter, cursor: nil, limit: limit)
