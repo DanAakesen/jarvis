@@ -142,8 +142,12 @@ function reversible(action: MailActions['action'], before: RawMessage[], add: st
 }
 /** The longest a whole request waits for the optional reads that prove new revisions. */
 const proofMs = 2000;
-/** `confirm` makes the optional read after a write. A refused, failed or late one only withholds the new revision. */
-export async function actions(box: Mailbox, input: MailActions, confirm: GmailSession['call'] = box.call): Promise<MailActionResults> {
+/**
+ * `confirm` makes the optional read after a write and `writesDone` runs once before those reads. A refused, failed or
+ * late read only withholds revisions.
+ */
+export async function actions(box: Mailbox, input: MailActions, confirm: GmailSession['call'] = box.call,
+  writesDone?: () => Promise<void>): Promise<MailActionResults> {
   const { action, labelId } = input;
   if (labelId) await userLabel(box,labelId);
   const flags = { read:'-UNREAD', unread:'UNREAD', star:'STARRED', unstar:'-STARRED', important:'IMPORTANT',
@@ -153,6 +157,8 @@ export async function actions(box: Mailbox, input: MailActions, confirm: GmailSe
   const removeLabelIds = flags.filter(v => v.startsWith('-')).map(v => v.slice(1));
   const results: MailActionResults['results'] = [];
   const unproven: { result: MailActionResults['results'][number]; read: () => Promise<string | undefined> }[] = [];
+  // False once one applied item cannot be proved or one outcome is unknown: no more reads are worth their quota.
+  let undoable = true;
   for (const { expectedRevision, ...target } of input.items) {
     let wrote = false;
     try {
@@ -178,7 +184,7 @@ export async function actions(box: Mailbox, input: MailActions, confirm: GmailSe
       }
       const result: MailActionResults['results'][number] = { ...target, status:'applied' };
       results.push(result);
-      if (!reversible(action,entries,addLabelIds,removeLabelIds)) continue;
+      if (!reversible(action,entries,addLabelIds,removeLabelIds)) { undoable = false; continue; }
       const prove = (value: Record<string, unknown>) => writtenRevision(box,target,entries,value,addLabelIds,removeLabelIds);
       const revision = prove(reply);
       if (revision) result.revision = revision;
@@ -190,20 +196,31 @@ export async function actions(box: Mailbox, input: MailActions, confirm: GmailSe
       }
     } catch (e) {
       const error = fault(e);
-      results.push({ ...target, status:wrote || error.unknown ? 'uncertain' : error.code === 409 ? 'conflict' : 'failed', error:error.reason });
+      const status = wrote || error.unknown ? 'uncertain' : error.code === 409 ? 'conflict' : 'failed';
+      if (status === 'uncertain') undoable = false;
+      results.push({ ...target, status, error:error.reason });
     }
   }
-  // Optional, after every write. One deadline covers the batch: no read starts after it and a late answer changes nothing.
-  let expired = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([
-    new Promise<void>(resolve => { timer = setTimeout(() => { expired = true; resolve(); },proofMs); }),
-    boundedMap(unproven, async ({ result, read }) => {
-      if (expired) return;
-      const revision = await read().catch(() => undefined);
-      if (revision && !expired) result.revision = revision;
-    }),
-  ]);
-  clearTimeout(timer);
+  if (undoable && unproven.length) {
+    await writesDone?.().catch(() => undefined);
+    // Optional. One deadline covers the batch: no read starts after it and a late answer changes nothing.
+    let expired = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      new Promise<void>(resolve => { timer = setTimeout(() => { expired = true; resolve(); },proofMs); }),
+      boundedMap(unproven, async ({ result, read }) => {
+        if (expired || !undoable) return;
+        const revision = await read().catch(() => undefined);
+        if (expired) return;
+        if (revision) result.revision = revision;
+        else undoable = false;
+      }),
+    ]);
+    clearTimeout(timer);
+  }
+  // Clients Undo whatever carries a revision, so a partial set would leave changed mail behind: all applied or none.
+  if (results.some(r => r.status === 'uncertain' || (r.status === 'applied' && !r.revision))) {
+    for (const r of results) if (r.status === 'applied') delete r.revision;
+  }
   return { results };
 }

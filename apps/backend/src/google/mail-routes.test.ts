@@ -86,6 +86,7 @@ function memory() {
     async find(_,key) { return ops.get(key); },
     async upload() { throw Error('missing'); },
     async complete(_,key,replay) { locks.delete(key); ops.get(key)!.replay = replay!; },
+    async unlock(_,key) { locks.delete(key); },
     async release(_,key) { locks.delete(key); ops.delete(key); },
     async source(_,id,value) {
       if (value !== undefined) sources.set(id,value);
@@ -726,7 +727,8 @@ describe('mail action revisions', () => {
     const minimal = (m: Stored): Record<string,unknown> | undefined =>
       ({id:m.id,threadId:m.threadId,historyId:m.historyId,...(m.labelIds.length ? {labelIds:[...m.labelIds]} : {})});
     const gmail = {
-      writing: () => {}, written: () => {}, minimal, held: Promise.resolve(),
+      writing: () => {}, written: (() => {}) as (threadId: string) => void, minimal,
+      held: (() => Promise.resolve()) as (threadId: string) => Promise<void>,
       reply: ({id,threadId,labelIds}: Stored): Record<string,unknown> => ({id,threadId,labelIds:[...labelIds]}),
       arrive: () => { messages.push({id:'m3',threadId:'t1',historyId:String(++history),labelIds:['INBOX','UNREAD']}); },
       star: () => relabel(messages[0]!,['STARRED'],[]),
@@ -746,10 +748,10 @@ describe('mail action revisions', () => {
           else relabel(m,verb === 'trash' ? ['TRASH'] : [],[verb === 'trash' ? 'INBOX' : 'TRASH']);
         }
         const reply = found().map(gmail.reply);
-        gmail.written();
+        gmail.written(id!);
         return kind === 'threads' ? {id,messages:reply} : reply[0]!;
       }
-      if (query.includes('format=minimal')) await gmail.held;
+      if (query.includes('format=minimal')) await gmail.held(id!);
       const view = query.includes('format=minimal') ? gmail.minimal : (m: Stored) => ({...mail(m.id),...m,labelIds:[...m.labelIds]});
       const list = found().map(view).filter(m => m !== undefined);
       return kind === 'threads' ? {id,messages:list} : list[0]!;
@@ -762,7 +764,9 @@ describe('mail action revisions', () => {
       (await post(action,[{threadId:'t1',expectedRevision}],key))[0];
     const proofs = () => ctx.call.mock.calls.map(([path]) => path).filter(path => path.includes('format=minimal'));
     const writes = () => ctx.call.mock.calls.filter(([,options]) => options?.method);
-    return {...ctx,messages,gmail,detail,revision,post,act,proofs,writes};
+    const at = (threadId: string) => ({threadId,expectedRevision:threadRevision(ctx.box,threadId,messages.filter(m => m.threadId === threadId))});
+    const add = (id: string, threadId: string, labelIds = [...unread]) => { messages.push({id,threadId,historyId:'6',labelIds}); };
+    return {...ctx,messages,gmail,detail,revision,post,act,proofs,writes,at,add};
   }
 
   it('carries Read, Archive and Undo forward without a client read or message bodies',async () => {
@@ -800,10 +804,12 @@ describe('mail action revisions', () => {
   });
 
   it('uses a write reply that already carries history IDs without another read',async () => {
-    const {revision,act,gmail,proofs} = await mailbox();
+    const {revision,act,gmail,proofs,store} = await mailbox();
+    const unlock = vi.spyOn(store,'unlock');
     gmail.reply = m => ({...m});
     const result = await act('read',await revision());
     expect(proofs()).toEqual([]);
+    expect(unlock).not.toHaveBeenCalled();
     expect(result).toMatchObject({status:'applied',revision:await revision()});
   });
 
@@ -903,7 +909,8 @@ describe('mail action revisions', () => {
     for (const id of ['m3','m4','m5','m6']) messages.push({...messages[0]!,id,labelIds:[...messages[0]!.labelIds]});
     const items = messages.map(m => ({threadId:'t1',messageId:m.id,expectedRevision:messageRevision(box,m)}));
     let answer = () => {};
-    gmail.held = new Promise<void>(resolve => { answer = resolve; });
+    const blocked = new Promise<void>(resolve => { answer = resolve; });
+    gmail.held = () => blocked;
     vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
     const key = randomUUID();
     const pending = post('read',items,key);
@@ -916,5 +923,104 @@ describe('mail action revisions', () => {
     expect(proofs()).toHaveLength(4);
     expect(await post('read',items,key)).toEqual(results);
     expect(writes()).toHaveLength(6);
+  });
+
+  // Archive four conversations: two change, one is already archived and one is stale.
+  async function bulk() {
+    const ctx = await mailbox();
+    ctx.add('m3','t2');
+    ctx.add('m4','t3',['CATEGORY_PERSONAL']);
+    ctx.add('m5','t4');
+    const items = () => [ctx.at('t1'),ctx.at('t2'),ctx.at('t3'),{threadId:'t4',expectedRevision:'stale'}];
+    const labels = () => ctx.messages.map(m => [...m.labelIds].sort());
+    return {...ctx,items,labels};
+  }
+  // What the installed client does: Undo exactly the applied results that carry a revision.
+  const undoItems = (results: {threadId: string; status: string; revision?: string}[]) =>
+    results.filter(r => r.status === 'applied' && r.revision).map(r => ({threadId:r.threadId,expectedRevision:r.revision}));
+
+  it('undoes a fully proven bulk action on exactly the changed conversations',async () => {
+    const {items,labels,post} = await bulk();
+    const before = labels();
+    const results = await post('archive',items());
+    expect(results.map((r: {status: string}) => r.status)).toEqual(['applied','applied','unchanged','conflict']);
+    const undo = undoItems(results);
+    expect(undo.map(item => item.threadId)).toEqual(['t1','t2']);
+    expect(await post('inbox',undo)).toMatchObject([{status:'applied'},{status:'applied'}]);
+    expect(labels()).toEqual(before);
+  });
+
+  type Bulk = Awaited<ReturnType<typeof bulk>>;
+  const lostFor = (patch: Record<string,unknown>) => ({gmail}: Bulk) => {
+    const real = gmail.minimal;
+    gmail.minimal = m => ({...real(m),...(m.threadId === 't2' ? patch : {})});
+  };
+  const unknownWrite = ({gmail}: Bulk) => {
+    gmail.written = threadId => { if (threadId === 't2') throw new GoogleApiError('uncertain'); };
+  };
+  const completeReplies = ({gmail}: Bulk) => { gmail.reply = m => ({...m}); };
+  it.each<[string,(ctx: Bulk) => void,string]>([
+    ['one lost history ID',lostFor({historyId:undefined}),'applied'],
+    ['one lost label list',lostFor({labelIds:undefined}),'applied'],
+    ['one failed read',({gmail}) => { const real = gmail.minimal; gmail.minimal = m => {
+      if (m.threadId === 't2') throw new GoogleApiError('unavailable');
+      return real(m);
+    }; },'applied'],
+    ['one unknown write',unknownWrite,'uncertain'],
+    ['one unknown write after complete replies',ctx => { completeReplies(ctx); unknownWrite(ctx); },'uncertain'],
+    ['one conversation with a sent reply',ctx => { ctx.add('m6','t2',['SENT']); },'applied'],
+    ['one sent reply after complete replies',ctx => { completeReplies(ctx); ctx.add('m6','t2',['SENT']); },'applied'],
+  ])('offers no bulk Undo at all after %s',async (_name,arrange,second) => {
+    const ctx = await bulk();
+    arrange(ctx);
+    const items = ctx.items(), key = randomUUID();
+    const results = await ctx.post('archive',items,key);
+    expect(results.map((r: {status: string}) => r.status)).toEqual(['applied',second,'unchanged','conflict']);
+    expect(undoItems(results)).toEqual([]);
+    expect(results[2]).toMatchObject({revision:items[2]!.expectedRevision});
+    expect(await ctx.post('archive',items,key)).toEqual(results);
+    expect(ctx.writes()).toHaveLength(2);
+  });
+
+  it('spends no read once Undo is already ruled out',async () => {
+    const {add,items,post,proofs} = await bulk();
+    add('m6','t2',['SENT']);
+    await post('archive',items());
+    expect(proofs()).toEqual([]);
+  });
+
+  it('withholds a proven revision when another read in the batch is late',async () => {
+    const {gmail,items,post,proofs} = await bulk();
+    let answer = () => {};
+    const blocked = new Promise<void>(resolve => { answer = resolve; });
+    gmail.held = threadId => threadId === 't2' ? blocked : Promise.resolve();
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+    const request = items(), key = randomUUID();
+    const pending = post('archive',request,key);
+    await vi.waitFor(() => expect(proofs()).toHaveLength(2));
+    await vi.advanceTimersByTimeAsync(2000);
+    const results = await pending;
+    expect(results.map((r: {status: string}) => r.status)).toEqual(['applied','applied','unchanged','conflict']);
+    expect(undoItems(results)).toEqual([]);
+    answer();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(await post('archive',request,key)).toEqual(results);
+  });
+
+  it('lets the next action write while the first is still being proved',async () => {
+    const {add,at,gmail,post,proofs,writes} = await mailbox();
+    add('m3','t2');
+    let answer = () => {};
+    const blocked = new Promise<void>(resolve => { answer = resolve; });
+    gmail.held = threadId => threadId === 't1' ? blocked : Promise.resolve();
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+    const stale = at('t1');
+    const first = post('archive',[at('t1')]);
+    await vi.waitFor(() => expect(proofs()).toHaveLength(1));
+    expect(await post('archive',[at('t2')])).toMatchObject([{status:'applied',revision:expect.any(String)}]);
+    expect(await post('read',[stale])).toMatchObject([{status:'conflict'}]);
+    answer();
+    expect(await first).toMatchObject([{status:'applied',revision:expect.any(String)}]);
+    expect(writes()).toHaveLength(2);
   });
 });

@@ -88,7 +88,7 @@ async function mutate(box: Mailbox | undefined, account: string, path: string, r
       upload = Buffer.from(base64,'base64');
       check(upload.length <= fileLimit,413,'too_large');
       value = {id:key,name,mimeType,size:upload.length};
-    } else if (path === '/actions') value = await actions(box,input(mailActionsSchema,req.body),confirm);
+    } else if (path === '/actions') value = await actions(box,input(mailActionsSchema,req.body),confirm,() => store.unlock(account,key));
     else if (path.startsWith('/labels')) {
       const id = path === '/labels' ? undefined : lookup(req);
       if (id) check((await userLabel(box,id)).revision === expected(req));
