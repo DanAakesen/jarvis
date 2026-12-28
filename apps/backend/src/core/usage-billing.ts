@@ -146,7 +146,7 @@ export function createUsageBilling(options: {
 
       const { verify: checked, part: effectiveBudget } = await azure.reconcile<AzureBudget>(keys.budget, budget);
       // No awaits after the final check. A denial may have arrived while another part was pending.
-      const current = checked<AzureBill & { groupKeys: string[] }>(keys.bill, billRead);
+      const current = checked<AzureBill & { groupKeys: string[]; dailyMicros?: number[] }>(keys.bill, billRead);
       const subscription = checked<AzureTotal>(keys.subscription, total);
       const base = { period, groupBy, timeZone: options.timeZone, today, budget: checked<AzureBudget>(keys.budget, effectiveBudget),
         subscription: subscription.status === 'ok'
@@ -170,6 +170,7 @@ export function createUsageBilling(options: {
         comparison.from === expected.previous.from && comparison.to === expected.previous.to
         ? comparison : null;
       const { groupKeys, ...bill } = current;
+      delete bill.dailyMicros;
       return { ...base, bill: {
         ...bill, scope, basis: 'ActualCost' as const, breakdown,
         ...coverage(current, expected.to, at),

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AzureUsageError, createAzureCostReader, postingStatus, usagePeriodDays } from './azure-cost.js';
+import { createArmBudgetReader, recordBudgetThresholdIfReached } from './budget-alert.js';
 import { UsageNotConnected } from './usage-cache.js';
 
 // Invented scope, budget and amounts; no call leaves the test.
@@ -128,6 +129,55 @@ describe('Azure budget', () => {
     expect(await azure.budget(now, signal)).toMatchObject({
       spent: 50.5, alert: 'threshold_reached', forecast: { status: 'not_connected', reason: expect.stringContaining('forecast') },
     });
+  });
+
+  // #2912: the bill shows four decimals. Usage must decide from the exact days behind them, as the alert does.
+  const yearEnd = new Date('2026-12-31T12:00:00Z');
+  // Rows are [cost, day]. Each gets its own service, as Azure splits a day when Usage groups it.
+  const yearEndBill = (rows: number[][]) => costResponse(['PreTaxCost', 'UsageDate', 'ServiceName', 'Currency'],
+    rows.map(([cost, day], index) => [cost, day, 'Service ' + index, 'DKK']));
+  async function usageFromBill(amount: number, rows: number[][], ...forecast: Response[]) {
+    const { azure, fetcher } = reader(yearEndBill(rows), budget(amount), ...forecast);
+    const bill = await azure.bill('current_month', 'service', yearEnd, signal);
+    const result = await azure.budget(yearEnd, signal, { ...bill, fetchedAt: yearEnd.toISOString() });
+    expect(fetcher).toHaveBeenCalledTimes(2 + forecast.length);
+    return result;
+  }
+
+  // `daily` is the alert's ungrouped answer; `services` is the same days split as Usage's grouped query returns them.
+  it.each([
+    { name: 'just below, shown as 480', daily: [[479.999999, 20261231]], alert: 'none', outcome: 'below_threshold' },
+    { name: 'exactly 80 percent', daily: [[477.96, 20261229], [1.02, 20261230], [1.02, 20261231]],
+      alert: 'threshold_reached', outcome: 'alert_recorded' },
+    { name: 'just above', daily: [[480.000001, 20261231]], alert: 'threshold_reached', outcome: 'alert_recorded' },
+    { name: 'a day below 80 percent whose services would each round up', daily: [[479.999999, 20261231]],
+      services: [[239.9999995, 20261231], [239.9999995, 20261231]], alert: 'none', outcome: 'below_threshold' },
+    { name: 'a day at 80 percent whose services would each round down', daily: [[480, 20261231]],
+      services: [[159.9999994, 20261231], [159.9999994, 20261231], [160.0000012, 20261231]],
+      alert: 'threshold_reached', outcome: 'alert_recorded' },
+    { name: 'just below the whole budget, shown as 600', daily: [[599.999999, 20261231]],
+      alert: 'threshold_reached', outcome: 'alert_recorded' },
+    { name: 'the whole budget', daily: [[600, 20261231]], alert: 'over_budget', outcome: 'alert_recorded' },
+  ])('shows on Usage the state the alert decided on: $name', async ({ daily, services = daily, alert, outcome }) => {
+    expect(await usageFromBill(600, services)).toMatchObject({ alert });
+    const monitor = createArmBudgetReader({ resourceId: budgetResourceId, getToken: async () => 'fixture',
+      fetcher: vi.fn<typeof fetch>().mockResolvedValueOnce(budget(600)).mockResolvedValueOnce(
+        costResponse(['PreTaxCost', 'UsageDate', 'Currency'], daily.map(([cost, day]) => [cost, day, 'DKK']))) });
+    expect(await recordBudgetThresholdIfReached(monitor, { record: async () => true }, signal, () => yearEnd)).toBe(outcome);
+  });
+
+  it('dates the crossing from the exact running total, and keeps it after a later credit', async () => {
+    // Each day shows as 0.5, but together they are 0.99992 of a budget of 1.
+    expect(await usageFromBill(1, [[0.49996, 20261230], [0.49996, 20261231]]))
+      .toMatchObject({ spent: 0.9999, forecast: { total: 0.9999, reachedOn: null } });
+    expect(await usageFromBill(1, [[1.000001, 20261230], [-0.1, 20261231]]))
+      .toMatchObject({ spent: 0.9, alert: 'threshold_reached', forecast: { total: 0.9, reachedOn: '2026-12-30' } });
+  });
+
+  it('calls a forecast over budget even when the shown total rounds down to it', async () => {
+    const forecast = costResponse(['Cost', 'UsageDate', 'CostStatus', 'Currency'], [[50.000001, 20261231, 'Forecast', 'DKK']]);
+    expect(await usageFromBill(100, [[50, 20261230]], forecast))
+      .toMatchObject({ alert: 'forecast_over', forecast: { total: 100, reachedOn: '2026-12-31' } });
   });
 });
 

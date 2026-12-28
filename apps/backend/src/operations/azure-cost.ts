@@ -116,17 +116,34 @@ export interface AzureCostReaderOptions {
 export interface AzureCostReader {
   readonly scope?: string;
   readonly resources?: { billScope?: string; budgetResourceId?: string };
-  bill(period: AzureUsagePeriod, grouping: AzureCostGrouping, now: Date, signal: AbortSignal): Promise<AzureBill & { groupKeys: string[] }>;
+  /** `groupKeys` and `dailyMicros` (each day's cost in millionths) stay on the server. */
+  bill(period: AzureUsagePeriod, grouping: AzureCostGrouping, now: Date, signal: AbortSignal):
+    Promise<AzureBill & { groupKeys: string[]; dailyMicros: number[] }>;
   subscription(period: AzureUsagePeriod, now: Date, signal: AbortSignal): Promise<AzureTotal>;
   detail(period: AzureUsagePeriod, now: Date, signal: AbortSignal): Promise<AzureDetail>;
   previous(period: AzureUsagePeriod, grouping: AzureCostGrouping, now: Date, signal: AbortSignal): Promise<Comparison>;
-  budget(now: Date, signal: AbortSignal, current?: (AzureBill & { fetchedAt: string }) | null,
+  budget(now: Date, signal: AbortSignal, current?: (AzureBill & { fetchedAt: string; dailyMicros?: number[] }) | null,
     revokeCost?: (domain: string) => Promise<void>): Promise<AzureBudget>;
 }
 
 // Money is summed in millionths of the currency unit so float noise never reaches the totals.
-const micro = (value: number) => Math.round(value * 1_000_000);
+export const micro = (value: number) => Math.round(value * 1_000_000);
 const money = (value: number) => Math.round(value / 100) / 10_000;
+
+/** Whether spend, in millionths, has reached a percent of the budget. The alert and Usage both decide with this. */
+export const reachesPercent = (spentMicros: number, amount: number, percent: number) =>
+  spentMicros * 100 >= micro(amount) * percent;
+
+/**
+ * Each UTC day's charges in millionths, added before rounding. The alert asks Azure for one total per day and Usage for
+ * the same day split into groups; rounding the parts one by one could put them on different sides of a threshold.
+ */
+export function dailyMicroTotals<Day>(charges: Iterable<readonly [day: Day, cost: number]>): Map<Day, number> {
+  const totals = new Map<Day, number>();
+  for (const [day, cost] of charges) totals.set(day, (totals.get(day) ?? 0) + cost);
+  for (const [day, total] of totals) totals.set(day, micro(total));
+  return totals;
+}
 
 export function localDay(at: Date, timeZone: string): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(at);
@@ -302,7 +319,7 @@ async function azureStep<T>(step: AzureUsageFailure, kind: 'auth' | 'transport' 
   }
 }
 
-interface CostRow { meter?: string; day: string | null; key: string; cost: number; currency: string; status?: string }
+interface CostRow { meter?: string; day: string | null; key: string; cost: number; raw: number; currency: string; status?: string }
 
 function usageDay(value: unknown): string {
   if (!Number.isInteger(value)) throw new AzureUsageError('unexpected_date');
@@ -333,7 +350,7 @@ function costRows(result: unknown, from: string, to: string, dimension?: string 
     const day = date < 0 ? null : usageDay(row[date]);
     if (day !== null && (day < from || day > to)) throw new AzureUsageError('unexpected_date');
     const key = group < 0 ? '' : row[group] == null ? '' : String(row[group]);
-    return { day, key, ...(meter >= 0 ? { meter: String(row[meter] ?? '') } : {}), cost: micro(row[cost]), currency: row[currency], ...(status < 0 ? {} : { status: String(row[status]) }) };
+    return { day, key, ...(meter >= 0 ? { meter: String(row[meter] ?? '') } : {}), cost: micro(row[cost]), raw: row[cost], currency: row[currency], ...(status < 0 ? {} : { status: String(row[status]) }) };
   });
   const nextLink = typeof data.nextLink === 'string' && data.nextLink ? data.nextLink : null;
   return { rows, nextLink };
@@ -580,14 +597,16 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
         byDay.set(row.day!, costs);
       }
       const billedThrough = [...byDay.keys()].sort().at(-1) ?? null;
-      const daily = Array.from({ length: days.days }, (_, index) => {
+      const dayMicros = dailyMicroTotals(current.map(row => [row.day!, row.raw] as const));
+      const dailyMicros = Array.from({ length: days.days }, (_, index) => dayMicros.get(addDays(days.from, index)) ?? 0);
+      const daily = dailyMicros.map((total, index) => {
         const date = addDays(days.from, index);
         const costs = byDay.get(date) ?? series.map(() => 0);
         return {
           date,
           // The current UTC day is still being charged, and Azure posts a day's cost hours later.
           complete: date < utcToday && billedThrough !== null && date <= billedThrough,
-          total: money(costs.reduce((sum, value) => sum + value, 0)),
+          total: money(total),
           costs: costs.map(money),
         };
       });
@@ -597,7 +616,7 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
         to: days.to,
         days: days.days,
         billedThrough,
-        total: money(current.reduce((sum, row) => sum + row.cost, 0)),
+        total: money(dailyMicros.reduce((sum, value) => sum + value, 0)),
         previous: null, previousAvailable: false,
         // Join comparisons by full dimension (resource names alone can collide). Never send these keys to a client.
         groupKeys: ranked.slice(0, groupLimit).map(group => group.key),
@@ -605,6 +624,7 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
         groupCount: ranked.length,
         series,
         daily,
+        dailyMicros,
       };
     },
 
@@ -656,16 +676,16 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
       const matching = current && current.from === from && current.to === today && sameGroup;
       const resourceSpend = typeof reported === 'number' && Number.isFinite(reported) && month === now.toISOString().slice(0, 7)
         ? micro(reported) : undefined;
-      const alertFor = (value: number, forecast: AzureBudget['forecast']): AzureBudgetAlert => {
-        const used = value / micro(amount) * 100;
-        return used >= 100 ? 'over_budget' : alertPercents.length && used >= alertPercents[0]! ? 'threshold_reached'
-          : forecast.status === 'ok' && forecast.total > amount ? 'forecast_over' : 'none';
-      };
+      // Both amounts are millionths: a decision never uses the rounded figures the answer shows.
+      const alertFor = (value: number, projected = 0): AzureBudgetAlert =>
+        reachesPercent(value, amount, 100) ? 'over_budget'
+          : alertPercents.length && reachesPercent(value, amount, alertPercents[0]!) ? 'threshold_reached'
+            : projected > micro(amount) ? 'forecast_over' : 'none';
       const withoutCoverage = (): AzureBudget => {
         if (resourceSpend === undefined) throw new AzureUsageError('cost_response');
         const forecast = { status: 'unavailable', reason: 'Azure did not return daily cost coverage.' } as const;
         return { month, currency, amount, spent: money(resourceSpend), billedThrough: null, alertPercents,
-          alert: alertFor(resourceSpend, forecast), forecast };
+          alert: alertFor(resourceSpend), forecast };
       };
       if (current === null) {
         if (resourceSpend !== undefined) return withoutCoverage();
@@ -680,8 +700,10 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
         if (!current.billedThrough) return withoutCoverage();
         if (current.currency !== currency) throw new AzureUsageError('unexpected_currency');
         billedThrough = current.billedThrough;
-        spent = micro(current.total);
-        for (const day of current.daily) spentByDay.set(day.date, micro(day.total));
+        // Only a bill saved before it carried exact days falls back to the rounded figures.
+        const exact = current.dailyMicros;
+        current.daily.forEach((day, index) => spentByDay.set(day.date, exact?.[index] ?? micro(day.total)));
+        spent = exact ? exact.reduce((sum, value) => sum + value, 0) : micro(current.total);
       } else {
         // Consumption supplies a real amount, but no daily coverage. Never infer a posting date or combine
         // this amount with a forecast. At a local/UTC month boundary its period is ambiguous.
@@ -691,9 +713,9 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
           if (!actual.length) return withoutCoverage();
           if (actual.some(row => row.day === null)) throw new AzureUsageError('cost_columns');
           if (actual.some(row => row.currency !== currency)) throw new AzureUsageError('unexpected_currency');
-          for (const row of actual) spentByDay.set(row.day!, (spentByDay.get(row.day!) ?? 0) + row.cost);
+          for (const [day, cost] of dailyMicroTotals(actual.map(row => [row.day!, row.raw] as const))) spentByDay.set(day, cost);
           billedThrough = [...spentByDay.keys()].sort().at(-1)!;
-          spent = actual.reduce((sum, row) => sum + row.cost, 0);
+          spent = [...spentByDay.values()].reduce((sum, value) => sum + value, 0);
         } catch (error) {
           if (signal.aborted || (error instanceof AzureUsageError && error.kind === 'protocol')) throw error;
           if (error instanceof UsageNotConnected) {
@@ -709,6 +731,7 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
       const forecastFrom = addDays(billedThrough, 1);
       const forecastTo = monthEnd(today);
       let forecast: AzureBudget['forecast'];
+      let projected: number | undefined;
       const forecastTimeout = new AbortController();
       let timer: ReturnType<typeof setTimeout> | undefined;
       const deadline = new Promise<never>((_, reject) => {
@@ -730,7 +753,8 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
           running += cost;
           if (reachedOn === null && running >= micro(amount)) reachedOn = day;
         }
-        forecast = { status: 'ok', total: money(spent + [...forecastByDay.values()].reduce((a, b) => a + b, 0)), reachedOn };
+        projected = spent + [...forecastByDay.values()].reduce((a, b) => a + b, 0);
+        forecast = { status: 'ok', total: money(projected), reachedOn };
       } catch (error) {
         if (signal.aborted) throw error;
         if (error instanceof AzureUsageError && error.statusCode === 429) options.onOptionalThrottle?.('forecast', error);
@@ -738,7 +762,7 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
           ? { status: 'not_connected', reason: error.reason }
           : { status: 'unavailable', reason: 'Azure did not return a forecast just now.' };
       } finally { clearTimeout(timer); }
-      const budget = { month, currency, amount, spent: money(spent), billedThrough, alertPercents, alert: alertFor(spent, forecast), forecast };
+      const budget = { month, currency, amount, spent: money(spent), billedThrough, alertPercents, alert: alertFor(spent, projected), forecast };
       // Persist the permission dependency, including filtered actuals. Consumption-only spend has none.
       Object.defineProperty(budget, costDependency, { value: domain });
       if (matching) {

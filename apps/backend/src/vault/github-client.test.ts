@@ -101,6 +101,15 @@ describe('vault client move', () => {
     }
   });
 
+  it('counts every settled write, so readers stop sharing work begun before it', async () => {
+    const { client } = fixture();
+    expect(client.writeRevision?.()).toBe(0);
+    await client.move('Inbox/a.md', 'Inbox/Closed/a.md', 'c', sourceSha, 'close', signal);
+    expect(client.writeRevision?.()).toBe(1);
+    await expect(client.write('Inbox/a.md', 'c', 'edit', sourceSha, signal)).rejects.toThrow();
+    expect(client.writeRevision?.()).toBe(2);
+  });
+
   it('reports a branch that moved while committing as a conflict', async () => {
     const { client } = fixture({ refStatus: 422 });
     await expect(client.move('Inbox/a.md', 'Inbox/Closed/a.md', 'c', sourceSha, 'close', signal))
