@@ -457,7 +457,6 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         var app = ProcessName(handle) switch
         {
             "code" => "vscode",
-            "explorer" => "explorer",
             var name => name,
         };
         return new WindowCaptureFrame(
@@ -1668,8 +1667,6 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 Path.Combine(programFilesX86, "Google", "Chrome", "Application", "chrome.exe"),
                 Path.Combine(local, "Google", "Chrome", "Application", "chrome.exe"),
             ],
-            "explorer" => [Path.Combine(Environment.SystemDirectory, "explorer.exe")],
-            "terminal" => [Path.Combine(local, "Microsoft", "WindowsApps", "wt.exe")],
             _ => [],
         };
         return candidates.FirstOrDefault(File.Exists);

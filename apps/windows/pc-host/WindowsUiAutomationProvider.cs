@@ -149,7 +149,6 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         var application = processName switch
         {
             "code" => "vscode",
-            "explorer" => "explorer",
             _ => processName,
         };
         // Held before the controls are read, so a tab switch during the reading fails the check as well.

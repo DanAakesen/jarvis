@@ -57,7 +57,6 @@ public sealed class ExternalWindowControlProjectorTests
 
         Assert.Equal(ExternalWindowProjectionStatus.Projected, result.Status);
         Assert.NotNull(result.Snapshot);
-        Assert.Equal(2, result.Snapshot!.Controls.Count);
         Assert.Equal(["Pin tab", "Key bindings"], result.Snapshot.Controls.Select(c => c.Label).ToArray());
         Assert.Equal(0, provider.ActCalls);
     }
@@ -169,7 +168,6 @@ public sealed class ExternalWindowControlProjectorTests
         Assert.All(controls, control => Assert.False(control.TryGetProperty("checked", out _)));
 
         // Scrollable list exposes scroll_up / scroll_down and omits checked
-        Assert.False(controls[3].TryGetProperty("checked", out _));
         Assert.Equal(
             ["scroll_up", "scroll_down"],
             controls[3].GetProperty("actions").EnumerateArray().Select(e => e.GetString()!).ToArray());
