@@ -1759,42 +1759,40 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const fresh = stored?.agentName === options.agentName && stored.warmedAt !== null && stored.contextHash === contextHash(context) &&
       now().getTime() - stored.warmedAt.getTime() < warmFreshMs;
     if (fresh) return { state: 'warm', alreadyWarm: true, ms: Math.round(performance.now() - started) };
-    {
-      await assertBudget(signal);
-      const { conversationId } = await ensureConversation(signal, stored);
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(turnTimeoutMs)]);
-      let usage: PiUsage | undefined;
-      let firstTextMs: number | null = null;
-      let outcome: PiTurnRecord['outcome'] = 'failed';
-      let modelStarted = false;
-      const sent = { requestSent: false };
-      try {
-        for await (const event of respond(conversationId, formatWarmup({ context, now: now(), timeZone: options.timeZone }), deadline, undefined, undefined, sent)) {
-          if (event.kind === 'delta') { firstTextMs ??= Math.round(performance.now() - started); modelStarted = true; }
-          if (event.kind === 'done') usage = event.usage;
-        }
-        outcome = 'ok';
-        await options.store.markWarm(options.owner, contextHash(context), now(), signal);
-      } catch (error) {
-        outcome = signal.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'failed';
-        // A stopped warm-up can stay in the owner's conversation without its reply, right before Dan's next message, where the model
-        // reads it as part of that message. Forget the conversation, so the next turn starts a new one with full context.
-        if ((outcome === 'cancelled' || outcome === 'timeout') && sent.requestSent) {
-          await options.store.dropConversation(options.owner, AbortSignal.timeout(5_000)).catch(() => {});
-        }
-        throw error;
-      } finally {
-        lastTurnEnd = { outcome, at: performance.now() };
-        const billed = usage ?? (modelStarted ? { inputTokens: ESTIMATED_PROMPT_TOKENS, cachedTokens: 0, estimatedInput: true, outputTokens: 1 } : undefined);
-        const verifiedCost = billed ? verifiedPiCostDkk(billed, turnSelection.underlyingModel) : 0;
-        const costVerified = verifiedCost !== null;
-        const billedCostDkk = verifiedCost ?? 0;
-        await record({
-          kind: 'warm', messageId: null, model: turnSelection.model, inputTokens: billed?.inputTokens ?? 0, cachedTokens: billed?.cachedTokens ?? 0,
-          outputTokens: billed?.outputTokens ?? 0, costDkk: billedCostDkk, costStatus: costVerified ? 'verified' : 'unverified', firstTextMs,
-          totalMs: Math.round(performance.now() - started), outcome,
-        }, billed, `pi:warm:${now().getTime()}`, turnSelection.underlyingModel, costVerified);
+    await assertBudget(signal);
+    const { conversationId } = await ensureConversation(signal, stored);
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(turnTimeoutMs)]);
+    let usage: PiUsage | undefined;
+    let firstTextMs: number | null = null;
+    let outcome: PiTurnRecord['outcome'] = 'failed';
+    let modelStarted = false;
+    const sent = { requestSent: false };
+    try {
+      for await (const event of respond(conversationId, formatWarmup({ context, now: now(), timeZone: options.timeZone }), deadline, undefined, undefined, sent)) {
+        if (event.kind === 'delta') { firstTextMs ??= Math.round(performance.now() - started); modelStarted = true; }
+        if (event.kind === 'done') usage = event.usage;
       }
+      outcome = 'ok';
+      await options.store.markWarm(options.owner, contextHash(context), now(), signal);
+    } catch (error) {
+      outcome = signal.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'failed';
+      // A stopped warm-up can stay in the owner's conversation without its reply, right before Dan's next message, where the model
+      // reads it as part of that message. Forget the conversation, so the next turn starts a new one with full context.
+      if ((outcome === 'cancelled' || outcome === 'timeout') && sent.requestSent) {
+        await options.store.dropConversation(options.owner, AbortSignal.timeout(5_000)).catch(() => {});
+      }
+      throw error;
+    } finally {
+      lastTurnEnd = { outcome, at: performance.now() };
+      const billed = usage ?? (modelStarted ? { inputTokens: ESTIMATED_PROMPT_TOKENS, cachedTokens: 0, estimatedInput: true, outputTokens: 1 } : undefined);
+      const verifiedCost = billed ? verifiedPiCostDkk(billed, turnSelection.underlyingModel) : 0;
+      const costVerified = verifiedCost !== null;
+      const billedCostDkk = verifiedCost ?? 0;
+      await record({
+        kind: 'warm', messageId: null, model: turnSelection.model, inputTokens: billed?.inputTokens ?? 0, cachedTokens: billed?.cachedTokens ?? 0,
+        outputTokens: billed?.outputTokens ?? 0, costDkk: billedCostDkk, costStatus: costVerified ? 'verified' : 'unverified', firstTextMs,
+        totalMs: Math.round(performance.now() - started), outcome,
+      }, billed, `pi:warm:${now().getTime()}`, turnSelection.underlyingModel, costVerified);
     }
     return { state: 'warm', alreadyWarm: false, ms: Math.round(performance.now() - started) };
   }

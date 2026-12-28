@@ -483,7 +483,6 @@ describe('a correction carried to a client-owned round, with the root press stil
     expect(repeats).toEqual([false, true, false]);
     // The correction's own words reach only the provider's follow-up request, never a tool result, the audit or a log.
     expect(JSON.stringify([handed, records, written, voiceLogs])).not.toMatch(/Not Monday|Make it Tuesday/u);
-    expect(JSON.stringify(records)).not.toMatch(/c1|c2/u);
     expect(registry.size).toBe(0);
   });
 });

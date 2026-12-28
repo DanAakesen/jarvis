@@ -138,7 +138,6 @@ export function createInboxNudgePass(options: {
       let raw: string | undefined;
       try { raw = await options.model(prompt, signal); } catch (error) {
         if (signal.aborted) throw error;
-        raw = undefined;
       }
       if (raw === undefined) {
         log({ outcome: 'model_unavailable' });

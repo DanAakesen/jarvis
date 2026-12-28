@@ -735,7 +735,6 @@ return {
             submissionId: submissionIdSchema,
             attachmentIds: {
               type: 'array',
-              minItems: 0,
               maxItems: 5,
               uniqueItems: true,
               items: { type: 'string', pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' },

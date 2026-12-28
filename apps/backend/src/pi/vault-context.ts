@@ -206,16 +206,6 @@ export function selectVaultPriorityPage(
 
   while (pending.size > 0 && remaining > 0) {
     const share = Math.floor(remaining / pending.size);
-    if (share <= 0) {
-      for (const index of pending) {
-        if (remaining <= 0) break;
-        if (needs[index]! > 0) {
-          budgets[index] = 1;
-          remaining -= 1;
-        }
-      }
-      break;
-    }
     let satisfied = false;
     for (const index of [...pending]) {
       if (needs[index]! <= share) {

@@ -53,7 +53,6 @@ describe('PI instructions', () => {
 
   it('send the capability overview through discovery, not the smoke-only operation', () => {
     expect(instructions).not.toContain('list_capabilities');
-    expect(instructions).toContain('capability overview');
     expect(instructions).toMatch(/capability overview[^\n]*`find_tools`/u);
   });
 

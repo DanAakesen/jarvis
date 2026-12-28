@@ -1930,7 +1930,6 @@ export function createGoogleModule(
         const mirror = await mirrorSettingsFor(request);
         const mirrorEmail = mirror.email;
         const source = await currentDanMessage(request);
-        if (!source.sessionId) throw new ToolRefusal('A verified conversation session is required.');
         return pendingActions.executeRequested({
           signal, requestKey: JSON.stringify(raw),
           scope: 'calendar', sourceMessageId: source.id, sourceSessionId: source.sessionId,
@@ -2428,7 +2427,6 @@ export function createGoogleModule(
                     (patch.recurrence === undefined || isDeepStrictEqual(readback.recurrence, patch.recurrence)) &&
                     sameTimes(readback, patch.start ? patch : undefined) &&
                     (workMirror !== false || isWorkMirrorOptedOut(readback)) &&
-                    (workMirror !== true || !wasOptedOut || !isWorkMirrorOptedOut(readback)) &&
                     (patch.attendees !== undefined
                       ? ((!addedMirror || hasMirrorAttendee(readback, mirrorEmail)) && (!removedMirror || !hasMirrorAttendee(readback, mirrorEmail)))
                       : isDeepStrictEqual(readback.attendees, event.attendees));

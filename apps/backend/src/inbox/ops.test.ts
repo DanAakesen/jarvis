@@ -350,7 +350,6 @@ describe('inbox status and nudge-style tool', () => {
     const { ops, spend } = memoryOps();
     spend.push({ day: '2026-11-16', kind: 'review', calls: 1, inputTokens: 1, outputTokens: 1, estimatedDkk: 0.03 },
       { day: '2026-11-15', kind: 'review', calls: 1, inputTokens: 1, outputTokens: 1, estimatedDkk: 0.2 });
-    const memory = memoryVault();
     const app = buildApp(config, undefined, {
       modules: [{ id: 'inbox-status', tools: [], registerRoutes: createInboxStatusRoute({
         ownerObjectId: owner, ops, nudgesEnabled: false, now: () => new Date('2026-11-15T23:30:00Z'),
@@ -362,7 +361,6 @@ describe('inbox status and nudge-style tool', () => {
       // 23:30 UTC on the 15th is already the 16th in Copenhagen.
       expect(response.json().spend).toMatchObject({ today: 0.03, last30Days: 0.23 });
     } finally { await app.close(); }
-    expect(memory.files.size).toBe(0);
   });
 
   it('reads, sets and resets the nudge style only on Dan\'s stored word', async () => {

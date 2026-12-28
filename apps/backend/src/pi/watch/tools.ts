@@ -27,7 +27,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function translate(error: unknown): never {
-  if (error instanceof ToolRefusal || error instanceof ToolFailure) throw error;
   if (error instanceof WatchError) {
     if (error.code === 'unavailable') throw new ToolFailure(error.message);
     throw new ToolRefusal(error.message.slice(0, 480));

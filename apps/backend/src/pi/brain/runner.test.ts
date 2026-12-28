@@ -1553,7 +1553,6 @@ describe('autonomous durable action receipts', () => {
     expect(t.conversations.addMessageInputs).toHaveLength(1);
     expect(t.conversations.addMessageInputs[0]?.text).toContain('Updated the 10:00 meeting title.');
     expect(t.conversations.addMessageInputs[0]?.text).toContain('Added a 20 minute travel buffer.');
-    expect(t.conversations.addMessageInputs[0]?.replyNotification).toBeDefined();
     expect(t.conversations.addMessageInputs[0]?.replyNotification?.notificationTitle).toBe('Jarvis made changes');
     expect(t.conversations.addMessageInputs[0]?.replyNotification?.evidence)
       .toMatchObject({ notificationBody: 'Updated the 10:00 meeting title. (+1 more)' });
@@ -2836,7 +2835,6 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     });
     // Settle the previously spaced calendar event cleanly first.
     expect((await t.tick()).outcome).toBe('done');
-    t.advance(MIN_WAKE_GAP_MS);
     // Now only an X prompt wake candidate is queued and dailyXWatchChecksLimit=0 blocks it cleanly.
     const xOnly = setup({ start: '2026-11-16T11:00:00Z' });
     await xOnly.ready;
