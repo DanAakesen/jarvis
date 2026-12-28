@@ -552,6 +552,9 @@ describe('real SQL Server migration contract', () => {
       { style: longStyle, expected: '' },
       // Only emoji are left, which the database's default collation compares equal to an empty string.
       { edit: migrated => `${migrated}🌱`, expected: '🌱' },
+      // Each remaining refusal: no original with two copies, and a passage too long to search for after an edit before it.
+      { edit: migrated => `${migrated}${migrated}x`, expected: null },
+      { original: plain, style: longStyle, edit: migrated => `Edited. ${migrated}`, expected: null },
     ];
     await pool.request().batch(core);
     try {
@@ -581,11 +584,17 @@ describe('real SQL Server migration contract', () => {
         const before = await readHistory();
 
         if (scenario.expected === null) {
-          await expect(pool.request().batch(down), label).rejects.toThrow(/cannot tell which passage/u);
+          await expect(pool.request().batch(down), label).rejects.toThrow(/cannot tell which passage.*soul_value/u);
           expect(await readSoul(), label).toBe(current);
           expect(await readHistory(), label).toEqual(before);
           expect(await read('personality.tone'), label).toBeUndefined();
           expect((await pool.request().query('SELECT id FROM dbo.soul_style_retirement_0128;')).recordset, label).toHaveLength(1);
+          // The advised recovery, followed as written: restore the snapshot's original, then retry.
+          await pool.request().batch(`UPDATE dbo.settings SET value=ISNULL((SELECT soul_value FROM dbo.soul_style_retirement_0128), N'""')
+            WHERE scope=N'global' AND [key]=N'identity.description';`);
+          await pool.request().batch(down);
+          expect(await readSoul(), label).toBe(scenario.original ?? '');
+          expect(await read('personality.custom_instructions'), label).toBe(JSON.stringify(notes));
           continue;
         }
         await pool.request().batch(down);

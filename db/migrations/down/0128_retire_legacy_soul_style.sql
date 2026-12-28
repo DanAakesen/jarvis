@@ -32,7 +32,7 @@ BEGIN
     -- The text before the segment changed. Only a single copy that the original never held is identifiable.
     -- CHARINDEX cannot search for more than 8000 bytes.
     IF DATALENGTH(@suffix) > 8000
-      THROW 51000, 'Soul style rollback cannot tell which passage migration 0128 added; nothing was changed. Save a copy of Soul, restore the original text before the passage, then retry.', 1;
+      THROW 51000, 'Soul style rollback cannot tell which passage migration 0128 added; nothing was changed. Back up the current Soul text, set the value of the global identity.description setting to soul_value from dbo.soul_style_retirement_0128 (use "" if it is NULL), retry the rollback, then reapply your later edits. If unsure, stop and reconcile by hand.', 1;
     SET @suffixPosition = CHARINDEX(@suffix COLLATE Latin1_General_100_BIN2, @currentSoul COLLATE Latin1_General_100_BIN2);
     IF @suffixPosition > 0
     BEGIN
@@ -40,7 +40,7 @@ BEGIN
         @currentSoul COLLATE Latin1_General_100_BIN2, @suffixPosition + 1);
       IF @otherPosition > 0 OR CHARINDEX(@suffix COLLATE Latin1_General_100_BIN2,
         @originalSoul COLLATE Latin1_General_100_BIN2) > 0
-        THROW 51000, 'Soul style rollback cannot tell which passage migration 0128 added; nothing was changed. Save a copy of Soul, remove every copy of the passage, then retry.', 1;
+        THROW 51000, 'Soul style rollback cannot tell which passage migration 0128 added; nothing was changed. Back up the current Soul text, set the value of the global identity.description setting to soul_value from dbo.soul_style_retirement_0128 (use "" if it is NULL), retry the rollback, then reapply your later edits. If unsure, stop and reconcile by hand.', 1;
     END;
   END;
 END;

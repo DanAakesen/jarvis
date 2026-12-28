@@ -941,9 +941,10 @@ describe('conversation blocks in the message store', () => {
 
   it('keeps 64000 bytes for all other metadata and caps a reply at 8 blocks and 8 MiB', async () => {
     const { id: sessionId } = await createConversationStore(pool).createSession({ channel: 'chat', language: 'en' });
-    // Metadata of exactly `bytes` NVARCHAR bytes holding `blocks` entries.
-    const envelope = (blocks: number, bytes: number) => {
-      const build = (padding: number) => JSON.stringify({ blocks: Array.from({ length: blocks }, () => ({})), x: 'x'.repeat(padding) });
+    // Metadata of exactly `bytes` NVARCHAR bytes holding `blocks` entries, the ninth of which may be any JSON value.
+    const envelope = (blocks: number, bytes: number, ninth?: unknown) => {
+      const build = (padding: number) => JSON.stringify({ blocks: [...Array.from({ length: blocks }, () => ({})),
+        ...(ninth === undefined ? [] : [ninth])], x: 'x'.repeat(padding) });
       return build(bytes / 2 - build(0).length);
     };
     const insert = (role: string, metadata: string) => pool.request().input('session', sql.BigInt, BigInt(sessionId))
@@ -952,11 +953,13 @@ describe('conversation blocks in the message store', () => {
 
     await insert('dan', envelope(1, 64_000));
     await insert('jarvis', envelope(0, 64_000));
+    await insert('jarvis', envelope(8, 64_000, null));
     await insert('jarvis', envelope(8, 64_002));
     await insert('jarvis', envelope(1, 8_388_608));
     for (const [role, metadata] of [
       ['dan', envelope(1, 64_002)], ['jarvis', envelope(0, 64_002)], ['jarvis', envelope(9, 64_002)],
       ['jarvis', envelope(1, 8_388_610)],
+      ...[5, 'x', false, null, []].map(ninth => ['jarvis', envelope(8, 64_002, ninth)] as const),
     ] as const) await expect(insert(role, metadata)).rejects.toThrow(/CK_messages_metadata/u);
     await pool.request().input('session', sql.BigInt, BigInt(sessionId))
       .query('DELETE dbo.messages WHERE jarvis_session_id = @session');
@@ -971,15 +974,20 @@ describe('conversation blocks in the message store', () => {
     try {
       await connection.connect();
       const migrations = (await readMigrations()).filter(migration => wanted.includes(migration.name));
-      expect(await applyMigrations(connection, migrations)).toEqual(wanted);
+      expect(await applyMigrations(connection, migrations.slice(0, -1))).toEqual(wanted.slice(0, -1));
       await connection.request().batch("INSERT dbo.jarvis_sessions (channel, language) VALUES (N'chat', N'en');");
       const insert = (type: string) => connection.request()
         .input('metadata', sql.NVarChar(sql.MAX), JSON.stringify({ blocks: [{ type, value: 'x'.repeat(40_000) }] }))
         .query("INSERT dbo.messages (jarvis_session_id, role, text, metadata) VALUES (1, N'jarvis', N'x', @metadata)");
       const down = await readDownMigration(name);
+      // Rows saved under the earlier limits pass the new check when it is added.
+      await insert('voice-window');
+      await connection.request().batch(`INSERT dbo.messages (jarvis_session_id, role, text, metadata) VALUES
+        (1, N'dan', N'x', N'{"visualContext":{"source":"camera"}}'), (1, N'jarvis', N'x', N'{"replyToTurnId":"1"}'),
+        (1, N'jarvis', N'x', NULL);`);
+      expect(await applyMigrations(connection, migrations)).toEqual([name]);
 
       await insert('view');
-      await insert('voice-window');
       await expect(revertMigration(connection, migrations, down)).rejects.toThrow(/Existing replies exceed the earlier message size limit/u);
       await insert('view');
       await connection.request().batch("DELETE dbo.messages WHERE JSON_VALUE(metadata, '$.blocks[0].type') = N'view'");
