@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-28 · Increase Luna capacity within the existing quota ([#2896](https://github.com/DanAakesen/jarvis/pull/2896))
+
+Repeated provider rate limits interrupted background runs even after smaller tool searches and timely retries. With the owner's approval, allocate 300 GlobalStandard units to the shared `gpt-6-luna` deployment, up from 50. Use existing quota and keep the model version, deployment type, output settings, retry policy, monthly budgets and daily turn allowance unchanged. Completing more work can use more of the existing budget.
+
 ### 2026-12-28 · Give PI time to act and keep repeated tool searches small ([#2893](https://github.com/DanAakesen/jarvis/pull/2893))
 
 Check an eligible event again when it enters its last hour, even if an earlier assessment failed. Use the same rule for a timely X check when claiming work and reserving the turn. A vault watch due at the same time can run alongside it. Count the X check once and preserve spending limits, spacing and urgency conditions.
