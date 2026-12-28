@@ -191,16 +191,22 @@ test("a selected-email question refused as a conflict on Send again stays listed
   } finally { await app.close(); }
 });
 
-test("files and a Home message of a conflicted press never ride a different message, also after Dismiss, and signing out forgets it",
-  { skip: !dom && "requires the repository's web workspace dependencies" }, async () => {
-  const posts = [];
-  let draft = { text: "", revision: 1 }, conflict = true, gate = null, listener;
+const email = { accountId: "acct-a", threadId: "t01", messageId: "t01m1", revision: "r1" };
+const otherEmail = { ...email, threadId: "t02", messageId: "t02m1" };
+
+/** Chat with files and a Home message. `server.answer` is what the next Send gets: "ok", "lost", "conflict" or "sent" (already sent). */
+async function contextChat() {
+  const posts = [], server = { answer: "ok", gate: null };
+  let draft = { text: "", revision: 1 }, listener;
+  const consume = () => { draft = { text: "", revision: draft.revision + 1 }; };
   const transport = createChatTransport(async (method, path, body) => {
     if (path === "/conversation/sessions") return Response.json({ id: "14" });
     posts.push(body);
-    await gate;
-    if (conflict) return Response.json({ error: "conflict", code: "submission_conflict", submissionId: body.submissionId }, { status: 409 });
-    draft = { text: "", revision: draft.revision + 1 };
+    await server.gate;
+    if (server.answer === "lost") throw new Error("The server could not confirm the change.");
+    if (server.answer === "conflict") return Response.json({ error: "conflict", code: "submission_conflict", submissionId: body.submissionId }, { status: 409 });
+    consume();
+    if (server.answer === "sent") return Response.json({ error: "sent", code: "draft_already_sent", draftRevision: body.draftRevision, sentRevision: body.draftRevision }, { status: 409 });
     const user = { id: String(100 + posts.length), role: "dan", text: body.text, at: new Date().toISOString(), submissionId: body.submissionId };
     const reply = { id: user.id + "1", role: "jarvis", text: "OK", at: user.at };
     return new Response(`event: user\ndata: ${JSON.stringify(user)}\n\nevent: done\ndata: ${JSON.stringify(reply)}\n\n`);
@@ -213,47 +219,57 @@ test("files and a Home message of a conflicted press never ride a different mess
       : operation === "writeDraft" ? (draft = { text: input.text, revision: draft.revision + 1 })
       : operation === "draft" ? draft : null,
   });
-  try {
-    const { settle, chat, conflictNotice, conflictMailNote, dismissedNotice, heldAttachmentsNotice } = app;
-    const { briefingFor, currentFollowUp, forgetBriefing, forgetFollowUp } = await app.vite.ssrLoadModule("/src/home/briefing-store.mjs");
-    const home = owner => briefingFor(owner, async () => ({ state: "empty", generatedAt: null, items: [] })).handoff
-      .begin({ id: "item-1", revision: "r1", headline: "Headline", body: "Body" });
-    const until = async (condition, label) => {
-      for (let i = 0; i < 300 && !condition(); i++) await act(() => new Promise(resolve => setTimeout(resolve, 10)));
-      assert.ok(condition(), label);
-    };
-    const compose = text => settle(() => chat().dispatch({ type: "draft", text }));
-    const send = mailSelection => settle(() => chat().dispatch({ type: "send", text: chat().state.draft, mailSelection }));
-    const attach = name => settle(() => chat().attachments.add([new File(["x"], name)]));
-    const removeFiles = () => settle(() => chat().attachments.clear(chat().attachments.items.map(item => item.key)));
-    const files = () => chat().attachments.items.map(item => item.file.name);
-    const refused = () => until(() => chat().error.startsWith(conflictNotice), "the conflict was not explained: " + chat().error);
+  const { settle, chat } = app;
+  const { briefingFor, currentFollowUp, forgetBriefing, forgetFollowUp } = await app.vite.ssrLoadModule("/src/home/briefing-store.mjs");
+  const home = owner => briefingFor(owner, async () => ({ state: "empty", generatedAt: null, items: [] })).handoff
+    .begin({ id: "item-1", revision: "r1", headline: "Headline", body: "Body" });
+  const until = async (condition, label) => {
+    for (let i = 0; i < 300 && !condition(); i++) await act(() => new Promise(resolve => setTimeout(resolve, 10)));
+    assert.ok(condition(), label + ": " + chat().error);
+  };
+  const compose = text => settle(() => chat().dispatch({ type: "draft", text }));
+  const send = mailSelection => settle(() => chat().dispatch({ type: "send", text: chat().state.draft, mailSelection }));
+  return { ...app, posts, server, currentFollowUp, forgetFollowUp, home, until, compose, send,
+    attach: name => settle(() => chat().attachments.add([new File(["x"], name)])),
+    removeFiles: () => settle(() => chat().attachments.clear(chat().attachments.items.map(item => item.key))),
+    files: () => chat().attachments.items.map(item => item.file.name),
+    async switchOwner() { await app.signIn(null); forgetBriefing(); consume(); await app.signIn("second"); },
     // Every send clears the notice first, so this notice can only be the answer to the last one.
-    const stopped = async label => {
+    async stopped(notice, label) {
       const count = posts.length;
-      await until(() => chat().error === heldAttachmentsNotice, label + " was not stopped: " + chat().error);
+      await until(() => chat().error === notice, label + " was not stopped");
       assert.equal(posts.length, count, label + " was posted");
       assert.equal(chat().errorIsNotice, true);
-    };
-    const posted = async count => {
-      await until(() => posts.length === count && !chat().turnBusy && chat().state.draft === "", "the message was not sent: " + chat().error);
+    },
+    async posted(count) {
+      await until(() => posts.length === count && !chat().turnBusy && chat().state.draft === "", "the message was not sent " + JSON.stringify([posts.length, chat().turnBusy, chat().state.draft, chat().kept.length]));
       return posts.at(-1);
-    };
+    } };
+}
+
+test("files and a Home message of a conflicted press never ride a different message, also after Dismiss, and signing out forgets it",
+  { skip: !dom && "requires the repository's web workspace dependencies" }, async () => {
+  const app = await contextChat();
+  try {
+    const { settle, chat, posts, server, conflictNotice, conflictMailNote, dismissedNotice, heldAttachmentsNotice, removedContextNotice,
+      currentFollowUp, forgetFollowUp, home, until, compose, send, attach, removeFiles, files, posted } = app;
+    const refused = () => until(() => chat().error.startsWith(conflictNotice), "the conflict was not explained");
+    const stopped = label => app.stopped(heldAttachmentsNotice, label);
 
     // Sign-out forgets the refused press: the next owner's first Home selection has the same number.
-    home("owner");
+    home("owner"); server.answer = "conflict";
     await compose("First words"); await send(); await refused();
-    await app.signIn(null); forgetBriefing(); draft = { text: "", revision: draft.revision + 1 }; await app.signIn("second");
-    home("second"); conflict = false;
+    await app.switchOwner();
+    home("second"); server.answer = "ok";
     await compose("Second words"); await send();
     let body = await posted(2);
     assert.deepEqual([body.text, body.homeBriefingRef?.id, body.attachmentIds], ["Second words", "item-1", undefined]);
 
     // The box still holds the words; an edit must not take the file or the Home message along.
-    conflict = true; home("second"); await attach("a.txt");
+    server.answer = "conflict"; home("second"); await attach("a.txt");
     await compose("Proof words"); await send(); await refused();
     assert.deepEqual([chat().state.draft, files(), currentFollowUp()?.id, chat().kept], ["Proof words", ["a.txt"], "item-1", []]);
-    conflict = false;
+    server.answer = "ok";
     await compose("Unrelated words"); await send(); await stopped("an unrelated Send");
     assert.deepEqual([chat().state.draft, files(), currentFollowUp()?.id], ["Unrelated words", ["a.txt"], "item-1"]);
     await removeFiles(); await send(); await stopped("a Send with only the Home message left");
@@ -262,35 +278,102 @@ test("files and a Home message of a conflicted press never ride a different mess
     assert.deepEqual([body.text, body.homeBriefingRef, body.attachmentIds], ["Unrelated words", undefined, undefined]);
 
     // The box was edited before the refusal arrived, and the same words about another email are a different message.
-    const email = { accountId: "acct-a", threadId: "t01", messageId: "t01m1", revision: "r1" };
-    let answer; gate = new Promise(resolve => { answer = resolve; });
-    conflict = true; await attach("b.txt");
+    let answer; server.gate = new Promise(resolve => { answer = resolve; });
+    server.answer = "conflict"; await attach("b.txt");
     await compose("Ask this"); await send(email);
     await until(() => posts.length === 5, "the question was not posted");
-    await compose("Typing more"); answer(); gate = null;
-    await until(() => chat().error === conflictNotice + conflictMailNote, "the conflict was not explained: " + chat().error);
+    await compose("Typing more"); answer(); server.gate = null;
+    await until(() => chat().error === conflictNotice + conflictMailNote, "the conflict was not explained");
     assert.deepEqual(chat().kept.map(k => [k.text, k.context, k.canRetry]), [["Ask this", "Mail message", false]]);
-    conflict = false;
+    server.answer = "ok";
     await send(); await stopped("the newer words");
     await compose("Ask this");
-    await send({ ...email, threadId: "t02", messageId: "t02m1" }); await stopped("the same words about another email");
+    await send(otherEmail); await stopped("the same words about another email");
     await send(); await stopped("the same words without the email");
     await settle(() => chat().dismissHeld(chat().kept[0].id));
     assert.deepEqual([chat().error, chat().errorIsNotice, files()], [dismissedNotice, true, ["b.txt"]]);
-    await compose("Typing more"); await send(); await stopped("an unrelated Send after Dismiss");
+    await send(email); await app.stopped(removedContextNotice, "the same question after Dismiss");
+    await compose("Typing more"); await send(); await app.stopped(removedContextNotice, "an unrelated Send after Dismiss");
     await removeFiles(); await attach("b.txt"); await send();
     body = await posted(6);
     assert.deepEqual([body.text, body.attachmentIds.length], ["Typing more", 1], "a file attached again on purpose goes");
 
     // The same words about the same email, whose revision moved, are a deliberate new send of that message.
-    conflict = true; await attach("c.txt");
+    server.answer = "conflict"; await attach("c.txt");
     await compose("Ask this"); await send(email);
-    await until(() => chat().error === conflictNotice + conflictMailNote, "the conflict was not explained: " + chat().error);
-    conflict = false; await send({ ...email, revision: "r2" });
+    await until(() => chat().error === conflictNotice + conflictMailNote, "the conflict was not explained");
+    server.answer = "ok"; await send({ ...email, revision: "r2" });
     body = await posted(8);
     assert.deepEqual([body.mailSelection.revision, body.attachmentIds.length], ["r2", 1]);
     assert.notEqual(body.submissionId, posts[6].submissionId);
     assert.deepEqual(posts.map(post => post.text),
       ["First words", "Second words", "Proof words", "Unrelated words", "Ask this", "Typing more", "Ask this", "Ask this"], "nothing was sent by itself");
+  } finally { await app.close(); }
+});
+
+test("a file and Home message of a dismissed or already sent message never go into a later one by themselves",
+  { skip: !dom && "requires the repository's web workspace dependencies" }, async () => {
+  const app = await contextChat();
+  try {
+    const { settle, chat, posts, server, unconfirmedSendNotice, dismissedNotice, heldAttachmentsNotice, removedContextNotice, alreadySentNotice,
+      keptAttachedNotice, currentFollowUp, forgetFollowUp, home, until, compose, send, attach, removeFiles, files, posted } = app;
+    const lose = async (text, mail) => {
+      server.answer = "lost";
+      await compose(text); await send(mail);
+      await until(() => chat().error === unconfirmedSendNotice, "the lost answer was not explained");
+      assert.equal(chat().errorIsNotice, false, "a lost answer is a connection problem");
+      server.answer = "ok";
+    };
+    const dismiss = async (at = 0) => {
+      await settle(() => chat().dismissHeld(chat().kept[at].id));
+      assert.deepEqual([chat().error, chat().errorIsNotice], [dismissedNotice, true]);
+    };
+    const blocked = label => app.stopped(removedContextNotice, label);
+
+    // An owner change forgets the dismissed context: the next owner's first Home selection has the same number.
+    home("owner"); await lose("Before sign-out"); await dismiss();
+    await app.switchOwner(); home("second");
+    await compose("Second owner"); await send();
+    assert.equal((await posted(2)).homeBriefingRef.id, "item-1");
+
+    home("second"); await attach("a.txt"); await lose("First question"); await dismiss();
+    assert.deepEqual([files(), currentFollowUp()?.id, chat().kept], [["a.txt"], "item-1", []]);
+    await send(); await blocked("the dismissed words again");
+    await compose("Later question"); await send(); await blocked("a later question");
+    await removeFiles(); await send(); await blocked("a later question with only the Home message");
+    forgetFollowUp(); await send();
+    let body = await posted(4);
+    assert.deepEqual([body.text, body.homeBriefingRef, body.attachmentIds, chat().error], ["Later question", undefined, undefined, ""]);
+
+    // Identical words about another selected email never take the dismissed file; attaching it again is deliberate.
+    await attach("b.txt"); await lose("What does this say?", email); await dismiss();
+    await send(otherEmail); await blocked("the same words about another email");
+    await removeFiles(); await attach("b.txt"); await send(otherEmail);
+    body = await posted(6);
+    assert.deepEqual([body.mailSelection.threadId, body.attachmentIds.length], ["t02", 1]);
+
+    // Dismiss leaves an exact retry of the other held press as it was.
+    await attach("c.txt"); await lose("Retry me"); await lose("Retry me");
+    await dismiss();
+    await send(); await blocked("the words of the other held press");
+    await settle(() => chat().retryHeld(chat().kept[0].id));
+    body = await posted(9);
+    assert.deepEqual([body.submissionId, body.attachmentIds, files()], [posts[7].submissionId, posts[7].attachmentIds, []]);
+
+    // "Already sent": only the same words about the same email may take the file, also after another send succeeded.
+    await attach("d.txt"); server.answer = "sent";
+    await compose("Same words"); await send(email);
+    await until(() => chat().error === alreadySentNotice + keptAttachedNotice, "already sent was not explained");
+    server.answer = "ok";
+    const stopped = label => app.stopped(heldAttachmentsNotice, label);
+    await compose("Same words"); await send(otherEmail); await stopped("the same words about another email after already sent");
+    await send(); await stopped("the same words without the email after already sent");
+    await settle(() => assert.equal(chat().sendMail("Summarize this message.", otherEmail), true));
+    await until(() => posts.length === 11 && !chat().turnBusy, "the Mail question was not sent");
+    assert.equal(posts[10].attachmentIds, undefined);
+    await compose("Unrelated words"); await send(); await stopped("an unrelated Send after another send succeeded");
+    await compose("Same words"); await send(email);
+    body = await posted(12);
+    assert.deepEqual([body.text, body.attachmentIds.length, files()], ["Same words", 1, []]);
   } finally { await app.close(); }
 });
