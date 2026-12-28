@@ -21,11 +21,12 @@ describe('a Stop ends the work running for one owner (#2762)', () => {
     registry.add({ stop: key => { asked.push('slow'); return key === 'dan' ? slow : 0; } });
     registry.add(mine);
     registry.add({ stop: () => { asked.push('broken'); throw new Error('broken'); } });
-    registry.add({ stop: key => (key === 'someone-else' ? 5 : 0), saysStop: key => key === 'someone-else' });
+      registry.add({ stop: key => (key === 'someone-else' ? 5 : 0), saysStop: key => key === 'someone-else' });
+    registry.add({ stop: () => ({ stopped: 0, partial: 1 }) });
     const stopping = registry.stopAll('DAN', mine);
     registry.add({ stop: () => { asked.push('newer'); return 1; } });
     release();
-    expect(await stopping).toEqual({ stopped: 2, failures: [expect.any(Error)] });
+    expect(await stopping).toEqual({ stopped: 2, partial: 1, failures: [expect.any(Error)] });
     expect(asked).toEqual(['slow', 'broken']);
     expect(registry.saysStop('dan')).toBe(false);
     expect(registry.saysStop('someone-else')).toBe(true);
@@ -57,7 +58,7 @@ describe('a Stop ends the work running for one owner (#2762)', () => {
       const theirs = turn('b.b.b', 'Theirs');
       await vi.waitFor(() => expect(releases.size).toBe(2), { timeout: 10_000 });
 
-      expect(await app.ownerWork.stopAll(owner)).toEqual({ stopped: 1, failures: [] });
+      expect(await app.ownerWork.stopAll(owner)).toEqual({ stopped: 1, partial: 0, failures: [] });
       expect((await mine).body).toContain('"code":"stopped"');
       releases.get('Theirs')!();
       expect((await theirs).body).toContain('Done: Theirs');
@@ -77,11 +78,15 @@ describe('a Stop ends the work running for one owner (#2762)', () => {
     const list = vi.fn(async () => [
       { id: '1', state: 'Running', startedAt: started },
       { id: '2', state: 'Running', startedAt: new Date(Date.now() + 60_000).toISOString() },
+      { id: '3', state: 'Running', startedAt: started },
     ]);
     const app = buildApp(config, createLogger({ ...config, logLevel: 'silent' }), {
       auth: async () => ({ objectId: owner, tenantId: config.auth.tenantId, displayName: 'Dan' }),
       taskStore: { list } as unknown as NonNullable<BuildAppOptions['taskStore']>,
-      taskController: { control: async (id, command) => { controls.push([id, command]); return { kind: 'ok', task: {} as never }; } },
+      taskController: { control: async (id, command) => {
+        controls.push([id, command]);
+        return id === '3' ? { kind: 'invalid-transition' } : { kind: 'ok', task: {} as never };
+      } },
     });
     try {
       await app.ready();
@@ -109,16 +114,17 @@ describe('a Stop ends the work running for one owner (#2762)', () => {
       await scrolling(other);
       sent.length = 0;
 
-      expect(await app.ownerWork.stopAll(other)).toEqual({ stopped: 1, failures: [] });
+      expect(await app.ownerWork.stopAll(other)).toEqual({ stopped: 1, partial: 0, failures: [] });
       expect([cancelled, controls]).toEqual([[], []]);
       expect(sent.map(frame => frame.owner)).toEqual([other]);
       sent.length = 0;
 
       const stopping = app.ownerWork.stopAll(owner);
       await app.backgroundJobs.start('image', 'Newer poster', 2, () => { cancelled.push('newer'); });
-      expect(await stopping).toEqual({ stopped: 3, failures: [] });
+      // The task that refused the pause is reported as not wholly stopped, never as stopped.
+      expect(await stopping).toEqual({ stopped: 3, partial: 1, failures: [] });
       expect(cancelled).toEqual(['poster']);
-      expect(controls).toEqual([['1', { action: 'pause' }]]);
+      expect(controls).toEqual([['1', { action: 'pause' }], ['3', { action: 'pause' }]]);
       expect(list).toHaveBeenCalledWith({ state: 'Running', limit: 100, offset: 0 });
       expect(sent).toEqual([{ owner, input: expect.objectContaining({ action: 'scroll', mode: 'stop' }) }]);
       expect((await app.backgroundJobs.list()).map(job => [job.title, job.status])).toEqual(

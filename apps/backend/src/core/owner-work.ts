@@ -7,9 +7,12 @@ import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
  * scheduled, queued to send or already done is changed, and no call ends.
  */
 
+/** `partial` counts work Stop reached but could not wholly end: too late, refused, or not yet confirmed. */
+export type StopReport = number | { readonly stopped: number; readonly partial: number };
+
 export interface OwnerWork {
-  /** Ends what runs now for `owner` (lowercase object id) and returns how many items it ended. */
-  readonly stop: (owner: string) => number | Promise<number>;
+  /** Ends what runs now for `owner` (lowercase object id) and reports how much it ended. */
+  readonly stop: (owner: string) => StopReport | Promise<StopReport>;
   /** Whether Jarvis is saying "stop" aloud in it now, so another microphone hearing that is not Dan. */
   readonly saysStop?: (owner: string) => boolean;
 }
@@ -17,7 +20,9 @@ export interface OwnerWork {
 export interface OwnerWorkRegistry {
   add(work: OwnerWork): () => void;
   /** `except` is the caller's own work, which it has already ended itself. */
-  stopAll(owner: string, except?: OwnerWork): Promise<{ readonly stopped: number; readonly failures: readonly unknown[] }>;
+  stopAll(owner: string, except?: OwnerWork): Promise<{
+    readonly stopped: number; readonly partial: number; readonly failures: readonly unknown[];
+  }>;
   saysStop(owner: string, except?: OwnerWork): boolean;
 }
 
@@ -35,8 +40,11 @@ export function createOwnerWork(): OwnerWorkRegistry {
         try { return Promise.resolve(work.stop(key)); } catch (error) { return Promise.reject(error); }
       });
       const settled = await Promise.allSettled(asked);
+      const reports = settled.flatMap(result => (result.status !== 'fulfilled' ? []
+        : [typeof result.value === 'number' ? { stopped: result.value, partial: 0 } : result.value]));
       return {
-        stopped: settled.reduce((total, result) => total + (result.status === 'fulfilled' ? result.value : 0), 0),
+        stopped: reports.reduce((total, report) => total + report.stopped, 0),
+        partial: reports.reduce((total, report) => total + report.partial, 0),
         failures: settled.flatMap(result => (result.status === 'rejected' ? [result.reason as unknown] : [])),
       };
     },
@@ -52,14 +60,13 @@ export async function stopOtherOwnerWork(
   registry: OwnerWorkRegistry, owner: string, except: OwnerWork | undefined, log: Pick<FastifyBaseLogger, 'info' | 'warn'>,
   language: 'en' | 'da',
 ): Promise<void> {
-  const { stopped, failures } = await registry.stopAll(owner, except);
+  const { stopped, partial, failures } = await registry.stopAll(owner, except);
   if (stopped > 0) log.info({ stopped, language }, 'voice.work_stopped');
+  if (partial > 0) log.warn({ where: 'owner_stop', failure: 'PartialStop' }, 'voice.live_entry.error');
   for (const failure of failures) log.warn({ where: 'owner_stop', failure: errorName(failure) }, 'voice.live_entry.error');
 }
 
-type App = Pick<FastifyInstance, 'ownerWork' | 'ownerObjectId' | 'backgroundJobs' | 'workspaceCommands' | 'taskStore' | 'taskController'> & {
-  readonly log: Pick<FastifyBaseLogger, 'warn'>;
-};
+type App = Pick<FastifyInstance, 'ownerWork' | 'ownerObjectId' | 'backgroundJobs' | 'workspaceCommands' | 'taskStore' | 'taskController'>;
 
 /** The work no turn or call holds. Jobs and Factory tasks carry no owner: their own routes treat every one as the owner's. */
 export function addBackgroundOwnerWork(app: App): void {
@@ -70,7 +77,8 @@ export function addBackgroundOwnerWork(app: App): void {
 }
 
 // Pause keeps a task's session, so Dan can resume it; cancel would delete it. Queued (Ready) tasks are not running and stay.
-async function pauseRunningTasks(app: App): Promise<number> {
+// A refused pause, or one the worker has not confirmed yet, is never counted as stopped.
+async function pauseRunningTasks(app: App): Promise<StopReport> {
   const { taskStore, taskController } = app;
   if (!taskStore || !taskController) return 0;
   const at = Date.now();
@@ -79,7 +87,6 @@ async function pauseRunningTasks(app: App): Promise<number> {
     // A task first started after the Stop is newer work.
     .filter(task => !task.startedAt || Date.parse(task.startedAt) <= at)
     .map(task => taskController.control(task.id, { action: 'pause' })));
-  const refused = results.filter(result => result.kind !== 'ok').length;
-  if (refused > 0) app.log.warn({ where: 'owner_stop', failure: 'FactoryPauseRefused' }, 'voice.live_entry.error');
-  return results.length - refused;
+  const stopped = results.filter(result => result.kind === 'ok' && result.task.state !== 'PauseRequested').length;
+  return { stopped, partial: results.length - stopped };
 }

@@ -2735,6 +2735,7 @@ try {
           briefing, afterScheduledWake, queue, gateway: piGateway, proactive: proactiveStore, piStore, comms: brainComms,
           // Any stored route this build cannot run, or an unreadable one, claims nothing.
           route: piBrain.route,
+          ownerWork: app.ownerWork,
           ...(piActionReceipts ? { actionReceipts: piActionReceipts } : {}),
           ...(runReflection ? { runReflection: piBrain.judgmentWork(runReflection, 'deferred') } : {}),
           ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}),
