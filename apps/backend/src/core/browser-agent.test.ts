@@ -12,6 +12,7 @@ import { createPcModule, createdChromeTab, pcTurn, type PcTurn } from '../pc/pc-
 import { DesktopPcChannel } from './desktop-pc.js';
 import { confirmToolCall } from './tool-calls.js';
 import { withConfirmationTurn } from './owner-interactions.js';
+import { WorkspaceCommandBroker } from './workspace-commands.js';
 
 const live = () => new AbortController().signal;
 const snapshot = { tabId: 'tab_1', snapshotId: '2ed79a11-b638-5283-84d6-a362ee8fc50f', title: 'Wikipedia', url: 'https://en.wikipedia.org/', elements: [] } as BrowserSnapshot;
@@ -35,6 +36,74 @@ describe('the browser planner refuses a goal that mentions a password or a card,
   it('still gives no decision for an empty goal or when no decision provider is available', async () => {
     await expect(decide('   ')).resolves.toBeNull();
     await expect(decide('Click the Search button')).resolves.toBeNull();
+  });
+});
+
+describe('a browser task whose progress window cannot be shown', () => {
+  const ownerId = 'owner-1';
+
+  async function setup(connect: (broker: WorkspaceCommandBroker, commands: string[]) => void, signal: AbortSignal = live()) {
+    const broker = new WorkspaceCommandBroker();
+    const commands: string[] = [];
+    connect(broker, commands);
+    const act = vi.fn(async () => ({ acted: true, action: 'click' }));
+    let reads = 0;
+    const tools: Record<string, (input: unknown) => Promise<unknown>> = {
+      pc_browser_tabs: async () => ({ tabs: [{ id: 'tab_1', title: 'Example', url: 'https://example.com/', focused: true }], nextOffset: null }),
+      pc_browser_snapshot: async () => ({
+        ...snapshot, snapshotId: `snapshot-${reads += 1}`, url: 'https://example.com/',
+        elements: [{ index: 0, role: 'button', name: act.mock.calls.length ? 'Done' : 'Search', value: '' }],
+      }),
+      pc_browser_act: act,
+    };
+    const request = {
+      headers: {}, log: { info: vi.fn(), warn: vi.fn() }, agentPrincipal: null, principal: { objectId: ownerId },
+      server: { ownerObjectId: ownerId, workspaceCommands: broker, jarvisTools: { get: (name: string) => ({ execute: tools[name] }) } },
+    } as unknown as FastifyRequest;
+    const agent = createBrowserAgent(
+      { decide: async () => ({ operation: 'click', confidence: 1, targetIndex: 0, completesGoal: true }) },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+    );
+    return { act, commands, run: () => agent.runTask({ goal: 'Click Search' }, request, signal) };
+  }
+
+  const silentScreen = (broker: WorkspaceCommandBroker, commands: string[]) => {
+    broker.connect(ownerId, (event, data) => {
+      if (event === 'workspace-command') commands.push((data as { command: { operation: string } }).command.operation);
+      return true;
+    });
+  };
+
+  it('does the work once and stops sending the window after a screen never acknowledges it', async () => {
+    vi.useFakeTimers();
+    try {
+      const task = await setup(silentScreen);
+      const result = task.run();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(result).resolves.toMatchObject({ status: 'completed', tabId: 'tab_1', actionOutcome: 'clicked' });
+      expect(task.act).toHaveBeenCalledOnce();
+      expect(task.commands).toEqual(['create']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('still stops on Stop while it waits for the screen, without acting', async () => {
+    const stop = new AbortController();
+    const task = await setup(silentScreen, stop.signal);
+    const result = task.run();
+    await vi.waitFor(() => expect(task.commands).toEqual(['create']));
+    stop.abort();
+    await expect(result).rejects.toThrow('Browser task stopped before completion.');
+    expect(task.act).not.toHaveBeenCalled();
+  });
+
+  it('still refuses when Windows access for the request has ended', async () => {
+    const task = await setup(silentScreen);
+    const origin = { clientId: '11111111-1111-4111-8111-111111111111', ownerId, surface: 'desktop' as const, held: () => false };
+    await expect(windowsTurn.run(origin, task.run)).rejects.toThrow('Windows access for this request ended');
+    expect(task.act).not.toHaveBeenCalled();
+    expect(task.commands).toEqual([]);
   });
 });
 

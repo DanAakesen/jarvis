@@ -866,7 +866,7 @@ const timedEvent = (start: string, end: string, extra: Record<string, unknown>) 
   ({ status: 'confirmed', start: { dateTime: start }, end: { dateTime: end }, ...extra });
 
 /** The iPhone as Jarvis sees it: it acknowledges each command and uploads a lookup's card before the tool reads it. */
-async function connectPhone(world: ParityWorld, commands: Result[]) {
+async function connectPhone(world: ParityWorld, commands: Result[], refusal?: string) {
   const headers = { authorization: 'Bearer a.b.c' };
   const places = (command: Result) => {
     if (command.ordinal) return [{ name: 'Bike Shed South', address: 'Example Lane 2', travelSeconds: 600 }];
@@ -882,6 +882,10 @@ async function connectPhone(world: ParityWorld, commands: Result[]) {
     commands.push(command);
     const found = command.operation === 'apple-maps' ? places(command) : undefined;
     queueMicrotask(async () => {
+      if (refusal) {
+        world.app.workspaceCommands.acknowledge(parityOwner, phone.sessionId, command.commandId, false, refusal, 'refused');
+        return;
+      }
       world.app.workspaceCommands.acknowledge(parityOwner, phone.sessionId, command.commandId, true, undefined, undefined,
         found && { matches: found.length, spoken: command.speakResult === true,
           ...(command.nearest ? { nearest: true, originSource: 'precise_iphone' as const } : {}) });
@@ -1885,82 +1889,105 @@ describe('the fetch guard around the fake GitHub', () => {
   });
 });
 
-describe('browser_do asked from the iPhone, by the state of that phone\'s screen stream', () => {
-  const noPhone = 'The iPhone that asked is not connected or could not be identified, so nothing was shown on any device.';
-  type Stream = 'connected' | 'off' | 'off with the progress window skipped' | 'lost as the click runs' | 'no screen at all';
+async function history(world: ParityWorld) {
+  const response = await world.app.inject({ method: 'GET', url: '/conversation/history', headers: { authorization: 'Bearer a.b.c' } });
+  expect(response.statusCode).toBe(200);
+  return response.json<{ messages: Array<{ id: string; text: string; role: string; replyToTurnId?: string; toolCalls: unknown[] }> }>().messages;
+}
 
-  it.each(surfaces.flatMap(surface => (['connected', 'off', 'off with the progress window skipped', 'lost as the click runs', 'no screen at all'] as const)
-    .map(stream => [surface, stream] as const)))('%s, stream %s', { timeout: 120_000 }, async (surface, stream: Stream) => {
-    const domain = pcControl();
-    const runs: string[] = [];
-    let drop = () => {};
-    const world = await createParityWorld({ ...domain.options, ...(surface === 'live' ? { live: true } : {}),
-      onToolRun: tool => { runs.push(tool); if (tool === 'pc_browser_act' && stream === 'lost as the click runs') drop(); } });
-    try {
-      const commands = world.app.workspaceCommands;
-      if (stream !== 'no screen at all') {
-        ensureWorkspaceTab(commands, parityOwner);
-        const phone = await connectPhone(world, []);
-        drop = () => phone.close();
+/** The progress window only reports the task: without a screen for it the PC still does the work once and says what it saw. */
+describe('browser_do asked from the iPhone, by the state of that phone\'s screen stream', () => {
+  const streams = ['connected', 'off', 'refusing the window', 'lost as the click runs', 'no screen at all',
+    'off, and the PC is closed', 'lost as the click runs, and the PC drops'] as const;
+  type Stream = typeof streams[number];
+
+  it.each(surfaces.flatMap(surface => streams.map(stream => [surface, stream] as const)))(
+    '%s, stream %s', { timeout: 120_000 }, async (surface, stream: Stream) => {
+      const domain = pcControl();
+      const runs: string[] = [];
+      let drop = () => {};
+      const world = await createParityWorld({ ...domain.options, ...(surface === 'live' ? { live: true } : {}),
+        onToolRun: tool => {
+          runs.push(tool);
+          if (tool === 'pc_browser_act' && stream.startsWith('lost')) drop();
+        } });
+      if (stream === 'lost as the click runs, and the PC drops') {
+        // The PC clicks, then goes away before its receipt arrives.
+        const pc = domain.pc as unknown as { execute(command: string, ...rest: unknown[]): unknown };
+        const execute = pc.execute.bind(domain.pc);
+        pc.execute = (command, ...rest) => {
+          const result = execute(command, ...rest);
+          if (command === 'browser_act') domain.pc.detach();
+          return result;
+        };
       }
-      const voice = await speaker(surface, world);
-      if (stream === 'off' || stream === 'off with the progress window skipped') drop();
-      if (stream === 'off with the progress window skipped') {
-        const execute = commands.execute.bind(commands);
-        vi.spyOn(commands, 'execute').mockImplementation(async (owner, command, signal, options) =>
-          'view' in command && command.view.title === 'Browser task' ? undefined as never : execute(owner, command, signal, options));
-      }
-      let turn = 0;
-      const ask = async (tool: string) => {
-        const action = domain.actions.find(candidate => candidate.tool === tool)!;
+      try {
+        const commands = world.app.workspaceCommands;
+        const onPhone: Result[] = [];
+        const elsewhere: Result[] = [];
+        if (stream !== 'no screen at all') {
+          // Another signed-in screen, which must not receive the window of a request the iPhone made by voice.
+          const other = commands.connect(parityOwner, (event, data) => {
+            if (event !== 'workspace-command') return true;
+            const { command } = data as unknown as { command: Result };
+            elsewhere.push(command);
+            queueMicrotask(() => { commands.acknowledge(parityOwner, other.sessionId, command.commandId, true); });
+            return true;
+          });
+          const phone = await connectPhone(world, onPhone,
+            stream === 'refusing the window' ? 'Plain text is not shown as a window.' : undefined);
+          drop = () => phone.close();
+        }
+        const voice = await speaker(surface, world);
+        if (stream === 'off' || stream === 'off, and the PC is closed') drop();
+        if (stream === 'off, and the PC is closed') domain.pc.detach();
+
+        const action = domain.actions.find(candidate => candidate.tool === 'browser_do')!;
         let tools: readonly McpRecord[] = [];
         world.foundry.enqueue(script(action, seen => { tools = [...seen]; }));
-        const redeliver = await voice.say(action.said, turn += 1);
+        const redeliver = await voice.say(action.said, 1);
         const outcome = tools.filter(record => record.tool === 'call_tool').at(-1)!.outcome.body!;
-        const before = { runs: [...runs], writes: domain.writes().length };
+        const ran = [...runs];
+        const written = [...domain.writes()];
         await redeliver();
         await sleep(250);
-        expect({ runs, writes: domain.writes().length }, 'redelivery repeats nothing').toEqual(before);
-        return outcome;
-      };
-      const clicks = () => domain.writes().filter(command => command === 'browser_act').length;
+        expect(runs, 'redelivery runs nothing again').toEqual(ran);
+        expect(domain.writes(), 'redelivery writes nothing again').toEqual(written);
 
-      const outcome = await ask('browser_do');
-      // Typed Chat is not tied to a device: the progress window goes to whichever screen is connected.
-      const tied = surface !== 'chat';
-      if (stream === 'no screen at all' || (stream === 'off' && tied)) {
-        expect(outcome).toMatchObject({ outcome: 'refused',
-          result: { refused: stream === 'no screen at all' ? 'No active signed-in workspace is connected.' : noPhone } });
-        expect(runs).toEqual(['browser_do', 'pc_browser_tabs']);
-        expect(domain.writes(), 'only reads reached the PC').toHaveLength(0);
-        // The PC itself is reachable: the direct tools need no phone screen.
-        await ask('pc_browser_snapshot');
-        expect(await ask('pc_browser_act')).toMatchObject({ outcome: 'ok', result: { acted: true } });
-        expect(clicks()).toBe(1);
-      } else if (stream === 'lost as the click runs' && tied) {
-        expect(outcome).toMatchObject({ outcome: 'error', result: { outcomeUnknown: true,
-          error: `Already ran page actions in the external browser (Chrome), but reading the page failed: ${noPhone} Check the page before repeating.` } });
-        expect(runs.at(-1), 'the task stops before it checks the result').toBe('pc_browser_snapshot');
-        expect(clicks()).toBe(1);
-      } else {
-        expect(outcome).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
-        expect(clicks()).toBe(1);
+        const clicks = domain.pc.commands.filter(sent => sent.command === 'browser_act');
+        let saved: Record<string, unknown>;
+        if (stream === 'off, and the PC is closed') {
+          expect(outcome).toMatchObject({ outcome: 'refused', result: { refused: 'Jarvis is not open on the PC.' } });
+          expect(clicks).toEqual([]);
+          saved = { tool: 'browser_do', outcome: 'refused' };
+        } else if (stream === 'lost as the click runs, and the PC drops') {
+          expect(outcome).toMatchObject({ outcome: 'error', result: { outcomeUnknown: true } });
+          expect(clicks).toHaveLength(1);
+          expect(runs.at(-1), 'nothing is read or clicked after the lost receipt').toBe('pc_browser_act');
+          saved = { tool: 'browser_do', outcome: 'error', outcomeUnknown: true };
+        } else {
+          expect(outcome).toMatchObject({ outcome: 'ok', result: { status: 'completed', tabId: 'tab-101' } });
+          expect(clicks).toMatchObject([{ arguments: { tabId: 'tab-101', action: 'click' } }]);
+          expect(runs, 'the result is still checked on the page').toEqual(['browser_do', ...action.inner!]);
+          saved = { tool: 'browser_do', outcome: 'ok' };
+        }
+        expect((await history(world))[0]?.toolCalls).toMatchObject([saved]);
+
+        const progress = (screen: readonly Result[]) => screen.filter(command => command.view?.title === 'Browser task');
+        // Typed Chat is not tied to a device, so without the phone its new window still goes to the connected screen.
+        const onOtherScreen = surface === 'chat' && stream === 'off';
+        expect(progress(elsewhere).length > 0, 'window on another screen').toBe(onOtherScreen);
+        if (stream === 'connected') expect(progress(onPhone).at(-1)?.view.data.content).toContain('Result: Goal independently verified');
+        if (stream === 'refusing the window') expect(progress(onPhone), 'a refused window is not sent again').toHaveLength(1);
+        await voice.end();
+      } finally {
+        await world.close();
+        domain.close?.();
       }
-      await voice.end();
-    } finally {
-      vi.restoreAllMocks();
-      await world.close();
-      domain.close?.();
-    }
-  });
+    });
 });
 
 describe('action receipts in History', () => {
-  async function history(world: ParityWorld) {
-    const response = await world.app.inject({ method: 'GET', url: '/conversation/history', headers: { authorization: 'Bearer a.b.c' } });
-    expect(response.statusCode).toBe(200);
-    return response.json<{ messages: Array<{ id: string; text: string; role: string; replyToTurnId?: string; toolCalls: unknown[] }> }>().messages;
-  }
 
   it.each(surfaces)('keeps a background Chrome open unverified in %s through replay', async surface => {
     const domain = pcControl();

@@ -87,6 +87,12 @@ export class WindowsV2Refusal extends ToolRefusal {
 }
 
 /**
+ * No screen can take this window: none is connected, the one it is bound to is gone, or no connected screen holds it.
+ * Never thrown for access, policy or cancellation, so a caller whose window only reports other work may skip it.
+ */
+export class WorkspaceScreenUnavailable extends ToolRefusal {}
+
+/**
  * Structured refusal thrown when a command WAS delivered to a workspace client that explicitly acknowledged
  * `applied: false` with `outcome: 'refused'`. Extends `ToolRefusal` for backward compatibility while exposing
  * `dispatchState: 'sent_refused'`, so a caller never reads it as a command that never left the backend.
@@ -724,7 +730,9 @@ export class WorkspaceCommandBroker {
     ownerId: string,
     command: WorkspaceCommand,
     signal: AbortSignal,
-    options?: { readonly visibleControlsOnly?: boolean; readonly archiveInVoiceHistory?: boolean; readonly artifactVersion?: number },
+    options?: { readonly visibleControlsOnly?: boolean; readonly archiveInVoiceHistory?: boolean; readonly artifactVersion?: number;
+      /** An update that may only reach a screen already holding the window, never move it to another one. */
+      readonly holdingScreenOnly?: boolean },
   ): Promise<keyof typeof chatDeliveryReceipts | void> {
     if (command.operation === 'current-location') throw new ToolRefusal('Use the location tool to request a current fix.');
     if (command.target !== 'phone') assertWindowsActionsAllowed(ownerId);
@@ -824,7 +832,8 @@ export class WorkspaceCommandBroker {
     command: WorkspaceCommand,
     signal: AbortSignal,
     recipientsOnly?: 'browsers' | 'desktops',
-    options?: { readonly visibleControlsOnly?: boolean; readonly archiveInVoiceHistory?: boolean; readonly artifactVersion?: number },
+    options?: { readonly visibleControlsOnly?: boolean; readonly archiveInVoiceHistory?: boolean; readonly artifactVersion?: number;
+      readonly holdingScreenOnly?: boolean },
   ): Promise<AppleMapsReceipt | undefined> {
     if (
       command.operation !== 'apple-maps' &&
@@ -844,7 +853,7 @@ export class WorkspaceCommandBroker {
     const ownerConnections = this.connections.get(ownerId);
     if (!ownerConnections || ownerConnections.size === 0) {
       if (recipientsOnly === 'browsers') return;
-      throw new ToolRefusal(command.target === 'desktop' || command.target === 'phone'
+      throw new WorkspaceScreenUnavailable(command.target === 'desktop' || command.target === 'phone'
         ? `No ${command.target} workspace is connected. Connected devices: none.`
         : 'No active signed-in workspace is connected.');
     }
@@ -887,11 +896,13 @@ export class WorkspaceCommandBroker {
     if (bound && !originating) throw new ToolRefusal('The originating Windows app is disconnected.');
     const phoneConnection = phoneBound ? this.originatingPhoneConnection(phoneBound) : undefined;
     if (phoneBound && !phoneConnection) {
-      throw new ToolRefusal('The iPhone that asked is not connected or could not be identified, so nothing was shown on any device.');
+      throw new WorkspaceScreenUnavailable('The iPhone that asked is not connected or could not be identified, so nothing was shown on any device.');
     }
     // With no authenticated origin, "active" would be whichever device reported last, which can be another device than the one
     // Dan is using. An operation on one existing window goes only to a device that actually holds that window.
-    const viewScoped = !originating && !phoneConnection && target === 'active' ? existingWindowOperand(command) : undefined;
+    const viewScoped = !originating && !phoneConnection && target === 'active'
+      ? options?.holdingScreenOnly && command.operation === 'update' ? command.viewId : existingWindowOperand(command)
+      : undefined;
     const candidates = [...ownerConnections.values()].filter((connection) => {
       if (originating && connection !== originating) return false;
       if (phoneConnection && connection !== phoneConnection) return false;
@@ -914,7 +925,7 @@ export class WorkspaceCommandBroker {
       if (recipientsOnly === 'browsers') return;
       if (selection) return { matches: 0, reason: 'expired_lookup' };
       if (viewScoped && candidates.length > 0) {
-        throw new ToolRefusal('No connected device reports that window as open, so nothing was changed. Use a window from the current list, or ask Dan which one he means.');
+        throw new WorkspaceScreenUnavailable('No connected device reports that window as open, so nothing was changed. Use a window from the current list, or ask Dan which one he means.');
       }
       if (command.operation === 'current-location') throw new ToolRefusal('Open an updated Jarvis iPhone app to get the current location.');
       if (needsNearest) throw new ToolRefusal('Open an updated Jarvis iPhone app to find the closest matching business.');
@@ -922,7 +933,7 @@ export class WorkspaceCommandBroker {
       if (command.operation === 'apple-maps') throw new ToolRefusal('Open Jarvis on an iPhone with Apple Maps support, then ask again.');
       const kinds = [...new Set([...ownerConnections.values()]
         .map((connection) => connection.snapshot?.device?.kind ?? 'unknown device'))];
-      throw new ToolRefusal(`No ${target} workspace is connected. Connected devices: ${kinds.join(', ')}.`);
+      throw new WorkspaceScreenUnavailable(`No ${target} workspace is connected. Connected devices: ${kinds.join(', ')}.`);
     }
 
     if (command.operation === 'control') {

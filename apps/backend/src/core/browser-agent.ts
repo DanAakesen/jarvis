@@ -13,6 +13,7 @@ import { defaultSettings, readSettings } from './settings.js';
 import type { RoleModelSettings } from './settings.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import { internalBrowserActionUnavailableMessage } from './windows-browser.js';
+import { WorkspaceClientRefusal, WorkspaceDispatchError, WorkspaceScreenUnavailable } from './workspace-commands.js';
 import { isFastPathToolCall } from './tool-origin.js';
 import type { StopEvidence, StopMotion } from './work-context.js';
 import {
@@ -2145,13 +2146,24 @@ function operationLabel(decision: BrowserDecision): string {
   }
 }
 
+interface BrowserProgressWindow {
+  value: boolean;
+  /** A screen could not take it, so later steps do not try again or look for another screen. */
+  unavailable?: true;
+}
+
+/** The window only reports the task, so a screen that cannot take it never stops or repeats the browser work. */
 async function publishProgress(
   request: FastifyRequest,
   viewId: string,
   state: { browser: BrowserTargetLabel; step: number; action: string; target?: string; detail: string; final?: boolean },
   signal: AbortSignal,
-  created: { value: boolean },
+  created: BrowserProgressWindow,
 ): Promise<void> {
+  if (created.unavailable) {
+    signal.throwIfAborted();
+    return;
+  }
   const view = {
     version: 1 as const,
     title: 'Browser task',
@@ -2174,9 +2186,17 @@ async function publishProgress(
       operation: created.value ? 'update' : 'create',
       viewId,
       view,
-    }, signal, { archiveInVoiceHistory: false });
+    }, signal, { archiveInVoiceHistory: false, holdingScreenOnly: true });
     created.value = true;
   } catch (error) {
+    // The window's own delivery state says nothing about the browser work, so Stop and the time limit end it as themselves.
+    signal.throwIfAborted();
+    // Access and policy refusals still end the task; only the display itself is optional.
+    if (error instanceof WorkspaceScreenUnavailable ||
+        error instanceof WorkspaceClientRefusal || error instanceof WorkspaceDispatchError) {
+      created.unavailable = true;
+      return;
+    }
     if (error instanceof ToolRefusal || error instanceof ToolFailure) throw error;
     throw new ToolFailure('Browser progress could not be shown in the workspace.');
   }
@@ -2193,7 +2213,7 @@ export function createBrowserAgent(
   const runLimitMs = Number.isSafeInteger(limits.maxRunMs) && limits.maxRunMs! >= 1
     ? Math.min(maxRunMs, limits.maxRunMs!)
     : maxRunMs;
-  const clauseWindows = new Map<string, { viewId: string; created: { value: boolean } }>();
+  const clauseWindows = new Map<string, { viewId: string; created: BrowserProgressWindow }>();
 
   async function reportClause(
     request: FastifyRequest,
@@ -2820,7 +2840,7 @@ export function createBrowserAgent(
     refuseGmailComputerAccess(input.goal, input.url);
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(runLimitMs)]);
     const viewId = `browserTask_${randomUUID().replaceAll('-', '')}`;
-    const created = { value: false };
+    const created: BrowserProgressWindow = { value: false };
     const target = browserTargetFor();
     let tab: BrowserTab | undefined;
     const previousActions: string[] = [];
