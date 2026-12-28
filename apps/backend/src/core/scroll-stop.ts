@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
+import { stopSharedBrowserContinuousScroll } from './browser-agent.js';
 import { resolveActiveScrollStop, type ReflexClassifier, type ScrollStopResult } from './reflex.js';
 import type { StopMotion } from './work-context.js';
 import type { WindowsTurnOrigin } from './windows-origin.js';
@@ -27,6 +28,16 @@ export type TurnScrollStopResult = ScrollStopResult & {
   /** True when this is the answer already given for the same turn; nothing was sent again. */
   readonly replayed?: true;
 };
+
+/**
+ * Stops the continuous scroll running on the origin's shared tab now, if one is, with no Decision: Dan's spoken "Stop" is Stop all
+ * (#2762) and ends the scroll whoever started it.
+ */
+export async function stopRunningSharedScroll(request: FastifyRequest, origin: WindowsTurnOrigin | undefined, signal: AbortSignal): Promise<void> {
+  if (!origin?.tabId || !origin.grant) return;
+  if (!request.server.workspaceCommands?.windowsBrowserScrollState?.(origin, origin.tabId)?.continuousScrollActive) return;
+  await stopSharedBrowserContinuousScroll(request, origin, signal);
+}
 
 const turnTtlMs = 120_000;
 const maxTurns = 64;

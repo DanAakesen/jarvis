@@ -138,6 +138,8 @@ export type LiveOwnerWords = Omit<VoiceToolRequest, keyof VoiceToolIdentity | 't
  */
 export type LiveOwnerWordsResult =
   | { readonly kind: 'final'; readonly words: LiveOwnerWords }
+  /** Dan said "Stop" after the request: nothing of it runs and the delegation is not continued. */
+  | { readonly kind: 'stopped' }
   /** The call may come from the model reading a typed answer, with no new spoken words. */
   | { readonly kind: 'typed_answer' }
   /** No spoken request is associated with the call. */
@@ -452,6 +454,10 @@ export function createLiveDelegationAdapter(options: LiveDelegationAdapterOption
     return owner;
   };
   const taken = (by: readonly string[]) => takenAnswer([...calls.values()].filter(slot => slot.tookWords && by.includes(slot.identity.delegationId)));
+  const answerAfterStop = (slot: CallSlot) => {
+    slot.delegation.withheld = true;
+    answer(slot, cancelledBeforeDispatch);
+  };
 
   const stop = (slot: CallSlot) => {
     slot.controller.abort();
@@ -466,6 +472,7 @@ export function createLiveDelegationAdapter(options: LiveDelegationAdapterOption
       if (side.tool.needsOwnerWords) {
         const resolved = await ownerWords(slot, slot.tool);
         if (slot.settled) return;
+        if (resolved.kind === 'stopped') return answerAfterStop(slot);
         if (resolved.kind === 'typed_answer') return answer(slot, TYPED_ANSWER);
         if (resolved.kind === 'uncorrelated') return answer(slot, UNCORRELATED);
         if (resolved.kind === 'taken') return answer(slot, taken(resolved.by));
@@ -501,6 +508,7 @@ export function createLiveDelegationAdapter(options: LiveDelegationAdapterOption
       if (!isVoiceServerToolName(call.name)) return answer(slot, refuseVoiceToolCall({ ...slot.identity, name: call.name }, 'unsupported_tool').output);
       const owner = await ownerWords(slot, call.name);
       if (slot.settled) return;
+      if (owner.kind === 'stopped') return answerAfterStop(slot);
       if (owner.kind === 'typed_answer') return answer(slot, TYPED_ANSWER);
       if (owner.kind === 'uncorrelated') return answer(slot, UNCORRELATED);
       if (owner.kind === 'taken') return answer(slot, taken(owner.by));

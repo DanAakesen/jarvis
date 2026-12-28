@@ -7,6 +7,7 @@ import type { FastifyBaseLogger, FastifyRequest } from 'fastify';
 import WebSocket from 'ws';
 import type { ConversationStore } from '../core/conversation-store.js';
 import { createLiveUsageRecorder, type LiveUsageSink } from '../core/live-usage.js';
+import { stopRunningSharedScroll } from '../core/scroll-stop.js';
 import {
   markVoicePressUndispatched,
   saveTypedAnswer,
@@ -309,6 +310,10 @@ LiveTransportOptions,
   readonly typedMessageSent?: (epoch: number) => LiveTypedSend | undefined;
   /** Called once a typed answer is written, or queued, to that epoch's model as append `eventId`, before any later provider event. */
   readonly typedAnswerHandedOff?: (epoch: number, eventId: string, itemizedBooking?: true) => void;
+  /** Dan's Stop all, tapped or spoken: ends the join's waiting work that the broker does not hold (shared-view watches). */
+  readonly stopPending?: () => void;
+  /** Called before a typed message is taken, so a spoken "Stop" still being waited out ends only what came before it. */
+  readonly flushSpokenStop?: () => void;
 };
 
 export interface LiveEntryBindContext {
@@ -342,6 +347,11 @@ export interface LiveEntryBindContext {
   readonly windowsOrigin?: (at?: WindowsTurnOrigin) => WindowsTurnOrigin | undefined;
   /** Whether Dan is sharing this source right now (camera or screen), read from the transport's own record and never from a frame. False before the transport exists. */
   readonly sharing: (source: LiveShareSource) => boolean;
+  /**
+   * Dan's standalone spoken "Stop" (#2762), read by the join from its transcript of provider session `epoch`: what Stop all ends,
+   * ends, and the scroll on his shared tab stops. A replaced session's words are ignored and the call goes on.
+   */
+  readonly spokenStop: (epoch: number) => void;
   /**
    * The Home briefing this call's first offer named, already found current at the offer (see the header). Absent for a call that named
    * none. The join resolves it again for the ask it binds it to, and says what happened through `report`.
@@ -708,6 +718,9 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     let stops: LiveGrantStops | undefined;
     // Cancels the typed turns still unfinished when Dan's Live Stop applies (`createLiveTypedWorkspace`).
     let stopTyped: ReturnType<typeof createLiveTypedWorkspace>['stop'] | undefined;
+    // The join's own waiting work, ended by every Stop all, and its waiting spoken "Stop", decided before a typed message.
+    let stopPending: (() => void) | undefined;
+    let flushSpokenStop: (() => void) | undefined;
     // The Windows origin this call's first offer named and the host verified, with the offer's own words for it (`key`), so a reconnect
     // offer can only repeat them. Set once, when the grant is minted; no later offer rebinds it, and the client's words are never a stamp.
     let windowsContext: VerifiedOfferContext | undefined;
@@ -1280,6 +1293,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           windowsOrigin: windowsOriginNow,
           mail: mailForTurn,
           sharing: source => transport?.snapshot().sharing.includes(source) ?? false,
+          spokenStop,
           ...(named ? { homeBriefing: { ref: named.briefing.ref, port: named.port, report: reportBriefing } } : {}),
         });
         if (verified) {
@@ -1327,7 +1341,9 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             cancel(identity, tool, epoch);
           };
         }
-        const { observeProvider, onLifecycle: observeLifecycle, pendingAnswers: pendingSpoken, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, typedMessageSent, typedAnswerHandedOff, ...transportBindings } = bindings;
+        const { observeProvider, onLifecycle: observeLifecycle, pendingAnswers: pendingSpoken, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, typedMessageSent, typedAnswerHandedOff, stopPending: endPending, flushSpokenStop: flushStop, ...transportBindings } = bindings;
+        stopPending = endPending;
+        flushSpokenStop = flushStop;
         pendingAnswers = pendingSpoken;
         captureBookingAnswers = bindings.captureBookingAnswers;
         beforeTypedSave = saidFirst;
@@ -1611,9 +1627,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
 
     // Dan's stop also ends the device motion this grant's calls are still moving, a finished call's included: stopping only the call
     // would leave the page scrolling. Only the app's receipt says it stopped; a refusal (nothing moving, busy tab) claims nothing.
-    const stopDeviceMotion = (frame: Readonly<Record<string, unknown>>) => {
-      const target = frame.target !== null && typeof frame.target === 'object' ? frame.target as Readonly<Record<string, unknown>> : undefined;
-      if (!stops || !transport || target === undefined || target.kind === 'speech') return;
+    const stopDeviceMotion = (target: Readonly<Record<string, unknown>>): Promise<unknown> => {
+      if (!stops || !transport || target.kind === 'speech') return Promise.resolve();
       const bound = stops;
       const ledger = transport.snapshot().ledger;
       const signal = new AbortController().signal;
@@ -1623,8 +1638,30 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       const sent = target.kind === 'all_work'
         ? [bound.stopAll(ownerObjectId, signal)]
         : calls().map(call => bound.stop(ownerObjectId, call, signal));
-      for (const stop of sent) {
-        stop.catch((error: unknown) => { log.info({ failure: safeFailure(error) }, 'voice.live_entry.device_stop_not_sent'); });
+      return Promise.allSettled(sent.map(stop => stop.catch((error: unknown) => {
+        log.info({ failure: safeFailure(error) }, 'voice.live_entry.device_stop_not_sent');
+      })));
+    };
+
+    // What a stop ends beyond the broker: typed turns still being saved, the join's waiting work and the motion those calls still move.
+    const stopBeyondBroker = (target: Readonly<Record<string, unknown>>): Promise<unknown> => {
+      stopTyped?.(target);
+      if (target.kind === 'all_work') stopPending?.();
+      return stopDeviceMotion(target);
+    };
+
+    // Dan's standalone spoken "Stop" is Stop all. It also stops the scroll on the shared tab, whoever started it, as it always has.
+    const spokenStop = (epoch: number) => {
+      if (finished || hangingUp || !transport || transport.snapshot().epoch !== epoch) return;
+      try {
+        const outcome = transport.stopAllWork();
+        if (outcome.status === 'rejected') return;
+        log.info({ stopped: outcome.status === 'applied' ? outcome.stoppedCallIds.length : 0, channel: 'voice', language: 'en' }, 'voice.work_stopped');
+        void stopBeyondBroker({ kind: 'all_work' }).then(async () => {
+          if (connection.request) await stopRunningSharedScroll(connection.request, windowsOriginNow(), abort.signal);
+        }).catch((error: unknown) => { log.info({ failure: safeFailure(error) }, 'voice.live_entry.device_stop_not_sent'); });
+      } catch (error) {
+        fail(error);
       }
     };
 
@@ -1653,8 +1690,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       // After the broker: it has just cancelled what was still running on the tab, so the stop is not refused as busy.
       if (frame.type === 'jarvis.live.stop' && outcome && outcome.status !== 'rejected' && !outcome.duplicate) {
         const target = frame.target !== null && typeof frame.target === 'object' ? frame.target as Readonly<Record<string, unknown>> : undefined;
-        if (target) stopTyped?.(target);
-        stopDeviceMotion(frame);
+        if (target) void stopBeyondBroker(target);
       }
       // A hangup or content close ends the call after its control result went out, not before.
       const reason = pendingFinish;
@@ -1664,6 +1700,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
 
     const typedInput = (frame: Readonly<Record<string, unknown>>) => {
       if (typed) {
+        flushSpokenStop?.();
         // The request is accepted here, before any await of its own save, so the stop Dan has in view is the one on record NOW. The
         // broker calls `persist` synchronously inside `receive`, which spends this view; a duplicate frame never calls it again.
         const id = typeof frame.clientMessageId === 'string' ? frame.clientMessageId.toLowerCase() : undefined;

@@ -40,6 +40,7 @@ import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import type { OwnerGreetingContinuity, SpokenGreetingBrief } from '../pi/greeting-continuity.js';
 import { isVoiceServerToolName, refuseVoiceToolCall, voiceToolIdentity, voiceToolIdentityMatches } from './tool-contract.js';
 import { scrollMotionAtCue } from '../core/reflex.js';
+import { stopRunningSharedScroll } from '../core/scroll-stop.js';
 import { createVoiceCorrections } from './correction.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
 import { handOffToPi } from './tool-policy.js';
@@ -79,6 +80,8 @@ import {
   type MaiTranscriptionClient,
 } from './mai-transcription.js';
 import { maiProviderErrorLogFields } from './mai-error-classification.js';
+import { spokenStops } from './spoken-stop.js';
+import { LIVE_SENTENCE_PAUSE_MS } from './live-spoken-words.js';
 export { VOICE_SUBPROTOCOL } from '../websocket.js';
 
 const MAX_CLIENT_MESSAGE_BYTES = 1_048_576;
@@ -97,6 +100,7 @@ const VOICE_REPLY_WAIT_MS = 10_000;
 const MIC_STREAM_GAP_MS = 3_000;
 // Slack on the estimated end of queued playback, for the device's own buffering. Cancelling an already silent player is harmless.
 const PLAYBACK_TAIL_GRACE_MS = 1_500;
+const SAYS_STOP = /(?<!\p{L})stop(?!\p{L})/iu;
 const MAX_PLAYBACK_SPANS = 16;
 const CLEAN_END_TIMEOUT_MS = 5_000;
 const VALID_ITEM_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
@@ -125,6 +129,11 @@ type ActivityReason =
 
 interface InputGroup {
   readonly id: string;
+  /** The order of Dan's turns: a spoken "Stop" ends the work of its turn and earlier ones, never of a later one. */
+  readonly sequence: number;
+  /** When its speech began, and whether Jarvis was saying "stop" then, so its own voice heard back is not taken for Dan's. */
+  speechAt?: number;
+  overStopSpeech?: boolean;
   providerItemId?: string;
   createdEpoch: number;
   readonly carPlay: boolean;
@@ -675,6 +684,11 @@ function registerVoiceRoute(
     } = createVoiceHistory();
     let activeOutput: OutputGroup | undefined;
     const playbackSpans: PlaybackSpan[] = [];
+    // Dan's turns in order, the last one a spoken "Stop" ended, the replies that said "stop" and his latest spoken turn.
+    let turnSequence = 0;
+    let stoppedThrough = 0;
+    const repliesSayingStop = new Set<string>();
+    let lastSpokenTurn: { readonly text: string; readonly committedAt: number } | undefined;
     let activeResponseId: string | undefined;
     let responseCancelSentForId: string | undefined;
     let pendingToolResponseCallId: string | null = null;
@@ -1657,6 +1671,7 @@ function registerVoiceRoute(
         ...(pendingBriefing ? { briefing: pendingBriefing } : {}),
         ...(providerItemId ? { providerItemId } : {}),
         id: `input_${randomUUID().replaceAll('-', '')}`,
+        sequence: ++turnSequence,
         text: '',
         lastDeltaAt: clock.now(),
         completedSent: false,
@@ -1986,6 +2001,8 @@ function registerVoiceRoute(
           recordVoiceHistory('dan', group.id, trimmed);
           limits.touch();
           if (!termination.isActive || controller.signal.aborted) return;
+          if (!group.overStopSpeech) stopOnSpokenStop(group, trimmed);
+          lastSpokenTurn = { text: trimmed, committedAt: group.committedAt ?? clock.now() };
           void persistOwnerGroup(group, 'transcription_completed').catch((error: unknown) => {
             if (controller.signal.aborted) return;
             log.warn({ failure: safeFailure(error), language }, 'voice.direct_transcript_failed');
@@ -2348,6 +2365,8 @@ function registerVoiceRoute(
       // cut, the persistence queue or anything else this press awaits, and kept for this request alone. It is bound to the stored
       // message only where this attempt stores it.
       const requestView = app.workContext?.acceptRequest(ownerObjectId);
+      // Its place in Dan's turns is taken now too, so a "Stop" said before it was stored ends it and one said after does not.
+      const pressSequence = ++turnSequence;
       // The scroll on the shared tab is read at this same moment, before anything this press awaits.
       const motionAtAcceptance = windowsOrigin ? scrollMotionAtCue(request, windowsOrigin) : undefined;
       // Whatever spoken turn is still queued here is one the gate released (nothing was heard, or the provider has gone
@@ -2429,6 +2448,7 @@ function registerVoiceRoute(
           ...(mailAtPress ? { mail: mailAtPress } : {}),
           ...(expectedMotion !== undefined ? { expectedMotion } : {}),
           id: groupId,
+          sequence: pressSequence,
           text,
           lastDeltaAt: clock.now(),
           completedSent: true,
@@ -2724,6 +2744,32 @@ function registerVoiceRoute(
         .filter(isLookupSlot)
         .map(slot => ({ callId: slot.entry.callId, responseId: batch.responseId, delegationId: slot.entry.callId })));
 
+    // Dan's standalone spoken "Stop" (#2762) is Stop all for this call: every turn's work up to this one ends, lookups, controls and
+    // answers waiting to be spoken alike, and so does the scroll on his shared tab. What he says after the Stop in the same turn may
+    // still run. The call goes on, and an effect already sent is reported as uncertain, never undone.
+    const stopOnSpokenStop = (group: InputGroup, text: string): void => {
+      const before = lastSpokenTurn && (group.speechAt ?? group.lastDeltaAt) - lastSpokenTurn.committedAt <= LIVE_SENTENCE_PAUSE_MS
+        ? lastSpokenTurn.text : '';
+      const stop = spokenStops(text, before).filter(sentence => sentence.index === 0 || sentence.index === sentence.count - 1).at(-1);
+      if (!stop) return;
+      const followed = /[\p{L}\p{N}]/u.test(text.slice(stop.to));
+      stoppedThrough = Math.max(stoppedThrough, followed ? group.sequence - 1 : group.sequence);
+      const ends = (batch: ActiveToolBatch) => batch.owner.sequence <= stoppedThrough;
+      const running = [...activeToolBatches].filter(ends);
+      for (const batch of running) stopBatch(batch);
+      for (const pending of bookingAnswers.values()) {
+        if (pending.batch && ends(pending.batch)) pending.stopped = true;
+      }
+      const unspoken = owedResumes.filter(ends);
+      owedResumes = owedResumes.filter(batch => !ends(batch));
+      if (getActiveUiNavSession()) app.uiNavigation.cancelPendingForSession(ownerObjectId, uiNavSessionId, 'barge_in');
+      const origin = resolveDispatchWindowsOrigin(group.windowsOrigin ?? windowsOrigin);
+      void stopRunningSharedScroll(request, origin, controller.signal)
+        .catch((error: unknown) => log.warn({ failure: safeFailure(error), language }, 'voice.tool_failed'));
+      log.info({ stopped: new Set([...running, ...unspoken]).size, channel: 'voice', language }, 'voice.work_stopped');
+      refreshActivity('work_stopped');
+    };
+
     /**
      * A device's stop of one lookup: `{ type: 'jarvis.voice.work.stop', callId, responseId? }` with the ids it was sent in
      * `jarvis.voice.work.active`. It is this connection's own `stopWork`, so the owner and conversation are the ones this call was
@@ -2939,6 +2985,18 @@ function registerVoiceRoute(
         // Wait briefly for final owner ASR transcription if it lags behind response.done; never act on partial text or paraphrase.
         const hasFinalSpeech = await waitForFinalTranscription(ownerGroup, signal);
         if (!toolBatchIsCurrent(batch, signal)) return;
+        // Dan said "Stop" after (or as) this turn: nothing of it runs and nothing more is said for it.
+        if (ownerGroup.sequence <= stoppedThrough) {
+          for (const pending of batch.slots) {
+            sendFunctionCallOutputOnce(pending, {
+              ok: false,
+              status: 'cancelled_before_dispatch',
+              interrupted: true,
+              message: 'Cancelled by owner interruption before execution started.',
+            });
+          }
+          return;
+        }
         const actualSpeech = hasFinalSpeech ? ownerGroup.text.trim() : '';
         if (ownerGroup.briefing && (!actualSpeech || !dispatchOrigin)) return rejectBriefing('unavailable');
         if (ownerGroup.mail && (!dispatchOrigin || !ownerGroup.mail.active())) {
@@ -3322,6 +3380,9 @@ function registerVoiceRoute(
 
       if (type === 'input_audio_buffer.speech_started') {
         const allowInterrupt = canInterruptActiveResponse();
+        // Read before the cut below clears the playback record.
+        const overStopSpeech = (activeResponseId !== undefined && repliesSayingStop.has(activeResponseId)) ||
+          playbackSpans.some(span => span.until + PLAYBACK_TAIL_GRACE_MS > clock.now() && repliesSayingStop.has(span.responseId));
         if (allowInterrupt) {
           interruptPlayback('speech_started');
         } else {
@@ -3342,6 +3403,10 @@ function registerVoiceRoute(
           currentInput.speechOpen = true;
         } else {
           newInputGroup(itemId).speechOpen = true;
+        }
+        if (currentInput) {
+          currentInput.speechAt = clock.now();
+          currentInput.overStopSpeech = overStopSpeech;
         }
         if (getActiveUiNavSession()) {
           if (allowInterrupt) {
@@ -3547,6 +3612,7 @@ function registerVoiceRoute(
         if (!group) return;
         group.text += event.delta;
         group.lastDeltaAt = clock.now();
+        if (SAYS_STOP.test(group.text)) repliesSayingStop.add(group.id);
         if (group.text.length > MAX_TRANSCRIPT_CHARACTERS) {
           closeSession(1009, 'Voice output transcript too large');
           return;
@@ -3576,6 +3642,7 @@ function registerVoiceRoute(
           }
           const group = ensureOutputGroup(extractResponseId(event));
           if (!group) return;
+          if (SAYS_STOP.test(event.transcript)) repliesSayingStop.add(group.id);
           if (!group.text.trim()) {
             group.text = event.transcript;
             if (group.booking || group.jointReadback) return;

@@ -198,6 +198,8 @@ export interface VisualConditions {
   lifecycle(event: LiveLifecycleEvent): void;
   /** Dan took the request back. */
   cancel(watchId: string): boolean;
+  /** Dan's Stop all: every waiting watch and reaction ends; a new request may still arm one. */
+  stopAll(): number;
   /** The call or the grant ended: everything ends and nothing more is accepted. */
   end(): number;
   /** The watches still waiting for evidence. */
@@ -402,6 +404,8 @@ export function createVisualConditions(ports: VisualConditionPorts): VisualCondi
       for (const slot of waiting.values()) if (slot.watch.id === watchId) return finish(slot, 'cancelled');
       return false;
     },
+
+    stopAll: () => endMatching(() => true, 'cancelled'),
 
     end() {
       closed = true;

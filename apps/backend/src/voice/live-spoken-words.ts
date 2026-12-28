@@ -49,10 +49,12 @@
  * audio's length is a place on the session timeline is unverified (G1), and words said just before Send can still be on their way.
  * Without reflected audio, words said before Send and transcribed after it can lie past the boundary.
  *
- * A bare "stop" or "cancel" that arrives after a typed message and stands by itself reaches a tool whatever those boundaries say,
- * and nothing said before it goes along: a cancel repeats no action. It stands by itself after a finished sentence, a pause or a
- * capital. The Send does not make two halves two sentences: where only the Send lies between a cancel word and unfinished words,
- * nothing tells "delete the file | stop" from "add a bus | stop", so the words are `uncorrelated` and Dan is asked to say it again.
+ * A standalone spoken "Stop" (`spoken-stop.ts`, #2762) is Stop all: it is told to the host once nothing more of its sentence can
+ * arrive, and nothing said up to it is given to any delegation afterwards (one from before it is `stopped`). A bare "cancel" that
+ * arrives after a typed message and stands by itself reaches a tool whatever those boundaries say, and nothing said before it goes
+ * along: a cancel repeats no action. It stands by itself after a finished sentence, a pause or a capital. The Send does not make two
+ * halves two sentences: where only the Send lies between a cancel word and unfinished words, nothing tells "delete the file | stop"
+ * from "add a bus | stop", so the words are `uncorrelated` and Dan is asked to say it again.
  *
  * A finished sentence before Send never goes along for its negation. An unfinished one does only when it is clearly a negation
  * ("don't", "ikke", "lad være med at") still waiting for its verb: nothing but grammar words around it, ending on it or on
@@ -65,9 +67,13 @@
  */
 import { readLiveDelegationEvent } from './live-delegation.js';
 import { LIVE_TOOL_REPORT_OBSERVATION } from './live-shared-view.js';
+import type { LiveClock } from './live-webrtc.js';
+import { LONE_NEGATION, readNegation, spokenStops } from './spoken-stop.js';
 
 export type LiveSpokenWordsRead =
   | { readonly status: 'words'; readonly text: string }
+  /** Dan said "Stop" after this request, or nothing he said since the Stop asks for anything: nothing of it may run. */
+  | { readonly status: 'stopped' }
   /** A transcript exists but none of it is attributable to this delegation. */
   | { readonly status: 'uncorrelated' }
   /** All of it was already passed on with another delegation; `by` names those that got it. */
@@ -119,6 +125,18 @@ export interface LiveSpokenWords {
    * that start after it were taken with it.
    */
   window(delegationId: string): { readonly from: number; readonly at: number; readonly until: number } | undefined;
+  /** Resolves once a possible standalone "Stop" still being waited out is decided; nothing when none is. */
+  pendingStop(): Promise<void> | undefined;
+  /** Decides a waiting "Stop" now, before something newer than it starts. */
+  flushStop(): void;
+  /** The call ended: nothing more is detected. */
+  end(): void;
+}
+
+export interface LiveStopOptions {
+  readonly clock: Pick<LiveClock, 'after'>;
+  /** Dan said "Stop": everything Stop all ends must end. */
+  readonly onStop: () => void;
 }
 
 export interface LiveFragment {
@@ -156,29 +174,26 @@ export function createLiveViewReports() {
 
 /** A longer pause on the timeline ends a sentence even without punctuation. */
 export const LIVE_SENTENCE_PAUSE_MS = 2_000;
+/**
+ * A spoken "Stop" is acted on once nothing more of its sentence can arrive: soon when the transcriber closed it, otherwise after
+ * the pause that ends a sentence. Both are ours and unverified against a real call (G1).
+ */
+export const LIVE_STOP_CLOSED_MS = 600;
+export const LIVE_STOP_OPEN_MS = LIVE_SENTENCE_PAUSE_MS;
+// A capital after this much silence begins a new sentence even without a full stop before it.
+const STOP_BREAK_MS = 700;
+// Jarvis saying "stop" this close before Dan's "Stop" may be its own voice heard back.
+const ECHO_MS = 1_500;
 export const ENDS_SENTENCE = /[.!?…]["'”’»)\]]*\s*$/u;
 export const BEGINS_SENTENCE = /^[\s"'“‘«(-]*[\p{Lu}\p{N}]/u;
 // A comma, a number and the pronoun "I" are no sign of a new sentence.
 const CARRIES_ON = /^[\s"'’“‘«(-]*(?:\p{Ll}|\p{N}|[,;:–—]|I(?![\p{L}\p{N}]))/u;
 const LEFT_OPEN = /[,;:–—]\s*$/u;
-/** Nothing but "not" or "ikke", closed as its own sentence and written as the end of the one before. */
-const LONE_NEGATION = /^[\s,;:–—-]*(?:not|ikke)\s*[.!]+\s*$/u;
 /** Nothing but a cancel, in English or Danish. */
 const BARE_CANCEL = /^[\s"'“‘«(-]*(?:(?:no|okay|ok|wait|please|nej|vent)[\s,.!-]+)*(?:stop|cancel|annuller|annullér|afbryd)(?:[\s,.!]+(?:stop|it|that|this|now|please|det|den|nu))*[\s.!…"'”’»)\]-]*$/iu;
 const BARE_CANCEL_MAX_CHARS = 60;
-const NEGATION = String.raw`(?<![\p{L}\p{N}])(?:\p{L}+n['’]t|dont|not|never|cannot|without|no need|ikke|aldrig|lad (?:\p{L}+ )?være?|undlad|uden)(?![\p{L}\p{N}])`;
-const NEGATIONS = new RegExp(NEGATION, 'giu');
-/** Words that stop on the negation, so what it forbids is still to come. */
-const ENDS_NEGATED = new RegExp(String.raw`${NEGATION}(?:\s+(?:med|at|to|ever|just|you))*[^\p{L}\p{N}]*$`, 'iu');
-/** Words that stop on "to" or "at", so a verb is still to come. */
-const ENDS_INFINITIVE = /(?<![\p{L}\p{N}])(?:to|at)[^\p{L}\p{N}]*$/iu;
-const WORD = /[\p{L}\p{N}'’]+/gu;
-/** Grammar words that can stand around a negation without naming an action or its object. Any other word may be a command. */
-const GRAMMAR_WORDS = new Set(('i you we he she they do does did be can could will would shall should must may might please just ever '
-  + 'want need have try to at no ok okay wait now so and but well hey um uh jarvis '
-  + 'jeg du vi han hun de må skal kan vil bør være venligst lige med nej vent nu så og men hej øh').split(' '));
-const onlyGrammar = (text: string) => (text.match(WORD) ?? []).every(word => GRAMMAR_WORDS.has(word.toLowerCase()));
 const BEGINS_CAPITAL = /^[\s"'“‘«(-]*\p{Lu}/u;
+const SAYS_STOP = /(?<!\p{L})stop(?!\p{L})/iu;
 // PCM16 mono 24 kHz, as the sideband reflects Dan's input audio.
 const PCM_BYTES_PER_MS = 48;
 
@@ -195,14 +210,9 @@ const negationBefore = (said: readonly LiveFragment[], index: number) => {
   const last = said[start];
   if (!last || ENDS_SENTENCE.test(last.text)) return undefined;
   while (start > 0 && runsInto(said[start - 1]!, said[start]!)) start -= 1;
-  const clause = said.slice(start, index).map(fragment => fragment.text).join('');
-  const negations = [...clause.matchAll(NEGATIONS)];
-  const negation = negations[0];
+  const negation = readNegation(said.slice(start, index).map(fragment => fragment.text).join(''));
   if (!negation) return undefined;
-  const leading = onlyGrammar(clause.slice(0, negation.index));
-  const waiting = leading && negations.length === 1 && onlyGrammar(clause.slice(negation.index + negation[0].length))
-    && (ENDS_NEGATED.test(clause) || ENDS_INFINITIVE.test(clause));
-  return { first: said[start]!, leading, waiting, runsOn: runsInto(last, said[index]!) };
+  return { first: said[start]!, ...negation, runsOn: runsInto(last, said[index]!) };
 };
 
 /**
@@ -218,9 +228,15 @@ export function liveSentenceStart(said: readonly LiveFragment[], next?: LiveFrag
   return BEGINS_SENTENCE.test(words[index]!.text) ? words[index] : undefined;
 }
 
-export function createLiveSpokenWords(): LiveSpokenWords {
+export function createLiveSpokenWords(options: { readonly stop?: LiveStopOptions } = {}): LiveSpokenWords {
   const input: LiveFragment[] = [];
   const output: LiveFragment[] = [];
+  // The latest spoken "Stop": where it starts, its last fragment and what that fragment says after it.
+  let stopped: { readonly start: number; readonly last: LiveFragment; readonly rest: string } | undefined;
+  // A possible "Stop" still being waited out, and the ones judged not a command (by their first fragment).
+  let pending: { readonly last: LiveFragment; readonly settled: Promise<void>; fire(): void; cancel(): void } | undefined;
+  const ignoredStops = new Set<LiveFragment>();
+  let ended = false;
   // Each typed turn's boundary (a hand-off, or an unanswered message) with the latest place on the timeline heard of by then and,
   // once known, where it starts on it; and how many of them each delegation was first seen after.
   const typed: Array<{ readonly eventId: string | undefined; readonly seen: number; at?: number; readonly audio?: number | undefined }> = [];
@@ -332,8 +348,10 @@ export function createLiveSpokenWords(): LiveSpokenWords {
 
     let until = at;
     for (const [fragment, id] of passedOn) if (id === delegationId) until = Math.max(until, fragment.start + 1);
-    return { from, at, until, unclear };
+    return { from, at, until, unclear, stopped: stopped !== undefined && at <= stopped.start };
   };
+  // Everything up to a spoken Stop is cancelled: only what he said after it can ask for something.
+  const cutAt = (span: { readonly from: number }) => (stopped && span.from <= stopped.last.start ? stopped : undefined);
   /** Where the delegation's words end once those that start after `offset_ms` and finish its sentence are taken. */
   const finishedAt = (delegationId: string, span: { readonly from: number; readonly at: number; readonly until: number }) => {
     let until = span.until;
@@ -347,6 +365,63 @@ export function createLiveSpokenWords(): LiveSpokenWords {
     }
     return until;
   };
+
+  const waitOut = (first: LiveFragment, last: LiveFragment, rest: string, delay: number) => {
+    let resolve!: () => void;
+    const settled = new Promise<void>(done => { resolve = done; });
+    const fire = () => {
+      cancel();
+      // Jarvis's own words heard back, or words older than something Dan has said since, are not a command.
+      const heard = output.filter(said => said.start < last.end && said.end > first.start - ECHO_MS).map(said => said.text).join('');
+      const older = input.slice(0, input.indexOf(first)).some(fragment => fragment.start > last.end && fragment.text.trim());
+      if (SAYS_STOP.test(heard) || older) {
+        ignoredStops.add(first);
+      } else {
+        stopped = { start: first.start, last, rest };
+        options.stop!.onStop();
+      }
+      resolve();
+    };
+    const timer = delay > 0 ? options.stop!.clock.after(delay, fire) : undefined;
+    const cancel = () => {
+      timer?.();
+      pending = undefined;
+    };
+    pending = { last, settled, fire, cancel: () => { cancel(); resolve(); } };
+    if (delay === 0) fire();
+  };
+
+  // A standalone "Stop" at the end of what Dan has said since his last pause. More of the same sentence takes it back.
+  const listenForStop = (heard: LiveFragment) => {
+    if (!options.stop || ended) return;
+    if (pending && heard.start - pending.last.end > LIVE_SENTENCE_PAUSE_MS) pending.fire();
+    else pending?.cancel();
+    const said = byStart(input.filter(fragment => fragment.text.trim() && (!stopped || fragment.start > stopped.last.start)));
+    let from = said.length - 1;
+    while (from > 0 && said[from]!.start - said[from - 1]!.end <= LIVE_SENTENCE_PAUSE_MS) from -= 1;
+    const run = said.slice(Math.max(from, 0));
+    let text = '';
+    const at: number[] = [];
+    for (const [index, fragment] of run.entries()) {
+      const previous = run[index - 1];
+      if (previous && !ENDS_SENTENCE.test(previous.text) && fragment.start - previous.end >= STOP_BREAK_MS
+        && BEGINS_CAPITAL.test(fragment.text)) text += '\n';
+      at.push(text.length);
+      text += fragment.text;
+    }
+    const stop = spokenStops(text).filter(sentence => sentence.index >= sentence.count - 2).at(-1);
+    if (!stop) return;
+    const fragmentAt = (position: number) => Math.max(0, at.filter(start => start <= position).length - 1);
+    const sentence = text.slice(stop.from, stop.to);
+    const first = run[fragmentAt(stop.from + sentence.length - sentence.trimStart().length)]!;
+    const lastIndex = fragmentAt(stop.to - 1);
+    const last = run[lastIndex]!;
+    if (ignoredStops.has(first)) return;
+    const rest = text.slice(stop.to, at[lastIndex]! + last.text.length);
+    // Words of a further sentence show that this one is complete.
+    waitOut(first, last, rest, stop.index < stop.count - 1 ? 0 : stop.closed ? LIVE_STOP_CLOSED_MS : LIVE_STOP_OPEN_MS);
+  };
+
   return {
     typedMessageSent: () => {
       const audioMs = audioBytes > 0 ? Math.round(audioBytes / PCM_BYTES_PER_MS) : undefined;
@@ -378,6 +453,7 @@ export function createLiveSpokenWords(): LiveSpokenWords {
         taken.add(key);
         input.push(fragment);
         latest = Math.max(latest, fragment.end);
+        if (fragment.text.trim()) listenForStop(fragment);
       } else if (event.type === 'session.output_transcript.delta') {
         const fragment = readLiveFragment(event);
         if (!fragment) return;
@@ -399,32 +475,45 @@ export function createLiveSpokenWords(): LiveSpokenWords {
       }
     },
     window,
+    pendingStop: () => (pending ? (async () => { while (pending) await pending.settled; })() : undefined),
+    flushStop: () => { pending?.fire(); },
+    end: () => {
+      ended = true;
+      pending?.cancel();
+    },
     read: (delegationId, finish = false) => {
       if (input.length === 0) return { status: 'no_transcript' };
       const span = window(delegationId);
       if (!span) return { status: 'uncorrelated' };
+      if (span.stopped) return { status: 'stopped' };
       const until = finish ? finishedAt(delegationId, span) : span.until;
-      const spoken = input.filter(fragment => fragment.start >= span.from && fragment.start < until);
+      const cut = cutAt(span);
+      const spoken = input.filter(fragment => fragment.start >= span.from && fragment.start < until && (!cut || fragment.start > cut.last.start));
       const unused = spoken.filter(fragment => !passedElsewhere(fragment, delegationId));
-      const text = unused.map(fragment => fragment.text).join('').trim();
+      const head = cut && !passedElsewhere(cut.last, delegationId) ? cut.rest : '';
+      const text = (head + unused.map(fragment => fragment.text).join('')).trim();
       if (text.length === 0) {
+        if (cut && spoken.length === 0) return { status: 'stopped' };
         if (unused.length === spoken.length) return { status: 'uncorrelated' };
         return { status: 'taken', by: [...new Set(spoken.filter(fragment => passedElsewhere(fragment, delegationId)).map(fragment => passedOn.get(fragment)!))] };
       }
       for (const fragment of unused) passedOn.set(fragment, delegationId);
+      if (cut && head.trim()) passedOn.set(cut.last, delegationId);
       return { status: 'words', text };
     },
     readOn: delegationId => {
       const span = window(delegationId);
-      if (!span || span.unclear || askedAfter(span.at)) return undefined;
+      if (!span || span.stopped || span.unclear || askedAfter(span.at)) return undefined;
       let until = Infinity;
       for (const speech of output) if (speech.start >= span.at) until = Math.min(until, speech.start);
       until = Math.max(until, span.until);
-      const said = input.filter(fragment => fragment.start >= span.from && fragment.start < until && !passedElsewhere(fragment, delegationId));
+      const cut = cutAt(span);
+      const said = input.filter(fragment => fragment.start >= span.from && fragment.start < until && !passedElsewhere(fragment, delegationId)
+        && (!cut || fragment.start > cut.last.start));
       const more = said.filter(fragment => fragment.start >= span.at && !passedOn.has(fragment));
       if (!more.some(fragment => fragment.text.trim())) return undefined;
       for (const fragment of more) passedOn.set(fragment, delegationId);
-      return said.map(fragment => fragment.text).join('').trim();
+      return ((cut?.rest ?? '') + said.map(fragment => fragment.text).join('')).trim();
     },
   };
 }
