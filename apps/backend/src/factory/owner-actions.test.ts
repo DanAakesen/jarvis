@@ -1102,6 +1102,14 @@ describe('POST /factory/tasks modelOverride and reasoningOverride validation', (
       });
       expect(badCopilotEffort.statusCode).toBe(400);
 
+      const unverifiedCopilotModel = await app.inject({
+        method: 'POST',
+        url: '/factory/tasks',
+        payload: { ...basePayload, agent: 'copilot', modelOverride: 'claude-sonnet-5.6' },
+      });
+      expect(unverifiedCopilotModel.statusCode).toBe(400);
+      expect(unverifiedCopilotModel.json().error).toContain('Unsupported copilot model');
+
       expect(claimCreation).not.toHaveBeenCalled();
       expect(createIssue).not.toHaveBeenCalled();
     } finally {

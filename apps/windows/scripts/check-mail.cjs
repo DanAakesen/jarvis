@@ -482,30 +482,33 @@ const check = async () => {
     assert.ok(unreadRows[0].fromLeft < unreadRows[0].subjectLeft, 'sender column comes before the subject column');
     await shot('mail-unread-wide-dark');
     await run('fx.theme("light")'); await shot('mail-unread-wide-light'); await run('fx.theme("dark")');
-    // Opening never reads: no action goes out and the row stays listed. Only the explicit button reads, then the row leaves Unread and the reader stays.
+    // Dan's own opening marks the conversation read once; the open row stays listed and the reader stays. Mark as unread then stands.
     const writes = () => run('fx.runtime().fixture.controls.calls.filter(c => c.operation === "mailActions").length');
+    const rowUnread = subject => 'fx.look(".jv-mail-row").find(r=>r.subject===' + JSON.stringify(subject) + ')?.unread';
     await run('fx.openRow("Your order has shipped")');
     await until('fx.reader().includes("has shipped")');
-    await run('new Promise(r => setTimeout(r, 500))');
-    await eq('fx.rows().includes("Your order has shipped")', true, 'opening leaves it unread and listed');
-    await eq('fx.look(".jv-mail-row").find(r=>r.subject==="Your order has shipped").unread', true);
-    assert.ok(await run('fx.has("Mark as read")'), 'Mark as read is on the open conversation');
+    await until(rowUnread('Your order has shipped') + ' === false', 'opening marked it read');
+    await eq('fx.rows().includes("Your order has shipped")', true, 'the open row stays listed in Unread');
+    assert.ok(await run('fx.has("Mark as unread")'), 'Mark as unread is on the open conversation');
     await run('fx.key("u")');
-    assert.equal(await writes(), 0, 'no action went out, and the u key does nothing');
-    await run('fx.click("Mark as read")');
-    await until('fx.look(".jv-mail-row").find(r=>r.subject==="Your order has shipped")?.unread === false', 'the open row is read once confirmed');
-    assert.equal(await writes(), 1, 'the one explicit action');
+    await run('new Promise(r => setTimeout(r, 400))');
+    assert.equal(await writes(), 1, 'one action from opening, and the u key does nothing');
+    await run('fx.click("Mark as unread")');
+    await until(rowUnread('Your order has shipped') + ' === true', 'Mark as unread');
+    await run('new Promise(r => setTimeout(r, 500))');
+    await eq(rowUnread('Your order has shipped'), true, 'the open conversation is not read again by itself');
+    assert.equal(await writes(), 2, 'the one explicit action');
     assert.ok((await run('fx.reader()')).includes('has shipped'), 'the open content stays usable');
-    assert.ok(await run('fx.has("Mark as unread")'), 'mark unread stays possible for the open conversation');
+    await run('fx.click("Mark as read")');
+    await until(rowUnread('Your order has shipped') + ' === false', 'the open row is read once confirmed');
     await run('fx.openRow("Your order has shipped")');
     await until('!fx.rows().includes("Your order has shipped")', 'a read row leaves Unread once it is closed');
-    // Opening a conversation with several unread messages changes nothing either.
+    // A conversation with several unread messages is marked whole by opening it.
     await run('fx.openRow("Quarterly planning notes")');
     await until('fx.reader().includes("Budget stays flat")');
-    await run('new Promise(r => setTimeout(r, 400))');
-    assert.ok((await run('fx.rows()')).includes('Quarterly planning notes'), 'the conversation stays unread');
-    await eq('fx.look(".jv-mail-row").find(r=>r.subject==="Quarterly planning notes").unread', true);
-    assert.equal(await writes(), 1, 'still only the explicit action');
+    await until(rowUnread('Quarterly planning notes') + ' === false', 'opening marked the conversation read');
+    assert.ok((await run('fx.rows()')).includes('Quarterly planning notes'), 'the open conversation stays listed');
+    assert.equal(await writes(), 4, 'one more action for one more open');
     await shot('mail-unread-selected-dark');
     await run('fx.theme("light")'); await shot('mail-unread-selected-light'); await run('fx.theme("dark")');
     // All view: read and unread rows next to each other, selected row among them.
@@ -537,7 +540,7 @@ const check = async () => {
     await run('document.querySelectorAll(".jv-mail-pick input")[1].click()');
     await run('fx.click("Mark as read")');
     await until('!fx.rows().includes("Quarterly planning notes")', 'a read conversation leaves Unread');
-    pass('Unread: dot, weight, accent time and tint on every unread row; aligned columns; opening and the u key change nothing; only the explicit button reads; confirmed reads leave Unread; both themes, wide and narrow');
+    pass('Unread: dot, weight, accent time and tint on every unread row; aligned columns; opening marks once and keeps the open row; Mark as unread stands and the u key does nothing; confirmed reads leave Unread; both themes, wide and narrow');
 
     // 16. Home Mail carries the same signals and the Unread view lists unread conversations only.
     await run('fx.mount({widget:true,width:420})');
@@ -596,11 +599,18 @@ const check = async () => {
     // the reply request name (with its own confirmed revision), an explicit choice replaces it, and a stale target never falls back to the latest.
     await run('fx.mount()');
     await until('fx.rows().length>=10');
-    const revisions = await run('Object.fromEntries(fx.runtime().fixture.state.threads.get("t02").messages.map(m => [m.messageId, m.revision]))');
-    assert.equal(new Set(Object.values(revisions)).size, 3, 'three messages, three revisions');
+    // Opening marks the unread conversation read, which moves every message's revision; the open conversation reads them again.
+    const t02 = 'fx.runtime().fixture.thread("t02")';
+    const current = () => run('Object.fromEntries(' + t02 + '.messages.map(m => [m.messageId, m.revision]))');
+    const readAgain = () => until(t02 + '.unread === false && fx.selection()?.revision === ' + t02 + '.messages.find(m => m.messageId === fx.selection().messageId)?.revision', 'marked read and read again');
+    const asSeeded = await current();
     await run('fx.openWith({ thread: { threadId: "t02", messageId: "t02m2" } })');
     await until('fx.reader().includes("Agreed on both")');
     await until('document.activeElement && document.activeElement.getAttribute("data-message")==="t02m2"', 'the targeted message is focused');
+    await readAgain();
+    const revisions = await current();
+    assert.equal(new Set(Object.values(revisions)).size, 3, 'three messages, three revisions');
+    assert.notEqual(revisions.t02m2, asSeeded.t02m2, 'the mark moved the revision');
     await eq('fx.selection()', { accountId: 'acct-a', threadId: 't02', messageId: 't02m2', revision: revisions.t02m2 }, 'Chat and Voice name the middle message and its own revision, not the latest');
     assert.notEqual(revisions.t02m2, revisions.t02m3, 'the latest differs');
     await eq('fx.asks.length', 0, 'no Chat message was started');
@@ -619,7 +629,8 @@ const check = async () => {
     await until('fx.reader().includes("Agreed on both")');
     await run('document.querySelector(\'[data-message="t02m1"] button, [data-message="t02m1"]\').click()');
     await until('fx.selection() && fx.selection().messageId === "t02m1"', 'choosing the first message selects it');
-    await eq('fx.selection().revision', revisions.t02m1);
+    await readAgain();
+    await eq('fx.selection().revision', (await current()).t02m1);
     // A target that the loaded thread does not hold is named, selects nothing and offers no reply; one explicit click returns to the latest.
     await run('fx.mount()');
     await until('fx.rows().length>=10');
@@ -629,7 +640,8 @@ const check = async () => {
     await eq('fx.has("Reply with Jarvis") || fx.has("Reply")', false, 'no reply is offered for a message that is not there');
     await run('fx.click("Use the latest message")');
     await until('fx.selection() && fx.selection().messageId === "t02m3"');
-    await eq('fx.selection().revision', revisions.t02m3);
+    await readAgain();
+    await eq('fx.selection().revision', (await current()).t02m3);
     pass('Home → exact message: the middle message is focused, selected with its own revision, drafted with it and never replaced by the latest; a stale target selects nothing until chosen');
 
     // 17c. The review shows the whole message, recipients and files; what is delivered is exactly that; Shorten proposes and the person decides.
@@ -1020,6 +1032,8 @@ const check = async () => {
     await until('fx.pickedRows() === 1', 'a bystander row is picked, so a shortcut that reached it would show');
     await run('fx.openRow("Quarterly planning notes")');
     await until('fx.reader().includes("Budget stays flat")');
+    await until('fx.runtime().fixture.thread("t02").unread === false', 'opening marked it read');
+    await run('fx.forget()');
     // Positive control: on the letter itself a shortcut is taken, and it acts on the open conversation only, never on the picked bystander.
     await run('document.querySelector(".jv-mail-letter").focus()');
     await eq('fx.key("s")', true, 'S on the letter is taken');
@@ -1100,6 +1114,8 @@ const check = async () => {
 
     // C1. A focused action that folds into More hands focus to More, never to the page.
     await resize(1180, 760);
+    // Saved-reply pointers left by earlier sections name drafts of a service that is gone; their Resume buttons would crowd the bar.
+    await run('(localStorage.removeItem("jarvis.windows.mail.replies.acct-a"), true)');
     await run('fx.mount({width:1180})');
     await until('fx.rows().length>=10');
     await run('fx.openRow("Quarterly planning notes")');
@@ -1935,15 +1951,16 @@ const check = async () => {
     }
     pass('Lowest reading height at 560 and 940 px with the longest addresses and a long file name: the fields, editor and review scroll inside the reader while Review and send, Close, Send and Keep editing stay inside it and can be pressed, nothing the person works on (first field, last line with the caret, files, recipients) sits under the footer in the writing area or in the review (the same measure fails with the scrolling area taken away), no address is cut, nothing scrolls sideways');
 
-    // Mark as read changes the revision of the message it is for. The open conversation is read again before Reply with Jarvis asks, so it asks about the message as it is.
+    // Marking changes the revision of the message it is for. The open conversation is read again before Reply with Jarvis asks, so it asks about the message as it is.
     for (const width of [1180, 560]) {
         const at = width + ' px: ';
         await remount(width);
         await letter('Your order has shipped');
+        await until('fx.runtime().fixture.thread("t03").unread === false', 'opening marked it read');
         const opened = await run('fx.runtime().fixture.thread("t03").messages[0].revision');
         const mid = await run('fx.runtime().fixture.thread("t03").messages[0].messageId');
-        await use('Mark as read');
-        await until('fx.actions().some(a => a.action === "read") && fx.runtime().fixture.thread("t03").messages[0].revision !== ' + J(opened), 'Mark as read reached the service and moved the revision');
+        await use('Mark as unread');
+        await until('fx.actions().some(a => a.action === "unread") && fx.runtime().fixture.thread("t03").messages[0].revision !== ' + J(opened), 'Mark as unread reached the service and moved the revision');
         const moved = await run('fx.runtime().fixture.thread("t03").messages[0].revision');
         assert.notEqual(moved, opened, at + 'the service gave the message a new revision');
         await use('Reply with Jarvis');
@@ -1971,9 +1988,9 @@ const check = async () => {
         assert.deepEqual(retried.map(a => a.status), [200, 409, 200], at + 'one accepted, one real conflict, then one accepted after the re-read: ' + J(retried));
         assert.deepEqual((await drafts()).map(d => d.messageId), [mid], at + 'one draft, on the same original');
     }
-    pass('Mark as read then Reply with Jarvis (1180 and 560 px): the suggestion is asked about the message at its new revision with no conflict; a change made elsewhere is still said, is not asked again by itself, and Try again reads the message before it asks');
+    pass('Mark as unread then Reply with Jarvis (1180 and 560 px): the suggestion is asked about the message at its new revision with no conflict; a change made elsewhere is still said, is not asked again by itself, and Try again reads the message before it asks');
 
-    // 17m. One journey from the first click to Undo, at a wide and a narrow window, and what it keeps: open, Mark as read, Reply with Jarvis (the service answers 200 at the
+    // 17m. One journey from the first click to Undo, at a wide and a narrow window, and what it keeps: open (which marks it read), Mark as unread, Reply with Jarvis (the service answers 200 at the
     // revision it holds, read from the fixture's own record and not from a spy), edit, attach a file, Review, Send (simulated: nothing is delivered inside the Undo window), Undo.
     // Through all of it the row keeps its place, the recipient, the text and the file stay, and the reader comes back open with the caret in the editor.
     const pressText = name => run('(() => { const b = [...document.querySelectorAll("button")].find(x => (x.getAttribute("aria-label") || x.innerText.replace(/\\s+/g, " ").trim()) === ' + J(name) + ' && fx.live(x, false)); if (!b) return false; b.focus(); b.click(); return true; })()');
@@ -1982,16 +1999,17 @@ const check = async () => {
         await remount(width);
         const place = await run('fx.rows().indexOf("Your order has shipped")');
         assert.ok(place >= 0, at + 'the conversation is listed');
+        assert.equal(await run('fx.runtime().fixture.thread("t03").unread'), true, at + 'the conversation starts unread');
         await letter('Your order has shipped');
+        await until('fx.runtime().fixture.thread("t03").unread === false', at + 'opening marked it read');
         const mid = await run('fx.runtime().fixture.thread("t03").messages[0].messageId');
         const opened = await run('fx.runtime().fixture.thread("t03").messages[0].revision');
-        assert.equal(await run('fx.runtime().fixture.thread("t03").unread'), true, at + 'the conversation starts unread');
-        await use('Mark as read');
-        await until('fx.runtime().fixture.thread("t03").messages[0].revision !== ' + J(opened), 'Mark as read reached the service and moved the revision');
+        await use('Mark as unread');
+        await until('fx.runtime().fixture.thread("t03").messages[0].revision !== ' + J(opened), 'Mark as unread reached the service and moved the revision');
         const moved = await run('fx.runtime().fixture.thread("t03").messages[0].revision');
-        assert.equal(await run('fx.runtime().fixture.thread("t03").unread'), false, at + 'the service holds the message as read');
-        assert.equal(await run('fx.rows().indexOf("Your order has shipped")'), place, at + 'the row keeps its place after Mark as read');
-        assert.ok(await run('fx.reader().length > 40'), at + 'the reader stays open after Mark as read');
+        assert.equal(await run('fx.runtime().fixture.thread("t03").unread'), true, at + 'the service holds the message as unread');
+        assert.equal(await run('fx.rows().indexOf("Your order has shipped")'), place, at + 'the row keeps its place after Mark as unread');
+        assert.ok(await run('fx.reader().length > 40'), at + 'the reader stays open after Mark as unread');
         await use('Reply with Jarvis');
         await until('fx.runtime().fixture.controls.answers.length >= 1', 'the service answered the question');
         const answered = await run('fx.runtime().fixture.controls.answers');
@@ -2034,7 +2052,7 @@ const check = async () => {
         assert.equal(await run('!!document.querySelector(".jv-mail-warn[role=alert]")'), false, at + 'no conflict was shown anywhere in the journey');
         await shot('mail-journey-undo-' + width);
     }
-    pass('One journey at 1180 and 560 px: open, Mark as read, Reply with Jarvis (the service answered 200 at its own revision), edit, attach, Review, Send and Undo; the row keeps its place, the recipient, text and file are back, nothing is delivered, the caret is in the editor and no conflict is shown');
+    pass('One journey at 1180 and 560 px: open (marks read), Mark as unread, Reply with Jarvis (the service answered 200 at its own revision), edit, attach, Review, Send and Undo; the row keeps its place, the recipient, text and file are back, nothing is delivered, the caret is in the editor and no conflict is shown');
 
     // 17n. Motion. The OS preference (simulated through the page's media emulation, so the machine's own setting is never touched) and the app setting (data-motion) are set
     // independently, each started from a closed row, and every time reported here is the page's own clock: one sample per animation frame, marks on the same clock, no recording.

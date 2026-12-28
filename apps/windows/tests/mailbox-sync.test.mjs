@@ -480,6 +480,22 @@ test("durable: a read message keeps the damaged body it had when the write-throu
   }finally{await r.done();}
 });
 
+test("durable: after a change the current conversation is read from Gmail, not the mirror, and shares the write-through read",async()=>{
+  const r=await rig();
+  try{
+    const durable=r.open();
+    await settleSync(r,durable);
+    const mail=durable.adapterFor("acct-a");
+    const target=(await mail.threads({folder:"inbox",limit:30})).items.find(x=>x.threadId==="t01");
+    r.fx.controls.calls.length=0;
+    await mail.act([{threadId:"t01",expectedRevision:target.revision}],"read");
+    const now=await mail.current("t01");
+    assert.equal(now.thread.revision,"t"+r.fx.thread("t01").revision);
+    assert.equal(now.thread.unread,false);
+    assert.deepEqual([r.calls("mailDetail"),r.calls("mailSyncDetail")],[1,0]);
+  }finally{await r.done();}
+});
+
 test("durable: a downloaded attachment is reused only when its size is the declared one",async()=>{
   const r=await rig();
   try{

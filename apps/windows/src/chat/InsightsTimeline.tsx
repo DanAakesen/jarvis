@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowDown,
+  Book,
   CalendarBlank,
   CaretDown,
   CaretRight,
@@ -12,7 +13,6 @@ import {
   Globe,
   Heartbeat,
   MagnifyingGlass,
-  NoteBlank,
   Sparkle,
   WarningCircle,
   Wrench,
@@ -30,7 +30,7 @@ export function BeatIcon({ icon }: { icon: InsightIcon }) {
     case "mail":
       return <EnvelopeSimple {...props} />;
     case "note":
-      return <NoteBlank {...props} />;
+      return <Book {...props} />;
     case "task":
       return <CheckSquare {...props} />;
     case "browser":

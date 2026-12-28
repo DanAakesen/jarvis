@@ -9,10 +9,16 @@ import { MailError, folderNames, isContentError, partial, type ActionKind, type 
  * against the account and the view it was asked for, so nothing from a previous account or folder lands on the screen.
  *
  * Unread is the conversation's own `unread` flag. `items` holds every loaded row; the Unread view shows `visibleItems(state)`,
- * so a row that was read stays loaded (and comes back at once if it is marked unread again) but is only shown while unread.
- * Reading never writes: opening a conversation, scrolling, summarizing and drafting send no action, so the read state stays
- * as Gmail holds it. Only Mark as read and Mark as unread (toolbar, reader or bulk) change it, and each names the conversation
- * and its revision, so the service changes the whole conversation.
+ * so a row that was read stays loaded (and comes back at once if it is marked unread again) but is only shown while unread;
+ * the open one stays listed while it is open.
+ * Dan's own opening of an unread conversation (`open` with `markRead`: the row, the + button, the o key, Home and Retry) marks
+ * it read once, after it loads. Nothing else marks: not a saved-draft view, a refresh, a sync, the read after a change,
+ * scrolling, summarizing or drafting. That mark is quiet: a failure leaves the conversation unread, says nothing and is never
+ * sent again, and a read or unread Dan asks for afterwards stands. Every change names the conversation and its revision (never a
+ * message), so the service changes the whole conversation.
+ *
+ * Changes to one conversation are sent one at a time, in the order asked. A revision a change did not answer with is read again
+ * from Gmail, and a change is refused rather than applied to a message the person had not seen.
  *
  * A list read that Gmail refuses for now keeps the rows on screen, says so quietly, and is read again once by itself when the
  * pause ends (while the window is visible); a second failure leaves the list as it is with a Retry. An opened conversation is
@@ -46,9 +52,21 @@ export type MailState = {
 };
 /** The rows the list shows: all of them, or in the Unread view the ones whose flag says unread. */
 export const visibleItems = (state: Pick<MailState, "items" | "unreadOnly">) => showing(state.items, state.unreadOnly);
-export type ActionOutcome = { applied: number; unchanged: number; refused: number; undo: { action: ActionKind; items: { threadId: string; expectedRevision: string }[]; labelId?: string } | null; text: string };
+export type ActionOutcome = { applied: number; unchanged: number; refused: number; unknown: number; undo: { action: ActionKind; items: { threadId: string; expectedRevision: string }[]; labelId?: string } | null; text: string };
+/** The one clear answer for a conversation, or null: a missing, repeated, uncertain or mismatched answer leaves the outcome unknown. */
+export const answerFor = (results: ActionResult[], threadId: string) => {
+  const [r, ...more] = results.filter(x => x.threadId === threadId);
+  return r && !more.length && !r.messageId && ["applied", "unchanged", "conflict", "failed"].includes(r.status) ? r : null;
+};
+/** What the person saw of a conversation when they asked for a change: its open messages (null when it was not open), its newest message and how many. */
+type Seen = { messageIds: string[] | null; messageId: string; count: number };
+/** No message the person had not seen is in this conversation now. */
+const sameRow = (t: Thread, seen: Seen) => t.messageId === seen.messageId && t.count <= seen.count;
+const sameMessages = (d: Detail, seen: Seen) => seen.messageIds ? d.messages.every(m => seen.messageIds!.includes(m.messageId)) : sameRow(d.thread, seen);
+const changedWords = "That conversation changed, so nothing was changed. Check it and try again.";
 
 const inverse: Partial<Record<ActionKind, ActionKind>> = { read: "unread", unread: "read", star: "unstar", unstar: "star", important: "unimportant", unimportant: "important", archive: "inbox", inbox: "archive", spam: "unspam", unspam: "spam", trash: "restore", restore: "trash", add_label: "remove_label", remove_label: "add_label" };
+const moves = new Set<ActionKind>(["archive", "inbox", "spam", "unspam", "trash", "restore"]);
 /** Actions that take the row out of the folder it is shown in. */
 export function leaves(action: ActionKind, place: Place) {
   if (action === "archive") return place.kind === "folder" && (place.id === "inbox" || place.id === "needs_reply");
@@ -120,11 +138,32 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
   const cache = options.cache ?? createMailCache(clock);
   const settleMs = options.settleMs ?? SETTLE_MS;
   let lastStart = 0;
-  // Confirmed changes (a list read older than one cannot undo it) and conversations whose held revision an applied answer left out of date.
+  // Confirmed changes (a list read older than one cannot undo it), conversations whose held revision an applied answer left out of date,
+  // and conversations whose message revisions a change moved, until a read that began after it lands.
   const confirmed = createConfirmed();
-  const outdated = new Set<string>();
+  const outdated = new Set<string>(), moved = new Set<string>();
   // The read of the open conversation that follows a change to it, so a message revision asked for in between can wait for it.
-  let refreshing: Promise<void> | null = null;
+  let refreshing: Promise<void> | null = null, refreshingId = "";
+  // The message the open conversation was last asked for, which is part of its cache key.
+  let openedAt: string | undefined;
+  // The conversation Dan opened and has not seen loaded yet: it is marked read once when that load lands (`readOpened`).
+  let wanted: string | null = null;
+  // One change at a time per conversation, in the order asked. `latest` tells a finished change whether a later one waits behind it,
+  // and `handoff` gives that one the revision it was answered with, or says that a quiet mark did not happen.
+  const queue = new Map<string, Promise<void>>(), latest = new Map<string, number>(), handoff = new Map<string, { revision?: string; stillUnread?: true }>();
+  let turn = 0;
+  function queued<T>(ids: string[], run: (later: (id: string) => boolean) => Promise<T>): Promise<T> {
+    const mine = ++turn, before = ids.map(id => queue.get(id));
+    for (const id of ids) latest.set(id, mine);
+    const job = Promise.all(before).then(() => run(id => latest.get(id) !== mine));
+    const done = job.then(() => {}, () => {});
+    for (const id of ids) queue.set(id, done);
+    void done.then(() => { for (const id of ids) if (queue.get(id) === done) { queue.delete(id); latest.delete(id); handoff.delete(id); } });
+    return job;
+  }
+  const forgetChanges = () => { wanted = null; queue.clear(); latest.clear(); handoff.clear(); };
+  const freshRead = (id: string) => adapter.current ? adapter.current(id) : adapter.detail(id);
+  const seenOf = (t: Thread): Seen => ({ messageIds: state.detail?.thread.threadId === t.threadId ? [...state.detail.messages.map(m => m.messageId), t.messageId] : null, messageId: t.messageId, count: t.count });
   const shownIds = () => new Set(visibleItems(state).map(t => t.threadId));
   const tidy = () => { const shown = shownIds(); const selected = state.selected.filter(id => shown.has(id)); if (selected.length !== state.selected.length) set({ selected }); };
   /** What a page that began at `since` holds, brought up to date with what was confirmed after it began. */
@@ -153,8 +192,108 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
    */
   function refreshOpen(threadId: string): void {
     if (gone || state.openId !== threadId || state.detailContent) return;
-    const read: Promise<void> = api.open(threadId, undefined, { fresh: true }).finally(() => { if (refreshing === read) refreshing = null; });
-    refreshing = read;
+    // Kept under the same key the open asked with, so reopening it reads nothing more.
+    const read: Promise<void> = api.open(threadId, openedAt, { fresh: true, current: true }).finally(() => { if (refreshing === read) refreshing = null; });
+    refreshing = read; refreshingId = threadId;
+  }
+  /** The revision each change names, read from Gmail again when a change before it did not answer with one. Throws rather than let a change reach a message the person had not seen. */
+  async function revisionsFor(known: Thread[], seen: Map<string, Seen>, account: string | null): Promise<Map<string, string> | null> {
+    const revisions = new Map<string, string>();
+    for (const t of known) {
+      const id = t.threadId, passed = handoff.get(id);
+      handoff.delete(id);
+      if (refreshingId === id) await refreshing;
+      if (account !== state.accountId) return null;
+      if (!outdated.has(id)) {
+        const held = state.items.find(x => x.threadId === id) ?? (state.detail?.thread.threadId === id ? state.detail.thread : t);
+        if (!sameRow(held, seen.get(id)!)) throw new Error(changedWords);
+        revisions.set(id, passed?.revision ?? held.revision);
+        continue;
+      }
+      let revision: string;
+      const damaged = account ? cache.contentFailure(account, id, t.revision) : null;
+      try {
+        if (damaged) throw damaged;
+        const read = await freshRead(id);
+        if (!sameMessages(read, seen.get(id)!)) throw new Error(changedWords);
+        revision = read.thread.revision;
+      } catch (error) {
+        if (!isContentError(error)) throw error;
+        // A conversation with a damaged part cannot be read for its revision. The list row names the same revision without reading any message.
+        await api.load({ fresh: true });
+        const row = state.items.find(x => x.threadId === id);
+        if (!row) throw error;
+        if (!sameRow(row, seen.get(id)!)) throw new Error(changedWords);
+        revision = row.revision;
+        if (account && account === state.accountId) cache.noteContentFailure(account, id, revision, error);
+      }
+      if (account !== state.accountId) return null;
+      revisions.set(id, revision); outdated.delete(id);
+      set({ items: state.items.map(x => x.threadId === id ? { ...x, revision } : x) });
+    }
+    return revisions;
+  }
+  /** Puts these conversations back as they were before a change, leaving others, and any later change to the same one, as the screen has them. */
+  function putBack(known: Thread[], later: (id: string) => boolean, unmarked: Set<string>, before: Thread[], beforeDetail: Detail | null) {
+    let items = state.items, detail = state.detail;
+    for (const t of known) {
+      const id = t.threadId;
+      if (later(id)) continue;
+      const old = unmarked.has(id) ? flag("unread", t) : t, at = before.findIndex(x => x.threadId === id);
+      if (items.some(x => x.threadId === id)) items = items.map(x => x.threadId === id ? old : x);
+      else if (at >= 0) { items = [...items]; items.splice(Math.min(at, items.length), 0, old); }
+      if (beforeDetail?.thread.threadId === id && (!state.openId || state.openId === id)) detail = unmarked.has(id) ? withUnread(beforeDetail, true) : beforeDetail;
+    }
+    set({ items, detail });
+  }
+  /**
+   * Marks the conversation Dan opened, once, when its load lands. It is quiet: a refusal or a lost answer leaves it unread, says
+   * nothing and is never sent again. Anything Dan asks of the conversation meanwhile waits for this change and then stands.
+   */
+  function readOpened(read: Detail) {
+    const id = read.thread.threadId;
+    if (wanted !== id) return;
+    wanted = null;
+    const detail = state.detail, account = state.accountId;
+    if (read.saved || !account || !state.status?.capabilities.modify || state.openId !== id || detail?.thread.threadId !== id || !detail.thread.unread) return;
+    const known = detail.thread, seen = new Map([[id, seenOf(known)]]);
+    const unreadMessages = detail.messages.filter(m => hasUnread(m.labelIds)).map(m => m.messageId);
+    const show = (unread: boolean, revision?: string) => {
+      const revised = revision ? { revision } : {};
+      let open = state.detail;
+      if (open?.thread.threadId === id) {
+        open = unread ? unreadMessages.reduce((d, m) => withUnread(d, true, m), open) : withUnread(open, false);
+        open = { ...open, thread: { ...open.thread, ...revised } };
+      }
+      set({ items: state.items.map(x => x.threadId === id ? { ...flag(unread ? "unread" : "read", x), ...revised } : x), detail: open });
+    };
+    show(false);
+    void queued([id], async later => {
+      if (account !== state.accountId) return;
+      let result: ActionResult | null = null;
+      try {
+        const revisions = await revisionsFor([known], seen, account);
+        if (!revisions) return;
+        cache.changed(account, id);
+        result = answerFor(await adapter.act([{ threadId: id, expectedRevision: revisions.get(id)! }], "read"), id);
+      } catch { /* quiet: it stays unread */ }
+      if (account !== state.accountId) return;
+      cache.changed(account, id);
+      if (result?.status !== "applied" && result?.status !== "unchanged") {
+        outdated.add(id);
+        if (later(id)) { handoff.set(id, { stillUnread: true }); return; }
+        show(true);
+        void api.sync();
+        return;
+      }
+      if (result.status === "applied") { moved.add(id); if (!result.revision) outdated.add(id); }
+      if (later(id)) { confirmed.note([id]); if (result.revision) handoff.set(id, { revision: result.revision }); return; }
+      confirmed.note([id], false);
+      // A page that landed while this was on its way may have put the flag back.
+      show(false, result.revision);
+      if (result.status === "applied") refreshOpen(id);
+      void fill();
+    });
   }
   const viewKey = () => state.place.kind + ":" + state.place.id + "|" + (query() ?? "");
   const set = (patch: Partial<MailState>) => { state = { ...state, ...patch }; for (const l of [...listeners]) l(); };
@@ -202,6 +341,8 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
 
   /** What a conversation that could not be read shows: its own words, a quiet countdown while the one automatic read is coming, or Retry with the wait named. A content failure has no wait and no automatic read. */
   function detailFailed(error: unknown, threadId: string, messageId: string | undefined, holdMs: number) {
+    // A load that failed marks nothing, then or when it is read again later.
+    if (wanted === threadId) wanted = null;
     if (isContentError(error)) {
       // What was shown before belongs to an older revision of a conversation that cannot be read whole now, so it goes too.
       detailAsk = null;
@@ -238,9 +379,17 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
     if (kept !== detail.thread) detail = withUnread(detail, kept!.unread);
     // The conversation as the service holds it now is newer than the row it was opened from.
     const fresh = detail.thread;
-    set({ detail, detailState: "idle", detailError: "", detailContent: false, detailRetryAt: null, items: state.items.map(t => t.threadId === threadId ? { ...t, revision: fresh.revision, unread: fresh.unread, labelIds: fresh.labelIds } : t) });
-    if (confirmed.settled(threadId, since)) outdated.delete(threadId);
+    set({ detail, detailState: "idle", detailError: "", detailContent: false, detailRetryAt: null, items: state.items.map(t => t.threadId === threadId ? { ...t, messageId: fresh.messageId, count: fresh.count, revision: fresh.revision, unread: fresh.unread, labelIds: fresh.labelIds } : t) });
+    if (confirmed.settled(threadId, since)) { outdated.delete(threadId); moved.delete(threadId); }
   }
+  /** The Unread view keeps the open conversation listed, although a fresh page no longer holds it once it is read. */
+  const keepOpen = (rows: Thread[]) => {
+    const at = state.unreadOnly ? state.items.findIndex(t => t.threadId === state.openId && !t.unread) : -1;
+    if (at < 0 || rows.some(t => t.threadId === state.openId)) return rows;
+    const next = [...rows];
+    next.splice(Math.min(at, next.length), 0, state.items[at]!);
+    return next;
+  };
 
   const putRecovery = (threadId: string, recovery: Recovery) => { recoveries.set(threadId, recovery); if (state.openId === threadId) set({ recovery }); };
   /**
@@ -290,7 +439,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
         const changed = status.accountId !== state.accountId;
         if (changed) {
           detailSeq++; if (state.accountId) cache.forget(state.accountId);
-          confirmed.clear(); outdated.clear();
+          confirmed.clear(); outdated.clear(); moved.clear(); forgetChanges();
           forgetRecoveries();
           set({ accountId: status.accountId, items: [], detail: null, openId: null, detailState: "idle", detailContent: false, detailRetryAt: null, recovery: null, recoverAt: null, selected: [], labels: [], nextCursor: null, syncCursor: null, query: "", unreadOnly: false, place: { kind: "folder", id: "inbox" }, notice: null, retryAt: null, listError: "" });
           cancelAuto?.(); cancelAuto = null; cancelDetailAuto?.(); cancelDetailAuto = null;
@@ -347,7 +496,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
           const since = confirmed.epoch;
           const page = await cache.read(mine, key, () => fetchPage(), opts.fresh);
           if (run !== view || account !== state.accountId) return;
-          const open = state.openId, rows = landed(page.items, since);
+          const open = state.openId, rows = keepOpen(landed(page.items, since));
           set({ items: rows, nextCursor: page.nextCursor, syncCursor: page.syncCursor, stale: page.stale, partial: partial(page), fetchedAt: page.fetchedAt, list: "idle", retryAt: null, selected: state.selected.filter(id => showing(rows, state.unreadOnly).some(t => t.threadId === id)), openId: open && page.items.some(t => t.threadId === open) ? open : state.detail ? open : null });
           void fill();
         } catch (error) {
@@ -377,32 +526,34 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
     },
     setPlace(place: Place) {
       if (state.place.kind === place.kind && state.place.id === place.id && !state.query && !state.unreadOnly && state.list !== "error") return;
-      detailSeq++;
+      detailSeq++; wanted = null;
       set({ place, query: "", unreadOnly: false, items: [], nextCursor: null, selected: [], openId: null, detail: null, detailState: "idle", detailContent: false, detailRetryAt: null, fetchedAt: null, partial: false, stale: false });
       return api.load({ reuse: true });
     },
-    setQuery(query: string) { detailSeq++; set({ query, items: [], nextCursor: null, selected: [], openId: null, detail: null, detailState: "idle", detailContent: false, detailRetryAt: null, fetchedAt: null, partial: false, stale: false }); return api.load({ reuse: true }); },
+    setQuery(query: string) { detailSeq++; wanted = null; set({ query, items: [], nextCursor: null, selected: [], openId: null, detail: null, detailState: "idle", detailContent: false, detailRetryAt: null, fetchedAt: null, partial: false, stale: false }); return api.load({ reuse: true }); },
     setUnreadOnly(unreadOnly: boolean) { set({ unreadOnly, items: [], nextCursor: null, selected: [], fetchedAt: null, partial: false, stale: false }); return api.load({ reuse: true }); },
     dismiss() { set({ notice: null }); },
 
     select(ids: string[]) { const shown = shownIds(); set({ selected: ids.filter(id => shown.has(id)) }); },
 
     /**
-     * Opens a conversation. Only the latest request lands, and only for the account it was asked under. Opening reads and
-     * never writes: it sends no action, so the read state stays exactly as Gmail holds it until the person uses Mark as read or
-     * Mark as unread. What the service says about the conversation is merged into its row.
+     * Opens a conversation. Only the latest request lands, and only for the account it was asked under. `markRead` says Dan opened it:
+     * when that load lands, an unread conversation is marked read once (`readOpened`). Any other open (a refresh, a sync, a saved
+     * draft's original, the automatic retry) reads and never writes. What the service says about the conversation is merged into its row.
      *
      * Gentle on Gmail's quota: a conversation opened a few seconds ago at the revision the list holds is shown from memory, the same
      * conversation already being read is joined, a quick run of clicks reads only where it ends, and while Gmail has asked for a pause
      * nothing is asked at all. A pause that ends with this conversation still open is read once by itself (`auto`); after that,
      * only a click on Retry asks again.
      */
-    async open(threadId: string, messageId?: string, opts: { fresh?: boolean; auto?: boolean; retry?: boolean } = {}) {
+    async open(threadId: string, messageId?: string, opts: { fresh?: boolean; current?: boolean; auto?: boolean; retry?: boolean; markRead?: boolean } = {}) {
       const seq = ++detailSeq, account = state.accountId, since = confirmed.epoch, mine = account ?? "";
+      if (opts.markRead) wanted = threadId; else if (wanted !== threadId) wanted = null;
+      if (!opts.current) openedAt = messageId;
       if (!opts.auto) detailSpent = false;
       cancelDetailAuto?.(); cancelDetailAuto = null;
       const row = state.items.find(t => t.threadId === threadId);
-      const land = (read: Detail) => landDetail(read, threadId, since);
+      const land = (read: Detail) => { landDetail(read, threadId, since); readOpened(read); };
       set({ openId: threadId, detailState: "loading", detailError: "", detailContent: false, detailRetryAt: null, detail: state.detail?.thread.threadId === threadId ? state.detail : null, ...recoveryOf(threadId) });
       // Leaving a conversation cancels its pending saved-copy read; coming back to one that was left deferred arms one again at what remains of its wait.
       dropLates(threadId);
@@ -416,13 +567,13 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
       const held = account ? cache.hold(account, detailKey(threadId)) : null;
       if (held) { detailFailed(held.error, threadId, messageId, held.ms); return; }
       try {
-        // Real time, not the injected clock: a run of clicks is something a person does within a fraction of a second.
-        if (!opts.auto && settleMs > 0 && Date.now() - lastDetailStart < BURST_MS) {
+        // Real time, not the injected clock: a run of clicks is something a person does within a fraction of a second. The read after a change is not a click.
+        if (!opts.auto && !opts.current && settleMs > 0 && Date.now() - lastDetailStart < BURST_MS) {
           await new Promise(r => setTimeout(r, settleMs));
           if (seq !== detailSeq || account !== state.accountId) return;
         }
         lastDetailStart = Date.now();
-        const load = () => adapter.detail(threadId, messageId);
+        const load = () => opts.current && adapter.current ? adapter.current(threadId) : adapter.detail(threadId, messageId);
         const detail = await (account ? cache.detail(mine, threadId, messageId, load, opts.fresh) : load());
         if (seq !== detailSeq || account !== state.accountId) return;
         land(detail);
@@ -502,120 +653,157 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
       recovering.set(threadId, mine);
       return mine;
     },
-    closeDetail() { detailSeq++; cancelDetailAuto?.(); cancelDetailAuto = null; dropLates(); set({ openId: null, detail: null, detailState: "idle", detailContent: false, detailRetryAt: null, ...recoveryOf(null) }); },
+    closeDetail() { detailSeq++; wanted = null; cancelDetailAuto?.(); cancelDetailAuto = null; dropLates(); set({ openId: null, detail: null, detailState: "idle", detailContent: false, detailRetryAt: null, ...recoveryOf(null) }); },
+    /** Dan closed the conversation before it loaded, so there is nothing to mark. */
+    forgo() { wanted = null; },
 
     /**
-     * One action on one or more conversations. Each result is its own: applied and unchanged stay, a conflict is refreshed,
-     * a refusal or an unsure result is put back and reloaded, never assumed. The action names the conversation and its
-     * revision (never a message), so the service changes the whole conversation. A refused or lost change is never replayed.
+     * One action on one or more conversations. The screen changes at once; the service is asked after any change to the same
+     * conversation has finished, with the revision current then. Each result is its own: applied and unchanged stay, a conflict or a
+     * refusal is put back and reloaded, and an unclear answer claims nothing: the list is read again. The action names the
+     * conversation and its revision (never a message), so the service changes the whole conversation. No change is ever replayed.
      */
     async act(action: ActionKind, threadIds: string[], labelId?: string, opts: { quiet?: boolean } = {}): Promise<ActionOutcome | null> {
       const account = state.accountId;
       const known = threadIds.map(id => state.items.find(t => t.threadId === id) ?? (state.detail?.thread.threadId === id ? state.detail.thread : null)).filter((t): t is Thread => !!t);
       if (!known.length) return null;
-      // An applied answer carries no revision, so what is held for such a conversation is out of date until it is read again.
-      const revisions = new Map(known.map(t => [t.threadId, t.revision]));
-      const old = known.filter(t => outdated.has(t.threadId));
-      if (old.length) {
-        try {
-          for (const t of old) {
-            let revision: string;
-            const damaged = account ? cache.contentFailure(account, t.threadId, t.revision) : null;
-            try {
-              if (damaged) throw damaged;
-              revision = (await adapter.detail(t.threadId)).thread.revision;
-            } catch (error) {
-              if (!isContentError(error)) throw error;
-              // A conversation with a damaged part cannot be read for its revision. The list row names the same revision without reading any message.
-              await api.load({ fresh: true });
-              const now = state.items.find(x => x.threadId === t.threadId)?.revision;
-              if (!now) throw error;
-              revision = now;
-              if (account && account === state.accountId) cache.noteContentFailure(account, t.threadId, revision, error);
-            }
-            if (account !== state.accountId) return null;
-            revisions.set(t.threadId, revision); outdated.delete(t.threadId);
-            set({ items: state.items.map(x => x.threadId === t.threadId ? { ...x, revision } : x) });
-          }
-        } catch (error) {
-          if (account !== state.accountId) return null;
-          set({ notice: { tone: "bad", text: fail(error, "Jarvis could not check that conversation, so nothing was changed.") } });
-          return { applied: 0, unchanged: 0, refused: known.length, undo: null, text: "" };
-        }
-      }
-      if (account) cache.forget(account);
-      const before = state.items, beforeDetail = state.detail, place = state.place;
       const ids = new Set(known.map(t => t.threadId));
+      // A move, or read or unread asked by hand, settles what a pending open would have marked.
+      if (wanted && ids.has(wanted) && (moves.has(action) || action === "read" || action === "unread")) wanted = null;
+      const seen = new Map(known.map(t => [t.threadId, seenOf(t)]));
+      const before = state.items, beforeDetail = state.detail, place = state.place;
       // In the Unread view a row stays until the service confirms it was read.
       const holdRow = action === "read" && state.unreadOnly;
       const nextItems = leaves(action, place) ? before.filter(t => !ids.has(t.threadId)) : holdRow ? before : before.map(t => ids.has(t.threadId) ? flag(action, t) : t);
       const mark = (d: Detail | null) => d && ids.has(d.thread.threadId) ? (action === "read" || action === "unread" ? withUnread(d, action === "unread") : { ...d, thread: flag(action, d.thread) }) : d;
       set({ items: nextItems, detail: mark(state.detail), selected: state.selected.filter(id => !ids.has(id) || !leaves(action, place)), ...(leaves(action, place) && state.openId && ids.has(state.openId) ? { openId: null, detail: null } : {}) });
-      let results: ActionResult[];
-      try { results = await adapter.act(known.map(t => ({ threadId: t.threadId, expectedRevision: revisions.get(t.threadId)! })), action, labelId); }
-      catch (error) {
+      return queued([...ids], async later => {
         if (account !== state.accountId) return null;
-        if (account) cache.forget(account);
-        set({ items: before, detail: beforeDetail, notice: { tone: "bad", text: error instanceof MailError && error.outcomeUnknown ? "Jarvis could not confirm that change. The list was reloaded." : fail(error, "That change could not be made.") } });
-        for (const t of known) outdated.add(t.threadId);
-        void api.load({ fresh: true });
-        return { applied: 0, unchanged: 0, refused: known.length, undo: null, text: "" };
-      }
-      if (account !== state.accountId) return null;
-      // A read that began while the change was in flight may hold the old state: drop it.
-      if (account) cache.forget(account);
-      const by = new Map(results.map(r => [r.threadId, r]));
-      let applied = 0, unchanged = 0, refused = 0;
-      const undoItems: { threadId: string; expectedRevision: string }[] = [], done: string[] = [];
-      let items = state.items, current = state.detail;
-      for (const t of known) {
-        const r = by.get(t.threadId);
-        if (r && (r.status === "applied" || r.status === "unchanged")) {
-          done.push(t.threadId);
-          if (r.status === "applied") { applied++; if (r.revision) undoItems.push({ threadId: t.threadId, expectedRevision: r.revision }); else outdated.add(t.threadId); } else unchanged++;
-          // The service has answered, so the row and the open conversation take the change now, whatever a page in between showed.
-          items = leaves(action, place) ? items.filter(x => x.threadId !== t.threadId) : items.map(x => x.threadId === t.threadId ? { ...flag(action, x), ...(r.revision ? { revision: r.revision } : {}) } : x);
-          if (current?.thread.threadId === t.threadId) { current = mark(current)!; if (r.revision) current = { ...current, thread: { ...current.thread, revision: r.revision } }; }
-        } else {
-          refused++;
-          // Put the row back as it was; the reload below shows what the service really holds.
-          if (!items.some(x => x.threadId === t.threadId)) { const idx = before.findIndex(x => x.threadId === t.threadId); items = [...items]; items.splice(Math.min(Math.max(idx, 0), items.length), 0, t); }
-          else items = items.map(x => x.threadId === t.threadId ? t : x);
-          if (current?.thread.threadId === t.threadId) current = beforeDetail;
-          outdated.add(t.threadId);
+        const unmarked = new Set(known.filter(t => handoff.get(t.threadId)?.stillUnread).map(t => t.threadId));
+        const nothing = { applied: 0, unchanged: 0, refused: known.length, unknown: 0, undo: null, text: "" };
+        let revisions: Map<string, string> | null;
+        try { revisions = await revisionsFor(known, seen, account); }
+        catch (error) {
+          if (account !== state.accountId) return null;
+          putBack(known, later, unmarked, before, beforeDetail);
+          set({ notice: { tone: "bad", text: fail(error, "Jarvis could not check that conversation, so nothing was changed.") } });
+          if (error instanceof Error && error.message === changedWords) {
+            void api.load({ fresh: true });
+            if (state.openId && ids.has(state.openId)) refreshOpen(state.openId);
+          }
+          return nothing;
         }
-      }
-      if (done.length) confirmed.note(done, action === "read" ? false : action === "unread" ? true : undefined);
-      const text = [applied ? words(applied, "conversation") + " updated" : "", unchanged ? words(unchanged, "conversation") + " already up to date" : "", refused ? words(refused, "conversation") + " could not be changed and " + (refused === 1 ? "was" : "were") + " put back" : ""].filter(Boolean).join(". ") + ".";
-      set({ items, detail: current, ...(refused && !opts.quiet ? { notice: { tone: "bad" as const, text } } : {}) });
-      tidy();
-      // The open conversation, if the change left it in place, now holds messages whose revisions moved: read it once.
-      const open = state.openId;
-      if (open && by.get(open)?.status === "applied" && !leaves(action, place)) refreshOpen(open);
-      if (refused) void api.load({ fresh: true }); else void fill();
-      const back = inverse[action];
-      return { applied, unchanged, refused, text, undo: back && applied && undoItems.length ? { action: back, items: undoItems, ...(labelId ? { labelId } : {}) } : null };
+        if (!revisions) return null;
+        if (account) cache.forget(account);
+        let results: ActionResult[];
+        try { results = await adapter.act(known.map(t => ({ threadId: t.threadId, expectedRevision: revisions.get(t.threadId)! })), action, labelId); }
+        catch (error) {
+          if (account !== state.accountId) return null;
+          if (account) cache.forget(account);
+          for (const t of known) outdated.add(t.threadId);
+          // A lost answer is not a refusal: nothing is put back or claimed, and the fresh list shows what Gmail holds.
+          const lost = error instanceof MailError && error.outcomeUnknown;
+          if (!lost) putBack(known, later, unmarked, before, beforeDetail);
+          set({ notice: { tone: "bad", text: lost ? "Jarvis could not confirm that change. The list was reloaded." : fail(error, "That change could not be made.") } });
+          void api.load({ fresh: true });
+          if (lost && state.openId && ids.has(state.openId)) refreshOpen(state.openId);
+          return lost ? { ...nothing, refused: 0, unknown: known.length } : nothing;
+        }
+        if (account !== state.accountId) return null;
+        // A read that began while the change was in flight may hold the old state: drop it.
+        if (account) cache.forget(account);
+        let applied = 0, unchanged = 0, refused = 0, unknown = 0;
+        // `reread`: the open conversation is read again when its messages may have moved.
+        const undoItems: { threadId: string; expectedRevision: string }[] = [], done: string[] = [], passed: string[] = [], failed: Thread[] = [], reread = new Set<string>();
+        const back = inverse[action];
+        let items = state.items, current = state.detail;
+        for (const t of known) {
+          const id = t.threadId, r = answerFor(results, id), superseded = later(id);
+          if (!r) { unknown++; outdated.add(id); reread.add(id); continue; }
+          if (r.status !== "applied" && r.status !== "unchanged") { refused++; failed.push(t); outdated.add(id); continue; }
+          (superseded ? passed : done).push(id);
+          if (r.status === "applied") {
+            applied++;
+            reread.add(id);
+            moved.add(id);
+            // An applied answer may carry no revision, so what is held is out of date until it is read again.
+            // The service returns one only when the opposite action would restore every message, so only that is undone.
+            if (!r.revision) outdated.add(id);
+            else undoItems.push({ threadId: id, expectedRevision: r.revision });
+          } else unchanged++;
+          const revised = r.revision ? { revision: r.revision } : {};
+          if (superseded) {
+            // A later change to this conversation waits behind this one and owns what is on screen.
+            if (r.revision) handoff.set(id, { revision: r.revision });
+            items = items.map(x => x.threadId === id ? { ...x, ...revised } : x);
+            continue;
+          }
+          // The service has answered, so the row and the open conversation take the change now, whatever a page in between showed.
+          items = leaves(action, place) ? items.filter(x => x.threadId !== id) : items.map(x => x.threadId === id ? { ...flag(action, x), ...revised } : x);
+          if (current?.thread.threadId === id) { current = mark(current)!; current = { ...current, thread: { ...current.thread, ...revised } }; }
+        }
+        if (done.length) confirmed.note(done, action === "read" ? false : action === "unread" ? true : undefined);
+        if (passed.length) confirmed.note(passed);
+        set({ items, detail: current });
+        // Put refused rows back as they were; the reload below shows what the service really holds. An unknown one is only read again.
+        putBack(failed, later, unmarked, before, beforeDetail);
+        const stray = results.some(r => !ids.has(r.threadId));
+        const text = [applied ? words(applied, "conversation") + " updated" : "", unchanged ? words(unchanged, "conversation") + " already up to date" : "", refused ? words(refused, "conversation") + " could not be changed and " + (refused === 1 ? "was" : "were") + " put back" : "", unknown || stray ? "Jarvis could not confirm " + (unknown ? words(unknown, "conversation") : "that change") + ", so the list was reloaded" : ""].filter(Boolean).join(". ") + ".";
+        if ((refused || unknown || stray) && !opts.quiet) set({ notice: { tone: "bad", text } });
+        tidy();
+        // The open conversation, if the change left it in place, now holds messages whose revisions moved: read it once.
+        const open = state.openId;
+        if (open && reread.has(open) && !leaves(action, place) && !later(open)) refreshOpen(open);
+        if (refused || unknown || stray) void api.load({ fresh: true }); else void fill();
+        // Every applied conversation or none, and none while any outcome is unknown: an Undo never silently reverses only part of a change.
+        return { applied, unchanged, refused, unknown, text, undo: back && !unknown && !stray && applied && undoItems.length === applied ? { action: back, items: undoItems, ...(labelId ? { labelId } : {}) } : null };
+      });
     },
-    /** Reverses an action with the revisions its results returned. */
+    /** Reverses an action with the revisions its results returned, never a newer one: a conversation changed since is refused once and left as it is. */
     async undo(undo: NonNullable<ActionOutcome["undo"]>) {
       const account = state.accountId;
-      if (account) cache.forget(account);
-      try {
-        const results = await adapter.act(undo.items, undo.action, undo.labelId);
+      const ids = undo.items.map(i => i.threadId);
+      if (wanted && ids.includes(wanted)) wanted = null;
+      await queued(ids, async () => {
         if (account !== state.accountId) return;
-        const bad = results.filter(r => r.status !== "applied" && r.status !== "unchanged").length;
-        const done = results.filter(r => r.status === "applied" || r.status === "unchanged").map(r => r.threadId);
-        for (const r of results) if (r.status === "applied" && !r.revision) outdated.add(r.threadId);
-        if (done.length) confirmed.note(done, undo.action === "read" ? false : undo.action === "unread" ? true : undefined);
-        if (bad) set({ notice: { tone: "bad", text: words(bad, "conversation") + " could not be restored." } });
-        const open = state.openId;
-        if (open && results.some(r => r.threadId === open && r.status === "applied")) refreshOpen(open);
-      } catch (error) { set({ notice: { tone: "bad", text: fail(error, "That could not be undone.") } }); }
+        if (account) cache.forget(account);
+        try {
+          const results = await adapter.act(undo.items, undo.action, undo.labelId);
+          if (account !== state.accountId) return;
+          const answers = ids.map(id => answerFor(results, id));
+          const done: string[] = [];
+          let bad = 0, unknown = 0;
+          answers.forEach((r, i) => {
+            const id = ids[i]!;
+            if (!r) unknown++;
+            else if (r.status === "applied" || r.status === "unchanged") done.push(id);
+            else bad++;
+            if (r?.status === "applied") moved.add(id);
+            if (!r || !done.includes(id) || (r.status === "applied" && !r.revision)) outdated.add(id);
+          });
+          if (done.length) confirmed.note(done, undo.action === "read" ? false : undo.action === "unread" ? true : undefined);
+          const said = [bad ? words(bad, "conversation") + " could not be restored." : "", unknown ? "Jarvis could not confirm the Undo of " + words(unknown, "conversation") + ", so the list was reloaded." : ""].filter(Boolean).join(" ");
+          if (said) set({ notice: { tone: "bad", text: said } });
+          const open = state.openId;
+          if (open && answers.some(r => r?.threadId === open && r.status === "applied")) refreshOpen(open);
+        } catch (error) {
+          for (const id of ids) outdated.add(id);
+          set({ notice: { tone: "bad", text: error instanceof MailError && error.outcomeUnknown ? "Jarvis could not confirm the Undo. The list was reloaded." : fail(error, "That could not be undone.") } });
+        }
+      });
       if (account) cache.forget(account);
       await api.load({ fresh: true });
     },
-    /** Resolves once the read that follows a change to the open conversation has landed (at once when none is under way), so a message revision taken after it is the current one. */
-    refreshed(): Promise<void> { return refreshing ?? Promise.resolve(); },
+    /**
+     * Resolves once a change to the open conversation and the read that follows it have landed (at once when none is under way), so a
+     * message revision taken after it is the current one. A follow-up read that failed is asked once more.
+     */
+    async refreshed(): Promise<void> {
+      const id = state.openId;
+      if (id) await queue.get(id);
+      await refreshing;
+      if (id && moved.has(id) && state.openId === id) { refreshOpen(id); await refreshing; }
+    },
 
     async createLabel(name: string) { const l = await adapter.createLabel(name.trim()); set({ labels: [...state.labels, l] }); return l; },
     async renameLabel(id: string, name: string) {
@@ -656,9 +844,10 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
           const rows = landed(head.items, since);
           const rest = state.items.slice(head.items.length);
           const tail = rest.some(t => touched.has(t.threadId)) ? [] : rest.filter(t => !head.items.some(h => h.threadId === t.threadId));
-          set({ items: [...rows, ...tail], nextCursor: tail.length ? state.nextCursor : head.nextCursor, syncCursor: changes.syncCursor, stale: head.stale, partial: partial(head), fetchedAt: head.fetchedAt });
+          const removed = !!state.openId && changes.removedThreadIds.includes(state.openId);
+          set({ items: removed ? [...rows, ...tail] : keepOpen([...rows, ...tail]), nextCursor: tail.length ? state.nextCursor : head.nextCursor, syncCursor: changes.syncCursor, stale: head.stale, partial: partial(head), fetchedAt: head.fetchedAt });
           tidy();
-          if (state.openId && changes.removedThreadIds.includes(state.openId)) set({ openId: null, detail: null, notice: { tone: "info", text: "That conversation was moved or removed." } });
+          if (removed) set({ openId: null, detail: null, notice: { tone: "info", text: "That conversation was moved or removed." } });
           else if (state.openId && changes.changedThreadIds.includes(state.openId) && !cache.hold(account, detailKey(state.openId))) void api.open(state.openId, state.detail?.thread.messageId, { fresh: true, auto: true });
           void api.loadLabels();
           void fill();
@@ -669,7 +858,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
     placeName(): string { const p = state.place; return p.kind === "folder" ? folderNames[p.id as FolderId] : state.labels.find(l => l.id === p.id)?.name ?? "Label"; },
     /** The window came back or was shown again: a read that waited for it is scheduled now. */
     resume() { if (state.retryAt !== null) armAuto(); if (state.detailRetryAt !== null) armDetailAuto(); },
-    dispose() { gone = true; cancelAuto?.(); cancelAuto = null; cancelDetailAuto?.(); cancelDetailAuto = null; forgetRecoveries(); view++; detailSeq++; listeners.clear(); },
+    dispose() { gone = true; wanted = null; cancelAuto?.(); cancelAuto = null; cancelDetailAuto?.(); cancelDetailAuto = null; forgetRecoveries(); view++; detailSeq++; listeners.clear(); },
   };
   return api;
 }

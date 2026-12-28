@@ -161,7 +161,14 @@ export function createAdapter(transport: Transport, account: () => string | null
     async act(items: ActionItem[], action: ActionKind, labelId?: string) {
       needAccount();
       // One key per call: a repeat of the same call after a lost answer is safe, a new call is a new decision.
-      return list(object(await json("mailActions", { items, action, labelId, key: crypto.randomUUID() })).results) as ActionResult[];
+      // A server failure or an answer that cannot be read says nothing about what Gmail did, so neither is reported as a refusal.
+      const body = await json("mailActions", { items, action, labelId, key: crypto.randomUUID() }).catch(error => {
+        if (error instanceof MailError && error.status >= 500) error.outcomeUnknown = true;
+        throw error;
+      });
+      const results = (body as { results?: unknown } | null)?.results;
+      if (!Array.isArray(results) || !results.every(r => r && typeof r === "object")) throw new MailError("server", "Mail returned something unexpected.", { outcomeUnknown: true });
+      return results as ActionResult[];
     },
     async createDraft(input: DraftCreate, key) { needAccount(); return draft(await json("mailDraftCreate", { ...input, key }, [200, 201])); },
     async getDraft(id) { needAccount(); return draft(await json("mailDraftGet", { id }).catch(e => { throw draftFailure(e); })); },
