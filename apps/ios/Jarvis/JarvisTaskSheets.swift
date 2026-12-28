@@ -61,7 +61,6 @@ struct JarvisTaskRowContent: View {
     let task: VaultTask
     let copy: JarvisNotesCopy
     let today: String
-    var isPinned = false
     var isBusy = false
     let onComplete: () -> Void
 
@@ -97,9 +96,6 @@ struct JarvisTaskRowContent: View {
                 }
             }
             .jarvisPadding(.vertical, .listRowVertical)
-            if isPinned {
-                JarvisIcon(.pinFill).foregroundStyle(JarvisTextTone.secondary.style).accessibilityHidden(true)
-            }
         }
         .jarvisPadding(.leading, .xSmall)
         .jarvisPadding(.trailing, .large)

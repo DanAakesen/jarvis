@@ -716,8 +716,6 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
                         case .speaking: label = "Speaking"
                         case .thinking: label = "Thinking"
                         case .reconnecting: label = "Reconnecting"
-                        case .ended: label = "Ended"
-                        case .failed: label = "Disconnected"
                         default: label = "Connecting"
                         }
                         self.emit(.init(.voiceState, requestID: id, text: label, muted: self.voiceMuted))
