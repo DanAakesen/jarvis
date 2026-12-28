@@ -22,6 +22,8 @@ export interface PcClickIntent {
   readonly name: string | undefined;
   /** Dan's word for the control where it differs from the shown name, such as "seven" for "7". */
   readonly written?: string | undefined;
+  /** The word of Dan's message Decision named for the control, whether or not it differs from the shown name. */
+  readonly named?: string | undefined;
   readonly times: number;
   readonly completes: boolean | undefined;
   readonly bounds?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | undefined;
@@ -58,13 +60,24 @@ export const textKey = (text: string): string => text.normalize('NFKC').toLowerC
 // A name of punctuation alone, such as a decimal point, keeps its own text.
 export const planKey = (name: string): string => labelKey(name) || textKey(name);
 
+// A digit and its English or Danish number word name one control, nothing else does.
 const digitNames = new Map(['zero nul', 'one en et', 'two to', 'three tre', 'four fire', 'five fem', 'six seks',
   'seven syv', 'eight otte', 'nine ni'].flatMap((names, digit) => names.split(' ').map(name => [name, String(digit)])));
-const numeralKey = (name: string): string => digitNames.get(planKey(name)) ?? planKey(name);
+// Only after a digit does a trailing role word say no more than the digit: "7 button". Elsewhere "Save button" is a name.
+const roleWords = new Set(['button', 'key', 'knap', 'knappen']);
+
+const numeralKey = (name: string): string => {
+  const key = planKey(name);
+  const whole = digitNames.get(key);
+  if (whole) return whole;
+  const parts = key.split(' ');
+  const digit = parts.length === 2 ? digitNames.get(parts[0]!) ?? (/^\d$/u.test(parts[0]!) ? parts[0] : undefined) : undefined;
+  return digit && roleWords.has(parts[1]!) ? digit : key;
+};
 
 /**
- * Whether two names mean one control, also as a digit and its number word ("seven", "Syv", "7").
- * Only for a name already chosen for a control; it is no way to find one.
+ * Whether two names mean one control, also as a digit and its number word ("seven", "Syv", "7"), with or without a
+ * trailing "button". Only for a name already chosen for a control; it is no way to find one.
  */
 export const sameControlName = (one: string, other: string): boolean => numeralKey(one) === numeralKey(other);
 
@@ -72,12 +85,11 @@ const isClick = (input: PcInput): boolean => input.kind === 'control' || input.k
 
 /** Whether this is the planned click. A listed control's role may follow either name. */
 function isPlanned(input: PcInput, planned: string): boolean {
-  const wanted = planKey(planned);
-  if (input.kind === 'point') return planKey(input.label) === wanted;
+  if (input.kind === 'point') return sameControlName(input.label, planned);
   if (input.kind !== 'control') return false;
-  const name = planKey(input.name);
   const role = input.role.toLowerCase();
-  return name === wanted || name === `${wanted} ${role}` || `${name} ${role}` === wanted;
+  return sameControlName(input.name, planned) || planKey(input.name) === `${planKey(planned)} ${role}` ||
+    `${planKey(input.name)} ${role}` === planKey(planned);
 }
 
 function sameInput(one: PcInput, other: PcInput): boolean {
@@ -100,7 +112,6 @@ function sameInput(one: PcInput, other: PcInput): boolean {
   const label = labelKey(one.label);
   return (label !== '' && label === labelKey(other.label)) || near(one, other);
 }
-
 /** One input as the planner is told it was already sent. */
 export const describeInput = (input: PcInput): string => {
   if (input.kind === 'keys') return `sent keyboard input ${input.keys}`;
@@ -285,6 +296,19 @@ export class PcActionPlan {
 
   private sourceOf(target: string) {
     return ownerSpans(this.request ?? '', target).find(span => span.start >= this.through && !this.handled(span));
+  }
+
+  /**
+   * The shown name of a control that Dan named with its role, as in "7 button", when the screen shows only "7" at the
+   * same place of his message. The press is then bound to the exact reference the screen gave, never to another place
+   * or another word. Anything else, also a different occurrence, keeps Dan's own phrase.
+   */
+  reference(named: string, shown: string): string {
+    if (this.sequence || !this.request || planKey(named) === planKey(shown) || !sameControlName(named, shown)) return named;
+    const wanted = this.sourceOf(named);
+    const seen = this.sourceOf(shown);
+    if (!wanted || !seen || seen.start !== wanted.start || seen.end >= wanted.end) return named;
+    return roleWords.has(textKey(this.request).slice(seen.end, wanted.end).trim()) ? shown : named;
   }
 
   // A changed index alone can be a redraw. Require a second requested occurrence
