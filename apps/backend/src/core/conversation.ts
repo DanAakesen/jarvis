@@ -8,7 +8,7 @@ import { draftOwner, draftRevisionSchema, draftToSend, registerConversationDraft
 import { registerSseShutdown } from './sse.js';
 import { briefingTurn, BriefingTurnError, type BriefingTurn } from '../home/briefing.js';
 import { homeBriefingRefSchema, type HomeBriefingRef, mailSelectionSchema, type MailSelection } from '@jarvis/contracts';
-import { mailNote } from '../google/mail-selection.js';
+import { bindSelectedMail, mailNote, releaseSelectedMail } from '../google/mail-selection.js';
 import { bindWindowsTurn, releaseWindowsTurn, windowsOriginSchema, type WindowsOriginInput, type WindowsTurnOrigin } from './windows-origin.js';
 import { forgetSharedScreen, rememberSharedScreen } from './shared-screen.js';
 import type { FastifyRequest } from 'fastify';
@@ -694,6 +694,8 @@ return {
         engine?: 'pi';
         windowsOrigin?: WindowsOriginInput;
         mailSelection?: MailSelection;
+        /** The iPhone app names itself for a selected message; Windows names itself through windowsOrigin. */
+        mailSurface?: 'iphone';
         homeBriefingRef?: HomeBriefingRef;
         draftRevision?: number;
         submissionId?: string;
@@ -728,6 +730,7 @@ return {
               required: ['id', 'revision'], additionalProperties: false },
             mailSelection: { type:'object',required:['accountId','threadId','messageId','revision'],additionalProperties:false,
               properties:Object.fromEntries(['accountId','threadId','messageId','revision'].map(key => [key,{type:'string',maxLength:1024}])) },
+            mailSurface: { type: 'string', enum: ['iphone'] },
             draftRevision: draftRevisionSchema,
             submissionId: submissionIdSchema,
             attachmentIds: {
@@ -830,7 +833,13 @@ return {
           () => !origin || !!app.workspaceCommands.resolveWindowsContextUpdate(origin, request.body.windowsOrigin));
       }
       const selection = request.body.mailSelection;
-      if (selection && (!owner || !piRequested || !app.mailService || !origin || !mailSelectionSchema.safeParse(selection).success)) {
+      // The iPhone names itself instead of a Windows origin. It signs in with its own owner session, and a session that a
+      // Windows app or browser is using never passes as the phone.
+      const phoneMail = request.body.mailSurface === 'iphone';
+      const onPhone = phoneMail && !request.body.windowsOrigin && !!request.ownerSession && !!owner &&
+        !!app.workspaceCommands.phoneVoiceOrigin(owner, request.ownerSession.id, true)?.ownerSessionId;
+      if ((selection || phoneMail) && (!selection || !owner || !piRequested || !app.mailService || !(phoneMail ? onPhone : origin) ||
+          !mailSelectionSchema.safeParse(selection).success)) {
         return reply.code(409).send({ error: 'Mail selection unavailable', code: 'mail_selection_unavailable' });
       }
       const agent = piRequested ? (app.piAgent ?? createUnconfiguredPiAgent()) : app.conversationAgent;
@@ -994,6 +1003,7 @@ return {
         app.chatBlocks.discard(sessionId);
         const sharedScreenMessages = new Set<string>();
         const windowsMessages = new Set<string>();
+        const phoneMailMessages = new Set<string>();
         const uiNavigationMessages = new Set<string>();
         const nativeResultMessages = new Set<string>([userMessage.id]);
         const readHeader = (name: string): string => {
@@ -1181,6 +1191,11 @@ return {
                   bindWindowsTurn(turnMessageId, mail ? { ...turnWindowsOrigin, mail } : turnWindowsOrigin, request, turnMotion);
                   windowsMessages.add(turnMessageId);
                 }
+                // Only the message that carried the iPhone selection can read it; follow-ups and later turns cannot.
+                if (selection && phoneMail && !isSteering) {
+                  bindSelectedMail(turnMessageId, app.ownerObjectId, { selection, sessionId, active: () => !signal.aborted });
+                  phoneMailMessages.add(turnMessageId);
+                }
                 let uiNavigationContext: string | undefined;
                 let uiDraftCommitToken: string | undefined;
                 let uiDraftCommitSettled = false;
@@ -1255,7 +1270,7 @@ return {
                 }
                 // The rail and other select controls the originating Windows screen lists, so PI can use them too (#2553).
                 const screenNote = [origin ? app.workspaceCommands.windowsScreen(origin) : undefined,
-                  selection && !isSteering ? mailNote : undefined].filter(Boolean).join('\n');
+                  selection && origin && !isSteering ? mailNote : undefined].filter(Boolean).join('\n');
                 try {
                 if (boundVisualFrame && !visualCaptionAttempted) await captionFrame();
                 const pc: PcTurn = {};
@@ -1264,6 +1279,7 @@ return {
                   ...(piRequested ? { pcTurn: pc } : {}),
                   ...(origin ? { windowsSurface: origin.surface } : {}),
                   ...(screenNote ? { windowsScreen: screenNote } : {}),
+                  ...(selection && phoneMail && !isSteering ? { mailNote } : {}),
                   ...(uiNavigationContext ? { uiNavigationContext } : {}),
                   ...(turnFastPathNote ? { fastPathNote: turnFastPathNote } : {}),
                   ...(origin?.surface === 'browser' && sharedTab ? { windowsTabShared: true } : {}),
@@ -1617,6 +1633,7 @@ return {
           for (const id of nativeResultMessages) app.nativeResults?.discardTurn(app.ownerObjectId, id);
           for (const id of sharedScreenMessages) forgetSharedScreen(id);
           for (const id of windowsMessages) releaseWindowsTurn(id);
+          for (const id of phoneMailMessages) releaseSelectedMail(id);
           if (request.principal) {
             for (const id of uiNavigationMessages) app.uiNavigation.unbindChatTurn(request.principal.objectId, id);
           }
@@ -1650,6 +1667,10 @@ return {
         const body: unknown = request.body;
         if (body && typeof body === 'object' && 'homeBriefingRef' in body) {
           return reply.code(400).send({ error: 'invalid_briefing_request' });
+        }
+        // Nor can it carry a selected message: dropped silently, the steer would read as being about that email.
+        if (body && typeof body === 'object' && ('mailSelection' in body || 'mailSurface' in body)) {
+          return reply.code(400).send({ error: 'mail_selection_unavailable' });
         }
       },
       schema: {

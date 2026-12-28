@@ -1,4 +1,4 @@
-import { verifySelection } from '../google/mail-selection.js';
+import { selectedMailForMessage, verifySelection } from '../google/mail-selection.js';
 import { backendLogAuthorizationSchema } from '../operations/backend-log-authorization.js';
 import { randomUUID } from 'node:crypto';
 import { generatedViewSchema, isGeneratedView, type JarvisToolCallStatus } from '@jarvis/contracts';
@@ -310,6 +310,8 @@ export const coreModule: BackendModule = {
         const phoneOrigin = !windowsOrigin && windowsActionsBlocked === undefined && request.jarvisPi === 'turn' && validMessageId
           ? phoneOriginForMessage(app.ownerObjectId, messageId!)
           : undefined;
+        const selectedMail = windowsOrigin?.mail ?? (request.jarvisPi === 'turn' && validMessageId
+          ? selectedMailForMessage(app.ownerObjectId, messageId!) : undefined);
         const sharedScreen = windowsActionsBlocked === undefined
           ? (sharedVoiceTab(windowsOrigin) ??
             (request.jarvisPi === 'turn' && validMessageId ? sharedScreenForMessage(messageId!) : undefined))
@@ -398,7 +400,7 @@ export const coreModule: BackendModule = {
           if (blockedRefusal) {
             throw new ToolRefusal(blockedRefusal);
           }
-          if (windowsOrigin?.mail) await verifySelection(request, windowsOrigin.mail, tool, controller.signal);
+          if (selectedMail) await verifySelection(request, selectedMail, tool, controller.signal);
           // Mail verification and phone confirmation can both yield. Check again in the callback that actually
           // starts the tool. Once it starts, its own result decides what happened, even if Stop arrives.
           const dispatch = async () => {
@@ -552,12 +554,12 @@ export const coreModule: BackendModule = {
           try {
             // Keep the original result status in non-private audits. A tool can
             // report a partial read without having attempted any change.
-            const redact = windowsOrigin?.mail || (tool.sensitive && tool.name !== 'image_generation');
+            const redact = selectedMail || (tool.sensitive && tool.name !== 'image_generation');
             const audit = redact ? { redacted: true, ...details } : auditToolResult(tool.name, outcome, result);
             await app.toolCallStore!.record({
               messageId: messageId!,
               tool: tool.name,
-              arguments: tool.sensitive || windowsOrigin?.mail ? { redacted: true } : auditToolArguments(tool.name, request.body),
+              arguments: tool.sensitive || selectedMail ? { redacted: true } : auditToolArguments(tool.name, request.body),
               result: !redact && isObject(audit) && (status || details.outcomeUnknown)
                 ? { ...audit, ...(status ? { activityStatus: status } : {}), ...(details.outcomeUnknown ? { outcomeUnknown: true } : {}) }
                 : audit,
