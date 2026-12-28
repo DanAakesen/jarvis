@@ -119,7 +119,6 @@ struct JarvisFactoryArea: View {
     @State private var searching = false
     @State private var selectedAgent = ""
     @State private var selectedState = ""
-    @State private var collapsedColumns = FactoryBoardView.foldedByDefault
     @State private var scrollTarget: String?
     @State private var expandedReleaseID: String?
     @State private var releaseTab = FactoryReleaseTab.releases
@@ -189,9 +188,6 @@ struct JarvisFactoryArea: View {
         self.previewState = previewState
         self.liveUpdatesEnabled = liveUpdatesEnabled
         self.store = store
-        if let column = previewState?.target.column {
-            _collapsedColumns = State(initialValue: FactoryBoardView.foldedByDefault.subtracting([column]))
-        }
         _searchText = State(initialValue: previewState == .search ? "Synthetic" : "")
         _searching = State(initialValue: previewState == .search)
         if previewState == .offline {
@@ -450,14 +446,13 @@ struct JarvisFactoryArea: View {
             if segment == .board {
                 FactoryBoardView(
                     board: board,
+                    report: feed?.report,
                     searchText: searchText,
                     context: context,
                     expandedTaskID: $store.context.expandedTaskID,
-                    collapsedColumns: $collapsedColumns,
-                    onJump: { column in
-                        collapsedColumns.remove(column)
-                        scrollTarget = "column-\(column.rawValue)"
-                    }
+                    expandedSections: $store.context.expandedSections,
+                    onJump: { section in scrollTarget = FactoryBoardView.anchor(section) },
+                    onClearSearch: clearFilters
                 )
             } else {
                 FactoryTasksView(

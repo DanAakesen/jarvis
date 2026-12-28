@@ -18,7 +18,8 @@ struct FactoryTaskRows: View {
     let rows: [FactoryFloorRow]
     let context: FactoryTaskContext
     @Binding var expandedTaskID: String?
-    var showsLabels = false
+    /// Off in a section that already says the kind.
+    var showsKind = true
     @Environment(\.openURL) private var openURL
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -79,7 +80,8 @@ struct FactoryTaskRows: View {
         if let task = row.card.task {
             FactoryExpandedCard(
                 header: AnyView(
-                    FactoryRowLabel(row: row, copy: context.copy, showsNote: false, showsLabels: showsLabels)
+                    FactoryRowLabel(
+                        row: row, copy: context.copy, showsNote: false, showsKind: showsKind, showsReference: true)
                         .padding(.vertical, theme.spacing.small)
                 ),
                 closeTitle: context.copy.text(.showLess),
@@ -101,7 +103,7 @@ struct FactoryTaskRows: View {
     @ViewBuilder
     private func rowButton(_ row: FactoryFloorRow) -> some View {
         let issueURL = context.copy.safeGitHubURL(row.card.issue.url)
-        let label = FactoryRowLabel(row: row, copy: context.copy, showsLabels: showsLabels)
+        let label = FactoryRowLabel(row: row, copy: context.copy, showsKind: showsKind)
             .padding(.horizontal, theme.spacing.medium)
             .padding(.vertical, JarvisFactoryLayout.rowVertical)
             .frame(minHeight: JarvisFactoryLayout.stageHit, alignment: .leading)

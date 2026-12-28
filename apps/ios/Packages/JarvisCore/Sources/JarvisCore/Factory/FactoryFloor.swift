@@ -165,16 +165,6 @@ public enum FactoryFloor {
         }
     }
 
-    /// Every card in the board's column order, for the Board.
-    public static func boardRows(
-        from board: FactoryBoard,
-        search: String = "",
-        agent: FactoryAgent? = nil,
-        state: FactoryTaskState? = nil
-    ) -> [FactoryFloorRow] {
-        filtered(board, search: search, agent: agent, state: state)
-    }
-
     /// Every card that has a task behind it, needs-you first, then by progress.
     public static func taskRows(
         from board: FactoryBoard,
@@ -199,14 +189,6 @@ public enum FactoryFloor {
 
     public static func agentOf(_ card: FactoryBoardCard) -> FactoryAgent? {
         card.task?.agent ?? FactoryAgent(rawValue: card.issue.worker?.lowercased() ?? "")
-    }
-
-    /// The number of cards in each board column, in the board's order, for the count strip.
-    public static func columnCounts(_ board: FactoryBoard) -> [(column: FactoryBoardColumnID, count: Int)] {
-        let rows = filtered(board, search: "", agent: nil, state: nil)
-        return JarvisFactoryPresentation.boardColumnOrder.map { id in
-            (id, rows.filter { $0.column == id }.count)
-        }
     }
 
     private static func filtered(

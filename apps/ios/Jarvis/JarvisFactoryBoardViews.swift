@@ -1,121 +1,98 @@
 import JarvisCore
 import SwiftUI
 
-/// The Board: a strip with the six counts, then the columns as groups. Needs you, In progress and In review start
-/// open; Ready, Backlog and Done start folded.
+/// The Board as named sections with one count each; decisions and tests are apart, so none mixes them. Tapping a
+/// section shows its rows and brings it to the top. The delivery report places what waits for Dan.
 struct FactoryBoardView: View {
     let board: FactoryBoard
+    var report: FactoryOverview?
     let searchText: String
     let context: FactoryTaskContext
     @Binding var expandedTaskID: String?
-    @Binding var collapsedColumns: Set<FactoryBoardColumnID>
-    let onJump: (FactoryBoardColumnID) -> Void
-    @Environment(\.jarvisDesign) private var design
+    @Binding var expandedSections: Set<FactoryBoardSectionID>
+    let onJump: (FactoryBoardSectionID) -> Void
+    let onClearSearch: () -> Void
     @Environment(\.jarvisTheme) private var theme
 
-    static let foldedByDefault: Set<FactoryBoardColumnID> = [.ready, .backlog, .done]
+    static func anchor(_ id: FactoryBoardSectionID) -> String { "section-\(id.rawValue)" }
 
     private var copy: JarvisFactoryCopy { context.copy }
     private var isSearching: Bool { !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
-        let rows = FactoryFloor.boardRows(from: board, search: searchText)
-        VStack(alignment: .leading, spacing: theme.spacing.medium) {
-            strip
-            if FactoryFloor.columnCounts(board).allSatisfy({ $0.count == 0 }) {
+        let all = FactoryFloor.rows(from: board, report: report)
+        let rows = FactoryFloor.rows(from: board, report: report, search: searchText)
+        let hidden = all.filter { row in row.needsYou && !rows.contains { $0.id == row.id } }
+        VStack(alignment: .leading, spacing: theme.spacing.small) {
+            if all.isEmpty {
                 JarvisEmptyState(title: copy.text(.emptyBoard))
             } else if rows.isEmpty {
                 FactoryQuietLine(text: copy.text(.noSearchResults))
             } else {
-                ForEach(JarvisFactoryPresentation.boardColumnOrder, id: \.self) { id in
-                    let columnRows = rows.filter { $0.column == id }
-                    if !columnRows.isEmpty { section(id, rows: columnRows) }
-                }
+                ForEach(FactoryFloor.sections(rows), id: \.id) { section($0.id, rows: $0.rows) }
             }
+            if !hidden.isEmpty {
+                FactoryHiddenNeedsLine(
+                    decisions: hidden.filter(\.needsDecision).count,
+                    tests: hidden.filter(\.isAwaitingTest).count,
+                    onClear: onClearSearch
+                )
+            }
+        }
+        .accessibilityIdentifier("factory.board")
+    }
+
+    private func title(_ id: FactoryBoardSectionID) -> String {
+        switch id {
+        case .decisions: FactoryOverviewCopy.group(.needsDan)
+        case .tests: FactoryOverviewCopy.group(.test)
+        case .inProgress: copy.column(.inProgress)
+        case .inReview: copy.column(.inReview)
+        case .ready: copy.column(.ready)
+        case .backlog: copy.column(.backlog)
+        case .done: copy.column(.done)
         }
     }
 
-    private func title(_ id: FactoryBoardColumnID) -> String {
-        id == .needsDan ? "Needs you" : copy.column(id)
-    }
-
-    private var strip: some View {
-        let palette = design.palette
-        let needs = FactoryFloor.boardRows(from: board).filter { $0.column == .needsDan }
-        let tests = needs.filter(\.isAwaitingTest).count
-        let decisions = needs.count - tests
-        let factory = JarvisPalette.shared.factoryColors
-        let needsTint = factory.color(decisions > 0 ? .decision : .test)
-        return JarvisPanel(isFlush: true) {
-            HStack(spacing: 0) {
-                ForEach(FactoryFloor.columnCounts(board), id: \.column) { item in
-                    let isNeeds = item.column == .needsDan && item.count > 0
-                    let split = isNeeds
-                        ? "\(FactoryAwaitingTest.tests(tests)), \(FactoryAwaitingTest.decisions(decisions))"
-                        : nil
-                    Button { onJump(item.column) } label: {
-                        VStack(spacing: theme.spacing.xxSmall) {
-                            Text("\(item.count)")
-                                .jarvisType(.numMD)
-                                .foregroundStyle(isNeeds ? needsTint : palette.ink)
-                            Text(title(item.column))
-                                .jarvisType(.micro)
-                                .foregroundStyle(palette.inkMuted)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.7)
-                            if isNeeds {
-                                Text(FactoryAwaitingTest.tests(tests))
-                                    .jarvisType(.micro)
-                                    .foregroundStyle(tests > 0 ? factory.color(.test) : palette.inkMuted)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.7)
-                                Text(FactoryAwaitingTest.decisions(decisions))
-                                    .jarvisType(.micro)
-                                    .foregroundStyle(decisions > 0 ? factory.color(.decision) : palette.inkMuted)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.7)
-                            }
-                        }
-                        .padding(.vertical, theme.spacing.small)
-                        .frame(maxWidth: .infinity, minHeight: JarvisFactoryLayout.stageHit)
-                        .background(isNeeds ? needsTint.opacity(0.14) : Color.clear)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel("\(title(item.column)), \(item.count)" + (split.map { ", \($0)" } ?? ""))
-                    .accessibilityIdentifier("factory.count.\(item.column.rawValue)")
-                }
-            }
+    private func dot(_ id: FactoryBoardSectionID) -> JarvisStatusDot.Tone {
+        switch id {
+        case .decisions: .factory(.decision)
+        case .tests: .factory(.test)
+        case .inProgress, .inReview: .neutral
+        case .ready, .backlog, .done: .off
         }
-        .accessibilityIdentifier("factory.boardStrip")
     }
 
-    private func section(_ id: FactoryBoardColumnID, rows: [FactoryFloorRow]) -> some View {
-        let expanded = isSearching || !collapsedColumns.contains(id)
+    private func countColour(_ id: FactoryBoardSectionID) -> Color? {
+        switch id {
+        case .decisions: JarvisPalette.shared.factoryColors.color(.decision)
+        case .tests: JarvisPalette.shared.factoryColors.color(.test)
+        default: nil
+        }
+    }
+
+    private func section(_ id: FactoryBoardSectionID, rows: [FactoryFloorRow]) -> some View {
+        let isExpanded = isSearching || expandedSections.contains(id)
         return VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-            Button {
-                if collapsedColumns.contains(id) { collapsedColumns.remove(id) } else { collapsedColumns.insert(id) }
-            } label: {
-                HStack(spacing: theme.spacing.small) {
-                    JarvisGroupHeading(title: title(id), count: rows.count, isLate: rows.contains(where: \.needsDecision))
-                    Image(systemName: expanded ? JarvisFactoryGlyph.chevronDown : JarvisFactoryGlyph.chevronRight)
-                        .font(JarvisFont.font(size: 11, weight: .semibold))
-                        .foregroundStyle(design.palette.inkFaint)
-                        .accessibilityHidden(true)
+            FactoryGroupHeader(
+                title: title(id), count: rows.count, dot: dot(id), countColour: countColour(id),
+                isExpanded: isExpanded, identifier: "factory.column.\(id.rawValue)", isDisabled: isSearching
+            ) {
+                if expandedSections.contains(id) {
+                    expandedSections.remove(id)
+                } else {
+                    expandedSections.insert(id)
+                    onJump(id)
                 }
-                .frame(minHeight: JarvisFactoryLayout.stageHit)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .disabled(isSearching)
-            .accessibilityValue(expanded ? copy.text(.expanded) : copy.text(.collapsed))
-            .accessibilityIdentifier("factory.column.\(id.rawValue)")
-            if expanded {
-                FactoryTaskRows(rows: rows, context: context, expandedTaskID: $expandedTaskID, showsLabels: true)
+            if isExpanded {
+                FactoryTaskRows(
+                    rows: rows, context: context, expandedTaskID: $expandedTaskID,
+                    showsKind: id != .tests
+                )
             }
         }
-        .id("column-\(id.rawValue)")
-        .jarvisMotion(.fast, value: collapsedColumns)
+        .id(Self.anchor(id))
+        .jarvisMotion(.fast, value: expandedSections)
     }
 }

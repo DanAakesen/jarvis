@@ -1230,6 +1230,16 @@ final class FactoryOverviewTests: XCTestCase {
     }
 
     func testADeepLinkOpensTheExactSubsetOfItsProjectAndAReturnKeepsIt() {
+        let link = JarvisWidgetLink.url(for: FactoryWorkFocus(projectID: "2", tone: .test, issue: 2858))
+        XCTAssertEqual(link.absoluteString, "jarvis-widget://delivery?project=2&tone=test&issue=2858")
+        XCTAssertEqual(JarvisWidgetLink.destination(for: link), .softwareFactory)
+        XCTAssertEqual(
+            JarvisWidgetLink.factoryFocus(for: link), FactoryWorkFocus(projectID: "2", tone: .test, issue: 2858))
+        XCTAssertNil(JarvisWidgetLink.factoryFocus(for: JarvisWidgetLink.url(for: .delivery)))
+        for bad in ["jarvis-widget://delivery?tone=test&project=x", "jarvis-widget://delivery?tone=test&issue=0",
+                    "jarvis-widget://notes?tone=test"] {
+            XCTAssertNil(JarvisWidgetLink.factoryFocus(for: URL(string: bad)!), bad)
+        }
         var context = FactoryViewContext()
         XCTAssertNil(context.projectID)
         context.apply(FactoryWorkFocus(projectID: "2", tone: .test, issue: 10, elsewhere: 3), listed: ["1", "2"])

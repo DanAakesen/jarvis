@@ -17,7 +17,7 @@ private func homeWidget<Content: View>(
             .modifier(JarvisWidgetContentInset(family: family))
             .jarvisWidgetPresentation()
             .jarvisSharedThemeProfile()
-            .widgetURL(JarvisWidgetLink.url(for: kind.topic))
+            .widgetURL(JarvisWidgetLink.url(for: kind.topic, entry: entry))
     }
     .configurationDisplayName(name.text(language: .default))
     .supportedFamilies([family])

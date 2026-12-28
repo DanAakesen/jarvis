@@ -103,8 +103,12 @@ struct JarvisDeliveryMediumWidgetView: View {
                 } else {
                     JarvisWidgetDivider()
                     ForEach(data.items) { item in
-                        JarvisDeliveryItemRow(item: item)
-                            .frame(maxHeight: .infinity)
+                        Link(destination: JarvisWidgetLink.url(for: FactoryWorkFocus(
+                            projectID: item.projectId, tone: item.tone, issue: item.id
+                        ))) {
+                            JarvisDeliveryItemRow(item: item)
+                        }
+                        .frame(maxHeight: .infinity)
                     }
                 }
             }
@@ -162,7 +166,7 @@ private struct JarvisDeliveryItemRow: View {
             Circle().fill(dotColour(item.tone)).frame(width: 7, height: 7)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
-                Text("#\(item.id) \(item.title)")
+                Text(verbatim: "#\(item.id) \(item.title)")
                     .font(JarvisWidgetType.text(12.5, .semibold))
                     .foregroundStyle(JarvisWidgetTone.ink)
                     .lineLimit(1)
