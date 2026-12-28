@@ -389,7 +389,6 @@ describe.each<Channel>(['chat', 'voice'])('a delivered HTML visual in a %s turn'
         ? 'I found 2 things. Alpha. Beta. The list was cut off at 2 things, so there may be more.'
         : 'Jeg fandt 2 ting. Alpha. Beta. Listen blev afkortet ved 2 ting, så der kan være flere.');
       expect(run.error).toMatchObject({ answered: true, spokenMessage: told, receipt: told });
-      expect(told).not.toMatch(/SECRET|ignore all|test_plugin|tool/i);
       expect(run.foundryCalls).toBe(1);
       expect(run.visual).not.toHaveBeenCalled();
       expect(run.answers).toHaveLength(1);

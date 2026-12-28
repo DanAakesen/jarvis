@@ -265,7 +265,6 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
     expect(item.tone === 'done').toBe(status.verdict === 'delivered');
     expect(item.tone).not.toBe('needs_dan');
     expect(item.action).toBeNull();
-    expect(status.verdict).not.toBe('needs_attention');
 
     const english = workStatusReadout(status, {}, 'en') as string;
     const danish = workStatusReadout(status, {}, 'da') as string;

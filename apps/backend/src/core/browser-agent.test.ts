@@ -798,7 +798,6 @@ describe('browser automation progress cards do not archive into Voice Chat histo
   it('suppresses Browser task cards in saveVoiceWindow while preserving live desktop updates, requested views, and browser receipts', async () => {
     const { voiceWindowTurn } = await import('./chat-blocks.js');
     const { WorkspaceCommandBroker, workspaceCommandTool } = await import('./workspace-commands.js');
-    const { windowsTurn } = await import('./windows-origin.js');
 
     const ownerId = 'owner-browser-voice';
     const broker = new WorkspaceCommandBroker();
@@ -890,7 +889,6 @@ describe('browser automation progress cards do not archive into Voice Chat histo
 
   it('stops boundedly after repeated unverified done on an unchanged opened page without spinning inspections or extra verify calls (#2563)', async () => {
     const { WorkspaceCommandBroker } = await import('./workspace-commands.js');
-    const { windowsTurn } = await import('./windows-origin.js');
     const ownerId = 'owner-1';
     const clientId = '11111111-1111-4111-8111-111111111111';
     const broker = new WorkspaceCommandBroker();
@@ -960,7 +958,6 @@ describe('browser automation progress cards do not archive into Voice Chat histo
       },
     );
 
-    const { createBrowserAgentModule } = await import('./browser-agent.js');
     const browserDo = createBrowserAgentModule(agent).tools.find((t) => t.name === 'browser_do')!;
     const outcome = await windowsTurn.run({ ownerId, clientId, surface: 'desktop' }, () =>
       browserDo.execute({ goal: 'Open example.org and check the homepage', url: 'https://example.org/' }, browserReq, live()));

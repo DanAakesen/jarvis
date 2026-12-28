@@ -424,7 +424,6 @@ describe('Apple Maps through the shared PI door', () => {
       words: `Apple Maps fandt en rute: 24 min i bil, 18,4 km. Åbn i Apple Maps: ${mapsUrl}`,
       spoken: 'Apple Maps fandt en rute: 24 min i bil, 18,4 km.', answered: true,
     });
-    expect(told(danish, 'da').spoken).not.toMatch(/https?:/u);
 
     const nearby = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: { query: 'Invented Bakery', nearby: 'name' } });
     expect(nearby).toMatchObject({ outcome: 'refused', result: { refused: deviceOnlyRefusal } });

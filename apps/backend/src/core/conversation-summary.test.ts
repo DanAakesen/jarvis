@@ -41,7 +41,6 @@ function makeApp(options: {
         attachments: [],
       }]
       : [],
-    hasMore: false,
     nextCursor: null,
   }));
   const conversationStore = {

@@ -969,9 +969,7 @@ export function createPiSituationService(options: {
       );
     }
     const refIds = new Set(refs.map(({ id: value }) => value));
-    const activeRefIds = new Set(acceptedRefs
-      .filter(({ id: value }) => refIds.has(value))
-      .map(({ id: value }) => value));
+    const activeRefIds = new Set(acceptedRefs.map(({ id: value }) => value));
     const acceptedFacts = next.facts
       .filter(({ source, refIds: values }) =>
         policy.settings.sources[source] && values.every((value) => activeRefIds.has(value)));
@@ -1009,9 +1007,6 @@ export function createPiSituationService(options: {
     }
     const retainedFollowUps = options.preserveInvalidated && current
       ? current.state.followUps.filter((followUp) =>
-        !removedFollowUpIds.has(followUp.id) &&
-        followUp.refIds.every((value) =>
-          refIds.has(value) && !removedRefIds.has(value)) &&
         followUp.refIds.some((value) =>
           current.state.refs.some((ref) => ref.id === value &&
             (invalidatedFor(ref) || staleSource(ref.source)))))
@@ -1299,13 +1294,6 @@ export function createPiSituationService(options: {
           const current = { ...fact, stale: false };
           delete current.staleReason;
           return current;
-        }
-        if (fact.source === source && result.state !== 'ok') {
-          return {
-            ...fact,
-            stale: true,
-            staleReason: result.reason ?? 'source_unavailable',
-          };
         }
         return fact;
       }).filter((fact) => fact.refIds.every((id) => validRefIds.has(id)));

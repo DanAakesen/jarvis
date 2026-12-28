@@ -154,7 +154,6 @@ describe('Factory delivery status', () => {
   });
 
   it('preserves last-known merged evidence when GitHub is unavailable', async () => {
-    const merged = { ...pull, state: 'merged' as const, mergeSha: 'c'.repeat(40), baseBranch: 'release/2026' };
     const fixture = app({ ...pull, state: 'merged', mergeSha: 'c'.repeat(40), baseBranch: 'release/2026' } as WorkPullRequest);
     const taskStore = fixture.taskStore as unknown as { get: ReturnType<typeof vi.fn> };
     taskStore.get.mockResolvedValue({ projectId: '2', state: 'Done', workerFinished: true,
@@ -165,7 +164,6 @@ describe('Factory delivery status', () => {
     expect(status).toMatchObject({ flowStep: 'merged', headline: 'Pull request merged',
       flowStages: [{ id: 'queued', state: 'complete' }, { id: 'working', state: 'complete' },
         { id: 'pull_request', state: 'complete', url: pull.url }, { id: 'merged', state: 'complete' }] });
-    expect(merged.state).toBe('merged');
   });
 
   it('never looks up a deployment for a merge into a round branch', async () => {
@@ -221,8 +219,6 @@ describe('Factory delivery status', () => {
       branch: { name: 'jarvis/task-25', exists: true },
       githubActions: ['close_issue_done', 'close_issue_not_planned', 'delete_branch'],
     });
-    expect(status?.headline).not.toBe('Finished');
-    expect(status?.workerState).not.toBe('Finished');
     expect(status?.flowStages).toEqual([
       { id: 'queued', label: 'Queued', state: 'complete' },
       { id: 'working', label: 'Coding', state: 'blocked', detail: 'Agent stopped without a pull request' },

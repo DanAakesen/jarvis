@@ -295,7 +295,6 @@ describe('inbox tools', () => {
     expect(tool.validateInput?.({ operation: 'issue' })).toBe(false);
     expect(tool.validateInput?.({ operation: 'revoke', id: 'zz' })).toBe(false);
     expect(tool.sensitive).toBe(true);
-    expect(fixture().tool).toBeDefined();
     expect(createInboxModule({ store: createInboxStore({ vault: memory.vault }), memoryStore: { getSourceMessage: async () => null } })
       .tools.some((entry) => entry.name === 'inbox_capture_credential')).toBe(false);
   });

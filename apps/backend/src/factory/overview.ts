@@ -144,7 +144,6 @@ function decisionOf(card: BoardCard): Attention | null {
  * nothing here is Dan's to decide, so it is queued with the plain failure text and no action. The board files the same stops under Backlog.
  */
 function stopOf(card: BoardCard, task: TaskRecord | undefined): string | null {
-  if (card.issue.state === 'closed') return null;
   const activity = card.task?.activity ?? null;
   if (!card.pr && card.task && task?.pullRequest?.state !== 'merged' && (
     card.task.state === 'NeedsAttention' || card.task.state === 'Cancelled' ||
