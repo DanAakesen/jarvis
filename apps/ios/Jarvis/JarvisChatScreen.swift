@@ -1521,17 +1521,7 @@ struct JarvisChatScreen: View {
     }
 
     private func timeString(_ value: String) -> String {
-        var parser = ISO8601DateFormatter()
-        let date = parser.date(from: value) ?? {
-            parser.formatOptions.insert(.withFractionalSeconds)
-            return parser.date(from: value)
-        }()
-        guard let date else { return value }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_GB")
-        formatter.timeZone = .current
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+        JarvisChatTime.date(value).map { JarvisChatTime.time($0) } ?? value
     }
 
     private func importFiles(_ result: Result<[URL], Error>) {
