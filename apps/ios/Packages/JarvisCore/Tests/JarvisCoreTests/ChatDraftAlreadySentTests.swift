@@ -611,6 +611,33 @@ final class ChatSubmissionPressTests: XCTestCase {
         XCTAssertEqual(sent.map { $0["submissionId"] as? String }, [id.rawValue, nil, id.rawValue, nil])
     }
 
+    func testASelectedEmailTravelsOnlyWithItsOwnTurnAndKeepsItsRefusal() async throws {
+        let selection = JarvisMailSelection(accountId: "acct", threadId: "thread", messageId: "message", revision: "rev-2")
+        let press = ChatHeldPress.begin(mailSelection: selection)
+            .posted(ChatHeldPress.Attempt(kind: .turn, sessionID: "12"))
+        XCTAssertEqual(press.mailSelection, selection, "A retry of the same press asks about the same email")
+        XCTAssertNil(ChatHeldPress.begin().mailSelection)
+
+        let refused = json(["error": "Mail selection unavailable", "code": "mail_selection_unavailable"])
+        let transport = ScriptedTransport([.success(refused), .success(refused)])
+        let client = try pressChat(transport)
+        do {
+            _ = try await client.sendTurn(sessionId: "12", text: "Summarize", mailSelection: press.mailSelection)
+            XCTFail("A refused selection starts nothing")
+        } catch {
+            XCTAssertEqual(error as? JarvisChatClientError, .mailSelectionUnavailable)
+        }
+        _ = try? await client.sendTurn(sessionId: "12", text: "Ready")
+        let requests = await transport.requests()
+        XCTAssertEqual(requests.count, 2, "A refusal is never replayed")
+        let sent = try requests.map { try sentBody($0) }
+        XCTAssertEqual(sent[0]["mailSurface"] as? String, "iphone")
+        XCTAssertEqual(sent[0]["mailSelection"] as? [String: String],
+                       ["accountId": "acct", "threadId": "thread", "messageId": "message", "revision": "rev-2"])
+        XCTAssertNil(sent[1]["mailSurface"])
+        XCTAssertNil(sent[1]["mailSelection"])
+    }
+
     func testAPressTheServerAlreadyStoredIsNamedOnBothRoutesAndNeverSentAgain() async throws {
         let turnReceipt = ChatSubmissionReceipt(
             submissionID: id, kind: .turn, sessionID: "12", messageID: "88", sourceTurnID: "88", turnID: "88"

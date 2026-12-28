@@ -483,6 +483,9 @@ public enum JarvisChatClientError: Error, Equatable, Sendable {
     /// The server holds this press's id for different words or files (HTTP 409, code `submission_conflict`). It says
     /// nothing about what was stored, so the request stays with its owner.
     case submissionConflict(ChatSubmissionID)
+    /// The server would not bind the selected email to this turn (HTTP 409, code `mail_selection_unavailable`).
+    /// Nothing was stored; the words and their selection stay with the owner.
+    case mailSelectionUnavailable
     case invalidTextLength
     case tooManyAttachments
     case invalidAttachmentIDs
