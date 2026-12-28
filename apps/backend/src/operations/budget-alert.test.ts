@@ -7,9 +7,9 @@ const scope = '/subscriptions/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/resourceGroup
 
 const columns = [{ name: 'UsageDate' }, { name: 'Currency' }, { name: 'PreTaxCost' }];
 
-function budget() {
+function budget(amount = 600) {
   return Response.json({ properties: {
-    amount: 600, category: 'Cost', timeGrain: 'Monthly', timePeriod: { startDate: '2026-10-01' },
+    amount, category: 'Cost', timeGrain: 'Monthly', timePeriod: { startDate: '2026-10-01' },
     currentSpend: { amount: 2037.85, unit: 'DKK' }, filter: {},
   } });
 }
@@ -74,6 +74,43 @@ describe('monthly Azure budget alert', () => {
     expect(alerts.record).toHaveBeenCalledWith(expect.objectContaining({
       dedupeKey: 'budget-80:actual:2026-12', title: expect.stringContaining('Dec 2026'),
     }));
+  });
+
+  // #2912: 477.96 + 1.02 + 1.02 adds to 479.99999999999994 as floats, and 480.08 / 600.1 is 0.7999999999999999.
+  const checkMonth = (alerts: { record(alert: { dedupeKey: string }): Promise<boolean> },
+    now: string, costs: number[], amount?: number) => {
+    const month = now.slice(0, 7).replace('-', '');
+    const rows = costs.map((cost, index) => [Number(month + String(index + 1).padStart(2, '0')), 'DKK', cost]);
+    const reader = createArmBudgetReader({ resourceId: scope + '/providers/Microsoft.Consumption/budgets/monthly',
+      getToken: async () => 'fixture', fetcher: vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(budget(amount))
+        .mockResolvedValueOnce(Response.json({ properties: { columns, rows } })) });
+    return recordBudgetThresholdIfReached(reader, alerts, signal, () => new Date(now));
+  };
+
+  it.each([
+    { name: 'exactly 80 percent', costs: [477.96, 1.02, 1.02], outcome: 'alert_recorded' },
+    { name: 'one millionth below', costs: [477.96, 1.02, 1.019999], outcome: 'below_threshold' },
+    { name: 'one millionth above', costs: [477.96, 1.02, 1.020001], outcome: 'alert_recorded' },
+    { name: 'exactly 80 percent of a budget with decimals', costs: [480.08], amount: 600.1, outcome: 'alert_recorded' },
+    { name: 'past the whole budget', costs: [600, 150], outcome: 'alert_recorded' },
+  ])('compares the month’s charges at billing precision: $name', async ({ costs, amount, outcome }) => {
+    expect(await checkMonth({ record: async () => true }, '2026-12-20T12:00:00Z', costs, amount)).toBe(outcome);
+  });
+
+  it('records one alert per UTC month across reordered and repeated checks', async () => {
+    const recorded = new Set<string>();
+    const alerts = { record: async ({ dedupeKey }: { dedupeKey: string }) => {
+      const added = !recorded.has(dedupeKey);
+      recorded.add(dedupeKey);
+      return added;
+    } };
+    expect(await checkMonth(alerts, '2026-12-20T12:00:00Z', [477.96, 1.02, 1.02])).toBe('alert_recorded');
+    expect(await checkMonth(alerts, '2026-12-20T18:00:00Z', [1.02, 1.02, 477.96])).toBe('alert_already_recorded');
+    expect(await checkMonth(alerts, '2026-12-21T00:00:00Z', [1.02, 477.96, 1.02])).toBe('alert_already_recorded');
+    expect(await checkMonth(alerts, '2027-01-01T06:00:00Z', [1.02])).toBe('below_threshold');
+    expect(await checkMonth(alerts, '2027-01-20T12:00:00Z', [477.96, 1.02, 1.02])).toBe('alert_recorded');
+    expect([...recorded]).toEqual(['budget-80:actual:2026-12', 'budget-80:actual:2027-01']);
   });
 
   it('stays quiet while billing has no rows', async () => {
