@@ -13,7 +13,6 @@ export function validDateParts(value: string): { year: number; month: number; da
   const day = Number(match[3]);
   const date = new Date(0);
   date.setUTCFullYear(year, month - 1, day);
-  date.setUTCHours(0, 0, 0, 0);
   return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
     ? { year, month, day }
     : undefined;

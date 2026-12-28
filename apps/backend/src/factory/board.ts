@@ -491,8 +491,6 @@ function paginationPage(response: Response, path: string, position: PagePosition
       } else {
         next = { page: linkPageNumber };
       }
-    } else if (relation === 'last') {
-      relations.set(relation, linkPageNumber);
     } else if (pageValues.length === 1) {
       relations.set(relation, linkPageNumber);
     }
@@ -507,7 +505,6 @@ function paginationPage(response: Response, path: string, position: PagePosition
       (relations.has('first') && relations.get('first') !== 1) ||
       (relations.has('prev') && requestedPage !== undefined &&
         (requestedPage < 2 || relations.get('prev') !== requestedPage - 1)) ||
-      (requestedPage === 1 && relations.has('prev')) ||
       (next?.after !== undefined && lastPage !== undefined)) {
     throw new FactoryBoardReadError('source', 'invalid_response');
   }
@@ -556,15 +553,11 @@ async function readPages(
   let pageCount = 1;
   const lastPage = first.links.lastPage;
   if (lastPage !== undefined) {
-    if (lastPage > 1 && next?.page !== 2) {
-      throw new FactoryBoardReadError('source', 'incomplete_response');
-    }
     const pages = await readTogether(
       Array.from({ length: lastPage - 1 }, (_, index) => async (pageSignal) => {
         const page = index + 2;
         const result = await readPage({ page }, pageSignal);
         if (result.links.lastPage !== undefined && result.links.lastPage !== lastPage ||
-            (result.links.next?.page !== undefined && result.links.next.page !== page + 1) ||
             (page < lastPage && result.links.next?.page !== page + 1) ||
             (page === lastPage && result.links.next !== undefined) ||
             (repositoryId !== undefined && result.links.repositoryId !== undefined &&

@@ -240,8 +240,6 @@ async function checkPrompt(
           ? result('ok')
           : failed(id, 'plain_approval_failed');
       }
-      default:
-        return failed(id, 'agent_error');
     }
   } catch (error) {
     const reason = failureReason(error);

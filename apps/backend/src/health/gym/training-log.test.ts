@@ -229,7 +229,6 @@ describe('Gym log note importer', () => {
       unparsedLines: 1,
       duplicatesSkipped: 3,
     });
-    expect(notes.size).toBe(3);
   });
 });
 

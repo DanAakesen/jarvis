@@ -397,7 +397,6 @@ function muscleLogGroupsByDay(logged: readonly ReturnType<typeof classifyEntry>[
 export function buildSessions(rows: ProgressRows): HealthProgressSession[] {
   const lifts = datedLifts(rows.lifts);
   const synced = rows.workouts.map(row => ({
-    id: row.id,
     row,
     category: classifySyncedWorkout(row.workout_type, row.activity_identifier),
     startedMs: timestamp(row.start_at),

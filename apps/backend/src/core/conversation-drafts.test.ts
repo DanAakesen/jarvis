@@ -113,7 +113,6 @@ it('claims an append only for the write it made, and reports words already there
   });
   expect(writeDraft).toHaveBeenLastCalledWith('o', 'To: Bo\n\nstart\n\nart', 3, { exact: true });
   // With a handoff the stop, the passage digest and where it starts go into the very write that makes the revision.
-  draft.revision = 4;
   expect(await appendPassageToChatDraft(store, 'o', 'new words', () => true, 4, { id: 'stop-7' })).toMatchObject({ outcome: 'added', draft: { revision: 5 } });
   expect(writeDraft).toHaveBeenLastCalledWith('o', 'To: Bo\n\nstart\n\nart\n\nnew words', 4, {
     exact: true, handoff: { id: 'stop-7', digest: draftHandoffDigest('new words'), start: 'To: Bo\n\nstart\n\nart'.length + 2 },

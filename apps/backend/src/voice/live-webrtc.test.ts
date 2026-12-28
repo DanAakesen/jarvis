@@ -1311,7 +1311,6 @@ describe('Foundry Live steering, receipts and retained work (offline)', () => {
     expect(r.kept).toEqual([{ epoch: 1, callId: 'c_watch', delegationId: 'd_watch', tool: 'ask_jarvis', output: { ok: true, answer: 'done c_watch' } }]);
     expect(r.deviceOf('jarvis.live.work.finished')).toMatchObject([{ epoch: 1, callId: 'c_watch', outcome: 'detached_done' }]);
     expect(r.transport.snapshot().ledger).toMatchObject([{ outcome: 'detached_done', lateResultWithheld: false }]);
-    r.finish('c_watch');
     await settle();
     expect(r.kept).toHaveLength(1);
   });
