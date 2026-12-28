@@ -424,6 +424,7 @@ final class JarvisChatModel: ObservableObject {
     private var recoveryObserverToken: ChatTurnRecoveryObserverToken?
     private var adoptedUndispatchedRetryID: UUID?
     private var lifecycle = ChatTurnObservationCoordinator()
+    private let replyDetail = ChatReplyDetailRecovery()
     private var pendingDispatchedSubmission: PendingDispatchedSubmission?
     private var inFlightDispatchedSubmission: PendingDispatchedSubmission?
     private var inFlightUndispatchedSubmission: PendingDispatchedSubmission?
@@ -2941,6 +2942,7 @@ final class JarvisChatModel: ObservableObject {
         isLoading = false
         isLoadingOlder = false
         lifecycle.resetForNewSession()
+        replyDetail.reset()
         syncLifecyclePublishedState()
         if authFailure, let turnRecovery, turnRecovery.isCurrent(epoch: sessionEpoch) {
             turnRecovery.invalidate()
@@ -3374,6 +3376,7 @@ final class JarvisChatModel: ObservableObject {
             sharedDraft?.finish(submission, acceptedRevision: nil)
             sentTurnAttachments = []
             finishObservingTurn(token: token)
+            restoreReplyDetail()
         }
         var retry = FailedTurn(
             text: text, attachments: attachments, visualFrame: visualFrame, press: held, sessionID: intendedSessionID
@@ -3494,7 +3497,10 @@ final class JarvisChatModel: ObservableObject {
     }
 
     private func reattach(_ turn: ActiveChatTurn, token: ChatTurnObservationCoordinator.ObservationToken) async {
-        defer { finishObservingTurn(token: token) }
+        defer {
+            finishObservingTurn(token: token)
+            restoreReplyDetail()
+        }
         guard isSessionValid, let client else { return }
         do {
             try await consume(client.reattachTurn(sessionId: turn.sessionId, messageId: turn.messageId), token: token)
@@ -4460,21 +4466,25 @@ final class JarvisChatModel: ObservableObject {
                 progressUpdates.append(text)
                 streamingText = ChatWorkProgress.removingUpdate(text, from: streamingText)
             case .interrupted(let message):
-                var row = JarvisChatRow(message)
-                row.interrupted = true
-                addOrReplace(row)
+                if admitsReply(message) {
+                    var row = JarvisChatRow(message)
+                    row.interrupted = true
+                    addOrReplace(row)
+                }
                 streamingText = ""
                 // Preserve interim updates across steering within the same turn.
                 // An interrupted round can continue with a steering message on the same turn.
             case .continued(let message):
-                addOrReplace(JarvisChatRow(message))
+                if admitsReply(message) { addOrReplace(JarvisChatRow(message)) }
                 streamingText = ""
             case .superseded:
                 streamingText = ""
             case .done(let message):
-                var reply = JarvisChatRow(message)
-                reply.confirmedCalendarWrite = confirmsCalendarWrite(for: message)
-                addOrReplace(reply)
+                if admitsReply(message) {
+                    var reply = JarvisChatRow(message)
+                    reply.confirmedCalendarWrite = confirmsCalendarWrite(for: message)
+                    addOrReplace(reply)
+                }
                 if let completedTurn = lifecycle.activeTurn {
                     turnRecovery?.clearRememberedTurn(matching: completedTurn, epoch: sessionEpoch)
                 }
@@ -4504,6 +4514,28 @@ final class JarvisChatModel: ObservableObject {
         throw JarvisChatClientError.streamEnded
     }
 
+    /// A stream copy never replaces the row that already has this reply's detail.
+    private func admitsReply(_ message: ChatMessage) -> Bool {
+        replyDetail.admits(
+            message, isShown: messages.contains { $0.id == message.id && $0.sessionID == message.sessionId }
+        )
+    }
+
+    /// Reads the saved replies a turn delivered without their detail, however it ended. Only their rows change. A
+    /// suspended observation leaves them to the history read on return.
+    private func restoreReplyDetail() {
+        guard isSessionValid, !lifecycle.isObservationSuspended, replyDetail.isWaiting, let client else { return }
+        Task { [weak self, replyDetail] in
+            await replyDetail.restore(read: { try await client.storedMessage(id: $0, sessionId: $1) }) { stored in
+                guard let self, self.isSessionValid,
+                      self.messages.contains(where: { $0.id == stored.id && $0.sessionID == stored.sessionId }) else {
+                    return
+                }
+                self.addOrReplace(JarvisChatRow(stored))
+            }
+        }
+    }
+
     @discardableResult
     private func refreshHistory(
         _ refresh: ChatTranscript.Refresh = .normal,
@@ -4524,13 +4556,26 @@ final class JarvisChatModel: ObservableObject {
             generation = passiveGeneration
         }
         do {
-            let page = try await client.history()
+            let latest = try await client.history()
+            var joined = latest
+            // While the typed stream runs only Voice rows are taken, so nothing older is read for it.
+            if !(refresh == .liveUpdate && isSending) {
+                joined = try await ChatHistoryPagingState.joiningShownRows(
+                    latest, existingServerIDs: messages.filter { $0.sessionID != "local" }.map(\.id)
+                ) { before in
+                    guard !Task.isCancelled, self.isSessionValid,
+                          self.historyCoordinator.isCurrentGeneration(generation) else { throw CancellationError() }
+                    return try await client.history(before: before)
+                }
+            }
             let canApply = supersedingGeneration != nil
                 ? historyCoordinator.isCurrentGeneration(generation)
                 : historyCoordinator.canApplyPassiveRefresh(generation: generation)
             guard !Task.isCancelled, isSessionValid, canApply else { return nil }
             // The typed stream owns its optimistic rows until it finishes. Voice can still add new rows.
             let voiceOnly = refresh == .liveUpdate && isSending
+            // A send that began meanwhile leaves the rows read back to the read after its turn.
+            let page = voiceOnly ? latest : joined
             let existingServerIDs = messages.filter { $0.sessionID != "local" }.map(\.id)
             let canReplace = !voiceOnly && optimisticMessageID == nil
             let overlaps = ChatHistoryPagingState.latestPageOverlaps(
@@ -4576,6 +4621,7 @@ final class JarvisChatModel: ObservableObject {
         let incoming = page.messages
             .filter { $0.channel == .voice || (!voiceOnly && $0.channel == .chat) }
             .map(JarvisChatRow.init)
+        for row in incoming { replyDetail.showed(sessionID: row.sessionID, messageID: row.id) }
         if replacing {
             setMessages(ChatTranscript.merging(incoming, into: [], by: \.order) ?? [])
         } else if let merged = ChatTranscript.merging(incoming, into: messages, by: \.order) {

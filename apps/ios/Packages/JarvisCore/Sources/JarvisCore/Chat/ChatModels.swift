@@ -52,9 +52,12 @@ public struct ChatMessage: Codable, Equatable, Sendable {
     public let replyToTurnId: String?
     /// The running turn's first message, on the message a Steer stored.
     public let sourceTurnId: String?
+    /// The stream sent this saved reply without its blocks and native results; History has them under the same id.
+    public let detailOmitted: Bool
 
     private enum CodingKeys: String, CodingKey {
         case id, sessionId, role, text, model, at, blocks, nativeResults, submissionId, sourceTurnId, replyToTurnId
+        case detailOmitted
     }
 
     public init(from decoder: Decoder) throws {
@@ -68,6 +71,7 @@ public struct ChatMessage: Codable, Equatable, Sendable {
         submissionId = try? container.decodeIfPresent(ChatSubmissionID.self, forKey: .submissionId)
         sourceTurnId = try? container.decodeIfPresent(String.self, forKey: .sourceTurnId)
         replyToTurnId = try? container.decodeIfPresent(String.self, forKey: .replyToTurnId)
+        detailOmitted = (try? container.decodeIfPresent(Bool.self, forKey: .detailOmitted)) ?? false
         blocks = ChatBlock.decodeLossy(from: container, forKey: .blocks)
         nativeResults = ChatNativeResult.decodeLossy(
             from: container, forKey: .nativeResults, role: role, blocks: blocks
