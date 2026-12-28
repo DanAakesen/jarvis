@@ -62,7 +62,8 @@ function cachedSuggestion(op: Operation, fingerprint: string) {
   return op.replay.value;
 }
 
-async function mutate(box: Mailbox | undefined, account: string, path: string, req: FastifyRequest, store: MailStore) {
+async function mutate(box: Mailbox | undefined, account: string, path: string, req: FastifyRequest, store: MailStore,
+  confirm?: Mailbox['call']) {
   const key = input(keySchema,req.headers['idempotency-key']);
   const fingerprint = digest(req.method,path,req.params,req.headers['if-match'],req.body);
   const existing = await store.find(account,key);
@@ -87,7 +88,7 @@ async function mutate(box: Mailbox | undefined, account: string, path: string, r
       upload = Buffer.from(base64,'base64');
       check(upload.length <= fileLimit,413,'too_large');
       value = {id:key,name,mimeType,size:upload.length};
-    } else if (path === '/actions') value = await actions(box,input(mailActionsSchema,req.body));
+    } else if (path === '/actions') value = await actions(box,input(mailActionsSchema,req.body),confirm);
     else if (path.startsWith('/labels')) {
       const id = path === '/labels' ? undefined : lookup(req);
       if (id) check((await userLabel(box,id)).revision === expected(req));
@@ -292,11 +293,17 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
           const prior = await store.find(account,key);
           if (prior) return replay(prior,digest(req.method,path,req.params,req.headers['if-match'],req.body));
         }
-        const box = await open(AbortSignal.timeout(120_000),input(mailIdSchema,req.headers['x-jarvis-mail-account']),'write');
+        const account = input(mailIdSchema,req.headers['x-jarvis-mail-account']);
+        check(google?.openGmailSession,503,'not_connected');
+        const session = await google.openGmailSession(AbortSignal.timeout(120_000));
+        const box = await bindMailbox(quota.meter(session,'write'),owner,account);
         if (path === '/actions' || path.startsWith('/labels')) check(box.modify,403,'permission');
         else check(box.compose,403,'permission');
+        // Proving an action's new revision is optional, so unlike the write it stays inside the reader's budget and pause.
+        const reader = quota.meter(session,'read');
+        const confirm: Mailbox['call'] = target => guarded(box.accountId,() => reader.call(target));
         // A write, even one that fails halfway, may have changed any open thread. Nothing cached before it is served after it.
-        try { return await mutate(box,box.accountId,path,req,store); }
+        try { return await mutate(box,box.accountId,path,req,store,confirm); }
         finally {
           details.clear();
           await tuning.afterWrite?.(box.accountId).catch(() => undefined);

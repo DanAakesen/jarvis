@@ -8,7 +8,8 @@ import { createMailModule } from './mail-routes.js';
 import { type Job, type MailStore, type Operation } from './mail-store.js';
 import { dispatch, getDraft, saveDraft } from './mail-drafts.js';
 import { digest, MiB, openMailbox } from './mail-session.js';
-import { bodyState, buildMime, envelope, gmailMessage, inertHtml, readMessage } from './mail-mime.js';
+import { bodyState, buildMime, envelope, gmailMessage, inertHtml, readMessage, threadRevision } from './mail-mime.js';
+import { createQuota } from './mail-throttle.js';
 import { changes, matchesView } from './mail-read.js';
 import { selectedDraft, sendSelected, verifySelection } from './mail-selection.js';
 import type { ReplySuggestionPorts } from './mail-reply-suggestion.js';
@@ -701,5 +702,156 @@ describe('reply suggestion', () => {
     expect(call.mock.calls.filter(([path]) => String(path).includes('/modify'))).toEqual([]);
     expect(call.mock.calls.some(([path]) => String(path).includes('UNREAD'))).toBe(false);
     expect(store).toBeDefined();
+  });
+});
+
+describe('mail action revisions', () => {
+  type Stored = { id: string; threadId: string; historyId: string; labelIds: string[] };
+  const minimalThread = '/threads/t1?format=minimal&fields=id,messages(id,threadId,historyId,labelIds)';
+  /** Gmail as documented: a write changes labels and history, and replies with id, threadId and labelIds only. */
+  async function mailbox(tuning?: Parameters<typeof setup>[1]) {
+    const ctx = await setup(undefined,tuning);
+    let history = 100;
+    const messages: Stored[] = [{id:'m1',threadId:'t1',historyId:'4',labelIds:['INBOX','UNREAD']},
+      {id:'m2',threadId:'t1',historyId:'5',labelIds:['INBOX','CATEGORY_PERSONAL']}];
+    const relabel = (m: Stored, add: string[], remove: string[]) => {
+      const next = [...new Set([...m.labelIds,...add])].filter(l => !remove.includes(l));
+      if (next.length === m.labelIds.length && next.every(l => m.labelIds.includes(l))) return;
+      m.labelIds = next;
+      m.historyId = String(++history);
+    };
+    // Gmail leaves out an empty label list.
+    const minimal = (m: Stored): Record<string,unknown> | undefined =>
+      ({id:m.id,threadId:m.threadId,historyId:m.historyId,...(m.labelIds.length ? {labelIds:[...m.labelIds]} : {})});
+    const gmail = {
+      writing: () => {}, written: () => {}, minimal,
+      reply: ({id,threadId,labelIds}: Stored): Record<string,unknown> => ({id,threadId,labelIds:[...labelIds]}),
+      arrive: () => { messages.push({id:'m3',threadId:'t1',historyId:String(++history),labelIds:['INBOX','UNREAD']}); },
+      star: () => relabel(messages[0]!,['STARRED'],[]),
+    };
+    const original = ctx.call.getMockImplementation()!;
+    ctx.call.mockImplementation(async (path,options) => {
+      const [route = '',query = ''] = path.split('?');
+      const [,kind,id,verb] = /^\/(threads|messages)\/(\w+)(?:\/(modify|trash|untrash))?$/u.exec(route) ?? [];
+      if (!kind) return original(path,options);
+      const found = () => messages.filter(m => (kind === 'threads' ? m.threadId : m.id) === id);
+      if (verb) {
+        gmail.writing();
+        const change = options!.body as {addLabelIds: string[]; removeLabelIds: string[]};
+        for (const m of found()) {
+          if (verb === 'modify') relabel(m,change.addLabelIds,change.removeLabelIds);
+          else relabel(m,verb === 'trash' ? ['TRASH'] : [],[verb === 'trash' ? 'INBOX' : 'TRASH']);
+        }
+        const reply = found().map(gmail.reply);
+        gmail.written();
+        return kind === 'threads' ? {id,messages:reply} : reply[0]!;
+      }
+      const view = query.includes('format=minimal') ? gmail.minimal : (m: Stored) => ({...mail(m.id),...m,labelIds:[...m.labelIds]});
+      const list = found().map(view).filter(m => m !== undefined);
+      return kind === 'threads' ? {id,messages:list} : list[0]!;
+    });
+    const detail = async () => (await ctx.app.inject({url:'/mail/threads/t1',headers})).json();
+    const revision = async () => (await detail()).thread.revision as string;
+    const post = async (action: string, items: object[], key: string = randomUUID()) => (await ctx.app.inject({method:'POST',url:'/mail/actions',
+      headers:{...headers,'idempotency-key':key},payload:{action,items}})).json().results;
+    const act = async (action: string, expectedRevision: string, key?: string) =>
+      (await post(action,[{threadId:'t1',expectedRevision}],key))[0];
+    const proofs = () => ctx.call.mock.calls.map(([path]) => path).filter(path => path.includes('format=minimal'));
+    const writes = () => ctx.call.mock.calls.filter(([,options]) => options?.method);
+    return {...ctx,messages,gmail,detail,revision,post,act,proofs,writes};
+  }
+
+  it('carries Read, Archive and Undo forward without a client read or message bodies',async () => {
+    const {revision,act,call,proofs,messages} = await mailbox();
+    let current = await revision();
+    call.mockClear();
+    for (const action of ['read','archive','inbox']) {
+      const result = await act(action,current);
+      expect(result).toMatchObject({status:'applied',revision:expect.any(String)});
+      current = result.revision;
+    }
+    expect(proofs()).toEqual(Array(3).fill(minimalThread));
+    expect(call.mock.calls.some(([path]) => path.includes('format=full'))).toBe(false);
+    expect(messages.map(m => m.labelIds)).toEqual([['INBOX'],['CATEGORY_PERSONAL','INBOX']]);
+    expect(current).toBe(await revision());
+  });
+
+  it('proves Trash and restore against the current conversation',async () => {
+    const {revision,act,messages} = await mailbox();
+    const trashed = await act('trash',await revision());
+    expect(trashed).toMatchObject({status:'applied',revision:await revision()});
+    const restored = await act('restore',trashed.revision);
+    expect(restored).toMatchObject({status:'applied',revision:await revision()});
+    expect(messages.every(m => m.labelIds.includes('INBOX') && !m.labelIds.includes('TRASH'))).toBe(true);
+  });
+
+  it('keeps a message action on its own message revision',async () => {
+    const {detail,post,proofs,messages} = await mailbox();
+    const target = async () => ({threadId:'t1',messageId:'m1',expectedRevision:(await detail()).messages[0].revision});
+    const [read] = await post('read',[await target()]);
+    const [archived] = await post('archive',[{threadId:'t1',messageId:'m1',expectedRevision:read.revision}]);
+    expect(archived).toMatchObject({status:'applied',revision:(await target()).expectedRevision});
+    expect(proofs()).toEqual(Array(2).fill('/messages/m1?format=minimal&fields=id,threadId,historyId,labelIds'));
+    expect(messages[1]!.labelIds).toContain('INBOX');
+  });
+
+  it('uses a write reply that already carries history IDs without another read',async () => {
+    const {revision,act,gmail,proofs} = await mailbox();
+    gmail.reply = m => ({...m});
+    const result = await act('read',await revision());
+    expect(proofs()).toEqual([]);
+    expect(result).toMatchObject({status:'applied',revision:await revision()});
+  });
+
+  type Gmail = Awaited<ReturnType<typeof mailbox>>['gmail'];
+  const change = (patch: Record<string,unknown>) => (gmail: Gmail) => {
+    const real = gmail.minimal;
+    gmail.minimal = m => ({...real(m),...patch});
+  };
+  it.each<[string,(gmail: Gmail) => void]>([
+    ['no history ID',change({historyId:undefined})],
+    ['an old history ID on a changed message',change({historyId:'1'})],
+    ['omitted labels',change({labelIds:undefined})],
+    ['another thread',change({threadId:'t2'})],
+    ['a missing message',gmail => { const real = gmail.minimal; gmail.minimal = m => m.id === 'm2' ? undefined : real(m); }],
+    ['a failed read',gmail => { gmail.minimal = () => { throw new GoogleApiError('unavailable'); }; }],
+    ['a message arriving before the write',gmail => { gmail.writing = gmail.arrive; }],
+    ['a message arriving after the write',gmail => { gmail.written = gmail.arrive; }],
+    ['a label changed elsewhere',gmail => { gmail.written = gmail.star; }],
+  ])('reports the write as applied without a revision after %s, and replays that answer',async (_name,arrange) => {
+    const {revision,act,gmail,writes} = await mailbox();
+    const before = await revision();
+    arrange(gmail);
+    const key = randomUUID();
+    const result = await act('archive',before,key);
+    expect(result).toEqual({threadId:'t1',status:'applied'});
+    expect(await act('archive',before,key)).toEqual(result);
+    expect(await act('inbox',before)).toMatchObject({status:'conflict'});
+    expect(writes()).toHaveLength(1);
+  });
+
+  it('keeps conflicts and uncertain writes free of revisions in mixed bulk and replay',async () => {
+    const {detail,revision,post,act,gmail,proofs,writes} = await mailbox();
+    const [first,second] = (await detail()).messages;
+    const results = await post('read',[{threadId:'t1',messageId:'m1',expectedRevision:first.revision},
+      {threadId:'t1',messageId:'m2',expectedRevision:'stale'}]);
+    expect(results).toMatchObject([{status:'applied',revision:expect.any(String)},{status:'conflict'}]);
+    expect(results[1]).not.toHaveProperty('revision');
+    expect(second.revision).not.toBe(results[0].revision);
+    const current = await revision();
+    gmail.written = () => { throw new GoogleApiError('uncertain'); };
+    const key = randomUUID();
+    const lost = await act('archive',current,key);
+    expect(lost).toEqual({threadId:'t1',status:'uncertain',error:'uncertain'});
+    expect(await act('archive',current,key)).toEqual(lost);
+    expect(await act('archive',current)).toMatchObject({status:'conflict'});
+    expect(writes()).toHaveLength(2);
+    expect(proofs()).toHaveLength(1);
+  });
+
+  it('writes even when the reader budget has no room to prove the revision',async () => {
+    const {box,messages,act,proofs} = await mailbox({quota:createQuota(80)});
+    expect(await act('read',threadRevision(box,'t1',messages))).toEqual({threadId:'t1',status:'applied'});
+    expect(proofs()).toEqual([]);
   });
 });

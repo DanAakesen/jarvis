@@ -2,7 +2,8 @@ import { z } from 'zod';
 import { mailIdSchema, type MailThread, type MailThreadsQuery, type MailLabel, type MailChanges,
   type MailActions, type MailActionResults } from '@jarvis/contracts';
 import { boundedMap, check, cursor, digest, fault, MiB, opaque, resume, type Mailbox } from './mail-session.js';
-import { envelope, gmailMessage, parts, readMessage, type RawMessage } from './mail-mime.js';
+import { envelope, gmailMessage, messageRevision, parts, readMessage, threadRevision, type RawMessage } from './mail-mime.js';
+import type { GmailSession } from './api-client.js';
 
 export async function message(box: Mailbox, id: string) {
   const raw = gmailMessage.parse(await box.call('/messages/' + opaque(id) + '?format=full', { maxResponseBytes: 32 * MiB }));
@@ -36,7 +37,7 @@ export function summarize(box: Mailbox, entries: RawMessage[], draftId?: string)
   const labels = [...new Set(entries.flatMap(m => m.labelIds))];
   const { messageId, threadId, at, subject, from } = envelope(last, box);
   return { messageId, threadId, at, subject, from, snippet: last.snippet, labelIds: labels,
-    revision: digest(box.accountId, threadId, entries.map(m => [m.id, m.historyId, [...m.labelIds].sort()])),
+    revision: threadRevision(box, threadId, entries),
     unread: labels.includes('UNREAD'), important: labels.includes('IMPORTANT'), starred: labels.includes('STARRED'),
     hasAttachments: entries.some(attached), count: entries.length, ...(draftId ? { draftId } : {}) };
 }
@@ -101,7 +102,34 @@ export async function userLabel(box: Mailbox, id: string) {
   check(current.id === id && current.type === 'user',403,'system_label');
   return current;
 }
-export async function actions(box: Mailbox, input: MailActions): Promise<MailActionResults> {
+const written = z.object({ id: mailIdSchema, threadId: mailIdSchema, historyId: z.string().regex(/^\d+$/u),
+  labelIds: z.array(mailIdSchema).default([]) });
+/**
+ * The revision of a target after a write, only when `reply` proves it: exactly the messages the caller saw, only the
+ * requested label changes, and a newer history ID wherever labels changed. Anything missing or extra proves nothing.
+ */
+function writtenRevision(box: Mailbox, target: { threadId: string; messageId?: string }, before: RawMessage[],
+  reply: Record<string, unknown>, add: string[], remove: string[]) {
+  const { threadId, messageId } = target;
+  const parsed = z.array(written).safeParse(messageId ? [reply] : reply.messages);
+  if (!parsed.success || parsed.data.length !== before.length || (!messageId && reply.id !== threadId)) return;
+  const found = new Map(parsed.data.map(m => [m.id, m]));
+  // Trashing also takes a message out of Inbox or Spam.
+  const mayDrop = add.includes('TRASH') ? ['INBOX','SPAM'] : [];
+  const after = before.flatMap(prior => {
+    const next = found.get(prior.id);
+    if (next?.threadId !== threadId) return [];
+    const wanted = new Set([...prior.labelIds, ...add].filter(l => !remove.includes(l)));
+    const exact = next.labelIds.every(l => wanted.has(l)) && [...wanted].every(l => next.labelIds.includes(l) || mayDrop.includes(l));
+    const changed = next.labelIds.length !== prior.labelIds.length || !next.labelIds.every(l => prior.labelIds.includes(l));
+    const advanced = BigInt(next.historyId) - BigInt(prior.historyId);
+    return exact && (changed ? advanced > 0n : advanced >= 0n) ? [next] : [];
+  });
+  if (after.length !== before.length) return;
+  return messageId ? messageRevision(box, after[0]!) : threadRevision(box, threadId, after);
+}
+/** `confirm` makes the optional read after a write. A refused or failed one only withholds the new revision. */
+export async function actions(box: Mailbox, input: MailActions, confirm: GmailSession['call'] = box.call): Promise<MailActionResults> {
   const { action, labelId } = input;
   if (labelId) await userLabel(box,labelId);
   const flags = { read:'-UNREAD', unread:'UNREAD', star:'STARRED', unstar:'-STARRED', important:'IMPORTANT',
@@ -110,6 +138,7 @@ export async function actions(box: Mailbox, input: MailActions): Promise<MailAct
   const addLabelIds = flags.filter(v => !v.startsWith('-'));
   const removeLabelIds = flags.filter(v => v.startsWith('-')).map(v => v.slice(1));
   const results: MailActionResults['results'] = [];
+  const unproven: (() => Promise<void>)[] = [];
   for (const { expectedRevision, ...target } of input.items) {
     let wrote = false;
     try {
@@ -123,8 +152,9 @@ export async function actions(box: Mailbox, input: MailActions): Promise<MailAct
         continue;
       }
       const path = messageId ? '/messages/' + messageId : '/threads/' + threadId;
+      let reply: Record<string, unknown> = {};
       const post = async (suffix: string, body?: unknown) => {
-        await box.call(path + suffix,{ method:'POST', body });
+        reply = await box.call(path + suffix,{ method:'POST', body });
         wrote = true;
       };
       if (action === 'trash') await post('/trash');
@@ -132,11 +162,22 @@ export async function actions(box: Mailbox, input: MailActions): Promise<MailAct
         if (action === 'restore' && current.labelIds.includes('TRASH')) await post('/untrash');
         await post('/modify',{ addLabelIds, removeLabelIds:removeLabelIds.filter(l => l !== 'TRASH') });
       }
-      results.push({ ...target, status:'applied' });
+      const result: MailActionResults['results'][number] = { ...target, status:'applied' };
+      results.push(result);
+      unproven.push(async () => {
+        const prove = (value: Record<string, unknown>) => writtenRevision(box,target,entries,value,addLabelIds,removeLabelIds);
+        // Gmail documents write replies without history IDs, so this usually takes one read without headers or bodies.
+        const fields = 'id,threadId,historyId,labelIds';
+        const revision = prove(reply) ?? prove(await confirm(path + '?format=minimal&fields=' +
+          (messageId ? fields : 'id,messages(' + fields + ')')));
+        if (revision) result.revision = revision;
+      });
     } catch (e) {
       const error = fault(e);
       results.push({ ...target, status:wrote || error.unknown ? 'uncertain' : error.code === 409 ? 'conflict' : 'failed', error:error.reason });
     }
   }
+  // After every write, so proving a revision never delays or fails one.
+  await boundedMap(unproven, prove => prove().catch(() => undefined));
   return { results };
 }
