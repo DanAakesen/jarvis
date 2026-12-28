@@ -12,3 +12,40 @@ Portal capability, checked-in entitlement, successful signing and device accepta
 | Associated Domains, Push to Talk, WeatherKit | Owner-reported portal enablement. Target coverage and service integration need verification before implementation. |
 
 See the [checked-in target definitions](../../apps/ios/project.yml), [integration contract](integration-contract.md), and [current TestFlight checks](../../PLAN.md#next-steps-and-blockers). Never put team, signing-key or real device identifiers here.
+
+## Shortcuts and Messages handoff
+
+What Apple publicly supports:
+
+- [x-callback-url](https://support.apple.com/guide/shortcuts/use-x-callback-url-apdcd7f20a6f/ios): an app runs a named shortcut and gets `x-success` (with `result`), `x-cancel` or `x-error` (with `errorMessage`). No callback is documented for a missing shortcut.
+- [`sms:` links](https://developer.apple.com/library/archive/featuredarticles/iPhoneURLScheme_Reference/SMSLinks/SMSLinks.html) open Messages. They carry no message text and Messages reports nothing back.
+- Shortcuts 26 added Messages [Find Conversation and Find Message](https://support.apple.com/en-gu/125148). The proof does not use them, because they read real messages.
+
+The no-send proof ([design](../architecture.md#iphone-messages-handoff-proof)) is **not accepted on device**. It runs in the TestFlight build but no screen links to it. The call test needs a build that keeps a Live call running when you leave the app; without that the call ends and the result is "Unconfirmed".
+
+**Call round trip, no setup.** Close any open sheet and keep screen sharing off (the button is disabled while it is on), then:
+
+| Do | Expect |
+| --- | --- |
+| Start a Live call. In Safari's address bar enter `jarvis-widget://messages-proof` and open it in Jarvis | A sheet over the call: "A Live call is on" |
+| Tap **Open Messages** | Messages opens; Jarvis fills in nothing. Send nothing. Say something to Jarvis |
+| Return with **◀ Jarvis** at the top of Messages | The same call still on, and one notice: "Back from Messages, same call" |
+| Repeat, but tap **End** on the call's Live Activity before returning | One notice: "Unconfirmed: the call changed…" |
+| Repeat without a call | "Back from Messages. No Live call was on" |
+
+Switching to Messages by hand tests the call's continuity just as well. The proof adds only that Jarvis opens Messages and reports back to the call that asked.
+
+**Optional chooser diagnostic.** Create a shortcut named exactly `Jarvis Messages Proof` with these actions:
+
+1. **Split Text**: split **Shortcut Input** by **New Lines**.
+2. **Choose from List** on the split text, with Select Multiple off.
+3. **Stop and Output** with **Chosen Item**.
+
+Open `jarvis-widget://messages-proof/chooser` each time and tap **Choose a fictional Kim in Shortcuts**:
+
+| Do | Expect |
+| --- | --- |
+| Pick a name | "Your shortcut chose …" |
+| Cancel the list | "Cancelled in Shortcuts" |
+| Turn Select Multiple on, pick both | "Uncertain: more than one chosen" |
+| Rename the shortcut, run, return by hand | No choice is reported (or Shortcuts' own error); reopening the link says no answer yet |
