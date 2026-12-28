@@ -240,7 +240,6 @@ function parseRetryAfterHeader(name: string, raw: string | null, now: number): n
   if (!value) return undefined;
   if (/^\d+(\.\d+)?$/u.test(value)) {
     const seconds = Number(value);
-    if (!Number.isFinite(seconds)) return maxRetryAfterMs;
     return Math.min(maxRetryAfterMs, Math.max(0, Math.ceil(seconds * 1000)));
   }
   if (name === 'retry-after' && Number.isFinite(now)) {
