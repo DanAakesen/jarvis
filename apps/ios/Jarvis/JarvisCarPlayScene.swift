@@ -32,7 +32,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
             switch self {
             case .today: .calendar
             case .tasks: .checklist
-            case .notes: .docText
+            case .notes: .bookClosed
             }
         }
     }

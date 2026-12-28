@@ -2,6 +2,11 @@ import XCTest
 @testable import JarvisCore
 
 final class JarvisNotesRedesignTests: XCTestCase {
+    func testNotesDestinationSymbolCannotBeMistakenForCalendar() {
+        XCTAssertEqual(JarvisDestination.notes.symbolName, "book.closed")
+        XCTAssertNotEqual(JarvisDestination.notes.symbolName, JarvisDestination.calendar.symbolName)
+    }
+
     private func note(_ content: String, sha: String = String(repeating: "a", count: 40)) throws -> VaultNote {
         let json = #"{"path":"Personal/x.md","content":\#(String(data: try JSONEncoder().encode(content), encoding: .utf8)!),"sha":"\#(sha)","url":"https://github.com/o/r"}"#
         return try JSONDecoder().decode(VaultNote.self, from: Data(json.utf8))

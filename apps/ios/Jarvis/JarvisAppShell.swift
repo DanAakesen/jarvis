@@ -229,7 +229,7 @@ enum JarvisMorePages {
         case .status: "waveform.path.ecg"
         case .proactive: "bell"
         case .calendar: "calendar"
-        case .notes: "note.text"
+        case .notes: JarvisDestination.notes.symbolName
         case .health: "heart"
         case .softwareFactory: "server.rack"
         case .usage: "chart.bar"
