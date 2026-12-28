@@ -17,7 +17,7 @@ private func homeWidget<Content: View>(
             .modifier(JarvisWidgetContentInset(family: family))
             .jarvisWidgetPresentation()
             .jarvisSharedThemeProfile()
-            .widgetURL(JarvisWidgetLink.url(for: kind.topic, entry: entry))
+            .widgetURL(JarvisWidgetLink.url(for: kind, entry: entry))
     }
     .configurationDisplayName(name.text(language: .default))
     .supportedFamilies([family])
@@ -45,7 +45,7 @@ private func lockWidget<Content: View>(
 ) -> some WidgetConfiguration {
     StaticConfiguration(kind: kind.rawValue, provider: JarvisHomeWidgetProvider(topic: kind.topic)) { entry in
         view(entry)
-            .widgetURL(link(entry) ?? JarvisWidgetLink.url(for: kind.topic))
+            .widgetURL(link(entry) ?? JarvisWidgetLink.url(for: kind, entry: entry))
     }
     .configurationDisplayName(name.text(language: .default))
     .supportedFamilies(families)

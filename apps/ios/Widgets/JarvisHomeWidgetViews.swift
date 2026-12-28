@@ -2,7 +2,8 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
-/// Jarvis (small): the mark, a Voice button and a chat button. The header says when something waits on the user.
+/// Jarvis (small): the mark, a Voice button and a chat button. The header says when a decision waits, the line under
+/// the mark what waits for a test.
 struct JarvisHomeSmallWidgetView: View {
     let entry: JarvisWidgetEntry
 
@@ -16,24 +17,17 @@ struct JarvisHomeSmallWidgetView: View {
                 trailingColour: JarvisWidgetAgenda.needsYouColour(entry)
             )
             Spacer(minLength: 0)
-            // The mark gives up height to the two parts of the total, and more to their age.
-            JarvisWidgetMark(size: waiting == nil ? 44 : (age == nil ? 34 : 24))
-            if let waiting {
-                VStack(spacing: 1) {
-                    Text(verbatim: FactoryAwaitingTest.tests(waiting.tests))
-                        .foregroundStyle(waiting.tests > 0 ? JarvisWidgetTone.factory(.test) : JarvisWidgetTone.ink)
-                    Text(verbatim: FactoryAwaitingTest.decisions(waiting.decisions))
-                        .foregroundStyle(waiting.decisions > 0 ? JarvisWidgetTone.factory(.decision) : JarvisWidgetTone.ink)
-                }
-                .font(JarvisWidgetType.text(11.5))
-                .lineLimit(1)
-                .padding(.top, 3)
+            // The mark gives up height to the tests and the age.
+            JarvisWidgetMark(size: tests == 0 ? 44 : (age == nil ? 38 : 28))
+            if tests > 0 {
+                Text(verbatim: FactoryAwaitingTest.tests(tests))
+                    .font(JarvisWidgetType.text(11.5))
+                    .foregroundStyle(JarvisWidgetTone.factory(.test))
+                    .lineLimit(1)
+                    .padding(.top, 3)
             }
             if let age {
-                Text(age)
-                    .font(JarvisWidgetType.text(11.5))
-                    .foregroundStyle(JarvisWidgetTone.ink)
-                    .lineLimit(1)
+                JarvisWidgetAgeLine(text: age)
                     .padding(.top, 2)
             }
             Spacer(minLength: 0)
@@ -52,9 +46,9 @@ struct JarvisHomeSmallWidgetView: View {
         .jarvisWidgetSurface()
     }
 
-    private var waiting: (decisions: Int, tests: Int)? {
-        guard case .content(let data, _) = entry.home, data.needsYouTotal > 0 else { return nil }
-        return (data.approvals, data.tests ?? 0)
+    private var tests: Int {
+        guard case .content(let data, _) = entry.home else { return 0 }
+        return data.tests ?? 0
     }
 }
 
@@ -131,12 +125,16 @@ struct JarvisHomeMediumWidgetView: View {
                     .privacySensitive()
             }
             .frame(maxHeight: .infinity, alignment: .top)
-            if let line = JarvisWidgetAgenda.needsLine(entry) {
-                line
-                    .font(JarvisWidgetType.text(11.5))
-                    .foregroundStyle(JarvisWidgetTone.ink)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+            if let line = JarvisWidgetAgenda.needsLine(entry),
+               let short = JarvisWidgetAgenda.needsLine(entry, leadOnly: true) {
+                ViewThatFits(in: .horizontal) {
+                    line
+                    short
+                }
+                .font(JarvisWidgetType.text(11.5))
+                .foregroundStyle(JarvisWidgetTone.ink)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -203,19 +201,17 @@ struct JarvisHomeLargeWidgetView: View {
     var body: some View {
         let language = entry.language
         VStack(alignment: .leading, spacing: 9) {
-            // An old count is a longer line, so the date beside it is shortened.
             JarvisWidgetHeader(
-                title: JarvisWidgetAgenda.decisionsAsOf(entry) == nil
-                    ? JarvisWidgetAgenda.longDay(entry.date, language: language)
-                    : JarvisWidgetAgenda.shortDay(entry.date, language: language),
-                trailing: JarvisWidgetAgenda.decisionLine(entry),
+                title: JarvisWidgetAgenda.longDay(entry.date, language: language),
+                trailing: JarvisWidgetAgenda.headerLine(entry),
                 trailingColour: JarvisWidgetAgenda.needsYouColour(entry)
             )
-            if case .content(let data, _) = entry.home, data.needsYouTotal > 0 {
-                JarvisWidgetNeedsYou.breakdown(decisions: data.approvals, tests: data.tests ?? 0)
+            if let line = underHeader() {
+                line
                     .font(JarvisWidgetType.text(11.5))
                     .foregroundStyle(JarvisWidgetTone.ink)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
             JarvisWidgetDivider()
@@ -234,6 +230,15 @@ struct JarvisHomeLargeWidgetView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .jarvisWidgetSurface()
+    }
+
+    /// The tests beside the decisions in the header, and the age, which would not fit beside it.
+    private func underHeader() -> Text? {
+        guard case .content(let data, _) = entry.home else { return nil }
+        let age = JarvisWidgetAgenda.decisionsAsOf(entry).map { Text(verbatim: $0) }
+        guard data.approvals > 0, let tests = data.tests, tests > 0 else { return age }
+        let line = Text(verbatim: FactoryAwaitingTest.tests(tests)).foregroundStyle(JarvisWidgetTone.factory(.test))
+        return age.map { Text("\(line) \u{00b7} \($0)") } ?? line
     }
 
     private func events(_ data: JarvisAgendaWidgetData, language: JarvisAppLanguage) -> some View {

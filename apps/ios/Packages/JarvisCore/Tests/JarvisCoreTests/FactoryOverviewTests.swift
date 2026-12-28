@@ -245,6 +245,112 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertNotEqual(entry.factory, .empty)
         XCTAssertEqual(snapshot.factory.value?.scope?.text, "3 of 4 projects")
         XCTAssertEqual(snapshot.home.value?.scope?.text, "3 of 4 projects")
+        let factory = try XCTUnwrap(snapshot.factory.value)
+        let age = JarvisWidgetPhrase.asOf(
+            factory.generatedAt, scope: factory.scope, isStale: false, now: checkedAt, language: .default)
+        let lines = JarvisWidgetPhrase.factoryLockLines(factory, asOf: age, language: .default)
+        XCTAssertEqual([lines.first, lines.second ?? ""], ["0 need you", "3 of 4 projects"])
+        for kind in [JarvisWidgetKind.lockFactory, .deliverySmall] {
+            XCTAssertNil(JarvisWidgetLink.factoryFocus(for: JarvisWidgetLink.url(for: kind, entry: entry)))
+        }
+    }
+
+    func testWidgetsLeadWithDecisionsElseTestsAndNeverTheirSum() throws {
+        func figures(_ decisions: Int, _ tests: Int, asOf: String? = nil) throws -> [String] {
+            var snapshot = JarvisWidgetSnapshot(delivery: .init(status: .ok, value: JarvisDeliveryWidgetData(
+                generatedAt: checkedAt, needsDan: decisions, working: 0, queued: 0, done: 0, items: [], tests: tests
+            )))
+            snapshot.updateFactory(now: checkedAt, calendar: .current, language: .default, tasks: [], confirmations: [])
+            let factory = try XCTUnwrap(snapshot.factory.value)
+            let home = try XCTUnwrap(snapshot.home.value)
+            let lock = JarvisWidgetPhrase.factoryLockLines(factory, asOf: asOf, language: .default)
+            return [
+                lock.first, lock.second ?? "",
+                JarvisWidgetPhrase.decisionLine(home.approvals, tests: home.tests ?? 0, asOf: asOf, language: .default)
+                    ?? "",
+                asOf == nil ? JarvisWidgetPhrase.now(home, language: .default) : "",
+            ]
+        }
+        XCTAssertEqual(try figures(0, 27), ["27 awaiting test", "", "27 awaiting test", "27 awaiting test"])
+        XCTAssertEqual(try figures(2, 21), ["2 need you", "21 awaiting test", "2 need you", "2 need you"])
+        XCTAssertEqual(try figures(1, 0), ["1 needs you", "", "1 needs you", "1 needs you"])
+        XCTAssertEqual(try figures(0, 0), ["All quiet", "", "", "All quiet"])
+        // An old or partial read gives the second line to its age, and an old zero is said.
+        let age = "3 of 5 projects \u{00b7} As of 12:00"
+        XCTAssertEqual(try figures(0, 27, asOf: age), ["27 awaiting test", age, "27 awaiting test \u{00b7} \(age)", ""])
+        XCTAssertEqual(try figures(2, 21, asOf: age), ["2 need you", age, "2 need you \u{00b7} \(age)", ""])
+        XCTAssertEqual(try figures(0, 0, asOf: age), ["0 need you", age, "0 need you \u{00b7} \(age)", ""])
+    }
+
+    /// Project 1 holds the decision the widget advertises; Dan last used project 2.
+    func testAFactoryWidgetOpensTheProjectHoldingItsDecisionNotTheOneLastOpen() throws {
+        func report(_ project: String, _ item: String, tests: Int) throws -> FactoryOverview {
+            try parse(
+                overview(items: [item], counts: (1, 0, 0, 0), awaitingTest: tests, project: project), project: project)
+                .separatingTests()
+        }
+        let decision = try report("1", item(3, tone: "needs_dan", action: "Decide"), tests: 0)
+        let test = try report("2", item(4, tone: "needs_dan", action: "Try it", awaitingTest: true), tests: 1)
+        let other = try report("2", item(5, tone: "needs_dan", action: "Decide"), tests: 0)
+        let approval = try JSONDecoder().decode(PendingConfirmation.self, from: Data(
+            #"{"id":"c1","actionKind":"merge","summary":"Merge","expiresAt":"2026-03-10T13:00:00Z"}"#.utf8))
+        let now = checkedAt.addingTimeInterval(60)
+        func written(
+            _ overviews: [FactoryOverview], approvals: [PendingConfirmation] = []
+        ) -> JarvisWidgetSnapshot {
+            var snapshot = JarvisWidgetSnapshot(delivery: .init(
+                status: .ok, value: JarvisWidgetBuilder.delivery(now: now, overviews: overviews)))
+            snapshot.updateFactory(
+                now: now, calendar: .current, language: .default, tasks: [], confirmations: approvals)
+            return snapshot
+        }
+        func shown(_ snapshot: JarvisWidgetSnapshot, _ kind: JarvisWidgetKind) -> JarvisWidgetEntry {
+            JarvisWidgetTimeline.plan(for: .snapshot(snapshot), topic: kind.topic, now: now).entries[0]
+        }
+        func assertOpensEveryProject(_ snapshot: JarvisWidgetSnapshot, _ kind: JarvisWidgetKind, _ why: String) {
+            let url = JarvisWidgetLink.url(for: kind, entry: shown(snapshot, kind))
+            XCTAssertNil(JarvisWidgetLink.factoryFocus(for: url), why)
+            XCTAssertEqual(JarvisWidgetLink.destination(for: url), .softwareFactory, why)
+        }
+        let factoryKinds: [JarvisWidgetKind] = [.factoryStatus, .factoryMedium, .factoryLarge, .lockFactory]
+        let kinds = factoryKinds + [.deliverySmall, .deliveryMedium]
+
+        let one = written([decision, test])
+        for kind in kinds {
+            let url = JarvisWidgetLink.url(for: kind, entry: shown(one, kind))
+            var context = FactoryViewContext()
+            context.open("2")
+            context.segment = .tasks
+            context.apply(try XCTUnwrap(JarvisWidgetLink.factoryFocus(for: url), kind.rawValue), listed: ["1", "2"])
+            XCTAssertEqual(context.projectID, "1", kind.rawValue)
+            XCTAssertEqual(context.segment, .floor, kind.rawValue)
+            XCTAssertEqual(context.expandedGroups, [.needsDan], kind.rawValue)
+            XCTAssertEqual(context.expandedIssue, 3, kind.rawValue)
+        }
+
+        // Each decision or test row opens its own item.
+        let entry = shown(one, .factoryLarge)
+        guard case .content(let factory, _) = entry.factory else { return XCTFail("No Factory figures") }
+        XCTAssertEqual(
+            factory.tasks.map { JarvisWidgetLink.url(forRow: $0, entry: entry).flatMap(JarvisWidgetLink.factoryFocus) },
+            [
+                FactoryWorkFocus(projectID: "1", tone: .needsDan, issue: 3),
+                FactoryWorkFocus(projectID: "2", tone: .test, issue: 4),
+            ]
+        )
+
+        // Nothing is guessed when the count spans projects, holds an approval or is not the one in the report.
+        var newer = one
+        newer.delivery.value?.generatedAt = now
+        for kind in kinds {
+            assertOpensEveryProject(written([decision, other]), kind, "Decisions in two projects")
+        }
+        for kind in factoryKinds {
+            assertOpensEveryProject(written([decision, test], approvals: [approval]), kind, "An approval")
+            assertOpensEveryProject(newer, kind, "Figures from an older report")
+            assertOpensEveryProject(JarvisWidgetSnapshot(), kind, "Nothing read")
+        }
+        assertOpensEveryProject(one, .factoryDone, "The done chart advertises no decision")
     }
 
     private actor ReadCounter {
@@ -613,12 +719,12 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(factory.tasks.map(\.status), [.test, .test, .test])
         XCTAssertEqual(factory.tasks.map(\.action), [nil, nil, nil])
         XCTAssertEqual(
-            JarvisWidgetPhrase.factoryAttention(factory, asOf: nil, language: .default), "3 need you"
+            JarvisWidgetPhrase.factoryAttention(factory, language: .default), "3 awaiting test"
         )
-        XCTAssertEqual(JarvisWidgetPhrase.factoryLockDetail(factory), "3 awaiting test \u{00b7} 0 decisions")
+        XCTAssertNil(JarvisWidgetPhrase.factoryLockDetail(factory))
         let home = try XCTUnwrap(snapshot.home.value)
         XCTAssertEqual([home.approvals, home.tests ?? 0, home.running], [0, 3, 0])
-        XCTAssertEqual(JarvisWidgetPhrase.now(home, language: .default), "3 need you")
+        XCTAssertEqual(JarvisWidgetPhrase.now(home, language: .default), "3 awaiting test")
     }
 
     func testAnOlderServerHoldsAFailedDeploymentBackWhileADeliveredPreviewIsATest() async throws {
@@ -661,9 +767,9 @@ final class FactoryOverviewTests: XCTestCase {
         let factory = try XCTUnwrap(snapshot.factory.value)
         XCTAssertEqual(factory.running, 1)
         XCTAssertEqual([factory.awaiting, factory.count(.test), factory.needsYouTotal], [1, 2, 3])
-        XCTAssertEqual(JarvisWidgetPhrase.factoryLockDetail(factory), "2 awaiting test \u{00b7} 1 decision")
+        XCTAssertEqual(JarvisWidgetPhrase.factoryLockDetail(factory), "2 awaiting test")
         XCTAssertEqual(
-            JarvisWidgetPhrase.now(try XCTUnwrap(snapshot.home.value), language: .default), "3 need you"
+            JarvisWidgetPhrase.now(try XCTUnwrap(snapshot.home.value), language: .default), "1 needs you"
         )
     }
 
@@ -890,7 +996,7 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual([data.needsDan, data.working, data.queued, data.done], [1, 2, 2, 1])
         XCTAssertEqual(data.items.first?.line, "Decide the label names")
         XCTAssertEqual(JarvisWidgetPhrase.deliveryDetail(data.items[0]), "PR open 2/7 \u{00b7} High \u{00b7} daily")
-        XCTAssertEqual(JarvisWidgetPhrase.needsYou(data.needsYouTotal, language: .default), "1 needs you")
+        XCTAssertEqual(JarvisWidgetPhrase.needsYou(data.needsDan, language: .default), "1 needs you")
         XCTAssertEqual(JarvisWidgetKind.deliveryMedium.topic, .delivery)
         for topic in [JarvisWidgetKind.deliveryMedium.topic, JarvisWidgetKind.lockFactory.topic] {
             XCTAssertEqual(JarvisWidgetLink.destination(for: JarvisWidgetLink.url(for: topic)), .softwareFactory)
@@ -1065,8 +1171,8 @@ final class FactoryOverviewTests: XCTestCase {
         // Tests seen before a disconnect stay counted, marked old; a fresh read that finds none clears them.
         var testing = current
         testing.tests = 3
-        try check(testing, status: .offline, line: "3 need you \u{00b7} As of 12:00")
-        try check(testing, after: 31 * 60, line: "3 need you \u{00b7} As of 12:00")
+        try check(testing, status: .offline, line: "3 awaiting test \u{00b7} As of 12:00")
+        try check(testing, after: 31 * 60, line: "3 awaiting test \u{00b7} As of 12:00")
         var snapshot = JarvisWidgetSnapshot(delivery: .init(status: .offline, value: testing))
         snapshot.updateFactory(now: written, calendar: utc, language: .default, tasks: [], confirmations: [])
         XCTAssertEqual(snapshot.factory.value?.needsYouTotal, 3)
@@ -1086,8 +1192,8 @@ final class FactoryOverviewTests: XCTestCase {
                 )
             )
         }
-        func line(_ data: JarvisFactoryWidgetData, asOf: String? = nil) -> String? {
-            JarvisWidgetPhrase.factoryAttention(data, asOf: asOf, language: .default)
+        func line(_ data: JarvisFactoryWidgetData) -> String? {
+            JarvisWidgetPhrase.factoryAttention(data, language: .default)
         }
         let paused = try (1...6).map { try task("paused\($0)", state: "Paused") }
         let crashed = try task("crashed", state: "NeedsAttention", ended: "\"crashed\"")
@@ -1099,7 +1205,8 @@ final class FactoryOverviewTests: XCTestCase {
 
         data = factory(paused + [crashed])
         XCTAssertEqual(line(data), "1 failed")
-        XCTAssertEqual(line(data, asOf: "As of 12:00"), "1 failed \u{00b7} As of 12:00")
+        let aged = JarvisWidgetPhrase.factoryLockLines(data, asOf: "As of 12:00", language: .default)
+        XCTAssertEqual([aged.first, aged.second ?? ""], ["1 failed", "As of 12:00"])
         data.awaiting = 2
         XCTAssertEqual(line(data), "2 need you \u{00b7} 1 failed")
         let quiet = factory([])
@@ -1134,7 +1241,7 @@ final class FactoryOverviewTests: XCTestCase {
             [data.awaiting, data.failed, data.count(.waiting), data.review]
         }
         func attention(_ data: JarvisFactoryWidgetData) -> String? {
-            JarvisWidgetPhrase.factoryAttention(data, asOf: nil, language: .default)
+            JarvisWidgetPhrase.factoryAttention(data, language: .default)
         }
 
         let failed = try factory("Ready", checks: "failure")
