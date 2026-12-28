@@ -513,7 +513,6 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     }
     mine.share = { source: result.share, label: mine.feed.label, state: mine.revoked.has(result.share) ? "revoked" : "running" };
     if (mine.share.state === "revoked") { releaseFeed(mine); say(mine, liveMessages.videoRevoked); }
-    publishShare(mine);
   }
 
   /** Dan's Stop: the capture ends on this PC before the host is asked, and the call goes on. */

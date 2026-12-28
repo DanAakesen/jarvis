@@ -77,10 +77,8 @@ export function WindowTitleBar({
           // A double click fills the screen or restores the window, as on any Windows title bar. One click does nothing.
           if(p.dragged){lastClick.current=-Infinity;return;}
           if(performance.now()-lastClick.current>450){lastClick.current=performance.now();return;}
-          {
-            lastClick.current=-Infinity;
-            void action("maximize");
-          }
+          lastClick.current=-Infinity;
+          void action("maximize");
         }}
         onLostPointerCapture={()=>{
           pointer.current=null;

@@ -277,7 +277,6 @@ function findVisiblePerChartPickers(/** @type {HomeControlEnv} */ env, /** @type
     for (const tile of tiles) {
       const part = attr(tile, "data-chart");
       if (!part || seen.has(part) || item.off.includes(part)) continue;
-      if (!chartIdsFor(item.id, part).length) continue;
       const chart = tile.matches?.(".jv-kpi[data-chart]") ? tile : tile.querySelector?.(CHART_SELECTOR) ?? null;
       if (!chart || !chart.isConnected || !env.visible(chart)) continue;
       seen.add(part);

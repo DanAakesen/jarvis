@@ -164,7 +164,6 @@ export function DesktopHealth({ account, notes, open, initial }: { initial?: Hea
   const layout = usePageLayout("Health", tab);
   // One line under the heading covers all background checks.
   const revalidating = useSyncExternalStore(store.subscribe, store.revalidating);
-  // The confirmation of a save goes away by itself.
   useEffect(() => { if (!receipt) return; const timer = window.setTimeout(() => setReceipt(""), 3000); return () => window.clearTimeout(timer); }, [receipt]);
   function saved(message: string, next?: Tab) {
     setCapture(null); setEditing(null); setReceipt(message);

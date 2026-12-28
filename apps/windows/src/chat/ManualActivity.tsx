@@ -16,7 +16,6 @@ export function ManualActivity({ items, active }: { items: InsightEntry[]; activ
   const running = active ? [...items].reverse().find(item => item.status === "running") : undefined;
   const headline = running ?? (active ? latest : undefined);
   useEffect(() => { if (active) setOpen(false); }, [active]);
-  if (!items.length) return null;
   return <section className={"jv-activity" + (open ? " is-open" : "") + (active ? " is-live" : "")} aria-label="Activity" data-activity-live={active}>
     <button type="button" className="jv-activity__toggle" aria-expanded={open} onClick={() => setOpen(value => !value)}>
       <CaretRight className="jv-activity__caret" size={13} aria-hidden="true"/>

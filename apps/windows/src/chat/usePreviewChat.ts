@@ -753,7 +753,6 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   // The one way words reach a running reply, this app's own or one it follows. It names that reply and is refused if another one is
   // running by then. Voice never reaches it.
   const steerReply=(target:string,text=conversation.current.draft,visual?:VisualFrame)=>{
-    if(!api||!owner)return;
     void sendLive(text,true,visual,undefined,target);
   };
   // Send while a reply runs adds the words to it. A press that cannot be posted yet (the reply has no id yet, or an earlier press is still on

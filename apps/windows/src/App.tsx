@@ -972,13 +972,11 @@ export function App() {
                           ease: [0.16, 1, 0.3, 1],
                         }}
                       >
-                        <>
-                          {account&&(!library.connected||library.queued>0)&&<small role="status" className="sync-state">{library.connected?"Syncing":"Offline"}{library.queued?" · "+library.queued+" pending":""}</small>}
-                          <Activity key={account} feed={attention} widget library={library} openTask={id=>{library.tasks.open(id);select("tasks");}}/>
-                          {renderSection(false)}
-                          {/* Notes and Tasks have no voice screen: a running call keeps its bar under them, as in the desktop window. */}
-                          {desktopCallBar({voice:chat.state.voice,page:state.section,beside:false})&&<DesktopCallBar chat={chat} onOpen={openVoice}/>}
-                        </>
+                        {account&&(!library.connected||library.queued>0)&&<small role="status" className="sync-state">{library.connected?"Syncing":"Offline"}{library.queued?" · "+library.queued+" pending":""}</small>}
+                        <Activity key={account} feed={attention} widget library={library} openTask={id=>{library.tasks.open(id);select("tasks");}}/>
+                        {renderSection(false)}
+                        {/* Notes and Tasks have no voice screen: a running call keeps its bar under them, as in the desktop window. */}
+                        {desktopCallBar({voice:chat.state.voice,page:state.section,beside:false})&&<DesktopCallBar chat={chat} onOpen={openVoice}/>}
                       </motion.section>
                     </AnimatePresence>
                   </ActivityBoundary>

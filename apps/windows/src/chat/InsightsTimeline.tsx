@@ -165,8 +165,6 @@ export function InsightsTimeline({
     return () => observer.disconnect();
   }, [open]);
 
-  if (!items.length) return null;
-
   const toggleOpen = () => {
     userToggledRef.current = true;
     setOpen((prev) => !prev);
@@ -174,9 +172,6 @@ export function InsightsTimeline({
 
   const jumpLatest = () => {
     setTail(true);
-    const el = reelRef.current;
-    if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior: reduced ? "auto" : "smooth" });
   };
 
   const stepReel = (direction: -1 | 1) => {
