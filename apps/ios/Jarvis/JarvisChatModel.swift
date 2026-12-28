@@ -281,7 +281,6 @@ final class JarvisChatModel: ObservableObject {
     private var unconfirmedTurnID: String?
     @Published private(set) var replyFocusRequest: JarvisChatFocusRequest?
     @Published private(set) var prependAnchor: JarvisChatPrependAnchor?
-    var replyTargetMessageID: String? { replyFocusRequest?.messageID }
     /// Retry keeps what was sent, including its attachments.
     @Published private(set) var failedTurn: FailedTurn?
 
@@ -539,11 +538,6 @@ final class JarvisChatModel: ObservableObject {
     /// Nil while nothing needs Dan and Activity is readable, so Chat draws no Now bar.
     var nowTitle: String? {
         JarvisNowBar.title(needsYou: needsYouCount, isUnavailable: activityError != nil)
-    }
-
-    @discardableResult
-    func load() async -> Bool {
-        await loadPrimaryOutcome() == .completed
     }
 
     @discardableResult
@@ -1865,7 +1859,6 @@ final class JarvisChatModel: ObservableObject {
             checkKeptVoicePress()
             return
         }
-        guard canRetryFailedTurn, retryCandidate != nil else { return }
         performRetry()
     }
 
@@ -4416,7 +4409,6 @@ final class JarvisChatModel: ObservableObject {
                 let wasUnaccepted = lifecycle.activeTurn == nil
                 let ackTurn = ActiveChatTurn(sessionId: message.sessionId, messageId: message.id)
                 let ackAction = lifecycle.recordUserAcknowledgement(turn: ackTurn, token: token)
-                guard ackAction != .ignore else { throw CancellationError() }
                 let rootTurn: ActiveChatTurn
                 switch ackAction {
                 case .ignore:

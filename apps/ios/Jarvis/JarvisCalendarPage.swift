@@ -18,7 +18,6 @@ struct JarvisCalendarPage: View {
     @Binding private var openRequest: JarvisCalendarOpenRequest?
     /// A quick action from Home (#2523): New event opens what this page's own + opens.
     @Binding private var quickAction: JarvisQuickAction?
-    @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
 
@@ -37,8 +36,6 @@ struct JarvisCalendarPage: View {
 #endif
         _model = State(initialValue: created)
     }
-
-    private var palette: JarvisDesignPalette { design.palette }
 
     var body: some View {
         VStack(spacing: 0) {

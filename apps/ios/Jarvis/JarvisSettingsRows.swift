@@ -258,7 +258,6 @@ struct JarvisSettingsNavRow: View {
 /// The choice row for up to four short options: a segmented control beside the title, below it when there is no room,
 /// and one option per line when the options do not fit the row. It never scrolls.
 struct JarvisSettingsChoiceRow: View {
-    @Environment(\.jarvisTheme) private var theme
     let title: String
     var note: String?
     let options: [(value: String, title: String)]
@@ -414,7 +413,6 @@ struct JarvisSettingsStepperRow: View {
     var note: String?
     let value: Int
     let range: ClosedRange<Int>
-    var unit: String?
     var isUnsaved = false
     var isDisabled = false
     var showsDivider = true
@@ -434,9 +432,6 @@ struct JarvisSettingsStepperRow: View {
                         .font(JarvisFont.font(size: 14, weight: .semibold, mono: true))
                         .monospacedDigit()
                         .foregroundStyle(palette.ink)
-                    if let unit {
-                        Text(unit).font(JarvisFont.font(size: 11)).foregroundStyle(palette.inkMuted)
-                    }
                 }
                 .frame(minWidth: JarvisSettingsLayout.valueWidth)
                 .accessibilityElement(children: .ignore)

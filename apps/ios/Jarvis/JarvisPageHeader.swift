@@ -1,13 +1,6 @@
 import JarvisCore
 import SwiftUI
 
-enum JarvisDashboardCardMetrics {
-    /// Fallback tint for cards: the design's surface.
-    static func defaultTone(_ colorScheme: ColorScheme) -> Color {
-        JarvisDesignPalette.current.surface
-    }
-}
-
 /// Where a page header is drawn. On iPhone nothing to press sits at the top: the header at the top shows the title
 /// and passive information, and the back button and actions of the same header move into a floating bar at the
 /// bottom, within thumb reach. `.inline` draws everything in one row (previews and the gallery).
@@ -46,7 +39,6 @@ struct JarvisPageHeader<Actions: View>: View {
     @Environment(\.jarvisHeaderSlot) private var slot
     @Environment(\.jarvisSearchPlacement) private var searchPlacement
     let title: String
-    let language: JarvisAppLanguage
     let leading: AnyView?
     let info: AnyView?
     let topAction: AnyView?
@@ -61,7 +53,6 @@ struct JarvisPageHeader<Actions: View>: View {
         @ViewBuilder actions: () -> Actions
     ) {
         self.title = title
-        self.language = language
         self.leading = leading
         self.info = info
         self.topAction = topAction
@@ -335,8 +326,6 @@ struct JarvisSectionHeadline<Accessory: View>: View {
         self.count = count
         self.accessory = accessory()
     }
-
-    @Environment(\.jarvisDesign) private var design
 
     var body: some View {
         HStack(alignment: .center, spacing: theme.spacing.small) {
@@ -732,7 +721,6 @@ struct JarvisPageLoadingView: View {
 
 /// The loading rule's quiet pulse (#2424) on each text placeholder. Never apply to a card or page surface.
 private struct JarvisLoadingShimmer: ViewModifier {
-    @Environment(\.jarvisTheme) private var theme
     var forceReducedMotion = false
     /// Scrolled out of sight pauses the pulse; `JarvisBreathing` pauses it offscreen, in the background and with
     /// Reduce Motion.

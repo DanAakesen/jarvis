@@ -56,14 +56,12 @@ struct JarvisChatDayDivider: View {
 /// The small time line under a reply (`.jv-msgmeta`).
 struct JarvisChatMeta: View {
     let text: String
-    var identifier: String?
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
         Text(text)
             .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
             .foregroundStyle(design.palette.inkFaint)
-            .accessibilityIdentifier(identifier ?? "")
     }
 }
 

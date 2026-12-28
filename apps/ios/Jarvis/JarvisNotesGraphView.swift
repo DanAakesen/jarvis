@@ -26,9 +26,7 @@ struct JarvisNotesGraphView: View {
     private static let restingAspect: CGFloat = 360.0 / 352.0
     private static let selectedAspect: CGFloat = 360.0 / 300.0
 
-    @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.jarvisBackgroundPaused) private var isCovered
     @AppStorage(JarvisNeuralEffects.motionEnabledKey) private var motionEnabled = true

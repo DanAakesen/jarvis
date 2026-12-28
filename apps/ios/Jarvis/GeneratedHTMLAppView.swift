@@ -375,7 +375,6 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
 
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
-        installLayoutScript(page: inlineSizer.page)
         layoutHandler.session = self
         webView.navigationDelegate = self
         webView.isOpaque = false

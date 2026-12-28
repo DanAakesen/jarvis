@@ -45,8 +45,6 @@ struct JarvisComposerPlusMenu: View {
     let onAction: (JarvisComposerPlusAction) -> Void
     var onOpenActivity: (() -> Void)?
 
-    @Environment(\.jarvisDesign) private var design
-    @Environment(\.jarvisTheme) private var theme
     @State private var isOpen = false
     @State private var showsAttachChoices = false
 

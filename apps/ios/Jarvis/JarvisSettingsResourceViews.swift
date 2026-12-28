@@ -250,7 +250,6 @@ struct JarvisMemorySettingsView: View {
         }
         guard let client else {
             error = copy(.unavailable)
-            loading = false
             return
         }
         if reset {
@@ -282,9 +281,6 @@ struct JarvisMemorySettingsView: View {
                 error = copy(.loadFailed)
                 onFailure(failure)
             }
-        }
-        if loadGeneration == generation {
-            loading = false
         }
     }
 }
@@ -397,7 +393,6 @@ private struct JarvisMemoryEditorView: View {
         loading = true
         error = nil
         guard let client else {
-            loading = false
             error = copy(.unavailable)
             return
         }
@@ -609,7 +604,6 @@ struct JarvisTargetsSettingsView: View {
         guard let client else {
             loadFailed = true
             error = copy(.unavailable)
-            loading = false
             return
         }
         loading = true
@@ -743,7 +737,6 @@ struct JarvisHealthCredentialView: View {
         defer { if loadGeneration == generation { loading = false } }
         guard let client else {
             error = copy(.unavailable)
-            loading = false
             return
         }
         loading = true

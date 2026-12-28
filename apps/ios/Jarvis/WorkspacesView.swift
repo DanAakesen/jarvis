@@ -239,7 +239,6 @@ struct WorkspacesView: View {
             }
         }
         .listStyle(.plain)
-        .scrollContentBackground(.hidden)
         .refreshable { await load(force: true) }
     }
 

@@ -195,7 +195,6 @@ struct JarvisSettingsModelsPage: View {
 
     let model: JarvisSettingsSaveModel
     let language: JarvisAppLanguage
-    var initialSection: Section = .models
     var startsDetailedRequest = false
     var client: JarvisSettingsClient? = nil
     var activityClient: JarvisClient? = nil
@@ -228,7 +227,6 @@ struct JarvisSettingsModelsPage: View {
     ) {
         self.model = model
         self.language = language
-        self.initialSection = initialSection
         self.startsDetailedRequest = startsDetailedRequest
         self.client = client
         self.activityClient = activityClient

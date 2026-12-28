@@ -409,11 +409,6 @@ extension JarvisNotePageView {
             baseline: baseline, folder: folder, parts: parts, bodyText: bodyText, graph: activeGraph, copy: copy
         )
     }
-
-    /// "2 Dec 2026, 14:05": when the note was made, in full.
-    static func createdText(_ date: Date) -> String {
-        JarvisNoteEditingSupport.createdText(date)
-    }
 }
 
 /// Find-in-note floating bar shown in the open-note footer while searching.

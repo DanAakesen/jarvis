@@ -23,7 +23,6 @@ extension JarvisNotesCopy {
     var newFolderRow: String { "New folder" }
     var notUnavailable: String { "Not available yet" }
     var untitled: String { "Untitled" }
-    var savedKept: String { "Kept on this phone." }
     var waitingToBeSent: String { "Waiting to be sent" }
     var draftNeedsYou: String { "Needs you" }
     var discardChanges: String { "Discard unsaved changes" }
@@ -36,8 +35,6 @@ extension JarvisNotesCopy {
         count == 1 ? "1 change waiting to be sent" : "\(count) changes waiting to be sent"
     }
     var tagSuggestionsUnavailable: String { "Tag suggestions are not available yet." }
-    var attachUnavailableTitle: String { "Attachments are not available yet." }
-    var attachUnavailableMessage: String { "The vault cannot store files from the app yet, so nothing is attached." }
     var linkPickerEmpty: String { "No other notes to link to." }
 
     func groupTitle(_ kind: JarvisNoteGroupKind) -> String {

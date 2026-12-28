@@ -7,8 +7,6 @@ enum SynapseDesign {
     /// A saved turn's sources opening from its summary: the same curve, a little slower.
     static let reveal = Animation.timingCurve(0.2, 0.8, 0.2, 1, duration: 0.75)
     static let flow = 0.7
-    static let inset: CGFloat = 12
-    static let gap: CGFloat = 8
     static let port: CGFloat = 7
     static let title: CGFloat = 12
     static let line: CGFloat = 11
@@ -722,7 +720,6 @@ struct JarvisSynapseNode: View {
                 Text(verbatim: line)
                     .font(JarvisFont.font(size: SynapseDesign.line))
                     .foregroundStyle(use.notes.contains(line) ? palette.caution : palette.inkMuted)
-                    .lineLimit(limit == nil ? nil : 1)
                     .contentTransition(.identity)
                     .transition(.identity)
             }

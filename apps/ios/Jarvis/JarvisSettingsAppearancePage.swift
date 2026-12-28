@@ -53,7 +53,6 @@ struct JarvisSettingsAppearancePage: View {
 
     /// A chosen photo, ready to send and shown in a sample first. It is only on this phone until "Use this picture".
     private struct BackdropCandidate {
-        let id = UUID()
         let data: Data
         let picture: JarvisBackdropPicture
     }

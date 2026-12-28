@@ -15,7 +15,6 @@ private enum JarvisSearchMetrics {
     static let debounce: Duration = .milliseconds(300)
     static let titleSize: CGFloat = 14.5
     static let detailSize: CGFloat = 12
-    static let noteSize: CGFloat = 12.5
     static let bodySize: CGFloat = 14
     static let headerClearance: CGFloat = 8
     static let recentsKey = "jarvis.search.recents"

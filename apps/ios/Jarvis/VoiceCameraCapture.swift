@@ -21,14 +21,6 @@ enum VoiceCameraLens: String, CaseIterable, Identifiable, Sendable {
         case .telephoto: .builtInTelephotoCamera
         }
     }
-
-    var localizationKey: JarvisChatLocalizationKey {
-        switch self {
-        case .ultraWide: .lensUltraWide
-        case .wide: .lensWide
-        case .telephoto: .lensTelephoto
-        }
-    }
 }
 
 /// Last camera and lens Dan chose; kept in memory for the app session only.
@@ -311,10 +303,6 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         lock.lock()
         defer { lock.unlock() }
         return latestJPEG
-    }
-
-    func capturePhoto() -> Data? {
-        latestFrame()
     }
 
     func captureStillPhoto() async throws -> Data {
