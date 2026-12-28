@@ -1250,6 +1250,16 @@ describe('PI gateway', () => {
     expect(live).toEqual([true, true]);
   });
 
+  it('keeps the iPhone selected-mail note without a Windows surface, and drops a Windows screen without one', async () => {
+    const { gateway, calls } = setup([() => sse(delta('ok'), completed(1, 0, 1))]);
+    for await (const chunk of gateway.stream({
+      messageId: '42', sessionId: '7', text: 'Summarize this', mailNote: 'MAIL NOTE', windowsScreen: 'SCREEN',
+    }, 'Bearer x', new AbortController().signal)) void chunk;
+    const content = (calls.find(call => call.url.includes('/responses'))!.body!.input as Array<{ content: string }>)[0]!.content;
+    expect(content.split('\n')).toContain('MAIL NOTE');
+    expect(content).not.toContain('SCREEN');
+  });
+
   it('hands a Voice turn the recent spoken turns, typed ones included, before Dan\'s own words, and never to Chat', async () => {
     const { gateway, calls } = setup([() => sse(delta('ok'), completed(1, 0, 1)), () => sse(delta('ok'), completed(1, 0, 1))]);
     const voiceConversationContext = 'Dan: Keep it under two hours and not on Friday.\nJarvis: Understood.';
