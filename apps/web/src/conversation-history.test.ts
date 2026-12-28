@@ -25,6 +25,12 @@ async function send(...frames: string[]) {
   return sendChatTurn(async () => 'token', config, session, 'hi', () => {}, () => {});
 }
 
+const saved = (id: string, role: 'dan' | 'jarvis', extra: object = {}) => ({
+  id, sessionId: '7', channel: 'chat', language: 'en', role, text: 'saved', model: null,
+  at: '2026-11-21T10:00:00.000Z', toolCalls: [], ...extra,
+});
+const history = (messages: object[], nextCursor: string | null) => Response.json({ messages, nextCursor });
+
 beforeEach(() => { vi.mocked(backendFetch).mockReset(); });
 
 /** Bytes arrive in odd-sized pieces, so multibyte characters are split between chunks. */
@@ -178,9 +184,28 @@ describe('a chat turn on the web', () => {
 
   it('reports an unfinished reply that can no longer be reattached, without sending it again', async () => {
     vi.mocked(backendFetch).mockResolvedValueOnce(stream(user, reply.slice(0, -10)))
-      .mockResolvedValueOnce(new Response('{}', { status: 404 }));
+      .mockResolvedValueOnce(new Response('{}', { status: 404 }))
+      .mockResolvedValueOnce(history([saved('42', 'dan')], '42'));
     await expect(sendChatTurn(async () => 'token', config, session, 'hi', () => {}, () => {}))
       .rejects.toThrow(clientFailureCopy.lost_track.chat);
+    // The lookup stops at the turn itself: its reply could only be newer.
+    expect(backendFetch).toHaveBeenCalledTimes(3);
     expect(vi.mocked(backendFetch).mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+  });
+
+  it('takes a resumed turn that was already evicted from history, past newer rows', async () => {
+    vi.mocked(backendFetch).mockResolvedValueOnce(new Response('{}', { status: 404 }))
+      .mockResolvedValueOnce(history([saved('45', 'dan')], '45'))
+      .mockResolvedValueOnce(history([saved('43', 'jarvis', { replyToTurnId: '42' })], '43'));
+    const message = await sendChatTurn(async () => 'token', config, session, '', () => {}, () => {}, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, '42');
+
+    expect(message).toMatchObject({ id: '43', sessionId: '7', role: 'jarvis' });
+    const urls = vi.mocked(backendFetch).mock.calls.map(([url]) => String(url));
+    expect(urls.slice(1)).toEqual([
+      'https://backend.example/conversation/history?limit=50&sessionId=7',
+      'https://backend.example/conversation/history?limit=50&before=45&sessionId=7',
+    ]);
+    expect(vi.mocked(backendFetch).mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
   });
 });

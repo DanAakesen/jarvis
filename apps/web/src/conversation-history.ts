@@ -27,6 +27,8 @@ export interface ConversationHistoryMessage {
   toolCalls: ConversationHistoryToolCall[];
   attachments?: ChatAttachment[];
   visualResult?: VisualResult;
+  /** On a turn's final reply: the message that turn answered. */
+  replyToTurnId?: string;
 }
 
 export interface ConversationHistoryPage {
@@ -360,7 +362,27 @@ export async function cancelChatTurn(getAccessToken: () => Promise<string>, conf
     `/conversation/sessions/${turn.sessionId}/turns/${turn.messageId}/cancel`, {}, 'application/json');
 }
 
-class RecoveryUnavailable extends Error {}
+class RecoveryUnavailable extends Error {
+  constructor(readonly status: number) { super(clientFailureCopy.lost_track.chat); }
+}
+
+/** A finished turn's replay can be evicted; history still marks the reply that answered it. */
+async function savedReplyTo(getAccessToken: () => Promise<string>, config: PublicConfig,
+  sessionId: string, turnId: string): Promise<ChatMessage | undefined> {
+  let before: string | undefined;
+  for (let read = 0; read < 20; read += 1) {
+    const page = await loadConversationHistory(getAccessToken, config, before, sessionId);
+    const reply = page.messages.find((message) => message.role === 'jarvis' && message.replyToTurnId === turnId);
+    if (reply) {
+      const { id, role, text, model, at } = reply;
+      return { id, sessionId, role, text, model, at };
+    }
+    // The reply is newer than its turn, so reading past the turn cannot find it.
+    if (!page.nextCursor || page.messages.some((message) => BigInt(message.id) <= BigInt(turnId))) return undefined;
+    before = page.nextCursor;
+  }
+  return undefined;
+}
 
 async function recoveredChatResponse(getAccessToken: () => Promise<string>, config: PublicConfig,
   sessionId: string, messageId: string, signal?: AbortSignal): Promise<Response> {
@@ -368,7 +390,7 @@ async function recoveredChatResponse(getAccessToken: () => Promise<string>, conf
     headers: { Authorization: `Bearer ${await accessToken(getAccessToken)}`, Accept: 'text/event-stream' },
     signal: AbortSignal.any([AbortSignal.timeout(240_000), ...(signal ? [signal] : [])]),
   });
-  if (!response.ok) throw new RecoveryUnavailable(clientFailureCopy.lost_track.chat);
+  if (!response.ok) throw new RecoveryUnavailable(response.status);
   return response;
 }
 
@@ -395,23 +417,38 @@ export async function sendChatTurn(
     throw new Error('Send visual context or legacy screen context, not both.');
   }
   const visual = visualContext === undefined ? undefined : parseVisualTurnContext(visualContext);
-  let response = resumeMessageId
-    ? await recoveredChatResponse(getAccessToken, config, session.id, resumeMessageId, signal)
-    : await chatResponse(
-    getAccessToken,
-    config,
-    `/conversation/sessions/${session.id}/turns`,
-    {
-      text,
-      ...(attachmentIds?.length ? { attachmentIds } : {}),
-      ...(screenContext === undefined ? {} : { screenContext }),
-      ...(visual === undefined ? {} : { visualContext: visual }),
-      ...(sharedScreenContext === undefined ? {} : { sharedScreenContext }),
-    },
-    'text/event-stream',
-    onDeliveryUncertain,
-    signal,
-  );
+  let acceptedId = resumeMessageId;
+  /** The reply from history once the finished turn can no longer be replayed. Nothing is sent again. */
+  const evictedReply = async (error: unknown) => {
+    if (!(error instanceof RecoveryUnavailable) || error.status !== 404 || !acceptedId) return undefined;
+    const reply = await savedReplyTo(getAccessToken, config, session.id, acceptedId).catch(() => undefined);
+    signal?.throwIfAborted();
+    return reply;
+  };
+  let response: Response;
+  try {
+    response = resumeMessageId
+      ? await recoveredChatResponse(getAccessToken, config, session.id, resumeMessageId, signal)
+      : await chatResponse(
+        getAccessToken,
+        config,
+        `/conversation/sessions/${session.id}/turns`,
+        {
+          text,
+          ...(attachmentIds?.length ? { attachmentIds } : {}),
+          ...(screenContext === undefined ? {} : { screenContext }),
+          ...(visual === undefined ? {} : { visualContext: visual }),
+          ...(sharedScreenContext === undefined ? {} : { sharedScreenContext }),
+        },
+        'text/event-stream',
+        onDeliveryUncertain,
+        signal,
+      );
+  } catch (error) {
+    const saved = await evictedReply(error);
+    if (saved) return saved;
+    throw error;
+  }
   if (!response.body) throw new Error(clientFailureCopy.unreadable_reply.chat);
 
   let reader = response.body.getReader();
@@ -422,7 +459,6 @@ export async function sendChatTurn(
   let receivedBytes = 0;
   let userMessage: ChatMessage | null = null;
   let assistantMessage: ChatMessage | null = null;
-  let acceptedId = resumeMessageId;
   const recoveryDeadline = Date.now() + 15 * 60_000;
   const processFrame = (frame: string) => {
     if (signal?.aborted) return;
@@ -504,6 +540,8 @@ export async function sendChatTurn(
             response = await recoveredChatResponse(getAccessToken, config, session.id, acceptedId, signal);
             break;
           } catch (error) {
+            const saved = await evictedReply(error);
+            if (saved) return saved;
             if (error instanceof RecoveryUnavailable || signal?.aborted || Date.now() >= recoveryDeadline) throw error;
             await new Promise<void>(resolve => setTimeout(resolve, 2000));
           }
@@ -625,6 +663,7 @@ export async function loadConversationHistory(
         ...(message.voiceMinutes === undefined ? {} : { voiceMinutes: message.voiceMinutes }),
         ...(message.attachments === undefined ? {} : { attachments: message.attachments }),
         ...(visualResult ? { visualResult } : {}),
+        ...('replyToTurnId' in message && typeof message.replyToTurnId === 'string' ? { replyToTurnId: message.replyToTurnId } : {}),
       };
     }),
   };
