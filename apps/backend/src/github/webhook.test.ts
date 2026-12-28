@@ -61,6 +61,47 @@ async function build() {
 }
 
 describe('GitHub webhook signals for the proactive queue', () => {
+  it('records a deploy, release or TestFlight run that did nothing as having no result, unlike other checks', () => {
+    const conclusionOf = (path: string, result: string, name = 'Runner deploy') => mapGithubWebhook('workflow_run', {
+      action: 'completed', repository,
+      workflow_run: {
+        id: 9, name, path, event: 'push', head_branch: 'main', head_sha: 'b'.repeat(40),
+        run_number: 1, status: 'completed', conclusion: result, pull_requests: [],
+      },
+    });
+    for (const result of ['skipped', 'neutral', 'stale']) {
+      expect(conclusionOf('.github/workflows/runner-deploy.yml', result)).toMatchObject({ conclusion: null });
+      expect(conclusionOf('.github/workflows/ios-testflight.yml', result, 'Upload TestFlight build 1'))
+        .toMatchObject({ conclusion: null });
+      expect(conclusionOf('.github/workflows/publish.yml', result, 'Release')).toMatchObject({ conclusion: null });
+      expect(conclusionOf('.github/workflows/ci.yml', result, 'CI')).toMatchObject({ conclusion: 'success' });
+    }
+    expect(conclusionOf('.github/workflows/deploy.yml', 'startup_failure', 'Deploy'))
+      .toMatchObject({ conclusion: 'failure' });
+  });
+
+  it('records an upload run under its upload title only when the TestFlight workflow and run number prove it', () => {
+    const recorded = (path: string, name: string, title: string, number: number, event = 'workflow_dispatch') => {
+      const mapping = mapGithubWebhook('workflow_run', {
+        action: 'completed', repository, workflow: { name: 'iOS TestFlight' },
+        workflow_run: {
+          id: 9, name, display_title: title, path: `.github/workflows/${path}`, event, head_branch: 'main',
+          head_sha: 'b'.repeat(40), run_number: number, status: 'completed', conclusion: 'failure', pull_requests: [],
+        },
+      });
+      return mapping?.kind === 'workflow_run' ? mapping.recordedName ?? mapping.name : undefined;
+    };
+    const upload = 'Upload TestFlight build 387';
+
+    expect(recorded('ios-testflight.yml', 'iOS TestFlight', upload, 387)).toBe(upload);
+    expect(recorded('ios-testflight.yml', upload, upload, 387)).toBe(upload);
+    // A receipt check, another build's number, another workflow and another trigger prove no upload.
+    expect(recorded('ios-testflight.yml', 'iOS TestFlight', 'Check TestFlight build 364', 366)).toBe('iOS TestFlight');
+    expect(recorded('ios-testflight.yml', upload, upload, 388)).toBe('iOS TestFlight');
+    expect(recorded('ci.yml', upload, upload, 387)).toBe('iOS TestFlight');
+    expect(recorded('ios-testflight.yml', upload, upload, 387, 'push')).toBe('iOS TestFlight');
+  });
+
   it('carries only a same-repository GitHub URL as a direct event reference', () => {
     const fixture = queued.issueOpened!.payload;
     const issueValue = fixture.issue as Record<string, unknown>;
