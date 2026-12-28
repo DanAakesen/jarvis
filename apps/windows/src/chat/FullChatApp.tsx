@@ -255,7 +255,9 @@ export default function FullChatApp({
       case "proactive": return <DesktopProactive key={account??"preview"} account={account} openNote={inspectNote} editing={path=>library.notes.edits.has(path)} discuss={discussAlert}/>;
       case "calendar": return <DesktopCalendar incoming={linkedEvent} consumed={()=>setLinkedEvent(undefined)} account={account} library={library} openTask={inspectTask} createTask={date=>createRecord("tasks",date)}/>;
       case "home": return <HomeView beside={beside} key={account??"preview"} account={account} appearance={appearance} library={library} chat={chat} reduced={reduced}
-        records={{inspectNote,inspectTask,createRecord}} navigate={id=>{if(id==="chat")workspace.setPanel(false);openDestination(id);}}
+        records={{inspectNote,inspectTask,createRecord}} navigate={id=>{if(id==="chat")workspace.setPanel(false);
+          // Home's link to Tasks promises the whole list, so the day picked on the last visit is forgotten.
+          if(id==="tasks")history.delete("tasks");openDestination(id);}}
         openHealth={route=>{setHealthRoute(route);openDestination("health");}}
         openFactory={location=>{if(location)attention.setFactory(location);openDestination("factory");}}/>;
       case "knowledge":
