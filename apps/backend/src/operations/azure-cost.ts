@@ -125,7 +125,7 @@ export interface AzureCostReader {
 }
 
 // Money is summed in millionths of the currency unit so float noise never reaches the totals.
-const micro = (value: number) => Math.round(value * 1_000_000);
+export const micro = (value: number) => Math.round(value * 1_000_000);
 const money = (value: number) => Math.round(value / 100) / 10_000;
 
 export function localDay(at: Date, timeZone: string): string {

@@ -1,4 +1,4 @@
-import { type AzureQuotaFetch, AzureUsageError, azureRetryAfterMs, queryAzureActualCost } from './azure-cost.js';
+import { type AzureQuotaFetch, AzureUsageError, azureRetryAfterMs, micro, queryAzureActualCost } from './azure-cost.js';
 import type { ActivityAlert } from '../alerts.js';
 import type { AlertActivityStore } from '../database/alert-store.js';
 
@@ -227,7 +227,8 @@ export async function recordBudgetThresholdIfReached(
   const budget = await reader.read(signal, current);
   if (typeof budget === 'string') return budget;
   if (budget.month !== now().toISOString().slice(0, 7)) return 'month_changed';
-  if (budget.currentSpend / budget.amount < 0.8) return 'below_threshold';
+  // 80 percent in whole millionths: float noise from adding or dividing must not hide an exact threshold.
+  if (micro(budget.currentSpend) * 5 < micro(budget.amount) * 4) return 'below_threshold';
   const monthLabel = new Intl.DateTimeFormat('en-GB', { month: 'short', year: 'numeric', timeZone: 'UTC' }).format(current);
   const spend = new Intl.NumberFormat('en-GB', { maximumFractionDigits: 2 }).format(budget.currentSpend);
   const alert: ActivityAlert = {
