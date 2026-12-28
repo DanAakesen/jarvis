@@ -12,6 +12,7 @@ import { pcToolRoutes } from './action-registry.js';
 import { createPcModule, PcDispatcher, pcReport, pcTurn, pcUsedWindow, type LegacyPcHost, type PcTurn, type PcWindowUse } from './pc-tools.js';
 import { createFoundryScreenVisionModel } from '../vision/foundry-model.js';
 import { createJevPcActPlanner, maxGoalLength } from './pc-act.js';
+import { PcInputLedger, sameControlName, type PcInput } from './input-ledger.js';
 import { createPcPointModel, readPoint, type PcPoint, type PcPointModel } from './vision-act.js';
 
 const logger = { info: () => undefined };
@@ -2248,6 +2249,42 @@ describe('pc_act clicking from pictures of the window', () => {
       if (!presses) expect(pcReport(turn, turn.refusal!)).toMatch(/^Opened Calculator\. .*did not click "Otte"/u);
     });
 
+  it('clicks the key Dan named by digit when the window names it in words', async () => {
+    const said = 'In the open Calculator window, click the 7 button.';
+    const h = start([], { pcPointModel: undefined, pcActPlanner: numeralPlanner('7', 'Seven') }, said);
+    h.pc.elements = [{ index: 0, role: 'button', name: 'Seven' }, { index: 1, role: 'button', name: 'Eight' }];
+    expect(await h.tool('pc_act', { goal: 'click the 7 button' })).toMatchObject({ status: 'completed' });
+    expect(h.of('uia_act').map((args) => args.elementIndex)).toEqual([0]);
+  });
+
+  it.each([
+    ['a list in words', ['seven'], '7'],
+    ['a target in words', ['7'], 'Seven'],
+    ['a list naming the key as a button', ['7 button'], '7'],
+  ] as const)('presses the key once when the point model spells it differently: %s', async (_, plan, target) => {
+    const said = 'Open the calculator and press seven.';
+    const { tool, pc, of } = start([{ ...point(10, 20, target), plan: [...plan], completes: true }, finished],
+      { pcActPlanner: numeralPlanner('seven') }, said);
+    pc.labels = [['Calculator', 10, 5], ['7', 10, 20], ['8', 40, 20]];
+
+    await tool('pc_open', { target: 'app', value: 'calculator' });
+    expect(await tool('pc_act', { goal: 'press seven' })).toMatchObject({ status: 'completed' });
+    expect(of('click_point')).toEqual([expect.objectContaining({ x: 10, y: 20 })]);
+  });
+
+  it.each([
+    ['another digit than the list', ['seven'], 'Eight', 40],
+    ['a different key than the list', ['seven'], 'Plus', 40],
+  ] as const)('never clicks %s', async (_, plan, target, x) => {
+    const { tool, pc, of } = start([{ ...point(x, 20, target), plan: [...plan], completes: true }, finished],
+      { pcActPlanner: numeralPlanner('seven') }, 'Open the calculator and press seven.');
+    pc.labels = [['7', 10, 20], ['8', 40, 20]];
+
+    await tool('pc_open', { target: 'app', value: 'calculator' });
+    await rejection(tool('pc_act', { goal: 'press seven' }));
+    expect(of('click_point')).toEqual([]);
+  });
+
   type PicturePc = ReturnType<typeof start>['pc'];
   const sevenThenThree = (): PcPoint[] => [{ ...point(10, 20, '7'), plan: ['7', '3'] }, point(40, 20, '3', 2), finished];
 
@@ -2935,6 +2972,49 @@ describe('pc_act clicking from pictures of the window', () => {
     for (const answer of ['{"x":100,"y":2}', '{"x":1.5,"y":2}', 'click five', '[]', '{"plan":"Five","x":1,"y":2}',
       '{"plan":["Five",""],"x":1,"y":2}', '{"plan":[5],"x":1,"y":2}', `{"plan":${long},"x":1,"y":2}`])
       expect(() => read(answer)).toThrow(ToolFailure);
+  });
+});
+
+describe('names that mean one control', () => {
+  it.each([
+    ['7', 'Seven'], ['syv', '7'], ['7 button', 'Seven'], ['Seven key', 'seven'], ['+', 'Plus'], ['Equals', '='],
+    ['Multiply by', '×'], ['Divide by', '/'], ['Percent', '%'],
+  ])('treats "%s" and "%s" as one', (one, other) => {
+    expect(sameControlName(one, other)).toBe(true);
+  });
+
+  it.each([
+    ['7', 'Eight'], ['7', '17'], ['Seven', 'Seventh'], ['Plus', '-'], ['Save', 'Save as'], ['Send button', 'Reply button'],
+    ['Minus', 'Equals'],
+  ])('keeps "%s" and "%s" apart', (one, other) => {
+    expect(sameControlName(one, other)).toBe(false);
+  });
+
+  const claimed = (ledger: PcInputLedger, input: PcInput, goal = 'press seven') =>
+    ledger.claim(input, goal, { wholeRequest: true });
+
+  it('does not press a key again under its other spelling', () => {
+    const ledger = new PcInputLedger();
+    const first = claimed(ledger, { kind: 'control', app: 'calc', role: 'button', name: 'Seven', index: 4 });
+    expect(typeof first).toBe('object');
+    expect(claimed(ledger, { kind: 'point', app: 'calc', label: '7', x: 10, y: 20 })).toBe('repeat');
+  });
+
+  it('presses a different key in the same window', () => {
+    const ledger = new PcInputLedger();
+    claimed(ledger, { kind: 'control', app: 'calc', role: 'button', name: 'Seven', index: 4 }, 'press seven then eight');
+    expect(typeof claimed(ledger, { kind: 'point', app: 'calc', label: '8', x: 40, y: 20 }, 'press seven then eight'))
+      .toBe('object');
+  });
+
+  it('holds a list to its next click whatever way a name is spelled', () => {
+    const ledger = new PcInputLedger();
+    const plan = { plan: ['Save', 'Close window'], step: 1 };
+    const claim = (label: string, step: number) => ledger.claim({ kind: 'point', app: 'editor', label, x: 1, y: 2 },
+      'save then close', { wholeRequest: true, planned: { ...plan, step } });
+    expect(claim('Close window', 1)).toBe('unplanned');
+    expect(typeof claim('save', 1)).toBe('object');
+    expect(claim('Save', 2)).not.toBe('object');
   });
 });
 
