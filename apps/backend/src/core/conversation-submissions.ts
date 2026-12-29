@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { MailSelection } from '@jarvis/contracts';
 import type { ConversationChannel } from './conversation-store.js';
 
 /**
@@ -101,10 +102,15 @@ export function submissionKey(id: string): string {
   return id.toLowerCase();
 }
 
-/** The words as stored (trimmed) and the attachment IDs, so a retry with the same press hashes the same. */
-export function submissionPayloadHash(text: string, attachmentIds: readonly string[] = []): string {
+/**
+ * The words as stored (trimmed), the attachment IDs and, for a press about one email, that message and revision: a retry hashes the
+ * same, and the same words about another email do not. Only the hash is kept. Without an email the hashed bytes are unchanged, so
+ * stored receipts still match.
+ */
+export function submissionPayloadHash(text: string, attachmentIds: readonly string[] = [], mail?: MailSelection): string {
   return createHash('sha256')
-    .update(JSON.stringify({ text, attachmentIds: attachmentIds.map(id => id.toLowerCase()).sort() }))
+    .update(JSON.stringify({ text, attachmentIds: attachmentIds.map(id => id.toLowerCase()).sort(),
+      ...(mail ? { mail: [mail.accountId, mail.threadId, mail.messageId, mail.revision] } : {}) }))
     .digest('hex');
 }
 
