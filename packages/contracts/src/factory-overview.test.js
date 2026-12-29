@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { factoryOverviewStepIds, isFactoryOverview } from './index.js';
+import { factoryOverviewStepIds, isFactoryOverview, isFactoryTestVerdictReceipt, isFactoryTestVerdictRequest } from './index.js';
 
 const at = '2026-05-20T10:00:00.000Z';
 
@@ -75,4 +75,49 @@ test('a truncated list may hold fewer items than the counts', () => {
   const counts = { needsDan: 0, working: 5, queued: 0, done: 0, total: 5 };
   assert.equal(isFactoryOverview(overview([item(1)], { counts })), false);
   assert.equal(isFactoryOverview(overview([item(1)], { counts, truncated: true })), true);
+});
+
+const stages = { coding: 0, checks: 0, review: 0, release: 0, other: 0 };
+const devices = { iphone: 0, windows: 0, watch: 0, backend: 0, other: 0 };
+
+test('verdict detail must agree with the counts and sit on the right items', () => {
+  const testing = item(1, {
+    tone: 'needs_dan', action: 'Try it', awaitingTest: true, test: { revision: 'r'.repeat(32), try: 'Open it' },
+  });
+  const failed = item(2, { tone: 'queued', testVerdict: 'failed', testFeedback: { reasons: [], note: 'Jumps' } });
+  const counts = { needsDan: 1, awaitingTest: 1, working: 0, queued: 1, done: 0, total: 2 };
+  const detailed = { counts, testDevices: { ...devices, iphone: 1 }, workingStages: stages, workingFailing: stages };
+  assert.equal(isFactoryOverview(overview([testing, failed], detailed)), true);
+  for (const change of [
+    { testDevices: { ...devices, iphone: 2 } }, { workingStages: { ...stages, coding: 1 } },
+    { workingFailing: { ...stages, checks: 1 } }, { workingStages: undefined },
+  ]) {
+    assert.equal(isFactoryOverview(overview([testing, failed], { ...detailed, ...change })), false, JSON.stringify(change));
+  }
+  for (const bad of [
+    { ...failed, test: { revision: 'r'.repeat(32) } }, { ...testing, testVerdict: 'failed' },
+    { ...failed, testVerdict: 'approved' }, { ...failed, testFeedback: { reasons: ['other'] } },
+    { ...failed, testFeedback: { reasons: [] } },
+  ]) {
+    assert.equal(isFactoryOverview(overview([testing, bad], detailed)), false, JSON.stringify(bad));
+  }
+});
+
+test('a verdict names one tested revision; a failed one says why and an approved one says nothing more', () => {
+  const body = {
+    project: '1', revision: 'r'.repeat(32), requestId: '0f8e7d6c-5b4a-4938-a271-605f4e3d2c1b', verdict: 'failed', reasons: ['crashes'],
+  };
+  assert.equal(isFactoryTestVerdictRequest(body), true);
+  assert.equal(isFactoryTestVerdictRequest({ ...body, reasons: [], note: 'Stops' }), true);
+  assert.equal(isFactoryTestVerdictRequest({ ...body, note: 'x'.repeat(2000) }), true);
+  assert.equal(isFactoryTestVerdictRequest({ ...body, verdict: 'approved', reasons: [] }), true);
+  for (const change of [
+    { reasons: [] }, { reasons: [], note: ' ' }, { note: 'x'.repeat(2001) }, { verdict: 'approved' },
+    { verdict: 'approved', reasons: [], note: '' }, { revision: 'short' }, { project: 1 }, { build: '412' },
+  ]) {
+    assert.equal(isFactoryTestVerdictRequest({ ...body, ...change }), false, JSON.stringify(change).slice(0, 60));
+  }
+  const receipt = { requestId: body.requestId, verdict: 'failed', issue: 7, project: '1' };
+  assert.equal(isFactoryTestVerdictReceipt(receipt), true);
+  assert.equal(isFactoryTestVerdictReceipt({ ...receipt, note: 'x' }), false);
 });

@@ -6,7 +6,7 @@ import { createGitHubActionsRunClient, type GitHubActionsDeploymentRun } from '.
 import { resolveRollout } from './rollout.js';
 import type { DeployNeed } from './deploy-need.js';
 import type { TaskRecord } from './task-store.js';
-import { activelyWorked, awaitsDanDecision, awaitsDanTest, blockedReason, parkedReason, type WorkPullRequest } from './board.js';
+import { activelyWorked, awaitsDanDecision, awaitsDanTest, blockedReason, parkedReason, testVerdictOf, type WorkPullRequest } from './board.js';
 import type { Project } from './projects.js';
 import { ToolRefusal } from '../core/tool-registry.js';
 import { projectSelectorSchema, resolveProjectFromList } from './project-context.js';
@@ -338,10 +338,15 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   if (issue && delivered && issue.state === 'open') {
     warnings.push('The change is delivered, but its issue is still open.');
   }
+  // Dan's answer to a test, until it is replaced: a failed one is never told as delivered. The saved verdict outlasts the label.
+  const testAnswer = issue?.state === 'open' && !testing ? testVerdictOf(issue) ?? await app.testVerdictStore?.current(project.id)
+    .then((saved) => saved.get(issue.number)?.verdict ?? null).catch(() => null) ?? null : null;
+  if (testAnswer) warnings.push(testAnswer === 'failed' ? "Dan's test of this change failed." : 'Dan approved this test.');
   // An open test or decision comes first whatever else is true of the issue (verified delivery, a live pull request or a stopped agent), and
   // the Factory board's Needs Dan column counts both. Only a decision is red; a test label wins over a leftover decision label.
   if (testing && !parked && !undeployed) result.verdict = 'ready_for_test';
   else if (issue !== null && awaitsDanDecision(issue)) result.verdict = 'needs_attention';
+  else if (testAnswer === 'failed') result.verdict = running || labelled('copilotlocal') ? 'in_progress' : 'waiting';
   else if (parked) result.verdict = 'waiting';
   else if (delivered) result.verdict = 'delivered';
   else if (result.partial || (selectedTask && !selectedTask.issueNumber)) result.verdict = 'unconfirmed';
