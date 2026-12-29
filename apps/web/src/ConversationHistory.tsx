@@ -1,6 +1,6 @@
 import { RuntimeTestSelector, type RuntimeTestAvailability } from './RuntimeTestSelector';
 import { RuntimeTestConversation } from './RuntimeTestConversation';
-import { conversationRecoveryKey, readConversationRecovery, saveConversationRecovery } from './conversation-recovery';
+import { conversationDraftKey, conversationRecoveryKey, readConversationRecovery, saveConversationRecovery } from './conversation-recovery';
 import { copySendDiagnostic, observeSendDiagnostic } from './send-diagnostic';
 import { ReviewSummary } from './ReviewSummary';
 import { Fragment, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
@@ -80,17 +80,16 @@ type DictationWindow = Window & {
 
 type QueuedMessage = { recovery?: RecoverableTurn; id: number; text: string; attachments?: ChatAttachment[] };
 const followThreshold = 32;
-const draftKey = 'jarvis.chat.draft';
 
-/** The unsent message survives moving between pages in this tab; it is never sent anywhere. */
-function readDraft(): string {
-  try { return sessionStorage.getItem(draftKey) ?? ''; } catch { return ''; }
+/** The unsent message survives moving between pages in this tab, for its own account; it is never sent anywhere. */
+function readDraft(key: string): string {
+  try { return sessionStorage.getItem(key) ?? ''; } catch { return ''; }
 }
 
-function writeDraft(value: string) {
+function writeDraft(key: string, value: string) {
   try {
-    if (value) sessionStorage.setItem(draftKey, value);
-    else sessionStorage.removeItem(draftKey);
+    if (value) sessionStorage.setItem(key, value);
+    else sessionStorage.removeItem(key);
   } catch { /* The draft then lasts only while the page is open. */ }
 }
 
@@ -301,7 +300,6 @@ export function ConversationHistory({
       });
     }
   }
-  const [draft, setDraft] = useState(readDraft);
   const [sending, setSending] = useState(false);
   // JarvisPage keys this chat by the active account but remounts it only when it next renders, and replies can
   // still arrive until then. Its rows, pending messages and requests stay with the account it was mounted for.
@@ -313,6 +311,8 @@ export function ConversationHistory({
     return tokenProvider();
   }, [isOwner, tokenProvider]);
   const recoveryKey = conversationRecoveryKey(config.backendUrl, owner);
+  const draftKey = conversationDraftKey(config.backendUrl, owner);
+  const [draft, setDraft] = useState(() => readDraft(draftKey));
   const [recovered] = useState(() => readConversationRecovery(recoveryKey));
   const [queue, setQueue] = useState<QueuedMessage[]>(recovered.queue);
   const [queuePaused, setQueuePaused] = useState(recovered.queue.length > 0);
@@ -474,7 +474,7 @@ export function ConversationHistory({
   const nextQueueId = useRef(Math.max(0, ...recovered.queue.map(item => item.id), ...recovered.failedTurns.map(item => item.id)));
   const turnInFlight = useRef(false);
   const draftValue = useRef(draft);
-  useEffect(() => { writeDraft(draft); }, [draft]);
+  useEffect(() => { writeDraft(draftKey, draft); }, [draftKey, draft]);
   const dismissHistoryError = useCallback(() => setHistoryError(''), []);
   const turnController = useRef<AbortController | null>(null);
   const steeringWrite = useRef(Promise.resolve());
@@ -1106,7 +1106,7 @@ export function ConversationHistory({
         if (!soughtReply) unreadTurn.current ??= messageId ?? null;
         setReload((value) => value + 1);
       } else if (isOwner()) {
-        // The composer's draft is not kept per account; otherwise the failed turn holds the message for Dan.
+        // Files only live in this mounted composer, so under another account the failed turn holds the whole message.
         restoreTurn(queued);
       }
 

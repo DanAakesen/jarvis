@@ -13,6 +13,10 @@ export function conversationRecoveryKey(backend: string | null, account: string)
   return `jarvis.chat.recovery.v1:${JSON.stringify([backend, account])}`;
 }
 
+export function conversationDraftKey(backend: string | null, account: string) {
+  return `jarvis.chat.draft:${JSON.stringify([backend, account])}`;
+}
+
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }

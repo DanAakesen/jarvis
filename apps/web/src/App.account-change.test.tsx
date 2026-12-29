@@ -111,6 +111,8 @@ const composer = () => screen.getByLabelText('Message Jarvis') as HTMLTextAreaEl
 const shows = (text: string) => screen.queryAllByText(text).length;
 const recovery = (account: string) =>
   sessionStorage.getItem(`jarvis.chat.recovery.v1:${JSON.stringify([config.backendUrl, account])}`) ?? '';
+const savedDraft = (account: string) =>
+  sessionStorage.getItem(`jarvis.chat.draft:${JSON.stringify([config.backendUrl, account])}`) ?? '';
 
 async function openChat() {
   const view = render(<Router><App config={config} /></Router>);
@@ -186,8 +188,8 @@ it('does not send or move a queued message when the running reply ends under ano
   await settle();
 
   expect(sends).toEqual(['First question']);
-  // The composer's draft is not kept per account, so Dan's message must not be moved into it.
-  expect(sessionStorage.getItem('jarvis.chat.draft') ?? '').not.toContain('Waiting question');
+  // Files live only in the mounted composer, so Dan's refused or queued message is not moved into another's draft.
+  expect(savedDraft('dan') + savedDraft('other')).not.toContain('Waiting question');
   expect(recovery('dan')).toContain('Waiting question');
   expect(recovery('other')).not.toContain('Waiting question');
   expect(shows('Late reply')).toBe(0);
@@ -241,9 +243,26 @@ it('keeps a send refused after the change as Dan\'s failed message, not as the s
   await changeAccount('other');
   await lateSuccess();
 
-  expect(sessionStorage.getItem('jarvis.chat.draft') ?? '').not.toContain('First question');
+  expect(savedDraft('dan') + savedDraft('other')).not.toContain('First question');
   expect(recovery('dan')).toContain('First question');
   expect(recovery('other')).not.toContain('First question');
+});
+
+it('shows the unsent draft only to the account that typed it, never an ownerless one', async () => {
+  sessionStorage.setItem('jarvis.chat.draft', 'Words with no owner');
+  await openChat();
+  expect(composer().value).toBe('');
+  await type('Half written', 'draft');
+
+  await changeAccount('other');
+  await answerRestore();
+  await screen.findByLabelText('Message Jarvis');
+  expect(composer().value).toBe('');
+
+  await changeAccount('dan');
+  await answerRestore();
+  await screen.findByText('Row 2');
+  expect(composer().value).toBe('Half written');
 });
 
 it('ignores a late older page after the account changes', async () => {
