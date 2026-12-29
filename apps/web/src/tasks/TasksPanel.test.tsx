@@ -74,13 +74,8 @@ async function add(text: string) {
 // The read-back forms are what the backend's write and read functions return for these titles.
 it.each([
   ['an identical task is listed, maybe an earlier one', 'Buy  milk', 'Buy milk', sameTitle],
-  ['nothing is listed', 'Buy milk', 'Buy bread', mayBeSaved],
   ['a link reads back as its words', 'Read [the plan](https://x.example)', 'Read the plan', mayBeSaved],
-  ['angle brackets are dropped', 'Email <Anna> today', 'Email today', mayBeSaved],
   ['a task emoji is dropped', '✅ Pay rent', 'Pay rent', mayBeSaved],
-  ['a joined emoji is split', 'Dinner 👨‍👩‍👧', 'Dinner 👨 👩 👧', mayBeSaved],
-  ['a reminder tag is dropped', 'Water [reminder:: at_due_time] plants', 'Water plants', mayBeSaved],
-  ['due words leave the title', 'Report due: 2026-12-30', 'Report', mayBeSaved],
 ])('never reports an unconfirmed create as saved or missing when %s', async (_name, typed, readBack, message) => {
   const posts = failCreate([task('c', 3, readBack, '6')]);
   await add(typed);

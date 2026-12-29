@@ -964,19 +964,20 @@ export function App({ config = defaultConfig, healthEnabled = false, pushEnabled
   const location = useLocation();
   const navigate = useNavigate();
   const signedIn = session.state === 'signed-in' && session.profile !== null;
-  const healthAccountKey = healthEnabled && signedIn ? accountKeyOf(session.client) : 'disabled';
-  // Health is mounted per account, but its page stays up until App renders again. Its requests are tied to that
-  // account, so none leaves under the next one.
+  const signedInKey = signedIn ? accountKeyOf(session.client) : 'disabled';
+  const healthAccountKey = healthEnabled ? signedInKey : 'disabled';
+  // Health and the task panel stay up until App renders again. Their requests are tied to the account they were
+  // mounted for, so none leaves under the next one.
   const { client: authClient, getAccessToken: sessionToken } = session;
-  const healthToken = useCallback(async () => {
+  const accountToken = useCallback(async () => {
     const assertAccount = () => {
-      if (accountKeyOf(authClient) !== healthAccountKey) throw new Error('The signed-in account changed.');
+      if (accountKeyOf(authClient) !== signedInKey) throw new Error('The signed-in account changed.');
     };
     assertAccount();
     const token = await sessionToken();
     assertAccount();
     return token;
-  }, [authClient, healthAccountKey, sessionToken]);
+  }, [authClient, signedInKey, sessionToken]);
   const camera = useCamera(config, session.getAccessToken, cameraConversationDeployed);
   const stopCamera = camera.stop;
   const screenShare = useScreenShare(config, session.getAccessToken);
@@ -1026,8 +1027,8 @@ export function App({ config = defaultConfig, healthEnabled = false, pushEnabled
               {areas.map(({ id, path, Component }) => (
                 <Route key={id} path={`${path}/*`} element={
                   <Component key={id === 'health' ? healthAccountKey : id} backendUrl={config.backendUrl} signIn={session.signIn}
-                    {...(id === 'health' ? { accountKey: healthAccountKey, getAccessToken: healthToken }
-                      : { getAccessToken: session.getAccessToken })} />
+                    accountKey={signedInKey} accountToken={accountToken}
+                    getAccessToken={id === 'health' ? accountToken : session.getAccessToken} />
                 } />
               ))}
               <Route path="settings" element={<SettingsRoute config={config} session={session}

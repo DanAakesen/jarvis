@@ -88,6 +88,9 @@ let replay: () => Response;
 /** The next response to a send never arrives, though the server may have stored it. */
 let lost: boolean;
 let historyDown: boolean;
+/** Vault task requests; a create is answered by `failCreate`, as one whose outcome is unknown. */
+let vault: Array<{ method: string; authorization: string; text: string }>;
+let failCreate: () => Promise<void>;
 /** Lift writes wait here for the test to answer them. */
 let lifts: Array<{ authorization: string; body: string; answer: (status: number) => Promise<void> }>;
 const liftEntry = {
@@ -108,6 +111,7 @@ beforeEach(() => {
   lost = false;
   historyDown = false;
   lifts = [];
+  vault = [];
   posted = [];
   bodies = [];
   session = '7';
@@ -151,6 +155,17 @@ beforeEach(() => {
       return new Response(new ReadableStream({ start(controller) { turn = controller; } }));
     }
     if (url.pathname.endsWith('/events')) return replay();
+    if (url.pathname === '/vault/tasks') {
+      const posting = init?.method === 'POST';
+      vault.push({
+        method: init?.method ?? 'GET', authorization: new Headers(init?.headers).get('authorization')!,
+        text: posting ? String(init.body) : url.searchParams.get('q') ?? '',
+      });
+      if (!posting) return Response.json({ items: [], readAt: at, today: '2026-12-29', total: 0, truncated: false });
+      return new Promise<Response>((resolve) => {
+        failCreate = () => act(async () => { resolve(Response.json({}, { status: 503 })); await new Promise((done) => setTimeout(done, 0)); });
+      });
+    }
     if (url.pathname === '/health/capabilities') {
       return Response.json({ module: 'health', version: 6, sources: ['daily.health.lifts'] });
     }
@@ -957,6 +972,46 @@ it('keeps an unsettled lift with Dan across sign-out and another account\'s sign
   expect(liftButton('Retry')).not.toBeNull();
   expect(lifts).toHaveLength(1);
 });
+
+const title = 'Dan private task';
+const taskInput = () => screen.queryByPlaceholderText('New task') as HTMLInputElement | null;
+const panelButton = (name: string) => screen.queryByRole('button', { name });
+const clickIfShown = (name: string) => act(async () => { const button = panelButton(name); if (button) fireEvent.click(button); });
+
+it.each(['before the create fails', 'while the check waits for its token', 'after the check'])(
+  'keeps Dan\'s unconfirmed task with Dan when the account changes %s', async (when) => {
+    render(<Router path="/notes?tasks=1"><App config={config} /></Router>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Add a task' }, { timeout: 8000 }));
+    fireEvent.change(taskInput()!, { target: { value: title } });
+    await clickIfShown('Add');
+    await vi.waitFor(() => expect(vault.filter(({ method }) => method === 'POST')).toHaveLength(1));
+
+    if (when === 'while the check waits for its token') {
+      auth.tokens = [];
+      await failCreate();
+      await vi.waitFor(() => expect(auth.tokens).not.toHaveLength(0));
+    }
+    if (when === 'after the check') {
+      await failCreate();
+      await screen.findByRole('button', { name: 'Check again' });
+    }
+    await changeAccount('other');
+    if (when === 'before the create fails') await failCreate();
+    await act(async () => { auth.tokens?.splice(0).forEach((answer) => answer()); auth.tokens = null; });
+    // Dan's page is still up until the account is restored: its retries must not leave either.
+    await settle();
+    await clickIfShown('Check again');
+    await clickIfShown('Add again');
+    await settle();
+    await answerRestore();
+    await settle();
+
+    const others = vault.filter(({ authorization }) => authorization !== 'Bearer token-dan');
+    expect(others.filter(({ method, text }) => method !== 'GET' || text.includes('private'))).toEqual([]);
+    expect(vault.filter(({ method }) => method === 'POST'), 'Dan\'s one create').toHaveLength(1);
+    expect(screen.queryByText(/private task/)).toBeNull();
+    expect(taskInput()?.value ?? '').toBe('');
+  });
 
 it('keeps an unconfirmed send with Dan across an account switch', async () => {
   await openChat();

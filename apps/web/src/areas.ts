@@ -10,8 +10,10 @@ export interface AreaProps {
   backendUrl: string | null;
   getAccessToken: () => Promise<string>;
   signIn?: () => Promise<void>;
-  /** Health only: the account the area is mounted for, which is all that may see what it keeps unsaved. */
+  /** The account this render belongs to, for what must not follow a change of account. */
   accountKey?: string | undefined;
+  /** A token that is refused once the account differs from `accountKey`. */
+  accountToken?: (() => Promise<string>) | undefined;
 }
 
 export interface Area {
