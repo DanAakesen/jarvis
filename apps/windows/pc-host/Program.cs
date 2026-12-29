@@ -13,6 +13,7 @@ namespace Jarvis.PcHost;
 //                                                        order, except that app opens and web pages start
 //                                                        together, and clipboard and volume do not wait for them.
 //                                                        "windowIdentity": true asks for window ids in results,
+//                                                        "windowOnly": true on a named uia_snapshot for no controls,
 //                                                        "userInput": true for a count of Dan's own keyboard and
 //                                                        mouse use, and "inputSince": <count> refuses the command
 //                                                        with "user_input" once that count has changed

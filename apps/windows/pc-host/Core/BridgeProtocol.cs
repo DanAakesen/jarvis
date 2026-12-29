@@ -17,7 +17,9 @@ public sealed record BridgeCommand(
     [property: JsonPropertyName("userInput")] bool ReportUserInput = false,
     // That count when the request began: a command that acts is refused once it has changed.
     [property: JsonPropertyName("inputSince")] long? InputSince = null,
-    [property: JsonPropertyName("controlIdentity")] bool ControlIdentity = false);
+    [property: JsonPropertyName("controlIdentity")] bool ControlIdentity = false,
+    // Set by a backend's recheck that uses no controls, so a named window is confirmed without reading them.
+    [property: JsonPropertyName("windowOnly")] bool WindowOnly = false);
 
 public sealed record BridgeResponse(
     [property: JsonPropertyName("id")] string Id,

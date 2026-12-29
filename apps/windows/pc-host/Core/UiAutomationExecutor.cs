@@ -148,9 +148,13 @@ public sealed class UiAutomationExecutor
     {
         _snapshot = null;
         _namesakes = null;
+        _checked = null;
     }
 
-    internal WindowIdentity? SnapshotIdentity => _snapshot?.View.Identity;
+    // The window a check without controls saw. It keeps no snapshot, so nothing can be sent for it.
+    private WindowIdentity? _checked;
+
+    internal WindowIdentity? SnapshotIdentity => _snapshot?.View.Identity ?? _checked;
 
     // Called from the keyboard provider's last check, after it has resolved the actual focus.
     internal void RequireInsertion(string snapshotId, bool destructive)
@@ -310,6 +314,26 @@ public sealed class UiAutomationExecutor
             .Select((control, index) => new UiAutomationNode(index, control.Role, control.Name,
                 refs?.GetValueOrDefault(control.RuntimeId)))
             .ToArray());
+    }
+
+    /// <summary>
+    /// Names the front window's app without reading its controls. The earlier snapshot is dropped, as a reading would
+    /// drop it, and nothing can act on the reply's id. Chrome is still read whole.
+    /// </summary>
+    public UiAutomationSnapshot CheckWindow(CancellationToken cancellationToken, bool controlIdentity = false)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var view = _reads.Run(_provider.FrontWindow,
+            () => _provider.ObserveWindow(cancellationToken), cancellationToken);
+        if (view is null) throw new UiAutomationRefusedException("not_found");
+        if (!UiAutomationPolicy.IsAllowedApplication(view.Application))
+            throw new UiAutomationRefusedException("not_allowed");
+        if (view.Application == "chrome") return Observe(cancellationToken, controlIdentity);
+        _snapshot = null;
+        // References live on for the same window only, as they would through a reading of it.
+        if (_namesakes?.Window != view.Identity) _namesakes = null;
+        _checked = view.Identity;
+        return new UiAutomationSnapshot(Guid.NewGuid().ToString("D"), view.Application, []);
     }
 
     /// <summary>The snapshot's window, for input that has to re-check it at the last moment.</summary>

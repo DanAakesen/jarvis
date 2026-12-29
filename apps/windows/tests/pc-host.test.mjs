@@ -144,6 +144,20 @@ test("a command refused while the helper was away is not run when delivered agai
   host.stop();
 });
 
+test("a window-only recheck reaches the helper only as a true flag on a window snapshot", { skip: process.platform !== "win32" }, async () => {
+  const fake = helper();
+  const host = createPcHost({ userData: mkdtempSync(join(tmpdir(), "pc-host-")), appVersion: "1.0.0", start: () => fake.child });
+  await host.start();
+  host.attach("11111111-1111-4111-8111-111111111111", async () => {});
+  const sent = [["uia_snapshot", true], ["uia_snapshot", "true"], ["uia_snapshot", 1], ["window_capture", true], ["uia_act", true]];
+  sent.forEach(([command, windowOnly], index) => host.command({ id: `22222222-2222-4222-8222-22222222222${index}`, command,
+    arguments: {}, expiresAt: Date.now() + 15000, controlIdentity: true, windowOnly }));
+  await tick();
+  assert.deepEqual(fake.written.filter(m => m.type === "command").map(m => m.windowOnly),
+    [true, undefined, undefined, undefined, undefined]);
+  host.stop();
+});
+
 test("Dan's input count travels to the helper and back with the receipt", { skip: process.platform !== "win32" }, async () => {
   const fake = helper(), posts = [];
   const host = createPcHost({ userData: mkdtempSync(join(tmpdir(), "pc-host-")), appVersion: "1.0.0", start: () => fake.child });

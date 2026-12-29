@@ -2509,6 +2509,7 @@ public sealed partial class WindowSwitcherTests
     {
         CommandRefusedException refused => refused.Code,
         UiAutomationRefusedException refused => refused.Code,
+        WindowCaptureRefusedException refused => refused.Code,
         var other => other?.ToString(),
     };
 
@@ -2566,16 +2567,27 @@ public sealed partial class WindowSwitcherTests
         // The window a reading binds to; the real providers take whichever is in front at that moment.
         public WindowIdentity Seen { get; set; } = Editor;
 
-        public string Application { get; init; } = "code";
+        public string Application { get; set; } = "code";
 
         // The window's elements, when the test gives it a tab strip.
         public Element? Tabs { get; init; }
 
+        public int Readings { get; private set; }
+        public int Checks { get; private set; }
+
         public UiAutomationView? Observe(CancellationToken cancellationToken)
         {
+            Readings++;
             WhileRead();
             return new(Application, "7",
                 [new UiAutomationControl("1", "edit", "Editor", true, false, false, false, true, false)], Seen);
+        }
+
+        public UiAutomationView? ObserveWindow(CancellationToken cancellationToken)
+        {
+            Checks++;
+            WhileRead();
+            return new(Application, "7", [], Seen);
         }
 
         // What happens while the app is asked for its controls.
@@ -3099,6 +3111,140 @@ public sealed partial class WindowSwitcherTests
         else Assert.Equal(refusal, (ended as CommandRefusedException)?.Code ?? (ended as UiAutomationRefusedException)?.Code);
         answers.Set();
         Assert.Equal(0, sent);
+    }
+
+    // A frame as the desktop app writes it, with the flags the backend puts on a window snapshot.
+    private static BridgeCommand Frame(string command, object arguments, bool windowOnly = false, long? since = null) =>
+        JsonSerializer.Deserialize<BridgeCommand>(
+            $$"""{"type":"command","id":"{{Guid.NewGuid():D}}","command":"{{command}}","arguments":{{JsonSerializer.Serialize(arguments)}},"windowIdentity":true,"controlIdentity":true{{(windowOnly ? ",\"windowOnly\":true" : "")}}{{(since is null ? "" : $",\"inputSince\":{since}")}}}""",
+            new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+
+    // The reply as the helper writes it.
+    private static async Task<JsonElement> Reply(WindowsCommandExecutor executor, BridgeCommand frame,
+        CancellationToken stop = default) => JsonSerializer.SerializeToElement(
+        await executor.ExecuteAsync(frame, stop), new JsonSerializerOptions(JsonSerializerDefaults.Web));
+
+    [Fact]
+    public async Task WindowCheck_NamesTheAppWithoutReadingControlsAndNothingCanBeSentWithItsId()
+    {
+        var editor = _desktop.Add(7, "Draft - Editor", "editor", processId: 70);
+        _desktop.Foreground = editor;
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++);
+        var executor = new WindowsCommandExecutor(
+            new KeyboardExecutor(new WindowsKeyboardProvider(() => _desktop.Foreground,
+                handle => _desktop.Describe(handle)?.Identity, () => false,
+                events => { sent++; return (uint)events.Length; })),
+            null, _desktop, uiAutomation: input, capture: input);
+        var windowId = executor.Switcher.Remember(_desktop.Describe(editor)!.Identity)!;
+
+        var read = await Reply(executor, Frame("uia_snapshot", new { windowId }));
+        var picture = await Reply(executor, Frame("window_capture", new { windowId, withText = true }));
+        var check = await Reply(executor, Frame("uia_snapshot", new { windowId }, windowOnly: true));
+
+        Assert.Equal(["snapshotId", "application", "elements"], check.EnumerateObject().Select(item => item.Name));
+        Assert.Equal("code", check.GetProperty("application").GetString());
+        Assert.Empty(check.GetProperty("elements").EnumerateArray());
+        Assert.NotEqual(read.GetProperty("snapshotId").GetString(), check.GetProperty("snapshotId").GetString());
+        Assert.Equal((1, 1), (input.Readings, input.Checks));
+        foreach (var snapshotId in new[] { check, read }.Select(item => item.GetProperty("snapshotId").GetString()))
+        {
+            object[] inputs =
+            [
+                new { snapshotId, action = "click", elementIndex = 0, confirmed = false },
+                new { snapshotId, action = "type", elementIndex = 0, text = "hi", confirmed = false },
+                new { snapshotId, action = "scroll_down", elementIndex = 0 },
+                new { snapshotId, action = "type_focused", text = "hi" },
+                new { snapshotId, action = "keys", keys = new[] { "Enter" }, closeIntent = false, confirmed = false },
+            ];
+            foreach (var arguments in inputs)
+                Assert.Equal("stale", await Refusal(() => Reply(executor, Frame("uia_act", arguments))));
+        }
+        Assert.Equal(0, sent);
+
+        // The picture taken before the check still takes its click.
+        await Reply(executor, Frame("click_point",
+            new { snapshotId = picture.GetProperty("snapshotId").GetString(), x = 10, y = 20, confirmed = false }));
+        Assert.Equal(1, sent);
+    }
+
+    [Theory]
+    [InlineData("chrome", true, "uia_snapshot")]
+    [InlineData("code", false, "uia_snapshot")]
+    [InlineData("code", true, "window_capture")]
+    public async Task WindowCheck_LeavesChromeAnUnnamedWindowAndOtherCommandsAsTheyWere(
+        string application, bool named, string command)
+    {
+        var editor = _desktop.Add(7, "Draft - Editor", "editor", processId: 70);
+        _desktop.Foreground = editor;
+        var input = new SyntheticInput(_desktop, () => false, () => { }) { Application = application };
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input);
+        var windowId = executor.Switcher.Remember(_desktop.Describe(editor)!.Identity)!;
+        object arguments = named ? new { windowId } : new { };
+
+        var reply = await Reply(executor, Frame(command, arguments, windowOnly: true));
+
+        if (command == "window_capture") Assert.NotEmpty(reply.GetProperty("png").GetString()!);
+        else
+        {
+            Assert.Single(reply.GetProperty("elements").EnumerateArray());
+            Assert.Equal(1, input.Readings);
+        }
+    }
+
+    [Theory]
+    [InlineData("behind", "not_found", false)]
+    [InlineData("switched while read", "not_found", true)]
+    [InlineData("another window read", "not_found", true)]
+    [InlineData("handle reused", "not_found", false)]
+    [InlineData("unknown id", "not_found", false)]
+    [InlineData("malformed id", "not_allowed", false)]
+    [InlineData("blocked app", "not_allowed", false)]
+    [InlineData("user input", "user_input", false)]
+    [InlineData("stop while read", null, false)]
+    public async Task WindowCheck_IsRefusedWhereAReadingIs(string what, string? refusal, bool dropsThePicture)
+    {
+        foreach (var windowOnly in new[] { false, true })
+        {
+            var desktop = new FakeDesktop();
+            var chat = desktop.Add(1, "Chat", "chat");
+            var editor = desktop.Add(7, "Draft - Editor", "editor", processId: 70);
+            desktop.Foreground = editor;
+            var counter = new UserInputCounter();
+            var sent = 0;
+            var input = new SyntheticInput(desktop, () => false, () => sent++);
+            var executor = new WindowsCommandExecutor(null, null, desktop, uiAutomation: input, capture: input,
+                userInput: counter);
+            var windowId = executor.Switcher.Remember(desktop.Describe(editor)!.Identity)!;
+            var picture = await Reply(executor, Frame("window_capture", new { windowId }));
+            var since = counter.Generation;
+            using var stop = new CancellationTokenSource();
+            switch (what)
+            {
+                case "behind": desktop.Foreground = chat; break;
+                case "blocked app": input.Application = "two words"; break;
+                case "switched while read": input.WhileRead = () => desktop.Foreground = chat; break;
+                // Another window was in front for just the moment it was read.
+                case "another window read": input.Seen = desktop.Describe(chat)!.Identity; break;
+                case "handle reused": desktop.Add(7, "Draft - Editor", "editor", processId: 99); break;
+                case "unknown id": windowId = Guid.NewGuid().ToString("D"); break;
+                case "malformed id": windowId = "7"; break;
+                case "user input": Press(counter); break;
+                case "stop while read": input.WhileRead = stop.Cancel; break;
+            }
+
+            var ended = await Record.ExceptionAsync(() => Reply(executor,
+                Frame("uia_snapshot", new { windowId }, windowOnly, since), stop.Token));
+
+            if (refusal is null) Assert.IsAssignableFrom<OperationCanceledException>(ended);
+            else Assert.Equal(refusal,
+                (ended as CommandRefusedException)?.Code ?? (ended as UiAutomationRefusedException)?.Code);
+            if (!dropsThePicture) continue;
+            desktop.Foreground = editor;
+            Assert.Equal("stale", await Refusal(() => Reply(executor, Frame("click_point",
+                new { snapshotId = picture.GetProperty("snapshotId").GetString(), x = 10, y = 20, confirmed = false }))));
+            Assert.Equal(0, sent);
+        }
     }
 
     [Theory]

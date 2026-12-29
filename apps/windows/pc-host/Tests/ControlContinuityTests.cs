@@ -83,6 +83,22 @@ public sealed class ControlContinuityTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
+    public void AWindowCheckKeepsNamesakeReferencesOnlyForThatWindow(bool sameWindow)
+    {
+        var provider = new Fake();
+        var executor = new UiAutomationExecutor(provider);
+        var start = provider.View;
+        var first = executor.Observe(default, true).Elements[0].ControlRef;
+        if (!sameWindow) provider.View = start with { Identity = new((IntPtr)9, 2, 3), WindowId = "other" };
+        Assert.Empty(executor.CheckWindow(default, true).Elements);
+        provider.View = start;
+
+        Assert.Equal(sameWindow, executor.Observe(default, true).Elements[0].ControlRef == first);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     public void AmbiguousRuntimeCannotReceiveTheInput(bool atObservation)
     {
         var provider = new Fake();
@@ -284,6 +300,7 @@ public sealed class ControlContinuityTests
         Assert.ThrowsAny<OperationCanceledException>(() => Press(first, Soon()));
         Assert.ThrowsAny<OperationCanceledException>(() => executor.RequireSameTabs(first, Soon()));
         Assert.ThrowsAny<OperationCanceledException>(() => executor.Observe(Soon()));
+        Assert.ThrowsAny<OperationCanceledException>(() => executor.CheckWindow(Soon()));
         // Stuck apps are read once each, however often they are asked.
         Assert.ThrowsAny<OperationCanceledException>(() => Press(first, Soon()));
         Assert.Equal(2, apps.Readings);

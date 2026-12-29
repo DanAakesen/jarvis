@@ -51,6 +51,11 @@ app is asked for that one control. Unless it answers within a second with exactl
 taken in, the whole window is read again. Only one such request is ever outstanding, and a late answer is ignored.
 Either way the control must still be the same, enabled and visible in the same front window.
 
+A backend recheck that uses no controls sends `windowOnly: true` with a `uia_snapshot` that names its `windowId`. The
+helper then confirms that window before and after finding its app, and answers with a new `snapshotId`, the
+`application` and no `elements`. That id takes no input, and the earlier snapshot is dropped as a reading would drop
+it; a picture stays valid. Chrome, a command without a `windowId` and an older helper read the whole window.
+
 A frozen app can hold a reading for as long as it stays frozen. Stop, or the 14-second command limit, ends the command
 at once: the reading is left to finish on its own, only ever reads, and its answer is dropped. That window is not read
 again until it answers, and at most four frozen windows are waited on; other windows work as usual.
