@@ -14,6 +14,7 @@ import { createMailCache } from "../src/mail/mail-cache.ts";
 import { deriveSelection, findDraftId, isUnsent } from "../src/mail/assist.ts";
 import { bodyOf, readsBody } from "../src/mail/body.ts";
 import { mailWorkspaceEvent } from "../src/mail/useMailBackground.ts";
+import { createReading } from "../src/mail/reading.ts";
 import { homeFilter, homeCount, homeNote, readHomeCount, writeHomeCount, homeRows } from "../src/mail/home.ts";
 import { defaultLayout, normalize } from "../src/home/home-layout.mjs";
 
@@ -34,6 +35,37 @@ const settle = () => new Promise(r => setTimeout(r, 0));
 const ready = async (c, mode, ids) => { await c.create({ mode, ...ids }); assert.equal(c.state.phase, "ready", c.state.error); return c.state.draft; };
 /** What the person does: look at the review, then press Send on it. */
 const reviewedSend = async c => { assert.equal(await c.startReview(), true, c.state.saveError || c.state.notice); return c.send(); };
+
+test("a formatted view is read for exactly the message asked for, once, and a failed read is not kept", async () => {
+  const account = "acct-a";
+  assert.deepEqual(mailRoute("mailPresentation", { account, threadId: "t1", messageId: "m1" }),
+    { method: "GET", path: "/mail/messages/m1/presentation?threadId=t1", headers: { "x-jarvis-mail-account": account } });
+  for (const input of [{ threadId: "t1" }, { messageId: "m1" }, { threadId: "t1", messageId: "../m" }]) assert.throws(() => mailRoute("mailPresentation", { account, ...input }), /Invalid Mail/);
+
+  const replies = [], seen = [];
+  const adapter = createAdapter(async (operation, input) => { seen.push([operation, input.account, input.messageId]); return replies.shift(); }, () => account);
+  const reading = createReading(adapter);
+  replies.push({ status: 404, body: {} });
+  await assert.rejects(reading.page("t1", "m1"), error => error.code === "not-found");
+  replies.push({ status: 200, body: { messageId: "other", threadId: "t1", html: "<p>x</p>" } });
+  await assert.rejects(reading.page("t1", "m1"), "an answer for another message is never shown");
+  replies.push({ status: 200, body: { messageId: "m1", threadId: "t1", html: "<p>Receipt</p>" } });
+  const [first, second] = await Promise.all([reading.page("t1", "m1"), reading.page("t1", "m1")]);
+  assert.deepEqual([first, second, await reading.page("t1", "m1"), reading.peek("t1", "m1")], Array(4).fill("<p>Receipt</p>"));
+  replies.push({ status: 200, body: { messageId: "m2", threadId: "t1", html: null } });
+  assert.equal(await reading.page("t1", "m2"), null);
+  assert.equal(await reading.page("t1", "m2"), null);
+  assert.deepEqual(seen, [["mailPresentation", account, "m1"], ["mailPresentation", account, "m1"], ["mailPresentation", account, "m1"], ["mailPresentation", account, "m2"]]);
+
+  const fetched = [];
+  let online = false;
+  const pictures = createReading(adapter, async url => { fetched.push(url); return online ? "data:image/png;base64,AA==" : null; });
+  assert.equal(await pictures.picture("https://a.example.test/1.png"), null);
+  online = true;
+  assert.equal(await pictures.picture("https://a.example.test/1.png"), "data:image/png;base64,AA==", "a failed picture is tried again");
+  await pictures.picture("https://a.example.test/1.png");
+  assert.equal(fetched.length, 2, "a loaded picture is not fetched again");
+});
 
 test("Retry never substitutes a newer message, changed revision or different mailbox after create fails", async () => {
   for (const change of ["missing", "changed", "account"]) {

@@ -86,6 +86,8 @@ export function createFixture(options: FixtureOptions = {}) {
     dropEvents: false,
     duplicateEvents: false,
     calls: [] as { operation: string; account?: string; path?: string }[],
+    /** Formatted views by message id, or null for one without HTML. A message not listed answers like a service without the route. */
+    presentations: new Map<string, string | null>(),
     /** Reply suggestions: false answers like a server that does not offer them; `text` is what comes back (default: made from the message); `asked` records each request. */
     suggestions: true,
     suggestText: null as string | null,
@@ -413,6 +415,11 @@ export function createFixture(options: FixtureOptions = {}) {
       if (reply.status < 500) state.idem.set(key, { hash, reply });
       return reply;
     };
+    const shownMessage = /^\/mail\/messages\/([\w-]+)\/presentation$/.exec(pure);
+    if (shownMessage && method === "GET") {
+      const messageId = shownMessage[1]!, html = controls.presentations.get(messageId);
+      return html === undefined ? problem(404, "missing", "Not found.") : { status: 200, body: { messageId, threadId: q.threadId, html } };
+    }
     if (pure === "/mail/reply-suggestion" && method === "POST") {
       if (!controls.suggestions) return problem(404, "not_found", "Not found.");
       return run(() => {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKey, type PointerEvent as ReactPointer } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKey, type PointerEvent as ReactPointer } from "react";
 import { ArrowClockwise, MagnifyingGlass, PencilSimpleLine, SidebarSimple, Signature, X, Envelope } from "@phosphor-icons/react";
 import { Button, IconButton } from "../design/Buttons";
 import { Menu, MenuRow } from "../design/Menu";
@@ -11,6 +11,7 @@ import "./mail.css";
 import { MailCompose } from "./MailCompose.tsx";
 import { MailList } from "./MailList.tsx";
 import { MailReader } from "./MailReader.tsx";
+import { createReading } from "./reading.ts";
 import { Slot } from "./Slot.tsx";
 import { dropAction, MailSidebar } from "./MailSidebar.tsx";
 import { askJarvis, chosenMessage, deriveSelection, findDraftId, isUnsent, onMailIntent, setMailSelection, takeMailIntent } from "./assist.ts";
@@ -112,6 +113,8 @@ function Separator({ label, value, min, max, set, commit }: { label: string; val
 export function MailView({ account }: { account: string | null }) {
   const { runtime, store, state } = useMailStore(account);
   const accountId = state.accountId;
+  // One per connected account, so nothing read for an earlier one can be shown under this one.
+  const reading = useMemo(() => accountId ? createReading(store.adapter, window.jarvisWindow?.mailPicture) : undefined, [store, accountId]);
   const writing = useWriting(store, accountId);
   const { composer } = writing;
   const [layout, setLayoutState] = useState(readLayout);
@@ -656,7 +659,7 @@ export function MailView({ account }: { account: string | null }) {
 
   const slotFor = (threadId: string) => {
     const reader = (detail: MailState["detail"], frozen: boolean) => <MailReader state={{ detail, detailState: frozen ? "idle" : state.detailState, detailError: state.detailError, detailRetryAt: frozen ? null : state.detailRetryAt, detailContent: !frozen && state.detailContent, recovery: state.recovery, recoverAt: state.recoverAt }}
-      place={state.place} status={state.status} active={active} setActive={setActive} aim={aim} height={height} frozen={frozen}
+      place={state.place} status={state.status} active={active} setActive={setActive} aim={aim} height={height} frozen={frozen} reading={reading}
       act={a => void act(a, [threadId])} label={anchor => openLabelMenu(anchor, [threadId])}
       reply={(mode, message) => void reply(mode, message)} suggest={message => void reply("reply", message, true)}
       ask={text => void store.refreshed().then(() => { if (store.state.openId === threadId) askChat(text, deriveSelection({ ready, assist: !!caps?.assist, accountId, writing: false, composerSelection: null, detail: store.state.detail, active })); })}

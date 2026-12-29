@@ -65,6 +65,8 @@ export function mailRoute(operation, input = {}) {
     }
     case "mailHome": return get(query("/mail/home", { filter: filters.has(input.filter) ? input.filter : bad("filter"), limit: limit(input.limit) }));
     case "mailDetail": return get(query("/mail/threads/" + need(input.threadId, "thread"), { messageId: maybe(input.messageId, "message") }));
+    // The formatted HTML of one message the reader shows expanded, for display only.
+    case "mailPresentation": return get(query("/mail/messages/" + need(input.messageId, "message") + "/presentation", { threadId: need(input.threadId, "thread") }));
     case "mailChanges": return get(query("/mail/changes", { cursor: need(input.cursor, "cursor") }));
     // The shared Mail mirror (additive `/mail/sync/*` reads, same account header). Cursors are the mirror's own and opaque. Writes stay on `/mail/*`.
     case "mailSyncState": return get("/mail/sync/state");

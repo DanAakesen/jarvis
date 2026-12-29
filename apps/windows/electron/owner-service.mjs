@@ -27,6 +27,7 @@ import {createHash} from "node:crypto";
 import {validGoalReport,confirmsTargets} from "../shared/goal-reports.mjs";
 import {offlineStore,cachedReads} from "./offline-store.mjs";
 import {mailboxStore} from "./mailbox-blobs.mjs";
+import {createMailPictures} from "./mail-pictures.mjs";
 import {readQueue} from "./read-queue.mjs";
 const origin = "https://ca-jarvis-backend-rmw7kae3bza6a.gentlewave-c06098a7.swedencentral.azurecontainerapps.io";
 
@@ -363,6 +364,8 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
   // A sign-out also clears what a Live call left in doubt; a session expiry or a closed window keeps it for the same account.
   function clearDevices(preserve=false){resetPanel?.(preserve);stopMedia();if(!preserve)live?.reset();voice.selectMail(null);live?.selectMail?.(null);chat.reset();feed.stop();if(!preserve)pcHost?.stop();artifacts.clear();closeDocuments?.();}
   handle("mail-selection",value=>{voice.selectMail(value);live?.selectMail?.(value);});
+  // A remote picture of the message the reader shows open: fetched without this sign-in's session (see mail-pictures.mjs).
+  handle("mail-picture",createMailPictures());
   handle("chat-send",chat.send);
   handle("chat-resume",chat.resume);
   handle("chat-find",chat.find);

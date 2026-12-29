@@ -126,6 +126,13 @@ export function createAdapter(transport: Transport, account: () => string | null
     async drafts(cursor) { needAccount(); return page(await json("mailThreads", { folder: "drafts", limit: 50, ...(cursor ? { cursor } : {}) }).catch(e => { throw readFailure(e); })); },
     async home(filter: HomeFilter, limit: number) { needAccount(); return page(await json("mailHome", { filter, limit }).catch(e => { throw readFailure(e); })); },
     async detail(threadId, messageId) { return direct(threadId, messageId); },
+    async presentation(threadId, messageId) {
+      needAccount();
+      const o = object(await json("mailPresentation", { threadId, messageId }));
+      // Only the answer for the message that was asked may be shown under it.
+      if (o.messageId !== messageId || o.threadId !== threadId || (o.html !== null && typeof o.html !== "string") || (typeof o.html === "string" && o.html.length > 8_000_000)) throw fail();
+      return o.html as string | null;
+    },
     async changes(cursor) {
       needAccount();
       const c = object(await json("mailChanges", { cursor }));

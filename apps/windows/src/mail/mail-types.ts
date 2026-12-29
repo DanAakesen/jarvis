@@ -147,6 +147,8 @@ export interface MailAdapter {
   drafts(cursor?: string): Promise<Page>;
   home(filter: HomeFilter, limit: number): Promise<Page>;
   detail(threadId: string, messageId?: string): Promise<Detail>;
+  /** The service's formatted HTML for one message, or null when it has none. Only for display; never saved, quoted or sent. */
+  presentation(threadId: string, messageId: string): Promise<string | null>;
   /** The conversation as Gmail holds it now, never a saved or mirrored copy, for the revision the next change names. Absent when `detail` is already that. */
   current?(threadId: string): Promise<Detail>;
   changes(cursor: string): Promise<Changes>;

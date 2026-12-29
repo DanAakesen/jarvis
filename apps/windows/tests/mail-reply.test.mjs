@@ -23,8 +23,10 @@ async function withMailPage(run) {
   const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true };
   window.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} });
   window.ResizeObserver = class { observe() {} disconnect() {} };
+  // jsdom lays nothing out, so no message is ever reported on screen (the rendered check covers formatted views).
+  window.IntersectionObserver = class { observe() {} disconnect() {} };
   window.HTMLElement.prototype.scrollTo = window.HTMLElement.prototype.scrollIntoView = () => {};
-  for (const name of ["DOMParser", "NodeFilter", "HTMLElement", "HTMLInputElement", "HTMLTextAreaElement", "Element", "Node", "ResizeObserver", "getComputedStyle", "getSelection", "requestAnimationFrame", "cancelAnimationFrame", "localStorage", "matchMedia"])
+  for (const name of ["DOMParser", "NodeFilter", "HTMLElement", "HTMLInputElement", "HTMLTextAreaElement", "Element", "Node", "ResizeObserver", "IntersectionObserver", "getComputedStyle", "getSelection", "requestAnimationFrame", "cancelAnimationFrame", "localStorage", "matchMedia"])
     globals[name] = window[name];
   const saved = Object.getOwnPropertyDescriptors(globalThis);
   for (const [name, value] of Object.entries(globals)) Object.defineProperty(globalThis, name, { value, configurable: true });

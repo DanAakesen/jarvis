@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKey, type PointerEvent as ReactPointer, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKey, type PointerEvent as ReactPointer, type ReactNode, type RefObject } from "react";
 import { Archive, ArrowBendDoubleUpLeft, ArrowBendUpLeft, ArrowBendUpRight, ArrowsInLineVertical, ArrowsOutLineVertical, ArrowUUpLeft, ArrowClockwise, CaretDown, DownloadSimple, EnvelopeOpen, EnvelopeSimple, Paperclip, Prohibit, Sparkle, Star, Tag, Trash, Tray, WarningCircle } from "@phosphor-icons/react";
 import { Button, IconButton } from "../design/Buttons";
 import { still } from "../design/motion";
@@ -9,6 +9,9 @@ import { adrift, remember, restore, reveal, type Spot } from "./focus.ts";
 import { fullAddresses, hasName, isKnown, longDate, nameOf, plain, sameRecipients, sameSender, saysSender, senderFull, senderName, size, UNKNOWN_SENDER, unknownName } from "./format.ts";
 import { OverflowBar } from "./OverflowBar.tsx";
 import { safeLink, sanitizeHtml } from "./sanitize.ts";
+import { frameDocument } from "./frame-document.ts";
+import { MailFrame } from "./MailFrame.tsx";
+import type { Reading } from "./reading.ts";
 import { MailBusy } from "./MailBusy.tsx";
 import { lowest, recallScroll, rememberScroll, type ReaderHeight } from "./readerHeight.ts";
 import type { ActionKind, Address, Attachment, DraftMode, Message, Place, Sender, Status } from "./mail-types.ts";
@@ -36,25 +39,66 @@ export function Addr({ email }: { email: string }) {
   return <span className="jv-mail-addr" title={email}><span className="jv-sr">{email}</span><span className="jv-mail-local" style={{ "--keep": Math.min(4, at) } as CSSProperties} aria-hidden="true">{email.slice(0, at)}</span><span className="jv-mail-domain" aria-hidden="true">{email.slice(at)}</span></span>;
 }
 
-export function Body({ message, open }: { message: Message; open: (url: string) => void }) {
+/**
+ * A message's formatted view, read only once the open message is on screen in a visible window, and only for received or sent mail.
+ * `undefined` until then, `null` when there is none (the plain view stands), otherwise the document the frame draws.
+ */
+function useFormatted(reading: Reading | undefined, message: Message, host: RefObject<HTMLDivElement | null>, ask: boolean) {
+  const key = message.threadId + "\n" + message.messageId;
+  const prepared = (html: string | null) => html === null ? null : frameDocument(html);
+  const [page, setPage] = useState<{ key: string; reading: Reading; html: string | null } | null>(() => {
+    const held = reading?.peek(message.threadId, message.messageId);
+    return reading && held !== undefined ? { key, reading, html: prepared(held) } : null;
+  });
+  const current = page && page.key === key && page.reading === reading ? page.html : undefined;
+  useEffect(() => {
+    const element = host.current;
+    if (!reading || !element || !ask || current !== undefined) return;
+    let cancelled = false, inView = false, asked = false;
+    const load = () => {
+      if (asked || !inView || document.visibilityState !== "visible") return;
+      asked = true;
+      const done = (html: string | null) => { if (!cancelled) setPage({ key, reading, html: prepared(html) }); };
+      reading.page(message.threadId, message.messageId).then(done, () => done(null));
+    };
+    const observer = new IntersectionObserver(entries => { inView = entries.some(entry => entry.isIntersecting); load(); });
+    observer.observe(element);
+    document.addEventListener("visibilitychange", load);
+    return () => { cancelled = true; observer.disconnect(); document.removeEventListener("visibilitychange", load); };
+  }, [reading, key, ask, current !== undefined]);
+  return current;
+}
+
+export function Body({ message, open, reading, pick = () => {}, frozen = false }: { message: Message; open: (url: string) => void; reading?: Reading; pick?: () => void; frozen?: boolean }) {
   const body = bodyOf(message);
   const clean = useMemo(() => body.show && message.html ? sanitizeHtml(message.html) : null, [body.show, message.html]);
+  const host = useRef<HTMLDivElement>(null);
+  const source = body.show && !isUnsent(message) ? reading : undefined;
+  const formatted = useFormatted(source, message, host, !frozen);
+  const [laidOut, setLaidOut] = useState("");
+  const framed = typeof formatted === "string" && laidOut === formatted;
   return <>
     {body.note && <p className="jv-mail-note" role="status" data-body={body.kind}>{body.note}</p>}
-    {!body.show ? null : clean ? <div className="jv-mail-body" dangerouslySetInnerHTML={{ __html: clean.html }}
-      onClick={event => {
-        const link = (event.target as HTMLElement).closest("a");
-        if (!link) return;
-        event.preventDefault();
-        const safe = safeLink(link.getAttribute("href"));
-        if (safe) open(safe);
-      }} /> : <div className="jv-mail-body is-text">{message.text}</div>}
-    {!!clean?.blocked && <p className="jv-mail-note">{clean.blocked === 1 ? "1 remote item" : clean.blocked + " remote items"} blocked, so the sender cannot see that you read this.</p>}
-    {clean?.truncated && <p className="jv-mail-note">This message is long and was shortened.</p>}
+    {!body.show ? null : <div className="jv-mail-view" ref={host}>
+      {!framed && (clean ? <div className="jv-mail-body" dangerouslySetInnerHTML={{ __html: clean.html }}
+        onClick={event => {
+          const link = (event.target as HTMLElement).closest("a");
+          if (!link) return;
+          event.preventDefault();
+          const safe = safeLink(link.getAttribute("href"));
+          if (safe) open(safe);
+        }} /> : <div className="jv-mail-body is-text">{message.text}</div>)}
+      {source && typeof formatted === "string" && <MailFrame html={formatted} reading={source} open={open} pick={pick} shown={() => setLaidOut(formatted)} hidden={!framed} />}
+    </div>}
+    {/* Once a formatted view loads pictures, nothing here may claim the sender cannot see the opening. */}
+    {!framed && (!source || formatted === null) && <>
+      {!!clean?.blocked && <p className="jv-mail-note">{clean.blocked === 1 ? "1 remote item" : clean.blocked + " remote items"} blocked, so the sender cannot see that you read this.</p>}
+      {clean?.truncated && <p className="jv-mail-note">This message is long and was shortened.</p>}
+    </>}
   </>;
 }
 
-export function Card({ message, expanded, active, peer, says, toggle, pick, edit, download, openLink }: {
+export function Card({ message, expanded, active, peer, says, toggle, pick, edit, download, openLink, reading, frozen }: {
   message: Message; expanded: boolean; active: boolean;
   /** The message the bar above names, when this is not it: what it already says is not said again here. */
   peer?: Message;
@@ -64,6 +108,8 @@ export function Card({ message, expanded, active, peer, says, toggle, pick, edit
   /** Opens this unsent draft in the editor. Absent while an editor is already open here, or drafts cannot be changed. */
   edit?: () => void;
   download: (message: Message, file: Attachment) => void; openLink: (url: string) => void;
+  /** Reads formatted views for the connected account. A closing row starts no new read. */
+  reading?: Reading; frozen?: boolean;
 }) {
   // The message the bar above names has no second header: its sender, recipients and time are already there. Any other message
   // is one quiet line when closed and, when open, says only what differs from the message the bar names: who sent it, and to whom.
@@ -88,7 +134,7 @@ export function Card({ message, expanded, active, peer, says, toggle, pick, edit
     {expanded && <>
       {unsent && <p className="jv-mail-note" data-draft="">Draft, not sent.{edit && <>{" "}
         <button type="button" className="jv-link" onClick={event => { event.stopPropagation(); edit(); }}>Edit draft</button></>}</p>}
-      <Body message={message} open={openLink} />
+      <Body message={message} open={openLink} reading={reading} pick={pick} frozen={frozen} />
       {!!message.attachments.length && <div className="jv-mail-files" aria-label="Attachments">
         {message.attachments.map(file => <button type="button" key={file.id} className="jv-mail-file" onClick={event => { event.stopPropagation(); download(message, file); }} title={"Save " + file.name}>
           <Paperclip size={13} aria-hidden="true" /><span>{plain(file.name)}</span><small>{size(file.size)}</small><DownloadSimple size={13} aria-hidden="true" /></button>)}
@@ -131,8 +177,9 @@ function Grip({ height }: { height: ReaderHeight }) {
  * resizes it. A reply opens as a second column beside the letter (one Original/Reply switch when narrow).
  * `compose` is the reply's editor, passed in so the same one stays mounted while the column slides in and out.
  */
-export function MailReader({ state, place, status, active, setActive, aim, height, act, label, reply, suggest, ask, editDraft, download, openLink, retry, recover, compose, replyOpen, onReplyGone, resume, replyMode, replyOrigin, replyAsked, frozen }: {
+export function MailReader({ state, place, status, active, setActive, aim, height, act, label, reply, suggest, ask, editDraft, download, openLink, retry, recover, compose, replyOpen, onReplyGone, resume, replyMode, replyOrigin, replyAsked, frozen, reading }: {
   state: Pick<MailState, "detail" | "detailState" | "detailError" | "detailRetryAt" | "detailContent" | "recovery" | "recoverAt">; place: Place; status: Status | null; active: string; setActive: (id: string) => void;
+  reading?: Reading;
   /** The message Home pointed at: opened and focused once when it arrives. */
   aim?: { id: string; n: number } | null;
   height: ReaderHeight; act: (action: ActionKind) => void; label: (anchor: HTMLElement) => void;
@@ -343,7 +390,7 @@ export function MailReader({ state, place, status, active, setActive, aim, heigh
               const expanded = collapsed[message.messageId] ?? (index >= newest || (index === 0 && detail.messages.length === 1));
               const here = message.messageId === current?.messageId;
               return <Card key={message.messageId} message={message} expanded={expanded} active={here} peer={here ? undefined : current} says={says[index]!}
-                toggle={() => setCollapsed(c => ({ ...c, [message.messageId]: !expanded }))} pick={() => setActive(message.messageId)} download={download} openLink={openLink}
+                toggle={() => setCollapsed(c => ({ ...c, [message.messageId]: !expanded }))} pick={() => setActive(message.messageId)} download={download} openLink={openLink} reading={reading} frozen={frozen}
                 edit={editDraft && !mounted && isUnsent(message) ? () => editDraft(message) : undefined} />;
             })}
           </div>
