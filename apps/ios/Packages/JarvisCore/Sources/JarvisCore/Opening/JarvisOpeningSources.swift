@@ -34,23 +34,27 @@ public struct JarvisOpeningMemory {
         self.defaults = defaults
     }
 
-    /// The current sign-in's scope, made on first use so a session signed in before this existed has one. A read keeps
-    /// the value it started with and records under it.
+    /// The current sign-in's scope, made on first use so a session signed in before this existed has one. Anything kept
+    /// without a scope could be anyone's, so making one drops it. A read keeps the value it started with and records
+    /// under it.
     public var account: String {
-        if let account = defaults.string(forKey: Self.accountKey) { return account }
-        let account = UUID().uuidString
-        defaults.set(account, forKey: Self.accountKey)
-        return account
+        defaults.string(forKey: Self.accountKey) ?? startAccount()
     }
 
     /// A sign-in or sign-out: nothing from before survives.
-    public func startAccount() {
-        defaults.set(UUID().uuidString, forKey: Self.accountKey)
+    @discardableResult
+    public func startAccount() -> String {
+        let account = UUID().uuidString
+        defaults.set(account, forKey: Self.accountKey)
         defaults.removeObject(forKey: Self.sourcesKey)
         defaults.removeObject(forKey: Self.nameKey)
+        return account
     }
 
-    private var stored: Set<String> { Set(defaults.stringArray(forKey: Self.sourcesKey) ?? []) }
+    private var stored: Set<String> {
+        _ = account
+        return Set(defaults.stringArray(forKey: Self.sourcesKey) ?? [])
+    }
 
     /// Connected sources in the design's order.
     public var sources: [JarvisOpeningSource] {
@@ -68,7 +72,10 @@ public struct JarvisOpeningMemory {
         return true
     }
 
-    public var ownerName: String? { defaults.string(forKey: Self.nameKey) }
+    public var ownerName: String? {
+        _ = account
+        return defaults.string(forKey: Self.nameKey)
+    }
 
     @discardableResult
     public func setOwnerName(_ name: String, account: String) -> Bool {
