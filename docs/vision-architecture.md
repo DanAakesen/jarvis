@@ -6,6 +6,8 @@
 
 Every Windows Vision decision must use the current screen state from the continuously updated screen feed sent to Live 1.2. This applies to the Orchestrator, every agent and every contributor. Only Dan can authorize a different architecture. If a platform limitation breaks this connection, document the specific gap and bring it to Dan. Do not silently substitute another path or call a partial result complete.
 
+Use the live video stream itself for perception, targeting and verification. No screenshots, screenshot polling or independent still-image capture at any stage of Windows Vision. Reading a frame directly from the running stream preserves its connection to the live view.
+
 ## What Dan experiences
 
 Dan starts Live, shares the screen he wants Jarvis to see and walks away. He can also watch without touching the PC. He says what he wants, asks about something visible, changes his mind or gives the next instruction while Jarvis works. Jarvis operates unfamiliar apps, follows changes across windows and tells him aloud what happened. He can finish the job without a keyboard, mouse or Chat.
