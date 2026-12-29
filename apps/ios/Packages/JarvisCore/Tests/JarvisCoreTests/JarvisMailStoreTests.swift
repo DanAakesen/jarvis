@@ -873,6 +873,47 @@ final class JarvisMailStoreTests: XCTestCase {
         XCTAssertNotNil(store.requestPresentation(of: pending))
     }
 
+    /// Loading lasts only until the layout, or that there is none, is known; the text is never shown first.
+    func testAMessageLoadsUntilItsLayoutIsKnownAndKeepsItForTheNextOpening() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"]), Message(id: "d1", labels: ["DRAFT"])])
+        await gmail.add("t2", [Message(id: "m2", labels: ["INBOX"])])
+        await gmail.setLayout("<p>Hello</p>", of: "m1")
+        let store = await connected(gmail)
+        await store.open(try row(store, "t1")).value
+        var message = try XCTUnwrap(store.conversation?.latest)
+        XCTAssertEqual(message.messageId, "m1", "a draft below is not the shown message")
+        XCTAssertEqual(store.bodyContent(of: message), .loading)
+        await gmail.holdLayout()
+        let reading = try XCTUnwrap(store.requestPresentation(of: message))
+        XCTAssertEqual(store.bodyContent(of: message), .loading)
+        await gmail.releaseLayout()
+        await reading.value
+        XCTAssertEqual(store.bodyContent(of: message), .layout("<p>Hello</p>"))
+
+        // Folded, unfolded, closed and reopened: the known layout, at once.
+        store.toggleExpanded("m1")
+        store.closeConversation()
+        await store.open(try row(store, "t1")).value
+        XCTAssertEqual(store.bodyContent(of: try XCTUnwrap(store.conversation?.latest)), .layout("<p>Hello</p>"))
+        XCTAssertEqual(store.bodyContent(of: try XCTUnwrap(store.conversation?.messages.last)), .text, "a draft")
+
+        // No layout, a failure and offline all show the text instead of loading for ever.
+        await store.open(try row(store, "t2")).value
+        message = try XCTUnwrap(store.conversation?.latest)
+        XCTAssertEqual(store.bodyContent(of: message), .loading, "another message never shows the last one's")
+        await gmail.failLayouts(true)
+        await store.requestPresentation(of: message)?.value
+        XCTAssertEqual(store.bodyContent(of: message), .text)
+        await gmail.failLayouts(false)
+        await store.setOnline(false)
+        XCTAssertEqual(store.bodyContent(of: message), .text)
+        await store.setOnline(true)
+        XCTAssertEqual(store.bodyContent(of: message), .loading)
+        await store.requestPresentation(of: message)?.value
+        XCTAssertEqual(store.bodyContent(of: message), .text, "a message with no layout of its own")
+    }
+
     func testAFailedOfflineOrLateLayoutLeavesTheText() async throws {
         let gmail = FakeGmail()
         await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"])])
@@ -1014,6 +1055,29 @@ final class JarvisMailStoreTests: XCTestCase {
         await other.value
         XCTAssertEqual(store.accountId, "other")
         XCTAssertEqual(store.unreadCounts["INBOX"], 0)
+    }
+
+    func testAnHTMLEmailWithCodeInItsPlainPartReadsFromTheInertRebuild() throws {
+        func message(_ text: String, html: String?) throws -> JarvisMailMessage {
+            var fields: [String: Any] = [
+                "threadId": "t", "messageId": "m", "revision": "r", "subject": "S", "from": ["email": "a@example.com"],
+                "at": "2026-12-28T09:00:00Z", "labelIds": [String](), "to": [], "cc": [], "replyTo": [], "text": text,
+                "attachments": [],
+            ]
+            if let html { fields["html"] = html }
+            return try JSONDecoder().decode(JarvisMailMessage.self,
+                                            from: JSONSerialization.data(withJSONObject: fields))
+        }
+        let inert = "<div><p>Hello &amp; welcome.</p><p>Your receipt<br>is ready.</p></div>"
+        for code in ["<!DOCTYPE html><table><tr><td>Hi</td></tr></table>",
+                     ".container { width: 700px; } Hello", "@media only screen { }"] {
+            XCTAssertEqual(JarvisMailFormat.readableText(try message(code, html: inert)),
+                           "Hello & welcome.\n\nYour receipt\nis ready.", code)
+        }
+        let plain = "Write to <sam@example.com> {today}: 1 < 2."
+        XCTAssertEqual(JarvisMailFormat.readableText(try message(plain, html: inert)), plain)
+        XCTAssertEqual(JarvisMailFormat.readableText(try message("<div>typed code</div>", html: nil)),
+                       "<div>typed code</div>", "a plain email is shown as written")
     }
 
     func testSwipesNeverDeleteForGoodAndAFlickOnlyDoesTheShortMove() async throws {

@@ -80,6 +80,27 @@ public enum JarvisMailFormat {
             : "Summarize this message."
     }
 
+    /// A message's text for when its own layout cannot be shown. An email's plain part is often left with its code,
+    /// so an HTML email that reads like code is read from the service's inert rebuild instead.
+    public static func readableText(_ message: JarvisMailMessage) -> String {
+        guard let html = message.html, looksLikeCode(message.text) else { return message.text }
+        let lines = html
+            .replacingOccurrences(of: #"<br\s*/?>|</(li|tr|div)>"#, with: "\n",
+                                  options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"</(p|h[1-6]|blockquote|table)>"#, with: "\n\n",
+                                  options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: "<[^>]*>", with: "", options: .regularExpression)
+        return JarvisMailText.decodeEntities(lines)
+            .replacingOccurrences(of: #"[ \t\x{A0}]*\n[ \t\x{A0}]*"#, with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func looksLikeCode(_ text: String) -> Bool {
+        text.range(of: #"<(!doctype|/?(html|head|body|table|tbody|tr|td|div|span|p|br|style|a|img|font|center)\b)|@media\b|[#.][\w-]+\s*\{|\{[^{}]{0,300}:[^{}]{0,300};"#,
+                   options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     public static func rowLabel(_ row: JarvisMailRow, time: String) -> String {
         var parts = [row.sender, row.subject.isEmpty ? "No subject" : row.subject, time]
         if row.isUnread { parts.insert("Unread", at: 0) }
