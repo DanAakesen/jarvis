@@ -51,6 +51,10 @@ app is asked for that one control. Unless it answers within a second with exactl
 taken in, the whole window is read again. Only one such request is ever outstanding, and a late answer is ignored.
 Either way the control must still be the same, enabled and visible in the same front window.
 
+A window listed under more than one parent is read once. Microsoft's tab control provider lists a .NET Framework page
+under every tab with the same title, which repeated its controls and refused a click on them. Such a snapshot is
+checked by reading the window again, because a search for one control goes through every repeat.
+
 A backend recheck that uses no controls sends `windowOnly: true` with a `uia_snapshot` that names its `windowId`. The
 helper then confirms that window before and after finding its app, and answers with a new `snapshotId`, the
 `application` and no `elements`. That id takes no input, and the earlier snapshot is dropped as a reading would drop

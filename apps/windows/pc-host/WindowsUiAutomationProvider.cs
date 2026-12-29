@@ -26,12 +26,20 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
     // Fetched in the one call that reaches an element. Asked one by one, a busy window runs out of the reading's time.
     private static readonly CacheRequest ControlFacts = Fetching(
         [AutomationElement.NameProperty, AutomationElement.ControlTypeProperty, AutomationElement.IsEnabledProperty,
-            AutomationElement.IsOffscreenProperty, AutomationElement.IsPasswordProperty, ValuePattern.IsReadOnlyProperty],
+            AutomationElement.IsOffscreenProperty, AutomationElement.IsPasswordProperty, ValuePattern.IsReadOnlyProperty,
+            AutomationElement.NativeWindowHandleProperty, AutomationElement.RuntimeIdProperty],
         [InvokePattern.Pattern, TogglePattern.Pattern, SelectionItemPattern.Pattern, ValuePattern.Pattern,
             ScrollPattern.Pattern]);
     private static readonly CacheRequest TabFacts = Fetching(
         [AutomationElement.ControlTypeProperty, AutomationElement.AutomationIdProperty,
             AutomationElement.IsOffscreenProperty], []);
+
+    // A window's own element is identified by that window's handle. Its fragments carry more than the handle.
+    private static string? OwnWindow(AutomationElement element) =>
+        element.GetCachedPropertyValue(AutomationElement.NativeWindowHandleProperty) is int handle and not 0 &&
+        element.GetCachedPropertyValue(AutomationElement.RuntimeIdProperty) is int[] { Length: 2 } id && id[1] == handle
+            ? string.Join('.', id)
+            : null;
 
     private static CacheRequest Fetching(AutomationProperty[] properties, AutomationPattern[] patterns)
     {
@@ -182,13 +190,14 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         var sameTabs = holdTabs ? HoldShownTab(root, cancellationToken) : null;
         var started = Stopwatch.StartNew();
         var controls = new List<UiAutomationControl>();
+        var repeats = false;
         var complete = ControlWalk.Read(root,
             element => Walker.GetFirstChild(element, ControlFacts),
             element => Walker.GetNextSibling(element, ControlFacts),
             element => AddControl(element, controls),
-            () => started.Elapsed >= ObservationLimit, cancellationToken);
+            () => started.Elapsed >= ObservationLimit, cancellationToken, OwnWindow, () => repeats = true);
 
-        return View(handle, application, controls, sameTabs) with { Complete = complete };
+        return View(handle, application, controls, sameTabs) with { Complete = complete, Repeats = repeats };
     }
 
     public UiAutomationView? ObserveWindow(CancellationToken cancellationToken)
@@ -221,7 +230,10 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         var sameId = new PropertyCondition(AutomationElement.RuntimeIdProperty, element.GetRuntimeId());
         AutomationElementCollection matches;
         using (ControlFacts.Activate()) matches = root.FindAll(TreeScope.Descendants, sameId);
-        var found = ControlWalk.OnlyReadable(matches.Cast<AutomationElement>().ToArray(), root,
+        var windows = new HashSet<string>();
+        var listed = matches.Cast<AutomationElement>()
+            .Where(match => ControlWalk.FirstListing(match, OwnWindow, windows)).ToArray();
+        var found = ControlWalk.OnlyReadable(listed, root,
             match => match.Current.IsControlElement, below => Walker.GetParent(below), Automation.Compare);
         var controls = new List<UiAutomationControl>();
         return found is not null && AddControl(found, controls)

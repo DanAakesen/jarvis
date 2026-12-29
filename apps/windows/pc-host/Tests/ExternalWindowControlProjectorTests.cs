@@ -522,6 +522,8 @@ public sealed class ExternalWindowControlProjectorTests
     [InlineData("unchanged", null, 1)]
     // Read too slowly to search, so the whole window is read again.
     [InlineData("cut short", null, 2)]
+    // So is a window that listed one of its windows twice: a search would go through every listing.
+    [InlineData("listed twice", null, 2)]
     // A search that cannot tell, as for a replaced or doubled element, leaves it to a whole reading.
     [InlineData("replaced", "stale", 2)]
     [InlineData("doubled", "stale", 2)]
@@ -533,7 +535,11 @@ public sealed class ExternalWindowControlProjectorTests
     {
         var seven = Control("7", "button", "Seven");
         var view = View("calculator", "9009", seven)
-            with { Identity = new WindowIdentity(9009, 7, 1), Complete = change != "cut short" };
+            with
+            {
+                Identity = new WindowIdentity(9009, 7, 1), Complete = change != "cut short",
+                Repeats = change == "listed twice",
+            };
         var provider = new SyntheticUiAutomationProvider(view);
         var executor = new UiAutomationExecutor(provider);
         var snapshot = executor.Observe(CancellationToken.None);

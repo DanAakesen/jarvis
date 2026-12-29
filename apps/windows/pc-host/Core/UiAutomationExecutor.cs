@@ -44,7 +44,9 @@ public sealed record UiAutomationView(
     WindowIdentity Identity = default,
     Func<bool>? SameTabs = null,
     // False when the reading left anything out: past its depth, size or time, or gone while it was read.
-    bool Complete = false);
+    bool Complete = false,
+    // Some window was listed more than once. Searching such a tree for one control goes through every listing.
+    bool Repeats = false);
 
 public interface IUiAutomationProvider
 {
@@ -201,7 +203,7 @@ public sealed class UiAutomationExecutor
     {
         currentControl = null;
         // A window read whole can be searched for the one control; otherwise it is read whole again.
-        Func<CancellationToken, UiAutomationView?>? search = _snapshot?.View.Complete == true
+        Func<CancellationToken, UiAutomationView?>? search = _snapshot?.View is { Complete: true, Repeats: false }
             ? token => _provider.ObserveControl(selected, token) ?? _provider.Observe(token)
             : null;
         var windowFreshness = TryVerifyWindow(snapshotId, cancellationToken, out var view, search);

@@ -8,13 +8,22 @@ internal static class ControlWalk
     internal const int MaxElements = 1_000, MaxDepth = 12;
 
     /// <summary>
+    /// False for a window already listed. Under any parent it is the same window: Microsoft's tab proxy lists a .NET
+    /// Framework page under every tab that has its title. Elements that are not windows are always taken.
+    /// </summary>
+    internal static bool FirstListing<T>(T element, Func<T, string?>? window, ISet<string> windows) =>
+        window?.Invoke(element) is not { } id || windows.Add(id);
+
+    /// <summary>
     /// Visits everything under the root, breadth first. True only when nothing was left out: nothing beyond the depth,
     /// size or time a reading takes, and nothing gone while it was read.
     /// </summary>
     internal static bool Read<T>(T root, Func<T, T?> firstChild, Func<T, T?> nextSibling, Func<T, bool> visit,
-        Func<bool> outOfTime, CancellationToken cancellationToken) where T : class
+        Func<bool> outOfTime, CancellationToken cancellationToken, Func<T, string?>? window = null,
+        Action? repeated = null) where T : class
     {
         var queue = new Queue<(T Element, int Depth)>([(root, 0)]);
+        var windows = new HashSet<string>();
         var visited = 0;
         var complete = true;
         while (queue.Count > 0 && visited < MaxElements && !outOfTime())
@@ -35,7 +44,8 @@ internal static class ControlWalk
                 while (child is not null && queue.Count < MaxElements && !outOfTime())
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    queue.Enqueue((child, depth + 1));
+                    if (FirstListing(child, window, windows)) queue.Enqueue((child, depth + 1));
+                    else repeated?.Invoke();
                     child = nextSibling(child);
                 }
                 complete &= child is null;

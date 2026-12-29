@@ -123,6 +123,8 @@ public sealed class ControlContinuityTests
 
         public Node[] Children { get; }
         public Node? Parent { get; private set; }
+        // Set for an element that is a window itself.
+        public string? Window { get; init; }
         public Node? First => Children.FirstOrDefault();
         public Node? Next => Parent is { } parent && Array.IndexOf(parent.Children, this) + 1 is var at &&
             at < parent.Children.Length ? parent.Children[at] : null;
@@ -163,6 +165,26 @@ public sealed class ControlContinuityTests
             default);
 
         Assert.Equal(complete, read);
+    }
+
+    // As Microsoft's proxy lists a .NET Framework page under every tab with its title.
+    [Fact]
+    public void AWindowListedUnderSeveralParentsIsReadOnceAndEverythingElseEveryTime()
+    {
+        static Node Page() => new(new Node { Window = "key" }) { Window = "page" };
+        var fragment = new Node();
+        var root = new Node(new Node(Page()), new Node(Page()), new Node { Window = "twin-1" },
+            new Node { Window = "twin-2" }, fragment, new Node());
+        var read = new List<string?>();
+        var repeats = 0;
+
+        Assert.True(ControlWalk.Read(root, node => node.First, node => node.Next,
+            node => { read.Add(node.Window); return true; }, () => false, default, node => node.Window,
+            () => repeats++));
+
+        Assert.Equal(["twin-1", "twin-2", "page", "key"], read.Where(window => window is not null));
+        // The two tabs, and the two elements that are no window of their own.
+        Assert.Equal((4, 1), (read.Count(window => window is null), repeats));
     }
 
     [Theory]
