@@ -46,6 +46,15 @@ vi.mock('./auth', () => {
   };
 });
 vi.mock('./backend-request', async (original) => ({ ...await original<typeof import('./backend-request')>(), backendFetch: vi.fn() }));
+// No file leaves the test: the server takes every upload except one named "refused".
+vi.mock('./chat-attachments', async (original) => ({
+  ...await original<typeof import('./chat-attachments')>(),
+  uploadAttachment: async (_token: unknown, _config: unknown, file: File) => {
+    if (file.name.startsWith('refused')) throw new Error('The upload failed (HTTP 415).');
+    return { id: '8b3e4c90-5d6f-4e70-8b92-334455667788', name: file.name, contentType: file.type, size: file.size, status: 'ready' };
+  },
+  deleteAttachment: async () => {},
+}));
 vi.mock('./JarvisStage', () => ({ JarvisStage: ({ children }: { children?: ReactNode }) => <div>{children}</div> }));
 vi.mock('./VoiceControls', () => ({
   VoiceControls: ({ onActiveChange }: { onActiveChange?: (active: boolean) => void }) =>
@@ -461,6 +470,115 @@ it.each(['accepted', 'already received'])(
     expect(unconfirmed()).toBe(0);
     expect(composer().value).toBe('');
   });
+
+const textFile = (name: string) => new File(['notes'], name, { type: 'text/plain' });
+const attach = (...files: File[]) => act(async () => {
+  fireEvent.paste(composer(), { clipboardData: { files, getData: () => '' } });
+});
+const removeAttachment = (name: string) => act(async () => { fireEvent.click(screen.getByRole('button', { name: `Remove ${name}` })); });
+const fileList = () => screen.queryByRole('list', { name: 'Files to send' })?.textContent ?? '';
+const uploadedId = '8b3e4c90-5d6f-4e70-8b92-334455667788';
+
+it.each([
+  ['the browser rejects a file', () => attach(new File(['x'], 'tool.exe'))],
+  ['an empty selection', () => act(async () => { fireEvent.drop(composer(), { dataTransfer: { types: ['Files'], files: [] } }); })],
+  ['the server refuses the upload', () => attach(textFile('refused.txt'))],
+  ['a file is added and removed again', async () => { await attach(textFile('extra.txt')); await removeAttachment('extra.txt'); }],
+])('resends a restored message as the same press when %s', async (_name, attempt) => {
+  await sendAndReload(await openChat());
+  await restore();
+  await attempt();
+  await pressEnter();
+  await vi.waitFor(() => expect(sends).toHaveLength(2));
+
+  expect(pressIds[1]).toBe(pressIds[0]);
+  expect(bodies[1]!.attachmentIds).toBeUndefined();
+});
+
+it('sends a new press once a file is added to the restored message, and keeps the first warning', async () => {
+  await sendAndReload(await openChat());
+  await restore();
+  await attach(textFile('extra.txt'));
+  await pressEnter();
+  await vi.waitFor(() => expect(sends).toHaveLength(2));
+
+  expect(pressIds[1]).not.toBe(pressIds[0]);
+  expect(bodies[1]!.attachmentIds).toEqual([uploadedId]);
+  expect(unconfirmed()).toBe(1);
+});
+
+it('keeps the words and the file Dan is adding when the first press turns out to be received', async () => {
+  await sendAndReload(await openChat());
+  await restore();
+  await attach(textFile('extra.txt'));
+  stored = [...rows(1, 2), saved(20, 'First question', pressIds[0]!)];
+  await comeBack();
+  await settle();
+
+  expect(composer().value).toBe('First question');
+  expect(fileList()).toContain('extra.txt');
+  await pressEnter();
+  await vi.waitFor(() => expect(sends).toHaveLength(2));
+  expect(pressIds[1]).not.toBe(pressIds[0]);
+});
+
+/** One stored entry stops accepting writes, as a full quota would. */
+function failWrites(prefix: string) {
+  const write = Storage.prototype.setItem;
+  return vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+    if (key.startsWith(prefix)) throw new DOMException('Full', 'QuotaExceededError');
+    write.call(this, key, value);
+  });
+}
+const press = '6f1c2a9e-3b4d-4c5e-8f70-112233445566';
+const seedUnconfirmedFile = () => sessionStorage.setItem(`jarvis.chat.recovery.v1:${JSON.stringify([config.backendUrl, 'dan'])}`,
+  JSON.stringify({
+    queue: [], savedAt: Date.now(),
+    failedTurns: [{ id: 3, text: 'About the file', submissionId: press, error: 'Unconfirmed', partialReply: '',
+      acknowledgment: '', attachments: [{ id: uploadedId, name: 'a.txt', contentType: 'text/plain', size: 5 }] }],
+  }));
+
+it.each(['Something else', 'About the file'])(
+  'holds nothing after a reload when the record could not be saved and Dan then typed "%s"', async (typed) => {
+    seedUnconfirmedFile();
+    const view = await openChat();
+    await restore();
+    const full = failWrites('jarvis.chat.recovery.');
+    await type('', 'draft');
+    await type(typed, 'draft');
+    view.unmount();
+    full.mockRestore();
+    await openChat();
+
+    expect(composer().value).toBe(typed);
+    expect(fileList()).toBe('');
+    expect(screen.queryByRole('button', { name: 'Restore message' })).not.toBeNull();
+    stored = [...rows(1, 2), saved(20, 'About the file', press)];
+    await comeBack();
+    await settle();
+    expect(composer().value).toBe(typed);
+    await pressEnter();
+    await vi.waitFor(() => expect(sends).toHaveLength(1));
+    expect(pressIds[0]).not.toBe(press);
+    expect(bodies[0]!.attachmentIds).toBeUndefined();
+  });
+
+it('still offers Restore after a reload when the restored words could not be saved', async () => {
+  seedUnconfirmedFile();
+  const view = await openChat();
+  const full = failWrites('jarvis.chat.draft:');
+  await restore();
+  view.unmount();
+  full.mockRestore();
+  await openChat();
+
+  expect(composer().value).toBe('');
+  expect(fileList()).toBe('');
+  await restore();
+  await pressEnter();
+  await vi.waitFor(() => expect(sends).toHaveLength(1));
+  expect(bodies[0]).toMatchObject({ text: 'About the file', submissionId: press, attachmentIds: [uploadedId] });
+});
 
 it('keeps an unconfirmed send with Dan across an account switch', async () => {
   await openChat();

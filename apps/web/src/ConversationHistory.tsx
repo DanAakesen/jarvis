@@ -82,14 +82,19 @@ type DictationWindow = Window & {
 type QueuedMessage = { recovery?: RecoverableTurn; id: number; text: string; attachments?: ChatAttachment[]; submissionId?: string };
 const followThreshold = 32;
 
-/** The unsent message survives moving between pages in this tab, for its own account; it is never sent anywhere. */
-function readDraft(key: string): string {
-  try { return sessionStorage.getItem(key) ?? ''; } catch { return ''; }
+/** The unsent message survives moving between pages in this tab, for its own account; it is never sent anywhere.
+ * `holds` names the failed message those words were restored from: one entry, so a failed write cannot separate them. */
+function readDraft(key: string): { text: string; holds?: unknown } {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(key) ?? '') as { text: string; holds?: unknown };
+    if (typeof saved.text === 'string') return saved;
+  } catch { /* Nothing readable was saved. */ }
+  return { text: '' };
 }
 
-function writeDraft(key: string, value: string) {
+function writeDraft(key: string, text: string, holds: number | undefined) {
   try {
-    if (value) sessionStorage.setItem(key, value);
+    if (text) sessionStorage.setItem(key, JSON.stringify({ text, holds }));
     else sessionStorage.removeItem(key);
   } catch { /* The draft then lasts only while the page is open. */ }
 }
@@ -326,7 +331,8 @@ export function ConversationHistory({
   const [sending, setSending] = useState(false);
   const recoveryKey = conversationRecoveryKey(config.backendUrl, owner);
   const draftKey = conversationDraftKey(config.backendUrl, owner);
-  const [draft, setDraft] = useState(() => readDraft(draftKey));
+  const [saved] = useState(() => readDraft(draftKey));
+  const [draft, setDraft] = useState(saved.text);
   const draftValue = useRef(draft);
   const [recovered] = useState(() => readConversationRecovery(recoveryKey));
   const [queue, setQueue] = useState<QueuedMessage[]>(recovered.queue);
@@ -337,9 +343,11 @@ export function ConversationHistory({
   const [steers, setSteers] = useState<QueuedMessage[]>([]);
   const [failedTurns, setFailedTurns] = useState<FailedTurn[]>(recovered.failedTurns);
   const failedRef = useRef(failedTurns);
-  const [held, setHeld] = useState(recovered.composer);
+  // The restored message the composer still holds, only if the record agrees: either write can have failed.
+  const [held, setHeld] = useState(() => recovered.failedTurns.find((turn) =>
+    turn.id === saved.holds && turn.text === saved.text && !turn.messageId)?.id);
   const heldRef = useRef(held);
-  /** The failed message the composer holds, unchanged since it was put back. Any change to it makes a new press. */
+  /** The failed message whose words were put back and not edited since. Its files are compared when that matters. */
   const hold = useCallback((id?: number) => {
     heldRef.current = id;
     setHeld(id);
@@ -354,12 +362,11 @@ export function ConversationHistory({
   useLayoutEffect(() => {
     failedRef.current = failedTurns;
     const pending = activeMessage ? [activeMessage, ...steers] : steers;
-    const unavailable = !saveConversationRecovery(recoveryKey,
-      { queue, failedTurns, pending, ...(held === undefined ? {} : { composer: held }) });
+    const unavailable = !saveConversationRecovery(recoveryKey, { queue, failedTurns, pending });
     let active = true;
     queueMicrotask(() => { if (active) setRecoveryUnavailable(unavailable); });
     return () => { active = false; };
-  }, [activeMessage, failedTurns, held, queue, recoveryKey, steers]);
+  }, [activeMessage, failedTurns, queue, recoveryKey, steers]);
   const [streamedText, setStreamedText] = useState('');
   const [streamedAcknowledgment, setStreamedAcknowledgment] = useState('');
   const [foodInvitation, setFoodInvitation] = useState<ChatFoodInvitation | null>(null);
@@ -438,6 +445,7 @@ export function ConversationHistory({
   /** Each turn's final reply, as history has shown it. */
   const answered = useRef(new Map<string, ConversationHistoryMessage>());
   const releaseFiles = attachments.release;
+  const holdsOtherFiles = attachments.holdsOther;
   /** A press the server holds is no longer unsent, nor are its words if the composer still holds them unchanged. */
   const settle = useCallback((rows: readonly Pick<ConversationHistoryMessage, 'id' | 'submissionId' | 'submissionKind'>[]) => {
     const stored = new Map(rows.flatMap((row) => row.submissionId ? [[row.submissionId, row] as const] : []));
@@ -447,9 +455,13 @@ export function ConversationHistory({
     const restored = sent.find((turn) => turn.id === heldRef.current);
     if (restored) {
       hold();
-      draftValue.current = '';
-      setDraft('');
-      releaseFiles((restored.attachments ?? []).map((file) => file.id));
+      const files = (restored.attachments ?? []).map((file) => file.id);
+      // The stored message holds these uploads now. Its words leave too, unless Dan is adding a file to them.
+      if (!holdsOtherFiles(files)) {
+        draftValue.current = '';
+        setDraft('');
+      }
+      releaseFiles(files);
     }
     setFailedTurns((current) => current.flatMap((turn) => {
       const row = receipt(turn);
@@ -458,7 +470,7 @@ export function ConversationHistory({
       // and a turn being followed now needs no warning.
       return row.submissionKind === 'turn' && row.id !== turnRoot.current ? [{ ...turn, messageId: row.id }] : [];
     }));
-  }, [hold, releaseFiles]);
+  }, [hold, holdsOtherFiles, releaseFiles]);
   const showPage = useCallback((page: ConversationHistoryPage) => {
     for (const row of page.messages) if (row.replyToTurnId) answered.current.set(row.replyToTurnId, row);
     setMessages((current) => mergeMessages(current, page.messages));
@@ -536,7 +548,7 @@ export function ConversationHistory({
   }, [syncHistory]);
   const nextQueueId = useRef(Math.max(0, ...recovered.queue.map(item => item.id), ...recovered.failedTurns.map(item => item.id)));
   const turnInFlight = useRef(false);
-  useEffect(() => { writeDraft(draftKey, draft); }, [draftKey, draft]);
+  useEffect(() => { writeDraft(draftKey, draft, held); }, [draftKey, draft, held]);
   const dismissHistoryError = useCallback(() => setHistoryError(''), []);
   const turnController = useRef<AbortController | null>(null);
   const steeringWrite = useRef(Promise.resolve());
@@ -1042,15 +1054,9 @@ export function ConversationHistory({
     if (turn?.attachments && turn.text === draftValue.current) restoreFiles(turn.attachments);
   }, [restoreFiles]);
 
-  const attachFiles = (files: File[]) => {
-    hold();
-    addFiles(files);
-  };
-
   /** Removing a file deletes its upload, so no failed turn may offer it again. */
   const removeFile = (key: number) => {
     const id = attachments.items.find((item) => item.key === key)?.id;
-    hold();
     attachments.remove(key);
     if (id) {
       setFailedTurns((current) => current.map((turn) => {
@@ -1393,7 +1399,7 @@ export function ConversationHistory({
     fileInput: <input ref={fileInput} className="more-menu-file-input" type="file" disabled={attachments.full} multiple accept={ATTACHMENT_ACCEPT} tabIndex={-1}
       aria-label="Attach files" data-testid="attachment-input"
       onChange={(event) => {
-        attachFiles(Array.from(event.target.files ?? []));
+        addFiles(Array.from(event.target.files ?? []));
         event.target.value = '';
       }} />,
     disabled: attachments.full,
@@ -1422,7 +1428,7 @@ export function ConversationHistory({
       event.preventDefault();
       dragDepth.current = 0;
       setFileDrag(false);
-      attachFiles(Array.from(event.dataTransfer.files));
+      addFiles(Array.from(event.dataTransfer.files));
     },
   };
 
@@ -1706,7 +1712,7 @@ export function ConversationHistory({
             const files = Array.from(event.clipboardData?.files ?? []);
             if (files.length === 0 || event.clipboardData.getData('text/plain')) return;
             event.preventDefault();
-            attachFiles(files);
+            addFiles(files);
           }}
           onKeyDown={(event) => {
             if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) {

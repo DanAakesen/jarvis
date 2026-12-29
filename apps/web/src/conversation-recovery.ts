@@ -4,11 +4,8 @@ import type { ChatAttachment } from './chat-attachments';
 /** `submissionId` names one press of Send, so the server never stores that press twice. */
 export type SavedQueuedMessage = { id: number; text: string; attachments?: ChatAttachment[]; submissionId?: string };
 export type SavedFailedTurn = SavedQueuedMessage & { messageId?: string; error: string; partialReply: string; acknowledgment: string };
-/** `pending` is what has left the composer and queue without the server confirming it. `composer` is the failed message
- * the composer holds, unchanged since it was put back. */
-export type ConversationRecovery = {
-  queue: SavedQueuedMessage[]; failedTurns: SavedFailedTurn[]; pending?: SavedQueuedMessage[]; composer?: number;
-};
+/** `pending` is what has left the composer and queue without the server confirming it. */
+export type ConversationRecovery = { queue: SavedQueuedMessage[]; failedTurns: SavedFailedTurn[]; pending?: SavedQueuedMessage[] };
 const lifetimeMs = 24 * 60 * 60 * 1000;
 // Match the backend's UTF-8 streaming limit, including multibyte replies.
 const partialReplyBytes = 512 * 1024;
@@ -44,19 +41,17 @@ function failed(value: unknown): value is SavedFailedTurn {
     new TextEncoder().encode(entry.partialReply).byteLength <= partialReplyBytes && text(entry.acknowledgment, 2_000);
 }
 
-function restore(value: Record<string, unknown>): ConversationRecovery & { pending: SavedQueuedMessage[] } {
+function restore(value: Record<string, unknown>): Required<ConversationRecovery> {
   const restoreQueued = ({ id, text, attachments, submissionId }: SavedQueuedMessage): SavedQueuedMessage =>
     ({ id, text, ...(attachments ? { attachments } : {}), ...(submissionId ? { submissionId } : {}) });
   const restoreList = (list: unknown) => Array.isArray(list) ? list.filter(queued).map(restoreQueued) : [];
-  const failedTurns = Array.isArray(value.failedTurns) ? value.failedTurns.filter(failed).map(entry => ({
-    ...restoreQueued(entry), ...(entry.messageId ? { messageId: entry.messageId } : {}),
-    error: entry.error, partialReply: entry.partialReply, acknowledgment: entry.acknowledgment,
-  })) : [];
   return {
     queue: restoreList(value.queue),
-    failedTurns,
+    failedTurns: Array.isArray(value.failedTurns) ? value.failedTurns.filter(failed).map(entry => ({
+      ...restoreQueued(entry), ...(entry.messageId ? { messageId: entry.messageId } : {}),
+      error: entry.error, partialReply: entry.partialReply, acknowledgment: entry.acknowledgment,
+    })) : [],
     pending: restoreList(value.pending),
-    ...(failedTurns.some(turn => turn.id === value.composer) ? { composer: Number(value.composer) } : {}),
   };
 }
 
@@ -66,9 +61,9 @@ export function readConversationRecovery(key: string, now = Date.now()): Convers
     if (!raw || raw.length > snapshotLimit) return empty();
     const value: unknown = JSON.parse(raw);
     if (!object(value) || typeof value.savedAt !== 'number' || value.savedAt > now || now - value.savedAt >= lifetimeMs) return empty();
-    const { pending, ...saved } = restore(value);
+    const { queue, failedTurns, pending } = restore(value);
     // What was still on its way when the chat went away has an unknown outcome: never queued, never sent on its own.
-    return { ...saved, failedTurns: [...saved.failedTurns, ...pending.map(turn => (
+    return { queue, failedTurns: [...failedTurns, ...pending.map(turn => (
       { ...turn, error: clientFailureCopy.lost_track.chat, partialReply: '', acknowledgment: '' }))] };
   } catch { return empty(); }
 }
