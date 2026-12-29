@@ -1,7 +1,8 @@
-import { defaultTreeAdapter as tree, parseFragment, type DefaultTreeAdapterMap } from 'parse5';
+import { defaultTreeAdapter as tree, type DefaultTreeAdapterMap } from 'parse5';
 import { z } from 'zod';
 import { mailAddressSchema, mailAttachmentSchema, mailIdSchema, type MailAddress, type MailAttachment,
   type MailDraft, type MailMessage, type MailSender, type MailUnknownSender } from '@jarvis/contracts';
+import { linearText, parseMailFragment } from './mail-html.js';
 import { check, DamagedContent, digest, fault, MiB, opaque, type Mailbox } from './mail-session.js';
 
 const tags = new Set('p br div span b strong i em u s del sub sup pre code blockquote hr h1 h2 h3 h4 h5 h6 ul ol li table thead tbody tfoot tr td th'.split(' '));
@@ -11,6 +12,8 @@ const escapeText = (s: string) => s.replaceAll('&','&amp;').replaceAll('<','&lt;
 /** Rebuild from text and fixed tag names only. Never serialize attributes, CSS, references or foreign content. */
 export function inertHtml(input: string) {
   check(input.length <= 2 * MiB, 413, 'too_large');
+  const root = parseMailFragment(input);
+  check(root, 413, 'too_large');
   const html: string[] = [];
   const text: string[] = [];
   function walk(node: DefaultTreeAdapterMap['node'], depth: number) {
@@ -29,7 +32,7 @@ export function inertHtml(input: string) {
     if (tags.has(tag) && tag !== 'br' && tag !== 'hr') html.push('</' + tag + '>');
     if (['br','p','li','tr','div','hr','blockquote'].includes(tag)) text.push('\n');
   }
-  walk(parseFragment(input), 0);
+  walk(root, 0);
   return { html: html.join(''), text: text.join('').trim() };
 }
 
@@ -208,17 +211,23 @@ export async function readMessage(box: Mailbox, raw: RawMessage): Promise<MailMe
   const content = (kind: 'text' | 'html') => whole(kind) ? bodies.filter(p => kindOf(p) === kind).map(p => decoded.get(p)!) : [];
   const html = content('html');
   let rich: ReturnType<typeof inertHtml> | undefined;
+  // HTML too complex to rebuild still has its words, read in one pass without its layout.
+  let unformatted = '';
   try { rich = html.length ? inertHtml(html.join('\n')) : undefined; }
   catch (error) {
     const reason = damage(error);
     if (!reason) throw error;
+    unformatted = linearText(html.join('\n'));
     for (const part of bodies.filter(p => kindOf(p) === 'html')) failed.push({ part, kind: 'html', reason });
   }
-  const text = content('text').join('\n') || rich?.text || '';
+  const plain = content('text').join('\n');
+  const text = plain || rich?.text || unformatted;
   // A failed part is covered when the same alternative holds a verified part of the other format, that format is shown whole
-  // and it actually carries content: an empty alternative proves nothing about what the damaged part said.
-  const substance = (kind: 'text' | 'html') => (kind === 'text' ? content('text').join('\n') : rich?.text ?? '').trim() !== '';
+  // and it actually carries content: an empty alternative proves nothing about what the damaged part said. HTML that is
+  // only too complex to format is also covered when its own words are the text shown.
+  const substance = (kind: 'text' | 'html') => (kind === 'text' ? plain : rich?.text ?? '').trim() !== '';
   const covered = (f: (typeof failed)[number]) => {
+    if (f.kind === 'html' && !plain && unformatted) return true;
     const group = alternatives.get(f.part);
     const other = f.kind === 'html' ? 'text' : 'html';
     return !!group && whole(other) && substance(other) && bodies.some(p => kindOf(p) === other && alternatives.get(p) === group);

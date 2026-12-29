@@ -44,3 +44,17 @@ ${band(`<tr><td class="pad"><h1>Thank you for your purchase</h1>
 <a href="javascript:alert(1)">Unsafe</a></td></tr>`)}
 <tr><td align="center">${container(`<tr><td class="column pad"><img src="${receiptPictures[2]}" width="120" alt="Secure payment"></td><td class="column pad" style="font-size:12px; min-width:600px">Questions? <a href="mailto:help@example.org">Contact us</a></td></tr>`)}</td></tr>
 </table></body></html>`;
+
+/** Sizes a narrow view must keep: a logo, a short banner, a spacer, a large and a fluid picture, and fixed widths. */
+export const sizingHtml = `<!DOCTYPE html><html><head><style>.hero { max-width: 700px; } .card { color: #222222; }</style></head>
+<body style="margin:0; background-color:#f4f4f4">
+<table width="100%" cellpadding="0" cellspacing="0"><tr><td align="center">
+<table width="400" cellpadding="0" cellspacing="0" class="card">
+<tr><td><img src="${receiptPictures[0]}" width="400" height="80" alt="Logo"></td></tr>
+<tr><td><img src="${receiptPictures[1]}" width="400" height="30" alt="Banner"></td></tr></table>
+</td></tr></table>
+<table width="100%" cellpadding="0" cellspacing="0"><tr><td width="640"><img src="${receiptPictures[2]}" width="600" height="1" alt=""></td></tr></table>
+<table align="center" cellpadding="0" cellspacing="0"><tr><td><div style="width:640px; padding:0 20px">A fixed block inside tables without a width.</div></td></tr></table>
+<div style="width:500px !important"><img class="hero" src="${receiptPictures[1]}" width="700" height="200" alt="Large"></div>
+<img src="${receiptPictures[0]}" width="600" height="200" style="width:100%; max-width:400px; height:auto" alt="Fluid">
+</body></html>`;

@@ -1,5 +1,6 @@
-import { defaultTreeAdapter, parse, type DefaultTreeAdapterMap } from 'parse5';
+import { defaultTreeAdapter, type DefaultTreeAdapterMap } from 'parse5';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
+import { linearText, parseMailDocument } from './mail-html.js';
 
 const maxBodyCharacters = 6000;
 const maxEncodedCharacters = 1_000_000;
@@ -21,14 +22,16 @@ function hiddenElement(node: DefaultTreeAdapterMap['element']): boolean {
 
 /** Static text only: no script execution, browser, links, images or remote resources. */
 function htmlText(html: string): string {
-  const stack: DefaultTreeAdapterMap['node'][] = [parse(html)];
+  const document = parseMailDocument(html);
+  if (!document) return cleanText(linearText(html));
+  const stack: DefaultTreeAdapterMap['node'][] = [document];
   const text: string[] = [];
   while (stack.length) {
     const node = stack.pop()!;
     if (defaultTreeAdapter.isElementNode(node) &&
         (['head', 'script', 'style', 'template', 'noscript'].includes(node.tagName) || hiddenElement(node))) continue;
     if (defaultTreeAdapter.isTextNode(node)) text.push(node.value);
-    if ('childNodes' in node) stack.push(...[...node.childNodes].reverse());
+    if ('childNodes' in node) for (let i = node.childNodes.length - 1; i >= 0; i--) stack.push(node.childNodes[i]!);
   }
   return cleanText(text.join(' '));
 }
