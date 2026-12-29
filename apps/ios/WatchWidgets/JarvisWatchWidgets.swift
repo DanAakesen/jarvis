@@ -125,10 +125,12 @@ struct WatchNextTaskProvider: TimelineProvider {
         let snapshots = WatchWidgetStore.load()
         let face = WatchEntry(date: date, health: snapshots.health, dashboard: snapshots.dashboard)
         let list = face.todayDashboard?.todayTasks
-        let card = WatchNextTaskCard(tasks: list?.tasks, queue: WatchTaskDoneQueue.appGroup()?.entries() ?? [])
+        let card = WatchTaskDoneQueue.appGroup()?.card(preview: list?.tasks)
+            ?? WatchNextTaskCard(tasks: list?.tasks, queue: [])
         let ring = face.taskRing
         // A late task, or a tap that needs Dan's eye, raises the card in the Smart Stack.
-        let raised = (ring?.late ?? 0) > 0 || card.status == .failed || card.status == .unconfirmed
+        let raised = (ring?.late ?? 0) > 0 ||
+            [WatchNextTaskCard.Status.failed, .changed, .unconfirmed].contains(card.status)
         return .init(date: date, card: card, openCount: ring?.left ?? list?.totalCount,
                      relevance: raised ? TimelineEntryRelevance(score: 50) : nil)
     }

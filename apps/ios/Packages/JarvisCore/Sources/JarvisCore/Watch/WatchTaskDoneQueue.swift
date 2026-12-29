@@ -1,11 +1,26 @@
 import Foundation
 
-/// A task completion tapped in the Smart Stack. The widget extension has no sign-in and no phone link, so it only
-/// records the tap; the Watch app hands it to the iPhone at most once.
+/// A task completion tapped on the Watch: in the Smart Stack, in a task list or on a task page. All three record it in
+/// `WatchTaskDoneQueue`, and the Watch app hands it to the iPhone at most once.
 public struct WatchTaskDoneEntry: Codable, Equatable, Sendable, Identifiable {
-    /// `queued`: has not left the Watch, the only state that is sent. `uncertain`: handed to the iPhone, no answer yet.
-    /// `unconfirmed`: whether the task was completed is unknown. `failed`: known not to be completed by this tap.
-    public enum State: String, Codable, Sendable { case queued, uncertain, unconfirmed, failed }
+    /// `queued`: has not reached the server, the only state that is sent. `uncertain`: handed to the iPhone, no answer
+    /// yet. `unconfirmed`: whether the task was completed is unknown. `changed`: refused because the line is no longer
+    /// what was tapped. `failed`: refused. `confirmed`: the server showed it done; never stored.
+    public enum State: String, Codable, Sendable {
+        case queued, uncertain, unconfirmed, changed, failed, confirmed
+
+        /// What the task list and the task page say about a tap that is not shown done.
+        public var message: String {
+            switch self {
+            case .queued: "Not sent yet."
+            case .uncertain: "Sent. Not confirmed yet."
+            case .unconfirmed: "Couldn't confirm Done."
+            case .changed: "Task changed. Done wasn't applied."
+            case .failed: "Not done. Jarvis refused it."
+            case .confirmed: "Completed."
+            }
+        }
+    }
 
     /// Exactly the version that was tapped, so the server refuses it if the task changed since.
     public let task: VaultTask
@@ -25,12 +40,14 @@ public struct WatchTaskDoneEntry: Codable, Equatable, Sendable, Identifiable {
         .init(action: .completeWatchTask, itemID: task.id, data: try WatchCodec.encode(task), flag: true, id: requestID)
     }
 
-    /// The entry after its one send, nil only when completion is confirmed. The server knows a task by its note and line,
-    /// so an id that is gone from the open list, or taken by another line, proves nothing either way.
-    public func after(_ result: WatchTaskDoneResult) -> Self? {
+    /// The entry after its one send. The server knows a task by its note and line, so an id that is gone from the open
+    /// list, or taken by another line, proves nothing either way.
+    public func after(_ result: WatchTaskDoneResult) -> Self {
         var next = self
         switch result {
-        case .confirmed: return nil
+        case .confirmed: next.state = .confirmed
+        case .unsent: next.state = .queued
+        case .changed: next.state = .changed
         case .refused: next.state = .failed
         case .uncertain: next.state = .unconfirmed
         }
@@ -39,7 +56,8 @@ public struct WatchTaskDoneEntry: Codable, Equatable, Sendable, Identifiable {
 }
 
 public enum WatchTaskDoneResult: Equatable, Sendable {
-    case confirmed, refused, uncertain
+    /// `unsent`: the iPhone says nothing left it, so the same tap may go out later.
+    case confirmed, unsent, changed, refused, uncertain
 
     /// Whether the server's answer to this exact tick shows it done. A repeating task's completed line is written one
     /// below the tapped one, under its next occurrence, which then holds the tapped id; the answer must show both.
@@ -64,9 +82,12 @@ public enum WatchTaskDoneResult: Equatable, Sendable {
         }
     }
 
-    /// A conflict can mean the task was already ticked elsewhere, so it is not called undone.
     private static func classify(_ failure: WatchTaskMutationFailure) -> Self {
-        failure.outcomeUnknown || failure.code == "task_conflict" ? .uncertain : .refused
+        switch failure.code {
+        case WatchTaskMutationFailure.notSent.code: .unsent
+        case "task_conflict": .changed
+        default: failure.outcomeUnknown ? .uncertain : .refused
+        }
     }
 }
 
@@ -78,9 +99,11 @@ public struct WatchNextTaskCard: Equatable, Sendable {
         case waiting(WatchTaskDoneEntry.State)
         /// Whether the tap completed it is unknown.
         case unconfirmed
+        /// The task changed, so the tap was not applied.
+        case changed
         case failed
         case nothing
-        /// The Watch holds no task list.
+        /// The Watch holds no task list it may offer.
         case unknown
     }
 
@@ -88,15 +111,19 @@ public struct WatchNextTaskCard: Equatable, Sendable {
     public let status: Status
     /// Taps the Watch app still has to send or get an answer for.
     public let pending: Int
+    /// The send count the card's task was read at; Done carries it.
+    public let revision: Int
 
     /// A tap that could not be completed or confirmed comes first, then the first task not tapped, then one still
     /// waiting. A tapped task is never shown as done.
-    public init(tasks: [VaultTask]?, queue: [WatchTaskDoneEntry]) {
+    public init(tasks: [VaultTask]?, queue: [WatchTaskDoneEntry], revision: Int = 0) {
         let waiting = queue.filter(\.isPending)
         pending = waiting.count
+        self.revision = revision
         let queued = Set(queue.map(\.id))
         if let stopped = queue.first(where: { !$0.isPending }) {
-            task = stopped.task; status = stopped.state == .failed ? .failed : .unconfirmed
+            task = stopped.task
+            status = stopped.state == .failed ? .failed : stopped.state == .changed ? .changed : .unconfirmed
         } else if let next = tasks?.first(where: { !$0.done && !queued.contains($0.id) }) {
             task = next; status = .ready
         } else if let first = waiting.first {
@@ -109,6 +136,9 @@ public struct WatchNextTaskCard: Equatable, Sendable {
 
 /// One file per task, so the widget extension and the app never rewrite each other's entries.
 public struct WatchTaskDoneQueue: Sendable {
+    /// Sends one request. It calls `leaving` just before the request leaves the Watch.
+    public typealias Send = @MainActor (WatchRequest, _ leaving: @escaping @MainActor () throws -> Void) async throws -> WatchReply
+
     private let directory: URL
 
     public init(directory: URL) {
@@ -133,34 +163,61 @@ public struct WatchTaskDoneQueue: Sendable {
         entries().first { $0.id == taskID }
     }
 
-    /// Records a tap once per task. Only one known not to be done can be tapped again: a waiting or unconfirmed one may
-    /// already have completed the task, so it stays until Dan has dismissed it.
+    /// Raised by every send that was answered or given up on. Any of them can have moved lines, so a row read before it
+    /// is not sent. A read must have been asked for at the current revision to count as fresh.
+    public var revision: Int { count("revision") }
+
+    /// True while the saved Smart Stack preview was read before the last send was settled.
+    public var previewIsStale: Bool { count("preview") < revision }
+
+    public func previewRead(at revision: Int) {
+        try? write(Data(String(revision).utf8), "preview")
+    }
+
+    /// The Smart Stack card for the saved preview, which offers nothing once a send has made that preview old.
+    public func card(preview tasks: [VaultTask]?) -> WatchNextTaskCard {
+        WatchNextTaskCard(tasks: previewIsStale ? nil : tasks, queue: entries(), revision: revision)
+    }
+
+    /// Records a tap on a row read at `revision`, once per task while it waits. Nil, and nothing recorded, when a send
+    /// has been settled since that read. A settled message for the task is replaced: the row was read after it.
     @discardableResult
-    public func enqueue(_ task: VaultTask, now: Date = Date(), requestID: UUID = UUID()) throws -> WatchTaskDoneEntry {
-        if let existing = entry(task.id), existing.state != .failed { return existing }
+    public func enqueue(_ task: VaultTask, readAt revision: Int, now: Date = Date(),
+                        requestID: UUID = UUID()) throws -> WatchTaskDoneEntry? {
+        guard revision == self.revision else { return nil }
+        if let existing = entry(task.id), existing.isPending { return existing }
         let entry = WatchTaskDoneEntry(task: task, requestID: requestID, tappedAt: now)
         try save(entry)
         return entry
     }
 
     public func save(_ entry: WatchTaskDoneEntry) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let data = try JSONEncoder().encode(entry)
-        #if canImport(Darwin)
-        try data.write(to: url(entry.id), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        #else
-        try data.write(to: url(entry.id), options: .atomic)
-        #endif
+        guard WatchTaskValidation.fingerprint(entry.id) else { throw WatchFailure.invalidRequest }
+        try write(JSONEncoder().encode(entry), "\(entry.id).json")
     }
 
-    /// Sends one waiting tap and says what it becomes, nil only when completion is confirmed. `send` calls `leaving` just
-    /// before the request leaves the Watch. Nothing past the iPhone knows the request id, so from then on the tap is never
-    /// sent again: a replay can tick an identical line that has moved into the tapped one's place.
+    /// Sends every waiting tap, one at a time, including ones recorded while it runs. Only one call may run at once.
+    /// `isCurrent` is false after a sign-out: nothing more is sent or stored. `settled` gets what each tap came to.
     @MainActor
-    public func deliver(
-        _ entry: WatchTaskDoneEntry,
-        send: @MainActor (WatchRequest, _ leaving: @escaping @MainActor () throws -> Void) async throws -> WatchReply
-    ) async -> WatchTaskDoneEntry? {
+    public func flush(isCurrent: @MainActor () -> Bool = { true }, send: Send,
+                      settled: @MainActor (WatchTaskDoneEntry) -> Void = { _ in }) async {
+        var tried: Set<UUID> = []
+        while isCurrent(), let entry = entries().first(where: { $0.isPending && !tried.contains($0.requestID) }) {
+            tried.insert(entry.requestID)
+            let next = await deliver(entry, send: send)
+            guard isCurrent() else { return }
+            if next.state == .confirmed { delete(next.id) } else { try? save(next) }
+            if next.state != .queued { try? write(Data(String(revision + 1).utf8), "revision") }
+            settled(next)
+            // The link or the iPhone is down: the others wait too.
+            if next.state == .queued { return }
+        }
+    }
+
+    /// Nothing past the iPhone knows the request id, so a tap that may have arrived is never sent again: a replay can
+    /// tick an identical line that has moved into the tapped one's place, or a repeating task's next occurrence.
+    @MainActor
+    private func deliver(_ entry: WatchTaskDoneEntry, send: Send) async -> WatchTaskDoneEntry {
         // Still marked from a send the system cut off.
         guard entry.state == .queued else { return entry.after(.uncertain) }
         var sending = entry
@@ -171,22 +228,36 @@ public struct WatchTaskDoneQueue: Sendable {
             result = .success(try await send(request) { try save(sending) })
         } catch { result = .failure(error) }
         let outcome = WatchTaskDoneResult.classify(result, task: entry.task)
-        // It never left, so it waits for the next connection, unless it can never be sent.
+        // It never left the Watch, so it waits for the next connection, unless it can never be sent.
         if case .failure = result, outcome != .refused, self.entry(entry.id)?.state == .queued { return entry }
         return entry.after(outcome)
     }
 
-    public func remove(_ taskID: String) {
-        guard let file = try? url(taskID) else { return }
-        try? FileManager.default.removeItem(at: file)
+    /// Removes a message Dan has seen. A tap still waiting is kept.
+    public func dismiss(_ taskID: String) {
+        if entry(taskID)?.isPending == false { delete(taskID) }
     }
 
     public func clear() {
         try? FileManager.default.removeItem(at: directory)
     }
 
-    private func url(_ taskID: String) throws -> URL {
-        guard WatchTaskValidation.fingerprint(taskID) else { throw WatchFailure.invalidRequest }
-        return directory.appendingPathComponent("\(taskID).json")
+    private func delete(_ taskID: String) {
+        guard WatchTaskValidation.fingerprint(taskID) else { return }
+        try? FileManager.default.removeItem(at: directory.appendingPathComponent("\(taskID).json"))
+    }
+
+    private func count(_ name: String) -> Int {
+        (try? String(contentsOf: directory.appendingPathComponent(name), encoding: .utf8)).flatMap(Int.init) ?? 0
+    }
+
+    private func write(_ data: Data, _ name: String) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appendingPathComponent(name)
+        #if canImport(Darwin)
+        try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        #else
+        try data.write(to: file, options: .atomic)
+        #endif
     }
 }
