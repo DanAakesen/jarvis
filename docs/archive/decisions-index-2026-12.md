@@ -2,6 +2,12 @@
 
 [Current decisions](../decisions.md). Historical decisions record the context at the time. Current permissions may differ.
 
+- 14 December — [Alert feedback and meal portions in Chat and Voice (#2567)](https://github.com/DanAakesen/jarvis/blob/b300d81ea40948a33b5c58d17276f460a83b4d94/docs/decisions.md?plain=1#L474-L480).
+- 14 December — [Jarvis interprets direct task requests once (#2565)](https://github.com/DanAakesen/jarvis/blob/b300d81ea40948a33b5c58d17276f460a83b4d94/docs/decisions.md?plain=1#L482-L486).
+- 14 December — [Mid-call Windows Voice tab sharing, default selected-tab reuse, explicit new tabs and PI screen controls (#2553)](https://github.com/DanAakesen/jarvis/blob/b300d81ea40948a33b5c58d17276f460a83b4d94/docs/decisions.md?plain=1#L488-L492).
+- 14 December — [Open a named website directly in Windows Chat and Voice (#2553)](https://github.com/DanAakesen/jarvis/blob/b300d81ea40948a33b5c58d17276f460a83b4d94/docs/decisions.md?plain=1#L494-L500).
+- 14 December — [Keep a valid X post when the optional long text fails (#2527)](https://github.com/DanAakesen/jarvis/blob/b300d81ea40948a33b5c58d17276f460a83b4d94/docs/decisions.md?plain=1#L502-L504).
+- 14 December — [Stop after opening a web address on Windows (#2553)](https://github.com/DanAakesen/jarvis/blob/b300d81ea40948a33b5c58d17276f460a83b4d94/docs/decisions.md?plain=1#L506-L508).
 - 13 December — [Count why X posts fail validation (#2527)](https://github.com/DanAakesen/jarvis/blob/9105b1d057950b689fe080b974ae34bd04dd835e/docs/decisions.md?plain=1#L502-L504).
 - 13 December — [Keep valid X posts when optional data is malformed (#2527)](https://github.com/DanAakesen/jarvis/blob/9105b1d057950b689fe080b974ae34bd04dd835e/docs/decisions.md?plain=1#L506-L510).
 - 13 December — [Use the focused Windows screen for Chat and Voice (#2553)](https://github.com/DanAakesen/jarvis/blob/9105b1d057950b689fe080b974ae34bd04dd835e/docs/decisions.md?plain=1#L512-L516).
