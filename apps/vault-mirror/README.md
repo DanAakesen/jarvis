@@ -64,8 +64,9 @@ The state container is `vault-mirror-state`; its `state.zip` blob holds the
 working copy, Headless Sync configuration, common-base content, pending
 write-back and change records. Runs take a blob lease, verify the archive
 checksum and 64 MiB cap, and upload state under the active lease, each save on
-the ETag of the one before. A run that writes to Obsidian saves state before the
-upload and again at the end. The archive is
+the ETag of the one before; without one, no further save is made. A run that
+writes to Obsidian saves state before the upload and again at the end. The
+archive is
 preflighted before GitHub or Obsidian writes. An oversized or corrupt archive
 reports the existing `state-corrupt` reason with `needs-attention`; the shared
 status schema and Status-page explanation remain unchanged. Status is written
@@ -148,33 +149,44 @@ A note saved again in Obsidian wins over a Jarvis change to it that Obsidian has
 not confirmed, even when the text is the same as before. This covers an update
 or delete that was sent and never confirmed, and one still waiting: paused, over
 a per-run cap, stopped by a guard or held by dry run. For each, the runner
-records in `jarvis-uploads.json`, beside the CLI state, the server's copy
-(revision `uid` and spelling) when the change was first decided and what it
-would write. The record is saved before an upload, so a run that dies still has
-it, and dropped once the change is no longer wanted. `mirror.json` is unchanged,
-so an older release loads the state and ignores the file. A later revision that
-holds the old text under the same spelling is a new save: the old text goes back
-to Git and Jarvis's edit stays only in Git history, and a deleted note is kept
-and returns to Git.
+records in `jarvis-uploads.json`, beside the CLI state, the server's copy when
+the change was first decided (revision `uid`, spelling and hashes) and what Git
+then held. A later revision under the same spelling is a new save when it holds
+that copy again, or what both sides had before, line endings aside. The old
+text goes back to Git and Jarvis's edit stays only in Git history, and a deleted
+note is kept and returns to Git.
+
+Git edits made after the change was decided are merged with the saved text. Where
+they cannot be merged, or Git removed the note, Obsidian's text wins and the
+note is listed as `needs-attention` / `conflict` on the run that decides it; the
+replaced version is in Git history. A decision deferred by a cap or skipped is
+made and listed again.
+
+The record is saved before an upload, so a run that dies still has it, and
+dropped once the change is no longer wanted. It names the exact `mirror.json` it
+was saved with, so records that a released runner carried through a rollback are
+ignored, and `mirror.json` itself is unchanged.
 
 The change still goes ahead when nothing new was saved: the pinned CLI sends
 nothing for unchanged text, so it creates no revision (the Obsidian apps are not
-verified). It also goes ahead after a rename, such
-as the one that lifts an upload pause, and different text is merged as usual.
-Pending changes from an earlier release have no record. The copy its last run
-saw stands in for one, so a later save is kept, but a save that run had already
-pulled cannot be told apart and the change is retried. Names the server holds
-twice never count as a new save. If a run cannot save its state, a change it
-decided for the first time has no record until a later run decides it again, and
-a save in between is not recognised.
+verified). It also goes ahead after a rename, such as the one that lifts an
+upload pause, and different text is merged as usual. Pending changes without a
+record, such as those of an earlier release, take the copy its last run saw, so a
+later save is kept, but a save that run had already pulled cannot be told apart
+and the change is retried. Names the server holds twice never count as a new
+save. If a run cannot save its state, a change it decided for the first time has
+no record until a later run decides it again, and a save in between is not
+recognised.
 
-One race remains, and the client cannot close it. A save that reaches the server
-after the upload has taken the server's changes, but before its write or delete
-of that note arrives, is overwritten or deleted, and the run reports `ok`. The
-CLI's push names no expected revision, it offers no conditional write or history
-command, and it discards its own change when the server echoes it, so the run
-cannot detect this either. Obsidian's version history may still hold the text;
-this is not verified.
+Two gaps remain. A note deleted in Obsidian after a create or update of it was
+not confirmed is created again from Git. And a save of the old text that reaches
+the server after the run's pull, but before its write or delete of that note
+arrives, is overwritten or deleted while the run reports `ok`; other text saved
+then is merged by the CLI or fails the run. The CLI's push names no expected
+revision, it offers no conditional write or history command, and it discards its
+own change when the server echoes it, so the runner can neither prevent nor
+detect this. Obsidian's version history may still hold the text; this is not
+verified.
 
 Retries and upload checks find a file by its NFC identity and keep its on-disk
 spelling. Skipped notes, such as two spellings of one note or of a folder it

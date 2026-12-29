@@ -12,7 +12,7 @@ type Index = Map<string, Entry>;
 /** All dependencies, content and time are supplied; this function performs no I/O. */
 export function planReconcile(input: ReconcileInput): Plan {
   const plan: Plan = {
-    actions: [], settled: [], unwritten: [], skipped: [], verdict: 'ok',
+    actions: [], settled: [], unwritten: [], resolved: [], deferred: [], skipped: [], verdict: 'ok',
     counters: {
       approved: 0, pushed: 0, writtenBack: 0, deleted: 0, conflicts: 0,
       skipped: 0, credentialMatches: 0, pendingWriteBack: 0,
@@ -188,7 +188,10 @@ export function planReconcile(input: ReconcileInput): Plan {
         reason === 'path-collision' ? reason : 'content-unavailable');
       continue;
     }
-    if (resolved) counts.resolvedInObsidianFavor++;
+    if (resolved) {
+      counts.resolvedInObsidianFavor++;
+      plan.resolved.push(path);
+    }
     if (pathActions.length > 0) (!retry ? candidates : input.writeBack === 'on' ? retries : held).push(pathActions);
   }
 
@@ -233,6 +236,7 @@ export function planReconcile(input: ReconcileInput): Plan {
         selectedDeletesOnO + deletesOnO > input.limits.maxDeletes) {
       counts.deferredOnG += changesOnG;
       counts.deferredOnO += changesOnO;
+      plan.deferred.push(group[0]!.path);
       continue;
     }
     selected.push(...group);

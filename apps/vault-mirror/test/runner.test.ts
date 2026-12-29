@@ -11,7 +11,7 @@ import { createGitHubMirrorClient } from '../src/runner/github.js';
 import { createMirrorWorkspace } from '../src/runner/production.js';
 import { createObsidianClient, ObCommandError } from '../src/runner/obsidian.js';
 import { runMirror } from '../src/runner/run.js';
-import { decodeState, emptyState, encodeState, recordForState, type PendingWrite } from '../src/runner/state.js';
+import { decodeState, emptyState, encodeState, recordForState, type MirrorState, type PendingWrite } from '../src/runner/state.js';
 import { VAULT_BRANCH, VAULT_REPOSITORY, type RunDependencies, type RunOptions } from '../src/runner/types.js';
 import { policyData, record } from './fixtures.js';
 
@@ -129,6 +129,21 @@ class World {
     const workspace = await createMirrorWorkspace(join(this.root, 'saved'));
     const state = await decodeState(this.archive!, workspace.workingCopy, workspace.configHome);
     return { state, disk: await readNotes(workspace.workingCopy) };
+  }
+
+  /** Saves the archived state again after `change`, keeping every file the archive carries. */
+  async rewrite(change: (state: MirrorState, configHome: string) => Promise<void> | void): Promise<void> {
+    const workspace = await createMirrorWorkspace(join(this.root, 'rewrite'));
+    const state = await decodeState(this.archive!, workspace.workingCopy, workspace.configHome);
+    await change(state, workspace.configHome);
+    this.archive = await encodeState(state, workspace.workingCopy, workspace.configHome);
+  }
+
+  /** A released run after a rollback: it saves new state, its CLI saw the server, and it knows nothing of records. */
+  async releasedRun(): Promise<void> {
+    await this.rewrite(state => { state.lastSuccessAt = '2026-12-29T10:00:00.000Z'; });
+    this.seen = { ...this.server };
+    this.seenRevisions = new Map(this.revisions);
   }
 
   run(config: Partial<RunOptions['config']> = {}) {
@@ -1093,6 +1108,130 @@ describe('a later Obsidian save wins over a change still waiting', () => {
     vault.git.delete(gone);
     expect((await vault.run()).status).toMatchObject({ outcome: 'ok', deleted: 1 });
     expect(vault.server[gone]).toBeUndefined();
+  });
+});
+
+describe('a later save is matched against what Obsidian held before the change', () => {
+  const plan = 'Notes/Plan.md';
+  const gone = 'Notes/Gone.md';
+  const lines = (...text: string[]): string => `${text.join('\n')}\n`;
+  const common = lines('a', 'b', 'c', 'd', 'e');
+
+  /** An upload that was never confirmed: Obsidian holds `held`, both sides had `base`, Git moved to `git`. */
+  async function unconfirmed(held: string, base: string, git: string | undefined, failUpload: 'drop' | 'lose-ack') {
+    const vault = await world();
+    const path = git === undefined ? gone : plan;
+    const files: Files = { ...stable, [path]: held };
+    const source: Files = { ...stable, ...(git === undefined ? {} : { [path]: git }) };
+    await vault.seed({ disk: files, git: source, base: { ...stable, [path]: base } });
+    vault.failUpload = failUpload;
+    expect((await vault.run()).status).toMatchObject({ outcome: 'failed', reason: 'upload-failed' });
+    delete vault.failUpload;
+    return vault;
+  }
+
+  it.each(['lose-ack', 'drop'] as const)('keeps a merged upload re-saved as it was, after a %s', async failUpload => {
+    const vault = await unconfirmed(lines('A', 'b', 'c'), lines('a', 'b', 'c'), lines('a', 'b', 'C'), failUpload);
+    expect(vault.git.get(plan)).toBe(lines('A', 'b', 'C'));
+    vault.save(plan, lines('A', 'b', 'c'));
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 0, pendingWriteBack: 0 });
+    expect([vault.server[plan], vault.git.get(plan)]).toEqual([lines('A', 'b', 'c'), lines('A', 'b', 'c')]);
+  });
+
+  it.each([
+    ['the same mixed endings', 'A\r\nb\nc\n'], ['unix endings', 'A\nb\nc\n'], ['windows endings', 'A\r\nb\r\nc\r\n'],
+    ['other mixed endings', 'A\nb\r\nc\n'],
+  ])('keeps a mixed-ending copy re-saved with %s', async (_name, again) => {
+    const vault = await unconfirmed('A\r\nb\nc\n', lines('a', 'b', 'c'), lines('a', 'b', 'C'), 'lose-ack');
+    vault.save(plan, again);
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 0 });
+    expect([vault.server[plan], vault.git.get(plan)]).toEqual([again, lines('A', 'b', 'c')]);
+  });
+
+  it('keeps a later Git edit beside the restored text when the two merge cleanly', async () => {
+    const vault = await unconfirmed(common, common, lines('A', 'b', 'c', 'd', 'e'), 'lose-ack');
+    vault.git.set(plan, lines('A', 'b', 'c', 'd', 'e', 'later'));
+    vault.save(plan, common);
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', conflictPaths: [] });
+    const merged = lines('a', 'b', 'c', 'd', 'e', 'later');
+    expect([vault.server[plan], vault.git.get(plan)]).toEqual([merged, merged]);
+  });
+
+  it.each([
+    ['adds a line after the unconfirmed one', common, lines(...'abcde', 'jarvis'), lines(...'abcde', 'jarvis', 'later')],
+    ['rewrites the unconfirmed line', common, lines('A', 'b', 'c', 'd', 'e'), lines('AA', 'b', 'c', 'd', 'e')],
+    ['deletes the updated note', common, lines('A', 'b', 'c', 'd', 'e'), undefined],
+    ['re-creates the deleted note', common, undefined, lines('new')],
+  ])('keeps the restored text and reports a Git edit that %s', async (_name, held, git, later) => {
+    const vault = await unconfirmed(held, held, git, 'lose-ack');
+    const path = git === undefined ? gone : plan;
+    if (later === undefined) vault.git.delete(path);
+    else vault.git.set(path, later);
+    vault.save(path, held);
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'needs-attention', reason: 'conflict', conflicts: 1, conflictPaths: [path], pendingWriteBack: 0,
+    });
+    expect([vault.server[path], vault.git.get(path)]).toEqual([held, held]);
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok-noop', conflictPaths: [] });
+  });
+
+  it('merges from the waiting change when Git moved on before the restore was seen', async () => {
+    const vault = await world();
+    const held = { ...stable, [plan]: common, [decomposed]: 'odd\n' };
+    await vault.seed({ disk: held, git: { ...held, [plan]: lines('A', 'b', 'c', 'd', 'e') }, base: held });
+    expect((await vault.run()).status).toMatchObject({ reason: 'upload-paused', pendingWriteBack: 1 });
+    vault.git.set(plan, lines('A', 'b', 'c', 'd', 'e', 'later'));
+    vault.save(plan, common);
+    delete vault.server[decomposed];
+    await vault.run();
+    const merged = lines('a', 'b', 'c', 'd', 'e', 'later');
+    expect([vault.server[plan], vault.git.get(plan)]).toEqual([merged, merged]);
+  });
+
+  it('keeps reporting a conflicting save until the plan can act on it', async () => {
+    const other = 'Notes/Other.md';
+    const vault = await world();
+    const held = { ...stable, [plan]: common, [other]: common };
+    const edit = lines(...'abcde', 'jarvis');
+    await vault.seed({ disk: held, git: { ...stable, [plan]: edit, [other]: edit }, base: held });
+    vault.failUpload = 'lose-ack';
+    await vault.run();
+    delete vault.failUpload;
+    for (const path of [other, plan]) {
+      vault.git.set(path, lines(...'abcde', 'jarvis', 'later'));
+      vault.save(path, common);
+    }
+    // The limit lets one of the two through, so the other is decided and reported again.
+    expect([...(await vault.run({ maxChanged: 1 })).status.conflictPaths].sort()).toEqual([other, plan]);
+    expect((await vault.run({ maxChanged: 1 })).status.conflictPaths).toEqual([plan]);
+    expect([vault.git.get(other), vault.git.get(plan)]).toEqual([common, common]);
+  });
+
+  it('deletes a note removed afresh after a released run made the record stale', async () => {
+    const vault = await world();
+    const held = { ...stable, [gone]: 'keep\n' };
+    await vault.seed({ disk: held, git: stable, base: held });
+    expect((await vault.run({ maxDeletes: 0 })).status).toMatchObject({ reason: 'guard-tripped' });
+    // Rolled back: the note is deleted, then restored in Obsidian and synced by the released runner.
+    vault.save(gone, 'keep\n');
+    vault.git.set(gone, 'keep\n');
+    await vault.releasedRun();
+    vault.git.delete(gone);
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', deleted: 1 });
+    expect(vault.server[gone]).toBeUndefined();
+  });
+
+  it('ignores records written in an earlier format', async () => {
+    const vault = await world();
+    const held = { ...stable, [plan]: 'v1\n' };
+    await vault.seed({
+      disk: held, git: { ...held, [plan]: 'v2\n' }, base: held, pending: { [plan]: write('v2\n') },
+    });
+    await vault.rewrite(async (_state, configHome) => {
+      await writeFile(join(configHome, 'jarvis-uploads.json'), JSON.stringify({ [plan]: { revision: 0, sent: 'x' } }));
+    });
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 1 });
+    expect(vault.server[plan]).toBe('v2\n');
   });
 });
 

@@ -130,7 +130,7 @@ export class AzureMirrorStorage implements MirrorStorage {
       if (archive && (!expectedChecksum || !/^[a-f0-9]{64}$/u.test(expectedChecksum) ||
         checksum(archive) !== expectedChecksum)) throw new StateCorruptError();
       if (!archive && expectedChecksum) throw new StateCorruptError();
-      let etag = properties.etag;
+      let etag: string | undefined = properties.etag;
       const stateLease: StateLease = {
         archive,
         etag: properties.etag,
@@ -139,6 +139,8 @@ export class AzureMirrorStorage implements MirrorStorage {
           await lease.renewLease({ abortSignal: renewSignal });
         },
         async upload(bytes, digest, uploadSignal) {
+          // Without the previous save's ETag, this one would not be conditional.
+          if (!etag) throw new Error('state-etag-missing');
           const saved = await blob.uploadData(bytes, {
             abortSignal: uploadSignal,
             conditions: { leaseId: lease.leaseId, ifMatch: etag },
@@ -146,7 +148,7 @@ export class AzureMirrorStorage implements MirrorStorage {
             blobHTTPHeaders: { blobContentType: 'application/zip' },
           });
           // A run saves before and after an upload; each save builds on the previous one.
-          etag = saved.etag!;
+          etag = saved.etag;
         },
         async release(releaseSignal) {
           await lease.releaseLease({ abortSignal: releaseSignal });

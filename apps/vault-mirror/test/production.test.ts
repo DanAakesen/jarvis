@@ -4,14 +4,16 @@ import { checksum } from '../src/runner/state.js';
 import { AzureMirrorStorage } from '../src/runner/storage.js';
 import { policyData } from './fixtures.js';
 
-const { getSecret, blob } = vi.hoisted(() => {
+const { getSecret, blob, responses } = vi.hoisted(() => {
   // One blob that enforces ETag conditions the way Azure does.
   let version = 0;
   let bytes = Buffer.alloc(0);
   let metadata: Record<string, string> = {};
   const etag = () => `"${version}"`;
+  const responses = { omitEtag: false };
   return {
     getSecret: vi.fn(),
+    responses,
     blob: {
       uploadData: async (data: Uint8Array, options: {
         conditions?: { ifMatch?: string; ifNoneMatch?: string }; metadata?: Record<string, string>;
@@ -23,7 +25,7 @@ const { getSecret, blob } = vi.hoisted(() => {
         version++;
         bytes = Buffer.from(data);
         metadata = options.metadata ?? {};
-        return { etag: etag() };
+        return responses.omitEtag ? {} : { etag: etag() };
       },
       getProperties: async () => ({ etag: etag(), contentLength: bytes.byteLength, metadata }),
       downloadToBuffer: async () => bytes,
@@ -70,6 +72,21 @@ describe('mirror state storage', () => {
     }
     const next = await storage.acquireLease(signal);
     expect(next.busy ? null : Buffer.from(next.lease.archive!).toString()).toBe('after upload');
+  });
+
+  it('refuses a further save once a save returned no ETag to build on', async () => {
+    const storage = new AzureMirrorStorage(config.storageUrl, {} as never);
+    const signal = new AbortController().signal;
+    const acquired = await storage.acquireLease(signal);
+    if (acquired.busy) throw new Error('lease-busy');
+    responses.omitEtag = true;
+    const first = Buffer.from('saved');
+    await acquired.lease.upload(first, checksum(first), signal);
+    responses.omitEtag = false;
+    const second = Buffer.from('unconditional');
+    await expect(acquired.lease.upload(second, checksum(second), signal)).rejects.toThrow();
+    const next = await storage.acquireLease(signal);
+    expect(next.busy ? null : Buffer.from(next.lease.archive!).toString()).toBe('saved');
   });
 });
 

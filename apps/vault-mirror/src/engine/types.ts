@@ -92,6 +92,10 @@ export interface Plan {
   settled: Action[];
   /** Notes whose proposed Obsidian change is not among the actions. */
   unwritten: string[];
+  /** Notes where both sides had changed and Obsidian's text was taken. */
+  resolved: string[];
+  /** Notes left for a later run by the per-run limits. */
+  deferred: string[];
   skipped: { path: string; reason: SkipReason; conflictFirstSeenAt?: number }[];
   counters: Counters;
   verdict: 'ok' | 'needs-attention' | 'guard-tripped';
