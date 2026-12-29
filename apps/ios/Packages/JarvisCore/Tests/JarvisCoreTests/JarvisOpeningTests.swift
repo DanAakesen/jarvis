@@ -172,6 +172,35 @@ final class JarvisOpeningTests: XCTestCase {
         XCTAssertNil(memory.ownerName)
     }
 
+    /// A development build kept sources and the name without an account; whatever is read first must not show them.
+    func testEvidenceKeptWithoutAnAccountIsDroppedWhateverIsReadFirst() throws {
+        func seeded(account: String? = nil) throws -> (JarvisOpeningMemory, UserDefaults) {
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: "opening-tests-\(UUID().uuidString)"))
+            defaults.set(["memory", "github"], forKey: JarvisOpeningMemory.sourcesKey)
+            defaults.set("Synthetic", forKey: JarvisOpeningMemory.nameKey)
+            if let account { defaults.set(account, forKey: JarvisOpeningMemory.accountKey) }
+            return (JarvisOpeningMemory(defaults: defaults), defaults)
+        }
+
+        let (reveal, _) = try seeded()
+        XCTAssertEqual(reveal.sources, [], "the reveal reads sources before any read has taken the account")
+        XCTAssertNil(reveal.ownerName)
+
+        let (name, _) = try seeded()
+        XCTAssertNil(name.ownerName)
+        XCTAssertEqual(name.sources, [])
+
+        let (read, defaults) = try seeded()
+        XCTAssertTrue(read.record(.calendar, connected: true, account: read.account))
+        XCTAssertEqual(read.sources, [.calendar])
+        XCTAssertNil(defaults.string(forKey: JarvisOpeningMemory.nameKey))
+
+        let (scoped, _) = try seeded(account: "signed-in")
+        XCTAssertEqual(scoped.sources, [.memory, .github])
+        XCTAssertEqual(scoped.ownerName, "Synthetic")
+        XCTAssertEqual(scoped.account, "signed-in")
+    }
+
     func testCalendarIsNeverReadyWithoutItsPermissionOrAFullRead() {
         typealias S = JarvisOpeningStepStatus
         XCTAssertNil(S.calendar(read: nil, allHidden: false, mainCalendarOnly: true))
