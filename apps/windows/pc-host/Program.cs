@@ -75,11 +75,10 @@ sealed class HostContext : ApplicationContext
         _dispatcher.CreateControl();
         _ = _dispatcher.Handle;
         _cancellations = new CommandCancellations(_stopping.Token);
-        var keyboard = new KeyboardExecutor(new WindowsKeyboardProvider());
+        _commands = new WindowsCommandExecutor(null, _dispatcher, _userInput.Counter);
         _browser = new BrowserExecutor(() => _chrome, WindowsCommandExecutor.ReadActiveWindowTitle,
-            extensionPort: _extension, keyboardExecutor: keyboard,
+            extensionPort: _extension, keyboardExecutor: _commands.Keyboard,
             focusedWindow: WindowsCommandExecutor.IdentifyForeground);
-        _commands = new WindowsCommandExecutor(keyboard, _dispatcher, _userInput.Counter);
         // Which windows Dan had in front, noted as it happens (EVENT_SYSTEM_FOREGROUND), starting with this one.
         _foregroundChanged = (_, _, window, _, _, _, _) =>
         {

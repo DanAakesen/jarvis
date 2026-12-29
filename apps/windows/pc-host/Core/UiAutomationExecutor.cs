@@ -161,10 +161,12 @@ public sealed class UiAutomationExecutor
     internal WindowIdentity? SnapshotIdentity => _snapshot?.View.Identity ?? _checked;
 
     // Called from the keyboard provider's last check, after it has resolved the actual focus.
-    internal void RequireInsertion(string snapshotId, bool destructive)
+    internal void RequireInsertion(string snapshotId, bool destructive, CancellationToken cancellationToken)
     {
-        if (_snapshot?.Id != snapshotId) throw new UiAutomationRefusedException("stale");
-        if (string.Equals(_snapshot.View.Application, "notepad", StringComparison.OrdinalIgnoreCase) && (destructive || _provider.HasSelection()))
+        var snapshot = _snapshot;
+        if (snapshot?.Id != snapshotId) throw new UiAutomationRefusedException("stale");
+        if (string.Equals(snapshot.View.Application, "notepad", StringComparison.OrdinalIgnoreCase) &&
+            (destructive || _reads.Run(snapshot.View.Identity.Handle, _provider.HasSelection, cancellationToken)))
             throw new UiAutomationRefusedException("has_text");
     }
 
@@ -392,6 +394,8 @@ public sealed class UiAutomationExecutor
 
         cancellationToken.ThrowIfCancellationRequested();
         var atInput = stillTargeted;
+        // Asking the app what its field holds waits for it, so a stop leaves that question behind.
+        var window = snapshot.View.Identity.Handle;
         // Text Dan has in Notepad is only replaced when the command says to, whatever named the editor. An
         // approval, such as one for its name, never implies that.
         if (replace)
@@ -401,7 +405,7 @@ public sealed class UiAutomationExecutor
                 throw new UiAutomationRefusedException("has_text");
             atInput = () =>
             {
-                if (!_provider.HasExactValue(current, expectedValueHash))
+                if (!_reads.Run(window, () => _provider.HasExactValue(current, expectedValueHash), cancellationToken))
                     throw new UiAutomationRefusedException("has_text");
                 stillTargeted?.Invoke();
             };
@@ -410,7 +414,8 @@ public sealed class UiAutomationExecutor
             atInput = () =>
             {
                 stillTargeted?.Invoke();
-                if (_provider.HoldsText(current)) throw new UiAutomationRefusedException("has_text");
+                if (_reads.Run(window, () => _provider.HoldsText(current), cancellationToken))
+                    throw new UiAutomationRefusedException("has_text");
             };
         _provider.Act(current, action, value, snapshot.View.Identity, cancellationToken, atInput);
         _snapshot = null;

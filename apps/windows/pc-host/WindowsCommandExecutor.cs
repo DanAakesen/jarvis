@@ -67,20 +67,25 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         UserInputCounter? userInput = null)
     {
         _userInput = userInput;
-        _openBlankTab = openBlankTab ?? WindowsUiAutomationProvider.OpenBlankTabAsync;
+        _openBlankTab = openBlankTab ?? ((window, cancellationToken) =>
+            WindowsUiAutomationProvider.OpenBlankTabAsync(window, _reads, cancellationToken));
         _launchLog = launchLog;
         _startApp = startApp ?? StartApp;
         _installedApps = installedApps ?? FindInstalledApps;
         _openableApps = new InstalledAppCache(InstalledAppsFingerprint, _installedApps);
-        _uiAutomation = new UiAutomationExecutor(uiAutomation ?? new WindowsUiAutomationProvider(), null, _reads);
+        _uiAutomation = new UiAutomationExecutor(
+            uiAutomation ?? new WindowsUiAutomationProvider { Reads = _reads }, null, _reads);
         _windowCapture = new WindowCaptureExecutor(capture ?? this) { Reads = _reads };
-        _keyboard = keyboard ?? new KeyboardExecutor(new WindowsKeyboardProvider());
+        _keyboard = keyboard ?? new KeyboardExecutor(new WindowsKeyboardProvider { Reads = _reads });
         _clipboardDispatcher = clipboardDispatcher;
         _windows = windows ?? this;
         _switcher = new WindowSwitcher(_windows);
     }
 
     internal WindowSwitcher Switcher => _switcher;
+
+    // Shared with the browser commands, so their typing checks can be left behind the same way.
+    internal KeyboardExecutor Keyboard => _keyboard;
 
     /// <summary>Reads the installed apps ahead of the first open, which would otherwise wait for them.</summary>
     public void WarmInstalledApps() => _ = _openableApps.Load();
@@ -617,6 +622,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private object ActOnUiAutomation(JsonElement arguments, long? since, CancellationToken cancellationToken)
     {
         var snapshotId = arguments.GetProperty("snapshotId").GetString()!;
+        // The window the input is for, whose readings a stop can leave behind.
+        var shownWindow = _uiAutomation.SnapshotIdentity?.Handle ?? IntPtr.Zero;
         // Asked again right before the input: the sensitive-field check takes long enough for a tab switch.
         void StillTargeted()
         {
@@ -639,7 +646,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             var editor = newDocument.Editor;
             var refusal = newDocument.Written ? "written"
                 : control is not null && control != editor.ControlId ? "other_control"
-                : WhyNotBlank(editor, control is null, StillTargeted, cancellationToken);
+                : WhyNotBlank(editor, control is null, shownWindow, StillTargeted, cancellationToken);
             if (refusal is not null)
             {
                 LogNewDocument(refusal);
@@ -652,13 +659,13 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         object Written(string wanted)
         {
             if (newDocument is null) return new { acted = true, action = actionName };
-            if (!Shows(newDocument.Editor, wanted, cancellationToken))
+            if (!Shows(newDocument.Editor, wanted, shownWindow, cancellationToken))
             {
                 LogNewDocument("readback_mismatch");
                 return new { acted = true, action = actionName, written = false };
             }
-            // A value set whole can leave the cursor before it.
-            newDocument.Editor.CaretToEnd();
+            // A value set whole can leave the cursor before it. A stop since then moves nothing more.
+            if (!cancellationToken.IsCancellationRequested) newDocument.Editor.CaretToEnd();
             return new { acted = true, action = actionName };
         }
         if (actionName is "keys" or "type_focused")
@@ -677,7 +684,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 else
                 {
                     if (newDocument is null)
-                        _uiAutomation.RequireInsertion(snapshotId, actionName == "keys" && MayErase(arguments.GetProperty("keys")));
+                        _uiAutomation.RequireInsertion(snapshotId,
+                            actionName == "keys" && MayErase(arguments.GetProperty("keys")), cancellationToken);
                     Write(null);
                 }
                 return true;
@@ -723,12 +731,13 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     // A tab just opened can take a moment to have the focus or to be read to the end. A reading that does not yet
     // prove its editor empty is tried again; nothing is written without one that does.
     private string? WhyNotBlank(
-        BlankEditor editor, bool needsFocus, Action stillTargeted, CancellationToken cancellationToken)
+        BlankEditor editor, bool needsFocus, IntPtr window, Action stillTargeted, CancellationToken cancellationToken)
     {
         for (var attempt = 1; ; attempt++)
         {
-            // Focus is asked last, after the slower reading of the window.
-            var refusal = !editor.StillEmpty() ? "not_empty" : needsFocus && !editor.HasFocus() ? "no_focus" : null;
+            // Focus is asked last, after the slower reading of the window. A stop leaves either question behind.
+            var refusal = !_reads.Run(window, editor.StillEmpty, cancellationToken) ? "not_empty"
+                : needsFocus && !_reads.Run(window, editor.HasFocus, cancellationToken) ? "no_focus" : null;
             // The input's own check of the front window ran before any waiting, so it is looked at again.
             if (refusal is null)
                 return attempt == 1 || _switcher.IsInFront(_observedWindow!) ? null : "not_in_front";
@@ -739,14 +748,18 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         }
     }
 
-    private static bool Shows(BlankEditor editor, string wanted, CancellationToken cancellationToken)
+    private bool Shows(BlankEditor editor, string wanted, IntPtr window, CancellationToken cancellationToken)
     {
         // An editor adds its own last paragraph mark and keeps one kind of line break.
         static string Plain(string text) => text.ReplaceLineEndings("\n").TrimEnd('\n');
         var waited = Stopwatch.StartNew();
         do
         {
-            if (editor.Text() is { } shown && Plain(shown) == Plain(wanted)) return true;
+            string? shown;
+            // A stop ends the wait, frozen app or not: what was sent then stays unproven.
+            try { shown = _reads.Run(window, editor.Text, cancellationToken); }
+            catch (OperationCanceledException) { return false; }
+            if (shown is not null && Plain(shown) == Plain(wanted)) return true;
         }
         while (waited.Elapsed < TimeSpan.FromSeconds(1) && !cancellationToken.WaitHandle.WaitOne(50));
         return false;

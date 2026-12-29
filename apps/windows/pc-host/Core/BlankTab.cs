@@ -36,14 +36,26 @@ internal static class BlankTabs
 
     /// <summary>Presses "new tab" once and waits to see the one unseen tab selected and empty.</summary>
     public static async Task<BlankTab> OpenAsync<T>(Func<IDocumentWindow<T>> open, T root,
-        Func<CancellationToken, Task> wait, CancellationToken cancellationToken)
+        Func<CancellationToken, Task> wait, CancellationToken cancellationToken,
+        StoppableReads? reads = null, IntPtr handle = default)
     {
-        var window = open();
-        var before = Read(window, root, cancellationToken);
+        // A reading waits for the app, so a stop leaves it behind; the button is only ever pressed by this call.
+        (IDocumentWindow<T> Window, Reading<T> Reading) Look()
+        {
+            (IDocumentWindow<T>, Reading<T>) Take()
+            {
+                var opened = open();
+                return (opened, Read(opened, root, cancellationToken));
+            }
+            return reads is null ? Take() : reads.Run(handle, Take, cancellationToken);
+        }
+
+        var (window, before) = Look();
         // A partial reading says nothing: tabs not read could later pass for new ones, or be missed altogether.
         if (!before.Complete) return new(true);
         if (before.Tabs.Count == 0 || before.AddButtons is not [var add]) return new(false);
 
+        cancellationToken.ThrowIfCancellationRequested();
         window.Press(add);
         var known = before.Tabs.Select(tab => tab.Id).ToHashSet();
         var pressed = Stopwatch.StartNew();
@@ -52,8 +64,7 @@ internal static class BlankTabs
         {
             await wait(cancellationToken).ConfigureAwait(false);
             // A new reading each time: each one has its own time limit.
-            window = open();
-            var now = Read(window, root, cancellationToken);
+            (window, var now) = Look();
             // More than one unseen tab, such as a late restore, leaves it open which one is ours.
             if (now is { Complete: true, Blank: true, Editor: { } editor } &&
                 now.Tabs.Where(tab => !known.Contains(tab.Id)).ToArray() is [{ Selected: true } added] &&

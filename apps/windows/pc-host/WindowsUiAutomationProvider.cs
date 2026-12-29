@@ -19,6 +19,8 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
 {
     // Keep extra cross-process state queries out of ordinary PC commands.
     internal bool ObserveCheckedState { get; init; }
+    // Looks at the app before input, where a stop can leave them behind.
+    internal StoppableReads Reads { get; init; } = new();
     private readonly BoundedCall _search = new();
     private static readonly TimeSpan ObservationLimit = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan TabSearchLimit = TimeSpan.FromMilliseconds(500);
@@ -89,13 +91,15 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
     private static Func<bool>? HoldShownTab(AutomationElement window, CancellationToken cancellationToken) =>
         ShownTab.Hold(new TabbedWindow(window), window, cancellationToken);
 
-    internal static async Task<BlankTab> OpenBlankTabAsync(IntPtr window, CancellationToken cancellationToken)
+    internal static async Task<BlankTab> OpenBlankTabAsync(
+        IntPtr window, StoppableReads reads, CancellationToken cancellationToken)
     {
         try
         {
-            var root = AutomationElement.FromHandle(window);
+            var root = reads.Run(window, () => AutomationElement.FromHandle(window), cancellationToken);
             return await BlankTabs.OpenAsync(() => new TabbedWindow(root), root,
-                token => Task.Delay(TimeSpan.FromMilliseconds(100), token), cancellationToken).ConfigureAwait(false);
+                token => Task.Delay(TimeSpan.FromMilliseconds(100), token), cancellationToken, reads, window)
+                .ConfigureAwait(false);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -332,40 +336,42 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         if (control.NativeElement is not AutomationElement element)
             throw new CommandRefusedException("stale");
 
-        Action effect;
+        // Finding the pattern asks the app, so a stop can leave that question behind. What it returns acts only here.
+        var effect = Reads.Run(target.Handle, () => Effect(element, action, value), cancellationToken);
+        // Finding the pattern calls into the app, so the window and the cancellation are checked after it.
+        InputGuard.Run(target, GetForegroundWindow, WindowsCommandExecutor.Identify, effect, cancellationToken,
+            stillTargeted);
+    }
+
+    // Looks only; the action it returns is what changes the app.
+    private static Action Effect(AutomationElement element, UiAutomationAction action, string? value)
+    {
         switch (action)
         {
             case UiAutomationAction.Click:
                 if (element.TryGetCurrentPattern(InvokePattern.Pattern, out var invoke))
-                    effect = ((InvokePattern)invoke).Invoke;
-                else if (element.TryGetCurrentPattern(TogglePattern.Pattern, out var toggle))
-                    effect = ((TogglePattern)toggle).Toggle;
-                else if (element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var selection))
-                    effect = ((SelectionItemPattern)selection).Select;
-                else
-                    throw new CommandRefusedException("blocked");
-                break;
+                    return ((InvokePattern)invoke).Invoke;
+                if (element.TryGetCurrentPattern(TogglePattern.Pattern, out var toggle))
+                    return ((TogglePattern)toggle).Toggle;
+                if (element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var selection))
+                    return ((SelectionItemPattern)selection).Select;
+                throw new CommandRefusedException("blocked");
             case UiAutomationAction.Type:
                 if (value is null || !element.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern))
                     throw new CommandRefusedException("blocked");
                 var valuePattern = (ValuePattern)pattern;
                 if (valuePattern.Current.IsReadOnly) throw new CommandRefusedException("blocked");
-                effect = () => valuePattern.SetValue(value);
-                break;
+                return () => valuePattern.SetValue(value);
             case UiAutomationAction.ScrollUp:
             case UiAutomationAction.ScrollDown:
                 if (!element.TryGetCurrentPattern(ScrollPattern.Pattern, out var scroll))
                     throw new CommandRefusedException("blocked");
-                effect = () => ((ScrollPattern)scroll).ScrollVertical(action == UiAutomationAction.ScrollUp
+                return () => ((ScrollPattern)scroll).ScrollVertical(action == UiAutomationAction.ScrollUp
                     ? ScrollAmount.SmallDecrement
                     : ScrollAmount.SmallIncrement);
-                break;
             default:
                 throw new CommandRefusedException("not_allowed");
         }
-        // Finding the pattern calls into the app, so the window and the cancellation are checked after it.
-        InputGuard.Run(target, GetForegroundWindow, WindowsCommandExecutor.Identify, effect, cancellationToken,
-            stillTargeted);
     }
 
     // Do not read out the selected text. Only a collapsed range proves there is a caret.
