@@ -70,7 +70,8 @@ selected tab among its items, so this is what stops typing or a click after a sw
 Common tab controls that are windows of their own are read at any depth, because .NET Framework lists a page only
 inside its tab, where the tab search does not go. Where the shown tab's page is no window, as in WPF, the app is asked
 once for the tab controls on it. All of this shares the tab search's half second; when something cannot be read in
-that time, only the window's title is held for it.
+that time, only the window's title is held for it. A window that has not answered one of these requests is not asked
+again until it does, while other windows still are, with at most four unanswered at once.
 
 A frozen app can hold a reading for as long as it stays frozen. Stop, or the 14-second command limit, ends the command
 at once: the reading is left to finish on its own, only ever reads, and its answer is dropped. That window is not read

@@ -34,7 +34,7 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         [AutomationElement.ControlTypeProperty, AutomationElement.AutomationIdProperty,
             AutomationElement.IsOffscreenProperty, AutomationElement.NativeWindowHandleProperty,
             AutomationElement.RuntimeIdProperty], []);
-    // Holds taken for pictures and readings share it, so at most one app at a time is left to answer late.
+    // Holds taken for pictures and readings share it, and each window has at most one query out.
     private static readonly BoundedCall TabQueries = new();
 
     // A window's own element is identified by that window's handle. Its fragments carry more than the handle.
@@ -207,7 +207,8 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
             var left = TabSearchLimit - _started.Elapsed;
             if (left <= TimeSpan.Zero) return ([], false);
             // One request, which a WPF app answers from within its own process.
-            var found = TabQueries.Try(() => tab.FindAll(TreeScope.Descendants,
+            var found = TabQueries.Try(new IntPtr(window.Current.NativeWindowHandle), () => tab.FindAll(
+                    TreeScope.Descendants,
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Tab))
                 .Cast<AutomationElement>().ToArray(), left, cancellationToken);
             return found is null ? ([], false) : (found, true);
@@ -284,7 +285,7 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
     // The app looks the element up itself, which costs far less than reading every control on the way to it. An app
     // too slow to answer within a reading's time is left to the whole reading, as before.
     internal UiAutomationView? Search(IntPtr handle, AutomationElement element, CancellationToken cancellationToken) =>
-        _search.Try(() => Find(handle, element), ObservationLimit, cancellationToken);
+        _search.Try(handle, () => Find(handle, element), ObservationLimit, cancellationToken);
 
     private UiAutomationView? Find(IntPtr handle, AutomationElement element)
     {

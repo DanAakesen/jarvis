@@ -260,16 +260,42 @@ public sealed class ControlContinuityTests
         }
         var brief = TimeSpan.FromMilliseconds(50);
 
-        Assert.Null(calls.Try(Stalled, brief, default));
-        Assert.Null(calls.Try(Stalled, brief, default));
+        Assert.Null(calls.Try(1, Stalled, brief, default));
+        Assert.Null(calls.Try(1, Stalled, brief, default));
         Assert.Equal(1, Volatile.Read(ref sent));
+        // Another window's call is still sent, and it has its own answer.
+        Assert.Equal("other", calls.Try(2, () => "other", TimeSpan.FromSeconds(5), default));
 
         release.Set();
         string? answer = null;
         Assert.True(SpinWait.SpinUntil(
-            () => (answer = calls.Try(() => "fresh", TimeSpan.FromSeconds(5), default)) is not null,
+            () => (answer = calls.Try(1, () => "fresh", TimeSpan.FromSeconds(5), default)) is not null,
             TimeSpan.FromSeconds(5)));
         Assert.Equal("fresh", answer);
+    }
+
+    [Fact]
+    public void NoMoreThanFourCallsAreLeftOut()
+    {
+        var calls = new BoundedCall();
+        using var release = new ManualResetEventSlim();
+        var sent = 0;
+        string Stalled()
+        {
+            Interlocked.Increment(ref sent);
+            release.Wait();
+            return "late";
+        }
+
+        for (var window = 1; window <= 6; window++)
+            Assert.Null(calls.Try(window, Stalled, TimeSpan.FromMilliseconds(20), default));
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref sent) == 4, TimeSpan.FromSeconds(5)));
+
+        release.Set();
+        Assert.True(SpinWait.SpinUntil(
+            () => calls.Try(6, () => "fresh", TimeSpan.FromSeconds(5), default) == "fresh",
+            TimeSpan.FromSeconds(5)));
+        Assert.Equal(4, Volatile.Read(ref sent));
     }
 
     [Fact]
@@ -287,8 +313,8 @@ public sealed class ControlContinuityTests
             return "late";
         }
 
-        Assert.Throws<OperationCanceledException>(() => calls.Try(Stalled, TimeSpan.FromSeconds(30), stop.Token));
-        Assert.Throws<OperationCanceledException>(() => calls.Try(Stalled, TimeSpan.FromSeconds(30), stop.Token));
+        Assert.Throws<OperationCanceledException>(() => calls.Try(1, Stalled, TimeSpan.FromSeconds(30), stop.Token));
+        Assert.Throws<OperationCanceledException>(() => calls.Try(1, Stalled, TimeSpan.FromSeconds(30), stop.Token));
         Assert.Equal(1, sent);
         release.Set();
     }
