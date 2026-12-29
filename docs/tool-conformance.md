@@ -126,7 +126,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `github_capabilities` | factory | chat and voice | unclassified | ok | "Read my GitHub App installation permission map and the operations tho…" (derived, #1) | ok (2 calls) | 96 |  |
 | `github_read` | factory | chat and voice | unclassified | ok | "show issue 12 on github" (en, #1) | ok (17 calls) | 337 |  |
 | `github_write` | factory | chat and voice | action | ok | "merge pull requesten" (da, #2) | ok (13 calls) | 590 |  |
-| `grocery_list` | core | chat and voice | unclassified | ok | "add milk to my shopping list" (en, #1) | ok (6 calls) | 260 |  |
+| `grocery_list` | core | chat and voice | unclassified | ok | "add milk to my shopping list" (en, #1) | ok (6 calls) | 248 |  |
 | `gym_lifts` | health | chat and voice | action | ok | "log a bench press of 80 kg for 5 reps" (en, #1) | ok (10 calls, 3 typed refusals or failures proven) | 233 |  |
 | `gym_sessions` | health | chat and voice | action | ok | "log a 45 minute running workout" (en, #1) | ok (8 calls, 2 typed refusals or failures proven) | 279 |  |
 | `health_coach_status` | health | chat and voice | unclassified | ok | "am I recovered" (en, #1) | ok (7 calls, 1 typed refusals or failures proven) | 204 |  |

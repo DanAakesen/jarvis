@@ -39,19 +39,20 @@ export function createGroceryWake({ store, sender, logger, now = Date.now }: Gro
 }
 
 const uuid = { type: 'string', pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' } as const;
-const text = (maxLength: number) => ({ type: 'string', maxLength }) as const;
+/** Titles and names have no length cap: only the request body limits bound them, so a long Apple row stays editable. */
+const revision = { type: 'string', minLength: 1, maxLength: 200 } as const;
 const object = <Properties extends Record<string, unknown>>(properties: Properties, optional: readonly string[] = []) => ({
   type: 'object', additionalProperties: false, properties,
   required: Object.keys(properties).filter(key => !optional.includes(key)),
 }) as const;
 
-const itemSchema = object({ id: uuid, title: text(4_000), completed: { type: 'boolean' }, revision: { ...text(500), minLength: 1 } });
+const itemSchema = object({ id: uuid, title: { type: 'string' }, completed: { type: 'boolean' }, revision });
 const changeFields = {
   requestId: uuid, kind: { type: 'string', enum: groceryChangeKinds }, itemId: uuid,
-  title: { ...text(500), pattern: '\\S' }, expectedRevision: { ...text(500), minLength: 1 }, afterRequestId: uuid,
+  title: { type: 'string', pattern: '\\S' }, expectedRevision: revision, afterRequestId: uuid,
 } as const;
 const optionalChangeFields = ['itemId', 'title', 'expectedRevision', 'afterRequestId'];
-const name = { ...text(500), minLength: 1 } as const;
+const name = { type: 'string', minLength: 1 } as const;
 const items = { type: 'array', maxItems: 20_000, items: itemSchema } as const;
 const apnsToken = { type: 'string', pattern: '^(?:[0-9a-fA-F]{2}){32,256}$' } as const;
 
@@ -132,19 +133,20 @@ export function createGroceriesModule(options: GroceriesModuleOptions): BackendM
     id: 'groceries',
     tools: [createGroceryTool(store, () => { void wake(); }, now)],
     registerRoutes: async (app) => {
-      const small = { bodyLimit: 16 * 1024, errorHandler: oversizedOrInvalid };
+      // Client edits keep the app's ordinary body limit; only the phone sends the whole list.
+      const client = { errorHandler: oversizedOrInvalid };
       const phone = { bodyLimit: groceryPhoneBodyLimit, errorHandler: oversizedOrInvalid };
 
       app.get('/groceries', { schema: { response } }, (request, reply) => answer(app, request, reply, () => store.read()));
 
-      app.post<{ Body: GroceryChangeRequest }>('/groceries/changes', { ...small, schema: { body: bodies.changes, response } },
+      app.post<{ Body: GroceryChangeRequest }>('/groceries/changes', { ...client, schema: { body: bodies.changes, response } },
         (request, reply) => answer(app, request, reply, async () => {
           const record = await store.apply(current => requestGroceryChange(current, request.body));
           if (record.changes.some(change => change.requestId === request.body.requestId && change.status === 'pending')) void wake();
           return record;
         }));
 
-      app.post<{ Body: { linkId: string } }>('/groceries/refresh', { ...small, schema: { body: bodies.linked, response } },
+      app.post<{ Body: { linkId: string } }>('/groceries/refresh', { ...client, schema: { body: bodies.linked, response } },
         (request, reply) => answer(app, request, reply, async () => {
           const record = await store.read();
           if (record.link?.id !== request.body.linkId) throw new GroceryError('grocery_link_changed', 409);
@@ -166,7 +168,7 @@ export function createGroceriesModule(options: GroceriesModuleOptions): BackendM
           return store.apply(current => syncGroceryList(current, request.body, keyHash, timestamp()));
         }));
 
-      app.post<{ Body: { linkId: string } }>('/groceries/unlink', { ...small, schema: { body: bodies.linked, response } },
+      app.post<{ Body: { linkId: string } }>('/groceries/unlink', { ...client, schema: { body: bodies.linked, response } },
         (request, reply) => answer(app, request, reply, () => {
           const keyHash = phoneKeyHash(request);
           return store.apply(current => unlinkGroceryList(current, request.body.linkId, keyHash));

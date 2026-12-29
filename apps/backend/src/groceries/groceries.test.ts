@@ -7,6 +7,8 @@ import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { coreModule } from '../core/index.js';
 import { createLogger } from '../logging.js';
+import { coreGroup } from '../pi/conformance/groups/core.testkit.js';
+import { buildConformanceWorld } from '../pi/conformance/world.testkit.js';
 import { createApprovalNotificationSender, type ApprovalNotificationSender } from '../push/approval-notifications.js';
 import { createMemoryGroceryStore } from './groceries.testkit.js';
 import { createGroceriesModule, groceryPhoneBodyLimit, groceryWakePayload } from './index.js';
@@ -289,7 +291,7 @@ describe('shared grocery list routes', () => {
     const big = Array.from({ length: 2_200 }, (_, n) => item(n + 1, 'x'.repeat(4_000)));
     expect(JSON.stringify(big).length).toBeGreaterThan(groceryPhoneBodyLimit);
     expect((await f.sync({ items: big })).body.error).toBe('grocery_payload_too_large');
-    expect((await f.sync({ items: [item(1, 'y'.repeat(4_001))] })).body.error).toBe('grocery_payload_too_large');
+    expect((await f.sync({ items: [item(1, 'Eggs', false, 'r'.repeat(201))] })).body.error).toBe('grocery_payload_too_large');
     expect((await f.sync({ items: [milk, milk] })).body.error).toBe('grocery_change_invalid');
     expect((await f.call('POST', '/groceries/link', { linkId: linkB, name: 'G', items: [] }, { 'x-grocery-key': keyB })).body.error)
       .toBe('grocery_payload_invalid');
@@ -299,6 +301,53 @@ describe('shared grocery list routes', () => {
     const many = Array.from({ length: 3_000 }, (_, n) => item(n + 1, `Thing ${n}`, n > 5));
     expect((await f.sync({ items: many })).body.items).toHaveLength(3_000);
     expect((await f.tool({ operation: 'read' })).items).toHaveLength(3_000);
+  });
+
+  it('keeps long rows whole and editable from Apple, the client route and PI', async () => {
+    const f = fixture();
+    const long = `Dinner:\nfresh pasta  ${'p'.repeat(60_000)}`;
+    const other = `Breakfast ${'o'.repeat(5_000)}`;
+    const rows = [item(1, long), item(2, other)];
+    const linked = await f.link({ items: rows });
+    expect(linked.body.items.map(entry => entry.title)).toEqual([long, other]);
+    const phone = fakePhone(f, rows);
+    const [first, second] = rows.map(entry => entry.id);
+
+    // The client route (Windows): rename and tick off, well past any earlier title cap.
+    const renamed = `${long} (two packs)`;
+    expect((await f.change({ requestId: id(95), kind: 'rename', itemId: first, expectedRevision: 'r0', title: renamed })).status).toBe(200);
+    expect((await f.change({ requestId: id(96), kind: 'complete', itemId: second, expectedRevision: 'r0' })).status).toBe(200);
+    await phone.drain();
+    expect(phone.apple.get(first!)).toMatchObject({ title: renamed, completed: false });
+    expect(phone.apple.get(second!)).toMatchObject({ title: other, completed: true });
+
+    // PI: read them whole, rename by id and by the exact long name, tick off by name.
+    const read = await f.tool({ operation: 'read' }) as { items: { title: string }[] };
+    expect(read.items.map(entry => entry.title)).toEqual([renamed, other]);
+    const again = `${renamed}\n${'q'.repeat(2_000)}`;
+    expect(await f.tool({ operation: 'rename', itemId: first, title: `  ${again}  ` }, '20')).toMatchObject({ queued: true, title: again });
+    expect(await f.tool({ operation: 'reopen', item: other }, '21')).toMatchObject({ queued: true });
+    expect(await f.tool({ operation: 'add', titles: [long] }, '22')).toMatchObject({ queued: true, added: [long] });
+    await phone.drain();
+    expect(phone.apple.get(first!)!.title).toBe(again);
+    expect(phone.apple.get(second!)!.completed).toBe(false);
+    expect((await f.get()).items.map(entry => entry.title)).toEqual([again, other, long]);
+  });
+
+  it('reaches PI whole through the tool door, however long the rows are', async () => {
+    const world = await buildConformanceWorld({ groups: [coreGroup] });
+    const turn = world.client.openTurn();
+    try {
+      await world.client.find(turn, 'grocery list');
+      const long = `Milk ${'x'.repeat(40_000)}`;
+      expect((await world.client.call(turn, 'grocery_list', { operation: 'rename', item: 'Milk', title: long })).outcome).toBe('ok');
+      const read = await world.client.call(turn, 'grocery_list', { operation: 'read' });
+      expect(read.truncated).toBe(false);
+      expect(read.result).toMatchObject({ unconfirmed: [{ kind: 'rename', title: long }] });
+    } finally {
+      turn.close();
+      await world.close();
+    }
   });
 
   it('sends a silent hint only to the linked phone token and forgets a rejected one', async () => {
@@ -320,7 +369,7 @@ describe('shared grocery list routes', () => {
     expect((await rejected.get()).link).toMatchObject({ id: linkA });
   });
 
-  it('delivers the hint to APNs as a priority 5 background push', async () => {
+  it('delivers a client edit to APNs as a priority 5 background push, with no alert registration involved', async () => {
     const requests: { headers: IncomingHttpHeaders; body: string }[] = [];
     const server = createServer();
     server.on('stream', (stream, headers) => {
@@ -335,7 +384,7 @@ describe('shared grocery list routes', () => {
         Date.now, () => connect(`http://127.0.0.1:${(server.address() as AddressInfo).port}`));
       const f = fixture({ sender });
       await f.link({ apnsToken: token });
-      await f.call('POST', '/groceries/refresh', { linkId: linkA });
+      await f.change({ requestId: id(97), kind: 'add', title: 'Eggs' });
       await expect.poll(() => requests.length).toBe(1);
       expect(requests[0]!.headers).toMatchObject({
         ':path': `/3/device/${token}`, 'apns-push-type': 'background', 'apns-priority': '5',
@@ -410,6 +459,8 @@ describe('grocery_list tool for Chat and Voice', () => {
     f.memory.rows.set(`grocery.list.${config.auth.ownerObjectId.toLowerCase()}`, JSON.stringify(record));
     await expect(f.tool({ operation: 'add', titles: ['Eggs'] })).rejects.toThrow('already waiting');
     expect((await f.change({ requestId: id(2000), kind: 'add', title: 'Eggs' })).body.error).toBe('grocery_queue_full');
+    // A client retrying an accepted edit after a lost answer is not turned away.
+    expect((await f.change({ requestId: id(1000), kind: 'add', title: 'n0' })).status).toBe(200);
   });
 
   it('keeps a separate record per owner account', async () => {

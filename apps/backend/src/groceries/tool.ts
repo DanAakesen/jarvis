@@ -14,8 +14,6 @@ interface Input {
   afterRequestId?: string;
 }
 
-/** The dispatcher refuses results over 1 MiB, so a huge checked-off history is left out, and the result says how much. */
-const maxReadCharacters = 700_000;
 const maxNames = 8;
 const staleAfterMs = 60_000;
 
@@ -64,7 +62,8 @@ function readResult(record: GroceryRecord) {
   const entry = ({ id, title, completed }: GroceryItem) => ({ itemId: id, title, completed });
   const waiting = changes.filter(change => change.status === 'pending' || change.status === 'uncertain');
   const refused = changes.filter(change => change.status === 'conflict' || change.status === 'failed').slice(-10);
-  const result = {
+  // Every row and its whole title, so any of them can be edited.
+  return {
     status: 'ok',
     list: link!.name, access: link!.status, lastSyncedAt: link!.syncedAt,
     items: [...open, ...done].map(entry),
@@ -74,8 +73,6 @@ function readResult(record: GroceryRecord) {
       ...(change.afterRequestId ? { afterRequestId: change.afterRequestId } : {}),
     })),
   };
-  if (JSON.stringify(result).length <= maxReadCharacters) return result;
-  return { ...result, items: open.map(entry), checkedOffItemsNotIncluded: done.length };
 }
 
 /** A repeat of a change already made reports what became of it and writes nothing. */
@@ -105,8 +102,9 @@ function replayResult(change: GroceryChange, name: string, list: string) {
 }
 
 async function add(store: GroceryStore, input: Input, request: FastifyRequest) {
+  // Titles are written as given, apart from surrounding space; normalising is only for matching.
   const titles = (input.titles ?? (input.title === undefined ? [] : [input.title]))
-    .map(title => title.replace(/\s+/gu, ' ').trim()).filter(Boolean);
+    .map(title => title.trim()).filter(Boolean);
   if (!titles.length) throw new ToolRefusal('Say which items to add in titles.');
   // Each run of the transition recomputes its outcome, so a retried write never reports a stale one.
   let outcome = { list: '', queued: [] as string[], onList: [] as string[], waiting: [] as string[], unsure: [] as string[], access: '' };
@@ -188,7 +186,7 @@ function targetOf(record: GroceryRecord, input: Input): Target {
 
 async function change(store: GroceryStore, input: Input, request: FastifyRequest) {
   const kind = input.operation as Exclude<GroceryChangeKind, 'add'>;
-  const title = kind === 'rename' ? input.title?.replace(/\s+/gu, ' ').trim() : undefined;
+  const title = kind === 'rename' ? input.title?.trim() : undefined;
   if (kind === 'rename' && !title) throw new ToolRefusal('Give the new name in title.');
   const after = input.afterRequestId;
   let result: Record<string, unknown> = {};
@@ -268,10 +266,10 @@ export function createGroceryTool(store: GroceryStore, wake: () => unknown, now:
       required: ['operation'],
       properties: {
         operation: { type: 'string', enum: ['read', 'add', 'complete', 'reopen', 'rename'] },
-        titles: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'string', minLength: 1, maxLength: 500 }, description: 'add: the item names.' },
-        item: { type: 'string', minLength: 1, maxLength: 500, description: 'complete, reopen, rename: the item\'s current name.' },
+        titles: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'string', minLength: 1 }, description: 'add: the item names.' },
+        item: { type: 'string', minLength: 1, description: 'complete, reopen, rename: the item\'s current name.' },
         itemId: { type: 'string', pattern: uuidPattern, description: 'complete, reopen, rename: an itemId from a read, instead of item.' },
-        title: { type: 'string', minLength: 1, maxLength: 500, description: 'rename: the new name.' },
+        title: { type: 'string', minLength: 1, description: 'rename: the new name.' },
         allowDuplicate: { type: 'boolean', description: 'add: add even though an unticked or waiting item has the same name.' },
         afterRequestId: { type: 'string', pattern: uuidPattern, description: 'complete, reopen, rename: the waiting edit of this item that this one builds on.' },
       },

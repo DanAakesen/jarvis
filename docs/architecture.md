@@ -487,7 +487,7 @@ To roll back, switch to `legacy` on the compatible image. Retain the schema, wor
 
 ## Shared grocery list
 
-The grocery list Dan shares in Apple Reminders stays Apple's. The linked iPhone alone reads and writes it through EventKit and mirrors the chosen list's name, rows and access state to the backend, where one owner-scoped JSON record in `dbo.settings` (no table of its own) holds them with the queued edits. Windows, Chat and Voice read that record and queue edits in it; compare-and-write serialises edits, syncs and receipts. An edit is confirmed only by the phone's receipt, sent after it reads the change back. A silent APNs hint without grocery data goes to the linked phone's token only. [`groceries/`](../apps/backend/src/groceries/index.ts) owns the routes and the `grocery_list` tool; the [contract](ios/integration-contract.md#16-shared-grocery-list-apple-reminders) defines keys, chaining and apply rules.
+The grocery list Dan shares in Apple Reminders stays Apple's. The linked iPhone alone reads and writes it through EventKit and mirrors the chosen list's name, rows and access state to the backend, where one owner-scoped JSON record in `dbo.settings` (no table of its own) holds them with the queued edits. Windows, Chat and Voice read that record and queue edits in it; compare-and-write serialises edits, syncs and receipts. An edit is confirmed only by the phone's receipt, sent after it reads the change back. A silent APNs hint without grocery data goes to the linked phone's token only. [`groceries/`](../apps/backend/src/groceries/index.ts) owns the routes and the `grocery_list` tool; the [contract](ios/integration-contract.md#19-shared-grocery-list-apple-reminders) defines keys, chaining and apply rules.
 
 ```mermaid
 flowchart LR
