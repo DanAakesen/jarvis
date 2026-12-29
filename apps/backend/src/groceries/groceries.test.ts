@@ -130,6 +130,8 @@ async function otherEdits(f: ReturnType<typeof fixture>, count: number) {
 
 describe('delayed replays after the histories have rolled over', () => {
   const add = { requestId: id(3000), kind: 'add', title: 'Eggs' };
+  const outcomesOf = (state: GroceryState, requestId: string) =>
+    state.changes.filter(change => change.requestId === requestId).map(change => change.status);
 
   it.each(['confirmed', 'uncertain', 'failed', 'conflict'])('never queues a %s add again, and reports what became of it', async status => {
     const f = fixture();
@@ -137,12 +139,15 @@ describe('delayed replays after the histories have rolled over', () => {
     await f.change(add); // The answer never reaches the PC.
     await f.sync({ items: [milk], receipts: [{ requestId: add.requestId, status }] });
     await otherEdits(f, 501);
-    expect((await f.get()).changes.map(change => change.requestId)).not.toContain(add.requestId);
+    // Only what Apple confirmed leaves the list; anything else is still there on the next read.
+    const listed = status === 'confirmed' ? [] : [status];
+    expect(outcomesOf(await f.get(), add.requestId)).toEqual(listed);
 
     const replay = await f.change(add);
     expect(replay.status).toBe(200);
     expect(replay.body.changes.filter(change => change.requestId === add.requestId)).toEqual([{ ...add, status }]);
     const after = await f.get();
+    expect(outcomesOf(after, add.requestId)).toEqual(listed);
     expect(statuses(after)).not.toContain('pending');
     // The phone has forgotten it as well, so only the server's memory keeps it off the list.
     const phone = fakePhone(f, [milk]);
@@ -152,24 +157,107 @@ describe('delayed replays after the histories have rolled over', () => {
     expect((await f.change({ ...add, title: 'Bacon' })).body.error).toBe('grocery_request_reused');
   });
 
-  it('answers a repeated Chat or Voice turn without queueing it again', async () => {
+  it('keeps warning about and guarding a possibly saved add until Apple confirms that title', async () => {
     const f = fixture();
     await f.link();
     await f.tool({ operation: 'add', titles: ['Eggs'] }, '40');
     const [queued] = (await f.get()).changes;
     await f.sync({ items: [milk], receipts: [{ requestId: queued!.requestId, status: 'uncertain' }] });
-    await otherEdits(f, 201);
+    await otherEdits(f, 501);
+    const read = await f.tool({ operation: 'read' });
+    expect(read.unconfirmed).toEqual([expect.objectContaining({ title: 'Eggs', status: 'uncertain' })]);
+    const spoken = f.app.jarvisTools.get('grocery_list')!.readout!(read, { operation: 'read' }, 'en');
+    expect(spoken).toContain('Could not confirm: Eggs.');
+    // The same turn again, and a new request for the same title.
     expect(await f.tool({ operation: 'add', titles: ['Eggs'] }, '40')).toMatchObject({ status: 'unverified', replayed: true });
+    expect(await f.tool({ operation: 'add', titles: ['eggs'] }, '41')).toMatchObject({ status: 'unverified' });
     expect(statuses(await f.get())).not.toContain('pending');
+
+    await f.change({ requestId: id(3001), kind: 'add', title: 'Eggs' });
+    await f.sync({ items: [milk, item(2, 'Eggs')], receipts: [{ requestId: id(3001), status: 'confirmed' }] });
+    const settled = await f.get();
+    expect(outcomesOf(settled, queued!.requestId)).toEqual([]);
+    expect(outcomesOf(settled, id(3001))).toEqual(['confirmed']);
+    // Settled is not forgotten: the first request still reports what is known about it, until the phone says more.
+    const first = { requestId: queued!.requestId, kind: 'add', title: 'Eggs' };
+    expect(outcomesOf((await f.change(first)).body, queued!.requestId)).toEqual(['uncertain']);
+    await f.sync({ items: [milk, item(2, 'Eggs')], receipts: [{ requestId: queued!.requestId, status: 'failed' }] });
+    expect(outcomesOf((await f.change(first)).body, queued!.requestId)).toEqual(['failed']);
+  });
+
+  it('takes later phone evidence for a listed edit instead of repeating the doubt', async () => {
+    const f = fixture();
+    await f.link();
+    await f.change(add);
+    await f.sync({ items: [milk], receipts: [{ requestId: add.requestId, status: 'uncertain' }] });
+    await otherEdits(f, 501);
+    await f.sync({ items: [milk, item(2, 'Eggs')], receipts: [{ requestId: add.requestId, status: 'confirmed' }] });
+    expect(statuses(await f.get())).not.toContain('uncertain');
+    expect(outcomesOf((await f.change(add)).body, add.requestId)).toEqual(['confirmed']);
+    expect(statuses(await f.get())).not.toContain('pending');
+  });
+
+  it('settles an unconfirmed row edit after a later confirmed one, or when its row has left the list', async () => {
+    const f = fixture();
+    const bread = item(2, 'Bread');
+    await f.link({ items: [milk, bread] });
+    const edit = (n: number, kind: string, itemId: string, title?: string) =>
+      f.change({ requestId: id(n), kind, itemId, expectedRevision: 'r0', ...(title ? { title } : {}) });
+    await edit(3002, 'complete', milk.id);
+    await edit(3003, 'rename', milk.id, 'Oat milk');
+    await edit(3004, 'rename', bread.id, 'Rye bread');
+    const refused = [3002, 3003, 3004].map(n => ({ requestId: id(n), status: 'failed' }));
+    await f.sync({ items: [milk, bread], receipts: refused });
+    // Unticking settles the failed tick, not the failed rename.
+    await edit(3005, 'reopen', milk.id);
+    await f.sync({ items: [milk, bread], receipts: [{ requestId: id(3005), status: 'confirmed' }] });
+    expect((await f.get()).changes.map(change => change.requestId)).toEqual([id(3003), id(3004), id(3005)]);
+    // The bread row is deleted in Apple: there is nothing left to redo, and its new name is not kept.
+    await f.sync({ items: [milk] });
+    expect((await f.get()).changes.map(change => change.requestId)).toEqual([id(3003), id(3005)]);
+    expect(f.raw()).not.toMatch(/bread/iu);
+  });
+
+  it('shows an edit of a deleted row as not applied before letting it go', async () => {
+    const f = fixture();
+    const bread = item(2, 'Bread');
+    await f.link({ items: [milk, bread] });
+    await f.change({ requestId: id(3006), kind: 'complete', itemId: bread.id, expectedRevision: 'r0' });
+    const reported = await f.sync({ items: [milk], receipts: [{ requestId: id(3006), status: 'conflict' }] });
+    expect(statuses(reported.body)).toEqual(['conflict']);
+    expect(statuses((await f.sync({ items: [milk] })).body)).toEqual([]);
+  });
+
+  it('reports each item of a repeated turn as it stands', async () => {
+    const f = fixture();
+    await f.link();
+    const args = { operation: 'add', titles: ['Eggs', 'Jam', 'Tea', 'Rice', 'Oats'] };
+    await f.tool(args, '50');
+    const ids = Object.fromEntries((await f.get()).changes.map(change => [change.title, change.requestId]));
+    await f.sync({ items: [milk, item(2, 'Rice')], receipts: [
+      { requestId: ids.Eggs!, status: 'failed' }, { requestId: ids.Jam!, status: 'uncertain' },
+      { requestId: ids.Tea!, status: 'conflict' }, { requestId: ids.Rice!, status: 'confirmed' },
+    ] });
+    const repeat = await f.tool(args, '50');
+    expect(repeat).toMatchObject({ status: 'unverified', outcomes: [
+      { title: 'Eggs', status: 'failed' }, { title: 'Jam', status: 'uncertain' }, { title: 'Tea', status: 'conflict' },
+      { title: 'Rice', status: 'saved' }, { title: 'Oats', status: 'waiting' },
+    ] });
+    expect(repeat).not.toHaveProperty('queued');
+    expect(repeat.confirmation).toBe('I could not confirm whether "Jam" was saved; check "Groceries" before adding again. ' +
+      '"Eggs" was not saved in Apple Reminders. "Tea" was not added because the list changed meanwhile. ' +
+      '"Oats" already waiting to be added. "Rice" already saved on "Groceries" in Apple Reminders.');
   });
 
   it('never brings a replaced link back after more than fifty others, and keeps no titles', async () => {
     const f = fixture();
     await f.link();
     await f.change(add);
+    await f.sync({ items: [milk], receipts: [{ requestId: add.requestId, status: 'uncertain' }] });
     let previous = linkA;
     for (let n = 1; n <= 51; n += 1) {
-      expect((await f.link({ linkId: id(5000 + n), previousLinkId: previous, key: keyB })).status).toBe(200);
+      const relinked = await f.link({ linkId: id(5000 + n), previousLinkId: previous, key: keyB });
+      expect(relinked.body.changes).toEqual([]);
       previous = id(5000 + n);
     }
     await f.call('POST', '/groceries/unlink', { linkId: previous }, { 'x-grocery-key': keyB });
@@ -352,7 +440,7 @@ describe('shared grocery list routes', () => {
     const big = Array.from({ length: 2_200 }, (_, n) => item(n + 1, 'x'.repeat(4_000)));
     expect(JSON.stringify(big).length).toBeGreaterThan(groceryPhoneBodyLimit);
     expect((await f.sync({ items: big })).body.error).toBe('grocery_payload_too_large');
-    expect((await f.sync({ items: [item(1, 'Eggs', false, 'r'.repeat(201))] })).body.error).toBe('grocery_payload_too_large');
+    expect((await f.sync({ items: [item(1, 'Eggs', false, 'r'.repeat(201))] })).body.error).toBe('grocery_payload_invalid');
     expect((await f.sync({ items: [milk, milk] })).body.error).toBe('grocery_change_invalid');
     expect((await f.call('POST', '/groceries/link', { linkId: linkB, name: 'G', items: [] }, { 'x-grocery-key': keyB })).body.error)
       .toBe('grocery_payload_invalid');
@@ -388,7 +476,7 @@ describe('shared grocery list routes', () => {
     const again = `${renamed}\n${'q'.repeat(2_000)}`;
     expect(await f.tool({ operation: 'rename', itemId: first, title: `  ${again}  ` }, '20')).toMatchObject({ queued: true, title: again });
     expect(await f.tool({ operation: 'reopen', item: other }, '21')).toMatchObject({ queued: true });
-    expect(await f.tool({ operation: 'add', titles: [long] }, '22')).toMatchObject({ queued: true, added: [long] });
+    expect(await f.tool({ operation: 'add', titles: [long] }, '22')).toMatchObject({ queued: true, outcomes: [{ title: long, status: 'queued' }] });
     await phone.drain();
     expect(phone.apple.get(first!)!.title).toBe(again);
     expect(phone.apple.get(second!)!.completed).toBe(false);
@@ -472,7 +560,7 @@ describe('grocery_list tool for Chat and Voice', () => {
     expect(first).toMatchObject({ queued: true });
     expect(again).not.toHaveProperty('queued');
     expect((await f.get()).changes.map(change => change.title)).toEqual(['Eggs', 'Bread']);
-    expect(await f.tool({ operation: 'add', titles: ['Eggs'] }, '8')).toMatchObject({ status: 'already_exists', alreadyWaiting: ['Eggs'] });
+    expect(await f.tool({ operation: 'add', titles: ['Eggs'] }, '8')).toMatchObject({ status: 'pending', outcomes: [{ title: 'Eggs', status: 'waiting' }] });
     const [eggs] = (await f.get()).changes;
     await f.sync({ items: [milk], receipts: [{ requestId: eggs!.requestId, status: 'uncertain' }] });
     expect(await f.tool({ operation: 'add', titles: ['eggs'] }, '9')).toMatchObject({ status: 'unverified' });

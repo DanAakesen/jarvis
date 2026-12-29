@@ -441,8 +441,8 @@ export function confirmToolCall(
       return safeDetail(confirmation) ?? shown;
     }
     if (tool === 'grocery_list') {
-      // The list tool states itself whether Apple confirmed, only queued or did not take the edit.
-      const sentence = safeDetail(confirmation, 1_000);
+      // The list tool states itself whether Apple confirmed, only queued or did not take the edit, item by item when mixed.
+      const sentence = safeDetail(confirmation, 4_000);
       if (sentence) return sentence;
     }
     const effect = context?.effect ?? (readOnlyTools.has(tool) ? 'read' : undefined);

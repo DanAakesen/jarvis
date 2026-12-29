@@ -148,6 +148,8 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'groceries', en: 'what is on the grocery list', da: 'hvad står der på indkøbslisten', tools: ['grocery_list'] },
   { intent: 'groceries', en: 'tick off milk on the shopping list', da: 'afkryds mælk på indkøbslisten', tools: ['grocery_list'] },
   { intent: 'groceries', en: 'put eggs on the grocery list', da: 'sæt æg på handlelisten', tools: ['grocery_list'] },
+  // With no linked list the same words are still a task, so task creation must come back in the first search too.
+  { intent: 'tasks', en: 'add milk to my shopping list', da: 'tilføj mælk til indkøbslisten', tools: ['vault_task_create'] },
   { intent: 'calendar', en: 'what is my schedule for tomorrow', da: 'hvad har jeg i kalenderen i morgen', tools: ['calendar_list_events', 'calendar_today_agenda'] },
   { intent: 'calendar', en: 'cancel the meeting tomorrow', da: 'aflys mødet i morgen', tools: ['calendar_delete_event'] },
   { intent: 'mail', en: 'do I have any new emails', da: 'har jeg nogle nye mails', tools: ['mail_search'] },

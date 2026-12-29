@@ -111,7 +111,7 @@ export const coreGroup: GroupFactory = (context) => {
   const cases: Record<string, readonly ToolCase[]> = {
     grocery_list: [
       { label: 'read the linked list', arguments: { operation: 'read' }, check: (result) => expectList(result, 'items') },
-      { label: 'add an item', arguments: { operation: 'add', titles: ['Eggs'] }, check: (result) => expectFields(result, { queued: true, added: ['Eggs'] }) },
+      { label: 'add an item', arguments: { operation: 'add', titles: ['Eggs'] }, check: (result) => expectFields(result, { queued: true, outcomes: [{ title: 'Eggs', status: 'queued' }] }) },
       { label: 'add an item already on the list', arguments: { operation: 'add', titles: ['Milk'] }, check: (result) => expectFields(result, { status: 'already_exists' }) },
       { label: 'tick an item off', arguments: { operation: 'complete', item: 'Bread' }, check: (result) => expectFields(result, { queued: true }) },
       { label: 'untick an item', arguments: { operation: 'reopen', item: 'Coffee' }, check: (result) => expectFields(result, { queued: true }) },

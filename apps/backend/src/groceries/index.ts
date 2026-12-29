@@ -91,8 +91,7 @@ const errorSchema = object({ error: { type: 'string' } });
 const response = { 200: stateSchema, 400: errorSchema, 403: errorSchema, 409: errorSchema, 413: errorSchema, 429: errorSchema, 503: errorSchema };
 
 function oversizedOrInvalid(error: FastifyError, _request: FastifyRequest, reply: FastifyReply) {
-  if (error.code === 'FST_ERR_CTP_BODY_TOO_LARGE' ||
-      error.validation?.some(issue => issue.keyword === 'maxItems' || issue.keyword === 'maxLength')) {
+  if (error.code === 'FST_ERR_CTP_BODY_TOO_LARGE' || error.validation?.some(issue => issue.keyword === 'maxItems')) {
     return reply.code(413).send({ error: 'grocery_payload_too_large' });
   }
   if (error.validation) return reply.code(400).send({ error: 'grocery_payload_invalid' });

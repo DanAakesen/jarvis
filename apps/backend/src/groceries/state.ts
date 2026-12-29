@@ -55,9 +55,13 @@ export class GroceryError extends Error {
 }
 
 export const maxPendingChanges = 500;
-const maxSettledChanges = 200;
+/** How many confirmed edits stay listed. Unconfirmed ones stay until something settles them. */
+const maxListedConfirmed = 200;
 
 export const emptyGroceryRecord = (): GroceryRecord => ({ version: 1, link: null, items: [], changes: [], retired: [] });
+
+/** Compares titles the way Dan means them; titles themselves are never rewritten. */
+export const titleKey = (title: string) => title.normalize('NFC').replace(/\s+/gu, ' ').trim().toLocaleLowerCase('da');
 
 export const groceryKeyHash = (key: string) => createHash('sha256').update(key, 'utf8').digest('hex');
 
@@ -77,22 +81,47 @@ const digestOf = (change: GroceryChange | GroceryChangeRequest) => createHash('s
 export const answeredStatus = (record: GroceryRecord, requestId: string) =>
   record.answered?.[requestId]?.split(':')[0] as GroceryReceiptStatus | undefined;
 
-/**
- * Pending changes stay until the phone answers them, and so do the edits they build on. Otherwise only the most recent answered
- * ones stay listed. An older one keeps its identity and outcome, so however late it is sent again it is never queued twice.
- */
-function withHistory(record: GroceryRecord, changes: readonly GroceryChange[]): GroceryRecord {
-  const needed = new Set(changes.filter(change => change.status === 'pending').map(change => change.afterRequestId));
-  const droppable = (change: GroceryChange) => change.status !== 'pending' && !needed.has(change.requestId);
-  let surplus = changes.filter(droppable).length - maxSettledChanges;
-  if (surplus <= 0) return { ...record, changes };
-  const answered = { ...record.answered };
-  const listed = changes.filter(change => {
-    if (!droppable(change) || surplus-- <= 0) return true;
-    answered[change.requestId] = `${change.status}:${digestOf(change)}`;
-    return false;
+/** What an edit is about, so a later confirmed edit of the same thing can settle an earlier unconfirmed one. */
+const subjectOf = (change: GroceryChange) => change.kind === 'add'
+  ? `add:${titleKey(change.title!)}` : `${change.kind === 'rename' ? 'name' : 'done'}:${change.itemId}`;
+
+/** The earlier unconfirmed edits that a later confirmed edit of the same thing has settled. */
+function superseded(changes: readonly GroceryChange[]): string[] {
+  const confirmed = new Set<string>();
+  return [...changes].reverse().flatMap(change => {
+    if (change.status === 'confirmed') { confirmed.add(subjectOf(change)); return []; }
+    return change.status !== 'pending' && confirmed.has(subjectOf(change)) ? [change.requestId] : [];
   });
-  return { ...record, changes: listed, answered };
+}
+
+/**
+ * Pending edits stay listed until the phone answers them, and so do the edits they build on. Uncertain, failed and conflicting
+ * ones stay listed so Dan can see they may not have reached Apple, until they are settled. Of the confirmed ones only the latest
+ * stay listed. An edit that leaves keeps its identity and outcome, without titles, so it is never queued twice.
+ */
+function withHistory(record: GroceryRecord, changes: readonly GroceryChange[], offList: readonly string[] = []): GroceryRecord {
+  const needed = new Set(changes.filter(change => change.status === 'pending').map(change => change.afterRequestId));
+  const confirmed = changes.filter(change => change.status === 'confirmed' && !needed.has(change.requestId));
+  const leaving = new Set([
+    ...confirmed.slice(0, Math.max(0, confirmed.length - maxListedConfirmed)).map(change => change.requestId),
+    ...superseded(changes), ...offList,
+  ].filter(requestId => !needed.has(requestId)));
+  if (leaving.size === 0) return { ...record, changes };
+  const answered = { ...record.answered };
+  for (const change of changes) {
+    if (leaving.has(change.requestId)) answered[change.requestId] = `${change.status}:${digestOf(change)}`;
+  }
+  return { ...record, changes: changes.filter(change => !leaving.has(change.requestId)), answered };
+}
+
+/** The phone can still settle an uncertain edit that is no longer listed. */
+function withLaterEvidence(answered: GroceryRecord['answered'], receipts: ReadonlyMap<string, GroceryReceiptStatus>) {
+  let result = answered;
+  for (const [requestId, status] of receipts) {
+    const past = result?.[requestId];
+    if (past?.startsWith('uncertain:')) result = { ...result, [requestId]: `${status}${past.slice('uncertain'.length)}` };
+  }
+  return result;
 }
 
 /** Relinking is a manual step, so every earlier link is remembered: none of them may ever return. */
@@ -150,14 +179,22 @@ export function syncGroceryList(record: GroceryRecord, input: {
     return status === change.status ? change : { ...change, status };
   });
   const linked = input.status === 'linked';
+  // Once the phone's list no longer holds a row, an unconfirmed edit of it has nothing left to redo. Only edits already
+  // shown as unconfirmed go, so every outcome is listed at least once.
+  const rows = new Set(input.items.map(item => item.id));
+  const offList = !linked ? [] : record.changes
+    .filter(change => change.status !== 'pending' && change.status !== 'confirmed' && change.itemId && !rows.has(change.itemId))
+    .map(change => change.requestId);
+  const answered = withLaterEvidence(record.answered, receipts);
   return withHistory({
     ...record,
+    ...(answered ? { answered } : {}),
     link: {
       ...link, name: input.name, status: input.status, syncedAt: linked ? now : link.syncedAt,
       ...(input.apnsToken === undefined ? {} : { apnsToken: input.apnsToken.toLowerCase() }),
     },
     items: linked ? input.items : [],
-  }, changes);
+  }, changes, offList);
 }
 
 export function unlinkGroceryList(record: GroceryRecord, linkId: string, keyHash: string): GroceryRecord {
