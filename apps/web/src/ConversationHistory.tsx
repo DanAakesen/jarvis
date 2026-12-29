@@ -83,6 +83,13 @@ type QueuedMessage = { recovery?: RecoverableTurn; id: number; text: string; att
 const followThreshold = 32;
 /** The iPhone's words for a press the server had already stored. */
 const alreadySent = 'This draft was already sent. Nothing was sent twice.';
+/** Why files left an unsent message: a stored message of Dan's already holds them. */
+const sentEarlier = (names: readonly string[]) =>
+  `${names.map((name) => `“${name}”`).join(' and ')} already went with your earlier message`;
+const removedFromDraft = (names: readonly string[]) =>
+  `Removed from this draft: ${sentEarlier(names)}. Attach ${names.length > 1 ? 'them' : 'it'} again to ask about ${names.length > 1 ? 'them' : 'it'}.`;
+const heldBack = (names: readonly string[]) =>
+  `Not sent: ${sentEarlier(names)}. Restore this to attach ${names.length > 1 ? 'them' : 'it'} again or send it without.`;
 
 /** The unsent message survives moving between pages in this tab, for its own account; it is never sent anywhere.
  * `holds` names the failed message those words were restored from: one entry, so a failed write cannot separate them. */
@@ -345,6 +352,7 @@ export function ConversationHistory({
   const [steers, setSteers] = useState<QueuedMessage[]>([]);
   const [failedTurns, setFailedTurns] = useState<FailedTurn[]>(recovered.failedTurns);
   const failedRef = useRef(failedTurns);
+  const queueRef = useRef(queue);
   // The restored message the composer still holds, only if the record agrees: either write can have failed.
   const [held, setHeld] = useState(() => recovered.failedTurns.find((turn) =>
     turn.id === saved.holds && turn.text === saved.text && !turn.messageId)?.id);
@@ -363,6 +371,7 @@ export function ConversationHistory({
   const turnRoot = useRef<string | null>(null);
   useLayoutEffect(() => {
     failedRef.current = failedTurns;
+    queueRef.current = queue;
     const pending = activeMessage ? [activeMessage, ...steers] : steers;
     const unavailable = !saveConversationRecovery(recoveryKey, { queue, failedTurns, pending });
     let active = true;
@@ -415,7 +424,8 @@ export function ConversationHistory({
   const dragDepth = useRef(0);
   const [fileDrag, setFileDrag] = useState(false);
   const attachments = useChatAttachments(ownerToken, config);
-  const { ready: readyFiles, uploading: uploadingFiles, take: takeFiles, restore: restoreFiles, discard: discardFiles, add: addFiles, isEmpty: noFiles } = attachments;
+  const { ready: readyFiles, uploading: uploadingFiles, take: takeFiles, restore: restoreFiles, discard: discardFiles, add: addFiles, isEmpty: noFiles,
+    clearProblems: clearFileProblems } = attachments;
   const transcript = useRef<HTMLDivElement>(null);
   const followedTranscript = useRef<HTMLDivElement | null>(null);
   const inputBar = useRef<HTMLDivElement>(null);
@@ -471,24 +481,35 @@ export function ConversationHistory({
       return row.submissionKind === 'turn' && row.id !== turnRoot.current ? [{ ...turn, messageId: row.id }] : [];
     }));
   }, [hold, holdsExactFiles]);
-  /** A stored message owns its uploads: nothing unsent may carry them again, except that same press. */
+  /** A stored message owns its uploads: no other unsent message may carry them. One that did is kept for Dan instead
+   * of being sent, changed, without him. The same press keeps them, so an exact retry stays exact. */
   const releaseStored = useCallback((rows: readonly ConversationHistoryMessage[]) => {
     const owners = new Map(rows.flatMap((row) =>
       (row.attachments ?? []).map((file) => [file.id, row.submissionId] as const)));
     if (!owners.size) return;
-    const without = <T extends QueuedMessage>(turns: T[]) => {
-      const next = turns.map((turn) => {
-        const kept = turn.attachments?.filter((file) =>
-          !owners.has(file.id) || (turn.submissionId !== undefined && owners.get(file.id) === turn.submissionId));
-        // Without the file it is another message, so another press.
-        return !kept || kept.length === turn.attachments!.length ? turn
-          : { ...turn, attachments: kept, submissionId: crypto.randomUUID() };
-      });
-      return next.some((turn, index) => turn !== turns[index]) ? next : turns;
+    // Words still in the composer after `settle` are a draft Dan is writing.
+    releaseFiles([...owners.keys()], draftValue.current ? removedFromDraft : undefined);
+    const withhold = (turn: QueuedMessage): FailedTurn | null => {
+      const taken = (turn.attachments ?? []).filter((file) => owners.has(file.id) &&
+        !(turn.submissionId !== undefined && owners.get(file.id) === turn.submissionId));
+      if (!taken.length) return null;
+      return {
+        ...turn, attachments: turn.attachments!.filter((file) => !taken.includes(file)),
+        // Without them it is another message, so another press.
+        submissionId: crypto.randomUUID(),
+        error: heldBack(taken.map((file) => file.name)), partialReply: '', acknowledgment: '',
+      };
     };
-    releaseFiles([...owners.keys()]);
-    setQueue(without);
-    setFailedTurns((current) => without(current));
+    const held = queueRef.current.flatMap((turn) => withhold(turn) ?? []);
+    if (held.length) {
+      setQueue((current) => current.filter((turn) => !held.some((entry) => entry.id === turn.id)));
+      if (held.length === queueRef.current.length) setQueuePaused(false);
+    }
+    setFailedTurns((current) => {
+      const next = current.map((turn) => (turn.messageId ? null : withhold(turn)) ?? turn);
+      const added = held.filter((entry) => !current.some((turn) => turn.id === entry.id));
+      return added.length || next.some((turn, index) => turn !== current[index]) ? [...next, ...added] : current;
+    });
   }, [releaseFiles]);
   const showPage = useCallback((page: ConversationHistoryPage) => {
     for (const row of page.messages) if (row.replyToTurnId) answered.current.set(row.replyToTurnId, row);
@@ -994,6 +1015,7 @@ export function ConversationHistory({
       setTurnError('Enable video in More before asking Jarvis to inspect a frame.');
       return;
     }
+    if (withFiles) clearFileProblems();
     const files = hasFiles ? takeFiles() : [];
     draftValue.current = '';
     setDraft('');
@@ -1049,7 +1071,7 @@ export function ConversationHistory({
       return;
     }
     setQueue((current) => [...current, queued]);
-  }, [camera, config, failedTurns, hold, noFiles, noteReceived, readyFiles, revealHistory, screenShare?.sharing, sending, takeFiles, ownerToken, uploadingFiles, voiceActive]);
+  }, [camera, config, clearFileProblems, failedTurns, hold, noFiles, noteReceived, readyFiles, revealHistory, screenShare?.sharing, sending, takeFiles, ownerToken, uploadingFiles, voiceActive]);
 
   useEffect(() => {
     const intent = conversationIntents.pending[0];

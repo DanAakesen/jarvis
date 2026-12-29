@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { fireEvent, render, screen, within } from '@testing-library/react';
+import { useLayoutEffect } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { TasksPanel } from './TasksPanel';
-import { forgetUnsettledCreates } from './unsettled-creates';
+import { VaultTaskUnconfirmed } from './tasks-data';
+import { forgetUnsettledCreates, keepCreate, type UnsettledCreate } from './unsettled-creates';
 
 vi.mock('../activity-context', () => ({ useJarvisActivity: () => ({ latestActivity: null }) }));
 afterEach(() => { vi.unstubAllGlobals(); forgetUnsettledCreates(); });
@@ -104,6 +106,27 @@ it('checks again on request and finds a write that landed later, without creatin
 
   expect(await screen.findByText(sameTitle)).not.toBeNull();
   expect(posts).toHaveLength(1);
+});
+
+// A layout effect runs after the panel has rendered and before its effects.
+function BeforeEffects({ run }: { run: () => void }) {
+  useLayoutEffect(() => { run(); }, [run]);
+  return null;
+}
+
+it('does not stay Adding when the create it came back to fails between render and effect', async () => {
+  const posts = failCreate([]);
+  const create: UnsettledCreate = {
+    attempt: { attempt: 1, text: 'Buy milk', scope: 'personal', due: '', time: '' }, draft: 'Buy milk', date: '',
+    saved: Promise.reject(new VaultTaskUnconfirmed()),
+  };
+  keepCreate(JSON.stringify(['https://api.example.test', undefined]), create);
+  render(<><TasksPanel id="tasks" backendUrl="https://api.example.test" getAccessToken={async () => 'fixture'}
+    onOpenNote={() => {}} onClose={() => {}} /><BeforeEffects run={() => { create.failure = new VaultTaskUnconfirmed(); }} /></>);
+
+  expect(await screen.findByText(mayBeSaved)).not.toBeNull();
+  expect(screen.getByRole('button', { name: 'Add again' }).hasAttribute('disabled')).toBe(false);
+  expect(posts).toHaveLength(0);
 });
 
 it('keeps a retained draft on its own list and reports a definite rejection as one', async () => {

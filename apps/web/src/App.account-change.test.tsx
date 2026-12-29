@@ -671,6 +671,82 @@ const historyConfirms = async () => {
   await settle();
 };
 
+const draftDetached = 'Removed from this draft: “a.txt” already went with your earlier message. Attach it again to ask about it.';
+const heldBack = 'Not sent: “a.txt” already went with your earlier message. Restore this to attach it again or send it without.';
+
+/** Dan's message and file are stored but the answer is lost; while another reply runs, he restores them. */
+async function restoreBehindRunningTurn() {
+  await openChat();
+  await attach(textFile('a.txt'));
+  lost = true;
+  await type('About the file');
+  await screen.findByRole('button', { name: 'Restore message' });
+  await answering('Another question', '22');
+  await restore();
+}
+/** Sends words the server accepts and keeps answering. */
+async function answering(text: string, id: string) {
+  const sent = sends.length;
+  await type(text);
+  await vi.waitFor(() => expect(sends).toHaveLength(sent + 1));
+  await acceptTurn(text, id);
+}
+const acceptTurn = (text: string, id: string) => act(async () => {
+  turn!.enqueue(frame('user', { id, sessionId: '7', role: 'dan', text, model: null, at }));
+});
+const finishTurn = (id: string) => act(async () => {
+  turn!.enqueue(frame('done', { id, sessionId: '7', role: 'jarvis', text: `Answer ${id}`, model: null, at }));
+  turn!.close();
+});
+/** History confirms the first press; coming back also reattaches the running reply, on a new stream. */
+async function historyConfirmsDuringReply() {
+  replay = () => new Response(new ReadableStream({ start(controller) { turn = controller; } }));
+  const streamed = turn;
+  await historyConfirms();
+  await vi.waitFor(() => expect(turn).not.toBe(streamed), { timeout: 5000 });
+}
+
+it('never sends a queued question without the file history shows was already sent', async () => {
+  await restoreBehindRunningTurn();
+  await type('What does the file say?');
+  await type('Unrelated', 'queue');
+  await historyConfirmsDuringReply();
+  await finishTurn('23');
+  await vi.waitFor(() => expect(sends).toHaveLength(3));
+  await settle();
+
+  expect(bodies.map(({ text, attachmentIds }) => [text, attachmentIds])).toEqual([
+    ['About the file', [uploadedId]], ['Another question', undefined], ['Unrelated', undefined],
+  ]);
+  expect(shows('What does the file say?')).toBe(1);
+  expect(shows(heldBack)).toBe(1);
+  expect(auth.deleted).toEqual([]);
+
+  // Dan decides: the words come back without the sent file, and only his Send posts them.
+  await acceptTurn('Unrelated', '24');
+  await finishTurn('25');
+  await restore();
+  expect(composer().value).toBe('What does the file say?');
+  expect(fileList()).toBe('');
+  await pressEnter();
+  await vi.waitFor(() => expect(bodies).toHaveLength(4));
+  expect(bodies[3]!.attachmentIds).toBeUndefined();
+  expect(shows(heldBack)).toBe(0);
+});
+
+it('still sends an unchanged queued retry exactly as the first press once history shows it', async () => {
+  await restoreBehindRunningTurn();
+  await pressEnter();
+  await historyConfirmsDuringReply();
+  refusal = received;
+  await finishTurn('23');
+  await vi.waitFor(() => expect(bodies).toHaveLength(3));
+
+  expect(bodies[2]).toEqual(bodies[0]);
+  expect(shows(heldBack)).toBe(0);
+  expect(auth.deleted).toEqual([]);
+});
+
 it('releases a sent file once history confirms the message, even after Dan edited the words', async () => {
   await loseSendWithFile();
   await type('About the file, please', 'draft');
@@ -678,8 +754,10 @@ it('releases a sent file once history confirms the message, even after Dan edite
 
   expect(composer().value).toBe('About the file, please');
   expect(fileList()).toBe('');
+  expect(shows(draftDetached)).toBe(1);
   await pressEnter();
   await vi.waitFor(() => expect(sends).toHaveLength(2));
+  expect(shows(draftDetached)).toBe(0);
   expect(bodies[1]!.attachmentIds).toBeUndefined();
   expect(pressIds[1]).not.toBe(pressIds[0]);
   expect(auth.deleted).toEqual([]);

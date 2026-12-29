@@ -145,10 +145,14 @@ export function useChatAttachments(getAccessToken: () => Promise<string>, config
     ].slice(0, MAX_ATTACHMENTS + current.filter((item) => item.status === 'failed').length));
   }, [commit]);
 
-  /** Drops chips whose uploads a stored message now holds; nothing is deleted. */
-  const release = useCallback((ids: readonly string[]) => {
-    commit((current) => current.filter((item) => !item.id || !ids.includes(item.id)));
+  /** Drops chips whose uploads a stored message now holds; nothing is deleted. `notice` says so where that matters. */
+  const release = useCallback((ids: readonly string[], notice?: (names: string[]) => string) => {
+    const gone = itemsRef.current.filter((item) => item.id && ids.includes(item.id));
+    if (!gone.length) return;
+    commit((current) => current.filter((item) => !gone.includes(item)));
+    if (notice) setProblems([notice(gone.map((item) => item.name))]);
   }, [commit]);
+  const clearProblems = useCallback(() => setProblems([]), []);
 
   /** Read at call time: whether the files that would be sent, or are still uploading, are exactly `ids`. */
   const holdsExactly = useCallback((ids: readonly string[]) => {
@@ -162,6 +166,6 @@ export function useChatAttachments(getAccessToken: () => Promise<string>, config
 
   return {
     items, problems, uploading, ready, full: counted >= MAX_ATTACHMENTS,
-    add, remove, discard, take, restore, release, isEmpty, holdsExactly,
+    add, remove, discard, take, restore, release, isEmpty, holdsExactly, clearProblems,
   };
 }

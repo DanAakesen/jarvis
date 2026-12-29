@@ -251,6 +251,8 @@ export function TasksPanel({ id, backendUrl, getAccessToken, accountKey, initial
 }) {
   const owner = JSON.stringify([backendUrl, accountKey]);
   const [kept] = useState(() => unsettledCreate(owner));
+  // Read while rendering: the create can fail before the effect below runs, which must still report it.
+  const [pendingAtMount] = useState(() => kept !== undefined && kept.failure === undefined);
   const panel = useRef<HTMLElement>(null);
   const [query, setQuery] = useState(() => initialQuery.slice(0, 200));
   const [scope, setScope] = useState<Scope>('all');
@@ -264,7 +266,7 @@ export function TasksPanel({ id, backendUrl, getAccessToken, accountKey, initial
   const [notice, setNotice] = useState('');
   const [fresh, setFresh] = useState<string | null>(null);
   const [adding, setAdding] = useState(kept !== undefined);
-  const [saving, setSaving] = useState(kept !== undefined && kept.failure === undefined);
+  const [saving, setSaving] = useState(pendingAtMount);
   const [draft, setDraft] = useState(kept?.draft ?? '');
   const [draftScope, setDraftScope] = useState<'personal' | 'work'>(kept?.attempt.scope ?? 'personal');
   const [draftDate, setDraftDate] = useState(kept?.date ?? '');
@@ -582,7 +584,7 @@ export function TasksPanel({ id, backendUrl, getAccessToken, accountKey, initial
   };
   useEffect(() => {
     if (!kept) return;
-    if (kept.failure === undefined) follow(kept);
+    if (pendingAtMount) follow(kept);
     // A refusal is on screen now; only a create that may be saved is worth coming back to again.
     else if (!(kept.failure instanceof VaultTaskUnconfirmed)) dropCreate(owner, kept);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once, for what the panel came back to
