@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ConversationStore } from '../core/conversation-store.js';
+import { manualClock } from './live-foundry-fake.testkit.js';
 import { LIVE_INTERRUPTED_NOT_STARTED, LIVE_INTERRUPTED_STARTED, tellInterrupted, type LiveInterruption } from './live-interrupted.js';
+import { LIVE_SPEECH_QUIET_MS } from './live-spoken-replies.js';
 import type { LiveLedgerEntry } from './live-webrtc.js';
 import { closeParityWorlds, createParityWorld, savePressReplies, until, type ParityWorld } from './parity-world.testkit.js';
 
 /*
- * A dropped Live call and Dan's one conversation (#2910): the real trial entry, PI gateway and memory History.
+ * A dropped Live call and Dan's one conversation (#2910): the real trial entry, PI gateway and memory History. A service restart
+ * is `app.close()`, its real shutdown hooks; what History holds when that resolves is what survives, as the database closes next.
  */
 
 afterEach(closeParityWorlds);
@@ -41,31 +44,36 @@ describe('a dropped Live call says what it cut off, once, in the same conversati
     expect(replies(world, windows.sessionId)).toEqual([]);
   }, 90_000);
 
-  it.each(['an answer saved before the drop', 'Dan\'s Stop', 'End', 'an idle drop'] as const)('says nothing more after %s', async how => {
-    const world = await createParityWorld({ live: true });
-    const live = await world.openLive();
-    if (how === 'an answer saved before the drop') {
-      world.foundry.enqueue({ steps: [{ say: 'Two meetings.' }] });
-      live.say('What is on my calendar?');
-      await until(() => replies(world, live.sessionId).length === 1, 'the answer');
-      live.device.close();
-    } else if (how !== 'an idle drop') {
-      world.foundry.enqueue({ steps: [{ hold: 'pi' }, { say: 'Two meetings.' }] });
-      live.say('What is on my calendar?');
-      await world.foundry.reached('pi');
-      if (how === 'End') await live.end();
-      else {
-        await live.device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
-        await until(() => live.outputs().length === 1, 'the stopped lookup');
-        live.device.close();
+  it.each(['a lost socket', 'a service restart'].flatMap(loss =>
+    ['an answer saved before it', 'Dan\'s Stop', 'End', 'a hang-up', 'an idle call'].map(how => [how, loss] as const)))(
+    'says nothing more after %s and %s', async (how, loss) => {
+      const world = await createParityWorld({ live: true });
+      const live = await world.openLive();
+      if (how === 'an answer saved before it') {
+        world.foundry.enqueue({ steps: [{ say: 'Two meetings.' }] });
+        live.say('What is on my calendar?');
+        await until(() => replies(world, live.sessionId).length === 1, 'the answer');
+      } else if (how !== 'an idle call') {
+        world.foundry.enqueue({ steps: [{ hold: 'pi' }, { say: 'Two meetings.' }] });
+        live.say('What is on my calendar?');
+        await world.foundry.reached('pi');
+        if (how === 'End') await live.end();
+        else if (how === 'a hang-up') {
+          live.device.control('jarvis.live.hangup', {});
+          await until(() => live.device.closedWith() !== undefined, 'the hang-up');
+        } else {
+          live.device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+          await until(() => live.outputs().length === 1, 'the stopped lookup');
+        }
       }
-    } else live.device.close();
-    await arrive();
-    expect(replies(world, live.sessionId).map(line => line.text))
-      .toEqual(how === 'an answer saved before the drop' ? ['Two meetings.'] : []);
-  }, 90_000);
+      if (loss === 'a lost socket') live.device.close();
+      else await world.app.close();
+      await arrive();
+      expect(replies(world, live.sessionId).map(line => line.text))
+        .toEqual(how === 'an answer saved before it' ? ['Two meetings.'] : []);
+    }, 90_000);
 
-  it('a typed message that had started gets the line; one still queued does not', async () => {
+  it.each(['a lost socket', 'a service restart'] as const)('a typed message that had started gets the line after %s; one still queued does not', async loss => {
     const world = await createParityWorld({ live: true });
     savePressReplies(world);
     world.foundry.enqueue({ steps: [{ hold: 'pi' }, { say: 'Booked.' }] });
@@ -76,12 +84,128 @@ describe('a dropped Live call says what it cut off, once, in the same conversati
     await live.device.waitFor(() => live.device.typed.view().phase === 'editing', 'the first receipt');
     live.device.sendTyped('And tell me the time.');
     await until(() => world.store.messages.filter(message => message.role === 'dan').length === 2, 'the queued press');
-    live.device.close();
+    if (loss === 'a lost socket') live.device.close();
+    else await world.app.close();
     await until(() => replies(world, live.sessionId).length === 1, 'the line');
     world.foundry.release('pi');
     await arrive();
     expect(replies(world, live.sessionId)).toEqual([{ to: 'Book the table.', text: LIVE_INTERRUPTED_STARTED }]);
     expect(turns(world)).toBe(1);
+  }, 90_000);
+});
+
+describe('a service restart keeps the one conversation', () => {
+  const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+  /** Holds every write of rows saved under `prefix` until released, so a stop lands while one is under way. */
+  const holdWrites = (world: ParityWorld, prefix: string) => {
+    const add = world.store.addMessage.bind(world.store);
+    const gate = Promise.withResolvers<void>();
+    const held = { writing: 0, release: gate.resolve };
+    world.store.addMessage = async input => {
+      if (input.sourceItemId?.startsWith(prefix)) {
+        held.writing += 1;
+        await gate.promise;
+      }
+      return add(input);
+    };
+    return held;
+  };
+
+  it.each(['iPhone Live', 'Windows Live', 'Chat'] as const)('keeps what was just said and marks what it cut off, for a follow-up from %s', async from => {
+    const world = await createParityWorld({ live: true, continuity: true });
+    const add = world.store.addMessage.bind(world.store);
+    // A database write takes time: the reply still being said must be waited for, not raced.
+    world.store.addMessage = async input => {
+      if (input.sourceItemId?.startsWith('live-speech:')) await sleep(200);
+      return add(input);
+    };
+    world.foundry.enqueue({ steps: [{ hold: 'pi' }, { say: 'Cancelled.' }] });
+    const live = await world.openLive();
+    live.say('Cancel the gym booking.');
+    await world.foundry.reached('pi');
+    live.hear('And remember the blue folder.');
+    live.transcript('I will remember the blue folder.');
+    await arrive();
+    await world.app.close();
+
+    const kept = world.store.messages.map(message => `${message.role}/${message.model ?? '-'}: ${message.text}`);
+    expect([...kept].sort()).toEqual([
+      'dan/-: And remember the blue folder.',
+      'dan/-: Cancel the gym booking.',
+      'jarvis/gpt-live-1.2: I will remember the blue folder.',
+      `jarvis/pi: ${LIVE_INTERRUPTED_STARTED}`,
+    ]);
+    expect(replies(world, live.sessionId).find(line => line.to)).toEqual({ to: 'Cancel the gym booking.', text: LIVE_INTERRUPTED_STARTED });
+    expect(world.store.sessions.find(session => session.id === live.sessionId)?.endedAt).not.toBeNull();
+    expect(turns(world)).toBe(1);
+
+    const next = await createParityWorld({ live: true, continuity: true, restartOf: world });
+    next.foundry.enqueue({ steps: [{ say: 'The blue folder.' }] });
+    const asked = 'What did I ask you to remember?';
+    if (from === 'Chat') await next.chat.turn(asked);
+    else (await next.openLive(from === 'Windows Live' ? 'windows' : 'iphone')).say(asked);
+    await until(() => turns(next) === 1, 'the follow-up');
+    await arrive();
+
+    const sent = next.foundry.requests.find(request => request.kind === 'turn')!;
+    expect(sent.conversation).toBe(world.foundry.requests[0]!.conversation);
+    expect(next.foundry.conversations()).toBe(0);
+    expect(sent.text).toContain('I will remember the blue folder.');
+    expect(sent.text).toContain(LIVE_INTERRUPTED_STARTED);
+    // Only the follow-up runs: nothing that was cut off is sent again.
+    expect(turns(next)).toBe(1);
+  }, 90_000);
+
+  it('keeps an answer that was being written when the service stopped, with nothing added', async () => {
+    const world = await createParityWorld({ live: true });
+    const held = holdWrites(world, 'live-answer:');
+    world.foundry.enqueue({ steps: [{ say: 'Two meetings.' }] });
+    const live = await world.openLive();
+    live.say('What is on my calendar?');
+    await until(() => held.writing === 1, 'the answer being written');
+    const stopped = world.app.close();
+    await arrive();
+    held.release();
+    await stopped;
+    expect(replies(world, live.sessionId)).toEqual([{ to: 'What is on my calendar?', text: 'Two meetings.' }]);
+  }, 90_000);
+
+  it('gives an answer whose write had not started the one line instead, never both', async () => {
+    const clock = manualClock();
+    const world = await createParityWorld({ live: true, liveClock: clock });
+    const held = holdWrites(world, 'live-speech:');
+    world.foundry.enqueue({ steps: [{ hold: 'pi' }, { say: 'Two meetings.' }] });
+    const live = await world.openLive();
+    live.say('What is on my calendar?');
+    await world.foundry.reached('pi');
+    live.transcript('One moment.');
+    await arrive();
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+    await until(() => held.writing === 1, 'the earlier reply being written');
+    world.foundry.release('pi');
+    await arrive();
+    const stopped = world.app.close();
+    await arrive();
+    held.release();
+    await stopped;
+    expect(replies(world, live.sessionId).filter(line => line.to))
+      .toEqual([{ to: 'What is on my calendar?', text: LIVE_INTERRUPTED_STARTED }]);
+  }, 90_000);
+
+  it('still stops within its wait when History does not answer', async () => {
+    const clock = manualClock();
+    const world = await createParityWorld({ live: true, liveClock: clock });
+    const held = holdWrites(world, 'live-speech:');
+    const live = await world.openLive();
+    live.transcript('Good morning.');
+    await arrive();
+    let stopped = false;
+    const stopping = world.app.close().then(() => { stopped = true; });
+    await until(() => held.writing === 1, 'the reply being written');
+    await arrive();
+    expect(stopped).toBe(false);
+    clock.advance(3_000);
+    await stopping;
   }, 90_000);
 });
 

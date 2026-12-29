@@ -6,6 +6,7 @@ import type {
 import type { NowFeedSnapshot, NowFeedStore } from '../core/now.js';
 import type { SourceId } from '../proactive/types.js';
 import { GPT_REALTIME_DEPLOYMENT } from '../voice/realtime-protocol.js';
+import { LIVE_TRIAL_IDENTITY } from '../voice/live-trial-config.js';
 import type { PiSituationService, PiSituationView } from './situation.js';
 import { INSTRUCTION_LIKE_PATTERN, parseVaultPriorities } from './vault-context.js';
 
@@ -1043,8 +1044,11 @@ function preferBookingReceipts(
   return history.filter(m => selected.has(m));
 }
 
+// Replies the voice model gave itself, as stored: Realtime's and Live's (#2910).
+const DIRECT_VOICE_MODELS: ReadonlySet<string> = new Set([GPT_REALTIME_DEPLOYMENT, LIVE_TRIAL_IDENTITY.model]);
+
 function channelLabel(channel: ConversationChannel, model: string | null): string {
-  if (channel === 'voice' && model === GPT_REALTIME_DEPLOYMENT) return `voice direct / ${GPT_REALTIME_DEPLOYMENT}`;
+  if (channel === 'voice' && model !== null && DIRECT_VOICE_MODELS.has(model)) return `voice direct / ${model}`;
   return channel;
 }
 
@@ -1186,7 +1190,8 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         : null;
 
     const hasDirectVoiceJarvis = includeLiveVoice || recentTurns.some(
-      (message) => message.role === 'jarvis' && message.channel === 'voice' && message.model === GPT_REALTIME_DEPLOYMENT,
+      (message) => message.role === 'jarvis' && message.channel === 'voice' && message.model !== null &&
+        DIRECT_VOICE_MODELS.has(message.model),
     );
     const hasCrossSurface = recentTurns.some((message) => message.channel !== input.channel) ||
       (includeLiveVoice && input.channel !== 'voice');

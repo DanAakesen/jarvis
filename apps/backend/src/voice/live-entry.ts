@@ -174,7 +174,8 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * sent to a model or tool again. The same press sent again on the same conversation is `saved` and never runs twice. The host keeps at
  * most one retained conversation, in memory, with no time bound: it ends when a new call starts, when a return takes it, or when the
  * service stops. A restart or another replica loses it, and logout leaves it unreachable until the next new call.
- * A request the loss cut off, with no saved answer, is told once in History under Dan's words (`live-interrupted.ts`).
+ * A request the loss or a service stop cut off, with no saved answer, is told once in History under Dan's words
+ * (`live-interrupted.ts`).
  *
  * The stop of one typed lookup. The broker lists the Jarvis turn Dan typed as a host lookup under `typed_<messageId>` (no provider `delegationId`,
  * no `responseId`) and Dan stops just that one from either device with `jarvis.live.stop {target: {kind: 'retained_work', epoch, callId}}`,
@@ -319,6 +320,11 @@ LiveTransportOptions,
   readonly typedAnswerHandedOff?: (epoch: number, eventId: string, itemizedBooking?: true) => void;
   /** Dan's stored words for a delegated request, so a lost connection can be told under them; nothing when none were stored. */
   readonly spokenRequest?: (epoch: number, delegationId: string) => Promise<LiveSpokenRequest | undefined> | undefined;
+  /**
+   * Resolves once what this call heard and said is in History. `everything` also writes what is still being said, for a service
+   * that is stopping and will not hear the rest.
+   */
+  readonly historyWritten?: (everything: boolean) => Promise<unknown>;
 };
 
 export interface LiveEntryBindContext {
@@ -640,7 +646,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
   const slot: { active: ActiveCall | undefined; retained: RetainedConversation | undefined } = { active: undefined, retained: undefined };
   const settling = new Set<Promise<void>>();
 
-  // Notices of work a lost connection cut off still being written; a conversation is not ended under one.
+  // Notices of work a lost connection or a service stop cut off still being written; a conversation is not ended under one.
   const notices = new Set<Promise<void>>();
 
   const endRetained = async (): Promise<void> => {
@@ -729,6 +735,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     let stops: LiveGrantStops | undefined;
     // Cancels the typed turns still unfinished when Dan's Live Stop applies (`createLiveTypedWorkspace`).
     let stopTyped: ReturnType<typeof createLiveTypedWorkspace>['stop'] | undefined;
+    let historyWritten: ((everything: boolean) => Promise<unknown>) | undefined;
     // Set with the transport: tell what a lost connection cut off (`live-interrupted.ts`).
     let tellCutOff: ((calls: (entry: LiveLedgerEntry) => boolean, typed: boolean) => Promise<void>) | undefined;
     // The Windows origin this call's first offer named and the host verified, with the offer's own words for it (`key`), so a reconnect
@@ -988,11 +995,13 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       // Register the drain before abort or close can synchronously re-enter socketClosed and drop revocation.
       // Only a lost connection or an unreachable provider can leave this conversation open for the owner's return.
       const retain = RETAINABLE.has(reason) && !hungUp && own !== undefined && (readySent || returned);
-      // A lost connection cuts work off, also when a return replaces a half-open call; Dan ending the call does not. Read before
-      // anything is aborted or closed, which would end it like any other work of the session.
-      const lost = !hungUp && (RETAINABLE.has(reason) || (reason === 'replaced' && handedOver));
+      // A lost connection or a service stop cuts work off, also when a return replaces a half-open call; Dan ending the call does
+      // not. Read before anything is aborted or closed, which would end it like any other work of the session.
+      const lost = !hungUp && (RETAINABLE.has(reason) || reason === 'shutdown' || (reason === 'replaced' && handedOver));
       const cutOff = lost ? tellCutOff?.(entry => entry.outcome === 'running' || entry.outcome === 'detached' || entry.outcome === 'answered', true) : undefined;
-      teardown = retain ? Promise.resolve() : handedOver ? cutOff ?? Promise.resolve() : endConversation(reason);
+      // A conversation that ends takes no reply, so the line is written under Dan's words first.
+      teardown = retain ? Promise.resolve() : handedOver ? cutOff ?? Promise.resolve()
+        : cutOff ? cutOff.then(() => endConversation(reason)) : endConversation(reason);
       // The grant's stop binding ends first, once and whatever ended the grant (replaced, revoked, End, failure, lost socket): nothing the
       // transport does while it closes can then be joined to a device receipt, a receipt after this is `not_stopped`, and Dan's stop of
       // its motion refuses. A reconnect of the same grant never reaches here, and the Windows app's own Stop is not this link's to end.
@@ -1362,7 +1371,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             cancel(identity, tool, epoch);
           };
         }
-        const { observeProvider, onLifecycle: observeLifecycle, pendingAnswers: pendingSpoken, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, typedMessageSent, typedAnswerHandedOff, spokenRequest, ...transportBindings } = bindings;
+        const { observeProvider, onLifecycle: observeLifecycle, pendingAnswers: pendingSpoken, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, typedMessageSent, typedAnswerHandedOff, spokenRequest, historyWritten: written, ...transportBindings } = bindings;
+        historyWritten = written;
         pendingAnswers = pendingSpoken;
         captureBookingAnswers = bindings.captureBookingAnswers;
         beforeTypedSave = saidFirst;
@@ -1840,13 +1850,16 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       },
       async shutdown(closerWaitMs) {
         finish('shutdown');
-        await teardown;
+        // Only the service's own stop bounds the wait. It also hands over what is still being said, before the database closes.
+        const written = historyWritten?.(closerWaitMs !== undefined);
         await Promise.allSettled([...inFlight]);
         // A create or an attach that ended after the first `settle` has started its closer by now.
         settle(transport);
-        await (closerWaitMs === undefined ? idle() : new Promise<void>(resolve => {
+        // The call's History, the end of its conversation and the closers share one wait, so none holds the service past it.
+        const done = Promise.allSettled([teardown, written, idle()]);
+        await (closerWaitMs === undefined ? done : new Promise<void>(resolve => {
           const cancel = clock.after(closerWaitMs, resolve);
-          void idle().then(() => { cancel(); resolve(); });
+          void done.then(() => { cancel(); resolve(); });
         }));
         // The Usage writes made so far (a closer's outcome, a late `session.closed`) finish before the process may stop.
         await usageRecorder?.idle();

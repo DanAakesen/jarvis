@@ -4,9 +4,10 @@ import type { LiveLedgerEntry } from './live-webrtc.js';
 import { VOICE_TOOL_ASK_JARVIS, VOICE_TOOL_CONTROL_WINDOWS } from './tool-contract.js';
 
 /*
- * What a lost connection cut off (#2910). A request that had not ended, or whose answer never reached History, gets one reply
- * under Dan's own words through the path its answer would have used, so a saved answer stays the only reply. Nothing is run
- * again. Stop answers for the work Dan stopped, and a typed message that never started keeps History's unsent mark.
+ * What a lost connection or a service stop cut off (#2910). A request that had not ended, or whose answer never reached History,
+ * gets one reply under Dan's own words through the path its answer would have used, so a saved answer stays the only reply.
+ * Nothing is run again. Stop answers for the work Dan stopped, and a typed message that never started keeps History's unsent
+ * mark. A process that dies without stopping writes no line.
  */
 
 export const LIVE_INTERRUPTED_STARTED =

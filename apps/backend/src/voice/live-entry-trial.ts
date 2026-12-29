@@ -535,6 +535,10 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       }
     },
     pendingAnswers: () => [...answered.values()],
+    historyWritten: everything => {
+      if (everything) replies.flush();
+      return writes;
+    },
     spokenRequest: (epoch, delegationId) => {
       const turnId = liveTurnId(epoch, delegationId);
       return spoken.get(turnId)?.then(

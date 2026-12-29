@@ -126,6 +126,8 @@ export interface WorldOptions {
   readonly appleMapsServer?: AppleMapsServer;
   /** Stamps new messages, for tools that only act on a recent owner request; fixed times by default. */
   readonly messageClock?: () => Date;
+  /** The process that starts after `restartOf` stopped: the same History and PI store, everything else new. */
+  readonly restartOf?: Pick<ParityWorld, 'store' | 'piStore'>;
 }
 
 export interface ChatTurn {
@@ -331,8 +333,8 @@ export function createParityWorld(options: WorldOptions = {}): Promise<ParityWor
 }
 
 async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
-  const store = createMemoryConversationStore(options.messageClock);
-  const piStore = createMemoryPiStore(() => fixedNow);
+  const store = options.restartOf?.store ?? createMemoryConversationStore(options.messageClock);
+  const piStore = options.restartOf?.piStore ?? createMemoryPiStore(() => fixedNow);
   if (options.spendUnreadable) piStore.spendSince = async () => { throw new Error('SQL unavailable'); };
   const registry = createPiTurnRegistry();
   const logs: Array<Record<string, unknown>> = [];
