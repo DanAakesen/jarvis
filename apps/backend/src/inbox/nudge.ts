@@ -98,7 +98,8 @@ export function createInboxNudgePass(options: {
 
   return {
     /** allow.nudge false still tidies notes and learns the style, but delivers nothing: the run already spent its one nudge. */
-    async run(signal: AbortSignal, mode: ReviewMode = 'slot', allow: { readonly nudge?: boolean } = {}): Promise<NudgePassOutcome> {
+    async run(signal: AbortSignal, mode: ReviewMode = 'slot',
+      allow: { readonly nudge?: boolean; readonly onWrite?: () => void } = {}): Promise<NudgePassOutcome> {
       const at = now();
       try {
         await options.index.sync(signal);
@@ -153,6 +154,7 @@ export function createInboxNudgePass(options: {
       for (const rewrite of review.rewrites) {
         const full = digest.fullNotes.get(rewrite.id)!;
         try {
+          allow.onWrite?.();
           await options.store.replace(full.path, rewrite.content, full.sha, signal);
           applied += 1;
         } catch (error) {
@@ -163,7 +165,10 @@ export function createInboxNudgePass(options: {
       }
 
       if (review.nudgeStyle && options.saveNudgeStyle) {
-        try { await options.saveNudgeStyle(review.nudgeStyle, signal); } catch (error) {
+        try {
+          allow.onWrite?.();
+          await options.saveNudgeStyle(review.nudgeStyle, signal);
+        } catch (error) {
           if (signal.aborted) throw error;
           return { status: 'uncertain' };
         }
@@ -172,6 +177,7 @@ export function createInboxNudgePass(options: {
       let nudged: { itemId: string; tier: NudgeTier } | null = null;
       if (review.nudge && allow.nudge !== false) {
         const item = digest.items.find((entry) => entry.id === review.nudge!.id)!;
+        allow.onWrite?.();
         const itemId = await options.delivery.deliver({ ...review.nudge, itemTitle: item.title }, signal);
         if (itemId) {
           await options.index.markNudged(review.nudge.id, now(), signal, itemId);

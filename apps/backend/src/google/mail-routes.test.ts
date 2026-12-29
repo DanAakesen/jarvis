@@ -586,7 +586,7 @@ describe('the message open on iPhone', () => {
     const read = async (messageId: string, pi = 'turn') => (await app.inject({method:'POST',url:'/tools/mail_search',
       payload:{threadId:'selected'},headers:{authorization:bearer(auth.dispatch.token),'x-jarvis-message-id':messageId,
         'x-jarvis-pi':pi}})).json() as {outcome: string; result: {threadId?: string; messages?: Record<string,unknown>[]}};
-    return {box,selection,messages,record,broker,post,read,receipts,
+    return {box,selection,messages,record,broker,post,read,receipts,ownerWork:app.ownerWork,
       /** Another replica whose lookup ran before the first write was visible. */
       otherReplica:() => { unseen = true; },
       ask:(extra: object = {}) => post('turns',{text:'Summarize this email',mailSurface:'iphone',mailSelection:selection,...extra}),
@@ -666,6 +666,23 @@ describe('the message open on iPhone', () => {
     await h.ask();
     await cancel;
     expect(stopped).toBe('refused');
+  });
+
+  it('ends with Dan\'s Stop all, and a retry of the same press runs nothing',async () => {
+    const h = await phone();
+    let asked = 0;
+    let read: string | undefined;
+    h.onTurn(async (input,turnSignal) => {
+      asked++;
+      void h.ownerWork.stopAll(dan);
+      if (!turnSignal.aborted) await new Promise(resolve => turnSignal.addEventListener('abort',resolve,{once:true}));
+      read = (await h.read(input.messageId)).outcome;
+    });
+    const submissionId = randomUUID();
+    await h.ask({submissionId});
+    expect(read).toBe('refused');
+    expect((await h.ask({submissionId})).json()).toMatchObject({code:'submission_received'});
+    expect([asked,h.messages.length]).toEqual([1,1]);
   });
 
   it('is bound only for the owner iPhone session, with no Windows origin and a whole selection',async () => {

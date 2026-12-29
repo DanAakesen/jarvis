@@ -249,6 +249,10 @@ interface ActiveChatTurn {
   readonly ownerSessionId?: string;
   /** The owner and lowercase ID of the client submission that opened the turn. Only that owner is told the ID. */
   readonly submission?: { readonly owner: string; readonly id: string };
+  /** The lowercase object id of the owner whose turn this is. */
+  readonly ownerKey: string;
+  /** Dan's "Stop" (#2762) arrived before the turn had its reply to abort. */
+  stopRequested?: boolean;
   rootMessageId: string;
   phase: 'model' | 'tools' | 'finishing';
   consumedThrough: string;
@@ -527,6 +531,21 @@ return {
     };
     app.addHook('onClose', async () => {
       for (const turn of recoverableTurns.values()) turn.controller.abort();
+    });
+    // Dan's "Stop" (#2762) ends each of the owner's running turns, as its cancel route does, and no turn admitted after it.
+    app.ownerWork.add({
+      gap: { key: 'chat', en: 'a Chat reply', da: 'et chatsvar' },
+      stop: owner => {
+        let stopped = 0;
+        for (const turn of activeTurns.values()) {
+          const reply = recoverableTurns.get(turn.rootMessageId);
+          if (turn.ownerKey !== owner || turn.stopRequested || reply?.finished || reply?.controller.signal.aborted) continue;
+          turn.stopRequested = true;
+          reply?.controller.abort(ownerStopped);
+          stopped += 1;
+        }
+        return stopped;
+      },
     });
     // `submissionId` names the press that opened the turn, so a client reattaching after a lost response recognises its own Send by
     // the ID it minted. `own` cannot: every turn from the same owner, on any device, is `own`. Left out for a turn that carried no
@@ -911,6 +930,7 @@ return {
         ...(turnWindowsOrigin ? { windowsOrigin: turnWindowsOrigin } : {}),
         ...(request.ownerSession ? { ownerSessionId: request.ownerSession.id } : {}),
         ...(turnSubmission ? { submission: { owner: turnSubmission.owner, id: submissionKey(turnSubmission.id) } } : {}),
+        ownerKey: request.principal!.objectId.toLowerCase(),
         rootMessageId: '',
         phase: 'model',
         consumedThrough: '',
@@ -988,6 +1008,8 @@ return {
       const recovery = new RecoverableChat(sessionId, userMessage.id);
       recoverableTurns.set(userMessage.id, recovery);
       const controller = recovery.controller;
+      // Stopped while its message was still being stored: nothing of the turn runs.
+      if (activeTurn.stopRequested) controller.abort(ownerStopped);
       // The execution belongs to the turn, not a subscriber or an elapsed-time cap.
       const otherResults = new Set<string>();
       const unsubscribeToolProgress = app.jarvisActivityHub.subscribe(event => {
@@ -1043,6 +1065,7 @@ return {
           ? { code: 'stopped', error: failureCopy.stopped.chat }
           : { error: piRequested ? cutOffCopy() : failureCopy.cut_off.chat });
         try {
+          controller.signal.throwIfAborted();
           // Chat goes to PI with no blanket Decision pre-classification; PI explicitly calls control_windows on
           // authenticated Windows turns when a Windows app or shared-browser control action is needed.
           // Two targeted checks run first. A continuous scroll outlives the turn that started it, so a plain new
@@ -1346,6 +1369,8 @@ return {
                   return words === undefined ? undefined : pcReport(pc, words);
                 };
                 let next = readNext();
+                // Only the agent's own end completes the turn; a stop may have left a write in flight without its receipt.
+                let completed = false;
                 while (true) {
                   const result = await Promise.race([
                     next.then(chunk => ({ chunk })),
@@ -1358,6 +1383,7 @@ return {
                   // A stop was acknowledged while this chunk was still coming: nothing of the stopped turn reaches the stream.
                   if (controller.signal.aborted) break;
                   if (chunk.done) {
+                    completed = true;
                     const receipt = pcReceipt();
                     if (receipt && !uiDraftCommitToken) {
                       const text = (partial ? '\n\n' : '') + receipt;
@@ -1408,7 +1434,7 @@ return {
                   app.uiNavigation.settlePiDraftSaveFromReceipts(
                     uiDraftCommitToken,
                     uiDraftWriteReceipts,
-                    { turnCompleted: true },
+                    { turnCompleted: completed },
                   );
                 }
                 } finally {
@@ -1553,12 +1579,15 @@ return {
             if (app.replyNotificationsEnabled) {
               await app.awaitReplyNotificationApproval(turnMessageId);
             }
+            // That wait can be long. A Stop during it saves and pushes nothing more; writes already done keep their receipts.
+            if (controller.signal.aborted) break;
             const assistantMessage = await store.addMessage({
               sessionId,
               role: 'jarvis',
               text: partial,
               model: piRequested && turnFastPathReply === undefined ? 'pi' : null,
               replyToTurnId: userMessage.id,
+              signal: controller.signal,
               ...(replyBlocks.length > 0 ? { blocks: replyBlocks } : {}),
               ...(replyNativeResults && replyNativeResults.length > 0 ? { nativeResults: replyNativeResults } : {}),
               ...(app.replyNotificationsEnabled ? {

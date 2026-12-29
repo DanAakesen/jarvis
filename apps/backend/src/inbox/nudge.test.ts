@@ -391,6 +391,23 @@ describe('inbox nudge hook', () => {
     await expect(hook(context)).resolves.toBe(expected);
   });
 
+  it.each([
+    ['keeps a review Dan stopped before it wrote anything', false, 'deferred'],
+    ['never replays a review Dan stopped after it wrote', true, 'thrown'],
+  ] as const)('%s', async (_name, writes, expected) => {
+    const { store, context } = proactive();
+    const stop = new AbortController();
+    const hook = createInboxNudgeHook({ store: store as never, takeUsage: () => [], now: () => now,
+      pass: () => ({ run: async (_signal: AbortSignal, _mode: string, allow?: { onWrite?: () => void }) => {
+        if (writes) allow?.onWrite?.();
+        stop.abort();
+        throw new DOMException('Aborted', 'AbortError');
+      } }) as never });
+    const outcome = hook({ ...context, signal: stop.signal, ownerStop: stop.signal });
+    if (expected === 'deferred') await expect(outcome).resolves.toBe('deferred');
+    else await expect(outcome).rejects.toThrow('Aborted');
+  });
+
   it('admits each Inbox call separately and settles the same IDs once before the next request', async () => {
     const { context } = proactive();
     const store = createMemoryProactiveStore();
