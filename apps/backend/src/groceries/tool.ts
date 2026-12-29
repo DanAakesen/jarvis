@@ -3,7 +3,7 @@ import type { FastifyRequest } from 'fastify';
 import { receiptName } from '../core/tool-receipt.js';
 import { type JarvisTool, ToolRefusal } from '../core/tool-registry.js';
 import {
-  GroceryError, groceryView, requestGroceryChange,
+  answeredStatus, GroceryError, groceryView, requestGroceryChange,
   type GroceryChange, type GroceryChangeKind, type GroceryItem, type GroceryRecord, type GroceryState,
 } from './state.js';
 import type { GroceryStore } from './store.js';
@@ -76,7 +76,7 @@ function readResult(record: GroceryRecord) {
 }
 
 /** A repeat of a change already made reports what became of it and writes nothing. */
-function replayResult(change: GroceryChange, name: string, list: string) {
+function replayResult(change: Pick<GroceryChange, 'requestId' | 'status'>, name: string, list: string) {
   const what = listNames([name]);
   if (change.status === 'confirmed') {
     return { status: 'already_done', replayed: true, confirmation: `${what} is already saved on "${list}" in Apple Reminders.` };
@@ -108,7 +108,7 @@ async function add(store: GroceryStore, input: Input, request: FastifyRequest) {
   if (!titles.length) throw new ToolRefusal('Say which items to add in titles.');
   // Each run of the transition recomputes its outcome, so a retried write never reports a stale one.
   let outcome = { list: '', queued: [] as string[], onList: [] as string[], waiting: [] as string[], unsure: [] as string[], access: '' };
-  let replays: { change: GroceryChange; title: string }[] = [];
+  let replays: { change: Pick<GroceryChange, 'requestId' | 'status'>; title: string }[] = [];
   const record = await store.apply(current => {
     const link = current.link;
     if (!link) return current;
@@ -118,8 +118,8 @@ async function add(store: GroceryStore, input: Input, request: FastifyRequest) {
     for (const title of titles) {
       const key = normalize(title);
       const requestId = requestIdFor(request, link.id, 'add', key);
-      const replay = next.changes.find(change => change.requestId === requestId);
-      if (replay) { if (!outcome.queued.includes(title)) replays.push({ change: replay, title }); continue; }
+      const status = next.changes.find(change => change.requestId === requestId)?.status ?? answeredStatus(next, requestId);
+      if (status) { if (!outcome.queued.includes(title)) replays.push({ change: { requestId, status }, title }); continue; }
       const open = next.changes.find(change => change.kind === 'add' && normalize(change.title!) === key &&
         (change.status === 'pending' || change.status === 'uncertain'));
       // A possibly saved add is never sent again.
@@ -195,9 +195,11 @@ async function change(store: GroceryStore, input: Input, request: FastifyRequest
     if (!link) return current;
     const requestId = requestIdFor(request, link.id, kind,
       JSON.stringify([input.itemId ?? normalize(input.item ?? ''), title ?? null, after ?? null]));
-    const replay = current.changes.find(entry => entry.requestId === requestId);
-    if (replay) {
-      result = replayResult(replay, itemTitle(current.items, replay) ?? input.item ?? '', link.name);
+    const known = current.changes.find(entry => entry.requestId === requestId);
+    const status = known?.status ?? answeredStatus(current, requestId);
+    if (status) {
+      const name = (known && itemTitle(current.items, known)) ?? current.items.find(item => item.id === input.itemId)?.title;
+      result = replayResult({ requestId, status }, name ?? input.item ?? '', link.name);
       return current;
     }
     const target = targetOf(current, input);

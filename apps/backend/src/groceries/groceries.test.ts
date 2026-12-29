@@ -119,6 +119,67 @@ function fakePhone(f: ReturnType<typeof fixture>, start: GroceryItem[]) {
 
 const statuses = (state: GroceryState) => state.changes.map((change: GroceryChange) => change.status);
 
+/** Other devices keep editing until anything older has left the history: queued through the route, confirmed by the phone. */
+async function otherEdits(f: ReturnType<typeof fixture>, count: number) {
+  for (let start = 0; start < count; start += 100) {
+    const batch = Array.from({ length: Math.min(100, count - start) }, (_, n) => id(4000 + start + n));
+    for (const requestId of batch) await f.change({ requestId, kind: 'complete', itemId: milk.id, expectedRevision: 'r0' });
+    await f.sync({ items: [milk], receipts: batch.map(requestId => ({ requestId, status: 'confirmed' })) });
+  }
+}
+
+describe('delayed replays after the histories have rolled over', () => {
+  const add = { requestId: id(3000), kind: 'add', title: 'Eggs' };
+
+  it.each(['confirmed', 'uncertain', 'failed', 'conflict'])('never queues a %s add again, and reports what became of it', async status => {
+    const f = fixture();
+    await f.link();
+    await f.change(add); // The answer never reaches the PC.
+    await f.sync({ items: [milk], receipts: [{ requestId: add.requestId, status }] });
+    await otherEdits(f, 501);
+    expect((await f.get()).changes.map(change => change.requestId)).not.toContain(add.requestId);
+
+    const replay = await f.change(add);
+    expect(replay.status).toBe(200);
+    expect(replay.body.changes.filter(change => change.requestId === add.requestId)).toEqual([{ ...add, status }]);
+    const after = await f.get();
+    expect(statuses(after)).not.toContain('pending');
+    // The phone has forgotten it as well, so only the server's memory keeps it off the list.
+    const phone = fakePhone(f, [milk]);
+    await phone.drain();
+    expect([...phone.apple.values()].map(entry => entry.title)).toEqual(['Milk']);
+
+    expect((await f.change({ ...add, title: 'Bacon' })).body.error).toBe('grocery_request_reused');
+  });
+
+  it('answers a repeated Chat or Voice turn without queueing it again', async () => {
+    const f = fixture();
+    await f.link();
+    await f.tool({ operation: 'add', titles: ['Eggs'] }, '40');
+    const [queued] = (await f.get()).changes;
+    await f.sync({ items: [milk], receipts: [{ requestId: queued!.requestId, status: 'uncertain' }] });
+    await otherEdits(f, 201);
+    expect(await f.tool({ operation: 'add', titles: ['Eggs'] }, '40')).toMatchObject({ status: 'unverified', replayed: true });
+    expect(statuses(await f.get())).not.toContain('pending');
+  });
+
+  it('never brings a replaced link back after more than fifty others, and keeps no titles', async () => {
+    const f = fixture();
+    await f.link();
+    await f.change(add);
+    let previous = linkA;
+    for (let n = 1; n <= 51; n += 1) {
+      expect((await f.link({ linkId: id(5000 + n), previousLinkId: previous, key: keyB })).status).toBe(200);
+      previous = id(5000 + n);
+    }
+    await f.call('POST', '/groceries/unlink', { linkId: previous }, { 'x-grocery-key': keyB });
+    expect(f.raw()).not.toMatch(/Milk|Eggs/u);
+    expect((await f.link()).body.error).toBe('grocery_link_changed');
+    expect((await f.change(add)).body.error).toBe('grocery_link_changed');
+    expect(await f.get()).toEqual({ link: null, items: [], changes: [] });
+  });
+});
+
 describe('shared grocery list routes', () => {
   it('is empty without a link and never returns or logs the phone key or wake token', async () => {
     const f = fixture();

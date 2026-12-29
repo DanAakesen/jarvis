@@ -30,6 +30,11 @@ export interface GroceryRecord {
   readonly link: (GroceryLink & { readonly keyHash: string; readonly apnsToken?: string }) | null;
   readonly items: readonly GroceryItem[];
   readonly changes: readonly GroceryChange[];
+  /**
+   * Edits of this link that have left `changes`, by request ID: `<outcome>:<digest of what was asked>`. No titles are kept,
+   * and it goes with the link.
+   */
+  readonly answered?: Readonly<Record<string, string>>;
   /** Links that were replaced or removed, so a delayed link request can never bring one back. */
   readonly retired: readonly { readonly id: string; readonly keyHash: string }[];
 }
@@ -51,7 +56,6 @@ export class GroceryError extends Error {
 
 export const maxPendingChanges = 500;
 const maxSettledChanges = 200;
-const maxRetiredLinks = 50;
 
 export const emptyGroceryRecord = (): GroceryRecord => ({ version: 1, link: null, items: [], changes: [], retired: [] });
 
@@ -66,20 +70,35 @@ export function groceryView(record: GroceryRecord): GroceryState {
   return { link: { id, name, status, syncedAt }, items: record.items, changes: record.changes };
 }
 
+const digestOf = (change: GroceryChange | GroceryChangeRequest) => createHash('sha256')
+  .update(JSON.stringify([change.kind, change.itemId, change.title, change.expectedRevision, change.afterRequestId]))
+  .digest('base64url').slice(0, 16);
+
+export const answeredStatus = (record: GroceryRecord, requestId: string) =>
+  record.answered?.[requestId]?.split(':')[0] as GroceryReceiptStatus | undefined;
+
 /**
  * Pending changes stay until the phone answers them, and so do the edits they build on. Otherwise only the most recent answered
- * ones are kept, for retries and display.
+ * ones stay listed. An older one keeps its identity and outcome, so however late it is sent again it is never queued twice.
  */
-function trimmed(changes: readonly GroceryChange[]): readonly GroceryChange[] {
+function withHistory(record: GroceryRecord, changes: readonly GroceryChange[]): GroceryRecord {
   const needed = new Set(changes.filter(change => change.status === 'pending').map(change => change.afterRequestId));
   const droppable = (change: GroceryChange) => change.status !== 'pending' && !needed.has(change.requestId);
   let surplus = changes.filter(droppable).length - maxSettledChanges;
-  return surplus <= 0 ? changes : changes.filter(change => !droppable(change) || surplus-- <= 0);
+  if (surplus <= 0) return { ...record, changes };
+  const answered = { ...record.answered };
+  const listed = changes.filter(change => {
+    if (!droppable(change) || surplus-- <= 0) return true;
+    answered[change.requestId] = `${change.status}:${digestOf(change)}`;
+    return false;
+  });
+  return { ...record, changes: listed, answered };
 }
 
+/** Relinking is a manual step, so every earlier link is remembered: none of them may ever return. */
 function retire(record: GroceryRecord): GroceryRecord['retired'] {
   return record.link
-    ? [...record.retired, { id: record.link.id, keyHash: record.link.keyHash }].slice(-maxRetiredLinks)
+    ? [...record.retired, { id: record.link.id, keyHash: record.link.keyHash }]
     : record.retired;
 }
 
@@ -131,15 +150,14 @@ export function syncGroceryList(record: GroceryRecord, input: {
     return status === change.status ? change : { ...change, status };
   });
   const linked = input.status === 'linked';
-  return {
+  return withHistory({
     ...record,
     link: {
       ...link, name: input.name, status: input.status, syncedAt: linked ? now : link.syncedAt,
       ...(input.apnsToken === undefined ? {} : { apnsToken: input.apnsToken.toLowerCase() }),
     },
     items: linked ? input.items : [],
-    changes: trimmed(changes),
-  };
+  }, changes);
 }
 
 export function unlinkGroceryList(record: GroceryRecord, linkId: string, keyHash: string): GroceryRecord {
@@ -185,6 +203,22 @@ function chainHolds(record: GroceryRecord, request: GroceryChangeRequest, item: 
     (request.expectedRevision === item.revision || request.expectedRevision === latest.expectedRevision);
 }
 
+const changeOf = (request: GroceryChangeRequest, status: GroceryChangeStatus): GroceryChange => ({
+  requestId: request.requestId, kind: request.kind,
+  ...(request.itemId === undefined ? {} : { itemId: request.itemId }),
+  ...(request.title === undefined ? {} : { title: request.title }),
+  ...(request.expectedRevision === undefined ? {} : { expectedRevision: request.expectedRevision }),
+  ...(request.afterRequestId === undefined ? {} : { afterRequestId: request.afterRequestId }),
+  status,
+});
+
+/** What the sender of an edit gets back. One that has left the list of changes is listed again, from the request itself. */
+export function groceryChangeView(record: GroceryRecord, request: GroceryChangeRequest): GroceryState {
+  const view = groceryView(record);
+  const status = answeredStatus(record, request.requestId);
+  return status ? { ...view, changes: [...view.changes, changeOf(request, status)] } : view;
+}
+
 export function requestGroceryChange(record: GroceryRecord, request: GroceryChangeRequest): GroceryRecord {
   if (!groceryChangeFieldsValid(request)) throw new GroceryError('grocery_change_invalid', 400);
   if (record.link?.id !== request.linkId) throw new GroceryError('grocery_link_changed', 409);
@@ -193,19 +227,16 @@ export function requestGroceryChange(record: GroceryRecord, request: GroceryChan
     if (!sameChange(existing, request)) throw new GroceryError('grocery_request_reused', 409);
     return record;
   }
+  const past = record.answered?.[request.requestId];
+  if (past) {
+    if (!past.endsWith(`:${digestOf(request)}`)) throw new GroceryError('grocery_request_reused', 409);
+    return record;
+  }
   if (record.changes.filter(change => change.status === 'pending').length >= maxPendingChanges) {
     throw new GroceryError('grocery_queue_full', 429);
   }
   const item = request.itemId === undefined ? undefined : record.items.find(entry => entry.id === request.itemId);
   const stale = request.kind !== 'add' && (!item || (request.afterRequestId === undefined
     ? item.revision !== request.expectedRevision : !chainHolds(record, request, item)));
-  const change: GroceryChange = {
-    requestId: request.requestId, kind: request.kind,
-    ...(request.itemId === undefined ? {} : { itemId: request.itemId }),
-    ...(request.title === undefined ? {} : { title: request.title }),
-    ...(request.expectedRevision === undefined ? {} : { expectedRevision: request.expectedRevision }),
-    ...(request.afterRequestId === undefined ? {} : { afterRequestId: request.afterRequestId }),
-    status: stale ? 'conflict' : 'pending',
-  };
-  return { ...record, changes: trimmed([...record.changes, change]) };
+  return withHistory(record, [...record.changes, changeOf(request, stale ? 'conflict' : 'pending')]);
 }

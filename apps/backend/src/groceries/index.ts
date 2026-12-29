@@ -2,9 +2,9 @@ import type { FastifyBaseLogger, FastifyError, FastifyInstance, FastifyReply, Fa
 import type { BackendModule } from '../modules.js';
 import type { ApprovalNotificationSender } from '../push/approval-notifications.js';
 import {
-  forgetGroceryToken, groceryChangeKinds, groceryKeyHash, groceryLinkStatuses, groceryReceiptStatuses, groceryView,
-  GroceryError, linkGroceryList, requestGroceryChange, syncGroceryList, unlinkGroceryList,
-  type GroceryChangeRequest, type GroceryItem, type GroceryRecord,
+  forgetGroceryToken, groceryChangeKinds, groceryChangeView, groceryKeyHash, groceryLinkStatuses, groceryReceiptStatuses,
+  groceryView, GroceryError, linkGroceryList, requestGroceryChange, syncGroceryList, unlinkGroceryList,
+  type GroceryChangeRequest, type GroceryItem, type GroceryRecord, type GroceryState,
 } from './state.js';
 import type { GroceryStore } from './store.js';
 import { createGroceryTool } from './tool.js';
@@ -115,13 +115,14 @@ export function createGroceriesModule(options: GroceriesModuleOptions): BackendM
   const wake = createGroceryWake(options);
   const timestamp = () => new Date(now()).toISOString();
 
-  async function answer(app: FastifyInstance, request: FastifyRequest, reply: FastifyReply, run: () => Promise<GroceryRecord>) {
+  async function answer(app: FastifyInstance, request: FastifyRequest, reply: FastifyReply, run: () => Promise<GroceryRecord>,
+    view: (record: GroceryRecord) => GroceryState = groceryView) {
     reply.header('Cache-Control', 'private, no-store');
     if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
       return reply.code(403).send({ error: 'Forbidden' });
     }
     try {
-      return reply.send(groceryView(await run()));
+      return reply.send(view(await run()));
     } catch (error) {
       if (error instanceof GroceryError) return reply.code(error.statusCode).send({ error: error.code });
       request.log.warn('groceries.request_failed');
@@ -144,7 +145,7 @@ export function createGroceriesModule(options: GroceriesModuleOptions): BackendM
           const record = await store.apply(current => requestGroceryChange(current, request.body));
           if (record.changes.some(change => change.requestId === request.body.requestId && change.status === 'pending')) void wake();
           return record;
-        }));
+        }, record => groceryChangeView(record, request.body)));
 
       app.post<{ Body: { linkId: string } }>('/groceries/refresh', { ...client, schema: { body: bodies.linked, response } },
         (request, reply) => answer(app, request, reply, async () => {
