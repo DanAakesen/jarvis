@@ -11,6 +11,8 @@ const auth = vi.hoisted(() => ({
   account: null as string | null,
   restored: [] as Array<(profile: { name: string } | null) => void>,
   held: false,
+  /** Set to hold token requests until the test answers them. */
+  tokens: null as Array<() => void> | null,
 }));
 vi.mock('./auth', () => {
   const account = () => auth.account ? { homeAccountId: auth.account } : null;
@@ -19,7 +21,12 @@ vi.mock('./auth', () => {
       initialize: async () => {},
       getActiveAccount: account,
       getAllAccounts: () => auth.account ? [account()] : [],
-      acquireTokenSilent: async () => ({ accessToken: `token-${auth.account}` }),
+      acquireTokenSilent: () => new Promise((resolve) => {
+        // A held request answers with whoever is signed in by then, as a shared session token would.
+        const answer = () => resolve({ accessToken: `token-${auth.account}` });
+        if (auth.tokens) auth.tokens.push(answer);
+        else answer();
+      }),
     }),
     // A held restore stands for the profile request: the chat stays mounted until it answers.
     restoreProfile: () => auth.held ? new Promise((resolve) => { auth.restored.push(resolve); }) : Promise.resolve({ name: 'Dan' }),
@@ -58,6 +65,7 @@ let hold: ((url: URL) => boolean) | undefined;
 let release: Array<() => void>;
 let sends: string[];
 let pressIds: Array<string | undefined>;
+let posted: string[];
 let refusal: object | undefined;
 let running: Array<{ sessionId: string; messageId: string }>;
 let turn: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -70,6 +78,8 @@ beforeEach(() => {
   auth.account = 'dan';
   auth.held = false;
   auth.restored = [];
+  auth.tokens = null;
+  posted = [];
   stored = rows(1, 2);
   hold = undefined;
   release = [];
@@ -83,6 +93,7 @@ beforeEach(() => {
   vi.mocked(backendFetch).mockReset().mockImplementation(async (input, init) => {
     const url = new URL(String(input));
     const owner = new Headers(init?.headers).get('authorization') === 'Bearer token-dan';
+    if (init?.method === 'POST') posted.push(`${url.pathname} ${new Headers(init.headers).get('authorization')}`);
     if (url.pathname === '/conversation/history') {
       // One row to a page, and only Dan has any.
       const before = Number(url.searchParams.get('before') ?? Infinity);
@@ -391,6 +402,35 @@ it('keeps an unconfirmed correction to a running reply across a reload', async (
   expect(shows('Correction')).toBe(1);
   expect(unconfirmed(), 'a stored correction needs no warning').toBe(0);
 });
+
+it.each(['first message', 'next message', 'correction'])(
+  'sends nothing for a %s when the account changes while its token is pending', async (kind) => {
+    await openChat();
+    if (kind !== 'first message') {
+      await type('Earlier question');
+      await vi.waitFor(() => expect(sends).toHaveLength(1));
+      await act(async () => {
+        turn!.enqueue(accepted);
+        if (kind === 'next message') {
+          turn!.enqueue(frame('done', { id: '21', sessionId: '7', role: 'jarvis', text: 'Earlier answer', model: null, at }));
+          turn!.close();
+        }
+      });
+      await settle();
+    }
+    const before = posted.length;
+    auth.tokens = [];
+    await type('Dan only');
+    await vi.waitFor(() => expect(auth.tokens).not.toHaveLength(0));
+
+    await changeAccount('other');
+    await act(async () => { auth.tokens!.splice(0).forEach((answer) => answer()); auth.tokens = null; });
+    await settle();
+
+    expect(posted.slice(before).filter((request) => request.startsWith('/conversation/'))).toEqual([]);
+    expect(recovery('dan')).toContain('Dan only');
+    expect(recovery('other') + savedDraft('other')).not.toContain('Dan only');
+  });
 
 it('ignores a late older page after the account changes', async () => {
   await openChat();

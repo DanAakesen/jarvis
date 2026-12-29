@@ -267,12 +267,25 @@ export function ConversationHistory({
     }).finally(() => { if (!controller.signal.aborted) setRuntimeChecking(false); });
     return () => controller.abort();
   }, [config, runtimeSelectorOpen, runtimeCheck, tokenProvider]);
+  // JarvisPage keys this chat by the active account but remounts it only when it next renders, and replies can
+  // still arrive until then. Its rows, pending messages and requests stay with the account it was mounted for.
+  const accountId = useCallback(() => client.getActiveAccount?.()?.homeAccountId ?? 'owner', [client]);
+  const [owner] = useState(accountId);
+  const isOwner = useCallback(() => accountId() === owner, [accountId, owner]);
+  const ownerToken = useCallback(async () => {
+    const assertOwner = () => { if (!isOwner()) throw new Error('The signed-in account changed.'); };
+    assertOwner();
+    const token = await tokenProvider();
+    // The account can change while the token is on its way.
+    assertOwner();
+    return token;
+  }, [isOwner, tokenProvider]);
   const sessionSetup = useRef<{ controller: AbortController; promise: Promise<ChatSession> } | null>(null);
   const ensureChatSession = useCallback((): Promise<ChatSession> => {
     if (session) return Promise.resolve(session);
     if (sessionSetup.current) return sessionSetup.current.promise;
     const controller = new AbortController();
-    const promise = createChatSession(tokenProvider, config, controller.signal).then((created) => {
+    const promise = createChatSession(ownerToken, config, controller.signal).then((created) => {
       controller.signal.throwIfAborted();
       setSession(created);
       return created;
@@ -282,7 +295,7 @@ export function ConversationHistory({
     });
     sessionSetup.current = { controller, promise };
     return promise;
-  }, [config, session, tokenProvider]);
+  }, [config, session, ownerToken]);
   useEffect(() => () => { sessionSetup.current?.controller.abort(); sessionSetup.current = null; }, []);
 
   const { latestActivity, workText } = useJarvisActivity();
@@ -303,15 +316,6 @@ export function ConversationHistory({
     }
   }
   const [sending, setSending] = useState(false);
-  // JarvisPage keys this chat by the active account but remounts it only when it next renders, and replies can
-  // still arrive until then. Its rows, pending messages and requests stay with the account it was mounted for.
-  const accountId = useCallback(() => client.getActiveAccount?.()?.homeAccountId ?? 'owner', [client]);
-  const [owner] = useState(accountId);
-  const isOwner = useCallback(() => accountId() === owner, [accountId, owner]);
-  const ownerToken = useCallback(async () => {
-    if (!isOwner()) throw new Error('The signed-in account changed.');
-    return tokenProvider();
-  }, [isOwner, tokenProvider]);
   const recoveryKey = conversationRecoveryKey(config.backendUrl, owner);
   const draftKey = conversationDraftKey(config.backendUrl, owner);
   const [draft, setDraft] = useState(() => readDraft(draftKey));
@@ -380,7 +384,7 @@ export function ConversationHistory({
   const fileInput = useRef<HTMLInputElement>(null);
   const dragDepth = useRef(0);
   const [fileDrag, setFileDrag] = useState(false);
-  const attachments = useChatAttachments(tokenProvider, config);
+  const attachments = useChatAttachments(ownerToken, config);
   const { ready: readyFiles, uploading: uploadingFiles, take: takeFiles, restore: restoreFiles, discard: discardFiles, add: addFiles, isEmpty: noFiles } = attachments;
   const transcript = useRef<HTMLDivElement>(null);
   const followedTranscript = useRef<HTMLDivElement | null>(null);
@@ -953,7 +957,7 @@ export function ConversationHistory({
           setQueue((current) => [...current, queued]);
           return;
         }
-        const message = await steerChatTurn(tokenProvider, config, activeSession, text, rootId, undefined, submissionId);
+        const message = await steerChatTurn(ownerToken, config, activeSession, text, rootId, undefined, submissionId);
         setMessages((current) => mergeMessages(current, [asHistoryMessage(message)]));
       }).catch((reason: unknown) => {
         setSteering(false);
@@ -976,7 +980,7 @@ export function ConversationHistory({
       return;
     }
     setQueue((current) => [...current, queued]);
-  }, [camera, config, failedTurns, readyFiles, revealHistory, screenShare?.sharing, sending, takeFiles, tokenProvider, uploadingFiles, voiceActive]);
+  }, [camera, config, failedTurns, readyFiles, revealHistory, screenShare?.sharing, sending, takeFiles, ownerToken, uploadingFiles, voiceActive]);
 
   useEffect(() => {
     const intent = conversationIntents.pending[0];
@@ -1564,10 +1568,10 @@ export function ConversationHistory({
         checking={runtimeChecking} onRefresh={refreshRuntimeAvailability}
         disabledReason={runtimeAvailabilityError || (sending || voiceActive ? 'Finish the current reply or voice conversation before opening a test.' : undefined)}
         onClose={() => setRuntimeSelectorOpen(false)} onStart={async runtime => {
-          const created = await createChatSession(tokenProvider, config, undefined, runtime);
+          const created = await createChatSession(ownerToken, config, undefined, runtime);
           setTestSession({ ...created, runtimeTest: runtime });
         }} />}
-      {testSession && <RuntimeTestConversation session={testSession} config={config} getAccessToken={tokenProvider}
+      {testSession && <RuntimeTestConversation session={testSession} config={config} getAccessToken={ownerToken}
         onClose={() => setTestSession(null)} />}
       {/* Hosted history lives in the shared workspace window; this element keeps the overview mounted in place. */}
       <div ref={hosted ? undefined : transcript} className={hosted ? 'conversation-dock' : 'conversation-transcript'}
