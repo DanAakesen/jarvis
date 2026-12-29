@@ -2050,6 +2050,8 @@ describe('pc_act clicking from pictures of the window', () => {
       onSend: (command: string, windowOnly?: boolean) => { void command; void windowOnly; },
       // An app that understands windowOnly lists no controls for it; an older one ignores it.
       light: false,
+      // How long the PC app takes to answer a command; null never answers it.
+      delay: (command: string, windowOnly?: boolean): number | null => { void command; void windowOnly; return 0; },
       // The PC app's count of Dan's own mouse and keyboard input, which what Jarvis sends never adds to.
       userInput: 1000,
       reportInput: true,
@@ -2118,10 +2120,13 @@ describe('pc_act clicking from pictures of the window', () => {
         const result = inputSince !== undefined && inputSince !== counted
           ? 'user_input' : respond(command, args, windowOnly);
         if (typeof result !== 'string') performed.push(command);
-        channel.receipt('owner', session, id, {
+        const reply = () => channel.receipt('owner', session, id, {
           ...(typeof result === 'string' ? { type: 'error', error: result } : { type: 'result', result }),
           ...(userInput && pc.reportInput ? { userInput: counted } : {}),
         });
+        const ms = pc.delay(command, windowOnly);
+        if (ms) setTimeout(reply, ms);
+        else if (ms === 0) reply();
       });
       return true;
     }, client);
@@ -2567,13 +2572,13 @@ describe('pc_act clicking from pictures of the window', () => {
         h.pc.elements = [{ index: 0, role: 'button', name: '7' }];
         expect(await h.act('Press 7')).toMatchObject({ status: 'completed' });
         expect(h.marked).toEqual(['active_window', 'uia_snapshot', 'uia_snapshot*', 'window_capture', 'uia_snapshot*',
-          'uia_snapshot*', 'click_point', 'uia_snapshot', 'uia_snapshot*', 'window_capture', 'uia_snapshot*',
+          'uia_snapshot*', 'click_point', 'uia_snapshot', 'uia_snapshot', 'window_capture', 'uia_snapshot',
           'active_window']);
         expect(h.of('uia_snapshot')).toEqual(Array(7).fill({ windowId: h.target }));
         // The click stays bound to the picture the model pointed at.
         expect(h.of('click_point')).toEqual([expect.objectContaining({ snapshotId: h.taken[0] })]);
         // controlIdentity stays on the frame, so an app that ignores windowOnly reads as it did before.
-        expect(h.checks).toHaveLength(5);
+        expect(h.checks).toHaveLength(3);
         for (const frame of h.checks) {
           expect(frame).toMatchObject({ command: 'uia_snapshot', windowOnly: true, controlIdentity: true });
         }
@@ -2611,6 +2616,59 @@ describe('pc_act clicking from pictures of the window', () => {
       await h.act('Press 7').catch(() => {});
       await h.act('Press 7').catch(() => {});
       expect(h.of('click_point')).toHaveLength(1);
+    });
+
+    // Runs a turn's call on a fake clock, so the PC's reply times decide what each picture can show.
+    const settled = async <T>(run: Promise<T>) => {
+      let done = false;
+      const outcome = run.then(value => ({ value }), (error: Error) => ({ error })).finally(() => { done = true; });
+      while (!done) await vi.advanceTimersByTimeAsync(10);
+      return outcome;
+    };
+
+    it('still sees a result that shows late, as the checks after the click read in full', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const h = press();
+        // A full read takes 100 ms and a check for the app alone 1 ms.
+        h.pc.delay = (command, windowOnly) => command === 'uia_snapshot' ? windowOnly ? 1 : 100 : 0;
+        const redraw = h.pc.onClick;
+        // Shows between where lighter checks would take the late picture (about 1.7 s) and where full ones do (2 s).
+        h.pc.onClick = () => { setTimeout(() => { redraw(); h.pc.labels = [...h.pc.labels, ['7', 90, 70]]; }, 1_850); };
+
+        expect(await settled(h.act('Press 7'))).toMatchObject({ value: { status: 'completed' } });
+        expect(h.of('click_point')).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('reads in full after a click whose receipt never came, claims nothing and does not click again', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const h = press();
+        h.pc.delay = command => command === 'click_point' ? null : 0;
+
+        const first = await settled(h.act('Press 7'));
+        expect('value' in first ? first.value : undefined).not.toMatchObject({ status: 'completed' });
+        await settled(h.act('Press 7'));
+
+        expect(h.of('click_point')).toHaveLength(1);
+        const after = h.marked.slice(h.marked.indexOf('click_point') + 1);
+        expect(after).toContain('window_capture');
+        expect(after).not.toContain('uia_snapshot*');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('reads in full once another tool of the request has sent input', async () => {
+      const h = press();
+      await h.tool('pc_media', { action: 'mute' });
+      await h.act('Press 7');
+
+      expect(h.of('click_point')).toHaveLength(1);
+      expect(h.checks).toEqual([]);
     });
 
     it('lists the controls for Chrome, where the tab has to be read', async () => {

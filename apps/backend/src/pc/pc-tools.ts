@@ -243,6 +243,9 @@ const isPinned = (target: { windowId?: string | undefined; document?: PcDocument
 export const pcUsedWindow = new AsyncLocalStorage<PcWindowUse>();
 // What the request a PC command belongs to has sent, so every tool and input path of it shares one record.
 const pcLedger = new AsyncLocalStorage<PcInputLedger>();
+// Requests that have dispatched input, answered or not. Their window checks read in full again, so that they look for
+// the input's result no sooner than a full read would.
+const inputDispatched = new WeakSet<PcInputLedger>();
 /** Every tool that works on the PC or in a Jarvis browser calls this first, so it cannot leave an older use standing. */
 export function startPcUse(): void {
   const turn = pcTurn.getStore();
@@ -559,6 +562,8 @@ export class PcDispatcher {
     // The older tray app is a different PC host, so a request from the Windows app never falls back to it.
     const host = this.desktop?.serves(command.name) ? 'desktop'
       : !windowsTurn.getStore() && this.legacy?.connected ? 'bridge' : undefined;
+    const request = pcLedger.getStore();
+    if (request && sendsInput(command)) inputDispatched.add(request);
     try {
       const result = await this.run(host, command, signal, windowOnly);
       outcome = 'ok';
@@ -2013,9 +2018,11 @@ function guardedPcActBridge(
   };
   // Each recheck uses the other native snapshot store, preserving the action's original binding.
   const checkWindow = async (signal: AbortSignal, source: 'uia_snapshot' | 'window_capture' = 'window_capture') => {
-    // A check uses only the app, so a named window not known to be Chrome need not list its controls.
-    const windowOnly = source === 'uia_snapshot' && isWindowId(windowId) && observedApplication !== undefined &&
-      observedApplication !== 'chrome' ? true : undefined;
+    // A check uses only the app, so before the request's first input a named window not known to be Chrome need not
+    // list its controls.
+    const request = pcLedger.getStore();
+    const windowOnly = source === 'uia_snapshot' && request !== undefined && !inputDispatched.has(request) &&
+      isWindowId(windowId) && observedApplication !== undefined && observedApplication !== 'chrome' ? true : undefined;
     const current = await read(source, signal, true, windowOnly);
     if (!observedApplication || current.application !== observedApplication) refuseApplication();
     await verifyDocument(current.application, signal);
