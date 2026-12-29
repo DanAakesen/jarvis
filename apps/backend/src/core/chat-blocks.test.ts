@@ -3,15 +3,16 @@ import type { FastifyRequest } from 'fastify';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { randomUUID } from 'node:crypto';
-import { isChatBlock } from '@jarvis/contracts';
+import { failureCopy, isChatBlock } from '@jarvis/contracts';
 import { createHtmlViewModule } from './html-view.js';
 import { createImageGenerationModule } from './image-generation.js';
 import { createImageRunnerStub } from '../pi/conformance/groups/workspace-services.testkit.js';
 import type { BackendModule } from '../modules.js';
 import { ChatBlockBuffer, deliverChatWindow, finalizeChatBlock, showInChatTool } from './chat-blocks.js';
 import { createConversationModule } from './conversation.js';
+import { submissionPayloadHash } from './conversation-submissions.js';
 import { PiGatewayError } from '../pi/errors.js';
-import type { ConversationAgent } from './chat-agent.js';
+import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
 import { ToolRefusal } from './tool-registry.js';
 
@@ -29,13 +30,14 @@ const forecastInput = {
 };
 
 function setup(
-  agentTurn: (app: ReturnType<typeof buildApp>) => AsyncGenerator<string>,
+  agentTurn: (app: ReturnType<typeof buildApp>, input: ConversationAgentInput) => AsyncGenerator<string>,
   channel: 'chat' | 'voice' = 'chat',
   notification?: {
     readonly awaitApproval: (turnMessageId: string) => Promise<void>;
     readonly onAssistantStored?: () => void;
   },
   modules: BackendModule[] = [],
+  storeExtras: Partial<ConversationStore> = {},
 ) {
   const messages: (ConversationMessage & { blocks?: unknown })[] = [];
   const running: { app?: ReturnType<typeof buildApp> } = {};
@@ -47,10 +49,12 @@ function setup(
         voiceMinutes: null, toolCalls: [], attachments: [] })),
       nextCursor: null,
     }),
-    addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null; blocks?: unknown }) => {
+    addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null; blocks?: unknown;
+      nativeResults?: unknown }) => {
       const message = {
         id: String(messages.length + 1), sessionId: input.sessionId, role: input.role, text: input.text, model: input.model,
         at: new Date(), ...(input.blocks === undefined ? {} : { blocks: input.blocks }),
+        ...(input.nativeResults === undefined ? {} : { nativeResults: input.nativeResults }),
       };
       messages.push(message as ConversationMessage);
       if (input.role === 'jarvis') notification?.onAssistantStored?.();
@@ -59,8 +63,9 @@ function setup(
     getDanMessagesAfter: async () => [],
     getDanMessageIdBySourceItemId: async () => null,
     readRecentUserMessages: async () => [],
+    ...storeExtras,
   } as unknown as ConversationStore;
-  const agent: ConversationAgent = { stream: () => agentTurn(running.app!) };
+  const agent: ConversationAgent = { stream: input => agentTurn(running.app!, input) };
   const app = buildApp(config, undefined, {
     modules: [createConversationModule(), ...modules],
     auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
@@ -86,6 +91,30 @@ function setup(
 
 function toolRequest(app: ReturnType<typeof buildApp>, headers: Record<string, string>) {
   return { server: app, headers, principal: null } as unknown as FastifyRequest;
+}
+
+/** The web client's reproduction: eight window tables and eight full schedules in multibyte text, each as large as the contracts accept. */
+function largestReply() {
+  const at = '2026-12-28T10:00:00.000Z';
+  const windows = Array.from({ length: 8 }, (_, index) => {
+    const view = { version: 1, renderer: 'table', title: 'Træningsuge', source: { id: 'now', status: 'complete' },
+      data: { columns: ['Note'], rows: Array.from({ length: 128 }, () => ['Løbetur ved søen – roligt tempo. '.repeat(52)]) } } as const;
+    return { view, block: { version: 1, type: 'view', windowId: `week${index}`, id: randomUUID(), title: 'Træningsuge',
+      summary: 'Ugens træning', source: { label: 'Jarvis', issuedAt: at }, data: { view } } as const };
+  });
+  const schedule = { kind: 'calendar-schedule', timeZone: 'Europe/Copenhagen', complete: true,
+    range: { start: at, end: '2027-01-04T00:00:00.000Z' },
+    events: Array.from({ length: 50 }, (_, index) => ({ eventId: String(index).padStart(1024, '€'), calendarId: '€'.repeat(512),
+      readOnly: false, title: '€'.repeat(200), location: '€'.repeat(200), allDay: false, start: at, end: at })) } as const;
+  const attach = (server: ReturnType<typeof buildApp>, turnId: string) => {
+    for (const { view, block } of windows) {
+      expect(isChatBlock(block)).toBe(true);
+      expect(server.chatBlocks.add('7', block, Date.now(), turnId)).toBe(true);
+      server.nativeResults.bindWindow(server.ownerObjectId, turnId, block.windowId, view, schedule);
+      server.nativeResults.syncDeliveredChatWindow(server.ownerObjectId, turnId, block.windowId, view, block);
+    }
+  };
+  return { windows, schedule, attach };
 }
 
 describe('chat block buffer', () => {
@@ -334,6 +363,141 @@ describe('chat turn with blocks', () => {
     expect(messages.at(-1)).toMatchObject({ role: 'jarvis', text: 'Here is Friday in Copenhagen.' });
     expect(messages.at(-1)!.blocks).toEqual(done.data.blocks);
   });
+
+  it.each(['continued', 'interrupted'])('streams the largest %s reply whole, answers the steer once and repeats nothing on reattach', async event => {
+    const headers = { authorization: 'Bearer a.b.c' };
+    const { windows, schedule, attach } = largestReply();
+    const words = 'Her er ugen – roligt tempo og god søvn. '.repeat(200);
+    const asked: (string | undefined)[] = [];
+    const { app, messages } = setup(async function* (server, input) {
+      asked.push(input.messageId);
+      if (input.steering) { yield 'Second answer.'; return; }
+      attach(server, '1');
+      for (let part = 0; part < 40; part += 1) yield words;
+      const steered = await server.inject({ method: 'POST', url: '/conversation/sessions/7/steer', headers, payload: { text: 'And tomorrow?' } });
+      expect(steered.statusCode).toBe(202);
+      // A round that fails with a follow-up waiting is saved as interrupted; one that finishes is continued.
+      if (event === 'interrupted') throw new PiGatewayError('pi_unavailable', 'unreachable', { detail: 'http_503' });
+    });
+
+    const first = await app.inject({ method: 'POST', url: '/conversation/sessions/7/turns', headers, payload: { text: 'Show everything' } });
+    const frames = first.body.split('\n\n').filter(Boolean);
+    expect(frames.map(frame => frame.slice('event: '.length, frame.indexOf('\n'))))
+      .toEqual(['user', ...Array<string>(40).fill('delta'), event, 'delta', 'done']);
+    const saved = frames.at(-3)!;
+    const reply = JSON.parse(saved.slice(saved.indexOf('data: ') + 'data: '.length)) as { blocks: unknown; nativeResults: unknown };
+    expect(Buffer.byteLength(saved)).toBeGreaterThan(4 * 1024 * 1024);
+    expect(saved.length).toBeLessThan(6 * 1024 * 1024);
+    expect(reply.blocks).toEqual(windows.map(window => window.block));
+    expect(reply.nativeResults).toEqual(windows.map(({ block }) => ({ version: 1, blockId: block.id, ...schedule })));
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const again = await app.inject({ method: 'GET', url: '/conversation/sessions/7/turns/1/events', headers });
+      expect(again.body === first.body).toBe(true);
+    }
+    expect(asked).toEqual(['1', '2']);
+    expect(messages.map(message => [message.sessionId, message.role, message.text])).toEqual([['7', 'dan', 'Show everything'],
+      ['7', 'dan', 'And tomorrow?'], ['7', 'jarvis', event === 'interrupted' ? failureCopy.unreachable.chat : words.repeat(40)],
+      ['7', 'jarvis', 'Second answer.']]);
+  });
+
+  it('keeps repeated large steered replies within what the readers take, and history has the omitted detail under the same id', async () => {
+    const headers = { authorization: 'Bearer a.b.c' };
+    const { windows, attach } = largestReply();
+    let round = 0;
+    const { app } = setup(async function* (server, input) {
+      round += 1;
+      if (round < 5) {
+        attach(server, input.messageId!);
+        const steered = await server.inject({ method: 'POST', url: '/conversation/sessions/7/steer', headers, payload: { text: `Again ${round}` } });
+        expect(steered.statusCode).toBe(202);
+      }
+      yield `Answer ${round}.`;
+    });
+
+    const stream = await app.inject({ method: 'POST', url: '/conversation/sessions/7/turns', headers, payload: { text: 'Show everything' } });
+    const replies = stream.body.split('\n\n').filter(frame => /^event: (continued|done)\n/u.test(frame))
+      .map(frame => JSON.parse(frame.slice(frame.indexOf('data: ') + 'data: '.length)) as
+        { id: string; text: string; blocks?: unknown; nativeResults?: unknown; detailOmitted?: boolean });
+    expect(replies.map(reply => [reply.text, reply.detailOmitted ?? false, Array.isArray(reply.blocks)])).toEqual([
+      ['Answer 1.', false, true], ['Answer 2.', false, true], ['Answer 3.', false, true], ['Answer 4.', true, false],
+      ['Answer 5.', false, false]]);
+    expect(replies[3]).not.toHaveProperty('nativeResults');
+    expect(stream.rawPayload.length).toBeLessThan(16 * 1024 * 1024);
+
+    const history = await app.inject({ method: 'GET', url: '/conversation/history?sessionId=7&limit=100', headers });
+    const stored = (history.json() as { messages: { id: string; text: string; blocks?: unknown; nativeResults?: unknown[] }[] })
+      .messages.find(message => message.id === replies[3]!.id)!;
+    expect(stored.text).toBe('Answer 4.');
+    expect(stored.blocks).toEqual(windows.map(window => window.block));
+    expect(stored.nativeResults).toHaveLength(8);
+  });
+
+  it('after many large replies gives up only the oldest finished replay: the reply is in history and nothing runs twice', async () => {
+    const headers = { authorization: 'Bearer a.b.c' };
+    const { windows, attach } = largestReply();
+    const submissionId = '00000000-0000-4000-8000-0000000000b1';
+    let asked = 0;
+    let failWrite = false;
+    const stored: ConversationMessage[] = [];
+    const { app, messages } = setup(async function* (server, input) {
+      asked += 1;
+      if (failWrite) { yield 'Words that were never saved.'; return; }
+      // Both rounds of a steered turn answer with the largest reply.
+      attach(server, input.messageId!);
+      yield input.steering ? 'Second.' : 'First.';
+      if (input.steering) return;
+      expect((await server.inject({ method: 'POST', url: '/conversation/sessions/7/steer', headers, payload: { text: 'Again' } })).statusCode).toBe(202);
+    }, 'chat', undefined, [], {
+      // The receipt of the first press, as SQL would hold it for a retry.
+      readSubmission: async () => stored.length ? { kind: 'turn', sessionId: '7', messageId: '1', turnId: '1',
+        payloadHash: submissionPayloadHash('Show everything', []) } : null,
+      addMessage: async input => {
+        if (failWrite && input.role === 'jarvis') throw new Error('write failed');
+        const message = { id: String(messages.length + 1), at: new Date(), ...input } as unknown as ConversationMessage;
+        messages.push(message);
+        stored.push(message);
+        return message;
+      },
+    });
+    const send = (payload: object) => app.inject({ method: 'POST', url: '/conversation/sessions/7/turns', headers, payload });
+    const events = (turn: string) => app.inject({ method: 'GET', url: `/conversation/sessions/7/turns/${turn}/events`, headers });
+
+    const first = await send({ text: 'Show everything', submissionId });
+    expect(first.body).toContain('event: done');
+    failWrite = true;
+    const unsavedTurn = String(messages.length + 1);
+    const unsaved = await send({ text: 'This write fails' });
+    expect(unsaved.body).toContain('event: error');
+    failWrite = false;
+    // Six turns of two maximum replies pass 64 MiB, so the first turn gives up its replay.
+    let newest = '';
+    for (let index = 0; index < 6; index += 1) {
+      newest = String(messages.length + 1);
+      expect((await send({ text: `Large ${index}` })).body).toContain('event: done');
+    }
+
+    const gone = await events('1');
+    expect([gone.statusCode, gone.json().error]).toEqual([404,
+      'This reply cannot be reattached. Check saved conversation and action status before trying again.']);
+    expect((await events(newest)).statusCode).toBe(200);
+    const kept = await events(unsavedTurn);
+    expect(kept.body).toBe(unsaved.body);
+    expect(kept.body).toContain('Words that were never saved.');
+
+    const before = [asked, messages.length];
+    const retried = await send({ text: 'Show everything', submissionId });
+    expect([retried.statusCode, retried.json().code, retried.json().messageId, retried.json().turnId])
+      .toEqual([409, 'submission_received', '1', undefined]);
+    const stopped = await app.inject({ method: 'POST', url: '/conversation/sessions/7/turns/1/cancel', headers });
+    expect(stopped.json()).toEqual({ cancelled: false });
+    expect([asked, messages.length]).toEqual(before);
+
+    const history = await app.inject({ method: 'GET', url: '/conversation/history?sessionId=7&limit=100', headers });
+    const saved = (history.json() as { messages: { id: string; role: string; blocks?: unknown }[] }).messages
+      .find(message => message.role === 'jarvis')!;
+    expect(saved.blocks).toEqual(windows.map(window => window.block));
+  }, 180_000);
 
   it('does not show an obsolete block an older round settled late under the reply of the corrected request', async () => {
     const { app, turn, messages } = setup(async function* (server) {

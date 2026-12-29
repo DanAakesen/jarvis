@@ -2,7 +2,7 @@ import { chatAgentFailureReasons, chatAgentInvocationReasons } from '../system-s
 import { presentNutritionList } from './food-presentation.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { pcReport, pcTurn, type PcTurn } from '../pc/pc-tools.js';
-import { RecoverableChat } from './recoverable-chat.js';
+import { releaseFinishedReplays, RecoverableChat } from './recoverable-chat.js';
 import { isUiNavigationDraftSaveIntent } from '../ui-navigation/broker.js';
 import { draftOwner, draftRevisionSchema, draftToSend, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
 import { registerSseShutdown } from './sse.js';
@@ -389,6 +389,9 @@ const historySchema = {
   additionalProperties: false,
 };
 
+// One History response. It is the largest metadata one reply may store (migration 0175), counted as NVARCHAR.
+const historyPageByteLimit = 8 * 1024 * 1024;
+
 function streamEvent(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
@@ -441,6 +444,14 @@ return {
     });
     const activeTurns = new Map<string, ActiveChatTurn>();
     const recoverableTurns = new Map<string, RecoverableChat>();
+    // A turn whose replay was given up stays in the map, so Stop still answers for it, but it is no longer offered.
+    const attachable = (messageId: string) => recoverableTurns.get(messageId)?.released === false;
+    const trimReplays = () => releaseFinishedReplays(recoverableTurns.values());
+    const replayStream = (turn: RecoverableChat) => {
+      const stream = turn.stream();
+      stream.once('close', trimReplays);
+      return stream;
+    };
     // The turn is named only when the accepted message started one that can still be attached to; a steered message did not.
     const draftAlreadySent = (error: ConversationDraftAlreadySentError) => ({
       error: error.message,
@@ -449,7 +460,7 @@ return {
       sentRevision: error.sentRevision,
       ...(error.messageId === undefined ? {} : { messageId: error.messageId }),
       ...(error.sessionId === undefined ? {} : { sessionId: error.sessionId }),
-      ...(error.messageId !== undefined && recoverableTurns.has(error.messageId) ? { turnId: error.messageId } : {}),
+      ...(error.messageId !== undefined && attachable(error.messageId) ? { turnId: error.messageId } : {}),
       ...(error.sentMessageId === undefined ? {} : { sentMessageId: error.sentMessageId }),
       ...(error.sentSessionId === undefined ? {} : { sentSessionId: error.sentSessionId }),
       // The refused revision was the sent one plus a passage, so only `sentMessageId` holds its words, and the draft moved on.
@@ -471,7 +482,7 @@ return {
       sessionId: outcome.replay.sessionId,
       messageId: outcome.replay.messageId,
       sourceTurnId: outcome.replay.turnId,
-      ...(recoverableTurns.has(outcome.replay.turnId) ? { turnId: outcome.replay.turnId } : {}),
+      ...(attachable(outcome.replay.turnId) ? { turnId: outcome.replay.turnId } : {}),
     } : {
       error: 'This submission ID was already used for different words. Nothing new was sent.',
       code: 'submission_conflict' as const,
@@ -538,11 +549,11 @@ return {
           required: ['sessionId', 'messageId'], additionalProperties: false } },
       }, async (request, reply) => {
         const turn = recoverableTurns.get(request.params.messageId);
-        if (!turn || turn.sessionId !== request.params.sessionId) {
+        if (!turn || turn.released || turn.sessionId !== request.params.sessionId) {
           return reply.code(404).send({ error: 'This reply cannot be reattached. Check saved conversation and action status before trying again.' });
         }
         return reply.header('Content-Type', 'text/event-stream; charset=utf-8')
-          .header('Cache-Control', 'no-cache, no-transform').header('X-Accel-Buffering', 'no').send(turn.stream());
+          .header('Cache-Control', 'no-cache, no-transform').header('X-Accel-Buffering', 'no').send(replayStream(turn));
       });
     app.post<{ Params: { sessionId: string; messageId: string } }>(
       '/conversation/sessions/:sessionId/turns/:messageId/cancel', {
@@ -1652,10 +1663,11 @@ return {
       }).finally(() => {
         unsubscribeToolProgress();
         app.shutdownConnections.delete(stop);
+        trimReplays();
         const expiry = setTimeout(() => recoverableTurns.delete(userMessage.id), 10 * 60_000);
         expiry.unref();
       });
-      const stream = recovery.stream();
+      const stream = replayStream(recovery);
       const unregisterShutdown = registerSseShutdown(app, reply.raw, () => controller.abort());
       stream.once('close', unregisterShutdown);
       return reply.send(stream);
@@ -2093,6 +2105,7 @@ return {
       const submissionOwner = draftOwner(request);
       const page = await app.conversationStore.getHistory({
         limit,
+        maxBytes: historyPageByteLimit,
         ...(before === undefined ? {} : { before }),
         ...(sessionId || session?.runtimeTest ? { sessionId: resolvedSessionId! } : {}),
         ...(!sourceMessageId && !sessionId ? { excludeRuntimeTests: true } : {}),
