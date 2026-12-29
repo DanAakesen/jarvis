@@ -73,6 +73,13 @@ export function memoryMailSyncStore(): MailSyncStore {
       }
       return out;
     },
+    async unreadLabels(id, ids) {
+      const a = need(id);
+      return new Map(ids.flatMap(threadId => {
+        const unread = a.threads.get(threadId)?.messages.map(m => m.labelIds).filter(l => l.includes('UNREAD')) ?? [];
+        return unread.length ? [[threadId, clone(unread)] as const] : [];
+      }));
+    },
     async stamp(id, ids, sweep) { const a = need(id); for (const t of ids) { const row = a.threads.get(t); if (row) row.sweep = sweep; } },
     async put(id, thread, sweep) { const a = need(id); a.threads.set(thread.threadId, { ...clone(thread), sweep }); log(a, thread.threadId, false); },
     async remove(id, threadId) {

@@ -6,7 +6,7 @@ import { mailActionsSchema, mailDraftCreateSchema, mailDraftPatchSchema, mailHom
 import type { BackendModule } from '../modules.js';
 import type { GoogleApiClient } from './api-client.js';
 import { check, digest, fault, mailStatus, MailFault, MiB, openMailbox, bindMailbox, type Mailbox } from './mail-session.js';
-import { actions, changes, detailRead, label, labels, message, userLabel } from './mail-read.js';
+import { actions, changes, createLabelCounts, detailRead, label, message, userLabel } from './mail-read.js';
 import { createMailList, type MailListMetrics } from './mail-list.js';
 import { createCooldown, createQuota, newTally, type Lane, type Quota, type Tally } from './mail-throttle.js';
 import { createDetailCache, type DetailSource } from './mail-detail.js';
@@ -29,7 +29,6 @@ const lookup = (req: FastifyRequest) => input(z.object({id:mailIdSchema}),req.pa
 const keyParam = (req: FastifyRequest) => input(keySchema,lookup(req));
 async function read(box: Mailbox, path: string, req: FastifyRequest, reply: FastifyReply, store?: MailStore) {
   switch (path) {
-    case '/labels': return labels(box);
     case '/changes': return changes(box,input(z.strictObject({cursor:mailIdSchema}),req.query).cursor);
     case '/messages/:messageId/attachments/:id': {
       const {messageId,id} = input(z.object({messageId:mailIdSchema,id:mailIdSchema}),req.params);
@@ -185,6 +184,7 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
     // One Gmail quota budget and one detail cache per registration, shared by every route below.
     const quota = tuning.quota ?? createQuota();
     const details = createDetailCache<unknown>();
+    const labelCounts = createLabelCounts();
     // The mailbox with every Gmail call charged to `lane`. Status and writes use the `write` lane, which is never refused.
     const open = async (signal: AbortSignal, account: string | undefined, lane: Lane, tally?: Tally) => {
       check(google?.openGmailSession,503,'not_connected');
@@ -237,7 +237,10 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
     for (const path of ['/labels','/changes','/messages/:messageId/attachments/:id','/drafts/:id']) {
       app.get('/mail' + path,async (req,reply) => {
         const account = input(mailIdSchema,req.headers['x-jarvis-mail-account']);
-        return guarded(account,async () => read(await open(AbortSignal.any([req.signal,AbortSignal.timeout(90_000)]),account,'read'),path,req,reply,store));
+        return guarded(account,async () => {
+          const box = await open(AbortSignal.any([req.signal,AbortSignal.timeout(90_000)]),account,'read');
+          return path === '/labels' ? labelCounts(box,error => cooldown.trip(account,error)) : read(box,path,req,reply,store);
+        });
       });
     }
     app.post('/mail/reply-suggestion',async req => {

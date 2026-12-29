@@ -167,6 +167,7 @@ export function folderQuery(q: Pick<MailThreadsQuery, 'folder' | 'labelId' | 'q'
     case 'waiting': query.labels.push('SENT'); query.waiting = true; break;
     case 'drafts': query.labels.push('DRAFT'); break;
   }
-  if (!open) for (const hidden of ['TRASH', 'SPAM']) if (!query.labels.includes(hidden) && !query.notLabels.includes(hidden)) query.notLabels.push(hidden);
+  // A message in the Inbox is never also in Trash or Spam, so a binned sibling must not hide an Inbox conversation.
+  if (!open && !query.labels.includes('INBOX')) for (const hidden of ['TRASH', 'SPAM']) if (!query.labels.includes(hidden) && !query.notLabels.includes(hidden)) query.notLabels.push(hidden);
   return { query, unsupported: parsed.unsupported };
 }

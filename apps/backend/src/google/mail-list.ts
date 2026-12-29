@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { mailIdSchema, type MailPage, type MailThread, type MailThreadsQuery } from '@jarvis/contracts';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
-import { matchesView, readThread, summarize, summaryMessage, message } from './mail-read.js';
+import { matchesView, readThread, summarize, summaryMessage, message, unreadIn } from './mail-read.js';
 import { needsReply, type NeedsReplyOptions } from './mail-needs-reply.js';
 import { createMailReads, type MailReads } from './mail-readable.js';
 import { createCooldown, createLimiter, createQuota, newTally, quotaUnits, type Quota } from './mail-throttle.js';
@@ -28,24 +28,30 @@ function listPath(box: Mailbox, q: MailThreadsQuery) {
   return {scope,path:(drafts ? '/drafts?' : '/threads?') + params};
 }
 
+/** The labels of each unread message, so one cached row can answer for whichever folder lists it. */
+const unreadLabels = (entries: { labelIds: string[] }[]) => entries.filter(m => m.labelIds.includes('UNREAD')).map(m => m.labelIds);
+/** Gmail may match `is:unread` on a message outside the listed folder, and such a row is not part of an unread view. */
+function unreadView(query = '') {
+  const terms = query.replace(/"[^"]*"/gu,' ');
+  return !/[({]|(^|\s)OR(\s|$)/u.test(terms) && /(^|\s)is:unread(\s|$)/iu.test(terms);
+}
 async function hydrate(box: Mailbox, row: Row, folder: MailThreadsQuery['folder'], own: ReadonlySet<string>,
   needs: NeedsReplyOptions = {}) {
   if (folder === 'drafts') {
     check(row.message,503,'incomplete_content');
     const entry = await summaryMessage(box,row.message.id);
     check(entry.threadId === row.message.threadId);
-    return {item:summarize(box,[entry],row.id)};
+    return {item:summarize(box,[entry],row.id), unread:unreadLabels([entry])};
   }
   const {entries,history} = await readThread(box,row.id,'summary');
   // Only a candidate that passes the header checks costs a full message read.
   const wanted = folder === 'needs_reply'
     ? await needsReply(box,entries,own,async id => { const raw = await message(box,id); check(raw.threadId === row.id); return raw; },needs)
     : matchesView(box,entries,folder);
-  return {item:wanted ? summarize(box,entries) : undefined, historyId:history};
+  return {item:wanted ? summarize(box,entries) : undefined, unread:unreadLabels(entries), historyId:history};
 }
 
-type Stage = 'session' | 'cooldown' | 'profile' | 'list' | 'thread' | 'draft' | 'complete';
-export interface MailListMetrics {
+type Stage = 'session' | 'cooldown' | 'profile' | 'list' | 'thread' | 'draft' | 'complete';export interface MailListMetrics {
   stage:Stage; reason:string; durationMs:number; profileMs:number; listMs:number; rows:number;
   hydrated:number; reused:number; vanished:number; shared:boolean;
   /** Needs reply candidates whose text could not be read; they are left out, never guessed. Absent when none. */
@@ -70,7 +76,7 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
   options: {quota?: Quota, observe?: (account: string, thread: string, history: string) => void, reads?: MailReads} = {}) {
   const quota = options.quota ?? createQuota();
   const reads = options.reads ?? createMailReads();
-  const summaries = new Map<string,{item:MailThread | undefined,expires:number}>();
+  const summaries = new Map<string,{item:MailThread | undefined,unread:string[][],expires:number}>();
   const own = new Map<string,{addresses:Set<string>,expires:number}>();
   const running = new Map<string,Run>();
   // A thread read is 40 quota units and a message read 20 to 60, so starts are spaced by units across every request.
@@ -124,6 +130,7 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
     const known = q.folder === 'needs_reply' ? await ownAddresses(box,active) : {addresses:new Set<string>(),complete:true};
     const aliases = known.addresses;
     let missing: string | undefined;
+    const inFolder = (item: MailThread | undefined, unread: string[][]) => item && {...item,unread:unreadIn(unread,q.folder,q.labelId)};
 
     async function readRow(row: Row) {
       active.throwIfAborted();
@@ -132,7 +139,7 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
       const cached = key ? summaries.get(key) : undefined;
       if (cached && cached.expires > Date.now()) {
         metrics.reused++;
-        return cached.item;
+        return inFolder(cached.item,cached.unread);
       }
       metrics.hydrated++;
       let result;
@@ -149,10 +156,10 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
       // A summary decided without the aliases is never kept: the next request asks for the aliases again.
       if (key && known.complete && result.historyId === row.historyId && (!result.item || Buffer.byteLength(JSON.stringify(result.item)) <= 16_384)) {
         if (summaries.size >= 512) summaries.delete(summaries.keys().next().value!);
-        summaries.set(key,{item:result.item,expires:Date.now()+summaryTtl});
+        summaries.set(key,{item:result.item,unread:result.unread,expires:Date.now()+summaryTtl});
         if (!expiry) pruneSummaries();
       }
-      return result.item;
+      return inFolder(result.item,result.unread);
     }
 
     for (let pass = 0; pass < 2; pass++) {
@@ -168,7 +175,7 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
       // Finish the in-flight reads so a simultaneous permission or quota failure still surfaces.
       const items = await boundedMap(rows,async row => !pass && missing ? undefined : readRow(row));
       if (!pass && missing) continue;
-      const page = {items:items.filter((i): i is MailThread => !!i),
+      const page = {items:items.filter((i): i is MailThread => !!i && (!unreadView(q.q) || i.unread)),
         nextCursor:listing.nextPageToken ? cursor(scope,z.string().parse(listing.nextPageToken)) : null,
         syncCursor:session.syncCursor, stale:false, fetchedAt:new Date().toISOString()};
       metrics.stage = 'complete';

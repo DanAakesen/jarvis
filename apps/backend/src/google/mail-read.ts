@@ -88,14 +88,112 @@ export async function changes(box: Mailbox, since: string): Promise<MailChanges>
   }
   return reset;
 }
-export function label(box: Mailbox, value: unknown): MailLabel {
-  const { id, name, type, threadsUnread } = z.object({ id: mailIdSchema, name:z.string(), type:z.enum(['user','system']),
-    threadsUnread:z.int().optional() }).parse(value);
-  return { id, name, type, unread:threadsUnread ?? null, revision:digest(box.accountId,id,name,type) };
+const folderLabels: Partial<Record<MailThreadsQuery['folder'], string>> =
+  { inbox:'INBOX', needs_reply:'INBOX', starred:'STARRED', sent:'SENT', drafts:'DRAFT', spam:'SPAM', trash:'TRASH' };
+/**
+ * A list row is unread only when a message that is in the listed folder is unread, the same messages the folder's count
+ * covers. `unread` holds the labels of each unread message of the conversation. The open conversation is not folder-bound.
+ */
+export function unreadIn(unread: readonly (readonly string[])[], folder: MailThreadsQuery['folder'], labelId?: string) {
+  const own = folder === 'label' ? labelId : folderLabels[folder];
+  return unread.some(labels => (!own || labels.includes(own)) && (folder !== 'archive' || !labels.includes('INBOX')) &&
+    (own === 'TRASH' || (!labels.includes('TRASH') && (own === 'SPAM' || !labels.includes('SPAM')))));
 }
-export async function labels(box: Mailbox) {
+// A count that is missing or malformed is unavailable; it never fails the answer around it.
+const messageCount = z.int().nonnegative().optional().catch(undefined);
+export function label(box: Mailbox, value: unknown): MailLabel {
+  const { id, name, type, messagesUnread } = z.object({ id: mailIdSchema, name:z.string(), type:z.enum(['user','system']),
+    messagesUnread: messageCount }).parse(value);
+  return { id, name, type, unread:messagesUnread ?? null, revision:digest(box.accountId,id,name,type) };
+}
+const countedFolders = ['INBOX','STARRED','SPAM','TRASH','SENT','DRAFT'];
+const countWaitMs = 1500;
+const counted = z.object({ id: mailIdSchema, messagesUnread: messageCount });
+/**
+ * Gmail's label list carries no counts. Only `labels.get` does (1 quota unit each), so unread messages are read for the
+ * folders first and then for the owner's labels, except those whose `known` count still holds. A count not read before the
+ * deadline is null, never zero, and is read on a later call. `limited` receives a throttle, which stops the reads.
+ */
+export async function labels(box: Mailbox, { known, waitMs = countWaitMs, limited }:
+  { known?: ReadonlyMap<string,number>; waitMs?: number; limited?: ((error: unknown) => void) | undefined } = {}) {
   const result = await box.call('/labels');
-  return { labels: z.array(z.unknown()).parse(result.labels).map(v => label(box,v)) };
+  const listed = z.array(z.unknown()).parse(result.labels).map(v => label(box,v));
+  const counts = new Map(known);
+  const wanted = [...countedFolders.filter(id => listed.some(l => l.id === id)),
+    ...listed.filter(l => l.type === 'user').sort((a,b) => a.name.localeCompare(b.name)).map(l => l.id)]
+    .filter(id => !counts.has(id));
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    new Promise<void>(resolve => { timer = setTimeout(resolve,waitMs); }),
+    boundedMap(wanted, async id => {
+      if (stopped) return;
+      try {
+        const found = counted.parse(await box.call('/labels/' + opaque(id) + '?fields=id,messagesUnread'));
+        if (found.id === id && found.messagesUnread !== undefined) counts.set(id,found.messagesUnread);
+      } catch (error) {
+        if (fault(error).code !== 429) return;
+        stopped = true;
+        limited?.(error);
+      }
+    }),
+  ]);
+  stopped = true;
+  clearTimeout(timer);
+  return { labels: listed.map(l => ({ ...l, unread: counts.get(l.id) ?? null })) };
+}
+const labelChanges = z.array(z.object({ message: z.object({ labelIds: z.array(mailIdSchema).optional() }),
+  labelIds: z.array(mailIdSchema).optional() })).default([]);
+const historyRecords = z.array(z.object({ messagesAdded: labelChanges, messagesDeleted: labelChanges,
+  labelsAdded: labelChanges, labelsRemoved: labelChanges })).default([]);
+/** The labels whose counts these history records may have changed; undefined when a record names none, so any may have. */
+export function touchedLabels(history: unknown): Set<string> | undefined {
+  const touched = new Set<string>();
+  for (const record of historyRecords.parse(history)) {
+    for (const change of Object.values(record).flat()) {
+      if (!change.message.labelIds && !change.labelIds) return undefined;
+      for (const id of [...change.message.labelIds ?? [], ...change.labelIds ?? []]) touched.add(id);
+    }
+  }
+  return touched;
+}
+async function touchedSince(box: Mailbox, start: string) {
+  const params = new URLSearchParams({ startHistoryId:start, maxResults:'500' });
+  const touched = new Set<string>();
+  for (let page = 0; page < 8; page++) {
+    const result = await box.call('/history?' + params, { maxResponseBytes: 5 * MiB });
+    const found = touchedLabels(result.history);
+    if (!found) return undefined;
+    for (const id of found) touched.add(id);
+    if (typeof result.nextPageToken !== 'string') return touched;
+    params.set('pageToken',result.nextPageToken);
+  }
+  return undefined;
+}
+/**
+ * Folder counts are read from Gmail on every call. The owner's labels, which can be many, are kept per mailbox and read
+ * again only when Gmail's history names them, so a refresh costs a few calls however many labels exist.
+ */
+export function createLabelCounts() {
+  const kept = new Map<string,{ historyId: string; counts: Map<string,number> }>();
+  return async (box: Mailbox, limited?: (error: unknown) => void) => {
+    // The profile's position, read before any count: a change during the reads is looked at again next time.
+    const historyId = resume(box.accountId,box.syncCursor);
+    const prior = kept.get(box.accountId);
+    let known = prior?.counts;
+    if (prior?.counts.size && prior.historyId !== historyId) {
+      const touched = await touchedSince(box,prior.historyId).catch(error => {
+        if (fault(error).code === 429) throw error;
+        return undefined;
+      });
+      known = touched && new Map([...prior.counts].filter(([id]) => !touched.has(id)));
+    }
+    const result = await labels(box,{ known: known ?? new Map(), limited });
+    if (!kept.has(box.accountId) && kept.size >= 16) kept.delete(kept.keys().next().value!);
+    kept.set(box.accountId,{ historyId,
+      counts:new Map(result.labels.flatMap(l => l.type !== 'user' || l.unread === null ? [] : [[l.id,l.unread]])) });
+    return result;
+  };
 }
 export async function userLabel(box: Mailbox, id: string) {
   const current = label(box,await box.call('/labels/' + opaque(id)));

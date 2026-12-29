@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { mailIdSchema, type MailMessage, type MailSyncState } from '@jarvis/contracts';
 import type { GmailSession, GoogleApiClient } from './api-client.js';
-import { message, readThread, summarize, matchesView, labels as readLabels } from './mail-read.js';
+import { message, readThread, summarize, matchesView, labels as readLabels, touchedLabels } from './mail-read.js';
 import { bodyState, envelope, readMessage, type RawMessage } from './mail-mime.js';
 import { needsReply, replyCandidate } from './mail-needs-reply.js';
 import { bindMailbox, check, cursor, fault, MailFault, OwnLimit, resume, type Mailbox } from './mail-session.js';
@@ -56,6 +56,7 @@ export interface MailSyncOptions {
 const leaseMs = 120_000;
 const labelsTtl = 10 * 60_000;
 const labelsAfterChange = 60_000;
+const labelCountWaitMs = 5000;
 const aliasTtl = 10 * 60_000;
 const maxPending = 5000;
 const maxBackoff = 15 * 60_000;
@@ -238,16 +239,37 @@ export function createMailSync(options: MailSyncOptions) {
     if (messages.some(m => m.draft) || stored?.messages.some(m => m.draft)) ctx.drafts = true;
   }
 
+  /** Drops the stored counts Gmail's history may have changed (all when unnamed), so no stale number is served as current. */
+  async function forgetCounts(account: string, touched?: ReadonlySet<string>) {
+    const stored = await store.labels(account);
+    if (stored.length) await store.replaceLabels(account, stored.map(l => !touched || touched.has(l.id) ? { ...l, unread: null } : l));
+  }
+
+  /** Reads the label list and only the counts not already stored. Returns nothing when a limit left the read to be repeated. */
+  async function refreshLabels(box: Mailbox, account: string): Promise<SyncState | undefined> {
+    const known = new Map((await store.labels(account)).flatMap(l => l.unread === null ? [] : [[l.id, l.unread] as const]));
+    let limited = false;
+    const { labels } = await readLabels(box, { known, waitMs: labelCountWaitMs, limited: error => { limited = true; cooldown.trip(account, error); } });
+    await store.replaceLabels(account, labels);
+    if (limited) return undefined;
+    // An Inbox count that could not be read is tried again in a minute, not after the full interval.
+    const retry = labels.some(l => l.id === 'INBOX' && l.unread === null) ? labelsTtl - labelsAfterChange : 0;
+    return store.patch(account, { labelsAt: stamp(now() - retry) });
+  }
+
   async function recover(box: Mailbox, account: string, state: SyncState): Promise<SyncState> {
+    await forgetCounts(account);
     return store.patch(account, { sweep: state.sweep + 1, recovering: true, historyComplete: false, stage: 'history', historyId: resume(box.accountId, box.syncCursor),
-      streams: { all: stream(), spam: stream(), trash: stream(), drafts: stream() }, pending: [], skipped: [] });
+      streams: { all: stream(), spam: stream(), trash: stream(), drafts: stream() }, pending: [], skipped: [], labelsAt: null });
   }
 
   async function incremental(box: Mailbox, account: string, state: SyncState): Promise<SyncState> {
     if (!state.historyId) return state;
     const changed = new Set<string>();
+    let touched: Set<string> | undefined = new Set();
+    const changedMessage = 'message(threadId,labelIds)';
     const params = new URLSearchParams({ startHistoryId: state.historyId, maxResults: '500',
-      fields: 'nextPageToken,historyId,history(messagesAdded(message(threadId)),messagesDeleted(message(threadId)),labelsAdded(message(threadId)),labelsRemoved(message(threadId)))' });
+      fields: `nextPageToken,historyId,history(messagesAdded(${changedMessage}),messagesDeleted(${changedMessage}),labelsAdded(${changedMessage},labelIds),labelsRemoved(${changedMessage},labelIds))` });
     for (const type of historyTypes) params.append('historyTypes', type);
     const item = z.object({ message: z.object({ threadId: mailIdSchema }) });
     const entry = z.object({ messagesAdded: z.array(item).default([]), messagesDeleted: z.array(item).default([]),
@@ -261,6 +283,8 @@ export function createMailSync(options: MailSyncOptions) {
       for (const e of z.array(entry).parse(result.history ?? [])) {
         for (const x of [...e.messagesAdded, ...e.messagesDeleted, ...e.labelsAdded, ...e.labelsRemoved]) changed.add(x.message.threadId);
       }
+      const found = touchedLabels(result.history);
+      touched = touched && found ? new Set([...touched, ...found]) : undefined;
       if (typeof result.historyId === 'string' && /^\d{1,24}$/u.test(result.historyId) && newer(result.historyId, latest)) latest = result.historyId;
       if (typeof result.nextPageToken === 'string') { params.set('pageToken', result.nextPageToken); continue; }
       break;
@@ -268,7 +292,8 @@ export function createMailSync(options: MailSyncOptions) {
     lastChecked.set(account, now());
     const pending = [...new Set([...state.pending, ...changed])];
     if (pending.length > maxPending) return recover(box, account, state);
-    return store.patch(account, { historyId: latest, pending });
+    if (changed.size) await forgetCounts(account, touched);
+    return store.patch(account, { historyId: latest, pending, ...(changed.size ? { labelsAt: null } : {}) });
   }
 
   async function drain(box: Mailbox, account: string, state: SyncState, ctx: Context): Promise<SyncState> {
@@ -391,10 +416,16 @@ export function createMailSync(options: MailSyncOptions) {
   async function burst(box: Mailbox, account: string, start: SyncState, scope: RefreshScope | 'poll', only: boolean, target?: BodyTarget): Promise<SyncState> {
     let state = start;
     const ctx: Context = { drafts: false, changed: 0, recentOnly: false, skipped: new Set(start.skipped), skipDirty: false };
-    const deadline = now() + slice;
     if (scope === 'full') state = await recover(box, account, state);
     else if (!state.historyId) state = await store.patch(account, { historyId: resume(box.accountId, box.syncCursor) });
     else if (scope !== 'poll' || now() - (lastChecked.get(account) ?? 0) >= 5000) state = await incremental(box, account, state);
+    // Counts are read before the changes behind them are applied, so a client that sees a change finds the matching count.
+    // A failed read never holds the mail back: it is tried again, and reported, at the end of this run.
+    if (!state.labelsAt) {
+      state = await refreshLabels(box, account).catch(error => { if (fault(error).code === 429) throw error; return undefined; }) ?? state;
+      cooldown.check(account);
+    }
+    const deadline = now() + slice;
     // A re-list (requested, or forced by expired history) starts from an empty skipped set and re-finds what is still unreadable.
     ctx.skipped = new Set(state.skipped);
     if (scope === 'recent' && !only) await list(box, account, state, 'all', null, ctx);
@@ -414,10 +445,7 @@ export function createMailSync(options: MailSyncOptions) {
       if (ctx.changed > 0) await store.compact(account, changeKeep);
     }
     const age = state.labelsAt ? now() - Date.parse(state.labelsAt) : Infinity;
-    if (age > labelsTtl || (ctx.changed > 0 && age > labelsAfterChange)) {
-      await store.replaceLabels(account, (await readLabels(box)).labels);
-      await store.patch(account, { labelsAt: stamp(now()) });
-    }
+    if (age > labelsTtl || (ctx.changed > 0 && age > labelsAfterChange)) await refreshLabels(box, account);
     return store.patch(account, { lastSyncedAt: stamp(now()), failures: 0, error: null, nextAttemptAt: null });
   }
 

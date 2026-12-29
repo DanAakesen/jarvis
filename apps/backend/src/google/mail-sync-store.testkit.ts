@@ -148,6 +148,17 @@ export function describeMailSyncStoreContract(name: string, open: () => Promise<
       expect((await store.recoverable(b, 10)).map(r => r.id)).toEqual(['t6']);
     });
 
+    it('returns the labels of each unread message per thread, within one account', async () => {
+      const { store, a, account } = await ready();
+      const b = account();
+      await store.init(b, freshState());
+      await store.put(a, mirrorThread('t1', 1000, { labels: ['INBOX', 'UNREAD'] }), 1);
+      await store.put(a, mirrorThread('t2', 900), 1);
+      expect([...await store.unreadLabels(a, ['t1', 't2', 'nope'])]).toEqual([['t1', [['INBOX', 'UNREAD']]]]);
+      expect((await store.unreadLabels(b, ['t1'])).size).toBe(0);
+      expect((await store.unreadLabels(a, [])).size).toBe(0);
+    });
+
     it('stores full bodies and unavailable markers, files with a size budget, and labels', async () => {
       const { store, a } = await ready();
       await store.put(a, mirrorThread('t1', 1000, { text: 'x'.repeat(200_000), attachment: 'big.pdf' }), 1);

@@ -138,6 +138,16 @@ export function sqlMailSyncStore(pool: sql.ConnectionPool): MailSyncStore {
       for (const m of messages.recordset) out.get(m.thread_id)?.messages.set(m.message_id, { historyId: m.history_id, state: m.body_state });
       return out;
     },
+    async unreadLabels(account, ids) {
+      const out = new Map<string, string[][]>();
+      if (!ids.length) return out;
+      const result = await req(account).input('ids', json, idList(ids)).query<{ thread_id: string; labels: string }>(
+        `SELECT thread_id,JSON_QUERY(message_json,'$.labelIds') AS labels FROM dbo.mail_messages WHERE account_id=@account
+         AND thread_id IN (SELECT value FROM OPENJSON(@ids))
+         AND EXISTS(SELECT 1 FROM OPENJSON(message_json,'$.labelIds') WHERE value='UNREAD')`);
+      for (const r of result.recordset) out.set(r.thread_id, [...out.get(r.thread_id) ?? [], JSON.parse(r.labels) as string[]]);
+      return out;
+    },
     async stamp(account, ids, sweep) {
       if (!ids.length) return;
       await req(account).input('ids', json, idList(ids)).input('sweep', sql.Int, sweep).query(

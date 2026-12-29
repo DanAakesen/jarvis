@@ -7,7 +7,7 @@ import { createMailModule } from './mail-routes.js';
 import { createGoogleModule } from './tools.js';
 import { createMailSyncModule, type MailSyncModuleOptions } from './mail-sync-routes.js';
 import { syncCursor } from './mail-sync-engine.js';
-import { createGoogleApiClient } from './api-client.js';
+import { createGoogleApiClient, GoogleApiError } from './api-client.js';
 import { createGoogleTokenProvider } from './oauth.js';
 import { memoryMailSyncStore } from './mail-sync-memory.js';
 import { fakeGmail } from './mail-sync-testkit.js';
@@ -553,6 +553,168 @@ describe('Mail mirror routes', () => {
     });
     expect(gmail.count('history')).toBeGreaterThan(0);
     expect(gmail.count('threads')).toBe(1);
+  });
+});
+
+describe('unread message counts', () => {
+  const inboxUnread = [4, 3, 3, 2, 1];
+  /** Five Inbox conversations holding 13 unread messages, and one read conversation. */
+  function mailbox(gmail: ReturnType<typeof fakeGmail>) {
+    inboxUnread.forEach((count, i) => { for (let m = 0; m < count; m++) gmail.send(`t${i + 1}`); });
+    gmail.send('t6', { labels: ['INBOX'] });
+  }
+  async function direct() {
+    const gmail = fakeGmail(email);
+    const app = Fastify();
+    apps.push(app);
+    app.decorate('ownerObjectId', owner);
+    app.addHook('onRequest', async req => { req.principal = { objectId: owner } as never; });
+    app.register(createMailModule(gmail.google, undefined, false, undefined, { readGapMs: 0 }).registerRoutes);
+    await app.ready();
+    const get = async (url: string) => (await app.inject({ url, headers })).json();
+    const counts = async () => Object.fromEntries((await get('/mail/labels')).labels.map((l: { id: string; unread: number | null }) => [l.id, l.unread]));
+    const counted = () => gmail.calls.filter(c => c.startsWith('labels/')).sort();
+    return { app, gmail, get, counts, counted };
+  }
+  const rows = (page: { items: { threadId: string; unread: boolean }[] }) => Object.fromEntries(page.items.map(t => [t.threadId, t.unread]));
+
+  it('counts unread messages, not conversations or loaded rows, and keeps zero apart from unavailable', async () => {
+    const { gmail, get, counts } = await direct();
+    mailbox(gmail);
+    const original = gmail.call.getMockImplementation()!;
+    gmail.call.mockImplementation(async (path, options) => {
+      if (path.startsWith('/labels/SENT')) throw new GoogleApiError('unavailable');
+      return original(path, options);
+    });
+    expect(await counts()).toEqual({ INBOX: 13, SENT: null, Label_1: 0 });
+    const seen: string[] = [];
+    let cursor = '';
+    do {
+      const page = await get('/mail/threads?limit=2' + (cursor ? '&cursor=' + cursor : ''));
+      seen.push(...page.items.map((t: { threadId: string }) => t.threadId));
+      cursor = page.nextCursor ?? '';
+    } while (cursor);
+    expect(seen).toHaveLength(6);
+  });
+
+  it('reads Inbox and Spam from each label\'s unread message count, never from the list or a conversation count', async () => {
+    const { gmail, counts } = await direct();
+    gmail.labels.push({ id: 'SPAM', name: 'SPAM', type: 'system' });
+    for (const label of gmail.labels) Object.assign(label, { threadsUnread: 98 });
+    mailbox(gmail);
+    gmail.send('junk', { labels: ['SPAM', 'UNREAD'] });
+    gmail.send('junk', { labels: ['SPAM', 'UNREAD'] });
+    const original = gmail.call.getMockImplementation()!;
+    gmail.call.mockImplementation(async (path, options) => {
+      const answer = await original(path, options);
+      return path === '/labels' ? { labels: gmail.labels.map(label => ({ ...label, messagesUnread: 99 })) } : answer;
+    });
+    expect(await counts()).toEqual({ INBOX: 13, SPAM: 2, SENT: 0, Label_1: 0 });
+  });
+
+  it('reads folders again on every call but only the labels a change touched, however many labels there are', async () => {
+    const { gmail, counts, counted } = await direct();
+    gmail.labels.push(...Array.from({ length: 150 }, (_, i) => ({ id: `Label_x${i}`, name: `Label ${i}`, type: 'user' })));
+    mailbox(gmail);
+    expect(Object.values(await counts()).filter(n => n !== null)).toHaveLength(153);
+    gmail.reset();
+    expect(await counts()).toMatchObject({ INBOX: 13, Label_x149: 0 });
+    expect(counted()).toEqual(['labels/INBOX', 'labels/SENT']);
+    expect(gmail.count('history')).toBe(0);
+
+    // Opened on the other device, then archived, then Undone.
+    gmail.reset();
+    gmail.relabel('t1', [], ['UNREAD']);
+    expect(await counts()).toMatchObject({ INBOX: 9, Label_x149: 0 });
+    expect(counted()).toEqual(['labels/INBOX', 'labels/SENT']);
+    gmail.relabel('t2', [], ['INBOX']);
+    expect((await counts()).INBOX).toBe(6);
+    gmail.relabel('t2', ['INBOX']);
+    expect((await counts()).INBOX).toBe(9);
+    gmail.reset();
+    gmail.send('t7', { labels: ['INBOX', 'UNREAD', 'Label_x7'] });
+    expect(await counts()).toMatchObject({ INBOX: 10, Label_x7: 1 });
+    expect(counted()).toEqual(['labels/INBOX', 'labels/Label_x7', 'labels/SENT']);
+  });
+
+  it('serves the labels without the counts Gmail throttled, then pauses as it asked', async () => {
+    const { app, gmail } = await direct();
+    mailbox(gmail);
+    const original = gmail.call.getMockImplementation()!;
+    gmail.call.mockImplementation(async (path, options) => {
+      if (path.startsWith('/labels/')) throw new GoogleApiError('throttled', 429, undefined, 9);
+      return original(path, options);
+    });
+    const first = await app.inject({ url: '/mail/labels', headers });
+    expect(first.statusCode).toBe(200);
+    expect(first.json().labels.map((l: { unread: unknown }) => l.unread)).toEqual([null, null, null]);
+    const paused = await app.inject({ url: '/mail/labels', headers });
+    expect(paused.statusCode).toBe(429);
+    expect(paused.headers['retry-after']).toBe('9');
+  });
+
+  /** An Inbox conversation whose only unread messages are an archived and a trashed sibling. */
+  function siblings(gmail: ReturnType<typeof fakeGmail>) {
+    gmail.send('mixed', { labels: ['INBOX'] });
+    gmail.send('mixed', { labels: ['INBOX'] });
+    const newest = gmail.send('mixed', { labels: ['UNREAD', 'Label_1'] });
+    gmail.send('binned', { labels: ['INBOX'] });
+    gmail.send('binned', { labels: ['UNREAD', 'TRASH'] });
+    gmail.send('fresh');
+    return newest.id;
+  }
+  type Row = { threadId: string; unread: boolean; count: number; messageId: string; revision: string };
+  /** The folder row says read, yet it still stands for the whole conversation the open view shows. */
+  async function expectWholeThread(get: (url: string) => Promise<{ items: Row[] } & { thread: Row; messages: unknown[] }>, root: string, newest: string) {
+    const row = (await get(`${root}?folder=inbox`)).items.find(t => t.threadId === 'mixed')!;
+    const detail = await get(`${root}/mixed`);
+    expect(row).toMatchObject({ unread: false, count: 3, messageId: newest });
+    expect(detail.thread).toMatchObject({ unread: true, count: 3, messageId: newest, revision: row.revision });
+    expect(detail.messages).toHaveLength(3);
+  }
+
+  it('marks a Gmail row unread only for a message in the listed folder, while the thread and its detail stay whole', async () => {
+    const { gmail, get, counts } = await direct();
+    const newest = siblings(gmail);
+    expect((await counts()).INBOX).toBe(1);
+    expect(rows(await get('/mail/threads'))).toEqual({ mixed: false, binned: false, fresh: true });
+    expect(rows(await get('/mail/threads?q=is%3Aunread'))).toEqual({ fresh: true });
+    expect(rows(await get('/mail/home?filter=unread'))).toEqual({ fresh: true });
+    await expectWholeThread(get, '/mail/threads', newest);
+    expect(rows(await get('/mail/threads?folder=label&labelId=Label_1')).mixed).toBe(true);
+  });
+
+  it('keeps the mirror\'s rows and counts in step through read, archive and Undo, counting before it applies the change', async () => {
+    const { app, gmail, settle } = await setup();
+    mailbox(gmail);
+    const newest = siblings(gmail);
+    await settle();
+    const get = async (url: string) => (await app.inject({ url, headers })).json();
+    const inbox = async () => (await get('/mail/sync/labels')).labels.find((l: { id: string }) => l.id === 'INBOX').unread;
+    const change = async () => {
+      gmail.reset();
+      await app.inject({ method: 'POST', url: '/mail/sync/refresh', headers, payload: { scope: 'changes' } });
+      return inbox();
+    };
+    expect(await inbox()).toBe(14);
+    expect(rows(await get('/mail/sync/threads?folder=inbox'))).toMatchObject({ mixed: false, binned: false, fresh: true, t1: true });
+    const unread = { t1: true, t2: true, t3: true, t4: true, t5: true, fresh: true };
+    expect(rows(await get('/mail/sync/threads?folder=inbox&q=is%3Aunread'))).toEqual(unread);
+    expect(rows(await get('/mail/sync/home?filter=unread'))).toEqual(unread);
+    await expectWholeThread(get, '/mail/sync/threads', newest);
+
+    gmail.relabel('t1', [], ['UNREAD']);
+    expect(await change()).toBe(10);
+    expect(gmail.calls.indexOf('labels/INBOX')).toBeLessThan(gmail.calls.indexOf('threads/t1'));
+    expect(gmail.count('labels/Label_1') + gmail.count('labels/SENT')).toBe(0);
+    gmail.relabel('t2', [], ['INBOX']);
+    expect(await change()).toBe(7);
+    gmail.relabel('t2', ['INBOX']);
+    expect(await change()).toBe(10);
+    // Gmail names no labels for a deleted conversation, so every count is read again.
+    gmail.drop('t3');
+    expect(await change()).toBe(7);
+    expect(gmail.count('labels/Label_1')).toBe(1);
   });
 });
 
