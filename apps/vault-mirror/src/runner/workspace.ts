@@ -140,6 +140,19 @@ export async function deleteWorkspaceFile(root: string, path: string): Promise<v
   await rm(target, { force: true });
 }
 
+/** Writes bytes at exactly this path's spelling, replacing any file there. */
+export async function restoreWorkspaceFile(root: string, path: string, value: Uint8Array): Promise<void> {
+  const target = await ensureParent(root, path, true, true);
+  const temporary = resolve(dirname(target), `.jarvis-mirror-${randomUUID()}`);
+  try {
+    await writeFile(temporary, value, { mode: 0o600, flag: 'wx' });
+    await rename(temporary, target);
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
 export async function restoreWorkspace(root: string, snapshot: WorkspaceSnapshot): Promise<void> {
   await mkdir(root, { recursive: true, mode: 0o700 });
   const currentPaths = await walk(root);
@@ -147,17 +160,7 @@ export async function restoreWorkspace(root: string, snapshot: WorkspaceSnapshot
   for (const path of currentPaths) {
     if (!saved.has(path)) await rm(await existingFile(root, path));
   }
-  for (const [path, value] of snapshot.bytes) {
-    const target = await ensureParent(root, path, true, true);
-    const temporary = resolve(dirname(target), `.jarvis-mirror-${randomUUID()}`);
-    try {
-      await writeFile(temporary, value, { mode: 0o600, flag: 'wx' });
-      await rename(temporary, target);
-    } catch (error) {
-      await rm(temporary, { force: true }).catch(() => undefined);
-      throw error;
-    }
-  }
+  for (const [path, value] of snapshot.bytes) await restoreWorkspaceFile(root, path, value);
 }
 
 export function workspaceDiff(before: WorkspaceSnapshot, after: WorkspaceSnapshot): Set<string> {

@@ -69,6 +69,8 @@ export interface ObsidianClient {
     beforeWrite: () => Promise<void>,
   ): Promise<void>;
   setMode(mode: 'pull-only' | 'bidirectional', beforeWrite: () => Promise<void>): Promise<void>;
+  /** Path to SHA-256 of each file as Obsidian's server last reported it. */
+  serverFiles(): Promise<ReadonlyMap<string, string>>;
 }
 
 export interface RunDependencies {

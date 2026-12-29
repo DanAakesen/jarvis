@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { lstat, open, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 export type ObReason = 'auth' | 'pull-failed' | 'upload-failed' | 'timeout';
 
@@ -136,6 +137,24 @@ export async function runOb(
 export function createObsidianClient(options: ObOptions) {
   const path = resolve(options.workingCopy);
   const common = ['--path', path, '--config-dir', '.obsidian'];
+  /** The CLI's config file for this working copy; its state database sits beside it. */
+  const configFile = async (): Promise<string> => {
+    const syncRoot = resolve(options.configHome, 'headless', 'obsidian-headless', 'sync');
+    const rootInfo = await lstat(syncRoot);
+    if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) throw new TypeError();
+    const configs = await Promise.all((await readdir(syncRoot, { withFileTypes: true }))
+      .filter(entry => entry.isDirectory() && !entry.isSymbolicLink())
+      .map(async entry => {
+        const configPath = resolve(syncRoot, entry.name, 'config.json');
+        const content = await readRegularFile(configPath);
+        if (content === undefined) return undefined;
+        const config = JSON.parse(content) as { vaultPath?: unknown };
+        return config.vaultPath === path ? configPath : undefined;
+      }));
+    const matches = configs.filter((configPath): configPath is string => configPath !== undefined);
+    if (matches.length !== 1) throw new TypeError();
+    return matches[0]!;
+  };
   const configure = async (
     mode: 'pull-only' | 'bidirectional',
     operation: 'setup' | 'pull' | 'upload',
@@ -146,22 +165,8 @@ export function createObsidianClient(options: ObOptions) {
       'sync-config', '--mode', mode, '--excluded-folders',
       options.excludedFolders?.join(',') ?? '', '--configs', '', ...common, '--json',
     ], options, operation);
-    const syncRoot = resolve(options.configHome, 'headless', 'obsidian-headless', 'sync');
     try {
-      const rootInfo = await lstat(syncRoot);
-      if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) throw new TypeError();
-      const configs = await Promise.all((await readdir(syncRoot, { withFileTypes: true }))
-        .filter(entry => entry.isDirectory() && !entry.isSymbolicLink())
-        .map(async entry => {
-          const configPath = resolve(syncRoot, entry.name, 'config.json');
-          const content = await readRegularFile(configPath);
-          if (content === undefined) return undefined;
-          const config = JSON.parse(content) as { vaultPath?: unknown };
-          return config.vaultPath === path ? configPath : undefined;
-        }));
-      const matches = configs.filter((configPath): configPath is string => configPath !== undefined);
-      if (matches.length !== 1) throw new TypeError();
-      const configPath = matches[0]!;
+      const configPath = await configFile();
       const content = await readRegularFile(configPath);
       if (content === undefined) throw new TypeError();
       const config = JSON.parse(content) as Record<string, unknown>;
@@ -199,6 +204,29 @@ export function createObsidianClient(options: ObOptions) {
     },
     async setMode(mode: 'pull-only' | 'bidirectional', beforeWrite: () => Promise<void>): Promise<void> {
       await configure(mode, 'upload', beforeWrite);
+    },
+    /**
+     * Each file as Obsidian's server last reported it to the pinned CLI: path to SHA-256 of its bytes.
+     * A local file that differs was never received by the server, or the server has not said so yet.
+     */
+    async serverFiles(): Promise<ReadonlyMap<string, string>> {
+      try {
+        const database = new DatabaseSync(resolve(dirname(await configFile()), 'state.db'));
+        try {
+          const files = new Map<string, string>();
+          for (const row of database.prepare('SELECT data FROM server_files').all()) {
+            const record = JSON.parse(String(row.data)) as Record<string, unknown>;
+            if (record.folder === true || record.deleted === true) continue;
+            if (typeof record.path !== 'string' || typeof record.hash !== 'string') throw new TypeError();
+            files.set(record.path, record.hash);
+          }
+          return files;
+        } finally {
+          database.close();
+        }
+      } catch {
+        throw new ObCommandError('pull-failed');
+      }
     },
   };
 }

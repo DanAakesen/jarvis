@@ -109,22 +109,34 @@ filter and are not converted into deletions. `dry-run` never switches to
 `bidirectional` and never writes planned changes to the working copy; status
 counts show pending write-back. In `on`, it writes planned local files through
 temporary files and atomic rename, verifies those paths, uploads, and returns to
-`pull-only`. A failed/unconfirmed upload remains pending in state. The next `on`
-run does not replay it first: pending notes are planned and guarded together
-with new work before any write or upload, so a tripped guard changes neither
-side and keeps the base and pending entries. After the guards pass, a pending
-write already present in the runner's working copy (or a pending delete already
-absent there) is settled: it becomes the base without another upload. That
-proves only what the working copy holds, not what Obsidian's server received.
-After a failed or unacknowledged upload the note can be reported as synced while
-Obsidian still has the old content, and a later edit there then supersedes the
-Git change (#2934). Such a settled note is not due work, so no limit holds it,
-not even `maxDeletes` 0. An unapplied write or delete whose Git source is
-unchanged is applied once, and a changed or restored Git source or a newer local
-edit is reconciled from current content, which replaces the old intent. Retries and
-upload checks find a file by its NFC identity and keep its on-disk spelling.
-Skipped notes, such as two spellings of one note or of a folder it needs, stay
-pending. Fresh state suppresses all Obsidian writes even when configured `on`.
+`pull-only`.
+
+The working copy is not proof of delivery. Delivery is checked against the CLI's
+record of what the server holds (`state.db`, written only from server messages).
+A write or delete counts only when that record matches it. Otherwise the run
+reports `upload-failed`, keeps it pending and restores the previous bytes, so a
+later run compares against Obsidian's content and retries under every guard and
+limit; a write that did land arrives with the next pull. A note that still
+differs after a pull, such as one an earlier version recorded as synced, is
+listed with the conflicts as `needs-attention`, and its pending entry is kept,
+until an edit on either side settles it. The next upload still sends it, a
+delete included, because an upload covers the whole working copy.
+
+Pending writes are not replayed first: they are planned and
+guarded together with new work before any write or upload, so a tripped guard
+changes neither side and keeps the base and pending entries. After the guards
+pass, a pending write the server already holds is settled: it becomes the base
+without another upload. An unapplied write or delete whose Git source is
+unchanged is applied once, and a changed or restored Git source or a newer
+Obsidian edit is reconciled from current content, which replaces the old intent.
+One case cannot be told apart: restoring the old content in Obsidian after an
+upload landed unacknowledged, but before the next run, leaves the same evidence
+as saving the note unchanged after a lost upload, and the retry re-applies the
+change (#2934). A restore that reaches the server between a run's pull and its
+upload is overwritten too. Retries and upload checks find a file by its NFC
+identity and keep its on-disk spelling. Skipped notes, such as two spellings of
+one note or of a folder it needs, stay pending. Fresh state suppresses all
+Obsidian writes even when configured `on`.
 
 The optional vault password is passed to `ob sync-setup` through its argument
 array because the pinned CLI exposes no password environment-variable or stdin
@@ -227,8 +239,8 @@ attention window.
 
 The runner applies GitHub actions as one atomic commit and only then applies
 planned Obsidian writes. It records a common base only after the required side
-writes succeed. A failed run never advances or forgets a base itself, but a
-later run can by settling a working-copy result (see above). GitHub's
+writes succeed. A failed run never advances or forgets a base, and a later run
+settles only what the server holds. GitHub's
 non-force ref update rejects a moved branch; the runner reads and replans once,
 and a second rejection ends the run as `push-rejected`. The commit message is
 the fixed text `Update vault mirror`, and the request sets no author or
@@ -258,9 +270,8 @@ paths up to each cap and the rest is deferred to the next ten-minute run; this
 prevents a normal backlog from becoming a permanent `guard-tripped` result.
 Pending retries are part of the same plan and every limit and guard, counted once
 per note and selected first. Retries over a positive limit are ordinary deferred
-work: they keep their base and pending entry. A due retried delete (the note is
-still in the working copy) while `maxDeletes` is 0 trips `max-deletes-O` exactly
-like a new one, and nothing is
+work: they keep their base and pending entry. A due retried delete while
+`maxDeletes` is 0 trips `max-deletes-O` exactly like a new one, and nothing is
 applied on either side. In `dry-run` pending notes count toward the guards but
 get no action.
 Deleting more than 10% of distinct base paths across both directions, an empty
@@ -312,12 +323,15 @@ to the working copy with `--path`. The CLI keeps one `config.json` per vault
 below `$XDG_CONFIG_HOME/obsidian-headless/sync/<vault id>/`; the runner edits
 only the one whose `vaultPath` is the working copy and fails the run unless
 exactly one matches. The runner requests no machine-readable output from
-`ob sync`, so its exit code decides success. In the pinned CLI, a
-`bidirectional` `ob sync` compares the whole working copy with its own record of
-server files (`state.db`, archived with the runner state): it uploads every
-differing file and deletes every server file missing locally, not only the
+`ob sync`, so its exit code and the server record decide success. In the pinned
+CLI, a `bidirectional` `ob sync` compares the whole working copy with its own
+record of server files (`state.db`, archived with the runner state): it uploads
+every differing file and deletes every server file missing locally, not only the
 planned notes. `pull-only` applies new server changes and leaves local-only
-differences in place. The production job has run these
+differences in place. Reading that record is tied to the pinned version's
+schema; the run fails `pull-failed` if it cannot be read. Against a local
+stand-in server, an upload also renamed an unchanged decomposed (NFD) filename to
+composed form by deleting and re-creating it. The production job has run these
 interactions against the live service since 20 October 2026 (environment
 authentication, setup, pull-only mode) and, since 22 October 2026, the upload
 with the bidirectional mode switch.

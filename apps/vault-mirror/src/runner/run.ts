@@ -1,9 +1,9 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { vaultMirrorStatusSchema } from '@jarvis/contracts';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { planReconcile } from '../engine/index.js';
+import { isApprovedPath, planReconcile } from '../engine/index.js';
 import { foldersOf, isSafePath, normalizePath, spellingsByIdentity } from '../engine/normalize.js';
 import type { Action, FileRecord, GuardReason, Plan, ReconcileInput } from '../engine/types.js';
 import { GitHubMirrorError } from './github.js';
@@ -12,7 +12,7 @@ import { ObCommandError } from './obsidian.js';
 import { checksum, decodeState, emptyState, encodeState, mapBaseRecords, recordForState, type MirrorState, type PendingWrite, type StoredFile } from './state.js';
 import { StateCorruptError } from './storage.js';
 import { emptyCounts, isMirrorReason, MAX_ARCHIVE_BYTES, OVERALL_RUN_MS, type MirrorReason, type RunDependencies, type RunOptions, type RunResult, type StateLease } from './types.js';
-import { deleteWorkspaceFile, restoreWorkspace, samePaths, snapshotWorkspace, workspaceDiff, writeWorkspaceFile, type WorkspaceSnapshot } from './workspace.js';
+import { deleteWorkspaceFile, restoreWorkspace, restoreWorkspaceFile, samePaths, snapshotWorkspace, workspaceDiff, writeWorkspaceFile, type WorkspaceSnapshot } from './workspace.js';
 import type { ValidatedPolicy } from '../engine/policy.js';
 
 class RunFailure extends Error {
@@ -96,6 +96,50 @@ function reasonFor(error: unknown, signal: AbortSignal, leaseLost: boolean): Mir
 
 function parseNow(now: number): string {
   return new Date(now).toISOString();
+}
+
+const sha256 = (value: string | Uint8Array): string => createHash('sha256').update(value).digest('hex');
+
+/** The server's file hashes by note identity. */
+async function serverNotes(obsidian: ReturnType<RunDependencies['createObsidian']>): Promise<Map<string, string>> {
+  return new Map([...await obsidian.serverFiles()].map(([path, hash]) => [normalizePath(path), hash]));
+}
+
+/**
+ * Approved notes whose working copy differs from what Obsidian's server last reported. Only the runner writes the
+ * working copy, so the server never received that change. Limited to the types the CLI always syncs.
+ */
+function unconfirmedNotes(
+  copy: WorkspaceSnapshot,
+  server: ReadonlyMap<string, string>,
+  policy: ValidatedPolicy,
+): Set<string> {
+  const local = new Map([...copy.bytes].map(([path, bytes]) => [normalizePath(path), sha256(bytes)]));
+  return new Set([...local.keys(), ...server.keys()].filter(path => /\.(?:md|canvas|base)$/iu.test(path) &&
+    isApprovedPath(policy, path) && local.get(path) !== server.get(path)));
+}
+
+/**
+ * Puts back what Obsidian still holds for writes its server never confirmed, so that later runs compare and retry
+ * against Obsidian's content. A confirmed write, or a newer server version, is left alone.
+ */
+async function restoreUndelivered(
+  workingCopy: string,
+  before: WorkspaceSnapshot,
+  writes: readonly Action[],
+  obsidian: ReturnType<RunDependencies['createObsidian']>,
+): Promise<void> {
+  // Without the server's record nothing counts as delivered; the next pull brings down whatever did land.
+  const server = await serverNotes(obsidian).catch(() => undefined);
+  const spellings = spellingsByIdentity(before.bytes.keys());
+  const present = spellingsByIdentity((await snapshotWorkspace(workingCopy)).bytes.keys());
+  for (const action of writes) {
+    const spelled = spellings.get(action.path)?.[0];
+    const prior = spelled === undefined ? undefined : before.bytes.get(spelled);
+    if (server && server.get(action.path) !== (prior && sha256(prior))) continue;
+    if (prior) await restoreWorkspaceFile(workingCopy, spelled!, prior);
+    else if (present.has(action.path)) await deleteWorkspaceFile(workingCopy, action.path);
+  }
 }
 
 async function planWithReaders(
@@ -232,10 +276,17 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
   let deferredOnGitHub = 0;
   let deferredOnObsidian = 0;
   const invalidPendingPaths = new Set<string>();
+  let unconfirmed = new Set<string>();
   const skippedCount = (plan?: Plan): number => {
     const planned = new Set(plan?.skipped.map(item => normalizePath(item.path)) ?? []);
     return (plan?.counters.skipped ?? 0) +
       [...invalidPendingPaths].filter(path => !planned.has(normalizePath(path))).length;
+  };
+  // Unconfirmed notes are reported with conflicts: Obsidian and the runner's copy disagree.
+  const reportConflicts = (plan: Plan): void => {
+    counts.conflicts = plan.counters.conflicts + unconfirmed.size;
+    conflictPaths = [...syncConflictState(state!, plan), ...unconfirmed]
+      .filter(path => path.length <= 1024).slice(0, 10);
   };
   // A note waiting both as an earlier retry and in this plan counts once.
   const waitingCount = (): number =>
@@ -243,7 +294,7 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
   const applyPlanCounters = (plan: Plan): void => {
     counts.approved = plan.counters.approved;
     counts.skipped = skippedCount(plan);
-    counts.conflicts = plan.counters.conflicts;
+    reportConflicts(plan);
     counts.credentialMatches = plan.counters.credentialMatches;
     unwritten = plan.unwritten;
     guardReasons = Object.keys(plan.counters.guardReasons).sort() as GuardReason[];
@@ -414,11 +465,11 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
     }
     const limits = { maxChanged: options.config.maxChanged, maxDeletes: options.config.maxDeletes };
     const before = await snapshotWorkspace(workspace.workingCopy);
+    unconfirmed = unconfirmedNotes(before, await serverNotes(obsidian), secrets.policy);
     const githubSnapshot = await github.snapshot(signal);
     let plan = await planWithReaders(
       state, options.config.writeBack, limits, secrets.policy, before, githubSnapshot, now(),
     );
-    conflictPaths = syncConflictState(state, plan);
     ownedPlan = plan;
     try {
       await preflightPlanArchives(
@@ -445,7 +496,6 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
           plan = await planWithReaders(
             state, options.config.writeBack, limits, secrets.policy, before, retrySnapshot, now(),
           );
-          conflictPaths = syncConflictState(state, plan);
           ownedPlan = plan;
           try {
             await preflightPlanArchives(
@@ -476,10 +526,11 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
         const writesToObsidian = obActions(plan.actions);
         if (options.config.writeBack === 'on') {
           // The guards passed. Retries Obsidian already holds are settled, and the plan replaces or
-          // supersedes every other one it does not leave waiting.
-          for (const action of plan.settled) delete state.pendingWriteBack[action.path];
-          applyBaseActions(state, plan.settled);
-          const waiting = new Set([...plan.unwritten, ...plan.skipped.map(item => item.path)]);
+          // supersedes every other one it does not leave waiting. Unconfirmed notes stay pending.
+          const settled = plan.settled.filter(action => !unconfirmed.has(action.path));
+          for (const action of settled) delete state.pendingWriteBack[action.path];
+          applyBaseActions(state, settled);
+          const waiting = new Set([...plan.unwritten, ...plan.skipped.map(item => item.path), ...unconfirmed]);
           for (const path of Object.keys(state.pendingWriteBack)) {
             if (!waiting.has(normalizePath(path))) delete state.pendingWriteBack[path];
           }
@@ -489,32 +540,46 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
           if (pending) state.pendingWriteBack[action.path] = pending;
         }
         if (options.config.writeBack === 'on' && writesToObsidian.length > 0) {
-          for (const action of writesToObsidian) {
-            await assertLease();
-            if (action.kind === 'createOnO' || action.kind === 'updateOnO') {
-              await writeWorkspaceFile(workspace.workingCopy, action.path, action.text);
-            } else if (action.kind === 'deleteOnO') {
-              await deleteWorkspaceFile(workspace.workingCopy, action.path);
+          try {
+            for (const action of writesToObsidian) {
+              await assertLease();
+              if (action.kind === 'createOnO' || action.kind === 'updateOnO') {
+                await writeWorkspaceFile(workspace.workingCopy, action.path, action.text);
+              } else if (action.kind === 'deleteOnO') {
+                await deleteWorkspaceFile(workspace.workingCopy, action.path);
+              }
             }
+            await dependencies.afterWriteBack?.(workspace.workingCopy);
+            const changed = workspaceDiff(before, await snapshotWorkspace(workspace.workingCopy));
+            const expected = actionPaths(writesToObsidian);
+            if (!samePaths(changed, expected)) {
+              await restoreWorkspace(workspace.workingCopy, before);
+              for (const action of writesToObsidian) delete state.pendingWriteBack[action.path];
+              throw new RunFailure('guard-tripped', 'needs-attention');
+            }
+            await bidirectionalUpload(obsidian, assertLease);
+            const uploaded = await snapshotWorkspace(workspace.workingCopy);
+            const confirmed = spellingsByIdentity(uploaded.files.keys());
+            const delivered = await serverNotes(obsidian);
+            if (writesToObsidian.some(action => {
+                const spellings = confirmed.get(action.path) ?? [];
+                const remote = delivered.get(action.path);
+                if (action.kind === 'deleteOnO') return spellings.length > 0 || remote !== undefined;
+                const file = spellings.length === 1 ? uploaded.files.get(spellings[0]!) : undefined;
+                return !file || !('record' in action) || file.record.hash !== action.record.hash ||
+                  remote !== sha256(action.text);
+            })) throw new RunFailure('upload-failed');
+          } catch (error) {
+            // A failed restore leaves the difference for the next run to report.
+            await restoreUndelivered(workspace.workingCopy, before, writesToObsidian, obsidian)
+              .catch(() => undefined);
+            throw error;
           }
-          await dependencies.afterWriteBack?.(workspace.workingCopy);
-          const changed = workspaceDiff(before, await snapshotWorkspace(workspace.workingCopy));
-          const expected = actionPaths(writesToObsidian);
-          if (!samePaths(changed, expected)) {
-            await restoreWorkspace(workspace.workingCopy, before);
-            for (const action of writesToObsidian) delete state.pendingWriteBack[action.path];
-            throw new RunFailure('guard-tripped', 'needs-attention');
+          for (const action of writesToObsidian) {
+            delete state.pendingWriteBack[action.path];
+            unconfirmed.delete(action.path);
           }
-          await bidirectionalUpload(obsidian, assertLease);
-          const uploaded = await snapshotWorkspace(workspace.workingCopy);
-          const confirmed = spellingsByIdentity(uploaded.files.keys());
-          if (writesToObsidian.some(action => {
-              const spellings = confirmed.get(action.path) ?? [];
-              if (action.kind === 'deleteOnO') return spellings.length > 0;
-              const file = spellings.length === 1 ? uploaded.files.get(spellings[0]!) : undefined;
-              return !file || !('record' in action) || file.record.hash !== action.record.hash;
-          })) throw new RunFailure('upload-failed');
-          for (const action of writesToObsidian) delete state.pendingWriteBack[action.path];
+          reportConflicts(plan);
           counts.writtenBack = writesToObsidian.filter(action =>
             action.kind === 'createOnO' || action.kind === 'updateOnO').length;
           counts.deleted += writesToObsidian.filter(action => action.kind === 'deleteOnO').length;
@@ -522,9 +587,9 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
         applyBaseActions(state, plan.actions);
         state.initialized = true;
         const planReason = statusReason(plan);
-        if (plan.verdict === 'needs-attention') {
+        if (plan.verdict === 'needs-attention' || unconfirmed.size > 0) {
           outcome = 'needs-attention';
-          reason = planReason;
+          reason = planReason ?? (unconfirmed.size > 0 ? 'conflict' : undefined);
         } else {
           outcome = plan.actions.length > 0 || counts.pushed > 0 || counts.writtenBack > 0
             ? 'ok' : 'ok-noop';

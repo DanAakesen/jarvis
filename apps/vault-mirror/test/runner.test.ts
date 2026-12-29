@@ -2,13 +2,14 @@ import { createHash, generateKeyPairSync } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { VaultMirrorStatus } from '@jarvis/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { normalizeContent } from '../src/engine/normalize.js';
 import { validatePolicy } from '../src/engine/policy.js';
 import { createGitHubMirrorClient } from '../src/runner/github.js';
 import { createMirrorWorkspace } from '../src/runner/production.js';
-import { ObCommandError } from '../src/runner/obsidian.js';
+import { createObsidianClient, ObCommandError } from '../src/runner/obsidian.js';
 import { runMirror } from '../src/runner/run.js';
 import { decodeState, emptyState, encodeState, recordForState, type PendingWrite } from '../src/runner/state.js';
 import { VAULT_BRANCH, VAULT_REPOSITORY, type RunDependencies, type RunOptions } from '../src/runner/types.js';
@@ -32,6 +33,7 @@ vi.setConfig({ testTimeout: 30_000 });
 
 type Files = Record<string, string>;
 const sha = (value: string | Buffer): string => createHash('sha1').update(value).digest('hex');
+const sha256 = (value: string): string => createHash('sha256').update(value).digest('hex');
 const stored = (text: string) => recordForState(text, record(normalizeContent(text)));
 const write = (text: string): PendingWrite => ({ kind: 'write', file: stored(text) });
 const identity = (files: Iterable<string>, path: string): string[] =>
@@ -43,11 +45,28 @@ async function put(root: string, path: string, text: string): Promise<void> {
   await writeFile(target, text);
 }
 
+async function readNotes(root: string): Promise<Files> {
+  const files: Files = {};
+  for (const entry of await readdir(root, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const path = resolve(entry.parentPath, entry.name);
+    files[relative(root, path).split(sep).join('/')] = await readFile(path, 'utf8');
+  }
+  return files;
+}
+
 /** Synthetic vault: real runner and GitHub adapter over an in-memory repository, state blob and temp disk. */
 class World {
   archive: Uint8Array | null = null;
   status: VaultMirrorStatus | null = null;
   git = new Map<string, string>();
+  /** What Obsidian's server holds, and what the CLI's state database last saw of it. */
+  server: Files = {};
+  private seen: Files = {};
+  /** 'drop': the server receives nothing. 'lose-ack': it stores everything, the CLI never hears. */
+  failUpload?: 'drop' | 'lose-ack';
+  /** A note the CLI leaves unsent while still succeeding, as it does with an oversized file. */
+  skipUpload?: string;
   gitOther: object[] = [];
   treeChanges: { path: string; sha: string | null }[][] = [];
   blobReads: string[] = [];
@@ -70,11 +89,13 @@ class World {
   constructor(private readonly root: string) {}
 
   async seed(options: {
-    disk: Files; git: Files; base: Files; pending?: Record<string, PendingWrite>;
+    disk: Files; git: Files; base: Files; server?: Files; pending?: Record<string, PendingWrite>;
     failures?: number; lastSuccessAt?: string;
   }): Promise<void> {
     const workspace = await createMirrorWorkspace(join(this.root, 'seed'));
     for (const [path, text] of Object.entries(options.disk)) await put(workspace.workingCopy, path, text);
+    this.server = { ...options.server ?? options.disk };
+    this.seen = { ...this.server };
     this.git = new Map(Object.entries(options.git));
     this.treeChanges = [];
     this.archive = await encodeState({
@@ -91,13 +112,7 @@ class World {
   async saved() {
     const workspace = await createMirrorWorkspace(join(this.root, 'saved'));
     const state = await decodeState(this.archive!, workspace.workingCopy, workspace.configHome);
-    const disk: Files = {};
-    for (const entry of await readdir(workspace.workingCopy, { recursive: true, withFileTypes: true })) {
-      if (!entry.isFile()) continue;
-      const path = resolve(entry.parentPath, entry.name);
-      disk[relative(workspace.workingCopy, path).split(sep).join('/')] = await readFile(path, 'utf8');
-    }
-    return { state, disk };
+    return { state, disk: await readNotes(workspace.workingCopy) };
   }
 
   run(config: Partial<RunOptions['config']> = {}) {
@@ -105,6 +120,40 @@ class World {
       config: { githubAppId: '123456', writeBack: 'on', maxChanged: 25, maxDeletes: 3, ...config },
       dependencies: this.dependencies(),
     });
+  }
+
+  /** New server versions overwrite the working copy; changes that exist only there stay. */
+  private async pull(workingCopy: string): Promise<void> {
+    for (const path of new Set([...Object.keys(this.server), ...Object.keys(this.seen)])) {
+      const text = this.server[path];
+      if (text === this.seen[path]) continue;
+      if (text === undefined) await rm(resolve(workingCopy, ...path.split('/')), { force: true });
+      else await put(workingCopy, path, text);
+    }
+    this.seen = { ...this.server };
+    if (!this.onPull) return;
+    // What a test changes here stands for server changes arriving with the pull.
+    const before = await readNotes(workingCopy);
+    await this.onPull(workingCopy);
+    const after = await readNotes(workingCopy);
+    for (const path of new Set([...Object.keys(before), ...Object.keys(after)])) {
+      if (before[path] === after[path]) continue;
+      if (after[path] === undefined) delete this.server[path];
+      else this.server[path] = after[path];
+    }
+    this.seen = { ...this.server };
+  }
+
+  /** One bidirectional sync sends every difference in the working copy, as the pinned CLI does. */
+  private async upload(workingCopy: string): Promise<void> {
+    this.uploads++;
+    if (this.failUpload === 'drop') throw new ObCommandError('upload-failed');
+    await this.onUpload?.(workingCopy);
+    const local = await readNotes(workingCopy);
+    if (this.skipUpload) local[this.skipUpload] = this.server[this.skipUpload]!;
+    this.server = local;
+    if (this.failUpload === 'lose-ack') throw new ObCommandError('upload-failed');
+    this.seen = { ...local };
   }
 
   private dependencies(): RunDependencies {
@@ -142,9 +191,9 @@ class World {
         setup: async () => {},
         setMode: async () => {},
         sync: async (_mode, operation) => {
-          if (operation === 'upload') this.uploads++;
-          await (operation === 'pull' ? this.onPull : this.onUpload)?.(workingCopy);
+          await (operation === 'pull' ? this.pull(workingCopy) : this.upload(workingCopy));
         },
+        serverFiles: async () => new Map(Object.entries(this.seen).map(([path, text]) => [path, sha256(text)])),
       }),
       afterWriteBack: async workingCopy => { await this.afterWriteBack?.(workingCopy); },
     };
@@ -673,6 +722,105 @@ describe('guards over retries and new work together', () => {
 
     vault.git = complete;
     await expectAppliedOnce(vault);
+  });
+});
+
+describe('delivery is what the server holds, not the working copy', () => {
+  // The server's copies use Windows line endings, which a restore must keep byte for byte.
+  const before = { ...stable, 'Notes/Plan.md': 'v1\r\n', 'Notes/Gone.md': 'keep\r\n' };
+  const after = { ...stable, 'Notes/Plan.md': 'v2\n', 'Notes/New.md': 'new\n' };
+
+  it('retries a write, create and delete the server never received, within the delete limit', async () => {
+    const vault = await world();
+    await vault.seed({ disk: before, git: after, base: before });
+    vault.failUpload = 'drop';
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'failed', reason: 'upload-failed', writtenBack: 0, deleted: 0, pendingWriteBack: 3,
+    });
+    expect((await vault.saved()).disk).toEqual(before);
+    delete vault.failUpload;
+
+    expect((await vault.run({ maxDeletes: 0 })).status).toMatchObject({
+      outcome: 'needs-attention', guardReasons: ['max-deletes-O'], pendingWriteBack: 3,
+    });
+    expect(vault.uploads).toBe(1);
+    expect(vault.server).toEqual(before);
+
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'ok', writtenBack: 2, deleted: 1, pendingWriteBack: 0,
+    });
+    expect(vault.server).toEqual(after);
+    expect((await vault.run()).status.outcome).toBe('ok-noop');
+  });
+
+  it('accepts an upload the server stored but never acknowledged, without sending it again', async () => {
+    const vault = await world();
+    await vault.seed({ disk: before, git: after, base: before });
+    vault.failUpload = 'lose-ack';
+    expect((await vault.run()).status).toMatchObject({ outcome: 'failed', pendingWriteBack: 3 });
+    delete vault.failUpload;
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'ok-noop', writtenBack: 0, deleted: 0, pendingWriteBack: 0,
+    });
+    expect(vault.uploads).toBe(1);
+    expect((await vault.saved()).state.base['Notes/Plan.md']?.text).toBe('v2\n');
+  });
+
+  it('does not report a write the CLI left unsent as delivered, and retries it', async () => {
+    const vault = await world();
+    const git = { ...before, 'Notes/Plan.md': 'v2\n' };
+    await vault.seed({ disk: before, git, base: before });
+    vault.skipUpload = 'Notes/Plan.md';
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'failed', reason: 'upload-failed', writtenBack: 0, pendingWriteBack: 1,
+    });
+    delete vault.skipUpload;
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 1, pendingWriteBack: 0 });
+    expect(vault.server['Notes/Plan.md']).toBe('v2\n');
+  });
+
+  it('reports a note an earlier run recorded without the server having it, until a phone edit', async () => {
+    const vault = await world();
+    const believed = { ...stable, 'Notes/Plan.md': 'v2\n' };
+    await vault.seed({
+      disk: believed, git: believed, base: believed, server: { ...stable, 'Notes/Plan.md': 'v1\n' },
+      pending: { 'Notes/Plan.md': write('v2\n') },
+    });
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'needs-attention', reason: 'conflict', conflicts: 1, conflictPaths: ['Notes/Plan.md'],
+      pendingWriteBack: 1, pushed: 0, writtenBack: 0, lastSuccessAt: null,
+    });
+    expect(vault.uploads).toBe(0);
+    expect(vault.git.get('Notes/Plan.md')).toBe('v2\n');
+
+    vault.server['Notes/Plan.md'] = 'v1\nphone\n';
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', conflicts: 0, pendingWriteBack: 0 });
+    expect(vault.git.get('Notes/Plan.md')).toBe('v1\nphone\n');
+  });
+
+  it('reads the server copies from the CLI state database and fails closed without it', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'vault-mirror-ob-'));
+    roots.push(root);
+    const workingCopy = join(root, 'working-copy');
+    const directory = join(root, 'state', 'headless', 'obsidian-headless', 'sync', 'vault');
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, 'config.json'), JSON.stringify({ vaultPath: workingCopy }));
+    const client = createObsidianClient({
+      configHome: join(root, 'state'), workingCopy, token: 'synthetic', timeoutMs: 1_000,
+      signal: new AbortController().signal,
+    });
+    await expect(client.serverFiles()).rejects.toMatchObject({ reason: 'pull-failed' });
+
+    const database = new DatabaseSync(join(directory, 'state.db'));
+    database.exec('CREATE TABLE server_files (path TEXT PRIMARY KEY, data TEXT NOT NULL)');
+    const insert = database.prepare('INSERT INTO server_files VALUES (?, ?)');
+    for (const row of [
+      { path: 'Notes/A.md', hash: 'a'.repeat(64), folder: false, deleted: false },
+      { path: 'Notes/Old.md', hash: '', folder: false, deleted: true },
+      { path: 'Notes', hash: '', folder: true, deleted: false },
+    ]) insert.run(row.path, JSON.stringify(row));
+    database.close();
+    expect(await client.serverFiles()).toEqual(new Map([['Notes/A.md', 'a'.repeat(64)]]));
   });
 });
 
