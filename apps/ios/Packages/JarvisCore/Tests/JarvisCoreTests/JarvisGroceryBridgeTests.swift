@@ -197,65 +197,92 @@ final class JarvisGroceryBridgeTests: XCTestCase {
         }
     }
 
-    func testASwitchedAccountDropsTheLinkWithoutSendingOrWriting() async throws {
+    func testAQueuedChangeWaitsForTheJarvisSessionAndAppliesOnceAfterSigningInAgain() async throws {
         let world = World()
         await world.apple.seed("shared", ["Milk"])
         try await world.linkShared()
         await world.jarvis.queue("add", title: "Eggs", requestId: "r-add")
-        let sends = await world.jarvis.syncRequests.count
 
-        world.accounts.value = ["someone-else"]
-        _ = await world.bridge.sync(.checkIn)
-
-        let after = await world.jarvis.syncRequests.count
-        let titles = await world.apple.titles("shared")
-        let linked = await world.bridge.isLinked()
-        XCTAssertEqual(after, sends)
-        XCTAssertEqual(titles, ["Milk"])
-        XCTAssertFalse(linked)
-    }
-
-    func testAnAccountMissingAtLinkTimeDoesNotBecomeAWildcard() async throws {
-        let world = World()
-        await world.apple.seed("shared", ["Milk"])
-        world.accounts.value = []
-        try await world.linkShared()
-        world.accounts.value = ["owner"]
-        _ = await world.bridge.sync(.checkIn)
-
-        world.accounts.value = ["someone-else"]
-        await world.jarvis.queue("add", title: "Eggs", requestId: "r-add")
-        let relaunched = world.makeBridge()
-        _ = await relaunched.sync(.checkIn)
-
-        let titles = await world.apple.titles("shared")
-        let linked = await relaunched.isLinked()
-        XCTAssertEqual(titles, ["Milk"])
-        XCTAssertFalse(linked)
-    }
-
-    func testAnUnreadableSignInKeepsTheLinkAndItsQueueUntilItCanBeRead() async throws {
-        let world = World()
-        await world.apple.seed("shared", ["Milk"])
-        try await world.linkShared()
-        await world.jarvis.queue("add", title: "Eggs", requestId: "r-add")
-        let sends = await world.jarvis.syncRequests.count
-
-        world.accounts.value = []
+        // Expired, or unreadable before the first unlock.
+        await world.jarvis.setSignedIn(false)
         let held = await world.makeBridge().sync(.checkIn)
         var titles = await world.apple.titles("shared")
-        let after = await world.jarvis.syncRequests.count
-        let snapshot = await world.makeBridge().snapshot()
+        let linked = await world.makeBridge().isLinked()
         XCTAssertEqual(held, .failed)
         XCTAssertEqual(titles, ["Milk"])
-        XCTAssertEqual(after, sends)
-        XCTAssertEqual(snapshot.link?.listID, "shared")
+        XCTAssertTrue(linked)
 
-        // A second cached account, such as a refused sign-in, does not make the owner's link someone else's.
-        world.accounts.value = ["refused", "owner"]
+        await world.jarvis.setSignedIn(true)
+        _ = await world.makeBridge().sync(.checkIn)
         _ = await world.makeBridge().sync(.checkIn)
         titles = await world.apple.titles("shared")
         XCTAssertEqual(titles, ["Milk", "Eggs"])
+    }
+
+    func testSigningOutWhileAQueuedReadIsInFlightWritesNothing() async throws {
+        let world = World()
+        try await world.linkShared()
+        await world.jarvis.queue("add", title: "Eggs", requestId: "r-add")
+        let bridge = world.bridge
+        let signOut = Box<Task<Bool, Never>?>(nil)
+        await world.jarvis.beforeNextSyncReply {
+            signOut.value = Task { await bridge.signOut() }
+            while await bridge.isLinked() { await Task.yield() }
+        }
+
+        _ = await bridge.sync(.checkIn)
+        let told = await signOut.value?.value
+
+        let titles = await world.apple.titles("shared")
+        let link = await world.jarvis.linkID
+        XCTAssertEqual(titles, [])
+        XCTAssertEqual(told, true)
+        XCTAssertNil(link)
+    }
+
+    func testSigningOutDuringAQueuedWriteLeavesTheNextOneUnwritten() async throws {
+        let world = World()
+        try await world.linkShared()
+        await world.jarvis.queue("add", title: "Eggs", requestId: "r-first")
+        await world.jarvis.queue("add", title: "Salt", requestId: "r-second")
+        let bridge = world.bridge
+        let signOut = Box<Task<Bool, Never>?>(nil)
+        await world.apple.beforeSave {
+            signOut.value = Task { await bridge.signOut() }
+            // Long enough for the sign-out to be waiting for this write to finish.
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+
+        _ = await bridge.sync(.checkIn)
+        _ = await signOut.value?.value
+
+        let titles = await world.apple.titles("shared")
+        let linked = await bridge.isLinked()
+        XCTAssertEqual(titles, ["Eggs"])
+        XCTAssertFalse(linked)
+    }
+
+    func testGroceryRequestsCarryTheStoredJarvisSessionNotAnotherCachedSignIn() async throws {
+        let transport = GroceryTransport(statuses: [200])
+        let client = { (tokens: any TokenStore, provider: any AccessTokenProvider) in
+            JarvisGroceryClient(client: try JarvisClient(
+                configuration: .init(baseURL: URL(string: "https://jarvis.example")!),
+                transport: transport, tokenStore: tokens, accessTokenProvider: provider
+            ))
+        }
+
+        // A former account's Microsoft token is at hand, but the app's session is what is sent.
+        _ = try await client(GroceryTokens(), FormerAccount()).state()
+        // Signed out: the phone's background provider offers nothing, so nothing is sent.
+        do {
+            _ = try await client(SignedOut(), SignedOut()).state()
+            XCTFail("Nothing may be sent without a Jarvis session")
+        } catch {
+            XCTAssertEqual(error as? JarvisClientError, .signInRequired)
+        }
+
+        let sent = await transport.requests
+        XCTAssertEqual(sent.map { $0.headers["Authorization"] }, ["Bearer session.fixture.token"])
     }
 
     func testSignOutAndUnlinkLeaveAppleAloneAndRetryUntilJarvisKnows() async throws {
@@ -332,25 +359,24 @@ final class JarvisGroceryBridgeTests: XCTestCase {
     }
 }
 
-/// Apple, Jarvis, the phone's storage and its cached Microsoft accounts, all in memory.
+/// Apple, Jarvis and the phone's storage, all in memory.
 private struct World {
     let apple = FakeReminders()
     let jarvis = FakeJarvis()
     let memory = MemoryState()
     let secrets = MemorySecrets()
-    let accounts = Box<[String]>(["owner"])
     let clock = Box<TimeInterval>(1_000)
     let bridge: JarvisGroceryBridge
 
     init() {
         let apple = self.apple, jarvis = self.jarvis, memory = self.memory, secrets = self.secrets
-        let accounts = self.accounts, clock = self.clock
-        bridge = Self.make(apple: apple, jarvis: jarvis, memory: memory, secrets: secrets, accounts: accounts, clock: clock)
+        let clock = self.clock
+        bridge = Self.make(apple: apple, jarvis: jarvis, memory: memory, secrets: secrets, clock: clock)
     }
 
     /// The same phone after the app was closed.
     func makeBridge() -> JarvisGroceryBridge {
-        Self.make(apple: apple, jarvis: jarvis, memory: memory, secrets: secrets, accounts: accounts, clock: clock)
+        Self.make(apple: apple, jarvis: jarvis, memory: memory, secrets: secrets, clock: clock)
     }
 
     func linkShared() async throws {
@@ -358,10 +384,10 @@ private struct World {
     }
 
     private static func make(apple: FakeReminders, jarvis: FakeJarvis, memory: MemoryState, secrets: MemorySecrets,
-                             accounts: Box<[String]>, clock: Box<TimeInterval>) -> JarvisGroceryBridge {
+                             clock: Box<TimeInterval>) -> JarvisGroceryBridge {
         JarvisGroceryBridge(
             reminders: apple, api: jarvis, store: memory, secrets: secrets,
-            account: { accounts.value }, now: { Date(timeIntervalSince1970: clock.value) }
+            now: { Date(timeIntervalSince1970: clock.value) }
         )
     }
 }
@@ -404,12 +430,12 @@ private actor FakeReminders: JarvisAppleRemindersAccess {
     private var drafts: [String: String] = [:]
     private var time: TimeInterval = 100
     private var count = 0
-    private var onSave: (@Sendable () -> Void)?
+    private var onSave: (@Sendable () async -> Void)?
     private var failsSave = false
     private(set) var readLists: [String] = []
 
     func setAccess(_ value: JarvisAppleRemindersAuthorization) { access = value }
-    func beforeSave(_ action: @escaping @Sendable () -> Void) { onSave = action }
+    func beforeSave(_ action: @escaping @Sendable () async -> Void) { onSave = action }
     func failNextSave() { failsSave = true }
     func removeList(_ id: String) { lists.removeAll { $0.id == id } }
     func reminders(_ list: String) -> [JarvisAppleReminder] { items[list] ?? [] }
@@ -452,9 +478,10 @@ private actor FakeReminders: JarvisAppleRemindersAccess {
         return id
     }
 
-    func saveDraft(_ id: String, listID: String) throws -> String {
-        onSave?()
+    func saveDraft(_ id: String, listID: String) async throws -> String {
+        let hook = onSave
         onSave = nil
+        await hook?()
         if failsSave {
             failsSave = false
             throw JarvisAppleRemindersError.readOnly
@@ -505,8 +532,13 @@ private actor FakeJarvis: JarvisGroceryAPI {
     private(set) var syncRequests: [JarvisGrocerySyncRequest] = []
     private var failure: Failure?
     private var receiptLoss: Bool?
+    private var signedIn = true
+    private var onSyncReply: (@Sendable () async -> Void)?
 
     func fail(_ next: Failure) { failure = next }
+    func setSignedIn(_ value: Bool) { signedIn = value }
+    /// Runs while the next sync's reply is still on its way to the phone.
+    func beforeNextSyncReply(_ action: @escaping @Sendable () async -> Void) { onSyncReply = action }
     /// The next sync carrying receipts gets no reply; `delivered` says whether it reached Jarvis.
     func loseNextReceipt(delivered: Bool) { receiptLoss = delivered }
     func status(_ requestId: String) -> String? { changes.first { $0.requestId == requestId }?.status }
@@ -546,7 +578,7 @@ private actor FakeJarvis: JarvisGroceryAPI {
         return current()
     }
 
-    func sync(_ request: JarvisGrocerySyncRequest, key: String) throws -> JarvisGroceryState {
+    func sync(_ request: JarvisGrocerySyncRequest, key: String) async throws -> JarvisGroceryState {
         try interrupt()
         guard request.linkId == linkID, key == self.key else { throw JarvisGroceryAPIError.rejected }
         syncRequests.append(request)
@@ -558,7 +590,11 @@ private actor FakeJarvis: JarvisGroceryAPI {
         status = request.status.rawValue
         items = request.items
         if lost == true { throw JarvisClientError.networkFailure }
-        return current()
+        let reply = current()
+        let hook = onSyncReply
+        onSyncReply = nil
+        await hook?()
+        return reply
     }
 
     func unlink(linkId: String, key: String) throws {
@@ -571,6 +607,7 @@ private actor FakeJarvis: JarvisGroceryAPI {
     }
 
     private func interrupt() throws {
+        guard signedIn else { throw JarvisClientError.signInRequired }
         guard let next = failure else { return }
         failure = nil
         switch next {
@@ -615,5 +652,19 @@ private struct GroceryTokens: TokenStore, AccessTokenProvider {
     func write(_ token: String) async throws {}
     func delete() async throws {}
     func currentToken(for request: HTTPRequest) async throws -> String { "entra.fixture.token" }
+    func requestSignIn() async {}
+}
+
+private struct FormerAccount: AccessTokenProvider {
+    func currentToken(for request: HTTPRequest) async throws -> String { "former.account.token" }
+    func requestSignIn() async {}
+}
+
+/// No stored session, and the background provider the phone uses for groceries.
+private struct SignedOut: TokenStore, AccessTokenProvider {
+    func read() async throws -> String? { nil }
+    func write(_ token: String) async throws {}
+    func delete() async throws {}
+    func currentToken(for request: HTTPRequest) async throws -> String { throw JarvisClientError.signInRequired }
     func requestSignIn() async {}
 }
